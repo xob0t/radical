@@ -1,16 +1,15 @@
 // Engine icalls of UnityEngine.Animator, AnimationClip, RuntimeAnimatorController and AnimatorOverrideController
 // (Unity 6 injected and Unity 2020 direct). The Animator itself is animation/animator.cpp.
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <vector>
 
 #include "animation/animation.h"
 #include "animation/data.h"
 #include "animation/objects.h"
+#include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/object.h"
@@ -18,7 +17,6 @@
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
-#include "core/mutex.h"
 
 using namespace radical;
 using managed::ManagedSpanWrapper;
@@ -255,48 +253,6 @@ RADICAL_ICALL("UnityEngine.Animator::ResolveHash_Injected(System.IntPtr,System.I
 
 namespace {
 
-struct ClipInfoListLayout {
-    size_t items_off = 0;
-    size_t size_off = 0;
-    size_t version_off = 0;
-    bool valid = false;
-    bool has_version = false;
-};
-
-ClipInfoListLayout resolve_clip_info_list_layout(Il2CppClass* list_class) {
-    ClipInfoListLayout out;
-    if (!list_class) return out;
-    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
-    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
-    if (!items_f || !size_f) return out;
-    out.valid = true;
-    out.items_off = il2cpp::il2cpp_field_get_offset(items_f);
-    out.size_off = il2cpp::il2cpp_field_get_offset(size_f);
-    if (FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version")) {
-        out.has_version = true;
-        out.version_off = il2cpp::il2cpp_field_get_offset(version_f);
-    }
-    return out;
-}
-
-ClipInfoListLayout clip_info_list_layout(Il2CppClass* list_class) {
-    static std::atomic<Il2CppClass*> cached_class{nullptr};
-    static ClipInfoListLayout cached_layout;
-    static platform::Mutex cache_mutex;
-
-    if (list_class && cached_class.load(std::memory_order_acquire) == list_class) return cached_layout;
-
-    ClipInfoListLayout fresh = resolve_clip_info_list_layout(list_class);
-    if (list_class) {
-        std::lock_guard<platform::Mutex> lock(cache_mutex);
-        if (!cached_class.load(std::memory_order_relaxed)) {
-            cached_layout = fresh;
-            cached_class.store(list_class, std::memory_order_release);
-        }
-    }
-    return fresh;
-}
-
 // Leases a per-thread scratch buffer for non-nested clip-info queries, falling back to a local
 // vector if a call ever re-enters on the same thread. Always cleared on scope exit.
 struct ClipWeightsLease {
@@ -340,6 +296,7 @@ Il2CppArray* clip_info_array(intptr_t self, int32_t layer, bool next) {
     std::vector<anim::ClipWeight>& cw = lease.vec;
     anim::clip_weights(animator(self), layer, next, cw);
     Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, cw.size());
+    if (!arr) return nullptr;
     auto* out = static_cast<ManagedClipInfo*>(managed::array_data(arr));
     for (size_t i = 0; i < cw.size(); i++) out[i] = {cw[i].clip->instance_id, cw[i].weight};
     return arr;
@@ -372,28 +329,8 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoInternal_Injected(System
     ClipWeightsLease lease;
     std::vector<anim::ClipWeight>& cw = lease.vec;
     anim::clip_weights(animator(self), layer, !current, cw);
-    const ClipInfoListLayout layout = clip_info_list_layout(il2cpp::il2cpp_object_get_class(list));
-    if (!layout.valid) return;
-    auto* lb = reinterpret_cast<uint8_t*>(list);
-    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + layout.items_off);
-    if (!cw.empty() && (!arr || il2cpp::il2cpp_array_length(arr) < cw.size())) {
-        Il2CppClass* elem = clip_info_class();
-        if (!elem) return;
-        arr = il2cpp::il2cpp_array_new(elem, std::max<size_t>(cw.size(), 4));
-        managed::store_ref(list, lb + layout.items_off, reinterpret_cast<Il2CppObject*>(arr));
-    }
-    if (!cw.empty()) {
-        auto* out = static_cast<ManagedClipInfo*>(managed::array_data(arr));
+    if (auto* out = bindings::resize_list<ManagedClipInfo>(list, cw.size(), "Animator.GetAnimatorClipInfo")) {
         for (size_t i = 0; i < cw.size(); i++) out[i] = {cw[i].clip->instance_id, cw[i].weight};
-    }
-    const int32_t n = int32_t(cw.size());
-    std::memcpy(lb + layout.size_off, &n, 4);
-    if (layout.has_version) {
-        int32_t v;
-        uint8_t* vp = lb + layout.version_off;
-        std::memcpy(&v, vp, 4);
-        v++;
-        std::memcpy(vp, &v, 4);
     }
 }
 

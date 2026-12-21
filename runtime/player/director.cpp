@@ -9,7 +9,9 @@
 #include "animation/animation.h"
 #include "animation/objects.h"
 #include "animation/timeline.h"
+#include "bindings/managed_list.h"
 #include "core/animation_curve.h"
+#include "core/class_cache.h"
 #include "core/log.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -29,25 +31,6 @@ bool read_field_val(Il2CppObject* obj, const char* name, T* out) {
     if (!f) return false;
     std::memcpy(out, reinterpret_cast<const uint8_t*>(obj) + il2cpp::il2cpp_field_get_offset(f), sizeof(T));
     return true;
-}
-
-std::vector<Il2CppObject*> read_list_refs(Il2CppObject* list_obj) {
-    std::vector<Il2CppObject*> out;
-    if (!list_obj) return out;
-    Il2CppClass* lk = il2cpp::il2cpp_object_get_class(list_obj);
-    FieldInfo* items_f = find_field_hier(lk, "_items");
-    FieldInfo* size_f = find_field_hier(lk, "_size");
-    if (!items_f || !size_f) return out;
-    auto* lb = reinterpret_cast<const uint8_t*>(list_obj);
-    Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(lb + il2cpp::il2cpp_field_get_offset(items_f));
-    int32_t sz = 0;
-    std::memcpy(&sz, lb + il2cpp::il2cpp_field_get_offset(size_f), sizeof sz);
-    if (!arr || sz <= 0) return out;
-    uintptr_t len = il2cpp::il2cpp_array_length(arr);
-    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    for (int32_t i = 0; i < sz && uintptr_t(i) < len; i++)
-        if (slots[i]) out.push_back(slots[i]);
-    return out;
 }
 
 void send_director_event(PlayableDirector* pd, const char* method_name, const char* field_name) {
@@ -119,7 +102,11 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
     };
     Il2CppObject* clips_list = nullptr;
     read_field_val(track_obj, "m_Clips", &clips_list);
-    for (Il2CppObject* clip_obj : read_list_refs(clips_list)) {
+    size_t clip_count = 0;
+    Il2CppObject* const* clip_slots = bindings::read_ref_list(clips_list, clip_count);
+    for (size_t ci = 0; ci < clip_count; ci++) {
+        Il2CppObject* clip_obj = clip_slots[ci];
+        if (!clip_obj) continue;
         PlayableDirector::AnimationClipState c;
         double dur = 0.0, ease_in = 0.0, ease_out = 0.0, blend_in = 0.0, blend_out = 0.0;
         read_field_val(clip_obj, "m_Start", &c.start);
@@ -217,12 +204,13 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
             }
     const anim::TrackOffsetSource offsets = read_offset_source(track_obj, animator);
     st.layers.push_back(parse_animation_layer(track_obj, max_end, offsets));
-    std::vector<Il2CppObject*> pending;
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
-    pending = read_list_refs(children_list);
-    for (size_t i = 0; i < pending.size(); i++) {
-        Il2CppObject* child = pending[i];
+    size_t child_count = 0;
+    Il2CppObject* const* child_slots = bindings::read_ref_list(children_list, child_count);
+    for (size_t i = 0; i < child_count; i++) {
+        Il2CppObject* child = child_slots[i];
+        if (!child) continue;
         uint8_t muted = 0;
         read_field_val(child, "m_Muted", &muted);
         if (muted || !track_is(child, "AnimationTrack")) continue;
@@ -311,7 +299,8 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
 
     Il2CppObject* clips_list = nullptr;
     read_field_val(track_obj, "m_Clips", &clips_list);
-    std::vector<Il2CppObject*> clips = read_list_refs(clips_list);
+    size_t clip_count = 0;
+    Il2CppObject* const* clip_slots = bindings::read_ref_list(clips_list, clip_count);
 
     PlayableDirector::ActivationTrackState act_state;
     if (is_activation && !muted) {
@@ -333,7 +322,9 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
         act_state.post_playback_state = post;
     }
 
-    for (Il2CppObject* clip_obj : clips) {
+    for (size_t ci = 0; ci < clip_count; ci++) {
+        Il2CppObject* clip_obj = clip_slots[ci];
+        if (!clip_obj) continue;
         double start = 0.0, dur = 0.0;
         read_field_val(clip_obj, "m_Start", &start);
         read_field_val(clip_obj, "m_Duration", &dur);
@@ -346,7 +337,10 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
 
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
-    for (Il2CppObject* child : read_list_refs(children_list)) parse_track_recursive(pd, child, max_end);
+    size_t child_count = 0;
+    Il2CppObject* const* child_slots = bindings::read_ref_list(children_list, child_count);
+    for (size_t i = 0; i < child_count; i++)
+        if (child_slots[i]) parse_track_recursive(pd, child_slots[i], max_end);
 }
 
 void ensure_director_parsed(PlayableDirector* pd) {
@@ -368,7 +362,10 @@ void ensure_director_parsed(PlayableDirector* pd) {
     double max_end = 0.0;
     Il2CppObject* tracks_list = nullptr;
     read_field_val(asset, "m_Tracks", &tracks_list);
-    for (Il2CppObject* tr : read_list_refs(tracks_list)) parse_track_recursive(pd, tr, max_end);
+    size_t track_count = 0;
+    Il2CppObject* const* track_slots = bindings::read_ref_list(tracks_list, track_count);
+    for (size_t i = 0; i < track_count; i++)
+        if (track_slots[i]) parse_track_recursive(pd, track_slots[i], max_end);
 
     int32_t dur_mode = 0;
     double fixed_dur = 0.0;
@@ -457,6 +454,28 @@ struct AutoStopEntry {
     uint64_t play_epoch = 0;
 };
 
+struct DirectorIdCache {
+    ClassCache<PlayableDirector> cache{ClassID::PlayableDirector};
+    std::shared_ptr<const std::vector<int32_t>> ids;
+
+    std::shared_ptr<const std::vector<int32_t>> snapshot() {
+        bool rebuilt = false;
+        const auto& dirs = cache.view(
+            [](const PlayableDirector* a, const PlayableDirector* b) { return a->creation < b->creation; }, &rebuilt);
+        if (dirs.empty()) {
+            if (rebuilt) ids.reset();
+            return nullptr;
+        }
+        if (rebuilt || !ids) {
+            auto v = std::make_shared<std::vector<int32_t>>();
+            v->reserve(dirs.size());
+            for (PlayableDirector* pd : dirs) v->push_back(pd->instance_id);
+            ids = std::move(v);
+        }
+        return ids;
+    }
+};
+
 }  // namespace
 
 }  // namespace
@@ -478,24 +497,16 @@ void director_advance_impl(PlayableDirector* pd, double dt, std::vector<AutoStop
 void update_directors(const std::string& where) {
     ++g_director_pass;
     flush_director_post_playback();
-    std::vector<PlayableDirector*> dirs = objects_of_class<PlayableDirector>(ClassID::PlayableDirector);
-    dirs.erase(std::remove_if(dirs.begin(), dirs.end(),
-                              [](const PlayableDirector* pd) {
-                                  return pd->persistent_asset || pd->destroying || !pd->game_object ||
-                                         pd->game_object->persistent_asset || pd->game_object->destroying;
-                              }),
-               dirs.end());
-    std::sort(dirs.begin(), dirs.end(),
-              [](const PlayableDirector* a, const PlayableDirector* b) { return a->creation < b->creation; });
-    std::vector<int32_t> dir_ids;
-    dir_ids.reserve(dirs.size());
-    for (PlayableDirector* pd : dirs) dir_ids.push_back(pd->instance_id);
+    static DirectorIdCache director_cache;
+    const auto dir_ids = director_cache.snapshot();
+    if (!dir_ids) return;
     std::vector<AutoStopEntry> auto_stop;
-    for (int32_t id : dir_ids) {
+    for (int32_t id : *dir_ids) {
         PlayableDirector* pd = live_director(id);
-        if (!pd || pd->destroying) continue;
-        if (!pd->enabled || !pd->game_object || pd->game_object->destroying || !active_in_hierarchy(pd->game_object))
+        if (!pd || pd->persistent_asset || pd->destroying || !pd->game_object ||
+            pd->game_object->persistent_asset || pd->game_object->destroying)
             continue;
+        if (!pd->enabled || !active_in_hierarchy(pd->game_object)) continue;
         if (!pd->started_initial) {
             pd->started_initial = true;
             if (pd->initial_state == 1) {

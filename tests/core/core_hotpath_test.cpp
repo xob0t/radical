@@ -11,6 +11,7 @@
 // - managed::return_object / bound_wrapper across >600 wrapped objects (spanning multiple kKeepChunk=256 chunks).
 // - Direct Transform icalls: points, vectors, directions, matrices and rotations under a scaled, rotated parent.
 // - Direct Renderer icalls: wrapper identity, material array ownership, instancing and visibility.
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,9 +19,11 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -66,6 +69,7 @@ struct FakeClass {
     FakeClass* parent = nullptr;
     bool is_interface = false;
     bool hide_flags = false;
+    int array_elem_size = int(sizeof(void*));
     std::vector<FakeClass*> interfaces;
     FakeClass* element_class = nullptr;
     std::vector<FakeField> fields;
@@ -86,6 +90,7 @@ struct FakeArray {
     FakeClass* element = nullptr;
     uint32_t length = 0;
     std::vector<Il2CppObject*> items;
+    std::vector<uint8_t> bytes;
 };
 
 struct FakeList {
@@ -105,6 +110,9 @@ std::unordered_map<const void*, FakeClass*> g_obj_classes;
 std::unordered_map<uintptr_t, Il2CppObject*> g_handles;
 uintptr_t g_next_handle = 1;
 size_t g_subclass_calls = 0;
+std::atomic<size_t> g_field_lookup_calls{0};
+bool g_fail_array_new = false;
+size_t g_array_new_calls = 0;
 
 // Unity class hierarchy mock.
 FakeClass g_sys_obj{"System", "Object"};
@@ -224,11 +232,15 @@ void install_fake_il2cpp() {
     };
     il2cpp::il2cpp_class_get_fields = [](Il2CppClass*, void**) -> FieldInfo* { return nullptr; };
     il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        g_field_lookup_calls.fetch_add(1, std::memory_order_relaxed);
         if (!k || !name) return nullptr;
         for (FakeField& f : as_fake(k)->fields) {
             if (std::strcmp(f.name, name) == 0) return reinterpret_cast<FieldInfo*>(&f);
         }
         return nullptr;
+    };
+    il2cpp::il2cpp_class_array_element_size = [](const Il2CppClass* k) -> int {
+        return k ? reinterpret_cast<const FakeClass*>(k)->array_elem_size : 0;
     };
     il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) -> size_t {
         return reinterpret_cast<FakeField*>(f)->offset;
@@ -249,11 +261,18 @@ void install_fake_il2cpp() {
         return raw;
     };
     il2cpp::il2cpp_array_new = [](Il2CppClass* elem, uintptr_t len) -> Il2CppArray* {
+        g_array_new_calls++;
+        if (g_fail_array_new) return nullptr;
         auto arr = std::make_unique<FakeArray>();
         arr->klass = &g_obj_array;
         arr->element = as_fake(elem);
         arr->length = uint32_t(len);
-        arr->items.assign(len, nullptr);
+        const int esz = arr->element ? arr->element->array_elem_size : int(sizeof(void*));
+        if (esz == int(sizeof(void*))) {
+            arr->items.assign(len, nullptr);
+        } else {
+            arr->bytes.assign(len * size_t(std::max(esz, 1)), 0);
+        }
         auto* raw = reinterpret_cast<Il2CppArray*>(arr.get());
         g_obj_classes[reinterpret_cast<Il2CppObject*>(raw)] = &g_obj_array;
         g_alloc_arrays.push_back(std::move(arr));
@@ -264,7 +283,9 @@ void install_fake_il2cpp() {
     };
     il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* arr) -> void* {
         auto* fa = reinterpret_cast<FakeArray*>(arr);
-        return fa && !fa->items.empty() ? fa->items.data() : nullptr;
+        if (!fa) return nullptr;
+        if (!fa->bytes.empty()) return fa->bytes.data();
+        return !fa->items.empty() ? fa->items.data() : nullptr;
     };
     il2cpp::il2cpp_gc_alloc_fixed = [](size_t size) -> void* {
         void* p = std::calloc(1, size);
@@ -798,6 +819,178 @@ int main() {
     test_direct_transform(make_node("Child", make_node("Parent", nullptr)));
     test_direct_renderer(sr);
     test_direct_skinned_renderer();
+
+    // ---- 4. managed_list.h: geometric growth, OOM null-safety, read_ref_list, lock-free main-thread cache ----
+    {
+        struct TestElem {
+            int32_t a;
+            float b;
+            int32_t c;
+        };
+        static_assert(sizeof(TestElem) == 12);
+
+        FakeClass val_elem{"Test", "Elem12", &g_sys_obj};
+        val_elem.array_elem_size = sizeof(TestElem);
+        FakeClass val_arr{"Test", "Elem12[]", &g_sys_obj};
+        val_arr.element_class = &val_elem;
+        FakeClass val_list_cls{"System.Collections.Generic", "List`1<Elem12>", &g_sys_obj};
+        val_list_cls.fields = {
+            {"_items", offsetof(FakeList, _items), {&val_arr}},
+            {"_size", offsetof(FakeList, _size), {&g_sys_obj}},
+            {"_version", offsetof(FakeList, _version), {&g_sys_obj}},
+        };
+
+        FakeClass ref_arr{"UnityEngine", "Collider2D[]", &g_sys_obj};
+        ref_arr.element_class = &g_collider2d;
+        FakeClass ref_list_cls{"System.Collections.Generic", "List`1<Collider2D>", &g_sys_obj};
+        ref_list_cls.fields = {
+            {"_items", offsetof(FakeList, _items), {&ref_arr}},
+            {"_size", offsetof(FakeList, _size), {&g_sys_obj}},
+            {"_version", offsetof(FakeList, _version), {&g_sys_obj}},
+        };
+
+        // 4a. Repeated lookups resolve once via reflection, then hit the lock-free cache (0 field lookups).
+        bindings::detail::reset_list_layout_cache_for_test();
+        g_field_lookup_calls.store(0, std::memory_order_relaxed);
+        const bindings::ListLayout* l1 = bindings::list_layout(as_il2cpp(&ref_list_cls));
+        const size_t lookups_first = g_field_lookup_calls.load(std::memory_order_relaxed);
+        const bindings::ListLayout* l2 = bindings::list_layout(as_il2cpp(&ref_list_cls));
+        const bindings::ListLayout* l3 = bindings::list_layout(as_il2cpp(&ref_list_cls));
+        const size_t lookups_after = g_field_lookup_calls.load(std::memory_order_relaxed);
+        expect(l1 != nullptr && l1 == l2 && l2 == l3 && l1->elem == as_il2cpp(&g_collider2d) && lookups_first > 0 &&
+                   lookups_after == lookups_first,
+               "managed_list: repeated main-thread list_layout lookups hit cache with zero reflection calls");
+
+        // 4b. Off-main-thread lookup uses the mutex fallback safely and returns the exact same pointer.
+        profile::set_main_thread();
+        const bindings::ListLayout* worker_l = nullptr;
+        const bindings::ListLayout* worker_val_l = nullptr;
+        std::thread worker([&]() {
+            worker_l = bindings::list_layout(as_il2cpp(&ref_list_cls));
+            worker_val_l = bindings::list_layout(as_il2cpp(&val_list_cls));
+        });
+        worker.join();
+        const bindings::ListLayout* main_val_l = bindings::list_layout(as_il2cpp(&val_list_cls));
+        expect(worker_l == l1 && worker_val_l != nullptr && worker_val_l == main_val_l &&
+                   main_val_l->elem_size == int(sizeof(TestElem)),
+               "managed_list: off-main-thread mutex fallback shares stable ListLayout entries safely");
+
+        // 4c. Geometric growth on fill_ref_list: growing 1..17 only reallocates at capacities 4, 8, 16, 32 (4 allocs, not 17).
+        FakeList ref_list{};
+        ref_list.klass = &ref_list_cls;
+        g_obj_classes[reinterpret_cast<Il2CppObject*>(&ref_list)] = &ref_list_cls;
+        auto* ref_list_obj = reinterpret_cast<Il2CppObject*>(&ref_list);
+        Il2CppObject* dummy_items[20];
+        for (int i = 0; i < 20; i++) dummy_items[i] = reinterpret_cast<Il2CppObject*>(uintptr_t(0x1000 + i * 8));
+        g_array_new_calls = 0;
+        for (size_t n = 1; n <= 17; n++) {
+            const int32_t wrote = bindings::fill_ref_list(ref_list_obj, dummy_items, n);
+            expect(wrote == int32_t(n) && ref_list._size == int32_t(n),
+                   n == 17 ? "managed_list: fill_ref_list grows through 17 items" : "managed_list: fill_ref_list step");
+        }
+        auto* grown_arr = reinterpret_cast<FakeArray*>(ref_list._items);
+        expect(g_array_new_calls == 4 && grown_arr != nullptr && grown_arr->length == 32,
+               "managed_list: fill_ref_list grows geometrically (4->8->16->32 in 4 allocs, not 17)");
+
+        // 4d. read_ref_list: reads slice without allocation, clamps _size > array.Length, preserves null slots.
+        grown_arr->items[2] = nullptr;
+        ref_list._size = 99;  // deliberately > array length 32
+        size_t read_n = 0;
+        Il2CppObject* const* read_ptr = bindings::read_ref_list(ref_list_obj, read_n);
+        expect(read_ptr != nullptr && read_n == 32 && read_ptr[0] == dummy_items[0] && read_ptr[2] == nullptr,
+               "managed_list: read_ref_list clamps _size to backing array length and exposes slots zero-alloc");
+        ref_list._size = 17;
+
+        // 4e. OOM null-safety on fill_ref_list and resize_list:
+        //     - Empty list with _items == null: OOM must NOT set _size > 0!
+        //     - Existing non-empty list needing growth: OOM must leave old _items and _size intact!
+        FakeList oom_ref_list{};
+        oom_ref_list.klass = &ref_list_cls;
+        g_obj_classes[reinterpret_cast<Il2CppObject*>(&oom_ref_list)] = &ref_list_cls;
+        auto* oom_ref_obj = reinterpret_cast<Il2CppObject*>(&oom_ref_list);
+
+        FakeList oom_val_list{};
+        oom_val_list.klass = &val_list_cls;
+        g_obj_classes[reinterpret_cast<Il2CppObject*>(&oom_val_list)] = &val_list_cls;
+        auto* oom_val_obj = reinterpret_cast<Il2CppObject*>(&oom_val_list);
+
+        g_fail_array_new = true;
+        const int32_t oom_ref_rc = bindings::fill_ref_list(oom_ref_obj, dummy_items, 5);
+        TestElem* oom_val_ptr = bindings::resize_list<TestElem>(oom_val_obj, 5, "test.oom");
+        expect(oom_ref_rc == 0 && oom_ref_list._items == nullptr && oom_ref_list._size == 0 &&
+                   oom_val_ptr == nullptr && oom_val_list._items == nullptr && oom_val_list._size == 0,
+               "managed_list: OOM on empty list never sets _size > 0 when _items is null");
+
+        // Existing list with 17 items (cap 32) trying to grow to 40 under OOM keeps existing _items and _size == 17.
+        Il2CppArray* prev_items = ref_list._items;
+        const int32_t prev_ver = ref_list._version;
+        const int32_t oom_grow_rc =
+            bindings::fill_ref_list_with(ref_list_obj, 40, nullptr, [&](size_t) { return dummy_items[0]; });
+        expect(oom_grow_rc == 0 && ref_list._items == prev_items && ref_list._size == 17 &&
+                   ref_list._version == prev_ver,
+               "managed_list: OOM on growth leaves existing _items, _size, and _version untouched");
+        g_fail_array_new = false;
+
+        // 4f. Rigidbody2D::GetAttachedCollidersArray / List creation order, nested RB boundary, and trigger filtering.
+        using AttachedArrF = int32_t (*)(intptr_t, Il2CppArray*, bool);
+        using AttachedListF = int32_t (*)(intptr_t, Il2CppObject*, bool);
+        auto rb_arr_fn = reinterpret_cast<AttachedArrF>(icalls::registered_for_test(
+            "UnityEngine.Rigidbody2D::GetAttachedCollidersArray_Internal_Injected(System.IntPtr,UnityEngine.Collider2D[],System.Boolean)"));
+        auto rb_list_fn = reinterpret_cast<AttachedListF>(icalls::registered_for_test(
+            "UnityEngine.Rigidbody2D::GetAttachedCollidersList_Internal_Injected(System.IntPtr,System.Collections.Generic.List_UnityEngine_Collider2D,System.Boolean)"));
+        expect(rb_arr_fn && rb_list_fn, "Rigidbody2D attached array/list icalls registered");
+        if (rb_arr_fn && rb_list_fn) {
+            Transform* p_root = make_node("PhysRoot", nullptr);
+            auto* rb_p = new physics2d::Rigidbody2D();
+            rb_p->managed_class = as_il2cpp(&g_rigidbody2d);
+            rb_p->body_type = 1;
+            p_root->game_object->add_component(rb_p);
+
+            Transform* p_child = make_node("PhysChild", p_root);
+            // Create child collider BEFORE root collider to verify creation-order sorting!
+            auto* c_first = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            c_first->managed_class = as_il2cpp(&g_box_collider2d);
+            p_child->game_object->add_component(c_first);
+
+            auto* c_second = new physics2d::Collider2D(ClassID::CircleCollider2D);
+            c_second->managed_class = as_il2cpp(&g_circle_collider2d);
+            c_second->is_trigger = true;
+            p_root->game_object->add_component(c_second);
+
+            Transform* p_nested = make_node("PhysNestedRB", p_root);
+            auto* rb_nested = new physics2d::Rigidbody2D();
+            rb_nested->managed_class = as_il2cpp(&g_rigidbody2d);
+            rb_nested->body_type = 1;
+            p_nested->game_object->add_component(rb_nested);
+            auto* c_nested = new physics2d::Collider2D(ClassID::BoxCollider2D);
+            c_nested->managed_class = as_il2cpp(&g_box_collider2d);
+            p_nested->game_object->add_component(c_nested);
+            physics2d::mark_dirty();
+
+            FakeList col_list{};
+            col_list.klass = &ref_list_cls;
+            g_obj_classes[reinterpret_cast<Il2CppObject*>(&col_list)] = &ref_list_cls;
+            auto* col_list_obj = reinterpret_cast<Il2CppObject*>(&col_list);
+
+            const int32_t n_all = rb_list_fn(reinterpret_cast<intptr_t>(rb_p), col_list_obj, true);
+            auto* col_arr = reinterpret_cast<FakeArray*>(col_list._items);
+            const bool order_ok =
+                n_all == 2 && col_list._size == 2 && col_arr != nullptr &&
+                reinterpret_cast<Object*>(managed::cached_ptr(col_arr->items[0])) == c_first &&
+                reinterpret_cast<Object*>(managed::cached_ptr(col_arr->items[1])) == c_second;
+            expect(order_ok, "Rigidbody2D::GetAttachedCollidersList returns creation order and excludes nested RB");
+
+            Il2CppArray* out_arr = il2cpp::il2cpp_array_new(as_il2cpp(&g_collider2d), 4);
+            const int32_t n_solid = rb_arr_fn(reinterpret_cast<intptr_t>(rb_p), out_arr, false);
+            auto* out_fa = reinterpret_cast<FakeArray*>(out_arr);
+            expect(n_solid == 1 && reinterpret_cast<Object*>(managed::cached_ptr(out_fa->items[0])) == c_first,
+                   "Rigidbody2D::GetAttachedCollidersArray filters triggers cleanly");
+
+            player::destroy_immediate(p_root->game_object);
+            flush_graveyard();
+        }
+    }
+
     for (void* p : g_alloc_fixed) std::free(p);
     std::printf("core_hotpath: %s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

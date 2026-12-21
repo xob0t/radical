@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "box2d/box2d.h"
 #include "core/det_math.h"
@@ -158,14 +159,11 @@ int32_t fill_collider_array(Il2CppArray* arr, const SmallBuf<Collider2D*, 32>& i
     return fill_collider_array(arr, items.data(), items.size());
 }
 
-int32_t fill_collider_array(Il2CppArray* arr, const std::vector<Collider2D*>& items) {
-    return fill_collider_array(arr, items.data(), items.size());
-}
-
 Il2CppArray* new_collider_array(Collider2D* const* items, size_t count) {
     Il2CppClass* k = collider2d_class();
     if (!k) return nullptr;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(k, count);
+    if (!arr) return nullptr;
     fill_collider_array(arr, items, count);
     return arr;
 }
@@ -174,86 +172,58 @@ Il2CppArray* new_collider_array(const SmallBuf<Collider2D*, 32>& items) {
     return new_collider_array(items.data(), items.size());
 }
 
-// List<Collider2D> results: the list's contents replaced, its array grown when it is too small.
+// List<Collider2D> results: the list's contents replaced, its array grown geometrically when too small.
 int32_t fill_collider_list(Il2CppObject* list, Collider2D* const* items, size_t count) {
-    if (!list) return 0;
-    // List<Collider2D>'s fields, looked up once per class (a query a frame per trigger otherwise pays three lookups by
-    // name).
-    struct ListLayout {
-        Il2CppClass* klass = nullptr;
-        FieldInfo* items_f = nullptr;
-        size_t items_off = 0, size_off = 0, version_off = 0;
-        bool has_version = false;
-    };
-    static ListLayout layout;
-    Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(list);
-    if (layout.klass != list_class) {
-        ListLayout l;
-        l.klass = list_class;
-        l.items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
-        FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
-        FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version");
-        if (!l.items_f || !size_f) return 0;
-        l.items_off = il2cpp::il2cpp_field_get_offset(l.items_f);
-        l.size_off = il2cpp::il2cpp_field_get_offset(size_f);
-        l.has_version = version_f != nullptr;
-        if (version_f) l.version_off = il2cpp::il2cpp_field_get_offset(version_f);
-        layout = l;
-    }
-    FieldInfo* items_f = layout.items_f;
-    auto* lb = reinterpret_cast<uint8_t*>(list);
-    const size_t items_off = layout.items_off, size_off = layout.size_off;
-    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + items_off);
-    int32_t old_size = 0;
-    std::memcpy(&old_size, lb + size_off, sizeof old_size);
-    if (!arr || il2cpp::il2cpp_array_length(arr) < count) {
-        Il2CppClass* arr_class = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
-        Il2CppClass* elem = arr_class ? il2cpp::il2cpp_class_get_element_class(arr_class) : collider2d_class();
-        arr = il2cpp::il2cpp_array_new(elem, std::max<size_t>(count, 4));
-        managed::store_ref(list, lb + items_off, reinterpret_cast<Il2CppObject*>(arr));
-    }
-    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    for (size_t i = 0; i < count; i++)
-        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(items[i]));
-    for (size_t i = count; i < size_t(std::max(old_size, 0)) && i < il2cpp::il2cpp_array_length(arr); i++)
-        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], nullptr);
-    const int32_t n = int32_t(count);
-    std::memcpy(lb + size_off, &n, sizeof n);
-    if (layout.has_version) {
-        int32_t v = 0;
-        std::memcpy(&v, lb + layout.version_off, sizeof v);
-        v++;
-        std::memcpy(lb + layout.version_off, &v, sizeof v);
-    }
-    return n;
+    return bindings::fill_ref_list_with(list, count, collider2d_class(),
+                                        [items](size_t i) { return managed::wrapper_of(items[i]); });
 }
 
 int32_t fill_collider_list(Il2CppObject* list, const SmallBuf<Collider2D*, 32>& items) {
     return fill_collider_list(list, items.data(), items.size());
 }
 
-int32_t fill_collider_list(Il2CppObject* list, const std::vector<Collider2D*>& items) {
-    return fill_collider_list(list, items.data(), items.size());
-}
-
-void attached_colliders(Rigidbody2D* rb, bool triggers, SmallBuf<Collider2D*, 32>& out) {
+void attached_colliders(Rigidbody2D* rb, bool triggers, SmallBuf<Collider2D*, 32>& out, bool sort = true) {
     out.clear();
     if (!rb) return;
     prepare_query();
-    for (ClassID id : {ClassID::BoxCollider2D, ClassID::CircleCollider2D, ClassID::CapsuleCollider2D,
-                       ClassID::PolygonCollider2D, ClassID::EdgeCollider2D, ClassID::CompositeCollider2D})
-        for (Collider2D* c : objects_of_class<Collider2D>(id))
-            if (c->attached_id == rb->instance_id && c->host && (triggers || !c->is_trigger)) out.push_back(c);
-    if (out.size() > 1) {
+    if (!rb->body || !rb->game_object || rb->destroyed || rb->destroying) return;
+    GameObject* root = rb->game_object;
+    if (root->destroyed || root->destroying) return;
+    Transform* root_t = root->transform();
+    if (!root_t) return;
+    const int32_t rb_id = rb->instance_id;
+    // Walk rb's Transform subtree, stopping descent at any child GameObject that owns another alive Rigidbody2D
+    // (matching world.cpp's find_attached()). prepare_query() has already reconciled structural changes
+    // (SetParent, SetActive, component add/remove/enable).
+    SmallBuf<Transform*, 32> stack;
+    stack.push_back(root_t);
+    while (!stack.empty()) {
+        Transform* t = stack[stack.size() - 1];
+        stack.truncate(stack.size() - 1);
+        GameObject* go = t->game_object;
+        if (!go || go->destroyed || go->destroying) continue;
+        if (t != root_t) {
+            bool has_own_rb = false;
+            for (Component* comp : go->components) {
+                if (comp && comp->class_id == ClassID::Rigidbody2D && !comp->destroyed && !comp->destroying) {
+                    has_own_rb = true;
+                    break;
+                }
+            }
+            if (has_own_rb) continue;
+        }
+        for (Component* comp : go->components) {
+            if (!comp || comp->destroyed || comp->destroying || !is_collider(comp->class_id)) continue;
+            auto* c = static_cast<Collider2D*>(comp);
+            if (c->attached_id == rb_id && c->host && (triggers || !c->is_trigger)) out.push_back(c);
+        }
+        for (Transform* ch : t->children)
+            if (ch) stack.push_back(ch);
+    }
+    if (sort && out.size() > 1) {
         std::sort(out.begin(), out.end(),
                   [](const Collider2D* a, const Collider2D* b) { return a->creation < b->creation; });
     }
-}
-
-std::vector<Collider2D*> attached_colliders(Rigidbody2D* rb, bool triggers) {
-    SmallBuf<Collider2D*, 32> buf;
-    attached_colliders(rb, triggers, buf);
-    return std::vector<Collider2D*>(buf.begin(), buf.end());
 }
 
 Vector2 rotate(Vector2 v, float a) {
@@ -1131,7 +1101,10 @@ RADICAL_ICALL("UnityEngine.Physics2D::ClosestPoint_Rigidbody_Injected(UnityEngin
     if (!ret || !p) return;
     *ret = *p;
     float best = INFINITY;
-    for (Collider2D* c : attached_colliders(body(b), true)) {
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(b), true, cols);
+    for (Collider2D* c : cols) {
+        if (c->fixtures.empty()) continue;
         const Vector2 q = closest_point(c, *p);
         const float d = detmath::hypot(q.x - p->x, q.y - p->y);
         if (d < best) {
@@ -1418,15 +1391,21 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::WakeUp_Injected(System.IntPtr)", void, r
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::GetAttachedColliderCount_Internal_Injected(System.IntPtr,System.Boolean)", int32_t,
               rigidbody2d_attached_count, (intptr_t self, bool triggers)) {
-    return int32_t(attached_colliders(body(self), triggers).size());
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), triggers, cols, /*sort=*/false);
+    return int32_t(cols.size());
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::GetAttachedCollidersArray_Internal_Injected(System.IntPtr,UnityEngine.Collider2D[],System.Boolean)",
               int32_t, rigidbody2d_attached_array, (intptr_t self, Il2CppArray* out, bool triggers)) {
-    return fill_collider_array(out, attached_colliders(body(self), triggers));
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), triggers, cols);
+    return fill_collider_array(out, cols);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::GetAttachedCollidersList_Internal_Injected(System.IntPtr,System.Collections.Generic.List_UnityEngine_Collider2D,System.Boolean)",
               int32_t, rigidbody2d_attached_list, (intptr_t self, Il2CppObject* out, bool triggers)) {
-    return fill_collider_list(out, attached_colliders(body(self), triggers));
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), triggers, cols);
+    return fill_collider_list(out, cols);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::get_totalForce_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rigidbody2d_get_total_force, (intptr_t self, Vector2* ret)) {
@@ -1523,26 +1502,34 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::GetRelativePointVelocity_Injected(System
 RADICAL_ICALL("UnityEngine.Rigidbody2D::IsTouching_Injected(System.IntPtr,System.IntPtr)", bool, rigidbody2d_is_touching,
               (intptr_t self, intptr_t other)) {
     Collider2D* o = col(other);
-    for (Collider2D* c : attached_colliders(body(self), true))
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), true, cols, /*sort=*/false);
+    for (Collider2D* c : cols)
         if (touching(c, o)) return true;
     return false;
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::IsTouching_OtherColliderWithFilter_Internal_Injected(System.IntPtr,System.IntPtr,UnityEngine.ContactFilter2D&)",
               bool, rigidbody2d_is_touching_other, (intptr_t self, intptr_t other, ContactFilter* f)) {
-    for (Collider2D* c : attached_colliders(body(self), true))
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), true, cols, /*sort=*/false);
+    for (Collider2D* c : cols)
         if (touching_filtered(c, col(other), f)) return true;
     return false;
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::IsTouching_AnyColliderWithFilter_Internal_Injected(System.IntPtr,UnityEngine.ContactFilter2D&)",
               bool, rigidbody2d_is_touching_any, (intptr_t self, ContactFilter* f)) {
-    for (Collider2D* c : attached_colliders(body(self), true))
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), true, cols, /*sort=*/false);
+    for (Collider2D* c : cols)
         if (touching_filtered(c, nullptr, f)) return true;
     return false;
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::OverlapPoint_Injected(System.IntPtr,UnityEngine.Vector2&)", bool,
               rigidbody2d_overlap_point, (intptr_t self, Vector2* p)) {
     if (!p) return false;
-    for (Collider2D* c : attached_colliders(body(self), true))
+    SmallBuf<Collider2D*, 32> cols;
+    attached_colliders(body(self), true, cols, /*sort=*/false);
+    for (Collider2D* c : cols)
         if (collider_overlap_point(c, *p)) return true;
     return false;
 }

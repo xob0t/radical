@@ -699,6 +699,82 @@ int main() {
                    "deferred post-playback handles sibling director destroyed mid-flush cleanly");
         }
         flush_graveyard();
+
+        // 11e. update_directors() ClassCache: steady-state ticks, mid-tick director creation, mid-tick sibling
+        //      destruction + flush_graveyard(), and clean return to 0 directors.
+        {
+            // Clear all pre-existing directors so we also exercise the 0-director empty fast path.
+            for (PlayableDirector* stale : objects_of_class<PlayableDirector>(ClassID::PlayableDirector))
+                retire_object(stale);
+            flush_graveyard();
+            player::update_directors("test");  // 0 directors: empty fast path
+
+            auto* oa = new_game_object();
+            auto* ob = new_game_object();
+            auto* oc = new_game_object();
+            auto* ta = new_game_object(false);
+            auto* pa = new_director(1.0, oa);
+            auto* pb = new_director(5.0, ob);
+            auto* pc = new_director(5.0, oc);
+            pa->update_mode = pb->update_mode = pc->update_mode = 1;
+            pa->wrap_mode = 2;  // None (auto-stops at duration = 1.0)
+            pb->wrap_mode = pc->wrap_mode = 0;  // Hold
+            pa->activation_tracks = {track(ta, 3, 0.0, 1.0)};
+
+            PlayableDirector* spawned = nullptr;
+            GameObject* spawned_go = nullptr;
+            const int32_t pb_id = pb->instance_id;
+            int stop_cb_calls = 0;
+            // When pa stops at t=1.0, destroy sibling pb (+ flush_graveyard!) AND create & play a new director mid-tick.
+            bind_director_stop(pa, [&]() {
+                stop_cb_calls++;
+                if (auto* victim = fast_object_cast<PlayableDirector>(find_object(pb_id))) {
+                    player::destroy_immediate(victim);
+                    flush_graveyard();
+                }
+                spawned_go = new_game_object();
+                spawned = new_director(5.0, spawned_go);
+                spawned->update_mode = 1;
+                spawned->wrap_mode = 0;
+                player::director_play(spawned);
+            });
+
+            player::state.delta_time = 0.5f;
+            player::director_play(pa);
+            player::director_play(pb);
+            player::director_play(pc);
+
+            player::update_directors("test");  // hold pass (t = 0)
+            player::update_directors("test");  // steady-state cache hit (t = 0.5)
+            expect(near(pa->time, 0.5) && near(pb->time, 0.5) && near(pc->time, 0.5) && spawned == nullptr,
+                   "ClassCache update_directors: steady-state frame advances all directors in order");
+
+            // This tick finishes pa (t=1.0 -> auto_stop destroys pb + flushes graveyard + spawns `spawned`),
+            // while pc (in the same snapshot after pb) already advanced cleanly to 1.0.
+            player::update_directors("test");
+            expect(stop_cb_calls == 1 && pa->play_state == 0 && !find_object(pb_id) && near(pc->time, 1.0) &&
+                       spawned != nullptr && spawned->play_state == 1 && near(spawned->time, 0.0),
+                   "ClassCache update_directors: mid-tick sibling destroy + flush_graveyard + director creation safe");
+
+            // Next tick sees cache rebuild: spawned holds at t=0 on its hold pass, pc advances to 1.5.
+            player::update_directors("test");
+            expect(near(pc->time, 1.5) && near(spawned->time, 0.0),
+                   "ClassCache update_directors: newly created director enters next pass (hold pass)");
+            // Following steady-state tick advances both pc and spawned.
+            player::update_directors("test");
+            expect(near(pc->time, 2.0) && near(spawned->time, 0.5),
+                   "ClassCache update_directors: newly created director advances on subsequent tick");
+
+            // Destroy remaining directors -> back to 0-director empty fast path cleanly.
+            player::destroy_immediate(pa);
+            player::destroy_immediate(pc);
+            player::destroy_immediate(spawned);
+            flush_graveyard();
+            player::update_directors("test");
+            expect(objects_of_class<PlayableDirector>(ClassID::PlayableDirector).empty(),
+                   "ClassCache update_directors: returns cleanly to 0-director empty fast path");
+        }
+        flush_graveyard();
     }
 
     flush_graveyard();

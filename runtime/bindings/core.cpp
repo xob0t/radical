@@ -27,6 +27,7 @@
 #include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "scripting/managed.h"
 #include "core/property_name.h"
@@ -54,43 +55,6 @@ void get_component_fast_path(intptr_t self, Il2CppReflectionType* type, intptr_t
     *reinterpret_cast<Il2CppObject**>(one_further - sizeof(void*)) = wrapper;
 }
 
-struct ListLayoutCacheEntry {
-    Il2CppClass* list_class = nullptr;
-    size_t items_off = 0;
-    size_t size_off = 0;
-    size_t version_off = 0;
-    bool valid = false;
-    bool has_version = false;
-    Il2CppClass* elem_class = nullptr;
-};
-
-const ListLayoutCacheEntry& list_layout_for(Il2CppClass* list_class) {
-    constexpr size_t kSize = 32;
-    constexpr size_t kMask = kSize - 1;
-    static ListLayoutCacheEntry cache[kSize];
-    const uintptr_t h = reinterpret_cast<uintptr_t>(list_class);
-    ListLayoutCacheEntry& e = cache[((h >> 4) ^ (h >> 10)) & kMask];
-    if (e.list_class == list_class) return e;
-
-    ListLayoutCacheEntry fresh;
-    fresh.list_class = list_class;
-    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
-    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
-    if (items_f && size_f) {
-        fresh.valid = true;
-        fresh.items_off = il2cpp::il2cpp_field_get_offset(items_f);
-        fresh.size_off = il2cpp::il2cpp_field_get_offset(size_f);
-        if (FieldInfo* version_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_version")) {
-            fresh.has_version = true;
-            fresh.version_off = il2cpp::il2cpp_field_get_offset(version_f);
-        }
-        Il2CppClass* arr_class = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
-        fresh.elem_class = arr_class ? il2cpp::il2cpp_class_get_element_class(arr_class) : managed::classes.component;
-    }
-    e = fresh;
-    return e;
-}
-
 // Fill a managed List<T> (`result_list`) with `comps[0..count)`, or allocate and return a new array.
 Il2CppArray* return_components(Component* const* comps, size_t count, Il2CppClass* type,
                                bool use_search_type_for_array, Il2CppObject* result_list) {
@@ -111,41 +75,13 @@ Il2CppArray* return_components(Component* const* comps, size_t count, Il2CppClas
     }
 
     if (result_list) {
-        Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(result_list);
-        const ListLayoutCacheEntry& layout = list_layout_for(list_class);
-        if (!layout.valid) return nullptr;
-        auto* lb = reinterpret_cast<uint8_t*>(result_list);
-        Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + layout.items_off);
-        int32_t old_size = 0;
-        std::memcpy(&old_size, lb + layout.size_off, sizeof old_size);
-        if (wcount > 0 || old_size > 0 || !arr) {
-            uintptr_t arr_len = arr ? il2cpp::il2cpp_array_length(arr) : 0;
-            if (!arr || arr_len < wcount) {
-                arr = il2cpp::il2cpp_array_new(layout.elem_class, wcount);
-                managed::store_ref(result_list, lb + layout.items_off, reinterpret_cast<Il2CppObject*>(arr));
-                arr_len = wcount;
-            }
-            if (wcount > 0 || old_size > 0) {
-                auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-                for (size_t i = 0; i < wcount; i++)
-                    managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wdata[i]);
-                for (size_t i = wcount; i < size_t(old_size) && i < arr_len; i++)
-                    managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], nullptr);
-            }
-        }
-        int32_t new_size = int32_t(wcount);
-        std::memcpy(lb + layout.size_off, &new_size, sizeof new_size);
-        if (layout.has_version) {
-            int32_t v = 0;
-            std::memcpy(&v, lb + layout.version_off, sizeof v);
-            v++;
-            std::memcpy(lb + layout.version_off, &v, sizeof v);
-        }
+        bindings::fill_ref_list(result_list, wdata, wcount, managed::classes.component);
         return nullptr;
     }
 
     Il2CppClass* elem = use_search_type_for_array && type ? type : managed::classes.component;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, wcount);
+    if (!arr) return nullptr;
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
     for (size_t i = 0; i < wcount; i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wdata[i]);
