@@ -2005,6 +2005,7 @@ struct Material::PassDrawPlan {
     };
     struct GlobalStateDep {
         uint16_t dep_idx = 0;
+        bool present = false;
         float value = 0.0f;
     };
     struct ParamEntry {
@@ -2284,7 +2285,8 @@ bool update_plan_globals(Material::PassDrawPlan& plan, const Material* material,
                 if (!is_dirty(gsd.dep_idx)) continue;
                 const auto& dep = plan.global_deps[gsd.dep_idx];
                 const float cur = dep.present ? gall[size_t(dep.gidx)].second.as_float() : 0.0f;
-                if (std::memcmp(&cur, &gsd.value, sizeof(float)) != 0) {
+                if (dep.present != gsd.present || std::memcmp(&cur, &gsd.value, sizeof(float)) != 0) {
+                    gsd.present = dep.present;
                     gsd.value = cur;
                     state_changed = true;
                 }
@@ -2537,7 +2539,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
         }
         const auto& dep = plan.global_deps[gd];
         const float cur = dep.present ? gprops.all()[size_t(dep.gidx)].second.as_float() : 0.0f;
-        plan.global_state_deps.push_back({gd, cur});
+        plan.global_state_deps.push_back({gd, dep.present, cur});
     };
     const PassState& s = pass.state;
     rec_state_prop(s.src);
@@ -5163,8 +5165,10 @@ struct Material::LegacyPrepassCache {
     bool base_valid = false;
     bool base_reads_lightmap = false;
     bool base_state_valid = false;
+    bool base_state_reads_global = false;
     uint64_t base_indexed_gen = 0;
     uint64_t base_state_mat_ver = 0;
+    uint64_t base_state_global_ver = 0;
     PassStateSnap base_state_snap{};
     PassStateSnap base_resolved_snap{};
     gfx::PipelineState base_resolved_state{};
@@ -5291,23 +5295,32 @@ Material::LegacyPrepassCache::FinalSlot& resolve_legacy_final_slot(Material::Leg
     return fe;
 }
 
-bool pass_state_reads_any_prop(const PassState& s, const PropertySheet& ovr) {
-    auto chk = [&](const StateValue& sv) { return sv.prop >= 0 && ovr.find(sv.prop) != nullptr; };
-    if (chk(s.src) || chk(s.dst) || chk(s.src_alpha) || chk(s.dst_alpha) || chk(s.op) || chk(s.op_alpha) ||
-        chk(s.col_mask) || chk(s.ztest) || chk(s.zwrite) || chk(s.cull) || chk(s.zclip) || chk(s.offset_factor) ||
-        chk(s.offset_units))
+template <class Pred>
+bool pass_state_any_value(const PassState& s, Pred&& pred) {
+    if (pred(s.src) || pred(s.dst) || pred(s.src_alpha) || pred(s.dst_alpha) || pred(s.op) || pred(s.op_alpha) ||
+        pred(s.col_mask) || pred(s.ztest) || pred(s.zwrite) || pred(s.cull) || pred(s.zclip) ||
+        pred(s.offset_factor) || pred(s.offset_units))
         return true;
     if (s.has_stencil) {
-        if (chk(s.stencil_ref) || chk(s.stencil_read_mask) || chk(s.stencil_write_mask)) return true;
+        if (pred(s.stencil_ref) || pred(s.stencil_read_mask) || pred(s.stencil_write_mask)) return true;
         auto chk_face = [&](const StencilOpState& face, const StencilOpState& base) {
-            return chk(stencil_face_value(face.comp, base.comp, 8.0f)) ||
-                   chk(stencil_face_value(face.pass, base.pass, 0.0f)) ||
-                   chk(stencil_face_value(face.fail, base.fail, 0.0f)) ||
-                   chk(stencil_face_value(face.zfail, base.zfail, 0.0f));
+            return pred(stencil_face_value(face.comp, base.comp, 8.0f)) ||
+                   pred(stencil_face_value(face.pass, base.pass, 0.0f)) ||
+                   pred(stencil_face_value(face.fail, base.fail, 0.0f)) ||
+                   pred(stencil_face_value(face.zfail, base.zfail, 0.0f));
         };
         if (chk_face(s.stencil_op_front, s.stencil_op) || chk_face(s.stencil_op_back, s.stencil_op)) return true;
     }
     return false;
+}
+
+bool pass_state_reads_any_prop(const PassState& s, const PropertySheet& ovr) {
+    return pass_state_any_value(s, [&](const StateValue& sv) { return sv.prop >= 0 && ovr.find(sv.prop) != nullptr; });
+}
+
+bool pass_state_reads_global_prop(const PassState& s, const PropertySheet& mat_props) {
+    return pass_state_any_value(
+        s, [&](const StateValue& sv) { return sv.prop >= 0 && mat_props.find(sv.prop) == nullptr; });
 }
 
 LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderData& sd, const SubShader& sub,
@@ -5393,10 +5406,15 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         base_state = base_plan_ptr->base_state;
     } else {
         const uint64_t mat_pver = material->props.version();
-        if (!cache.base_state_valid || cache.base_state_mat_ver != mat_pver || cache.base_resolved_snap != cur_base_snap) {
+        const uint64_t global_pver = global_properties().version();
+        if (!cache.base_state_valid || cache.base_state_mat_ver != mat_pver ||
+            (cache.base_state_reads_global && cache.base_state_global_ver != global_pver) ||
+            cache.base_resolved_snap != cur_base_snap) {
             const Props state_props{nullptr, &material->props, &sd, nullptr};
             cache.base_resolved_state = resolve_state(base->state, state_props, false);
             cache.base_state_mat_ver = mat_pver;
+            cache.base_state_reads_global = pass_state_reads_global_prop(base->state, material->props);
+            cache.base_state_global_ver = global_pver;
             cache.base_resolved_snap = cur_base_snap;
             cache.base_state_valid = true;
         }
@@ -6344,8 +6362,15 @@ void clone_material_pass_caches(const Material& src, Material& dst) {
         dlp->base_valid = slp.base_valid;
         dlp->base_reads_lightmap = slp.base_reads_lightmap;
         dlp->base_state_valid = slp.base_state_valid;
+        dlp->base_state_reads_global = slp.base_state_reads_global;
         dlp->base_indexed_gen = slp.base_indexed_gen;
-        dlp->base_state_mat_ver = (slp.base_state_mat_ver == src.props.version()) ? dst.props.version() : 0;
+        if (slp.base_state_mat_ver == src.props.version()) {
+            dlp->base_state_mat_ver = dst.props.version();
+        } else {
+            dlp->base_state_valid = false;
+            dlp->base_state_mat_ver = 0;
+        }
+        dlp->base_state_global_ver = slp.base_state_global_ver;
         dlp->base_state_snap = slp.base_state_snap;
         dlp->base_resolved_snap = slp.base_resolved_snap;
         dlp->base_resolved_state = slp.base_resolved_state;
