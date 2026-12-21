@@ -104,6 +104,11 @@ def layout_supported(layout, fmt):
     return False
 
 
+def target_layout(fmt, preswizzle_dxt=False):
+    """Target stored layout for `fmt` under opt-in `preswizzle_dxt`."""
+    return LAYOUT_GXM_SWIZZLED if preswizzle_dxt and fmt in BLOCK else LAYOUT_LINEAR
+
+
 def gxm_chain_levels(w, h, mips):
     """Levels a swizzled w x h GXM texture holds of `mips` (runtime/gfx/gxm/gxm_mips.h chain_levels)."""
     shorter = max(1, min(w, h))
@@ -194,6 +199,62 @@ def swizzle_dxt_chain(fmt, w, h, mips, data):
 def unswizzle_dxt_chain(fmt, w, h, mips, data):
     """Restores linear DXT1/DXT1A/DXT5 block row order from a pre-swizzled chain (inverse of swizzle_dxt_chain)."""
     return _transform_dxt_chain(fmt, w, h, mips, data, _unswizzle_elements, 'unswizzle_dxt_chain')
+
+
+def payload_from_linear(fmt, w, h, mips, linear: bytes, layout=LAYOUT_LINEAR):
+    """Converts linear row-order texels into `layout` (validating format/layout compatibility and byte length)."""
+    if layout not in LAYOUT_NAMES:
+        raise SubstError(f'unknown layout {layout}')
+    if not layout_supported(layout, fmt):
+        raise SubstError('GXM swizzled layout is only supported for DXT formats')
+    check_stored(fmt, w, h, mips, 'payload_from_linear')
+    need = chain_bytes(fmt, w, h, mips)
+    if len(linear) != need:
+        raise SubstError(f'payload_from_linear: {len(linear)} bytes, not {FORMAT_NAMES[fmt]} {w}x{h} ({mips} mips) {need} bytes')
+    if layout == LAYOUT_GXM_SWIZZLED:
+        return swizzle_dxt_chain(fmt, w, h, mips, linear)
+    return bytes(linear)
+
+
+def payload_to_linear(record: 'Record', payload: bytes):
+    """Converts a record's decompressed texel bytes back to linear row order regardless of `record.layout`."""
+    if record.layout not in LAYOUT_NAMES or not layout_supported(record.layout, record.fmt):
+        raise SubstError(f'{record.asset.name}: unsupported layout {record.layout} for {FORMAT_NAMES.get(record.fmt, record.fmt)}')
+    need = chain_bytes(record.fmt, record.width, record.height, record.mips)
+    if len(payload) != need:
+        raise SubstError(f'{record.asset.name}: payload is {len(payload)} bytes, not {need}')
+    if record.layout == LAYOUT_GXM_SWIZZLED:
+        return unswizzle_dxt_chain(record.fmt, record.width, record.height, record.mips, payload)
+    return bytes(payload)
+
+
+def read_payload(manifest_path, record: 'Record', manifest: 'Manifest | None' = None):
+    """Reads `record`'s stored bytes from its container beside `manifest_path`, checks its SHA-256, and LZ4-decompresses
+    if needed, returning the decompressed texel bytes in `record.layout`."""
+    manifest_path = Path(manifest_path)
+    m = manifest if manifest is not None else read_manifest(manifest_path.read_bytes())
+    if record.container >= len(m.containers):
+        raise SubstError(f'{record.asset.name}: container index {record.container} out of range')
+    cname = m.containers[record.container][0]
+    with open(manifest_path.parent / cname, 'rb') as f:
+        f.seek(record.offset)
+        stored = f.read(record.stored_size)
+    if len(stored) != record.stored_size or hashlib.sha256(stored).digest() != record.sha256:
+        raise SubstError(f'{record.file} {record.path_id} ({record.asset.name}): stored bytes fail their SHA-256')
+    if record.codec == CODEC_LZ4:
+        import lz4.block
+
+        out = lz4.block.decompress(stored, uncompressed_size=record.texel_bytes)
+        if len(out) != record.texel_bytes:
+            raise SubstError(f'{record.asset.name}: LZ4 block decodes to {len(out)} bytes, not {record.texel_bytes}')
+        return out
+    return stored
+
+
+def read_linear_payload(manifest_path, record: 'Record', manifest: 'Manifest | None' = None):
+    """Reads and decompresses `record` from the pack and returns its texel bytes in linear row order regardless of
+    `record.layout` (so staging/browser-builder verifiers can hash linear texels uniformly)."""
+    return payload_to_linear(record, read_payload(manifest_path, record, manifest=manifest))
 
 
 def check_stored(fmt, w, h, mips, at):
@@ -454,7 +515,7 @@ class Writer:
             block = lz4.block.compress(texels, mode='high_compression', compression=9, store_size=False)
             if len(block) < len(texels):
                 codec, stored = CODEC_LZ4, block
-        self.items.append((file, path_id, asset, fmt, codec, mips, layout, width, height, stored, need))
+        self.items.append((file, path_id, asset, fmt, codec, mips, width, height, stored, need, layout))
 
     def add_stored(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, stored: bytes, codec,
                    layout=LAYOUT_LINEAR, approved_readable=False):
@@ -471,9 +532,26 @@ class Writer:
                 raise SubstError(f'{asset.name}: LZ4 block size {len(stored)} out of range')
         else:
             raise SubstError(f'{asset.name}: unknown codec {codec}')
-        self.items.append((file, path_id, asset, fmt, codec, mips, layout, width, height, stored, need))
+        self.items.append((file, path_id, asset, fmt, codec, mips, width, height, stored, need, layout))
 
-    def write(self, folder, manifest_name='manifest.bin'):
+    @staticmethod
+    def _unpack_item(it):
+        """Normalizes a Writer.items entry, supporting both legacy 10-field tuples (defaulting layout to
+        LAYOUT_LINEAR for existing port browser builders) and 11-field tuples with trailing layout."""
+        if len(it) == 10:
+            file, pid, asset, fmt, codec, mips, w, h, stored, texels = it
+            layout = LAYOUT_LINEAR
+        elif len(it) == 11:
+            file, pid, asset, fmt, codec, mips, w, h, stored, texels, layout = it
+        else:
+            raise SubstError(f'bad writer item tuple of length {len(it)} (expected 10 or 11)')
+        if layout not in LAYOUT_NAMES:
+            raise SubstError(f'{asset.name}: unknown layout {layout}')
+        if not layout_supported(layout, fmt):
+            raise SubstError(f'{asset.name}: GXM swizzled layout is only supported for DXT formats')
+        return file, pid, asset, fmt, codec, mips, w, h, stored, texels, layout
+
+    def write(self, folder, manifest_name='manifest.bin', file_order=None):
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         names = []
@@ -487,12 +565,19 @@ class Writer:
                 names.append(n)
             return index[n]
 
-        for it in self.items:
+        unpacked = [self._unpack_item(it) for it in self.items]
+        if file_order is not None:
+            present = {it[0].lower(): it[0] for it in unpacked}
+            for fname in file_order:
+                actual = present.get(fname.lower())
+                if actual is not None:
+                    name_index(actual)
+        for it in unpacked:
             name_index(it[0])
-        for it in self.items:
+        for it in unpacked:
             if it[2].data_kind == STREAM:
                 name_index(it[2].stream_path)
-        items = sorted(self.items, key=lambda it: (index[it[0]], it[1]))
+        items = sorted(unpacked, key=lambda it: (index[it[0]], it[1]))
         for a, b in zip(items, items[1:]):
             if (a[0], a[1]) == (b[0], b[1]):
                 raise SubstError(f'{a[0]} {a[1]} added twice')
@@ -501,7 +586,7 @@ class Writer:
         tmp = folder / (CONTAINER + '.tmp')
         records, offset = [], 0
         with open(tmp, 'wb') as f:
-            for file, pid, asset, fmt, codec, mips, layout, w, h, stored, texels in items:
+            for file, pid, asset, fmt, codec, mips, w, h, stored, texels, layout in items:
                 f.write(stored)
                 records.append((file, pid, asset, fmt, codec, mips, layout, w, h, offset, len(stored),
                                 hashlib.sha256(stored).digest()))
@@ -538,12 +623,13 @@ def manifest_sha256(manifest_path):
 
 
 def write_required(data_dir, manifest_path):
-    """Writes <data_dir>/radical-textures.required with manifest_path's SHA-256 (hex). Returns (path, digest)."""
+    """Writes <data_dir>/radical-textures.required with manifest_path's SHA-256 (64 hex chars + LF, 65 bytes on
+    every platform). Returns (path, digest)."""
     digest = manifest_sha256(manifest_path)
     out = Path(data_dir) / REQUIRED_NAME
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + '.tmp')
-    tmp.write_text(digest + '\n', encoding='ascii')
+    tmp.write_bytes((digest + '\n').encode('ascii'))
     os.replace(tmp, out)
     return out, digest
 
@@ -565,10 +651,11 @@ def _read_pack_blobs(manifest_path):
     return m, blobs
 
 
-def merge_packs(manifest_paths, folder, build=None, manifest_name='manifest.bin', required_dir=None):
+def merge_packs(manifest_paths, folder, build=None, manifest_name='manifest.bin', required_dir=None, file_order=None):
     """Merges verified partial packs (e.g. from parallel CLI or browser workers) into one pack under `folder`,
-    preserving each record's layout, codec, stored bytes and approved_readable flag. Optionally writes
-    radical-textures.required in `required_dir`."""
+    preserving each record's layout, codec, stored bytes and approved_readable flag. Deterministic and independent of
+    `manifest_paths` order: records and file tables are ordered by `file_order` (when provided) or canonically by
+    `(file.lower(), file, path_id)`. Optionally writes radical-textures.required (65-byte LF) in `required_dir`."""
     paths = [Path(p) for p in manifest_paths]
     if not paths:
         raise SubstError('merge_packs requires at least one manifest')
@@ -578,12 +665,21 @@ def merge_packs(manifest_paths, folder, build=None, manifest_name='manifest.bin'
         if len(builds) != 1:
             raise SubstError(f'input packs have different builds: {sorted(builds)}')
         build = next(iter(builds))
-    w = Writer(build, lz4=False)
+    entries = []
     for m, blobs in packs:
         for r, stored in zip(m.textures, blobs):
-            w.add_stored(r.file, r.path_id, r.asset, r.fmt, r.width, r.height, r.mips, stored, r.codec,
-                         layout=r.layout, approved_readable=r.asset.readable)
-    out = w.write(folder, manifest_name=manifest_name)
+            entries.append((r, stored))
+    if file_order is not None:
+        rank = {name.lower(): idx for idx, name in enumerate(file_order)}
+        fallback = len(rank)
+        entries.sort(key=lambda e: (rank.get(e[0].file.lower(), fallback), e[0].file.lower(), e[0].file, e[0].path_id))
+    else:
+        entries.sort(key=lambda e: (e[0].file.lower(), e[0].file, e[0].path_id))
+    w = Writer(build, lz4=False)
+    for r, stored in entries:
+        w.add_stored(r.file, r.path_id, r.asset, r.fmt, r.width, r.height, r.mips, stored, r.codec,
+                     layout=r.layout, approved_readable=r.asset.readable)
+    out = w.write(folder, manifest_name=manifest_name, file_order=file_order)
     if required_dir is not None:
         write_required(required_dir, out)
     return out
@@ -1097,11 +1193,14 @@ def main(argv=None):
         ap.add_argument('dst_dir')
         ap.add_argument('manifests', nargs='+')
         ap.add_argument('--build', default=None, help='Override build name in the merged manifest')
+        ap.add_argument('--file-order', action='append', default=None, metavar='NAME',
+                        help='Optional serialized filename order (repeatable) for deterministic file-table indices')
         ap.add_argument('--write-required', metavar='DATA_DIR',
                         help='Write <DATA_DIR>/radical-textures.required with the merged manifest SHA-256')
         a = ap.parse_args(args[1:])
         try:
-            out = merge_packs(a.manifests, a.dst_dir, build=a.build, required_dir=a.write_required)
+            out = merge_packs(a.manifests, a.dst_dir, build=a.build, required_dir=a.write_required,
+                              file_order=a.file_order)
             m = read_manifest(out.read_bytes())
             swiz = sum(1 for r in m.textures if r.layout == LAYOUT_GXM_SWIZZLED)
             print(f'{out} ({manifest_sha256(out)}): {len(m.textures)} textures ({swiz} GXM-swizzled)')

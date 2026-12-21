@@ -1122,7 +1122,8 @@ int main() {
                 }
             }
 
-            // 1d. Adversarial: rejecting upload_device_image must not recurse infinitely.
+            // 1d. Adversarial: rejecting upload_device_image must not recurse infinitely (both without source and
+            // with a real source-backed Texture2D hitting the guarded reload branch at texture.cpp:956-959).
             gxm_dev.reject_device_image = true;
             {
                 auto* t = new Texture2D();
@@ -1133,7 +1134,85 @@ int main() {
                        "GXM reject guard: load succeeds");
                 const int before = gxm_dev.upload_image_calls;
                 expect(t->gpu() == nullptr && gxm_dev.upload_image_calls == before + 1 && !t->dirty,
-                       "GXM reject guard: failed upload_device_image terminates cleanly without recursion");
+                       "GXM reject guard (no source): failed upload_device_image terminates cleanly");
+            }
+            {
+                // Minimal format-17 SerializedFile containing one Texture2D entry (class_id 28, path_id = cases[0].id)
+                // so stream_upload -> load_bound_header reloads on the guarded retry and stops after 1 retry.
+                auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                    v.push_back(uint8_t(x >> 24));
+                    v.push_back(uint8_t(x >> 16));
+                    v.push_back(uint8_t(x >> 8));
+                    v.push_back(uint8_t(x));
+                };
+                auto push_le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                    v.push_back(uint8_t(x));
+                    v.push_back(uint8_t(x >> 8));
+                    v.push_back(uint8_t(x >> 16));
+                    v.push_back(uint8_t(x >> 24));
+                };
+                auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+                    push_le32(v, uint32_t(x));
+                    push_le32(v, uint32_t(x >> 32));
+                };
+                std::vector<uint8_t> meta;
+                const char* ver = "6000.0.60f1";
+                meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+                push_le32(meta, 5);
+                meta.push_back(0);  // enable_type_tree = false
+                push_le32(meta, 1);  // 1 type: Texture2D (28)
+                push_le32(meta, 28);
+                meta.push_back(0);
+                meta.push_back(0xFF);
+                meta.push_back(0xFF);
+                for (int k = 0; k < 16; k++) meta.push_back(0);
+                push_le32(meta, 1);  // 1 object
+                while (meta.size() % 4) meta.push_back(0);
+                push_le64(meta, uint64_t(cases[0].id));
+                push_le32(meta, 0);  // rel_off
+                push_le32(meta, 4);  // payload size
+                push_le32(meta, 0);  // type index
+                push_le32(meta, 0);  // script types
+                push_le32(meta, 0);  // externals
+                meta.push_back(0);
+                const uint32_t data_off = (20u + uint32_t(meta.size()) + 15u) & ~15u;
+                std::vector<uint8_t> sf_bytes;
+                push_be32(sf_bytes, uint32_t(meta.size()));
+                push_be32(sf_bytes, data_off + 4u);
+                push_be32(sf_bytes, 17u);
+                push_be32(sf_bytes, data_off);
+                for (int k = 0; k < 4; k++) sf_bytes.push_back(0);
+                sf_bytes.insert(sf_bytes.end(), meta.begin(), meta.end());
+                sf_bytes.resize(data_off + 4u, 0);
+
+                auto sf = serialize::SerializedFile::open(
+                    std::make_unique<serialize::MemoryFile>(std::move(sf_bytes)), "sharedassets0.assets", nullptr);
+                expect(sf != nullptr, "GXM reject guard (source-backed): synthetic SerializedFile opens");
+
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "1");
+                expect(texture_subst::open_for_data(sdata.generic_string(), ""),
+                       "GXM reject guard (source-backed): reopen bound pack with header reuse");
+                texture_subst::use_device(&gxm_dev);
+
+                auto* t = new Texture2D();
+                t->source = {sf.get(), cases[0].id};
+                t->name = cases[0].name;
+                t->width = cases[0].sw;
+                t->height = cases[0].sh;
+                t->texture_format = cases[0].asset_tf;
+                t->mip_count = cases[0].mips;
+                t->readable = false;
+                texture_subst::remember_bound_header(*t, make_case_asset(cases[0]));
+
+                const int before = gxm_dev.upload_image_calls;
+                expect(t->gpu() == nullptr && gxm_dev.upload_image_calls == before + 2 && !t->dirty && !t->tex &&
+                           !t->staged_image && t->stored_width == 0 && t->source_loaded,
+                       "GXM reject guard (source-backed): retries once via reload branch then aborts cleanly");
+                t->source = {};
+
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "");
+                expect(texture_subst::open_for_data(sdata.generic_string(), ""),
+                       "GXM reject guard (source-backed): reopen bound pack with default settings");
             }
             texture_subst::use_device(nullptr);
             render::set_device_for_test(nullptr);

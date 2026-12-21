@@ -521,13 +521,44 @@ class PreswizzleDxtTest(unittest.TestCase):
 
             req_dir = tmp / 'Game_Data'
             self.assertEqual(subst.main(['merge', str(tmp / 'merged'), str(p1), str(p2),
+                                         '--file-order', 'sharedassets0.assets',
+                                         '--file-order', 'resources.assets',
                                          '--write-required', str(req_dir)]), 0)
             man_merged = tmp / 'merged' / 'manifest.bin'
             # Exact byte-for-byte parity between single-process pack and merged worker packs!
             self.assertEqual(man_merged.read_bytes(), man_all.read_bytes())
             self.assertEqual((tmp / 'merged' / 'textures.bin').read_bytes(), (tmp / 'single' / 'textures.bin').read_bytes())
-            self.assertEqual((req_dir / subst.REQUIRED_NAME).read_text(encoding='ascii').strip(),
-                             subst.manifest_sha256(man_all))
+            req_raw = (req_dir / subst.REQUIRED_NAME).read_bytes()
+            self.assertEqual(len(req_raw), 65)
+            self.assertTrue(req_raw.endswith(b'\n'))
+            self.assertNotIn(b'\r', req_raw)
+            self.assertEqual(req_raw.decode('ascii').strip(), subst.manifest_sha256(man_all))
+
+            # Disjoint serialized files across workers: merging [wA, wB] and [wB, wA] MUST produce byte-for-byte
+            # identical manifests, containers, and SHA-256 (both canonical default order and explicit file_order).
+            wa = subst.Writer('build-913', lz4=True, preswizzle_dxt=True)
+            wa.add('level0', 10, asset('lv0_d1', path='level0.resS', off=0), subst.DXT1, 64, 16, 7, d1)
+            pa = wa.write(tmp / 'disjoint_a')
+
+            wb = subst.Writer('build-913', lz4=True, preswizzle_dxt=True)
+            wb.add('sharedassets1.assets', 20, asset('sa1_d5', path='sharedassets1.assets.resS', off=0),
+                   subst.DXT5, 16, 64, 7, d5)
+            pb = wb.write(tmp / 'disjoint_b')
+
+            m_ab = subst.merge_packs([pa, pb], tmp / 'merge_ab')
+            m_ba = subst.merge_packs([pb, pa], tmp / 'merge_ba')
+            self.assertEqual(m_ab.read_bytes(), m_ba.read_bytes())
+            self.assertEqual((tmp / 'merge_ab' / 'textures.bin').read_bytes(),
+                             (tmp / 'merge_ba' / 'textures.bin').read_bytes())
+            self.assertEqual(subst.manifest_sha256(m_ab), subst.manifest_sha256(m_ba))
+
+            order = ['sharedassets1.assets', 'level0']
+            m_ab_ord = subst.merge_packs([pa, pb], tmp / 'merge_ab_ord', file_order=order)
+            m_ba_ord = subst.merge_packs([pb, pa], tmp / 'merge_ba_ord', file_order=order)
+            self.assertEqual(m_ab_ord.read_bytes(), m_ba_ord.read_bytes())
+            self.assertEqual(subst.manifest_sha256(m_ab_ord), subst.manifest_sha256(m_ba_ord))
+            self.assertEqual([r.file for r in subst.read_manifest(m_ab_ord.read_bytes()).textures],
+                             ['sharedassets1.assets', 'level0'])
 
             # Repack linear -> --preswizzle-dxt -> linear round-trip via CLI.
             w_lin = subst.Writer('build-913', lz4=True, preswizzle_dxt=False)
@@ -545,8 +576,11 @@ class PreswizzleDxtTest(unittest.TestCase):
             self.assertEqual(man_re_swiz.read_bytes(), man_all.read_bytes())
             self.assertEqual((tmp / 'repacked_swiz' / 'textures.bin').read_bytes(),
                              (tmp / 'single' / 'textures.bin').read_bytes())
-            self.assertEqual((req_repack / subst.REQUIRED_NAME).read_text(encoding='ascii').strip(),
-                             subst.manifest_sha256(man_all))
+            repack_req_raw = (req_repack / subst.REQUIRED_NAME).read_bytes()
+            self.assertEqual(len(repack_req_raw), 65)
+            self.assertTrue(repack_req_raw.endswith(b'\n'))
+            self.assertNotIn(b'\r', repack_req_raw)
+            self.assertEqual(repack_req_raw.decode('ascii').strip(), subst.manifest_sha256(man_all))
 
             # Idempotency: repacking an already-swizzled pack with --preswizzle-dxt does NOT double-swizzle.
             man_re_again = subst.repack(man_re_swiz, tmp / 'repacked_again', preswizzle_dxt=True)
@@ -561,6 +595,77 @@ class PreswizzleDxtTest(unittest.TestCase):
             # Summary CLI succeeds on pre-swizzled packs.
             self.assertEqual(subst.main([str(man_all), 'summary']), 0)
             self.assertEqual(subst.main([str(man_all), 'verify']), 0)
+
+    def test_legacy_10_field_worker_tuples_and_mixed_11_field_append(self):
+        """Existing port browser builders append 10-field tuples directly to Writer.items; keep 100% compatible."""
+        d1 = self._pattern(subst.chain_bytes(subst.DXT1, 32, 16, 6), seed=21)
+        d5_swiz = subst.swizzle_dxt_chain(subst.DXT5, 16, 32, 6,
+                                          self._pattern(subst.chain_bytes(subst.DXT5, 16, 32, 6), seed=22))
+        a8 = b'\x7f' * (16 * 16)
+        with tempfile.TemporaryDirectory() as d:
+            w = subst.Writer('legacy-port', lz4=False)
+            # Exact 10-field tuple format appended by port web/builder.py scripts:
+            # (file, path_id, asset, fmt, codec, mips, width, height, stored, texel_bytes)
+            w.items.append(('sharedassets0.assets', 1, asset('leg_d1'), subst.DXT1, subst.CODEC_NONE, 6, 32, 16, d1, len(d1)))
+            w.items.append(('sharedassets0.assets', 2, asset('leg_a8', tf=subst.TF_ALPHA8, off=100),
+                            subst.A8, subst.CODEC_NONE, 1, 16, 16, a8, len(a8)))
+            # Alongside add_stored(..., layout=LAYOUT_GXM_SWIZZLED) and explicit 11-field tuple append.
+            w.add_stored('sharedassets0.assets', 3, asset('swiz_d5', off=200), subst.DXT5, 16, 32, 6, d5_swiz,
+                         subst.CODEC_NONE, layout=subst.LAYOUT_GXM_SWIZZLED)
+            w.items.append(('sharedassets0.assets', 4, asset('t11_d5', off=300), subst.DXT5, subst.CODEC_NONE, 6,
+                            16, 32, d5_swiz, len(d5_swiz), subst.LAYOUT_GXM_SWIZZLED))
+            # Existing 0..9 tuple indices on items added by Writer.add_stored must remain at their legacy positions.
+            self.assertEqual(w.items[2][6:10], (16, 32, d5_swiz, len(d5_swiz)))
+            man = w.write(d)
+            m, _ = subst.verify_pack(man)
+            self.assertEqual([(r.path_id, r.layout) for r in m.textures], [
+                (1, subst.LAYOUT_LINEAR),
+                (2, subst.LAYOUT_LINEAR),
+                (3, subst.LAYOUT_GXM_SWIZZLED),
+                (4, subst.LAYOUT_GXM_SWIZZLED),
+            ])
+            # Invalid 11-field layout/format pair appended directly to w.items is rejected on write().
+            bad = subst.Writer('bad', lz4=False)
+            bad.items.append(('f', 1, asset('a8', tf=subst.TF_ALPHA8), subst.A8, subst.CODEC_NONE, 1, 16, 16, a8, len(a8),
+                              subst.LAYOUT_GXM_SWIZZLED))
+            with self.assertRaisesRegex(subst.SubstError, 'GXM swizzled'):
+                bad.write(Path(d) / 'bad')
+
+    def test_linear_payload_helpers_for_browser_staging_verification(self):
+        d1 = self._pattern(subst.chain_bytes(subst.DXT1, 64, 16, 7), seed=41)
+        d5 = self._pattern(subst.chain_bytes(subst.DXT5, 16, 64, 7), seed=42)
+        a8 = b'\x33' * (32 * 32)
+        self.assertEqual(subst.target_layout(subst.DXT1, preswizzle_dxt=False), subst.LAYOUT_LINEAR)
+        self.assertEqual(subst.target_layout(subst.DXT1, preswizzle_dxt=True), subst.LAYOUT_GXM_SWIZZLED)
+        self.assertEqual(subst.target_layout(subst.DXT1A, preswizzle_dxt=True), subst.LAYOUT_GXM_SWIZZLED)
+        self.assertEqual(subst.target_layout(subst.DXT5, preswizzle_dxt=True), subst.LAYOUT_GXM_SWIZZLED)
+        self.assertEqual(subst.target_layout(subst.A8, preswizzle_dxt=True), subst.LAYOUT_LINEAR)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for preswiz in (False, True):
+                w = subst.Writer('stage-verify', lz4=True, preswizzle_dxt=preswiz)
+                w.add('sharedassets0.assets', 1, asset('d1', off=0), subst.DXT1, 64, 16, 7, d1)
+                w.add('sharedassets0.assets', 2, asset('d5', off=100), subst.DXT5, 16, 64, 7, d5)
+                w.add('sharedassets0.assets', 3, asset('a8', tf=subst.TF_ALPHA8, off=200), subst.A8, 32, 32, 1, a8)
+                man = w.write(tmp / ('swiz' if preswiz else 'lin'))
+                m = subst.read_manifest(man.read_bytes())
+                expected = {1: d1, 2: d5, 3: a8}
+                for r in m.textures:
+                    # read_linear_payload returns exact linear bytes regardless of whether the pack is pre-swizzled.
+                    got_lin = subst.read_linear_payload(man, r, manifest=m)
+                    self.assertEqual(got_lin, expected[r.path_id])
+                    # payload_from_linear matches read_payload (stored layout) byte for byte.
+                    got_stored = subst.read_payload(man, r, manifest=m)
+                    self.assertEqual(
+                        subst.payload_from_linear(r.fmt, r.width, r.height, r.mips, expected[r.path_id], layout=r.layout),
+                        got_stored,
+                    )
+                    self.assertEqual(subst.payload_to_linear(r, got_stored), expected[r.path_id])
+        with self.assertRaisesRegex(subst.SubstError, 'GXM swizzled'):
+            subst.payload_from_linear(subst.A8, 32, 32, 1, a8, layout=subst.LAYOUT_GXM_SWIZZLED)
+        with self.assertRaisesRegex(subst.SubstError, 'unknown layout'):
+            subst.payload_from_linear(subst.DXT1, 64, 16, 7, d1, layout=9)
 
     def test_cross_language_golden_sha256_parity_with_cpp_gxm_image(self):
         """Must match the identical golden SHA-256 table checked against C++ gxm_image.h in texture_subst_test.cpp."""
