@@ -321,7 +321,11 @@ struct Prepass {
     bool hdr = false;
     gfx::Texture* depth = nullptr;
     gfx::Viewport viewport{};
-    const CamEnv* cam = nullptr;
+    uint64_t cam_gl_ver = 0;
+    Matrix4 cam_vp = Matrix4::identity();
+    Matrix4 cam_view = Matrix4::identity();
+    Matrix4 cam_view_inv = Matrix4::identity();
+    bool into_texture = false;
     // Consecutive binding deduplication across queued finals (reset after resolve()).
     uint64_t last_cb_ver[2][kTrackedSlots]{};
     uint32_t last_cb_size[2][kTrackedSlots]{};
@@ -337,16 +341,19 @@ struct Prepass {
         std::memset(last_smp_set, 0, sizeof(last_smp_set));
     }
 
+    bool same_camera(const CamEnv& env) const {
+        if (into_texture != env.into_texture) return false;
+        if (cam_gl_ver != 0 && cam_gl_ver == env.gl_ver) return true;
+        return std::memcmp(cam_vp.m, env.vp.m, sizeof(cam_vp.m)) == 0 &&
+               std::memcmp(cam_view.m, env.view.m, sizeof(cam_view.m)) == 0;
+    }
+
     bool prepare(gfx::Device* device, const CamEnv& env, const std::vector<PrepassLight>& sources, bool linear,
                  bool sample_normals, uint64_t sources_ver);
     void resolve();
     void draw_screen();
 };
 Prepass batch;
-
-inline bool same_sampler(const gfx::Sampler& a, const gfx::Sampler& b) {
-    return a.filter == b.filter && a.wrap_u == b.wrap_u && a.wrap_v == b.wrap_v;
-}
 
 bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<PrepassLight>& sources, bool linear,
                       bool sample_normals, uint64_t sources_ver) {
@@ -398,7 +405,7 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
             (sources_ver != 0 && sources_ver == lights_ver) ||
             (lights.size() == sources.size() &&
              (lights.empty() || !std::memcmp(lights.data(), sources.data(), lights.size() * sizeof(PrepassLight))));
-        if (dev == device && attachment == depth &&
+        if (dev == device && attachment == depth && same_camera(env) &&
             vp.x == viewport.x && vp.y == viewport.y && vp.width == viewport.width && vp.height == viewport.height &&
             hdr == linear && same_lights) {
             if (!remap || copy_normals) return true;
@@ -427,7 +434,11 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
         (!sources.empty() && !ensure(buffer, int(r.width), int(r.height), light_format))) return false;
     dev->retain_depth(attachment);
     copy_normals = remap;
-    cam = &env;
+    cam_gl_ver = env.gl_ver;
+    cam_vp = env.vp;
+    cam_view = env.view;
+    cam_view_inv = env.view_inverse();
+    into_texture = env.into_texture;
     viewport = vp;
     depth = attachment;
     hdr = linear;
@@ -495,6 +506,7 @@ void Prepass::resolve() {
     streams.clear();
     attribs.clear();
     ranges.clear();
+    cam_gl_ver = 0;
     lights_ver = 0;
     reset_dedup();
 }
@@ -512,8 +524,8 @@ void Prepass::draw_screen() {
     dev->set_texture(gfx::Stage::Fragment, 1, snapshot);
     dev->set_sampler(gfx::Stage::Fragment, 1, point_clamp);
 
-    const Matrix4 clip_to_world = cam->vp.inverse();
-    const Matrix4& inv = cam->view_inverse();
+    const Matrix4 clip_to_world = cam_vp.inverse();
+    const Matrix4& inv = cam_view_inv;
     const float distance =
         std::max({g_legacy_shadow.distance, g_legacy_spot_shadow.distance, g_legacy_point_shadows.distance});
     const Vector4 eye{inv.m[12], inv.m[13], inv.m[14], shadows && distance > 0 ? 10.0f / distance : 0.0f};
@@ -569,7 +581,7 @@ void Prepass::draw_screen() {
     cb.eye = eye;
     cb.viewport = vp;
     cb.luminance = luminance;
-    cb.pass_meta = {0.0f, hdr ? 1.0f : 0.0f, !cam->into_texture ? 1.0f : 0.0f, snapshot ? 1.0f : 0.0f};
+    cb.pass_meta = {0.0f, hdr ? 1.0f : 0.0f, !into_texture ? 1.0f : 0.0f, snapshot ? 1.0f : 0.0f};
 
     if (copy_normals) {
         call.ps = ps_copy.get();
@@ -618,7 +630,7 @@ void Prepass::draw_screen() {
     cb.viewport = vp;
     cb.luminance = luminance;
     cb.hdr = hdr;
-    cb.flip = !cam->into_texture;
+    cb.flip = !into_texture;
     cb.have_depth = snapshot != nullptr;
 
     if (copy_normals) {
@@ -672,7 +684,7 @@ bool legacy_prepass_active(const CamEnv& env) {
     gfx::Texture* attachment = g_target_rt ? g_target_rt->depth.get() : batch.dev->backbuffer_depth();
     const gfx::Viewport vp{int(r.x), env.into_texture ? int(r.y) : env.target_h - int(r.y + r.height),
                            int(r.width), int(r.height)};
-    return attachment && attachment == batch.depth &&
+    return attachment && attachment == batch.depth && batch.same_camera(env) &&
            vp.x == batch.viewport.x && vp.y == batch.viewport.y &&
            vp.width == batch.viewport.width && vp.height == batch.viewport.height;
 }
@@ -724,7 +736,7 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
                                batch.last_tex[si][t.slot] == t.texture);
         const bool smp_same = (t.sampler_slot < 0) ||
                               (t.sampler_slot < Prepass::kTrackedSlots && batch.last_smp_set[si][t.sampler_slot] &&
-                               same_sampler(batch.last_smp[si][t.sampler_slot], t.sampler));
+                               batch.last_smp[si][t.sampler_slot] == t.sampler);
         if (tex_same && smp_same) continue;
         if (t.slot >= 0 && t.slot < Prepass::kTrackedSlots) {
             batch.last_tex[si][t.slot] = t.texture;
@@ -742,7 +754,7 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
         const PreparedPass::Samp& s = sub.samplers[i];
         const int si = s.stage == gfx::Stage::Vertex ? 0 : 1;
         if (s.slot >= 0 && s.slot < Prepass::kTrackedSlots && batch.last_smp_set[si][s.slot] &&
-            same_sampler(batch.last_smp[si][s.slot], s.sampler)) {
+            batch.last_smp[si][s.slot] == s.sampler) {
             continue;
         }
         if (s.slot >= 0 && s.slot < Prepass::kTrackedSlots) {

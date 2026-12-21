@@ -1231,6 +1231,7 @@ bool Mesh::drop_cpu_data() {
         unref(s->indices);
         s->indices = index_copies[size_t(i)];
     }
+    if (extra_) extra_->geo_cache = {};
     return true;
 }
 

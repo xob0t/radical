@@ -1205,6 +1205,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         d.height = height;
         d.format = df;
         d.render_target = true;
+        d.no_reclaim = no_reclaim;
         buffer_token = 0;
         depth = dev->create_texture(d, nullptr);
     }
