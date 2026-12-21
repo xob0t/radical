@@ -70,8 +70,8 @@ public:
     // What it references, for Resources.UnloadUnusedAssets (only what is loaded already).
     template <class F>
     void for_each_ref(F&& f) const {
-        for (int32_t id : {material_id_, texture_id_}) f(id);
-        for (int32_t id : fallback_ids_) f(id);
+        auto invoke = [&](int32_t id) { f(id); };
+        for_each_ref_impl([](int32_t id, void* ctx) { (*static_cast<decltype(invoke)*>(ctx))(id); }, &invoke);
     }
     // Where the references are (a loaded asset's file and PPtrs), resolved by the accessors above.
     serialize::SerializedFile* ref_file = nullptr;
@@ -84,7 +84,8 @@ public:
         float advance = 0;
         bool flipped = false;
     };
-    std::vector<CharacterRect> character_rects;
+    const std::vector<CharacterRect>& character_rects() const { return character_rects_; }
+    void set_character_rects(std::vector<CharacterRect> rects);
     struct KerningPair {
         uint32_t pair;  // first << 16 | second (characters)
         float value;    // pixels at font_size
@@ -155,9 +156,16 @@ private:
     void quad_of(const Glyph& g, GlyphQuad& out) const;
 
     void resolve_refs();
+    void for_each_ref_impl(void (*fn)(int32_t, void*), void* ctx) const;
     bool refs_resolved_ = false;
     int32_t material_id_ = 0, texture_id_ = 0;
     std::vector<int32_t> fallback_ids_;
+    struct RectIndex {
+        uint32_t codepoint = 0;
+        uint32_t slot = 0;
+    };
+    std::vector<CharacterRect> character_rects_;   // original insertion/deserialization order
+    std::vector<RectIndex> character_rect_index_;  // sorted by codepoint (stable_sort) for rect_of()
     std::unique_ptr<FontFace> face_;
     bool face_tried_ = false;
     std::unordered_map<uint64_t, Glyph> glyphs_;

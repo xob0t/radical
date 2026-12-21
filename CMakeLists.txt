@@ -899,6 +899,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     INCLUDES tests/text)
   radical_add_test(text_layout SOURCES tests/text/text_layout_test.cpp runtime/text/layout.cpp)
   radical_add_test(font_atlas SOURCES tests/text/font_atlas_test.cpp RUNTIME INCLUDES tests/text)
+  radical_add_test(font_rects_and_refs SOURCES tests/text/font_rects_and_refs_test.cpp RUNTIME)
   radical_add_test(ugui_messages
     SOURCES tests/render/ugui_messages_test.cpp tests/common/test_seams.cpp RUNTIME BUILD_DIR LABELS contract)
   radical_add_test(log_once

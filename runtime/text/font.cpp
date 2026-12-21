@@ -45,6 +45,40 @@ void Font::resolve_refs() {
             fallback_ids_.push_back(fb->instance_id);
 }
 
+void Font::for_each_ref_impl(void (*fn)(int32_t, void*), void* ctx) const {
+    if (refs_resolved_) {
+        if (material_id_) fn(material_id_, ctx);
+        if (texture_id_) fn(texture_id_, ctx);
+        for (int32_t id : fallback_ids_)
+            if (id) fn(id, ctx);
+        return;
+    }
+    if (!ref_file) return;
+    if (material_ref.path_id != 0)
+        if (auto* m = fast_object_cast<render::Material>(
+                assets::find_loaded(ref_file, material_ref.file_id, material_ref.path_id)))
+            fn(m->instance_id, ctx);
+    if (texture_ref.path_id != 0)
+        if (auto* t = fast_object_cast<render::Texture2D>(
+                assets::find_loaded(ref_file, texture_ref.file_id, texture_ref.path_id)))
+            fn(t->instance_id, ctx);
+    for (const u::PPtr& p : fallback_refs) {
+        if (p.path_id == 0) continue;
+        if (auto* fb = fast_object_cast<Font>(assets::find_loaded(ref_file, p.file_id, p.path_id)); fb && fb != this)
+            fn(fb->instance_id, ctx);
+    }
+}
+
+void Font::set_character_rects(std::vector<CharacterRect> rects) {
+    character_rects_ = std::move(rects);
+    character_rect_index_.clear();
+    character_rect_index_.reserve(character_rects_.size());
+    for (size_t i = 0; i < character_rects_.size(); i++)
+        character_rect_index_.push_back({character_rects_[i].index, uint32_t(i)});
+    std::stable_sort(character_rect_index_.begin(), character_rect_index_.end(),
+                     [](const RectIndex& a, const RectIndex& b) { return a.codepoint < b.codepoint; });
+}
+
 render::Material* Font::material() {
     resolve_refs();
     return material_id_ ? fast_object_cast<render::Material>(find_object(material_id_)) : nullptr;
@@ -117,9 +151,9 @@ void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
 }
 
 const Font::CharacterRect* Font::rect_of(uint32_t cp) const {
-    for (const CharacterRect& r : character_rects)
-        if (r.index == cp) return &r;
-    return nullptr;
+    const auto it = std::lower_bound(character_rect_index_.begin(), character_rect_index_.end(), cp,
+                                     [](const RectIndex& e, uint32_t c) { return e.codepoint < c; });
+    return (it != character_rect_index_.end() && it->codepoint == cp) ? &character_rects_[it->slot] : nullptr;
 }
 
 bool Font::has_character(uint32_t cp) {
@@ -677,6 +711,8 @@ Object* load_font(ser::ObjectHandle h) {
     f->font_names = std::move(d.names);
     f->data_file = h.file;
     f->data_blob = d.font_data;
+    std::vector<Font::CharacterRect> rects;
+    rects.reserve(d.rects.size());
     for (const CharRectData& r : d.rects) {
         Font::CharacterRect c;
         c.index = r.index;
@@ -684,8 +720,9 @@ Object* load_font(ser::ObjectHandle h) {
         std::memcpy(c.vert, r.vert, sizeof c.vert);
         c.advance = r.advance;
         c.flipped = r.flipped;
-        f->character_rects.push_back(c);
+        rects.push_back(c);
     }
+    f->set_character_rects(std::move(rects));
     for (const KernData& k : d.kerning) f->kerning_values.push_back({uint32_t(k.first) << 16 | k.second, k.value});
     std::sort(f->kerning_values.begin(), f->kerning_values.end(),
               [](const Font::KerningPair& a, const Font::KerningPair& b) { return a.pair < b.pair; });
