@@ -22,6 +22,11 @@
 
 namespace radical::serialize {
 
+#ifdef RADICAL_READ_ORDER_TRACE
+// Installed on the recording thread only. Includes cache hits and partial object reads.
+inline thread_local void (*read_order_observer)(const std::string&, uint64_t, size_t) = nullptr;
+#endif
+
 class Schema;
 class SchemaSet;
 

@@ -32,11 +32,26 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#ifdef RADICAL_READ_ORDER_TRACE
+#include "serialize/pooled_fs.h"
+#include "serialize/serialized_file.h"
+#endif
 #include "shader_sources_digest.h"
 
 namespace radical::host {
 
 namespace {
+
+#ifdef RADICAL_READ_ORDER_TRACE
+thread_local std::FILE* read_order = nullptr;
+
+void record_range(const char* kind, const std::string& path, uint64_t offset, size_t len) {
+    if (!read_order) return;  // worker thread
+    const auto name = path.substr(path.find_last_of("/\\") + 1);
+    std::fprintf(read_order, "%s\t%d\t%s\t%llu\t%zu\n", kind, player::state.frame_count, name.c_str(),
+                 static_cast<unsigned long long>(offset), len);
+}
+#endif
 
 std::string join_path(const std::string& a, const std::string& b, char sep) {
     if (a.empty()) return b;
@@ -732,6 +747,26 @@ int run(const std::vector<std::string>& args, const Platform& os) {
     RLOG("host", "plugins %s", resolved_plugins_dir.c_str());
 
     profile::set_main_thread();
+#ifdef RADICAL_READ_ORDER_TRACE
+    if (const char* path = std::getenv("RADICAL_READ_ORDER_TRACE"); path && *path) {
+        read_order = std::fopen(path, "wb");
+        if (!read_order) {
+            RERROR("host", "cannot write RADICAL_READ_ORDER_TRACE=%s", path);
+            log_close();
+            return 2;
+        }
+        std::fputs("# kind\tframe\tfile\toffset\tlength\n", read_order);
+        serialize::read_order_observer = [](const std::string& name, uint64_t offset, size_t len) {
+            record_range("range", name, offset, len);
+        };
+        // The first-use trace owns the single below-cache observer when enabled.
+        const char* first = std::getenv("RADICAL_FIRST_USE_TRACE");
+        if (!first || !*first)
+            serialize::set_read_observer([](const std::string& name, uint64_t offset, size_t len, uint64_t) {
+                record_range("io", name, offset, len);
+            });
+    }
+#endif
     const std::string unity_data_dir = os.to_unity_path(data_dir);
     const std::string unity_schema_dir = os.to_unity_path(opt.schema_dir);
     if (bench) {
@@ -840,6 +875,18 @@ int run(const std::vector<std::string>& args, const Platform& os) {
         rc = player::run(options);
     }
     icalls::trace_close();
+#ifdef RADICAL_READ_ORDER_TRACE
+    if (read_order) {
+        serialize::read_order_observer = nullptr;
+        serialize::set_read_observer(nullptr);
+        const bool failed = std::ferror(read_order) != 0;
+        if (std::fclose(read_order) != 0 || failed) {
+            RERROR("host", "incomplete read-order trace");
+            rc = 1;
+        }
+        read_order = nullptr;
+    }
+#endif
     if (!log_close()) {
         RERROR("host", "the log file is incomplete: a write to it failed (exit 1)");
         if (rc == 0) rc = 1;

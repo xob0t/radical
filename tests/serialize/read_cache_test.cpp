@@ -142,6 +142,34 @@ bool same(const std::vector<uint8_t>& buf, const std::vector<uint8_t>& bytes, ui
     return buf.size() == n && std::memcmp(buf.data(), bytes.data() + offset, n) == 0;
 }
 
+#ifdef RADICAL_READ_ORDER_TRACE
+void trace_ranges() {
+    std::vector<uint64_t> offsets;
+    auto bytes = build_synthetic_file(2, 16, 0, offsets);
+    size_t reads = 0;
+    auto sf = SerializedFile::open(std::make_unique<CountingFile>(bytes, &reads), "trace.assets", nullptr, nullptr);
+    expect(sf != nullptr, "open trace fixture");
+    if (!sf) return;
+    reads = 0;
+    static std::vector<uint64_t> seen;
+    read_order_observer = [](const std::string& name, uint64_t offset, size_t n) {
+        expect(name == "trace.assets" && n == 4, "trace name and length");
+        seen.push_back(offset);
+    };
+    uint8_t buf[4];
+    sf->read_range(offsets[1], buf, 4);
+    sf->read_range(offsets[0] + 1, buf, 4);
+    sf->read_range(offsets[1], buf, 4);
+    sf->read_range(offsets[1], buf, 0);
+    sf->read_range(bytes.size(), buf, 4);
+    std::thread([&] { sf->read_range(offsets[0], buf, 4); }).join();
+    read_order_observer = nullptr;
+    sf->read_range(offsets[0], buf, 4);
+    expect(reads == 1 && seen == std::vector<uint64_t>{offsets[1], offsets[0] + 1, offsets[1]},
+           "trace valid logical reads in order including cache hits on the recording thread only");
+}
+#endif
+
 // Out-of-order small reads, the large-read bypass, and the edge cases.
 void random_and_large() {
     const size_t kSmallCount = 500;
@@ -790,6 +818,9 @@ void prefetch_read_ahead() {
 }  // namespace
 
 int main() {
+#ifdef RADICAL_READ_ORDER_TRACE
+    trace_ranges();
+#endif
     random_and_large();
     interleaved_regions();
     dense_band_clustering();
