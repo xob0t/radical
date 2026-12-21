@@ -52,8 +52,7 @@ target_include_directories(radical_vorbis SYSTEM PUBLIC
 target_include_directories(radical_vorbis PRIVATE ${V})
 target_compile_options(radical_vorbis PRIVATE -w)
 
-# The portable core: no engine objects, no platform APIs outside output_wasapi.cpp. Like
-# radical_serialize, it uses core/log.h and leaves log.cpp to whoever links it.
+# The portable core: no engine objects, no platform APIs outside output_wasapi.cpp.
 add_library(radical_audio STATIC
   runtime/audio/fsb5.cpp
   runtime/audio/bank_io.cpp
@@ -71,7 +70,7 @@ elseif(VITA)
   target_link_libraries(radical_audio PUBLIC SceAudio_stub)
 endif()
 target_include_directories(radical_audio PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
-target_link_libraries(radical_audio PUBLIC radical_vorbis radical_serialize radical_native_thread)
+target_link_libraries(radical_audio PUBLIC radical_vorbis radical_serialize radical_log radical_native_thread)
 target_compile_options(radical_audio PRIVATE -Wall -Wextra -Wno-unused-parameter)
 find_package(Threads REQUIRED)
 target_link_libraries(radical_audio PUBLIC Threads::Threads)
@@ -89,7 +88,7 @@ if(VITA)
 endif()
 
 # radical-audio: codec census, decoding clips to raw float for comparisons, seek/stream checks.
-add_executable(radical-audio hosts/audio/main.cpp runtime/core/log.cpp)
+add_executable(radical-audio hosts/audio/main.cpp)
 target_link_libraries(radical-audio PRIVATE radical_audio)
 target_compile_options(radical-audio PRIVATE -Wall -Wextra -Wno-unused-parameter)
 if(WIN32)

@@ -25,7 +25,7 @@ class InputKeyTest(unittest.TestCase):
         # Use real Git trees so the test covers nested inputs, absent files and directory object IDs.
         shaders = runpy.run_path(str(gate.REPO / "tools/recovered/precompile_shaders.py"))["SHADER_SOURCE_FILES"]
         tools_only = ("tools/tests/test_gate.py", "runtime/assets/assets.cpp", "CMakeLists.txt",
-                      "hosts/vita/game.cmake", "hosts/vita/relpack.cmake", *shaders)
+                      "hosts/vita/game.cmake", "hosts/vita/vita.cmake", "hosts/vita/relpack.cmake", *shaders)
         both = ("tools/recovered/build.py", "runtime/dn2cpp/dn2cpp_vita.cmake", "runtime/core/mutex.h",
                 "runtime/core/thread_sema.h", "runtime/core/cond_var.h")
         unrelated = ("docs/gate.md", "runtime/player/player.cpp", "runtime/core/log.h", "hosts/pc/main.cpp")

@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -979,6 +980,245 @@ class VitaPackage(Chain):
         ):
             self.assertIn(expected_dst, packed)
             self.assertEqual(packed[expected_dst], (default_dir / expected_src_name).resolve())
+
+    def test_game_cmake_incremental_deps(self):
+        """hosts/vita/game.cmake tracks radical-game.txt, cg/*, shader-cache/*, and tlsf.h for incremental builds."""
+        if not shutil.which("cmake") or not shutil.which("ninja"):
+            self.skipTest("no cmake or ninja on PATH")
+        repo_root = Path(__file__).resolve().parents[3]
+        d = fresh("vita-incremental-deps-cmake")
+        game_cmake = (repo_root / "hosts" / "vita" / "game.cmake").as_posix()
+        vitasdk = d / "vitasdk"
+        (vitasdk / "share").mkdir(parents=True)
+        (vitasdk / "share" / "vita.cmake").write_text(
+            "function(vita_create_self out target)\n"
+            "  add_custom_command(OUTPUT \"${CMAKE_CURRENT_BINARY_DIR}/${out}\" "
+            "COMMAND ${CMAKE_COMMAND} -E touch \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "  add_custom_target(${out}-self DEPENDS \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "endfunction()\n",
+            encoding="utf-8",
+        )
+        capture_py = d / "capture_argv.py"
+        capture_py.write_text(
+            "import json, pathlib, sys\n"
+            "kind, out_json, *rest = sys.argv[1:]\n"
+            "pathlib.Path(out_json).write_text(json.dumps(rest), encoding='utf-8')\n"
+            "pathlib.Path(rest[-1]).write_bytes(b'FAKE')\n",
+            encoding="utf-8",
+        )
+        fake_src = d / "src"
+        (fake_src / "runtime" / "dn2cpp").mkdir(parents=True)
+        (fake_src / "hosts" / "vita").mkdir(parents=True)
+        (fake_src / "hosts" / "vita" / "game_main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "heap.cpp").write_text("void h(){}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "il2cpp_static.cpp").write_text("void x(){}\n", encoding="utf-8")
+        (fake_src / "runtime" / "dn2cpp" / "dn2cpp_vita.cmake").write_text(
+            "function(radical_dn2cpp_generated name dir)\n"
+            "  add_library(${name} INTERFACE)\n"
+            "endfunction()\n"
+            "add_library(dn2cpp_vita_runtime INTERFACE)\n"
+            "add_library(dn2cpp_vita_gc INTERFACE)\n"
+            "add_library(radical_runtime INTERFACE)\n",
+            encoding="utf-8",
+        )
+        tlsf_dir = d / "tlsf"
+        tlsf_dir.mkdir()
+        tlsf_h = tlsf_dir / "tlsf.h"
+        tlsf_h.write_text("/* license v1 */\n", encoding="utf-8")
+        game_pkg = d / "pkg"
+        (game_pkg / "cpp").mkdir(parents=True)
+        # Leave optional cg/ and shader-cache/ absent at initial configure to prove unconditional CONFIGURE_DEPENDS.
+        cfg_file = game_pkg / "radical-game.txt"
+        cfg_file.write_text("title_id DEMO00001\ntitle Title One\nshort_title One\n", encoding="utf-8")
+
+        def wait_for_newer_mtime(*paths):
+            latest = max(p.stat().st_mtime for p in paths if p.exists())
+            while time.time() <= latest + 1.05:
+                time.sleep(0.05)
+
+        sfo_json = d / "sfo.json"
+        vpk_json = d / "vpk.json"
+        if os.name == "nt":
+            mksfo = d / "mksfo.cmd"
+            mksfo.write_text(f'@"{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" %*\r\n', encoding="utf-8")
+            packvpk = d / "packvpk.cmd"
+            packvpk.write_text(f'@"{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" %*\r\n', encoding="utf-8")
+        else:
+            mksfo = d / "mksfo.sh"
+            mksfo.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" "$@"\n', encoding="utf-8")
+            mksfo.chmod(0o755)
+            packvpk = d / "packvpk.sh"
+            packvpk.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" "$@"\n', encoding="utf-8")
+            packvpk.chmod(0o755)
+
+        (fake_src / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(inc_deps_test CXX)\n"
+            f'set(VITASDK "{vitasdk.as_posix()}")\n'
+            f'set(VITA_MKSFOEX "{mksfo.as_posix()}")\n'
+            f'set(VITA_PACK_VPK "{packvpk.as_posix()}")\n'
+            f'set(tlsf_SOURCE_DIR "{tlsf_dir.as_posix()}")\n'
+            f'set(RADICAL_VITA_GAME "{game_pkg.as_posix()}")\n'
+            'set(RADICAL_AOT_BACKEND "dn2cpp")\n'
+            f'include("{game_cmake}")\n',
+            encoding="utf-8",
+        )
+        bdir = d / "build"
+        rc = subprocess.run(
+            ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp",
+             "-DRADICAL_VITA_PACK_RELOCS=OFF"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertIn("Title One", json.loads(sfo_json.read_text(encoding="utf-8")))
+        initial_vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertFalse(any("=cg/" in arg for arg in initial_vpk_argv), initial_vpk_argv)
+        self.assertFalse(any("=shader-cache/" in arg for arg in initial_vpk_argv), initial_vpk_argv)
+
+        # 1. Editing radical-game.txt (at present time, never future-dated) must reconfigure and regenerate param.sfo.
+        wait_for_newer_mtime(bdir / "build.ninja", bdir / "radical_vita_game.vpk_param.sfo",
+                             bdir / "radical_vita_game.vpk")
+        cfg_file.write_text("title_id DEMO00002\ntitle Title Two\nshort_title Two\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        sfo_argv = json.loads(sfo_json.read_text(encoding="utf-8"))
+        self.assertIn("TITLE_ID=DEMO00002", sfo_argv)
+        self.assertIn("STITLE=Two", sfo_argv)
+        self.assertIn("Title Two", sfo_argv)
+
+        # 2. Creating previously absent cg/ alone must reconfigure and pack its file.
+        (game_pkg / "cg").mkdir()
+        (game_pkg / "cg" / "a.cg").write_text("a\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=cg/a.cg") for arg in vpk_argv), vpk_argv)
+        self.assertFalse(any("=shader-cache/" in arg for arg in vpk_argv), vpk_argv)
+
+        # 3. Adding another file to cg/ alone must reconfigure and pack both cg files.
+        (game_pkg / "cg" / "b.cg").write_text("b\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=cg/a.cg") for arg in vpk_argv), vpk_argv)
+        self.assertTrue(any(arg.endswith("=cg/b.cg") for arg in vpk_argv), vpk_argv)
+
+        # 4. Creating previously absent shader-cache/ alone must reconfigure and pack its file.
+        (game_pkg / "shader-cache").mkdir()
+        (game_pkg / "shader-cache" / "s1.gxp").write_bytes(b"1")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=shader-cache/s1.gxp") for arg in vpk_argv), vpk_argv)
+
+        # 5. Adding another file to shader-cache/ alone must reconfigure and pack both cache entries.
+        (game_pkg / "shader-cache" / "s2.gxp").write_bytes(b"2")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=shader-cache/s1.gxp") for arg in vpk_argv), vpk_argv)
+        self.assertTrue(any(arg.endswith("=shader-cache/s2.gxp") for arg in vpk_argv), vpk_argv)
+
+        # 6. Prove a clean no-op build does not re-pack, then updating tlsf.h triggers a VPK rebuild.
+        vpk_json.unlink()
+        rb_noop = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb_noop.returncode, 0, rb_noop.stdout + rb_noop.stderr)
+        self.assertFalse(vpk_json.exists(), "expected clean no-op build before touching tlsf.h")
+
+        wait_for_newer_mtime(bdir / "radical_vita_game.vpk")
+        tlsf_h.write_text("/* license v2 */\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertTrue(vpk_json.exists(), "touching tlsf.h did not trigger radical_vita_game.vpk rebuild")
+
+    def test_vita_cmake_bench_mutual_exclusion_and_cg_glob(self):
+        """hosts/vita/vita.cmake rejects enabling GPU_BENCH and SUBMIT_BENCH together and tracks CG programs."""
+        if not shutil.which("cmake") or not shutil.which("ninja"):
+            self.skipTest("no cmake or ninja on PATH")
+        repo_root = Path(__file__).resolve().parents[3]
+        d = fresh("vita-cmake-guards")
+        vita_cmake = (repo_root / "hosts" / "vita" / "vita.cmake").as_posix()
+        vitasdk = d / "vitasdk"
+        (vitasdk / "share").mkdir(parents=True)
+        (vitasdk / "share" / "vita.cmake").write_text(
+            "function(vita_create_self out target)\nendfunction()\n"
+            "function(vita_create_vpk)\n"
+            "  file(WRITE \"${CMAKE_CURRENT_BINARY_DIR}/vpk_args.txt\" \"${ARGN}\")\n"
+            "endfunction()\n",
+            encoding="utf-8",
+        )
+        fake_src = d / "src"
+        (fake_src / "hosts" / "vita").mkdir(parents=True)
+        (fake_src / "hosts" / "vita" / "main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "gpu_bench.cpp").write_text("void gb(){}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "submit_bench.cpp").write_text("void sb(){}\n", encoding="utf-8")
+        cg_dir = d / "cg"
+        cg_dir.mkdir()
+        (cg_dir / "cg-programs.txt").write_text("a.cg\n", encoding="utf-8")
+        (cg_dir / "a.cg").write_text("a\n", encoding="utf-8")
+        (fake_src / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(vita_guard_test CXX)\n"
+            f'set(VITASDK "{vitasdk.as_posix()}")\n'
+            "add_library(radical_runtime INTERFACE)\n"
+            "add_library(radical_probes INTERFACE)\n"
+            f'include("{vita_cmake}")\n',
+            encoding="utf-8",
+        )
+
+        # Both benchmarks enabled simultaneously must fail configure.
+        r_both = subprocess.run(
+            ["cmake", "-S", str(fake_src), "-B", str(d / "b-both"), "-G", "Ninja",
+             "-DRADICAL_VITA_GPU_BENCH=ON", "-DRADICAL_VITA_SUBMIT_BENCH=ON"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(r_both.returncode, 0, r_both.stdout + r_both.stderr)
+        self.assertIn("RADICAL_VITA_GPU_BENCH", r_both.stderr)
+        self.assertIn("RADICAL_VITA_SUBMIT_BENCH", r_both.stderr)
+
+        # Adding a file to RADICAL_VITA_CG_PROGRAMS must trigger CMake reconfigure via CONFIGURE_DEPENDS.
+        b_cg = d / "b-cg"
+        r_cg = subprocess.run(
+            ["cmake", "-S", str(fake_src), "-B", str(b_cg), "-G", "Ninja",
+             f"-DRADICAL_VITA_CG_PROGRAMS={cg_dir.as_posix()}"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r_cg.returncode, 0, r_cg.stdout + r_cg.stderr)
+        self.assertNotIn("cg/b.cg", (b_cg / "vpk_args.txt").read_text(encoding="utf-8"))
+
+        (cg_dir / "b.cg").write_text("b\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(b_cg), "build.ninja"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertIn("cg/b.cg", (b_cg / "vpk_args.txt").read_text(encoding="utf-8"))
 
 
 class VitaHostConfig(unittest.TestCase):

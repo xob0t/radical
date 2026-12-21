@@ -42,6 +42,7 @@ foreach(f IN LISTS _REQ_FILES)
 endforeach()
 
 # The VPK's title ID and name, from radical-game.txt.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_G}/radical-game.txt")
 file(STRINGS "${_G}/radical-game.txt" _title_id REGEX "^title_id " ENCODING UTF-8)
 file(STRINGS "${_G}/radical-game.txt" _title REGEX "^title " ENCODING UTF-8)
 file(STRINGS "${_G}/radical-game.txt" _short_title REGEX "^short_title " ENCODING UTF-8)
@@ -218,7 +219,7 @@ add_custom_command(
 )
 
 set(_VPK_PACK_ARGS -a "${tlsf_SOURCE_DIR}/tlsf.h=tlsf-license.txt" -a "${_G}/radical-game.txt=radical-game.txt")
-set(_VPK_RESOURCES "${_G}/radical-game.txt")
+set(_VPK_RESOURCES "${tlsf_SOURCE_DIR}/tlsf.h" "${_G}/radical-game.txt")
 
 # Pack a minimal valid default LiveArea into every game VPK so PS Vita's ScePromoterUtil
 # registers the title with LiveArea enabled on first install (tbl_appinfo[1363286379] without
@@ -244,14 +245,14 @@ foreach(_la_pair IN ITEMS
   list(APPEND _VPK_RESOURCES "${_la_src}")
 endforeach()
 
-if(EXISTS "${_G}/cg")
-  # Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
-  file(GLOB_RECURSE _CG_FILES RELATIVE "${_G}/cg" "${_G}/cg/*")
-  foreach(f ${_CG_FILES})
-    list(APPEND _VPK_PACK_ARGS -a "${_G}/cg/${f}=cg/${f}")
-    list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
-  endforeach()
-endif()
+# Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
+# Register the glob unconditionally (no if(EXISTS)) so creating cg/ after initial configure still triggers
+# reconfigure via CONFIGURE_DEPENDS and packs its files into the VPK.
+file(GLOB_RECURSE _CG_FILES CONFIGURE_DEPENDS RELATIVE "${_G}/cg" "${_G}/cg/*")
+foreach(f IN LISTS _CG_FILES)
+  list(APPEND _VPK_PACK_ARGS -a "${_G}/cg/${f}=cg/${f}")
+  list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
+endforeach()
 
 if(EXISTS "${_G}/cg-jobs.bin")
   list(APPEND _VPK_PACK_ARGS -a "${_G}/cg-jobs.bin=cg-jobs.bin")
@@ -262,13 +263,12 @@ if(EXISTS "${_G}/shader-cache.bin")
   list(APPEND _VPK_RESOURCES "${_G}/shader-cache.bin")
 endif()
 
-if(EXISTS "${_G}/shader-cache")
-  file(GLOB_RECURSE _SHADER_CACHE_FILES RELATIVE "${_G}/shader-cache" "${_G}/shader-cache/*")
-  foreach(f ${_SHADER_CACHE_FILES})
-    list(APPEND _VPK_PACK_ARGS -a "${_G}/shader-cache/${f}=shader-cache/${f}")
-    list(APPEND _VPK_RESOURCES "${_G}/shader-cache/${f}")
-  endforeach()
-endif()
+# Register unconditionally so creating shader-cache/ after initial configure still triggers reconfigure.
+file(GLOB_RECURSE _SHADER_CACHE_FILES CONFIGURE_DEPENDS RELATIVE "${_G}/shader-cache" "${_G}/shader-cache/*")
+foreach(f IN LISTS _SHADER_CACHE_FILES)
+  list(APPEND _VPK_PACK_ARGS -a "${_G}/shader-cache/${f}=shader-cache/${f}")
+  list(APPEND _VPK_RESOURCES "${_G}/shader-cache/${f}")
+endforeach()
 
 add_custom_command(
   OUTPUT "${_VPK_OUT}"
