@@ -76,7 +76,9 @@ void Stream::request_reseek(int64_t target_frame, int64_t total_missed) {
 bool Stream::reseek_on_worker(size_t prefill) {
     if (state_.load(std::memory_order_acquire) != kReseeking) return false;
     if (cancelled.load(std::memory_order_acquire) || released.load(std::memory_order_acquire)) {
-        state_.store(kFailed, std::memory_order_release);
+        // Leave state_ unchanged (do not publish kFailed): Stop/Play/SetStream owns voice
+        // retirement or replacement, so a concurrent mix_block() must not retire the voice
+        // before SetStream arrives.
         return false;
     }
     const int64_t target = reseek_frame_.load(std::memory_order_acquire);
@@ -570,6 +572,8 @@ struct Mixer::Voice {
     bool scheduled = false;   // PlayScheduled / PlayDelayed explicit DSP anchor
     bool waited_for_open = false;  // observed !st.opened() on at least one DSP block
     bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false, resync_pending = false;
+    uint8_t resync_retries = 0;  // bounds fresh catch-up reseeks per promotion on persistently slow storage
+    static constexpr uint8_t kMaxResyncRetries = 1;
     uint32_t record = 0;      // its StartRecord's index + 1 (0: none)
     // A wrapped first frame set aside when the loop was turned off at the boundary, in case it
     // is turned on again before the end.
@@ -659,6 +663,7 @@ struct Mixer::Voice {
         primed = false;
         resync_stream = false;
         resync_pending = false;
+        resync_retries = 0;
         waited_for_open = false;
         catch_up_frac = 0.0;
         frac = 0;
@@ -2493,9 +2498,10 @@ void Mixer::mix_block(float* out) {
                 const int64_t want_after_skip = std::min<int64_t>(min_have, int64_t(prefill()));
                 const size_t avail = st.available();
                 const bool can_skip = (delta == 0) || (delta > 0 && int64_t(avail) >= delta + want_after_skip);
-                if (!can_skip) {
+                if (!can_skip && v->resync_retries < Voice::kMaxResyncRetries) {
                     // Reseek fell too far behind the DSP clock (or loop turned off after a wrap): advance
-                    // across this silent block and request a fresh reseek directly to the current position.
+                    // across this silent block and request a fresh reseek directly to the current position
+                    // (bounded per promotion so persistently slow storage cannot silence playback forever).
                     if (v->end_at <= now || (!paused_all_ && v->end_at < now + n)) {
                         finish_voice(*v);
                         continue;
@@ -2512,6 +2518,7 @@ void Mixer::mix_block(float* out) {
                     }
                     v->first_frame = v->cur_index;
                     v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
+                    v->resync_retries++;
                     v->stream->request_reseek(v->cur_index, 0);
                     if (st.owner() == Stream::Owner::MemWorker) {
                         reseek_wake_mem_.store(true, std::memory_order_release);
@@ -2523,10 +2530,21 @@ void Mixer::mix_block(float* out) {
                     waiting++;
                     continue;
                 }
-                if (delta > 0) v->stream->skip(size_t(delta));
-                v->first_frame = v->cur_index;
+                if (can_skip) {
+                    if (delta > 0) v->stream->skip(size_t(delta));
+                    v->first_frame = v->cur_index;
+                } else if (delta > 0 && int64_t(avail) > delta) {
+                    // Retries exhausted with partial buffer remaining past delta: skip to exact cursor.
+                    v->stream->skip(size_t(delta));
+                    v->first_frame = v->cur_index;
+                } else {
+                    // Retries exhausted on persistently slow storage: play from the prefill already
+                    // decoded at actual_start rather than discarding it and stalling again.
+                    v->first_frame = v->cur_index = actual_start;
+                }
                 v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
                 v->resync_pending = false;
+                v->resync_retries = 0;
             } else {
                 v->first_frame = v->cur_index = st.first_frame();
                 v->catch_up_frac = 0.0;
@@ -3382,12 +3400,12 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
             v.primed = true;
             v.cur[0] = v.cur[1] = 0;
             v.next[0] = v.next[1] = 0;
-            v.cur_index = v.first_frame;
             v.next_wrapped = false;
             const double whole = std::floor(start_pos);
             v.frac = uint32_t(std::min(4294967295.0, (start_pos - whole) * 4294967296.0));
-            const int64_t advance_frames = int64_t(whole) > 0 ? int64_t(whole) - 1 : 0;
-            v.cur_index += advance_frames;
+            // Match the normal resampler's priming (cur_index starts at first_frame - 1 and advances
+            // `whole` times) so scheduled fractional starts with whole == 0 never drift +1 sample.
+            v.cur_index = v.first_frame - 1 + int64_t(whole);
         }
         const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
         v.frac = uint32_t(total_acc);
@@ -3406,7 +3424,8 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
     if (v.resync_stream) {
         v.resync_stream = false;
         if (v.mixer_fills) {
-            if (!st.seek_mixer(v.cur_index)) {
+            const bool pre_zero = v.cur_index < 0;
+            if (!st.seek_mixer(pre_zero ? 0 : v.cur_index)) {
                 finish_voice(v);
                 return;
             }
@@ -3415,14 +3434,22 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
             v.held_valid = false;
             v.next_wrapped = false;
             st.fill();
-            if (!v.pull(v.cur) && st.drained()) {
-                finish_voice(v);
-                return;
-            }
-            if (!v.pull(v.next)) {
-                v.next[0] = v.next[1] = 0;
+            if (pre_zero) {
+                v.cur[0] = v.cur[1] = 0;
+                if (!v.pull(v.next) && st.drained()) {
+                    finish_voice(v);
+                    return;
+                }
             } else {
-                v.next_wrapped = (v.cur_index + 1 >= v.length) && loop;
+                if (!v.pull(v.cur) && st.drained()) {
+                    finish_voice(v);
+                    return;
+                }
+                if (!v.pull(v.next)) {
+                    v.next[0] = v.next[1] = 0;
+                } else {
+                    v.next_wrapped = (v.cur_index + 1 >= v.length) && loop;
+                }
             }
             v.primed = true;
         } else {
@@ -3459,6 +3486,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
             v.next_wrapped = false;
             v.primed = false;
             v.resync_pending = true;
+            v.resync_retries = 0;
             v.gains = from;  // emitted silence this block; keep prior gain so resumption ramps smoothly
             st.request_reseek(target, 0);
             if (st.owner() == Stream::Owner::MemWorker) {
