@@ -121,14 +121,17 @@ def build_v22_file(types_list, objs_list) -> bytes:
     return bytes(meta)
 
 
-def build_fsb5_pcm16(channels: int, rate_index: int, frames: int) -> bytes:
-    """Builds a single-subsound FSB5 PCM16 bank with distinct per-channel sine waves."""
+def build_fsb5_pcm16(channels: int, rate_index: int, frames: int, amplitude: float = 12000.0,
+                     correlated: bool = False, actual_frames: int | None = None) -> bytes:
+    """Builds a single-subsound FSB5 PCM16 bank with sine waves (optionally loud/correlated or truncated)."""
     ch_index = {1: 0, 2: 1, 6: 2, 8: 3}[channels]
+    pcm_frames = frames if actual_frames is None else actual_frames
     pcm = bytearray()
-    for f in range(frames):
+    for f in range(pcm_frames):
         for c in range(channels):
-            val = int(round(12000.0 * math.sin(2.0 * math.pi * (220.0 + 110.0 * c) * f / 48000.0)))
-            pcm += struct.pack("<h", val)
+            freq = 440.0 if correlated else (220.0 + 110.0 * c)
+            val = int(round(amplitude * math.sin(2.0 * math.pi * freq * f / 48000.0)))
+            pcm += struct.pack("<h", max(-32768, min(32767, val)))
     while len(pcm) % 32 != 0:
         pcm.append(0)
 
@@ -152,8 +155,18 @@ class AudioCliTest(unittest.TestCase):
 
         res_bytes = bytearray()
         clips = []
-        for idx, (name, ch) in enumerate((("MonoTone", 1), ("StereoTone", 2), ("SurroundTone", 6)), start=1):
-            bank = build_fsb5_pcm16(ch, rate_index=9, frames=4096)  # 48000 Hz
+        specs = (
+            ("MonoTone", 1, 12000.0, False, None),
+            ("StereoTone", 2, 12000.0, False, None),
+            ("SurroundTone", 6, 12000.0, False, None),
+            # Loud correlated 6ch (0.73 per channel -> ~1.77 stereo downmix peak) exercises Mixer's output peak limiter.
+            ("LoudSurround", 6, 24000.0, True, None),
+            # Truncated bank declaring 4096 frames with only 256 frames of PCM payload.
+            ("TruncatedMono", 1, 12000.0, False, 256),
+        )
+        for idx, (name, ch, amp, corr, actual) in enumerate(specs, start=1):
+            bank = build_fsb5_pcm16(ch, rate_index=9, frames=4096, amplitude=amp, correlated=corr,
+                                    actual_frames=actual)  # 48000 Hz
             off = len(res_bytes)
             res_bytes += bank
             payload = encode_audioclip(name, load_type=2, channels=ch, freq=48000, frames=4096,
@@ -191,10 +204,10 @@ class AudioCliTest(unittest.TestCase):
         data = self.make_fixture()
         rc, out, err = self.run_cli("list", str(data))
         self.assertEqual(rc, 0, err)
-        for name in ("MonoTone", "StereoTone", "SurroundTone"):
+        for name in ("MonoTone", "StereoTone", "SurroundTone", "LoudSurround"):
             self.assertIn(name, out)
 
-        for name in ("MonoTone", "StereoTone", "SurroundTone"):
+        for name in ("MonoTone", "StereoTone", "SurroundTone", "LoudSurround"):
             with self.subTest(clip=name):
                 rc, out, err = self.run_cli("streamtest", str(data), "--clip", name)
                 self.assertEqual(rc, 0, out + err)
@@ -203,6 +216,10 @@ class AudioCliTest(unittest.TestCase):
         rc, out, err = self.run_cli("seektest", str(data), "--clip", "MonoTone")
         self.assertEqual(rc, 0, out + err)
         self.assertIn("0 differ from the full decode", out)
+
+        rc_trunc, out_trunc, err_trunc = self.run_cli("seektest", str(data), "--clip", "TruncatedMono")
+        self.assertEqual(rc_trunc, 1, out_trunc + err_trunc)
+        self.assertIn("past decoded length", err_trunc)
 
         out_f32 = data / "mono.f32"
         rc, out, err = self.run_cli("decode", str(data), "--clip", "MonoTone", "--out", str(out_f32))

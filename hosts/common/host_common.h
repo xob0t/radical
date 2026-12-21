@@ -57,7 +57,7 @@ struct Platform {
     // player::timing, applies any platform deterministic hooks, and loads il2cpp exports.
     bool (*load_game_assembly)(const std::string& ga_path) = nullptr;
 
-    // Flushes stdio streams and terminates the process immediately without running destructors/atexit.
+    // Flushes stdout and terminates the process immediately without running destructors/atexit.
     [[noreturn]] void (*fast_exit)(int rc) = nullptr;
 };
 

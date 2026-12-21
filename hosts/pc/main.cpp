@@ -522,7 +522,8 @@ void win_install_crash_handlers() {
 
 [[noreturn]] void win_fast_exit(int rc) {
     // Native plugins and the GC may own threads we do not shut down; leave without unloading.
-    std::fflush(nullptr);
+    // Flush stdout only: fflush(nullptr) locks stderr and can deadlock if the log console thread is blocked on a pipe.
+    std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), rc);
     std::_Exit(rc);
 }

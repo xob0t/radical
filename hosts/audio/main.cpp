@@ -324,14 +324,20 @@ int ogg(Data& d, const Args& a) {
     return 0;
 }
 
-std::vector<float> decode_all(const ClipAudio& clip, int64_t from) {
+bool decode_all(const ClipAudio& clip, int64_t from, std::vector<float>& out) {
+    out.clear();
+    const int ch = clip.channels();
+    if (ch <= 0 || from < 0) return false;
     auto d = clip.open(from);
-    std::vector<float> out;
-    if (!d) return out;
-    std::vector<float> buf(4096 * size_t(clip.channels()));
-    for (int64_t n; (n = d->read(buf.data(), 4096)) > 0;)
-        out.insert(out.end(), buf.begin(), buf.begin() + n * clip.channels());
-    return out;
+    if (!d) return false;
+    std::vector<float> buf(4096 * size_t(ch));
+    for (;;) {
+        const int64_t n = d->read(buf.data(), 4096);
+        if (n < 0 || d->failed()) return false;
+        if (n == 0) break;
+        out.insert(out.end(), buf.begin(), buf.begin() + n * ch);
+    }
+    return !d->failed();
 }
 
 // Matches Mixer::Voice::pull() stereo mapping / ITU-R BS.775 downmix.
@@ -383,10 +389,21 @@ int seektest(Data& d, const Args& a) {
     if (!clip || !ci) return 1;
     Fsb5Sound s;
     d.header(ci->clip, s);
-    const std::vector<float> full = decode_all(*clip, 0);
     const int ch = clip->channels();
-    if (ch <= 0) {
-        std::fprintf(stderr, "invalid channel count %d for '%s'\n", ch, a.clip.c_str());
+    if (ch <= 0 || clip->length() < 0) {
+        std::fprintf(stderr, "invalid format (%d ch, %lld frames) for '%s'\n", ch, (long long)clip->length(),
+                     a.clip.c_str());
+        return 1;
+    }
+    std::vector<float> full;
+    if (!decode_all(*clip, 0, full)) {
+        std::fprintf(stderr, "full decode failed for '%s'\n", a.clip.c_str());
+        return 1;
+    }
+    const int64_t total_frames = int64_t(full.size() / size_t(ch));
+    if (clip->length() > 0 && total_frames == 0) {
+        std::fprintf(stderr, "full decode returned 0 frames for '%s' (expected %lld)\n", a.clip.c_str(),
+                     (long long)clip->length());
         return 1;
     }
     std::vector<int64_t> points;
@@ -396,30 +413,39 @@ int seektest(Data& d, const Args& a) {
     double worst = 0;
     for (int64_t p : points) {
         if (p < 0 || p >= clip->length()) continue;
+        if (p >= total_frames) {
+            std::fprintf(stderr, "'%s': seek point %lld past decoded length %lld\n", a.clip.c_str(), (long long)p,
+                         (long long)total_frames);
+            bad++;
+            continue;
+        }
+        const int64_t expected = std::min<int64_t>(2048, total_frames - p);
         auto dec = clip->open(p);
         if (!dec) {
             std::fprintf(stderr, "cannot open '%s' at frame %lld\n", a.clip.c_str(), (long long)p);
             bad++;
             continue;
         }
-        std::vector<float> buf(2048 * size_t(ch));
-        const int64_t n = dec->read(buf.data(), 2048);
-        if (n < 0 || dec->failed()) {
+        std::vector<float> buf(size_t(expected) * size_t(ch));
+        int64_t got = 0;
+        while (got < expected) {
+            const int64_t n = dec->read(buf.data() + size_t(got) * size_t(ch), expected - got);
+            if (n <= 0 || dec->failed()) break;
+            got += n;
+        }
+        if (dec->failed() || got != expected) {
+            std::fprintf(stderr, "'%s' at frame %lld: decoded %lld of %lld expected frames%s\n", a.clip.c_str(),
+                         (long long)p, (long long)got, (long long)expected, dec->failed() ? " (decode error)" : "");
             bad++;
             continue;
         }
         double diff = 0;
-        bool oob = false;
-        for (int64_t i = 0; i < n * ch; i++) {
+        for (int64_t i = 0; i < got * ch; i++) {
             const size_t idx = size_t(p) * size_t(ch) + size_t(i);
-            if (idx >= full.size()) {
-                oob = true;
-                break;
-            }
             diff = std::max(diff, double(std::fabs(buf[size_t(i)] - full[idx])));
         }
         worst = std::max(worst, diff);
-        if (oob || diff > 0) bad++;
+        if (diff > 0) bad++;
     }
     std::printf("%s: %zu seek points tested, %d differ from the full decode, worst |diff| %.3g\n", a.clip.c_str(),
                 points.size(), bad, worst);
@@ -437,8 +463,8 @@ int streamtest(Data& d, const Args& a) {
         std::fprintf(stderr, "invalid format (%d ch, %lld frames) for '%s'\n", ch, (long long)frames, a.clip.c_str());
         return 1;
     }
-    const std::vector<float> full = decode_all(*clip, 0);
-    if (frames > 0 && full.empty()) {
+    std::vector<float> full;
+    if (!decode_all(*clip, 0, full) || (frames > 0 && full.empty())) {
         std::fprintf(stderr, "cannot decode '%s'\n", a.clip.c_str());
         return 1;
     }
@@ -449,23 +475,51 @@ int streamtest(Data& d, const Args& a) {
     Source s;
     s.clip = clip;
     m.play(s);
+    if (!s.stream) {
+        std::fprintf(stderr, "streamtest: '%s' did not create a stream\n", a.clip.c_str());
+        return 1;
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (s.stream && !s.stream->opened() && !s.stream->drained() && std::chrono::steady_clock::now() < deadline) {
+    bool is_opened = false, is_failed = false;
+    for (;;) {
+        s.stream->state_snapshot(is_opened, is_failed);
+        if (is_opened || is_failed) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "streamtest: timed out waiting for '%s' to open\n", a.clip.c_str());
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (is_failed || !is_opened) {
+        std::fprintf(stderr, "streamtest: failed to open '%s'\n", a.clip.c_str());
+        return 1;
     }
     std::vector<float> out(size_t(frames + 4096) * 2);
     for (int64_t at = 0; at < frames; at += 1024) {
         m.render(&out[size_t(at) * 2], 1024);
         std::this_thread::sleep_for(std::chrono::microseconds(5000));
     }
-    double worst = 0;
     const size_t decoded_samples = std::min<size_t>(full.size(), size_t(frames) * size_t(ch));
     const int64_t decoded_frames = int64_t(decoded_samples / size_t(ch));
+    std::vector<float> expected(size_t(frames) * 2, 0.0f);
     for (int64_t f = 0; f < frames; f++) {
-        float exp_l = 0.0f, exp_r = 0.0f;
-        if (f < decoded_frames) downmix_frame_to_stereo(&full[size_t(f) * size_t(ch)], ch, exp_l, exp_r);
-        worst = std::max(worst, double(std::fabs(out[size_t(f) * 2] - exp_l)));
-        worst = std::max(worst, double(std::fabs(out[size_t(f) * 2 + 1] - exp_r)));
+        if (f < decoded_frames)
+            downmix_frame_to_stereo(&full[size_t(f) * size_t(ch)], ch, expected[size_t(f) * 2],
+                                    expected[size_t(f) * 2 + 1]);
+    }
+    // Apply the same 0 dBFS stereo-linked output peak limiter as Mixer::mix_block so loud surround clips match.
+    float limiter_attenuation = 0.0f;
+    const float limiter_release = cfg.rate > 0 ? std::exp(-1.0f / (0.100f * float(cfg.rate))) : 0.0f;
+    for (int64_t at = 0; at < frames;) {
+        const int chunk = int(std::min<int64_t>(frames - at, 1024));
+        apply_output_limiter(&expected[size_t(at) * 2], chunk, limiter_attenuation, limiter_release);
+        at += chunk;
+    }
+    double worst = 0;
+    for (int64_t i = 0; i < frames * 2; i++) {
+        worst = std::max(worst, double(std::fabs(out[size_t(i)] - expected[size_t(i)])));
     }
     const auto& st = m.stats();
     std::printf("%s: streamed %lld frames (%d ch) from %s in real time: %llu underruns, max |mix - decode| %.3g, isPlaying after %d\n",
