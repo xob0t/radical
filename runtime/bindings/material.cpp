@@ -14,6 +14,7 @@
 
 using namespace radical;
 using namespace radical::render;
+using bindings::string_class;
 using managed::ManagedSpanWrapper;
 
 namespace {
@@ -152,7 +153,13 @@ RADICAL_ICALL("UnityEngine.Material::ComputeCRC_Injected(System.IntPtr)", int32_
 RADICAL_ICALL("UnityEngine.Material::GetShaderKeywords_Injected(System.IntPtr)", Il2CppArray*, material_get_keywords,
               (intptr_t self)) {
     auto* m = object_cast<Material>(self);
-    return bindings::string_array(m ? m->keywords : std::vector<std::string>{});
+    size_t n = m ? m->keywords.size() : 0;
+    Il2CppArray* a = il2cpp::il2cpp_array_new(string_class(), n);
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(a));
+    for (size_t i = 0; i < n; i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(a), &slots[i],
+                           reinterpret_cast<Il2CppObject*>(il2cpp::il2cpp_string_new(m->keywords[i].c_str())));
+    return a;
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetShaderKeywords_Injected(System.IntPtr,System.String[])", void, material_set_keywords,
