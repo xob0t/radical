@@ -1,8 +1,10 @@
 #include "render/program_source.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <set>
+#include <unordered_map>
 
 #include "core/log.h"
 #include "core/sha256.h"
@@ -104,10 +106,16 @@ bool read_file(const std::string& path, size_t limit, std::string& out) {
 
 struct Folder {
     std::string dir;  // with its trailing '/', or empty
+    size_t files_read = 0;
+    size_t bytes_read = 0;
 };
 
 bool read_in_folder(void* ctx, const std::string& name, std::string& out) {
-    return read_file(static_cast<Folder*>(ctx)->dir + name, kMaxSource, out);
+    Folder* folder = static_cast<Folder*>(ctx);
+    if (!read_file(folder->dir + name, kMaxSource, out)) return false;
+    folder->files_read++;
+    folder->bytes_read += out.size();
+    return true;
 }
 
 }  // namespace
@@ -222,6 +230,14 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
     std::vector<std::string> lines = split(text, '\n');
     bool header = false;
     std::set<std::string> seen;
+    struct CachedSource {
+        size_t program_index = 0;
+        int stage = 0;  // 0 = vertex, 1 = fragment
+    };
+    // Cache successful validated reads for this call only, referencing the first normalized string in `out`
+    // (or `p.vertex` when the same file is used for both stages of the current row) to avoid duplicating every
+    // unique source in memory while parsing.
+    std::unordered_map<std::string, CachedSource> source_cache;
     for (size_t i = 0; i < lines.size(); i++) {
         const std::string& line = lines[i];
         const std::string at = "line " + std::to_string(i + 1) + ": ";
@@ -285,6 +301,16 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
                 error = at + "'" + name + "' is not a plain relative file name";
                 return false;
             }
+            if (const auto it = source_cache.find(name); it != source_cache.end()) {
+                const CachedSource& cached = it->second;
+                if (cached.program_index == out.size()) {
+                    dst = p.vertex;
+                } else {
+                    const CgProgram& src_prog = out[cached.program_index];
+                    dst = cached.stage == 0 ? src_prog.vertex : src_prog.fragment;
+                }
+                continue;
+            }
             std::string bytes;
             if (!read(ctx, name, bytes)) {
                 error = at + name + " can't be read (or is over " + std::to_string(kMaxSource >> 10) + " KiB)";
@@ -299,6 +325,7 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
                 error = at + name + " is empty";
                 return false;
             }
+            source_cache.emplace(name, CachedSource{out.size(), s});
         }
         if (f.size() == 7) {
             std::string why;
@@ -322,6 +349,7 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
 }
 
 bool load_cg_programs(const std::string& manifest, std::string& error) {
+    const auto t0 = std::chrono::steady_clock::now();
     std::string text;
     if (!read_file(manifest, kMaxManifest, text)) {
         error = manifest + " can't be read (or is over 1 MiB)";
@@ -337,7 +365,9 @@ bool load_cg_programs(const std::string& manifest, std::string& error) {
         return false;
     }
     game_programs() = std::move(programs);
-    RLOG("shader", "%zu Cg programs of the game from %s", game_programs().size(), manifest.c_str());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    RLOG("shader", "%zu Cg programs of the game from %s (%zu source files read, %zu bytes in %.1f ms)",
+         game_programs().size(), manifest.c_str(), folder.files_read, folder.bytes_read, ms);
     return true;
 }
 

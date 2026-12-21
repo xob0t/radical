@@ -1583,7 +1583,12 @@ int run_game() {
         if (const char* e = std::getenv("RADICAL_CG_PROGRAMS")) manifest = e;
         if (!manifest.empty() && manifest != "none") {
             std::string why;
-            if (!render::load_cg_programs(manifest, why)) {
+            bool ok;
+            {
+                profile::Scope timed(profile::counter("host: cg programs load"));
+                ok = render::load_cg_programs(manifest, why);
+            }
+            if (!ok) {
                 RERROR("host", "the game's Cg programs: %s", why.c_str());
                 return 1;
             }

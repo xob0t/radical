@@ -111,8 +111,9 @@ void collect_cg_programs_for_shader(const std::string& shader, std::vector<const
 // success they replace the game's programs. Call it before the game's shaders load: a program's digest and its GXP are
 // made when its shader loads.
 bool load_cg_programs(const std::string& manifest, std::string& error);
-// Parses a manifest's text. `read` gives a named file's bytes (false: it can't be read). Used by load_cg_programs and
-// by the tests.
+// Parses a manifest's text. `read` gives a named file's bytes (false: it can't be read); each distinct validated file
+// name is read at most once per call, and successful reads are reused only within that call. Used by load_cg_programs
+// and by the tests.
 bool parse_cg_programs(const std::string& text, bool (*read)(void* ctx, const std::string& name, std::string& out),
                        void* ctx, std::vector<CgProgram>& out, std::string& error);
 // Drops the game's programs (tests).
