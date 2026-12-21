@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -66,6 +67,20 @@ bool parse_steam_appid(const std::string& s, uint32_t& out) {
     }
     if (v == 0) return false;
     out = uint32_t(v);
+    return true;
+}
+
+// Positive 32-bit signed decimal integer (1..INT_MAX).
+bool parse_frames(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + uint64_t(c - '0');
+        if (v > uint64_t(INT_MAX)) return false;
+    }
+    if (v == 0) return false;
+    out = int(v);
     return true;
 }
 
@@ -361,31 +376,39 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
     for (auto& kv : jobs) ordered.push_back(std::move(kv.second));
     const std::vector<uint8_t> bin = gfx::gxm::encode_cg_jobs(ordered);
 
-    const std::string bin_path = out_dir + "/cg-jobs.bin";
-    const std::string tsv_path = out_dir + "/cg-jobs.tsv";
+    const std::string bin_path = join_path(out_dir, "cg-jobs.bin", os.path_sep);
+    const std::string tsv_path = join_path(out_dir, "cg-jobs.tsv", os.path_sep);
     {
         std::FILE* bf = os.fopen_wb(bin_path);
-        if (!bf || (!bin.empty() && std::fwrite(bin.data(), 1, bin.size(), bf) != bin.size())) {
-            if (bf) std::fclose(bf);
+        bool ok = false;
+        if (bf) {
+            ok = (bin.empty() || std::fwrite(bin.data(), 1, bin.size(), bf) == bin.size()) && std::fflush(bf) == 0;
+            if (std::fclose(bf) != 0) ok = false;
+        }
+        if (!ok) {
             RERROR("host", "--export-cg-jobs: failed to write %s", bin_path.c_str());
             return 1;
         }
-        std::fclose(bf);
     }
     {
         std::FILE* tf = os.fopen_wb(tsv_path);
-        if (!tf) {
+        bool ok = false;
+        if (tf) {
+            ok = std::fprintf(tf, "key\tstage\tlabel\tdefines\n") >= 0;
+            for (const gfx::gxm::CgCompileJob& j : ordered) {
+                if (!ok) break;
+                std::string defs;
+                for (size_t i = 0; i < j.defines.size(); i++) defs += (i ? " " : "") + j.defines[i];
+                ok = std::fprintf(tf, "%016llx\t%s\t%s\t%s\n", (unsigned long long)j.key,
+                                  j.stage == gfx::Stage::Vertex ? "vs" : "fs", j.label.c_str(), defs.c_str()) >= 0;
+            }
+            if (ok && (std::ferror(tf) || std::fflush(tf) != 0)) ok = false;
+            if (std::fclose(tf) != 0) ok = false;
+        }
+        if (!ok) {
             RERROR("host", "--export-cg-jobs: failed to write %s", tsv_path.c_str());
             return 1;
         }
-        std::fprintf(tf, "key\tstage\tlabel\tdefines\n");
-        for (const gfx::gxm::CgCompileJob& j : ordered) {
-            std::string defs;
-            for (size_t i = 0; i < j.defines.size(); i++) defs += (i ? " " : "") + j.defines[i];
-            std::fprintf(tf, "%016llx\t%s\t%s\t%s\n", (unsigned long long)j.key,
-                         j.stage == gfx::Stage::Vertex ? "vs" : "fs", j.label.c_str(), defs.c_str());
-        }
-        std::fclose(tf);
     }
     RLOG("host", "--export-cg-jobs: %zu unique GXP compile jobs from %zu shaders (%zu with Cg programs) -> %s (%zu bytes)",
          ordered.size(), shaders_seen, shaders_with_cg, bin_path.c_str(), bin.size());
@@ -402,7 +425,7 @@ void usage(const Platform& os) {
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "               [--cg-programs <manifest>] [--texture-subst <manifest>|none]\n"
                  "               [--export-cg-jobs <dir>] [--shader-sources-digest]\n"
-                 "  --frames N         stop after N frames; default 0: run until the game quits or the window is closed\n"
+                 "  --frames N         stop after N frames (positive integer; omit to run until the game quits or the window is closed)\n"
                  "  --steam-appid <id>  optional: write steam_appid.txt (1..4294967295) in <work>/run for un-stubbed\n"
                  "                      Steam binaries; when omitted, any existing steam_appid.txt is removed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
@@ -425,7 +448,12 @@ int parse_cli(const std::vector<std::string>& args, const Platform& os, CliOptio
     for (size_t i = 0; i < argc; i++) {
         const std::string& a = args[i];
         if (a == "--game" && i + 1 < argc) opt.game_dir = args[++i];
-        else if (a == "--frames" && i + 1 < argc) opt.frames = std::atoi(args[++i].c_str());
+        else if (a == "--frames" && i + 1 < argc) {
+            if (!parse_frames(args[++i], opt.frames)) {
+                std::fprintf(stderr, "--frames takes a positive integer (1..%d)\n", INT_MAX);
+                return 2;
+            }
+        }
         else if (a == "--dump-icalls" && i + 1 < argc) opt.dump_path = args[++i];
         else if (a == "--work" && i + 1 < argc) opt.work_dir = args[++i];
         else if (a == "--ignore-quit") opt.ignore_quit = true;
@@ -660,6 +688,7 @@ int run(const std::vector<std::string>& args, const Platform& os) {
                                         opt.pack_budget_mib < 0 ? render::texture_pack::kNoBudget
                                                                 : size_t(uint64_t(opt.pack_budget_mib) << 20),
                                         options)) {
+            log_close();
             return 2;
         }
     }
@@ -671,6 +700,7 @@ int run(const std::vector<std::string>& args, const Platform& os) {
     if (!opt.game_dir.empty()) {
         if (!os.find_data_dir(opt.game_dir, data_dir, exe_path) || data_dir.empty()) {
             RERROR("host", "no *_Data folder in %s", opt.game_dir.c_str());
+            log_close();
             return 1;
         }
     } else {
@@ -691,6 +721,7 @@ int run(const std::vector<std::string>& args, const Platform& os) {
             for (const std::string& m : missing) list += " " + m;
             RERROR("host", "--plugins %s lacks the game's plugins:%s", resolved_plugins_dir.c_str(), list.c_str());
             std::fprintf(stderr, "--plugins %s lacks the game's plugins:%s\n", resolved_plugins_dir.c_str(), list.c_str());
+            log_close();
             return 2;
         }
     }
@@ -726,7 +757,10 @@ int run(const std::vector<std::string>& args, const Platform& os) {
 
     const std::string ga_path =
         opt.game_assembly.empty() ? join_path(opt.game_dir, os.default_game_assembly, os.path_sep) : opt.game_assembly;
-    if (!os.load_game_assembly(ga_path)) return 1;
+    if (!os.load_game_assembly(ga_path)) {
+        log_close();
+        os.fast_exit(1);
+    }
 
     if (game_assembly_backend == "dn2cpp") {
         RLOG("host", "GameAssembly %s (backend dn2cpp)", ga_path.c_str());
@@ -749,15 +783,20 @@ int run(const std::vector<std::string>& args, const Platform& os) {
     RLOG("host", "il2cpp_init");
     if (!il2cpp::il2cpp_init("IL2CPP Root Domain")) {
         RERROR("host", "il2cpp_init failed");
-        return 1;
+        log_close();
+        os.fast_exit(1);
     }
     RLOG("host", "il2cpp_init done");
     // Needs the domain, so after init: the AppDomain base becomes the game folder instead of ours.
     il2cpp::il2cpp_set_config(exe_path.c_str());
-    if (!managed::init()) return 1;
+    if (!managed::init()) {
+        log_close();
+        os.fast_exit(1);
+    }
     if (!icalls::bind_all()) {
         RERROR("host", "no engine icalls found");
-        return 1;
+        log_close();
+        os.fast_exit(1);
     }
     if (!opt.dump_path.empty()) icalls::dump_names(opt.dump_path.c_str());
     icalls::trace_init();

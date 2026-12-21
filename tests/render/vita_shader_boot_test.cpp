@@ -92,6 +92,28 @@ void test_screen() {
     ShaderScreen fresh(mask.data());
     expect(std::memcmp(fresh.frame(335, 335, 167.5), screen.frame(335, 335, 167.5),
                        width * ShaderScreen::height * sizeof(uint32_t)) == 0, "no traces of earlier digits or highlights");
+
+    // Clamping / edge cases: total == 0, done > total, large counts without 32-bit overflow, and negative seconds.
+    {
+        ShaderScreen edge(mask.data());
+        const auto* zero_row = edge.frame(0, 0, 1.0) + 340 * width;
+        expect(std::count(zero_row, zero_row + width, yellow) == 0, "total==0, done==0 renders 0 filled pixels");
+        const auto* over_zero_row = edge.frame(5, 0, 1.0) + 340 * width;
+        expect(std::count(over_zero_row, over_zero_row + width, yellow) == 541,
+               "total==0, done>0 clamps to full track");
+
+        ShaderScreen clamped(mask.data()), exact(mask.data());
+        const uint32_t* p_clamped = clamped.frame(500, 335, 10.0);
+        const uint32_t* p_exact = exact.frame(335, 335, 10.0);
+        expect(std::memcmp(p_clamped, p_exact, width * ShaderScreen::height * sizeof(uint32_t)) == 0,
+               "done > total matches done == total pixel-for-pixel");
+
+        const auto* big_row = edge.frame(20000000u, 40000000u, 10.0) + 340 * width;
+        expect(std::count(big_row, big_row + width, yellow) == 270, "large done/total does not overflow 32-bit math");
+
+        const auto* neg_row = edge.frame(1, 2, -3.5) + 340 * width;
+        expect(std::count(neg_row, neg_row + width, yellow) == 270, "negative seconds clamped safely");
+    }
 }
 }  // namespace
 

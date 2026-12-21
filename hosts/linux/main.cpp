@@ -15,8 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -169,9 +167,12 @@ std::string linux_to_unity_path(std::string path) { return path; }
 // --- GameAssembly and plugins -----------------------------------------------------------------
 
 void* g_game_assembly = nullptr;
+std::atomic<uintptr_t> g_game_base{0};
+std::atomic<uintptr_t> g_game_size{0};
+std::atomic<uintptr_t> g_exe_base{0};
+std::atomic<uintptr_t> g_exe_size{0};
 std::string g_plugins_dir;
-std::mutex g_plugin_paths_mutex;
-std::deque<std::string> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
+host::PluginPathCache<std::string> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
 std::vector<uint8_t> g_alt_stack;
 std::atomic<bool> g_in_crash{false};
 
@@ -186,20 +187,7 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
         for (const std::string& candidate : {g_plugins_dir + "/" + n, g_plugins_dir + "/" + n + ".so",
                                              g_plugins_dir + "/lib" + n + ".so"}) {
             if (linux_exists(candidate)) {
-                const char* stored = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(g_plugin_paths_mutex);
-                    for (const std::string& existing : g_plugin_paths) {
-                        if (existing == candidate) {
-                            stored = existing.c_str();
-                            break;
-                        }
-                    }
-                    if (!stored) {
-                        g_plugin_paths.push_back(candidate);
-                        stored = g_plugin_paths.back().c_str();
-                    }
-                }
+                const char* stored = g_plugin_paths.intern(candidate);
                 RLOG("plugin", "P/Invoke library '%s' -> %s", n.c_str(), candidate.c_str());
                 return stored;
             }
@@ -250,6 +238,8 @@ bool linux_load_game_assembly(const std::string& ga_path) {
         range.target = reinterpret_cast<uintptr_t>(sym);
         ::dl_iterate_phdr(find_module_range_cb, &range);
         if (range.found) {
+            g_game_base.store(range.base, std::memory_order_relaxed);
+            g_game_size.store(range.size, std::memory_order_release);
             icalls::set_game_module(range.base, range.size);
             RLOG("host", "GameAssembly.so at 0x%llx, %llu bytes", (unsigned long long)range.base,
                  (unsigned long long)range.size);
@@ -258,6 +248,26 @@ bool linux_load_game_assembly(const std::string& ga_path) {
     RLOG("host", "loaded %s", ga_path.c_str());
     player::timing::init();
     return il2cpp::load(resolve_export, nullptr);
+}
+
+void describe_address_raw(uintptr_t a, char* buf, size_t size) {
+    const uintptr_t game_size = g_game_size.load(std::memory_order_acquire);
+    if (game_size) {
+        const uintptr_t game_base = g_game_base.load(std::memory_order_relaxed);
+        if (a >= game_base && a < game_base + game_size) {
+            std::snprintf(buf, size, "GameAssembly+0x%llx", (unsigned long long)(a - game_base));
+            return;
+        }
+    }
+    const uintptr_t exe_size = g_exe_size.load(std::memory_order_acquire);
+    if (exe_size) {
+        const uintptr_t exe_base = g_exe_base.load(std::memory_order_relaxed);
+        if (a >= exe_base && a < exe_base + exe_size) {
+            std::snprintf(buf, size, "radical+0x%llx", (unsigned long long)(a - exe_base));
+            return;
+        }
+    }
+    std::snprintf(buf, size, "0x%llx", (unsigned long long)a);
 }
 
 void on_crash_signal(int sig) {
@@ -269,19 +279,23 @@ void on_crash_signal(int sig) {
     void* bt[32];
     const int n = ::backtrace(bt, 32);
     for (int i = 0; i < n; i++) {
-        Dl_info info{};
-        if (::dladdr(bt[i], &info) && info.dli_fname) {
-            const uintptr_t off = uintptr_t(bt[i]) - uintptr_t(info.dli_fbase);
-            RERROR("native", "    %s+0x%llx (%s)", info.dli_fname, (unsigned long long)off,
-                   info.dli_sname ? info.dli_sname : "?");
-        } else {
-            RERROR("native", "    0x%llx", (unsigned long long)uintptr_t(bt[i]));
-        }
+        char a[64];
+        describe_address_raw(uintptr_t(bt[i]), a, sizeof a);
+        RERROR("native", "    %s", a);
     }
     ::_exit(3);
 }
 
 void linux_install_crash_handlers() {
+    // Pre-record the executable range outside signal context so on_crash_signal never calls dladdr().
+    ModuleRange exe_range{};
+    exe_range.target = reinterpret_cast<uintptr_t>(&linux_install_crash_handlers);
+    ::dl_iterate_phdr(find_module_range_cb, &exe_range);
+    if (exe_range.found) {
+        g_exe_base.store(exe_range.base, std::memory_order_relaxed);
+        g_exe_size.store(exe_range.size, std::memory_order_release);
+    }
+
     // Give crash signals their own alternate stack so stack overflow can still be reported,
     // and warm up backtrace() once so libgcc_s is already loaded outside signal context.
     const long sys_stksz = ::sysconf(_SC_SIGSTKSZ);
@@ -308,7 +322,7 @@ void linux_install_crash_handlers() {
 }
 
 [[noreturn]] void linux_fast_exit(int rc) {
-    std::fflush(stdout);
+    std::fflush(nullptr);
     ::_exit(rc);
 }
 
