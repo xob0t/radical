@@ -1,0 +1,3 @@
+BEGIN negative-scale texture
+texture tl=FF0000 tr=00FFFF bl=000000 br=00FFFF
+END

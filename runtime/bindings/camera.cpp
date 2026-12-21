@@ -375,6 +375,8 @@ RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)",
                      camera_set_rect, Rect*)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", renderingPath, int32_t, "UnityEngine.RenderingPath",
                     camera_get_rendering_path, camera_set_rendering_path)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", allowHDR, bool, "System.Boolean", camera_get_allow_hdr,
+                    camera_set_allow_hdr)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", fieldOfView, float, "System.Single", camera_get_fov, camera_set_fov)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", aspect, float, "System.Single", camera_get_aspect, camera_set_aspect)
 RADICAL_DIRECT_VOID0("UnityEngine.Camera::ResetAspect()", camera_reset_aspect_direct, camera_reset_aspect)
