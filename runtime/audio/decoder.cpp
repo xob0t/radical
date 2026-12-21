@@ -747,7 +747,12 @@ std::unique_ptr<Decoder> make_decoder(const Fsb5Sound& s, std::shared_ptr<Bytes>
         case Codec::PCM8:
         case Codec::PCM16:
         case Codec::PCM32:
-        case Codec::PCMFloat: return std::make_unique<PcmDecoder>(s, std::move(data));
+        case Codec::PCMFloat:
+            if (s.channels < 1 || s.channels > kMaxChannels) {
+                if (error) *error = "invalid audio channel count";
+                return nullptr;
+            }
+            return std::make_unique<PcmDecoder>(s, std::move(data));
         case Codec::IMAADPCM:
             if (s.channels < 1 || s.channels > 2) {
                 if (error) *error = "IMA ADPCM with " + std::to_string(s.channels) + " channels is not decoded";
