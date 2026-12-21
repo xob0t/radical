@@ -232,13 +232,27 @@ if(NOT VITA OR RADICAL_VITA_GAME)
   target_compile_definitions(radical_tlsf PUBLIC TLSF_USED_SIZE_SUPPORT=1)
 endif()
 
+# Engine threads that never run managed code (core/native_thread.h): the audio library's and the
+# texture pack loader's. On the Vita they aren't VM threads, so every Vita link with this library
+# wraps sceKernelCreateThread (hosts/vita/vita.cmake, runtime/dn2cpp/dn2cpp_vita.cmake).
+add_library(radical_native_thread STATIC runtime/core/native_thread.cpp)
+target_include_directories(radical_native_thread PUBLIC runtime)
+target_compile_options(radical_native_thread PRIVATE -Wall -Wextra)
+find_package(Threads REQUIRED)
+target_link_libraries(radical_native_thread PUBLIC Threads::Threads)
+
+# Logging (core/log.h): shared static library so the engine, CLI tools, and standalone tests compile it once.
+add_library(radical_log STATIC runtime/core/log.cpp)
+target_include_directories(radical_log PUBLIC runtime)
+target_compile_options(radical_log PRIVATE -Wall -Wextra)
+target_link_libraries(radical_log PUBLIC radical_native_thread)
+
 # The serialized-file loader and its dump tool. Kept in its own file so it can grow on its own.
 include(runtime/serialize/serialize.cmake OPTIONAL)
 
 # The engine, shared by every host. An OBJECT library, so icall registrations in files nothing
 # else references still get linked.
 add_library(radical_runtime OBJECT
-  runtime/core/log.cpp
   runtime/core/language.cpp
   runtime/core/object.cpp
   runtime/core/sha256.cpp
@@ -307,16 +321,7 @@ elseif(RADICAL_LINUX_X64)
   target_link_libraries(radical_runtime PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
-
-# Engine threads that never run managed code (core/native_thread.h): the audio library's and the
-# texture pack loader's. On the Vita they aren't VM threads, so every Vita link with this library
-# wraps sceKernelCreateThread (hosts/vita/vita.cmake, runtime/dn2cpp/dn2cpp_vita.cmake).
-add_library(radical_native_thread STATIC runtime/core/native_thread.cpp)
-target_include_directories(radical_native_thread PUBLIC runtime)
-target_compile_options(radical_native_thread PRIVATE -Wall -Wextra)
-find_package(Threads REQUIRED)
-target_link_libraries(radical_native_thread PUBLIC Threads::Threads)
-target_link_libraries(radical_runtime PUBLIC radical_native_thread)
+target_link_libraries(radical_runtime PUBLIC radical_log radical_native_thread)
 
 # Float sin, cos, atan2, pow ... with the same bits on every platform (core/det_math.h): the engine's simulation and
 # its Box2D call them instead of the C library's, whose last bits differ between MinGW, glibc and the Vita's newlib.
@@ -513,44 +518,53 @@ if(WIN32 OR RADICAL_LINUX_X64)
     else()
       set(_bdwgc "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream")
     endif()
+    set(_test_bdwgc_defines GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL)
+    # Compile upstream bdwgc (dn2cpp_gc_pc.c) once for the standard PC GC test configuration with -O1 -fno-lto
+    # instead of re-compiling it per test target or setting directory-scoped properties on the source file.
+    add_library(radical_test_dn2cpp_gc STATIC runtime/dn2cpp/dn2cpp_gc_pc.c)
+    target_include_directories(radical_test_dn2cpp_gc PUBLIC runtime/dn2cpp "${_bdwgc}/include" PRIVATE "${_bdwgc}")
+    target_compile_definitions(radical_test_dn2cpp_gc PUBLIC ${_test_bdwgc_defines})
+    target_compile_options(radical_test_dn2cpp_gc PRIVATE -O1 -fno-lto)
     radical_add_test(gc_verify
-      SOURCES tests/dn2cpp/gc_verify_test.c runtime/dn2cpp/dn2cpp_gc_pc.c
+      SOURCES tests/dn2cpp/gc_verify_test.c
       NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
-      INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
-      DEFINES GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+      LIBS radical_test_dn2cpp_gc
       COMPILE_OPTIONS -O1)
     # Forced-GC root survival test under engine-only LTO: the driver compiles and links with -flto=auto
     # while the TU holding write-only collector-scanned static roots (and Boehm GC) compiles with
     # -fno-lto, mirroring Radical's Vita eboot LTO split.
-    set(_lto_gc_defines GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL)
-    if(NOT WIN32)
-      list(APPEND _lto_gc_defines GC_DONT_REGISTER_MAIN_STATIC_DATA)
+    if(WIN32)
+      set(_lto_gc_lib radical_test_dn2cpp_gc)
+    else()
+      add_library(radical_test_dn2cpp_gc_lto STATIC runtime/dn2cpp/dn2cpp_gc_pc.c)
+      target_include_directories(radical_test_dn2cpp_gc_lto PUBLIC runtime/dn2cpp "${_bdwgc}/include" PRIVATE "${_bdwgc}")
+      target_compile_definitions(radical_test_dn2cpp_gc_lto PUBLIC ${_test_bdwgc_defines} GC_DONT_REGISTER_MAIN_STATIC_DATA)
+      target_compile_options(radical_test_dn2cpp_gc_lto PRIVATE -O1 -fno-lto)
+      set(_lto_gc_lib radical_test_dn2cpp_gc_lto)
     endif()
     radical_add_test(lto_gc_root
-      SOURCES tests/dn2cpp/lto_gc_root_test.cpp tests/dn2cpp/lto_gc_root_static.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+      SOURCES tests/dn2cpp/lto_gc_root_test.cpp tests/dn2cpp/lto_gc_root_static.cpp
       NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
-      INCLUDES runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include"
-      DEFINES ${_lto_gc_defines}
-      LIBS Threads::Threads)
+      LIBS ${_lto_gc_lib} Threads::Threads)
     set_source_files_properties(tests/dn2cpp/lto_gc_root_test.cpp PROPERTIES COMPILE_OPTIONS "-O2;-flto=auto")
     set_source_files_properties(tests/dn2cpp/lto_gc_root_static.cpp PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
-    set_source_files_properties(runtime/dn2cpp/dn2cpp_gc_pc.c PROPERTIES COMPILE_OPTIONS "-O1;-fno-lto")
     target_link_options(radical_lto_gc_root_test PRIVATE -flto=auto -O2)
     if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core/dn2cpp.h")
       if(WIN32)
         radical_add_test(invoke_valuetype
-          SOURCES tests/dn2cpp/invoke_valuetype_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+          SOURCES tests/dn2cpp/invoke_valuetype_test.cpp
           NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
-          INCLUDES runtime/dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include"
-          DEFINES DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
+          INCLUDES "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core"
+          DEFINES DN2CPP_USE_BOEHM_GC
+          LIBS radical_test_dn2cpp_gc
           COMPILE_OPTIONS -O1)
       endif()
       radical_add_test(bridge_thread
-        SOURCES tests/dn2cpp/bridge_thread_test.cpp runtime/dn2cpp/dn2cpp_gc_pc.c
+        SOURCES tests/dn2cpp/bridge_thread_test.cpp
         NO_DEFAULT_INCLUDES NO_DEFAULT_WARNINGS
-        INCLUDES runtime/dn2cpp "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core" "${_bdwgc}" "${_bdwgc}/include"
-        DEFINES DN2CPP_USE_BOEHM_GC GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION MANUAL_VDB GC_NOT_DLL
-        LIBS Threads::Threads
+        INCLUDES "${RADICAL_TEST_DN2CPP_ROOT}/runtime/core"
+        DEFINES DN2CPP_USE_BOEHM_GC
+        LIBS radical_test_dn2cpp_gc Threads::Threads
         COMPILE_OPTIONS -O1)
     endif()
   endif()
@@ -594,10 +608,10 @@ if(WIN32 OR RADICAL_LINUX_X64)
   target_compile_definitions(radical_win32_vita_shim_test PRIVATE RADICAL_WIN32_SHIM_HOST_TEST)
   target_include_directories(radical_win32_vita_shim_test PRIVATE runtime/dn2cpp)
   target_compile_options(radical_win32_vita_shim_test PRIVATE -Wno-unused-function)
-  radical_add_test(log SOURCES tests/core/log_test.cpp runtime/core/log.cpp LIBS radical_native_thread BUILD_DIR)
+  radical_add_test(log SOURCES tests/core/log_test.cpp LIBS radical_log BUILD_DIR)
   radical_add_test(profile_frame
-    SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp
-    LIBS radical_native_thread)
+    SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp
+    LIBS radical_log)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
   radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread)
   radical_add_test(mutex SOURCES tests/core/mutex_test.cpp LIBS radical_native_thread)
@@ -606,32 +620,32 @@ if(WIN32 OR RADICAL_LINUX_X64)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
     foreach(t object object_cast)
       radical_add_test(${t}
-        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp
                 runtime/core/profile.cpp runtime/core/platform_win32.cpp runtime/core/language.cpp
-        LIBS radical_native_thread winmm)
+        LIBS radical_log winmm)
     endforeach()
   else()
     foreach(t object object_cast)
       radical_add_test(${t}
-        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp runtime/core/log.cpp
+        SOURCES tests/core/${t}_test.cpp runtime/core/object.cpp
                 runtime/core/profile.cpp runtime/core/platform_posix.cpp runtime/core/language.cpp
-        LIBS radical_native_thread)
+        LIBS radical_log)
     endforeach()
   endif()
   radical_add_test(serialize_read_cache
-    SOURCES tests/serialize/read_cache_test.cpp runtime/core/log.cpp
-    LIBS radical_serialize radical_native_thread)
+    SOURCES tests/serialize/read_cache_test.cpp
+    LIBS radical_serialize)
   # The loader's descriptor pool (runtime/serialize/fd_pool.h, pooled_fs.h).
   radical_add_test(fd_pool
-    SOURCES tests/serialize/fd_pool_test.cpp runtime/core/log.cpp
-    LIBS radical_serialize radical_native_thread)
+    SOURCES tests/serialize/fd_pool_test.cpp
+    LIBS radical_serialize)
   radical_add_test(settings
-    SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp
-    LIBS radical_serialize radical_native_thread)
+    SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp
+    LIBS radical_serialize)
   # Format-22 serialized files, LZ4 UnityFS bundles, TypeTree skipping/renaming and malformed bounds.
   radical_add_test(bundle_and_typetree
-    SOURCES tests/serialize/bundle_and_typetree_test.cpp runtime/core/log.cpp
-    LIBS radical_serialize radical_lz4 radical_native_thread)
+    SOURCES tests/serialize/bundle_and_typetree_test.cpp
+    LIBS radical_serialize radical_lz4)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
   radical_add_test(gxm_swizzle SOURCES tests/core/gxm_swizzle_test.cpp)
   radical_add_test(gxm_mips SOURCES tests/core/gxm_mips_test.cpp)
@@ -643,14 +657,14 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(gxm_surface_keep SOURCES tests/core/gxm_surface_keep_test.cpp)
   radical_add_test(gxm_uniform_cache SOURCES tests/core/gxm_uniform_cache_test.cpp)
   radical_add_test(trophy
-    SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp
-    LIBS radical_native_thread)
+    SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp
+    LIBS radical_log)
   radical_add_test(fsb5_audio
-    SOURCES tests/audio/fsb5_audio_test.cpp runtime/core/log.cpp
+    SOURCES tests/audio/fsb5_audio_test.cpp
     LIBS radical_audio COMPILE_OPTIONS -Wno-unused-parameter)
   foreach(audio_suite core streamer priming)
     radical_add_test(audio_mixer_${audio_suite}
-      SOURCES tests/audio/mixer_${audio_suite}_test.cpp tests/audio/mixer_test_common.cpp runtime/core/log.cpp
+      SOURCES tests/audio/mixer_${audio_suite}_test.cpp tests/audio/mixer_test_common.cpp
       INCLUDES tests/audio
       LIBS radical_audio
       COMPILE_OPTIONS -Wno-unused-parameter)
@@ -659,18 +673,17 @@ if(WIN32 OR RADICAL_LINUX_X64)
   set_tests_properties(audio_mixer_streamer audio_mixer_priming PROPERTIES RUN_SERIAL TRUE LABELS realtime)
   radical_add_test(cg_programs
     SOURCES tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
-            runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp
-    LIBS radical_serialize radical_native_thread BUILD_DIR)
+            runtime/render/builtin_cg.cpp runtime/core/sha256.cpp
+    LIBS radical_serialize BUILD_DIR)
   radical_add_test(gxp_cache
     SOURCES tests/render/gxp_cache_test.cpp runtime/gfx/gxm/shader_cache.cpp
             runtime/render/program_source.cpp runtime/render/builtin_cg.cpp
-            runtime/core/sha256.cpp runtime/core/log.cpp
-    LIBS radical_serialize radical_native_thread)
+            runtime/core/sha256.cpp
+    LIBS radical_serialize)
   # The Vita GPU time estimate (RADICAL_GPU_COST): GXP cost figures, scaling to the Vita, the per-frame record.
   radical_add_test(gpu_cost
     SOURCES tests/render/gpu_cost_test.cpp runtime/gfx/gpu_cost.cpp runtime/gfx/gxm/shader_cache.cpp
-            runtime/core/log.cpp
-    LIBS radical_native_thread BUILD_DIR)
+    LIBS radical_log BUILD_DIR)
   # Serialized string pooling (UTF-8/UTF-16 comparison, lazy scope, no standalone churn) and empty-array rules.
   radical_add_test(string_pool SOURCES tests/assets/string_pool_test.cpp RUNTIME)
   # Shader parameter layout: vector widths however Unity wrote them.
@@ -957,13 +970,16 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
              check --unity-2020)
   endif()
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
-  # before main, overriding the caller's environment, and ctest passes it too.
+  # before main, overriding the caller's environment, and ctest passes it too. Compile once as an OBJECT library
+  # (not STATIC, so the linker never drops its static constructor) and attach its object to every executable.
+  add_library(radical_hidden_window OBJECT tests/common/hidden_window.cpp)
+  target_compile_options(radical_hidden_window PRIVATE -Wall -Wextra)
   get_property(radical_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(t IN LISTS radical_targets)
     if(NOT t STREQUAL "radical")
       get_target_property(t_type ${t} TYPE)
       if(t_type STREQUAL "EXECUTABLE")
-        target_sources(${t} PRIVATE tests/common/hidden_window.cpp)
+        target_sources(${t} PRIVATE $<TARGET_OBJECTS:radical_hidden_window>)
       endif()
     endif()
   endforeach()

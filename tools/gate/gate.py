@@ -73,8 +73,8 @@ GA_INPUTS = (*BRIDGE_INPUTS, "runtime/scripting/il2cpp_api.h", "tools/recovered"
 # The tool suites also check the engine class table, configure Vita CMake fragments, exercise the bridge build
 # and package shader caches against precompile_shaders.SHADER_SOURCE_FILES.
 TOOL_TEST_INPUTS = (
-    "tools", "CMakeLists.txt", "runtime/assets/assets.cpp", "hosts/vita/game.cmake", "hosts/vita/relpack.cmake",
-    "hosts/vita/default_livearea",
+    "tools", "CMakeLists.txt", "runtime/assets/assets.cpp", "hosts/vita/game.cmake", "hosts/vita/vita.cmake",
+    "hosts/vita/relpack.cmake", "hosts/vita/default_livearea",
     *BRIDGE_INPUTS,
     "runtime/gfx/gxm/shader_cache.h", "runtime/gfx/gxm/shader_cache.cpp", "runtime/gfx/gxm/shader_compiler.cpp",
     "runtime/render/builtin_cg.cpp", "runtime/render/program_source.h", "runtime/render/program_source.cpp",

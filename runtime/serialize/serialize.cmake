@@ -1,8 +1,5 @@
 # The serialized-file loader (runtime/serialize) and its dump tool (hosts/dump).
-# Included from the root CMakeLists.txt before radical_runtime is defined.
-#
-# radical_serialize uses runtime/core/log.h but does not compile log.cpp: whoever links it
-# provides the log functions (radical_runtime does; radical-dump compiles its own copy).
+# Included from the root CMakeLists.txt after radical_log is defined and before radical_runtime.
 
 add_library(radical_serialize STATIC
   runtime/serialize/io.cpp
@@ -21,6 +18,7 @@ if(VITA)
   target_sources(radical_serialize PRIVATE runtime/serialize/io_vita.cpp)  # sceIo
 endif()
 target_include_directories(radical_serialize PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
+target_link_libraries(radical_serialize PUBLIC radical_log)
 target_compile_options(radical_serialize PRIVATE -Wall -Wextra)
 if(VITA)
   return()  # radical-dump is a PC tool
@@ -28,9 +26,8 @@ endif()
 
 add_executable(radical-dump
   hosts/dump/main.cpp
-  runtime/core/log.cpp
 )
-target_link_libraries(radical-dump PRIVATE radical_serialize radical_native_thread)  # core/log.cpp's writer
+target_link_libraries(radical-dump PRIVATE radical_serialize)
 target_compile_options(radical-dump PRIVATE -Wall -Wextra)
 if(WIN32)
   target_link_options(radical-dump PRIVATE -static)
