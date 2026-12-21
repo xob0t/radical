@@ -4413,8 +4413,8 @@ int main() {
             expect(match, "kTwoConstants zero-span Y/Z force fast path matches generic loop");
         }
 
-        // 6. NoiseModule constant scale path (noise_const_sx / noise_const_sy): 1-octave & 3-octave bit-identical
-        //    parity against non-const general path + single-axis zero-scale skipping.
+        // 6. NoiseModule constant-scale fast path (noise_scale_const): 1-octave & 3-octave bit-identical
+        //    parity against non-const general path + single-axis zero-scale skipping + IEEE rounding order.
         {
             auto run_noise_case = [&](int octaves, float sx, float sy, float amt, bool force_non_const) {
                 ParticleSystem* ps = make_system(force_non_const ? "noise_dyn" : "noise_const");
@@ -4457,7 +4457,7 @@ int main() {
             expect(n1_nonzero && n1_fast->particles.size() == n1_slow->particles.size() &&
                        std::memcmp(n1_fast->particles.data(), n1_slow->particles.data(),
                                    n1_fast->particles.size() * sizeof(Particle)) == 0,
-                   "NoiseModule 1-octave noise_const_sx/sy matches non-const path bit-identically");
+                   "NoiseModule 1-octave constant-scale path matches non-const path bit-identically");
 
             // 3-octave non-power-of-two strength & position_amount: exact bit parity.
             ParticleSystem* n3_fast = run_noise_case(3, -2.3f, 1.15f, 0.35f, false);
@@ -4468,7 +4468,7 @@ int main() {
             expect(n3_nonzero && n3_fast->particles.size() == n3_slow->particles.size() &&
                        std::memcmp(n3_fast->particles.data(), n3_slow->particles.data(),
                                    n3_fast->particles.size() * sizeof(Particle)) == 0,
-                   "NoiseModule 3-octave noise_const_sx/sy matches non-const path bit-identically");
+                   "NoiseModule 3-octave constant-scale path matches non-const path bit-identically");
 
             // Single-axis zero scale leaves zero axis untouched while displacing the non-zero axis.
             ParticleSystem* nx_only = run_noise_case(1, 2.0f, 0.0f, 0.75f, false);
@@ -4478,7 +4478,29 @@ int main() {
                 if (p.animated_velocity.y != 0.0f) only_x_ok = false;
                 if (p.animated_velocity.x != 0.0f) any_x_nonzero = true;
             }
-            expect(only_x_ok && any_x_nonzero, "NoiseModule noise_const_sy==0 leaves Y animated_velocity zero");
+            expect(only_x_ok && any_x_nonzero, "NoiseModule zero strength_y leaves Y animated_velocity zero");
+
+            // Bit-exact IEEE-754 left-associative rounding check: (value_noise(1, 0, 17) * 1.7f) * 0.6f == 0xbf725c7e
+            // (reassociating to value_noise * (1.7f * 0.6f) would round to 0xbf725c7f).
+            ParticleSystem* n_ieee = make_system("noise_ieee_order");
+            NoiseModule& nm_ieee = n_ieee->edit().noise.ensure();
+            nm_ieee.enabled = true;
+            nm_ieee.octaves = 1;
+            nm_ieee.frequency = 1.0f;
+            nm_ieee.separate_axes = false;
+            nm_ieee.strength = MinMaxCurve(1.7f);
+            nm_ieee.position_amount = MinMaxCurve(0.6f);
+            Particle p_ieee{};
+            p_ieee.position = {1.0f, 0.0f, 0.0f};
+            p_ieee.start_size = {1.0f, 1.0f, 1.0f};
+            p_ieee.lifetime = p_ieee.start_lifetime = 5.0f;
+            p_ieee.seed = 1u;
+            n_ieee->particles.push_back(p_ieee);
+            step(n_ieee, 0.01f);
+            uint32_t av_x_bits = 0;
+            std::memcpy(&av_x_bits, &n_ieee->particles[0].animated_velocity.x, sizeof(av_x_bits));
+            expect(av_x_bits == 0xbf725c7eu,
+                   "NoiseModule preserves exact IEEE-754 left-associative (noise * strength) * amount rounding");
         }
 
         // 7. 3D particle rotation rendering (apply_particle_rotation via billboard_sincos) across quadrants

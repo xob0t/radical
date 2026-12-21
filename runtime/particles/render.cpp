@@ -1327,20 +1327,25 @@ inline void fast_sincos_impl(float a, float& s, float& c) {
     }
 }
 
-// Billboard quad rotation sin/cos: uses inlined fast_sincos_impl on PS Vita ARMv7 and exact std::sin/std::cos on PC.
-inline void billboard_sincos(float a, float& s, float& c) {
+// Particle rotation sin/cos: uses inlined fast_sincos_impl on PS Vita ARMv7 for live drawing and exact
+// std::sin/std::cos on PC or when baking script-readable meshes (BakeMesh).
+inline void billboard_sincos(float a, float& s, float& c, bool exact = false) {
 #ifdef __vita__
-    fast_sincos_impl(a, s, c);
+    if (!exact) {
+        fast_sincos_impl(a, s, c);
+        return;
+    }
 #else
+    (void)exact;
+#endif
     s = std::sin(a);
     c = std::cos(a);
-#endif
 }
 
 // Applies Unity's ZXY Euler particle rotation (Ry * Rx * Rz) inside the alignment basis [right, up, fwd].
 // Billboards negate Euler angles (positive Z turns clockwise as seen by the camera); Mesh mode uses positive angles.
 inline void apply_particle_rotation(const Vector3& right, const Vector3& up, const Vector3& fwd, const Vector3& rot,
-                                    bool is_mesh, Vector3& rr, Vector3& uu, Vector3& ff) {
+                                    bool is_mesh, Vector3& rr, Vector3& uu, Vector3& ff, bool exact_trig = false) {
     if (rot.x == 0.0f && rot.y == 0.0f) {
         ff = fwd;
         if (rot.z == 0.0f) {
@@ -1350,7 +1355,7 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
         }
         const float a = is_mesh ? rot.z : -rot.z;
         float sa, ca;
-        billboard_sincos(a, sa, ca);
+        billboard_sincos(a, sa, ca, exact_trig);
         rr = right * ca + up * sa;
         uu = up * ca - right * sa;
         return;
@@ -1359,9 +1364,9 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
     const float ey = is_mesh ? rot.y : -rot.y;
     const float ez = is_mesh ? rot.z : -rot.z;
     float sx, cx, sy, cy, sz, cz;
-    billboard_sincos(ex, sx, cx);
-    billboard_sincos(ey, sy, cy);
-    billboard_sincos(ez, sz, cz);
+    billboard_sincos(ex, sx, cx, exact_trig);
+    billboard_sincos(ey, sy, cy, exact_trig);
+    billboard_sincos(ez, sz, cz, exact_trig);
     const Vector3 c0{cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz};
     const Vector3 c1{-cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz};
     const Vector3 c2{sy * cx, -sx, cy * cx};
@@ -1376,7 +1381,8 @@ template <typename VertT>
 const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
                                         const CameraBasis& cam, size_t max_count, ScratchBuf<VertT>& out_verts,
                                         const MeshTemplate* mt = nullptr, OrthoSizeBounds* out_ortho_bounds = nullptr,
-                                        const ParticleFrustum* frustum = nullptr, bool* out_culled_any = nullptr) {
+                                        const ParticleFrustum* frustum = nullptr, bool* out_culled_any = nullptr,
+                                        bool exact_trig = false) {
     constexpr bool kPackedColor = std::is_same_v<VertT, ParticleVert24>;
     constexpr bool kLit = std::is_same_v<VertT, LitParticleVert>;
     const SystemConfig& c = ps->cfg();
@@ -1774,7 +1780,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                         dst[3] = {{x1, y0, z}, out_col, {1.0f, 0.0f}};
                     } else {
                         float sa, ca;
-                        billboard_sincos(-p.rotation.z, sa, ca);
+                        billboard_sincos(-p.rotation.z, sa, ca, exact_trig);
                         const float ax_x = ca * hx, ax_y = sa * hx;
                         const float ay_x = -sa * hy, ay_y = ca * hy;
                         const float l_x = wp.x - ax_x, l_y = wp.y - ax_y;
@@ -1786,7 +1792,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                     }
                 } else {
                     Vector3 rr, uu, ff_rot;
-                    apply_particle_rotation(base_right, base_up, base_fwd, p.rotation, false, rr, uu, ff_rot);
+                    apply_particle_rotation(base_right, base_up, base_fwd, p.rotation, false, rr, uu, ff_rot,
+                                            exact_trig);
                     const Vector3 ax = rr * hx, ay = uu * hy;
                     const Vector3 c_m_ax = wp - ax, c_p_ax = wp + ax;
                     dst[0] = {c_m_ax - ay, out_col, {0.0f, 0.0f}};
@@ -2048,7 +2055,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             } else {
                 const float a = -p.rotation.z;
                 float sa, ca;
-                billboard_sincos(a, sa, ca);
+                billboard_sincos(a, sa, ca, exact_trig);
                 float cx = wp.x, cy = wp.y;
                 if (off_x != 0.0f) {
                     cx += ca * off_x;
@@ -2099,7 +2106,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 velocity_alignment_basis(wvel, mt != nullptr, right, up, fwd);
             }
             Vector3 rr, uu;
-            apply_particle_rotation(right, up, fwd, p.rotation, mt != nullptr, rr, uu, ff_rot);
+            apply_particle_rotation(right, up, fwd, p.rotation, mt != nullptr, rr, uu, ff_rot, exact_trig);
             ax = rr * (sx * 0.5f);
             ay = uu * (sy * 0.5f);
             // Sprite pivot (post-aspect) and renderer pivot (pre-aspect).
@@ -3089,7 +3096,7 @@ bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t op
     if (!make_render_frame(ps, r->render_alignment, f)) return true;
     g_verts.clear();
     append_quads_impl(r, ps, f, camera_basis(camera), mt ? kMaxBatchQuads * 4 / mt->nv() : kMaxBatchQuads, g_verts,
-                      mt);
+                      mt, nullptr, nullptr, nullptr, /*exact_trig=*/true);
     const size_t nv = g_verts.size();
     if (nv == 0) return true;
     static std::vector<Vector3> pos;

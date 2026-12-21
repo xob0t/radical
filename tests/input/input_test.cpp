@@ -1188,6 +1188,42 @@ int run_focus_order_script_check(const char* script_path) {
         const std::u16string expected{u'A', char16_t(0xDE00), char16_t(0xD83D), char16_t(0xDE00)};
         expect(input::input_string() == expected,
                "WM_CHAR non-low-surrogate clears stray high surrogate without breaking valid pairs");
+
+        // Multi-button capture tracking and WM_CAPTURECHANGED release:
+        // releasing one button keeps another held; self WM_CAPTURECHANGED preserves buttons;
+        // external capture loss releases all captured buttons so none stay stuck in g_live.
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(hwnd, WM_RBUTTONDOWN, MK_LBUTTON | MK_RBUTTON, MAKELPARAM(10, 10));
+        input::begin_frame(5, 0.016f);
+        expect(input::get_mouse_button(0) && input::get_mouse_button(1),
+               "WM_LBUTTONDOWN + WM_RBUTTONDOWN holds both buttons");
+
+        SendMessageW(hwnd, WM_LBUTTONUP, MK_RBUTTON, MAKELPARAM(10, 10));
+        input::begin_frame(6, 0.016f);
+        expect(!input::get_mouse_button(0) && input::get_mouse_button_up(0) && input::get_mouse_button(1),
+               "releasing button 0 while button 1 is held keeps button 1 held");
+
+        // WM_CAPTURECHANGED naming this hwnd itself must not drop held buttons.
+        SendMessageW(hwnd, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(hwnd));
+        input::begin_frame(7, 0.016f);
+        expect(input::get_mouse_button(1) && !input::get_mouse_button_up(1),
+               "WM_CAPTURECHANGED to self preserves captured mouse button");
+
+        // Press button 2 alongside button 1, then lose capture externally (lParam == 0).
+        SendMessageW(hwnd, WM_MBUTTONDOWN, MK_RBUTTON | MK_MBUTTON, MAKELPARAM(10, 10));
+        input::begin_frame(8, 0.016f);
+        expect(input::get_mouse_button(1) && input::get_mouse_button(2),
+               "buttons 1 and 2 both held before external capture loss");
+
+        SendMessageW(hwnd, WM_CAPTURECHANGED, 0, 0);
+        input::begin_frame(9, 0.016f);
+        expect(!input::get_mouse_button(1) && input::get_mouse_button_up(1) &&
+                   !input::get_mouse_button(2) && input::get_mouse_button_up(2),
+               "external WM_CAPTURECHANGED releases all captured mouse buttons without focus loss");
+
+        input::begin_frame(10, 0.016f);
+        expect(!input::get_mouse_button(0) && !input::get_mouse_button(1) && !input::get_mouse_button(2),
+               "all mouse buttons remain idle after capture-loss release");
     }
 #endif
 

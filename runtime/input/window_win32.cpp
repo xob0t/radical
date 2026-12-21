@@ -165,8 +165,9 @@ void update_cursor(HWND hwnd) {
 
 void lose_focus(HWND hwnd) {
     release_cursor(hwnd);
-    if (g_captured_buttons && GetCapture() == hwnd) ReleaseCapture();
+    const bool had_capture = g_captured_buttons != 0;
     g_captured_buttons = 0;
+    if (had_capture && GetCapture() == hwnd) ReleaseCapture();
     release_all();
 }
 
@@ -280,7 +281,12 @@ bool hook(void* window, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resul
             lose_focus(hwnd);
             return false;
         case WM_CAPTURECHANGED:
-            g_captured_buttons = 0;
+            if (reinterpret_cast<HWND>(lp) != hwnd) {
+                const uint8_t held = g_captured_buttons;
+                g_captured_buttons = 0;
+                for (int b = 0; b < 8; ++b)
+                    if (held & (1u << b)) key_event(key::Mouse0 + b, false);
+            }
             return false;
         case WM_CLOSE:
         case WM_DESTROY:

@@ -1013,8 +1013,6 @@ struct PreparedUpdate {
     float noise_str_val = 0.0f;
     float noise_stry_val = 0.0f;
     float noise_amt_val = 0.0f;
-    float noise_const_sx = 0.0f;
-    float noise_const_sy = 0.0f;
 
     bool rot_sep = false;
     bool rot_const = false;
@@ -1172,8 +1170,6 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
             pu.noise_stry_const ? (noise.separate_axes ? noise.strength_y.scalar : pu.noise_str_val) : 0.0f;
         pu.noise_amt_val = pu.noise_amt_const ? noise.position_amount.scalar : 0.0f;
         pu.noise_scale_const = pu.noise_str_const && pu.noise_stry_const && pu.noise_amt_const;
-        pu.noise_const_sx = pu.noise_scale_const ? (pu.noise_str_val * pu.noise_amt_val) : 0.0f;
-        pu.noise_const_sy = pu.noise_scale_const ? (pu.noise_stry_val * pu.noise_amt_val) : 0.0f;
         pu.noise_active = !(pu.noise_amt_const && pu.noise_amt_val == 0.0f) &&
                           !(pu.noise_str_const && pu.noise_str_val == 0.0f &&
                             pu.noise_stry_const && pu.noise_stry_val == 0.0f);
@@ -1525,16 +1521,17 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 const float fq = noise.frequency;
                 const float nx = p.position.x * fq + noise_scroll, ny = p.position.y * fq;
                 if (pu.noise_oct == 1) {
-                    if (pu.noise_const_sx != 0.0f)
-                        av.x += value_noise(nx, ny, 17u) * pu.noise_const_sx;
-                    if (pu.noise_const_sy != 0.0f)
-                        av.y += value_noise(nx + 31.4f, ny + 47.2f, 29u) * pu.noise_const_sy;
+                    if (pu.noise_str_val != 0.0f)
+                        av.x += value_noise(nx, ny, 17u) * pu.noise_str_val * pu.noise_amt_val;
+                    if (pu.noise_stry_val != 0.0f)
+                        av.y += value_noise(nx + 31.4f, ny + 47.2f, 29u) * pu.noise_stry_val * pu.noise_amt_val;
                 } else {
-                    if (pu.noise_const_sx != 0.0f)
-                        av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * pu.noise_const_sx;
-                    if (pu.noise_const_sy != 0.0f)
+                    if (pu.noise_str_val != 0.0f)
+                        av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * pu.noise_str_val *
+                                pu.noise_amt_val;
+                    if (pu.noise_stry_val != 0.0f)
                         av.y += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx + 31.4f, ny + 47.2f, 29u) *
-                                pu.noise_const_sy;
+                                pu.noise_stry_val * pu.noise_amt_val;
                 }
             } else {
                 const float strength =
@@ -1553,10 +1550,10 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                     const float fq = noise.frequency;
                     const float nx = p.position.x * fq + noise_scroll, ny = p.position.y * fq;
                     if (strength != 0.0f)
-                        av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * (strength * amount);
+                        av.x += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx, ny, 17u) * strength * amount;
                     if (sy != 0.0f)
-                        av.y += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx + 31.4f, ny + 47.2f, 29u) *
-                                (sy * amount);
+                        av.y += fbm_precomputed(noise, pu.noise_oct, pu.noise_norm, nx + 31.4f, ny + 47.2f, 29u) * sy *
+                                amount;
                 }
             }
         }
