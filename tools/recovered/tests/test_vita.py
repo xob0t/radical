@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -1026,12 +1027,14 @@ class VitaPackage(Chain):
         tlsf_h.write_text("/* license v1 */\n", encoding="utf-8")
         game_pkg = d / "pkg"
         (game_pkg / "cpp").mkdir(parents=True)
-        (game_pkg / "cg").mkdir()
-        (game_pkg / "cg" / "a.cg").write_text("a\n", encoding="utf-8")
-        (game_pkg / "shader-cache").mkdir()
-        (game_pkg / "shader-cache" / "s1.gxp").write_bytes(b"1")
+        # Leave optional cg/ and shader-cache/ absent at initial configure to prove unconditional CONFIGURE_DEPENDS.
         cfg_file = game_pkg / "radical-game.txt"
         cfg_file.write_text("title_id DEMO00001\ntitle Title One\nshort_title One\n", encoding="utf-8")
+
+        def wait_for_newer_mtime(*paths):
+            latest = max(p.stat().st_mtime for p in paths if p.exists())
+            while time.time() <= latest + 1.05:
+                time.sleep(0.05)
 
         sfo_json = d / "sfo.json"
         vpk_json = d / "vpk.json"
@@ -1073,11 +1076,14 @@ class VitaPackage(Chain):
         )
         self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
         self.assertIn("Title One", json.loads(sfo_json.read_text(encoding="utf-8")))
+        initial_vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertFalse(any("=cg/" in arg for arg in initial_vpk_argv), initial_vpk_argv)
+        self.assertFalse(any("=shader-cache/" in arg for arg in initial_vpk_argv), initial_vpk_argv)
 
-        # 1. Editing radical-game.txt must reconfigure and regenerate param.sfo.
-        t_next = max(cfg_file.stat().st_mtime, (bdir / "radical_vita_game.vpk").stat().st_mtime) + 2.0
+        # 1. Editing radical-game.txt (at present time, never future-dated) must reconfigure and regenerate param.sfo.
+        wait_for_newer_mtime(bdir / "build.ninja", bdir / "radical_vita_game.vpk_param.sfo",
+                             bdir / "radical_vita_game.vpk")
         cfg_file.write_text("title_id DEMO00002\ntitle Title Two\nshort_title Two\n", encoding="utf-8")
-        os.utime(cfg_file, (t_next, t_next))
         rb = subprocess.run(
             ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
             capture_output=True, text=True, timeout=60,
@@ -1088,8 +1094,41 @@ class VitaPackage(Chain):
         self.assertIn("STITLE=Two", sfo_argv)
         self.assertIn("Title Two", sfo_argv)
 
-        # 2. Adding files under cg/ and shader-cache/ must reconfigure and pack them.
+        # 2. Creating previously absent cg/ alone must reconfigure and pack its file.
+        (game_pkg / "cg").mkdir()
+        (game_pkg / "cg" / "a.cg").write_text("a\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=cg/a.cg") for arg in vpk_argv), vpk_argv)
+        self.assertFalse(any("=shader-cache/" in arg for arg in vpk_argv), vpk_argv)
+
+        # 3. Adding another file to cg/ alone must reconfigure and pack both cg files.
         (game_pkg / "cg" / "b.cg").write_text("b\n", encoding="utf-8")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=cg/a.cg") for arg in vpk_argv), vpk_argv)
+        self.assertTrue(any(arg.endswith("=cg/b.cg") for arg in vpk_argv), vpk_argv)
+
+        # 4. Creating previously absent shader-cache/ alone must reconfigure and pack its file.
+        (game_pkg / "shader-cache").mkdir()
+        (game_pkg / "shader-cache" / "s1.gxp").write_bytes(b"1")
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        self.assertTrue(any(arg.endswith("=shader-cache/s1.gxp") for arg in vpk_argv), vpk_argv)
+
+        # 5. Adding another file to shader-cache/ alone must reconfigure and pack both cache entries.
         (game_pkg / "shader-cache" / "s2.gxp").write_bytes(b"2")
         rb = subprocess.run(
             ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
@@ -1097,14 +1136,20 @@ class VitaPackage(Chain):
         )
         self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
         vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
-        self.assertTrue(any(arg.endswith("=cg/b.cg") for arg in vpk_argv), vpk_argv)
+        self.assertTrue(any(arg.endswith("=shader-cache/s1.gxp") for arg in vpk_argv), vpk_argv)
         self.assertTrue(any(arg.endswith("=shader-cache/s2.gxp") for arg in vpk_argv), vpk_argv)
 
-        # 3. Updating tlsf.h must rebuild radical_vita_game.vpk.
+        # 6. Prove a clean no-op build does not re-pack, then updating tlsf.h triggers a VPK rebuild.
         vpk_json.unlink()
-        t_tlsf = max(tlsf_h.stat().st_mtime, (bdir / "radical_vita_game.vpk").stat().st_mtime) + 4.0
+        rb_noop = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb_noop.returncode, 0, rb_noop.stdout + rb_noop.stderr)
+        self.assertFalse(vpk_json.exists(), "expected clean no-op build before touching tlsf.h")
+
+        wait_for_newer_mtime(bdir / "radical_vita_game.vpk")
         tlsf_h.write_text("/* license v2 */\n", encoding="utf-8")
-        os.utime(tlsf_h, (t_tlsf, t_tlsf))
         rb = subprocess.run(
             ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
             capture_output=True, text=True, timeout=60,

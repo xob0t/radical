@@ -245,14 +245,14 @@ foreach(_la_pair IN ITEMS
   list(APPEND _VPK_RESOURCES "${_la_src}")
 endforeach()
 
-if(EXISTS "${_G}/cg")
-  # Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
-  file(GLOB_RECURSE _CG_FILES CONFIGURE_DEPENDS RELATIVE "${_G}/cg" "${_G}/cg/*")
-  foreach(f ${_CG_FILES})
-    list(APPEND _VPK_PACK_ARGS -a "${_G}/cg/${f}=cg/${f}")
-    list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
-  endforeach()
-endif()
+# Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
+# Register the glob unconditionally (no if(EXISTS)) so creating cg/ after initial configure still triggers
+# reconfigure via CONFIGURE_DEPENDS and packs its files into the VPK.
+file(GLOB_RECURSE _CG_FILES CONFIGURE_DEPENDS RELATIVE "${_G}/cg" "${_G}/cg/*")
+foreach(f IN LISTS _CG_FILES)
+  list(APPEND _VPK_PACK_ARGS -a "${_G}/cg/${f}=cg/${f}")
+  list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
+endforeach()
 
 if(EXISTS "${_G}/cg-jobs.bin")
   list(APPEND _VPK_PACK_ARGS -a "${_G}/cg-jobs.bin=cg-jobs.bin")
@@ -263,13 +263,12 @@ if(EXISTS "${_G}/shader-cache.bin")
   list(APPEND _VPK_RESOURCES "${_G}/shader-cache.bin")
 endif()
 
-if(EXISTS "${_G}/shader-cache")
-  file(GLOB_RECURSE _SHADER_CACHE_FILES CONFIGURE_DEPENDS RELATIVE "${_G}/shader-cache" "${_G}/shader-cache/*")
-  foreach(f ${_SHADER_CACHE_FILES})
-    list(APPEND _VPK_PACK_ARGS -a "${_G}/shader-cache/${f}=shader-cache/${f}")
-    list(APPEND _VPK_RESOURCES "${_G}/shader-cache/${f}")
-  endforeach()
-endif()
+# Register unconditionally so creating shader-cache/ after initial configure still triggers reconfigure.
+file(GLOB_RECURSE _SHADER_CACHE_FILES CONFIGURE_DEPENDS RELATIVE "${_G}/shader-cache" "${_G}/shader-cache/*")
+foreach(f IN LISTS _SHADER_CACHE_FILES)
+  list(APPEND _VPK_PACK_ARGS -a "${_G}/shader-cache/${f}=shader-cache/${f}")
+  list(APPEND _VPK_RESOURCES "${_G}/shader-cache/${f}")
+endforeach()
 
 add_custom_command(
   OUTPUT "${_VPK_OUT}"
