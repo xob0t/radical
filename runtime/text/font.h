@@ -160,7 +160,12 @@ private:
     bool refs_resolved_ = false;
     int32_t material_id_ = 0, texture_id_ = 0;
     std::vector<int32_t> fallback_ids_;
-    std::vector<CharacterRect> character_rects_;  // sorted by index (stable_sort)
+    struct RectIndex {
+        uint32_t codepoint = 0;
+        uint32_t slot = 0;
+    };
+    std::vector<CharacterRect> character_rects_;   // original insertion/deserialization order
+    std::vector<RectIndex> character_rect_index_;  // sorted by codepoint (stable_sort) for rect_of()
     std::unique_ptr<FontFace> face_;
     bool face_tried_ = false;
     std::unordered_map<uint64_t, Glyph> glyphs_;

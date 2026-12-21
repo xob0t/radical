@@ -1,7 +1,8 @@
 // Regression tests for Font::rect_of() binary search and Font::for_each_ref() unresolved reference reporting:
-// - Font::set_character_rects() / load_font() stable-sort character_rects by index so rect_of() uses O(log N)
-//   binary search while preserving linear-scan first-entry semantics for duplicate codepoints, missing codepoints,
-//   and boundary codepoints (0, UINT32_MAX).
+// - Font::set_character_rects() / load_font() preserve character_rects() in original insertion/deserialization order
+//   (for Font.characterInfo) while building a compact stable-sorted index for O(log N) rect_of() lookup, preserving
+//   linear-scan first-entry semantics for duplicate codepoints, missing codepoints, and boundary codepoints (0, UINT32_MAX).
+// - Managed Font.characterInfo setter/getter icall round-trip preserves unsorted order while rect_of() binary-searches.
 // - Font::for_each_ref() before resolve_refs() emits already-loaded material_ref, texture_ref, and fallback_refs
 //   via assets::find_loaded() without triggering disk loads (protecting them from Resources.UnloadUnusedAssets),
 //   skips self-references, and emits resolved IDs after resolve_refs().
@@ -17,10 +18,13 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "bindings/marshal.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "render/formats.h"
 #include "render/objects.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
 #include "text/font.h"
@@ -72,12 +76,10 @@ void test_rect_of_binary_search() {
         make_rect('M', 18.0f, 0.18f, 1.8f, true),
     });
 
-    check(font->character_rects().size() == 6 &&
-              std::is_sorted(font->character_rects().begin(), font->character_rects().end(),
-                             [](const Font::CharacterRect& a, const Font::CharacterRect& b) {
-                                 return a.index < b.index;
-                             }),
-          "set_character_rects sorts character_rects by index");
+    std::vector<uint32_t> stored_order;
+    for (const Font::CharacterRect& r : font->character_rects()) stored_order.push_back(r.index);
+    check(stored_order == std::vector<uint32_t>({'Z', 0x2603u, UINT32_MAX, 'A', 0u, 'M'}),
+          "set_character_rects preserves exact original insertion order in character_rects()");
 
     struct ExpectHit {
         uint32_t cp;
@@ -133,14 +135,90 @@ void test_rect_of_binary_search() {
               out.uv[0] == 0.91f,
           "duplicate boundary codepoint UINT32_MAX returns first entry");
 
-    // Verify stable ordering of duplicate 'A' entries in character_rects().
-    std::vector<float> a_advances;
-    for (const Font::CharacterRect& r : font->character_rects())
-        if (r.index == 'A') a_advances.push_back(r.advance);
-    check(a_advances == std::vector<float>({11.0f, 22.0f, 33.0f}),
-          "stable_sort preserves relative order of duplicate entries");
+    // Verify original insertion order (including duplicate relative order) is preserved in character_rects().
+    std::vector<std::pair<uint32_t, float>> dup_order;
+    for (const Font::CharacterRect& r : font->character_rects()) dup_order.emplace_back(r.index, r.advance);
+    const std::vector<std::pair<uint32_t, float>> expected_dup_order = {
+        {'B', 20.0f}, {'A', 11.0f}, {UINT32_MAX, 91.0f}, {'A', 22.0f},
+        {0u, 1.0f},   {'A', 33.0f}, {0u, 2.0f},          {UINT32_MAX, 92.0f},
+    };
+    check(dup_order == expected_dup_order,
+          "character_rects() preserves exact original order including duplicate entries");
 
-    // 4. Clearing rects removes all lookups.
+    // 4. Managed Font.characterInfo icall round-trip: unsorted input preserves exact order on get_characterInfo
+    //    while rect_of() still finds every glyph in O(log N) and returns first entry on duplicate codepoints.
+    {
+        struct ManagedCharacterInfo {
+            int32_t index;
+            float uv[4];
+            float vert[4];
+            float width;
+            int32_t size;
+            int32_t style;
+            bool flipped;
+        };
+        static_assert(sizeof(ManagedCharacterInfo) == 52, "UnityEngine.CharacterInfo layout");
+
+        auto set_ci = test::test_icall<void (*)(intptr_t, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Font::set_characterInfo_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+        auto get_ci = test::test_icall<void (*)(intptr_t, managed::BlittableArrayWrapper*)>(
+            "UnityEngine.Font::get_characterInfo_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+        check(set_ci && get_ci, "Font.characterInfo setter/getter icalls are registered");
+        if (set_ci && get_ci) {
+            auto mk = [](int32_t cp, float adv, float uvx, bool flip) {
+                ManagedCharacterInfo m{};
+                m.index = cp;
+                m.uv[0] = uvx;
+                m.uv[1] = 0.2f;
+                m.uv[2] = 0.3f;
+                m.uv[3] = 0.4f;
+                m.vert[0] = 1.0f;
+                m.vert[1] = 12.0f;
+                m.vert[2] = 8.0f;
+                m.vert[3] = -12.0f;
+                m.width = adv;
+                m.flipped = flip;
+                return m;
+            };
+            std::vector<ManagedCharacterInfo> input = {
+                mk('Z', 26.0f, 0.26f, false),
+                mk('A', 11.0f, 0.11f, true),
+                mk('M', 18.0f, 0.18f, false),
+                mk('A', 22.0f, 0.22f, false),
+                mk(0, 5.0f, 0.05f, false),
+            };
+            managed::ManagedSpanWrapper span{input.data(), int32_t(input.size())};
+            set_ci(reinterpret_cast<intptr_t>(font), &span);
+
+            managed::BlittableArrayWrapper ret{};
+            get_ci(reinterpret_cast<intptr_t>(font), &ret);
+            check(ret.update_flags == bindings::BlittableUpdateFlags::kDataIsNativeOwnedMemory &&
+                      ret.size == int32_t(input.size()) && ret.data != nullptr,
+                  "get_characterInfo_Injected returns native-owned array with matching length");
+            if (ret.data) {
+                auto* owned = static_cast<bindings::NativeOwnedMemory*>(ret.data);
+                const auto* got = static_cast<const ManagedCharacterInfo*>(owned->data);
+                bool order_match = ret.size == int32_t(input.size());
+                for (int32_t i = 0; order_match && i < ret.size; i++) {
+                    if (got[i].index != input[size_t(i)].index || got[i].width != input[size_t(i)].width ||
+                        got[i].uv[0] != input[size_t(i)].uv[0] || got[i].flipped != input[size_t(i)].flipped)
+                        order_match = false;
+                }
+                check(order_match,
+                      "set_characterInfo / get_characterInfo round-trip preserves exact unsorted input order");
+                managed::bindings_free(ret.data);
+            }
+
+            check(font->has_character('Z') && font->has_character('M') && font->has_character(0u) &&
+                      !font->has_character('B'),
+                  "rect_of() finds all round-tripped unsorted glyphs and rejects missing glyphs");
+            check(font->character_info('A', 16, 0, out, out_size, out_style) && out.advance == 11.0f &&
+                      out.uv[0] == 0.11f && out.flipped,
+                  "rect_of() returns first duplicate entry for 'A' after set_characterInfo");
+        }
+    }
+
+    // 5. Clearing rects removes all lookups.
     font->set_character_rects({});
     check(font->character_rects().empty() && !font->has_character('A') && !font->has_character(0u),
           "set_character_rects({}) clears table");
@@ -557,6 +635,18 @@ void test_for_each_ref_and_loaded_font() {
     const serialize::ObjectHandle h_primary = assets::db().find(sf, 40);
     const serialize::ObjectHandle h_unloaded_refs = assets::db().find(sf, 41);
 
+    int32_t primary_id = 0;
+    struct CleanupGuard {
+        int32_t* primary_id_ptr;
+        ~CleanupGuard() {
+            if (primary_id_ptr && *primary_id_ptr) {
+                if (Object* p = find_object(*primary_id_ptr)) p->hide_flags = 0;
+            }
+            player::unload_unused_assets("font-unresolved-refs-cleanup");
+            flush_graveyard();
+        }
+    } cleanup{&primary_id};
+
     auto* loaded_mat = fast_object_cast<render::Material>(assets::load(h_mat_loaded));
     auto* loaded_tex = fast_object_cast<render::Texture2D>(assets::load(h_tex_loaded));
     auto* loaded_fb = fast_object_cast<Font>(assets::load(h_fb_loaded));
@@ -567,11 +657,22 @@ void test_for_each_ref_and_loaded_font() {
           "loaded Material, Texture2D, fallback Font, and primary Fonts from synthetic file");
     if (!loaded_mat || !loaded_tex || !loaded_fb || !primary || !unloaded_refs_font) return;
 
-    // 1. Deserialized Font sorted its unsorted m_CharacterRects and preserves first duplicate.
+    primary_id = primary->instance_id;
+    const int32_t loaded_mat_id = loaded_mat->instance_id;
+    const int32_t loaded_tex_id = loaded_tex->instance_id;
+    const int32_t loaded_fb_id = loaded_fb->instance_id;
+
+    // 1. Deserialized Font preserves m_CharacterRects order and finds unsorted/duplicate/boundary entries via rect_of().
+    {
+        std::vector<uint32_t> loaded_order;
+        for (const Font::CharacterRect& r : primary->character_rects()) loaded_order.push_back(r.index);
+        check(loaded_order == std::vector<uint32_t>({'Z', 'A', 0u, 'A', UINT32_MAX}),
+              "load_font() preserves original m_CharacterRects deserialization order");
+    }
     Font::CharacterRect out;
     int out_size = 0, out_style = 0;
     check(primary->character_info('A', 16, 0, out, out_size, out_style) && out.advance == 15.0f && out.uv[0] == 0.15f,
-          "load_font() sorts character_rects and preserves first duplicate entry for 'A'");
+          "load_font() preserves first duplicate entry for 'A' in rect_of()");
     check(primary->character_info(0u, 16, 0, out, out_size, out_style) && out.advance == 3.0f,
           "load_font() finds boundary codepoint 0");
     check(primary->character_info(UINT32_MAX, 16, 0, out, out_size, out_style) && out.advance == 42.0f,
@@ -587,9 +688,9 @@ void test_for_each_ref_and_loaded_font() {
     // 3. Before resolve_refs(): PrimaryFont emits already-loaded material_ref, texture_ref, and fallback_refs
     //    (skipping self and unloaded fallback) without loading path 31.
     const std::vector<int32_t> expected_before = {
-        loaded_mat->instance_id,
-        loaded_tex->instance_id,
-        loaded_fb->instance_id,
+        loaded_mat_id,
+        loaded_tex_id,
+        loaded_fb_id,
     };
     const std::vector<int32_t> got_before = collect_refs(*primary);
     check(got_before == expected_before,
@@ -599,6 +700,7 @@ void test_for_each_ref_and_loaded_font() {
 
     // 4. End-to-end UnloadUnusedAssets() while PrimaryFont still has !refs_resolved_:
     //    its already-loaded material, texture, and fallback must survive while unreferenced assets unload.
+    //    Verify survival via find_object(saved_id) before dereferencing any pointer so regressions fail cleanly.
     primary->hide_flags = 32;  // HideFlags.DontUnloadUnusedAsset
     auto* garbage_tex = new render::Texture2D();
     garbage_tex->persistent_asset = true;
@@ -606,12 +708,18 @@ void test_for_each_ref_and_loaded_font() {
 
     player::unload_unused_assets("font-unresolved-refs-test");
 
-    check(!primary->is_destroyed() && !loaded_mat->is_destroyed() && !loaded_tex->is_destroyed() &&
-              !loaded_fb->is_destroyed(),
+    primary = fast_object_cast<Font>(find_object(primary_id));
+    loaded_mat = fast_object_cast<render::Material>(find_object(loaded_mat_id));
+    loaded_tex = fast_object_cast<render::Texture2D>(find_object(loaded_tex_id));
+    loaded_fb = fast_object_cast<Font>(find_object(loaded_fb_id));
+
+    check(primary && loaded_mat && loaded_tex && loaded_fb && !primary->is_destroyed() &&
+              !loaded_mat->is_destroyed() && !loaded_tex->is_destroyed() && !loaded_fb->is_destroyed(),
           "UnloadUnusedAssets preserves already-loaded material, texture, and fallback of unresolved Font");
     check(find_object(garbage_id) == nullptr, "UnloadUnusedAssets still sweeps unrelated unreferenced assets");
     check(!assets::is_loaded(h_fb_unloaded),
           "UnloadUnusedAssets does not trigger disk loads for unresolved Font's unloaded fallback PPtr");
+    if (!primary || !loaded_mat || !loaded_tex || !loaded_fb) return;
 
     // 5. After resolve_refs(): calling fallbacks() resolves all PPtrs (loading path 31); for_each_ref() emits
     //    resolved IDs, and set_material() updates the emitted material ID.
@@ -621,9 +729,9 @@ void test_for_each_ref_and_loaded_font() {
           "resolve_refs() via fallbacks() loads the remaining fallback font (excluding self)");
     if (now_loaded_fb) {
         const std::vector<int32_t> expected_after = {
-            loaded_mat->instance_id,
-            loaded_tex->instance_id,
-            loaded_fb->instance_id,
+            loaded_mat_id,
+            loaded_tex_id,
+            loaded_fb_id,
             now_loaded_fb->instance_id,
         };
         check(collect_refs(*primary) == expected_after,
@@ -633,8 +741,8 @@ void test_for_each_ref_and_loaded_font() {
         primary->set_material(override_mat);
         const std::vector<int32_t> expected_override = {
             override_mat->instance_id,
-            loaded_tex->instance_id,
-            loaded_fb->instance_id,
+            loaded_tex_id,
+            loaded_fb_id,
             now_loaded_fb->instance_id,
         };
         check(collect_refs(*primary) == expected_override,
@@ -642,8 +750,8 @@ void test_for_each_ref_and_loaded_font() {
 
         primary->set_material(nullptr);
         const std::vector<int32_t> expected_cleared_mat = {
-            loaded_tex->instance_id,
-            loaded_fb->instance_id,
+            loaded_tex_id,
+            loaded_fb_id,
             now_loaded_fb->instance_id,
         };
         check(collect_refs(*primary) == expected_cleared_mat,
@@ -651,11 +759,6 @@ void test_for_each_ref_and_loaded_font() {
 
         player::destroy_immediate(override_mat);
     }
-
-    // Cleanup.
-    primary->hide_flags = 0;
-    player::unload_unused_assets("font-unresolved-refs-cleanup");
-    flush_graveyard();
 }
 
 }  // namespace

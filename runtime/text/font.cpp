@@ -71,8 +71,12 @@ void Font::for_each_ref_impl(void (*fn)(int32_t, void*), void* ctx) const {
 
 void Font::set_character_rects(std::vector<CharacterRect> rects) {
     character_rects_ = std::move(rects);
-    std::stable_sort(character_rects_.begin(), character_rects_.end(),
-                     [](const CharacterRect& a, const CharacterRect& b) { return a.index < b.index; });
+    character_rect_index_.clear();
+    character_rect_index_.reserve(character_rects_.size());
+    for (size_t i = 0; i < character_rects_.size(); i++)
+        character_rect_index_.push_back({character_rects_[i].index, uint32_t(i)});
+    std::stable_sort(character_rect_index_.begin(), character_rect_index_.end(),
+                     [](const RectIndex& a, const RectIndex& b) { return a.codepoint < b.codepoint; });
 }
 
 render::Material* Font::material() {
@@ -147,9 +151,9 @@ void Font::line_metrics(int size, float& asc, float& desc, float& line_height) {
 }
 
 const Font::CharacterRect* Font::rect_of(uint32_t cp) const {
-    const auto it = std::lower_bound(character_rects_.begin(), character_rects_.end(), cp,
-                                     [](const CharacterRect& r, uint32_t c) { return r.index < c; });
-    return (it != character_rects_.end() && it->index == cp) ? &*it : nullptr;
+    const auto it = std::lower_bound(character_rect_index_.begin(), character_rect_index_.end(), cp,
+                                     [](const RectIndex& e, uint32_t c) { return e.codepoint < c; });
+    return (it != character_rect_index_.end() && it->codepoint == cp) ? &character_rects_[it->slot] : nullptr;
 }
 
 bool Font::has_character(uint32_t cp) {
