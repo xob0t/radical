@@ -16,6 +16,12 @@
 #else
 #include <filesystem>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__linux__)
 #include <poll.h>
@@ -64,10 +70,17 @@ bool check_root(const std::string& dir, std::unordered_map<std::string, uint64_t
         if (rc <= 0) break;
         const SceIoStat& st = item.d_stat;
         if (!SCE_S_ISREG(st.st_mode)) continue;
-        if (st.st_size < 0 || !entry(item.d_name, uint64_t(st.st_size))) break;
+        if (st.st_size < 0) {
+            sceIoDclose(fd);
+            return reject("invalid file size", item.d_name);
+        }
+        if (!entry(item.d_name, uint64_t(st.st_size))) {
+            sceIoDclose(fd);
+            return false;
+        }
     }
     sceIoDclose(fd);
-    if (rc != 0) return reject("cannot read data directory", dir);
+    if (rc < 0) return reject("cannot read data directory", dir);
 #else
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -127,7 +140,10 @@ bool ShaderCatalog::load(serialize::AssetDatabase& db) {
     const char* path = std::getenv("RADICAL_SHADER_CATALOG");
     if (path && (!std::strcmp(path, "0") || !std::strcmp(path, "none"))) return false;
     auto file = db.file_system().open(path && *path ? path : join_path(db.data_dir(), "radical-shaders.bin"));
-    if (!file) return false;  // Most packs don't ship a catalog.
+    if (!file) {
+        if (path && *path) return reject("cannot open configured catalog", path);
+        return false;  // Most packs don't ship a catalog.
+    }
     if (!db.overlay_dir().empty()) return reject("data overlay active");
     if (&db.file_system() != &default_file_system()) return reject("non-native filesystem");
     if (file->size() < 20 || file->size() > 1024 * 1024) return reject("invalid catalog size");
@@ -175,8 +191,9 @@ bool ShaderCatalog::load(serialize::AssetDatabase& db) {
 }
 
 bool ShaderCatalog::excludes(serialize::AssetDatabase& db, const std::string& name) {
-    const bool first = files_.empty();
-    if (first && !load(db)) return false;
+    const bool first = state_ == State::Unloaded;
+    if (first) state_ = load(db) ? State::Ready : State::Rejected;
+    if (state_ != State::Ready) return false;
     // discover_shared follows externals from *all* open files, including scenes and later additions.
     for (const SerializedFile* f : db.files())
         if (!files_.count(to_lower(f->name()))) return reject("uncovered open file", f->name());

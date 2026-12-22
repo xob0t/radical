@@ -19,6 +19,8 @@ public:
 
 private:
     bool load(serialize::AssetDatabase& db);
+    enum class State { Unloaded, Ready, Rejected };
+    State state_ = State::Unloaded;
     std::unordered_set<std::string> files_;
     std::vector<std::string> names_;
 #if defined(_WIN32)

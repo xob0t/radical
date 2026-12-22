@@ -5,6 +5,7 @@
 #include "assets/assets.h"
 #include "render/material.h"
 #include "render/objects.h"
+#include "render/shader_catalog.h"
 #include "serialize/asset_db.h"
 #include "serialize/pooled_fs.h"
 #include "test_assert.h"
@@ -39,6 +40,10 @@ int main(int argc, char** argv) {
     } else if (mode == "changed") {
         source("Edit", "sharedassets0.assets");
     } else if (mode == "extra") {
+        // The extra file fails validation after the catalog has been fully parsed.
+        ShaderCatalog rejected;
+        check(!rejected.excludes(db, "Absent") && !rejected.excludes(db, "Absent") && catalog_reads == 1,
+              "failed catalog stays rejected without retrying");
         source("Absent", "sharedassets2.assets");
     } else {
         check(!find_shader("Absent"), "missing shader");

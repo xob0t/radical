@@ -187,7 +187,10 @@ class CatalogTests(unittest.TestCase):
         self.assertIn(b"missing or resized file", self.lookup("fallback"))
 
     def test_missing_corrupt_or_incomplete(self):
-        self.lookup("fallback")
+        self.assertNotIn(b"shader catalog ignored", self.lookup("fallback"))
+        log = self.lookup("fallback", override=str(self.data / "missing.bin"))
+        self.assertEqual(log.count(b"cannot open configured catalog"), 1)
+        self.assertIn(b"missing.bin", log)
         blob = self.generate()
         cut = blob[:-4].replace(b"Late\0", b"")
         for bad in (b"", blob[:-5], blob.replace(b"Late", b"Fake"), cut + struct.pack("<I", zlib.crc32(cut))):
