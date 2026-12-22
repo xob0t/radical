@@ -536,8 +536,8 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
   repeats; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
 - **In pieces.** The loader runs at `Priority::Low` (equal to `radical_audio_mem` and `radical_audio_stream` so it
   cannot priority-starve a worker holding `__malloc_lock` or `streams_mutex_`), decodes 4096 frames at a time (about
-  4 ms on the console), yields cooperatively (`platform::yield_thread()`, or `give_way()` while streams are low)
-  between pieces, and checks its queues between pieces so a play's read or full-cache upgrade goes first.
+  4 ms on the console), yields cooperatively (`platform::yield_thread()`) between pieces, and immediately re-checks its
+  queues so a play's read or full-cache upgrade goes first.
 - **Memory.** The budget is 8 MiB on desktop / 20 MiB on PS Vita (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts
   every buffer of samples that lives, also one a clip has let go while a voice still reads it. A decode that finds no
   room lets go of unpinned clips no voice started for 2 s, coldest first by exponentially decayed play heat (12 s

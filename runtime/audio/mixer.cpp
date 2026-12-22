@@ -990,6 +990,8 @@ struct Mixer::CommandBatch {
 Mixer::Mixer(const MixerConfig& config) : config_(config) {
     ring_pool_ = std::make_shared<RingBufferPool>();
     streams_.reserve(64);
+    collect_reports_scratch_.reserve(16);
+    collect_dead_scratch_.reserve(32);
     std::fill(std::begin(bus_pitch_shadow_), std::end(bus_pitch_shadow_), 1.0f);
     if (config_.block <= 0) config_.block = 1024;
     if (config_.virtual_voices < 0) config_.virtual_voices = 0;
@@ -1127,6 +1129,8 @@ Mixer::~Mixer() {
             for (BusEffectState& fx : buses_[i].effects) delete fx.reverb;
         }
     }
+    collect_reports_scratch_.clear();
+    collect_dead_scratch_.clear();
     streams_.clear();
     if (ring_pool_) ring_pool_->clear();
 }
@@ -1577,20 +1581,21 @@ void Mixer::collect() {
         delete recycle;
         recycle = next;
     }
-    std::vector<std::shared_ptr<Stream>> reports;
-    std::vector<std::shared_ptr<Stream>> dead_frame_driven;
+    collect_reports_scratch_.clear();
+    collect_dead_scratch_.clear();
     {
         std::lock_guard<platform::Mutex> lock(streams_mutex_);
         for (const auto& s : streams_)
-            if (s->has_report()) reports.push_back(s);
+            if (s->has_report()) collect_reports_scratch_.push_back(s);
         // With worker threads, each worker frees the streams it owns once nothing else holds them
         // (take_unreferenced_locked): a stream's decoder and ring (up to seconds of audio) are not freed on the main
-        // thread. Without them (frame-driven runs), move them out here and destroy outside streams_mutex_.
+        // thread. Without them (frame-driven runs), move them out into pre-reserved scratch and destroy outside
+        // streams_mutex_.
         if (config_.frame_driven) {
             size_t w = 0;
             for (size_t r = 0; r < streams_.size(); ++r) {
                 if (streams_[r].use_count() == 1) {
-                    dead_frame_driven.push_back(std::move(streams_[r]));
+                    collect_dead_scratch_.push_back(std::move(streams_[r]));
                 } else {
                     if (w != r) streams_[w] = std::move(streams_[r]);
                     ++w;
@@ -1599,8 +1604,9 @@ void Mixer::collect() {
             streams_.resize(w);
         }
     }
-    dead_frame_driven.clear();
-    for (const auto& s : reports) s->report();  // the log's write outside the lock the streamer takes
+    collect_dead_scratch_.clear();
+    for (const auto& s : collect_reports_scratch_) s->report();  // the log's write outside the lock the streamer takes
+    collect_reports_scratch_.clear();
 }
 
 void Mixer::queue_decode(const std::shared_ptr<const ClipAudio>& clip) {
@@ -4334,8 +4340,9 @@ void Mixer::loader_main() {
             // Cooperatively yield between decode_once pieces so equal-priority audio workers
             // (radical_audio_mem / radical_audio_stream) on Vita's FIFO scheduler never wait
             // behind a multi-chunk decode_once job while holding __malloc_lock or opening streams.
-            if (streams_low_.load(std::memory_order_relaxed)) give_way();
-            else platform::yield_thread();
+            // Do not sleep in give_way() here: immediately loop back to re-inspect urgent
+            // load_queue_ / upgrade_queue_ items before any low-stream backoff.
+            platform::yield_thread();
             continue;
         }
         if (!prime) give_way();

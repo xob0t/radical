@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -246,15 +247,36 @@ bool frame_driven_clock(const std::string& kind, const std::string& clock, bool 
 ResolvedAudioPolicy resolve_audio_policy(bool vita, bool frame_driven, const std::string& decode_cache_env,
                                          const std::string& decode_seconds_env, const std::string& memory_buffer_env,
                                          const std::string& stream_buffer_env, bool log_warnings) {
+    auto parse_strict_int = [](const std::string& s, int min_v, int max_v, int& out) -> bool {
+        if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+        errno = 0;
+        char* end = nullptr;
+        const long long val = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end != s.c_str() + s.size()) return false;
+        if (val < min_v || val > max_v) return false;
+        out = int(val);
+        return true;
+    };
     const PlatformAudioDefaults defaults = default_audio_policy(vita);
     ResolvedAudioPolicy out;
     out.stream_buffer_ms = frame_driven ? 500 : defaults.stream_buffer_ms;
     if (!stream_buffer_env.empty()) {
-        const int ms = std::atoi(stream_buffer_env.c_str());
-        if (ms >= 500 && ms <= 10000) out.stream_buffer_ms = ms;
+        int ms = 0;
+        if (parse_strict_int(stream_buffer_env, 500, 10000, ms))
+            out.stream_buffer_ms = ms;
+        else if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_STREAM_BUFFER_MS=%s: expected 500..10000 ms; the default (%d) holds",
+                  stream_buffer_env.c_str(), out.stream_buffer_ms);
     }
     out.memory_buffer_ms = frame_driven ? 0 : defaults.memory_buffer_ms;
-    if (!memory_buffer_env.empty()) out.memory_buffer_ms = std::atoi(memory_buffer_env.c_str());
+    if (!memory_buffer_env.empty()) {
+        int ms = 0;
+        if (parse_strict_int(memory_buffer_env, 0, 10000, ms) && (ms == 0 || ms >= 250))
+            out.memory_buffer_ms = ms;
+        else if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_MEMORY_BUFFER_MS=%s: expected 0 or 250..10000 ms; the default (%d) holds",
+                  memory_buffer_env.c_str(), out.memory_buffer_ms);
+    }
 
     constexpr double kMaxDecodeCacheMiB = 1024.0;
     constexpr double kMaxDecodeSeconds = 3600.0;

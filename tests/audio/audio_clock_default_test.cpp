@@ -60,10 +60,30 @@ void policy_table() {
            "PS Vita policy allows RADICAL_AUDIO_DECODE_CACHE=0 / DECODE_SECONDS=0");
 
     // Invalid env values fall back to the platform defaults (not hardcoded desktop numbers).
-    const auto bad = audio::resolve_audio_policy(true, false, "bogus", "-5", "", "99999", false);
+    const auto bad = audio::resolve_audio_policy(true, false, "bogus", "-5", "bogus", "99999", false);
     expect(bad.decode_cache_bytes == 20ull * 1024 * 1024 && bad.decode_seconds == 5.5 &&
                bad.memory_buffer_ms == 500 && bad.stream_buffer_ms == 1500,
            "PS Vita invalid env strings fall back to Vita defaults");
+
+    // Checked integer parsing boundary checks for MEMORY_BUFFER_MS and STREAM_BUFFER_MS.
+    const auto mem_zero = audio::resolve_audio_policy(true, false, "", "", "0", "500", false);
+    expect(mem_zero.memory_buffer_ms == 0 && mem_zero.stream_buffer_ms == 500,
+           "boundary: MEMORY_BUFFER_MS=0 and STREAM_BUFFER_MS=500 accepted");
+
+    const auto mem_bounds = audio::resolve_audio_policy(true, false, "", "", "250", "10000", false);
+    expect(mem_bounds.memory_buffer_ms == 250 && mem_bounds.stream_buffer_ms == 10000,
+           "boundary: MEMORY_BUFFER_MS=250 and STREAM_BUFFER_MS=10000 accepted");
+
+    for (const char* bad_mem : {"-1", "100", "249", "10001", "500ms", " 500", "999999999999999999999"}) {
+        const auto r = audio::resolve_audio_policy(true, false, "", "", bad_mem, "", false);
+        expect(r.memory_buffer_ms == 500,
+               std::string("invalid RADICAL_AUDIO_MEMORY_BUFFER_MS=") + bad_mem + " falls back to default (500)");
+    }
+    for (const char* bad_stream : {"0", "-500", "499", "10001", "1500ms", " 1500", "999999999999999999999"}) {
+        const auto r = audio::resolve_audio_policy(true, false, "", "", "", bad_stream, false);
+        expect(r.stream_buffer_ms == 1500,
+               std::string("invalid RADICAL_AUDIO_STREAM_BUFFER_MS=") + bad_stream + " falls back to default (1500)");
+    }
 }
 
 void policy_overrides_e2e() {

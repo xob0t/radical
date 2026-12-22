@@ -4449,6 +4449,42 @@ void test_ring_buffer_pool_and_mixer_reuse() {
               "ring pool: clear() releases all pooled buffers");
     }
 
+    // 1b. Independent max_total_bytes cap (hits byte cap well before max_buffers) and competing best-fit choice.
+    {
+        RingBufferPool byte_pool(/*max_buffers=*/8, /*max_floats_per_buffer=*/65536,
+                                 /*max_total_bytes=*/40000 * sizeof(float));
+        auto a = byte_pool.acquire(20000);  // rounds to 20480 floats
+        auto b = byte_pool.acquire(20000);  // rounds to 20480 floats
+        byte_pool.release(std::move(a));    // 20480 <= 40000 -> kept
+        byte_pool.release(std::move(b));    // 40960 > 40000 -> dropped despite count=1 < max_buffers=8
+        const auto st = byte_pool.stats();
+        check(st.pooled_count == 1 && st.dropped_full == 1 && st.pooled_bytes == 20480 * sizeof(float),
+              "ring pool: max_total_bytes cap enforced independently of max_buffers (pooled=%llu dropped=%llu bytes=%llu)",
+              (unsigned long long)st.pooled_count, (unsigned long long)st.dropped_full,
+              (unsigned long long)st.pooled_bytes);
+    }
+    {
+        RingBufferPool fit_pool(/*max_buffers=*/4, /*max_floats_per_buffer=*/65536,
+                                /*max_total_bytes=*/256 * 1024 * sizeof(float));
+        auto big = fit_pool.acquire(32768);
+        auto med = fit_pool.acquire(20480);
+        const float* big_ptr = big.data();
+        const float* med_ptr = med.data();
+        // Insert big FIRST so linear scan encounters it before med; both satisfy [18000, 36000].
+        fit_pool.release(std::move(big));
+        fit_pool.release(std::move(med));
+        uint64_t allocs = 0;
+        std::vector<float> picked;
+        {
+            TrackHeap th;
+            picked = fit_pool.acquire(18000);
+            allocs = th.allocs();
+        }
+        check(allocs == 0 && picked.data() == med_ptr && picked.data() != big_ptr && picked.size() == 18000,
+              "ring pool: best-fit picks smaller eligible candidate (20480 over 32768) with 0 allocs");
+        fit_pool.release(std::move(picked));
+    }
+
     // 2. End-to-end Mixer integration: repeated real-time Vorbis streams reuse pooled rings,
     //    and a Source outliving Mixer destroys cleanly without UAF or leaks.
     {
@@ -4496,12 +4532,16 @@ void test_ring_buffer_pool_and_mixer_reuse() {
                 // Leave one active Source referencing a Stream as Mixer shuts down.
                 surviving_src.clip = clip;
                 m.play(surviving_src);
-                wait_for([&] { return surviving_src.stream && surviving_src.stream->opened(); });
+                const bool surviving_opened =
+                    wait_for([&] { return surviving_src.stream && surviving_src.stream->opened(); });
+                check(surviving_opened, "ring pool mixer: surviving stream opened before Mixer shutdown");
                 m.stop_workers();
             }
             // Mixer & its RingBufferPool are now destroyed; dropping surviving_src must not crash.
+            const bool had_stream = surviving_src.stream != nullptr;
             surviving_src.stream.reset();
-            check(true, "ring pool mixer: Source outliving Mixer releases cleanly");
+            check(had_stream && surviving_src.stream == nullptr,
+                  "ring pool mixer: Source outliving Mixer releases cleanly");
         }
     }
 }
@@ -4542,13 +4582,17 @@ void test_decode_once_preempted_by_urgent_load() {
         cfg.rate = 44100;
         cfg.block = 512;
         cfg.frame_driven = false;
+        cfg.worker_idle_ms = 500;  // keep idle streamer from clearing streams_low_ during the preemption check
         Mixer m(cfg);
 
         std::atomic<bool> enqueued_urgent{false};
         m.set_loader_decode_step_hook([&](bool done) {
             decode_steps.fetch_add(1, std::memory_order_relaxed);
             if (!done && !enqueued_urgent.exchange(true, std::memory_order_acq_rel)) {
-                // Enqueue an urgent load right after the very first decode piece.
+                // Simulate a low playing stream at the exact moment an urgent load arrives mid-decode:
+                // loader_main must yield and dequeue the urgent load immediately without a 100 ms
+                // give_way() sleep between step_decode and re-checking load_queue_.
+                m.set_streams_low_for_test(true);
                 m.load_clip(urgent_clip, Mixer::LoadPriority::Urgent);
             }
             if (done) decode_finished.store(true, std::memory_order_release);
@@ -4561,6 +4605,22 @@ void test_decode_once_preempted_by_urgent_load() {
         m.play(s1);
         m.play(s2);
 
+        const bool hook_fired = wait_for([&] { return enqueued_urgent.load(std::memory_order_acquire); });
+        // While streams_low_ is STILL true, loader_main must pop urgent_clip off load_queue_ promptly
+        // (within 50 ms — a give_way() sleep in the step branch would stall this for >= 100 ms).
+        bool dequeued_promptly = false;
+        if (hook_fired) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (m.urgent_load_queue_size_for_test() == 0) {
+                    dequeued_promptly = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        m.set_streams_low_for_test(false);
+
         const bool urgent_ok = wait_for([&] { return urgent_clip->ready(); });
         const bool decode_ok = wait_for([&] { return decode_clip->decoded(); });
         m.set_loader_decode_step_hook(nullptr);
@@ -4568,6 +4628,8 @@ void test_decode_once_preempted_by_urgent_load() {
         m.stop(s2);
         m.stop_workers();
 
+        check(dequeued_promptly,
+              "decode preempt: urgent load dequeued promptly while streams_low_ is true (no double give_way)");
         check(urgent_ok && decode_ok && decode_steps.load() > 2,
               "decode preempt: both urgent load and multi-chunk decode finished (steps=%d)",
               decode_steps.load());

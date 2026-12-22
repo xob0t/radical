@@ -653,6 +653,11 @@ public:
     RingBufferPool::Stats ring_pool_stats() const {
         return ring_pool_ ? ring_pool_->stats() : RingBufferPool::Stats{};
     }
+    void set_streams_low_for_test(bool low) { streams_low_.store(low, std::memory_order_release); }
+    size_t urgent_load_queue_size_for_test() const {
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
+        return load_queue_.size();
+    }
     void set_fail_mem_worker_starts(int count) { fail_mem_worker_starts_.store(count); }
     // Tests: force streamer_ or loader_ thread startup to fail in Mixer constructors.
     static void set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loader);
@@ -728,6 +733,8 @@ private:
     MainOpens main_opens_;
     std::shared_ptr<RingBufferPool> ring_pool_;
     std::vector<std::shared_ptr<Stream>> streams_;  // every live stream (owner)
+    std::vector<std::shared_ptr<Stream>> collect_reports_scratch_;
+    std::vector<std::shared_ptr<Stream>> collect_dead_scratch_;
     float listener_volume_ = 1;
     bool listener_paused_ = false;
     bool bus_allocated_[kMaxBuses] = {};
@@ -819,7 +826,7 @@ private:
     std::atomic<bool> quit_{false};
     // Loader.
     void upgrade_clip(const std::shared_ptr<const ClipAudio>& clip);
-    platform::Mutex load_mutex_;
+    mutable platform::Mutex load_mutex_;
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades

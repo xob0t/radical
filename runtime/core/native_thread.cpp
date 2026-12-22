@@ -126,7 +126,7 @@ bool NativeThread::joinable() const { return thread_.joinable(); }
 
 void yield_thread() {
 #ifdef __vita__
-    sceKernelDelayThread(0);
+    sceKernelDelayThread(1);
 #else
     std::this_thread::yield();
 #endif
