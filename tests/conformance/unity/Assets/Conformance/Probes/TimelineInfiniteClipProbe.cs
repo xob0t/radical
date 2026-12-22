@@ -45,11 +45,19 @@ namespace RadicalConformance
         public PlayableDirector mutedParentDirector;
         public Transform mutedParentBody;
 
+        // Case "muted-parent-empty-override": muted parent AnimationTrack with empty unmuted override children
+        // (one with no clips/infinite clip, one with an empty 1.5s m_InfiniteClip) on an Animator driven by a
+        // RuntimeAnimatorController, alongside a 1.0s ActivationTrack(LeaveAsIs).
+        public GameObject emptyOverrideRoot;
+        public PlayableDirector emptyOverrideDirector;
+        public GameObject emptyOverrideTarget;
+        public Transform emptyOverrideBody;
+
         public override int Frames { get { return 65; } }
 
         int MaxFrame()
         {
-            if (Conf.Case == "float-round-up") return 55;
+            if (Conf.Case == "float-round-up" || Conf.Case == "muted-parent-empty-override") return 55;
             if (Conf.Case == "muted-group" || Conf.Case == "muted-parent-override") return 60;
             if (Conf.Case == "time-offset") return 46;
             return 35;
@@ -101,6 +109,11 @@ namespace RadicalConformance
                 Hook(mutedParentDirector, "mutedParent");
                 mutedParentRoot.SetActive(true);
             }
+            else if (Conf.Case == "muted-parent-empty-override")
+            {
+                Hook(emptyOverrideDirector, "emptyOverride");
+                emptyOverrideRoot.SetActive(true);
+            }
         }
 
         protected override void Step()
@@ -135,6 +148,10 @@ namespace RadicalConformance
                 else if (Conf.Case == "muted-parent-override")
                 {
                     Conf.Add("mutedParentDur", Conf.D(mutedParentDirector.duration));
+                }
+                else if (Conf.Case == "muted-parent-empty-override")
+                {
+                    Conf.Add("emptyOverrideDur", Conf.D(emptyOverrideDirector.duration));
                 }
                 Conf.End();
             }
@@ -183,6 +200,13 @@ namespace RadicalConformance
                 Conf.Add("t", Conf.D(mutedParentDirector.time));
                 Conf.Add("st", mutedParentDirector.state == PlayState.Playing ? "play" : "pause");
                 Conf.Add("x", Conf.F(mutedParentBody.localPosition.x));
+            }
+            else if (Conf.Case == "muted-parent-empty-override")
+            {
+                Conf.Add("t", Conf.D(emptyOverrideDirector.time));
+                Conf.Add("st", emptyOverrideDirector.state == PlayState.Playing ? "play" : "pause");
+                Conf.Add("act", emptyOverrideTarget.activeSelf ? 1 : 0);
+                Conf.Add("x", Conf.F(emptyOverrideBody.localPosition.x));
             }
             Conf.End();
         }

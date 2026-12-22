@@ -121,9 +121,12 @@ anim::TrackOffsetSource read_offset_source(Il2CppObject* top_track, const Animat
 }
 
 // One AnimationTrack's clips (the track itself or one of its override tracks), with the root offsets from `offsets`
-// (the top-level track's source) over each clip's own.
+// (the top-level track's source) over each clip's own. Sets `can_compile` per Unity's AnimationTrack.CanCompileClips():
+// m_Clips.Count > 0 || (m_InfiniteClip != null && !m_InfiniteClip.empty).
 std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppObject* track_obj, double& max_end,
-                                                                        const anim::TrackOffsetSource& offsets) {
+                                                                        const anim::TrackOffsetSource& offsets,
+                                                                        bool& can_compile) {
+    can_compile = false;
     std::vector<PlayableDirector::AnimationClipState> out;
     auto compose = [&](PlayableDirector::AnimationClipState& c, const Vector3& clip_pos, const Vector3& clip_euler) {
         c.root_offset = anim::timeline_root_offset(offsets, clip_pos, clip_euler, c.offset_pos, c.offset_rot);
@@ -192,6 +195,7 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
         read_field_val(track_obj, "m_InfiniteClip", &infinite);
         auto* clip = fast_object_cast<AnimationClip>(object_from_ptr(managed::cached_ptr(infinite)));
         if (clip && !animation_clip_empty(clip)) {
+            can_compile = true;
             const double len = timeline_animation_clip_length(clip);
             if (len > max_end) max_end = len;
             // Unity's InfiniteRuntimeClip: the recorded clip plays at timeline time over the whole timeline,
@@ -216,6 +220,7 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
     } else {
         // inClipMode: AnimationTrack.GetSequenceTime() delegates to TrackAsset.GetSequenceTime(), which also
         // includes TrackAsset.m_Curves (via TimeUtility.GetAnimationClipLength).
+        can_compile = true;
         const double curves_end = track_curves_length(track_obj);
         if (curves_end > max_end) max_end = curves_end;
     }
@@ -243,7 +248,11 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
                 break;
             }
     const anim::TrackOffsetSource offsets = read_offset_source(track_obj, animator);
-    if (!parent_muted) st.layers.push_back(parse_animation_layer(track_obj, max_end, offsets));
+    if (!parent_muted) {
+        bool parent_compiles = false;
+        auto layer = parse_animation_layer(track_obj, max_end, offsets, parent_compiles);
+        if (parent_compiles) st.layers.push_back(std::move(layer));
+    }
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
     size_t child_count = 0;
@@ -254,7 +263,9 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
         uint8_t muted = 0;
         read_field_val(child, "m_Muted", &muted);
         if (muted || !track_is(child, "AnimationTrack")) continue;
-        st.layers.push_back(parse_animation_layer(child, max_end, offsets));  // the parent's mode and transform
+        bool child_compiles = false;
+        auto layer = parse_animation_layer(child, max_end, offsets, child_compiles);  // the parent's mode and transform
+        if (child_compiles) st.layers.push_back(std::move(layer));
     }
     if (animator && !animator->destroying && !st.layers.empty()) {
         st.animator_id = animator->instance_id;

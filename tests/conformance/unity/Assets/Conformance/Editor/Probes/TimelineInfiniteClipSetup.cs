@@ -215,6 +215,53 @@ namespace RadicalConformance
 
             p.mutedParentDirector = MakeDirector(p.mutedParentRoot, tMutedParent, true);
             p.mutedParentDirector.SetGenericBinding(trMutedParent, mutedParentActor);
+
+            // 7. muted-parent-empty-override: muted parent AnimationTrack with empty unmuted override children
+            // on an Animator driven by an AnimatorController, plus a 1.0s ActivationTrack(LeaveAsIs).
+            p.emptyOverrideRoot = Child(p.transform, "MutedParentEmptyOverride");
+            p.emptyOverrideRoot.SetActive(false);
+            p.emptyOverrideTarget = Child(p.emptyOverrideRoot.transform, "Target");
+            p.emptyOverrideTarget.SetActive(false);
+
+            var ctrl = NewController("InfEmptyOverride.controller");
+            var ctrlClip = new AnimationClip { name = "InfCtrlMove", frameRate = 60f };
+            ctrlClip.SetCurve("Body", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 4f));
+            AssetDatabase.AddObjectToAsset(ctrlClip, ctrl);
+            var sm = ctrl.layers[0].stateMachine;
+            sm.defaultState = sm.AddState("Move");
+            sm.defaultState.motion = ctrlClip;
+
+            Animator emptyOverrideActor = Actor(p.emptyOverrideRoot.transform, "Actor", ctrl, out p.emptyOverrideBody);
+            p.emptyOverrideBody.localPosition = new Vector3(-1f, 0f, 0f);
+
+            var emptyOverrideClip = new AnimationClip { name = "InfEmptyOverrideClip", frameRate = 60f };
+            Save(emptyOverrideClip, "InfEmptyOverrideClip.anim");
+            var emptyOverrideSettings = AnimationUtility.GetAnimationClipSettings(emptyOverrideClip);
+            emptyOverrideSettings.startTime = 0f;
+            emptyOverrideSettings.stopTime = 1.5f;
+            AnimationUtility.SetAnimationClipSettings(emptyOverrideClip, emptyOverrideSettings);
+            EditorUtility.SetDirty(emptyOverrideClip);
+
+            var tEmptyOverride = ScriptableObject.CreateInstance<TimelineAsset>();
+            tEmptyOverride.name = "InfMutedParentEmptyOverride";
+            tEmptyOverride.durationMode = TimelineAsset.DurationMode.BasedOnClips;
+            Save(tEmptyOverride, "InfMutedParentEmptyOverride.playable");
+
+            ActivationTrack trEmptyOverrideAct = AddActTrack(tEmptyOverride, "Act", 0.0, 1.0);
+            AnimationTrack trEmptyOverrideParent = tEmptyOverride.CreateTrack<AnimationTrack>(null, "ParentAnim");
+            trEmptyOverrideParent.muted = true;
+            SetInfiniteClip(trEmptyOverrideParent, clipParent2s, 0.0);
+            AnimationTrack trEmptyOverrideNone = tEmptyOverride.CreateTrack<AnimationTrack>(trEmptyOverrideParent, "EmptyNone");
+            AnimationTrack trEmptyOverrideBlank = tEmptyOverride.CreateTrack<AnimationTrack>(trEmptyOverrideParent, "EmptyBlank");
+            SetInfiniteClip(trEmptyOverrideBlank, emptyOverrideClip, 0.0);
+            EditorUtility.SetDirty(trEmptyOverrideNone);
+            EditorUtility.SetDirty(trEmptyOverrideBlank);
+            EditorUtility.SetDirty(trEmptyOverrideParent);
+            EditorUtility.SetDirty(tEmptyOverride);
+
+            p.emptyOverrideDirector = MakeDirector(p.emptyOverrideRoot, tEmptyOverride, true);
+            p.emptyOverrideDirector.SetGenericBinding(trEmptyOverrideAct, p.emptyOverrideTarget);
+            p.emptyOverrideDirector.SetGenericBinding(trEmptyOverrideParent, emptyOverrideActor);
         }
     }
 }
