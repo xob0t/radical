@@ -295,6 +295,32 @@ void test_voice_limits() {
     for (auto& x : s) playing += rig.mixer.is_playing(x);
     check(playing == 6, "past 6 virtual voices the lowest stop: %d of 8 still playing", playing);
     check(rig.mixer.is_playing(s[0]) && rig.mixer.is_playing(s[1]), "priority 0 voices kept");
+
+    // Live priority updates via update_params() immediately re-rank real vs virtual voices.
+    Rig live(48000, 1, 4);
+    auto dc = ClipAudio::from_pcm16("dc", std::vector<int16_t>(48000, 16384), 1, 48000);
+    Source quiet_hi, loud_mid;
+    quiet_hi.clip = loud_mid.clip = dc;
+    quiet_hi.loop = loud_mid.loop = true;
+    quiet_hi.volume = 0.2f;   // 0.10
+    loud_mid.volume = 0.8f;   // 0.40
+    quiet_hi.priority = 16;
+    loud_mid.priority = 128;
+    live.mixer.play(quiet_hi);
+    live.mixer.play(loud_mid);
+    live.run(2048);
+    check(std::fabs(live.l(live.out.size() / 2 - 1) - 0.10f) < 0.002f,
+          "live priority: quiet priority 16 stays real over loud 128");
+    quiet_hi.priority = 224;
+    live.mixer.update_params(quiet_hi);
+    live.run(2048);
+    check(std::fabs(live.l(live.out.size() / 2 - 1) - 0.40f) < 0.002f,
+          "live priority: demoting to 224 promotes loud 128 to real");
+    quiet_hi.priority = 16;
+    live.mixer.update_params(quiet_hi);
+    live.run(2048);
+    check(std::fabs(live.l(live.out.size() / 2 - 1) - 0.10f) < 0.002f,
+          "live priority: promoting back to 16 restores quiet voice");
 }
 
 void test_realtime_in_memory_stream() {
