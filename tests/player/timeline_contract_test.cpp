@@ -1481,6 +1481,68 @@ int main() {
         }
     }
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // TimeUtility.GetAnimationClipLength parity (infinite clip duration precision, empty clips, tie-to-even rounding).
+    {
+        expect(player::timeline_animation_clip_length(nullptr) == 0.0, "clip length: null clip -> 0");
+
+        auto* empty_no_data = new AnimationClip();
+        empty_no_data->length = 1.0f;
+        empty_no_data->sample_rate = 60.0f;
+        expect(player::timeline_animation_clip_length(empty_no_data) == 0.0,
+               "clip length: empty clip (no ClipData, length 1.0) -> 0");
+
+        auto* empty_with_data = new AnimationClip();
+        empty_with_data->length = 1.0f;
+        empty_with_data->sample_rate = 60.0f;
+        empty_with_data->data = std::make_shared<anim::ClipData>();
+        expect(player::timeline_animation_clip_length(empty_with_data) == 0.0,
+               "clip length: empty clip (empty bindings and events, length 1.0) -> 0");
+
+        // Non-empty clips at 60 fps and 24 fps where float32 length rounds up past double(N) / fps.
+        auto make_non_empty = [](float len, float fps) {
+            auto* c = new AnimationClip();
+            c->length = len;
+            c->sample_rate = fps;
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Event ev;
+            ev.time = 0.0f;
+            ev.function = "Tick";
+            d->events.push_back(ev);
+            c->data = std::move(d);
+            return c;
+        };
+
+        AnimationClip* c55 = make_non_empty(55.0f / 60.0f, 60.0f);
+        expect(player::timeline_animation_clip_length(c55) == 55.0 / 60.0,
+               "clip length: 55/60 @ 60fps snaps to exact double(55)/60");
+        expect(player::timeline_asset_duration(0, 0.0, player::timeline_animation_clip_length(c55)) < 55.0 / 60.0,
+               "clip length: BasedOnClips duration stays 1 tick before 55/60 activation clip end");
+
+        AnimationClip* c2186 = make_non_empty(2186.0f / 60.0f, 60.0f);
+        expect(player::timeline_animation_clip_length(c2186) == 2186.0 / 60.0,
+               "clip length: 2186/60 @ 60fps snaps to exact double(2186)/60");
+        expect(player::timeline_asset_duration(0, 0.0, player::timeline_animation_clip_length(c2186)) < 2186.0 / 60.0,
+               "clip length: BasedOnClips duration stays 1 tick before 2186/60 activation clip end");
+
+        AnimationClip* c29 = make_non_empty(29.0f / 24.0f, 24.0f);
+        expect(player::timeline_animation_clip_length(c29) == 29.0 / 24.0,
+               "clip length: 29/24 @ 24fps snaps to exact double(29)/24");
+
+        // IEEE round-to-nearest-even midpoints (matching C# Mathf.Round(float)).
+        AnimationClip* tie_even_down = make_non_empty(2.5f / 10.0f, 10.0f);
+        expect(player::timeline_animation_clip_length(tie_even_down) == 2.0 / 10.0,
+               "clip length: 2.5 frames ties to even (2)");
+        AnimationClip* tie_even_up = make_non_empty(3.5f / 10.0f, 10.0f);
+        expect(player::timeline_animation_clip_length(tie_even_up) == 4.0 / 10.0,
+               "clip length: 3.5 frames ties to even (4)");
+
+        // Non-positive sample_rate falls back to double(clip->length).
+        AnimationClip* zero_fps = make_non_empty(0.75f, 0.0f);
+        expect(player::timeline_animation_clip_length(zero_fps) == 0.75,
+               "clip length: frameRate <= 0 falls back to double(length)");
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;

@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-infinite-clip",
+  "case": "muted-parent-override",
+  "fps": 50,
+  "ulps": 8
+}
