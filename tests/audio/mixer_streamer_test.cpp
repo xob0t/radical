@@ -513,6 +513,73 @@ void first_play_review_tests() {
         check(exact && rig.mixer.position(s) > 7000,
               "a clip declared with 0 channels and no length plays by its bank (2 ch), from frame 7000 exactly");
     }
+    {
+        // 9b. Explicit seek while waiting on a deferred long (>= 2 s) clip (CompressedInMemory, DecompressOnLoad,
+        //     Streaming): starts at the exact sought frame rather than skipping pre-seek elapsed time or discarding
+        //     a near-end seek.
+        BankSpec long_spec;
+        long_spec.samples = 88200;  // 2.0 s @ 44100 Hz (at the >= 2 s long-clip catch-up threshold)
+        std::vector<int16_t> long_pcm;
+        const std::vector<uint8_t> long_bank = make_bank(long_spec, &long_pcm);
+        auto long_l = [&](int64_t f) { return float(long_pcm[size_t(2 * f)]) / 32768.0f; };
+        struct SeekCase {
+            LoadType load_type;
+            const char* label;
+            int64_t seek_frame;
+            int64_t check_frames;
+        };
+        const SeekCase cases[] = {
+            {LoadType::CompressedInMemory, "CompressedInMemory", 7000, 4096},
+            {LoadType::CompressedInMemory, "CompressedInMemory", 86000, 2200},
+            {LoadType::DecompressOnLoad, "DecompressOnLoad", 7000, 4096},
+            {LoadType::DecompressOnLoad, "DecompressOnLoad", 86000, 2200},
+            {LoadType::Streaming, "Streaming", 7000, 4096},
+            {LoadType::Streaming, "Streaming", 86000, 2200},
+        };
+        for (const SeekCase& sc : cases) {
+            auto gated = std::make_shared<GatedBytes>(long_bank);
+            auto clip = ClipAudio::deferred(
+                std::string("seek_wait_2s_") + sc.label + "_" + std::to_string(sc.seek_frame), sc.load_type, 2, 44100,
+                long_spec.samples, [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(44100);
+            Source s;
+            s.clip = clip;
+            rig.mixer.play(s);
+            rig.run(3072, 2);  // 3 blocked blocks before explicit seek
+            rig.mixer.set_position(s, sc.seek_frame);
+            rig.run(2048, 2);  // 2 more blocked blocks after explicit seek (still gated)
+            check(rig.mixer.is_playing(s) && rig.mixer.position(s) == sc.seek_frame && rig.first_sound() < 0,
+                  "seek while waiting (%s, frame %lld): still alive at sought position before open", sc.label,
+                  (long long)sc.seek_frame);
+            gated->open_all = true;
+            const bool opened = wait_for([&] {
+                return clip->ready() && s.stream && s.stream->opened() &&
+                       (s.stream->available() >= size_t(std::min<int64_t>(sc.check_frames, 4096)) ||
+                        s.stream->producer_done());
+            });
+            check(opened, "seek while waiting (%s, frame %lld): stream opened after gate release", sc.label,
+                  (long long)sc.seek_frame);
+            bool blocks_ready = true;
+            for (int b = 0; b < 6; b++) {
+                if (s.stream->streamer_filled()) {
+                    blocks_ready &= wait_for([&] {
+                        return s.stream->available() >= 1024 || s.stream->producer_done();
+                    });
+                }
+                rig.run(1024);
+            }
+            const int64_t s0 = rig.first_sound();
+            bool exact = opened && blocks_ready && s0 == 5120 && s.stream->first_frame() == sc.seek_frame;
+            for (int64_t f = 0; exact && f < sc.check_frames; f++)
+                exact = rig.out[size_t(2 * (s0 + f))] == long_l(sc.seek_frame + f);
+            check(exact,
+                  "seek while waiting (%s, 2 s clip -> frame %lld): starts at exact sought frame without catch-up "
+                  "skip or discard (s0=%lld first=%lld)",
+                  sc.label, (long long)sc.seek_frame, (long long)s0, (long long)s.stream->first_frame());
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+        }
+    }
 }
 
 // --- Priming (preloadAudioData; mixer.h, "Priming") and opening from memory ----------------------------------
@@ -3860,13 +3927,17 @@ void test_deferred_compressed_in_memory_catchup() {
                          r1.stream && r1.stream->opened() && r1.stream->available() >= 4096;
               }),
               "CompressedInMemory catch-up (ref): both Vorbis layers opened");
+        bool ref_ready_all = true;
         for (int b = 0; b < 32; b++) {
-            wait_for([&] {
+            ref_ready_all &= wait_for([&] {
                 return (r0.stream->available() >= size_t(kBlock) || r0.stream->producer_done()) &&
                        (r1.stream->available() >= size_t(kBlock) || r1.stream->producer_done());
             });
             rig_ref.run(kBlock);
         }
+        check(ref_ready_all && rig_ref.mixer.stats().underruns.load() == 0,
+              "CompressedInMemory catch-up (ref): all 32 blocks ready with 0 underruns (ready=%d underruns=%llu)",
+              int(ref_ready_all), (unsigned long long)rig_ref.mixer.stats().underruns.load());
 
         // Delayed test rig: layer 0 is deferred CompressedInMemory gated for 8 blocks (~186 ms),
         // while layer 1 is PlayScheduled at ~0.557 s.
@@ -3893,13 +3964,15 @@ void test_deferred_compressed_in_memory_catchup() {
         check(s0.stream->first_frame() == 8 * kBlock && s0.stream->catch_up_skipped() == 8 * kBlock,
               "CompressedInMemory catch-up (delayed): worker seeked layer 0 directly to frame 8192 (first=%lld skip=%lld)",
               (long long)s0.stream->first_frame(), (long long)s0.stream->catch_up_skipped());
+        bool delayed_ready_all = true;
         for (int b = 8; b < 32; b++) {
-            wait_for([&] {
+            delayed_ready_all &= wait_for([&] {
                 return (s0.stream->available() >= size_t(kBlock) || s0.stream->producer_done()) &&
                        (s1.stream->available() >= size_t(kBlock) || s1.stream->producer_done());
             });
             rig_test.run(kBlock);
         }
+        check(delayed_ready_all, "CompressedInMemory catch-up (delayed): all 24 post-open blocks ready before render");
 
         float worst_solo = 0.0f;
         for (int64_t i = 8 * kBlock; i < kLayer1Start; i++) {

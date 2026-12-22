@@ -581,6 +581,7 @@ struct Mixer::Voice {
     double catch_up_frac = 0; // sub-sample fractional phase from late-open cursor catch-up
     bool scheduled = false;   // PlayScheduled / PlayDelayed explicit DSP anchor
     bool waited_for_open = false;  // observed !st.opened() on at least one DSP block
+    bool suppress_catch_up = false;  // explicit SetStream seek before start: play from sought frame without catch-up
     bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false, resync_pending = false;
     uint8_t resync_retries = 0;  // bounds fresh catch-up reseeks per promotion on persistently slow storage
     static constexpr uint8_t kMaxResyncRetries = 1;
@@ -2197,14 +2198,21 @@ void Mixer::apply(Command& c) {
             break;
         }
         case Command::SetStream: {
+            const double now_f = double(clock_.load(std::memory_order_relaxed));
             bool matched = false;
             for (size_t i = 0; i < voice_count_; i++) {
                 Voice* v = voices_[i];
                 if (v->src == c.src && !v->oneshot && v->serial == c.serial && !v->done) {
                     // The voice waits for the new stream with its cursor still, and goes on from c.frame
-                    // (mix_block), whether it had started or not.
+                    // (mix_block), whether it had started or not. An explicit seek establishes a new
+                    // playback position rather than catching up pre-seek elapsed time.
                     v->reset_stream(c.stream, c.frame);
                     v->seek = c.seek;
+                    if (!v->started) {
+                        v->due = std::max(v->start_at, now_f);
+                        v->paused_at = v->paused ? now_f : -1.0;
+                        v->suppress_catch_up = true;
+                    }
                     matched = true;
                 }
             }
@@ -2568,8 +2576,8 @@ void Mixer::mix_block(float* out) {
                     ? effective_catch_up_due(v->due, v->scheduled, double(eff_pitch), v->clip_rate, config_.rate)
                     : v->due;
             const bool unscheduled_late = is_long_clip && v->waited_for_open && (double(now) - eff_due) > double(n);
-            const bool catch_up_eligible =
-                !config_.frame_driven && !v->started && (v->scheduled || unscheduled_late || worker_skipped > 0);
+            const bool catch_up_eligible = !config_.frame_driven && !v->started && !v->suppress_catch_up &&
+                                           (v->scheduled || unscheduled_late || worker_skipped > 0);
             if (catch_up_eligible) {
                 if (v->clip_rate > 0 && config_.rate > 0) {
                     const double ratio = double(eff_pitch) * double(v->clip_rate) / double(config_.rate);

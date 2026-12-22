@@ -191,7 +191,10 @@ public:
     bool mixer_decodable_snapshot() const { return mixer_decodable_; }
     void configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused,
                             std::shared_ptr<SourceShared> src = nullptr);
-    void update_catch_up_due(double due_frame) { catch_up_due_.store(due_frame, std::memory_order_release); }
+    void update_catch_up_due(double due_frame) {
+        if (catch_up_due_.load(std::memory_order_relaxed) >= 0.0)
+            catch_up_due_.store(due_frame, std::memory_order_release);
+    }
     void update_catch_up_pitch(double pitch) {
         if (!std::isfinite(pitch) || pitch <= 0.0) catch_up_ever_paused_.store(true, std::memory_order_release);
         catch_up_pitch_.store(pitch, std::memory_order_release);
