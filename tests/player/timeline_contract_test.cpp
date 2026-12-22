@@ -29,6 +29,7 @@
 #include "core/object.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/sprite.h"
 
 namespace {
 
@@ -1847,6 +1848,82 @@ int main() {
             player::director_stop(pd);
             expect(released(anim_a) && released(anim_b),
                    "reentrant: Stop leaves both A and B cleanly released");
+
+            // Shared-Animator reentrant detach: Track A (m_IsActive=0 on Trigger) and Track B (Art.x=0.5)
+            // share the SAME Animator; detaching Track B and scripting Art.x=9 inside Track A's callback
+            // must stop the in-flight write loop from overwriting Art back to 0.5.
+            AnimationClip* art_half = make_const_pos_clip("SharedReentrantArt", "Art", 0.5f, 1.0f);
+            GameObject* owner_s = make_go("SharedReentrantOwner");
+            Animator* shared_a = actor("SharedReentrantA");
+            GameObject* trig_s = make_go("Trigger", true);
+            trig_s->add_component(new Animator());
+            trig_s->transform()->set_parent(shared_a->game_object->transform(), false);
+            GameObject* art_s = make_go("Art");
+            art_s->transform()->set_parent(shared_a->game_object->transform(), false);
+            art_s->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+
+            auto* key_sa = new Object(ClassID::MonoBehaviour);
+            auto* key_sb = new Object(ClassID::MonoBehaviour);
+            auto* pd_s = new PlayableDirector();
+            owner_s->add_component(pd_s);
+            pd_s->tracks_parsed = true;
+            pd_s->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd_s->wrap_mode = 0;
+            pd_s->update_mode = 3;
+            pd_s->scene_bindings = {
+                {key_sa->instance_id, shared_a->instance_id},
+                {key_sb->instance_id, shared_a->instance_id},
+            };
+            PlayableDirector::AnimationTrackState tr_sa;
+            tr_sa.track_id = key_sa->instance_id;
+            tr_sa.animator_id = shared_a->instance_id;
+            PlayableDirector::AnimationClipState csa{};
+            csa.start = 0.0;
+            csa.end = 1.0;
+            csa.clip_id = deact_clip->instance_id;
+            tr_sa.layers.push_back({csa});
+            pd_s->animation_tracks.push_back(tr_sa);
+
+            PlayableDirector::AnimationTrackState tr_sb;
+            tr_sb.track_id = key_sb->instance_id;
+            tr_sb.animator_id = shared_a->instance_id;
+            PlayableDirector::AnimationClipState csb{};
+            csb.start = 0.0;
+            csb.end = 1.0;
+            csb.clip_id = art_half->instance_id;
+            tr_sb.layers.push_back({csb});
+            pd_s->animation_tracks.push_back(tr_sb);
+
+            struct SharedReentrantCtx {
+                GameObject* target = nullptr;
+                GameObject* art = nullptr;
+                PlayableDirector* pd = nullptr;
+                Object* key_b = nullptr;
+                bool fired = false;
+            };
+            static SharedReentrantCtx s_shared_reentrant;
+            s_shared_reentrant = {trig_s, art_s, pd_s, key_sb, false};
+            add_game_object_activity_hook([](GameObject* go) {
+                if (s_shared_reentrant.target && go == s_shared_reentrant.target && !go->active_self() &&
+                    !s_shared_reentrant.fired) {
+                    s_shared_reentrant.fired = true;
+                    player::director_set_generic_binding(s_shared_reentrant.pd, s_shared_reentrant.key_b, nullptr);
+                    s_shared_reentrant.art->transform()->set_local_position({9.0f, 0.0f, 0.0f});
+                }
+            });
+
+            player::director_play(pd_s);
+            player::director_set_time(pd_s, 0.5);
+            player::director_evaluate(pd_s);
+            s_shared_reentrant.target = nullptr;
+            expect(s_shared_reentrant.fired && near(art_s->transform()->local_position.x, 9.0),
+                   "reentrant-shared: detaching Track B on shared Animator skips in-flight Art write (stays 9)");
+
+            player::director_advance(pd_s, 0.1);
+            animate();
+            expect(near(art_s->transform()->local_position.x, 9.0),
+                   "reentrant-shared: Art stays 9 on subsequent frames after DeferredPruneGuard compaction");
+            player::director_stop(pd_s);
         }
 
         // 11d. Deferred ClearGenericBinding must be flushed when the director's GameObject is deactivated,
@@ -2030,13 +2107,16 @@ int main() {
             animate();
             expect(near(x_of(a), 11.0), "same-anim-ctrl: without controller, Auto applies +10 track offset (11.0)");
 
-            // Assign controller on the SAME Animator and call RebindPlayableGraphOutputs().
+            // Assign controller on the SAME Animator and call RebindPlayableGraphOutputs():
+            // position-only Auto track must disable +10 offset AND retire the synthetic root rotation slot
+            // so scripted rotation (z=1) is no longer overwritten back to identity.
             a->controller = idle_controller();
             player::director_rebind_outputs(pd);
+            a->game_object->transform()->set_local_rotation({0.0f, 0.0f, 1.0f, 0.0f});
             player::director_advance(pd, 0.5);  // t = 1.5
             animate();
-            expect(near(x_of(a), 1.5),
-                   "same-anim-ctrl: adding controller + RebindPlayableGraphOutputs disables Auto offset (1.5)");
+            expect(near(x_of(a), 1.5) && near(a->game_object->transform()->local_rotation.z, 1.0),
+                   "same-anim-ctrl: adding controller + RebindPlayableGraphOutputs disables Auto offset (1.5) and retires synthetic root rotation slot (z=1)");
 
             // Remove controller on the SAME Animator and call RebindPlayableGraphOutputs().
             a->controller = nullptr;
@@ -2045,6 +2125,137 @@ int main() {
             animate();
             expect(near(x_of(a), 12.0),
                    "same-anim-ctrl: removing controller + RebindPlayableGraphOutputs restores Auto offset (12.0)");
+            player::director_stop(pd);
+        }
+
+        // 11g. Unsampled surviving clips must match by canonical resolved component slot identity, not
+        //      (GameObject, attribute, custom_type): detaching a SpriteRenderer.m_Enabled track while an
+        //      unsampled future clip targets Animator.m_Enabled on the same GameObject must retire SpriteRenderer.
+        {
+            auto make_enabled_clip = [](const char* name, int32_t type_id) {
+                auto data = std::make_shared<anim::ClipData>();
+                anim::Binding b;
+                b.path = anim::crc32(std::string("Target"));
+                b.attribute = anim::crc32(std::string("m_Enabled"));
+                b.type_id = type_id;
+                b.curves = 1;
+                b.first_curve = 0;
+                data->bindings.push_back(b);
+                add_curve(*data, {{0.0f, 0.0f}, {1.0f, 0.0f}});
+                data->start = 0.0f;
+                data->stop = 1.0f;
+                auto* clip = new AnimationClip();
+                clip->name = name;
+                clip->length = 1.0f;
+                clip->data = std::move(data);
+                return clip;
+            };
+            AnimationClip* sr_clip = make_enabled_clip("SrDisable", int32_t(ClassID::SpriteRenderer));
+            AnimationClip* anim_clip = make_enabled_clip("AnimDisable", int32_t(ClassID::Animator));
+
+            GameObject* owner = make_go("CompDisambigOwner");
+            Animator* a = actor("CompDisambigActor");
+            GameObject* target = make_go("Target");
+            target->transform()->set_parent(a->game_object->transform(), false);
+            auto* sr = new render::SpriteRenderer();
+            sr->enabled = true;
+            target->add_component(sr);
+            auto* child_anim = new Animator();
+            child_anim->enabled = true;
+            target->add_component(child_anim);
+
+            auto* key_sr = new Object(ClassID::MonoBehaviour);
+            auto* key_an = new Object(ClassID::MonoBehaviour);
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd->wrap_mode = 0;
+            pd->update_mode = 3;
+            pd->scene_bindings = {
+                {key_sr->instance_id, a->instance_id},
+                {key_an->instance_id, a->instance_id},
+            };
+            PlayableDirector::AnimationTrackState tr_sr;
+            tr_sr.track_id = key_sr->instance_id;
+            tr_sr.animator_id = a->instance_id;
+            PlayableDirector::AnimationClipState csr{};
+            csr.start = 0.0;
+            csr.end = 1.0;
+            csr.clip_id = sr_clip->instance_id;
+            tr_sr.layers.push_back({csr});
+            pd->animation_tracks.push_back(tr_sr);
+
+            PlayableDirector::AnimationTrackState tr_an;
+            tr_an.track_id = key_an->instance_id;
+            tr_an.animator_id = a->instance_id;
+            PlayableDirector::AnimationClipState can{};
+            can.start = 0.5;
+            can.end = 1.0;
+            can.clip_id = anim_clip->instance_id;
+            tr_an.layers.push_back({can});
+            pd->animation_tracks.push_back(tr_an);
+
+            // Evaluate at t=0: Track SR binds SpriteRenderer.enabled=false; Track AN clip at [0.5, 1.0] is unsampled.
+            player::director_play(pd);
+            animate();
+            expect(!sr->enabled && child_anim->enabled,
+                   "comp-disambig: Track SR disables SpriteRenderer at t=0 while future Track AN clip is unsampled");
+
+            // Detach Track SR and re-enable SpriteRenderer: unsampled Track AN (Animator.m_Enabled) must NOT retain SR!
+            player::director_set_generic_binding(pd, key_sr, nullptr);
+            sr->enabled = true;
+            player::director_advance(pd, 0.1);
+            animate();
+            expect(sr->enabled,
+                   "comp-disambig: detaching SpriteRenderer track retires its slot despite unsampled Animator.m_Enabled clip");
+            player::director_stop(pd);
+        }
+
+        // 11h. Pending samples survive detachment only for surviving tracks (not by clip_id alone):
+        //      two tracks reuse the same AnimationClip with different start times; detaching Track 2
+        //      between director_advance() and anim::update() must remove Track 2's pending sample.
+        {
+            GameObject* owner = make_go("SharedClipOwner");
+            Animator* a = actor("SharedClipActor");
+            auto* key1 = new Object(ClassID::MonoBehaviour);
+            auto* key2 = new Object(ClassID::MonoBehaviour);
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 2.5);
+            pd->wrap_mode = 0;
+            pd->update_mode = 3;
+            pd->scene_bindings = {
+                {key1->instance_id, a->instance_id},
+                {key2->instance_id, a->instance_id},
+            };
+            PlayableDirector::AnimationTrackState tr1;
+            tr1.track_id = key1->instance_id;
+            tr1.animator_id = a->instance_id;
+            PlayableDirector::AnimationClipState c1{};
+            c1.start = 0.0;
+            c1.end = 2.0;
+            c1.clip_id = walk->instance_id;
+            tr1.layers.push_back({c1});
+            pd->animation_tracks.push_back(tr1);
+
+            PlayableDirector::AnimationTrackState tr2;
+            tr2.track_id = key2->instance_id;
+            tr2.animator_id = a->instance_id;
+            PlayableDirector::AnimationClipState c2{};
+            c2.start = 0.25;
+            c2.end = 2.25;
+            c2.clip_id = walk->instance_id;
+            tr2.layers.push_back({c2});
+            pd->animation_tracks.push_back(tr2);
+
+            player::director_play(pd);
+            player::director_advance(pd, 0.5);  // queues pending layers: Track 1 at t=0.5, Track 2 at t=0.25
+            player::director_set_generic_binding(pd, key2, nullptr);  // detach Track 2 before animate()
+            animate();
+            expect(near(x_of(a), 0.5),
+                   "shared-clip-pending: detaching Track 2 before animate() drops its pending sample (x=0.5, not 0.25)");
             player::director_stop(pd);
         }
     }

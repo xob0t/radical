@@ -347,6 +347,7 @@ std::vector<std::vector<anim::TimelineSample>> collect_animator_layers(const Pla
                 smp.remove_start = c.remove_start;
                 smp.offset_pos = c.offset_pos;
                 smp.offset_rot = c.offset_rot;
+                smp.track_id = tr.track_id;
                 samples.push_back(smp);
             }
             out.push_back(std::move(samples));
@@ -424,10 +425,38 @@ void release_animation_tracks(PlayableDirector* pd) {
     }
 }
 
+anim::TimelinePruneSpec build_prune_spec(const PlayableDirector* pd, int32_t animator_id) {
+    anim::TimelinePruneSpec spec;
+    for (const auto& tr : pd->animation_tracks) {
+        if (tr.animator_id != animator_id) continue;
+        if (tr.track_id) spec.surviving_track_ids.push_back(tr.track_id);
+        for (const auto& layer : tr.layers) {
+            for (const auto& c : layer) {
+                if (!c.clip_id) continue;
+                bool merged = false;
+                for (auto& sc : spec.surviving_clips) {
+                    if (sc.clip_id == c.clip_id) {
+                        sc.root_offset = sc.root_offset || c.root_offset;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) spec.surviving_clips.push_back({c.clip_id, c.root_offset});
+            }
+        }
+    }
+    return spec;
+}
+
 void apply_surgical_track_binding(PlayableDirector* pd, int32_t key_id, Object* value) {
     if (!pd || !pd->tracks_parsed || !key_id) return;
     const int32_t pd_id = pd->instance_id;
     std::vector<int32_t> release_candidates;
+    std::vector<int32_t> prune_candidates;
+    auto note_prune = [&](int32_t aid) {
+        if (aid && std::find(prune_candidates.begin(), prune_candidates.end(), aid) == prune_candidates.end())
+            prune_candidates.push_back(aid);
+    };
     for (auto& tr : pd->animation_tracks) {
         if (tr.track_id != key_id) continue;
         Animator* new_anim = resolve_animation_track_animator(value);
@@ -438,12 +467,18 @@ void apply_surgical_track_binding(PlayableDirector* pd, int32_t key_id, Object* 
             if (new_anim && has_ctrl != tr.parsed_has_controller) {
                 refresh_animation_track_offsets(tr, new_anim);
                 pd->binding_epoch++;
+                note_prune(new_id);
             }
             continue;
         }
         tr.animator_id = new_id;
         pd->binding_epoch++;
-        if (new_anim && has_ctrl != tr.parsed_has_controller) refresh_animation_track_offsets(tr, new_anim);
+        if (new_anim) {
+            if (has_ctrl != tr.parsed_has_controller) refresh_animation_track_offsets(tr, new_anim);
+            // If new_anim is mid-apply_layered_pose with a pending prune, refresh its spec so reattaching
+            // a track un-retires its slots before DeferredPruneGuard compacts them.
+            if (anim::timeline_director(new_anim) == pd_id) note_prune(new_id);
+        }
         if (old_id) release_candidates.push_back(old_id);
     }
     for (int32_t old_id : release_candidates) {
@@ -453,17 +488,13 @@ void apply_surgical_track_binding(PlayableDirector* pd, int32_t key_id, Object* 
             anim::release_timeline(old_anim, pd_id);
             if (live_director(pd_id) != pd) return;
         } else {
-            // Another track on this director still drives old_anim: prune only the detached track's
-            // exclusive slots so they stop being overwritten while surviving tracks retain their defaults.
-            std::vector<int32_t> surviving_clips;
-            for (const auto& tr : pd->animation_tracks) {
-                if (tr.animator_id != old_id) continue;
-                for (const auto& layer : tr.layers)
-                    for (const auto& c : layer)
-                        if (c.clip_id) surviving_clips.push_back(c.clip_id);
-            }
-            anim::prune_timeline_clips(old_anim, pd_id, surviving_clips);
+            note_prune(old_id);
         }
+    }
+    for (int32_t aid : prune_candidates) {
+        auto* a = fast_object_cast<Animator>(find_object(aid));
+        if (!a || a->destroying || !animator_still_bound_on_director(pd, aid)) continue;
+        anim::prune_timeline_clips(a, pd_id, build_prune_spec(pd, aid));
     }
     for (auto& tr : pd->activation_tracks) {
         if (tr.track_id != key_id) continue;

@@ -117,6 +117,7 @@ struct Slot {
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
     bool last_write_was_def = false;
+    bool retired = false;                 // Timeline slot retired mid-apply_layered_pose; compacted on exit
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
 };
@@ -569,7 +570,7 @@ struct TimelineRuntime {
     std::vector<std::vector<TimelineSample>> layers;
     bool pending = false;
     bool pending_prune = false;
-    std::vector<int32_t> pending_prune_clips;
+    TimelinePruneSpec pending_prune_spec;
 };
 
 // ---- shared by the Animator's translation units ----------------------------------------------------------------
@@ -606,6 +607,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                           uint32_t owner_anim_creation, Transform* root = nullptr);
 int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation);
+int32_t find_bound_slot(Component* a, const AnimatorRuntime& rt, const ClipData& clip, size_t binding_index,
+                        const Binding& b, uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
 void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);

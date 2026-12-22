@@ -35,85 +35,134 @@ void apply_timeline(Animator* a, int prebind_which) {
     apply_layered_pose(a, a->timeline, prebind_which);
 }
 
-void prune_timeline_clips_impl(Animator* a, TimelineRuntime* tl, const std::vector<int32_t>& surviving_clip_ids) {
+bool spec_has_track(const TimelinePruneSpec& spec, int32_t track_id) {
+    return track_id != 0 && std::find(spec.surviving_track_ids.begin(), spec.surviving_track_ids.end(), track_id) !=
+                                spec.surviving_track_ids.end();
+}
+
+bool spec_has_clip(const TimelinePruneSpec& spec, int32_t clip_id) {
+    if (!clip_id) return false;
+    for (const TimelineSurvivingClip& c : spec.surviving_clips)
+        if (c.clip_id == clip_id) return true;
+    return false;
+}
+
+bool spec_has_root_offset_clip(const TimelinePruneSpec& spec, int32_t clip_id) {
+    if (!clip_id) return false;
+    for (const TimelineSurvivingClip& c : spec.surviving_clips)
+        if (c.clip_id == clip_id && c.root_offset) return true;
+    return false;
+}
+
+bool clip_has_root_transform(const AnimatorRuntime& rt, int32_t clip_id) {
+    if (auto rit = rt.root_clips.find(clip_id); rit != rt.root_clips.end())
+        return rit->second.pos_bi >= 0 || rit->second.rot_bi >= 0;
+    auto* clip = fast_object_cast<AnimationClip>(find_object(clip_id));
+    if (!clip || clip->destroying || !clip->data) return false;
+    for (const Binding& b : clip->data->bindings) {
+        if (b.type_id == 4 && b.path == 0 && !b.is_pptr &&
+            (b.attribute == kTransformPosition || b.attribute == kTransformRotation || b.attribute == kTransformEuler))
+            return true;
+    }
+    return false;
+}
+
+void strip_detached_pending_samples(TimelineRuntime* tl, const TimelinePruneSpec& spec) {
     if (!tl) return;
-    auto is_surviving = [&](int32_t cid) {
-        return cid != 0 &&
-               std::find(surviving_clip_ids.begin(), surviving_clip_ids.end(), cid) != surviving_clip_ids.end();
-    };
-    // Drop any pending samples from detached tracks before the next apply_timeline() runs.
     for (auto& layer : tl->layers) {
         layer.erase(std::remove_if(layer.begin(), layer.end(),
-                                   [&](const TimelineSample& smp) { return !is_surviving(smp.clip_id); }),
+                                   [&](const TimelineSample& smp) {
+                                       if (smp.track_id != 0) return !spec_has_track(spec, smp.track_id);
+                                       return !spec_has_clip(spec, smp.clip_id);
+                                   }),
                     layer.end());
+        for (TimelineSample& smp : layer) {
+            if (smp.root_offset && !spec_has_root_offset_clip(spec, smp.clip_id)) smp.root_offset = false;
+        }
     }
+}
+
+std::vector<uint8_t> compute_keep_slots(Animator* a, const TimelineRuntime* tl, const TimelinePruneSpec& spec) {
+    const AnimatorRuntime& rt = tl->rt;
+    const size_t nslots = rt.slots.size();
+    std::vector<uint8_t> keep_slot(nslots, 0);
+    if (!rt.bound || nslots == 0) return keep_slot;
+    bool keep_synthetic_root = false;
+    for (const TimelineSurvivingClip& sc : spec.surviving_clips) {
+        const int32_t cid = sc.clip_id;
+        if (!cid) continue;
+        if (auto cs = rt.clip_slots.find(cid); cs != rt.clip_slots.end()) {
+            for (int32_t si : cs->second)
+                if (si >= 0 && size_t(si) < nslots) keep_slot[size_t(si)] = 1;
+        } else if (a && !a->destroying) {
+            // Surviving clip hasn't been sampled yet: resolve its bindings with the exact canonical
+            // slot identity used by bind_one(), without creating new slots or conflating components.
+            auto* clip = fast_object_cast<AnimationClip>(find_object(cid));
+            if (clip && !clip->destroying && clip->data) {
+                const ClipData& d = *clip->data;
+                for (size_t bi = 0; bi < d.bindings.size(); bi++) {
+                    const int32_t si = find_bound_slot(a, rt, d, bi, d.bindings[bi], 0);
+                    if (si >= 0 && size_t(si) < nslots) keep_slot[size_t(si)] = 1;
+                }
+            }
+        }
+        if (sc.root_offset && clip_has_root_transform(rt, cid)) keep_synthetic_root = true;
+    }
+    if (keep_synthetic_root) {
+        if (rt.root_pos_slot >= 0 && size_t(rt.root_pos_slot) < nslots) keep_slot[size_t(rt.root_pos_slot)] = 1;
+        if (rt.root_rot_slot >= 0 && size_t(rt.root_rot_slot) < nslots) keep_slot[size_t(rt.root_rot_slot)] = 1;
+    }
+    return keep_slot;
+}
+
+void refresh_controller_defaults_for_retired_slots(Animator* a, const AnimatorRuntime& tl_rt,
+                                                   const std::vector<uint8_t>& keep_slot) {
+    if (!a || a->destroying || !a->runtime || !a->runtime->bound) return;
+    AnimatorRuntime& crt = *a->runtime;
+    const size_t nslots = tl_rt.slots.size();
+    for (size_t si = 0; si < nslots; si++) {
+        if (keep_slot[si]) continue;
+        const Slot& ts = tl_rt.slots[si];
+        for (size_t ci = 0; ci < crt.slots.size(); ci++) {
+            Slot& cs = crt.slots[ci];
+            if (!slot_matches_timeline_write(cs, ts)) continue;
+            if (!a->keep_state_on_disable) {
+                if (cs.kind == Kind::AnimatorFloat) {
+                    cs.def[0] = crt.data->parameters[cs.index].default_float;
+                } else if (Object* o = slot_target(cs)) {
+                    read_slot(cs, o, cs.def, &cs.def_obj);
+                }
+            }
+            cs.wrote_is_def = false;
+            cs.wrote_valid = false;
+            cs.last_write_was_def = false;
+            if (ci < crt.slot_blends.size()) {
+                crt.slot_blends[ci].has_wrote = false;
+                crt.slot_blends[ci].hold_valid = false;
+            }
+            crt.written_valid = false;
+        }
+    }
+}
+
+void prune_timeline_clips_impl(Animator* a, TimelineRuntime* tl, const TimelinePruneSpec& spec) {
+    if (!tl) return;
+    strip_detached_pending_samples(tl, spec);
     AnimatorRuntime& rt = tl->rt;
     if (!rt.bound || rt.slots.empty()) {
         for (auto it = rt.clip_slots.begin(); it != rt.clip_slots.end();) {
-            if (!is_surviving(it->first)) it = rt.clip_slots.erase(it);
+            if (!spec_has_clip(spec, it->first)) it = rt.clip_slots.erase(it);
             else ++it;
         }
         for (auto it = rt.root_clips.begin(); it != rt.root_clips.end();) {
-            if (!is_surviving(it->first)) it = rt.root_clips.erase(it);
+            if (!spec_has_root_offset_clip(spec, it->first)) it = rt.root_clips.erase(it);
             else ++it;
         }
         return;
     }
 
     const size_t nslots = rt.slots.size();
-    std::vector<uint8_t> keep_slot(nslots, 0);
-    Transform* root = (a && a->game_object) ? a->game_object->transform() : nullptr;
-    for (int32_t cid : surviving_clip_ids) {
-        if (!cid) continue;
-        if (auto cs = rt.clip_slots.find(cid); cs != rt.clip_slots.end()) {
-            for (int32_t si : cs->second)
-                if (si >= 0 && size_t(si) < nslots) keep_slot[size_t(si)] = 1;
-        } else if (root) {
-            // Surviving clip hasn't been sampled yet: keep any already-bound slot that matches one of its
-            // bindings so we preserve that slot's original pre-Timeline rest default without binding new slots.
-            auto* clip = fast_object_cast<AnimationClip>(find_object(cid));
-            if (clip && !clip->destroying && clip->data) {
-                for (const Binding& b : clip->data->bindings) {
-                    Transform* t = nullptr;
-                    if (b.path == 0) {
-                        t = root;
-                    } else if (auto pit = rt.paths.find(b.path); pit != rt.paths.end()) {
-                        t = fast_object_cast<Transform>(find_object(pit->second));
-                    }
-                    if (!t || !t->game_object) continue;
-                    GameObject* go = t->game_object;
-                    for (size_t si = 0; si < nslots; si++) {
-                        if (keep_slot[si]) continue;
-                        const Slot& s = rt.slots[si];
-                        if (b.type_id == 1) {
-                            if (s.kind == Kind::Active && s.target == go->instance_id) keep_slot[si] = 1;
-                        } else if (b.type_id == 4 && b.custom_type != kCustomRectTransform &&
-                                   b.attribute >= kTransformPosition && b.attribute <= kTransformEuler) {
-                            const Kind want = b.attribute == kTransformPosition ? Kind::Position
-                                              : b.attribute == kTransformScale  ? Kind::Scale
-                                                                                : Kind::Rotation;
-                            if (s.target == t->instance_id && s.kind == want) keep_slot[si] = 1;
-                        } else if (Object* so = slot_target(s)) {
-                            if (auto* comp = fast_object_cast<Component>(so); comp && comp->game_object == go) {
-                                if (b.is_pptr && b.custom_type == kCustomSpriteRenderer) {
-                                    if (s.kind == Kind::Sprite) keep_slot[si] = 1;
-                                } else if (s.key_attr == b.attribute && s.key_custom_type == b.custom_type) {
-                                    keep_slot[si] = 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (auto rit = rt.root_clips.find(cid); rit != rt.root_clips.end()) {
-            if (rit->second.pos_bi >= 0 || rit->second.rot_bi >= 0) {
-                if (rt.root_pos_slot >= 0 && size_t(rt.root_pos_slot) < nslots) keep_slot[size_t(rt.root_pos_slot)] = 1;
-                if (rt.root_rot_slot >= 0 && size_t(rt.root_rot_slot) < nslots) keep_slot[size_t(rt.root_rot_slot)] = 1;
-            }
-        }
-    }
-
+    const std::vector<uint8_t> keep_slot = compute_keep_slots(a, tl, spec);
     bool any_retired = false;
     for (uint8_t k : keep_slot) {
         if (!k) {
@@ -122,40 +171,19 @@ void prune_timeline_clips_impl(Animator* a, TimelineRuntime* tl, const std::vect
         }
     }
     if (!any_retired) {
+        for (Slot& s : rt.slots) s.retired = false;
         for (auto it = rt.clip_slots.begin(); it != rt.clip_slots.end();) {
-            if (!is_surviving(it->first)) it = rt.clip_slots.erase(it);
+            if (!spec_has_clip(spec, it->first)) it = rt.clip_slots.erase(it);
             else ++it;
         }
         for (auto it = rt.root_clips.begin(); it != rt.root_clips.end();) {
-            if (!is_surviving(it->first)) it = rt.root_clips.erase(it);
+            if (!spec_has_root_offset_clip(spec, it->first)) it = rt.root_clips.erase(it);
             else ++it;
         }
         return;
     }
 
-    // Refresh matching controller defaults for retired slots (unless keepAnimatorStateOnDisable is true)
-    // and clear their write-skip flags.
-    if (a && !a->destroying && a->runtime && a->runtime->bound) {
-        AnimatorRuntime& crt = *a->runtime;
-        for (size_t si = 0; si < nslots; si++) {
-            if (keep_slot[si]) continue;
-            const Slot& ts = rt.slots[si];
-            for (Slot& cs : crt.slots) {
-                if (!slot_matches_timeline_write(cs, ts)) continue;
-                if (!a->keep_state_on_disable) {
-                    if (cs.kind == Kind::AnimatorFloat) {
-                        cs.def[0] = crt.data->parameters[cs.index].default_float;
-                    } else if (Object* o = slot_target(cs)) {
-                        read_slot(cs, o, cs.def, &cs.def_obj);
-                    }
-                }
-                cs.wrote_is_def = false;
-                cs.wrote_valid = false;
-                cs.last_write_was_def = false;
-                crt.written_valid = false;
-            }
-        }
-    }
+    refresh_controller_defaults_for_retired_slots(a, rt, keep_slot);
 
     std::vector<int32_t> remap(nslots, -1);
     std::vector<Slot> next_slots;
@@ -165,7 +193,9 @@ void prune_timeline_clips_impl(Animator* a, TimelineRuntime* tl, const std::vect
     for (size_t si = 0; si < nslots; si++) {
         if (!keep_slot[si]) continue;
         remap[si] = int32_t(next_slots.size());
-        next_slots.push_back(rt.slots[si]);
+        Slot kept = rt.slots[si];
+        kept.retired = false;
+        next_slots.push_back(kept);
         next_blends.push_back(rt.slot_blends[si]);
     }
     rt.slots = std::move(next_slots);
@@ -176,7 +206,7 @@ void prune_timeline_clips_impl(Animator* a, TimelineRuntime* tl, const std::vect
         rt.slot_keys.emplace(SlotKey{s.target, s.key_attr, uint8_t(s.kind), s.key_custom_type, 0}, int32_t(i));
     }
     for (auto it = rt.clip_slots.begin(); it != rt.clip_slots.end();) {
-        if (!is_surviving(it->first)) {
+        if (!spec_has_clip(spec, it->first)) {
             it = rt.clip_slots.erase(it);
             continue;
         }
@@ -184,7 +214,7 @@ void prune_timeline_clips_impl(Animator* a, TimelineRuntime* tl, const std::vect
         ++it;
     }
     for (auto it = rt.root_clips.begin(); it != rt.root_clips.end();) {
-        if (!is_surviving(it->first)) it = rt.root_clips.erase(it);
+        if (!spec_has_root_offset_clip(spec, it->first)) it = rt.root_clips.erase(it);
         else ++it;
     }
     if (rt.root_pos_slot >= 0) {
@@ -209,19 +239,19 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
     AnimatorRuntime& rt = tl->rt;
     const int32_t id = a->instance_id;
     // Declared before EvaluatingScope so its destructor runs AFTER rt.evaluating returns to false,
-    // flushing any prune_timeline_clips() requested reentrantly by a script callback.
+    // compacting any slots retired reentrantly by prune_timeline_clips() during callbacks.
     struct DeferredPruneGuard {
         int32_t anim_id;
         bool legacy;
         TimelineRuntime* tl;
         ~DeferredPruneGuard() {
             if (!legacy && tl->pending_prune) {
-                std::vector<int32_t> clips = std::move(tl->pending_prune_clips);
+                TimelinePruneSpec spec = std::move(tl->pending_prune_spec);
                 tl->pending_prune = false;
-                tl->pending_prune_clips.clear();
+                tl->pending_prune_spec = {};
                 auto* anim = fast_object_cast<Animator>(find_object(anim_id));
                 if (anim && !anim->destroying && anim->timeline.get() == tl)
-                    prune_timeline_clips_impl(anim, tl, clips);
+                    prune_timeline_clips_impl(anim, tl, spec);
             }
         }
     } prune_guard{id, legacy, tl};
@@ -467,7 +497,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
         written_slots.reserve(rt.slots.size());
         for (size_t si = 0; si < rt.slots.size(); si++) {
             Slot& s = rt.slots[si];
-            if (s.kind == Kind::Root) continue;
+            if (s.kind == Kind::Root || s.retired) continue;
             if (!slot_target(s)) continue;
             written_slots.push_back(&s);
         }
@@ -483,7 +513,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
     applied_scripts.clear();
     for (size_t si = 0; si < rt.slots.size(); si++) {
         Slot& s = rt.slots[si];
-        if (s.kind == Kind::Root) continue;
+        if (s.kind == Kind::Root || s.retired) continue;
         Object* o = slot_target(s);
         if (!o) continue;
         const bool animated = s.out_stamp == out_stamp;
@@ -614,15 +644,23 @@ void release_timeline(Animator* a, int32_t director_id) {
     reg.erase(std::remove(reg.begin(), reg.end(), a->instance_id), reg.end());
 }
 
-void prune_timeline_clips(Animator* a, int32_t director_id, const std::vector<int32_t>& surviving_clip_ids) {
+void prune_timeline_clips(Animator* a, int32_t director_id, const TimelinePruneSpec& spec) {
     if (!a || a->destroying || !a->timeline || a->timeline->director_id != director_id) return;
     TimelineRuntime* tl = a->timeline.get();
     if (tl->rt.evaluating) {
+        // Mark retired slots immediately (without resizing rt.slots during iteration) so the in-flight
+        // write loop skips detached properties right away; DeferredPruneGuard compacts them on exit.
+        strip_detached_pending_samples(tl, spec);
+        if (tl->rt.bound && !tl->rt.slots.empty()) {
+            const std::vector<uint8_t> keep_slot = compute_keep_slots(a, tl, spec);
+            for (size_t si = 0; si < tl->rt.slots.size(); si++) tl->rt.slots[si].retired = !keep_slot[si];
+            refresh_controller_defaults_for_retired_slots(a, tl->rt, keep_slot);
+        }
         tl->pending_prune = true;
-        tl->pending_prune_clips = surviving_clip_ids;
+        tl->pending_prune_spec = spec;
         return;
     }
-    prune_timeline_clips_impl(a, tl, surviving_clip_ids);
+    prune_timeline_clips_impl(a, tl, spec);
 }
 
 }  // namespace radical::anim
