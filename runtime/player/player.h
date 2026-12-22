@@ -359,8 +359,8 @@ GameObject* find_game_object(std::string_view path);
 void send_hierarchy_message(GameObject* root, const char* message);
 
 // Unity's OnTransformChildrenChanged: the parameterless message to every script directly on `parent` only (never
-// ancestors or children), in component order, regardless of enabled state or activeInHierarchy. Skips destroyed,
-// destroying, persistent-asset, and unloading-scene parents.
+// ancestors or children), in live component index order, regardless of enabled state, activeInHierarchy, or
+// persistent_asset. Skips destroyed, destroying, and unloading-scene parents.
 void send_transform_children_changed(GameObject* parent);
 
 // A physics message (OnTriggerEnter2D, OnCollisionStay2D, ...) to every script on `go`, enabled or not, as Unity sends

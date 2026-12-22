@@ -1,17 +1,25 @@
 BEGIN transform-children-changed state
 F1 SetParent null->ActP (on+off watchers)
+M f=1 in StChild OnTransformParentChanged parent=ActP
+M f=1 in StSub OnTransformParentChanged parent=StChild
 M f=1 in ActP.on OnTransformChildrenChanged n=1 kids=StChild
 M f=1 in ActP.off OnTransformChildrenChanged n=1 kids=StChild
 F2 SetParent ActP->InactAw
 M f=2 in StChild OnDisable
+M f=2 in StChild OnTransformParentChanged parent=InactAw
+M f=2 in StSub OnTransformParentChanged parent=StChild
 M f=2 in ActP.on OnTransformChildrenChanged n=0 kids=
 M f=2 in ActP.off OnTransformChildrenChanged n=0 kids=
 M f=2 in InactAw OnTransformChildrenChanged n=1 kids=StChild
 F3 SetParent InactAw->InactNv
+M f=3 in StChild OnTransformParentChanged parent=InactNv
+M f=3 in StSub OnTransformParentChanged parent=StChild
 M f=3 in InactAw OnTransformChildrenChanged n=0 kids=
 M f=3 in InactNv OnTransformChildrenChanged n=1 kids=StChild
 F4 SetParent InactNv->ActP
 M f=4 in StChild OnEnable
+M f=4 in StChild OnTransformParentChanged parent=ActP
+M f=4 in StSub OnTransformParentChanged parent=StChild
 M f=4 in InactNv OnTransformChildrenChanged n=0 kids=
 M f=4 in ActP.on OnTransformChildrenChanged n=1 kids=StChild
 M f=4 in ActP.off OnTransformChildrenChanged n=1 kids=StChild

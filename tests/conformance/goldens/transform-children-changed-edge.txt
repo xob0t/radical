@@ -1,0 +1,47 @@
+BEGIN transform-children-changed edge
+F1 Destroy deferred OnDisable reparent A2->B2
+M f=1 in X2 OnDisable
+M f=1 in X2 OnTransformParentChanged parent=B2
+M f=1 in A2 OnTransformChildrenChanged n=0 kids=
+M f=1 in B2 OnTransformChildrenChanged n=1 kids=X2
+M f=1 after X2 OnDestroy
+M f=1 after B2 OnTransformChildrenChanged n=0 kids=
+F2 after deferred OnDisable reparent destroy
+F2 DetachChildren live reorder
+M f=2 in RX OnTransformParentChanged parent=null
+M f=2 in DetReP OnTransformChildrenChanged n=2 kids=RY,RZ
+M f=2 in DetReP OnTransformChildrenChanged n=2 kids=RZ,RY
+M f=2 in RZ OnTransformParentChanged parent=null
+M f=2 in DetReP OnTransformChildrenChanged n=1 kids=RY
+M f=2 in RY OnTransformParentChanged parent=null
+M f=2 in DetReP OnTransformChildrenChanged n=0 kids=
+F3 DetachChildren live append
+M f=3 in AX OnTransformParentChanged parent=null
+M f=3 in DetAppP OnTransformChildrenChanged n=2 kids=AY,AZ
+M f=3 in AB OnTransformParentChanged parent=DetAppP
+M f=3 in DetAppP OnTransformChildrenChanged n=3 kids=AY,AZ,AB
+M f=3 in AY OnTransformParentChanged parent=null
+M f=3 in DetAppP OnTransformChildrenChanged n=2 kids=AZ,AB
+M f=3 in AZ OnTransformParentChanged parent=null
+M f=3 in DetAppP OnTransformChildrenChanged n=1 kids=AB
+M f=3 in AB OnTransformParentChanged parent=null
+M f=3 in DetAppP OnTransformChildrenChanged n=0 kids=
+F3 DetAppP remaining=0
+F4 Comp add during OnTransformChildrenChanged
+M f=4 in M1 OnTransformChildrenChanged n=1 kids=CAdd
+M f=4 in M1.added OnTransformChildrenChanged n=1 kids=CAdd
+F5 Comp self-remove during OnTransformChildrenChanged
+M f=5 in S1 OnTransformChildrenChanged n=1 kids=CSelf
+M f=5 in S3 OnTransformChildrenChanged n=1 kids=CSelf
+F6 Comp remove-other during OnTransformChildrenChanged
+M f=6 in R1 OnTransformChildrenChanged n=1 kids=COther
+M f=6 in R3 OnTransformChildrenChanged n=1 kids=COther
+F7 SetParent sceneChild->prefab
+M f=7 in SceneChild OnTransformParentChanged parent=TransformChildrenPrefab
+M f=7 in SceneHolder OnTransformChildrenChanged n=0 kids=
+M f=7 in PrefabParent OnTransformChildrenChanged n=2 kids=PrefabChild,SceneChild
+F7 SetParent prefabChild->sceneParent
+M f=7 in PrefabChild OnTransformParentChanged parent=SceneHolder
+M f=7 in PrefabParent OnTransformChildrenChanged n=1 kids=SceneChild
+M f=7 in SceneHolder OnTransformChildrenChanged n=1 kids=PrefabChild
+END

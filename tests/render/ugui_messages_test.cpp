@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,7 +60,8 @@ struct FakeClass {
 
 FakeClass g_panel{"Panel", nullptr, {{"OnTransformParentChanged", nullptr}, {"OnCanvasGroupChanged", nullptr},
                                      {"OnRectTransformDimensionsChange", nullptr}}};
-FakeClass g_layout{"Layout", nullptr, {{"OnTransformParentChanged", nullptr}, {"OnTransformChildrenChanged", nullptr}}};
+FakeClass g_layout{"Layout", nullptr, {{"OnTransformParentChanged", nullptr}, {"OnTransformChildrenChanged", nullptr},
+                                       {"OnDisable", nullptr}, {"OnDestroy", nullptr}}};
 FakeClass g_derived{"DerivedPanel", &g_panel, {}};  // inherits Panel's methods
 FakeClass g_plain{"Plain", nullptr, {}};            // has none
 
@@ -73,6 +75,7 @@ struct Invoked {
     FakeClass* owner;
 };
 std::vector<Invoked> g_invoked;
+std::function<void(int32_t, const char*)> g_on_invoke;
 
 void install_fake_runtime() {
     for (FakeClass* k : {&g_panel, &g_layout, &g_derived, &g_plain})
@@ -108,7 +111,9 @@ void install_fake_runtime() {
         if (exc) *exc = nullptr;
         auto* native = *reinterpret_cast<Object**>(obj);
         const auto* fm = reinterpret_cast<const FakeMethod*>(m);
-        g_invoked.push_back({native ? native->instance_id : 0, fm->name, fm->owner});
+        const int32_t sid = native ? native->instance_id : 0;
+        g_invoked.push_back({sid, fm->name, fm->owner});
+        if (g_on_invoke) g_on_invoke(sid, fm->name);
         return nullptr;
     };
 }
@@ -127,6 +132,7 @@ void reset() {
     g_messages.clear();
     g_dimensions.clear();
     g_invoked.clear();
+    g_on_invoke = nullptr;
 }
 
 // How many times managed code got `message` on `mb`'s wrapper.
@@ -241,7 +247,7 @@ int main() {
         expect(count(moved.mb, "OnTransformParentChanged") == 1, "SetParent(null) sends it too");
     }
 
-    // 2. Who gets a hierarchy message.
+    // 2. Who gets OnTransformParentChanged (Unity 6000.3: active, disabled, unawakened, and inactive moved subtrees).
     {
         Node root = node("root", nullptr);
         Node disabled = node("disabled", root.t);
@@ -251,20 +257,22 @@ int main() {
         Node inactive = node("inactive", root.t);
         inactive.go->set_active_self(false);
         Node under_inactive = node("under-inactive", inactive.t);
+        under_inactive.mb->did_awake = false;
         Node target = node("target", nullptr);
         reset();
         set_parent(ptr(root.t), ptr(target.t), true);
         expect(count(root.mb, "OnTransformParentChanged") == 1 && count(disabled.mb, "OnTransformParentChanged") == 1,
-               "an awakened script gets it, enabled or not");
-        expect(count(sleeping.mb, "OnTransformParentChanged") == 0, "a script before Awake doesn't");
-        expect(count(inactive.mb, "OnTransformParentChanged") == 0 &&
-                   count(under_inactive.mb, "OnTransformParentChanged") == 0,
-               "scripts on an inactive child and under it don't");
+               "OnTransformParentChanged reaches awakened scripts, enabled or not");
+        expect(count(sleeping.mb, "OnTransformParentChanged") == 1,
+               "OnTransformParentChanged reaches never-awakened scripts too");
+        expect(count(inactive.mb, "OnTransformParentChanged") == 1 &&
+                   count(under_inactive.mb, "OnTransformParentChanged") == 1,
+               "OnTransformParentChanged reaches inactive children and descendants");
         root.go->set_active_self(false);
         reset();
         set_parent(ptr(root.t), 0, true);
-        expect(count_all("OnTransformParentChanged") == 0 && recipient(root.mb, "OnTransformParentChanged") == 0,
-               "no OnTransformParentChanged goes out when the moved root is inactive");
+        expect(count(root.mb, "OnTransformParentChanged") == 1,
+               "OnTransformParentChanged still goes out when the moved root is inactive");
     }
 
     // 3. OnCanvasGroupChanged.
@@ -386,6 +394,7 @@ int main() {
         Node sp = node("sp", nullptr, false, &g_layout);
         Node a = node("a", sp.t, false, &g_layout);
         Node b = node("b", sp.t, false, &g_layout);
+        (void)b;
         Node c = node("c", sp.t, false, &g_layout);
         reset();
         set_sibling_index(ptr(c.t), 0);
@@ -436,6 +445,163 @@ int main() {
         player::destroy_immediate(sub_p.go);
         expect(count(sub_p.mb, "OnTransformChildrenChanged") == 0,
                "DestroyImmediate(parent): destroyed parent not notified for its own children");
+
+        // 7. Reparenting during destruction: OnDisable allows reparent with full notifications; OnDestroy rejects it.
+        {
+            Node a_par = node("a_par", nullptr, false, &g_layout);
+            Node b_par = node("b_par", nullptr, false, &g_layout);
+            Node x = node("x_dis", a_par.t, false, &g_layout);
+            x.mb->enabled_active = true;
+            reset();
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (sid == x.mb->instance_id && std::strcmp(method, "OnDisable") == 0) {
+                    set_parent(ptr(x.t), ptr(b_par.t), false);
+                }
+            };
+            player::destroy_immediate(x.go);
+            expect(count(x.mb, "OnTransformParentChanged") == 1 && count(a_par.mb, "OnTransformChildrenChanged") == 1 &&
+                       count(b_par.mb, "OnTransformChildrenChanged") == 2 && b_par.t->children.empty(),
+                   "DestroyImmediate OnDisable reparent: sends OnTransformParentChanged, A, B, then B on unlink");
+
+            Node a2 = node("a2", nullptr, false, &g_layout);
+            Node b2 = node("b2", nullptr, false, &g_layout);
+            Node x2 = node("x_des", a2.t, false, &g_layout);
+            x2.mb->enabled_active = true;
+            reset();
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (sid == x2.mb->instance_id && std::strcmp(method, "OnDestroy") == 0) {
+                    set_parent(ptr(x2.t), ptr(b2.t), false);
+                }
+            };
+            player::destroy_immediate(x2.go);
+            expect(count(x2.mb, "OnTransformParentChanged") == 0 && count(a2.mb, "OnTransformChildrenChanged") == 1 &&
+                       count(b2.mb, "OnTransformChildrenChanged") == 0 && a2.t->children.empty() &&
+                       b2.t->children.empty(),
+                   "DestroyImmediate OnDestroy reparent: rejected, keeps X under A and notifies A on unlink");
+        }
+
+        // 8. DetachChildren live reorder & live append.
+        {
+            Node p = node("det_re", nullptr, false, &g_layout);
+            Node x = node("x", p.t, false, &g_layout);
+            Node y = node("y", p.t, false, &g_layout);
+            Node z = node("z", p.t, false, &g_layout);
+            reset();
+            bool moved = false;
+            std::vector<int32_t> order;
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (std::strcmp(method, "OnTransformParentChanged") == 0) order.push_back(sid);
+                if (!moved && sid == p.mb->instance_id && std::strcmp(method, "OnTransformChildrenChanged") == 0) {
+                    moved = true;
+                    set_first(ptr(z.t));
+                }
+            };
+            detach(ptr(p.t));
+            expect(order.size() == 3 && order[0] == x.mb->instance_id && order[1] == z.mb->instance_id &&
+                       order[2] == y.mb->instance_id && p.t->children.empty(),
+                   "DetachChildren live reorder detaches X, Z, Y");
+
+            Node p2 = node("det_app", nullptr, false, &g_layout);
+            Node x2 = node("x2", p2.t, false, &g_layout);
+            Node y2 = node("y2", p2.t, false, &g_layout);
+            Node z2 = node("z2", p2.t, false, &g_layout);
+            Node extra = node("extra", nullptr, false, &g_layout);
+            reset();
+            bool appended = false;
+            std::vector<int32_t> order2;
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (std::strcmp(method, "OnTransformParentChanged") == 0 && sid != extra.mb->instance_id)
+                    order2.push_back(sid);
+                else if (std::strcmp(method, "OnTransformParentChanged") == 0 && extra.t->parent == nullptr)
+                    order2.push_back(sid);
+                if (!appended && sid == p2.mb->instance_id && std::strcmp(method, "OnTransformChildrenChanged") == 0) {
+                    appended = true;
+                    set_parent(ptr(extra.t), ptr(p2.t), false);
+                }
+            };
+            detach(ptr(p2.t));
+            expect(order2.size() == 4 && order2[0] == x2.mb->instance_id && order2[1] == y2.mb->instance_id &&
+                       order2[2] == z2.mb->instance_id && order2[3] == extra.mb->instance_id && p2.t->children.empty(),
+                   "DetachChildren live append detaches all four X, Y, Z, B");
+        }
+
+        // 9. Live component-list mutation during OnTransformChildrenChanged (add, self-remove, remove-other).
+        {
+            Node p = node("comp_add", nullptr, false, &g_layout);
+            Node ch = node("ch", nullptr, false, &g_layout);
+            MonoBehaviour* added = nullptr;
+            reset();
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (!added && sid == p.mb->instance_id && std::strcmp(method, "OnTransformChildrenChanged") == 0) {
+                    added = new MonoBehaviour();
+                    added->did_awake = true;
+                    added->managed_class.store(real(&g_layout));
+                    p.go->add_component(added);
+                }
+            };
+            set_parent(ptr(ch.t), ptr(p.t), false);
+            expect(added && count(p.mb, "OnTransformChildrenChanged") == 1 &&
+                       count(added, "OnTransformChildrenChanged") == 1,
+                   "listener added during OnTransformChildrenChanged is invoked in the same dispatch");
+
+            Node ps = node("comp_self", nullptr, false, &g_layout);
+            auto* s2 = new MonoBehaviour();
+            s2->did_awake = true;
+            s2->managed_class.store(real(&g_layout));
+            ps.go->add_component(s2);
+            auto* s3 = new MonoBehaviour();
+            s3->did_awake = true;
+            s3->managed_class.store(real(&g_layout));
+            ps.go->add_component(s3);
+            Node ch2 = node("ch2", nullptr, false, &g_layout);
+            reset();
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (sid == ps.mb->instance_id && std::strcmp(method, "OnTransformChildrenChanged") == 0) {
+                    player::destroy_immediate(ps.mb);
+                }
+            };
+            set_parent(ptr(ch2.t), ptr(ps.t), false);
+            expect(count(ps.mb, "OnTransformChildrenChanged") == 1 && count(s2, "OnTransformChildrenChanged") == 0 &&
+                       count(s3, "OnTransformChildrenChanged") == 1,
+                   "self-removal during OnTransformChildrenChanged skips the shifted next component (invokes S3)");
+        }
+
+        // 10. Persistent prefab asset: SetParent notifies both ways; Instantiate rejects persistent parent.
+        {
+            Node prefab = node("prefab", nullptr, false, &g_layout);
+            Node prefab_ch = node("prefab_ch", prefab.t, false, &g_layout);
+            prefab.go->persistent_asset = true;
+            prefab.t->persistent_asset = true;
+            prefab.mb->persistent_asset = true;
+            prefab_ch.go->persistent_asset = true;
+            prefab_ch.t->persistent_asset = true;
+            prefab_ch.mb->persistent_asset = true;
+
+            Node scene_p = node("scene_p", nullptr, false, &g_layout);
+            Node scene_ch = node("scene_ch", scene_p.t, false, &g_layout);
+            reset();
+            set_parent(ptr(scene_ch.t), ptr(prefab.t), false);
+            expect(count(scene_p.mb, "OnTransformChildrenChanged") == 1 &&
+                       count(prefab.mb, "OnTransformChildrenChanged") == 1,
+                   "SetParent into persistent prefab notifies both old parent and prefab");
+            reset();
+            set_parent(ptr(prefab_ch.t), ptr(scene_p.t), false);
+            expect(count(prefab.mb, "OnTransformChildrenChanged") == 1 &&
+                       count(scene_p.mb, "OnTransformChildrenChanged") == 1,
+                   "SetParent out of persistent prefab notifies both prefab and scene parent");
+
+            // Instantiate with persistent parent rejects parenting -> unparented clone, prefab not notified.
+            auto* orig_go = new GameObject();
+            orig_go->name = "orig";
+            auto* orig_t = new Transform();
+            orig_go->add_component(orig_t);
+            reset();
+            Object* cloned = player::instantiate(orig_go, prefab.t, false);
+            auto* cloned_go = fast_object_cast<GameObject>(cloned);
+            expect(cloned_go && cloned_go->transform() && cloned_go->transform()->parent == nullptr &&
+                       count(prefab.mb, "OnTransformChildrenChanged") == 0,
+                   "Instantiate(..., persistent prefab) rejects parenting and does not notify prefab");
+        }
         reset();
     }
 

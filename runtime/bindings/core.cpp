@@ -1002,15 +1002,30 @@ RADICAL_ICALL("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)", v
     Transform* t = object_cast<Transform>(self);
     if (!t || t->children.empty()) return;
     const int32_t parent_id = t->instance_id;
-    std::vector<int32_t> kid_ids;
-    kid_ids.reserve(t->children.size());
-    for (Transform* c : t->children)
-        if (c && !c->is_destroyed()) kid_ids.push_back(c->instance_id);
-    for (int32_t id : kid_ids) {
+    size_t idx = 0;
+    for (;;) {
         Transform* parent = fast_object_cast<Transform>(find_object(parent_id));
+        if (!parent || parent->is_destroyed() ||
+            (parent->game_object && parent->game_object->destroy_reparent_locked))
+            break;
+        if (idx >= parent->children.size()) break;
+        Transform* child = parent->children[idx];
+        if (!child || child->is_destroyed() || child->parent != parent) {
+            ++idx;
+            continue;
+        }
+        const int32_t child_id = child->instance_id;
+        player::set_parent(child, nullptr, true);
+        // Re-resolve parent: callbacks may have reordered or appended children (always detach live head next).
+        // Only advance idx if the child refused to detach (e.g. destroy_reparent_locked) to avoid looping forever.
+        parent = fast_object_cast<Transform>(find_object(parent_id));
         if (!parent || parent->is_destroyed()) break;
-        Transform* child = fast_object_cast<Transform>(find_object(id));
-        if (child && !child->is_destroyed() && child->parent == parent) player::set_parent(child, nullptr, true);
+        if (idx < parent->children.size() && parent->children[idx] &&
+            parent->children[idx]->instance_id == child_id) {
+            ++idx;
+        } else {
+            idx = 0;
+        }
     }
 }
 

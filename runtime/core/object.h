@@ -721,6 +721,11 @@ public:
         visibility_msg_flags_ = uint8_t((visibility_msg_flags_ & kVisHasMono) | (added_mono ? kVisHasMono : 0u));
     }
 
+    // Set once destroy_immediate enters the OnDestroy phase (after OnDisable): Unity rejects
+    // Transform.SetParent on or into an object once OnDestroy starts, while still allowing
+    // reparenting with full notifications during OnDisable. Lives in trailing struct padding.
+    bool destroy_reparent_locked = false;
+
 private:
     friend class Object;
     friend void remove_from_tag_bucket_locked(GameObject* go) noexcept;

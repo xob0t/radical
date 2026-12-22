@@ -6,7 +6,9 @@
 //   default  SetParent, Instantiate (active/inactive/pos+rot), sibling order, DetachChildren, Destroy/DestroyImmediate,
 //            and live RectTransform horizontal layout rebuild on add/remove/reorder
 //   state    disabled MonoBehaviour on active parent, inactive parent (previously awakened and never awakened),
-//            active<->inactive SetParent transitions, and additive scene unload
+//            active<->inactive SetParent transitions (including inactive OnTransformParentChanged), and scene unload
+//   edge     reparenting during OnDisable of DestroyImmediate/Destroy, DetachChildren live reorder/append,
+//            component list add/self-remove/remove-other during OnTransformChildrenChanged, and persistent prefab SetParent
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -19,6 +21,8 @@ namespace RadicalConformance
         public static int At = -1;
         public static string Phase = "-";
         public static bool UseFrame = true;
+
+        public GameObject prefabAsset;
 
         public override int Frames { get { return 300; } }
 
@@ -81,8 +85,9 @@ namespace RadicalConformance
         protected override void Step()
         {
             At = Frame;
-            Phase = "update";
+            if (_unloadOp == null) Phase = "update";
             if (Conf.Case == "state") StepState();
+            else if (Conf.Case == "edge") StepEdge();
             else StepDefault();
         }
 
@@ -289,8 +294,12 @@ namespace RadicalConformance
                     _stInactNever = inactNv.transform;
 
                     var stChildGo = MakeNode("StChild", null, "StChild", true);
-                    stChildGo.GetComponent<TransformChildrenWatcher>().logParentChanged = false;
                     _stChild = stChildGo.transform;
+                    // Inactive, never-awakened child under StChild verifies OnTransformParentChanged reaches it too.
+                    var stSub = new GameObject("StSub");
+                    stSub.SetActive(false);
+                    stSub.transform.SetParent(_stChild, false);
+                    AddWatcher(stSub, "StSub", false);
                     return;
                 }
                 case 1:
@@ -341,6 +350,144 @@ namespace RadicalConformance
                         Finish();
                     }
                     break;
+            }
+        }
+
+        Transform _edgeX2;
+
+        static TransformChildrenMutator AddMutator(GameObject go, string label, string mode, Transform target = null,
+                                                   Component targetComp = null)
+        {
+            var m = go.AddComponent<TransformChildrenMutator>();
+            m.label = label;
+            m.mode = mode;
+            m.target = target;
+            m.targetComp = targetComp;
+            return m;
+        }
+
+        void StepEdge()
+        {
+            switch (Frame)
+            {
+                case 0:
+                    Logging = false;
+                    UseFrame = true;
+                    return;
+                case 1:
+                {
+                    // Reparent during OnDisable of deferred Destroy(X): full notifications then final unlink on B2.
+                    Logging = false;
+                    var a = MakeNode("A2", transform, "A2").transform;
+                    var b = MakeNode("B2", transform, "B2").transform;
+                    var xGo = new GameObject("X2");
+                    xGo.transform.SetParent(a, false);
+                    AddMutator(xGo, "X2", "reparent-on-disable", b);
+                    _edgeX2 = xGo.transform;
+                    Logging = true;
+                    Do("Destroy deferred OnDisable reparent A2->B2", () => Destroy(_edgeX2.gameObject));
+                    break;
+                }
+                case 2:
+                {
+                    Conf.Line("F" + Frame + " after deferred OnDisable reparent destroy");
+                    // DetachChildren live reorder (move Z to index 0 on first callback -> X, Z, Y)
+                    Logging = false;
+                    var pGo = new GameObject("DetReP");
+                    pGo.transform.SetParent(transform, false);
+                    var x = MakeNode("RX", pGo.transform, "RX").transform;
+                    var y = MakeNode("RY", pGo.transform, "RY").transform;
+                    var z = MakeNode("RZ", pGo.transform, "RZ").transform;
+                    AddMutator(pGo, "DetReP", "detach-reorder", z);
+                    Logging = true;
+                    Do("DetachChildren live reorder", () => pGo.transform.DetachChildren());
+                    Logging = false;
+                    Destroy(x.gameObject);
+                    Destroy(y.gameObject);
+                    Destroy(z.gameObject);
+                    Logging = true;
+                    break;
+                }
+                case 3:
+                {
+                    // DetachChildren live append (append B on first callback -> X, Y, Z, B)
+                    Logging = false;
+                    var pGo = new GameObject("DetAppP");
+                    pGo.transform.SetParent(transform, false);
+                    var x = MakeNode("AX", pGo.transform, "AX").transform;
+                    var y = MakeNode("AY", pGo.transform, "AY").transform;
+                    var z = MakeNode("AZ", pGo.transform, "AZ").transform;
+                    var extra = MakeNode("AB", transform, "AB").transform;
+                    AddMutator(pGo, "DetAppP", "detach-append", extra);
+                    Logging = true;
+                    Do("DetachChildren live append", () => pGo.transform.DetachChildren());
+                    Conf.Line("F" + Frame + " DetAppP remaining=" + pGo.transform.childCount);
+                    Logging = false;
+                    Destroy(x.gameObject);
+                    Destroy(y.gameObject);
+                    Destroy(z.gameObject);
+                    Destroy(extra.gameObject);
+                    Logging = true;
+                    break;
+                }
+                case 4:
+                {
+                    // Listener adds another listener during OnTransformChildrenChanged
+                    Logging = false;
+                    var pGo = new GameObject("CompAddP");
+                    pGo.transform.SetParent(transform, false);
+                    AddMutator(pGo, "M1", "comp-add");
+                    var c = new GameObject("CAdd");
+                    Logging = true;
+                    Do("Comp add during OnTransformChildrenChanged", () => c.transform.SetParent(pGo.transform, false));
+                    break;
+                }
+                case 5:
+                {
+                    // Listener destroys itself during OnTransformChildrenChanged ([S1,S2,S3] -> S1, S3)
+                    Logging = false;
+                    var pGo = new GameObject("CompSelfP");
+                    pGo.transform.SetParent(transform, false);
+                    AddMutator(pGo, "S1", "comp-self-remove");
+                    AddMutator(pGo, "S2", "log");
+                    AddMutator(pGo, "S3", "log");
+                    var c = new GameObject("CSelf");
+                    Logging = true;
+                    Do("Comp self-remove during OnTransformChildrenChanged", () => c.transform.SetParent(pGo.transform, false));
+                    break;
+                }
+                case 6:
+                {
+                    // Listener destroys later sibling component during OnTransformChildrenChanged
+                    Logging = false;
+                    var pGo = new GameObject("CompOtherP");
+                    pGo.transform.SetParent(transform, false);
+                    var r1 = AddMutator(pGo, "R1", "comp-remove-other");
+                    var r2 = AddMutator(pGo, "R2", "log");
+                    AddMutator(pGo, "R3", "log");
+                    r1.targetComp = r2;
+                    var c = new GameObject("COther");
+                    Logging = true;
+                    Do("Comp remove-other during OnTransformChildrenChanged", () => c.transform.SetParent(pGo.transform, false));
+                    break;
+                }
+                case 7:
+                {
+                    // SetParent into and out of a persistent prefab asset
+                    Logging = false;
+                    var sceneParent = MakeNode("SceneHolder", transform, "SceneHolder").transform;
+                    var sceneChild = MakeNode("SceneChild", sceneParent, "SceneChild").transform;
+                    Transform prefabChild = prefabAsset.transform.GetChild(0);
+                    Logging = true;
+                    Do("SetParent sceneChild->prefab", () => sceneChild.SetParent(prefabAsset.transform, false));
+                    Do("SetParent prefabChild->sceneParent", () => prefabChild.SetParent(sceneParent, false));
+                    Logging = false;
+                    // Restore prefab hierarchy cleanly
+                    sceneChild.SetParent(sceneParent, false);
+                    prefabChild.SetParent(prefabAsset.transform, false);
+                    Finish();
+                    break;
+                }
             }
         }
     }

@@ -1990,34 +1990,84 @@ void send_hierarchy_message(GameObject* root, const char* message) {
     else deliver_hierarchy_message<false>(scratch.ids, map, message);
 }
 
-void send_transform_children_changed(GameObject* parent) {
-    if (!parent || parent->destroyed || parent->destroying || parent->persistent_asset) return;
-    if (!g_unloading_scenes.empty() && g_unloading_scenes.count(parent->scene_handle)) return;
-    static constexpr const char* kMsg = "OnTransformChildrenChanged";
+namespace {
+// Unity's OnTransformParentChanged reaches every script in the moved subtree (parents first), including disabled,
+// inactive, never-awakened, persistent-asset, and OnDisable-phase destroying scripts (blocked only once OnDestroy
+// locks reparenting or the object is retired).
+template <bool kObserved>
+void deliver_transform_parent_changed(const std::vector<int32_t>& ids,
+                                      std::unordered_map<Il2CppClass*, HierarchyMethodEntry>& map) {
+    static constexpr const char* kMsg = "OnTransformParentChanged";
+    for (int32_t id : ids) {
+        MonoBehaviour* mb = live_mono_behaviour(id);
+        if (!mb || mb->destroyed || !mb->game_object || mb->game_object->destroyed ||
+            mb->game_object->destroy_reparent_locked)
+            continue;
+        if constexpr (kObserved) detail::g_hierarchy_observer(id, kMsg);
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        if (!klass) continue;
+        const HierarchyMethodEntry& entry = hierarchy_method_entry(map, klass, kMsg);
+        if (!entry.method) continue;
+        icalls::set_phase(entry.phase);
+        send_slot(mb, entry.method, entry.slot);
+    }
+}
+
+void send_transform_parent_changed(GameObject* root) {
+    if (!root || root->destroyed || root->destroy_reparent_locked) return;
+    if (!g_unloading_scenes.empty() && g_unloading_scenes.count(root->scene_handle)) return;
+    static constexpr const char* kMsg = "OnTransformParentChanged";
     auto& map = hierarchy_method_map(kMsg);
     HierarchyIdScratchScope scratch;
-    const bool observed = detail::g_hierarchy_observer != nullptr;
-    for (Component* c : parent->components) {
-        if (!c || c->class_id != ClassID::MonoBehaviour || c->destroyed || c->destroying) continue;
-        if (!observed) {
-            Il2CppClass* klass = static_cast<MonoBehaviour*>(c)->managed_class.load(std::memory_order_acquire);
-            if (!klass || !hierarchy_method_entry(map, klass, kMsg).method) continue;
-        }
-        scratch.ids.push_back(c->instance_id);
-    }
+    if (detail::g_hierarchy_observer) collect_hierarchy_mb_ids<true>(root, map, kMsg, scratch.ids);
+    else collect_hierarchy_mb_ids<false>(root, map, kMsg, scratch.ids);
     if (scratch.ids.empty()) return;
     struct PhaseGuard {
         std::string saved = icalls::current_phase();
         ~PhaseGuard() { icalls::set_phase(saved); }
     } guard;
-    for (int32_t id : scratch.ids) {
-        MonoBehaviour* mb = live_mono_behaviour(id);
-        // Unity delivers OnTransformChildrenChanged to direct parent MonoBehaviours regardless of enabled or
-        // activeInHierarchy (verified by conformance probe transform-children-changed-state).
-        if (!mb || mb->destroying || !mb->game_object || mb->game_object->destroying ||
-            mb->game_object->persistent_asset)
-            continue;
-        if (observed) detail::g_hierarchy_observer(id, kMsg);
+    if (detail::g_hierarchy_observer) deliver_transform_parent_changed<true>(scratch.ids, map);
+    else deliver_transform_parent_changed<false>(scratch.ids, map);
+}
+}  // namespace
+
+void send_transform_children_changed(GameObject* parent) {
+    if (!parent || parent->destroyed || parent->destroying) return;
+    if (!g_unloading_scenes.empty() && g_unloading_scenes.count(parent->scene_handle)) return;
+    static constexpr const char* kMsg = "OnTransformChildrenChanged";
+    auto& map = hierarchy_method_map(kMsg);
+    const bool observed = detail::g_hierarchy_observer != nullptr;
+
+    // Fast pre-check so parents without an OnTransformChildrenChanged handler pay zero phase-guard overhead.
+    size_t first_idx = parent->components.size();
+    for (size_t i = 0; i < parent->components.size(); ++i) {
+        Component* c = parent->components[i];
+        if (!c || c->class_id != ClassID::MonoBehaviour || c->destroyed || c->destroying) continue;
+        if (!observed) {
+            Il2CppClass* klass = static_cast<MonoBehaviour*>(c)->managed_class.load(std::memory_order_acquire);
+            if (!klass || !hierarchy_method_entry(map, klass, kMsg).method) continue;
+        }
+        first_idx = i;
+        break;
+    }
+    if (first_idx >= parent->components.size()) return;
+
+    struct PhaseGuard {
+        std::string saved = icalls::current_phase();
+        ~PhaseGuard() { icalls::set_phase(saved); }
+    } guard;
+
+    // Iterate parent->components by live index (re-resolving parent after each callback), matching Unity 6000.3:
+    // a newly added listener is invoked in the same dispatch, and self-removal shifts subsequent components left.
+    const int32_t parent_id = parent->instance_id;
+    for (size_t i = first_idx;; ++i) {
+        GameObject* p = live_game_object(parent_id);
+        if (!p || p->destroyed || p->destroying) break;
+        if (i >= p->components.size()) break;
+        Component* c = p->components[i];
+        if (!c || c->class_id != ClassID::MonoBehaviour || c->destroyed || c->destroying) continue;
+        auto* mb = static_cast<MonoBehaviour*>(c);
+        if (observed) detail::g_hierarchy_observer(mb->instance_id, kMsg);
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) continue;
         const HierarchyMethodEntry& entry = hierarchy_method_entry(map, klass, kMsg);
@@ -3105,18 +3155,24 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     if (new_parent && new_parent->is_child_of(t)) return;
     GameObject* go = t->game_object;
     physics2d::mark_dirty(go);
-    if (!go || go->persistent_asset || go->destroying) {
+    if (!go) {
         t->set_parent(new_parent, world_position_stays);
         return;
     }
     Transform* old_parent = t->parent;
     GameObject* old_parent_go = old_parent ? old_parent->game_object : nullptr;
     GameObject* new_parent_go = new_parent ? new_parent->game_object : nullptr;
+    // Once destroy_immediate enters the OnDestroy phase, Unity rejects reparenting the destroyed object (or into it).
+    if (go->destroy_reparent_locked || (new_parent_go && new_parent_go->destroy_reparent_locked)) {
+        RERROR("player", "Cannot set the parent of the GameObject '%s' while it is being destroyed.", go->name.c_str());
+        return;
+    }
     const int32_t old_parent_id = old_parent_go ? old_parent_go->instance_id : 0;
     const int32_t new_parent_id = new_parent_go ? new_parent_go->instance_id : 0;
     const bool old_parent_active = !old_parent || !old_parent_go || active_in_hierarchy(old_parent_go);
     const bool new_parent_active = !new_parent || !new_parent_go || active_in_hierarchy(new_parent_go);
-    const bool activity_may_change = go->active_self() && (old_parent_active != new_parent_active);
+    const bool activity_may_change =
+        !go->destroying && !go->persistent_asset && go->active_self() && (old_parent_active != new_parent_active);
     const int32_t root_id = go->instance_id;
     const uint64_t epoch0 = graveyard_flush_epoch();
     auto* rt = fast_object_cast<RectTransform>(t);
@@ -3137,14 +3193,16 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         // Even when activeInHierarchy did not change (e.g. fresh Instantiate then SetParent onto an
         // active parent), unreconciled ParticleSystems must reconcile here so Play On Awake draws
         // seeds from next_auto_seed() in the same order as main.
-        if (particles::has_unreconciled()) reconcile_particles_in_subtree(go);
-        reset_inactive_directors_in_subtree(go);
+        if (!go->destroying && !go->persistent_asset) {
+            if (particles::has_unreconciled()) reconcile_particles_in_subtree(go);
+            reset_inactive_directors_in_subtree(go);
+        }
     }
     // A new parent can change a stretched RectTransform's size: OnRectTransformDimensionsChange, as from a setter.
     if (rt && graveyard_flush_epoch() != epoch0) rt = fast_object_cast<RectTransform>(find_object(rt_id));
     if (rt && !rt->is_destroyed()) render::rect_transform_resized(rt, rect_before);
     // uGUI's Selectable recomputes its CanvasGroups here, Graphic and LayoutGroup re-dirty themselves.
-    if (GameObject* moved = resolve_go_fast(go, root_id, epoch0)) send_hierarchy_message(moved, "OnTransformParentChanged");
+    if (GameObject* moved = resolve_go_fast(go, root_id, epoch0)) send_transform_parent_changed(moved);
     // Unity notifies oldParent then newParent directly after OnTransformParentChanged (transform-children-changed).
     if (old_parent_id) {
         if (GameObject* op = resolve_go_fast(old_parent_go, old_parent_id, epoch0))
@@ -3194,7 +3252,14 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     // the parent. Their memory stays valid until the next safe point (core/object.h), so every
     // pointer here is checked with `destroyed` after a callback rather than dereferenced blindly.
     if (!original || original->destroyed) return nullptr;
-    if (parent && parent->destroyed) parent = nullptr;
+    if (parent && (parent->destroyed || (parent->game_object && parent->game_object->destroyed))) parent = nullptr;
+    if (parent && (parent->persistent_asset || (parent->game_object && parent->game_object->persistent_asset))) {
+        RERROR("player",
+               "Setting the parent of a transform which resides in a Prefab Asset is disabled to prevent data "
+               "corruption (GameObject: '%s').",
+               parent->game_object ? parent->game_object->name.c_str() : "");
+        parent = nullptr;
+    }
     // frames.tsv's instantiated column, and the profile's counter (its total takes in the clones' Awake and OnEnable).
     frame_counts::add(frame_counts::Instantiated);
     static profile::Counter* const c_instantiate = profile::counter("player: Instantiate");
@@ -3661,6 +3726,10 @@ void destroy_immediate(Object* obj) {
         // A visible renderer in the tree turns invisible: OnBecameInvisible to its (now disabled) scripts.
         for (int32_t id : tree_ids)
             if (GameObject* g = live_game_object(id)) render::visibility_game_object_off(g);
+        // Lock reparenting once OnDestroy starts: Unity allows SetParent with full notifications during OnDisable,
+        // but rejects SetParent during OnDestroy so the original parent is still notified on unlink.
+        for (int32_t id : tree_ids)
+            if (GameObject* g = live_game_object(id)) g->destroy_reparent_locked = true;
         for (MonoBehaviour* mb : scripts_in_tree) send_destroy(mb);
         // Directors' graphs go with them: their post-playback actions run (targets in this tree are skipped).
         for (int32_t id : tree_ids)
