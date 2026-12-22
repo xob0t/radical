@@ -156,6 +156,39 @@ namespace RadicalConformance
             EditorUtility.SetDirty(tClipMode);
             p.clipModeDirector = MakeDirector(p.clipModeRoot, tClipMode, true);
             p.clipModeDirector.SetGenericBinding(trClipModeAnim, clipModeActor);
+
+            // 5. muted-group: muted GroupTrack containing an unmuted child AnimationTrack (2.0s m_InfiniteClip)
+            // and an unmuted child track with 2.5s m_Curves, alongside a 1.0s ActivationTrack(LeaveAsIs).
+            p.mutedGroupRoot = Child(p.transform, "MutedGroup");
+            p.mutedGroupRoot.SetActive(false);
+            p.mutedGroupTarget = Child(p.mutedGroupRoot.transform, "Target");
+            p.mutedGroupTarget.SetActive(false);
+            Animator mutedGroupActor = Actor(p.mutedGroupRoot.transform, "Actor", null, out p.mutedGroupBody);
+            p.mutedGroupBody.localPosition = new Vector3(-1f, 0f, 0f);
+
+            AnimationClip clip2s = MakeClip("InfClipMutedGroup2s", 60f, 2f, 10f, 20f);
+            AnimationClip curves25s = MakeClip("InfCurvesMutedGroup25s", 60f, 2.5f, 1f, 2f);
+            var tMutedGroup = ScriptableObject.CreateInstance<TimelineAsset>();
+            tMutedGroup.name = "InfMutedGroup";
+            tMutedGroup.durationMode = TimelineAsset.DurationMode.BasedOnClips;
+            Save(tMutedGroup, "InfMutedGroup.playable");
+
+            ActivationTrack trKeepAct = AddActTrack(tMutedGroup, "Act", 0.0, 1.0);
+            GroupTrack mutedGroup = tMutedGroup.CreateTrack<GroupTrack>(null, "MutedGroup");
+            mutedGroup.muted = true;
+            AnimationTrack trChildAnim = tMutedGroup.CreateTrack<AnimationTrack>(mutedGroup, "ChildAnim");
+            SetInfiniteClip(trChildAnim, clip2s, 0.0);
+            ActivationTrack trChildCurves = tMutedGroup.CreateTrack<ActivationTrack>(mutedGroup, "ChildCurves");
+            var soCurves = new SerializedObject(trChildCurves);
+            soCurves.FindProperty("m_Curves").objectReferenceValue = curves25s;
+            soCurves.ApplyModifiedPropertiesWithoutUndo();
+            EditorUtility.SetDirty(trChildCurves);
+            EditorUtility.SetDirty(mutedGroup);
+            EditorUtility.SetDirty(tMutedGroup);
+
+            p.mutedGroupDirector = MakeDirector(p.mutedGroupRoot, tMutedGroup, true);
+            p.mutedGroupDirector.SetGenericBinding(trKeepAct, p.mutedGroupTarget);
+            p.mutedGroupDirector.SetGenericBinding(trChildAnim, mutedGroupActor);
         }
     }
 }

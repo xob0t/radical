@@ -32,11 +32,19 @@ namespace RadicalConformance
         public PlayableDirector clipModeDirector;
         public Transform clipModeBody;
 
-        public override int Frames { get { return 60; } }
+        // Case "muted-group": muted GroupTrack with a 2.0s child m_InfiniteClip and a 2.5s child m_Curves
+        // alongside a 1.0s ActivationTrack(LeaveAsIs).
+        public GameObject mutedGroupRoot;
+        public PlayableDirector mutedGroupDirector;
+        public GameObject mutedGroupTarget;
+        public Transform mutedGroupBody;
+
+        public override int Frames { get { return 65; } }
 
         int MaxFrame()
         {
             if (Conf.Case == "float-round-up") return 55;
+            if (Conf.Case == "muted-group") return 60;
             if (Conf.Case == "time-offset") return 46;
             return 35;
         }
@@ -77,6 +85,11 @@ namespace RadicalConformance
                 Hook(clipModeDirector, "clipMode");
                 clipModeRoot.SetActive(true);
             }
+            else if (Conf.Case == "muted-group")
+            {
+                Hook(mutedGroupDirector, "mutedGroup");
+                mutedGroupRoot.SetActive(true);
+            }
         }
 
         protected override void Step()
@@ -103,6 +116,10 @@ namespace RadicalConformance
                 else if (Conf.Case == "in-clip-mode")
                 {
                     Conf.Add("clipModeDur", Conf.D(clipModeDirector.duration));
+                }
+                else if (Conf.Case == "muted-group")
+                {
+                    Conf.Add("mutedGroupDur", Conf.D(mutedGroupDirector.duration));
                 }
                 Conf.End();
             }
@@ -138,6 +155,13 @@ namespace RadicalConformance
                 Conf.Add("t", Conf.D(clipModeDirector.time));
                 Conf.Add("st", clipModeDirector.state == PlayState.Playing ? "play" : "pause");
                 Conf.Add("x", Conf.F(clipModeBody.localPosition.x));
+            }
+            else if (Conf.Case == "muted-group")
+            {
+                Conf.Add("t", Conf.D(mutedGroupDirector.time));
+                Conf.Add("st", mutedGroupDirector.state == PlayState.Playing ? "play" : "pause");
+                Conf.Add("act", mutedGroupTarget.activeSelf ? 1 : 0);
+                Conf.Add("x", Conf.F(mutedGroupBody.localPosition.x));
             }
             Conf.End();
         }

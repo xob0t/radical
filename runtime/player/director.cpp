@@ -57,6 +57,15 @@ bool track_is(Il2CppObject* track_obj, const char* name) {
     return tname && std::strcmp(tname, name) == 0;
 }
 
+bool track_is_or_derives(Il2CppObject* track_obj, const char* name) {
+    for (Il2CppClass* k = track_obj ? il2cpp::il2cpp_object_get_class(track_obj) : nullptr; k;
+         k = il2cpp::il2cpp_class_get_parent(k)) {
+        const char* tname = il2cpp::il2cpp_class_get_name(k);
+        if (tname && std::strcmp(tname, name) == 0) return true;
+    }
+    return false;
+}
+
 // What a track is bound to in the director's scene bindings (null when unbound or destroyed).
 Object* track_binding(const PlayableDirector* pd, Il2CppObject* track_obj) {
     Object* track_native = object_from_ptr(managed::cached_ptr(track_obj));
@@ -316,6 +325,9 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
     if (!track_obj) return;
     uint8_t muted = 0;
     read_field_val(track_obj, "m_Muted", &muted);
+    // Unity's TrackAsset.mutedInHierarchy propagates mute from any ancestor GroupTrack, excluding the entire
+    // muted group subtree from both TimelineAsset.CalculateItemsDuration() and playable compilation.
+    if (muted && track_is_or_derives(track_obj, "GroupTrack")) return;
     Il2CppClass* tk = il2cpp::il2cpp_object_get_class(track_obj);
     const char* tname = il2cpp::il2cpp_class_get_name(tk);
     if (tname && std::strcmp(tname, "AnimationTrack") == 0) {
