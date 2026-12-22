@@ -570,6 +570,7 @@ struct TimelineRuntime {
     std::vector<std::vector<TimelineSample>> layers;
     bool pending = false;
     bool pending_prune = false;
+    uint64_t prune_epoch = 0;
     TimelinePruneSpec pending_prune_spec;
 };
 

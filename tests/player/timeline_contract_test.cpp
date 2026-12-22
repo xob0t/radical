@@ -1924,6 +1924,86 @@ int main() {
             expect(near(art_s->transform()->local_position.x, 9.0),
                    "reentrant-shared: Art stays 9 on subsequent frames after DeferredPruneGuard compaction");
             player::director_stop(pd_s);
+
+            // Shared-property reentrant detach: Track A (m_IsActive=0 on Trigger), Track B (Art.x=0.25),
+            // and upper Track C (Art.x=0.5) all share the SAME Animator. When Track A's callback detaches
+            // upper Track C mid-apply_layered_pose(), Art must receive surviving Track B's 0.25 (NOT C's 0.5).
+            AnimationClip* art_quarter = make_const_pos_clip("SharedPropArt025", "Art", 0.25f, 1.0f);
+            GameObject* owner_sp = make_go("SharedPropOwner");
+            Animator* shared_sp = actor("SharedPropA");
+            GameObject* trig_sp = make_go("Trigger", true);
+            trig_sp->add_component(new Animator());
+            trig_sp->transform()->set_parent(shared_sp->game_object->transform(), false);
+            GameObject* art_sp = make_go("Art");
+            art_sp->transform()->set_parent(shared_sp->game_object->transform(), false);
+            art_sp->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+
+            auto* key_sp0 = new Object(ClassID::MonoBehaviour);
+            auto* key_sp1 = new Object(ClassID::MonoBehaviour);
+            auto* key_sp2 = new Object(ClassID::MonoBehaviour);
+            auto* pd_sp = new PlayableDirector();
+            owner_sp->add_component(pd_sp);
+            pd_sp->tracks_parsed = true;
+            pd_sp->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd_sp->wrap_mode = 0;
+            pd_sp->update_mode = 3;
+            pd_sp->scene_bindings = {
+                {key_sp0->instance_id, shared_sp->instance_id},
+                {key_sp1->instance_id, shared_sp->instance_id},
+                {key_sp2->instance_id, shared_sp->instance_id},
+            };
+            PlayableDirector::AnimationTrackState tr_sp0;
+            tr_sp0.track_id = key_sp0->instance_id;
+            tr_sp0.animator_id = shared_sp->instance_id;
+            PlayableDirector::AnimationClipState csp0{};
+            csp0.start = 0.0;
+            csp0.end = 1.0;
+            csp0.clip_id = deact_clip->instance_id;
+            tr_sp0.layers.push_back({csp0});
+            pd_sp->animation_tracks.push_back(tr_sp0);
+
+            PlayableDirector::AnimationTrackState tr_sp1;
+            tr_sp1.track_id = key_sp1->instance_id;
+            tr_sp1.animator_id = shared_sp->instance_id;
+            PlayableDirector::AnimationClipState csp1{};
+            csp1.start = 0.0;
+            csp1.end = 1.0;
+            csp1.clip_id = art_quarter->instance_id;
+            tr_sp1.layers.push_back({csp1});
+            pd_sp->animation_tracks.push_back(tr_sp1);
+
+            PlayableDirector::AnimationTrackState tr_sp2;
+            tr_sp2.track_id = key_sp2->instance_id;
+            tr_sp2.animator_id = shared_sp->instance_id;
+            PlayableDirector::AnimationClipState csp2{};
+            csp2.start = 0.0;
+            csp2.end = 1.0;
+            csp2.clip_id = art_half->instance_id;
+            tr_sp2.layers.push_back({csp2});
+            pd_sp->animation_tracks.push_back(tr_sp2);
+
+            struct SharedPropCtx {
+                GameObject* target = nullptr;
+                PlayableDirector* pd = nullptr;
+                Object* key_upper = nullptr;
+                bool fired = false;
+            };
+            static SharedPropCtx s_shared_prop;
+            s_shared_prop = {trig_sp, pd_sp, key_sp2, false};
+            add_game_object_activity_hook([](GameObject* go) {
+                if (s_shared_prop.target && go == s_shared_prop.target && !go->active_self() && !s_shared_prop.fired) {
+                    s_shared_prop.fired = true;
+                    player::director_set_generic_binding(s_shared_prop.pd, s_shared_prop.key_upper, nullptr);
+                }
+            });
+
+            player::director_play(pd_sp);
+            player::director_set_time(pd_sp, 0.5);
+            player::director_evaluate(pd_sp);
+            s_shared_prop.target = nullptr;
+            expect(s_shared_prop.fired && near(art_sp->transform()->local_position.x, 0.25),
+                   "reentrant-shared-prop: detaching upper Track C mid-eval reblends Art to surviving Track B (0.25)");
+            player::director_stop(pd_sp);
         }
 
         // 11d. Deferred ClearGenericBinding must be flushed when the director's GameObject is deactivated,
@@ -2256,6 +2336,195 @@ int main() {
             animate();
             expect(near(x_of(a), 0.5),
                    "shared-clip-pending: detaching Track 2 before animate() drops its pending sample (x=0.5, not 0.25)");
+            player::director_stop(pd);
+        }
+
+        // 11i. Queued pending samples must refresh per-track Auto root offsets (both enabling on controller
+        //      removal and disabling on controller addition even when a sibling track reuses the same clip).
+        {
+            // (a) Removing controller between director_advance() and animate() enables queued Auto offset (+10).
+            GameObject* owner_rm = make_go("QueuedOffRmOwner");
+            Animator* a_rm = actor("QueuedOffRmActor");
+            a_rm->controller = idle_controller();
+            a_rm->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* key_rm = new Object(ClassID::MonoBehaviour);
+            auto* pd_rm = new PlayableDirector();
+            owner_rm->add_component(pd_rm);
+            pd_rm->tracks_parsed = true;
+            pd_rm->duration = player::timeline_asset_duration(0, 0.0, 3.0);
+            pd_rm->wrap_mode = 0;
+            pd_rm->update_mode = 3;
+            pd_rm->scene_bindings = {{key_rm->instance_id, a_rm->instance_id}};
+
+            PlayableDirector::AnimationTrackState tr_rm;
+            tr_rm.track_id = key_rm->instance_id;
+            tr_rm.animator_id = a_rm->instance_id;
+            tr_rm.parsed_has_controller = true;
+            tr_rm.has_offset_source = true;
+            tr_rm.track_offset = 2;  // Auto
+            tr_rm.track_offset_pos = {10.0f, 0.0f, 0.0f};
+            PlayableDirector::AnimationClipState c_rm{};
+            c_rm.start = 0.0;
+            c_rm.end = 3.0;
+            c_rm.clip_id = walk->instance_id;
+            c_rm.root_offset = false;
+            tr_rm.layers.push_back({c_rm});
+            pd_rm->animation_tracks.push_back(tr_rm);
+
+            player::director_play(pd_rm);
+            player::director_advance(pd_rm, 2.0);  // queues pending sample with root_offset = false
+            a_rm->controller = nullptr;
+            player::director_rebind_outputs(pd_rm);  // before animate(): must enable queued root_offset = true (+10)
+            animate();
+            expect(near(x_of(a_rm), 12.0),
+                   "queued-auto-offset: removing controller before animate() enables queued Auto offset (12.0)");
+            player::director_stop(pd_rm);
+
+            // (b) Adding controller between director_advance() and animate() disables Auto track's queued offset
+            //     even when a sibling track reuses the exact same AnimationClip with ApplyTransformOffsets!
+            GameObject* owner_sib = make_go("QueuedOffSibOwner");
+            Animator* a_sib = actor("QueuedOffSibActor");
+            a_sib->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* key_fixed = new Object(ClassID::MonoBehaviour);
+            auto* key_auto = new Object(ClassID::MonoBehaviour);
+            auto* pd_sib = new PlayableDirector();
+            owner_sib->add_component(pd_sib);
+            pd_sib->tracks_parsed = true;
+            pd_sib->duration = player::timeline_asset_duration(0, 0.0, 2.0);
+            pd_sib->wrap_mode = 0;
+            pd_sib->update_mode = 3;
+            pd_sib->scene_bindings = {
+                {key_fixed->instance_id, a_sib->instance_id},
+                {key_auto->instance_id, a_sib->instance_id},
+            };
+
+            PlayableDirector::AnimationTrackState tr_fixed;
+            tr_fixed.track_id = key_fixed->instance_id;
+            tr_fixed.animator_id = a_sib->instance_id;
+            tr_fixed.parsed_has_controller = false;
+            tr_fixed.has_offset_source = true;
+            tr_fixed.track_offset = 0;  // ApplyTransformOffsets (always keeps root_offset = true)
+            tr_fixed.track_offset_pos = {20.0f, 0.0f, 0.0f};
+            PlayableDirector::AnimationClipState c_fixed{};
+            c_fixed.start = 0.0;
+            c_fixed.end = 0.5;
+            c_fixed.clip_id = walk->instance_id;
+            anim::TrackOffsetSource src_fixed;
+            src_fixed.track_offset = 0;
+            src_fixed.has_controller = false;
+            src_fixed.position = {20.0f, 0.0f, 0.0f};
+            c_fixed.root_offset =
+                anim::timeline_root_offset(src_fixed, {0, 0, 0}, {0, 0, 0}, c_fixed.offset_pos, c_fixed.offset_rot);
+            tr_fixed.layers.push_back({c_fixed});
+            pd_sib->animation_tracks.push_back(tr_fixed);
+
+            PlayableDirector::AnimationTrackState tr_auto;
+            tr_auto.track_id = key_auto->instance_id;
+            tr_auto.animator_id = a_sib->instance_id;
+            tr_auto.parsed_has_controller = false;
+            tr_auto.has_offset_source = true;
+            tr_auto.track_offset = 2;  // Auto
+            tr_auto.track_offset_pos = {10.0f, 0.0f, 0.0f};
+            PlayableDirector::AnimationClipState c_auto{};
+            c_auto.start = 0.0;
+            c_auto.end = 2.0;
+            c_auto.clip_id = walk->instance_id;
+            anim::TrackOffsetSource src_auto;
+            src_auto.track_offset = 2;
+            src_auto.has_controller = false;
+            src_auto.position = {10.0f, 0.0f, 0.0f};
+            c_auto.root_offset =
+                anim::timeline_root_offset(src_auto, {0, 0, 0}, {0, 0, 0}, c_auto.offset_pos, c_auto.offset_rot);
+            tr_auto.layers.push_back({c_auto});
+            pd_sib->animation_tracks.push_back(tr_auto);
+
+            player::director_play(pd_sib);
+            player::director_advance(pd_sib, 1.5);  // queues tr_auto sample (walk @ 1.5, root_offset=true)
+            a_sib->controller = idle_controller();
+            player::director_rebind_outputs(pd_sib);  // disables tr_auto's queued offset despite tr_fixed reusing walk
+            animate();
+            expect(near(x_of(a_sib), 1.5),
+                   "queued-auto-offset: adding controller disables Auto track's queued offset despite sibling reusing clip (1.5)");
+            player::director_stop(pd_sib);
+        }
+
+        // 11j. Unsampled surviving offset clip must preserve canonical root position rest default when a
+        //      non-offset position-only track is detached before the rotation-only offset clip first samples.
+        {
+            AnimationClip* pos_clip = make_const_pos_clip("RootPos105", "", 10.5f, 1.0f);
+            auto rot_data = std::make_shared<anim::ClipData>();
+            anim::Binding rb;
+            rb.path = 0;
+            rb.attribute = 2;  // Transform m_LocalRotation (kTransformRotation)
+            rb.type_id = 4;
+            rb.curves = 4;
+            rb.first_curve = 0;
+            rot_data->bindings.push_back(rb);
+            add_curve(*rot_data, {{0.0f, 0.0f}, {1.0f, 0.0f}});
+            add_curve(*rot_data, {{0.0f, 0.0f}, {1.0f, 0.0f}});
+            add_curve(*rot_data, {{0.0f, 0.0f}, {1.0f, 0.0f}});
+            add_curve(*rot_data, {{0.0f, 1.0f}, {1.0f, 1.0f}});
+            rot_data->start = 0.0f;
+            rot_data->stop = 1.0f;
+            auto* rot_clip = new AnimationClip();
+            rot_clip->name = "RootRotOnly";
+            rot_clip->length = 1.0f;
+            rot_clip->data = std::move(rot_data);
+
+            GameObject* owner = make_go("UnsampledRootRestOwner");
+            Animator* a = actor("UnsampledRootRestActor");
+            a->game_object->transform()->set_local_position({15.0f, 0.0f, 0.0f});
+            auto* key_pos = new Object(ClassID::MonoBehaviour);
+            auto* key_rot = new Object(ClassID::MonoBehaviour);
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd->wrap_mode = 0;
+            pd->update_mode = 3;
+            pd->scene_bindings = {
+                {key_pos->instance_id, a->instance_id},
+                {key_rot->instance_id, a->instance_id},
+            };
+
+            PlayableDirector::AnimationTrackState tr_pos;
+            tr_pos.track_id = key_pos->instance_id;
+            tr_pos.animator_id = a->instance_id;
+            PlayableDirector::AnimationClipState cp{};
+            cp.start = 0.0;
+            cp.end = 1.0;
+            cp.clip_id = pos_clip->instance_id;
+            cp.root_offset = false;
+            tr_pos.layers.push_back({cp});
+            pd->animation_tracks.push_back(tr_pos);
+
+            PlayableDirector::AnimationTrackState tr_rot;
+            tr_rot.track_id = key_rot->instance_id;
+            tr_rot.animator_id = a->instance_id;
+            tr_rot.has_offset_source = true;
+            tr_rot.track_offset = 0;  // ApplyTransformOffsets
+            PlayableDirector::AnimationClipState cr{};
+            cr.start = 0.5;
+            cr.end = 1.0;
+            cr.clip_id = rot_clip->instance_id;
+            cr.root_offset = true;
+            cr.offset_pos = {0.0f, 0.0f, 0.0f};
+            cr.offset_rot = {0.0f, 0.0f, 0.0f, 1.0f};
+            tr_rot.layers.push_back({cr});
+            pd->animation_tracks.push_back(tr_rot);
+
+            // At t=0: tr_pos drives root x from 15.0 to 10.5; tr_rot (at [0.5, 1.0]) is unsampled so root_pos_slot==-2.
+            player::director_play(pd);
+            animate();
+            expect(near(x_of(a), 10.5),
+                   "unsampled-root-rest: non-offset Track 1 drives root x to 10.5 while Track 2 is unsampled");
+
+            // Detach Track 1 before Track 2 first samples; advancing to t=0.6 must use original rest default 15.0!
+            player::director_set_generic_binding(pd, key_pos, nullptr);
+            player::director_advance(pd, 0.6);
+            animate();
+            expect(near(x_of(a), 15.0),
+                   "unsampled-root-rest: unsampled rotation-only offset clip preserves original root position rest default (15.0)");
             player::director_stop(pd);
         }
     }

@@ -324,9 +324,11 @@ std::vector<std::vector<anim::TimelineSample>> collect_animator_layers(const Pla
     std::vector<std::vector<anim::TimelineSample>> out;
     for (const auto& tr : pd->animation_tracks) {
         if (tr.animator_id != animator_id) continue;
-        for (const auto& layer : tr.layers) {
+        for (size_t li = 0; li < tr.layers.size(); li++) {
+            const auto& layer = tr.layers[li];
             std::vector<anim::TimelineSample> samples;
-            for (const auto& c : layer) {
+            for (size_t ci = 0; ci < layer.size(); ci++) {
+                const auto& c = layer[ci];
                 if (c.reach() > t) break;  // sorted by reach(): no later clip contributes yet
                 double local = 0.0;
                 float w = 1.0f;
@@ -348,6 +350,8 @@ std::vector<std::vector<anim::TimelineSample>> collect_animator_layers(const Pla
                 smp.offset_pos = c.offset_pos;
                 smp.offset_rot = c.offset_rot;
                 smp.track_id = tr.track_id;
+                smp.layer_index = int32_t(li);
+                smp.clip_index = int32_t(ci);
                 samples.push_back(smp);
             }
             out.push_back(std::move(samples));
@@ -430,18 +434,13 @@ anim::TimelinePruneSpec build_prune_spec(const PlayableDirector* pd, int32_t ani
     for (const auto& tr : pd->animation_tracks) {
         if (tr.animator_id != animator_id) continue;
         if (tr.track_id) spec.surviving_track_ids.push_back(tr.track_id);
-        for (const auto& layer : tr.layers) {
-            for (const auto& c : layer) {
+        for (size_t li = 0; li < tr.layers.size(); li++) {
+            const auto& layer = tr.layers[li];
+            for (size_t ci = 0; ci < layer.size(); ci++) {
+                const auto& c = layer[ci];
                 if (!c.clip_id) continue;
-                bool merged = false;
-                for (auto& sc : spec.surviving_clips) {
-                    if (sc.clip_id == c.clip_id) {
-                        sc.root_offset = sc.root_offset || c.root_offset;
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged) spec.surviving_clips.push_back({c.clip_id, c.root_offset});
+                spec.surviving_clips.push_back({tr.track_id, int32_t(li), int32_t(ci), c.clip_id, c.root_offset,
+                                                c.remove_start, c.offset_pos, c.offset_rot});
             }
         }
     }

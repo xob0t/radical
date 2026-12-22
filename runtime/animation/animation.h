@@ -175,6 +175,8 @@ struct TimelineSample {
     Quaternion offset_rot{0, 0, 0, 1};
     bool additive = false;  // Legacy Animation: relative to the first sample.
     int32_t track_id = 0;   // Originating AnimationTrack instance_id (for surgical pending-sample pruning)
+    int32_t layer_index = -1;
+    int32_t clip_index = -1;
 };
 // What a PlayableDirector's AnimationTracks give the Animator they are bound to this frame: each track's clips, then
 // its override tracks', track after track; each layer goes over the ones before it where it animates something.
@@ -193,8 +195,14 @@ void release_timeline(Animator* a, int32_t director_id);
 // Surviving tracks and clips on a director targeting a shared Animator after a surgical detach
 // or root-offset recomputation (passed to prune_timeline_clips).
 struct TimelineSurvivingClip {
+    int32_t track_id = 0;
+    int32_t layer_index = -1;
+    int32_t clip_index = -1;
     int32_t clip_id = 0;
     bool root_offset = false;
+    bool remove_start = false;
+    Vector3 offset_pos{0, 0, 0};
+    Quaternion offset_rot{0, 0, 0, 1};
 };
 struct TimelinePruneSpec {
     std::vector<int32_t> surviving_track_ids;
