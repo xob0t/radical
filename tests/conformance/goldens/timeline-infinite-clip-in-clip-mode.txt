@@ -1,0 +1,40 @@
+BEGIN timeline-infinite-clip in-clip-mode
+init clipModeDur=d:3FD999999999533B
+frame i=0 t=d:0000000000000000 st=play x=f:BF800000
+frame i=1 t=d:3F947AE0C0000000 st=play x=f:BF800000
+frame i=2 t=d:3FA47AE0C0000000 st=play x=f:BF800000
+frame i=3 t=d:3FAEB85120000000 st=play x=f:BF800000
+frame i=4 t=d:3FB47AE0C0000000 st=play x=f:BF800000
+frame i=5 t=d:3FB99998F0000000 st=play x=f:BF800000
+frame i=6 t=d:3FBEB85120000000 st=play x=f:BF800000
+frame i=7 t=d:3FC1EB84A8000000 st=play x=f:BF800000
+frame i=8 t=d:3FC47AE0C0000000 st=play x=f:BF800000
+frame i=9 t=d:3FC70A3CD8000000 st=play x=f:BF800000
+frame i=10 t=d:3FC99998F0000000 st=play x=f:BF800000
+frame i=11 t=d:3FCC28F508000000 st=play x=f:BF800000
+frame i=12 t=d:3FCEB85120000000 st=play x=f:BF800000
+frame i=13 t=d:3FD0A3D69C000000 st=play x=f:BF800000
+frame i=14 t=d:3FD1EB84A8000000 st=play x=f:BF800000
+frame i=15 t=d:3FD33332B4000000 st=play x=f:BF800000
+frame i=16 t=d:3FD47AE0C0000000 st=play x=f:BF800000
+frame i=17 t=d:3FD5C28ECC000000 st=play x=f:BF800000
+frame i=18 t=d:3FD70A3CD8000000 st=play x=f:BF800000
+frame i=19 t=d:3FD851EAE4000000 st=play x=f:BF800000
+frame i=20 t=d:3FD99998F0000000 st=play x=f:BF800000
+frame i=21 t=d:3FD999999999533B st=play x=f:BF800000
+event f=22 what=stopped who=clipMode t=d:0000000000000000 st=pause
+frame i=22 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=23 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=24 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=25 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=26 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=27 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=28 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=29 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=30 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=31 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=32 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=33 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=34 t=d:0000000000000000 st=pause x=f:BF800000
+frame i=35 t=d:0000000000000000 st=pause x=f:BF800000
+END

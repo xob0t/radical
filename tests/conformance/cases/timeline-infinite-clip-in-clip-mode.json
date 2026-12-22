@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-infinite-clip",
+  "case": "in-clip-mode",
+  "fps": 50,
+  "ulps": 8
+}

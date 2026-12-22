@@ -116,7 +116,7 @@ public:
         // Animator can recompute Auto root offsets in place without re-parsing the TimelineAsset.
         Vector3 clip_offset_pos{0, 0, 0};
         Vector3 clip_offset_euler{0, 0, 0};
-        // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
+        // A track's recorded infinite clip: plays at timeline time for the whole timeline (start = 0).
         bool infinite = false;
         double reach() const { return start - pre_time; }  // the earliest time it contributes
     };
@@ -124,6 +124,7 @@ public:
         int32_t track_id = 0;
         int32_t animator_id = 0;
         bool parsed_has_controller = false;
+        bool parent_muted = false;
         bool has_offset_source = false;
         int32_t track_offset = 0;  // AnimationTrack.m_TrackOffset: 0 ApplyTransformOffsets, 1 ApplySceneOffsets, 2 Auto
         Vector3 track_offset_pos{0, 0, 0};
