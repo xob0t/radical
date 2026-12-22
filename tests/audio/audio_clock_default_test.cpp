@@ -74,12 +74,12 @@ void policy_table() {
     expect(mem_bounds.memory_buffer_ms == 250 && mem_bounds.stream_buffer_ms == 10000,
            "boundary: MEMORY_BUFFER_MS=250 and STREAM_BUFFER_MS=10000 accepted");
 
-    for (const char* bad_mem : {"-1", "100", "249", "10001", "500ms", " 500", "999999999999999999999"}) {
+    for (const char* bad_mem : {"-1", "100", "249", "10001", "750ms", " 750", "999999999999999999999"}) {
         const auto r = audio::resolve_audio_policy(true, false, "", "", bad_mem, "", false);
         expect(r.memory_buffer_ms == 500,
                std::string("invalid RADICAL_AUDIO_MEMORY_BUFFER_MS=") + bad_mem + " falls back to default (500)");
     }
-    for (const char* bad_stream : {"0", "-500", "499", "10001", "1500ms", " 1500", "999999999999999999999"}) {
+    for (const char* bad_stream : {"0", "-500", "499", "10001", "2500ms", " 2500", "999999999999999999999"}) {
         const auto r = audio::resolve_audio_policy(true, false, "", "", "", bad_stream, false);
         expect(r.stream_buffer_ms == 1500,
                std::string("invalid RADICAL_AUDIO_STREAM_BUFFER_MS=") + bad_stream + " falls back to default (1500)");

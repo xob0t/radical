@@ -4586,6 +4586,8 @@ void test_decode_once_preempted_by_urgent_load() {
         Mixer m(cfg);
 
         std::atomic<bool> enqueued_urgent{false};
+        std::atomic<bool> urgent_published{false};
+        std::atomic<int64_t> enqueue_ns{0};
         m.set_loader_decode_step_hook([&](bool done) {
             decode_steps.fetch_add(1, std::memory_order_relaxed);
             if (!done && !enqueued_urgent.exchange(true, std::memory_order_acq_rel)) {
@@ -4594,6 +4596,11 @@ void test_decode_once_preempted_by_urgent_load() {
                 // give_way() sleep between step_decode and re-checking load_queue_.
                 m.set_streams_low_for_test(true);
                 m.load_clip(urgent_clip, Mixer::LoadPriority::Urgent);
+                enqueue_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count(),
+                                 std::memory_order_relaxed);
+                urgent_published.store(true, std::memory_order_release);
             }
             if (done) decode_finished.store(true, std::memory_order_release);
         });
@@ -4605,17 +4612,20 @@ void test_decode_once_preempted_by_urgent_load() {
         m.play(s1);
         m.play(s2);
 
-        const bool hook_fired = wait_for([&] { return enqueued_urgent.load(std::memory_order_acquire); });
+        const bool hook_fired = wait_for([&] { return urgent_published.load(std::memory_order_acquire); });
         // While streams_low_ is STILL true, loader_main must pop urgent_clip off load_queue_ promptly
-        // (within 50 ms — a give_way() sleep in the step branch would stall this for >= 100 ms).
+        // (within 50 ms of enqueue — a give_way() sleep in the step branch would stall this for >= 100 ms).
         bool dequeued_promptly = false;
         if (hook_fired) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-            while (std::chrono::steady_clock::now() < deadline) {
+            const auto deadline = std::chrono::steady_clock::time_point(
+                                      std::chrono::nanoseconds(enqueue_ns.load(std::memory_order_relaxed))) +
+                                  std::chrono::milliseconds(50);
+            for (;;) {
                 if (m.urgent_load_queue_size_for_test() == 0) {
-                    dequeued_promptly = true;
+                    dequeued_promptly = (std::chrono::steady_clock::now() <= deadline);
                     break;
                 }
+                if (std::chrono::steady_clock::now() >= deadline) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
