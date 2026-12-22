@@ -29,10 +29,11 @@
 //   RADICAL_AUDIO_REVERB=full|off  bus reverbs (Radical.Audio.AddBusReverb) on, or off (their dry level only, no
 //                                tail). Default: full; off on the PS Vita
 //   RADICAL_AUDIO_DECODE_CACHE=<MiB>  the decode-once budget: a short compressed clip played again is decoded once,
-//                                on the loader, and kept as 16-bit samples (ClipAudio::decode_once). Default 8; 0 off
-//   RADICAL_AUDIO_DECODE_SECONDS=<s>  the longest clip decoded once (default 3)
-//   RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms>  how far ahead a compressed clip in memory is decoded (real time: 1000; at
-//                                least 250); a file's streams keep 3 s
+//                                on the loader, and kept as 16-bit samples (ClipAudio::decode_once). Default 8
+//                                (20 on PS Vita); 0 off
+//   RADICAL_AUDIO_DECODE_SECONDS=<s>  the longest clip decoded once (default 3; 5.5 on PS Vita)
+//   RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms>  how far ahead a compressed clip in memory is decoded (real time: 1000, or
+//                                500 on PS Vita; at least 250); a file's streams keep 3 s (1.5 s on PS Vita)
 //   RADICAL_AUDIO_VORBIS_SHARED=0  each Vorbis decoder builds its own setup's codebook tables (decoder.cpp)
 //
 // The output opens lazily, on the first audio call. If the device can't open, the engine
@@ -229,6 +230,35 @@ void shutdown();
 // "null", "wav") and RADICAL_AUDIO_CLOCK's value ("" when unset): the defaults at the top of this file.
 // `deterministic` is player::timing::deterministic().
 bool frame_driven_clock(const std::string& kind, const std::string& clock, bool deterministic);
+
+// Platform-specific audio decode cache and ring buffer defaults (desktop vs PS Vita).
+struct PlatformAudioDefaults {
+    double decode_cache_mib;
+    double decode_seconds;
+    int memory_buffer_ms;
+    int stream_buffer_ms;
+};
+constexpr PlatformAudioDefaults kDesktopAudioDefaults{8.0, 3.0, 1000, 3000};
+constexpr PlatformAudioDefaults kVitaAudioDefaults{20.0, 5.5, 500, 1500};
+inline constexpr PlatformAudioDefaults default_audio_policy(bool vita
+#if defined(__vita__)
+                                                            = true
+#else
+                                                            = false
+#endif
+) {
+    return vita ? kVitaAudioDefaults : kDesktopAudioDefaults;
+}
+
+struct ResolvedAudioPolicy {
+    uint64_t decode_cache_bytes = 0;
+    double decode_seconds = 0.0;
+    int memory_buffer_ms = 0;
+    int stream_buffer_ms = 0;
+};
+ResolvedAudioPolicy resolve_audio_policy(bool vita, bool frame_driven, const std::string& decode_cache_env,
+                                         const std::string& decode_seconds_env, const std::string& memory_buffer_env,
+                                         const std::string& stream_buffer_env, bool log_warnings = true);
 // Tests: force the real-time output thread startup to fail in start().
 void set_fail_output_thread_start_for_tests(bool fail);
 

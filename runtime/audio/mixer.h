@@ -125,6 +125,62 @@ DecodeTally& decode_tally();
 
 struct SourceShared;
 
+// Bounded pool of reusable float ring buffers for Stream::ring_. Eliminates steady-state malloc/free
+// churn (and newlib's global non-PI __malloc_lock contention on PS Vita) when opening/closing voices.
+// Never allocates or frees heap memory while holding its internal mutex.
+class RingBufferPool {
+public:
+    static constexpr size_t kDefaultMaxBuffers = 12;
+    // Covers 1.5 s stereo @ 48 kHz (144k floats, ~562 KiB) and 500 ms..1 s memory rings while keeping
+    // outlier multi-second buffers out of the pool.
+    static constexpr size_t kDefaultMaxFloatsPerBuffer = 192 * 1024;
+    static constexpr size_t kDefaultMaxTotalBytes = 4 * 1024 * 1024;
+
+    struct Stats {
+        uint64_t acquires = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t returns = 0;
+        uint64_t dropped_full = 0;
+        uint64_t dropped_oversize = 0;
+        size_t pooled_count = 0;
+        size_t pooled_bytes = 0;
+    };
+
+    explicit RingBufferPool(size_t max_buffers = kDefaultMaxBuffers,
+                            size_t max_floats_per_buffer = kDefaultMaxFloatsPerBuffer,
+                            size_t max_total_bytes = kDefaultMaxTotalBytes);
+    ~RingBufferPool();
+    RingBufferPool(const RingBufferPool&) = delete;
+    RingBufferPool& operator=(const RingBufferPool&) = delete;
+
+    // Acquires a buffer with capacity >= `needed_floats` and size == `needed_floats`.
+    // Allocates outside mutex_ on a miss (may throw std::bad_alloc).
+    std::vector<float> acquire(size_t needed_floats);
+    // Returns `buf` to the pool if within slot/size/total-byte bounds; otherwise frees outside mutex_.
+    void release(std::vector<float>&& buf) noexcept;
+    // Frees all pooled buffers outside mutex_.
+    void clear() noexcept;
+    Stats stats() const;
+
+private:
+    size_t round_up_floats(size_t needed_floats) const noexcept;
+
+    const size_t max_buffers_;
+    const size_t max_floats_per_buffer_;
+    const size_t max_total_bytes_;
+    mutable platform::Mutex mutex_;
+    std::vector<std::vector<float>> slots_;  // fixed to max_buffers_ in ctor: O(1) push/pop, never reallocs
+    size_t count_ = 0;
+    size_t pooled_bytes_ = 0;
+    uint64_t acquires_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t returns_ = 0;
+    uint64_t dropped_full_ = 0;
+    uint64_t dropped_oversize_ = 0;
+};
+
 class Stream {
 public:
     // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
@@ -147,10 +203,10 @@ public:
     // A stream opened now, with its decoder (and whether that decoder's byte snapshot is mixer-decodable).
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop,
-           bool mixer_decodable);
+           bool mixer_decodable, std::weak_ptr<RingBufferPool> ring_pool = {});
     // A stream opened later by open(), at clip frame `frame` (owned by `owner` for its entire lifetime).
     Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer,
-           bool prewarm = false);
+           bool prewarm = false, std::weak_ptr<RingBufferPool> ring_pool = {});
     ~Stream();
     Stream(const Stream&) = delete;
     Stream& operator=(const Stream&) = delete;
@@ -301,6 +357,7 @@ private:
     std::atomic<bool> prefill_skipped_{false};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
+    std::weak_ptr<RingBufferPool> ring_pool_;
     std::vector<float> ring_;
     std::atomic<size_t> write_{0}, read_{0};  // frames, monotonic
     std::atomic<bool> finished_{false};
@@ -588,6 +645,14 @@ public:
         mem_worker_open_hook_ = std::move(hook);
         has_mem_worker_open_hook_.store(bool(mem_worker_open_hook_), std::memory_order_release);
     }
+    void set_loader_decode_step_hook(std::function<void(bool done)> hook) {
+        std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
+        loader_decode_step_hook_ = std::move(hook);
+        has_loader_decode_step_hook_.store(bool(loader_decode_step_hook_), std::memory_order_release);
+    }
+    RingBufferPool::Stats ring_pool_stats() const {
+        return ring_pool_ ? ring_pool_->stats() : RingBufferPool::Stats{};
+    }
     void set_fail_mem_worker_starts(int count) { fail_mem_worker_starts_.store(count); }
     // Tests: force streamer_ or loader_ thread startup to fail in Mixer constructors.
     static void set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loader);
@@ -661,6 +726,7 @@ private:
     std::function<void(const OpenTimes&)> open_hook_;
     // Main thread.
     MainOpens main_opens_;
+    std::shared_ptr<RingBufferPool> ring_pool_;
     std::vector<std::shared_ptr<Stream>> streams_;  // every live stream (owner)
     float listener_volume_ = 1;
     bool listener_paused_ = false;
@@ -745,9 +811,11 @@ private:
     std::atomic<int> fail_mem_worker_starts_{0};
     std::atomic<bool> has_streamer_scan_hook_{false};
     std::atomic<bool> has_mem_worker_open_hook_{false};
+    std::atomic<bool> has_loader_decode_step_hook_{false};
     platform::Mutex test_hook_mutex_;
     std::function<void(bool cached_scan)> streamer_scan_hook_;
     std::function<void()> mem_worker_open_hook_;
+    std::function<void(bool done)> loader_decode_step_hook_;
     std::atomic<bool> quit_{false};
     // Loader.
     void upgrade_clip(const std::shared_ptr<const ClipAudio>& clip);
