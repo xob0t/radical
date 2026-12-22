@@ -380,6 +380,11 @@ target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radic
 target_compile_options(radical_probes PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 if(WIN32 OR RADICAL_LINUX_X64)
+  option(RADICAL_READ_ORDER_TRACE "Enable desktop serialized read-order recording" OFF)
+  if(RADICAL_READ_ORDER_TRACE)
+    set_property(SOURCE runtime/serialize/serialized_file.cpp hosts/common/host_common.cpp
+                 tests/serialize/read_cache_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS RADICAL_READ_ORDER_TRACE)
+  endif()
   # Stamp a SHA-256 digest of the shader-pipeline sources into radical (--shader-sources-digest) so
   # tools/recovered/precompile_shaders.py can verify exe freshness directly instead of comparing file mtimes.
   # Must match tools/recovered/precompile_shaders.py:SHADER_SOURCE_FILES and shader_sources_digest().

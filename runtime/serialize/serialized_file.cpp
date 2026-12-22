@@ -359,6 +359,9 @@ bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
     const uint64_t total = file_->size();
     if (offset > total || len > total - offset) return false;
     if (len == 0) return true;
+#ifdef RADICAL_READ_ORDER_TRACE
+    if (read_order_observer) read_order_observer(name_, offset, len);
+#endif
     if (prefetched_.serve(offset, dst, len)) return true;
     constexpr size_t kMaxBuffered = 32 * 1024;
     if (len > kMaxBuffered) {

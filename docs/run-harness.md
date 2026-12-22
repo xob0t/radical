@@ -51,6 +51,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 | `RADICAL_STATE_HASH=1` or `=fixed` | a checksum of the simulated state after every frame (`=fixed`: after every FixedUpdate step too) in `run/state.tsv` ("State hash" below); off by default | `runtime/player/state_hash.h` |
 | `RADICAL_DRAW_LOG=1` or `=<file>` | what the run drew: one row per renderer and material a camera drew, with the frames it was drawn in, in `run/draw-log.tsv` (or that file), written at the end of the run ("Draw log" below); off by default | `runtime/render/draw_log.h` |
 | `RADICAL_DATA_OVERLAY=<dir>` | files in `<dir>` stand in for the data folder's files of the same name (a port's scene cuts, [scene-cuts.md](scene-cuts.md)); the log names each one | `runtime/serialize/asset_db.h` |
+| `RADICAL_READ_ORDER_TRACE=<file>` | main-thread serialized ranges and loader file requests for [packing in read order](serialized-order.md), desktop builds configured with `-DRADICAL_READ_ORDER_TRACE=ON` only | `hosts/common/host_common.cpp` |
 | `RADICAL_STATE_HASH_KEY=path` | the state hash keyed by GameObject path instead of instance id ("State hash" below) | `runtime/player/state_hash.h` |
 | `RADICAL_STATE_HASH_DETAIL=<frame>[,<frame>...]` | on those frames, every value the hash covers, by object, in `state.tsv` too | `runtime/player/state_hash.h` |
 | `RADICAL_PHYSICS2D_LOG=1` | every Physics2D trigger and collision event (Stay too) in the log; without it, the first 64 Enter/Exit events | `runtime/physics2d/world.cpp` |
@@ -64,7 +65,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 
 The PC host resolves command-line paths against the launch directory. It also resolves `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, the path after `wav:` in `RADICAL_AUDIO`, `RADICAL_TEST_CALLS`, the path after `@` in `RADICAL_TEST_CALLS_ALLOW` and `RADICAL_ICALL_TRACE` there.
 
-The host then changes directory to `<work>/run`. Relative paths in `RADICAL_DATA_OVERLAY`, `RADICAL_DRAW_LOG`, `RADICAL_FIRST_USE`, `RADICAL_FIRST_USE_TRACE` and `RADICAL_GPU_COST_SHADERS` resolve there. Use absolute paths in scripts that change working directories.
+The host then changes directory to `<work>/run`. Relative paths in `RADICAL_DATA_OVERLAY`, `RADICAL_DRAW_LOG`, `RADICAL_FIRST_USE`, `RADICAL_FIRST_USE_TRACE`, `RADICAL_READ_ORDER_TRACE` and `RADICAL_GPU_COST_SHADERS` resolve there. Use absolute paths in scripts that change working directories.
 
 The switches that turn off an engine cache, fast path or prewarm for an A/B run (`RADICAL_BATCHING`, `RADICAL_CULL_CACHE`, `RADICAL_PHYSICS2D_SUBSTEP_CACHE` and others) are in [engine-switches.md](engine-switches.md), with their defaults, how each is parsed and when it is read.
 
