@@ -155,12 +155,18 @@ RADICAL_ICALL("UnityEngine.Texture::get_isReadable_Injected(System.IntPtr)", boo
 
 RADICAL_ICALL("UnityEngine.Texture::set_filterMode_Injected(System.IntPtr,UnityEngine.FilterMode)", void,
               texture_set_filter_mode, (intptr_t self, int32_t mode)) {
-    if (Texture* t = object_cast<Texture>(self)) t->filter = mode;
+    if (Texture* t = object_cast<Texture>(self); t && t->filter != mode) {
+        t->filter = mode;
+        bump_texture_state_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Texture::set_wrapMode_Injected(System.IntPtr,UnityEngine.TextureWrapMode)", void,
               texture_set_wrap_mode, (intptr_t self, int32_t mode)) {
-    if (Texture* t = object_cast<Texture>(self)) t->wrap_u = t->wrap_v = mode;
+    if (Texture* t = object_cast<Texture>(self); t && (t->wrap_u != mode || t->wrap_v != mode)) {
+        t->wrap_u = t->wrap_v = mode;
+        bump_texture_state_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Texture::get_filterMode_Injected(System.IntPtr)", int32_t, texture_get_filter_mode,

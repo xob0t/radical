@@ -26,7 +26,7 @@ namespace radical::render {
 
 class Renderer;
 
-// Monotonic counter bumped whenever any Texture retires or changes its sampled size/dimensions.
+// Monotonic counter bumped whenever any Texture retires or changes its sampled size/dimensions or sampling state.
 uint64_t texture_state_generation() noexcept;
 void bump_texture_state_generation() noexcept;
 

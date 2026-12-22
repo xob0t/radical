@@ -133,6 +133,54 @@ void anisotropy() {
     set_mode(saved);
 }
 
+void sampling_state_generation() {
+    auto set_filter_direct = icall<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Texture::set_filterMode(UnityEngine.FilterMode)");
+    auto set_filter_injected = icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.Texture::set_filterMode_Injected(System.IntPtr,UnityEngine.FilterMode)");
+    auto set_wrap_direct = icall<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Texture::set_wrapMode(UnityEngine.TextureWrapMode)");
+    auto set_wrap_injected = icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.Texture::set_wrapMode_Injected(System.IntPtr,UnityEngine.TextureWrapMode)");
+
+    Texture2D tex;
+    intptr_t ptr = reinterpret_cast<intptr_t>(&tex);
+    auto* obj = reinterpret_cast<Il2CppObject*>(&ptr);
+    // Defaults: filter = 1 (Bilinear), wrap_u = 0 (Repeat), wrap_v = 0 (Repeat).
+    uint64_t gen = texture_state_generation();
+    set_filter_direct(obj, 1);
+    check(texture_state_generation() == gen, "unchanged filterMode (direct) does not bump generation");
+    set_filter_direct(obj, 0);
+    check(tex.filter == 0 && texture_state_generation() == gen + 1, "changed filterMode (direct) bumps generation");
+
+    gen = texture_state_generation();
+    set_filter_injected(ptr, 0);
+    check(texture_state_generation() == gen, "unchanged filterMode (injected) does not bump generation");
+    set_filter_injected(ptr, 2);
+    check(tex.filter == 2 && texture_state_generation() == gen + 1, "changed filterMode (injected) bumps generation");
+
+    gen = texture_state_generation();
+    set_wrap_direct(obj, 0);
+    check(texture_state_generation() == gen, "unchanged wrapMode (direct) does not bump generation");
+    set_wrap_direct(obj, 1);
+    check(tex.wrap_u == 1 && tex.wrap_v == 1 && texture_state_generation() == gen + 1,
+          "changed wrapMode (direct) bumps generation");
+
+    gen = texture_state_generation();
+    set_wrap_injected(ptr, 1);
+    check(texture_state_generation() == gen, "unchanged wrapMode (injected) does not bump generation");
+    // Asymmetric wrap axes (e.g. from serialized TextureSettings): changing wrap_v alone must still bump.
+    tex.wrap_v = 2;
+    set_wrap_injected(ptr, 1);
+    check(tex.wrap_u == 1 && tex.wrap_v == 1 && texture_state_generation() == gen + 1,
+          "wrapMode (injected) bumps generation when only wrap_v differs");
+
+    gen = texture_state_generation();
+    set_wrap_injected(ptr, 0);
+    check(tex.wrap_u == 0 && tex.wrap_v == 0 && texture_state_generation() == gen + 1,
+          "changed wrapMode (injected) bumps generation");
+}
+
 void pixels() {
     auto create = icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t, intptr_t)>(
         "UnityEngine.Texture2D::Internal_CreateImpl(UnityEngine.Texture2D,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)");
@@ -381,6 +429,7 @@ int main(int argc, char**) {
     install_runtime();
     formats();
     anisotropy();
+    sampling_state_generation();
     pixels();
     targets();
     render_buffers();
