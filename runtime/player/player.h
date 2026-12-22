@@ -358,6 +358,11 @@ GameObject* find_game_object(std::string_view path);
 // destroyed or deactivated by an earlier one are skipped.
 void send_hierarchy_message(GameObject* root, const char* message);
 
+// Unity's OnTransformChildrenChanged: the parameterless message to every script directly on `parent` only (never
+// ancestors or children), in component order, regardless of enabled state or activeInHierarchy. Skips destroyed,
+// destroying, persistent-asset, and unloading-scene parents.
+void send_transform_children_changed(GameObject* parent);
+
 // A physics message (OnTriggerEnter2D, OnCollisionStay2D, ...) to every script on `go`, enabled or not, as Unity sends
 // them: the overload with one parameter gets `arg`, else the parameterless one is called. Nothing when `go` is
 // inactive or gone. has_physics_message: whether any script on `go` would receive it (so callers can skip building

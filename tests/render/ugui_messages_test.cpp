@@ -59,6 +59,7 @@ struct FakeClass {
 
 FakeClass g_panel{"Panel", nullptr, {{"OnTransformParentChanged", nullptr}, {"OnCanvasGroupChanged", nullptr},
                                      {"OnRectTransformDimensionsChange", nullptr}}};
+FakeClass g_layout{"Layout", nullptr, {{"OnTransformParentChanged", nullptr}, {"OnTransformChildrenChanged", nullptr}}};
 FakeClass g_derived{"DerivedPanel", &g_panel, {}};  // inherits Panel's methods
 FakeClass g_plain{"Plain", nullptr, {}};            // has none
 
@@ -74,7 +75,7 @@ struct Invoked {
 std::vector<Invoked> g_invoked;
 
 void install_fake_runtime() {
-    for (FakeClass* k : {&g_panel, &g_derived, &g_plain})
+    for (FakeClass* k : {&g_panel, &g_layout, &g_derived, &g_plain})
         for (FakeMethod& m : k->methods) m.owner = k;
     il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* { return fake(k)->name; };
     il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) -> const char* { return "Game"; };
@@ -262,7 +263,8 @@ int main() {
         root.go->set_active_self(false);
         reset();
         set_parent(ptr(root.t), 0, true);
-        expect(g_invoked.empty() && g_messages.empty(), "nothing goes out when the moved root is inactive");
+        expect(count_all("OnTransformParentChanged") == 0 && recipient(root.mb, "OnTransformParentChanged") == 0,
+               "no OnTransformParentChanged goes out when the moved root is inactive");
     }
 
     // 3. OnCanvasGroupChanged.
@@ -343,6 +345,97 @@ int main() {
                "a script whose class inherits the method gets it through the base class's method");
         expect(recipient(plain.mb, "OnTransformParentChanged") == 1 && count(plain.mb, "OnTransformParentChanged") == 0,
                "a class without the method is a recipient but gets no call");
+        reset();
+    }
+
+    // 6. OnTransformChildrenChanged: SetParent, sibling order, DetachChildren, DestroyImmediate, inactive/disabled.
+    {
+        auto set_sibling_index = icall<void (*)(intptr_t, int32_t)>(
+            "UnityEngine.Transform::SetSiblingIndex_Injected(System.IntPtr,System.Int32)");
+        auto set_first = icall<void (*)(intptr_t)>("UnityEngine.Transform::SetAsFirstSibling_Injected(System.IntPtr)");
+        auto set_last = icall<void (*)(intptr_t)>("UnityEngine.Transform::SetAsLastSibling_Injected(System.IntPtr)");
+        auto detach = icall<void (*)(intptr_t)>("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)");
+
+        Node gp = node("gp", nullptr, false, &g_layout);
+        Node p1 = node("p1", gp.t, false, &g_layout);
+        Node p2 = node("p2", gp.t, false, &g_layout);
+        Node child = node("child", p1.t, false, &g_layout);
+        reset();
+        set_parent(ptr(child.t), ptr(p2.t), false);
+        expect(count(gp.mb, "OnTransformChildrenChanged") == 0 && count(child.mb, "OnTransformChildrenChanged") == 0,
+               "OnTransformChildrenChanged: direct parents only (not grandparent or moved child)");
+        expect(count(p1.mb, "OnTransformChildrenChanged") == 1 && count(p2.mb, "OnTransformChildrenChanged") == 1,
+               "OnTransformChildrenChanged: both old and new direct parents notified");
+        expect(g_invoked.size() == 3 && g_invoked[0].script_id == child.mb->instance_id &&
+                   g_invoked[0].method == "OnTransformParentChanged" && g_invoked[1].script_id == p1.mb->instance_id &&
+                   g_invoked[1].method == "OnTransformChildrenChanged" &&
+                   g_invoked[2].script_id == p2.mb->instance_id && g_invoked[2].method == "OnTransformChildrenChanged",
+               "SetParent order: child OnTransformParentChanged, oldParent, newParent");
+
+        // Disabled and inactive/unawakened parents still receive OnTransformChildrenChanged.
+        Node inact = node("inact", nullptr, false, &g_layout);
+        inact.go->set_active_self(false);
+        inact.mb->enabled = false;
+        inact.mb->did_awake = false;
+        reset();
+        set_parent(ptr(child.t), ptr(inact.t), false);
+        expect(count(p2.mb, "OnTransformChildrenChanged") == 1 && count(inact.mb, "OnTransformChildrenChanged") == 1,
+               "OnTransformChildrenChanged fires on inactive/disabled/unawakened parent");
+
+        // Sibling ordering (including negative index -> last and no-op suppression).
+        Node sp = node("sp", nullptr, false, &g_layout);
+        Node a = node("a", sp.t, false, &g_layout);
+        Node b = node("b", sp.t, false, &g_layout);
+        Node c = node("c", sp.t, false, &g_layout);
+        reset();
+        set_sibling_index(ptr(c.t), 0);
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 1 && sp.t->children[0] == c.t,
+               "SetSiblingIndex(0) moves child and notifies parent");
+        reset();
+        set_sibling_index(ptr(c.t), 0);
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 0, "SetSiblingIndex no-op does not notify");
+        set_sibling_index(ptr(c.t), -1);
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 1 && sp.t->children[2] == c.t,
+               "SetSiblingIndex(-1) moves child to last and notifies parent");
+        reset();
+        set_last(ptr(c.t));
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 0, "SetAsLastSibling no-op does not notify");
+        set_first(ptr(c.t));
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 1 && sp.t->children[0] == c.t,
+               "SetAsFirstSibling notifies parent");
+        reset();
+        set_last(ptr(a.t));
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 1 && sp.t->children[2] == a.t,
+               "SetAsLastSibling notifies parent when moving");
+
+        // DetachChildren: once per child, no-op when empty.
+        reset();
+        detach(ptr(sp.t));
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 3 && sp.t->children.empty(),
+               "DetachChildren notifies parent once per detached child");
+        reset();
+        detach(ptr(sp.t));
+        expect(count(sp.mb, "OnTransformChildrenChanged") == 0, "DetachChildren on empty parent sends nothing");
+
+        // DestroyImmediate: surviving parent notified; destroyed parent+child subtree does not notify destroyed parent.
+        Node dp = node("dp", nullptr, false, &g_layout);
+        Node dc = node("dc", dp.t, false, &g_layout);
+        Node dgc = node("dgc", dc.t, false, &g_layout);
+        (void)dgc;
+        reset();
+        player::destroy_immediate(dc.go);
+        expect(count(dp.mb, "OnTransformChildrenChanged") == 1 && dp.t->children.empty(),
+               "DestroyImmediate(child): surviving parent notified after unlink");
+        expect(count(dc.mb, "OnTransformChildrenChanged") == 0,
+               "DestroyImmediate(child): destroyed child not notified for its own grandchild");
+
+        Node sub_p = node("sub_p", nullptr, false, &g_layout);
+        Node sub_c = node("sub_c", sub_p.t, false, &g_layout);
+        (void)sub_c;
+        reset();
+        player::destroy_immediate(sub_p.go);
+        expect(count(sub_p.mb, "OnTransformChildrenChanged") == 0,
+               "DestroyImmediate(parent): destroyed parent not notified for its own children");
         reset();
     }
 
