@@ -2209,8 +2209,7 @@ void Mixer::apply(Command& c) {
                     v->reset_stream(c.stream, c.frame);
                     v->seek = c.seek;
                     if (!v->started) {
-                        v->due = std::max(v->start_at, now_f);
-                        v->paused_at = v->paused ? now_f : -1.0;
+                        if (!v->paused) v->due = std::max(v->start_at, now_f);
                         v->suppress_catch_up = true;
                     }
                     matched = true;

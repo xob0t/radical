@@ -579,6 +579,49 @@ void first_play_review_tests() {
             rig.mixer.stop(s);
             rig.mixer.stop_workers();
         }
+        // 9c. Scheduled playback + pause + pre-start explicit seek: preserves paused_at across SetStream so
+        //     unpausing shifts the scheduled start by the full pause duration (8192 + (6144 - 1024) = 13312).
+        {
+            auto gated = std::make_shared<GatedBytes>(long_bank);
+            auto clip = ClipAudio::deferred(
+                "seek_scheduled_pause_2s", LoadType::CompressedInMemory, 2, 44100, long_spec.samples,
+                [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(44100);
+            Source s;
+            s.clip = clip;
+            const double start_sec = 8192.0 / 44100.0;
+            rig.mixer.play(s, Mixer::When::AtDsp, start_sec);
+            rig.run(1024);                 // clock = 1024
+            rig.mixer.pause(s);            // paused_at = 1024
+            rig.run(3072);                 // clock = 4096 (3072 paused frames elapsed)
+            rig.mixer.set_position(s, 7000);
+            rig.run(2048);                 // clock = 6144 (5120 total paused frames)
+            rig.mixer.unpause(s);          // start_at shifts to 8192 + 5120 = 13312
+            gated->open_all = true;
+            const bool opened = wait_for([&] {
+                return clip->ready() && s.stream && s.stream->opened() &&
+                       (s.stream->available() >= 4096 || s.stream->producer_done());
+            });
+            check(opened, "scheduled+pause+seek: stream opened after gate release");
+            for (int b = 0; b < 10; b++) {
+                if (s.stream && s.stream->streamer_filled()) {
+                    check(wait_for([&] {
+                              return s.stream->available() >= 1024 || s.stream->producer_done();
+                          }),
+                          "scheduled+pause+seek: worker refilled block %d", b);
+                }
+                rig.run(1024);
+            }
+            const int64_t s0 = rig.first_sound();
+            bool exact = opened && s0 == 13312 && s.stream->first_frame() == 7000;
+            for (int64_t f = 0; exact && f < 2048; f++)
+                exact = rig.out[size_t(2 * (s0 + f))] == long_l(7000 + f);
+            check(exact,
+                  "scheduled+pause+seek: starts at 13312 with sought frame 7000 (s0=%lld first=%lld)",
+                  (long long)s0, (long long)s.stream->first_frame());
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+        }
     }
 }
 
