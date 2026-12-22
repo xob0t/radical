@@ -10,6 +10,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/skinning.h"
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "scripting/icalls.h"
@@ -955,6 +956,22 @@ RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_bones_Injected(System.IntPtr
         auto* bone = object_cast<Transform>(managed::cached_ptr(slots[i]));
         skin->bone_ids.push_back(bone ? bone->instance_id : 0);
     }
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::BakeMesh_Injected(System.IntPtr,System.IntPtr,System.Boolean)", void,
+              skinned_bake_mesh, (intptr_t self, intptr_t mesh, bool use_scale)) {
+    auto* skin = object_cast<SkinnedMeshRenderer>(self);
+    auto* dst = object_cast<Mesh>(mesh);
+    if (!skin || !dst) return;
+    bake_skinned_mesh(*skin, *dst, use_scale);
+}
+
+RADICAL_DIRECT_VOID_OBJ1("UnityEngine.SkinnedMeshRenderer::BakeMesh(UnityEngine.Mesh,System.Boolean)",
+                         skinned_bake_mesh_direct, skinned_bake_mesh, bool)
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::BakeMesh(UnityEngine.Mesh)", void, skinned_bake_mesh_direct_1,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    skinned_bake_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh), false);
 }
 
 RADICAL_DIRECT_GET_OBJ("UnityEngine.SkinnedMeshRenderer::get_sharedMesh()", skinned_get_mesh_direct, skinned_mesh)

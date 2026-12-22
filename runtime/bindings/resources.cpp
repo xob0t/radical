@@ -532,12 +532,11 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String
     return make_operation("ResourceRequest", [&] { return load_resource_async(managed::to_utf8(path), type); });
 }
 
-RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
-              Il2CppArray*, resources_load_all, (ManagedSpanWrapper* path, Il2CppReflectionType* type)) {
+static Il2CppArray* load_all_resources(const std::string& path, Il2CppReflectionType* type) {
     std::vector<Object*> out;
     Il2CppClass* want = class_of(type);
     if (assets::is_open()) {
-        std::string p = normalize_resource_path(managed::to_utf8(path));
+        std::string p = normalize_resource_path(path);
         std::vector<serialize::ObjectHandle> found = assets::db().find_resources_prefix(p);
         std::unordered_set<Object*> seen;
         for (serialize::ObjectHandle h : found) {
@@ -557,14 +556,15 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
     return object_array(out, managed::classes.object);
 }
 
-#ifndef __vita__
+RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
+              Il2CppArray*, resources_load_all, (ManagedSpanWrapper* path, Il2CppReflectionType* type)) {
+    return load_all_resources(managed::to_utf8(path), type);
+}
+
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll(System.String,System.Type)", Il2CppArray*,
               resources_load_all_direct, (Il2CppString* path, Il2CppReflectionType* type)) {
-    ManagedSpanWrapper span{};
-    if (path) span = {il2cpp::il2cpp_string_chars(path), il2cpp::il2cpp_string_length(path)};
-    return resources_load_all(&span, type);
+    return load_all_resources(managed::to_utf8(path), type);
 }
-#endif
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Type)", Il2CppArray*,
               resources_find_objects_of_type_all, (Il2CppReflectionType* type)) {

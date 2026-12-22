@@ -55,7 +55,7 @@ bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size
     if (stack_bytes < 64 * 1024) stack_bytes = 64 * 1024;
     stack_bytes = (stack_bytes + 4095) & ~size_t(4095);
     // Ordinary attributes: no SCE_KERNEL_THREAD_ATTR_VM (native_thread.h). The creating thread's
-    // priority (or nudged higher/lower for real-time audio / background writers), and any core.
+    // priority (or nudged higher/lower for real-time audio / background writers).
     // On Vita, lower numeric values are higher priority (valid user range 64..191).
     const int current = sceKernelGetThreadCurrentPriority();
     int prio = current > 0 ? current : kDefaultPriority;
@@ -64,9 +64,20 @@ bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size
         else if (priority == Priority::High) prio = current - 8 < 64 ? 64 : current - 8;
         else if (priority == Priority::Low) prio = current + 8 > 191 ? 191 : current + 8;
     }
-    const SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, prio,
-                                                    SceSize(stack_bytes), 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
-                                                    nullptr);
+    // Isolate engine worker threads onto user Cores 1–2 so real-time audio mixing and background
+    // decode/stream/load/log bursts never preempt the main gameplay/render thread pinned to Core 0
+    // (hosts/vita/game_main.cpp). Realtime threads (audio output) get Core 1; background workers
+    // share Cores 1–2 at lower priority. Fall back to default affinity if the environment rejects it.
+    const int affinity = (priority == Priority::Realtime)
+                             ? SCE_KERNEL_CPU_MASK_USER_1
+                             : (SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
+    SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, prio,
+                                              SceSize(stack_bytes), 0, affinity, nullptr);
+    if (uid < 0 && affinity != SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT) {
+        uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, prio,
+                                           SceSize(stack_bytes), 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
+                                           nullptr);
+    }
     if (uid < 0) return false;
     note_thread(uid);
     Body* raw = body.release();  // the thread deletes it, and may be done before the start call returns

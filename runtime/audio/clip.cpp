@@ -28,10 +28,13 @@ std::atomic<uint32_t> g_decode_clips{0}, g_decode_no_room{0}, g_decode_failed{0}
 std::atomic<int64_t> g_decode_ns{0};
 std::atomic<uint32_t> g_decode_evicted{0};
 
-// What a prime or a full-cache upgrade must leave free in the C heap (the probe the engine sets): both are
-// optional, and the streams' rings, the decoders and the game itself still need that heap. A prime reads at most
-// kPrimeHeapBytes (its bank's head and the start it keeps).
-constexpr int64_t kCHeapReserve = 16 * 1024 * 1024;
+// What a prime, full-cache upgrade, or decode-once job must leave free in the C heap probe (which on Vita
+// already deducts the 48 MiB kernel user_reserve): both are optional, and the streams' rings, decoders and
+// the game itself still need headroom. A prime reads at most kPrimeHeapBytes (its bank's head and the start
+// it keeps). Eviction uses a lower hysteresis threshold (kCHeapEvictReserveBytes) so hovering near the
+// admission floor stops new optional decodes without evicting the entire decode cache in a storm.
+constexpr int64_t kCHeapReserve = ClipAudio::kCHeapReserveBytes;
+constexpr int64_t kCHeapEvictReserve = ClipAudio::kCHeapEvictReserveBytes;
 constexpr uint64_t kPrimeHeapBytes = 64 * 1024;
 int64_t heap_unknown() { return -1; }
 std::atomic<int64_t (*)()> g_heap_free{&heap_unknown};
@@ -700,7 +703,7 @@ size_t ClipAudio::decoded_list_size_for_tests() {
 
 uint64_t ClipAudio::evict_decoded_for_heap() {
     const int64_t avail = g_heap_free.load()();
-    if (avail < 0 || avail >= kCHeapReserve || g_decode_used.load() <= 0) return 0;
+    if (avail < 0 || avail >= kCHeapEvictReserve || g_decode_used.load() <= 0) return 0;
     // Short of C heap: every decoded clip goes that no voice played in the last second; what voices still read goes
     // when they end.
     const uint64_t n = evict_decoded(INT64_MAX, 1.0);

@@ -23,6 +23,7 @@
 #include "particles/particles.h"
 #include "player/director.h"
 #include "render/formats.h"
+#include "render/lightmap.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
@@ -525,7 +526,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         texture_subst::SequentialReadScope seq_reads(std::move(pack_spans));
         const size_t working_set_req = active_shared_bytes > 0 ? active_shared_bytes : total_shared_bytes;
         stats.working_set_reserved = dev->prewarm_texture_working_set(working_set_req);
-        constexpr size_t kMinFreeCHeap = size_t(24) << 20;  // C-heap reserve on fixed-heap targets (Vita)
+        constexpr size_t kMinFreeCHeap = kScenePrewarmMinFreeCHeap;  // C-heap reserve above platform headroom floor
         for (const PendingTex& item : to_upload) {
             Texture2D* tex = item.tex;
             if (tex->is_destroyed() || tex->pack_source >= 0) continue;
@@ -615,6 +616,13 @@ ScenePrewarmStats prewarm_scene_textures(int32_t scene_handle,
         for (Object* o : *extra_roots) {
             if (o && !o->is_destroyed()) roots.push_back(o);
         }
+    }
+    // Include baked lightmap textures owned by this scene so first-draw lightmap uploads do not stall gameplay.
+    for (const LightmapData& lm : lightmaps()) {
+        if (lm.scene != scene_handle) continue;
+        if (Texture2D* t = lm.color()) roots.push_back(t);
+        if (Texture2D* t = lm.direction()) roots.push_back(t);
+        if (Texture2D* t = lm.shadow_mask()) roots.push_back(t);
     }
     return prewarm_objects_textures(roots, scene_handle);
 }

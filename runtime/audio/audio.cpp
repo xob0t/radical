@@ -364,13 +364,23 @@ void start() {
 #endif
     if (const std::string rv = env("RADICAL_AUDIO_REVERB"); rv == "off") cfg.reverbs_off = true;
     else if (rv == "full") cfg.reverbs_off = false;
-    // Real-time runs buffer 3 s per long streamed voice (music/ambience) and keep up to 256 KiB of each
-    // played streaming clip (40 MiB total, 16 MiB of it for primes) so short/medium SFX sit completely in RAM on
-    // MemWorker / mixer thread and long streams ride smoothly through storage stalls on PS Vita ux0:. A prime keeps
-    // a stream's first part, 16 KiB for 16-bit stereo PCM, so 16 MiB primes about 1,000 such clips; a clip left
-    // unprimed is read from the card at its first play, which starts late. Primes and upgrades also leave the C heap
-    // a reserve (ClipAudio::set_read_ahead's notes), so a title with little heap to spare primes fewer.
+    // Real-time runs buffer 3 s on desktop (1.5 s on PS Vita, still 70+ DSP blocks to absorb ux0: stalls while
+    // halving per-stream ring RAM and initial decode bursts) and keep up to 256 KiB of each played streaming clip
+    // (40 MiB total, 16 MiB of it for primes) so short/medium SFX sit completely in RAM on MemWorker / mixer thread
+    // and long streams ride smoothly through storage stalls on PS Vita ux0:. RADICAL_AUDIO_STREAM_BUFFER_MS=<ms>
+    // overrides the stream buffer length (500..10000 ms). A prime keeps a stream's first part, 16 KiB for 16-bit
+    // stereo PCM, so 16 MiB primes about 1,000 such clips; a clip left unprimed is read from the card at its first
+    // play, which starts late. Primes and upgrades also leave the C heap a reserve (ClipAudio::set_read_ahead's
+    // notes), so a title with little heap to spare primes fewer.
+#if defined(__vita__)
+    cfg.stream_buffer_ms = g.frame_driven ? 500 : 1500;
+#else
     cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
+#endif
+    if (const std::string b = env("RADICAL_AUDIO_STREAM_BUFFER_MS"); !b.empty()) {
+        const int ms = std::atoi(b.c_str());
+        if (ms >= 500 && ms <= 10000) cfg.stream_buffer_ms = ms;
+    }
     // A compressed clip in memory decodes on its own worker, which never waits for the card: 1 s ahead is plenty, and a
     // voice stopped early has decoded less in vain (Rubinite's PlagueRoot on PC: 12% of what the workers decoded was
     // never played with 3 s, 3.5% with 0.5 s). RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms> sets it (250 at least).

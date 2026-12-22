@@ -209,7 +209,10 @@ public:
     // has not started reseek_on_worker() yet seeks directly to the latest DSP position.
     void update_reseek_target(int64_t target_frame) { reseek_frame_.store(target_frame, std::memory_order_release); }
     bool needs_reseek() const { return state_.load(std::memory_order_acquire) == kReseeking; }
-    bool reseek_on_worker(size_t prefill);
+    bool reseek_on_worker(size_t prefill, size_t full_capacity = 0);
+    // True when a started-silent worker stream opened with prefill=0 and a compact ring; cleared once
+    // reseek_on_worker() expands the ring and decodes its first prefill.
+    bool prefill_skipped() const { return prefill_skipped_.load(std::memory_order_acquire); }
     // Producer: decodes into the free space (up to max_frames when >= 0), wrapping to the start
     // while `loop` is set. Returns frames written. Only on an opened stream.
     size_t fill(int64_t max_frames = -1);
@@ -253,9 +256,13 @@ public:
     bool topped_up = false;
     std::atomic<bool> released{false};   // the mixer is done with it: the streamer neither opens nor fills it
     std::atomic<bool> cancelled{false};  // no voice will start on it (main thread): the streamer doesn't open it
-    // Voice is currently virtual (past real_voices): workers skip decoding while true so virtual voices
-    // do not burn Vorbis CPU or trigger false underruns; flips back to false if the voice becomes real.
+    // Voice is currently virtual (past real_voices), paused, or silent-virtualized: workers skip decoding
+    // while true so silent/virtual voices do not burn Vorbis CPU or trigger false underruns; flips back to
+    // false if the voice becomes audible.
     std::atomic<bool> virtual_paused{false};
+    // Voice started silent (mute or zero volume) in real-time mode: worker opens decoder & validates format
+    // with prefill=0 and a compact ring so silent PlayOnAwake voices do not decode or allocate full rings.
+    std::atomic<bool> skip_prefill{false};
 
     // Main thread (Mixer::collect): logs what the stream met since the last call (a decode error, data
     // shorter than the header says, a clip with too many channels). The threads that fill it don't log.
@@ -291,6 +298,7 @@ private:
     std::atomic<int64_t> catch_up_skipped_{0};
     std::atomic<int64_t> reseek_frame_{-1};
     std::atomic<int64_t> reseek_skipped_{0};
+    std::atomic<bool> prefill_skipped_{false};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
     std::vector<float> ring_;
@@ -614,7 +622,7 @@ private:
     void flush_to_main_locked();
     void queue_decode(const std::shared_ptr<const ClipAudio>& clip);
     std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop,
-                                        bool* decode_flag = nullptr);
+                                        bool* decode_flag = nullptr, bool start_silent = false);
     void mix_block(float* out);
     void mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bool routed);
     void mix_distorted(Voice& first, float* dst, int64_t now, int n, bool routed);

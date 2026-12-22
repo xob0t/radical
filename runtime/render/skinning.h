@@ -107,4 +107,10 @@ bool skin_vertices_packed(const Mesh& mesh, const SkinBonePoses& poses,
 bool skin_vertices(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
                    std::vector<SkinnedVertex>& vertices, detail::TransformWorldCache* tcache = nullptr);
 
+// Unity's SkinnedMeshRenderer.BakeMesh(dst, useScale): snapshots the renderer's current pose
+// (positions, normals, tangents, plus non-deformed channels and submesh indices) into `dst`.
+// When `use_scale` is false, vertices are baked without the renderer Transform's scale; when true,
+// the renderer Transform's scale is baked into the vertices. Safe when `&dst == sharedMesh`.
+bool bake_skinned_mesh(const SkinnedMeshRenderer& skin, Mesh& dst, bool use_scale = false);
+
 }  // namespace radical::render

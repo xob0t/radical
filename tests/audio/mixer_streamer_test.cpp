@@ -4238,6 +4238,140 @@ void test_deferred_compressed_in_memory_catchup() {
     }
 }
 
+void test_silent_voice_virtualization_and_lazy_prefill() {
+    constexpr int kRate = 48000;
+    constexpr int kBlock = 1024;
+    uint32_t crc = 0;
+    int64_t samples = 0;
+    const std::vector<uint8_t> bank = make_vorbis_bank_custom(2, kRate, 0.4f, kRate * 2, crc, &samples);
+    check(!bank.empty() && samples > kRate, "silent virt: encoded 2 s stereo Vorbis clip");
+    if (bank.empty()) return;
+
+    std::string err;
+    auto clip = ClipAudio::load("silent_virt_vorbis", std::make_shared<MemoryBytes>(bank),
+                                LoadType::CompressedInMemory, &err);
+    check(clip != nullptr, "silent virt: loaded CompressedInMemory Vorbis clip");
+    if (!clip) return;
+
+    // Part A: PlayOnAwake voice started at volume == 0 opens with prefill=0, decodes 0 frames while
+    // silent across 20 DSP blocks, and cleanly expands/reseeks when volume becomes > 0.
+    {
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.real_voices = 8;
+        cfg.virtual_voices = 16;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+
+        Source s;
+        s.clip = clip;
+        s.loop = true;
+        s.volume = 0.0f;
+        const uint64_t tally_before = decode_tally().frames.load(std::memory_order_relaxed);
+        m.play(s);
+        check(wait_for([&] { return s.stream && s.stream->opened(); }),
+              "silent virt (start-silent): stream opened");
+        std::vector<float> out(size_t(kBlock) * 2, 0.0f);
+        for (int b = 0; b < 20; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+        const uint64_t tally_after_silent = decode_tally().frames.load(std::memory_order_relaxed);
+        check(s.stream->virtual_paused.load() && s.stream->available() == 0 &&
+                  tally_after_silent == tally_before && m.position(s) >= 18 * kBlock,
+              "silent virt (start-silent): 0 frames decoded while silent (avail=%llu delta=%llu pos=%lld)",
+              (unsigned long long)s.stream->available(), (unsigned long long)(tally_after_silent - tally_before),
+              (long long)m.position(s));
+
+        // Now raise volume to 1.0: triggers worker reseek + ring expansion and plays audibly with 0 underruns.
+        s.volume = 1.0f;
+        m.update_params(s);
+        m.render(out.data(), kBlock);  // triggers reseek
+        m.collect();
+        check(wait_for([&] { return s.stream->opened() && s.stream->available() >= size_t(kBlock); }),
+              "silent virt (start-silent): worker completed reseek and expanded ring");
+        float peak = 0.0f;
+        for (int b = 0; b < 6; ++b) {
+            wait_for([&] { return s.stream->available() >= size_t(kBlock) || s.stream->producer_done(); });
+            m.render(out.data(), kBlock);
+            m.collect();
+            for (float v : out) peak = std::max(peak, std::fabs(v));
+        }
+        check(!s.stream->virtual_paused.load() && !s.stream->prefill_skipped() && peak > 0.05f &&
+                  m.stats().underruns.load() == 0,
+              "silent virt (start-silent): unmuted playback audible with 0 underruns (peak=%.3f underruns=%llu)",
+              double(peak), (unsigned long long)m.stats().underruns.load());
+        m.stop(s);
+        m.render(out.data(), kBlock);
+        m.collect();
+        m.stop_workers();
+    }
+
+    // Part B: Audible voice muted for > kSilentVirtualBlocks virtualizes (stops draining ring & sets
+    // virtual_paused), then seamlessly resumes audible playback via worker reseek when unmuted.
+    {
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.real_voices = 8;
+        cfg.virtual_voices = 16;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+
+        Source s;
+        s.clip = clip;
+        s.loop = true;
+        s.volume = 1.0f;
+        m.play(s);
+        check(wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= size_t(kBlock); }),
+              "silent virt (mute): stream opened and prefilled");
+        std::vector<float> out(size_t(kBlock) * 2, 0.0f);
+        m.render(out.data(), kBlock);
+        m.collect();
+
+        // Mute: 1 ramp block + 4 steady silent blocks -> virtualizes on block 5.
+        s.mute = true;
+        m.update_params(s);
+        for (int b = 0; b < 6; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+        check(s.stream->virtual_paused.load(),
+              "silent virt (mute): virtual_paused latches after sustained mute");
+        const size_t avail_at_virt = s.stream->available();
+        for (int b = 0; b < 16; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+        check(s.stream->available() >= avail_at_virt,
+              "silent virt (mute): muted voice stops draining ring while virtualized (before=%llu after=%llu)",
+              (unsigned long long)avail_at_virt, (unsigned long long)s.stream->available());
+
+        // Unmute: reseeks and produces audio with 0 underruns.
+        s.mute = false;
+        m.update_params(s);
+        m.render(out.data(), kBlock);
+        m.collect();
+        check(wait_for([&] { return s.stream->opened() && s.stream->available() >= size_t(kBlock); }),
+              "silent virt (mute): worker completed reseek on unmute");
+        float peak = 0.0f;
+        for (int b = 0; b < 6; ++b) {
+            wait_for([&] { return s.stream->available() >= size_t(kBlock) || s.stream->producer_done(); });
+            m.render(out.data(), kBlock);
+            m.collect();
+            for (float v : out) peak = std::max(peak, std::fabs(v));
+        }
+        check(!s.stream->virtual_paused.load() && peak > 0.05f && m.stats().underruns.load() == 0,
+              "silent virt (mute): resumed audio audible with 0 underruns (peak=%.3f underruns=%llu)",
+              double(peak), (unsigned long long)m.stats().underruns.load());
+        m.stop(s);
+        m.render(out.data(), kBlock);
+        m.collect();
+        m.stop_workers();
+    }
+}
+
 int main() {
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();
@@ -4268,5 +4402,6 @@ int main() {
     test_unpublished_prefill_not_drained();
     test_virtual_worker_stream_resync();
     test_deferred_compressed_in_memory_catchup();
+    test_silent_voice_virtualization_and_lazy_prefill();
     return finish_suite("audio_mixer_streamer");
 }

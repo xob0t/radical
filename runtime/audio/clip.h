@@ -212,12 +212,17 @@ public:
     // Bytes kept over all clips, and of them by primes.
     static uint64_t read_ahead_used();
     static uint64_t read_ahead_primed();
-    // Primes and full-cache upgrades are optional: each is left out when it would leave the C heap less than a
-    // reserve (16 MiB, by `probe`: bytes free, or -1 if unknown) and when an allocation for it fails
-    // (std::bad_alloc). A prime left out keeps the clip unread (Pending, as for no room: its first play reads it); an
-    // upgrade left out keeps the clip streaming and is tried again a second later. The first is logged. The engine
-    // sets platform::c_heap_free_bytes (audio.cpp; only the PS Vita reports a budget); null, the default,
-    // is unknown: no check. Tests: the next `n` allocations of a prime or an upgrade throw std::bad_alloc.
+    // Primes, full-cache upgrades, and decode-once jobs are optional: each is left out when it would leave the
+    // C heap probe (`probe`: bytes free, or -1 if unknown) below `kCHeapReserveBytes` (2 MiB on top of any
+    // platform-level kernel reserve such as Vita's 48 MiB `user_reserve`), and `evict_decoded_for_heap()`
+    // evicts idle decoded clips only once free headroom drops below `kCHeapEvictReserveBytes` (1 MiB) so
+    // transient dips do not thrash the decode cache. A prime left out keeps the clip unread (Pending, as for
+    // no room: its first play reads it); an upgrade left out keeps the clip streaming and is tried again a
+    // second later. The first is logged. The engine sets platform::c_heap_free_bytes (audio.cpp; only the PS
+    // Vita reports a budget); null, the default, is unknown: no check. Tests: the next `n` allocations of a
+    // prime or an upgrade throw std::bad_alloc.
+    static constexpr int64_t kCHeapReserveBytes = 2 * 1024 * 1024;
+    static constexpr int64_t kCHeapEvictReserveBytes = 1 * 1024 * 1024;
     static void set_c_heap_probe(int64_t (*probe)());
     static void fail_allocations_for_tests(int n, int skip = 0);
     static size_t decoded_list_size_for_tests();

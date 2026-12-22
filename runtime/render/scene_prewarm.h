@@ -83,6 +83,10 @@ void ensure_cold_texture_reclaim_installed();
 void note_cold_texture_reupload(const Texture2D& tex, const gfx::Texture* gpu_tex);
 ColdTextureReclaimStats cold_texture_reclaim_stats();
 
+// Minimum C-heap headroom (bytes, on top of any platform-level kernel reserve such as Vita's 48 MiB
+// `user_reserve`) that optional scene-prewarm decodes must preserve.
+inline constexpr size_t kScenePrewarmMinFreeCHeap = size_t(2) << 20;
+
 // Test-only override for the C-heap free-bytes probe (default: platform::c_heap_free_bytes).
 void set_prewarm_c_heap_probe_for_test(int64_t (*probe)());
 // Test-only override for the cold-LRU idle frame threshold (0 restores kDefaultColdTextureIdleFrames).

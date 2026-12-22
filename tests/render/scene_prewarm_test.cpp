@@ -15,6 +15,7 @@
 #include "particles/particles.h"
 #include "player/director.h"
 #include "render/camera.h"
+#include "render/lightmap.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -376,7 +377,8 @@ int main() {
            "per-allocation CDRAM floor skips oversized texture without blocking smaller ones");
     dev.max_single_prewarm_bytes = SIZE_MAX;
 
-    // 6. C-heap reserve check: skip decode exceeding free_heap - 24 MiB, stop completely at <= 24 MiB.
+    // 6. C-heap reserve check: skip decode exceeding free_heap - kScenePrewarmMinFreeCHeap,
+    //    stop completely at <= kScenePrewarmMinFreeCHeap.
     set_prewarm_c_heap_probe_for_test(&fake_c_heap_probe);
     GameObject* go_s5_big = make_go(5, "CHeapBig");
     auto* sr_s5_big = new SpriteRenderer();
@@ -389,14 +391,14 @@ int main() {
     go_s5_small->add_component(sr_s5_small, false);
     Texture2D* tex_s5_small = make_tex(16, 16, "cheap_small");  // 1 KiB RGBA -> 2 KiB conservative decode cost
     sr_s5_small->sprite = make_sprite(tex_s5_small);
-    g_fake_c_heap_free = int64_t(24 * 1024 * 1024) + 64 * 1024;  // 64 KiB above 24 MiB reserve
+    g_fake_c_heap_free = int64_t(kScenePrewarmMinFreeCHeap) + 64 * 1024;  // 64 KiB above reserve
     const ScenePrewarmStats s5 = prewarm_scene_textures(5);
     expect(s5.textures_uploaded == 1 && tex_s5_big->tex == nullptr && tex_s5_small->tex != nullptr,
            "C-heap check skips large decode while admitting small texture within reserve");
-    g_fake_c_heap_free = int64_t(20 * 1024 * 1024);  // below 24 MiB reserve
+    g_fake_c_heap_free = int64_t(kScenePrewarmMinFreeCHeap) - 256 * 1024;  // below reserve
     const ScenePrewarmStats s5_low = prewarm_scene_textures(5);
     expect(s5_low.textures_uploaded == 0 && tex_s5_big->tex == nullptr,
-           "C-heap below 24 MiB reserve stops optional prewarm uploads");
+           "C-heap below reserve stops optional prewarm uploads");
     expect(tex_s5_big->prewarm_deferred_for(5) && !tex_s5_big->prewarm_deferred_for(6),
            "deferred upload keeps read-ahead for its scene only");
     expect(!tex_s5_small->prewarm_deferred_for(5), "resident texture does not queue a second read");
@@ -1137,6 +1139,35 @@ int main() {
                    "pack-backed uploads are sorted by (active, container, offset): c0:0 -> c0:32 -> c1:0 -> inactive c0:16");
         }
         texture_subst::close();
+    }
+
+    // 17. Scene-scoped baked lightmaps are prewarmed during prewarm_scene_textures(scene_handle)
+    //     while lightmaps belonging to other scenes are untouched.
+    {
+        reset_lightmaps();
+        Texture2D* lm17_color = make_tex(64, 64, "Lightmap-0_comp_light");
+        Texture2D* lm17_dir = make_tex(64, 64, "Lightmap-0_comp_dir");
+        Texture2D* lm17_mask = make_tex(64, 64, "Lightmap-0_comp_shadowmask");
+        Texture2D* lm18_color = make_tex(64, 64, "Lightmap-other_comp_light");
+        LightmapSettings s17_lm;
+        LightmapData d17{};
+        d17.color_id = lm17_color->instance_id;
+        d17.direction_id = lm17_dir->instance_id;
+        d17.shadow_mask_id = lm17_mask->instance_id;
+        s17_lm.maps.push_back(d17);
+        add_scene_lightmaps(17, s17_lm, {});
+        LightmapSettings s18_lm;
+        LightmapData d18{};
+        d18.color_id = lm18_color->instance_id;
+        s18_lm.maps.push_back(d18);
+        add_scene_lightmaps(18, s18_lm, {});
+
+        const ScenePrewarmStats s17 = prewarm_scene_textures(17);
+        expect(s17.textures_uploaded == 3, "scene 17 prewarms all 3 baked lightmap textures");
+        expect(lm17_color->tex != nullptr && lm17_dir->tex != nullptr && lm17_mask->tex != nullptr,
+               "scene 17 lightmap color/direction/shadowmask uploaded");
+        expect(lm18_color->tex == nullptr, "other scene's baked lightmap is not uploaded");
+        reset_lightmaps();
     }
 
     set_device_for_test(nullptr);
