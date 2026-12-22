@@ -2280,4 +2280,127 @@ bool skin_vertices(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matr
     return skin_vertices_core<SkinnedVertex>(mesh, poses, vertices.data());
 }
 
+bool bake_skinned_mesh(const SkinnedMeshRenderer& skin, Mesh& dst, bool use_scale) {
+    if (dst.is_destroyed() || !dst.readable) return false;
+    Mesh* src = fast_object_cast<Mesh>(find_object(skin.mesh_id));
+    if (!src || src->is_destroyed() || src->vertex_count() <= 0 || !src->has_cpu_data()) return false;
+
+    const int nv = src->vertex_count();
+    const bool has_normals = src->has_channel(1);
+    const bool has_tangents = src->has_channel(2);
+    const Transform* tr = skin.game_object ? skin.game_object->transform() : nullptr;
+
+    // use_scale=false cancels the renderer Transform's scale (matching Unity's default BakeMesh(mesh));
+    // use_scale=true cancels only world position and rotation so Transform scale is baked into vertices.
+    const Matrix4 world =
+        tr ? (use_scale ? Matrix4::trs(tr->position(), tr->rotation(), {1.0f, 1.0f, 1.0f})
+                        : transform_local_to_world(tr))
+           : Matrix4::identity();
+
+    std::vector<Vector3> positions(static_cast<size_t>(nv));
+    std::vector<Vector3> normals;
+    std::vector<Vector4> tangents;
+    if (has_normals) normals.resize(size_t(nv));
+    if (has_tangents) tangents.resize(size_t(nv));
+
+    std::vector<SkinnedVertex> skinned;
+    if (skin_vertices(*src, skin, world, skinned) && int(skinned.size()) == nv) {
+        for (int i = 0; i < nv; ++i) {
+            positions[size_t(i)] = skinned[size_t(i)].position;
+            if (has_normals) normals[size_t(i)] = skinned[size_t(i)].normal;
+            if (has_tangents) tangents[size_t(i)] = skinned[size_t(i)].tangent;
+        }
+    } else {
+        std::vector<uint8_t> raw;
+        if (!src->read_channel(0, gfx::AttribFormat::Float32, 3, raw) || raw.size() < size_t(nv) * sizeof(Vector3))
+            return false;
+        std::memcpy(positions.data(), raw.data(), size_t(nv) * sizeof(Vector3));
+        const Vector3 scale = (use_scale && tr) ? tr->lossy_scale() : Vector3{1.0f, 1.0f, 1.0f};
+        const bool apply_scale = use_scale && tr && (scale.x != 1.0f || scale.y != 1.0f || scale.z != 1.0f);
+        if (apply_scale) {
+            for (int i = 0; i < nv; ++i) {
+                positions[size_t(i)].x *= scale.x;
+                positions[size_t(i)].y *= scale.y;
+                positions[size_t(i)].z *= scale.z;
+            }
+        }
+        if (has_normals) {
+            raw.clear();
+            if (src->read_channel(1, gfx::AttribFormat::Float32, 3, raw) && raw.size() >= size_t(nv) * sizeof(Vector3)) {
+                std::memcpy(normals.data(), raw.data(), size_t(nv) * sizeof(Vector3));
+                if (apply_scale) {
+                    const float ix = std::fabs(scale.x) > 1e-6f ? 1.0f / scale.x : 0.0f;
+                    const float iy = std::fabs(scale.y) > 1e-6f ? 1.0f / scale.y : 0.0f;
+                    const float iz = std::fabs(scale.z) > 1e-6f ? 1.0f / scale.z : 0.0f;
+                    for (int i = 0; i < nv; ++i) {
+                        Vector3 n = normals[size_t(i)];
+                        normals[size_t(i)] = unit({n.x * ix, n.y * iy, n.z * iz});
+                    }
+                }
+            }
+        }
+        if (has_tangents) {
+            raw.clear();
+            if (src->read_channel(2, gfx::AttribFormat::Float32, 4, raw) && raw.size() >= size_t(nv) * sizeof(Vector4)) {
+                std::memcpy(tangents.data(), raw.data(), size_t(nv) * sizeof(Vector4));
+                if (apply_scale) {
+                    for (int i = 0; i < nv; ++i) {
+                        Vector4 t = tangents[size_t(i)];
+                        Vector3 d = unit({t.x * scale.x, t.y * scale.y, t.z * scale.z});
+                        tangents[size_t(i)] = {d.x, d.y, d.z, t.w};
+                    }
+                }
+            }
+        }
+    }
+
+    // Snapshot non-deformed channels (Color, TexCoord0..7) and submeshes before clearing `dst`
+    // so baking in place (`&dst == src`) preserves all source data.
+    struct SavedChannel {
+        int ch = 0;
+        gfx::AttribFormat format = gfx::AttribFormat::Float32;
+        int dim = 0;
+        std::vector<uint8_t> data;
+    };
+    std::vector<SavedChannel> extra_channels;
+    for (int ch = 3; ch <= 11; ++ch) {
+        const MeshBlob* blob = src->channel(ch);
+        if (!blob || blob->size == 0 || blob->dim == 0 || (blob->flags & MeshBlob::kNoCpuData)) continue;
+        const uint8_t* ptr = blob->data();
+        extra_channels.push_back({ch, blob->format, int(blob->dim), std::vector<uint8_t>(ptr, ptr + blob->size)});
+    }
+
+    struct SavedSubMesh {
+        int topology = 0;
+        int32_t base_vertex = 0;
+        std::vector<uint32_t> indices;
+    };
+    const int sub_count = std::max(1, src->submesh_count());
+    std::vector<SavedSubMesh> submeshes(static_cast<size_t>(sub_count));
+    for (int s = 0; s < sub_count; ++s) {
+        submeshes[size_t(s)].topology = src->topology(s);
+        submeshes[size_t(s)].base_vertex = src->base_vertex(s);
+        (void)src->read_indices(s, false, submeshes[size_t(s)].indices);
+    }
+
+    dst.clear(false);
+    dst.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(positions.data()), nv, false);
+    if (has_normals) {
+        dst.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(normals.data()), nv, false);
+    }
+    if (has_tangents) {
+        dst.set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tangents.data()), nv, false);
+    }
+    for (const SavedChannel& sc : extra_channels) {
+        dst.set_channel(sc.ch, sc.format, sc.dim, sc.data.data(), nv, false);
+    }
+    dst.set_submesh_count(sub_count);
+    for (int s = 0; s < sub_count; ++s) {
+        const SavedSubMesh& sm = submeshes[size_t(s)];
+        dst.set_indices(s, sm.topology, sm.indices.data(), int(sm.indices.size()), false, sm.base_vertex);
+    }
+    dst.recalculate_bounds();
+    return true;
+}
+
 }  // namespace radical::render

@@ -2141,6 +2141,59 @@ void test_clip_decompress_safety() {
     }
 }
 
+static int64_t g_hyst_heap_free = int64_t(1) << 40;
+static int64_t hyst_heap_probe() { return g_hyst_heap_free; }
+
+void test_c_heap_eviction_hysteresis() {
+    std::vector<uint8_t> vdata;
+    uint32_t crc = 0;
+    check(encode_fsb5_vorbis(2, 48000, 4800, 0.5f, vdata, crc), "heap hysteresis: encoded Vorbis payload");
+    if (vdata.empty()) return;
+    std::vector<uint8_t> vchunk;
+    put32(vchunk, crc);
+    put32(vchunk, 0);
+    SoundSpec spec;
+    spec.rate_index = 9;
+    spec.ch_index = 1;
+    spec.samples = 4800;
+    spec.chunks = {{11u, vchunk}};
+    spec.payload = vdata;
+    const std::vector<uint8_t> bank = build_fsb5(Codec::Vorbis, {spec});
+    std::string err;
+    auto c1 = ClipAudio::load("hyst1", std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
+    auto c2 = ClipAudio::load("hyst2", std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
+    check(c1 && c2, "heap hysteresis: loaded two Vorbis clips");
+    if (!c1 || !c2) return;
+
+    ClipAudio::set_decode_cache(8 * 1024 * 1024, 3.0);
+    ClipAudio::set_c_heap_probe(&hyst_heap_probe);
+
+    // 11 MiB headroom (like Vita with 59 MiB kernel free - 48 MiB user_reserve) must admit decode_once()
+    // and never evict.
+    g_hyst_heap_free = 11 * 1024 * 1024;
+    c1->note_play();
+    check(c1->decode_once() && c1->decoded(), "heap hysteresis: 11 MiB headroom admits decode_once");
+    c1->age_play_for_tests(5.0);
+    check(ClipAudio::evict_decoded_for_heap() == 0 && c1->decoded(),
+          "heap hysteresis: 11 MiB headroom does not evict decoded clips");
+
+    // In the hysteresis band [kCHeapEvictReserveBytes, kCHeapReserveBytes): new decode_once() is skipped
+    // while already-decoded clips stay resident instead of thrashing.
+    g_hyst_heap_free = ClipAudio::kCHeapEvictReserveBytes + 256 * 1024;
+    c2->note_play();
+    check(!c2->decode_once() && !c2->decoded(),
+          "heap hysteresis: headroom below kCHeapReserveBytes skips new decode_once");
+    check(ClipAudio::evict_decoded_for_heap() == 0 && c1->decoded(),
+          "heap hysteresis: headroom >= kCHeapEvictReserveBytes preserves existing decoded clips");
+
+    // Below kCHeapEvictReserveBytes: idle decoded clips are evicted to relieve real C-heap pressure.
+    g_hyst_heap_free = ClipAudio::kCHeapEvictReserveBytes - 128 * 1024;
+    check(ClipAudio::evict_decoded_for_heap() >= 1 && !c1->decoded(),
+          "heap hysteresis: headroom < kCHeapEvictReserveBytes evicts idle decoded clips");
+
+    ClipAudio::set_c_heap_probe(nullptr);
+}
+
 int main() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
@@ -2154,6 +2207,7 @@ int main() {
     test_decode_once_edge_cases_and_oom();
     test_decode_once_admission_and_eviction_policy();
     test_clip_decompress_safety();
+    test_c_heap_eviction_hysteresis();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

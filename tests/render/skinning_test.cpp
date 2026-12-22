@@ -1069,6 +1069,93 @@ void test_pose_epsilon_tolerance() {
     expect_eq(dev.live_buffers, 0, "all GPU buffers released cleanly after epsilon test");
 }
 
+void test_bake_skinned_mesh() {
+    // 1. Skinned mesh with scaled renderer Transform: verify use_scale=false cancels Transform scale
+    //    while use_scale=true bakes Transform scale into output vertices, preserving UVs and submeshes.
+    auto* go = new GameObject();
+    go->name = "SkinnedActor";
+    auto* tr = new Transform();
+    go->add_component(tr, false);
+    tr->local_position = {10.0f, 0.0f, 0.0f};
+    tr->local_scale = {2.0f, 2.0f, 2.0f};
+
+    auto* bone_go = new GameObject();
+    bone_go->name = "Bone0";
+    auto* bone_tr = new Transform();
+    bone_go->add_component(bone_tr, false);
+    bone_tr->set_parent(tr, false);
+    bone_tr->local_position = {0.0f, 3.0f, 0.0f};  // shifted +3 in local space (+6 world due to 2x parent scale)
+
+    auto* src = new Mesh();
+    const Vector3 pos[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const Vector3 nrm[3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    const Vector4 tan[3] = {{1, 0, 0, 1}, {1, 0, 0, 1}, {1, 0, 0, 1}};
+    const float uv0[6] = {0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f};
+    const float weights[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    const uint32_t bind_idx[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint32_t tris[3] = {0, 1, 2};
+    src->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 3, true);
+    src->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 3, false);
+    src->set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tan), 3, false);
+    src->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv0), 3, false);
+    src->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(weights), 3, false);
+    src->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(bind_idx), 3, false);
+    src->set_bind_poses({Matrix4::identity()});
+    src->set_indices(0, 0, tris, 3, true, 0);
+
+    auto* skin = new SkinnedMeshRenderer();
+    go->add_component(skin, false);
+    skin->mesh_id = src->instance_id;
+    skin->bone_ids = {bone_tr->instance_id};
+
+    Mesh dst_unscaled;
+    expect(bake_skinned_mesh(*skin, dst_unscaled, false), "BakeMesh(useScale=false) succeeds");
+    expect_eq(dst_unscaled.vertex_count(), 3, "BakeMesh preserves vertex count");
+    expect_eq(dst_unscaled.submesh_count(), 1, "BakeMesh preserves submesh count");
+    expect(dst_unscaled.has_channel(1) && dst_unscaled.has_channel(2) && dst_unscaled.has_channel(4),
+           "BakeMesh preserves normals, tangents, and UV0");
+    expect(!dst_unscaled.has_channel(12) && !dst_unscaled.has_channel(13),
+           "BakeMesh strips bone weights and indices");
+
+    std::vector<uint8_t> out_pos, out_uv;
+    std::vector<uint32_t> out_idx;
+    expect(dst_unscaled.get_channel(0, gfx::AttribFormat::Float32, 3, out_pos), "read baked unscaled positions");
+    expect(dst_unscaled.get_channel(4, gfx::AttribFormat::Float32, 2, out_uv), "read baked UVs");
+    expect(dst_unscaled.get_indices(0, false, out_idx), "read baked indices");
+    const auto* vp = reinterpret_cast<const Vector3*>(out_pos.data());
+    expect(near_v3(vp[0], {1.0f, 3.0f, 0.0f}, 1e-4f) && near_v3(vp[1], {0.0f, 4.0f, 0.0f}, 1e-4f) &&
+               near_v3(vp[2], {0.0f, 3.0f, 1.0f}, 1e-4f),
+           "BakeMesh(useScale=false) deforms by bone without baking Transform scale");
+    expect(out_uv.size() == sizeof(uv0) && std::memcmp(out_uv.data(), uv0, sizeof(uv0)) == 0,
+           "BakeMesh preserves UV0 bytes");
+    expect(out_idx.size() == 3 && out_idx[0] == 0 && out_idx[1] == 1 && out_idx[2] == 2,
+           "BakeMesh preserves triangle indices");
+
+    Mesh dst_scaled;
+    expect(bake_skinned_mesh(*skin, dst_scaled, true), "BakeMesh(useScale=true) succeeds");
+    out_pos.clear();
+    expect(dst_scaled.get_channel(0, gfx::AttribFormat::Float32, 3, out_pos), "read baked scaled positions");
+    const auto* vp_s = reinterpret_cast<const Vector3*>(out_pos.data());
+    expect(near_v3(vp_s[0], {2.0f, 6.0f, 0.0f}, 1e-4f) && near_v3(vp_s[1], {0.0f, 8.0f, 0.0f}, 1e-4f) &&
+               near_v3(vp_s[2], {0.0f, 6.0f, 2.0f}, 1e-4f),
+           "BakeMesh(useScale=true) bakes 2x Transform scale into vertices");
+
+    // 2. Non-readable source mesh (still retaining CPU data for deformation) still bakes cleanly.
+    src->readable = false;
+    Mesh dst_from_nonreadable;
+    expect(bake_skinned_mesh(*skin, dst_from_nonreadable, false), "BakeMesh reads non-readable skinned source");
+    expect_eq(dst_from_nonreadable.vertex_count(), 3, "non-readable source bakes all vertices");
+
+    // 3. In-place bake (&dst == src) does not lose source data before reading.
+    src->readable = true;
+    expect(bake_skinned_mesh(*skin, *src, true), "BakeMesh in-place (&dst == src) succeeds");
+    expect_eq(src->vertex_count(), 3, "in-place bake preserves vertex count");
+    out_pos.clear();
+    expect(src->get_channel(0, gfx::AttribFormat::Float32, 3, out_pos), "read in-place baked positions");
+    expect(near_v3(reinterpret_cast<const Vector3*>(out_pos.data())[0], {2.0f, 6.0f, 0.0f}, 1e-4f),
+           "in-place bake matches scaled deformed position");
+}
+
 }  // namespace
 
 int main() {
@@ -1077,5 +1164,6 @@ int main() {
     test_packed_skin_stream_parity();
     test_pose_cache_and_persistent_vb();
     test_pose_epsilon_tolerance();
+    test_bake_skinned_mesh();
     return radical::test::summary("skinning");
 }

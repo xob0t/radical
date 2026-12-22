@@ -1821,6 +1821,10 @@ void* managed_main(void* arg) {
             if (done) done->notify();
         }
     } notify_exit{static_cast<ManagedMainArgs*>(arg)->done};
+    // Dedicate user Core 0 to the main gameplay/render thread; engine NativeThread workers are
+    // affinity-pinned to Cores 1–2 (runtime/core/native_thread.cpp) so audio mixing and background
+    // decode/load bursts never preempt gameplay frames.
+    (void)sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
     void* top = stack_top_of_current_thread();
     GC_stackbottom = static_cast<char*>(top);
     __stack_base__ = top;
