@@ -36,12 +36,29 @@ M f=5 in S3 OnTransformChildrenChanged n=1 kids=CSelf
 F6 Comp remove-other during OnTransformChildrenChanged
 M f=6 in R1 OnTransformChildrenChanged n=1 kids=COther
 M f=6 in R3 OnTransformChildrenChanged n=1 kids=COther
-F7 SetParent sceneChild->prefab
-M f=7 in SceneChild OnTransformParentChanged parent=TransformChildrenPrefab
-M f=7 in SceneHolder OnTransformChildrenChanged n=0 kids=
-M f=7 in PrefabParent OnTransformChildrenChanged n=2 kids=PrefabChild,SceneChild
-F7 SetParent prefabChild->sceneParent
-M f=7 in PrefabChild OnTransformParentChanged parent=SceneHolder
-M f=7 in PrefabParent OnTransformChildrenChanged n=1 kids=SceneChild
-M f=7 in SceneHolder OnTransformChildrenChanged n=1 kids=PrefabChild
+F7 Destroy deferred parent DescR with child DescX.OnDisable->DescB
+M f=7 in DescR OnDisable
+M f=7 in DescX OnDisable
+M f=7 in DescX OnTransformParentChanged parent=DescB
+M f=7 in DescR OnTransformChildrenChanged n=0 kids=
+M f=7 in DescB OnTransformChildrenChanged n=1 kids=DescX
+M f=7 after DescR OnDestroy
+M f=7 after DescA OnTransformChildrenChanged n=0 kids=
+F8 DescX alive=1 parent=DescB DescB.n=1
+F8 DetachChildren single child reattach once
+M f=8 in Lone OnTransformParentChanged parent=null
+M f=8 in DetOnceP OnTransformChildrenChanged n=0 kids=
+M f=8 in Lone OnTransformParentChanged parent=DetOnceP
+M f=8 in DetOnceP OnTransformChildrenChanged n=1 kids=Lone
+M f=8 in Lone OnTransformParentChanged parent=null
+M f=8 in DetOnceP OnTransformChildrenChanged n=0 kids=
+F8 DetOnceP remaining=0
+F9 SetParent sceneChild->prefab
+M f=9 in SceneChild OnTransformParentChanged parent=TransformChildrenPrefab
+M f=9 in SceneHolder OnTransformChildrenChanged n=0 kids=
+M f=9 in PrefabParent OnTransformChildrenChanged n=2 kids=PrefabChild,SceneChild
+F9 SetParent prefabChild->sceneParent
+M f=9 in PrefabChild OnTransformParentChanged parent=SceneHolder
+M f=9 in PrefabParent OnTransformChildrenChanged n=1 kids=SceneChild
+M f=9 in SceneHolder OnTransformChildrenChanged n=1 kids=PrefabChild
 END

@@ -66,6 +66,11 @@ namespace RadicalConformance
                 _fired = true;
                 target.SetParent(transform, false);
             }
+            else if (mode == "detach-reattach-once" && target != null)
+            {
+                _fired = true;
+                target.SetParent(transform, false);
+            }
             else if (mode == "comp-add")
             {
                 _fired = true;

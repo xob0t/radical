@@ -1002,7 +1002,9 @@ RADICAL_ICALL("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)", v
     Transform* t = object_cast<Transform>(self);
     if (!t || t->children.empty()) return;
     const int32_t parent_id = t->instance_id;
+    const size_t max_steps = std::max<size_t>(t->children.size() * 4 + 64, 256);
     size_t idx = 0;
+    size_t steps = 0;
     for (;;) {
         Transform* parent = fast_object_cast<Transform>(find_object(parent_id));
         if (!parent || parent->is_destroyed() ||
@@ -1014,17 +1016,17 @@ RADICAL_ICALL("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)", v
             ++idx;
             continue;
         }
-        const int32_t child_id = child->instance_id;
-        player::set_parent(child, nullptr, true);
-        // Re-resolve parent: callbacks may have reordered or appended children (always detach live head next).
-        // Only advance idx if the child refused to detach (e.g. destroy_reparent_locked) to avoid looping forever.
-        parent = fast_object_cast<Transform>(find_object(parent_id));
-        if (!parent || parent->is_destroyed()) break;
-        if (idx < parent->children.size() && parent->children[idx] &&
-            parent->children[idx]->instance_id == child_id) {
-            ++idx;
-        } else {
+        // Re-resolve live head after any successful reparent so reordered, appended, or one-shot reattached children
+        // are all detached; only advance idx when set_parent rejects the detach (e.g. destroy_reparent_locked).
+        if (player::set_parent(child, nullptr, true)) {
             idx = 0;
+            if (++steps >= max_steps) {
+                RWARN("objects", "Transform.DetachChildren(%s): stopped after %zu steps (re-entrant reattach loop)",
+                      parent->game_object ? parent->game_object->name.c_str() : "", steps);
+                break;
+            }
+        } else {
+            ++idx;
         }
     }
 }

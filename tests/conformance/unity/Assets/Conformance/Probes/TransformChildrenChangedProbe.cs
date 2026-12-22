@@ -353,7 +353,7 @@ namespace RadicalConformance
             }
         }
 
-        Transform _edgeX2;
+        Transform _edgeX2, _edgeDescX, _edgeDescB;
 
         static TransformChildrenMutator AddMutator(GameObject go, string label, string mode, Transform target = null,
                                                    Component targetComp = null)
@@ -472,6 +472,41 @@ namespace RadicalConformance
                     break;
                 }
                 case 7:
+                {
+                    // Deferred Destroy(R) on A -> R -> X where X.OnDisable reparents X to B: allowed, X survives under B.
+                    Logging = false;
+                    var a = MakeNode("DescA", transform, "DescA").transform;
+                    var r = MakeNode("DescR", a, "DescR", true).transform;
+                    var b = MakeNode("DescB", transform, "DescB").transform;
+                    var xGo = new GameObject("DescX");
+                    xGo.transform.SetParent(r, false);
+                    AddMutator(xGo, "DescX", "reparent-on-disable", b);
+                    _edgeDescX = xGo.transform;
+                    _edgeDescB = b;
+                    Logging = true;
+                    Do("Destroy deferred parent DescR with child DescX.OnDisable->DescB", () => Destroy(r.gameObject));
+                    break;
+                }
+                case 8:
+                {
+                    Conf.Line("F" + Frame + " DescX alive=" + Conf.B(_edgeDescX != null) +
+                              " parent=" + (_edgeDescX != null && _edgeDescX.parent != null ? _edgeDescX.parent.name : "null") +
+                              " DescB.n=" + _edgeDescB.childCount);
+                    // DetachChildren single child reattaching once during OnTransformChildrenChanged -> finishes with 0.
+                    Logging = false;
+                    var pGo = new GameObject("DetOnceP");
+                    pGo.transform.SetParent(transform, false);
+                    var lone = MakeNode("Lone", pGo.transform, "Lone").transform;
+                    AddMutator(pGo, "DetOnceP", "detach-reattach-once", lone);
+                    Logging = true;
+                    Do("DetachChildren single child reattach once", () => pGo.transform.DetachChildren());
+                    Conf.Line("F" + Frame + " DetOnceP remaining=" + pGo.transform.childCount);
+                    Logging = false;
+                    Destroy(lone.gameObject);
+                    Logging = true;
+                    break;
+                }
+                case 9:
                 {
                     // SetParent into and out of a persistent prefab asset
                     Logging = false;

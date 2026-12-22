@@ -136,7 +136,8 @@ void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool inc
 // GameObject.SetActive / Behaviour.enabled / Transform.SetParent lifecycle transitions (Awake, OnEnable, OnDisable).
 void set_active(GameObject* go, bool active, bool from_animator = false);
 void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator = false);
-void set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
+// Returns true iff `t` was actually reparented (false for no-ops, cycles, or rejected destroy-phase reparents).
+bool set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
 
 // Object.Instantiate: deep-clones a GameObject/Component hierarchy (remapping internal references)
 // or a single ScriptableObject/Object, then runs Awake/OnEnable synchronously on active clones.

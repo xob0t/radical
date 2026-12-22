@@ -478,6 +478,45 @@ int main() {
                        count(b2.mb, "OnTransformChildrenChanged") == 0 && a2.t->children.empty() &&
                        b2.t->children.empty(),
                    "DestroyImmediate OnDestroy reparent: rejected, keeps X under A and notifies A on unlink");
+
+            // DestroyImmediate(R) on A -> R -> X where X.OnDisable tries X.SetParent(B): rejected, B never notified,
+            // A notified once on unlink, and R + X both retire cleanly.
+            Node a3 = node("a3", nullptr, false, &g_layout);
+            Node r3 = node("r3", a3.t, false, &g_layout);
+            Node x3 = node("x3", r3.t, false, &g_layout);
+            Node b3 = node("b3", nullptr, false, &g_layout);
+            r3.mb->enabled_active = true;
+            x3.mb->enabled_active = true;
+            reset();
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (sid == x3.mb->instance_id && std::strcmp(method, "OnDisable") == 0) {
+                    set_parent(ptr(x3.t), ptr(b3.t), false);
+                }
+            };
+            player::destroy_immediate(r3.go);
+            expect(count(x3.mb, "OnTransformParentChanged") == 0 && count(b3.mb, "OnTransformChildrenChanged") == 0 &&
+                       count(a3.mb, "OnTransformChildrenChanged") == 1 && a3.t->children.empty() &&
+                       b3.t->children.empty() && x3.go->is_destroyed(),
+                   "DestroyImmediate(R) descendant X.OnDisable reparent: rejected, B never notified, A notified once");
+
+            // Reparenting an unrelated live object INTO a GameObject currently in DestroyImmediate's OnDisable:
+            // rejected, live object stays under its original parent.
+            Node a4 = node("a4", nullptr, false, &g_layout);
+            Node r4 = node("r4", a4.t, false, &g_layout);
+            Node live_p = node("live_p", nullptr, false, &g_layout);
+            Node live_ch = node("live_ch", live_p.t, false, &g_layout);
+            r4.mb->enabled_active = true;
+            reset();
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (sid == r4.mb->instance_id && std::strcmp(method, "OnDisable") == 0) {
+                    set_parent(ptr(live_ch.t), ptr(r4.t), false);
+                }
+            };
+            player::destroy_immediate(r4.go);
+            expect(live_ch.t->parent == live_p.t && count(live_p.mb, "OnTransformChildrenChanged") == 0 &&
+                       count(live_ch.mb, "OnTransformParentChanged") == 0 &&
+                       count(a4.mb, "OnTransformChildrenChanged") == 1,
+                   "DestroyImmediate: reparenting live object into destroying parent is rejected");
         }
 
         // 8. DetachChildren live reorder & live append.
@@ -523,6 +562,42 @@ int main() {
             expect(order2.size() == 4 && order2[0] == x2.mb->instance_id && order2[1] == y2.mb->instance_id &&
                        order2[2] == z2.mb->instance_id && order2[3] == extra.mb->instance_id && p2.t->children.empty(),
                    "DetachChildren live append detaches all four X, Y, Z, B");
+
+            // Single child reattaching once during OnTransformChildrenChanged: retried and detached to 0 children.
+            Node p3 = node("det_once", nullptr, false, &g_layout);
+            Node lone = node("lone", p3.t, false, &g_layout);
+            reset();
+            bool reattached = false;
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (!reattached && sid == p3.mb->instance_id &&
+                    std::strcmp(method, "OnTransformChildrenChanged") == 0) {
+                    reattached = true;
+                    set_parent(ptr(lone.t), ptr(p3.t), false);
+                }
+            };
+            detach(ptr(p3.t));
+            expect(reattached && p3.t->children.empty() && lone.t->parent == nullptr &&
+                       count(p3.mb, "OnTransformChildrenChanged") == 3,
+                   "DetachChildren single child reattaching once finishes with 0 children");
+
+            // Two children endlessly reattaching at tail: terminates cleanly within bounded cap without hanging.
+            Node p4 = node("det_loop", nullptr, false, &g_layout);
+            Node l1 = node("l1", p4.t, false, &g_layout);
+            Node l2 = node("l2", p4.t, false, &g_layout);
+            reset();
+            int reattach_count = 0;
+            g_on_invoke = [&](int32_t sid, const char* method) {
+                if (sid == p4.mb->instance_id && std::strcmp(method, "OnTransformChildrenChanged") == 0) {
+                    Transform* missing = (l1.t->parent == nullptr) ? l1.t : (l2.t->parent == nullptr ? l2.t : nullptr);
+                    if (missing) {
+                        reattach_count++;
+                        set_parent(ptr(missing), ptr(p4.t), false);
+                    }
+                }
+            };
+            detach(ptr(p4.t));
+            expect(reattach_count > 0 && reattach_count <= 260,
+                   "DetachChildren endless tail-reattach terminates cleanly within bounded step cap");
         }
 
         // 9. Live component-list mutation during OnTransformChildrenChanged (add, self-remove, remove-other).

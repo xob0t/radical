@@ -3150,22 +3150,24 @@ void set_active(GameObject* go, bool active, bool from_animator) {
     dispatch_hierarchy_transition(go, root_id, active, sc, has_directors, epoch0);
 }
 
-void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) {
-    if (!t || new_parent == t || t->parent == new_parent) return;
-    if (new_parent && new_parent->is_child_of(t)) return;
+bool set_parent(Transform* t, Transform* new_parent, bool world_position_stays) {
+    if (!t || new_parent == t || t->parent == new_parent) return false;
+    if (new_parent && new_parent->is_child_of(t)) return false;
     GameObject* go = t->game_object;
     physics2d::mark_dirty(go);
     if (!go) {
         t->set_parent(new_parent, world_position_stays);
-        return;
+        return true;
     }
     Transform* old_parent = t->parent;
     GameObject* old_parent_go = old_parent ? old_parent->game_object : nullptr;
     GameObject* new_parent_go = new_parent ? new_parent->game_object : nullptr;
-    // Once destroy_immediate enters the OnDestroy phase, Unity rejects reparenting the destroyed object (or into it).
-    if (go->destroy_reparent_locked || (new_parent_go && new_parent_go->destroy_reparent_locked)) {
+    // Reject reparenting when the moved object is reparent-locked (a descendant during DestroyImmediate's OnDisable,
+    // or any object once OnDestroy starts) or when parenting into a GameObject currently inside destroy_immediate.
+    if (go->destroy_reparent_locked ||
+        (new_parent_go && (new_parent_go->destroy_reparent_locked || new_parent_go->destroying))) {
         RERROR("player", "Cannot set the parent of the GameObject '%s' while it is being destroyed.", go->name.c_str());
-        return;
+        return false;
     }
     const int32_t old_parent_id = old_parent_go ? old_parent_go->instance_id : 0;
     const int32_t new_parent_id = new_parent_go ? new_parent_go->instance_id : 0;
@@ -3212,6 +3214,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         if (GameObject* np = resolve_go_fast(new_parent_go, new_parent_id, epoch0))
             send_transform_children_changed(np);
     }
+    return true;
 }
 
 void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
@@ -3705,6 +3708,9 @@ void destroy_immediate(Object* obj) {
         for (GameObject* g : tree) {
             if (!g || g->destroying) continue;
             g->destroying = true;
+            // Unity rejects reparenting descendants during DestroyImmediate's OnDisable (only the destroyed root
+            // itself may reparent during OnDisable; OnDestroy locks the root too).
+            if (g != root) g->destroy_reparent_locked = true;
             if (Transform* tr = g->transform()) tr->bump_subtree_structure();
             tree_ids.push_back(g->instance_id);
             for (Component* c : g->components) {
