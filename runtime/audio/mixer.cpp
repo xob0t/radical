@@ -54,6 +54,13 @@ inline double effective_catch_up_due(double due, bool scheduled, double pitch, i
     if (scheduled && pitch == 1.0 && clip_rate == mixer_rate) return std::round(due);
     return due;
 }
+
+// Unscheduled long clips (>= 2 s, any LoadType) catch up only when their async open missed more than one
+// DSP block, preserving attack transients on prompt worker opens (<= 1 block) and short SFX (< 2 s).
+constexpr int64_t kLongClipCatchUpSeconds = 2;
+inline bool is_long_catch_up_clip(int64_t length_frames, int clip_rate) {
+    return clip_rate > 0 && length_frames >= int64_t(clip_rate) * kLongClipCatchUpSeconds;
+}
 }  // namespace
 
 void Stream::configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused,
@@ -165,11 +172,10 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
                     effective_catch_up_due(due, catch_up_scheduled_, pitch, clip_rate, catch_up->mixer_rate);
                 if (double(catch_up->now_dsp) > eff_due && std::isfinite(pitch) && pitch > 0.0 && clip_rate > 0 &&
                     len > 0) {
-                    const bool long_stream =
-                        clip_->load_type() == LoadType::Streaming && len >= int64_t(clip_rate) * 2;
+                    const bool long_clip = is_long_catch_up_clip(len, clip_rate);
                     const bool eligible =
                         catch_up_scheduled_ ||
-                        (long_stream && (double(catch_up->now_dsp) - eff_due) > double(catch_up->block));
+                        (long_clip && (double(catch_up->now_dsp) - eff_due) > double(catch_up->block));
                     if (eligible) {
                         const double ratio = pitch * double(clip_rate) / double(catch_up->mixer_rate);
                         const double missed_d = (double(catch_up->now_dsp) - eff_due) * ratio;
@@ -575,6 +581,7 @@ struct Mixer::Voice {
     double catch_up_frac = 0; // sub-sample fractional phase from late-open cursor catch-up
     bool scheduled = false;   // PlayScheduled / PlayDelayed explicit DSP anchor
     bool waited_for_open = false;  // observed !st.opened() on at least one DSP block
+    bool suppress_catch_up = false;  // explicit SetStream seek before start: play from sought frame without catch-up
     bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false, resync_pending = false;
     uint8_t resync_retries = 0;  // bounds fresh catch-up reseeks per promotion on persistently slow storage
     static constexpr uint8_t kMaxResyncRetries = 1;
@@ -2191,14 +2198,20 @@ void Mixer::apply(Command& c) {
             break;
         }
         case Command::SetStream: {
+            const double now_f = double(clock_.load(std::memory_order_relaxed));
             bool matched = false;
             for (size_t i = 0; i < voice_count_; i++) {
                 Voice* v = voices_[i];
                 if (v->src == c.src && !v->oneshot && v->serial == c.serial && !v->done) {
                     // The voice waits for the new stream with its cursor still, and goes on from c.frame
-                    // (mix_block), whether it had started or not.
+                    // (mix_block), whether it had started or not. An explicit seek establishes a new
+                    // playback position rather than catching up pre-seek elapsed time.
                     v->reset_stream(c.stream, c.frame);
                     v->seek = c.seek;
+                    if (!v->started) {
+                        if (!v->paused) v->due = std::max(v->start_at, now_f);
+                        v->suppress_catch_up = true;
+                    }
                     matched = true;
                 }
             }
@@ -2550,20 +2563,22 @@ void Mixer::mix_block(float* out) {
                 v->catch_up_frac = 0.0;
             }
             // Late-open cursor catch-up: when a PlayScheduled voice (explicit DSP schedule anchor) or a long
-            // streaming clip (>= 2 s) opens past its due time, advance its cursor by the missed elapsed frames
-            // so it lands phase-locked to the DSP timeline instead of permanently lagging (and getting its tail
-            // chopped by SetScheduledEndTime). Short unscheduled SFX (< 2 s) stay intact at frame 0 so their
-            // attack transients are never chopped on brief I/O jitter.
-            const bool is_long_stream =
-                st.clip()->load_type() == LoadType::Streaming && v->clip_rate > 0 &&
-                v->length >= int64_t(v->clip_rate) * 2;
+            // clip (>= 2 s, any LoadType) opens more than one DSP block past its due time, advance its cursor
+            // by the missed elapsed frames so it lands phase-locked to the DSP timeline and to PlayScheduled
+            // sibling layers instead of permanently lagging (and getting its tail chopped by SetScheduledEndTime).
+            // Prompt opens (<= 1 block) and short unscheduled SFX (< 2 s) stay intact at frame 0 so their
+            // attack transients are never chopped on brief worker/I/O jitter.
+            const bool is_long_clip = is_long_catch_up_clip(v->length, v->clip_rate);
             const int64_t worker_skipped = st.catch_up_skipped();
-            const bool catch_up_eligible = !config_.frame_driven && !v->started &&
-                                           (v->scheduled || (is_long_stream && v->waited_for_open) || worker_skipped > 0);
+            const double eff_due =
+                (v->clip_rate > 0 && config_.rate > 0)
+                    ? effective_catch_up_due(v->due, v->scheduled, double(eff_pitch), v->clip_rate, config_.rate)
+                    : v->due;
+            const bool unscheduled_late = is_long_clip && v->waited_for_open && (double(now) - eff_due) > double(n);
+            const bool catch_up_eligible = !config_.frame_driven && !v->started && !v->suppress_catch_up &&
+                                           (v->scheduled || unscheduled_late || worker_skipped > 0);
             if (catch_up_eligible) {
                 if (v->clip_rate > 0 && config_.rate > 0) {
-                    const double eff_due =
-                        effective_catch_up_due(v->due, v->scheduled, double(eff_pitch), v->clip_rate, config_.rate);
                     const double ratio = double(eff_pitch) * double(v->clip_rate) / double(config_.rate);
                     const double missed_clip_d = (double(now) - eff_due) * ratio;
                     if (std::isfinite(missed_clip_d) && (missed_clip_d > 0.0 || worker_skipped > 0)) {

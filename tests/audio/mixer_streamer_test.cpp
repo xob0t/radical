@@ -513,6 +513,116 @@ void first_play_review_tests() {
         check(exact && rig.mixer.position(s) > 7000,
               "a clip declared with 0 channels and no length plays by its bank (2 ch), from frame 7000 exactly");
     }
+    {
+        // 9b. Explicit seek while waiting on a deferred long (>= 2 s) clip (CompressedInMemory, DecompressOnLoad,
+        //     Streaming): starts at the exact sought frame rather than skipping pre-seek elapsed time or discarding
+        //     a near-end seek.
+        BankSpec long_spec;
+        long_spec.samples = 88200;  // 2.0 s @ 44100 Hz (at the >= 2 s long-clip catch-up threshold)
+        std::vector<int16_t> long_pcm;
+        const std::vector<uint8_t> long_bank = make_bank(long_spec, &long_pcm);
+        auto long_l = [&](int64_t f) { return float(long_pcm[size_t(2 * f)]) / 32768.0f; };
+        struct SeekCase {
+            LoadType load_type;
+            const char* label;
+            int64_t seek_frame;
+            int64_t check_frames;
+        };
+        const SeekCase cases[] = {
+            {LoadType::CompressedInMemory, "CompressedInMemory", 7000, 4096},
+            {LoadType::CompressedInMemory, "CompressedInMemory", 86000, 2200},
+            {LoadType::DecompressOnLoad, "DecompressOnLoad", 7000, 4096},
+            {LoadType::DecompressOnLoad, "DecompressOnLoad", 86000, 2200},
+            {LoadType::Streaming, "Streaming", 7000, 4096},
+            {LoadType::Streaming, "Streaming", 86000, 2200},
+        };
+        for (const SeekCase& sc : cases) {
+            auto gated = std::make_shared<GatedBytes>(long_bank);
+            auto clip = ClipAudio::deferred(
+                std::string("seek_wait_2s_") + sc.label + "_" + std::to_string(sc.seek_frame), sc.load_type, 2, 44100,
+                long_spec.samples, [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(44100);
+            Source s;
+            s.clip = clip;
+            rig.mixer.play(s);
+            rig.run(3072, 2);  // 3 blocked blocks before explicit seek
+            rig.mixer.set_position(s, sc.seek_frame);
+            rig.run(2048, 2);  // 2 more blocked blocks after explicit seek (still gated)
+            check(rig.mixer.is_playing(s) && rig.mixer.position(s) == sc.seek_frame && rig.first_sound() < 0,
+                  "seek while waiting (%s, frame %lld): still alive at sought position before open", sc.label,
+                  (long long)sc.seek_frame);
+            gated->open_all = true;
+            const bool opened = wait_for([&] {
+                return clip->ready() && s.stream && s.stream->opened() &&
+                       (s.stream->available() >= size_t(std::min<int64_t>(sc.check_frames, 4096)) ||
+                        s.stream->producer_done());
+            });
+            check(opened, "seek while waiting (%s, frame %lld): stream opened after gate release", sc.label,
+                  (long long)sc.seek_frame);
+            bool blocks_ready = true;
+            for (int b = 0; b < 6; b++) {
+                if (s.stream->streamer_filled()) {
+                    blocks_ready &= wait_for([&] {
+                        return s.stream->available() >= 1024 || s.stream->producer_done();
+                    });
+                }
+                rig.run(1024);
+            }
+            const int64_t s0 = rig.first_sound();
+            bool exact = opened && blocks_ready && s0 == 5120 && s.stream->first_frame() == sc.seek_frame;
+            for (int64_t f = 0; exact && f < sc.check_frames; f++)
+                exact = rig.out[size_t(2 * (s0 + f))] == long_l(sc.seek_frame + f);
+            check(exact,
+                  "seek while waiting (%s, 2 s clip -> frame %lld): starts at exact sought frame without catch-up "
+                  "skip or discard (s0=%lld first=%lld)",
+                  sc.label, (long long)sc.seek_frame, (long long)s0, (long long)s.stream->first_frame());
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+        }
+        // 9c. Scheduled playback + pause + pre-start explicit seek: preserves paused_at across SetStream so
+        //     unpausing shifts the scheduled start by the full pause duration (8192 + (6144 - 1024) = 13312).
+        {
+            auto gated = std::make_shared<GatedBytes>(long_bank);
+            auto clip = ClipAudio::deferred(
+                "seek_scheduled_pause_2s", LoadType::CompressedInMemory, 2, 44100, long_spec.samples,
+                [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(44100);
+            Source s;
+            s.clip = clip;
+            const double start_sec = 8192.0 / 44100.0;
+            rig.mixer.play(s, Mixer::When::AtDsp, start_sec);
+            rig.run(1024);                 // clock = 1024
+            rig.mixer.pause(s);            // paused_at = 1024
+            rig.run(3072);                 // clock = 4096 (3072 paused frames elapsed)
+            rig.mixer.set_position(s, 7000);
+            rig.run(2048);                 // clock = 6144 (5120 total paused frames)
+            rig.mixer.unpause(s);          // start_at shifts to 8192 + 5120 = 13312
+            gated->open_all = true;
+            const bool opened = wait_for([&] {
+                return clip->ready() && s.stream && s.stream->opened() &&
+                       (s.stream->available() >= 4096 || s.stream->producer_done());
+            });
+            check(opened, "scheduled+pause+seek: stream opened after gate release");
+            for (int b = 0; b < 10; b++) {
+                if (s.stream && s.stream->streamer_filled()) {
+                    check(wait_for([&] {
+                              return s.stream->available() >= 1024 || s.stream->producer_done();
+                          }),
+                          "scheduled+pause+seek: worker refilled block %d", b);
+                }
+                rig.run(1024);
+            }
+            const int64_t s0 = rig.first_sound();
+            bool exact = opened && s0 == 13312 && s.stream->first_frame() == 7000;
+            for (int64_t f = 0; exact && f < 2048; f++)
+                exact = rig.out[size_t(2 * (s0 + f))] == long_l(7000 + f);
+            check(exact,
+                  "scheduled+pause+seek: starts at 13312 with sought frame 7000 (s0=%lld first=%lld)",
+                  (long long)s0, (long long)s.stream->first_frame());
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+        }
+    }
 }
 
 // --- Priming (preloadAudioData; mixer.h, "Priming") and opening from memory ----------------------------------
@@ -3829,6 +3939,305 @@ void test_virtual_worker_stream_resync() {
     }
 }
 
+void test_deferred_compressed_in_memory_catchup() {
+    std::printf("Deferred CompressedInMemory late-open cursor catch-up:\n");
+    constexpr int kRate = 44100;
+    constexpr int kBlock = 1024;
+
+    // 1. Multi-layer alignment: unscheduled long (>= 2 s) CompressedInMemory Vorbis layer 0 delayed ~186 ms
+    //    (8 blocks) catches up on MemWorker and stays phase-locked with its PlayScheduled sibling layer 1.
+    {
+        constexpr int64_t kLen = 132300;  // 3.0 s @ 44100 Hz
+        const std::vector<uint8_t> bank0 = make_vorbis_sine_bank(kLen, 440.0, 0.35f);
+        const std::vector<uint8_t> bank1 = make_vorbis_sine_bank(kLen, 660.0, 0.35f);
+        constexpr int64_t kLayer1Start = 24576;  // ~0.557 s
+        const double layer1_sec = double(kLayer1Start) / double(kRate);
+
+        // On-time reference rig (both layers ready before block 0).
+        std::string err;
+        auto ref_clip0 = ClipAudio::load("cim_ref0", std::make_shared<MemoryBytes>(bank0),
+                                         LoadType::CompressedInMemory, &err);
+        auto ref_clip1 = ClipAudio::load("cim_ref1", std::make_shared<MemoryBytes>(bank1),
+                                         LoadType::CompressedInMemory, &err);
+        RtRig rig_ref(kRate);
+        Source r0, r1;
+        r0.clip = ref_clip0;
+        r1.clip = ref_clip1;
+        rig_ref.mixer.play(r0);
+        rig_ref.mixer.play(r1, Mixer::When::AtDsp, layer1_sec);
+        check(wait_for([&] {
+                  return r0.stream && r0.stream->opened() && r0.stream->available() >= 4096 &&
+                         r1.stream && r1.stream->opened() && r1.stream->available() >= 4096;
+              }),
+              "CompressedInMemory catch-up (ref): both Vorbis layers opened");
+        bool ref_ready_all = true;
+        for (int b = 0; b < 32; b++) {
+            ref_ready_all &= wait_for([&] {
+                return (r0.stream->available() >= size_t(kBlock) || r0.stream->producer_done()) &&
+                       (r1.stream->available() >= size_t(kBlock) || r1.stream->producer_done());
+            });
+            rig_ref.run(kBlock);
+        }
+        check(ref_ready_all && rig_ref.mixer.stats().underruns.load() == 0,
+              "CompressedInMemory catch-up (ref): all 32 blocks ready with 0 underruns (ready=%d underruns=%llu)",
+              int(ref_ready_all), (unsigned long long)rig_ref.mixer.stats().underruns.load());
+
+        // Delayed test rig: layer 0 is deferred CompressedInMemory gated for 8 blocks (~186 ms),
+        // while layer 1 is PlayScheduled at ~0.557 s.
+        auto gated0 = std::make_shared<GatedBytes>(bank0);
+        auto clip0 = ClipAudio::deferred("cim_delayed0", LoadType::CompressedInMemory, 2, kRate, kLen,
+                                         [gated0](std::string*, double*) -> std::shared_ptr<Bytes> { return gated0; },
+                                         Codec::Vorbis);
+        auto clip1 = ClipAudio::load("cim_sched1", std::make_shared<MemoryBytes>(bank1),
+                                     LoadType::CompressedInMemory, &err);
+        RtRig rig_test(kRate);
+        Source s0, s1;
+        s0.clip = clip0;
+        s1.clip = clip1;
+        rig_test.mixer.play(s0);
+        rig_test.mixer.play(s1, Mixer::When::AtDsp, layer1_sec);
+        check(wait_for([&] { return s1.stream && s1.stream->opened() && s1.stream->available() >= 4096; }),
+              "CompressedInMemory catch-up (delayed): scheduled layer 1 opened on time");
+        rig_test.run(8 * kBlock, 1);  // 8192 frames (~186 ms) elapsed while layer 0 waits on loader_
+        gated0->open_all = true;
+        check(wait_for([&] {
+                  return clip0->ready() && s0.stream && s0.stream->opened() && s0.stream->available() >= 4096;
+              }),
+              "CompressedInMemory catch-up (delayed): layer 0 opened on MemWorker after gate release");
+        check(s0.stream->first_frame() == 8 * kBlock && s0.stream->catch_up_skipped() == 8 * kBlock,
+              "CompressedInMemory catch-up (delayed): worker seeked layer 0 directly to frame 8192 (first=%lld skip=%lld)",
+              (long long)s0.stream->first_frame(), (long long)s0.stream->catch_up_skipped());
+        bool delayed_ready_all = true;
+        for (int b = 8; b < 32; b++) {
+            delayed_ready_all &= wait_for([&] {
+                return (s0.stream->available() >= size_t(kBlock) || s0.stream->producer_done()) &&
+                       (s1.stream->available() >= size_t(kBlock) || s1.stream->producer_done());
+            });
+            rig_test.run(kBlock);
+        }
+        check(delayed_ready_all, "CompressedInMemory catch-up (delayed): all 24 post-open blocks ready before render");
+
+        float worst_solo = 0.0f;
+        for (int64_t i = 8 * kBlock; i < kLayer1Start; i++) {
+            worst_solo = std::max(worst_solo, std::fabs(rig_test.out[size_t(2 * i)] - rig_ref.out[size_t(2 * i)]));
+            worst_solo = std::max(worst_solo, std::fabs(rig_test.out[size_t(2 * i + 1)] - rig_ref.out[size_t(2 * i + 1)]));
+        }
+        float worst_layered = 0.0f;
+        for (int64_t i = kLayer1Start; i < 32 * kBlock; i++) {
+            worst_layered = std::max(worst_layered, std::fabs(rig_test.out[size_t(2 * i)] - rig_ref.out[size_t(2 * i)]));
+            worst_layered = std::max(worst_layered, std::fabs(rig_test.out[size_t(2 * i + 1)] - rig_ref.out[size_t(2 * i + 1)]));
+        }
+        check(rig_test.first_sound() == 8 * kBlock && worst_solo < 2e-3f && worst_layered < 2e-3f &&
+                  rig_test.mixer.stats().underruns.load() == 0,
+              "CompressedInMemory catch-up (multi-layer Vorbis): layer 0 phase-locked to ref solo (%.5f) and "
+              "aligned with PlayScheduled layer 1 (%.5f, s0=%lld underruns=%llu)",
+              double(worst_solo), double(worst_layered), (long long)rig_test.first_sound(),
+              (unsigned long long)rig_test.mixer.stats().underruns.load());
+        rig_ref.mixer.stop(r0);
+        rig_ref.mixer.stop(r1);
+        rig_test.mixer.stop(s0);
+        rig_test.mixer.stop(s1);
+        rig_ref.mixer.stop_workers();
+        rig_test.mixer.stop_workers();
+    }
+
+    // 2. Prompt open (<= 1 DSP block, even when mix_block observed !opened() on block 0) starts cleanly
+    //    at clip frame 0 without trimming its attack transient; short (< 2 s) CompressedInMemory stays intact too.
+    {
+        BankSpec spec;
+        spec.samples = 132300;  // 3.0 s @ 44100 Hz
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("cim_prompt_1block", LoadType::CompressedInMemory, 2, kRate, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(kRate);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        rig.run(kBlock, 1);  // exactly 1 DSP block elapsed: waited_for_open == true, now - due == block (not > block)
+        gated->open_all = true;
+        check(wait_for([&] {
+                  return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
+              }),
+              "CompressedInMemory prompt open (1 block): opened after 1 block");
+        for (int b = 0; b < 4; b++) rig.run(kBlock);
+        const int64_t s0 = rig.first_sound();
+        bool intact = s0 == kBlock && s.stream->first_frame() == 0 && s.stream->catch_up_skipped() == 0;
+        for (int64_t f = 0; intact && f < 4096; f++)
+            intact = rig.out[size_t(2 * (kBlock + f))] == clip_l(f);
+        check(intact,
+              "CompressedInMemory prompt open (1 block): starts cleanly at clip[0] with transient intact "
+              "(s0=%lld first=%lld skip=%lld)",
+              (long long)s0, (long long)s.stream->first_frame(), (long long)s.stream->catch_up_skipped());
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+
+        // Short (< 2 s) deferred CompressedInMemory delayed by 8 blocks: still starts intact at clip[0].
+        BankSpec short_spec;
+        short_spec.samples = 22050;  // 0.5 s @ 44100 Hz (< 2 s)
+        std::vector<int16_t> short_pcm;
+        const std::vector<uint8_t> short_bank = make_bank(short_spec, &short_pcm);
+        auto short_l = [&](int64_t f) { return float(short_pcm[size_t(2 * f)]) / 32768.0f; };
+        auto short_gated = std::make_shared<GatedBytes>(short_bank);
+        auto short_clip = ClipAudio::deferred("cim_short_delayed", LoadType::CompressedInMemory, 2, kRate,
+                                              short_spec.samples,
+                                              [short_gated](std::string*, double*) -> std::shared_ptr<Bytes> {
+                                                  return short_gated;
+                                              });
+        RtRig rig_short(kRate);
+        Source ss;
+        ss.clip = short_clip;
+        rig_short.mixer.play(ss);
+        rig_short.run(8 * kBlock, 1);
+        short_gated->open_all = true;
+        check(wait_for([&] {
+                  return short_clip->ready() && ss.stream && ss.stream->opened() && ss.stream->available() >= 4096;
+              }),
+              "CompressedInMemory short (< 2s): opened after 8-block delay");
+        for (int b = 0; b < 24; b++) rig_short.run(kBlock);
+        const int64_t ss0 = rig_short.first_sound();
+        bool short_intact = ss0 == 8 * kBlock && ss.stream->first_frame() == 0 && ss.stream->catch_up_skipped() == 0;
+        for (int64_t f = 0; short_intact && f < short_spec.samples; f++)
+            short_intact = rig_short.out[size_t(2 * (ss0 + f))] == short_l(f);
+        check(short_intact, "CompressedInMemory short (< 2s): preserved intact from clip[0] despite 8-block delay");
+        rig_short.mixer.stop(ss);
+        rig_short.mixer.stop_workers();
+    }
+
+    // 3. Paused and zero-pitch holds on delayed unscheduled CompressedInMemory voices (>= 2 s) do NOT
+    //    advance catch-up during the hold.
+    {
+        BankSpec spec;
+        spec.samples = 132300;  // 3.0 s @ 44100 Hz
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+
+        // 3a. Paused from start while delayed 8 blocks -> resumes cleanly at clip[0].
+        {
+            auto gated = std::make_shared<GatedBytes>(bank);
+            auto clip = ClipAudio::deferred("cim_pause_start", LoadType::CompressedInMemory, 2, kRate, spec.samples,
+                                            [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(kRate);
+            Source s;
+            s.clip = clip;
+            rig.mixer.play(s);
+            rig.mixer.pause(s);
+            rig.run(4 * kBlock, 1);
+            gated->open_all = true;
+            check(wait_for([&] {
+                      return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
+                  }),
+                  "CompressedInMemory pause hold (start): opened while paused");
+            rig.run(4 * kBlock, 1);  // total paused = 8192 frames
+            rig.mixer.unpause(s);
+            for (int b = 0; b < 4; b++) rig.run(kBlock);
+            const int64_t s0 = rig.first_sound();
+            bool exact = s0 == 8 * kBlock;
+            for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+            check(exact, "CompressedInMemory pause hold (start): starts at clip[0] with zero catch-up (s0=%lld)",
+                  (long long)s0);
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+        }
+
+        // 3b. Unpaused late by 3072 frames (> 1 block), then paused for 8192 frames while opening, then unpaused:
+        //     skips ONLY the 3072 unpaused late frames, never the 8192 paused frames.
+        {
+            auto gated = std::make_shared<GatedBytes>(bank);
+            auto clip = ClipAudio::deferred("cim_pause_mid", LoadType::CompressedInMemory, 2, kRate, spec.samples,
+                                            [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(kRate);
+            Source s;
+            s.clip = clip;
+            rig.mixer.play(s);
+            rig.run(3 * kBlock, 1);  // 3072 unpaused late frames
+            rig.mixer.pause(s);
+            rig.run(4 * kBlock, 1);
+            gated->open_all = true;
+            check(wait_for([&] {
+                      return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
+                  }),
+                  "CompressedInMemory pause hold (mid-late): opened while paused");
+            rig.run(4 * kBlock, 1);  // total paused = 8192 frames, now = 11264
+            rig.mixer.unpause(s);
+            for (int b = 0; b < 4; b++) rig.run(kBlock);
+            const int64_t s0 = rig.first_sound();
+            bool exact = s0 == 11 * kBlock;
+            for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(3 * kBlock + f);
+            check(exact,
+                  "CompressedInMemory pause hold (mid-late): skips only 3072 unpaused frames (s0=%lld exact=%d)",
+                  (long long)s0, int(exact));
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+        }
+
+        // 3c. Zero-pitch hold (from start AND mid-late) on delayed unscheduled CompressedInMemory voice.
+        {
+            auto gated = std::make_shared<GatedBytes>(bank);
+            auto clip = ClipAudio::deferred("cim_zero_pitch_start", LoadType::CompressedInMemory, 2, kRate,
+                                            spec.samples,
+                                            [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+            RtRig rig(kRate);
+            Source s;
+            s.clip = clip;
+            s.pitch = 0.0f;
+            rig.mixer.play(s);
+            rig.run(4 * kBlock, 1);
+            gated->open_all = true;
+            check(wait_for([&] {
+                      return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
+                  }),
+                  "CompressedInMemory zero-pitch hold (start): opened while held at pitch 0");
+            rig.run(4 * kBlock, 1);
+            s.pitch = 1.0f;
+            rig.mixer.update_params(s);
+            for (int b = 0; b < 4; b++) rig.run(kBlock);
+            const int64_t s0 = rig.first_sound();
+            bool exact = s0 == 8 * kBlock;
+            for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+            check(exact, "CompressedInMemory zero-pitch hold (start): starts at clip[0] on restore (s0=%lld)",
+                  (long long)s0);
+            rig.mixer.stop(s);
+            rig.mixer.stop_workers();
+
+            auto gated2 = std::make_shared<GatedBytes>(bank);
+            auto clip2 = ClipAudio::deferred("cim_zero_pitch_mid", LoadType::CompressedInMemory, 2, kRate,
+                                             spec.samples,
+                                             [gated2](std::string*, double*) -> std::shared_ptr<Bytes> { return gated2; });
+            RtRig rig2(kRate);
+            Source s2;
+            s2.clip = clip2;
+            rig2.mixer.play(s2);
+            rig2.run(3 * kBlock, 1);  // 3072 positive-pitch late frames
+            s2.pitch = 0.0f;
+            rig2.mixer.update_params(s2);
+            rig2.run(4 * kBlock, 1);
+            gated2->open_all = true;
+            check(wait_for([&] {
+                      return clip2->ready() && s2.stream && s2.stream->opened() && s2.stream->available() >= 4096;
+                  }),
+                  "CompressedInMemory zero-pitch hold (mid-late): opened while held at pitch 0");
+            rig2.run(4 * kBlock, 1);  // 8192 zero-pitch frames, now = 11264
+            s2.pitch = 1.0f;
+            rig2.mixer.update_params(s2);
+            for (int b = 0; b < 4; b++) rig2.run(kBlock);
+            const int64_t s02 = rig2.first_sound();
+            bool exact2 = s02 == 11 * kBlock;
+            for (int64_t f = 0; exact2 && f < 4096; f++)
+                exact2 = rig2.out[size_t(2 * (s02 + f))] == clip_l(3 * kBlock + f);
+            check(exact2,
+                  "CompressedInMemory zero-pitch hold (mid-late): skips only 3072 positive-pitch frames (s0=%lld)",
+                  (long long)s02);
+            rig2.mixer.stop(s2);
+            rig2.mixer.stop_workers();
+        }
+    }
+}
+
 int main() {
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();
@@ -3858,5 +4267,6 @@ int main() {
     test_cancel_load_erases_prime_queue();
     test_unpublished_prefill_not_drained();
     test_virtual_worker_stream_resync();
+    test_deferred_compressed_in_memory_catchup();
     return finish_suite("audio_mixer_streamer");
 }
