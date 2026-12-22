@@ -136,7 +136,8 @@ void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool inc
 // GameObject.SetActive / Behaviour.enabled / Transform.SetParent lifecycle transitions (Awake, OnEnable, OnDisable).
 void set_active(GameObject* go, bool active, bool from_animator = false);
 void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator = false);
-void set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
+// Returns true iff `t` was actually reparented (false for no-ops, cycles, or rejected destroy-phase reparents).
+bool set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
 
 // Object.Instantiate: deep-clones a GameObject/Component hierarchy (remapping internal references)
 // or a single ScriptableObject/Object, then runs Awake/OnEnable synchronously on active clones.
@@ -357,6 +358,11 @@ GameObject* find_game_object(std::string_view path);
 // awakened script on `root` and on its active descendants, parents first, enabled or not (as SendMessage). Scripts
 // destroyed or deactivated by an earlier one are skipped.
 void send_hierarchy_message(GameObject* root, const char* message);
+
+// Unity's OnTransformChildrenChanged: the parameterless message to every script directly on `parent` only (never
+// ancestors or children), in live component index order, regardless of enabled state, activeInHierarchy, or
+// persistent_asset. Skips destroyed, destroying, and unloading-scene parents.
+void send_transform_children_changed(GameObject* parent);
 
 // A physics message (OnTriggerEnter2D, OnCollisionStay2D, ...) to every script on `go`, enabled or not, as Unity sends
 // them: the overload with one parameter gets `arg`, else the parameterless one is called. Nothing when `go` is

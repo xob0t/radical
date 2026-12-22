@@ -1,0 +1,5 @@
+{
+  "probe": "transform-children-changed",
+  "case": "edge",
+  "fps": 50
+}

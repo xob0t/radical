@@ -1002,15 +1002,32 @@ RADICAL_ICALL("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)", v
     Transform* t = object_cast<Transform>(self);
     if (!t || t->children.empty()) return;
     const int32_t parent_id = t->instance_id;
-    std::vector<int32_t> kid_ids;
-    kid_ids.reserve(t->children.size());
-    for (Transform* c : t->children)
-        if (c && !c->is_destroyed()) kid_ids.push_back(c->instance_id);
-    for (int32_t id : kid_ids) {
+    const size_t max_steps = std::max<size_t>(t->children.size() * 4 + 64, 256);
+    size_t idx = 0;
+    size_t steps = 0;
+    for (;;) {
         Transform* parent = fast_object_cast<Transform>(find_object(parent_id));
-        if (!parent || parent->is_destroyed()) break;
-        Transform* child = fast_object_cast<Transform>(find_object(id));
-        if (child && !child->is_destroyed() && child->parent == parent) player::set_parent(child, nullptr, true);
+        if (!parent || parent->is_destroyed() ||
+            (parent->game_object && parent->game_object->destroy_reparent_locked))
+            break;
+        if (idx >= parent->children.size()) break;
+        Transform* child = parent->children[idx];
+        if (!child || child->is_destroyed() || child->parent != parent) {
+            ++idx;
+            continue;
+        }
+        // Re-resolve live head after any successful reparent so reordered, appended, or one-shot reattached children
+        // are all detached; only advance idx when set_parent rejects the detach (e.g. destroy_reparent_locked).
+        if (player::set_parent(child, nullptr, true)) {
+            idx = 0;
+            if (++steps >= max_steps) {
+                RWARN("objects", "Transform.DetachChildren(%s): stopped after %zu steps (re-entrant reattach loop)",
+                      parent->game_object ? parent->game_object->name.c_str() : "", steps);
+                break;
+            }
+        } else {
+            ++idx;
+        }
     }
 }
 
@@ -1069,18 +1086,23 @@ RADICAL_ICALL("UnityEngine.Transform::SetSiblingIndex_Injected(System.IntPtr,Sys
               transform_set_sibling_index, (intptr_t self, int32_t index)) {
     Transform* t = object_cast<Transform>(self);
     if (!t || !t->parent) return;
-    auto& kids = t->parent->children;
+    Transform* parent = t->parent;
+    auto& kids = parent->children;
     auto it = std::find(kids.begin(), kids.end(), t);
     if (it == kids.end()) return;
+    const size_t old_idx = size_t(it - kids.begin());
+    // Unity treats negative indices (and indices >= childCount) as the last sibling position.
+    const size_t new_idx = (index < 0 || size_t(index) >= kids.size()) ? (kids.size() - 1) : size_t(index);
+    if (new_idx == old_idx) return;
     kids.erase(it);
-    if (index < 0) index = 0;
-    if (size_t(index) > kids.size()) index = int32_t(kids.size());
-    kids.insert(kids.begin() + index, t);
-    t->parent->bump_subtree_structure();
-    if ((t->parent->game_object && t->parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
+    kids.insert(kids.begin() + ptrdiff_t(new_idx), t);
+    parent->bump_subtree_structure();
+    GameObject* parent_go = parent->game_object;
+    if ((parent_go && parent_go->has_activity_observer(GameObject::kObserverUi)) ||
         (t->game_object && t->game_object->has_activity_observer(GameObject::kObserverUi))) {
-        notify_ui_structure_changed_for(t->parent->game_object ? t->parent->game_object : t->game_object);
+        notify_ui_structure_changed_for(parent_go ? parent_go : t->game_object);
     }
+    player::send_transform_children_changed(parent_go);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::SetAsFirstSibling_Injected(System.IntPtr)", void, transform_set_as_first_sibling,
@@ -1090,9 +1112,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetAsFirstSibling_Injected(System.IntPtr)"
 
 RADICAL_ICALL("UnityEngine.Transform::SetAsLastSibling_Injected(System.IntPtr)", void, transform_set_as_last_sibling,
               (intptr_t self)) {
-    Transform* t = object_cast<Transform>(self);
-    if (!t || !t->parent) return;
-    transform_set_sibling_index(self, int32_t(t->parent->children.size()));
+    transform_set_sibling_index(self, -1);
 }
 
 static Transform* find_relative(Transform* cur, std::string_view path, bool is_active_only) {

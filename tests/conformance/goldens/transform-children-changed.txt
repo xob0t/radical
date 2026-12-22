@@ -1,0 +1,75 @@
+BEGIN transform-children-changed default
+F1 SetParent P1->P2
+M f=1 in C OnTransformParentChanged parent=P2
+M f=1 in GC OnTransformParentChanged parent=C
+M f=1 in P1.a OnTransformChildrenChanged n=0 kids=
+M f=1 in P1.b OnTransformChildrenChanged n=0 kids=
+M f=1 in P2 OnTransformChildrenChanged n=1 kids=C
+F2 SetParent same P2->P2
+F3 SetParent P2->null
+M f=3 in C OnTransformParentChanged parent=null
+M f=3 in GC OnTransformParentChanged parent=C
+M f=3 in P2 OnTransformChildrenChanged n=0 kids=
+F4 SetParent null->P1
+M f=4 in C OnTransformParentChanged parent=P1
+M f=4 in GC OnTransformParentChanged parent=C
+M f=4 in P1.a OnTransformChildrenChanged n=1 kids=C
+M f=4 in P1.b OnTransformChildrenChanged n=1 kids=C
+F5 Instantiate active under P1
+M f=5 in Proto Awake
+M f=5 in Proto OnEnable
+M f=5 in ProtoChild Awake
+M f=5 in ProtoChild OnEnable
+M f=5 in P1.a OnTransformChildrenChanged n=2 kids=C,Proto(Clone)
+M f=5 in P1.b OnTransformChildrenChanged n=2 kids=C,Proto(Clone)
+F6 Instantiate pos/rot under P2
+M f=6 in Proto Awake
+M f=6 in Proto OnEnable
+M f=6 in ProtoChild Awake
+M f=6 in ProtoChild OnEnable
+M f=6 in P2 OnTransformChildrenChanged n=1 kids=Proto(Clone)
+F7 Instantiate inactive under P2
+M f=7 in P2 OnTransformChildrenChanged n=2 kids=Inst2,ProtoOff(Clone)
+F8 SetSiblingIndex C->0
+M f=8 in SibP OnTransformChildrenChanged n=3 kids=C,A,B
+F8 SetSiblingIndex C->0 noop
+F8 SetSiblingIndex C->-1 noop
+M f=8 in SibP OnTransformChildrenChanged n=3 kids=A,B,C
+F8 SetSiblingIndex C->99
+F8 SetAsLastSibling C noop
+F8 SetAsFirstSibling C
+M f=8 in SibP OnTransformChildrenChanged n=3 kids=C,A,B
+F8 SetAsFirstSibling C noop
+F8 SetAsLastSibling B noop
+F8 SetAsLastSibling A
+M f=8 in SibP OnTransformChildrenChanged n=3 kids=C,B,A
+F9 DetachChildren 3
+M f=9 in D1 OnTransformParentChanged parent=null
+M f=9 in DetP OnTransformChildrenChanged n=2 kids=D2,D3
+M f=9 in D2 OnTransformParentChanged parent=null
+M f=9 in DetP OnTransformChildrenChanged n=1 kids=D3
+M f=9 in D3 OnTransformParentChanged parent=null
+M f=9 in DetP OnTransformChildrenChanged n=0 kids=
+F9 DetachChildren 0 noop
+F10 DestroyImmediate child subtree
+M f=10 in DesImm OnDisable
+M f=10 in DesImm OnDestroy
+M f=10 in DesP OnTransformChildrenChanged n=1 kids=DesDef
+F10 DestroyImmediate entire parent+child
+M f=10 in SubImmP OnDisable
+M f=10 in SubImmP OnDestroy
+F11 Destroy deferred child subtree
+M f=11 in DesDef OnDisable
+M f=11 after DesDef OnDestroy
+M f=11 after DesP OnTransformChildrenChanged n=0 kids=
+F12 after deferred child destroy
+F12 Destroy deferred entire parent+child
+M f=12 in SubDefP OnDisable
+M f=12 after SubDefP OnDestroy
+F13 after deferred subtree destroy
+tray add1 n=1 I1=f:00000000,f:00000000
+tray add2 n=2 I1=f:00000000,f:00000000 I2=f:42480000,f:00000000
+tray after_remove1 n=1 I2=f:00000000,f:00000000
+tray add3 n=2 I2=f:00000000,f:00000000 I3=f:42480000,f:00000000
+tray reorder_i3_first n=2 I3=f:00000000,f:00000000 I2=f:42480000,f:00000000
+END
