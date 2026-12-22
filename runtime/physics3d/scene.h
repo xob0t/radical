@@ -249,6 +249,10 @@ public:
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
     bool set_bounce_threshold(float threshold);
+    // Symmetric pair-wise collision/trigger ignore by nonzero caller-owned collider identifier.
+    void set_ignore_collision(uint32_t a, uint32_t b, bool ignore);
+    bool is_collision_ignored(uint32_t a, uint32_t b) const;
+    void clear_ignored_collisions(uint32_t collider);
     bool step(float seconds);  // one synchronous step, including fetchResults
     std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
     bool has_body(BodyId id) const;

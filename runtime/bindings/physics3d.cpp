@@ -406,6 +406,26 @@ RADICAL_ICALL("UnityEngine.Physics::GetIgnoreLayerCollision(System.Int32,System.
     return !(rows[a] & (1u << b)) || !(rows[b] & (1u << a));
 }
 
+RADICAL_ICALL("UnityEngine.Physics::IgnoreCollision_Injected(System.IntPtr,System.IntPtr,System.Boolean)", void,
+              physics_ignore_collision_native, (intptr_t a, intptr_t b, bool ignore)) {
+    set_ignore_collision(collider(a), collider(b), ignore);
+}
+
+RADICAL_ICALL("UnityEngine.Physics::GetIgnoreCollision_Injected(System.IntPtr,System.IntPtr)", bool,
+              physics_get_ignore_collision_native, (intptr_t a, intptr_t b)) {
+    return get_ignore_collision(collider(a), collider(b));
+}
+
+RADICAL_ICALL("UnityEngine.Physics::IgnoreCollision(UnityEngine.Collider,UnityEngine.Collider,System.Boolean)", void,
+              physics_ignore_collision, (Il2CppObject* a, Il2CppObject* b, bool ignore)) {
+    set_ignore_collision(collider(a), collider(b), ignore);
+}
+
+RADICAL_ICALL("UnityEngine.Physics::GetIgnoreCollision(UnityEngine.Collider,UnityEngine.Collider)", bool,
+              physics_get_ignore_collision, (Il2CppObject* a, Il2CppObject* b)) {
+    return get_ignore_collision(collider(a), collider(b));
+}
+
 RADICAL_ICALL("UnityEngine.Physics::get_autoSyncTransforms()", bool, physics_get_auto_sync, ()) {
     return settings().auto_sync_transforms;
 }

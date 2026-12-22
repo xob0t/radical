@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace radical::physics3d {
 using namespace physx;
@@ -102,8 +103,87 @@ struct Dispatcher final : PxCpuDispatcher {
     uint32_t getWorkerCount() const override { return 0; }
 };
 
+constexpr uint32_t kFilterHasIgnored = 1u << 10;
+
+BodyId body_id(const PxRigidActor& actor) { return BodyId(reinterpret_cast<uintptr_t>(actor.userData)); }
+uint32_t collider_id(const PxShape& shape) { return uint32_t(reinterpret_cast<uintptr_t>(shape.userData)); }
+
+struct IgnoredPairs {
+    std::unordered_set<uint64_t> pairs;
+    std::unordered_map<uint32_t, uint32_t> counts;
+
+    static uint64_t key(uint32_t a, uint32_t b) {
+        return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a;
+    }
+
+    bool has_any(uint32_t c) const { return c != 0 && counts.find(c) != counts.end(); }
+
+    bool is_ignored(uint32_t a, uint32_t b) const {
+        return a && b && a != b && !pairs.empty() && pairs.find(key(a, b)) != pairs.end();
+    }
+
+    bool set(uint32_t a, uint32_t b, bool ignore) {
+        if (!a || !b || a == b) return false;
+        const uint64_t k = key(a, b);
+        if (ignore) {
+            if (!pairs.insert(k).second) return false;
+            ++counts[a];
+            ++counts[b];
+            return true;
+        }
+        if (!pairs.erase(k)) return false;
+        decrement(a);
+        decrement(b);
+        return true;
+    }
+
+    void decrement(uint32_t c) {
+        auto it = counts.find(c);
+        if (it != counts.end() && --it->second == 0) counts.erase(it);
+    }
+
+    bool clear_for(uint32_t c, std::vector<uint32_t>& partners) {
+        if (!c || counts.find(c) == counts.end()) return false;
+        for (auto it = pairs.begin(); it != pairs.end();) {
+            const uint32_t lo = uint32_t(*it >> 32);
+            const uint32_t hi = uint32_t(*it);
+            if (lo == c || hi == c) {
+                const uint32_t other = (lo == c) ? hi : lo;
+                decrement(other);
+                partners.push_back(other);
+                it = pairs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        counts.erase(c);
+        return true;
+    }
+};
+
+struct FilterCallback final : PxSimulationFilterCallback {
+    const IgnoredPairs* ignored = nullptr;
+
+    PxFilterFlags pairFound(PxU32, PxFilterObjectAttributes, PxFilterData, const PxActor*, const PxShape* s0,
+                            PxFilterObjectAttributes, PxFilterData, const PxActor*, const PxShape* s1,
+                            PxPairFlags&) override {
+        const uint32_t a = s0 ? collider_id(*s0) : 0;
+        const uint32_t b = s1 ? collider_id(*s1) : 0;
+        if (a && b && ignored && ignored->is_ignored(a, b)) return PxFilterFlag::eSUPPRESS;
+        return PxFilterFlag::eDEFAULT;
+    }
+    void pairLost(PxU32, PxFilterObjectAttributes, PxFilterData, PxFilterObjectAttributes, PxFilterData, bool) override {}
+    bool statusChange(PxU32&, PxPairFlags&, PxFilterFlags&) override { return false; }
+};
+
 bool collide(PxFilterData a, PxFilterData b) {
     return (a.word0 & b.word1) && (b.word0 & a.word1);
+}
+
+bool shapes_collide(PxFilterData a, uint32_t ca, PxFilterData b, uint32_t cb, const IgnoredPairs& ignored) {
+    if (!collide(a, b)) return false;
+    if (((a.word2 & b.word2) & kFilterHasIgnored) && ignored.is_ignored(ca, cb)) return false;
+    return true;
 }
 
 PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterObjectAttributes attr_b, PxFilterData b,
@@ -131,6 +211,7 @@ PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterOb
     };
     if (sweeps(ccd_a, ccd_b, attr_b) || sweeps(ccd_b, ccd_a, attr_a))
         pair |= PxPairFlag::eDETECT_CCD_CONTACT;
+    if ((a.word2 & b.word2) & kFilterHasIgnored) return PxFilterFlag::eCALLBACK;
     return PxFilterFlag::eDEFAULT;
 }
 
@@ -143,19 +224,27 @@ PxShape& proxy(const PxController& controller) {
 
 struct ControllerFilter final : PxQueryFilterCallback, PxControllerFilterCallback {
     PxFilterData self;
-    explicit ControllerFilter(const PxController& c) : self(proxy(c).getSimulationFilterData()) {}
+    uint32_t self_collider;
+    const IgnoredPairs* ignored;
+    ControllerFilter(const PxController& c, const IgnoredPairs& ignored)
+        : self(proxy(c).getSimulationFilterData()), self_collider(collider_id(proxy(c))), ignored(&ignored) {}
 
     PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor*,
                                    PxHitFlags&) override {
         if (shape->getQueryFilterData().word1) return PxQueryHitType::eNONE;
-        return collide(self, shape->getSimulationFilterData()) ? PxQueryHitType::eBLOCK : PxQueryHitType::eNONE;
+        return shapes_collide(self, self_collider, shape->getSimulationFilterData(), collider_id(*shape), *ignored)
+                   ? PxQueryHitType::eBLOCK
+                   : PxQueryHitType::eNONE;
     }
     PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&) override {
         return PxQueryHitType::eBLOCK;  // only pre-filtering is enabled
     }
     // PhysX tests controller pairs separately from its scene queries.
     bool filter(const PxController& a, const PxController& b) override {
-        return collide(proxy(a).getSimulationFilterData(), proxy(b).getSimulationFilterData());
+        const auto& sa = proxy(a);
+        const auto& sb = proxy(b);
+        return shapes_collide(sa.getSimulationFilterData(), collider_id(sa), sb.getSimulationFilterData(),
+                              collider_id(sb), *ignored);
     }
 };
 
@@ -196,9 +285,6 @@ std::shared_ptr<Sdk> acquire_sdk() {
     }
     return sdk;
 }
-
-BodyId body_id(const PxRigidActor& actor) { return BodyId(reinterpret_cast<uintptr_t>(actor.userData)); }
-uint32_t collider_id(const PxShape& shape) { return uint32_t(reinterpret_cast<uintptr_t>(shape.userData)); }
 
 // PhysX owns the streams until onContact returns. Copy values only and leave
 // managed dispatch until after fetchResults and Rigidbody write-back.
@@ -287,18 +373,20 @@ Hit convert_hit(const PxOverlapHit& h) {
 struct TriggerHits final : PxOverlapCallback {
     PxOverlapHit buffer[16];
     const PxShape& source;
+    const IgnoredPairs& ignored;
     std::vector<TriggerPair>& pairs;
 
-    TriggerHits(const PxShape& source, std::vector<TriggerPair>& pairs)
-        : PxOverlapCallback(buffer, 16), source(source), pairs(pairs) {}
+    TriggerHits(const PxShape& source, const IgnoredPairs& ignored, std::vector<TriggerPair>& pairs)
+        : PxOverlapCallback(buffer, 16), source(source), ignored(ignored), pairs(pairs) {}
 
     PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
         const auto a = collider_id(source);
+        const auto src_filter = source.getSimulationFilterData();
         for (PxU32 i = 0; i < count; ++i) {
             const auto& other = *hits[i].shape;
-            if (hits[i].actor == source.getActor() ||
-                !collide(source.getSimulationFilterData(), other.getSimulationFilterData())) continue;
             const auto b = collider_id(other);
+            if (hits[i].actor == source.getActor() ||
+                !shapes_collide(src_filter, a, other.getSimulationFilterData(), b, ignored)) continue;
             pairs.emplace_back(std::min(a, b), std::max(a, b));
         }
         return true;
@@ -313,18 +401,20 @@ struct DynTriggerPair {
 struct DynTriggerHits final : PxOverlapCallback {
     PxOverlapHit buffer[16];
     const PxShape& source;
+    const IgnoredPairs& ignored;
     std::vector<DynTriggerPair>& pairs;
 
-    DynTriggerHits(const PxShape& source, std::vector<DynTriggerPair>& pairs)
-        : PxOverlapCallback(buffer, 16), source(source), pairs(pairs) {}
+    DynTriggerHits(const PxShape& source, const IgnoredPairs& ignored, std::vector<DynTriggerPair>& pairs)
+        : PxOverlapCallback(buffer, 16), source(source), ignored(ignored), pairs(pairs) {}
 
     PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
         const auto a = collider_id(source);
+        const auto src_filter = source.getSimulationFilterData();
         for (PxU32 i = 0; i < count; ++i) {
             const auto& other = *hits[i].shape;
-            if (hits[i].actor == source.getActor() ||
-                !collide(source.getSimulationFilterData(), other.getSimulationFilterData())) continue;
             const auto b = collider_id(other);
+            if (hits[i].actor == source.getActor() ||
+                !shapes_collide(src_filter, a, other.getSimulationFilterData(), b, ignored)) continue;
             pairs.push_back({body_id(*hits[i].actor), {std::min(a, b), std::max(a, b)}});
         }
         return true;
@@ -361,8 +451,15 @@ struct Scene::Impl {
     std::shared_ptr<Sdk> sdk = acquire_sdk();
     float contact_offset = kDefaultContactOffset;
     Dispatcher dispatcher;
+    IgnoredPairs ignored;
+    FilterCallback filter_callback;
     ContactListener contacts;
     Owned<PxScene> scene;
+    struct ColliderShapes {
+        PxShape* first = nullptr;
+        PxShape* second = nullptr;
+    };
+    std::unordered_map<uint32_t, ColliderShapes> collider_shapes;
     std::map<Surface, Owned<PxMaterial>> materials;
     std::unordered_map<BodyId, Owned<PxRigidActor>> actors;
     BodyId next = 1;
@@ -690,9 +787,72 @@ struct Scene::Impl {
         // including trigger/trigger pairs that PhysX 4.1 native trigger notifications omit.
         if (trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
         shape->setQueryFilterData(PxFilterData(trigger ? 0 : bit, trigger ? bit : 0, 0, 0));
-        const uint32_t word2 = (ccd & 0xFFu) | (uint32_t(contact_listen & 3u) << 8);
+        uint32_t word2 = (ccd & 0xFFu) | (uint32_t(contact_listen & 3u) << 8);
+        if (collider && ignored.has_any(collider)) word2 |= kFilterHasIgnored;
         shape->setSimulationFilterData(PxFilterData(bit, mask, word2, collider));
         return actor.attachShape(*shape);
+    }
+
+    void register_collider_shape(uint32_t collider, PxShape* shape) {
+        if (!collider || !shape) return;
+        auto& slot = collider_shapes[collider];
+        if (!slot.first) slot.first = shape;
+        else if (slot.first != shape && !slot.second) slot.second = shape;
+    }
+
+    void unregister_collider_shape(uint32_t collider, const PxShape* shape) {
+        if (!collider || !shape) return;
+        auto it = collider_shapes.find(collider);
+        if (it == collider_shapes.end()) return;
+        if (it->second.first == shape) it->second.first = nullptr;
+        if (it->second.second == shape) it->second.second = nullptr;
+        if (!it->second.first && !it->second.second) collider_shapes.erase(it);
+    }
+
+    void register_actor_shapes(const PxRigidActor& actor) {
+        const PxU32 total = actor.getNbShapes();
+        PxShape* stack_buf[16];
+        for (PxU32 offset = 0; offset < total; offset += 16) {
+            const PxU32 n = actor.getShapes(stack_buf, 16, offset);
+            for (PxU32 i = 0; i < n; ++i)
+                if (PxShape* shape = stack_buf[i]) register_collider_shape(collider_id(*shape), shape);
+        }
+    }
+
+    void unregister_actor_shapes(const PxRigidActor& actor) {
+        const PxU32 total = actor.getNbShapes();
+        PxShape* stack_buf[16];
+        for (PxU32 offset = 0; offset < total; offset += 16) {
+            const PxU32 n = actor.getShapes(stack_buf, 16, offset);
+            for (PxU32 i = 0; i < n; ++i)
+                if (PxShape* shape = stack_buf[i]) unregister_collider_shape(collider_id(*shape), shape);
+        }
+    }
+
+    void refresh_collider_filter(uint32_t collider) {
+        auto it = collider_shapes.find(collider);
+        if (it == collider_shapes.end()) return;
+        const bool has = ignored.has_any(collider);
+        PxShape* list[2] = {it->second.first, it->second.second};
+        for (PxShape* shape : list) {
+            if (!shape) continue;
+            PxRigidActor* actor = shape->getActor();
+            if (!actor || actor->getScene() != scene.get()) continue;
+            auto fd = shape->getSimulationFilterData();
+            const uint32_t next_w2 = has ? (fd.word2 | kFilterHasIgnored) : (fd.word2 & ~kFilterHasIgnored);
+            if (fd.word2 != next_w2) {
+                fd.word2 = next_w2;
+                shape->setSimulationFilterData(fd);
+            }
+            if (shape->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE))
+                scene->resetFiltering(*actor, &shape, 1);
+            if (const auto* dy = actor->is<PxRigidDynamic>()) {
+                invalidate_dynamic_actor(dy);
+            } else if (const auto* st = actor->is<PxRigidStatic>()) {
+                note_static_dirty(body_id(*st), false);
+                if (shape->getQueryFilterData().word1) ++static_trigger_epoch;
+            }
+        }
     }
 
     BodyId insert(Owned<PxRigidActor> actor) {
@@ -700,6 +860,7 @@ struct Scene::Impl {
         actor->userData = reinterpret_cast<void*>(uintptr_t(id));
         scene->addActor(*actor);
         if (!actor->getScene()) return no_body;
+        register_actor_shapes(*actor);
         track_actor_query_layers(*actor, +1);
         if (const auto* dy = actor->is<PxRigidDynamic>()) {
             track_cached_actor(dynamic_actors, dy, +1);
@@ -732,9 +893,11 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, floa
     auto& w = *result->impl_;
     w.contact_offset = contact_offset;
     if (!w.sdk->material) return {};
+    w.filter_callback.ignored = &w.ignored;
     PxSceneDesc desc(w.sdk->physics->getTolerancesScale());
     desc.cpuDispatcher = &w.dispatcher;
     desc.filterShader = filter;
+    desc.filterCallback = &w.filter_callback;
     desc.simulationEventCallback = &w.contacts;
     desc.gravity = px(gravity);
     desc.bounceThresholdVelocity = bounce_threshold;
@@ -877,6 +1040,7 @@ bool Scene::remove(BodyId id) {
         w.note_static_dirty(id, true);
     }
     w.track_actor_query_layers(*actor->second, -1);
+    w.unregister_actor_shapes(*actor->second);
     w.actors.erase(actor);
     ++w.removal_epoch;
     return true;
@@ -1245,6 +1409,27 @@ bool Scene::set_bounce_threshold(float threshold) {
     return true;
 }
 
+void Scene::set_ignore_collision(uint32_t a, uint32_t b, bool ignore) {
+    auto& w = *impl_;
+    if (!w.ignored.set(a, b, ignore)) return;
+    w.refresh_collider_filter(a);
+    w.refresh_collider_filter(b);
+    for (auto& [_, ctrl] : w.controllers) ctrl->invalidateCache();
+}
+
+bool Scene::is_collision_ignored(uint32_t a, uint32_t b) const {
+    return impl_->ignored.is_ignored(a, b);
+}
+
+void Scene::clear_ignored_collisions(uint32_t collider) {
+    auto& w = *impl_;
+    std::vector<uint32_t> partners;
+    if (!w.ignored.clear_for(collider, partners)) return;
+    w.refresh_collider_filter(collider);
+    for (uint32_t p : partners) w.refresh_collider_filter(p);
+    for (auto& [_, ctrl] : w.controllers) ctrl->invalidateCache();
+}
+
 bool Scene::step(float seconds) {
     impl_->contacts.reports.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
@@ -1421,7 +1606,8 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                             if (check_union_bounds && !dbounds.intersects(st_union_bounds)) continue;
                             const uint32_t da = sm.collider;
                             for (const auto& ts : st_shapes) {
-                                if (!collide(sm.sim_filter, ts.sim_filter)) continue;
+                                if (!shapes_collide(sm.sim_filter, da, ts.sim_filter, ts.collider, impl_->ignored))
+                                    continue;
                                 if (!dbounds.intersects(ts.bounds)) continue;
                                 if (PxGeometryQuery::overlap(sm.geom.any(), dpose, ts.geom.any(), ts.world_pose)) {
                                     const uint32_t tb = ts.collider;
@@ -1693,7 +1879,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         }
                         PxQueryFilterData data = query_filter({mask, mask});
                         data.flags = PxQueryFlag::eSTATIC | PxQueryFlag::eNO_BLOCK;
-                        DynTriggerHits hits(*ts.shape, entry.static_pairs);
+                        DynTriggerHits hits(*ts.shape, impl_->ignored, entry.static_pairs);
                         impl_->scene->overlap(ts.geom.any(), ts.world_pose, hits, data);
                     }
                 }
@@ -1724,7 +1910,9 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                             if (!ts.bounds.intersects(ds.bounds)) continue;
                             for (uint32_t si = 0; si < ds.shape_count; ++si) {
                                 const auto& ss = sshapes[si];
-                                if (!collide(ts.sim_filter, ss.sim_filter)) continue;
+                                if (!shapes_collide(ts.sim_filter, ts.collider, ss.sim_filter, ss.collider,
+                                                    impl_->ignored))
+                                    continue;
                                 if (!ts.bounds.intersects(ss.bounds)) continue;
                                 if (PxGeometryQuery::overlap(ts.geom.any(), ts.world_pose, ss.geom.any(),
                                                              ss.world_pose)) {
@@ -1751,7 +1939,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         }
                         PxQueryFilterData data = query_filter({mask, mask});
                         data.flags = PxQueryFlag::eDYNAMIC | PxQueryFlag::eNO_BLOCK;
-                        DynTriggerHits hits(*ts.shape, entry.dyn_pairs);
+                        DynTriggerHits hits(*ts.shape, impl_->ignored, entry.dyn_pairs);
                         impl_->scene->overlap(ts.geom.any(), ts.world_pose, hits, data);
                     }
                 }
@@ -1779,7 +1967,9 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                             if (!ts.bounds.intersects(d.bounds)) continue;
                             for (uint32_t si = 0; si < d.shape_count; ++si) {
                                 const auto& ds = dshapes[si];
-                                if (!collide(ts.sim_filter, ds.sim_filter)) continue;
+                                if (!shapes_collide(ts.sim_filter, ts.collider, ds.sim_filter, ds.collider,
+                                                    impl_->ignored))
+                                    continue;
                                 if (!ts.bounds.intersects(ds.bounds)) continue;
                                 if (PxGeometryQuery::overlap(ts.geom.any(), ts.world_pose, ds.geom.any(),
                                                              ds.world_pose)) {
@@ -1812,7 +2002,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         PxQueryFilterData data = query_filter({0, mask});
         if (!impl_->prepare_query({0, mask}, data)) continue;
         data.flags |= PxQueryFlag::eNO_BLOCK;
-        TriggerHits hits(source, pairs);
+        TriggerHits hits(source, impl_->ignored, pairs);
         impl_->scene->overlap(PxCapsuleGeometry(c.getRadius(), c.getHeight() * 0.5f),
                               PxTransform(px(centre(c)), PxQuat(PxHalfPi, PxVec3(0, 0, 1))), hits, data);
     }
@@ -1849,13 +2039,22 @@ ControllerId Scene::add_controller(const CapsuleController& c) {
     // The smaller simulation proxy has no BodyId and trails immediate motion until step().
     shape.setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, false);
     shape.userData = reinterpret_cast<void*>(uintptr_t(c.collider));
-    shape.setSimulationFilterData(PxFilterData(1u << c.layer, c.collision_mask, 0, 0));
+    const uint32_t word2 = (c.collider && w.ignored.has_any(c.collider)) ? kFilterHasIgnored : 0;
+    shape.setSimulationFilterData(PxFilterData(1u << c.layer, c.collision_mask, word2, 0));
+    w.register_collider_shape(c.collider, &shape);
     const auto id = ControllerId(w.next_controller++);
     w.controllers.emplace(id, std::move(controller));
     return id;
 }
 
-bool Scene::remove_controller(ControllerId id) { return impl_->controllers.erase(id) != 0; }
+bool Scene::remove_controller(ControllerId id) {
+    auto it = impl_->controllers.find(id);
+    if (it == impl_->controllers.end()) return false;
+    auto& shape = proxy(*it->second);
+    impl_->unregister_collider_shape(collider_id(shape), &shape);
+    impl_->controllers.erase(it);
+    return true;
+}
 
 std::optional<Vector3> Scene::controller_position(ControllerId id) const {
     auto it = impl_->controllers.find(id);
@@ -1872,7 +2071,7 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
 
     impl_->ensure_pruners_built();
     auto& c = *it->second;
-    ControllerFilter filter(c);
+    ControllerFilter filter(c, impl_->ignored);
     // Reject triggers and layers excluded by the controller's own mask in PhysX's fast filter equation
     // before invoking ControllerFilter::preFilter (which still enforces symmetric layer collision).
     const PxFilterData query_data(filter.self.word1, 0, 0, 0);

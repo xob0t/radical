@@ -1,0 +1,1 @@
+Physics.IgnoreCollision and Physics.GetIgnoreCollision: coincident dynamic spheres, mid-contact ignore on awake and sleeping bodies, trigger suppression, disable/deactivate/rebuild lifecycle, and CharacterController filtering. Requires RADICAL_PHYSICS3D.

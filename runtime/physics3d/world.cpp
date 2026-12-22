@@ -384,6 +384,8 @@ struct World {
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
     std::unordered_map<uint32_t, ControllerEntry> controllers;
     ColliderIndex colliders;
+    std::unordered_set<uint64_t> ignored_pairs;
+    std::unordered_map<uint32_t, uint32_t> ignored_counts;
     std::vector<TriggerPair> overlaps;
     std::map<ColliderPair, Touch> touching;
     ActiveList<MeshCollider> active_meshes;
@@ -1324,10 +1326,16 @@ void dispatch_collisions() {
     events.clear();
     // A changed shape, mass or static pose replaces a PhysX actor. Keep the
     // logical contact across replacements if the same colliders still touch.
+    auto pair_ignored = [](uint32_t a, uint32_t b) {
+        if (world.ignored_pairs.empty() || !a || !b || a == b) return false;
+        const uint64_t key = a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a;
+        return world.ignored_pairs.find(key) != world.ignored_pairs.end();
+    };
     for (auto& r : world.scene->take_contacts()) {
         const ColliderPair key = std::minmax(r.first, r.second);
         auto a = participant(r.first), b = participant(r.second);
         if (!solid_pair(a, b)) continue;
+        if (!r.lost && pair_ignored(r.first, r.second)) continue;
         player::Physics3DMessage message;
         if (r.lost) {
             if (!world.touching.erase(key)) continue;
@@ -1386,6 +1394,8 @@ void dispatch_collisions() {
             a = participant(e.report.first);
             b = participant(e.report.second);
             if (!solid_pair(a, b) || a.body_id() != e.body_a || b.body_id() != e.body_b) continue;
+            if (e.message != player::Physics3DMessage::CollisionExit &&
+                pair_ignored(e.report.first, e.report.second)) continue;
         }
         {
             auto* go = b.body ? b.body->game_object : b.collider->game_object;
@@ -1508,6 +1518,58 @@ void set_bounce_threshold(float threshold) {
     if (world.scene) world.scene->set_bounce_threshold(threshold);
     settings().bounce_threshold = threshold;
 }
+
+static uint64_t ignored_pair_key(uint32_t a, uint32_t b) {
+    return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a;
+}
+
+static void decrement_ignored_count(uint32_t serial) {
+    auto it = world.ignored_counts.find(serial);
+    if (it != world.ignored_counts.end() && --it->second == 0) world.ignored_counts.erase(it);
+}
+
+void set_ignore_collision(Behaviour* a, Behaviour* b, bool ignore) {
+    if (!a || !b || a == b || a->is_destroyed() || b->is_destroyed()) return;
+    const uint32_t ca = a->creation, cb = b->creation;
+    if (!ca || !cb || ca == cb) return;
+    const uint64_t key = ignored_pair_key(ca, cb);
+    if (ignore) {
+        if (!world.ignored_pairs.insert(key).second) return;
+        ++world.ignored_counts[ca];
+        ++world.ignored_counts[cb];
+    } else {
+        if (!world.ignored_pairs.erase(key)) return;
+        decrement_ignored_count(ca);
+        decrement_ignored_count(cb);
+    }
+    if (world.scene) world.scene->set_ignore_collision(ca, cb, ignore);
+}
+
+bool get_ignore_collision(const Behaviour* a, const Behaviour* b) {
+    if (!a || !b || a == b || a->is_destroyed() || b->is_destroyed() || world.ignored_pairs.empty()) return false;
+    const uint32_t ca = a->creation, cb = b->creation;
+    if (!ca || !cb || ca == cb) return false;
+    return world.ignored_pairs.find(ignored_pair_key(ca, cb)) != world.ignored_pairs.end();
+}
+
+void clear_ignored_collisions(uint32_t collider_serial) {
+    if (!collider_serial || world.ignored_counts.empty()) return;
+    if (world.ignored_counts.find(collider_serial) == world.ignored_counts.end()) return;
+    for (auto it = world.ignored_pairs.begin(); it != world.ignored_pairs.end();) {
+        const uint32_t lo = uint32_t(*it >> 32);
+        const uint32_t hi = uint32_t(*it);
+        if (lo == collider_serial || hi == collider_serial) {
+            decrement_ignored_count(lo == collider_serial ? hi : lo);
+            it = world.ignored_pairs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    world.ignored_counts.erase(collider_serial);
+    if (world.scene) world.scene->clear_ignored_collisions(collider_serial);
+}
+
+size_t ignored_pair_count_for_test() { return world.ignored_pairs.size(); }
 
 void note_disabled(const Component* c) {
     if (!c || !is_physics3d_component(c->class_id)) return;
@@ -1734,6 +1796,8 @@ static void sync_world(bool simulate, bool force_all = false) {
             RERROR("physics3d", "Could not create PhysX scene");
             return;
         }
+        for (uint64_t k : world.ignored_pairs)
+            world.scene->set_ignore_collision(uint32_t(k >> 32), uint32_t(k), true);
     }
     // Every PhysX shape carries its own creation serial, even when multiple shapes share an actor.
     const size_t count = live_meshes.size() + live_boxes.size() + live_spheres.size() +
