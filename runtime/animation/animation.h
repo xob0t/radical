@@ -174,6 +174,9 @@ struct TimelineSample {
     Vector3 offset_pos{0, 0, 0};
     Quaternion offset_rot{0, 0, 0, 1};
     bool additive = false;  // Legacy Animation: relative to the first sample.
+    int32_t track_id = 0;   // Originating AnimationTrack instance_id (for surgical pending-sample pruning)
+    int32_t layer_index = -1;
+    int32_t clip_index = -1;
 };
 // What a PlayableDirector's AnimationTracks give the Animator they are bound to this frame: each track's clips, then
 // its override tracks', track after track; each layer goes over the ones before it where it animates something.
@@ -189,6 +192,26 @@ int32_t timeline_director(const Animator* a);
 // Release the tracks without reverting their last pose. The controller resumes writing its own
 // bindings on its next update. A destroyed director lets go at the next animation update.
 void release_timeline(Animator* a, int32_t director_id);
+// Surviving tracks and clips on a director targeting a shared Animator after a surgical detach
+// or root-offset recomputation (passed to prune_timeline_clips).
+struct TimelineSurvivingClip {
+    int32_t track_id = 0;
+    int32_t layer_index = -1;
+    int32_t clip_index = -1;
+    int32_t clip_id = 0;
+    bool root_offset = false;
+    bool remove_start = false;
+    Vector3 offset_pos{0, 0, 0};
+    Quaternion offset_rot{0, 0, 0, 1};
+};
+struct TimelinePruneSpec {
+    std::vector<int32_t> surviving_track_ids;
+    std::vector<TimelineSurvivingClip> surviving_clips;
+};
+// Prune slots and pending samples from a shared TimelineRuntime that no longer belong to any
+// surviving track/clip (or synthetic root offset channel) on `director_id` targeting `a`,
+// preserving surviving slots' original rest defaults.
+void prune_timeline_clips(Animator* a, int32_t director_id, const TimelinePruneSpec& spec);
 
 // Calls `visit(instance_id, ctx)` for every non-zero saved object/asset instance_id retained inside an Animator's
 // runtime and active Timeline slots (def_obj, hold_obj, controller_id, timeline sample clip_id).

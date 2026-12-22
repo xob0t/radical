@@ -160,6 +160,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->bound = false;
             rt->paths_full = false;
             rt->slot_keys_built = false;
+            rt->pending_timeline_release = false;
             rt->root_motion = false;
             rt->has_on_animator_move = false;
             rt->was_active = false;
@@ -897,9 +898,29 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
     if (s.kind == Kind::Rotation) normalize_quat(v);
 }
 
-// The last pose may still be in the scene when a kept Animator wakes. Invalidate cached outputs
-// so the next state writes again, but keep the original binding defaults for Write Defaults.
+}  // namespace
+
+// Refresh a bound controller runtime's defaults from the live scene (keeping AnimatorFloat at the
+// controller's authored parameter default). Safe to call while evaluating: mutates only s.def/s.def_obj.
+void refresh_binding_defaults(AnimatorRuntime& rt) {
+    if (!rt.bound) {
+        rt.prebound_defs.clear();
+        return;
+    }
+    for (Slot& s : rt.slots) {
+        if (s.kind == Kind::Root) continue;
+        if (s.kind == Kind::AnimatorFloat) {
+            s.def[0] = rt.data->parameters[s.index].default_float;
+        } else if (Object* o = slot_target(s)) {
+            read_slot(s, o, s.def, &s.def_obj);
+        }
+    }
+}
+
+// The last pose may still be in the scene when a kept Animator wakes or a Timeline releases it.
+// Invalidate cached outputs so the next state writes again, keeping the current binding defaults.
 void resume_binding(AnimatorRuntime& rt) {
+    rt.pending_timeline_release = false;
     Slot* slots = rt.slots.data();
     for (size_t i = 0, n = rt.slots.size(); i < n; i++) {
         Slot& s = slots[i];
@@ -913,6 +934,8 @@ void resume_binding(AnimatorRuntime& rt) {
     rt.prebound_defs.clear();
     invalidate_single_cache(rt);
 }
+
+namespace {
 
 // Per-pass Transform TRS write claims matching Unity's PreLateUpdate / FixedUpdate Transform precedence:
 // An ancestor Timeline AnimationTrack or AnimatorController writing a descendant Transform's TRS component

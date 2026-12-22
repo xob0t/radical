@@ -719,21 +719,25 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
     return false;
 }
 
-// Finds (or makes) the slot a binding drives on a resolved Transform, -1 when it binds to nothing.
-int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
-                          uint32_t owner_anim_creation, Transform* root) {
-    if (!t || !t->game_object) return -1;
-    GameObject* go = t->game_object;
+namespace {
 
-    Slot s;
-    Object* target = nullptr;
+bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
+                          uint32_t owner_anim_creation, bool log_errors, Slot& s, Object*& target, SlotKey& key) {
+    if (!t || !t->game_object) return false;
+    GameObject* go = t->game_object;
+    auto warn_unbound = [&](const char* why) {
+        if (log_errors) log_unbound(b, why);
+    };
+
+    s = Slot{};
+    target = nullptr;
     uint32_t attr = b.attribute;
     uint8_t key_custom = b.custom_type;
 
     if (b.type_id == 1) {
         if (b.attribute != kIsActive) {
-            log_unbound(b, "a GameObject property other than m_IsActive");
-            return -1;
+            warn_unbound("a GameObject property other than m_IsActive");
+            return false;
         }
         s.kind = Kind::Active;
         target = go;
@@ -761,8 +765,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
         if (b.type_id == 114) {
             Il2CppClass* sk = script_class;
             if (!sk) {
-                log_unbound(b, "its script is not in this build");
-                return -1;
+                warn_unbound("its script is not in this build");
+                return false;
             }
             for (Component* c : go->components)
                 if (c && c->class_id == ClassID::MonoBehaviour && c->managed_class.load() &&
@@ -777,13 +781,13 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                     break;
                 }
         }
-        if (!comp) return -1;
+        if (!comp) return false;
         target = comp;
         const int32_t cid = class_id_of(comp);
         if (b.custom_type == kCustomRendererMaterial) {
             if (!is_renderer(comp)) {
-                log_unbound(b, "material property on a component that is not a renderer we draw");
-                return -1;
+                warn_unbound("material property on a component that is not a renderer we draw");
+                return false;
             }
             auto* r = static_cast<render::Renderer*>(comp);
             const uint32_t crc28 = b.attribute & 0x0fffffffu;
@@ -807,8 +811,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                         }
             }
             if (id < 0) {
-                log_unbound(b, "no material property of the renderer has that name");
-                return -1;
+                warn_unbound("no material property of the renderer has that name");
+                return false;
             }
             s.kind = Kind::Material;
             s.prop_id = id;
@@ -824,15 +828,15 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                 const auto& fields = fields_of(comp->managed_class.load());
                 auto it = fields.find(b.attribute);
                 if (it == fields.end() || !it->second.object_ref) {
-                    log_unbound(b, "no object field of the script has that name");
-                    return -1;
+                    warn_unbound("no object field of the script has that name");
+                    return false;
                 }
                 s.kind = Kind::ManagedObject;
                 s.offset = it->second.offset;
                 s.field_class = it->second.klass;
             } else {
-                log_unbound(b, "an object curve on this component");
-                return -1;
+                warn_unbound("an object curve on this component");
+                return false;
             }
             s.discrete = true;
         } else if (b.attribute == kEnabled && comp->class_id != ClassID::Placeholder &&
@@ -860,22 +864,22 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                     s.prop = &it2->second;
                 }
             } else {
-                log_unbound(b, "a property this engine doesn't animate");
-                return -1;
+                warn_unbound("a property this engine doesn't animate");
+                return false;
             }
         } else if (comp->class_id == ClassID::MonoBehaviour) {
             const auto& fields = fields_of(comp->managed_class.load());
             auto it = fields.find(b.attribute);
             if (it == fields.end() || it->second.object_ref) {
-                log_unbound(b, "no animatable field of the script has that name");
-                return -1;
+                warn_unbound("no animatable field of the script has that name");
+                return false;
             }
             s.kind = Kind::ManagedValue;
             s.offset = it->second.offset;
             s.vtype = it->second.type;
         } else {
-            log_unbound(b, "a property this engine doesn't animate");
-            return -1;
+            warn_unbound("a property this engine doesn't animate");
+            return false;
         }
     }
     if (b.is_int) s.discrete = true;
@@ -886,7 +890,19 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     s.key_attr = attr;
     s.key_custom_type = key_custom;
     s.write_domain = slot_write_domain(s.kind, target, s.prop);
-    const SlotKey key{s.target, attr, uint8_t(s.kind), key_custom, 0};
+    key = SlotKey{s.target, attr, uint8_t(s.kind), key_custom, 0};
+    return true;
+}
+
+}  // namespace
+
+// Finds (or makes) the slot a binding drives on a resolved Transform, -1 when it binds to nothing.
+int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
+                          uint32_t owner_anim_creation, Transform* root) {
+    Slot s;
+    Object* target = nullptr;
+    SlotKey key;
+    if (!resolve_binding_slot(rt, t, b, script_class, owner_anim_creation, true, s, target, key)) return -1;
     const int32_t existing = rt.slot_keys.find(key);
     if (existing >= 0) return existing;
     capture_default(rt, s, target);
@@ -949,6 +965,27 @@ int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t
     }
     Il2CppClass* sk = b.type_id == 114 ? clip.resolve_binding_script(binding_index) : nullptr;
     return bind_one_resolved(rt, t, b, sk, owner_anim_creation, root);
+}
+
+int32_t find_bound_slot(Component* a, const AnimatorRuntime& rt, const ClipData& clip, size_t binding_index,
+                        const Binding& b, uint32_t owner_anim_creation) {
+    if (!rt.slot_keys_built) return -1;
+    Transform* root = a && a->game_object ? a->game_object->transform() : nullptr;
+    if (!root) return -1;
+    Transform* t = nullptr;
+    if (b.path == 0) {
+        t = root;
+    } else {
+        auto it = rt.paths.find(b.path);
+        if (it == rt.paths.end()) return -1;
+        t = fast_object_cast<Transform>(find_object(it->second));
+    }
+    Il2CppClass* sk = b.type_id == 114 ? clip.resolve_binding_script(binding_index) : nullptr;
+    Slot s;
+    Object* target = nullptr;
+    SlotKey key;
+    if (!resolve_binding_slot(rt, t, b, sk, owner_anim_creation, false, s, target, key)) return -1;
+    return rt.slot_keys.find(key);
 }
 
 namespace {

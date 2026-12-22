@@ -1,0 +1,18 @@
+BEGIN timeline-rebind-handoff stop-from-idle
+frame i=0 art=p:100000 spr=idle alpha=p:10000 unt=p:100000 oth=p:0 state=pause
+frame i=1 art=p:100000 spr=idle alpha=p:10000 unt=p:100000 oth=p:0 state=pause
+frame i=2 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:0 state=play
+frame i=3 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:0 state=play
+frame i=4 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:0 state=play
+frame i=5 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:0 state=play
+frame i=6 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:0 state=play
+frame i=7 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:0 state=play
+frame i=8 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:50000 state=pause
+frame i=9 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:50000 state=pause
+frame i=10 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:50000 state=pause
+frame i=11 art=p:20000 spr=dead alpha=p:2500 unt=p:100000 oth=p:50000 state=pause
+frame i=12 art=p:100000 spr=idle alpha=p:2500 unt=p:100000 oth=p:0 state=pause
+frame i=13 art=p:100000 spr=idle alpha=p:2500 unt=p:100000 oth=p:0 state=pause
+frame i=14 art=p:100000 spr=idle alpha=p:2500 unt=p:100000 oth=p:0 state=pause
+frame i=15 art=p:100000 spr=idle alpha=p:2500 unt=p:100000 oth=p:0 state=pause
+END

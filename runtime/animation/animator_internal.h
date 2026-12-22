@@ -117,6 +117,7 @@ struct Slot {
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
     bool last_write_was_def = false;
+    bool retired = false;                 // Timeline slot retired mid-apply_layered_pose; compacted on exit
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
 };
@@ -410,6 +411,7 @@ struct AnimatorRuntime {
     bool paths_full = false;
     bool slot_keys_built = false;
     bool evaluating = false;  // evaluate() is running: scripts it calls can't start another on the same runtime
+    bool pending_timeline_release = false;  // release_timeline() ran during evaluate(): run resume_binding on exit
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
@@ -567,6 +569,9 @@ struct TimelineRuntime {
     int32_t director_id = 0;
     std::vector<std::vector<TimelineSample>> layers;
     bool pending = false;
+    bool pending_prune = false;
+    uint64_t prune_epoch = 0;
+    TimelinePruneSpec pending_prune_spec;
 };
 
 // ---- shared by the Animator's translation units ----------------------------------------------------------------
@@ -585,6 +590,8 @@ void prebind_runnable_animators(int which = -1);
 void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 bool slot_matches_timeline_write(const Slot& cs, const Slot& ts);
+void refresh_binding_defaults(AnimatorRuntime& rt);
+void resume_binding(AnimatorRuntime& rt);
 
 // animator_binding.cpp
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
@@ -601,6 +608,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
                           uint32_t owner_anim_creation, Transform* root = nullptr);
 int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation);
+int32_t find_bound_slot(Component* a, const AnimatorRuntime& rt, const ClipData& clip, size_t binding_index,
+                        const Binding& b, uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
 void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
@@ -754,6 +763,10 @@ struct EvaluatingScope {
         auto& pool = eval_scratch_pool();
         if (pool.size() < kMaxPooledEvalScratch) pool.push_back(std::move(scratch));
         rt->evaluating = false;
+        if (rt->pending_timeline_release) {
+            rt->pending_timeline_release = false;
+            resume_binding(*rt);
+        }
     }
 };
 

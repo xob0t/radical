@@ -182,6 +182,8 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
             read_field_val(asset, "m_Position", &pos);
             read_field_val(asset, "m_EulerAngles", &euler);
             read_field_val(asset, "m_RemoveStartOffset", &remove_start);
+            c.clip_offset_pos = pos;
+            c.clip_offset_euler = euler;
             compose(c, pos, euler);
             c.remove_start = remove_start != 0;
         }
@@ -212,6 +214,8 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
                     Vector3 pos{0, 0, 0}, euler{0, 0, 0};
                     read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
                     read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
+                    c.clip_offset_pos = pos;
+                    c.clip_offset_euler = euler;
                     compose(c, pos, euler);
                 }
                 out.push_back(c);
@@ -234,20 +238,34 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
     return out;
 }
 
-// An AnimationTrack bound to an Animator (or a GameObject with one): its layer (unless muted), then its unmuted
-// override tracks' (in Unity Timeline, mutedInHierarchy only propagates from GroupTracks, so unmuted override
-// tracks still compile and contribute duration under a muted parent AnimationTrack, inheriting its binding/offsets).
-void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end, bool parent_muted) {
-    PlayableDirector::AnimationTrackState st;
-    Object* bound = track_binding(pd, track_obj);
-    Animator* animator = fast_object_cast<Animator>(bound);
-    if (auto* go = fast_object_cast<GameObject>(bound))
+Animator* resolve_animation_track_animator(Object* bound) {
+    if (!bound || bound->destroying) return nullptr;
+    if (auto* a = fast_object_cast<Animator>(bound)) return a;
+    if (auto* go = fast_object_cast<GameObject>(bound)) {
         for (Component* c : go->components)
-            if (c && c->class_id == ClassID::Animator && !c->destroying) {
-                animator = static_cast<Animator*>(c);
-                break;
-            }
+            if (c && c->class_id == ClassID::Animator && !c->destroying) return static_cast<Animator*>(c);
+    }
+    return nullptr;
+}
+
+GameObject* resolve_activation_track_target(Object* bound) {
+    if (!bound || bound->destroying) return nullptr;
+    GameObject* target = nullptr;
+    if (bound->class_id == ClassID::GameObject) target = static_cast<GameObject*>(bound);
+    else if (auto* c = fast_object_cast<Component>(bound)) target = c->game_object;
+    return target && !target->destroyed && !target->destroying ? target : nullptr;
+}
+
+void parse_animation_track_layers(Il2CppObject* track_obj, const Animator* animator, double& max_end, bool parent_muted,
+                                  PlayableDirector::AnimationTrackState& st) {
+    st.layers.clear();
+    st.parsed_has_controller = animator && animator->controller;
+    st.parent_muted = parent_muted;
     const anim::TrackOffsetSource offsets = read_offset_source(track_obj, animator);
+    st.has_offset_source = true;
+    st.track_offset = offsets.track_offset;
+    st.track_offset_pos = offsets.position;
+    st.track_offset_euler = offsets.euler;
     if (!parent_muted) {
         bool parent_compiles = false;
         auto layer = parse_animation_layer(track_obj, max_end, offsets, parent_compiles);
@@ -267,26 +285,50 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
         auto layer = parse_animation_layer(child, max_end, offsets, child_compiles);  // the parent's mode and transform
         if (child_compiles) st.layers.push_back(std::move(layer));
     }
-    if (animator && !animator->destroying && !st.layers.empty()) {
-        st.animator_id = animator->instance_id;
-        pd->animation_tracks.push_back(std::move(st));
+}
+
+void refresh_animation_track_offsets(PlayableDirector::AnimationTrackState& tr, const Animator* animator) {
+    const bool has_ctrl = animator && animator->controller;
+    tr.parsed_has_controller = has_ctrl;
+    if (tr.has_offset_source) {
+        anim::TrackOffsetSource src;
+        src.track_offset = tr.track_offset;
+        src.has_controller = has_ctrl;
+        src.position = tr.track_offset_pos;
+        src.euler = tr.track_offset_euler;
+        for (auto& layer : tr.layers) {
+            for (auto& c : layer) {
+                c.root_offset =
+                    anim::timeline_root_offset(src, c.clip_offset_pos, c.clip_offset_euler, c.offset_pos, c.offset_rot);
+            }
+        }
+        return;
+    }
+    if (Object* track_native = tr.track_id ? find_object(tr.track_id) : nullptr) {
+        if (Il2CppObject* track_obj = managed::bound_wrapper(track_native)) {
+            double ignored_max_end = 0.0;
+            parse_animation_track_layers(track_obj, animator, ignored_max_end, tr.parent_muted, tr);
+        }
     }
 }
 
-// The pose of each Animator the director's AnimationTracks drive at time t: every track bound to it, in track
-// order, each over the ones before it where it animates something (a track in a gap gives nothing). `sync`
-// (PlayableDirector.Evaluate): applied now, so the script that called it sees the result.
-void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
-    if (t < 0.0) return;  // Unity leaves AnimationTrack poses untouched at negative timeline times
-    const int32_t pd_id = pd->instance_id;
-    const bool at_end = pd->duration > 0.0 && t >= pd->duration;
-    std::vector<std::pair<int32_t, std::vector<std::vector<anim::TimelineSample>>>> poses;
+bool animator_still_bound_on_director(const PlayableDirector* pd, int32_t animator_id) {
+    if (!animator_id) return false;
+    for (const auto& tr : pd->animation_tracks)
+        if (tr.animator_id == animator_id) return true;
+    return false;
+}
+
+std::vector<std::vector<anim::TimelineSample>> collect_animator_layers(const PlayableDirector* pd, int32_t animator_id,
+                                                                       double t, bool at_end) {
+    std::vector<std::vector<anim::TimelineSample>> out;
     for (const auto& tr : pd->animation_tracks) {
-        auto it = std::find_if(poses.begin(), poses.end(), [&](const auto& p) { return p.first == tr.animator_id; });
-        if (it == poses.end()) it = poses.insert(poses.end(), {tr.animator_id, {}});
-        for (const auto& layer : tr.layers) {
+        if (tr.animator_id != animator_id) continue;
+        for (size_t li = 0; li < tr.layers.size(); li++) {
+            const auto& layer = tr.layers[li];
             std::vector<anim::TimelineSample> samples;
-            for (const auto& c : layer) {
+            for (size_t ci = 0; ci < layer.size(); ci++) {
+                const auto& c = layer[ci];
                 if (c.reach() > t) break;  // sorted by reach(): no later clip contributes yet
                 double local = 0.0;
                 float w = 1.0f;
@@ -307,12 +349,64 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
                 smp.remove_start = c.remove_start;
                 smp.offset_pos = c.offset_pos;
                 smp.offset_rot = c.offset_rot;
+                smp.track_id = tr.track_id;
+                smp.layer_index = int32_t(li);
+                smp.clip_index = int32_t(ci);
                 samples.push_back(smp);
             }
-            it->second.push_back(std::move(samples));
+            out.push_back(std::move(samples));
         }
     }
+    return out;
+}
+
+// An AnimationTrack (bound or currently unbound): its layer (unless muted), then its unmuted override tracks'
+// (in Unity Timeline, mutedInHierarchy only propagates from GroupTracks, so unmuted override tracks still compile
+// and contribute duration under a muted parent AnimationTrack, inheriting its binding/offsets). Kept even when
+// unbound (animator_id == 0) whenever at least one layer compiles so mid-playback SetGenericBinding() can rebind
+// it in place without reparsing sibling tracks.
+void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end, bool parent_muted) {
+    PlayableDirector::AnimationTrackState st;
+    st.track_id = native_id(track_obj);
+    Animator* animator = resolve_animation_track_animator(track_binding(pd, track_obj));
+    st.animator_id = animator ? animator->instance_id : 0;
+    parse_animation_track_layers(track_obj, animator, max_end, parent_muted, st);
+    if (!st.layers.empty()) pd->animation_tracks.push_back(std::move(st));
+}
+
+// The pose of each Animator the director's AnimationTracks drive at time t: every track bound to it, in track
+// order, each over the ones before it where it animates something (a track in a gap gives nothing). `sync`
+// (PlayableDirector.Evaluate): applied now, so the script that called it sees the result.
+void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
+    if (t < 0.0) return;  // Unity leaves AnimationTrack poses untouched at negative timeline times
+    const int32_t pd_id = pd->instance_id;
+    const bool at_end = pd->duration > 0.0 && t >= pd->duration;
+    std::vector<int32_t> animator_ids;
+    for (const auto& tr : pd->animation_tracks) {
+        if (!tr.animator_id) continue;
+        if (std::find(animator_ids.begin(), animator_ids.end(), tr.animator_id) == animator_ids.end())
+            animator_ids.push_back(tr.animator_id);
+    }
+    std::vector<std::pair<int32_t, std::vector<std::vector<anim::TimelineSample>>>> poses;
+    poses.reserve(animator_ids.size());
+    for (int32_t aid : animator_ids) poses.push_back({aid, collect_animator_layers(pd, aid, t, at_end)});
+
+    const uint64_t play_epoch_before = pd->play_epoch;
+    const uint64_t binding_epoch_before = pd->binding_epoch;
+    const uint32_t graph_ver_before = pd->graph_version;
+    const bool graph_active_before = pd->graph_active;
     for (auto& [animator_id, layers] : poses) {
+        pd = live_director(pd_id);
+        if (!pd || pd->destroying) return;
+        if (pd->play_epoch != play_epoch_before || !pd->tracks_parsed ||
+            (graph_active_before && (!pd->graph_active || pd->graph_version != graph_ver_before)))
+            return;
+        if (pd->binding_epoch != binding_epoch_before) {
+            // A callback during an earlier Animator's pose write mutated bindings: skip unbound
+            // Animators (never stranding them) and rebuild layers for any surviving target.
+            if (!animator_still_bound_on_director(pd, animator_id)) continue;
+            layers = collect_animator_layers(pd, animator_id, t, at_end);
+        }
         auto* a = fast_object_cast<Animator>(find_object(animator_id));
         if (!a || a->destroying) continue;
         anim::set_timeline_pose(a, pd_id, std::move(layers));
@@ -327,10 +421,88 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
 void release_animation_tracks(PlayableDirector* pd) {
     const int32_t pd_id = pd->instance_id;
     std::vector<int32_t> animators;
-    for (const auto& tr : pd->animation_tracks) animators.push_back(tr.animator_id);
+    for (const auto& tr : pd->animation_tracks)
+        if (tr.animator_id) animators.push_back(tr.animator_id);
     for (int32_t aid : animators) {
         anim::release_timeline(fast_object_cast<Animator>(find_object(aid)), pd_id);
         if (!live_director(pd_id)) return;
+    }
+}
+
+anim::TimelinePruneSpec build_prune_spec(const PlayableDirector* pd, int32_t animator_id) {
+    anim::TimelinePruneSpec spec;
+    for (const auto& tr : pd->animation_tracks) {
+        if (tr.animator_id != animator_id) continue;
+        if (tr.track_id) spec.surviving_track_ids.push_back(tr.track_id);
+        for (size_t li = 0; li < tr.layers.size(); li++) {
+            const auto& layer = tr.layers[li];
+            for (size_t ci = 0; ci < layer.size(); ci++) {
+                const auto& c = layer[ci];
+                if (!c.clip_id) continue;
+                spec.surviving_clips.push_back({tr.track_id, int32_t(li), int32_t(ci), c.clip_id, c.root_offset,
+                                                c.remove_start, c.offset_pos, c.offset_rot});
+            }
+        }
+    }
+    return spec;
+}
+
+void apply_surgical_track_binding(PlayableDirector* pd, int32_t key_id, Object* value) {
+    if (!pd || !pd->tracks_parsed || !key_id) return;
+    const int32_t pd_id = pd->instance_id;
+    std::vector<int32_t> release_candidates;
+    std::vector<int32_t> prune_candidates;
+    auto note_prune = [&](int32_t aid) {
+        if (aid && std::find(prune_candidates.begin(), prune_candidates.end(), aid) == prune_candidates.end())
+            prune_candidates.push_back(aid);
+    };
+    for (auto& tr : pd->animation_tracks) {
+        if (tr.track_id != key_id) continue;
+        Animator* new_anim = resolve_animation_track_animator(value);
+        const int32_t old_id = tr.animator_id;
+        const int32_t new_id = new_anim ? new_anim->instance_id : 0;
+        const bool has_ctrl = new_anim && new_anim->controller;
+        if (old_id == new_id) {
+            if (new_anim && has_ctrl != tr.parsed_has_controller) {
+                refresh_animation_track_offsets(tr, new_anim);
+                pd->binding_epoch++;
+                note_prune(new_id);
+            }
+            continue;
+        }
+        tr.animator_id = new_id;
+        pd->binding_epoch++;
+        if (new_anim) {
+            if (has_ctrl != tr.parsed_has_controller) refresh_animation_track_offsets(tr, new_anim);
+            // If new_anim is mid-apply_layered_pose with a pending prune, refresh its spec so reattaching
+            // a track un-retires its slots before DeferredPruneGuard compacts them.
+            if (anim::timeline_director(new_anim) == pd_id) note_prune(new_id);
+        }
+        if (old_id) release_candidates.push_back(old_id);
+    }
+    for (int32_t old_id : release_candidates) {
+        auto* old_anim = fast_object_cast<Animator>(find_object(old_id));
+        if (!old_anim || old_anim->destroying) continue;
+        if (!animator_still_bound_on_director(pd, old_id)) {
+            anim::release_timeline(old_anim, pd_id);
+            if (live_director(pd_id) != pd) return;
+        } else {
+            note_prune(old_id);
+        }
+    }
+    for (int32_t aid : prune_candidates) {
+        auto* a = fast_object_cast<Animator>(find_object(aid));
+        if (!a || a->destroying || !animator_still_bound_on_director(pd, aid)) continue;
+        anim::prune_timeline_clips(a, pd_id, build_prune_spec(pd, aid));
+    }
+    for (auto& tr : pd->activation_tracks) {
+        if (tr.track_id != key_id) continue;
+        GameObject* new_target = resolve_activation_track_target(value);
+        const int32_t new_id = new_target ? new_target->instance_id : 0;
+        if (tr.target_id == new_id) continue;
+        tr.target_id = new_id;
+        tr.captured_initial = false;
+        tr.initial_active = false;
     }
 }
 
@@ -358,19 +530,9 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
 
     PlayableDirector::ActivationTrackState act_state;
     if (is_activation && !muted) {
-        Object* track_native = object_from_ptr(managed::cached_ptr(track_obj));
-        if (track_native) {
-            for (const auto& b : pd->scene_bindings) {
-                if (b.key_id != track_native->instance_id) continue;
-                // Bindings hold instance ids: a destroyed (or replaced) value no longer resolves.
-                Object* value = b.value_id ? find_object(b.value_id) : nullptr;
-                GameObject* target = nullptr;
-                if (value && value->class_id == ClassID::GameObject) target = static_cast<GameObject*>(value);
-                else if (auto* c = fast_object_cast<Component>(value)) target = c->game_object;
-                if (target && !target->destroyed) act_state.target_id = target->instance_id;
-                break;
-            }
-        }
+        act_state.track_id = native_id(track_obj);
+        if (GameObject* target = resolve_activation_track_target(track_binding(pd, track_obj)))
+            act_state.target_id = target->instance_id;
         int32_t post = 2;
         read_field_val(track_obj, "m_PostPlaybackState", &post);
         act_state.post_playback_state = post;
@@ -389,10 +551,10 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
         read_field_val(clip_obj, "m_Duration", &dur);
         double end = start + dur;
         if (!muted && end > max_end) max_end = end;
-        if (is_activation && !muted && act_state.target_id) act_state.clips.push_back({start, end});
+        if (is_activation && !muted) act_state.clips.push_back({start, end});
     }
 
-    if (is_activation && !muted && act_state.target_id) pd->activation_tracks.push_back(std::move(act_state));
+    if (is_activation && !muted) pd->activation_tracks.push_back(std::move(act_state));
 
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
@@ -405,6 +567,7 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
 void ensure_director_parsed(PlayableDirector* pd) {
     if (!pd || pd->tracks_parsed) return;
     pd->tracks_parsed = true;
+    pd->bindings_stale_on_stop = false;
     // A new asset or new bindings: the old tracks let go of their Animators first.
     const int32_t pd_id = pd->instance_id;
     release_animation_tracks(pd);
@@ -431,9 +594,14 @@ void ensure_director_parsed(PlayableDirector* pd) {
     read_field_val(asset, "m_DurationMode", &dur_mode);
     read_field_val(asset, "m_FixedDuration", &fixed_dur);
     pd->duration = timeline_asset_duration(dur_mode, fixed_dur, max_end);
+    size_t bound_act = 0, bound_anim = 0;
+    for (const auto& t : pd->activation_tracks)
+        if (t.target_id) bound_act++;
+    for (const auto& t : pd->animation_tracks)
+        if (t.animator_id) bound_anim++;
     RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks, %zu animation tracks",
-         pd->game_object ? pd->game_object->name.c_str() : "?", playable_asset->name.c_str(), pd->duration,
-         pd->activation_tracks.size(), pd->animation_tracks.size());
+         pd->game_object ? pd->game_object->name.c_str() : "?", playable_asset->name.c_str(), pd->duration, bound_act,
+         bound_anim);
 }
 
 void evaluate_director_interval(PlayableDirector* pd, double prev_time, double cur_time, bool sync = false) {
@@ -442,6 +610,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
     ensure_director_parsed(pd);
     for (size_t i = 0; i < pd->activation_tracks.size(); i++) {
         auto& tr = pd->activation_tracks[i];
+        if (!tr.target_id) continue;
         GameObject* target = live_game_object(tr.target_id);
         if (!target || target->destroying) continue;
         if (!tr.captured_initial) {
@@ -661,7 +830,8 @@ bool release_graph(PlayableDirector* pd, bool defer_activation = false) {
     const int32_t pd_id = pd->instance_id;
     {
         std::vector<int32_t> animators;
-        for (const auto& tr : pd->animation_tracks) animators.push_back(tr.animator_id);
+        for (const auto& tr : pd->animation_tracks)
+            if (tr.animator_id) animators.push_back(tr.animator_id);
         for (int32_t aid : animators) {
             auto* a = fast_object_cast<Animator>(find_object(aid));
             if (a && anim::timeline_director(a) == pd_id && a->game_object &&
@@ -675,7 +845,7 @@ bool release_graph(PlayableDirector* pd, bool defer_activation = false) {
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
     if (defer_activation) {
         for (auto& tr : tracks) {
-            if (tr.post_playback_state != 3) {
+            if (tr.target_id && tr.post_playback_state != 3) {
                 g_pending_post_playback.push_back(
                     {pd_id, pd->post_playback_epoch, ++g_post_playback_seq, std::move(tr)});
             }
@@ -705,8 +875,15 @@ void director_play(PlayableDirector* pd) {
     if (!pd || pd->destroying) return;
     ensure_director_parsed(pd);
     // Play() makes the graph when there is none; one that exists (paused, or from RebuildGraph) is kept, with its
-    // root speed.
-    if (!pd->graph_active) new_graph(pd);
+    // root speed. Flush any ClearGenericBinding deferred from an earlier graph before starting a fresh one.
+    if (!pd->graph_active) {
+        if (pd->bindings_stale_on_stop) {
+            director_rebind_outputs(pd);
+            pd = live_director(pd_id);
+            if (!pd || pd->destroying) return;
+        }
+        new_graph(pd);
+    }
     pd->play_state = 1;
     pd->started_initial = true;
     // The next directors' pass holds its start time, as Unity's first update of a played graph: the pass of this frame
@@ -742,10 +919,17 @@ void director_stop(PlayableDirector* pd) {
     pd->eval_done = false;
     pd->end_evaluated = false;
     pd->play_epoch++;
-    if (!was_active) return;
+    if (!was_active) {
+        if (pd->bindings_stale_on_stop) director_rebind_outputs(pd);
+        return;
+    }
     pd->post_playback_epoch++;
     if (!release_graph(pd, /*defer_activation=*/true)) return;
     pd = live_director(pd_id);
+    if (pd && !pd->destroying && pd->bindings_stale_on_stop) {
+        director_rebind_outputs(pd);
+        pd = live_director(pd_id);
+    }
     if (pd && !pd->destroying) send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
 }
 
@@ -925,7 +1109,63 @@ void director_rebuild_graph(PlayableDirector* pd) {
     pd = live_director(pd_id);
     if (!pd || pd->destroying) return;
     pd->tracks_parsed = false;
+    pd->bindings_stale_on_stop = false;
     new_graph(pd);
+}
+
+void director_set_generic_binding(PlayableDirector* pd, Object* key, Object* value) {
+    if (!pd || !key) return;
+    const int32_t key_id = key->instance_id;
+    const int32_t value_id = value ? value->instance_id : 0;
+    bool updated = false;
+    for (auto& b : pd->scene_bindings) {
+        if (b.key_id == key_id) {
+            b.value_id = value_id;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) pd->scene_bindings.push_back({key_id, value_id});
+    if (pd->tracks_parsed) apply_surgical_track_binding(pd, key_id, value);
+}
+
+void director_clear_generic_binding(PlayableDirector* pd, Object* key) {
+    if (!pd || !key) return;
+    const int32_t key_id = key->instance_id;
+    auto& bs = pd->scene_bindings;
+    bs.erase(std::remove_if(bs.begin(), bs.end(), [&](const auto& b) { return b.key_id == key_id; }), bs.end());
+    if (!pd->tracks_parsed) return;
+    if (pd->graph_active) {
+        // Unity's ClearGenericBinding removes the scene binding entry without detaching a live
+        // running PlayableGraph output until Stop / RebuildGraph / RebindPlayableGraphOutputs
+        // (tests/conformance timeline-rebind-handoff-surgical).
+        pd->bindings_stale_on_stop = true;
+        return;
+    }
+    apply_surgical_track_binding(pd, key_id, nullptr);
+}
+
+void director_rebind_outputs(PlayableDirector* pd) {
+    if (!pd || !pd->tracks_parsed) return;
+    pd->bindings_stale_on_stop = false;
+    const int32_t pd_id = pd->instance_id;
+    std::vector<int32_t> keys;
+    keys.reserve(pd->animation_tracks.size() + pd->activation_tracks.size());
+    for (const auto& tr : pd->animation_tracks)
+        if (tr.track_id) keys.push_back(tr.track_id);
+    for (const auto& tr : pd->activation_tracks)
+        if (tr.track_id) keys.push_back(tr.track_id);
+    for (int32_t key_id : keys) {
+        Object* val = nullptr;
+        for (const auto& b : pd->scene_bindings) {
+            if (b.key_id != key_id) continue;
+            Object* o = b.value_id ? find_object(b.value_id) : nullptr;
+            if (o && !o->destroying) val = o;
+            break;
+        }
+        apply_surgical_track_binding(pd, key_id, val);
+        if (live_director(pd_id) != pd) return;
+    }
 }
 
 void director_destroyed(PlayableDirector* pd) {
