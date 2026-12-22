@@ -336,6 +336,22 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_ignoreListenerPause_Injected(System.
     if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::get_priority_Injected(System.IntPtr)", int32_t, audio_source_get_priority,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    return s ? s->source.priority : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_priority_Injected(System.IntPtr,System.Int32)", void,
+              audio_source_set_priority, (intptr_t self, int32_t priority)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    if (!s) return;
+    s->source.priority = std::clamp<int32_t>(priority, 0, 256);
+    if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System.Single)", void,
               audio_source_set_volume, (intptr_t self, float volume)) {
     audio::MainCall timed;
@@ -601,21 +617,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_clip()", Il2CppObject*, audio_source
 RADICAL_DIRECT_SET_OBJ("UnityEngine.AudioSource::set_clip(UnityEngine.AudioClip)", audio_source_set_clip_direct,
                        audio_source_set_resource)
 
-RADICAL_ICALL("UnityEngine.AudioSource::get_priority()", int32_t, audio_source_get_priority_direct,
-              (Il2CppObject* self)) {
-    audio::MainCall timed;
-    auto* s = source_of(managed::cached_ptr(self));
-    return s ? s->source.priority : 0;
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_priority(System.Int32)", void, audio_source_set_priority_direct,
-              (Il2CppObject* self, int32_t priority)) {
-    audio::MainCall timed;
-    auto* s = source_of(managed::cached_ptr(self));
-    if (!s) return;
-    s->source.priority = std::clamp<int32_t>(priority, 0, 256);
-    if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", priority, int32_t, "System.Int32", audio_source_get_priority,
+                    audio_source_set_priority)
 
 RADICAL_DIRECT_PROP("UnityEngine.AudioSource", volume, float, "System.Single", audio_source_get_volume,
                     audio_source_set_volume)

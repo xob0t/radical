@@ -798,8 +798,11 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # SystemInfo capability icalls, Camera.depthTextureMode, and scoped _CameraDepthTexture lifecycle.
   radical_add_test(system_info_depth SOURCES tests/render/system_info_depth_test.cpp RUNTIME BUILD_DIR)
-  # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
+  # AudioSource icalls: timeSamples, priority, and the 3D settings (bindings/audio.cpp).
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
+  add_test(NAME audio_source_icalls_priority_virtualization
+           COMMAND radical_audio_source_icalls_test priority-virtualization
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # AudioMixer: group volume chains, snapshots and transitions, exposed parameters, group pitch, Play On Awake.
   radical_add_test(audio_mixer SOURCES tests/audio/audio_mixer_test.cpp RUNTIME BUILD_DIR)
   # Who drives the mixer by default (RADICAL_AUDIO_CLOCK): a deterministic run's null mixer follows the frames.

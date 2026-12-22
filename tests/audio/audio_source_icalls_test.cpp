@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -636,9 +637,152 @@ void test_distortion(audio::Mixer& mixer) {
     mixer.stop(voice);
 }
 
+void test_priority_icalls() {
+    using Obj = Il2CppObject*;
+    using GetInj = int32_t (*)(intptr_t);
+    using SetInj = void (*)(intptr_t, int32_t);
+    using GetDir = int32_t (*)(Obj);
+    using SetDir = void (*)(Obj, int32_t);
+    auto get_inj = icall<GetInj>("UnityEngine.AudioSource::get_priority_Injected(System.IntPtr)");
+    auto set_inj = icall<SetInj>("UnityEngine.AudioSource::set_priority_Injected(System.IntPtr,System.Int32)");
+    auto get_dir = icall<GetDir>("UnityEngine.AudioSource::get_priority()");
+    auto set_dir = icall<SetDir>("UnityEngine.AudioSource::set_priority(System.Int32)");
+    if (!get_inj || !set_inj || !get_dir || !set_dir) {
+        expect(false, "AudioSource priority icalls (Unity 6 _Injected and Unity 2020 direct) resolve");
+        return;
+    }
+
+    // Null-handle safety.
+    expect(get_inj(0) == 0, "get_priority_Injected(0) returns 0");
+    set_inj(0, 16);
+    expect(get_dir(nullptr) == 0, "get_priority(nullptr) returns 0");
+    set_dir(nullptr, 16);
+
+    auto* src = new audio::AudioSourceComponent();
+    intptr_t native = reinterpret_cast<intptr_t>(src);
+    Obj obj = reinterpret_cast<Obj>(&native);
+
+    expect(get_inj(native) == 128 && get_dir(obj) == 128, "AudioSource.priority defaults to 128");
+    set_inj(native, 16);
+    expect(get_inj(native) == 16 && get_dir(obj) == 16, "set_priority_Injected round-trips via injected and direct");
+    set_dir(obj, 224);
+    expect(get_inj(native) == 224 && get_dir(obj) == 224, "direct set_priority round-trips via injected and direct");
+
+    // Clamping to [0, 256].
+    set_inj(native, 0);
+    expect(get_inj(native) == 0, "priority 0 accepted at lower bound");
+    set_inj(native, 256);
+    expect(get_inj(native) == 256, "priority 256 accepted at upper bound");
+    set_inj(native, -1);
+    expect(get_inj(native) == 0, "negative priority clamps to 0");
+    set_inj(native, std::numeric_limits<int32_t>::min());
+    expect(get_inj(native) == 0, "INT32_MIN priority clamps to 0");
+    set_inj(native, 257);
+    expect(get_inj(native) == 256, "priority > 256 clamps to 256");
+    set_inj(native, std::numeric_limits<int32_t>::max());
+    expect(get_inj(native) == 256, "INT32_MAX priority clamps to 256");
+
+    // Retired/destroyed native handle safety.
+    retire_object(src);
+    expect(get_inj(native) == 0 && get_dir(obj) == 0, "retired AudioSource priority getter returns 0");
+    set_inj(native, 32);
+    set_dir(obj, 32);
+    flush_graveyard();
+}
+
+int run_priority_virtualization() {
+    radical::test::set_env("RADICAL_AUDIO", "null");
+    radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
+    radical::test::set_env("RADICAL_AUDIO_RATE", "48000");
+    radical::test::set_env("RADICAL_AUDIO_REAL_VOICES", "1");
+
+    using SetI = void (*)(intptr_t, int32_t);
+    using GetI = int32_t (*)(intptr_t);
+    using SetF = void (*)(intptr_t, float);
+    using SetB = void (*)(intptr_t, bool);
+    using PlayHelper = void (*)(intptr_t, uint64_t);
+    using StopFn = void (*)(intptr_t, bool);
+
+    auto set_prio = icall<SetI>("UnityEngine.AudioSource::set_priority_Injected(System.IntPtr,System.Int32)");
+    auto get_prio = icall<GetI>("UnityEngine.AudioSource::get_priority_Injected(System.IntPtr)");
+    auto set_vol = icall<SetF>("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System.Single)");
+    auto set_loop = icall<SetB>("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.Boolean)");
+    auto play_helper = icall<PlayHelper>("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System.UInt64)");
+    auto stop = icall<StopFn>("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boolean)");
+    if (!set_prio || !get_prio || !set_vol || !set_loop || !play_helper || !stop) {
+        expect(false, "priority virtualization icalls resolve");
+        return 1;
+    }
+
+    audio::Mixer* m = audio::mixer();
+    if (!m || m->config().real_voices != 1) {
+        expect(false, "null mixer starts with real_voices = 1");
+        return 1;
+    }
+
+    const int rate = m->rate();
+    const int frames = m->config().block;
+    auto clip = audio::ClipAudio::from_pcm16("dc_half", std::vector<int16_t>(size_t(rate), 16384), 1, rate);
+
+    auto* quiet_src = new audio::AudioSourceComponent();
+    auto* loud_src = new audio::AudioSourceComponent();
+    const auto quiet_h = reinterpret_cast<intptr_t>(quiet_src);
+    const auto loud_h = reinterpret_cast<intptr_t>(loud_src);
+    quiet_src->clip_resolved = true;
+    loud_src->clip_resolved = true;
+    m->set_clip(quiet_src->source, clip);
+    m->set_clip(loud_src->source, clip);
+    set_loop(quiet_h, true);
+    set_loop(loud_h, true);
+    set_vol(quiet_h, 0.2f);   // 0.5 * 0.2 = 0.10
+    set_vol(loud_h, 0.8f);    // 0.5 * 0.8 = 0.40
+    set_prio(quiet_h, 16);    // higher priority despite being 4x quieter
+    set_prio(loud_h, 128);    // default priority
+
+    play_helper(quiet_h, 0);
+    play_helper(loud_h, 0);
+
+    std::vector<float> buf(size_t(frames) * 2, 0.0f);
+    auto settled_sample = [&]() {
+        m->render(buf.data(), frames);
+        m->render(buf.data(), frames);
+        return buf[(size_t(frames) - 1) * 2];
+    };
+
+    const float v_high_prio_quiet = settled_sample();
+    expect(std::fabs(v_high_prio_quiet - 0.10f) < 0.002f,
+           "with real_voices=1, quiet priority=16 voice stays real over louder priority=128 voice");
+
+    // Live priority demotion on playing voice immediately swaps which voice gets the real slot.
+    set_prio(quiet_h, 224);
+    expect(get_prio(quiet_h) == 224, "live priority demotion reads back 224");
+    const float v_demoted = settled_sample();
+    expect(std::fabs(v_demoted - 0.40f) < 0.002f,
+           "live demotion to priority=224 immediately promotes louder priority=128 voice to real");
+
+    // Equal priority breaks ties by audibility (louder voice stays real).
+    set_prio(quiet_h, 128);
+    const float v_tied = settled_sample();
+    expect(std::fabs(v_tied - 0.40f) < 0.002f,
+           "equal priority=128 keeps louder voice real");
+
+    // Live priority promotion restores the quieter high-priority voice to real.
+    set_prio(quiet_h, 16);
+    const float v_promoted = settled_sample();
+    expect(std::fabs(v_promoted - 0.10f) < 0.002f,
+           "live promotion back to priority=16 restores quiet voice to real");
+
+    stop(quiet_h, true);
+    stop(loud_h, true);
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    std::fflush(stdout);
+    std::_Exit(g_failures ? 1 : 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "priority-virtualization") == 0) return run_priority_virtualization();
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
     radical::test::set_env("RADICAL_AUDIO_RATE", "48000");
@@ -689,6 +833,7 @@ int main(int argc, char** argv) {
     test_zone(*m, argc, argv);
     test_spatial(*m);
     test_panning(*m);
+    test_priority_icalls();
     auto* s = new audio::AudioSourceComponent();
     const auto self = reinterpret_cast<intptr_t>(s);
     // A second of a 1 kHz-rate mono clip, attached as AudioSource.clip would leave it once resolved.
