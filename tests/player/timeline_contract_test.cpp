@@ -1481,6 +1481,205 @@ int main() {
         }
     }
 
+    // 11. Timeline release handoff (keep_state_on_disable false vs true) and surgical SetGenericBinding /
+    //     ClearGenericBinding / RebindPlayableGraphOutputs preserving sibling tracks and ActivationTrack.Revert.
+    {
+        auto make_const_pos_clip = [](const char* name, const char* path, float x, float len = 1.0f) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = path[0] ? anim::crc32(std::string(path)) : 0u;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            d->bindings.push_back(b);
+            add_curve(*d, {{0.0f, x}, {len, x}});
+            add_curve(*d, {{0.0f, 0.0f}});
+            add_curve(*d, {{0.0f, 0.0f}});
+            d->start = 0.0f;
+            d->stop = len;
+            auto* c = new AnimationClip();
+            c->name = name;
+            c->length = len;
+            c->data = std::move(d);
+            return c;
+        };
+
+        // 11a. Continuously-enabled Animator: keep_state_on_disable=false retains outgoing Timeline pose across
+        //      WriteDefaults states omitting the property; keep_state_on_disable=true restores pre-Timeline default.
+        for (int keep = 0; keep < 2; keep++) {
+            AnimationClip* idle_art10 = make_const_pos_clip("HandoffIdleArt10", "Art", 10.0f);
+            AnimationClip* tl_art2 = make_const_pos_clip("HandoffTlArt2", "Art", 2.0f);
+            AnimationClip* empty = idle_controller()->clips[0];
+
+            anim::State s_empty;
+            s_empty.name_hash = anim::crc32(std::string("Empty"));
+            s_empty.full_path_hash = anim::crc32(std::string("Base Layer.Empty"));
+            s_empty.write_defaults = true;
+            s_empty.blend_tree_index = {0};
+            anim::BlendTree t0;
+            anim::BlendNode l0;
+            l0.clip_index = 0;
+            t0.nodes.push_back(l0);
+            s_empty.blend_trees.push_back(t0);
+
+            anim::State s_idle;
+            s_idle.name_hash = anim::crc32(std::string("Idle"));
+            s_idle.full_path_hash = anim::crc32(std::string("Base Layer.Idle"));
+            s_idle.write_defaults = true;
+            s_idle.blend_tree_index = {0};
+            anim::BlendTree t1;
+            anim::BlendNode l1;
+            l1.clip_index = 1;
+            t1.nodes.push_back(l1);
+            s_idle.blend_trees.push_back(t1);
+
+            anim::StateMachine sm;
+            sm.states = {s_empty, s_idle};
+            auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+            ctrl->clips = {empty, idle_art10};
+            auto cd = std::make_shared<anim::ControllerData>();
+            cd->state_machines = {sm};
+            cd->layers = {anim::Layer{}};
+            ctrl->data = std::move(cd);
+
+            GameObject* go = make_go(keep ? "HandoffKeep" : "HandoffEnabled");
+            GameObject* art = make_go("Art");
+            art->transform()->set_parent(go->transform(), false);
+            art->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* a = new Animator();
+            a->controller = ctrl;
+            a->keep_state_on_disable = (keep != 0);
+            go->add_component(a);
+            a->ensure_initialized();
+
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(art->transform()->local_position.x, 0.0f),
+                   keep ? "handoff (keep=true): initial Empty WD binds Art default 0"
+                        : "handoff (keep=false): initial Empty WD binds Art default 0");
+
+            PlayableDirector* pd = director(1.0, make_go("HandoffDir"), nullptr, 0, 0, 0, a, tl_art2);
+            player::director_play(pd);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(art->transform()->local_position.x, 2.0f),
+                   keep ? "handoff (keep=true): Timeline drives Art to 2"
+                        : "handoff (keep=false): Timeline drives Art to 2");
+
+            player::director_stop(pd);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(art->transform()->local_position.x, keep ? 0.0f : 2.0f),
+                   keep ? "handoff (keep=true): Stop preserves original controller default 0 on enabled Animator"
+                        : "handoff (keep=false): Stop refreshes controller defaults from scene and retains Art = 2");
+
+            player::set_active(go, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+        }
+
+        // 11b. Surgical SetGenericBinding / ClearGenericBinding / RebindPlayableGraphOutputs:
+        //      unbinding/rebinding Track A preserves Track B's TimelineRuntime defaults across a gap and
+        //      preserves ActivationTrack.Revert initial_active, plus multi-track shared-Animator refcount.
+        {
+            AnimationClip* clip_a = make_const_pos_clip("SurgA", "", 4.0f, 1.0f);
+            AnimationClip* clip_b1 = make_const_pos_clip("SurgB1", "", 5.0f, 0.2f);
+            AnimationClip* clip_b2 = make_const_pos_clip("SurgB2", "", 8.0f, 0.6f);
+
+            GameObject* owner = make_go("SurgOwner");
+            GameObject* prop = make_go("SurgProp", false);
+            Animator* anim_a = actor("SurgActorA");
+            Animator* anim_b = actor("SurgActorB");
+            anim_b->game_object->transform()->set_local_position({1.0f, 0.0f, 0.0f});
+
+            auto* key_a = new Object(ClassID::MonoBehaviour);
+            auto* key_a2 = new Object(ClassID::MonoBehaviour);
+            auto* key_b = new Object(ClassID::MonoBehaviour);
+            auto* key_act = new Object(ClassID::MonoBehaviour);
+
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd->wrap_mode = 0;  // Hold
+            pd->update_mode = 3;
+            pd->scene_bindings = {
+                {key_a->instance_id, anim_a->instance_id},
+                {key_a2->instance_id, anim_a->instance_id},
+                {key_b->instance_id, anim_b->instance_id},
+                {key_act->instance_id, prop->instance_id},
+            };
+
+            PlayableDirector::ActivationTrackState act_tr;
+            act_tr.track_id = key_act->instance_id;
+            act_tr.target_id = prop->instance_id;
+            act_tr.post_playback_state = 2;  // Revert
+            act_tr.clips.push_back({0.0, 1.0});
+            pd->activation_tracks.push_back(act_tr);
+
+            PlayableDirector::AnimationTrackState tr_a;
+            tr_a.track_id = key_a->instance_id;
+            tr_a.animator_id = anim_a->instance_id;
+            tr_a.layers.push_back({PlayableDirector::AnimationClipState{0.0, 1.0, 0.0, 1.0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                                                                        nullptr, nullptr, clip_a->instance_id}});
+            pd->animation_tracks.push_back(tr_a);
+
+            PlayableDirector::AnimationTrackState tr_a2 = tr_a;
+            tr_a2.track_id = key_a2->instance_id;
+            pd->animation_tracks.push_back(tr_a2);
+
+            PlayableDirector::AnimationTrackState tr_b;
+            tr_b.track_id = key_b->instance_id;
+            tr_b.animator_id = anim_b->instance_id;
+            PlayableDirector::AnimationClipState cb1{};
+            cb1.start = 0.0;
+            cb1.end = 0.2;
+            cb1.clip_id = clip_b1->instance_id;
+            PlayableDirector::AnimationClipState cb2{};
+            cb2.start = 0.4;
+            cb2.end = 1.0;
+            cb2.clip_id = clip_b2->instance_id;
+            tr_b.layers.push_back({cb1, cb2});
+            pd->animation_tracks.push_back(tr_b);
+
+            player::director_play(pd);
+            animate();
+            expect(prop->active_self() && near(x_of(anim_a), 4.0) && near(x_of(anim_b), 5.0),
+                   "surgical: Play activates prop (initial=false), drives Track A=4 and Track B=5");
+
+            // Unbind key_a only: key_a2 still holds anim_a, so anim_a is NOT released yet.
+            player::director_set_generic_binding(pd, key_a, nullptr);
+            expect(!released(anim_a) && !released(anim_b) && pd->tracks_parsed,
+                   "surgical: unbinding one of two tracks targeting anim_a keeps anim_a and anim_b attached");
+
+            // Unbind key_a2 as well: now anim_a IS released, while anim_b & ActivationTrack stay intact!
+            player::director_set_generic_binding(pd, key_a2, nullptr);
+            expect(released(anim_a) && !released(anim_b) && pd->activation_tracks[0].captured_initial &&
+                       !pd->activation_tracks[0].initial_active,
+                   "surgical: unbinding last track on anim_a releases anim_a only, preserving anim_b and ActivationTrack.Revert");
+
+            // Rebind key_a back to anim_a, then ClearGenericBinding(key_a) mid-play (leaves live output bound until Stop).
+            player::director_set_generic_binding(pd, key_a, anim_a);
+            player::director_advance(pd, 0.1);
+            animate();
+            expect(!released(anim_a) && near(x_of(anim_a), 4.0) && near(x_of(anim_b), 5.0),
+                   "surgical: rebinding key_a mid-playback reattaches anim_a without disturbing anim_b");
+
+            player::director_clear_generic_binding(pd, key_a);
+            expect(!released(anim_a) && pd->bindings_stale_on_stop,
+                   "surgical: ClearGenericBinding while playing keeps live output attached until Stop/RebindOutputs");
+
+            // Advance into Track B's gap (0.2, 0.4): anim_b must revert to original rest pose 1.0 (NOT 5.0)!
+            player::director_advance(pd, 0.2);  // t = 0.3
+            animate();
+            expect(near(x_of(anim_b), 1.0),
+                   "surgical: Track B retains original pre-Play rest pose 1.0 in clip gap after Track A rebinds");
+
+            // Stop: prop must revert to initial_active = false, and deferred ClearGenericBinding takes effect.
+            player::director_stop(pd);
+            player::flush_director_post_playback();
+            expect(!prop->active_self() && pd->animation_tracks[0].animator_id == 0 && !pd->bindings_stale_on_stop,
+                   "surgical: Stop reverts ActivationTrack to initial_active=false and syncs deferred ClearGenericBinding");
+        }
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;

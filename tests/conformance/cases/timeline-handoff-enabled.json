@@ -1,6 +1,5 @@
 {
   "probe": "timeline-handoff",
   "case": "enabled",
-  "fps": 50,
-  "xfail": "With the Animator continuously enabled, Unity retains the child pose. Radical writes the controller-bound child default when the track is detached."
+  "fps": 50
 }

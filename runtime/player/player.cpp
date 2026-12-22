@@ -3884,8 +3884,12 @@ void for_each_native_ref(Object* o, F&& f) {
                 by_id(b.value_id);
             }
             for (const PlayableDirector::ExposedReference& e : pd->exposed_references) by_id(e.value_id);
-            for (const PlayableDirector::ActivationTrackState& t : pd->activation_tracks) by_id(t.target_id);
+            for (const PlayableDirector::ActivationTrackState& t : pd->activation_tracks) {
+                by_id(t.track_id);
+                by_id(t.target_id);
+            }
             for (const PlayableDirector::AnimationTrackState& t : pd->animation_tracks) {
+                by_id(t.track_id);
                 by_id(t.animator_id);
                 for (const auto& layer : t.layers)
                     for (const auto& clip : layer) by_id(clip.clip_id);

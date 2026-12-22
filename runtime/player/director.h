@@ -33,6 +33,7 @@ public:
     bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
     bool started_initial = false;
     bool tracks_parsed = false;
+    bool bindings_stale_on_stop = false;
     // The directors' pass (player.cpp's update_directors) it holds its start time on after Play(): Unity's director
     // doesn't advance on its first update after Play, so time is 0 at LateUpdate on the frame it is played from
     // Awake/playOnAwake, Start or Update, and on the next frame when it is played from another director's stopped
@@ -76,6 +77,7 @@ public:
     std::vector<ExposedReference> exposed_references;
 
     struct ActivationTrackState {
+        int32_t track_id = 0;
         int32_t target_id = 0;
         int32_t post_playback_state = 2;  // 0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs
         bool initial_active = false;
@@ -111,7 +113,9 @@ public:
         double reach() const { return start - pre_time; }  // the earliest time it contributes
     };
     struct AnimationTrackState {
+        int32_t track_id = 0;
         int32_t animator_id = 0;
+        bool parsed_has_controller = false;
         // [0] the track, then its override tracks in order; each layer's clips by reach().
         std::vector<std::vector<AnimationClipState>> layers;
     };

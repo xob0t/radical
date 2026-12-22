@@ -181,6 +181,12 @@ void director_advance(PlayableDirector* pd, double dt);
 // PlayableDirector.RebuildGraph: the graph there is goes (its activation post-playback runs) and a new one is made
 // (new version, root speed 1), also before the first Play; playback stays as it was.
 void director_rebuild_graph(PlayableDirector* pd);
+// Surgical generic-binding updates (SetGenericBinding / ClearGenericBinding / RebindPlayableGraphOutputs):
+// update only the targeted track in place without releasing sibling AnimationTracks or clearing
+// ActivationTrack Revert initial states.
+void director_set_generic_binding(PlayableDirector* pd, Object* key, Object* value);
+void director_clear_generic_binding(PlayableDirector* pd, Object* key);
+void director_rebind_outputs(PlayableDirector* pd);
 // The director is being destroyed: its graph goes with it, running its activation post-playback.
 void director_destroyed(PlayableDirector* pd);
 

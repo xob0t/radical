@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-rebind-handoff",
+  "case": "stop-from-idle",
+  "fps": 50
+}

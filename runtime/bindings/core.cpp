@@ -1549,19 +1549,8 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injecte
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Internal_SetGenericBinding_Injected(System.IntPtr,System.IntPtr,System.IntPtr)",
               void, director_set_generic_binding, (intptr_t self, intptr_t key, intptr_t value)) {
-    auto* pd = object_cast<PlayableDirector>(self);
-    Object* k = object_from_ptr(key);
-    Object* v = object_from_ptr(value);
-    if (!pd || !k) return;
-    const int32_t value_id = v ? v->instance_id : 0;
-    pd->tracks_parsed = false;
-    for (auto& b : pd->scene_bindings) {
-        if (b.key_id == k->instance_id) {
-            b.value_id = value_id;
-            return;
-        }
-    }
-    pd->scene_bindings.push_back({k->instance_id, value_id});
+    player::director_set_generic_binding(object_cast<PlayableDirector>(self), object_from_ptr(key),
+                                         object_from_ptr(value));
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injected(System.IntPtr,System.IntPtr)", bool,
@@ -1576,13 +1565,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injecte
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injected(System.IntPtr,System.IntPtr)", void,
               director_clear_generic_binding, (intptr_t self, intptr_t key)) {
-    auto* pd = object_cast<PlayableDirector>(self);
-    Object* k = object_from_ptr(key);
-    if (!pd || !k) return;
-    auto& bs = pd->scene_bindings;
-    const int32_t key_id = k->instance_id;
-    bs.erase(std::remove_if(bs.begin(), bs.end(), [&](const auto& b) { return b.key_id == key_id; }), bs.end());
-    pd->tracks_parsed = false;
+    player::director_clear_generic_binding(object_cast<PlayableDirector>(self), object_from_ptr(key));
 }
 
 // The exposed-reference table: ExposedReference<T>.Resolve(director) asks it for the object a name stands for.
@@ -1639,7 +1622,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected(Sys
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebindPlayableGraphOutputs_Injected(System.IntPtr)", void,
               director_rebind_outputs, (intptr_t self)) {
-    if (auto* pd = object_cast<PlayableDirector>(self)) pd->tracks_parsed = false;
+    player::director_rebind_outputs(object_cast<PlayableDirector>(self));
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ProcessPendingGraphChanges_Injected(System.IntPtr)", void,

@@ -585,6 +585,7 @@ void prebind_runnable_animators(int which = -1);
 void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 bool slot_matches_timeline_write(const Slot& cs, const Slot& ts);
+void resume_binding(AnimatorRuntime& rt);
 
 // animator_binding.cpp
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,

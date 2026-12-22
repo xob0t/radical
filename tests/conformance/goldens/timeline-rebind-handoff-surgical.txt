@@ -1,0 +1,31 @@
+BEGIN timeline-rebind-handoff surgical
+frame i=0 ax=p:0 bx=p:10000 prop=0 state=pause
+frame i=1 ax=p:0 bx=p:50000 prop=1 state=play
+frame i=2 ax=p:800 bx=p:50000 prop=1 state=play
+frame i=3 ax=p:1600 bx=p:50000 prop=1 state=play
+frame i=4 ax=p:2400 bx=p:50000 prop=1 state=play
+frame i=5 ax=p:2400 bx=p:50000 prop=1 state=play
+frame i=6 ax=p:2400 bx=p:50000 prop=1 state=play
+frame i=7 ax=p:2400 bx=p:50000 prop=1 state=play
+frame i=8 ax=p:5600 bx=p:50000 prop=1 state=play
+frame i=9 ax=p:6400 bx=p:50000 prop=1 state=play
+frame i=10 ax=p:7200 bx=p:50000 prop=1 state=play
+frame i=11 ax=p:8000 bx=p:50000 prop=1 state=play
+frame i=12 ax=p:8800 bx=p:10000 prop=1 state=play
+frame i=13 ax=p:9600 bx=p:10000 prop=1 state=play
+frame i=14 ax=p:10400 bx=p:10000 prop=1 state=play
+frame i=15 ax=p:11200 bx=p:10000 prop=1 state=play
+frame i=16 ax=p:12000 bx=p:10000 prop=1 state=play
+frame i=17 ax=p:12800 bx=p:10000 prop=1 state=play
+frame i=18 ax=p:13600 bx=p:10000 prop=1 state=play
+frame i=19 ax=p:14400 bx=p:10000 prop=1 state=play
+frame i=20 ax=p:15200 bx=p:10000 prop=1 state=play
+frame i=21 ax=p:16000 bx=p:10000 prop=1 state=play
+frame i=22 ax=p:16800 bx=p:80000 prop=1 state=play
+frame i=23 ax=p:17600 bx=p:80000 prop=1 state=play
+frame i=24 ax=p:18400 bx=p:80000 prop=1 state=play
+frame i=25 ax=p:18400 bx=p:80000 prop=0 state=pause
+frame i=26 ax=p:18400 bx=p:80000 prop=0 state=pause
+frame i=27 ax=p:18400 bx=p:80000 prop=0 state=pause
+frame i=28 ax=p:18400 bx=p:80000 prop=0 state=pause
+END

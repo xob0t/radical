@@ -413,8 +413,32 @@ void apply_timeline_now(Animator* a) {
 
 void release_timeline(Animator* a, int32_t director_id) {
     if (!a || !a->timeline || a->timeline->director_id != director_id) return;
-    // The graph leaves its last pose in the scene. A controller that resumes can write its
-    // own bindings, but the outgoing track has no further writes, including defaults.
+    // The graph leaves its last pose in the scene. When keepAnimatorStateOnDisable is false (the
+    // default), Unity refreshes the controller's scene defaults from the live scene so WriteDefaults
+    // states omitting Timeline-animated properties retain the outgoing pose (tests/conformance
+    // timeline-handoff-enabled, timeline-rebind-handoff-*). When keepAnimatorStateOnDisable is true,
+    // the original controller defaults are preserved (timeline-handoff-keep,
+    // timeline-rebind-handoff-keep-rebind). In both cases, invalidate cached write/hold state so the
+    // controller writes cleanly on its next evaluation.
+    if (!a->destroying && a->runtime) {
+        if (a->runtime->bound && !a->runtime->evaluating) {
+            const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+            AnimatorRuntime& rt = *hold;
+            if (!a->keep_state_on_disable) {
+                for (Slot& s : rt.slots) {
+                    if (s.kind == Kind::Root) continue;
+                    if (s.kind == Kind::AnimatorFloat) {
+                        s.def[0] = rt.data->parameters[s.index].default_float;
+                    } else if (Object* o = slot_target(s)) {
+                        read_slot(s, o, s.def, &s.def_obj);
+                    }
+                }
+            }
+            resume_binding(rt);
+        } else if (!a->keep_state_on_disable) {
+            a->runtime->prebound_defs.clear();
+        }
+    }
     a->timeline.reset();
     std::vector<int32_t>& reg = timeline_animators();
     reg.erase(std::remove(reg.begin(), reg.end(), a->instance_id), reg.end());

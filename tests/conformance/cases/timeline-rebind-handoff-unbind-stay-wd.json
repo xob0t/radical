@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-rebind-handoff",
+  "case": "unbind-stay-wd",
+  "fps": 50
+}

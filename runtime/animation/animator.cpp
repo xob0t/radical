@@ -897,8 +897,10 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
     if (s.kind == Kind::Rotation) normalize_quat(v);
 }
 
-// The last pose may still be in the scene when a kept Animator wakes. Invalidate cached outputs
-// so the next state writes again, but keep the original binding defaults for Write Defaults.
+}  // namespace
+
+// The last pose may still be in the scene when a kept Animator wakes or a Timeline releases it.
+// Invalidate cached outputs so the next state writes again, keeping the current binding defaults.
 void resume_binding(AnimatorRuntime& rt) {
     Slot* slots = rt.slots.data();
     for (size_t i = 0, n = rt.slots.size(); i < n; i++) {
@@ -913,6 +915,8 @@ void resume_binding(AnimatorRuntime& rt) {
     rt.prebound_defs.clear();
     invalidate_single_cache(rt);
 }
+
+namespace {
 
 // Per-pass Transform TRS write claims matching Unity's PreLateUpdate / FixedUpdate Transform precedence:
 // An ancestor Timeline AnimationTrack or AnimatorController writing a descendant Transform's TRS component
