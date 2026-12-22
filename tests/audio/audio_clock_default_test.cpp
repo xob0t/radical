@@ -10,6 +10,7 @@
 #include <string>
 
 #include "audio/audio.h"
+#include "audio/clip.h"
 #include "audio/mixer.h"
 #include "player/timing.h"
 #include "test_env.h"
@@ -25,7 +26,86 @@ void expect(bool ok, const std::string& what) {
     if (!ok) g_failures++;
 }
 
+void policy_table() {
+    // Platform default constants (desktop vs PS Vita).
+    const auto desk = audio::default_audio_policy(false);
+    expect(desk.decode_cache_mib == 8.0 && desk.decode_seconds == 3.0 && desk.memory_buffer_ms == 1000 &&
+               desk.stream_buffer_ms == 3000,
+           "desktop defaults: 8 MiB decode cache, 3.0 s max clip, 1000 ms mem ring, 3000 ms stream ring");
+
+    const auto vita = audio::default_audio_policy(true);
+    expect(vita.decode_cache_mib == 20.0 && vita.decode_seconds == 5.5 && vita.memory_buffer_ms == 500 &&
+               vita.stream_buffer_ms == 1500,
+           "PS Vita defaults: 20 MiB decode cache, 5.5 s max clip, 500 ms mem ring, 1500 ms stream ring");
+
+    // Resolved defaults (real-time vs frame-driven).
+    const auto vita_rt = audio::resolve_audio_policy(true, false, "", "", "", "", false);
+    expect(vita_rt.decode_cache_bytes == 20ull * 1024 * 1024 && vita_rt.decode_seconds == 5.5 &&
+               vita_rt.memory_buffer_ms == 500 && vita_rt.stream_buffer_ms == 1500,
+           "PS Vita real-time resolved defaults match Vita budget & ring policy");
+
+    const auto vita_fd = audio::resolve_audio_policy(true, true, "", "", "", "", false);
+    expect(vita_fd.decode_cache_bytes == 20ull * 1024 * 1024 && vita_fd.decode_seconds == 5.5 &&
+               vita_fd.memory_buffer_ms == 0 && vita_fd.stream_buffer_ms == 500,
+           "PS Vita frame-driven resolved defaults keep memory_buffer_ms=0 and stream_buffer_ms=500");
+
+    // Explicit env overrides (including disabling decode cache with 0).
+    const auto ov = audio::resolve_audio_policy(true, false, "12.5", "4.25", "750", "2000", false);
+    expect(ov.decode_cache_bytes == uint64_t(12.5 * 1024 * 1024) && ov.decode_seconds == 4.25 &&
+               ov.memory_buffer_ms == 750 && ov.stream_buffer_ms == 2000,
+           "PS Vita policy accepts explicit env overrides");
+
+    const auto off = audio::resolve_audio_policy(true, false, "0", "0", "", "", false);
+    expect(off.decode_cache_bytes == 0 && off.decode_seconds == 0.0,
+           "PS Vita policy allows RADICAL_AUDIO_DECODE_CACHE=0 / DECODE_SECONDS=0");
+
+    // Invalid env values fall back to the platform defaults (not hardcoded desktop numbers).
+    const auto bad = audio::resolve_audio_policy(true, false, "bogus", "-5", "bogus", "99999", false);
+    expect(bad.decode_cache_bytes == 20ull * 1024 * 1024 && bad.decode_seconds == 5.5 &&
+               bad.memory_buffer_ms == 500 && bad.stream_buffer_ms == 1500,
+           "PS Vita invalid env strings fall back to Vita defaults");
+
+    // Checked integer parsing boundary checks for MEMORY_BUFFER_MS and STREAM_BUFFER_MS.
+    const auto mem_zero = audio::resolve_audio_policy(true, false, "", "", "0", "500", false);
+    expect(mem_zero.memory_buffer_ms == 0 && mem_zero.stream_buffer_ms == 500,
+           "boundary: MEMORY_BUFFER_MS=0 and STREAM_BUFFER_MS=500 accepted");
+
+    const auto mem_bounds = audio::resolve_audio_policy(true, false, "", "", "250", "10000", false);
+    expect(mem_bounds.memory_buffer_ms == 250 && mem_bounds.stream_buffer_ms == 10000,
+           "boundary: MEMORY_BUFFER_MS=250 and STREAM_BUFFER_MS=10000 accepted");
+
+    for (const char* bad_mem : {"-1", "100", "249", "10001", "750ms", " 750", "999999999999999999999"}) {
+        const auto r = audio::resolve_audio_policy(true, false, "", "", bad_mem, "", false);
+        expect(r.memory_buffer_ms == 500,
+               std::string("invalid RADICAL_AUDIO_MEMORY_BUFFER_MS=") + bad_mem + " falls back to default (500)");
+    }
+    for (const char* bad_stream : {"0", "-500", "499", "10001", "2500ms", " 2500", "999999999999999999999"}) {
+        const auto r = audio::resolve_audio_policy(true, false, "", "", "", bad_stream, false);
+        expect(r.stream_buffer_ms == 1500,
+               std::string("invalid RADICAL_AUDIO_STREAM_BUFFER_MS=") + bad_stream + " falls back to default (1500)");
+    }
+}
+
+void policy_overrides_e2e() {
+    test::set_env("RADICAL_FIXED_DT", "");
+    test::set_env("RADICAL_AUDIO", "null");
+    test::set_env("RADICAL_AUDIO_CLOCK", "realtime");
+    test::set_env("RADICAL_AUDIO_DECODE_CACHE", "20");
+    test::set_env("RADICAL_AUDIO_DECODE_SECONDS", "5.5");
+    test::set_env("RADICAL_AUDIO_MEMORY_BUFFER_MS", "500");
+    audio::Mixer* m = audio::mixer();
+    expect(m != nullptr, "policy-overrides: real-time null mixer starts");
+    if (m) {
+        expect(m->config().rate == 48000, "policy-overrides: 48 kHz output rate default preserved");
+        expect(m->config().memory_buffer_ms == 500, "policy-overrides: RADICAL_AUDIO_MEMORY_BUFFER_MS=500 applied");
+        expect(audio::ClipAudio::decode_cache_figures().budget_bytes == 20ull * 1024 * 1024,
+               "policy-overrides: RADICAL_AUDIO_DECODE_CACHE=20 applied");
+    }
+    audio::shutdown();
+}
+
 void table() {
+    policy_table();
     struct Row {
         const char* kind;
         const char* clock;
@@ -83,6 +163,8 @@ int main(int argc, char** argv) {
         started("", true);
     else if (argc > 1 && std::strcmp(argv[1], "fixed-realtime") == 0)
         started("realtime", false);
+    else if (argc > 1 && std::strcmp(argv[1], "policy-overrides") == 0)
+        policy_overrides_e2e();
     else
         table();
     std::printf("audio_clock_default_test: %s\n", g_failures ? "FAILED" : "all passed");

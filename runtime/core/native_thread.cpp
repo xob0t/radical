@@ -124,6 +124,14 @@ bool NativeThread::joinable() const { return thread_.joinable(); }
 
 #endif
 
+void yield_thread() {
+#ifdef __vita__
+    sceKernelDelayThread(1);
+#else
+    std::this_thread::yield();
+#endif
+}
+
 #ifdef __vita__
 
 WakeSignal::WakeSignal() : sema_(sceKernelCreateSema("radical_wake", 0, 0, 1, nullptr)) {}

@@ -527,22 +527,24 @@ Each voice of a compressed clip runs its own Vorbis decoder, and on the console 
 a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that plays again is decoded once and kept
 (`ClipAudio::decode_once`, `runtime/audio/clip.h`).
 
-- **What.** A compressed clip (Vorbis or IMA ADPCM) whose bytes are all in memory, up to 3 s
-  (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in full on the mixer's loader thread when it repeats within a 15 s window
-  (`kDecodeRepeatWindowSeconds`), into 16-bit samples with full scale at 2.0 (6 dB of headroom, so a decoder's overshoot
-  isn't clipped; each sample within half a step, 3e-5, of the decoder's float). Later voices of the clip read those
-  samples; the mixer fills them itself, as it does PCM clips. Frame-driven runs (a WAV, a deterministic null mixer)
-  decode at the Play, so their output differs from main's by that rounding after a clip repeats;
-  `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
-- **In pieces.** The loader decodes 4096 frames at a time (about 4 ms on the console; a 3 s stereo clip is about 0.14 s
-  in all) and looks at its queues between pieces: a play's read and a full-cache upgrade go first.
-- **Memory.** The budget is 8 MiB (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts every buffer of samples that
-  lives, also one a clip has let go while a voice still reads it. A decode that finds no room lets go of unpinned clips
-  no voice started for 2 s, coldest first by exponentially decayed play heat (12 s half-life, tie-breaking least recent
-  first), and only when colder victims can cover the newcomer's size (otherwise admission is declined with a 0.5 s
-  backoff so cold bursts don't thrash hot combat SFX). When the C heap is below its reserve (16 MiB), every clip not
-  played in the last second is let go unconditionally (checked twice a second). A clip let go must repeat within 15 s
-  again before re-entering the cache.
+- **What.** A compressed clip (Vorbis or IMA ADPCM) whose bytes are all in memory, up to 3 s on desktop / 5.5 s on
+  PS Vita (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in full on the mixer's loader thread when it repeats within a
+  15 s window (`kDecodeRepeatWindowSeconds`), into 16-bit samples with full scale at 2.0 (6 dB of headroom, so a
+  decoder's overshoot isn't clipped; each sample within half a step, 3e-5, of the decoder's float). Later voices of
+  the clip read those samples; the mixer fills them itself, as it does PCM clips. Frame-driven runs (a WAV, a
+  deterministic null mixer) decode at the Play, so their output differs from main's by that rounding after a clip
+  repeats; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
+- **In pieces.** The loader runs at `Priority::Low` (equal to `radical_audio_mem` and `radical_audio_stream` so it
+  cannot priority-starve a worker holding `__malloc_lock` or `streams_mutex_`), decodes 4096 frames at a time (about
+  4 ms on the console), yields cooperatively (`platform::yield_thread()`) between pieces, and immediately re-checks its
+  queues so a play's read or full-cache upgrade goes first.
+- **Memory.** The budget is 8 MiB on desktop / 20 MiB on PS Vita (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts
+  every buffer of samples that lives, also one a clip has let go while a voice still reads it. A decode that finds no
+  room lets go of unpinned clips no voice started for 2 s, coldest first by exponentially decayed play heat (12 s
+  half-life, tie-breaking least recent first), and only when colder victims can cover the newcomer's size (otherwise
+  admission is declined with a 0.5 s backoff so cold bursts don't thrash hot combat SFX). When the C heap is below its
+  reserve, every clip not played in the last second is let go unconditionally (checked twice a second). A clip let go
+  must repeat within 15 s again before re-entering the cache.
 - **Locks.** The samples and decoded-clips registry are guarded by `platform::Mutex` (`core/mutex.h`, 4 bytes and zero
   kernel objects on the Vita), and the loader reads a fully cached clip's bytes without the clip's `data_mutex_`. An
   earlier version ran before #591 replaced `std::mutex` with `platform::Mutex`, and took `data_mutex_` on both sides;
@@ -552,8 +554,10 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
   kernel semaphores across scene changes. That led to #591 (`platform::Mutex` and `core/kernel_objects_vita.cpp`). On PC
   under AddressSanitizer, a stress test of the cache (24 sources, 6 clips played, stopped and dropped in real time)
   found nothing.
-- **Rings.** A compressed clip in memory is decoded 1 s ahead (`RADICAL_AUDIO_MEMORY_BUFFER_MS`), not the 3 s a file's
-  stream needs: what a voice cut off early had decoded ahead was 16% of all decoding in PlagueRoot's bench.
+- **Rings.** A compressed clip in memory is decoded 1 s ahead on desktop / 0.5 s ahead on PS Vita
+  (`RADICAL_AUDIO_MEMORY_BUFFER_MS`), not the 3 s (1.5 s on PS Vita) a file's stream needs: what a voice cut off early
+  had decoded ahead was 16% of all decoding in PlagueRoot's bench. Stream float rings are recycled through a bounded
+  `RingBufferPool` (freed/allocated outside mutexes) to avoid per-stream `__malloc_lock` churn.
 - **Shared setups.** A Vorbis setup header's codebooks are unpacked and their decode tables built once and shared by
   every decoder of it (`RADICAL_AUDIO_VORBIS_SHARED=0`: per decoder). A voice's decoder is made in 1.1 ms instead of
   9–12.

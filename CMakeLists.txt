@@ -813,6 +813,9 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_test(NAME audio_clock_default_fixed_realtime
            COMMAND radical_audio_clock_default_test fixed-realtime
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_test(NAME audio_clock_default_policy_overrides
+           COMMAND radical_audio_clock_default_test policy-overrides
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # CreateFsb5Clip() sync vs async policies (pre-start, post-start, startup-failure fallbacks), TRACE=1, and handle release.
   radical_add_test(fsb5_clip_policy SOURCES tests/audio/fsb5_clip_policy_test.cpp RUNTIME BUILD_DIR)
   add_test(NAME fsb5_clip_policy_frame_driven

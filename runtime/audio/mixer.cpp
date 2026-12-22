@@ -16,6 +16,113 @@
 
 namespace radical::audio {
 
+// --- RingBufferPool -------------------------------------------------------------------------------
+
+RingBufferPool::RingBufferPool(size_t max_buffers, size_t max_floats_per_buffer, size_t max_total_bytes)
+    : max_buffers_(max_buffers),
+      max_floats_per_buffer_(max_floats_per_buffer),
+      max_total_bytes_(max_total_bytes),
+      slots_(max_buffers) {}
+
+RingBufferPool::~RingBufferPool() { clear(); }
+
+size_t RingBufferPool::round_up_floats(size_t needed_floats) const noexcept {
+    if (needed_floats == 0 || needed_floats >= max_floats_per_buffer_) return needed_floats;
+    constexpr size_t kQuantum = 4096;  // 16 KiB slab quantum so varied clip lengths share reusable rings
+    const size_t rem = needed_floats % kQuantum;
+    const size_t rounded = rem == 0 ? needed_floats : needed_floats + (kQuantum - rem);
+    return std::min(rounded, max_floats_per_buffer_);
+}
+
+std::vector<float> RingBufferPool::acquire(size_t needed_floats) {
+    std::vector<float> out;
+    if (needed_floats == 0) return out;
+    bool hit = false;
+    {
+        std::lock_guard<platform::Mutex> lock(mutex_);
+        acquires_++;
+        const size_t max_fit = needed_floats > (SIZE_MAX / 2) ? SIZE_MAX : std::max<size_t>(needed_floats * 2, 16384);
+        size_t best = SIZE_MAX;
+        size_t best_cap = SIZE_MAX;
+        for (size_t i = 0; i < count_; ++i) {
+            const size_t cap = slots_[i].capacity();
+            if (cap >= needed_floats && cap <= max_fit && cap < best_cap) {
+                best = i;
+                best_cap = cap;
+            }
+        }
+        if (best != SIZE_MAX) {
+            out = std::move(slots_[best]);
+            pooled_bytes_ -= out.capacity() * sizeof(float);
+            slots_[best] = std::move(slots_[--count_]);
+            hits_++;
+            hit = true;
+        } else {
+            misses_++;
+        }
+    }
+    if (hit) {
+        // out.capacity() >= needed_floats is guaranteed: resize() touches no allocator.
+        out.resize(needed_floats);
+        return out;
+    }
+    const size_t alloc_floats = round_up_floats(needed_floats);
+    out.reserve(alloc_floats);
+    out.resize(needed_floats);
+    return out;
+}
+
+void RingBufferPool::release(std::vector<float>&& buf) noexcept {
+    const size_t cap = buf.capacity();
+    if (cap == 0) return;
+    const size_t bytes = cap * sizeof(float);
+    std::vector<float> discard;  // destroyed outside mutex_
+    {
+        std::lock_guard<platform::Mutex> lock(mutex_);
+        returns_++;
+        if (cap > max_floats_per_buffer_) {
+            dropped_oversize_++;
+            discard = std::move(buf);
+        } else if (count_ < max_buffers_ && bytes <= max_total_bytes_ && pooled_bytes_ <= max_total_bytes_ - bytes) {
+            buf.clear();  // O(1), preserves capacity, no alloc/free
+            slots_[count_++] = std::move(buf);
+            pooled_bytes_ += bytes;
+        } else {
+            dropped_full_++;
+            discard = std::move(buf);
+        }
+    }
+}
+
+void RingBufferPool::clear() noexcept {
+    std::vector<std::vector<float>> doomed;
+    try {
+        doomed.reserve(max_buffers_);
+    } catch (...) {
+        for (;;) {
+            std::vector<float> one;
+            {
+                std::lock_guard<platform::Mutex> lock(mutex_);
+                if (count_ == 0) break;
+                one = std::move(slots_[--count_]);
+                pooled_bytes_ -= one.capacity() * sizeof(float);
+            }
+        }
+        return;
+    }
+    {
+        std::lock_guard<platform::Mutex> lock(mutex_);
+        for (size_t i = 0; i < count_; ++i) doomed.push_back(std::move(slots_[i]));
+        count_ = 0;
+        pooled_bytes_ = 0;
+    }
+}
+
+RingBufferPool::Stats RingBufferPool::stats() const {
+    std::lock_guard<platform::Mutex> lock(mutex_);
+    return Stats{acquires_, hits_, misses_, returns_, dropped_full_, dropped_oversize_, count_, pooled_bytes_};
+}
+
 // --- Stream ---------------------------------------------------------------------------------------
 
 Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames,
@@ -23,13 +130,16 @@ Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> d
     : Stream(clip, std::move(decoder), capacity_frames, loop_, clip ? clip->mixer_decodable() : false) {}
 
 Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames,
-               bool loop_, bool mixer_decodable)
+               bool loop_, bool mixer_decodable, std::weak_ptr<RingBufferPool> ring_pool)
     : clip_(std::move(clip)),
       decoder_(std::move(decoder)),
       channels_(clip_->channels()),
       mixer_decodable_(mixer_decodable),
-      capacity_(capacity_frames) {
-    ring_.resize(capacity_ * size_t(channels_));
+      capacity_(capacity_frames),
+      ring_pool_(std::move(ring_pool)) {
+    const size_t needed = capacity_ * size_t(channels_);
+    if (auto pool = ring_pool_.lock()) ring_ = pool->acquire(needed);
+    else ring_.resize(needed);
     loop.store(loop_);
     position_ = decoder_->position();
     requested_frame_ = position_;
@@ -37,13 +147,15 @@ Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> d
     state_.store(kOpened, std::memory_order_release);
 }
 
-Stream::Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop_, Owner owner, bool prewarm)
+Stream::Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop_, Owner owner, bool prewarm,
+               std::weak_ptr<RingBufferPool> ring_pool)
     : clip_(std::move(clip)),
       channels_(clip_->channels()),
       owner_(owner),
       requested_frame_(frame),
       first_frame_(frame),
-      prewarm_state_(uint8_t(prewarm ? PrewarmState::Queued : PrewarmState::Live)) {
+      prewarm_state_(uint8_t(prewarm ? PrewarmState::Queued : PrewarmState::Live)),
+      ring_pool_(std::move(ring_pool)) {
     loop.store(loop_);
 }
 
@@ -120,10 +232,22 @@ bool Stream::reseek_on_worker(size_t prefill, size_t full_capacity) {
 
 void Stream::expand_ring(size_t full_capacity) {
     if (full_capacity <= capacity_ || channels_ <= 0 || full_capacity > SIZE_MAX / size_t(channels_)) return;
+    const size_t needed = full_capacity * size_t(channels_);
     // Precondition: exclusive ownership (read_ == 0 and write_ <= capacity_), so existing decoded
     // prefill frames sit contiguously at ring_[0 .. write_ * channels_) and remain valid in place.
     try {
-        ring_.resize(full_capacity * size_t(channels_));
+        if (ring_.capacity() >= needed) {
+            ring_.resize(needed);
+        } else if (auto pool = ring_pool_.lock()) {
+            std::vector<float> next = pool->acquire(needed);
+            const size_t held = std::min(write_.load(std::memory_order_relaxed), capacity_) * size_t(channels_);
+            if (held > 0 && held <= ring_.size()) std::memcpy(next.data(), ring_.data(), held * sizeof(float));
+            std::vector<float> old = std::move(ring_);
+            ring_ = std::move(next);
+            pool->release(std::move(old));
+        } else {
+            ring_.resize(needed);
+        }
         capacity_ = full_capacity;
     } catch (const std::bad_alloc&) {
         // Keep the compact prefill capacity on low heap; the stream remains valid and playable.
@@ -141,6 +265,9 @@ Stream::~Stream() {
         const uint64_t frames = write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_relaxed);
         t.unplayed.fetch_add(frames * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
         t.streams.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (ring_.capacity() > 0) {
+        if (auto pool = ring_pool_.lock()) pool->release(std::move(ring_));
     }
 }
 
@@ -221,8 +348,10 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
             return Opening::Failed;
         }
         capacity_ = chosen_capacity;
+        const size_t needed = capacity_ * size_t(channels_);
         try {
-            ring_.resize(capacity_ * size_t(channels_));
+            if (auto pool = ring_pool_.lock()) ring_ = pool->acquire(needed);
+            else ring_.resize(needed);
         } catch (const std::bad_alloc&) {
             decoder_.reset();
             capacity_ = 0;
@@ -859,6 +988,10 @@ struct Mixer::CommandBatch {
 // --- Mixer ----------------------------------------------------------------------------------------
 
 Mixer::Mixer(const MixerConfig& config) : config_(config) {
+    ring_pool_ = std::make_shared<RingBufferPool>();
+    streams_.reserve(64);
+    collect_reports_scratch_.reserve(16);
+    collect_dead_scratch_.reserve(32);
     std::fill(std::begin(bus_pitch_shadow_), std::end(bus_pitch_shadow_), 1.0f);
     if (config_.block <= 0) config_.block = 1024;
     if (config_.virtual_voices < 0) config_.virtual_voices = 0;
@@ -888,12 +1021,14 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
         config_.frame_driven = true;
     }
     if (!config_.frame_driven) {
-        // Normal priority so urgent first-play reads aren't starved on Vita; background primes still
-        // yield politely via kPrimeGapMs and busy().
+        // Low priority (equal to radical_audio_stream and radical_audio_mem, below main and
+        // radical_audio_out): prevents multi-chunk decode_once loops on Vita from priority-starving
+        // audio workers while they hold newlib's global non-PI __malloc_lock or streams_mutex_.
+        // Urgent play loads still preempt decode_once between kDecodePieceFrames chunks.
         loader_running_ =
             !g_fail_loader_start_for_tests.load(std::memory_order_acquire) &&
             loader_.start("radical_audio_load", [this] { loader_main(); },
-                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Normal);
+                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low);
         if (!loader_running_) RWARN("audio", "no loader thread: the streamer reads clips itself");
     }
 }
@@ -994,6 +1129,10 @@ Mixer::~Mixer() {
             for (BusEffectState& fx : buses_[i].effects) delete fx.reverb;
         }
     }
+    collect_reports_scratch_.clear();
+    collect_dead_scratch_.clear();
+    streams_.clear();
+    if (ring_pool_) ring_pool_->clear();
 }
 
 void Mixer::push(Command&& c) {
@@ -1207,7 +1346,7 @@ bool Mixer::prewarm_stream(const std::shared_ptr<const ClipAudio>& clip) {
     const bool want_mem = clip->fully_cached();
     const Stream::Owner owner =
         (want_mem && ensure_mem_worker()) ? Stream::Owner::MemWorker : Stream::Owner::Streamer;
-    auto s = std::make_shared<Stream>(clip, 0, false, owner, /*prewarm=*/true);
+    auto s = std::make_shared<Stream>(clip, 0, false, owner, /*prewarm=*/true, ring_pool_);
     {
         std::lock_guard<platform::Mutex> lock(prewarm_mutex_);
         prewarmed_.push_back(PrewarmEntry{clip, s, ++prewarm_lru_});
@@ -1442,20 +1581,32 @@ void Mixer::collect() {
         delete recycle;
         recycle = next;
     }
-    std::vector<std::shared_ptr<Stream>> reports;
+    collect_reports_scratch_.clear();
+    collect_dead_scratch_.clear();
     {
         std::lock_guard<platform::Mutex> lock(streams_mutex_);
         for (const auto& s : streams_)
-            if (s->has_report()) reports.push_back(s);
+            if (s->has_report()) collect_reports_scratch_.push_back(s);
         // With worker threads, each worker frees the streams it owns once nothing else holds them
         // (take_unreferenced_locked): a stream's decoder and ring (up to seconds of audio) are not freed on the main
-        // thread. Without them (frame-driven runs), the streams are freed here.
-        if (config_.frame_driven)
-            streams_.erase(std::remove_if(streams_.begin(), streams_.end(),
-                                          [](const std::shared_ptr<Stream>& s) { return s.use_count() == 1; }),
-                           streams_.end());
+        // thread. Without them (frame-driven runs), move them out into pre-reserved scratch and destroy outside
+        // streams_mutex_.
+        if (config_.frame_driven) {
+            size_t w = 0;
+            for (size_t r = 0; r < streams_.size(); ++r) {
+                if (streams_[r].use_count() == 1) {
+                    collect_dead_scratch_.push_back(std::move(streams_[r]));
+                } else {
+                    if (w != r) streams_[w] = std::move(streams_[r]);
+                    ++w;
+                }
+            }
+            streams_.resize(w);
+        }
     }
-    for (const auto& s : reports) s->report();  // the log's write outside the lock the streamer takes
+    collect_dead_scratch_.clear();
+    for (const auto& s : collect_reports_scratch_) s->report();  // the log's write outside the lock the streamer takes
+    collect_reports_scratch_.clear();
 }
 
 void Mixer::queue_decode(const std::shared_ptr<const ClipAudio>& clip) {
@@ -1501,7 +1652,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         // or deferred non-streaming clips go to mem_worker_ so they never stall behind streamer_'s disk I/O.
         const bool want_mem = clip->fully_cached() || (clip->load_type() != LoadType::Streaming && loader_running_);
         const Stream::Owner owner = (want_mem && ensure_mem_worker()) ? Stream::Owner::MemWorker : Stream::Owner::Streamer;
-        auto s = std::make_shared<Stream>(clip, frame, loop, owner);
+        auto s = std::make_shared<Stream>(clip, frame, loop, owner, /*prewarm=*/false, ring_pool_);
         if (start_silent) {
             s->virtual_paused.store(true, std::memory_order_release);
             s->skip_prefill.store(true, std::memory_order_release);
@@ -1546,7 +1697,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
     std::unique_ptr<Decoder> d = clip->open(frame, &mixer_dec);
     if (!d) return nullptr;
     const size_t capacity = capacity_for(*clip, mixer_dec);
-    auto s = std::make_shared<Stream>(clip, std::move(d), capacity, loop, mixer_dec);
+    auto s = std::make_shared<Stream>(clip, std::move(d), capacity, loop, mixer_dec, ring_pool_);
     const double t1 = now_seconds();
     // The first part now, as Unity's Play does, so the voice can start on its first block.
     const size_t first = s->fill(int64_t(std::min<size_t>(capacity, size_t(config_.block) * 4)));
@@ -3779,6 +3930,11 @@ void Mixer::mem_worker_main() {
     std::vector<std::shared_ptr<Stream>> opening, reseeking, prewarming;
     std::vector<std::pair<size_t, std::shared_ptr<Stream>>> fills;
     std::vector<std::shared_ptr<Stream>> dead;
+    opening.reserve(32);
+    reseeking.reserve(16);
+    prewarming.reserve(16);
+    fills.reserve(32);
+    dead.reserve(32);
     auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
     while (!quit_.load()) {
         opening.clear();
@@ -3874,6 +4030,14 @@ void Mixer::streamer_main() {
     // they opened), and the older ones at half or more.
     std::vector<std::pair<size_t, std::shared_ptr<Stream>>> urgent, fresh, rest;
     std::vector<std::shared_ptr<Stream>> opening, reseeking, prewarming, cached, dead;
+    urgent.reserve(32);
+    fresh.reserve(32);
+    rest.reserve(32);
+    opening.reserve(32);
+    reseeking.reserve(16);
+    prewarming.reserve(16);
+    cached.reserve(32);
+    dead.reserve(32);
     int opens_held = 0;  // passes an open waited for critically low playing streams
     // Streams whose first part is in memory open before anything else: such an open reads no file (from memory: one
     // that finds its first part isn't all there stops short of the file, and opens later as any other), and its voice
@@ -4160,10 +4324,25 @@ void Mixer::loader_main() {
             step = bool(job);
         }
         if (step) {
-            if (ClipAudio::step_decode(*job, kDecodePieceFrames)) {
+            const bool done = ClipAudio::step_decode(*job, kDecodePieceFrames);
+            if (has_loader_decode_step_hook_.load(std::memory_order_relaxed)) {
+                std::function<void(bool)> hook;
+                {
+                    std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
+                    hook = loader_decode_step_hook_;
+                }
+                if (hook) hook(done);
+            }
+            if (done) {
                 job.reset();
                 job_clip.reset();
             }
+            // Cooperatively yield between decode_once pieces so equal-priority audio workers
+            // (radical_audio_mem / radical_audio_stream) on Vita's FIFO scheduler never wait
+            // behind a multi-chunk decode_once job while holding __malloc_lock or opening streams.
+            // Do not sleep in give_way() here: immediately loop back to re-inspect urgent
+            // load_queue_ / upgrade_queue_ items before any low-stream backoff.
+            platform::yield_thread();
             continue;
         }
         if (!prime) give_way();

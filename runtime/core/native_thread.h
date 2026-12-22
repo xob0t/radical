@@ -84,6 +84,12 @@ void note_thread(int uid);
 // platforms without per-thread CPU time. Call it from one thread only.
 std::string thread_report(size_t top = 6);
 
+// Cooperatively yields the current thread's time slice to other runnable threads of equal priority.
+// PS Vita: sceKernelDelayThread(1) (1 us delay so the kernel schedules equal-priority READY threads;
+// sceKernelDelayThread(0) returns SCE_KERNEL_ERROR_INVALID_ARGUMENT and does not yield).
+// PC/Linux: std::this_thread::yield().
+void yield_thread();
+
 class NativeThread {
 public:
     // At least what the engine's threads were given before (the Vita hosts' wraps raised every

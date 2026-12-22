@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -243,6 +244,67 @@ bool frame_driven_clock(const std::string& kind, const std::string& clock, bool 
     return kind == "wav" || (kind == "null" && deterministic);
 }
 
+ResolvedAudioPolicy resolve_audio_policy(bool vita, bool frame_driven, const std::string& decode_cache_env,
+                                         const std::string& decode_seconds_env, const std::string& memory_buffer_env,
+                                         const std::string& stream_buffer_env, bool log_warnings) {
+    auto parse_strict_int = [](const std::string& s, int min_v, int max_v, int& out) -> bool {
+        if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+        errno = 0;
+        char* end = nullptr;
+        const long long val = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end != s.c_str() + s.size()) return false;
+        if (val < min_v || val > max_v) return false;
+        out = int(val);
+        return true;
+    };
+    const PlatformAudioDefaults defaults = default_audio_policy(vita);
+    ResolvedAudioPolicy out;
+    out.stream_buffer_ms = frame_driven ? 500 : defaults.stream_buffer_ms;
+    if (!stream_buffer_env.empty()) {
+        int ms = 0;
+        if (parse_strict_int(stream_buffer_env, 500, 10000, ms))
+            out.stream_buffer_ms = ms;
+        else if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_STREAM_BUFFER_MS=%s: expected 500..10000 ms; the default (%d) holds",
+                  stream_buffer_env.c_str(), out.stream_buffer_ms);
+    }
+    out.memory_buffer_ms = frame_driven ? 0 : defaults.memory_buffer_ms;
+    if (!memory_buffer_env.empty()) {
+        int ms = 0;
+        if (parse_strict_int(memory_buffer_env, 0, 10000, ms) && (ms == 0 || ms >= 250))
+            out.memory_buffer_ms = ms;
+        else if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_MEMORY_BUFFER_MS=%s: expected 0 or 250..10000 ms; the default (%d) holds",
+                  memory_buffer_env.c_str(), out.memory_buffer_ms);
+    }
+
+    constexpr double kMaxDecodeCacheMiB = 1024.0;
+    constexpr double kMaxDecodeSeconds = 3600.0;
+    double mib = defaults.decode_cache_mib;
+    if (!decode_cache_env.empty()) {
+        char* end = nullptr;
+        const double d = std::strtod(decode_cache_env.c_str(), &end);
+        if (end != decode_cache_env.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
+            mib = std::min(d, kMaxDecodeCacheMiB);
+        else if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (%.1f) holds",
+                  decode_cache_env.c_str(), defaults.decode_cache_mib);
+    }
+    double longest = defaults.decode_seconds;
+    if (!decode_seconds_env.empty()) {
+        char* end = nullptr;
+        const double d = std::strtod(decode_seconds_env.c_str(), &end);
+        if (end != decode_seconds_env.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
+            longest = std::min(d, kMaxDecodeSeconds);
+        else if (log_warnings)
+            RWARN("audio", "RADICAL_AUDIO_DECODE_SECONDS=%s: not a duration in seconds; the default (%.1f) holds",
+                  decode_seconds_env.c_str(), defaults.decode_seconds);
+    }
+    out.decode_cache_bytes = uint64_t(mib * 1024.0 * 1024.0);
+    out.decode_seconds = longest;
+    return out;
+}
+
 namespace {
 
 struct OutputConfig {
@@ -372,54 +434,31 @@ void start() {
     // stereo PCM, so 16 MiB primes about 1,000 such clips; a clip left unprimed is read from the card at its first
     // play, which starts late. Primes and upgrades also leave the C heap a reserve (ClipAudio::set_read_ahead's
     // notes), so a title with little heap to spare primes fewer.
+    //
+    // A compressed clip in memory decodes on its own worker, which never waits for the card: 1 s ahead on desktop
+    // (0.5 s on PS Vita, still 23+ mixer blocks at 21.3 ms/block while halving per-stream RAM and wasted pre-decode
+    // on short/stolen voices). RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms> sets it (250 at least).
+    //
+    // Short compressed clips are decoded once, when repeated within ClipAudio::kDecodeRepeatWindowSeconds, and kept
+    // as 16-bit samples (ClipAudio::decode_once): a sound effect a fight plays hundreds of times is decoded once, not
+    // once a play. Defaults: 8 MiB / 3.0 s on desktop; 20 MiB / 5.5 s on PS Vita (still guarded by the C-heap
+    // headroom probe so dense combat banks stay cached without thrashing). RADICAL_AUDIO_DECODE_CACHE=<MiB> sets
+    // the budget, 0 turns it off; RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
 #if defined(__vita__)
-    cfg.stream_buffer_ms = g.frame_driven ? 500 : 1500;
+    constexpr bool kIsVita = true;
 #else
-    cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
+    constexpr bool kIsVita = false;
 #endif
-    if (const std::string b = env("RADICAL_AUDIO_STREAM_BUFFER_MS"); !b.empty()) {
-        const int ms = std::atoi(b.c_str());
-        if (ms >= 500 && ms <= 10000) cfg.stream_buffer_ms = ms;
-    }
-    // A compressed clip in memory decodes on its own worker, which never waits for the card: 1 s ahead is plenty, and a
-    // voice stopped early has decoded less in vain (Rubinite's PlagueRoot on PC: 12% of what the workers decoded was
-    // never played with 3 s, 3.5% with 0.5 s). RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms> sets it (250 at least).
-    cfg.memory_buffer_ms = g.frame_driven ? 0 : 1000;
-    if (const std::string b = env("RADICAL_AUDIO_MEMORY_BUFFER_MS"); !b.empty()) cfg.memory_buffer_ms = std::atoi(b.c_str());
+    const ResolvedAudioPolicy policy = resolve_audio_policy(
+        kIsVita, g.frame_driven, env("RADICAL_AUDIO_DECODE_CACHE"), env("RADICAL_AUDIO_DECODE_SECONDS"),
+        env("RADICAL_AUDIO_MEMORY_BUFFER_MS"), env("RADICAL_AUDIO_STREAM_BUFFER_MS"), true);
+    cfg.stream_buffer_ms = policy.stream_buffer_ms;
+    cfg.memory_buffer_ms = policy.memory_buffer_ms;
     if (!g.frame_driven) {
         ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
         ClipAudio::set_c_heap_probe(&platform::c_heap_free_bytes);
     }
-    // Short compressed clips are decoded once, when repeated within ClipAudio::kDecodeRepeatWindowSeconds, and kept
-    // as 16-bit samples (ClipAudio::decode_once): a sound effect a fight plays hundreds of times is decoded once, not
-    // once a play. In Rubinite's PlagueRoot, a decoder per voice took nearly a whole core of the console with three
-    // worms. Clips up to 3 s, 8 MiB of samples over all clips by default (a 0.5 s stereo sound at 48 kHz holds 94 KiB):
-    // the sounds played most often are the short ones. RADICAL_AUDIO_DECODE_CACHE=<MiB> sets the budget, 0 turns it
-    // off; RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
-    {
-        constexpr double kMaxDecodeCacheMiB = 1024.0;
-        constexpr double kMaxDecodeSeconds = 3600.0;
-        double mib = 8.0;
-        if (const std::string v = env("RADICAL_AUDIO_DECODE_CACHE"); !v.empty()) {
-            char* end = nullptr;
-            const double d = std::strtod(v.c_str(), &end);
-            if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
-                mib = std::min(d, kMaxDecodeCacheMiB);
-            else
-                RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (8) holds", v.c_str());
-        }
-        double longest = 3.0;
-        if (const std::string v = env("RADICAL_AUDIO_DECODE_SECONDS"); !v.empty()) {
-            char* end = nullptr;
-            const double d = std::strtod(v.c_str(), &end);
-            if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
-                longest = std::min(d, kMaxDecodeSeconds);
-            else
-                RWARN("audio", "RADICAL_AUDIO_DECODE_SECONDS=%s: not a duration in seconds; the default (3) holds",
-                      v.c_str());
-        }
-        ClipAudio::set_decode_cache(uint64_t(mib * 1024.0 * 1024.0), longest);
-    }
+    ClipAudio::set_decode_cache(policy.decode_cache_bytes, policy.decode_seconds);
 
     auto make = [kind, wav_path, block = cfg.block]() -> std::unique_ptr<Output> {
         if (kind == "wav") return make_wav_output(wav_path);
