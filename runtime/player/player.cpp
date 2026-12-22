@@ -2969,6 +2969,7 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
                         pd->play_epoch++;
                         pd->post_playback_epoch++;
                     }
+                    if (pd->bindings_stale_on_stop) director_rebind_outputs(pd);
                 }
             }
         }
@@ -3000,7 +3001,7 @@ void reset_inactive_directors_in_subtree(GameObject* root) {
     if (!root_t) return;
     for (PlayableDirector* pd : *dirs) {
         if (!pd || pd->destroying || !pd->game_object) continue;
-        if (pd->play_state == 0 && !pd->graph_active && !pd->started_initial) continue;
+        if (pd->play_state == 0 && !pd->graph_active && !pd->started_initial && !pd->bindings_stale_on_stop) continue;
         Transform* dt = pd->game_object->transform();
         if (!dt) continue;
         if ((dt == root_t || dt->is_child_of(root_t)) && !active_in_hierarchy(pd->game_object)) {
@@ -3016,6 +3017,7 @@ void reset_inactive_directors_in_subtree(GameObject* root) {
                 pd->play_epoch++;
                 pd->post_playback_epoch++;
             }
+            if (pd->bindings_stale_on_stop) director_rebind_outputs(pd);
         }
     }
 }

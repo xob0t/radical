@@ -189,6 +189,10 @@ int32_t timeline_director(const Animator* a);
 // Release the tracks without reverting their last pose. The controller resumes writing its own
 // bindings on its next update. A destroyed director lets go at the next animation update.
 void release_timeline(Animator* a, int32_t director_id);
+// Prune slots from a shared TimelineRuntime whose clips no longer belong to any surviving track on
+// `director_id` targeting `a`, preserving surviving slots' original rest defaults while stopping
+// detached tracks' exclusive properties from continuing to be written.
+void prune_timeline_clips(Animator* a, int32_t director_id, const std::vector<int32_t>& surviving_clip_ids);
 
 // Calls `visit(instance_id, ctx)` for every non-zero saved object/asset instance_id retained inside an Animator's
 // runtime and active Timeline slots (def_obj, hold_obj, controller_id, timeline sample clip_id).

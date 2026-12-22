@@ -1577,15 +1577,19 @@ int main() {
 
         // 11b. Surgical SetGenericBinding / ClearGenericBinding / RebindPlayableGraphOutputs:
         //      unbinding/rebinding Track A preserves Track B's TimelineRuntime defaults across a gap and
-        //      preserves ActivationTrack.Revert initial_active, plus multi-track shared-Animator refcount.
+        //      preserves ActivationTrack.Revert initial_active, plus multi-track shared-Animator slot pruning.
         {
-            AnimationClip* clip_a = make_const_pos_clip("SurgA", "", 4.0f, 1.0f);
+            AnimationClip* clip_art = make_const_pos_clip("SurgArt2", "Art", 2.0f, 1.0f);
+            AnimationClip* clip_root = walk_clip();
             AnimationClip* clip_b1 = make_const_pos_clip("SurgB1", "", 5.0f, 0.2f);
             AnimationClip* clip_b2 = make_const_pos_clip("SurgB2", "", 8.0f, 0.6f);
 
             GameObject* owner = make_go("SurgOwner");
             GameObject* prop = make_go("SurgProp", false);
             Animator* anim_a = actor("SurgActorA");
+            GameObject* art_a = make_go("Art");
+            art_a->transform()->set_parent(anim_a->game_object->transform(), false);
+            art_a->transform()->set_local_position({0.0f, 0.0f, 0.0f});
             Animator* anim_b = actor("SurgActorB");
             anim_b->game_object->transform()->set_local_position({1.0f, 0.0f, 0.0f});
 
@@ -1597,7 +1601,7 @@ int main() {
             auto* pd = new PlayableDirector();
             owner->add_component(pd);
             pd->tracks_parsed = true;
-            pd->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd->duration = player::timeline_asset_duration(0, 0.0, 2.0);
             pd->wrap_mode = 0;  // Hold
             pd->update_mode = 3;
             pd->scene_bindings = {
@@ -1611,18 +1615,27 @@ int main() {
             act_tr.track_id = key_act->instance_id;
             act_tr.target_id = prop->instance_id;
             act_tr.post_playback_state = 2;  // Revert
-            act_tr.clips.push_back({0.0, 1.0});
+            act_tr.clips.push_back({0.0, 2.0});
             pd->activation_tracks.push_back(act_tr);
 
             PlayableDirector::AnimationTrackState tr_a;
             tr_a.track_id = key_a->instance_id;
             tr_a.animator_id = anim_a->instance_id;
-            tr_a.layers.push_back({PlayableDirector::AnimationClipState{0.0, 1.0, 0.0, 1.0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                                                                        nullptr, nullptr, clip_a->instance_id}});
+            PlayableDirector::AnimationClipState ca{};
+            ca.start = 0.0;
+            ca.end = 1.0;
+            ca.clip_id = clip_art->instance_id;
+            tr_a.layers.push_back({ca});
             pd->animation_tracks.push_back(tr_a);
 
-            PlayableDirector::AnimationTrackState tr_a2 = tr_a;
+            PlayableDirector::AnimationTrackState tr_a2;
             tr_a2.track_id = key_a2->instance_id;
+            tr_a2.animator_id = anim_a->instance_id;
+            PlayableDirector::AnimationClipState ca2{};
+            ca2.start = 0.0;
+            ca2.end = 2.0;
+            ca2.clip_id = clip_root->instance_id;
+            tr_a2.layers.push_back({ca2});
             pd->animation_tracks.push_back(tr_a2);
 
             PlayableDirector::AnimationTrackState tr_b;
@@ -1634,20 +1647,29 @@ int main() {
             cb1.clip_id = clip_b1->instance_id;
             PlayableDirector::AnimationClipState cb2{};
             cb2.start = 0.4;
-            cb2.end = 1.0;
+            cb2.end = 2.0;
             cb2.clip_id = clip_b2->instance_id;
             tr_b.layers.push_back({cb1, cb2});
             pd->animation_tracks.push_back(tr_b);
 
             player::director_play(pd);
             animate();
-            expect(prop->active_self() && near(x_of(anim_a), 4.0) && near(x_of(anim_b), 5.0),
-                   "surgical: Play activates prop (initial=false), drives Track A=4 and Track B=5");
+            expect(prop->active_self() && near(art_a->transform()->local_position.x, 2.0) && near(x_of(anim_a), 0.0) &&
+                       near(x_of(anim_b), 5.0),
+                   "surgical: Play activates prop (initial=false), drives Art=2, Root=0, and Track B=5");
 
-            // Unbind key_a only: key_a2 still holds anim_a, so anim_a is NOT released yet.
+            // Unbind key_a (Art) only: key_a2 (Root) still holds anim_a, so anim_a is NOT released,
+            // but Art's exclusive slot is pruned so script writes to Art are no longer overwritten!
             player::director_set_generic_binding(pd, key_a, nullptr);
             expect(!released(anim_a) && !released(anim_b) && pd->tracks_parsed,
                    "surgical: unbinding one of two tracks targeting anim_a keeps anim_a and anim_b attached");
+
+            art_a->transform()->set_local_position({9.0f, 0.0f, 0.0f});
+            player::director_advance(pd, 0.1);
+            animate();
+            expect(near(art_a->transform()->local_position.x, 9.0) && near(x_of(anim_a), 0.1) &&
+                       near(x_of(anim_b), 5.0),
+                   "surgical: detached shared-Animator track stops driving Art (stays 9) while Root keeps animating");
 
             // Unbind key_a2 as well: now anim_a IS released, while anim_b & ActivationTrack stay intact!
             player::director_set_generic_binding(pd, key_a2, nullptr);
@@ -1655,19 +1677,19 @@ int main() {
                        !pd->activation_tracks[0].initial_active,
                    "surgical: unbinding last track on anim_a releases anim_a only, preserving anim_b and ActivationTrack.Revert");
 
-            // Rebind key_a back to anim_a, then ClearGenericBinding(key_a) mid-play (leaves live output bound until Stop).
-            player::director_set_generic_binding(pd, key_a, anim_a);
-            player::director_advance(pd, 0.1);
+            // Rebind key_a2 back to anim_a, then ClearGenericBinding(key_a2) mid-play (leaves live output bound until Stop).
+            player::director_set_generic_binding(pd, key_a2, anim_a);
+            player::director_advance(pd, 0.05);  // t = 0.15
             animate();
-            expect(!released(anim_a) && near(x_of(anim_a), 4.0) && near(x_of(anim_b), 5.0),
-                   "surgical: rebinding key_a mid-playback reattaches anim_a without disturbing anim_b");
+            expect(!released(anim_a) && near(x_of(anim_a), 0.15) && near(x_of(anim_b), 5.0),
+                   "surgical: rebinding key_a2 mid-playback reattaches anim_a without disturbing anim_b");
 
-            player::director_clear_generic_binding(pd, key_a);
+            player::director_clear_generic_binding(pd, key_a2);
             expect(!released(anim_a) && pd->bindings_stale_on_stop,
                    "surgical: ClearGenericBinding while playing keeps live output attached until Stop/RebindOutputs");
 
             // Advance into Track B's gap (0.2, 0.4): anim_b must revert to original rest pose 1.0 (NOT 5.0)!
-            player::director_advance(pd, 0.2);  // t = 0.3
+            player::director_advance(pd, 0.15);  // t = 0.30
             animate();
             expect(near(x_of(anim_b), 1.0),
                    "surgical: Track B retains original pre-Play rest pose 1.0 in clip gap after Track A rebinds");
@@ -1675,8 +1697,293 @@ int main() {
             // Stop: prop must revert to initial_active = false, and deferred ClearGenericBinding takes effect.
             player::director_stop(pd);
             player::flush_director_post_playback();
-            expect(!prop->active_self() && pd->animation_tracks[0].animator_id == 0 && !pd->bindings_stale_on_stop,
+            expect(!prop->active_self() && pd->animation_tracks[1].animator_id == 0 && !pd->bindings_stale_on_stop,
                    "surgical: Stop reverts ActivationTrack to initial_active=false and syncs deferred ClearGenericBinding");
+        }
+
+        // 11c. Reentrant rebinding during pose application: Track A's m_IsActive=0 triggers a callback that
+        //      unbinds Track B mid-Evaluate(); Track B must NOT receive the stale pose or be stranded on Stop().
+        {
+            auto deact_data = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = anim::crc32(std::string("Trigger"));
+            b.attribute = anim::crc32(std::string("m_IsActive"));
+            b.type_id = 1;
+            b.curves = 1;
+            b.first_curve = 0;
+            deact_data->bindings.push_back(b);
+            add_curve(*deact_data, {{0.0f, 0.0f}, {1.0f, 0.0f}});
+            deact_data->start = 0.0f;
+            deact_data->stop = 1.0f;
+            auto* deact_clip = new AnimationClip();
+            deact_clip->name = "ReentrantDeact";
+            deact_clip->length = 1.0f;
+            deact_clip->data = std::move(deact_data);
+
+            GameObject* owner = make_go("ReentrantOwner");
+            Animator* anim_a = actor("ReentrantA");
+            GameObject* trigger = make_go("Trigger", true);
+            trigger->add_component(new Animator());
+            trigger->transform()->set_parent(anim_a->game_object->transform(), false);
+            Animator* anim_b = actor("ReentrantB");
+            anim_b->game_object->transform()->set_local_position({5.0f, 0.0f, 0.0f});
+
+            auto* key_a = new Object(ClassID::MonoBehaviour);
+            auto* key_b = new Object(ClassID::MonoBehaviour);
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 1.0);
+            pd->wrap_mode = 0;
+            pd->update_mode = 3;
+            pd->scene_bindings = {
+                {key_a->instance_id, anim_a->instance_id},
+                {key_b->instance_id, anim_b->instance_id},
+            };
+            PlayableDirector::AnimationTrackState tr_a;
+            tr_a.track_id = key_a->instance_id;
+            tr_a.animator_id = anim_a->instance_id;
+            PlayableDirector::AnimationClipState ca{};
+            ca.start = 0.0;
+            ca.end = 1.0;
+            ca.clip_id = deact_clip->instance_id;
+            tr_a.layers.push_back({ca});
+            pd->animation_tracks.push_back(tr_a);
+
+            PlayableDirector::AnimationTrackState tr_b;
+            tr_b.track_id = key_b->instance_id;
+            tr_b.animator_id = anim_b->instance_id;
+            PlayableDirector::AnimationClipState cb{};
+            cb.start = 0.0;
+            cb.end = 1.0;
+            cb.clip_id = walk->instance_id;
+            tr_b.layers.push_back({cb});
+            pd->animation_tracks.push_back(tr_b);
+
+            struct ReentrantCtx {
+                GameObject* target = nullptr;
+                PlayableDirector* pd = nullptr;
+                Object* key_b = nullptr;
+                bool fired = false;
+            };
+            static ReentrantCtx s_reentrant;
+            s_reentrant = {trigger, pd, key_b, false};
+            add_game_object_activity_hook([](GameObject* go) {
+                if (s_reentrant.target && go == s_reentrant.target && !go->active_self() && !s_reentrant.fired) {
+                    s_reentrant.fired = true;
+                    player::director_set_generic_binding(s_reentrant.pd, s_reentrant.key_b, nullptr);
+                }
+            });
+
+            player::director_play(pd);
+            player::director_set_time(pd, 0.5);
+            player::director_evaluate(pd);
+            s_reentrant.target = nullptr;
+            expect(s_reentrant.fired && pd->animation_tracks[1].animator_id == 0 && released(anim_b) &&
+                       near(x_of(anim_b), 5.0),
+                   "reentrant: unbinding Track B inside Track A callback skips stale pose and does not strand B");
+            player::director_stop(pd);
+            expect(released(anim_a) && released(anim_b),
+                   "reentrant: Stop leaves both A and B cleanly released");
+        }
+
+        // 11d. Deferred ClearGenericBinding must be flushed when the director's GameObject is deactivated,
+        //      so ClearGenericBinding -> SetActive(false) -> SetActive(true) -> Play() does not drive the cleared track.
+        {
+            GameObject* owner = make_go("DeactClearOwner");
+            Animator* a = actor("DeactClearActor");
+            auto* key = new Object(ClassID::MonoBehaviour);
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 2.0);
+            pd->wrap_mode = 0;
+            pd->update_mode = 3;
+            pd->scene_bindings = {{key->instance_id, a->instance_id}};
+            PlayableDirector::AnimationTrackState tr;
+            tr.track_id = key->instance_id;
+            tr.animator_id = a->instance_id;
+            PlayableDirector::AnimationClipState c{};
+            c.start = 0.0;
+            c.end = 2.0;
+            c.clip_id = walk->instance_id;
+            tr.layers.push_back({c});
+            pd->animation_tracks.push_back(tr);
+
+            player::director_play(pd);
+            player::director_advance(pd, 0.5);
+            animate();
+            expect(near(x_of(a), 0.5), "deact-clear: initial Play drives actor to 0.5");
+
+            player::director_clear_generic_binding(pd, key);
+            expect(pd->bindings_stale_on_stop && !released(a),
+                   "deact-clear: ClearGenericBinding defers while graph_active");
+
+            player::set_active(owner, false);
+            expect(!pd->graph_active && !pd->bindings_stale_on_stop && pd->animation_tracks[0].animator_id == 0 &&
+                       released(a),
+                   "deact-clear: deactivating director flushes deferred ClearGenericBinding and releases actor");
+
+            a->game_object->transform()->set_local_position({7.0f, 0.0f, 0.0f});
+            player::set_active(owner, true);
+            player::director_play(pd);
+            player::director_advance(pd, 0.5);
+            animate();
+            expect(released(a) && near(x_of(a), 7.0),
+                   "deact-clear: reactivating and calling Play() does not drive the cleared Animator");
+            player::director_stop(pd);
+        }
+
+        // 11e. release_timeline called reentrantly while controller evaluate() is running (e.g. an AnimationEvent
+        //      calling Play -> Evaluate -> Stop) must still refresh defaults (keep=false) / preserve defaults
+        //      (keep=true) and invalidate write caches once evaluation exits.
+        for (int keep = 0; keep < 2; keep++) {
+            AnimationClip* idle_art10 = make_const_pos_clip("EvalRelIdleArt10", "Art", 10.0f);
+            AnimationClip* tl_art2 = make_const_pos_clip("EvalRelTlArt2", "Art", 2.0f);
+
+            auto ev_data = std::make_shared<anim::ClipData>();
+            ev_data->start = 0.0f;
+            ev_data->stop = 1.0f;
+            anim::Event ev;
+            ev.time = 0.05f;
+            ev.function = "TriggerTimeline";
+            ev_data->events.push_back(ev);
+            auto* ev_clip = new AnimationClip();
+            ev_clip->name = "EvalRelEvent";
+            ev_clip->length = 1.0f;
+            ev_clip->data = std::move(ev_data);
+
+            anim::State s0;
+            s0.name_hash = anim::crc32(std::string("EventState"));
+            s0.full_path_hash = anim::crc32(std::string("Base Layer.EventState"));
+            s0.write_defaults = true;
+            s0.blend_tree_index = {0};
+            anim::BlendTree t0;
+            anim::BlendNode l0;
+            l0.clip_index = 0;
+            t0.nodes.push_back(l0);
+            s0.blend_trees.push_back(t0);
+
+            anim::State s1;
+            s1.name_hash = anim::crc32(std::string("Idle"));
+            s1.full_path_hash = anim::crc32(std::string("Base Layer.Idle"));
+            s1.write_defaults = true;
+            s1.blend_tree_index = {0};
+            anim::BlendTree t1;
+            anim::BlendNode l1;
+            l1.clip_index = 1;
+            t1.nodes.push_back(l1);
+            s1.blend_trees.push_back(t1);
+
+            anim::StateMachine sm;
+            sm.states = {s0, s1};
+            auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+            ctrl->clips = {ev_clip, idle_art10};
+            auto cd = std::make_shared<anim::ControllerData>();
+            cd->state_machines = {sm};
+            cd->layers = {anim::Layer{}};
+            ctrl->data = std::move(cd);
+
+            GameObject* go = make_go(keep ? "EvalRelKeep" : "EvalRelEnabled");
+            GameObject* art = make_go("Art");
+            art->transform()->set_parent(go->transform(), false);
+            art->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* a = new Animator();
+            a->controller = ctrl;
+            a->keep_state_on_disable = (keep != 0);
+            go->add_component(a);
+            a->ensure_initialized();
+
+            PlayableDirector* pd = director(1.0, make_go("EvalRelDir"), nullptr, 0, 0, 0, a, tl_art2);
+
+            struct EvalRelCtx {
+                GameObject* go = nullptr;
+                PlayableDirector* pd = nullptr;
+                bool fired = false;
+            };
+            static EvalRelCtx s_eval_rel;
+            s_eval_rel = {go, pd, false};
+            anim::set_event_observer_for_test([](GameObject* target, const anim::Event&) {
+                if (target == s_eval_rel.go && !s_eval_rel.fired) {
+                    s_eval_rel.fired = true;
+                    player::director_play(s_eval_rel.pd);
+                    player::director_evaluate(s_eval_rel.pd);
+                    player::director_stop(s_eval_rel.pd);
+                }
+            });
+
+            // First tick binds Art default=0 (t=0.02); second and third ticks cross t=0.05 event during evaluate().
+            anim::update(0.02f, 0.02f, 1.0f);
+            anim::update(0.02f, 0.02f, 1.0f);
+            anim::update(0.02f, 0.02f, 1.0f);
+            anim::set_event_observer_for_test(nullptr);
+            const bool fired_and_posed = s_eval_rel.fired && near(art->transform()->local_position.x, 2.0f);
+
+            // Next controller update: keep=false must retain Art=2; keep=true must write original default Art=0.
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(fired_and_posed && near(art->transform()->local_position.x, keep ? 0.0f : 2.0f),
+                   keep ? "eval-release (keep=true): release during evaluate() clears write cache and restores Art=0"
+                        : "eval-release (keep=false): release during evaluate() refreshes defaults and retains Art=2");
+
+            player::set_active(go, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+        }
+
+        // 11f. Changing controller presence on the same Animator + RebindPlayableGraphOutputs() must recompute
+        //      Auto track root offsets (has_controller false -> true -> false).
+        {
+            GameObject* owner = make_go("SameAnimCtrlOwner");
+            Animator* a = actor("SameAnimCtrlActor");
+            a->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* key = new Object(ClassID::MonoBehaviour);
+            auto* pd = new PlayableDirector();
+            owner->add_component(pd);
+            pd->tracks_parsed = true;
+            pd->duration = player::timeline_asset_duration(0, 0.0, 2.0);
+            pd->wrap_mode = 0;
+            pd->update_mode = 3;
+            pd->scene_bindings = {{key->instance_id, a->instance_id}};
+
+            PlayableDirector::AnimationTrackState tr;
+            tr.track_id = key->instance_id;
+            tr.animator_id = a->instance_id;
+            tr.parsed_has_controller = false;
+            tr.has_offset_source = true;
+            tr.track_offset = 2;  // Auto
+            tr.track_offset_pos = {10.0f, 0.0f, 0.0f};
+            PlayableDirector::AnimationClipState c{};
+            c.start = 0.0;
+            c.end = 2.0;
+            c.clip_id = walk->instance_id;
+            anim::TrackOffsetSource src;
+            src.track_offset = 2;
+            src.has_controller = false;
+            src.position = {10.0f, 0.0f, 0.0f};
+            c.root_offset = anim::timeline_root_offset(src, {0, 0, 0}, {0, 0, 0}, c.offset_pos, c.offset_rot);
+            tr.layers.push_back({c});
+            pd->animation_tracks.push_back(tr);
+
+            player::director_play(pd);
+            player::director_advance(pd, 1.0);
+            animate();
+            expect(near(x_of(a), 11.0), "same-anim-ctrl: without controller, Auto applies +10 track offset (11.0)");
+
+            // Assign controller on the SAME Animator and call RebindPlayableGraphOutputs().
+            a->controller = idle_controller();
+            player::director_rebind_outputs(pd);
+            player::director_advance(pd, 0.5);  // t = 1.5
+            animate();
+            expect(near(x_of(a), 1.5),
+                   "same-anim-ctrl: adding controller + RebindPlayableGraphOutputs disables Auto offset (1.5)");
+
+            // Remove controller on the SAME Animator and call RebindPlayableGraphOutputs().
+            a->controller = nullptr;
+            player::director_rebind_outputs(pd);
+            player::director_advance(pd, 0.5);  // t = 2.0
+            animate();
+            expect(near(x_of(a), 12.0),
+                   "same-anim-ctrl: removing controller + RebindPlayableGraphOutputs restores Auto offset (12.0)");
+            player::director_stop(pd);
         }
     }
 

@@ -34,6 +34,10 @@ public:
     bool started_initial = false;
     bool tracks_parsed = false;
     bool bindings_stale_on_stop = false;
+    // Monotonic binding-mutation generation: bumped whenever surgical track rebinding modifies
+    // animation_tracks (target change or root-offset refresh) so reentrant pose application in
+    // evaluate_animation_tracks() never applies stale poses for tracks unbound mid-evaluation.
+    uint64_t binding_epoch = 0;
     // The directors' pass (player.cpp's update_directors) it holds its start time on after Play(): Unity's director
     // doesn't advance on its first update after Play, so time is 0 at LateUpdate on the frame it is played from
     // Awake/playOnAwake, Start or Update, and on the next frame when it is played from another director's stopped
@@ -108,6 +112,10 @@ public:
         bool root_offset = false, remove_start = false;
         Vector3 offset_pos{0, 0, 0};
         Quaternion offset_rot{0, 0, 0, 1};
+        // Authored clip/infinite-clip offset inputs retained so changing controller presence on the target
+        // Animator can recompute Auto root offsets in place without re-parsing the TimelineAsset.
+        Vector3 clip_offset_pos{0, 0, 0};
+        Vector3 clip_offset_euler{0, 0, 0};
         // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
         bool infinite = false;
         double reach() const { return start - pre_time; }  // the earliest time it contributes
@@ -116,6 +124,10 @@ public:
         int32_t track_id = 0;
         int32_t animator_id = 0;
         bool parsed_has_controller = false;
+        bool has_offset_source = false;
+        int32_t track_offset = 0;  // AnimationTrack.m_TrackOffset: 0 ApplyTransformOffsets, 1 ApplySceneOffsets, 2 Auto
+        Vector3 track_offset_pos{0, 0, 0};
+        Vector3 track_offset_euler{0, 0, 0};
         // [0] the track, then its override tracks in order; each layer's clips by reach().
         std::vector<std::vector<AnimationClipState>> layers;
     };

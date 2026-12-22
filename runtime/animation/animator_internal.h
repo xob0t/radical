@@ -410,6 +410,7 @@ struct AnimatorRuntime {
     bool paths_full = false;
     bool slot_keys_built = false;
     bool evaluating = false;  // evaluate() is running: scripts it calls can't start another on the same runtime
+    bool pending_timeline_release = false;  // release_timeline() ran during evaluate(): run resume_binding on exit
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
@@ -567,6 +568,8 @@ struct TimelineRuntime {
     int32_t director_id = 0;
     std::vector<std::vector<TimelineSample>> layers;
     bool pending = false;
+    bool pending_prune = false;
+    std::vector<int32_t> pending_prune_clips;
 };
 
 // ---- shared by the Animator's translation units ----------------------------------------------------------------
@@ -585,6 +588,7 @@ void prebind_runnable_animators(int which = -1);
 void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 bool slot_matches_timeline_write(const Slot& cs, const Slot& ts);
+void refresh_binding_defaults(AnimatorRuntime& rt);
 void resume_binding(AnimatorRuntime& rt);
 
 // animator_binding.cpp
@@ -755,6 +759,10 @@ struct EvaluatingScope {
         auto& pool = eval_scratch_pool();
         if (pool.size() < kMaxPooledEvalScratch) pool.push_back(std::move(scratch));
         rt->evaluating = false;
+        if (rt->pending_timeline_release) {
+            rt->pending_timeline_release = false;
+            resume_binding(*rt);
+        }
     }
 };
 
