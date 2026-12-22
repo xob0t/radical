@@ -106,7 +106,7 @@ public:
         bool root_offset = false, remove_start = false;
         Vector3 offset_pos{0, 0, 0};
         Quaternion offset_rot{0, 0, 0, 1};
-        // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
+        // A track's recorded infinite clip: plays at timeline time for the whole timeline (start = 0).
         bool infinite = false;
         double reach() const { return start - pre_time; }  // the earliest time it contributes
     };

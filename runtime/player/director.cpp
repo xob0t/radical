@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "animation/animation.h"
+#include "animation/data.h"
 #include "animation/objects.h"
 #include "animation/timeline.h"
 #include "bindings/managed_list.h"
@@ -72,6 +73,30 @@ Object* track_binding(const PlayableDirector* pd, Il2CppObject* track_obj) {
 int32_t native_id(Il2CppObject* obj) {
     Object* o = obj ? object_from_ptr(managed::cached_ptr(obj)) : nullptr;
     return o ? o->instance_id : 0;
+}
+
+// Deterministic IEEE round-to-nearest-even matching C# Mathf.Round(float) -> (float)Math.Round((double)f),
+// independent of the host FPU rounding mode.
+float round_to_nearest_even(float x) {
+    if (!std::isfinite(x) || std::fabs(x) >= 8388608.0f) return x;
+    const double d = double(x);
+    const double lo = std::floor(d);
+    const double frac = d - lo;
+    double r = lo;
+    if (frac > 0.5) r = lo + 1.0;
+    else if (frac == 0.5 && std::fmod(lo, 2.0) != 0.0) r = lo + 1.0;
+    return std::copysign(float(r), x);
+}
+
+bool animation_clip_empty(const AnimationClip* clip) {
+    return !clip || !clip->data || (clip->data->bindings.empty() && clip->data->events.empty());
+}
+
+double track_curves_length(Il2CppObject* track_obj) {
+    Il2CppObject* curves = nullptr;
+    read_field_val(track_obj, "m_Curves", &curves);
+    auto* clip = fast_object_cast<AnimationClip>(object_from_ptr(managed::cached_ptr(curves)));
+    return timeline_animation_clip_length(clip);
 }
 
 // An AnimationTrack's clips (AnimationPlayableAssets) or, with none, its recorded infinite clip: one layer.
@@ -151,29 +176,39 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
         c.clip_id = native_id(anim_clip);
         if (c.clip_id && dur > 0.0) out.push_back(c);
     }
-    if (out.empty()) {
+    if (clip_count == 0) {
+        // !inClipMode: AnimationTrack.GetSequenceTime() uses TimeUtility.GetAnimationClipLength(m_InfiniteClip)
+        // with start = 0 (m_InfiniteClipTimeOffset is editor-only and ignored by Unity's runtime).
         Il2CppObject* infinite = nullptr;
         read_field_val(track_obj, "m_InfiniteClip", &infinite);
         auto* clip = fast_object_cast<AnimationClip>(object_from_ptr(managed::cached_ptr(infinite)));
-        if (clip && clip->length > 0.0f) {
-            // Unity's InfiniteRuntimeClip: the recorded clip plays at timeline time (less the offset) over the
-            // whole timeline, held at its ends by the clip's own sampling.
-            PlayableDirector::AnimationClipState c;
-            read_field_val(track_obj, "m_InfiniteClipTimeOffset", &c.start);
-            c.end = c.start + double(clip->length);
-            c.infinite = true;
-            c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
-            c.clip_id = clip->instance_id;
-            c.loop = 2;
-            {  // this track's recorded clip offsets, without removing its start (AnimationTrack's infinite playable)
-                Vector3 pos{0, 0, 0}, euler{0, 0, 0};
-                read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
-                read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
-                compose(c, pos, euler);
+        if (clip && !animation_clip_empty(clip)) {
+            const double len = timeline_animation_clip_length(clip);
+            if (len > max_end) max_end = len;
+            // Unity's InfiniteRuntimeClip: the recorded clip plays at timeline time over the whole timeline,
+            // held at its ends by the clip's own sampling.
+            if (clip->length > 0.0f) {
+                PlayableDirector::AnimationClipState c;
+                c.start = 0.0;
+                c.end = len;
+                c.infinite = true;
+                c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
+                c.clip_id = clip->instance_id;
+                c.loop = 2;
+                {  // this track's recorded clip offsets, without removing its start (AnimationTrack's infinite playable)
+                    Vector3 pos{0, 0, 0}, euler{0, 0, 0};
+                    read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
+                    read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
+                    compose(c, pos, euler);
+                }
+                out.push_back(c);
             }
-            if (c.end > max_end) max_end = c.end;
-            out.push_back(c);
         }
+    } else {
+        // inClipMode: AnimationTrack.GetSequenceTime() delegates to TrackAsset.GetSequenceTime(), which also
+        // includes TrackAsset.m_Curves (via TimeUtility.GetAnimationClipLength).
+        const double curves_end = track_curves_length(track_obj);
+        if (curves_end > max_end) max_end = curves_end;
     }
     // Unity's TrackAsset.CalculateExtrapolationTimes(): recompute pre/post extrapolation times from clip gaps
     // when building the track playable (script-created TimelineAssets serialize 0 for both).
@@ -314,6 +349,11 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
         int32_t post = 2;
         read_field_val(track_obj, "m_PostPlaybackState", &post);
         act_state.post_playback_state = post;
+    }
+
+    if (!muted) {
+        const double curves_end = track_curves_length(track_obj);
+        if (curves_end > max_end) max_end = curves_end;
     }
 
     for (size_t ci = 0; ci < clip_count; ci++) {
@@ -550,6 +590,16 @@ void update_directors(const std::string& where) {
             director_stop(pd);
         }
     }
+}
+
+double timeline_animation_clip_length(const AnimationClip* clip) {
+    if (animation_clip_empty(clip)) return 0.0;
+    double length = double(clip->length);
+    if (clip->sample_rate > 0.0f) {
+        const double frames = double(round_to_nearest_even(clip->length * clip->sample_rate));
+        length = frames / double(clip->sample_rate);
+    }
+    return length;
 }
 
 double timeline_asset_duration(int32_t duration_mode, double fixed_duration, double clips_end) {
