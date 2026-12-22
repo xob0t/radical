@@ -229,8 +229,10 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
     return out;
 }
 
-// An AnimationTrack bound to an Animator (or a GameObject with one): its layer, then its override tracks'.
-void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
+// An AnimationTrack bound to an Animator (or a GameObject with one): its layer (unless muted), then its unmuted
+// override tracks' (in Unity Timeline, mutedInHierarchy only propagates from GroupTracks, so unmuted override
+// tracks still compile and contribute duration under a muted parent AnimationTrack, inheriting its binding/offsets).
+void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end, bool parent_muted) {
     PlayableDirector::AnimationTrackState st;
     Object* bound = track_binding(pd, track_obj);
     Animator* animator = fast_object_cast<Animator>(bound);
@@ -241,7 +243,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
                 break;
             }
     const anim::TrackOffsetSource offsets = read_offset_source(track_obj, animator);
-    st.layers.push_back(parse_animation_layer(track_obj, max_end, offsets));
+    if (!parent_muted) st.layers.push_back(parse_animation_layer(track_obj, max_end, offsets));
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
     size_t child_count = 0;
@@ -254,7 +256,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
         if (muted || !track_is(child, "AnimationTrack")) continue;
         st.layers.push_back(parse_animation_layer(child, max_end, offsets));  // the parent's mode and transform
     }
-    if (animator && !animator->destroying) {
+    if (animator && !animator->destroying && !st.layers.empty()) {
         st.animator_id = animator->instance_id;
         pd->animation_tracks.push_back(std::move(st));
     }
@@ -331,7 +333,7 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
     Il2CppClass* tk = il2cpp::il2cpp_object_get_class(track_obj);
     const char* tname = il2cpp::il2cpp_class_get_name(tk);
     if (tname && std::strcmp(tname, "AnimationTrack") == 0) {
-        if (!muted) parse_animation_track(pd, track_obj, max_end);
+        parse_animation_track(pd, track_obj, max_end, muted != 0);
         return;
     }
     bool is_activation = tname && std::strcmp(tname, "ActivationTrack") == 0;

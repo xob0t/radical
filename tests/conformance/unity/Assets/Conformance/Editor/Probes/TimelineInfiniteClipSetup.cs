@@ -189,6 +189,32 @@ namespace RadicalConformance
             p.mutedGroupDirector = MakeDirector(p.mutedGroupRoot, tMutedGroup, true);
             p.mutedGroupDirector.SetGenericBinding(trKeepAct, p.mutedGroupTarget);
             p.mutedGroupDirector.SetGenericBinding(trChildAnim, mutedGroupActor);
+
+            // 6. muted-parent-override: muted parent AnimationTrack (2.0s m_InfiniteClip) with an unmuted
+            // override child AnimationTrack (1.0s m_InfiniteClip, Body.x 0 -> 2).
+            p.mutedParentRoot = Child(p.transform, "MutedParentOverride");
+            p.mutedParentRoot.SetActive(false);
+            Animator mutedParentActor = Actor(p.mutedParentRoot.transform, "Actor", null, out p.mutedParentBody);
+            p.mutedParentBody.localPosition = new Vector3(-1f, 0f, 0f);
+
+            AnimationClip clipParent2s = MakeClip("InfClipMutedParent2s", 60f, 2f, 10f, 20f);
+            AnimationClip clipOverride1s = MakeClip("InfClipOverride1s", 60f, 1f, 0f, 2f);
+            var tMutedParent = ScriptableObject.CreateInstance<TimelineAsset>();
+            tMutedParent.name = "InfMutedParentOverride";
+            tMutedParent.durationMode = TimelineAsset.DurationMode.BasedOnClips;
+            Save(tMutedParent, "InfMutedParentOverride.playable");
+
+            AnimationTrack trMutedParent = tMutedParent.CreateTrack<AnimationTrack>(null, "ParentAnim");
+            trMutedParent.muted = true;
+            SetInfiniteClip(trMutedParent, clipParent2s, 0.0);
+            AnimationTrack trOverride = tMutedParent.CreateTrack<AnimationTrack>(trMutedParent, "OverrideAnim");
+            SetInfiniteClip(trOverride, clipOverride1s, 0.0);
+            EditorUtility.SetDirty(trOverride);
+            EditorUtility.SetDirty(trMutedParent);
+            EditorUtility.SetDirty(tMutedParent);
+
+            p.mutedParentDirector = MakeDirector(p.mutedParentRoot, tMutedParent, true);
+            p.mutedParentDirector.SetGenericBinding(trMutedParent, mutedParentActor);
         }
     }
 }

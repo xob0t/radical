@@ -39,12 +39,18 @@ namespace RadicalConformance
         public GameObject mutedGroupTarget;
         public Transform mutedGroupBody;
 
+        // Case "muted-parent-override": muted parent AnimationTrack (2.0s m_InfiniteClip) with an unmuted
+        // override child AnimationTrack (1.0s m_InfiniteClip).
+        public GameObject mutedParentRoot;
+        public PlayableDirector mutedParentDirector;
+        public Transform mutedParentBody;
+
         public override int Frames { get { return 65; } }
 
         int MaxFrame()
         {
             if (Conf.Case == "float-round-up") return 55;
-            if (Conf.Case == "muted-group") return 60;
+            if (Conf.Case == "muted-group" || Conf.Case == "muted-parent-override") return 60;
             if (Conf.Case == "time-offset") return 46;
             return 35;
         }
@@ -90,6 +96,11 @@ namespace RadicalConformance
                 Hook(mutedGroupDirector, "mutedGroup");
                 mutedGroupRoot.SetActive(true);
             }
+            else if (Conf.Case == "muted-parent-override")
+            {
+                Hook(mutedParentDirector, "mutedParent");
+                mutedParentRoot.SetActive(true);
+            }
         }
 
         protected override void Step()
@@ -120,6 +131,10 @@ namespace RadicalConformance
                 else if (Conf.Case == "muted-group")
                 {
                     Conf.Add("mutedGroupDur", Conf.D(mutedGroupDirector.duration));
+                }
+                else if (Conf.Case == "muted-parent-override")
+                {
+                    Conf.Add("mutedParentDur", Conf.D(mutedParentDirector.duration));
                 }
                 Conf.End();
             }
@@ -162,6 +177,12 @@ namespace RadicalConformance
                 Conf.Add("st", mutedGroupDirector.state == PlayState.Playing ? "play" : "pause");
                 Conf.Add("act", mutedGroupTarget.activeSelf ? 1 : 0);
                 Conf.Add("x", Conf.F(mutedGroupBody.localPosition.x));
+            }
+            else if (Conf.Case == "muted-parent-override")
+            {
+                Conf.Add("t", Conf.D(mutedParentDirector.time));
+                Conf.Add("st", mutedParentDirector.state == PlayState.Playing ? "play" : "pause");
+                Conf.Add("x", Conf.F(mutedParentBody.localPosition.x));
             }
             Conf.End();
         }
