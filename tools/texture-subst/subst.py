@@ -7,6 +7,8 @@ Radical reads it.
     python -I -B tools/texture-subst/subst.py <manifest> verify
     python -I -B tools/texture-subst/subst.py <manifest> sha256
     python -I -B tools/texture-subst/subst.py inventory <Game_Data> [--json out.json]
+    python -I -B tools/texture-subst/subst.py repack <src_manifest> <dst_dir> [--preswizzle-dxt] [--no-lz4] [--write-required <data_dir>]
+    python -I -B tools/texture-subst/subst.py merge <dst_dir> <manifest>... [--build <name>] [--write-required <data_dir>]
 
 Library (a port's builder imports it, as T2D's imports tools/texture-pack/manifest.py):
 - encode(rgba, fmt): the stored bytes of one level, rgba an (h, w, 4) uint8 array, rows bottom first (Unity's order,
@@ -45,6 +47,8 @@ FORMAT_NAMES = {
     RGBA8: 'RGBA8', A8: 'A8', R8: 'R8', P4_ABGR: 'P4_ABGR', P8_ABGR: 'P8_ABGR',
 }
 CODEC_NONE, CODEC_LZ4 = 0, 1
+LAYOUT_LINEAR, LAYOUT_GXM_SWIZZLED = 0, 1
+LAYOUT_NAMES = {LAYOUT_LINEAR: 'linear', LAYOUT_GXM_SWIZZLED: 'gxm_swizzled'}
 INLINE, STREAM = 0, 1
 # A texture's flags (texture_subst_manifest.h): the asset is readable and its port approved substituting it.
 APPROVED_READABLE = 1
@@ -90,6 +94,167 @@ def max_mips(w, h):
 
 BLOCK = (DXT1, DXT1A, DXT5)
 PALETTED = (P4_ABGR, P8_ABGR)
+
+
+def layout_supported(layout, fmt):
+    if layout == LAYOUT_LINEAR:
+        return fmt in FORMAT_NAMES
+    if layout == LAYOUT_GXM_SWIZZLED:
+        return fmt in BLOCK
+    return False
+
+
+def target_layout(fmt, preswizzle_dxt=False):
+    """Target stored layout for `fmt` under opt-in `preswizzle_dxt`."""
+    return LAYOUT_GXM_SWIZZLED if preswizzle_dxt and fmt in BLOCK else LAYOUT_LINEAR
+
+
+def gxm_chain_levels(w, h, mips):
+    """Levels a swizzled w x h GXM texture holds of `mips` (runtime/gfx/gxm/gxm_mips.h chain_levels)."""
+    shorter = max(1, min(w, h))
+    return max(1, min(mips, shorter.bit_length()))
+
+
+def _swizzle_elements(data, bw, bh, elem_bytes):
+    """GXM Morton swizzle of a power-of-two (bw x bh) grid of `elem_bytes`-byte elements (Y in even bits, X in odd
+    bits, over min(bw, bh) squares laid out along the longer axis). Matches runtime/gfx/gxm/gxm_swizzle.h byte for
+    byte and uses explicit dtypes so wasm32 (Pyodide) and 64-bit Python agree."""
+    need = bw * bh * elem_bytes
+    if len(data) != need:
+        raise SubstError(f'swizzle expected {need} bytes for {bw}x{bh}x{elem_bytes}, got {len(data)}')
+    if not (is_pow2(bw) and is_pow2(bh)):
+        raise SubstError(f'swizzle element grid {bw}x{bh} must be powers of two')
+    side = min(bw, bh)
+    if side == 1:
+        return bytes(data)
+    np = _np()
+    k = side.bit_length() - 1
+    nsq = max(bw, bh) // side
+    arr = np.frombuffer(data, dtype=np.uint8).reshape(bh, bw, elem_bytes)
+    if bw > bh:
+        arr = arr.reshape(side, nsq, side, elem_bytes).transpose(1, 0, 2, 3)
+    else:
+        arr = arr.reshape(nsq, side, side, elem_bytes)
+    arr = arr.reshape((nsq,) + (2,) * k + (2,) * k + (elem_bytes,))
+    # Morton bits from MSB to LSB: x_{k-1}, y_{k-1}, ..., x_0, y_0 (y in even bits, x in odd bits).
+    perm = [0]
+    for j in range(k):
+        perm.append(1 + k + j)  # x bit
+        perm.append(1 + j)      # y bit
+    perm.append(1 + 2 * k)
+    return np.ascontiguousarray(arr.transpose(perm)).tobytes()
+
+
+def _unswizzle_elements(data, bw, bh, elem_bytes):
+    """Exact inverse of _swizzle_elements: restores linear row order from GXM Morton layout."""
+    need = bw * bh * elem_bytes
+    if len(data) != need:
+        raise SubstError(f'unswizzle expected {need} bytes for {bw}x{bh}x{elem_bytes}, got {len(data)}')
+    if not (is_pow2(bw) and is_pow2(bh)):
+        raise SubstError(f'unswizzle element grid {bw}x{bh} must be powers of two')
+    side = min(bw, bh)
+    if side == 1:
+        return bytes(data)
+    np = _np()
+    k = side.bit_length() - 1
+    nsq = max(bw, bh) // side
+    arr = np.frombuffer(data, dtype=np.uint8).reshape((nsq,) + (2,) * (2 * k) + (elem_bytes,))
+    perm = [0] + [1 + 2 * j + 1 for j in range(k)] + [1 + 2 * j for j in range(k)] + [1 + 2 * k]
+    arr = arr.transpose(perm).reshape(nsq, side, side, elem_bytes)
+    if bw > bh:
+        arr = arr.transpose(1, 0, 2, 3).reshape(bh, bw, elem_bytes)
+    else:
+        arr = arr.reshape(bh, bw, elem_bytes)
+    return np.ascontiguousarray(arr).tobytes()
+
+
+def _transform_dxt_chain(fmt, w, h, mips, data, elem_fn, what):
+    if fmt not in BLOCK:
+        raise SubstError(f'{what}: GXM swizzled layout is only supported for DXT formats')
+    check_stored(fmt, w, h, mips, what)
+    need = chain_bytes(fmt, w, h, mips)
+    if len(data) != need:
+        raise SubstError(f'{what}: {len(data)} bytes, not {FORMAT_NAMES[fmt]} {w}x{h} ({mips} mips) {need} bytes')
+    elem_bytes = 8 if fmt in (DXT1, DXT1A) else 16
+    gxm_levels = gxm_chain_levels(w, h, mips)
+    out = []
+    pos = 0
+    for m in range(gxm_levels):
+        lw, lh = max(1, w >> m), max(1, h >> m)
+        bw, bh = (lw + 3) // 4, (lh + 3) // 4
+        n = bw * bh * elem_bytes
+        out.append(elem_fn(data[pos:pos + n], bw, bh, elem_bytes))
+        pos += n
+    if pos < len(data):
+        out.append(bytes(data[pos:]))  # trailing PC levels beyond GXM's shorter-side mip limit
+    return b''.join(out)
+
+
+def swizzle_dxt_chain(fmt, w, h, mips, data):
+    """Converts a linear DXT1/DXT1A/DXT5 mip chain into GXM Morton-swizzled block order per mip for levels within
+    GXM's shorter-side limit (gxm_chain_levels), preserving any trailing PC levels verbatim."""
+    return _transform_dxt_chain(fmt, w, h, mips, data, _swizzle_elements, 'swizzle_dxt_chain')
+
+
+def unswizzle_dxt_chain(fmt, w, h, mips, data):
+    """Restores linear DXT1/DXT1A/DXT5 block row order from a pre-swizzled chain (inverse of swizzle_dxt_chain)."""
+    return _transform_dxt_chain(fmt, w, h, mips, data, _unswizzle_elements, 'unswizzle_dxt_chain')
+
+
+def payload_from_linear(fmt, w, h, mips, linear: bytes, layout=LAYOUT_LINEAR):
+    """Converts linear row-order texels into `layout` (validating format/layout compatibility and byte length)."""
+    if layout not in LAYOUT_NAMES:
+        raise SubstError(f'unknown layout {layout}')
+    if not layout_supported(layout, fmt):
+        raise SubstError('GXM swizzled layout is only supported for DXT formats')
+    check_stored(fmt, w, h, mips, 'payload_from_linear')
+    need = chain_bytes(fmt, w, h, mips)
+    if len(linear) != need:
+        raise SubstError(f'payload_from_linear: {len(linear)} bytes, not {FORMAT_NAMES[fmt]} {w}x{h} ({mips} mips) {need} bytes')
+    if layout == LAYOUT_GXM_SWIZZLED:
+        return swizzle_dxt_chain(fmt, w, h, mips, linear)
+    return bytes(linear)
+
+
+def payload_to_linear(record: 'Record', payload: bytes):
+    """Converts a record's decompressed texel bytes back to linear row order regardless of `record.layout`."""
+    if record.layout not in LAYOUT_NAMES or not layout_supported(record.layout, record.fmt):
+        raise SubstError(f'{record.asset.name}: unsupported layout {record.layout} for {FORMAT_NAMES.get(record.fmt, record.fmt)}')
+    need = chain_bytes(record.fmt, record.width, record.height, record.mips)
+    if len(payload) != need:
+        raise SubstError(f'{record.asset.name}: payload is {len(payload)} bytes, not {need}')
+    if record.layout == LAYOUT_GXM_SWIZZLED:
+        return unswizzle_dxt_chain(record.fmt, record.width, record.height, record.mips, payload)
+    return bytes(payload)
+
+
+def read_payload(manifest_path, record: 'Record', manifest: 'Manifest | None' = None):
+    """Reads `record`'s stored bytes from its container beside `manifest_path`, checks its SHA-256, and LZ4-decompresses
+    if needed, returning the decompressed texel bytes in `record.layout`."""
+    manifest_path = Path(manifest_path)
+    m = manifest if manifest is not None else read_manifest(manifest_path.read_bytes())
+    if record.container >= len(m.containers):
+        raise SubstError(f'{record.asset.name}: container index {record.container} out of range')
+    cname = m.containers[record.container][0]
+    with open(manifest_path.parent / cname, 'rb') as f:
+        f.seek(record.offset)
+        stored = f.read(record.stored_size)
+    if len(stored) != record.stored_size or hashlib.sha256(stored).digest() != record.sha256:
+        raise SubstError(f'{record.file} {record.path_id} ({record.asset.name}): stored bytes fail their SHA-256')
+    if record.codec == CODEC_LZ4:
+        import lz4.block
+
+        out = lz4.block.decompress(stored, uncompressed_size=record.texel_bytes)
+        if len(out) != record.texel_bytes:
+            raise SubstError(f'{record.asset.name}: LZ4 block decodes to {len(out)} bytes, not {record.texel_bytes}')
+        return out
+    return stored
+
+
+def read_linear_payload(manifest_path, record: 'Record', manifest: 'Manifest | None' = None):
+    """Reads and decompresses `record` from the pack and returns its texel bytes in linear row order regardless of
+    `record.layout` (so staging/browser-builder verifiers can hash linear texels uniformly)."""
+    return payload_to_linear(record, read_payload(manifest_path, record, manifest=manifest))
 
 
 def check_stored(fmt, w, h, mips, at):
@@ -144,6 +309,7 @@ class Record:
     stored_size: int
     sha256: bytes
     texel_bytes: int = 0
+    layout: int = LAYOUT_LINEAR
 
 
 @dataclass
@@ -231,11 +397,11 @@ def read_manifest(data):
         res = r.take(2)
         sf, doff, dsize = r.u(4), r.u(8), r.u(8)
         ssha = r.take(32)
-        sfmt, codec, mips, res2 = r.u(1), r.u(1), r.u(1), r.u(1)
+        sfmt, codec, mips, layout = r.u(1), r.u(1), r.u(1), r.u(1)
         sw, sh, cont, off, stored = r.u(2), r.u(2), r.u(4), r.u(8), r.u(8)
         sha = r.take(32)
         at = f'texture {i}'
-        if res != b'\0\0' or res2:
+        if res != b'\0\0':
             raise SubstError(f"{at}: reserved bytes aren't 0")
         if flags & ~APPROVED_READABLE:
             raise SubstError(f'{at}: unknown flags')
@@ -256,6 +422,10 @@ def read_manifest(data):
             raise SubstError(f'{at}: unknown data kind')
         if sfmt not in FORMAT_NAMES:
             raise SubstError(f'{at}: unknown stored format')
+        if layout not in LAYOUT_NAMES:
+            raise SubstError(f'{at}: unknown layout')
+        if not layout_supported(layout, sfmt):
+            raise SubstError(f'{at}: GXM swizzled layout is only supported for DXT formats')
         if (sfmt == A8 and tf != TF_ALPHA8) or (sfmt == R8 and tf != TF_R8):
             raise SubstError(f'{at}: A8/R8 for an asset of another format')
         check_stored(sfmt, sw, sh, mips, at)
@@ -278,7 +448,7 @@ def read_manifest(data):
         ranges[cont].append((off, stored))
         info = AssetInfo(aname, w, h, tf, mipc, complete, kind, m.names[sf] if kind == STREAM else None, doff, dsize, ssha,
                          bool(flags & APPROVED_READABLE))
-        m.textures.append(Record(m.names[fi], pid, info, sfmt, codec, mips, sw, sh, cont, off, stored, sha, texels))
+        m.textures.append(Record(m.names[fi], pid, info, sfmt, codec, mips, sw, sh, cont, off, stored, sha, texels, layout))
     if r.left():
         raise SubstError('trailing bytes')
     for c, v in enumerate(ranges):
@@ -301,25 +471,43 @@ def read_manifest(data):
 class Writer:
     """Collects textures, then write(folder) writes <folder>/manifest.bin and its container."""
 
-    def __init__(self, build, lz4=True):
+    def __init__(self, build, lz4=True, preswizzle_dxt=False):
         if not 1 <= len(build.encode()) <= 128:
             raise SubstError('the build name must be 1 to 128 bytes')
-        self.build, self.lz4 = build, lz4
+        self.build, self.lz4, self.preswizzle_dxt = build, lz4, bool(preswizzle_dxt)
         self.items = []
 
-    def add(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, texels: bytes, approved_readable=False):
+    def _check_record(self, asset: AssetInfo, fmt, width, height, mips, layout, approved_readable):
         if asset.readable != approved_readable:
             raise SubstError(f"{asset.name}: readable, and not approved (the engine never substitutes one)" if asset.readable
                              else f"{asset.name}: approved readable, but the asset isn't readable")
         if fmt not in FORMAT_NAMES:
             raise SubstError(f'unknown stored format {fmt}')
+        if layout not in LAYOUT_NAMES:
+            raise SubstError(f'{asset.name}: unknown layout {layout}')
+        if not layout_supported(layout, fmt):
+            raise SubstError(f'{asset.name}: GXM swizzled layout is only supported for DXT formats')
         check_stored(fmt, width, height, mips, asset.name)
         if len(asset.name.encode('utf-8', 'surrogateescape')) > MAX_NAME:
             raise SubstError(f'{asset.name[:40]}...: a name over {MAX_NAME} bytes')
         if len(asset.source_sha256) != 32 or asset.source_sha256 == bytes(32):
             raise SubstError(f"{asset.name}: no SHA-256 of the asset's own texels (the engine checks them)")
-        if len(texels) != chain_bytes(fmt, width, height, mips):
-            raise SubstError(f"{asset.name}: {len(texels)} bytes, not {fmt}'s {chain_bytes(fmt, width, height, mips)}")
+
+    def add(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, texels: bytes, approved_readable=False,
+            layout=None):
+        if layout is None:
+            if self.preswizzle_dxt and fmt in BLOCK:
+                self._check_record(asset, fmt, width, height, mips, LAYOUT_GXM_SWIZZLED, approved_readable)
+                texels = swizzle_dxt_chain(fmt, width, height, mips, texels)
+                layout = LAYOUT_GXM_SWIZZLED
+            else:
+                layout = LAYOUT_LINEAR
+                self._check_record(asset, fmt, width, height, mips, layout, approved_readable)
+        else:
+            self._check_record(asset, fmt, width, height, mips, layout, approved_readable)
+        need = chain_bytes(fmt, width, height, mips)
+        if len(texels) != need:
+            raise SubstError(f"{asset.name}: {len(texels)} bytes, not {fmt}'s {need}")
         codec, stored = CODEC_NONE, bytes(texels)
         if self.lz4:
             import lz4.block
@@ -327,9 +515,43 @@ class Writer:
             block = lz4.block.compress(texels, mode='high_compression', compression=9, store_size=False)
             if len(block) < len(texels):
                 codec, stored = CODEC_LZ4, block
-        self.items.append((file, path_id, asset, fmt, codec, mips, width, height, stored, len(texels)))
+        self.items.append((file, path_id, asset, fmt, codec, mips, width, height, stored, need, layout))
 
-    def write(self, folder, manifest_name='manifest.bin'):
+    def add_stored(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, stored: bytes, codec,
+                   layout=LAYOUT_LINEAR, approved_readable=False):
+        """Adds already-encoded (and optionally LZ4-compressed) bytes verbatim, preserving layout and codec (for
+        merging worker packs or repacking unchanged records without re-compressing)."""
+        self._check_record(asset, fmt, width, height, mips, layout, approved_readable)
+        need = chain_bytes(fmt, width, height, mips)
+        stored = bytes(stored)
+        if codec == CODEC_NONE:
+            if len(stored) != need:
+                raise SubstError(f"{asset.name}: stored size {len(stored)} isn't its texels' {need} bytes")
+        elif codec == CODEC_LZ4:
+            if len(stored) == 0 or len(stored) > need + need // 255 + 16:
+                raise SubstError(f'{asset.name}: LZ4 block size {len(stored)} out of range')
+        else:
+            raise SubstError(f'{asset.name}: unknown codec {codec}')
+        self.items.append((file, path_id, asset, fmt, codec, mips, width, height, stored, need, layout))
+
+    @staticmethod
+    def _unpack_item(it):
+        """Normalizes a Writer.items entry, supporting both legacy 10-field tuples (defaulting layout to
+        LAYOUT_LINEAR for existing port browser builders) and 11-field tuples with trailing layout."""
+        if len(it) == 10:
+            file, pid, asset, fmt, codec, mips, w, h, stored, texels = it
+            layout = LAYOUT_LINEAR
+        elif len(it) == 11:
+            file, pid, asset, fmt, codec, mips, w, h, stored, texels, layout = it
+        else:
+            raise SubstError(f'bad writer item tuple of length {len(it)} (expected 10 or 11)')
+        if layout not in LAYOUT_NAMES:
+            raise SubstError(f'{asset.name}: unknown layout {layout}')
+        if not layout_supported(layout, fmt):
+            raise SubstError(f'{asset.name}: GXM swizzled layout is only supported for DXT formats')
+        return file, pid, asset, fmt, codec, mips, w, h, stored, texels, layout
+
+    def write(self, folder, manifest_name='manifest.bin', file_order=None):
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         names = []
@@ -343,12 +565,23 @@ class Writer:
                 names.append(n)
             return index[n]
 
-        for it in self.items:
-            name_index(it[0])
-        for it in self.items:
-            if it[2].data_kind == STREAM:
-                name_index(it[2].stream_path)
-        items = sorted(self.items, key=lambda it: (index[it[0]], it[1]))
+        unpacked = [self._unpack_item(it) for it in self.items]
+        if file_order is not None:
+            rank = {fname.lower(): idx for idx, fname in enumerate(file_order)}
+            fallback = len(rank)
+            items = sorted(unpacked, key=lambda it: (rank.get(it[0].lower(), fallback), it[0].lower(), it[0], it[1]))
+            for it in items:
+                name_index(it[0])
+            for it in items:
+                if it[2].data_kind == STREAM:
+                    name_index(it[2].stream_path)
+        else:
+            for it in unpacked:
+                name_index(it[0])
+            for it in unpacked:
+                if it[2].data_kind == STREAM:
+                    name_index(it[2].stream_path)
+            items = sorted(unpacked, key=lambda it: (index[it[0]], it[1]))
         for a, b in zip(items, items[1:]):
             if (a[0], a[1]) == (b[0], b[1]):
                 raise SubstError(f'{a[0]} {a[1]} added twice')
@@ -357,9 +590,10 @@ class Writer:
         tmp = folder / (CONTAINER + '.tmp')
         records, offset = [], 0
         with open(tmp, 'wb') as f:
-            for file, pid, asset, fmt, codec, mips, w, h, stored, texels in items:
+            for file, pid, asset, fmt, codec, mips, w, h, stored, texels, layout in items:
                 f.write(stored)
-                records.append((file, pid, asset, fmt, codec, mips, w, h, offset, len(stored), hashlib.sha256(stored).digest()))
+                records.append((file, pid, asset, fmt, codec, mips, layout, w, h, offset, len(stored),
+                                hashlib.sha256(stored).digest()))
                 offset += len(stored)
         out = bytearray()
         out += MAGIC + struct.pack('<II', FORMAT, 0)
@@ -371,20 +605,125 @@ class Writer:
         for n in names:
             e = n.encode()
             out += struct.pack('<H', len(e)) + e
-        for file, pid, a, fmt, codec, mips, w, h, off, size, sha in records:
+        for file, pid, a, fmt, codec, mips, layout, w, h, off, size, sha in records:
             an = a.name.encode('utf-8', 'surrogateescape')  # whole: the engine compares the whole name
             out += struct.pack('<Iq', index[file], pid) + struct.pack('<H', len(an)) + an
             out += struct.pack('<IIiiI', a.width, a.height, a.texture_format, max(1, a.mip_count), a.complete_image_size)
             out += struct.pack('<BB2x', a.data_kind, APPROVED_READABLE if a.readable else 0)
             out += struct.pack('<IQQ', index[a.stream_path] if a.data_kind == STREAM else NONE, a.data_offset, a.data_size)
             out += a.source_sha256
-            out += struct.pack('<BBBxHHIQQ', fmt, codec, mips, w, h, 0, off, size) + sha
+            out += struct.pack('<BBBBHHIQQ', fmt, codec, mips, layout, w, h, 0, off, size) + sha
         read_manifest(out)  # what it wrote is what the engine reads
         os.replace(tmp, folder / CONTAINER)
         mtmp = folder / (manifest_name + '.tmp')
         mtmp.write_bytes(out)
         os.replace(mtmp, folder / manifest_name)
         return folder / manifest_name
+
+
+def manifest_sha256(manifest_path):
+    """Lower-case hex SHA-256 of a manifest file (what radical-textures.required holds)."""
+    return hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest()
+
+
+def write_required(data_dir, manifest_path):
+    """Writes <data_dir>/radical-textures.required with manifest_path's SHA-256 (64 hex chars + LF, 65 bytes on
+    every platform). Returns (path, digest)."""
+    digest = manifest_sha256(manifest_path)
+    out = Path(data_dir) / REQUIRED_NAME
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + '.tmp')
+    tmp.write_bytes((digest + '\n').encode('ascii'))
+    os.replace(tmp, out)
+    return out, digest
+
+
+def _read_pack_blobs(manifest_path):
+    """Verifies manifest_path and returns (Manifest, [stored_bytes per record])."""
+    manifest_path = Path(manifest_path)
+    m, _ = verify_pack(manifest_path)
+    folder = manifest_path.parent
+    blobs = [None] * len(m.textures)
+    by_container = {}
+    for idx, r in enumerate(m.textures):
+        by_container.setdefault(r.container, []).append((idx, r))
+    for c, (name, _) in enumerate(m.containers):
+        with open(folder / name, 'rb') as f:
+            for idx, r in sorted(by_container.get(c, []), key=lambda it: it[1].offset):
+                f.seek(r.offset)
+                blobs[idx] = f.read(r.stored_size)
+    return m, blobs
+
+
+def merge_packs(manifest_paths, folder, build=None, manifest_name='manifest.bin', required_dir=None, file_order=None):
+    """Merges verified partial packs (e.g. from parallel CLI or browser workers) into one pack under `folder`,
+    preserving each record's layout, codec, stored bytes and approved_readable flag. Deterministic and independent of
+    `manifest_paths` order: records and file tables are ordered by `file_order` (when provided) or canonically by
+    `(file.lower(), file, path_id)`. Optionally writes radical-textures.required (65-byte LF) in `required_dir`."""
+    paths = [Path(p) for p in manifest_paths]
+    if not paths:
+        raise SubstError('merge_packs requires at least one manifest')
+    packs = [_read_pack_blobs(p) for p in paths]
+    builds = {m.build for m, _ in packs}
+    if build is None:
+        if len(builds) != 1:
+            raise SubstError(f'input packs have different builds: {sorted(builds)}')
+        build = next(iter(builds))
+    entries = []
+    for m, blobs in packs:
+        for r, stored in zip(m.textures, blobs):
+            entries.append((r, stored))
+    if file_order is not None:
+        rank = {name.lower(): idx for idx, name in enumerate(file_order)}
+        fallback = len(rank)
+        entries.sort(key=lambda e: (rank.get(e[0].file.lower(), fallback), e[0].file.lower(), e[0].file, e[0].path_id))
+    else:
+        entries.sort(key=lambda e: (e[0].file.lower(), e[0].file, e[0].path_id))
+    w = Writer(build, lz4=False)
+    for r, stored in entries:
+        w.add_stored(r.file, r.path_id, r.asset, r.fmt, r.width, r.height, r.mips, stored, r.codec,
+                     layout=r.layout, approved_readable=r.asset.readable)
+    out = w.write(folder, manifest_name=manifest_name, file_order=file_order)
+    if required_dir is not None:
+        write_required(required_dir, out)
+    return out
+
+
+def repack(src_manifest, dst_folder, preswizzle_dxt=False, lz4=True, manifest_name='manifest.bin', required_dir=None):
+    """Rewrites a verified pack into `dst_folder`, optionally converting DXT1/DXT1A/DXT5 records between linear and
+    GXM-swizzled layout and recompressing transformed records with LZ4-HC (keeping raw when smaller or equal).
+    Ineligible formats (such as A8, RGBA4444, RGBA8, P4_ABGR, P8_ABGR) are left untouched unless --no-lz4 is asked."""
+    m, blobs = _read_pack_blobs(src_manifest)
+    target_dxt_layout = LAYOUT_GXM_SWIZZLED if preswizzle_dxt else LAYOUT_LINEAR
+    w = Writer(m.build, lz4=lz4)
+    for r, stored in zip(m.textures, blobs):
+        want_layout = target_dxt_layout if r.fmt in BLOCK else r.layout
+        if want_layout != r.layout:
+            raw = stored
+            if r.codec == CODEC_LZ4:
+                import lz4.block
+
+                raw = lz4.block.decompress(stored, uncompressed_size=r.texel_bytes)
+            if want_layout == LAYOUT_GXM_SWIZZLED:
+                raw = swizzle_dxt_chain(r.fmt, r.width, r.height, r.mips, raw)
+            else:
+                raw = unswizzle_dxt_chain(r.fmt, r.width, r.height, r.mips, raw)
+            w.add(r.file, r.path_id, r.asset, r.fmt, r.width, r.height, r.mips, raw,
+                  approved_readable=r.asset.readable, layout=want_layout)
+        elif not lz4 and r.codec == CODEC_LZ4:
+            import lz4.block
+
+            raw = lz4.block.decompress(stored, uncompressed_size=r.texel_bytes)
+            w.add(r.file, r.path_id, r.asset, r.fmt, r.width, r.height, r.mips, raw,
+                  approved_readable=r.asset.readable, layout=r.layout)
+        else:
+            w.add_stored(r.file, r.path_id, r.asset, r.fmt, r.width, r.height, r.mips, stored, r.codec,
+                         layout=r.layout, approved_readable=r.asset.readable)
+    out = w.write(dst_folder, manifest_name=manifest_name)
+    verify_pack(out)
+    if required_dir is not None:
+        write_required(required_dir, out)
+    return out
 
 
 # ---- verification ----
@@ -832,11 +1171,52 @@ def stream_key(path):
 # ---- command line ----
 
 def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == 'repack':
+        ap = argparse.ArgumentParser(prog='subst.py repack', description='Repack a texture substitution pack.')
+        ap.add_argument('src_manifest')
+        ap.add_argument('dst_dir')
+        ap.add_argument('--preswizzle-dxt', action='store_true', default=False,
+                        help='Pre-swizzle DXT1/DXT1A/DXT5 records into GXM Morton layout before LZ4 (opt-in)')
+        ap.add_argument('--no-lz4', action='store_true', default=False, help='Store uncompressed texel bytes')
+        ap.add_argument('--write-required', metavar='DATA_DIR',
+                        help='Write <DATA_DIR>/radical-textures.required with the new manifest SHA-256')
+        a = ap.parse_args(args[1:])
+        try:
+            out = repack(a.src_manifest, a.dst_dir, preswizzle_dxt=a.preswizzle_dxt, lz4=not a.no_lz4,
+                         required_dir=a.write_required)
+            m = read_manifest(out.read_bytes())
+            swiz = sum(1 for r in m.textures if r.layout == LAYOUT_GXM_SWIZZLED)
+            print(f'{out} ({manifest_sha256(out)}): {len(m.textures)} textures ({swiz} GXM-swizzled)')
+        except (SubstError, OSError) as e:
+            print(f'{a.src_manifest}: {e}', file=sys.stderr)
+            return 1
+        return 0
+    if args and args[0] == 'merge':
+        ap = argparse.ArgumentParser(prog='subst.py merge', description='Merge partial texture substitution packs.')
+        ap.add_argument('dst_dir')
+        ap.add_argument('manifests', nargs='+')
+        ap.add_argument('--build', default=None, help='Override build name in the merged manifest')
+        ap.add_argument('--file-order', action='append', default=None, metavar='NAME',
+                        help='Optional serialized filename order (repeatable) for deterministic file-table indices')
+        ap.add_argument('--write-required', metavar='DATA_DIR',
+                        help='Write <DATA_DIR>/radical-textures.required with the merged manifest SHA-256')
+        a = ap.parse_args(args[1:])
+        try:
+            out = merge_packs(a.manifests, a.dst_dir, build=a.build, required_dir=a.write_required,
+                              file_order=a.file_order)
+            m = read_manifest(out.read_bytes())
+            swiz = sum(1 for r in m.textures if r.layout == LAYOUT_GXM_SWIZZLED)
+            print(f'{out} ({manifest_sha256(out)}): {len(m.textures)} textures ({swiz} GXM-swizzled)')
+        except (SubstError, OSError) as e:
+            print(f'merge: {e}', file=sys.stderr)
+            return 1
+        return 0
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('target')
     ap.add_argument('command', nargs='?', default='summary')
     ap.add_argument('--json')
-    a = ap.parse_args(argv)
+    a = ap.parse_args(args)
     if a.target == 'inventory':
         inv = inventory(a.command)
         if a.json:
@@ -860,7 +1240,9 @@ def main(argv=None):
             for r in m.textures:
                 by[FORMAT_NAMES[r.fmt]] = by.get(FORMAT_NAMES[r.fmt], 0) + r.texel_bytes
             approved = sum(1 for r in m.textures if r.asset.readable)
-            print(f"build {m.build!r}: {len(m.textures)} textures ({approved} approved readable), "
+            swiz = sum(1 for r in m.textures if r.layout == LAYOUT_GXM_SWIZZLED)
+            swiz_str = f', {swiz} GXM-swizzled' if swiz else ''
+            print(f"build {m.build!r}: {len(m.textures)} textures ({approved} approved readable{swiz_str}), "
                   f"{stored / 2**20:.1f} MiB stored, "
                   f"{texels / 2**20:.1f} MiB of texels ({', '.join(f'{k} {v / 2**20:.1f}' for k, v in sorted(by.items()))})")
     except (SubstError, OSError) as e:

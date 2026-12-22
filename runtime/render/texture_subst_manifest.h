@@ -22,7 +22,7 @@
 //     u8 source_sha256[32]              of the asset's own texel bytes (not all 0), checked against them when the
 //                                       data isn't bound to the pack (texture_subst.h)
 //     -- what is stored --
-//     u8 format  u8 codec  u8 mips  u8 reserved (0)
+//     u8 format  u8 codec  u8 mips  u8 layout (0 linear, 1 GXM swizzled)
 //     u16 width  u16 height             1 to 4096; powers of two of at least 4 for the block formats (DXT, whose top
 //                                       level is whole blocks), and one mip when either
 //                                       side isn't one
@@ -55,6 +55,11 @@ enum StoredFormat : uint8_t {
     kP8_ABGR = 9,   // 1024B RGBA8 palette (256 entries) + w*h 8-bit indices; mips==1
 };
 enum Codec : uint8_t { kCodecNone = 0, kCodecLz4 = 1 };
+enum Layout : uint8_t {
+    kLayoutLinear = 0,       // row-major (or block-row-major for DXT), mip 0 onward
+    kLayoutGxmSwizzled = 1,  // DXT1/DXT1A/DXT5 only: GXM Morton-swizzled 4x4 blocks per mip for GXM levels
+                             // (gxm::chain_levels), trailing PC levels kept linear
+};
 enum DataKind : uint8_t { kInline = 0, kStream = 1 };
 // A texture's flags. kApprovedReadable: the asset is readable (m_IsReadable), and the port declares that the game never
 // reads or writes its pixels on the CPU. The engine substitutes it and loads it as not readable (texture_subst.h);
@@ -66,6 +71,7 @@ constexpr int32_t kTextureFormatAlpha8 = 1, kTextureFormatR8 = 63;
 
 bool is_block(uint8_t f);
 bool is_paletted(uint8_t f);
+bool layout_supported(uint8_t layout, uint8_t f);
 // Bytes of one w x h level of `f` (block formats round up to whole 4x4 blocks; paletted includes the RGBA8 palette).
 uint64_t level_bytes(uint8_t f, uint32_t w, uint32_t h);
 // Bytes of `mips` levels from w x h down.
@@ -90,7 +96,7 @@ struct Texture {
     uint64_t data_offset = 0, data_size = 0;
     uint8_t source_sha256[32] = {};
     // The stored copy.
-    uint8_t format = 0, codec = kCodecNone, mips = 1;
+    uint8_t format = 0, codec = kCodecNone, mips = 1, layout = kLayoutLinear;
     uint16_t stored_width = 0, stored_height = 0;
     uint32_t container = 0;
     uint64_t offset = 0, stored_size = 0;
@@ -113,10 +119,10 @@ constexpr uint32_t kMaxContainers = 256, kMaxNames = 65535, kMaxTextures = 1u <<
 constexpr uint32_t kMaxSide = 4096, kMaxLogicalSide = 16384;
 
 // Parses and checks a whole manifest. False, with the reason, for anything it refuses: any field out of its range or
-// table, reserved bytes or header flags that aren't 0, a texture's unknown flags, textures out of order or repeated, a
-// stored size or mip count the rules above don't allow, a stored size that isn't its texels' (or LZ4's bound), and
-// containers whose ranges overlap, leave gaps or don't add up to their sizes. Counts are checked against the bytes left
-// before anything is allocated.
+// table, reserved bytes or header flags that aren't 0, a texture's unknown flags or unsupported layout/format pair,
+// textures out of order or repeated, a stored size or mip count the rules above don't allow, a stored size that isn't
+// its texels' (or LZ4's bound), and containers whose ranges overlap, leave gaps or don't add up to their sizes. Counts
+// are checked against the bytes left before anything is allocated.
 bool parse(const uint8_t* data, size_t size, Manifest& out, std::string& why);
 
 }  // namespace radical::render::texture_subst

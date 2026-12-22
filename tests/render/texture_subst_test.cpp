@@ -10,8 +10,11 @@
 #include <string>
 #include <vector>
 
+#include <lz4.h>
+
 #include "core/sha256.h"
 #include "gfx/device.h"
+#include "gfx/gxm/gxm_image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_subst.h"
@@ -721,6 +724,607 @@ int main() {
         }
         render::set_device_for_test(nullptr);
         texture_subst::close();
+    }
+
+    // Pre-swizzled DXT1/DXT1A/DXT5 (kLayoutGxmSwizzled): GXM staged, GXM low-staging-memory fallback, GXM ordinary
+    // upload (no double swizzle), and PC D3D11 unswizzled upload (preserving trailing PC mip levels).
+    {
+        class TestDeviceImage final : public gfx::DeviceImage {
+        public:
+            explicit TestDeviceImage(std::vector<uint8_t> buf) : buf_(std::move(buf)) {
+                data_ = buf_.data();
+                size_ = buf_.size();
+            }
+
+        private:
+            std::vector<uint8_t> buf_;
+        };
+
+        struct SwizzleMockState {
+            bool fail_staging_alloc = false;
+            int staged_preswizzled_calls = 0;
+            int staged_linear_calls = 0;
+        };
+        static SwizzleMockState g_mock_state;
+        g_mock_state = {};
+
+        class MockGxmSwizzleDevice final : public gfx::Device {
+        public:
+            bool reject_device_image = false;
+            int upload_image_calls = 0;
+            int update_texture_calls = 0;
+            std::vector<std::vector<uint8_t>> uploaded_images;
+            std::vector<std::pair<int, std::vector<uint8_t>>> updated_mips;
+
+            static std::unique_ptr<gfx::DeviceImage> make_image(const gfx::TextureDesc& d, const uint8_t* chain,
+                                                                size_t chain_bytes, DeviceImageInput input) {
+                if (g_mock_state.fail_staging_alloc) return nullptr;
+                const int w = std::max(1, d.width), h = std::max(1, d.height), mips = std::max(1, d.mips);
+                const bool blk = gfx::is_block(d.format);
+                const size_t eb = gfx::format_bytes(d.format);
+                const size_t bytes = gfx::gxm::swizzled_image_bytes(w, h, mips, blk, eb);
+                if (!bytes || chain_bytes < bytes) return nullptr;
+                std::vector<uint8_t> buf(bytes);
+                if (input == DeviceImageInput::GxmSwizzled) {
+                    if (!blk) return nullptr;
+                    g_mock_state.staged_preswizzled_calls++;
+                    if (!gfx::gxm::write_preswizzled_image(buf.data(), buf.size(), w, h, mips, true, eb, chain,
+                                                           chain_bytes))
+                        return nullptr;
+                } else {
+                    g_mock_state.staged_linear_calls++;
+                    if (!gfx::gxm::write_swizzled_image(buf.data(), buf.size(), w, h, mips, blk, eb, chain,
+                                                        chain_bytes))
+                        return nullptr;
+                }
+                return std::make_unique<TestDeviceImage>(std::move(buf));
+            }
+
+            DeviceImageFn device_image_fn() const override { return &make_image; }
+            bool accepts_device_image_input(DeviceImageInput input) const override {
+                return input == DeviceImageInput::GxmSwizzled;
+            }
+            bool upload_device_image(gfx::Texture* t, const gfx::DeviceImage& image) override {
+                upload_image_calls++;
+                if (reject_device_image || !t || !image.data()) return false;
+                const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
+                const bool blk = gfx::is_block(t->desc.format);
+                const int levels = gfx::gxm::chain_levels(w, h, std::max(1, t->desc.mips));
+                const size_t expected = gfx::gxm::chain_bytes(w, h, levels, blk, gfx::format_bytes(t->desc.format));
+                if (image.size() != expected) return false;
+                uploaded_images.emplace_back(image.data(), image.data() + image.size());
+                return true;
+            }
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = desc;
+                return t;
+            }
+            void update_texture(gfx::Texture* t, int mip, const void* data, size_t) override {
+                update_texture_calls++;
+                if (!t || !data) return;
+                const int mw = std::max(1, t->desc.width >> mip);
+                const int mh = std::max(1, t->desc.height >> mip);
+                const size_t n = gfx::image_size(t->desc.format, mw, mh);
+                const auto* p = static_cast<const uint8_t*>(data);
+                updated_mips.emplace_back(mip, std::vector<uint8_t>(p, p + n));
+            }
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override {
+                return nullptr;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                return nullptr;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall&) override {}
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        class MockD3D11Device final : public gfx::Device {
+        public:
+            bool support_bc = true;
+            int upload_image_calls = 0;
+            std::vector<gfx::TextureDesc> created;
+            std::vector<std::pair<int, std::vector<uint8_t>>> uploaded_mips;
+
+            bool texture_supported(const gfx::TextureDesc& d) const override {
+                if (gfx::is_block(d.format)) return support_bc;
+                return d.format != gfx::Format::Unknown;
+            }
+            bool upload_device_image(gfx::Texture*, const gfx::DeviceImage&) override {
+                upload_image_calls++;
+                return false;
+            }
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
+                created.push_back(desc);
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = desc;
+                return t;
+            }
+            void update_texture(gfx::Texture* t, int mip, const void* data, size_t) override {
+                if (!t || !data) return;
+                const int mw = std::max(1, t->desc.width >> mip);
+                const int mh = std::max(1, t->desc.height >> mip);
+                const size_t n = gfx::image_size(t->desc.format, mw, mh);
+                const auto* p = static_cast<const uint8_t*>(data);
+                uploaded_mips.emplace_back(mip, std::vector<uint8_t>(p, p + n));
+            }
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override {
+                return nullptr;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                return nullptr;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall&) override {}
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        auto make_linear_pattern = [](size_t n, uint32_t seed) {
+            std::vector<uint8_t> v(n);
+            for (size_t i = 0; i < n; i++) {
+                // Repeating structured pattern so LZ4 compresses well while every 8/16-byte block is unique.
+                const size_t blk = i / 8;
+                const size_t off = i % 8;
+                v[i] = uint8_t((blk * 37u + off * 13u + seed) & 0xFFu);
+            }
+            return v;
+        };
+
+        auto make_preswizzled_full = [](int w, int h, int mips, size_t eb, const std::vector<uint8_t>& linear) {
+            std::vector<uint8_t> swiz;
+            expect(gfx::gxm::swizzled_image(w, h, mips, true, eb, linear.data(), linear.size(), swiz),
+                   "make_preswizzled_full swizzled_image");
+            std::vector<uint8_t> full = swiz;
+            if (linear.size() > swiz.size())
+                full.insert(full.end(), linear.begin() + ptrdiff_t(swiz.size()), linear.end());
+            return std::make_pair(full, swiz);
+        };
+
+        struct Case {
+            int64_t id;
+            const char* name;
+            uint8_t fmt;
+            int32_t asset_tf;
+            uint8_t layout;
+            bool want_lz4;
+            uint16_t sw, sh;
+            uint8_t mips;
+            std::vector<uint8_t> linear = {};
+            std::vector<uint8_t> gxm_want = {};
+            std::vector<uint8_t> stored = {};
+            uint8_t codec = texture_subst::kCodecNone;
+            uint64_t off = 0;
+        };
+        std::vector<Case> cases = {
+            {100, "dxt1_sq_lz4", texture_subst::kDXT1, 4, texture_subst::kLayoutGxmSwizzled, true, 64, 64, 7},
+            {101, "dxt5_land_lz4", texture_subst::kDXT5, 4, texture_subst::kLayoutGxmSwizzled, true, 64, 16, 7},
+            {102, "dxt1a_port_raw", texture_subst::kDXT1A, 4, texture_subst::kLayoutGxmSwizzled, false, 16, 64, 7},
+            {103, "dxt1_tiny_land", texture_subst::kDXT1, 4, texture_subst::kLayoutGxmSwizzled, false, 8, 4, 4},
+            {104, "dxt5_tiny_port", texture_subst::kDXT5, 4, texture_subst::kLayoutGxmSwizzled, false, 4, 8, 4},
+            {105, "dxt1_stage_big", texture_subst::kDXT1, 4, texture_subst::kLayoutGxmSwizzled, true, 1024, 512, 11},
+            {106, "dxt5_linear_mix", texture_subst::kDXT5, 4, texture_subst::kLayoutLinear, false, 32, 32, 1},
+            {107, "a8_linear_mix", texture_subst::kA8, texture_subst::kTextureFormatAlpha8,
+             texture_subst::kLayoutLinear, false, 16, 16, 1},
+        };
+        std::vector<uint8_t> container;
+        for (size_t ci = 0; ci < cases.size(); ci++) {
+            Case& c = cases[ci];
+            const size_t total = size_t(texture_subst::chain_bytes(c.fmt, c.sw, c.sh, c.mips));
+            c.linear = make_linear_pattern(total, uint32_t(ci * 17 + 3));
+            // For case 103 (tiny 8x4 DXT1), make mip 0 pure red blocks so BC-decode fallback can verify exact RGBA!
+            if (c.id == 103) {
+                for (size_t b = 0; b < 2; b++) {
+                    c.linear[b * 8 + 0] = 0x00;
+                    c.linear[b * 8 + 1] = 0xF8;  // RGB565 pure red
+                    for (size_t k = 2; k < 8; k++) c.linear[b * 8 + k] = 0x00;
+                }
+            }
+            std::vector<uint8_t> payload = c.linear;
+            if (c.layout == texture_subst::kLayoutGxmSwizzled) {
+                const size_t eb = (c.fmt == texture_subst::kDXT5) ? 16 : 8;
+                auto [full, gxm_only] = make_preswizzled_full(c.sw, c.sh, c.mips, eb, c.linear);
+                payload = std::move(full);
+                c.gxm_want = std::move(gxm_only);
+            }
+            c.stored = payload;
+            c.codec = texture_subst::kCodecNone;
+            if (c.want_lz4) {
+                std::vector<uint8_t> comp(size_t(LZ4_compressBound(int(payload.size()))));
+                const int n = LZ4_compress_default(reinterpret_cast<const char*>(payload.data()),
+                                                   reinterpret_cast<char*>(comp.data()), int(payload.size()),
+                                                   int(comp.size()));
+                if (n > 0 && size_t(n) < payload.size()) {
+                    comp.resize(size_t(n));
+                    c.stored = std::move(comp);
+                    c.codec = texture_subst::kCodecLz4;
+                }
+            }
+            c.off = container.size();
+            container.insert(container.end(), c.stored.begin(), c.stored.end());
+        }
+        // Verify at least the large case actually used LZ4 compression.
+        expect(cases[5].codec == texture_subst::kCodecLz4, "preswizzled large DXT1 case uses LZ4 compression");
+
+        const fs::path sdata = root / "Preswizzle_Data";
+        const fs::path spack = sdata / "radical-textures";
+        fs::create_directories(spack);
+        uint8_t own[32];
+        sha256(kOwn.data(), kOwn.size(), own);
+        W w;
+        w.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+        w.le(1, 4);
+        w.le(0, 4);
+        w.str("preswizzle build");
+        w.le(1, 4);
+        w.le(2, 4);
+        w.le(cases.size(), 4);
+        w.str("textures.bin");
+        w.le(container.size(), 8);
+        w.str("sharedassets0.assets");
+        w.str("sharedassets0.assets.resS");
+        for (const Case& c : cases) {
+            w.le(0, 4);
+            w.le(uint64_t(c.id), 8);
+            w.str(c.name);
+            w.le(c.sw, 4);
+            w.le(c.sh, 4);
+            w.le(uint32_t(c.asset_tf), 4);
+            w.le(c.mips, 4);
+            w.le(uint32_t(c.linear.size()), 4);
+            w.le(texture_subst::kStream, 1);
+            w.le(0, 1);
+            w.le(0, 2);
+            w.le(1, 4);
+            w.le(uint64_t(c.id) * 100, 8);
+            w.le(kOwn.size(), 8);
+            w.raw(own, 32);
+            w.le(c.fmt, 1);
+            w.le(c.codec, 1);
+            w.le(c.mips, 1);
+            w.le(c.layout, 1);
+            w.le(c.sw, 2);
+            w.le(c.sh, 2);
+            w.le(0, 4);
+            w.le(c.off, 8);
+            w.le(c.stored.size(), 8);
+            uint8_t d[32];
+            sha256(c.stored.data(), c.stored.size(), d);
+            w.raw(d, 32);
+        }
+        std::ofstream(spack / "textures.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(container.data()), std::streamsize(container.size()));
+        std::ofstream(spack / "manifest.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(w.b.data()), std::streamsize(w.b.size()));
+        uint8_t md[32];
+        sha256(w.b.data(), w.b.size(), md);
+        write_text(sdata / texture_subst::kRequiredName, hex(md, 32) + "\n");
+
+        auto make_case_asset = [](const Case& c) {
+            serialize::unity::Texture2D a = asset(c.id, c.name);
+            a.width = c.sw;
+            a.height = c.sh;
+            a.texture_format = c.asset_tf;
+            a.mip_count = c.mips;
+            a.complete_image_size = uint32_t(c.linear.size());
+            return a;
+        };
+
+        expect(texture_subst::open_for_data(sdata.generic_string(), ""), "pre-swizzled mixed pack opens");
+
+        // 1. GXM-like device: staged path (>= 256 KiB), low-staging-memory fallback, and ordinary uploads.
+        {
+            MockGxmSwizzleDevice gxm_dev;
+            render::set_device_for_test(&gxm_dev);
+            texture_subst::use_device(&gxm_dev);
+
+            // 1a. Staged path on case 105 (1024x512 DXT1, 11 mips, LZ4, >= 256 KiB).
+            const Case& big = cases[5];
+            const long big_idx = texture_subst::find_listed("sharedassets0.assets", big.id, nullptr);
+            bool stage_open = true;
+            expect(big_idx >= 0 &&
+                       texture_subst::prefetch_stored(big_idx, serialize::prefetch::generation().load(), &stage_open) &&
+                       stage_open && texture_subst::staged_bytes() == big.gxm_want.size() &&
+                       g_mock_state.staged_preswizzled_calls == 1 && g_mock_state.staged_linear_calls == 0,
+                   "GXM staged: pre-swizzled DXT uses DeviceImageInput::GxmSwizzled without CPU swizzling");
+            {
+                auto* t = new Texture2D();
+                t->width = big.sw;
+                t->height = big.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", big.id, make_case_asset(big), nullptr) ==
+                           Load::Loaded,
+                       "GXM staged: load succeeds");
+                expect(t->staged_image != nullptr && t->pixels.empty() && texture_subst::staged_bytes() == 0,
+                       "GXM staged: consumes staged DeviceImage");
+                expect(t->gpu() != nullptr && gxm_dev.upload_image_calls == 1 && gxm_dev.update_texture_calls == 0 &&
+                           gxm_dev.uploaded_images.size() == 1 && gxm_dev.uploaded_images[0] == big.gxm_want,
+                       "GXM staged: uploads exact GXM swizzled bytes via upload_device_image without update_texture");
+            }
+
+            // 1b. Low-staging-memory fallback: device_image_fn returns nullptr -> keeps pre-swizzled texels in heap ->
+            // load() wraps in HeapDeviceImage -> upload_device_image gets exact GXM bytes without double swizzling!
+            g_mock_state.fail_staging_alloc = true;
+            stage_open = true;
+            expect(texture_subst::prefetch_stored(big_idx, serialize::prefetch::generation().load(), &stage_open) &&
+                       texture_subst::staged_bytes() == big.linear.size(),
+                   "GXM low-staging fallback: falls back to decoded texels when staging alloc fails");
+            {
+                auto* t = new Texture2D();
+                t->width = big.sw;
+                t->height = big.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", big.id, make_case_asset(big), nullptr) ==
+                           Load::Loaded,
+                       "GXM low-staging fallback: load succeeds");
+                expect(t->staged_image != nullptr && t->pixels.empty(),
+                       "GXM low-staging fallback: wraps heap pre-swizzled bytes into DeviceImage");
+                expect(t->gpu() != nullptr && gxm_dev.upload_image_calls == 2 && gxm_dev.update_texture_calls == 0 &&
+                           gxm_dev.uploaded_images.size() == 2 && gxm_dev.uploaded_images[1] == big.gxm_want,
+                       "GXM low-staging fallback: uploads exact GXM bytes via upload_device_image without double swizzle");
+            }
+            g_mock_state.fail_staging_alloc = false;
+
+            // 1c. Ordinary uploads (no staging) for ALL cases: pre-swizzled go through upload_device_image, linear
+            // mixed entries (DXT5 linear + A8 linear) go through update_texture.
+            for (const Case& c : cases) {
+                const int prev_img = gxm_dev.upload_image_calls;
+                const int prev_upd = gxm_dev.update_texture_calls;
+                auto* t = new Texture2D();
+                t->width = c.sw;
+                t->height = c.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", c.id, make_case_asset(c), nullptr) ==
+                           Load::Loaded,
+                       "GXM ordinary: load succeeds");
+                expect(t->gpu() != nullptr, "GXM ordinary: gpu upload succeeds");
+                if (c.layout == texture_subst::kLayoutGxmSwizzled) {
+                    expect(gxm_dev.upload_image_calls == prev_img + 1 && gxm_dev.update_texture_calls == prev_upd &&
+                               gxm_dev.uploaded_images.back() == c.gxm_want,
+                           "GXM ordinary: pre-swizzled DXT uploads exact GXM bytes via upload_device_image only");
+                } else {
+                    expect(gxm_dev.upload_image_calls == prev_img && gxm_dev.update_texture_calls == prev_upd + 1 &&
+                               gxm_dev.updated_mips.back().second == c.linear,
+                           "GXM ordinary: linear mixed entry uploads through update_texture");
+                }
+            }
+
+            // 1d. Adversarial: rejecting upload_device_image must not recurse infinitely (both without source and
+            // with a real source-backed Texture2D hitting the guarded reload branch at texture.cpp:956-959).
+            gxm_dev.reject_device_image = true;
+            {
+                auto* t = new Texture2D();
+                t->width = cases[0].sw;
+                t->height = cases[0].sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", cases[0].id, make_case_asset(cases[0]), nullptr) ==
+                           Load::Loaded,
+                       "GXM reject guard: load succeeds");
+                const int before = gxm_dev.upload_image_calls;
+                expect(t->gpu() == nullptr && gxm_dev.upload_image_calls == before + 1 && !t->dirty,
+                       "GXM reject guard (no source): failed upload_device_image terminates cleanly");
+            }
+            {
+                // Minimal format-17 SerializedFile containing one Texture2D entry (class_id 28, path_id = cases[0].id)
+                // so stream_upload -> load_bound_header reloads on the guarded retry and stops after 1 retry.
+                auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                    v.push_back(uint8_t(x >> 24));
+                    v.push_back(uint8_t(x >> 16));
+                    v.push_back(uint8_t(x >> 8));
+                    v.push_back(uint8_t(x));
+                };
+                auto push_le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                    v.push_back(uint8_t(x));
+                    v.push_back(uint8_t(x >> 8));
+                    v.push_back(uint8_t(x >> 16));
+                    v.push_back(uint8_t(x >> 24));
+                };
+                auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+                    push_le32(v, uint32_t(x));
+                    push_le32(v, uint32_t(x >> 32));
+                };
+                std::vector<uint8_t> meta;
+                const char* ver = "6000.0.60f1";
+                meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+                push_le32(meta, 5);
+                meta.push_back(0);  // enable_type_tree = false
+                push_le32(meta, 1);  // 1 type: Texture2D (28)
+                push_le32(meta, 28);
+                meta.push_back(0);
+                meta.push_back(0xFF);
+                meta.push_back(0xFF);
+                for (int k = 0; k < 16; k++) meta.push_back(0);
+                push_le32(meta, 1);  // 1 object
+                while (meta.size() % 4) meta.push_back(0);
+                push_le64(meta, uint64_t(cases[0].id));
+                push_le32(meta, 0);  // rel_off
+                push_le32(meta, 4);  // payload size
+                push_le32(meta, 0);  // type index
+                push_le32(meta, 0);  // script types
+                push_le32(meta, 0);  // externals
+                meta.push_back(0);
+                const uint32_t data_off = (20u + uint32_t(meta.size()) + 15u) & ~15u;
+                std::vector<uint8_t> sf_bytes;
+                push_be32(sf_bytes, uint32_t(meta.size()));
+                push_be32(sf_bytes, data_off + 4u);
+                push_be32(sf_bytes, 17u);
+                push_be32(sf_bytes, data_off);
+                for (int k = 0; k < 4; k++) sf_bytes.push_back(0);
+                sf_bytes.insert(sf_bytes.end(), meta.begin(), meta.end());
+                sf_bytes.resize(data_off + 4u, 0);
+
+                auto sf = serialize::SerializedFile::open(
+                    std::make_unique<serialize::MemoryFile>(std::move(sf_bytes)), "sharedassets0.assets", nullptr);
+                expect(sf != nullptr, "GXM reject guard (source-backed): synthetic SerializedFile opens");
+
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "1");
+                expect(texture_subst::open_for_data(sdata.generic_string(), ""),
+                       "GXM reject guard (source-backed): reopen bound pack with header reuse");
+                texture_subst::use_device(&gxm_dev);
+
+                auto* t = new Texture2D();
+                t->source = {sf.get(), cases[0].id};
+                t->name = cases[0].name;
+                t->width = cases[0].sw;
+                t->height = cases[0].sh;
+                t->texture_format = cases[0].asset_tf;
+                t->mip_count = cases[0].mips;
+                t->readable = false;
+                texture_subst::remember_bound_header(*t, make_case_asset(cases[0]));
+
+                const int before = gxm_dev.upload_image_calls;
+                expect(t->gpu() == nullptr && gxm_dev.upload_image_calls == before + 2 && !t->dirty && !t->tex &&
+                           !t->staged_image && t->stored_width == 0 && t->source_loaded,
+                       "GXM reject guard (source-backed): retries once via reload branch then aborts cleanly");
+                t->source = {};
+
+                radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "");
+                expect(texture_subst::open_for_data(sdata.generic_string(), ""),
+                       "GXM reject guard (source-backed): reopen bound pack with default settings");
+            }
+            texture_subst::use_device(nullptr);
+            render::set_device_for_test(nullptr);
+        }
+
+        // 2. PC D3D11-like device: restores exact linear block row order across ALL mips including trailing PC levels.
+        {
+            MockD3D11Device d3d_dev;
+            render::set_device_for_test(&d3d_dev);
+            texture_subst::use_device(&d3d_dev);
+
+            // Also test staged prefetch on PC (device_image_fn == nullptr -> State::Kind::Texels -> unswizzled in load).
+            const long big_idx = texture_subst::find_listed("sharedassets0.assets", cases[5].id, nullptr);
+            bool stage_open = true;
+            expect(big_idx >= 0 &&
+                       texture_subst::prefetch_stored(big_idx, serialize::prefetch::generation().load(), &stage_open) &&
+                       texture_subst::staged_bytes() == cases[5].linear.size(),
+                   "D3D11 staged: prefetches decoded texels");
+
+            for (const Case& c : cases) {
+                d3d_dev.uploaded_mips.clear();
+                auto* t = new Texture2D();
+                t->width = c.sw;
+                t->height = c.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", c.id, make_case_asset(c), nullptr) ==
+                           Load::Loaded,
+                       "D3D11: load succeeds");
+                expect(t->staged_image == nullptr && t->pixels == c.linear,
+                       "D3D11: restores exact linear mip chain including trailing PC levels");
+                expect(t->gpu() != nullptr && d3d_dev.upload_image_calls == 0 &&
+                           int(d3d_dev.uploaded_mips.size()) == int(c.mips),
+                       "D3D11: uploads every mip via update_texture");
+                // Reassemble all uploaded mips and confirm exact byte-for-byte match with original linear chain.
+                std::vector<uint8_t> got;
+                for (int m = 0; m < int(c.mips); m++) {
+                    expect(d3d_dev.uploaded_mips[size_t(m)].first == m, "D3D11: mip index order");
+                    const auto& mb = d3d_dev.uploaded_mips[size_t(m)].second;
+                    got.insert(got.end(), mb.begin(), mb.end());
+                }
+                expect(got == c.linear, "D3D11: uploaded mips match original linear bytes byte-for-byte");
+            }
+
+            // 2b. D3D11-like device without BC support: unswizzles first, then CPU bc::decode produces exact red RGBA8.
+            d3d_dev.support_bc = false;
+            d3d_dev.uploaded_mips.clear();
+            {
+                const Case& c = cases[3];  // 8x4 DXT1 pure red mip 0
+                auto* t = new Texture2D();
+                t->width = c.sw;
+                t->height = c.sh;
+                expect(texture_subst::load(*t, "sharedassets0.assets", c.id, make_case_asset(c), nullptr) ==
+                           Load::Loaded,
+                       "D3D11 no-BC: load succeeds");
+                expect(t->gpu() != nullptr && !d3d_dev.uploaded_mips.empty(), "D3D11 no-BC: decodes and uploads");
+                const auto& mip0 = d3d_dev.uploaded_mips[0].second;
+                bool all_red = mip0.size() == 8 * 4 * 4;
+                for (size_t i = 0; all_red && i < mip0.size(); i += 4)
+                    all_red = mip0[i] == 255 && mip0[i + 1] == 0 && mip0[i + 2] == 0 && mip0[i + 3] == 255;
+                expect(all_red, "D3D11 no-BC: decoded unswizzled DXT1 mip 0 is exact pure red RGBA8");
+            }
+
+            texture_subst::use_device(nullptr);
+            render::set_device_for_test(nullptr);
+        }
+        texture_subst::close();
+    }
+
+    // Cross-language golden SHA-256 parity: C++ gxm_image.h matches Python tools/texture-subst/subst.py byte for byte
+    // across square, landscape, portrait, tiny mips, multi-square tiled paths, and trailing PC levels.
+    {
+        struct Golden {
+            int w, h, mips;
+            size_t eb;
+            const char* full_sha256;
+            const char* gxm_sha256;
+        };
+        const Golden goldens[] = {
+            {64, 64, 7, 8, "aa9c02eec80a7a70e5df621f54da088104e93933788b1a526fded01d6bd499c3",
+             "aa9c02eec80a7a70e5df621f54da088104e93933788b1a526fded01d6bd499c3"},
+            {64, 16, 7, 16, "464a43eb6d3c5c8edd0c3c149cd3bcf5d7923a0fce37f8c2b859352f575234e7",
+             "d27eca8ab405d89da06500b4dc31e492f2a13385581c827f74fa9295d304dab2"},
+            {16, 64, 7, 8, "b161886903bb827f5a8a1c30da301ab49f670d94a41562a2ec83db5323c4bc2e",
+             "c4015f14372e025ba965c0f6e1cf4dc1395ff1daf5e1d8fe71c61920f02fca66"},
+            {256, 64, 9, 8, "0e739538767e5226d2431ff6288f0b41aa478d7ad183b611b5a2362a9b6ae0c2",
+             "9912b1fb52cc17e5d8ee6371ad4b8d329590a981496cabc65dfdb67bda271dc1"},
+            {64, 256, 9, 16, "2c116510ffe758596a44090188b8fe8fd86fcbaa3c51cf021a9b6799f192b007",
+             "58f2c3b1035c29bbf517810794ab69a0ae58058066391f683e24749591ece62e"},
+            {8, 4, 4, 8, "3b595cf703330a69950b9a8c1e4094173aed964009d841922d60e9b011d2cb83",
+             "82b0cdcba1f8de1a1f79a7ba07fd1277c790776d3f7f58b985f0e6019e586296"},
+            {4, 8, 4, 16, "f261d82db34b8971042fd779c17ad06c5fab7592ac29e7563c4e5761139a205e",
+             "fc134a3ea0e6c07d4df416a6751701becfd8675a944dd57ed6a5bfbed3b38a3e"},
+        };
+        for (const Golden& g : goldens) {
+            const size_t total = gfx::gxm::chain_bytes(g.w, g.h, g.mips, true, g.eb);
+            std::vector<uint8_t> linear(total);
+            for (size_t i = 0; i < total; i++) linear[i] = uint8_t((uint32_t(i) * 2654435761u) >> 13);
+            std::vector<uint8_t> gxm_only;
+            expect(gfx::gxm::swizzled_image(g.w, g.h, g.mips, true, g.eb, linear.data(), linear.size(), gxm_only),
+                   "golden parity: swizzled_image");
+            std::vector<uint8_t> full = gxm_only;
+            if (linear.size() > gxm_only.size())
+                full.insert(full.end(), linear.begin() + ptrdiff_t(gxm_only.size()), linear.end());
+            uint8_t df[32], dg[32];
+            sha256(full.data(), full.size(), df);
+            sha256(gxm_only.data(), gxm_only.size(), dg);
+            expect(hex(df, 32) == g.full_sha256, "golden parity: full chain matches Python subst.py SHA-256");
+            expect(hex(dg, 32) == g.gxm_sha256, "golden parity: GXM image matches Python subst.py SHA-256");
+            std::vector<uint8_t> restored;
+            expect(gfx::gxm::unswizzled_chain(g.w, g.h, g.mips, true, g.eb, full.data(), full.size(), restored) &&
+                       restored == linear,
+                   "golden parity: unswizzled_chain round-trips exact linear bytes");
+        }
     }
 
     if (g_failed) return 1;

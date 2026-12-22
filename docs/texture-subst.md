@@ -9,7 +9,23 @@ This is not the [texture pack](texture-pack.md). That one cuts frames out of ima
 A folder with `manifest.bin` and the containers it names (`runtime/render/texture_subst_manifest.h` has the byte layout; `tools/texture-subst/subst.py` writes and reads it). The manifest names the game build it was made from and, for each texture, keyed by **(asset file name, path ID)**:
 
 - what the asset says: `m_Name` (whole), width and height, `TextureFormat`, mip count, complete image size, whether it is a readable one the port approved, and where its texels are (the stream file, offset and size, or the inline image data's size). The engine checks all of these against the asset it loaded, so a pack made from another build of the game is refused texture by texture (logged, and the asset's own data is read). It also holds the SHA-256 of the asset's own texel bytes ("Binding to the data", below).
-- what is stored: a format GXM samples as it is (DXT1, DXT1 with one-bit alpha, DXT5, RGBA 4444, RGBA8, A8 for an Alpha8 asset, R8 for an R8 asset, P4_ABGR, P8_ABGR), sides of 1 to 4096 (powers of two of at least 4 for DXT, whose top level D3D11 makes only of whole blocks; a texture whose sides aren't powers of two has one mip; paletted formats always have one mip), a mip chain, the codec (none, or one LZ4 block that decodes to exactly the chain's bytes), its range in a container, and the SHA-256 of the stored bytes.
+- what is stored: a format GXM samples as it is (DXT1, DXT1 with one-bit alpha, DXT5, RGBA 4444, RGBA8, A8 for an Alpha8 asset, R8 for an R8 asset, P4_ABGR, P8_ABGR), sides of 1 to 4096 (powers of two of at least 4 for DXT, whose top level D3D11 makes only of whole blocks; a texture whose sides aren't powers of two has one mip; paletted formats always have one mip), a mip chain, the layout (`0` linear row/block-row order, or `1` GXM Morton-swizzled 4×4 blocks for DXT1/DXT1A/DXT5), the codec (none, or one LZ4 block that decodes to exactly the chain's bytes), its range in a container, and the SHA-256 of the stored bytes.
+
+### Pre-swizzled DXT layout (`kLayoutGxmSwizzled = 1`, opt-in)
+
+By default, stored texels use linear row order (`kLayoutLinear = 0`), matching legacy packs byte for byte. A port may opt in to pack-time DXT1/DXT1A/DXT5 Morton swizzling (`Writer(..., preswizzle_dxt=True)` or `subst.py repack ... --preswizzle-dxt`), which reorders 4×4 blocks (8 bytes for DXT1/DXT1A, 16 bytes for DXT5) into GXM's Morton layout (`runtime/gfx/gxm/gxm_image.h`) per mip **before** LZ4-HC compression:
+
+- Levels within GXM's shorter-side mip limit (`gxm::chain_levels`) are stored in Morton order (Y in even bits, X in odd bits, over `min(bw, bh)` squares along the longer axis).
+- Any trailing levels beyond GXM's shorter-side limit are preserved verbatim at the end of the chain so PC (D3D11) still gets the complete mip chain.
+- Non-DXT formats (A8, R8, RGBA8, RGBA4444, P4_ABGR, P8_ABGR) stay linear; setting `kLayoutGxmSwizzled` on a non-DXT format or an unknown layout byte is rejected by both the Python and C++ manifest parsers.
+- **Runtime handling:**
+  - On Vita (GXM), both read-ahead staging (`GxmDevice::device_image` into an uncached staging block) and ordinary uploads / low-staging-memory fallbacks (a heap-backed `DeviceImage` uploaded through `GxmDevice::upload_device_image`) copy the GXM levels straight into device memory without CPU swizzling or double-swizzling.
+  - On PC (D3D11 / headless), `texture_subst` restores linear block row order (`gxm::unswizzled_chain`) on load before ordinary D3D11 mip-by-mip upload (or CPU BC decode), preserving trailing PC levels so pre-swizzled packs render identically on PC.
+- **Port & browser-builder contract:**
+  - `Writer.items` keeps backwards compatibility with legacy 10-field worker tuples `(file, path_id, asset, fmt, codec, mips, width, height, stored, texel_bytes)` (defaulting `layout` to `LAYOUT_LINEAR`); new code should call `Writer.add_stored(..., layout=...)` or append the 11-field tuple with `layout` at index `10`.
+  - `merge_packs(manifest_paths, folder, ..., file_order=None)` sorts records and file tables canonically (or by explicit `file_order`, matching a port's release plan) so merged packs produce identical bytes and `manifest_sha256` regardless of worker completion order.
+  - `write_required(data_dir, manifest_path)` writes exact 65-byte LF-terminated `<64 hex>\n` markers on all platforms.
+  - Port staging/browser-builder verifiers that hash decompressed linear texels can call `subst.read_linear_payload(manifest_path, record)` or `subst.payload_to_linear(record, raw)` to obtain linear row-order bytes regardless of `record.layout`, or `subst.payload_from_linear(fmt, w, h, mips, linear, layout=subst.target_layout(fmt, preswizzle_dxt=...))` to transform linear texels into the stored layout before hashing.
 
 ### Paletted formats (`kP4_ABGR = 8`, `kP8_ABGR = 9`)
 
@@ -54,8 +70,10 @@ A listed texture whose texels are inline (in the serialized file, not a stream) 
 `python -I -B tools/texture-subst/subst.py`:
 
 - `<manifest> summary`, `verify` (every stored range read, its SHA-256 checked, LZ4 decoded to the exact size; prints each file's SHA-256), `sha256`;
-- `inventory <Game_Data> [--json out.json]`.
+- `inventory <Game_Data> [--json out.json]`;
+- `repack <src_manifest> <dst_dir> [--preswizzle-dxt] [--no-lz4] [--write-required <data_dir>]` (opt-in pack conversion between linear and GXM-swizzled DXT layout, leaving ineligible formats untouched);
+- `merge <dst_dir> <manifest>... [--build <name>] [--write-required <data_dir>]` (merges verified partial/worker packs while preserving each record's layout, codec, stored bytes, manifest SHA-256 and `radical-textures.required`).
 
-As a library, a port's builder uses `Writer` (whose `add()` takes `approved_readable=True` for a readable asset the port approved, and refuses a readable one without it), `asset_info`, `encode`, `encode_paletted`, `decode_paletted`, `count_unique_colors` and `mip_chain` (DXT1/DXT5 by etcpak, DXT1 with one-bit alpha, RGBA 4444, P4_ABGR, P8_ABGR, A8, R8), `read_manifest`, `verify_pack`, `inventory`, `skippable_streams` and `REQUIRED_NAME`. What each texture becomes (size, format, mips) is the port's decision. Rubinite's rules are in `xob0t/rubinite-radical`, `tools/textures/`.
+As a library, a port's builder uses `Writer` (taking optional `preswizzle_dxt=False`; `add()` takes `approved_readable=True` for a readable asset the port approved and optional `layout`, `add_stored()` adds pre-compressed/raw worker records verbatim, and `write()` accepts optional `file_order`), `asset_info`, `encode`, `encode_paletted`, `decode_paletted`, `count_unique_colors`, `mip_chain`, `swizzle_dxt_chain`, `unswizzle_dxt_chain`, `gxm_chain_levels`, `layout_supported`, `target_layout`, `payload_to_linear`, `payload_from_linear`, `read_payload`, `read_linear_payload`, `read_manifest`, `verify_pack`, `merge_packs`, `repack`, `manifest_sha256`, `write_required`, `inventory`, `skippable_streams` and `REQUIRED_NAME`. What each texture becomes (size, format, mips, layout) is the port's decision. Rubinite's rules are in `xob0t/rubinite-radical`, `tools/textures/`.
 
 The `texture_subst` entry in `tools/api.json` is the format and the tool's interface (3).

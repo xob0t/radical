@@ -20,6 +20,7 @@
 #include "core/platform.h"
 #include "core/sha256.h"
 #include "gfx/device.h"
+#include "gfx/gxm/gxm_image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack_file.h"
@@ -91,6 +92,20 @@ size_t stage_budget() {
 }
 
 constexpr size_t kManifestLimit = size_t(256) << 20;
+
+// Heap-backed DeviceImage for pre-swizzled textures uploaded via upload_device_image without allocating an uncached
+// staging block (ordinary uploads and low-staging-memory fallbacks on GXM). Exposes the first `image_size` bytes so
+// any trailing PC mip levels beyond GXM's shorter-side limit are ignored without copying.
+class HeapDeviceImage final : public gfx::DeviceImage {
+public:
+    HeapDeviceImage(std::vector<uint8_t> buf, size_t image_size) : buf_(std::move(buf)) {
+        data_ = buf_.data();
+        size_ = std::min(image_size, buf_.size());
+    }
+
+private:
+    std::vector<uint8_t> buf_;
+};
 
 void split(const std::string& path, std::string& dir, std::string& name) {
     const size_t s = path.find_last_of("/\\");
@@ -185,11 +200,22 @@ bool open(const std::string& manifest_path) {
         s->containers.push_back(idx);
         stored += c.size;
     }
-    for (const Texture& t : s->manifest.textures) texels += t.texel_bytes;
-    RLOG("texture-subst", "%s (SHA-256 %s): build '%s', %zu textures in %zu container(s), %.1f MiB stored, %.1f MiB of "
-         "texels; opened in %.1f ms", manifest_path.c_str(), digest_hex.c_str(), s->manifest.build.c_str(),
-         s->manifest.textures.size(), s->manifest.containers.size(), stored / 1048576.0, texels / 1048576.0,
-         (platform::now() - t0) * 1000);
+    size_t preswizzled = 0;
+    for (const Texture& t : s->manifest.textures) {
+        texels += t.texel_bytes;
+        if (t.layout == kLayoutGxmSwizzled) preswizzled++;
+    }
+    if (preswizzled) {
+        RLOG("texture-subst", "%s (SHA-256 %s): build '%s', %zu textures (%zu GXM-swizzled) in %zu container(s), "
+             "%.1f MiB stored, %.1f MiB of texels; opened in %.1f ms", manifest_path.c_str(), digest_hex.c_str(),
+             s->manifest.build.c_str(), s->manifest.textures.size(), preswizzled, s->manifest.containers.size(),
+             stored / 1048576.0, texels / 1048576.0, (platform::now() - t0) * 1000);
+    } else {
+        RLOG("texture-subst", "%s (SHA-256 %s): build '%s', %zu textures in %zu container(s), %.1f MiB stored, "
+             "%.1f MiB of texels; opened in %.1f ms", manifest_path.c_str(), digest_hex.c_str(),
+             s->manifest.build.c_str(), s->manifest.textures.size(), s->manifest.containers.size(),
+             stored / 1048576.0, texels / 1048576.0, (platform::now() - t0) * 1000);
+    }
     g = std::move(s);
     return true;
 }
@@ -546,8 +572,40 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         texels = std::move(stored);
     }
     gfx::Format f = device_format(t.format);
-    // A device without RGBA 4444 (D3D11) gets each nibble n as n * 17, the value the GPU would read.
-    if (f == gfx::Format::RGBA4) {
+    std::unique_ptr<gfx::DeviceImage> direct_image;
+    if (t.layout == kLayoutGxmSwizzled) {
+        gfx::Device* dev = device();
+        const int max_side = dev ? std::max(1, dev->max_texture_side()) : 0;
+        const size_t eb = gfx::format_bytes(f);
+        const bool direct_gxm = dev && dev->accepts_device_image_input(gfx::Device::DeviceImageInput::GxmSwizzled) &&
+                                t.stored_width <= max_side && t.stored_height <= max_side;
+        if (direct_gxm) {
+            const size_t gxm_bytes =
+                gfx::gxm::swizzled_image_bytes(t.stored_width, t.stored_height, std::max(1, int(t.mips)), true, eb);
+            if (!gxm_bytes || texels.size() < gxm_bytes) {
+                RERROR("texture-subst", "%s: invalid pre-swizzled DXT payload (%zu bytes for %ux%u mips %u)",
+                       t.asset_name.c_str(), texels.size(), unsigned(t.stored_width), unsigned(t.stored_height),
+                       unsigned(t.mips));
+                g->failed++;
+                return Load::Failed;
+            }
+            direct_image = std::make_unique<HeapDeviceImage>(std::move(texels), gxm_bytes);
+        } else {
+            // Device expects linear block rows (D3D11 / headless / stepped-down mip): restore row order while
+            // preserving any trailing PC levels beyond GXM's shorter-side mip limit.
+            std::vector<uint8_t> linear;
+            if (!gfx::gxm::unswizzled_chain(t.stored_width, t.stored_height, std::max(1, int(t.mips)), true, eb,
+                                            texels.data(), texels.size(), linear)) {
+                RERROR("texture-subst", "%s: failed to unswizzle DXT payload (%zu bytes for %ux%u mips %u)",
+                       t.asset_name.c_str(), texels.size(), unsigned(t.stored_width), unsigned(t.stored_height),
+                       unsigned(t.mips));
+                g->failed++;
+                return Load::Failed;
+            }
+            texels = std::move(linear);
+        }
+    } else if (f == gfx::Format::RGBA4) {
+        // A device without RGBA 4444 (D3D11) gets each nibble n as n * 17, the value the GPU would read.
         gfx::Device* dev = device();
         gfx::TextureDesc d;
         d.width = t.stored_width;
@@ -593,14 +651,19 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     g->read_ms += (t1 - t0) * 1000;
     g->hash_ms += (t2 - t1) * 1000;
     g->decode_ms += (t3 - t2) * 1000;
-    tex.pixels = std::move(texels);
+    if (direct_image) {
+        std::vector<uint8_t>().swap(tex.pixels);
+        tex.staged_image = std::move(direct_image);
+    } else {
+        tex.pixels = std::move(texels);
+        tex.staged_image.reset();
+    }
     tex.pixel_format = f;
     tex.pixels_have_mips = true;
     tex.pixels_level = 0;
     tex.stored_width = t.stored_width;
     tex.stored_height = t.stored_height;
     tex.stored_mips = t.mips;
-    tex.staged_image.reset();
     tex.dirty = true;
     bump_texture_state_generation();
     // Stored texels aren't the asset's pixels: a readable asset the pack approved becomes not readable now, and not
@@ -638,7 +701,10 @@ bool stage_stored(const Texture& t, std::vector<uint8_t>& stored, State::Ahead& 
         d.height = t.stored_height;
         d.format = device_format(t.format);
         d.mips = std::max(1, int(t.mips));
-        if (std::unique_ptr<gfx::DeviceImage> image = fn(d, texels.data(), texels.size())) {
+        const gfx::Device::DeviceImageInput input =
+            t.layout == kLayoutGxmSwizzled ? gfx::Device::DeviceImageInput::GxmSwizzled
+                                           : gfx::Device::DeviceImageInput::Linear;
+        if (std::unique_ptr<gfx::DeviceImage> image = fn(d, texels.data(), texels.size(), input)) {
             std::vector<uint8_t>().swap(texels);
             out.image = std::move(image);
             out.kind = State::Kind::Image;

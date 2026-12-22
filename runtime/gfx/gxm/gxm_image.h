@@ -49,6 +49,52 @@ inline bool swizzled_image(int w, int h, int mips, bool block, size_t element_by
     return write_swizzled_image(out.data(), out.size(), w, h, mips, block, element_bytes, chain, chain_size);
 }
 
+// Copies an already-GXM-swizzled mip chain's GXM levels (the first swizzled_image_bytes bytes, ignoring any trailing
+// PC levels beyond chain_levels) into `dst` without re-swizzling.
+inline bool write_preswizzled_image(uint8_t* dst, size_t dst_size, int w, int h, int mips, bool block,
+                                    size_t element_bytes, const uint8_t* chain, size_t chain_size) {
+    const size_t bytes = swizzled_image_bytes(w, h, mips, block, element_bytes);
+    if (!dst || !chain || bytes == 0 || dst_size < bytes || chain_size < bytes) return false;
+    std::memcpy(dst, chain, bytes);
+    return true;
+}
+
+// Restores linear row order from a pre-swizzled mip chain of `mips` levels: levels 0..chain_levels-1 are unswizzled
+// from Morton order, and any trailing PC levels beyond GXM's shorter-side mip limit are copied verbatim. `dst` and
+// `chain` must not overlap.
+inline bool write_unswizzled_chain(uint8_t* dst, size_t dst_size, int w, int h, int mips, bool block,
+                                   size_t element_bytes, const uint8_t* chain, size_t chain_size) {
+    if (!dst || !chain || dst == chain || mips < 1 || !stored_swizzled(w, h, block) || element_bytes == 0)
+        return false;
+    const size_t total = chain_bytes(w, h, mips, block, element_bytes);
+    if (total == 0 || dst_size < total || chain_size < total) return false;
+    const int levels = chain_levels(w, h, mips);
+    size_t pos = 0;
+    for (int l = 0; l < levels; l++) {
+        uint32_t ew, eh;
+        level_elements(w, h, l, block, ew, eh);
+        unswizzle_blocks(dst + pos, chain + pos, ew, eh, size_t(ew) * element_bytes, element_bytes);
+        pos += level_bytes(w, h, l, block, element_bytes);
+    }
+    if (pos < total) std::memcpy(dst + pos, chain + pos, total - pos);
+    return true;
+}
+
+inline bool unswizzled_chain(int w, int h, int mips, bool block, size_t element_bytes, const uint8_t* chain,
+                             size_t chain_size, std::vector<uint8_t>& out) {
+    if (mips < 1 || !stored_swizzled(w, h, block) || element_bytes == 0) {
+        out.clear();
+        return false;
+    }
+    const size_t total = chain_bytes(w, h, mips, block, element_bytes);
+    if (total == 0 || chain_size < total) {
+        out.clear();
+        return false;
+    }
+    out.resize(total);
+    return write_unswizzled_chain(out.data(), out.size(), w, h, mips, block, element_bytes, chain, chain_size);
+}
+
 // A single-mip swizzled paletted texture's memory image: [palette_bytes | swizzled w x h index bytes].
 // Returns 0 when the texture is stored linear (NPOT, < 8x8, mips != 1, or element_bytes == 0 such as P4).
 inline size_t paletted_swizzled_image_bytes(int w, int h, int mips, size_t palette_bytes, size_t element_bytes) {

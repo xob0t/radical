@@ -41,7 +41,26 @@ void check(int w, int h, int mips, bool block, size_t eb, const char* what) {
     std::vector<uint8_t> image;
     const bool ok = gxm::swizzled_image(w, h, mips, block, eb, chain.data(), chain.size(), image);
     expect(ok, what);
-    expect(ok && image == level_by_level(w, h, mips, block, eb, chain), what);
+    const std::vector<uint8_t> want = level_by_level(w, h, mips, block, eb, chain);
+    expect(ok && image == want, what);
+
+    // Pre-swizzled full chain: GXM levels swizzled + trailing PC levels beyond chain_levels preserved verbatim.
+    std::vector<uint8_t> preswizzled = image;
+    if (chain.size() > image.size())
+        preswizzled.insert(preswizzled.end(), chain.begin() + ptrdiff_t(image.size()), chain.end());
+
+    // write_preswizzled_image copies the exact GXM levels (ignoring trailing PC levels) without re-swizzling.
+    std::vector<uint8_t> copied(image.size(), 0xab);
+    expect(gxm::write_preswizzled_image(copied.data(), copied.size(), w, h, mips, block, eb, preswizzled.data(),
+                                        preswizzled.size()) &&
+               copied == want,
+           what);
+
+    // unswizzled_chain restores the full linear mip chain including trailing PC levels.
+    std::vector<uint8_t> restored;
+    expect(gxm::unswizzled_chain(w, h, mips, block, eb, preswizzled.data(), preswizzled.size(), restored) &&
+               restored == chain,
+           what);
 }
 
 }  // namespace
@@ -49,7 +68,13 @@ void check(int w, int h, int mips, bool block, size_t eb, const char* what) {
 int main() {
     check(4096, 2048, 1, true, 8, "DXT1 4096x2048, one level");
     check(2048, 1024, 12, true, 16, "DXT5 2048x1024, a chain longer than GXM keeps");
+    check(1024, 2048, 12, true, 16, "DXT5 1024x2048 portrait, a chain longer than GXM keeps");
     check(64, 64, 7, true, 8, "DXT1 64x64 to 1x1 (levels under a block)");
+    check(64, 16, 7, true, 16, "DXT5 64x16 landscape with trailing PC levels");
+    check(16, 64, 7, true, 8, "DXT1 16x64 portrait with trailing PC levels");
+    check(8, 4, 4, true, 8, "DXT1 8x4 tiny landscape with trailing PC level");
+    check(4, 8, 4, true, 16, "DXT5 4x8 tiny portrait with trailing PC level");
+    check(4, 4, 3, true, 8, "DXT1 4x4 tiny square to 1x1");
     check(1024, 1024, 11, false, 4, "RGBA8 1024x1024, full chain");
     check(512, 256, 3, false, 2, "RGBA4 512x256, three levels");
     check(8, 2048, 4, false, 1, "A8 8x2048 (tall)");
@@ -61,6 +86,12 @@ int main() {
     expect(gxm::swizzled_image(4, 4, 1, true, 8, chain.data(), chain.size(), out), "a 4x4 block texture is swizzled");
     expect(!gxm::swizzled_image(64, 64, 1, false, 4, chain.data(), 100, out), "a chain too short is refused");
     expect(!gxm::stored_swizzled(1024, 768, true), "block formats need powers of two");
+    expect(!gxm::unswizzled_chain(64, 16, 7, true, 16, chain.data(), 100, out), "short chain refused by unswizzled_chain");
+    expect(!gxm::write_unswizzled_chain(const_cast<uint8_t*>(chain.data()), chain.size(), 16, 16, 1, true, 8,
+                                        chain.data(), chain.size()),
+           "in-place alias refused by write_unswizzled_chain");
+    expect(!gxm::write_preswizzled_image(out.data(), 0, 16, 16, 1, true, 8, chain.data(), chain.size()),
+           "short dst refused by write_preswizzled_image");
     // Paletted POT P8 staged image: [1024B palette | Morton-swizzled w*h indices].
     {
         const int w = 16, h = 16;
