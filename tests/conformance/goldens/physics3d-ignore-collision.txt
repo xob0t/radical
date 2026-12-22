@@ -1,0 +1,28 @@
+BEGIN physics3d-ignore-collision default
+init before=0 rev=0
+init after=1 rev=1 self=0
+dyn_ignored dist=1 evA= evB= get=1
+dyn_reenabled get=0
+trig_ignored ev= get=1
+drop_before ev= enter y=1
+dyn_after_reenable sep=1 evA= enter stay
+trig_reenabled ev= enter-Vis stay-Vis stay-Vis
+trig_reignored ev= exit-Vis
+pool_dis_imm get=1
+pool_dis_step get=1
+pool_reen_imm get=1
+pool_reen_step get=1 ev= stayed=1
+pool_deact_imm get=1
+drop_after_ignore ev= exit fell=1
+pool_deact_step get=1
+pool_react_imm get=1
+pool_react_step get=1 ev= stayed=1
+ignore_while_dis while=1 after=1
+ignore_while_inact while=1 after=1
+mass_rebuild get=1
+cc_wall get=1 passed=1 afterDis=1 cleared=0 blocked=1
+cc_cc get=1 passed=1 blocked=1
+sleep_before sleeping=1 y=1
+sleep_ignore_imm sleeping=1
+sleep_after sleeping=0 fell=1 ev= exit
+END

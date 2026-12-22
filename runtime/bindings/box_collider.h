@@ -11,7 +11,10 @@ namespace radical {
 class BoxCollider final : public Behaviour {
 public:
     BoxCollider() : Behaviour(ClassID::BoxCollider, DeferRegister{}) { register_object(); }
-    ~BoxCollider() override { begin_destroy(); }
+    ~BoxCollider() override;
+#ifdef RADICAL_PHYSICS3D
+    void on_retire() override;
+#endif
     bool is_trigger = false;
     Vector3 center{0, 0, 0};
     Vector3 size{1, 1, 1};

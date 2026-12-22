@@ -881,6 +881,74 @@ void controller_lifetime() {
     CHECK(b->add_controller({{}, 0.5f, 2, 0.1f, 0, 90, 32}) == no_controller);
 }
 
+void ignore_collision() {
+    auto s = Scene::create({0, 0, 0});
+    CHECK(s);
+    // Symmetric pair ignore registered before actors exist (coincident dynamic spheres).
+    s->set_ignore_collision(10, 11, true);
+    s->set_ignore_collision(10, 10, true);
+    s->set_ignore_collision(0, 10, true);
+    CHECK(s->is_collision_ignored(10, 11) && s->is_collision_ignored(11, 10));
+    CHECK(!s->is_collision_ignored(10, 10) && !s->is_collision_ignored(0, 10));
+
+    const auto a = s->add({Sphere{0.5f}, {{0, 0, 0}}, Motion::Dynamic, 1, 0, ~0u, 10});
+    const auto b = s->add({Sphere{0.5f}, {{0, 0, 0}}, Motion::Dynamic, 1, 0, ~0u, 11});
+    const auto c = s->add({Sphere{0.5f}, {{0.2f, 0, 0}}, Motion::Dynamic, 1, 0, ~0u, 12});
+    CHECK(a && b && c);
+    // Ignore (10, 12) and (11, 12) too so all three overlap cleanly.
+    s->set_ignore_collision(10, 12, true);
+    s->set_ignore_collision(11, 12, true);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(s->step(dt));
+        CHECK(s->take_contacts().empty());
+    }
+    CHECK(near(s->pose(a)->position.x, 0) && near(s->pose(b)->position.x, 0) && near(s->pose(c)->position.x, 0.2f));
+
+    // Re-enabling (10, 12) while (10, 11) remains ignored separates a and c while b stays unaffected.
+    s->set_ignore_collision(10, 12, false);
+    CHECK(!s->is_collision_ignored(10, 12) && s->is_collision_ignored(10, 11));
+    bool saw_ac = false;
+    for (int i = 0; i < 5; ++i) {
+        CHECK(s->step(dt));
+        for (const auto& r : s->take_contacts()) {
+            const bool is_ac = (r.first == 10 && r.second == 12) || (r.first == 12 && r.second == 10);
+            CHECK(is_ac);
+            if (!r.lost) saw_ac = true;
+        }
+    }
+    CHECK(saw_ac && s->pose(c)->position.x > 0.3f && near(s->pose(b)->position.x, 0));
+
+    // Trigger pair ignore and restore.
+    const auto trig = s->add({unit, {{20, 0, 0}}, Motion::Static, 1, 0, ~0u, 20, true});
+    const auto vis = s->add({unit, {{20, 0, 0}}, Motion::Dynamic, 1, 0, ~0u, 21, false});
+    CHECK(trig && vis);
+    s->set_ignore_collision(20, 21, true);
+    CHECK(s->step(dt) && s->trigger_pairs().empty());
+    s->set_ignore_collision(20, 21, false);
+    CHECK(s->step(dt) && s->trigger_pairs() == (std::vector<TriggerPair>{{20, 21}}));
+    s->set_ignore_collision(20, 21, true);
+    CHECK(s->step(dt) && s->trigger_pairs().empty());
+
+    // CharacterController vs static box and vs CharacterController.
+    const auto wall = s->add({Box{{0.5f, 2, 2}}, {{42, 0, 0}}, Motion::Static, 1, 0, ~0u, 30});
+    CapsuleController cc_desc{{40, 0, 0}};
+    cc_desc.collider = 31;
+    const auto cc1 = s->add_controller(cc_desc);
+    cc_desc.position = {40, 0, 2};
+    cc_desc.collider = 32;
+    const auto cc2 = s->add_controller(cc_desc);
+    CHECK(wall && cc1 != no_controller && cc2 != no_controller);
+    s->set_ignore_collision(31, 30, true);
+    auto m = s->move_controller(cc1, {4, 0, 0}, dt);
+    CHECK(m && m->flags == 0 && near(m->position.x, 44));
+    s->set_ignore_collision(31, 30, false);
+    m = s->move_controller(cc1, {-4, 0, 0}, dt);
+    CHECK(m && (m->flags & ControllerMove::Sides) && m->position.x > 42.5f);
+    s->set_ignore_collision(31, 32, true);
+    s->clear_ignored_collisions(32);
+    CHECK(!s->is_collision_ignored(31, 32));
+}
+
 }  // namespace
 
 int main() {
@@ -909,5 +977,6 @@ int main() {
     controller_proxy_masks();
     controller_climbing();
     controller_lifetime();
+    ignore_collision();
     std::puts("Physics3D scene tests passed");
 }

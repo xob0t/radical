@@ -19,6 +19,20 @@
 
 namespace radical {
 
+BoxCollider::~BoxCollider() {
+#ifdef RADICAL_PHYSICS3D
+    physics3d::clear_ignored_collisions(creation);
+#endif
+    begin_destroy();
+}
+
+#ifdef RADICAL_PHYSICS3D
+void BoxCollider::on_retire() {
+    physics3d::clear_ignored_collisions(creation);
+    Behaviour::on_retire();
+}
+#endif
+
 bool box_collider_in_scene(const BoxCollider* c) {
     return c && !c->is_destroyed() && c->enabled && c->game_object && player::active_in_hierarchy(c->game_object);
 }

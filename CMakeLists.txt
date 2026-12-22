@@ -972,7 +972,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
                physics3d-ccd physics3d-defaults physics3d-auto-sync physics3d-interpolation physics3d-interpolation-layer
                physics3d-joint-chain physics3d-joint-switch physics3d-joint-switch-filters physics3d-joint-axis
                physics3d-joint-scene-order physics3d-joint-scene-order-reverse
-               physics3d-detection physics3d-removal physics3d-removal-gaps
+               physics3d-detection physics3d-removal physics3d-removal-gaps physics3d-ignore-collision
                --radical-exe $<TARGET_FILE:radical>)
       add_test(NAME physics3d_2020_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
                test joint-lifetime-forward joint-lifetime-reverse joint-lifetime-scene-forward joint-lifetime-scene-reverse

@@ -210,6 +210,111 @@ void exercise() {
     ball_rb->velocity.linear.y = -2;
     expect(step() >= 1 && received(late_listener, "OnCollisionEnter") != nullptr,
            "newly attached collision listener still receives OnCollisionEnter on fixed_update");
+
+    // Physics.IgnoreCollision / GetIgnoreCollision (both direct Unity 2020 and _Injected Unity 6 icalls).
+    auto ignore_direct = test_icall<void (*)(Il2CppObject*, Il2CppObject*, bool)>(
+        "UnityEngine.Physics::IgnoreCollision(UnityEngine.Collider,UnityEngine.Collider,System.Boolean)");
+    auto get_ignore_direct = test_icall<bool (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Physics::GetIgnoreCollision(UnityEngine.Collider,UnityEngine.Collider)");
+    auto ignore_native = test_icall<void (*)(intptr_t, intptr_t, bool)>(
+        "UnityEngine.Physics::IgnoreCollision_Injected(System.IntPtr,System.IntPtr,System.Boolean)");
+    auto get_ignore_native = test_icall<bool (*)(intptr_t, intptr_t)>(
+        "UnityEngine.Physics::GetIgnoreCollision_Injected(System.IntPtr,System.IntPtr)");
+    if (!ignore_direct || !get_ignore_direct || !ignore_native || !get_ignore_native) return;
+
+    auto* p1_go = player::create_game_object("Pellet1");
+    p1_go->transform()->set_position({30, 0, 0});
+    auto* p1_col = add<SphereCollider>(p1_go);
+    auto* p1_rb = add<Rigidbody>(p1_go);
+    p1_rb->dynamics.use_gravity = false;
+    auto* p1_log = listen(p1_go);
+
+    auto* p2_go = player::create_game_object("Pellet2");
+    p2_go->transform()->set_position({30, 0, 0});
+    auto* p2_col = add<SphereCollider>(p2_go);
+    auto* p2_rb = add<Rigidbody>(p2_go);
+    p2_rb->dynamics.use_gravity = false;
+
+    // Null & self no-ops.
+    ignore_direct(nullptr, managed::wrapper_of(p1_col), true);
+    ignore_direct(managed::wrapper_of(p1_col), nullptr, true);
+    ignore_direct(managed::wrapper_of(p1_col), managed::wrapper_of(p1_col), true);
+    expect(!get_ignore_direct(nullptr, managed::wrapper_of(p1_col)) &&
+           !get_ignore_direct(managed::wrapper_of(p1_col), managed::wrapper_of(p1_col)),
+           "null and self IgnoreCollision are safe no-ops");
+
+    // Symmetric ignore before first step keeps coincident dynamic spheres overlapped with zero events.
+    ignore_direct(managed::wrapper_of(p1_col), managed::wrapper_of(p2_col), true);
+    expect(get_ignore_direct(managed::wrapper_of(p1_col), managed::wrapper_of(p2_col)) &&
+           get_ignore_native(intptr_t(p2_col), intptr_t(p1_col)),
+           "IgnoreCollision is symmetric across direct and _Injected icalls");
+    step();
+    const bool ev1 = received(p1_log, "OnCollisionEnter") || received(p1_log, "OnCollisionStay");
+    step();
+    const bool ev2 = received(p1_log, "OnCollisionEnter") || received(p1_log, "OnCollisionStay");
+    expect(!ev1 && !ev2, "ignored coincident spheres fire no collision events");
+    expect_near(p1_go->transform()->position().x, 30.f, 0.001f, "ignored spheres do not separate");
+
+    // Disable/re-enable preserves IgnoreCollision (matching Unity 2020 & Unity 6).
+    player::set_behaviour_enabled(p2_col, false);
+    expect(get_ignore_native(intptr_t(p1_col), intptr_t(p2_col)), "disable preserves ignore state");
+    step();
+    player::set_behaviour_enabled(p2_col, true);
+    step();
+    expect(get_ignore_native(intptr_t(p1_col), intptr_t(p2_col)) &&
+               !received(p1_log, "OnCollisionEnter") && !received(p1_log, "OnCollisionStay"),
+           "re-enable preserves ignore state and keeps spheres non-colliding");
+
+    // Re-enabling collision mid-overlap fires OnCollisionEnter and separates the spheres.
+    ignore_native(intptr_t(p1_col), intptr_t(p2_col), false);
+    expect(!get_ignore_direct(managed::wrapper_of(p1_col), managed::wrapper_of(p2_col)), "ignore cleared");
+    expect(step() >= 1 && received(p1_log, "OnCollisionEnter") != nullptr,
+           "re-enabling collision mid-overlap fires OnCollisionEnter");
+
+    // Mid-contact ignore on a sleeping dynamic body fires OnCollisionExit and wakes it to fall.
+    auto* sleep_floor = player::create_game_object("SleepFloor");
+    sleep_floor->transform()->set_position({50, 0, 0});
+    auto* sf_col = add<BoxCollider>(sleep_floor);
+    sf_col->size = {10, 1, 10};
+    auto* sleep_box = player::create_game_object("SleepBox");
+    sleep_box->transform()->set_position({50, 1, 0});
+    auto* sb_col = add<BoxCollider>(sleep_box);
+    auto* sb_rb = add<Rigidbody>(sleep_box);
+    auto* sb_log = listen(sleep_box);
+    for (int i = 0; i < 120; ++i) step();
+    expect(sb_rb->sleeping && sleep_box->transform()->position().y > 0.9f, "box rests asleep on floor");
+    ignore_native(intptr_t(sf_col), intptr_t(sb_col), true);
+    expect(sb_rb->sleeping, "IgnoreCollision does not flip sleeping before next physics step");
+    bool saw_exit = false;
+    for (int i = 0; i < 20; ++i) {
+        step();
+        if (received(sb_log, "OnCollisionExit")) saw_exit = true;
+    }
+    expect(saw_exit && !sb_rb->sleeping && sleep_box->transform()->position().y < 0.5f,
+           "IgnoreCollision on sleeping contact wakes body, fires OnCollisionExit, and lets it fall");
+
+    // CharacterController vs static BoxCollider ignore.
+    auto* cc_go = player::create_game_object("CC");
+    cc_go->transform()->set_position({70, 0, 0});
+    auto* cc = add<CharacterController>(cc_go);
+    auto* cc_wall_go = player::create_game_object("CCWall");
+    cc_wall_go->transform()->set_position({72, 0, 0});
+    auto* cc_wall = add<BoxCollider>(cc_wall_go);
+    cc_wall->size = {1, 4, 4};
+    ignore_native(intptr_t(cc), intptr_t(cc_wall), true);
+    expect(move(cc, {4, 0, 0}) == 0 && cc_go->transform()->position().x > 73.5f,
+           "CharacterController passes through ignored BoxCollider");
+    ignore_native(intptr_t(cc), intptr_t(cc_wall), false);
+    expect((move(cc, {-4, 0, 0}) & ControllerMove::Sides) != 0 && cc_go->transform()->position().x > 72.5f,
+           "CharacterController is blocked again after clearing IgnoreCollision");
+
+    // Destroy/retire purges ignored pairs so pooled/destroyed colliders leave zero stale entries.
+    const size_t before_retire = ignored_pair_count_for_test();
+    expect(before_retire >= 1, "active ignored pair tracked before retire");
+    retire_object(sb_col);
+    expect(ignored_pair_count_for_test() == before_retire - 1 &&
+           !get_ignore_native(intptr_t(sf_col), intptr_t(sb_col)),
+           "retiring a collider purges its ignored pairs");
 }
 
 }  // namespace

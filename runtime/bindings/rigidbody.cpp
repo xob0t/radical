@@ -52,17 +52,37 @@ RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, co
         }                                                                                                          \
     }
 
-PROPERTY(mass, float, "System.Single", dynamics.mass, v > 0 && std::isfinite(v) ? v : rb->dynamics.mass)
+#define PROPERTY_NATIVE(name, type, managed_type, field, value)                                                    \
+    RADICAL_ICALL("UnityEngine.Rigidbody::get_" #name "_Injected(System.IntPtr)", type, rb_get_##name##_native,    \
+                  (intptr_t self)) {                                                                               \
+        auto* rb = object_cast<Rigidbody>(self);                                                                   \
+        return rb ? rb->field : type{};                                                                            \
+    }                                                                                                              \
+    RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "_Injected(System.IntPtr," managed_type ")", void,           \
+                  rb_set_##name##_native, (intptr_t self, type v)) {                                               \
+        if (auto* rb = object_cast<Rigidbody>(self)) {                                                             \
+            const type next = (value);                                                                             \
+            if (rb->field == next) return;                                                                         \
+            rb->field = next;                                                                                      \
+            note_body_dirty(rb);                                                                                   \
+        }                                                                                                          \
+    }                                                                                                              \
+    RADICAL_DIRECT_GET("UnityEngine.Rigidbody::get_" #name "()", type, rb_get_##name, rb_get_##name##_native)      \
+    RADICAL_DIRECT_SET("UnityEngine.Rigidbody::set_" #name "(" managed_type ")", rb_set_##name,                    \
+                       rb_set_##name##_native, type)
+
+PROPERTY_NATIVE(mass, float, "System.Single", dynamics.mass, v > 0 && std::isfinite(v) ? v : rb->dynamics.mass)
 PROPERTY(drag, float, "System.Single", dynamics.drag, std::max(0.f, v))
 PROPERTY(angularDrag, float, "System.Single", dynamics.angular_drag, std::max(0.f, v))
 PROPERTY(maxAngularVelocity, float, "System.Single", dynamics.max_angular_velocity, std::max(0.f, v))
 PROPERTY(maxDepenetrationVelocity, float, "System.Single", dynamics.max_depenetration_velocity,
          v > 0 && std::isfinite(v) ? v : rb->dynamics.max_depenetration_velocity)
 PROPERTY(sleepThreshold, float, "System.Single", dynamics.sleep_threshold, std::max(0.f, v))
-PROPERTY(useGravity, bool, "System.Boolean", dynamics.use_gravity, v)
+PROPERTY_NATIVE(useGravity, bool, "System.Boolean", dynamics.use_gravity, v)
 PROPERTY(solverIterations, int32_t, "System.Int32", dynamics.iterations, std::clamp(v, 1, 255))
 PROPERTY(solverVelocityIterations, int32_t, "System.Int32", dynamics.velocity_iterations, std::clamp(v, 1, 255))
 PROPERTY(collisionDetectionMode, int32_t, "UnityEngine.CollisionDetectionMode", dynamics.collision_mode, v)
+#undef PROPERTY_NATIVE
 #undef PROPERTY
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_interpolation()", int32_t, rb_get_interpolation, (Il2CppObject* self)) {
@@ -132,22 +152,22 @@ RADICAL_DIRECT_GET("UnityEngine.Rigidbody::get_isKinematic()", bool, rb_kinemati
 RADICAL_DIRECT_SET("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", rb_set_kinematic, rb_set_kinematic_native,
                    bool)
 
-RADICAL_ICALL("UnityEngine.Rigidbody::Sleep()", void, rb_sleep, (Il2CppObject* self)) {
-    if (auto* rb = body(self)) {
-        rb->set_sleeping(true);
-    }
+RADICAL_ICALL("UnityEngine.Rigidbody::Sleep_Injected(System.IntPtr)", void, rb_sleep_native, (intptr_t self)) {
+    if (auto* rb = object_cast<Rigidbody>(self)) rb->set_sleeping(true);
 }
 
-RADICAL_ICALL("UnityEngine.Rigidbody::WakeUp()", void, rb_wake, (Il2CppObject* self)) {
-    if (auto* rb = body(self)) {
-        rb->set_sleeping(false);
-    }
+RADICAL_ICALL("UnityEngine.Rigidbody::WakeUp_Injected(System.IntPtr)", void, rb_wake_native, (intptr_t self)) {
+    if (auto* rb = object_cast<Rigidbody>(self)) rb->set_sleeping(false);
 }
 
-RADICAL_ICALL("UnityEngine.Rigidbody::IsSleeping()", bool, rb_sleeping, (Il2CppObject* self)) {
-    auto* rb = body(self);
+RADICAL_ICALL("UnityEngine.Rigidbody::IsSleeping_Injected(System.IntPtr)", bool, rb_sleeping_native, (intptr_t self)) {
+    auto* rb = object_cast<Rigidbody>(self);
     return rb && rb->sleeping;
 }
+
+RADICAL_DIRECT_VOID0("UnityEngine.Rigidbody::Sleep()", rb_sleep, rb_sleep_native)
+RADICAL_DIRECT_VOID0("UnityEngine.Rigidbody::WakeUp()", rb_wake, rb_wake_native)
+RADICAL_DIRECT_CALL0("UnityEngine.Rigidbody::IsSleeping()", bool, rb_sleeping, rb_sleeping_native)
 
 RADICAL_ICALL("UnityEngine.Rigidbody::AddForce_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
               rb_add_force, (Il2CppObject* self, const Vector3* force, ForceMode mode)) {

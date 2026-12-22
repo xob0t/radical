@@ -8,10 +8,19 @@
 
 namespace radical::physics3d {
 
+void clear_ignored_collisions(uint32_t collider_serial);
+
 class MeshCollider final : public Behaviour {
 public:
     MeshCollider() : Behaviour(ClassID::MeshCollider, DeferRegister{}) { register_object(); }
-    ~MeshCollider() override { begin_destroy(); }
+    ~MeshCollider() override {
+        clear_ignored_collisions(creation);
+        begin_destroy();
+    }
+    void on_retire() override {
+        clear_ignored_collisions(creation);
+        Behaviour::on_retire();
+    }
 
     int32_t mesh_id = 0;
     bool convex = false;
@@ -27,7 +36,14 @@ struct SphereShape {
 class SphereCollider final : public Behaviour {
 public:
     SphereCollider() : Behaviour(ClassID::SphereCollider, DeferRegister{}) { register_object(); }
-    ~SphereCollider() override { begin_destroy(); }
+    ~SphereCollider() override {
+        clear_ignored_collisions(creation);
+        begin_destroy();
+    }
+    void on_retire() override {
+        clear_ignored_collisions(creation);
+        Behaviour::on_retire();
+    }
 
     bool is_trigger = false;
     SphereShape shape;
@@ -47,7 +63,14 @@ struct CapsuleShape {
 class CapsuleCollider final : public Behaviour {
 public:
     CapsuleCollider() : Behaviour(ClassID::CapsuleCollider, DeferRegister{}) { register_object(); }
-    ~CapsuleCollider() override { begin_destroy(); }
+    ~CapsuleCollider() override {
+        clear_ignored_collisions(creation);
+        begin_destroy();
+    }
+    void on_retire() override {
+        clear_ignored_collisions(creation);
+        Behaviour::on_retire();
+    }
 
     bool is_trigger = false;
     CapsuleShape shape;
@@ -73,7 +96,14 @@ struct ControllerShape {
 class CharacterController final : public Behaviour {
 public:
     CharacterController() : Behaviour(ClassID::CharacterController, DeferRegister{}) { register_object(); }
-    ~CharacterController() override { begin_destroy(); }
+    ~CharacterController() override {
+        clear_ignored_collisions(creation);
+        begin_destroy();
+    }
+    void on_retire() override {
+        clear_ignored_collisions(creation);
+        Behaviour::on_retire();
+    }
 
     ControllerShape shape;
     int32_t collision_flags = 0;  // the last Move, never copied to a clone
@@ -96,6 +126,9 @@ Settings load_settings();
 Settings& settings();
 void set_gravity(Vector3 gravity);
 void set_bounce_threshold(float threshold);
+void set_ignore_collision(Behaviour* a, Behaviour* b, bool ignore);
+bool get_ignore_collision(const Behaviour* a, const Behaviour* b);
+size_t ignored_pair_count_for_test();
 // Records relative order only. The next normal sync decides what has left the scene.
 void note_disabled(const Component* c);
 void note_disabled(const GameObject* go);
