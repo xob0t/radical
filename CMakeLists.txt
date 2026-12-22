@@ -930,6 +930,15 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
              $<TARGET_FILE:radical-audio>)
     add_test(NAME dump_cli COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/serialize/dump_cli_test.py
              $<TARGET_FILE:radical-dump>)
+    add_executable(radical_shader_catalog_test tests/render/shader_catalog_test.cpp)
+    target_compile_options(radical_shader_catalog_test PRIVATE -Wall -Wextra)
+    target_include_directories(radical_shader_catalog_test PRIVATE tests/common)
+    target_link_libraries(radical_shader_catalog_test PRIVATE radical_runtime radical_det_math)
+    if(WIN32)
+      target_link_options(radical_shader_catalog_test PRIVATE -static)
+    endif()
+    add_test(NAME shader_catalog COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/tests/test_shader_catalog.py
+             $<TARGET_FILE:radical-dump> $<TARGET_FILE:radical_shader_catalog_test>)
     add_test(NAME scene_cuts_tool COMMAND ${RADICAL_TEST_PYTHON} -I -B ${CMAKE_SOURCE_DIR}/tools/scene-cuts/tests/test_scene_cuts.py)
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)

@@ -83,6 +83,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/lighting.cpp
   runtime/render/lightmap.cpp
   runtime/render/material.cpp
+  runtime/render/shader_catalog.cpp
   runtime/render/mesh.cpp
   runtime/render/mesh_decode.cpp
   runtime/render/skinning.cpp
