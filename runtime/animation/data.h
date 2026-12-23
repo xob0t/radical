@@ -89,7 +89,34 @@ struct CurveEndpoints {
     float start, stop;
 };
 
+struct ClipData;
+
 struct ClipData {
+    // Compact curve subset for AvatarMask-filtered clips: samples only curves belonging to active bindings.
+    struct CurveSubset {
+        std::vector<uint32_t> streamed_cont;
+        std::vector<uint32_t> streamed_disc;
+        std::vector<uint32_t> dense_idx;
+        std::vector<uint32_t> const_idx;
+    };
+    // Per-clip streamed-curve segment cursor & active interval cache: while clip time stays within
+    // [valid_lo, valid_hi), every sampled streamed curve lands on the exact same segment index without
+    // per-curve segment searches or next-segment loads.
+    struct StreamedCursor {
+        std::vector<uint16_t> offsets;
+        std::vector<uint32_t> seg_idx;
+        const ClipData* clip = nullptr;
+        const CurveSubset* subset = nullptr;
+        float valid_lo = 1.0f;
+        float valid_hi = -1.0f;
+        void reset() {
+            clip = nullptr;
+            subset = nullptr;
+            valid_lo = 1.0f;
+            valid_hi = -1.0f;
+        }
+    };
+
     float start = 0, stop = 0;  // the muscle clip's time range (seconds)
     bool loop_time = false;
     // Curve index space: [streamed continuous][streamed discrete][dense][constant], in binding order.
@@ -97,7 +124,7 @@ struct ClipData {
     uint32_t continuous_streamed_count = 0xffffffffu;  // 0xffffffffu: treat all streamed_count as continuous
     std::vector<uint32_t> seg_begin;  // per streamed curve, into segs; seg_begin[streamed_count] = segs.size()
     std::vector<Segment> segs;
-    mutable std::vector<uint16_t> seg_cursor;  // per streamed curve last-segment offset hint (main thread)
+    mutable StreamedCursor seg_cursor;  // fallback per-clip cursor when caller supplies none (main thread)
     uint32_t dense_count = 0;
     int32_t dense_frames = 0;
     float dense_rate = 0, dense_begin = 0;
@@ -135,22 +162,15 @@ struct ClipData {
     uint32_t curve_count() const { return streamed_count + dense_count + uint32_t(constants.size()); }
     // Values of every curve at clip-local time t (seconds from `start`), into out[curve_count()].
     // Passing a per-instance cursor avoids shared cursor thrashing when multiple Animators sample one clip.
-    void sample(float t, float* out, std::vector<uint16_t>* cursor = nullptr) const;
+    void sample(float t, float* out, StreamedCursor* cursor = nullptr) const;
     // Samples only dynamic (streamed + dense) curves into out[0..const_base), plus up to 3 leading
     // constant floats at out[const_base..const_base+3) in case a multi-channel binding straddles const_base.
     // Callers read constant curves (fc >= const_base) directly from constants[fc - const_base].
-    void sample_dynamic(float t, float* out, std::vector<uint16_t>* cursor = nullptr) const;
-    // Compact curve subset for AvatarMask-filtered clips: samples only curves belonging to active bindings.
-    struct CurveSubset {
-        std::vector<uint32_t> streamed_cont;
-        std::vector<uint32_t> streamed_disc;
-        std::vector<uint32_t> dense_idx;
-        std::vector<uint32_t> const_idx;
-    };
+    void sample_dynamic(float t, float* out, StreamedCursor* cursor = nullptr) const;
     void build_curve_subset(const std::vector<uint32_t>& binding_indices, CurveSubset& out) const;
-    void sample_subset(float t, float* out, const CurveSubset& subset, std::vector<uint16_t>* cursor = nullptr) const;
+    void sample_subset(float t, float* out, const CurveSubset& subset, StreamedCursor* cursor = nullptr) const;
     void sample_subset_dynamic(float t, float* out, const CurveSubset& subset,
-                               std::vector<uint16_t>* cursor = nullptr) const;
+                               StreamedCursor* cursor = nullptr) const;
     // Pose sampling uses clip-local time after wrapping. Root motion still reads the raw curves.
     void prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints);
     float loop_phase(float t) const { return loop_deltas.empty() ? 0.0f : t / (stop - start); }

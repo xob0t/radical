@@ -580,15 +580,31 @@ private:
     const Texture* bound_[2][16] = {};  // vertex, fragment: what set_texture bound per slot
     uint64_t bound_srv_id_[2][16] = {};
     ID3D11SamplerState* bound_sampler_[2][16] = {};
+    uint32_t bound_sampler_key_[2][16] = {};
+    bool bound_sampler_set_[2][16] = {};
     ID3D11InputLayout* cur_layout_ = nullptr;
+    uint64_t last_layout_vs_id_ = 0;
+    int last_layout_attrib_count_ = -1;
+    int last_layout_default_slot_ = -1;
+    ID3D11InputLayout* last_layout_ptr_ = nullptr;
+    VertexAttrib last_layout_attribs_[16]{};
     D3D11_PRIMITIVE_TOPOLOGY cur_topo_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     uint64_t cur_vs_id_ = 0;
     uint64_t cur_ps_id_ = 0;
     bool ps_bound_ = false;
     ID3D11BlendState* cur_blend_ = nullptr;
+    ID3D11BlendState* last_blend_ = nullptr;
+    uint64_t last_blend_key_ = 0;
+    bool last_blend_key_set_ = false;
     ID3D11DepthStencilState* cur_ds_ = nullptr;
+    ID3D11DepthStencilState* last_ds_ = nullptr;
+    uint64_t last_ds_key_ = 0;
+    bool last_ds_key_set_ = false;
     UINT cur_stencil_ref_ = 0;
     ID3D11RasterizerState* cur_raster_ = nullptr;
+    ID3D11RasterizerState* last_raster_ = nullptr;
+    d3d11::RasterKey last_raster_key_{};
+    bool last_raster_key_set_ = false;
     struct BoundVB {
         uint64_t id = 0;
         UINT stride = 0;
@@ -1520,7 +1536,10 @@ void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
 
 void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
     if (slot < 0 || slot >= 16) return;
-    uint32_t key = uint32_t(s.filter) | uint32_t(s.wrap_u) << 4 | uint32_t(s.wrap_v) << 8 | uint32_t(s.aniso) << 12;
+    const int st = stage == Stage::Vertex ? 0 : 1;
+    const uint32_t key =
+        uint32_t(s.filter) | uint32_t(s.wrap_u) << 4 | uint32_t(s.wrap_v) << 8 | uint32_t(s.aniso) << 12;
+    if (bound_sampler_set_[st][slot] && bound_sampler_key_[st][slot] == key) return;
     ID3D11SamplerState*& ss = samplers_[key];
     if (!ss) {
         D3D11_SAMPLER_DESC sd = {};
@@ -1537,7 +1556,8 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         dev_->CreateSamplerState(&sd, &ss);
     }
-    const int st = stage == Stage::Vertex ? 0 : 1;
+    bound_sampler_key_[st][slot] = key;
+    bound_sampler_set_[st][slot] = true;
     if (bound_sampler_[st][slot] == ss) return;
     bound_sampler_[st][slot] = ss;
     if (stage == Stage::Vertex) ctx_->VSSetSamplers(UINT(slot), 1, &ss);
@@ -1547,6 +1567,7 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
 
 ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
     const uint64_t key = d3d11::blend_state_key(b);
+    if (last_blend_key_set_ && last_blend_key_ == key) return last_blend_;
     ID3D11BlendState*& s = blend_states_[key];
     if (!s) {
         D3D11_BLEND_DESC bd = {};
@@ -1567,11 +1588,15 @@ ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
         rt.RenderTargetWriteMask = m;
         dev_->CreateBlendState(&bd, &s);
     }
+    last_blend_ = s;
+    last_blend_key_ = key;
+    last_blend_key_set_ = true;
     return s;
 }
 
 ID3D11RasterizerState* D3D11Device::raster_state(const PipelineState& st) {
     const d3d11::RasterKey key = d3d11::RasterKey::from(st);
+    if (last_raster_key_set_ && last_raster_key_ == key) return last_raster_;
     ID3D11RasterizerState*& s = raster_states_[key];
     if (!s) {
         D3D11_RASTERIZER_DESC rd = {};
@@ -1584,11 +1609,15 @@ ID3D11RasterizerState* D3D11Device::raster_state(const PipelineState& st) {
         rd.ScissorEnable = key.scissor;
         dev_->CreateRasterizerState(&rd, &s);
     }
+    last_raster_ = s;
+    last_raster_key_ = key;
+    last_raster_key_set_ = true;
     return s;
 }
 
 ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
     const uint64_t key = d3d11::depth_state_key(st);
+    if (last_ds_key_set_ && last_ds_key_ == key) return last_ds_;
     ID3D11DepthStencilState*& s = depth_states_[key];
     if (!s) {
         D3D11_DEPTH_STENCIL_DESC dd = {};
@@ -1610,15 +1639,23 @@ ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
         }
         dev_->CreateDepthStencilState(&dd, &s);
     }
+    last_ds_ = s;
+    last_ds_key_ = key;
+    last_ds_key_set_ = true;
     return s;
 }
 
 ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot) {
+    if (count >= 0 && count <= 16 && vs->id == last_layout_vs_id_ && count == last_layout_attrib_count_ &&
+        last_layout_ptr_ &&
+        (count == 0 || std::memcmp(attribs, last_layout_attribs_, size_t(count) * sizeof(VertexAttrib)) == 0)) {
+        default_slot = last_layout_default_slot_;
+        return last_layout_ptr_;
+    }
     // The key: the program's unique id (which fixes semantic names/indices) and the resolved (format, slot, offset) per input.
     LayoutKey key;
     key.vs_id = vs->id;
     uint64_t h = 14695981039346656037ull ^ (vs->id * 1099511628211ull);
-    D3D11_INPUT_ELEMENT_DESC elems[32];
     int n = 0;
     default_slot = -1;
     for (const ProgramInput& in : vs->layout_inputs) {
@@ -1637,34 +1674,45 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
             slot = a->stream;
             offset = a->offset;
         } else {
-            // Missing channel: a constant from the defaults buffer (white for Color, unit Normal/Tangent, else zero).
             default_slot = 15;
             fmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
             slot = 15;
             offset = default_vertex_attrib_offset(in.semantic);
         }
         const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) | (uint64_t(offset) << 24);
-        key.elems[n] = packed;
+        key.elems[n++] = packed;
         h = (h ^ packed) * 1099511628211ull;
-
-        D3D11_INPUT_ELEMENT_DESC& e = elems[n++];
-        e.SemanticName = semantic_name(in.semantic);
-        if (!*e.SemanticName) e.SemanticName = "TEXCOORD";
-        e.SemanticIndex = in.index;
-        e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
-        e.InstanceDataStepRate = 0;
-        e.Format = fmt;
-        e.InputSlot = slot;
-        e.AlignedByteOffset = offset;
     }
     key.n = uint8_t(n);
     key.hash = h ^ uint64_t(n);
     ID3D11InputLayout*& layout = layouts_[key];
     if (!layout) {
+        D3D11_INPUT_ELEMENT_DESC elems[32];
+        int ei = 0;
+        for (const ProgramInput& in : vs->layout_inputs) {
+            if (ei >= n) break;
+            const uint64_t packed = key.elems[ei];
+            D3D11_INPUT_ELEMENT_DESC& e = elems[ei++];
+            e.SemanticName = semantic_name(in.semantic);
+            if (!*e.SemanticName) e.SemanticName = "TEXCOORD";
+            e.SemanticIndex = in.index;
+            e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+            e.InstanceDataStepRate = 0;
+            e.Format = DXGI_FORMAT(packed & 0xffffu);
+            e.InputSlot = UINT((packed >> 16) & 0xffu);
+            e.AlignedByteOffset = UINT(packed >> 24);
+        }
         HRESULT hr = dev_->CreateInputLayout(elems, UINT(n), vs->blob.data(), vs->blob.size(), &layout);
         if (FAILED(hr))
             RERROR("d3d11", "CreateInputLayout failed: 0x%08x (vs=%p, elems=%d)", static_cast<unsigned int>(hr),
                    (void*)vs, n);
+    }
+    if (layout && count >= 0 && count <= 16) {
+        last_layout_vs_id_ = vs->id;
+        last_layout_attrib_count_ = count;
+        last_layout_default_slot_ = default_slot;
+        last_layout_ptr_ = layout;
+        if (count > 0) std::memcpy(last_layout_attribs_, attribs, size_t(count) * sizeof(VertexAttrib));
     }
     return layout;
 }

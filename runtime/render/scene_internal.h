@@ -232,6 +232,7 @@ struct TransformWorldCache {
         uint32_t parent_slot = kInvalid;
         SpriteMatrix sprite_matrix = SpriteMatrix::Unknown;  // classified lazily by the sprite batcher
         bool is_identity = false;
+        bool neg_det = false;
         // Local TRS snapshot (touched when validating a new pass).
         Vector3 pos{0, 0, 0};
         Quaternion rot{0, 0, 0, 1};
@@ -389,6 +390,7 @@ struct TransformWorldCache {
                             new_world.m[3] == 0.0f && new_world.m[4] == 0.0f && new_world.m[6] == 0.0f &&
                             new_world.m[7] == 0.0f && new_world.m[8] == 0.0f && new_world.m[9] == 0.0f &&
                             new_world.m[11] == 0.0f;
+            e.neg_det = e.is_identity ? false : (matrix_det3(new_world) < 0.0f);
             e.world_ver = bump_ver();
         }
         e.checked_stamp = pass_stamp;
@@ -509,6 +511,7 @@ struct TransformWorldCache {
         return idx == kInvalid ? identity : world_at(idx);
     }
     bool is_identity_at(uint32_t idx) const { return idx == kInvalid || hot[idx].is_identity; }
+    bool neg_det_at(uint32_t idx) const { return idx != kInvalid && hot[idx].neg_det; }
     uint32_t world_ver_at(uint32_t idx) const { return hot[idx].world_ver; }
 
     Matrix4 world_of(const Transform* t) {

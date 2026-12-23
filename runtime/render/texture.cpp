@@ -748,6 +748,16 @@ bool Texture2D::unload_asset_data() {
 }
 
 gfx::Texture* Texture2D::gpu() {
+    // Fast path for already-resident textures: avoids setting up gpu_upload's stack frame and
+    // FirstUploadTimer optional on every draw.
+    if (!dirty && !cold_evicted && pack_source < 0 && (!source || source_loaded)) {
+        gfx::Texture* g = tex.get();
+        if (g) {
+            const uint32_t stamp = uint32_t(frame_number()) + 1u;
+            if (last_used_frame != stamp) last_used_frame = stamp;
+        }
+        return g;
+    }
     const bool was_cold_evicted = cold_evicted;
     gfx::Texture* g = gpu_upload(false, false);
     if (g) {
@@ -1199,6 +1209,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         color = dev->create_texture(d, nullptr);
         created_color_format = color ? cf : gfx::Format::Unknown;
         created_mips = color ? levels : 0;
+        bump_texture_state_generation();
         if (color) log_if_spilled(temporary ? "RenderTexture(temp)" : "RenderTexture", name, dev, color.get(), false, false);
         if (!color && optional_prewarm) {
             depth.reset();
@@ -1207,6 +1218,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     }
     if (!want_color) {
         buffer_token = 0;
+        if (color) bump_texture_state_generation();
         color.reset();
         created_color_format = gfx::Format::Unknown;
         created_mips = 0;
@@ -1237,6 +1249,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
 void RenderTexture::release() {
     unbind_render_target(this);
     buffer_token = 0;
+    if (color || depth) bump_texture_state_generation();
     color.reset();
     depth.reset();
     created_color_format = gfx::Format::Unknown;

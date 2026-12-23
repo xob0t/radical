@@ -23,6 +23,7 @@
 #include "audio/reverb.h"
 #include "audio/worker_log.h"
 #include "core/animation_curve.h"
+#include "core/class_cache.h"
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "core/native_thread.h"
@@ -158,8 +159,9 @@ std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
 std::unordered_map<const AudioClip*, Fsb5ClipMeta> g_fsb5_clip_meta;  // reload metadata after UnloadAudioData()
 std::vector<PendingVorbisPrewarm> g_pending_vorbis_prewarms;  // Vorbis setups seen before engine start
-std::unordered_set<AudioSourceComponent*> g_sources;
-std::vector<AudioSourceComponent*> g_awake_queue;  // Play On Awake candidates since the last update_frame; main thread  // live AudioSourceComponents; main thread
+std::vector<AudioSourceComponent*> g_sources;         // live AudioSourceComponents (dense, O(1) swap-and-pop); main thread
+std::vector<AudioSourceComponent*> g_active_sources;  // playing/paused/recently-routed sources; main thread
+std::vector<AudioSourceComponent*> g_awake_queue;     // Play On Awake candidates since the last update_frame; main thread
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 platform::Mutex g_files_mutex;
@@ -1067,17 +1069,23 @@ struct Listener {
     Vector3 position{}, right{}, forward{};
 };
 
+ClassCache<Behaviour> g_listeners(ClassID::AudioListener);
+ClassCache<AudioReverbZone> g_reverb_zones(ClassID::AudioReverbZone);
+
+inline bool vec3_exact(const Vector3& a, const Vector3& b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
 Listener active_listener() {
     Listener result;
-    for (auto* o : objects_of_class_raw(ClassID::AudioListener)) {
-        auto* listener = static_cast<Behaviour*>(o);
+    for (Behaviour* listener : g_listeners.view()) {
         auto* go = listener->game_object;
         if (!listener->enabled || listener->destroying || !go || go->persistent_asset || !go->active_in_hierarchy())
             continue;
-        if (result.id && result.id < o->instance_id) continue;
+        if (result.id && result.id < listener->instance_id) continue;
         if (auto* t = go->transform()) {
             const auto q = t->rotation();
-            result = {o->instance_id, t->position(), rotate(q, {1, 0, 0}), rotate(q, {0, 0, 1})};
+            result = {listener->instance_id, t->position(), rotate(q, {1, 0, 0}), rotate(q, {0, 0, 1})};
         }
     }
     return result;
@@ -1094,12 +1102,20 @@ float zone_gain(float weight) {
 
 void sync_zone(Listener& listener, bool& searched) {
     if (g.mixer->config().reverbs_off) return;
+    const auto& zones = g_reverb_zones.view();
+    if (zones.empty()) {
+        static constexpr std::array<float, 14> kZeroZone{};
+        if (g.zone_values != kZeroZone) {
+            g.zone_values = kZeroZone;
+            g.mixer->set_zone(nullptr);
+        }
+        return;
+    }
     std::array<float, 14> values{};
     // A single shared tank. In overlaps use the strongest zone, breaking ties by instance id.
     float best = 0;
     int32_t id = 0;
-    for (auto* o : objects_of_class_raw(ClassID::AudioReverbZone)) {
-        auto* zone = static_cast<AudioReverbZone*>(o);
+    for (AudioReverbZone* zone : zones) {
         auto* go = zone->game_object;
         if (!zone->enabled || zone->destroying || !go || go->persistent_asset || !go->active_in_hierarchy()) continue;
         const auto& p = zone->settings;
@@ -1161,18 +1177,82 @@ float distance_gain(const SpatialSettings& p, float distance, float normalized) 
 
 // Rotate each input direction by half the spread around listener up. Keep the
 // vertical component in the distance so an overhead source pans to the centre.
-SpatialPan spatial_pan(const Listener& listener, const Vector3& offset, float distance, float blend, float spread) {
+SpatialPan spatial_pan(const Listener& listener, const Vector3& offset, float distance, float blend, float spread,
+                       SourceMotion& motion) {
     using namespace unity_math;
     if (!(blend > 0)) return {};
     if (!(distance > 0)) return {blend, 0, 0, spread > 0};
-    float x = dot(offset, listener.right) / distance, width = 0;
+    const float inv_d = 1.0f / distance;
+    float x = dot(offset, listener.right) * inv_d, width = 0;
     if (spread > 0) {
-        const auto half = detmath::sincos(spread * (0.5f * kDeg2Rad));
-        x *= half.c;
-        width = dot(offset, listener.forward) / distance * half.s;
+        if (spread != motion.cached_spread_eval) {
+            const auto half = detmath::sincos(spread * (0.5f * kDeg2Rad));
+            motion.cached_spread_eval = spread;
+            motion.cached_spread_cos = half.c;
+            motion.cached_spread_sin = half.s;
+        }
+        x *= motion.cached_spread_cos;
+        width = dot(offset, listener.forward) * inv_d * motion.cached_spread_sin;
     }
     if (!std::isfinite(x) || !std::isfinite(width)) return {};
     return {blend, x - width, x + width, spread > 0};
+}
+
+inline uint64_t transform_chain_version(const Transform* t) {
+    uint64_t h = t->transform_version;
+    uint64_t depth = 1;
+    for (const Transform* p = t->parent; p; p = p->parent) {
+        h = (h * 1099511628211ull) ^ p->transform_version;
+        ++depth;
+    }
+    return h ^ (depth * 0x9e3779b97f4a7c15ull);
+}
+
+inline bool spatial_settings_unchanged(const SourceMotion& motion, const AudioSourceComponent& s) {
+    const auto& p = s.spatial;
+    return motion.cached_blend == p.blend && motion.cached_spread == p.spread &&
+           motion.cached_doppler == p.doppler_level && motion.cached_zone_mix == p.zone_mix &&
+           motion.cached_min_dist == p.min_distance && motion.cached_max_dist == p.max_distance &&
+           motion.cached_rolloff == p.rolloff && motion.cached_vel_mode == p.velocity_mode &&
+           motion.cached_bypass_zones == s.bypass_reverb_zones &&
+           motion.cached_blend_curve == p.blend_curve.get() &&
+           motion.cached_rolloff_curve == p.rolloff_curve.get() &&
+           motion.cached_spread_curve == p.spread_curve.get() &&
+           motion.cached_zone_curve == p.zone_curve.get() &&
+           (p.velocity_mode != 0 || s.game_object->components.size() == motion.cached_comp_count);
+}
+
+inline bool computes_zero_beyond_max(const SpatialSettings& p) {
+    if (!(p.max_distance > 0.0f) || p.rolloff == 0) return false;  // Logarithmic continues past maxDistance
+    const float blend1 = p.blend_curve ? std::clamp(p.blend_curve->evaluate(1.0f), 0.0f, 1.0f) : p.blend;
+    if (blend1 < 1.0f) return false;
+    return distance_gain(p, p.max_distance, 1.0f) <= 0.0f;
+}
+
+void add_active_source(AudioSourceComponent* s) {
+    if (!s || s->active_list_slot >= 0 || !g_clip_tables_alive) return;
+    s->active_list_slot = int32_t(g_active_sources.size());
+    g_active_sources.push_back(s);
+}
+
+void remove_active_source(AudioSourceComponent* s) {
+    if (!s || s->active_list_slot < 0 || !g_clip_tables_alive) return;
+    const size_t idx = size_t(s->active_list_slot);
+    AudioSourceComponent* back = g_active_sources.back();
+    g_active_sources[idx] = back;
+    back->active_list_slot = int32_t(idx);
+    g_active_sources.pop_back();
+    s->active_list_slot = -1;
+}
+
+void remove_live_source(AudioSourceComponent* s) {
+    if (!s || s->source_list_slot < 0 || !g_clip_tables_alive) return;
+    const size_t idx = size_t(s->source_list_slot);
+    AudioSourceComponent* back = g_sources.back();
+    g_sources[idx] = back;
+    back->source_list_slot = int32_t(idx);
+    g_sources.pop_back();
+    s->source_list_slot = -1;
 }
 
 void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, bool starting) {
@@ -1180,11 +1260,84 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     auto& motion = s.motion;
     auto& source = s.source;
     const auto& p = s.spatial;
+    auto* t = s.game_object ? s.game_object->transform() : nullptr;
+    const uint64_t g_tgen = transform_change_generation();
+    uint64_t chain_ver = 0;
+    bool have_chain_ver = false;
+    bool have_pos = false;
+    Vector3 pos{};
+    const bool settings_same =
+        motion.spatial_cached && p.spatial() && listener.id && t && spatial_settings_unchanged(motion, s);
+
+    if (!starting && settings_same && motion.listener_id == listener.id) {
+        // Resolve source position using ancestor-chain version hash (avoids parent quaternion walks for static sources).
+        if (g_tgen == motion.cached_global_tgen) {
+            pos = motion.cached_src_pos;
+            chain_ver = motion.cached_chain_ver;
+            have_chain_ver = true;
+            have_pos = true;
+        } else {
+            chain_ver = transform_chain_version(t);
+            have_chain_ver = true;
+            if (chain_ver == motion.cached_chain_ver) {
+                pos = motion.cached_src_pos;
+                have_pos = true;
+            }
+        }
+        const bool listener_same = vec3_exact(listener.position, motion.cached_lis_pos) &&
+                                   vec3_exact(listener.right, motion.cached_lis_right) &&
+                                   vec3_exact(listener.forward, motion.cached_lis_fwd);
+        if (listener_same && source.doppler == 1.0f &&
+            (!motion.fixed || (motion.velocity.x == 0.0f && motion.velocity.y == 0.0f && motion.velocity.z == 0.0f))) {
+            if (have_pos) {
+                motion.cached_global_tgen = g_tgen;
+                return;
+            }
+            pos = t->position();
+            have_pos = true;
+            if (vec3_exact(pos, motion.cached_src_pos)) {
+                motion.cached_global_tgen = g_tgen;
+                motion.cached_chain_ver = chain_ver;
+                return;
+            }
+        }
+        // Fast silent-beyond-maxDistance cull: if attenuation is already 0 and remains 0 beyond
+        // max_distance (Linear/Custom rolloff hitting 0 at normalized=1 with full 3D blend), skip
+        // sqrt, curve evaluation, pan/sincos, Doppler, and mixer Command::Params until back in range.
+        if (motion.cached_zero_beyond_max && source.attenuation == 0.0f && !g.mixer->has_active_oneshots(source)) {
+            if (!have_pos) {
+                pos = t->position();
+                have_pos = true;
+            }
+            const Vector3 off = sub(pos, listener.position);
+            const float d2 = dot(off, off);
+            if (d2 >= p.max_distance * p.max_distance) {
+                motion.beyond_max_silent = true;
+                motion.cached_global_tgen = g_tgen;
+                motion.cached_chain_ver = chain_ver;
+                motion.cached_src_pos = pos;
+                return;
+            }
+            if (motion.beyond_max_silent) {
+                motion.beyond_max_silent = false;
+                motion.listener_id = 0;  // re-seed Doppler positions cleanly on re-entry
+            }
+        }
+    }
     float attenuation = 1, doppler = 1, mix = p.zone_mix;
     SpatialPan pan;
-    auto* t = s.game_object ? s.game_object->transform() : nullptr;
     if (p.spatial() && listener.id && t) {
-        const Vector3 pos = t->position();
+        if (!have_chain_ver) {
+            chain_ver = (motion.spatial_cached && g_tgen == motion.cached_global_tgen) ? motion.cached_chain_ver
+                                                                                      : transform_chain_version(t);
+        }
+        if (!have_pos) {
+            if (motion.spatial_cached && (g_tgen == motion.cached_global_tgen || chain_ver == motion.cached_chain_ver)) {
+                pos = motion.cached_src_pos;
+            } else {
+                pos = t->position();
+            }
+        }
         const Vector3 offset = sub(pos, listener.position);
         const float distance = length(offset);
         const float normalized = p.max_distance > 0 ? std::min(distance / p.max_distance, 1.0f) : 1;
@@ -1193,11 +1346,28 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
         attenuation = (1 - blend) + blend * distance_gain(p, distance, normalized);
         const float spread = p.spread_curve ? 360 * std::clamp(p.spread_curve->evaluate(normalized), 0.0f, 1.0f)
                                             : p.spread;
-        pan = spatial_pan(listener, offset, distance, blend, spread);
+        const bool zero_beyond_max = settings_same ? motion.cached_zero_beyond_max : computes_zero_beyond_max(p);
+        pan = spatial_pan(listener, offset, distance, blend, spread, motion);
+        const float next_spread_eval = motion.cached_spread_eval;
+        const float next_spread_cos = motion.cached_spread_cos;
+        const float next_spread_sin = motion.cached_spread_sin;
 
-        const bool fixed = fixed_velocity(s);
-        if (motion.listener_id != listener.id || motion.fixed != fixed || (starting && !g.mixer->is_playing(source))) {
-            motion = {listener.id, fixed, pos, {}, listener.position};
+        const size_t comp_count = s.game_object->components.size();
+        bool fixed;
+        if (p.velocity_mode != 0) {
+            fixed = (p.velocity_mode == 1);
+        } else if (motion.spatial_cached && motion.cached_vel_mode == 0 && motion.cached_comp_count == comp_count) {
+            fixed = motion.cached_fixed_vel;
+        } else {
+            fixed = fixed_velocity(s);
+        }
+        if (motion.beyond_max_silent || motion.listener_id != listener.id || motion.fixed != fixed ||
+            (starting && !g.mixer->is_playing(source))) {
+            motion = {};
+            motion.listener_id = listener.id;
+            motion.fixed = fixed;
+            motion.position = pos;
+            motion.listener_position = listener.position;
         } else if (starting) {
             // A new one-shot shares the live source's pitch. Don't consume this frame's motion twice.
             doppler = source.doppler;
@@ -1212,6 +1382,33 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
             if (!fixed) motion.position = pos;
             motion.listener_position = listener.position;
         }
+        motion.cached_spread_eval = next_spread_eval;
+        motion.cached_spread_cos = next_spread_cos;
+        motion.cached_spread_sin = next_spread_sin;
+        motion.spatial_cached = true;
+        motion.cached_fixed_vel = fixed;
+        motion.cached_zero_beyond_max = zero_beyond_max;
+        motion.beyond_max_silent = false;
+        motion.cached_global_tgen = g_tgen;
+        motion.cached_chain_ver = chain_ver;
+        motion.cached_src_pos = pos;
+        motion.cached_lis_pos = listener.position;
+        motion.cached_lis_right = listener.right;
+        motion.cached_lis_fwd = listener.forward;
+        motion.cached_comp_count = comp_count;
+        motion.cached_blend = p.blend;
+        motion.cached_spread = p.spread;
+        motion.cached_doppler = p.doppler_level;
+        motion.cached_zone_mix = p.zone_mix;
+        motion.cached_min_dist = p.min_distance;
+        motion.cached_max_dist = p.max_distance;
+        motion.cached_rolloff = p.rolloff;
+        motion.cached_vel_mode = p.velocity_mode;
+        motion.cached_bypass_zones = s.bypass_reverb_zones;
+        motion.cached_blend_curve = p.blend_curve.get();
+        motion.cached_rolloff_curve = p.rolloff_curve.get();
+        motion.cached_spread_curve = p.spread_curve.get();
+        motion.cached_zone_curve = p.zone_curve.get();
     } else {
         motion = {};
     }
@@ -1221,22 +1418,28 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     mix = s.bypass_reverb_zones || !std::isfinite(mix) ? 0 : std::clamp(mix, 0.f, 1.1f);
     const float send = mix <= 1 ? mix : std::pow(10.f, 5 * (mix - 1));
     const auto& old = source.spatial_pan;
-    if (source.zone_send == send && source.attenuation == attenuation && source.doppler == doppler &&
+    const float old_doppler = source.doppler;
+    if (source.zone_send == send && source.attenuation == attenuation && old_doppler == doppler &&
         old.blend == pan.blend && old.left == pan.left && old.right == pan.right && old.spread == pan.spread) return;
     source.zone_send = send;
     source.spatial_pan = pan;
     source.attenuation = attenuation;
     source.doppler = doppler;
-    if (source.paused || g.mixer->is_playing(source)) g.mixer->update_params(source);
+    // A muted or zero-volume looping source with no active one-shots and unchanged Doppler pitch
+    // produces identically zero output regardless of pan/attenuation/zone_send; keeping the fields
+    // updated above ensures any subsequent set_volume/set_mute/play_one_shot sends the current values.
+    const bool audible_or_pitch_change =
+        (old_doppler != doppler) || (!source.mute && source.volume > 0.0f) || g.mixer->has_active_oneshots(source);
+    if (audible_or_pitch_change && (source.paused || g.mixer->is_playing(source))) g.mixer->update_params(source);
 }
 
 }  // namespace
 
 void update_fixed(float dt) {
-    if (!g.mixer || dt <= 0) return;
-    for (auto* s : g_sources) {
+    if (!g.mixer || dt <= 0 || g_active_sources.empty()) return;
+    for (auto* s : g_active_sources) {
         auto& m = s->motion;
-        if (!m.fixed || !s->game_object) continue;
+        if (s->spatial_deferred || !m.fixed || !s->game_object) continue;
         if (auto* t = s->game_object->transform()) {
             const Vector3 pos = t->position();
             m.velocity = unity_math::scale(unity_math::sub(pos, m.position), 1 / dt);
@@ -1285,7 +1488,10 @@ void SourceFilter::set_cutoff(float hz) {
 
 AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, DeferRegister{}) {
     register_object();
-    if (g_clip_tables_alive) g_sources.insert(this);
+    if (g_clip_tables_alive) {
+        source_list_slot = int32_t(g_sources.size());
+        g_sources.push_back(this);
+    }
 }
 
 namespace {
@@ -1298,7 +1504,8 @@ void forget_awake(AudioSourceComponent* s) {
 
 void AudioSourceComponent::on_retire() {
     forget_awake(this);
-    if (g_clip_tables_alive) g_sources.erase(this);
+    remove_active_source(this);
+    remove_live_source(this);
     if (g.mixer) g.mixer->stop(source, true);
     Behaviour::on_retire();
 }
@@ -1307,7 +1514,8 @@ AudioSourceComponent::~AudioSourceComponent() {
     begin_destroy();
     if (!retired_) {
         forget_awake(this);
-        if (g_clip_tables_alive) g_sources.erase(this);
+        remove_active_source(this);
+        remove_live_source(this);
         if (g.mixer) g.mixer->stop(source, true);
     }
 }
@@ -1490,12 +1698,21 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
 
 void route_source(AudioSourceComponent* s) {
     if (!s || !g.mixer) return;
+    add_active_source(s);
+    s->spatial_deferred = false;
     // First play picks up scene and clone components in either attachment order.
     sync_filters(s, filters_on(s->game_object));
     sync_spatial(*s, s->spatial.spatial() ? active_listener() : Listener{}, 0, true);
     if (s->output_group_id == s->routed_group_id) return;
     s->routed_group_id = s->output_group_id;
     g.mixer->set_source_bus(s->source, bus_for_group(s->output_group_id), 1.0f);
+}
+
+void sync_source_spatial(AudioSourceComponent* s) {
+    if (!s || !s->spatial_deferred || !g.mixer) return;
+    s->spatial_deferred = false;
+    s->motion.listener_id = 0;  // re-seed positions cleanly without a teleport Doppler spike
+    if (s->spatial.spatial()) sync_spatial(*s, active_listener(), 0, true);
 }
 
 void note_awake(AudioSourceComponent* s) {
@@ -1508,31 +1725,63 @@ void note_awake(AudioSourceComponent* s) {
 }
 
 void update_frame(float delta_time, float unscaled_delta_time) {
-    update_mixers(delta_time, unscaled_delta_time);
+    static profile::Counter* const prof_mixers = profile::counter("audio: update_mixers");
+    static profile::Counter* const prof_zone = profile::counter("audio: sync_zone");
+    static profile::Counter* const prof_active = profile::counter("audio: active_sources");
+    static profile::Counter* const prof_awake = profile::counter("audio: awake_queue");
+    {
+        profile::Scope t(prof_mixers);
+        update_mixers(delta_time, unscaled_delta_time);
+    }
     if (g.mixer) g.mixer->flush_staged();  // the frame's bus effect edits, each whole
     if (g.mixer) {
         Listener listener;
         bool searched = false;
-        sync_zone(listener, searched);
-        for (auto* s : g_sources) {
-            if (!s->spatial.spatial() && !s->motion.listener_id) continue;
-            if (!s->source.paused && !g.mixer->is_playing(s->source)) {
-                s->motion = {};
-                s->source.attenuation = s->source.doppler = 1;
-                s->source.spatial_pan = {};
-                continue;
+        {
+            profile::Scope t(prof_zone);
+            sync_zone(listener, searched);
+        }
+        if (!g_active_sources.empty()) {
+            profile::Scope t(prof_active);
+            g.mixer->begin_batch();
+            for (size_t i = 0; i < g_active_sources.size();) {
+                AudioSourceComponent* s = g_active_sources[i];
+                if (!s->source.paused && !g.mixer->is_playing(s->source)) {
+                    s->motion = {};
+                    s->spatial_deferred = false;
+                    s->source.attenuation = s->source.doppler = 1;
+                    s->source.spatial_pan = {};
+                    remove_active_source(s);
+                    continue;
+                }
+                ++i;
+                if (!s->spatial.spatial() && !s->motion.listener_id) continue;
+                // A muted or zero-volume source with no active one-shots produces zero output;
+                // defer 3D pan/attenuation/Doppler computation until it becomes audible again.
+                if ((s->source.mute || s->source.volume <= 0.0f) && !g.mixer->has_active_oneshots(s->source)) {
+                    s->spatial_deferred = true;
+                    s->motion.spatial_cached = false;
+                    continue;
+                }
+                if (!searched) {
+                    listener = active_listener();
+                    searched = true;
+                }
+                const bool was_deferred = s->spatial_deferred;
+                if (was_deferred) {
+                    s->spatial_deferred = false;
+                    s->motion.listener_id = 0;
+                }
+                sync_spatial(*s, listener, (s->source.paused || was_deferred) ? 0 : delta_time, was_deferred);
             }
-            if (!searched) {
-                listener = active_listener();
-                searched = true;
-            }
-            sync_spatial(*s, listener, s->source.paused ? 0 : delta_time, false);
+            g.mixer->end_batch();
         }
     }
     // Play On Awake. Unity plays a source when it is added to the audio manager (created, enabled or activated);
     // scripts that then play, stop or reclip it override that, which awake_touched stands for here. The queue holds
     // only sources that woke since the last frame, so a frame where none did costs nothing.
     if (g_awake_queue.empty()) return;
+    profile::Scope t_awake(prof_awake);
     std::vector<AudioSourceComponent*> wake;
     wake.swap(g_awake_queue);
     // In a fixed order, so a frame-driven run mixes the same way every time.

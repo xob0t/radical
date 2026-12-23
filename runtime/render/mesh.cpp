@@ -467,6 +467,7 @@ void Mesh::release_packed_ib() {
     pib.attempted = false;
     pib.first_index.clear();
     pib.index_count.clear();
+    extra_->geo_cache.sub0_valid = false;
 }
 
 bool Mesh::try_build_packed_ib() {
@@ -1246,10 +1247,22 @@ inline gfx::Topology mesh_topology_of(uint8_t topo) {
 }
 }  // namespace
 
-bool Mesh::submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
-                              int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count) {
-    gfx::Device* dev = device();
+bool Mesh::submesh_index_info_on(gfx::Device* dev, int submesh, gfx::Buffer*& index_buffer, bool& index32,
+                                 gfx::Topology& topology, int32_t& base_vertex, uint32_t& first_index,
+                                 uint32_t& index_count) {
     if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
+    if (submesh == 0 && extra_) {
+        const auto& gc = extra_->geo_cache;
+        if (gc.dev == dev && gc.rev == revision_ && gc.sub0_valid) {
+            index_buffer = gc.sub0_index_buffer;
+            index32 = gc.sub0_index32;
+            topology = gc.sub0_topology;
+            base_vertex = gc.sub0_base_vertex;
+            first_index = gc.sub0_first_index;
+            index_count = gc.sub0_index_count;
+            return true;
+        }
+    }
     SubMesh* s = sub(submesh);
     if (!s || !s->indices || !gpu_index_count(s->indices)) return false;
     if (submesh_count_ > 1 && !ever_mutated_ && try_build_packed_ib()) {
@@ -1270,7 +1283,25 @@ bool Mesh::submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& ind
     }
     base_vertex = s->base_vertex;
     topology = mesh_topology_of(s->topology);
+    if (submesh == 0 && extra_) {
+        auto& gc = extra_->geo_cache;
+        if (gc.dev == dev && gc.rev == revision_) {
+            gc.sub0_index_buffer = index_buffer;
+            gc.sub0_index32 = index32;
+            gc.sub0_topology = topology;
+            gc.sub0_base_vertex = base_vertex;
+            gc.sub0_first_index = first_index;
+            gc.sub0_index_count = index_count;
+            gc.sub0_valid = true;
+        }
+    }
     return true;
+}
+
+bool Mesh::submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
+                              int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count) {
+    return submesh_index_info_on(device(), submesh, index_buffer, index32, topology, base_vertex, first_index,
+                                 index_count);
 }
 
 bool Mesh::gather_packed_submesh_runs(const int* submeshes, size_t count, gfx::DrawCall& base_call,
@@ -1322,12 +1353,21 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
                     const gfx::VertexStream* skinned) {
     gfx::Device* dev = device();
     if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
-    if (!submesh_index_info(submesh, c.index_buffer, c.index32, c.topology, c.base_vertex, c.first_index, c.index_count))
-        return false;
 
     if (!skinned && extra_) {
         auto& gc = extra_->geo_cache;
         if (gc.dev == dev && gc.rev == revision_ && gc.attrib_count > 0) {
+            if (submesh == 0 && gc.sub0_valid) {
+                c.index_buffer = gc.sub0_index_buffer;
+                c.index32 = gc.sub0_index32;
+                c.topology = gc.sub0_topology;
+                c.base_vertex = gc.sub0_base_vertex;
+                c.first_index = gc.sub0_first_index;
+                c.index_count = gc.sub0_index_count;
+            } else if (!submesh_index_info_on(dev, submesh, c.index_buffer, c.index32, c.topology, c.base_vertex,
+                                              c.first_index, c.index_count)) {
+                return false;
+            }
             std::memcpy(c.streams, gc.streams, size_t(gc.stream_count) * sizeof(gfx::VertexStream));
             c.attribs = gc.attribs;
             c.attrib_count = gc.attrib_count;
@@ -1335,6 +1375,10 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
             return true;
         }
     }
+
+    if (!submesh_index_info_on(dev, submesh, c.index_buffer, c.index32, c.topology, c.base_vertex, c.first_index,
+                               c.index_count))
+        return false;
 
     int n = 0, streams = 0;
     if (skinned) c.streams[streams++] = *skinned;
@@ -1375,6 +1419,17 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
         gc.stream_count = streams;
         if (n > 0) std::memcpy(gc.attribs, attribs, size_t(n) * sizeof(gfx::VertexAttrib));
         if (streams > 0) std::memcpy(gc.streams, c.streams, size_t(streams) * sizeof(gfx::VertexStream));
+        if (submesh == 0) {
+            gc.sub0_index_buffer = c.index_buffer;
+            gc.sub0_index32 = c.index32;
+            gc.sub0_topology = c.topology;
+            gc.sub0_base_vertex = c.base_vertex;
+            gc.sub0_first_index = c.first_index;
+            gc.sub0_index_count = c.index_count;
+            gc.sub0_valid = true;
+        } else {
+            gc.sub0_valid = false;
+        }
     }
     return true;
 }

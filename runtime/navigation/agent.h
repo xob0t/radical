@@ -61,14 +61,21 @@ private:
     Vector3 foot(Vector3 point) const;
     void write_position();
     void advance_corners();
+    void sync_transform_active();
+    void stamp_transform_sync(const Transform* t);
     bool bound = false, manual = false, path_stale = false;
     bool projection_pending = false;
     uint64_t mesh_revision = 0;
+    uint64_t sync_global_tgen = 0;
+    uint64_t sync_tr_ver = 0;
     int agent_type = 0;
     uint32_t area_mask = 0;
     float offset = 0;
     Vector3 requested{}, manual_velocity{}, last_transform{}, next_velocity{};
     Boundary boundary;
+    void* move_hint_surface = nullptr;
+    uint32_t move_hint_ref = 0;
+    uint64_t move_hint_rev = 0;
     Path path;
     size_t corner = 0;
 #else

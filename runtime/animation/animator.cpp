@@ -33,6 +33,7 @@
 #include "core/unity_math.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "player/timing.h"
 #include "render/camera.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -58,8 +59,12 @@ inline int32_t round_pptr_index(float f) { return f >= 0.0f ? int32_t(f + 0.5f) 
 
 EventObserver g_event_observer = nullptr;
 
-// Unchanged-write skipping (RADICAL_ANIM_SKIP_UNCHANGED, default on).
+// Unchanged-write skipping (RADICAL_ANIM_SKIP_UNCHANGED, default on) and bone TRS write epsilon
+// (RADICAL_ANIM_WRITE_EPS: 0 in deterministic mode / PC default; 1e-5 on Vita real-time runs to
+// skip sub-epsilon bone Transform writes and mark_dirty cascades during slow-motion while state
+// time still advances accurately and sb.last_v tracks the last written pose so drift never accumulates).
 int g_skip_unchanged_override = -1;  // -1: read env, 0: off, 1: on
+float g_write_eps_override = -1.0f;  // <0: read env/default, >=0: explicit eps
 SkipWriteStats g_skip_stats{};
 
 bool skip_unchanged_enabled() {
@@ -72,15 +77,48 @@ bool skip_unchanged_enabled() {
     return on != 0;
 }
 
-inline bool slot_value_matches(const Slot& s, const float* a, int32_t a_obj, const float* b, int32_t b_obj) {
+float anim_write_eps() {
+    if (g_write_eps_override >= 0.0f) return g_write_eps_override;
+    static const float env_eps = []() -> float {
+        const char* s = std::getenv("RADICAL_ANIM_WRITE_EPS");
+        if (!s || !*s) return -1.0f;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !std::isfinite(v) || v < 0.0f) return 0.0f;
+        return v;
+    }();
+    if (env_eps >= 0.0f) return env_eps;
+#if defined(__vita__)
+    return player::timing::deterministic() ? 0.0f : 1e-5f;
+#else
+    return 0.0f;
+#endif
+}
+
+inline bool vec3_within(const float* a, const float* b, float eps) {
+    if (eps <= 0.0f) return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    return std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps && std::fabs(a[2] - b[2]) <= eps;
+}
+
+inline bool quat_within(const float* a, const float* b, float eps) {
+    if (eps <= 0.0f) return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+    if (std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps && std::fabs(a[2] - b[2]) <= eps &&
+        std::fabs(a[3] - b[3]) <= eps)
+        return true;
+    return std::fabs(a[0] + b[0]) <= eps && std::fabs(a[1] + b[1]) <= eps && std::fabs(a[2] + b[2]) <= eps &&
+           std::fabs(a[3] + b[3]) <= eps;
+}
+
+inline bool slot_value_matches(const Slot& s, const float* a, int32_t a_obj, const float* b, int32_t b_obj,
+                               float eps = 0.0f) {
     switch (s.kind) {
         case Kind::Active:
         case Kind::BehaviourEnabled:
         case Kind::RendererEnabled: return float_to_bool(a[0]) == float_to_bool(b[0]);
         case Kind::Sprite: return a_obj == b_obj;
         case Kind::Position:
-        case Kind::Scale: return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
-        case Kind::Rotation: return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+        case Kind::Scale: return vec3_within(a, b, eps);
+        case Kind::Rotation: return quat_within(a, b, eps);
         case Kind::FloatField:
         case Kind::Registered:
         case Kind::Material: return a[0] == b[0];
@@ -187,6 +225,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->fast_clip_maps.clear();
             rt->last_fast_clip_id = 0;
             rt->last_fast_clip = nullptr;
+            rt->clip_cursors.clear();
             rt->cached_controller = nullptr;
             rt->cached_data_owner = nullptr;
             rt->cached_controller_epoch = 0;
@@ -1383,7 +1422,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             vals = const_data;
                         } else {
                             values.resize(size_t(const_base) + 3u);
-                            std::vector<uint16_t>* cursor = nullptr;
+                            ClipData::StreamedCursor* cursor = nullptr;
                             if (d.streamed_count > 0 && clip_index < 4096u) {
                                 if (rt->clip_cursors.size() <= clip_index)
                                     rt->clip_cursors.resize(size_t(clip_index) + 1);
@@ -1401,11 +1440,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         Slot* slot_data = rt->slots.data();
                         SlotBlend* blend_data = rt->slot_blends.data();
                         uint8_t pptr_kind = AnimatorRuntime::kSinglePptrNone;
-                        for (size_t bi = 0; bi < nbind; bi++) {
+                        auto eval_single_binding = [&](size_t bi) {
                             const int32_t si = compiled_map ? unique_slots[size_t(map_data[bi])] : map_data[bi];
-                            if (si < 0) continue;
+                            if (si < 0) return;
                             Slot& s = slot_data[size_t(si)];
-                            if (s.kind == Kind::Root) continue;
+                            if (s.kind == Kind::Root) return;
                             SlotBlend& sb = blend_data[size_t(si)];
                             const Binding& b = d.bindings[bi];
                             const uint32_t fc = b.first_curve;
@@ -1453,6 +1492,52 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (phase && !s.discrete) d.apply_loop_pose(bi, phase, sb.out);
                             if (track_hold) set_hold(s, sb, sb.out, sb.out_obj);
                             s.out_stamp = out_stamp;
+                        };
+                        if (const auto* fcm = (!phase && !track_hold)
+                                                  ? lookup_fast_clip_map(clip, d, compiled_map, direct_slots)
+                                                  : nullptr;
+                            fcm) {
+                            const auto* fb = fcm->binds.data();
+                            const size_t nfb = fcm->binds.size();
+                            for (size_t k = 0; k < nfb; ++k) {
+                                const auto& e = fb[k];
+                                const float* const src = e.is_const ? (const_data + e.src_off) : (vals + e.src_off);
+                                SlotBlend& sb = blend_data[size_t(e.slot_idx)];
+                                switch (e.mode) {
+                                    case AnimatorRuntime::FastBind::kRotQuat:
+                                        sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
+                                        normalize_quat_inline(sb.out);
+#if !RADICAL_ANIM_NEON
+                                        if (nlayers > 1) normalize_quat_inline(sb.out);
+#endif
+                                        sb.out_obj = 0;
+                                        slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
+                                        break;
+                                    case AnimatorRuntime::FastBind::kRotQuatUnitConst:
+                                        sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
+#if !RADICAL_ANIM_NEON
+                                        if (nlayers > 1) normalize_quat_inline(sb.out);
+#endif
+                                        sb.out_obj = 0;
+                                        slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
+                                        break;
+                                    case AnimatorRuntime::FastBind::kPosOrScale:
+                                        sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = 0.0f;
+                                        sb.out_obj = 0;
+                                        slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
+                                        break;
+                                    case AnimatorRuntime::FastBind::kFloat1:
+                                        sb.out[0] = src[0], sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
+                                        sb.out_obj = 0;
+                                        slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
+                                        break;
+                                    default:
+                                        eval_single_binding(size_t(e.bind_idx));
+                                        break;
+                                }
+                            }
+                        } else {
+                            for (size_t bi = 0; bi < nbind; bi++) eval_single_binding(bi);
                         }
                         rt->last_single_clip = clip;
                         rt->last_single_data = &d;
@@ -1599,7 +1684,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     vals = const_data;
                 } else {
                     values.resize(size_t(const_base) + 3u);
-                    std::vector<uint16_t>* cursor = nullptr;
+                    ClipData::StreamedCursor* cursor = nullptr;
                     if (d.streamed_count > 0 && c.clip_index < 4096u) {
                         if (rt->clip_cursors.size() <= c.clip_index)
                             rt->clip_cursors.resize(size_t(c.clip_index) + 1);
@@ -2051,7 +2136,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 vals = const_data;
             } else {
                 values.resize(size_t(const_base) + 3u);
-                std::vector<uint16_t>* cursor = nullptr;
+                ClipData::StreamedCursor* cursor = nullptr;
                 if (d.streamed_count > 0 && c.clip_index < 4096u) {
                     if (rt->clip_cursors.size() <= c.clip_index)
                         rt->clip_cursors.resize(size_t(c.clip_index) + 1);
@@ -2627,6 +2712,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         };
 
         const bool skip_on = skip_unchanged_enabled();
+        const float write_eps = skip_on ? anim_write_eps() : 0.0f;
         const uint64_t cur_retire_ep = anim_retire_epoch();
         uint16_t clean_domains = 0;
         if (skip_on && rt->written_valid && rt->written_retire_epoch == cur_retire_ep &&
@@ -2745,11 +2831,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     v = sb.out;
                     obj = sb.out_obj;
                     // Per-slot fast path 2: animated slot whose sampled value equals our last written value
-                    // and whose write domain is clean since our last write.
+                    // (within write_eps for bone Transform TRS) and whose write domain is clean since our last write.
                     if (dom_clean && s.wrote_valid) {
                         const bool same = s.last_write_was_def
-                                              ? slot_value_matches(s, s.def, s.def_obj, v, obj)
-                                              : slot_value_matches(s, sb.last_v, sb.last_obj, v, obj);
+                                              ? slot_value_matches(s, s.def, s.def_obj, v, obj, write_eps)
+                                              : slot_value_matches(s, sb.last_v, sb.last_obj, v, obj, write_eps);
                         if (same) {
                             if (track_hold) {
                                 std::memcpy(sb.wrote, v, sizeof sb.wrote);
@@ -2806,45 +2892,70 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     s.wrote_is_def = false;
                 }
                 const Kind kind = s.kind;
-                local_written++;
                 // Hot inline path for Transform TRS slots (dominant in skeletal 3D animation):
                 // avoids cross-TU write_slot() call, resolved_pre_obj(), and script-callback checks.
                 if (kind <= Kind::Scale && o->class_id == ClassID::Transform) {
                     auto* tr = static_cast<Transform*>(o);
+                    bool wrote_tr = false;
                     if (kind == Kind::Rotation) {
-                        const Quaternion& q = tr->local_rotation;
-                        if (q.x != v[0] || q.y != v[1] || q.z != v[2] || q.w != v[3]) {
+                        const float cur[4] = {tr->local_rotation.x, tr->local_rotation.y, tr->local_rotation.z,
+                                              tr->local_rotation.w};
+                        const bool same = skip_on ? quat_within(cur, v, write_eps)
+                                                  : (cur[0] == v[0] && cur[1] == v[1] && cur[2] == v[2] && cur[3] == v[3]);
+                        if (!same) {
                             tr->local_rotation = {v[0], v[1], v[2], v[3]};
                             tr->mark_transform_changed_from_animator();
+                            wrote_tr = true;
                         }
                     } else if (kind == Kind::Position) {
-                        const Vector3& p = tr->local_position;
-                        if (p.x != v[0] || p.y != v[1] || p.z != v[2]) {
+                        const float cur[3] = {tr->local_position.x, tr->local_position.y, tr->local_position.z};
+                        const bool same = skip_on ? vec3_within(cur, v, write_eps)
+                                                  : (cur[0] == v[0] && cur[1] == v[1] && cur[2] == v[2]);
+                        if (!same) {
                             tr->local_position = {v[0], v[1], v[2]};
                             tr->mark_transform_changed_from_animator();
+                            wrote_tr = true;
                         }
                     } else {
-                        const Vector3& sc = tr->local_scale;
-                        if (sc.x != v[0] || sc.y != v[1] || sc.z != v[2]) {
+                        const float cur[3] = {tr->local_scale.x, tr->local_scale.y, tr->local_scale.z};
+                        const bool same = skip_on ? vec3_within(cur, v, write_eps)
+                                                  : (cur[0] == v[0] && cur[1] == v[1] && cur[2] == v[2]);
+                        if (!same) {
                             tr->local_scale = {v[0], v[1], v[2]};
                             tr->mark_transform_changed_from_animator();
+                            wrote_tr = true;
                         }
                     }
+                    if (!skip_on || wrote_tr) local_written++;
+                    else local_skipped++;
                     if (!shared_tx && dom < kAnimWriteDomainCount) {
                         s.wrote_valid = true;
-                        if (!animated && base_wd >= 1.0f) {
+                        if (!animated && base_wd >= 1.0f && (wrote_tr || write_eps <= 0.0f)) {
                             s.last_write_was_def = true;
                         } else {
                             s.last_write_was_def = false;
                             SlotBlend& sb = blend_data[si];
-                            sb.last_v[0] = v[0];
-                            sb.last_v[1] = v[1];
-                            sb.last_v[2] = v[2];
-                            if (kind == Kind::Rotation) sb.last_v[3] = v[3];
+                            // Record the actual Transform value (not the skipped eval) so sub-epsilon
+                            // frames accumulate cleanly without drift until crossing write_eps.
+                            if (kind == Kind::Rotation) {
+                                sb.last_v[0] = tr->local_rotation.x;
+                                sb.last_v[1] = tr->local_rotation.y;
+                                sb.last_v[2] = tr->local_rotation.z;
+                                sb.last_v[3] = tr->local_rotation.w;
+                            } else if (kind == Kind::Position) {
+                                sb.last_v[0] = tr->local_position.x;
+                                sb.last_v[1] = tr->local_position.y;
+                                sb.last_v[2] = tr->local_position.z;
+                            } else {
+                                sb.last_v[0] = tr->local_scale.x;
+                                sb.last_v[1] = tr->local_scale.y;
+                                sb.last_v[2] = tr->local_scale.z;
+                            }
                         }
                     }
                     continue;
                 }
+                local_written++;
                 const Property* prop = s.prop;
                 const int32_t target = s.target;
                 Il2CppObject* pre_wrap = nullptr;
@@ -3863,6 +3974,7 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
         rt->fast_clip_maps.clear();
         rt->last_fast_clip_id = 0;
         rt->last_fast_clip = nullptr;
+        rt->clip_cursors.clear();
         invalidate_single_cache(*rt);
         return;
     }
@@ -4224,6 +4336,8 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
 }
 
 void set_skip_unchanged_for_test(int override_mode) { g_skip_unchanged_override = override_mode; }
+
+void set_write_eps_for_test(float eps) { g_write_eps_override = eps; }
 
 SkipWriteStats skip_write_stats() { return g_skip_stats; }
 

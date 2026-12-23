@@ -5150,6 +5150,12 @@ int run(const Options& options) {
     using SendAllFn = void (*)(const MethodInfo* Messages::*, const char*, const std::string&);
     const SendAllFn send_all = prof_on ? &send_all_profiled : &send_all_plain;
     profile::Counter* const c_phys2d_fixed = prof_on ? profile::counter("physics2d: fixed_update") : nullptr;
+    profile::Counter* const c_phys3d_interp = prof_on ? profile::counter("physics3d: interpolate") : nullptr;
+    profile::Counter* const c_phys2d_frame = prof_on ? profile::counter("physics2d: frame_update") : nullptr;
+    profile::Counter* const c_nav_update = prof_on ? profile::counter("navigation: update") : nullptr;
+    profile::Counter* const c_nav_sync = prof_on ? profile::counter("navigation: sync_agents") : nullptr;
+    profile::Counter* const c_anim_legacy = prof_on ? profile::counter("anim: legacy") : nullptr;
+    profile::Counter* const c_trails = prof_on ? profile::counter("render: update_trails") : nullptr;
     profile::Counter* const c_coro_fixed = prof_on ? profile::counter("player: coroutines FixedUpdate") : nullptr;
     profile::Counter* const c_coro_upd = prof_on ? profile::counter("player: coroutines and invokes") : nullptr;
     profile::Counter* const c_directors = prof_on ? profile::counter("player: PlayableDirectors") : nullptr;
@@ -5273,15 +5279,26 @@ int run(const Options& options) {
             profile::Scope timed(updates);
 #ifdef RADICAL_PHYSICS3D
             player_loop::run_to(player_loop::Native::PhysicsUpdate);
-            if (state.fixed_delta_time > 0)
+            if (state.fixed_delta_time > 0) {
+                std::optional<profile::Scope> sc;
+                if (c_phys3d_interp) sc.emplace(c_phys3d_interp);
                 physics3d::interpolate(float((state.time - state.fixed_time) / state.fixed_delta_time));
+            }
 #endif
             player_loop::run_to(player_loop::Native::Physics2DUpdate);
-            physics2d::frame_update(state.delta_time, state.time);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_phys2d_frame) sc.emplace(c_phys2d_frame);
+                physics2d::frame_update(state.delta_time, state.time);
+            }
 #ifdef RADICAL_NAVMESH
             player_loop::run_to(player_loop::Native::AIUpdate);
-            navigation::update_obstacles(state.delta_time);
-            navigation::update_agents(state.delta_time);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_nav_update) sc.emplace(c_nav_update);
+                navigation::update_obstacles(state.delta_time);
+                navigation::update_agents(state.delta_time);
+            }
 #endif
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
@@ -5311,12 +5328,20 @@ int run(const Options& options) {
             }
 #ifdef RADICAL_NAVMESH
             player_loop::run_to(player_loop::Native::AIUpdatePostScript);
-            navigation::sync_agents();
+            {
+                std::optional<profile::Scope> sc;
+                if (c_nav_sync) sc.emplace(c_nav_sync);
+                navigation::sync_agents();
+            }
 #endif
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
             player_loop::run_to(player_loop::Native::LegacyAnimationUpdate);
-            anim::update_legacy(state.delta_time);
+            {
+                std::optional<profile::Scope> sc;
+                if (c_anim_legacy) sc.emplace(c_anim_legacy);
+                anim::update_legacy(state.delta_time);
+            }
             render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::ParticleSystemBeginUpdateAll);
             icalls::set_phase(where + " ParticleSystem");
@@ -5339,7 +5364,11 @@ int run(const Options& options) {
             // them turns off again doesn't start (start-order-anim-event-disable, -disable-post).
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRateLate);
             if (!g_pending_starts.empty()) run_pending_starts(where + " late");
-            render::update_trails();
+            {
+                std::optional<profile::Scope> sc;
+                if (c_trails) sc.emplace(c_trails);
+                render::update_trails();
+            }
         }
         {
             static profile::Counter* const destroys = profile::counter("player: pending destroys");
@@ -5377,7 +5406,7 @@ int run(const Options& options) {
             profile::Scope timed(graveyard);
             flush_graveyard_and_prune_ticks();
         }
-        gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
+        gc::frame_slice(timing::frame_work_seconds(), steps);  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
         timing::end_frame();

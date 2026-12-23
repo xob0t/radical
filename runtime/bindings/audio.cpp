@@ -325,6 +325,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_mute_Injected(System.IntPtr,System.B
     auto* s = source_of(self);
     if (!s) return;
     s->source.mute = mute;
+    if (!mute && s->source.volume > 0.0f && s->spatial_deferred) audio::sync_source_spatial(s);
     if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
 }
 
@@ -374,6 +375,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
     s->source.volume = std::isnan(volume) ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
+    if (!s->source.mute && s->source.volume > 0.0f && s->spatial_deferred) audio::sync_source_spatial(s);
     m->update_params(s->source);
 }
 

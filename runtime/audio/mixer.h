@@ -343,6 +343,7 @@ public:
     // shorter than the header says, a clip with too many channels). The threads that fill it don't log.
     bool has_report() const { return report_.load(std::memory_order_acquire) != 0; }
     void report();
+    static uint64_t report_epoch();
 
     // Immutable owner worker decided at construction: each worker touches only streams it owns.
     Owner owner() const { return owner_; }
@@ -489,12 +490,16 @@ public:
     void set_loop(Source& s, bool loop);
     // volume, pitch, pan, mute, priority, ignore_listener_pause or filters changed.
     void update_params(Source& s);
+    // Batch multiple main-thread commands (e.g. per-frame spatial updates) under one queue_mutex_ lock.
+    void begin_batch();
+    void end_batch();
     // AudioSource.time / timeSamples (clip frames).
     void set_position(Source& s, int64_t frame);
     int64_t position(const Source& s) const;
     void set_scheduled_start(Source& s, double dsp_time);
     void set_scheduled_end(Source& s, double dsp_time);
     bool is_playing(const Source& s) const;
+    bool has_active_oneshots(const Source& s) const;
 
     void set_listener_volume(float v);
     void set_listener_pause(bool paused);
@@ -787,6 +792,10 @@ private:
     size_t free_batch_count_ = 0;            // guarded by queue_mutex_
     Voice* graveyard_head_ = nullptr;        // guarded by queue_mutex_; freed by collect()
     Voice* graveyard_tail_ = nullptr;
+    std::atomic<bool> collect_pending_{false};
+    uint64_t last_stream_report_epoch_ = 0;
+    int batch_depth_ = 0;
+    std::vector<Command> batch_cmds_;
     // Mixer thread (fixed-capacity preallocated storage: never allocates or grows on render()).
     size_t voice_cap_ = 0;
     std::unique_ptr<Voice*[]> voices_;

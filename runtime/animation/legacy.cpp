@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "animation/animator_internal.h"
+#include "core/class_cache.h"
 #include "scripting/managed.h"
 
 namespace radical {
@@ -164,8 +165,11 @@ void Animation::evaluate(float dt, bool sample_only) {
 }
 
 void anim::update_legacy(float delta_time) {
-    for (auto* a : objects_of_class<Animation>(ClassID::Animation)) {
-        if (a->is_destroyed() || a->destroying || a->persistent_asset) continue;
+    if (objects_of_class_raw(ClassID::Animation).empty()) return;
+    static ClassCache<Animation> cache(ClassID::Animation);
+    auto snap = cache.get();
+    for (Animation* a : *snap) {
+        if (!a || a->is_destroyed() || a->destroying || a->persistent_asset) continue;
         auto* go = a->game_object;
         if (!go || go->destroying || go->persistent_asset) continue;
         if (!a->enabled || !go->active_in_hierarchy()) {

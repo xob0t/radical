@@ -68,7 +68,14 @@ struct Surface : QueryMesh {
     }
 };
 
-bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_type, Vector3& result);
+struct PolyHint {
+    Surface* surface = nullptr;
+    dtPolyRef ref = 0;
+    uint64_t revision = 0;
+};
+
+bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_type, Vector3& result,
+                     PolyHint* hint = nullptr);
 const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
                               Boundary* cache, float range);
 std::unique_ptr<Surface> decode(const Bake& bake);

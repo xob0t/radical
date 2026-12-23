@@ -601,44 +601,99 @@ bool raycast(Vector3 source, Vector3 target, int area_mask, Hit& hit, int agent_
     return true;
 }
 
+// Fast O(1) polygon validation for a coherent point (e.g. a moving agent still over
+// its previous frame's polygon). Requires exact vertical projection (over == true)
+// within 1 mm of the polygon surface so no other floor or polygon can beat it.
+bool try_hint_polygon(Surface* surface, dtPolyRef ref, uint64_t rev, Vector3 source, int agent_type,
+                      const Filter& filter, Surface*& out_surface, dtPolyRef& out_ref, float out_pos[3]) {
+    if (!surface || !ref || rev == 0 || rev != generation) return false;
+    if (agent_type != -1 && agent_type != surface->agent_type) return false;
+    const Vector3 local = surface->local(source);
+    const float pt[3]{local.x, local.y, local.z};
+    if (!dtVisfinite(pt)) return false;
+    for (float v : pt)
+        if (std::abs(v) > kMaxCoordinate) return false;
+    auto& active = surface->active_mesh();
+    if (!active.nodes) return false;
+    const dtMeshTile* tile = nullptr;
+    const dtPoly* poly = nullptr;
+    if (dtStatusFailed(active.mesh.getTileAndPolyByRef(ref, &tile, &poly)) || !tile || !poly) return false;
+    if (!filter.passFilter(ref, tile, poly)) return false;
+    float p[3];
+    bool over = false;
+    if (!project_detail(*tile, *poly, pt, p, over, /*only_over=*/true) || !over) return false;
+    const float dy = std::abs(pt[1] - p[1]);
+    if (!std::isfinite(dy) || dy > std::min(1e-3f, surface->height)) return false;
+    out_surface = surface;
+    out_ref = ref;
+    dtVcopy(out_pos, p);
+    return true;
+}
+
 // A step just outside a corner can be closer to the next wall than to the
 // one the agent is sliding along. Let Detour restrict the search to reachable
 // portals, then project in the selected polygon with Unity's edge arithmetic.
-bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_type, Vector3& result) {
-    Nearest start(source);
+bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_type, Vector3& result,
+                     PolyHint* hint) {
     Filter filter(area_mask);
-    start.search_agent(agent_type, filter);
-    if (!start.ref) return false;
-    auto& active = start.found->active_mesh();
-    const auto local = start.found->local(target);
+    Surface* start_found = nullptr;
+    dtPolyRef start_ref = 0;
+    float start_pos[3]{};
+    if (!hint || !try_hint_polygon(hint->surface, hint->ref, hint->revision, source, agent_type, filter,
+                                   start_found, start_ref, start_pos)) {
+        Nearest start(source);
+        start.search_agent(agent_type, filter);
+        if (!start.ref) return false;
+        start_found = start.found;
+        start_ref = start.ref;
+        dtVcopy(start_pos, start.position);
+    }
+    auto& active = start_found->active_mesh();
+    const auto local = start_found->local(target);
     const float end[]{local.x, local.y, local.z};
     float point[3];
     constexpr int max_visited = 16;
     dtPolyRef visited[max_visited];
     int count = 0;
-    const auto status = active.query.moveAlongSurface(start.ref, start.position, end, &filter, point,
+    const auto status = active.query.moveAlongSurface(start_ref, start_pos, end, &filter, point,
                                                        visited, &count, max_visited);
     if (dtStatusFailed(status) || (status & DT_BUFFER_TOO_SMALL) || !count) return false;
+    const dtPolyRef end_ref = visited[count - 1];
     const dtMeshTile* tile;
     const dtPoly* poly;
-    active.mesh.getTileAndPolyByRefUnsafe(visited[count - 1], &tile, &poly);
+    active.mesh.getTileAndPolyByRefUnsafe(end_ref, &tile, &poly);
     bool over = false;
     if (!project_detail(*tile, *poly, end, point, over)) return false;
-    result = start.found->world(point);
+    result = start_found->world(point);
+    if (hint) {
+        hint->surface = start_found;
+        hint->ref = end_ref;
+        hint->revision = generation;
+    }
     return true;
 }
 
 const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
                               Boundary* cache, float range) {
-    Nearest start(point);
     Filter filter(area_mask);
-    start.search_agent(agent_type, filter);
-    if (!start.ref) return nullptr;
+    Surface* start_found = nullptr;
+    dtPolyRef start_ref = 0;
+    float start_pos[3]{};
+    if (!cache || !try_hint_polygon(const_cast<Surface*>(cache->surface), dtPolyRef(cache->polygon),
+                                    cache->revision, point, agent_type, filter, start_found, start_ref,
+                                    start_pos)) {
+        Nearest start(point);
+        start.search_agent(agent_type, filter);
+        if (!start.ref) return nullptr;
+        start_found = start.found;
+        start_ref = start.ref;
+        dtVcopy(start_pos, start.position);
+    }
     // A cut invalidates the old scan via generation. The rebuilt mesh uses
     // the same wall selection and refresh distance as the original bake.
     if (!(range > 0) || !std::isfinite(range)) cache = nullptr;
     if (!cache) range = speed;
-    const Vector3 center{start.position[0], start.position[1], start.position[2]};
+    const Vector3 center{start_pos[0], start_pos[1], start_pos[2]};
     // Keep the original mesh coordinates in the cache. Rebasing an already
     // rounded relative vector can flip whether a tangent hits an endpoint.
     auto relative_to_agent = [&] {
@@ -647,36 +702,36 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
             boundary.edges[i].origin.z -= center.z;
         }
     };
-    if (cache && cache->revision == generation && cache->surface == start.found &&
-        cache->polygon == start.ref && cache->area_mask == area_mask) {
+    if (cache && cache->revision == generation && cache->surface == start_found &&
+        cache->polygon == start_ref && cache->area_mask == area_mask) {
         // Speed changes update the 3D displacement threshold immediately.
         // They do not by themselves replace the walls selected at the last scan.
         auto offset = unity_math::sub(cache->center, center);
         if (unity_math::dot(offset, offset) <= range * range / 16) {
             boundary = *cache;
             relative_to_agent();
-            return start.found;
+            return start_found;
         }
     }
     // Unity 2020 junction probes reach 16 polygons before selecting the
     // nearest eight walls. Keep the smaller scan on the midpoint fallback.
-    auto& query = start.found->active_mesh().query;
+    auto& query = start_found->active_mesh().query;
     constexpr int max_polys = 16, max_segments = DT_VERTS_PER_POLYGON * 3;
     dtPolyRef refs[max_polys];
     int count = 0;
-    query.findLocalNeighbourhood(start.ref, start.position, range, &filter, refs, nullptr, &count,
+    query.findLocalNeighbourhood(start_ref, start_pos, range, &filter, refs, nullptr, &count,
                                  cache ? max_polys : 12);
     for (int i = 0; i < count; ++i) {
         float segments[max_segments * 6];
         int n = 0;
         query.getPolyWallSegments(refs[i], &filter, segments, nullptr, &n, max_segments);
-        if (start.found->carved) start.found->carved->restore_wall_ends(refs[i], segments, n);
+        if (start_found->carved) start_found->carved->restore_wall_ends(refs[i], segments, n);
         for (int j = 0; j < n; ++j) {
             const auto* s = segments + j * 6;
             // Two abutting carved portals can leave a false gap in byte coordinates.
             if (s[0] == s[3] && s[2] == s[5]) continue;
             float t;
-            float d = dtDistancePtSegSqr2D(start.position, s, s + 3, t);
+            float d = dtDistancePtSegSqr2D(start_pos, s, s + 3, t);
             if (d > range * range) continue;
             const Vector3 a{s[0], 0, s[2]};
             const Vector3 delta{s[3] - s[0], 0, s[5] - s[2]};
@@ -703,11 +758,11 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
         cache->center = center;
         cache->area_mask = area_mask;
         cache->revision = generation;
-        cache->surface = start.found;
-        cache->polygon = start.ref;
+        cache->surface = start_found;
+        cache->polygon = start_ref;
     }
     relative_to_agent();
-    return start.found;
+    return start_found;
 }
 
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type, const float* costs) {

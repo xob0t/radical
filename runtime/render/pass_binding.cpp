@@ -417,7 +417,9 @@ inline bool world_has_neg_det(const Matrix4& world, bool world_is_identity, Draw
     if (world_is_identity) return false;
     if (scratch) {
         if (!scratch->has_neg_det) {
-            scratch->neg_det = matrix_det3(world) < 0.0f;
+            scratch->neg_det = (scratch->tcache && scratch->world_idx != detail::TransformWorldCache::kInvalid)
+                                   ? scratch->tcache->neg_det_at(scratch->world_idx)
+                                   : (matrix_det3(world) < 0.0f);
             scratch->has_neg_det = true;
         }
         return scratch->neg_det;
@@ -1972,6 +1974,15 @@ struct Material::PassDrawPlan {
         gfx::Texture* default_gpu = nullptr;
         int32_t global_idx = -1;
         uint64_t global_layout_ver = ~uint64_t(0);
+        // Cached resolved (Texture*, gfx::Texture*, gfx::Sampler) for steady-state MatProp / Global /
+        // DefaultOnly slots, validated against props version, texture_state_generation(), and Texture2D flags.
+        uint64_t cached_props_ver = ~uint64_t(0);
+        uint64_t cached_tex_gen = ~uint64_t(0);
+        Texture* cached_tex = nullptr;
+        gfx::Texture* cached_gpu = nullptr;
+        gfx::Sampler cached_sampler{};
+        uint32_t cached_touch_frame = 0;
+        bool cached_valid = false;
     };
     struct InlineSmp {
         gfx::Stage stage = gfx::Stage::Fragment;
@@ -2765,12 +2776,106 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
     }
 }
 
+// Fast cached resolution for steady-state PassDrawPlan::TexPlan (MatProp / Global / DefaultOnly).
+// Eliminates per-draw virtual Texture::gpu(), Texture::sampler(), and is_destroyed() calls when
+// the material/global PropertySheet version and texture_state_generation() are unchanged.
+inline void resolve_cached_tex_plan(Material::PassDrawPlan::TexPlan& tp, const ShaderData& sd,
+                                    const std::vector<std::pair<int32_t, PropValue>>& mall, uint64_t mat_pver,
+                                    uint64_t cur_tex_gen, uint32_t touch_stamp, Texture* sprite_main_tex,
+                                    gfx::Texture*& out_g, gfx::Sampler& out_smp) {
+    if (tp.kind == Material::PassDrawPlan::TexPlan::MatProp || tp.kind == Material::PassDrawPlan::TexPlan::Global ||
+        tp.kind == Material::PassDrawPlan::TexPlan::DefaultOnly) {
+        const uint64_t cur_pver =
+            tp.kind == Material::PassDrawPlan::TexPlan::MatProp
+                ? mat_pver
+                : (tp.kind == Material::PassDrawPlan::TexPlan::Global ? global_properties().version() : 0ull);
+        if (tp.cached_valid && tp.cached_tex_gen == cur_tex_gen && tp.cached_props_ver == cur_pver) {
+            Texture* ct = tp.cached_tex;
+            if (!ct) {
+                out_g = tp.cached_gpu;
+                out_smp = tp.cached_sampler;
+                return;
+            }
+            if (ct->class_id == ClassID::Texture2D) {
+                auto* t2d = static_cast<Texture2D*>(ct);
+                if (!t2d->dirty && !t2d->cold_evicted && t2d->pack_source < 0 && t2d->tex.get() == tp.cached_gpu) {
+                    if (tp.cached_touch_frame != touch_stamp) {
+                        if (t2d->last_used_frame != touch_stamp) t2d->last_used_frame = touch_stamp;
+                        tp.cached_touch_frame = touch_stamp;
+                    }
+                    out_g = tp.cached_gpu;
+                    out_smp = tp.cached_sampler;
+                    return;
+                }
+            } else if (ct->class_id == ClassID::Cubemap && tp.cached_gpu) {
+                out_g = tp.cached_gpu;
+                out_smp = tp.cached_sampler;
+                return;
+            }
+        }
+        Texture* t = nullptr;
+        if (tp.kind == Material::PassDrawPlan::TexPlan::MatProp) {
+            Texture* bt = mall[size_t(tp.mat_idx)].second.texture();
+            t = (bt && !bt->is_destroyed()) ? bt : nullptr;
+        } else if (tp.kind == Material::PassDrawPlan::TexPlan::Global) {
+            const PropertySheet& gp = global_properties();
+            const uint64_t glv = gp.layout_version();
+            if (tp.global_layout_ver != glv) {
+                const size_t gi = gp.find_index(tp.prop);
+                tp.global_idx = (gi != SIZE_MAX) ? int32_t(gi) : -1;
+                tp.global_layout_ver = glv;
+            }
+            if (tp.global_idx >= 0) {
+                Texture* bt = gp.all()[size_t(tp.global_idx)].second.texture();
+                t = (bt && !bt->is_destroyed()) ? bt : nullptr;
+            }
+        }
+        gfx::Texture* g = t ? t->gpu() : nullptr;
+        if (!g) {
+            if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+            g = tp.default_gpu;
+        }
+        const gfx::Sampler smp = t ? t->sampler() : gfx::Sampler();
+        out_g = g;
+        out_smp = smp;
+        // Cache resolved result for null, uploaded Texture2D, or uploaded Cubemap (re-read texture_state_generation()
+        // because t->gpu() may have performed a first-time upload and bumped it).
+        if (!t || (t->class_id == ClassID::Texture2D && static_cast<Texture2D*>(t)->tex.get() == g) ||
+            (t->class_id == ClassID::Cubemap && g)) {
+            tp.cached_tex = t;
+            tp.cached_gpu = g;
+            tp.cached_sampler = smp;
+            tp.cached_props_ver = cur_pver;
+            tp.cached_tex_gen = texture_state_generation();
+            tp.cached_touch_frame = touch_stamp;
+            tp.cached_valid = true;
+        } else {
+            tp.cached_valid = false;
+        }
+        return;
+    }
+    Texture* t = (tp.kind == Material::PassDrawPlan::TexPlan::SpriteMain && sprite_main_tex &&
+                  !sprite_main_tex->is_destroyed())
+                     ? sprite_main_tex
+                     : nullptr;
+    gfx::Texture* g = t ? t->gpu() : nullptr;
+    if (!g) {
+        if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
+        g = tp.default_gpu;
+    }
+    out_g = g;
+    out_smp = t ? t->sampler() : gfx::Sampler();
+}
+
 bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
                                 Material::PassDrawPlan& plan, const CamEnv& cam, bool neg_det, Texture* sprite_main_tex,
                                 const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
                                 gfx::Program* replay_ps = nullptr, gfx::Program* replay_vs = nullptr,
                                 const gfx::DrawIndexRange* ranges = nullptr, size_t range_count = 0) {
     const auto& mall = material->props.all();
+    const uint64_t mat_pver = material->props.version();
+    const uint64_t cur_tex_gen = plan.textures.empty() ? 0ull : texture_state_generation();
+    const uint32_t touch_stamp = plan.textures.empty() ? 0u : (uint32_t(frame_number()) + 1u);
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
                           size_t smp_lo, size_t smp_hi) {
         for (size_t i = txl_lo; i < txl_hi; ++i) {
@@ -2799,7 +2904,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
         }
         for (size_t i = cb_lo; i < cb_hi; ++i) {
             const auto& cb = plan.cbs[i];
-            dev->set_constants_versioned(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
+            dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
@@ -2808,42 +2913,11 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
                 bind_plan_light_texture(dev, sd, tp, pc.programs, replay_ps);
                 continue;
             }
-            Texture* t = nullptr;
-            switch (tp.kind) {
-                case Material::PassDrawPlan::TexPlan::SpriteMain:
-                    t = (sprite_main_tex && !sprite_main_tex->is_destroyed()) ? sprite_main_tex : nullptr;
-                    break;
-                case Material::PassDrawPlan::TexPlan::MatProp: {
-                    Texture* bt = mall[size_t(tp.mat_idx)].second.texture();
-                    t = (bt && !bt->is_destroyed()) ? bt : nullptr;
-                    break;
-                }
-                case Material::PassDrawPlan::TexPlan::Global: {
-                    const PropertySheet& gp = global_properties();
-                    const uint64_t glv = gp.layout_version();
-                    if (tp.global_layout_ver != glv) {
-                        const size_t gi = gp.find_index(tp.prop);
-                        tp.global_idx = (gi != SIZE_MAX) ? int32_t(gi) : -1;
-                        tp.global_layout_ver = glv;
-                    }
-                    if (tp.global_idx >= 0) {
-                        Texture* bt = gp.all()[size_t(tp.global_idx)].second.texture();
-                        t = (bt && !bt->is_destroyed()) ? bt : nullptr;
-                    }
-                    break;
-                }
-                case Material::PassDrawPlan::TexPlan::DefaultOnly:
-                case Material::PassDrawPlan::TexPlan::LightTex0:
-                case Material::PassDrawPlan::TexPlan::LightTexB0:
-                    break;
-            }
-            gfx::Texture* g = t ? t->gpu() : nullptr;
-            if (!g) {
-                if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
-                g = tp.default_gpu;
-            }
+            gfx::Texture* g = nullptr;
+            gfx::Sampler smp{};
+            resolve_cached_tex_plan(tp, sd, mall, mat_pver, cur_tex_gen, touch_stamp, sprite_main_tex, g, smp);
             dev->set_texture(tp.stage, tp.slot, g);
-            if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, t ? t->sampler() : gfx::Sampler());
+            if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, smp);
         }
         for (size_t i = smp_lo; i < smp_hi; ++i) {
             const auto& is = plan.layout->inline_samplers[i];
@@ -2886,12 +2960,12 @@ bool execute_pass_draw_plan_runs(gfx::Device* dev, Material* material, const Sha
                                  Material::PassCache& pc, DrawPlanKind kind, Texture* sprite_main_tex,
                                  const Matrix4& world, const gfx::DrawCall& call, bool world_is_identity = false,
                                  DrawMatrixScratch* scratch = nullptr, const gfx::DrawIndexRange* ranges = nullptr,
-                                 size_t range_count = 0) {
+                                 size_t range_count = 0, const CamEnv* known_cam = nullptr) {
     const CamEnv* cam_ptr = nullptr;
     DrawMatrixScratch local_scratch;
     DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch;
-    Material::PassDrawPlan& plan =
-        ensure_and_update_pass_draw_plan(material, sd, pass, pc, kind, world, world_is_identity, cam_ptr, use_scratch);
+    Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
+        material, sd, pass, pc, kind, world, world_is_identity, cam_ptr, use_scratch, known_cam);
     const bool neg_det = world_has_neg_det(world, world_is_identity, use_scratch);
     return submit_pass_draw_plan_body(dev, material, sd, pc, plan, *cam_ptr, neg_det, sprite_main_tex, call, nullptr,
                                       nullptr, nullptr, ranges, range_count);
@@ -3096,7 +3170,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
         for (size_t i = cb_lo; i < cb_hi; ++i) {
             const auto& cb = plan.cbs[i];
             if (!is_cb_dirty(i)) {
-                dev->set_constants_versioned(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
+                dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
                 continue;
             }
             const size_t sz = cb.bytes.size();
@@ -5594,6 +5668,9 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     const size_t n_cb = final_plan.cbs.size();
     const size_t n_tex = final_plan.textures.size();
     const size_t n_inline_smp = final_lay.inline_samplers.size();
+    const uint64_t final_mat_pver = material->props.version();
+    const uint64_t final_tex_gen = n_tex ? texture_state_generation() : 0ull;
+    const uint32_t final_touch_stamp = n_tex ? (uint32_t(frame_number()) + 1u) : 0u;
     const gfx::Sampler point_clamp{gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
 
     auto resolve_one_tex = [&](size_t i, gfx::Texture*& out_g, gfx::Sampler& out_smp) {
@@ -5648,25 +5725,10 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                 g = b0 ? lb.tex_b0 : lb.texture0(prog, tp.slot);
                 smp = b0 ? lb.sampler_b0 : lb.sampler0;
             } else {
-                Texture* t = nullptr;
-                if (tp.kind == Material::PassDrawPlan::TexPlan::MatProp) {
-                    Texture* bt = mall[size_t(tp.mat_idx)].second.texture();
-                    t = (bt && !bt->is_destroyed()) ? bt : nullptr;
-                } else if (tp.kind == Material::PassDrawPlan::TexPlan::Global) {
-                    const PropertySheet& gp = global_properties();
-                    const uint64_t glv = gp.layout_version();
-                    if (tp.global_layout_ver != glv) {
-                        const size_t gi = gp.find_index(tp.prop);
-                        tp.global_idx = (gi != SIZE_MAX) ? int32_t(gi) : -1;
-                        tp.global_layout_ver = glv;
-                    }
-                    if (tp.global_idx >= 0) {
-                        Texture* bt = gp.all()[size_t(tp.global_idx)].second.texture();
-                        t = (bt && !bt->is_destroyed()) ? bt : nullptr;
-                    }
-                }
-                g = t ? t->gpu() : nullptr;
-                smp = t ? t->sampler() : gfx::Sampler{};
+                resolve_cached_tex_plan(tp, sd, mall, final_mat_pver, final_tex_gen, final_touch_stamp, nullptr, g, smp);
+                out_g = g;
+                out_smp = smp;
+                return;
             }
         }
         if (!g) {
@@ -5749,11 +5811,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         // Bind final pass resources directly without building temporary descriptor arrays.
         for (size_t i = 0; i < n_cb; ++i) {
             const auto& cb = final_plan.cbs[i];
-            if (cb.version) {
-                dev->set_constants_versioned(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
-            } else {
-                dev->set_constants(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size());
-            }
+            dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
         }
         for (size_t i = 0; i < n_tex; ++i) {
             const auto& tp = final_plan.textures[i];
@@ -6013,6 +6071,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
     const bool world_is_identity = (tcache != nullptr && world_idx != detail::TransformWorldCache::kInvalid)
                                        ? tcache->is_identity_at(world_idx)
                                        : world.is_identity();
+    const CamEnv& cur_cam = current_cam_env();
     DrawMatrixScratch scratch;
     scratch.tcache = tcache;
     scratch.world_idx = world_idx;
@@ -6024,14 +6083,14 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                      [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                          if (!lpc.programs.vs || !lpc.programs.ps) return;
                          execute_pass_draw_plan_runs(dev, material, sd, pass, lpc, DrawPlanKind::Direct, nullptr, world,
-                                                     c, world_is_identity, &scratch, ranges, range_count);
+                                                     c, world_is_identity, &scratch, ranges, range_count, &cur_cam);
                      });
             return true;
         }
         if (pc->programs.vs && pc->programs.ps) {
             execute_pass_draw_plan_runs(dev, material, sd, sub.passes[size_t(pc->single_pass_index)], *pc,
                                         DrawPlanKind::Direct, nullptr, world, call, world_is_identity, &scratch, ranges,
-                                        range_count);
+                                        range_count, &cur_cam);
         }
         return true;
     }
@@ -6105,11 +6164,12 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                      [&](const ShaderPass& lpass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                          if (!lpc.programs.vs || !lpc.programs.ps) return;
                          execute_pass_draw_plan_runs(dev, material, sd, lpass, lpc, DrawPlanKind::Direct, nullptr,
-                                                     world, c, world_is_identity, &scratch, ranges, range_count);
+                                                     world, c, world_is_identity, &scratch, ranges, range_count,
+                                                     &cur_cam);
                      });
         } else if (epc.programs.vs && epc.programs.ps) {
             execute_pass_draw_plan_runs(dev, material, sd, pass, epc, DrawPlanKind::Direct, nullptr, world, call,
-                                        world_is_identity, &scratch, ranges, range_count);
+                                        world_is_identity, &scratch, ranges, range_count, &cur_cam);
         }
     }
     return true;

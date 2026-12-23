@@ -15,8 +15,10 @@ namespace {
 bool g_inited = false;
 bool g_incremental = false;
 bool g_transition_enabled = true;
+bool g_adaptive_enabled = true;
 bool g_has_override = false;
-double g_override_slice = 0;  // seconds, when RADICAL_GC_FRAME_SLICE overrides the runtime setting
+double g_override_slice = 0;  // seconds, when RADICAL_GC_FRAME_SLICE / RADICAL_GC_SLICE_MS overrides the runtime setting
+int g_deferred_frames = 0;
 uint64_t g_frame_counter = 0;
 bool g_has_transition = false;
 uint64_t g_last_transition_frame = 0;
@@ -65,34 +67,53 @@ void init() {
     g_incremental = true;
     const double build_ms = double(il2cpp::il2cpp_gc_get_max_time_slice_ns()) / 1e6;
     double ms = build_ms;
-    if (const char* e = std::getenv("RADICAL_GC_FRAME_SLICE"); e && *e) {
+    const char* slice_env_name = "RADICAL_GC_FRAME_SLICE";
+    const char* slice_env = std::getenv("RADICAL_GC_FRAME_SLICE");
+    if (!slice_env || !*slice_env) {
+        slice_env_name = "RADICAL_GC_SLICE_MS";
+        slice_env = std::getenv("RADICAL_GC_SLICE_MS");
+    }
+    if (slice_env && *slice_env) {
         char* end = nullptr;
-        const double v = std::strtod(e, &end);
-        if (end == e || *end || !(v >= 0) || v > 100) {
-            RWARN("gc", "RADICAL_GC_FRAME_SLICE=%s: not a number of ms from 0 to 100; using the build's %.1f ms", e,
-                  build_ms);
+        const double v = std::strtod(slice_env, &end);
+        if (end == slice_env || *end || !(v >= 0) || v > 100) {
+            RWARN("gc", "%s=%s: not a number of ms from 0 to 100; using the build's %.1f ms", slice_env_name,
+                  slice_env, build_ms);
         } else {
             g_has_override = true;
             g_override_slice = v / 1000.0;
             ms = v;
         }
     }
+    if (const char* e = std::getenv("RADICAL_GC_ADAPTIVE"); e && std::strcmp(e, "0") == 0) {
+        g_adaptive_enabled = false;
+    }
     if (const char* e = std::getenv("RADICAL_GC_TRANSITION"); e && std::strcmp(e, "0") == 0) {
         g_transition_enabled = false;
     }
-    RLOG("gc", "incremental GC, time slice %.1f ms; frame slice %s%.1f ms; transition sweep %s", build_ms,
-         ms > 0 ? "" : "off, ", ms, g_transition_enabled ? "on" : "off");
+    const bool adaptive = g_adaptive_enabled && !g_has_override;
+    RLOG("gc", "incremental GC, time slice %.1f ms; frame slice %s%.1f ms%s; transition sweep %s", build_ms,
+         ms > 0 ? "" : "off, ", ms, adaptive ? " (adaptive)" : "", g_transition_enabled ? "on" : "off");
 }
 
 }  // namespace
 
-void frame_slice() {
+void frame_slice(double frame_work_seconds, int fixed_steps) {
     if (!g_inited) init();
     g_frame_counter++;
     if (!g_incremental) return;
-    // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE overrides it, so
+    // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE / RADICAL_GC_SLICE_MS overrides it, so
     // runtime changes to GarbageCollector.incrementalTimeSliceNanoseconds take effect.
-    const double slice = g_has_override ? g_override_slice : double(il2cpp::il2cpp_gc_get_max_time_slice_ns()) / 1e9;
+    double slice = g_has_override ? g_override_slice : double(il2cpp::il2cpp_gc_get_max_time_slice_ns()) / 1e9;
+    if (!g_has_override && g_adaptive_enabled && frame_work_seconds >= 0.0) {
+#if defined(__vita__)
+        constexpr bool kIsVita = true;
+#else
+        constexpr bool kIsVita = false;
+#endif
+        static const AdaptiveSliceConfig kCfg = default_adaptive_slice_config(kIsVita);
+        slice = choose_adaptive_slice(slice, frame_work_seconds, fixed_steps, g_deferred_frames, kCfg);
+    }
     if (slice <= 0) return;
     // Each call marks a little (Boehm's GC_collect_a_little: GC_RATE steps), or starts a collection that is due, or
     // finishes one, and says whether one is still in progress. A call that finds none due returns at once. With the GC
@@ -100,6 +121,7 @@ void frame_slice() {
     const SliceRun r = run_slice(
         slice, [] { return platform::now(); }, [] { return il2cpp::il2cpp_gc_is_disabled(); },
         [] { return il2cpp::il2cpp_gc_collect_a_little() != 0; });
+    if (!r.busy) g_deferred_frames = 0;
     g_figures.seconds += r.seconds;
     if (r.busy) g_figures.busy_slices++;
     if (r.disabled) g_figures.disabled_slices++;

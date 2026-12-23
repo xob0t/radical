@@ -1311,40 +1311,77 @@ inline uint32_t find_streamed_segment(const Segment* seg_data, uint32_t b, uint3
 
 }  // namespace
 
-void ClipData::sample_dynamic(float t, float* out, std::vector<uint16_t>* cursor) const {
+void ClipData::sample_dynamic(float t, float* out, StreamedCursor* cursor) const {
     // 1. Streamed curves: continuous [0, cont_end), then discrete [cont_end, streamed_count).
     const Segment* seg_data = segs.data();
     const uint32_t* sb = seg_begin.data();
     const uint32_t cont_end = continuous_streamed_count < streamed_count ? continuous_streamed_count : streamed_count;
-    uint16_t* cursors = nullptr;
     if (streamed_count > 0) {
-        std::vector<uint16_t>& cur_vec = cursor ? *cursor : seg_cursor;
-        if (cur_vec.size() != streamed_count) cur_vec.assign(streamed_count, 0);
-        cursors = cur_vec.data();
-    }
-    for (uint32_t i = 0; i < cont_end; i++) {
-        const uint32_t b = sb[i], e = sb[i + 1];
-        if (b == e) {
-            out[i] = 0.0f;
-            continue;
-        }
-        const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
-        const Segment& s = seg_data[lo];
-        if (!(s.time > -1e30f) || s.time > 1e30f) {
-            out[i] = s.d;
+        StreamedCursor& cur = cursor ? *cursor : seg_cursor;
+        if (cur.clip == this && cur.subset == nullptr && cur.seg_idx.size() == streamed_count &&
+            t >= cur.valid_lo && t < cur.valid_hi) {
+            const uint32_t* sidx = cur.seg_idx.data();
+            for (uint32_t i = 0; i < cont_end; i++) {
+                const Segment& s = seg_data[sidx[i]];
+                if (!(s.time > -1e30f) || s.time > 1e30f) {
+                    out[i] = s.d;
+                } else {
+                    const float dt = t - s.time;
+                    out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+                }
+            }
+            for (uint32_t i = cont_end; i < streamed_count; i++) {
+                out[i] = seg_data[sidx[i]].d;
+            }
         } else {
-            const float dt = t - s.time;
-            out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+            if (cur.offsets.size() != streamed_count) cur.offsets.assign(streamed_count, 0);
+            if (cur.seg_idx.size() != streamed_count) cur.seg_idx.resize(streamed_count);
+            uint16_t* cursors = cur.offsets.data();
+            uint32_t* sidx = cur.seg_idx.data();
+            float valid_lo = -std::numeric_limits<float>::infinity();
+            float valid_hi = std::numeric_limits<float>::infinity();
+            bool cacheable = std::isfinite(t);
+            for (uint32_t i = 0; i < cont_end; i++) {
+                const uint32_t b = sb[i], e = sb[i + 1];
+                if (b == e) {
+                    cacheable = false;
+                    out[i] = 0.0f;
+                    continue;
+                }
+                const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
+                sidx[i] = lo;
+                if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
+                if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
+                const Segment& s = seg_data[lo];
+                if (!(s.time > -1e30f) || s.time > 1e30f) {
+                    out[i] = s.d;
+                } else {
+                    const float dt = t - s.time;
+                    out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+                }
+            }
+            for (uint32_t i = cont_end; i < streamed_count; i++) {
+                const uint32_t b = sb[i], e = sb[i + 1];
+                if (b == e) {
+                    cacheable = false;
+                    out[i] = 0.0f;
+                    continue;
+                }
+                const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
+                sidx[i] = lo;
+                if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
+                if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
+                out[i] = seg_data[lo].d;
+            }
+            if (cacheable && t >= valid_lo && t < valid_hi) {
+                cur.clip = this;
+                cur.subset = nullptr;
+                cur.valid_lo = valid_lo;
+                cur.valid_hi = valid_hi;
+            } else {
+                cur.reset();
+            }
         }
-    }
-    for (uint32_t i = cont_end; i < streamed_count; i++) {
-        const uint32_t b = sb[i], e = sb[i + 1];
-        if (b == e) {
-            out[i] = 0.0f;
-            continue;
-        }
-        const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
-        out[i] = seg_data[lo].d;
     }
     // 2. Dense curves: compute frame indices and blend weight once for all curves.
     float* out_d = out + streamed_count;
@@ -1383,7 +1420,7 @@ void ClipData::sample_dynamic(float t, float* out, std::vector<uint16_t>* cursor
     if (tail) std::memcpy(out_d + dense_count, constants.data(), tail * sizeof(float));
 }
 
-void ClipData::sample(float t, float* out, std::vector<uint16_t>* cursor) const {
+void ClipData::sample(float t, float* out, StreamedCursor* cursor) const {
     sample_dynamic(t, out, cursor);
     if (constants.size() > 3u) {
         std::memcpy(out + streamed_count + dense_count + 3u, constants.data() + 3u,
@@ -1421,39 +1458,83 @@ void ClipData::build_curve_subset(const std::vector<uint32_t>& binding_indices, 
 }
 
 void ClipData::sample_subset_dynamic(float t, float* out, const CurveSubset& subset,
-                                     std::vector<uint16_t>* cursor) const {
+                                     StreamedCursor* cursor) const {
     if (!subset.streamed_cont.empty() || !subset.streamed_disc.empty()) {
         const Segment* seg_data = segs.data();
         const uint32_t* sb = seg_begin.data();
-        uint16_t* cursors = nullptr;
-        if (streamed_count > 0) {
-            std::vector<uint16_t>& cur_vec = cursor ? *cursor : seg_cursor;
-            if (cur_vec.size() != streamed_count) cur_vec.assign(streamed_count, 0);
-            cursors = cur_vec.data();
-        }
-        for (uint32_t i : subset.streamed_cont) {
-            const uint32_t b = sb[i], e = sb[i + 1];
-            if (b == e) {
-                out[i] = 0.0f;
-                continue;
+        const size_t n_cont = subset.streamed_cont.size();
+        const size_t n_disc = subset.streamed_disc.size();
+        const size_t n_sub = n_cont + n_disc;
+        StreamedCursor& cur = cursor ? *cursor : seg_cursor;
+        if (cur.clip == this && cur.subset == &subset && cur.seg_idx.size() == n_sub &&
+            t >= cur.valid_lo && t < cur.valid_hi) {
+            const uint32_t* sidx = cur.seg_idx.data();
+            const uint32_t* cont_ids = subset.streamed_cont.data();
+            for (size_t k = 0; k < n_cont; ++k) {
+                const Segment& s = seg_data[sidx[k]];
+                if (!(s.time > -1e30f) || s.time > 1e30f) {
+                    out[cont_ids[k]] = s.d;
+                } else {
+                    const float dt = t - s.time;
+                    out[cont_ids[k]] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+                }
             }
-            const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
-            const Segment& s = seg_data[lo];
-            if (!(s.time > -1e30f) || s.time > 1e30f) {
-                out[i] = s.d;
+            const uint32_t* disc_ids = subset.streamed_disc.data();
+            for (size_t k = 0; k < n_disc; ++k) {
+                out[disc_ids[k]] = seg_data[sidx[n_cont + k]].d;
+            }
+        } else {
+            if (cur.offsets.size() != streamed_count) cur.offsets.assign(streamed_count, 0);
+            if (cur.seg_idx.size() != n_sub) cur.seg_idx.resize(n_sub);
+            uint16_t* cursors = cur.offsets.data();
+            uint32_t* sidx = cur.seg_idx.data();
+            float valid_lo = -std::numeric_limits<float>::infinity();
+            float valid_hi = std::numeric_limits<float>::infinity();
+            bool cacheable = std::isfinite(t);
+            const uint32_t* cont_ids = subset.streamed_cont.data();
+            for (size_t k = 0; k < n_cont; ++k) {
+                const uint32_t i = cont_ids[k];
+                const uint32_t b = sb[i], e = sb[i + 1];
+                if (b == e) {
+                    cacheable = false;
+                    out[i] = 0.0f;
+                    continue;
+                }
+                const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
+                sidx[k] = lo;
+                if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
+                if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
+                const Segment& s = seg_data[lo];
+                if (!(s.time > -1e30f) || s.time > 1e30f) {
+                    out[i] = s.d;
+                } else {
+                    const float dt = t - s.time;
+                    out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+                }
+            }
+            const uint32_t* disc_ids = subset.streamed_disc.data();
+            for (size_t k = 0; k < n_disc; ++k) {
+                const uint32_t i = disc_ids[k];
+                const uint32_t b = sb[i], e = sb[i + 1];
+                if (b == e) {
+                    cacheable = false;
+                    out[i] = 0.0f;
+                    continue;
+                }
+                const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
+                sidx[n_cont + k] = lo;
+                if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
+                if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
+                out[i] = seg_data[lo].d;
+            }
+            if (cacheable && t >= valid_lo && t < valid_hi) {
+                cur.clip = this;
+                cur.subset = &subset;
+                cur.valid_lo = valid_lo;
+                cur.valid_hi = valid_hi;
             } else {
-                const float dt = t - s.time;
-                out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+                cur.reset();
             }
-        }
-        for (uint32_t i : subset.streamed_disc) {
-            const uint32_t b = sb[i], e = sb[i + 1];
-            if (b == e) {
-                out[i] = 0.0f;
-                continue;
-            }
-            const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
-            out[i] = seg_data[lo].d;
         }
     }
     if (!subset.dense_idx.empty()) {
@@ -1503,7 +1584,7 @@ void ClipData::sample_subset_dynamic(float t, float* out, const CurveSubset& sub
     if (tail) std::memcpy(out + streamed_count + dense_count, constants.data(), tail * sizeof(float));
 }
 
-void ClipData::sample_subset(float t, float* out, const CurveSubset& subset, std::vector<uint16_t>* cursor) const {
+void ClipData::sample_subset(float t, float* out, const CurveSubset& subset, StreamedCursor* cursor) const {
     sample_subset_dynamic(t, out, subset, cursor);
     if (!subset.const_idx.empty()) {
         float* out_c = out + streamed_count + dense_count;

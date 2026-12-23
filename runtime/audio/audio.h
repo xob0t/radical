@@ -102,6 +102,28 @@ struct SourceMotion {
     int32_t listener_id = 0;
     bool fixed = false;
     Vector3 position{}, velocity{}, listener_position{};
+    // Spatial-sync cache: avoids recomputing distance/pan/attenuation/Doppler when neither
+    // listener nor source Transform nor spatial settings changed and Doppler is settled at 1.
+    bool spatial_cached = false;
+    bool cached_fixed_vel = false;
+    bool cached_zero_beyond_max = false;
+    bool beyond_max_silent = false;
+    uint64_t cached_global_tgen = 0;
+    uint64_t cached_chain_ver = 0;
+    Vector3 cached_src_pos{};
+    Vector3 cached_lis_pos{};
+    Vector3 cached_lis_right{};
+    Vector3 cached_lis_fwd{};
+    size_t cached_comp_count = 0;
+    float cached_blend = 0, cached_spread = 0, cached_doppler = 1, cached_zone_mix = 1;
+    float cached_min_dist = 1, cached_max_dist = 500;
+    float cached_spread_eval = -1.0f, cached_spread_cos = 1.0f, cached_spread_sin = 0.0f;
+    int32_t cached_rolloff = 0, cached_vel_mode = 0;
+    bool cached_bypass_zones = false;
+    const NativeAnimationCurve* cached_blend_curve = nullptr;
+    const NativeAnimationCurve* cached_rolloff_curve = nullptr;
+    const NativeAnimationCurve* cached_spread_curve = nullptr;
+    const NativeAnimationCurve* cached_zone_curve = nullptr;
 };
 
 // The AudioSource component.
@@ -126,6 +148,11 @@ public:
     // source's bus was last set from (route_source).
     int32_t output_group_id = 0;
     int32_t routed_group_id = 0;
+    // O(1) swap-and-pop slots in audio.cpp's dense live-source and active-source lists (-1: not listed).
+    int32_t source_list_slot = -1;
+    int32_t active_list_slot = -1;
+    // True when per-frame 3D spatial sync was skipped while muted/zero-volume with no active one-shots.
+    bool spatial_deferred = false;
 };
 
 // The mixer, starting the engine on first use. Null only if audio is disabled.
@@ -154,6 +181,8 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
 // group keep the bus a port gave them (Radical.Audio.SetSourceBus). Called before a source plays, and when its group
 // changes; does nothing before the engine has started (the first Play routes). Main thread.
 void route_source(AudioSourceComponent* s);
+// Flushes a deferred 3D spatial sync (e.g. when a muted or zero-volume playing source becomes audible).
+void sync_source_spatial(AudioSourceComponent* s);
 // A source may have just woken (created, loaded, enabled, or its GameObject activated): with playOnAwake and
 // enabled it is queued for update_frame, which plays it if it is still active, enabled, playOnAwake and untouched.
 // Costs nothing for sources that never wake with playOnAwake. Main thread.

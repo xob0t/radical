@@ -432,6 +432,13 @@ private:
             int stream_count = 0;
             gfx::VertexAttrib attribs[kChannels]{};
             gfx::VertexStream streams[kChannels]{};
+            bool sub0_valid = false;
+            bool sub0_index32 = false;
+            gfx::Topology sub0_topology = gfx::Topology::Triangles;
+            int32_t sub0_base_vertex = 0;
+            uint32_t sub0_first_index = 0;
+            uint32_t sub0_index_count = 0;
+            gfx::Buffer* sub0_index_buffer = nullptr;
         } geo_cache;
         serialize::ObjectRef source;
     };
@@ -444,6 +451,9 @@ private:
     Extra& extra();
     void release_packed_ib();
     bool try_build_packed_ib();
+    bool submesh_index_info_on(gfx::Device* dev, int submesh, gfx::Buffer*& index_buffer, bool& index32,
+                               gfx::Topology& topology, int32_t& base_vertex, uint32_t& first_index,
+                               uint32_t& index_count);
     void freeze_submesh_bounds();  // stores them before the data they follow from changes
     bool range_bounds(int first, int count, Vector3& center, Vector3& extents) const;
     bool drop_cpu_data();  // false (and nothing changed) if a device copy couldn't be made

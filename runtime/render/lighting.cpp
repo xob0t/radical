@@ -78,6 +78,29 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
     return true;
 }
 
+bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vector3& extents) {
+    const detail::SpriteBoundsCacheContext* ctx = g_sprite_bounds_ctx;
+    if (!ctx || !ctx->tcache || !mr || mr->has_custom_bounds) return false;
+    if (transform_change_generation() != ctx->tgen || ui_transform_change_generation() != ctx->ui_tgen) return false;
+    const MeshRenderer::CullCache& cc = mr->cull_cache;
+    if (!cc.valid || !cc.has_bounds || cc.mesh_is_dynamic) return false;
+    if (cc.mesh_cull_epoch != mesh_cull_epoch()) return false;
+    if (cc.cached_first_submesh != mr->first_submesh || cc.cached_batch_count != mr->batch_count ||
+        cc.cached_batch_root_id != mr->batch_root_id)
+        return false;
+    if (!cc.tf_is_null) {
+        const Transform* t = cc.render_tf;
+        if (!t || cc.graveyard_epoch != graveyard_flush_epoch() || cc.tf_creation != t->creation) return false;
+        const uint32_t slot = ctx->tcache->lookup_slot(t);
+        if (slot == detail::TransformWorldCache::kInvalid) return false;
+        const auto& he = ctx->tcache->hot[slot];
+        if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
+    }
+    center = cc.wc;
+    extents = cc.we;
+    return true;
+}
+
 uint64_t next_block_version() {
     // Disjoint from the renderer's constant-buffer versions: these only key the light patches of a draw plan.
     static uint64_t v = 1;
@@ -1443,7 +1466,9 @@ struct FrameLights {
     bool sh_zero = true;      // the ambient SH (unity_SH*) is zero
     bool colors_zero = true;  // the ambient colours (unity_Ambient*, glstate_lightmodel_ambient) are zero
     uint64_t epoch = 0;
-    uint32_t local_layer_mask = 0;  // union of culling masks of all non-directional lights
+    uint32_t local_layer_mask = 0;      // union of culling masks of all non-directional lights
+    uint32_t dir_layer_mask = 0;        // union of culling masks of all directional lights
+    uint32_t multi_dir_layer_mask = 0;  // layers hit by 2+ directional lights
     std::vector<FrameLight> lights;
     float ambient_sh[7][4] = {};
     SHPoly ambient;
@@ -1586,6 +1611,8 @@ void gather(const Camera* cam) {
     f.generation = g_lights_generation;
     f.epoch = ++g_epoch;
     f.local_layer_mask = 0;
+    f.dir_layer_mask = 0;
+    f.multi_dir_layer_mask = 0;
     f.plain_base = nullptr;
     f.plain_base_ver = 0;
     f.plain_base_main = -2;
@@ -1633,7 +1660,10 @@ void gather(const Camera* cam) {
         fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
         fl.cookie = l->cookie();
         fl.cookie_creation = fl.cookie ? fl.cookie->creation : 0;
-        if (fl.type != Light::Directional) {
+        if (fl.type == Light::Directional) {
+            f.multi_dir_layer_mask |= (f.dir_layer_mask & fl.mask);
+            f.dir_layer_mask |= fl.mask;
+        } else {
             f.local_layer_mask |= fl.mask;
             if (fl.type == Light::Spot && std::isfinite(fl.spot_angle) && fl.spot_angle > 0.0f && fl.spot_angle < 179.0f) {
                 Vector3 hull[9];
@@ -2255,6 +2285,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     };
     static LastObjectLights last_ol;
     const SpriteRenderer* sr = live_r ? fast_object_cast<SpriteRenderer>(r) : nullptr;
+    const MeshRenderer* mr = (!sr && live_r) ? fast_object_cast<MeshRenderer>(r) : nullptr;
     const bool cacheable = live_r && !r->has_custom_bounds;
     const uint64_t cur_tgen = cacheable ? transform_change_generation() : 0;
     const uint64_t cur_ui_tgen = cacheable ? ui_transform_change_generation() : 0;
@@ -2273,11 +2304,60 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         return out;
     }
 
-    // 128-entry direct-mapped cache keyed by (epoch, plc, onepass, layer, world bounds):
-    // static sprites hit across frames whenever lights are unchanged, avoiding all light culling,
-    // sorting, LightBlock construction, and hashing.
-    constexpr size_t kOlCacheSize = 128;
+    // Fast path for layers with no local (point/spot) lights and no bounds-dependent directional
+    // folding: lighting depends solely on (epoch, plc, onepass, layer), independent of object bounds.
+    const uint32_t layer_idx = uint32_t(layer) & 31u;
+    const uint32_t layer_bit = 1u << layer_idx;
+    const bool any_local_on_layer = (f.local_layer_mask & layer_bit) != 0;
+    const bool dir_only_bounds_free =
+        !any_local_on_layer && (onepass == OnePassLightMode::Off || (f.multi_dir_layer_mask & layer_bit) == 0);
     constexpr uint32_t kOlMaxAdd = 16;
+    struct DirOnlyCacheEntry {
+        uint64_t epoch = 0;
+        int32_t plc = 0;
+        OnePassLightMode onepass = OnePassLightMode::Off;
+        const LightBlock* base_ptr = nullptr;
+        uint64_t base_ver = 0;
+        bool vertex_lights = false;
+        bool has_demoted_local = false;
+        uint32_t add_count = 0;
+        const LightBlock* add[kOlMaxAdd] = {};
+        AddKind add_kind[kOlMaxAdd] = {};
+        uint32_t add_idx[kOlMaxAdd] = {};
+    };
+    static DirOnlyCacheEntry dir_only_cache[32];
+    if (dir_only_bounds_free) {
+        const DirOnlyCacheEntry& de = dir_only_cache[layer_idx];
+        if (de.epoch == f.epoch && de.plc == plc && de.onepass == onepass && de.base_ptr &&
+            de.base_ptr->version == de.base_ver) {
+            out.base = de.base_ptr;
+            out.vertex_lights = de.vertex_lights;
+            out.has_demoted_local = de.has_demoted_local;
+            out.add_count = de.add_count;
+            if (de.add_count > 0) {
+                add_blocks.assign(de.add, de.add + de.add_count);
+                add_kinds.assign(de.add_kind, de.add_kind + de.add_count);
+                add_indices.assign(de.add_idx, de.add_idx + de.add_count);
+                out.add = add_blocks.data();
+                out.add_kind = add_kinds.data();
+                out.add_light_index = add_indices.data();
+            } else {
+                out.add = nullptr;
+                out.add_kind = nullptr;
+                out.add_light_index = nullptr;
+            }
+            if (cacheable) {
+                last_ol = {f.epoch, cur_tgen, cur_ui_tgen, g_lights_generation, r, r->creation, cur_sp, cur_sbv, layer,
+                           onepass, cur_flip_dm, cur_size, plc, de.base_ver};
+            }
+            return out;
+        }
+    }
+
+    // 128-entry direct-mapped cache keyed by (epoch, plc, onepass, layer, world bounds):
+    // static sprites and meshes hit across frames whenever lights are unchanged, avoiding all light
+    // culling, sorting, LightBlock construction, and hashing.
+    constexpr size_t kOlCacheSize = 128;
     struct OlCacheEntry {
         uint64_t epoch = 0;
         int32_t plc = 0;
@@ -2298,7 +2378,10 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     bool bounds_known = false;
     Vector3 bmin{0, 0, 0}, bmax{0, 0, 0};
     size_t ol_slot = kOlCacheSize;
-    if (cacheable && sr && try_cached_sprite_world_bounds(sr, bc, be)) {
+    const bool cached_world_bounds =
+        cacheable && ((sr && try_cached_sprite_world_bounds(sr, bc, be)) ||
+                      (mr && try_cached_mesh_world_bounds(mr, bc, be)));
+    if (cached_world_bounds) {
         bounds_known = true;
         have_bounds = true;
         ol_slot = size_t(uint32_t(r->instance_id) & (kOlCacheSize - 1u));
@@ -2334,8 +2417,6 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
 
     out = ObjectLights{};
     cands.clear();
-    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
-    const bool any_local_on_layer = (f.local_layer_mask & layer_bit) != 0;
     for (uint32_t i = 0; i < f.lights.size(); i++) {
         FrameLight& fl = f.lights[i];
         if (!(fl.mask & layer_bit)) continue;
@@ -2539,6 +2620,22 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     out.add = add_blocks.data();
     out.add_kind = add_kinds.data();
     out.add_light_index = add_indices.data();
+    if (dir_only_bounds_free && out.add_count <= kOlMaxAdd && out.base) {
+        DirOnlyCacheEntry& de = dir_only_cache[layer_idx];
+        de.epoch = f.epoch;
+        de.plc = plc;
+        de.onepass = onepass;
+        de.base_ptr = out.base;
+        de.base_ver = out.base->version;
+        de.vertex_lights = out.vertex_lights;
+        de.has_demoted_local = out.has_demoted_local;
+        de.add_count = out.add_count;
+        for (uint32_t k = 0; k < out.add_count; ++k) {
+            de.add[k] = out.add[k];
+            de.add_kind[k] = out.add_kind[k];
+            de.add_idx[k] = out.add_light_index[k];
+        }
+    }
     if (ol_slot < kOlCacheSize && out.add_count <= kOlMaxAdd && out.base) {
         OlCacheEntry& ce = ol_cache[ol_slot];
         ce.epoch = f.epoch;

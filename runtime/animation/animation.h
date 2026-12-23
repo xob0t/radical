@@ -240,6 +240,7 @@ struct SkipWriteStats {
     uint64_t slot_written = 0;
 };
 void set_skip_unchanged_for_test(int override_mode);
+void set_write_eps_for_test(float eps);
 SkipWriteStats skip_write_stats();
 void reset_skip_write_stats();
 void log_skip_write_summary();

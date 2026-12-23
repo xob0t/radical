@@ -82,10 +82,23 @@ bool Obstacle::step(float dt, CarveBox& box) {
         game_object->destroying || !game_object->transform() || !settings.carve ||
         (settings.shape != 0 && settings.shape != 1)) {
         tracking = false;
+        cached_global_tgen = 0;
+        cached_tr_ver = 0;
         return false;
     }
     const auto* t = game_object->transform();
-    const Vector3 scale = t->lossy_scale();
+    const uint64_t g_tgen = transform_change_generation();
+    const uint64_t tr_ver = t->parent ? 0 : t->transform_version;
+    if (tracking && remaining <= 0 &&
+        (cached_global_tgen == g_tgen || (tr_ver != 0 && cached_tr_ver == tr_ver)) &&
+        cached_shape == settings.shape && same(cached_center, settings.center) &&
+        same(cached_extents, settings.extents) && cached_only_stationary == settings.only_stationary) {
+        box = last;
+        return true;
+    }
+    Vector3 world_center{}, scale{};
+    Quaternion world_rot{};
+    t->world_point_rot_lossy_scale(settings.center, world_center, world_rot, scale);
     const auto& e = settings.extents;
     Vector3 half_extents{std::abs(e.x * scale.x), std::abs(e.y * scale.y), std::abs(e.z * scale.z)};
     if (settings.shape == 0) {
@@ -94,7 +107,7 @@ bool Obstacle::step(float dt, CarveBox& box) {
         half_extents.x = r;
         half_extents.z = r;
     }
-    const CarveBox current{t->transform_point(settings.center), half_extents, t->rotation(), settings.shape};
+    const CarveBox current{world_center, half_extents, world_rot, settings.shape};
     if (!tracking) {
         // Obstacles loaded with the scene start stationary.
         tracking = true;
@@ -107,6 +120,12 @@ bool Obstacle::step(float dt, CarveBox& box) {
     } else if (remaining > 0) {
         remaining -= std::max(0.f, dt);
     }
+    cached_global_tgen = g_tgen;
+    cached_tr_ver = tr_ver;
+    cached_shape = settings.shape;
+    cached_center = settings.center;
+    cached_extents = settings.extents;
+    cached_only_stationary = settings.only_stationary;
     if (remaining > 0 && settings.only_stationary) return false;
     box = last;
     return true;
@@ -115,11 +134,22 @@ bool Obstacle::step(float dt, CarveBox& box) {
 void update_obstacles(float dt) {
     // The backend compares the box values before rebuilding affected surfaces.
     static std::vector<CarveBox> current;
+    static bool had_boxes = false;
+    const auto& view = obstacles.view();
+    if (view.empty()) {
+        if (had_boxes) {
+            current.clear();
+            set_carve_boxes(current);
+            had_boxes = false;
+        }
+        return;
+    }
     current.clear();
-    for (Obstacle* obstacle : obstacles.view()) {
+    for (Obstacle* obstacle : view) {
         CarveBox box;
         if (obstacle->step(dt, box)) current.push_back(box);
     }
+    had_boxes = !current.empty();
     set_carve_boxes(current);
 }
 #endif
