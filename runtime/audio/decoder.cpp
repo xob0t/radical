@@ -15,6 +15,7 @@
 #include "audio/worker_log.h"
 #include "core/env_switch.h"
 #include "core/log.h"
+#include "core/native_thread.h"
 #include "serialize/io.h"
 #include "core/mutex.h"
 
@@ -517,7 +518,7 @@ struct VorbisDspState {
 
 class VorbisDspPool {
 public:
-    static constexpr size_t kDefaultMaxSlots = 16;
+    static constexpr size_t kDefaultMaxSlots = 24;
     static constexpr size_t kWindowBytes = 128 * 1024;
     static constexpr size_t kMaxPacketBytes = 64 * 1024;
     static constexpr size_t kMaxSeekEntries = 4096;
@@ -727,6 +728,11 @@ public:
 
     int64_t read(float* out, int64_t frames) override {
         if (!ready_) return 0;
+        // Cooperatively yield every kSeekYieldFrames discarded frames during coarse seek catch-up so
+        // multi-second Vorbis seeks (which decode and discard packets between seek-table entries)
+        // never monopolize a shared Core 2 worker core and convoy Core 0 on __malloc_lock.
+        constexpr int64_t kSeekYieldFrames = 2048;
+        int64_t skipped_since_yield = 0;
         int64_t done = 0;
         while (done < frames && position_ < length_) {
             float** pcm = nullptr;
@@ -736,6 +742,11 @@ public:
                     int take = int(std::min<int64_t>(n, skip_));
                     vorbis_synthesis_read(vd_, take);
                     skip_ -= take;
+                    skipped_since_yield += take;
+                    if (skip_ > 0 && skipped_since_yield >= kSeekYieldFrames) {
+                        skipped_since_yield = 0;
+                        platform::yield_thread();
+                    }
                     continue;
                 }
                 int take = int(std::min<int64_t>({int64_t(n), frames - done, length_ - position_}));

@@ -268,7 +268,7 @@ struct PlatformAudioDefaults {
     int stream_buffer_ms;
 };
 constexpr PlatformAudioDefaults kDesktopAudioDefaults{8.0, 3.0, 1000, 3000};
-constexpr PlatformAudioDefaults kVitaAudioDefaults{20.0, 5.5, 500, 1500};
+constexpr PlatformAudioDefaults kVitaAudioDefaults{32.0, 5.5, 500, 1500};
 inline constexpr PlatformAudioDefaults default_audio_policy(bool vita
 #if defined(__vita__)
                                                             = true
