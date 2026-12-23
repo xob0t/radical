@@ -329,6 +329,7 @@ public:
         bool has_bounds = false;
         bool has_extents = false;
         bool tf_is_null = false;
+        bool mesh_is_dynamic = false;
         // Cold fields: only touched on dynamic transforms, cache misses, or visible renderers.
         const Transform* render_tf = nullptr;
         const Mesh* mesh = nullptr;
@@ -389,6 +390,7 @@ public:
         // Cross-frame local-space bone pose cache and bounded persistent GPU VB
         // (budget/eviction managed by SkinnedVBCache in sprite.cpp).
         SkinBonePoses poses;
+        SkinBoneWorldStamp world_stamp;
         bool has_poses = false;
         std::unique_ptr<gfx::Buffer> persistent_buf;
         size_t persistent_bytes = 0;

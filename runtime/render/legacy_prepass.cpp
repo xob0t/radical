@@ -709,8 +709,8 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
         }
         const uint32_t off = uint32_t(batch.cb_data.size());
         if (src.size > 0 && src.data) {
-            const auto* bytes = static_cast<const uint8_t*>(src.data);
-            batch.cb_data.insert(batch.cb_data.end(), bytes, bytes + src.size);
+            batch.cb_data.resize(size_t(off) + src.size);
+            std::memcpy(batch.cb_data.data() + off, src.data, src.size);
         }
         batch.cbs.push_back({src.stage, src.slot, off, src.size, src.version});
     }

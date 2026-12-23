@@ -39,6 +39,7 @@
 #include "render/renderer_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "render/visibility.h"
 #include "test_assert.h"
 
 namespace {
@@ -615,6 +616,171 @@ void test_prepass_cam_capture_screen_resolve(SpyDevice& spy) {
     target.release();
 }
 
+// 6. Dynamic-mesh cull epoch isolation: mutating a watched dynamic mesh bumps mesh_cull_epoch()
+//    only on its first mutation (marking it dynamic), leaving all static MeshRenderers cached while
+//    the dynamic MeshRenderer still updates its cull bounds when its mesh mutates.
+void test_dynamic_mesh_cull_epoch_isolation(SpyDevice& spy) {
+    auto dyn = std::make_unique<Mesh>();
+    const Vector3 far_pos[3] = {{500, 500, 2}, {501, 500, 2}, {500, 501, 2}};
+    const Vector3 near_pos[3] = {{-1, -1, 2}, {0, 1, 2}, {1, -1, 2}};
+    const uint32_t idx[3] = {0, 1, 2};
+    dyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(far_pos), 3, true);
+    dyn->set_indices(-1, 0, idx, 3, true, 0);
+
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    sh.data->subshaders.resize(1);
+    auto vs = std::make_shared<SlotProg>();
+    vs->stage = gfx::Stage::Vertex;
+    auto ps = std::make_shared<SlotProg>();
+    ps->stage = gfx::Stage::Fragment;
+    auto& pass = sh.data->subshaders[0].passes.emplace_back();
+    pass.state.cull.value = 0.0f;
+    pass.vs.variants.resize(1);
+    pass.vs.variants[0].program = vs;
+    pass.ps.variants.resize(1);
+    pass.ps.variants[0].program = ps;
+
+    Material mat;
+    mat.shader = &sh;
+
+    RenderTexture target;
+    target.width = 64;
+    target.height = 64;
+    target.color_format = fmt::R8G8B8A8_UNorm;
+    target.depth_format = fmt::D24_UNorm_S8_UInt;
+    expect(target.create(), "dyn mesh cull: target created");
+
+    GameObject cam_go;
+    Transform cam_tr;
+    Camera cam;
+    cam_go.add_component(&cam_tr);
+    cam_go.add_component(&cam);
+    cam_go.set_active_self(true);
+    cam.target_texture = &target;
+    cam.orthographic = true;
+    cam.orthographic_size = 5.0f;
+    cam.near_clip = 0.1f;
+    cam.far_clip = 100.0f;
+
+    GameObject go;
+    Transform tr;
+    MeshFilter mf;
+    MeshRenderer mr;
+    go.add_component(&tr);
+    go.add_component(&mf);
+    go.add_component(&mr);
+    mf.shared_mesh = dyn.get();
+    mr.set_shared_material(0, &mat);
+    go.set_active_self(true);
+
+    // First cull watches `dyn` (not yet dynamic) and culls it out because its vertices are at x=500.
+    spy.draws.clear();
+    render_camera_scene_components(&cam);
+    expect(spy.draws.empty(), "dyn mesh cull: initial offscreen mesh is culled");
+    expect(!dyn->is_cull_dynamic(), "dyn mesh cull: mesh starts non-dynamic before first watched mutation");
+
+    // 1st watched mutation -> marks mesh dynamic AND bumps global mesh_cull_epoch() once.
+    const uint64_t epoch_before_first = mesh_cull_epoch();
+    dyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(far_pos), 3, true);
+    expect(dyn->is_cull_dynamic(), "dyn mesh cull: first watched mutation marks mesh dynamic");
+    expect_eq(mesh_cull_epoch(), epoch_before_first + 1, "dyn mesh cull: first watched mutation bumps epoch once");
+
+    // Cull once so `mr.cull_cache` records `mesh_is_dynamic = true`.
+    spy.draws.clear();
+    render_camera_scene_components(&cam);
+    expect(spy.draws.empty(), "dyn mesh cull: still offscreen after first mutation");
+
+    // 2nd mutation moves mesh into camera frustum -> must NOT bump global mesh_cull_epoch(),
+    // yet `mr` MUST detect the mesh revision change and render!
+    const uint64_t epoch_before_second = mesh_cull_epoch();
+    const uint64_t rev_before_second = dyn->revision();
+    dyn->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(near_pos), 3, true);
+    expect(dyn->revision() != rev_before_second, "dyn mesh cull: second mutation advances mesh revision");
+    expect_eq(mesh_cull_epoch(), epoch_before_second,
+              "dyn mesh cull: subsequent dynamic mesh mutations do not bump global mesh_cull_epoch()");
+
+    spy.draws.clear();
+    render_camera_scene_components(&cam);
+    expect_eq(spy.draws.size(), size_t(1),
+              "dyn mesh cull: MeshRenderer picks up updated dynamic mesh bounds without global epoch bump");
+
+    // Retiring/destroying a dynamic mesh must still bump mesh_cull_epoch() so cached Mesh* pointers invalidate.
+    mf.shared_mesh = nullptr;
+    const uint64_t epoch_before_retire = mesh_cull_epoch();
+    dyn->on_retire();
+    expect(mesh_cull_epoch() > epoch_before_retire, "dyn mesh cull: Mesh::on_retire() still bumps mesh_cull_epoch()");
+
+    go.set_active_self(false);
+    cam_go.set_active_self(false);
+    target.release();
+}
+
+// 7. visibility_after_cull() batch hook brackets dispatches cleanly, including nested culls.
+void test_visibility_batch_hook() {
+    struct State {
+        int begins = 0;
+        int ends = 0;
+        int depth = 0;
+        int max_depth = 0;
+        int msgs = 0;
+        bool trigger_nested = false;
+        MeshRenderer* nested_mr = nullptr;
+    };
+    static State* s = nullptr;
+    State st{};
+    s = &st;
+
+    auto batch_hook = [](bool begin) {
+        if (begin) {
+            ++s->begins;
+            ++s->depth;
+            if (s->depth > s->max_depth) s->max_depth = s->depth;
+        } else {
+            ++s->ends;
+            --s->depth;
+        }
+    };
+    auto msg_hook = [](GameObject*, VisibilityMessage) {
+        expect(s->depth > 0, "visibility batch hook: active during message dispatch");
+        ++s->msgs;
+        if (s->trigger_nested) {
+            s->trigger_nested = false;
+            detail::visibility_will_render(s->nested_mr);
+            expect(visibility_after_cull(), "visibility batch hook: nested visibility_after_cull dispatches");
+        }
+    };
+
+    set_visibility_message_hook(msg_hook, /*filter_by_game_object=*/false, batch_hook);
+    visibility_track_will_render();
+
+    GameObject go1, go2;
+    MeshRenderer mr1, mr2;
+    go1.add_component(&mr1);
+    go2.add_component(&mr2);
+    go1.set_active_self(true);
+    go2.set_active_self(true);
+    st.nested_mr = &mr2;
+    st.trigger_nested = true;
+
+    detail::visibility_will_render(&mr1);
+    expect(visibility_after_cull(), "visibility batch hook: outer visibility_after_cull returns true");
+    expect_eq(st.msgs, 2, "visibility batch hook: dispatched outer and nested messages");
+    expect_eq(st.begins, 2, "visibility batch hook: begin called once per outer + nested batch");
+    expect_eq(st.ends, 2, "visibility batch hook: end called once per outer + nested batch");
+    expect_eq(st.depth, 0, "visibility batch hook: balanced depth returns to 0");
+    expect_eq(st.max_depth, 2, "visibility batch hook: nested batch reached depth 2");
+
+    // Empty cull must not invoke batch hook.
+    const int begins_before = st.begins;
+    expect(!visibility_after_cull(), "visibility batch hook: empty cull returns false");
+    expect_eq(st.begins, begins_before, "visibility batch hook: empty cull skips batch hook");
+
+    set_visibility_message_hook(nullptr, false, nullptr);
+    s = nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -627,6 +793,8 @@ int main() {
     test_prepass_base_state_global_invalidation(spy);
     test_prepass_sampler_aniso_dedup(spy);
     test_prepass_cam_capture_screen_resolve(spy);
+    test_dynamic_mesh_cull_epoch_isolation(spy);
+    test_visibility_batch_hook();
 
     detail::flush_legacy_prepass();
     set_device_for_test(nullptr);

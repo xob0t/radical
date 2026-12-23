@@ -13,6 +13,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define RADICAL_ANIM_NEON 1
+#else
+#define RADICAL_ANIM_NEON 0
+#endif
+
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
 #include "animation/data.h"
@@ -527,6 +534,23 @@ void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, co
 }
 
 inline void normalize_quat_inline(float* q) {
+#if RADICAL_ANIM_NEON
+    const float32x4_t v = vld1q_f32(q);
+    const float32x4_t v2 = vmulq_f32(v, v);
+    float32x2_t s = vpadd_f32(vget_low_f32(v2), vget_high_f32(v2));
+    s = vpadd_f32(s, s);
+    // Match scalar threshold `n > 1e-8f` (`n^2 > 1e-16f`): degenerate quaternions map to identity (0,0,0,1).
+    const uint32x2_t ok = vcgt_f32(s, vdup_n_f32(1e-16f));
+    if (vget_lane_u32(ok, 0) != 0u) [[likely]] {
+        float32x2_t e = vrsqrte_f32(s);
+        e = vmul_f32(e, vrsqrts_f32(vmul_f32(s, e), e));
+        e = vmul_f32(e, vrsqrts_f32(vmul_f32(s, e), e));
+        vst1q_f32(q, vmulq_lane_f32(v, e, 0));
+    } else {
+        q[0] = q[1] = q[2] = 0.0f;
+        q[3] = 1.0f;
+    }
+#else
     const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
     if (n > 1e-8f) {
         q[0] /= n;
@@ -537,6 +561,7 @@ inline void normalize_quat_inline(float* q) {
         q[0] = q[1] = q[2] = 0.0f;
         q[3] = 1.0f;
     }
+#endif
 }
 
 void normalize_quat(float* q) { normalize_quat_inline(q); }
@@ -1225,6 +1250,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             const Slot& s = sdata[size_t(si)];
             if (s.kind == Kind::Root) {
                 fcm.has_root = true;
+                fcm.root_first_curves.push_back(d.bindings[bi].first_curve);
                 continue;
             }
             const Binding& b = d.bindings[bi];
@@ -1415,7 +1441,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                         sb.out[3] = src[3];
                                         if (s.kind == Kind::Rotation) {
                                             if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(sb.out);
+#if !RADICAL_ANIM_NEON
                                             if (nlayers > 1) normalize_quat_inline(sb.out);
+#endif
                                         }
                                     } else {
                                         sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
@@ -1468,7 +1496,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     if (!used_single_fast_path) {
         auto& mp = rt->multi_pose;
-        if (mp.valid && !rt->root_motion && mp.end_stamp == rt->stamp && mp.out_stamp != 0 &&
+        if (mp.valid && mp.end_stamp == rt->stamp && mp.out_stamp != 0 &&
             mp.param_version == rt->param_version && mp.asset_epoch == asset_epoch &&
             mp.controller == ctrl_ptr && mp.base_controller == (ctrl_ptr ? ctrl_ptr->base_controller : nullptr) &&
             mp.override_version == cur_ov_ver && mp.plan == rt->compiled_plan.get() &&
@@ -1622,47 +1650,30 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (vals + fc);
                         if (!b.is_pptr) {
                             if (kind == Kind::Rotation) {
-                                float v0, v1, v2, v3;
+                                float qv[4];
                                 if (b.type_id == 4 && b.attribute == kTransformEuler) {
                                     const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
-                                    v0 = q.x, v1 = q.y, v2 = q.z, v3 = q.w;
-                                    const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                                    if (n > 1e-8f) {
-                                        v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                    } else {
-                                        v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                    }
+                                    qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
+                                    normalize_quat_inline(qv);
                                 } else {
-                                    v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                                    if (!(unit_const_q && fc >= const_base)) {
-                                        const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                                        if (n > 1e-8f) {
-                                            v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                        } else {
-                                            v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                        }
-                                    }
-                                    // Match general multi-layer blending (which normalizes once in value_of and once in layer_value).
-                                    const float n2 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-                                    if (n2 != 1.0f) {
-                                        const float n = std::sqrt(n2);
-                                        if (n > 1e-8f) {
-                                            v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                        } else {
-                                            v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                        }
-                                    }
+                                    qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                    if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
+#if !RADICAL_ANIM_NEON
+                                    // Match general multi-layer blending (normalizes once in value_of and once in layer_value).
+                                    const float n2 = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+                                    if (n2 != 1.0f) normalize_quat_inline(qv);
+#endif
                                 }
                                 if (loop_deltas) {
                                     const Vector4& ld = loop_deltas[bi];
                                     if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
                                         const Quaternion r = unity_math::qnormalize(
-                                            Quaternion{v0, v1, v2, v3} *
+                                            Quaternion{qv[0], qv[1], qv[2], qv[3]} *
                                             Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
-                                        v0 = r.x, v1 = r.y, v2 = r.z, v3 = r.w;
+                                        qv[0] = r.x, qv[1] = r.y, qv[2] = r.z, qv[3] = r.w;
                                     }
                                 }
-                                sb.out[0] = v0, sb.out[1] = v1, sb.out[2] = v2, sb.out[3] = v3;
+                                sb.out[0] = qv[0], sb.out[1] = qv[1], sb.out[2] = qv[2], sb.out[3] = qv[3];
                             } else if (kind == Kind::Position || kind == Kind::Scale) {
                                 float v0 = src[0], v1 = src[1], v2 = src[2];
                                 if (loop_deltas) {
@@ -1712,7 +1723,16 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     } else if (const auto* fcm = (!loop_deltas && !track_hold)
                                                      ? lookup_fast_clip_map(c.clip, d, compiled_map, direct_slots)
                                                      : nullptr;
-                               fcm && !(has_root && fcm->has_root)) {
+                               fcm) {
+                        if (has_root && fcm->has_root) {
+                            for (uint32_t rfc : fcm->root_first_curves) {
+                                const Vector3 p0 = root_at(c, rfc, c.prev_nt);
+                                const Vector3 p1 = root_at(c, rfc, c.nt);
+                                root_delta.x += p1.x - p0.x;
+                                root_delta.y += p1.y - p0.y;
+                                root_delta.z += p1.z - p0.z;
+                            }
+                        }
                         const auto* fb = fcm->binds.data();
                         const size_t nfb = fcm->binds.size();
                         for (size_t k = 0; k < nfb; ++k) {
@@ -1721,35 +1741,24 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                             switch (e.mode) {
                                 case AnimatorRuntime::FastBind::kRotQuat: {
-                                    float v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                                    const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                                    if (n > 1e-8f) {
-                                        v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                        const float n2 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-                                        if (n2 != 1.0f) {
-                                            const float n_b = std::sqrt(n2);
-                                            if (n_b > 1e-8f) {
-                                                v0 /= n_b, v1 /= n_b, v2 /= n_b, v3 /= n_b;
-                                            }
-                                        }
-                                    } else {
-                                        v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                    }
-                                    sb.out[0] = v0, sb.out[1] = v1, sb.out[2] = v2, sb.out[3] = v3;
+                                    sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
+                                    normalize_quat_inline(sb.out);
+#if !RADICAL_ANIM_NEON
+                                    const float n2 = sb.out[0] * sb.out[0] + sb.out[1] * sb.out[1] +
+                                                     sb.out[2] * sb.out[2] + sb.out[3] * sb.out[3];
+                                    if (n2 != 1.0f) normalize_quat_inline(sb.out);
+#endif
                                     sb.out_obj = 0;
                                     slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
                                     break;
                                 }
                                 case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
-                                    float v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                                    const float n2 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-                                    if (n2 != 1.0f) {
-                                        const float n = std::sqrt(n2);
-                                        if (n > 1e-8f) {
-                                            v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                        }
-                                    }
-                                    sb.out[0] = v0, sb.out[1] = v1, sb.out[2] = v2, sb.out[3] = v3;
+                                    sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
+#if !RADICAL_ANIM_NEON
+                                    const float n2 = sb.out[0] * sb.out[0] + sb.out[1] * sb.out[1] +
+                                                     sb.out[2] * sb.out[2] + sb.out[3] * sb.out[3];
+                                    if (n2 != 1.0f) normalize_quat_inline(sb.out);
+#endif
                                     sb.out_obj = 0;
                                     slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
                                     break;
@@ -1836,36 +1845,29 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             return;
                         }
                         if (kind == Kind::Rotation) {
-                            float v0, v1, v2, v3;
+                            float qv[4];
                             if (b.type_id == 4 && b.attribute == kTransformEuler) {
                                 const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
-                                v0 = q.x, v1 = q.y, v2 = q.z, v3 = q.w;
+                                qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                             } else {
-                                v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                                if (!(unit_const_q && fc >= const_base)) {
-                                    const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                                    if (n > 1e-8f) {
-                                        v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                    } else {
-                                        v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                    }
-                                }
+                                qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
                             }
                             if (loop_deltas) {
                                 const Vector4& ld = loop_deltas[bi];
                                 if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
                                     const Quaternion r = unity_math::qnormalize(
-                                        Quaternion{v0, v1, v2, v3} *
+                                        Quaternion{qv[0], qv[1], qv[2], qv[3]} *
                                         Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
-                                    v0 = r.x, v1 = r.y, v2 = r.z, v3 = r.w;
+                                    qv[0] = r.x, qv[1] = r.y, qv[2] = r.z, qv[3] = r.w;
                                 }
                             }
-                            const float dot = base[0] * v0 + base[1] * v1 + base[2] * v2 + base[3] * v3;
+                            const float dot = base[0] * qv[0] + base[1] * qv[1] + base[2] * qv[2] + base[3] * qv[3];
                             const float slw = (dot < 0.0f) ? -lw : lw;
-                            sb.out[0] = base[0] * one_minus_lw + slw * v0;
-                            sb.out[1] = base[1] * one_minus_lw + slw * v1;
-                            sb.out[2] = base[2] * one_minus_lw + slw * v2;
-                            sb.out[3] = base[3] * one_minus_lw + slw * v3;
+                            sb.out[0] = base[0] * one_minus_lw + slw * qv[0];
+                            sb.out[1] = base[1] * one_minus_lw + slw * qv[1];
+                            sb.out[2] = base[2] * one_minus_lw + slw * qv[2];
+                            sb.out[3] = base[3] * one_minus_lw + slw * qv[3];
                             normalize_quat_inline(sb.out);
                             sb.out_obj = 0;
                             sb.out_obj_ptr = nullptr;
@@ -2109,30 +2111,24 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (vals + fc);
                     if (!b.is_pptr && !s.discrete) {
                         if (kind == Kind::Rotation) {
-                            float v0, v1, v2, v3;
+                            float qv[4];
                             if (b.type_id == 4 && b.attribute == kTransformEuler) {
                                 const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
-                                v0 = q.x, v1 = q.y, v2 = q.z, v3 = q.w;
+                                qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                             } else {
-                                v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                                if (!(unit_const_q && fc >= const_base)) {
-                                    const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                                    if (n > 1e-8f) {
-                                        v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                    } else {
-                                        v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                    }
-                                }
+                                qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
                             }
                             if (loop_deltas) {
                                 const Vector4& ld = loop_deltas[bi];
                                 if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
                                     const Quaternion r = unity_math::qnormalize(
-                                        Quaternion{v0, v1, v2, v3} *
+                                        Quaternion{qv[0], qv[1], qv[2], qv[3]} *
                                         Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
-                                    v0 = r.x, v1 = r.y, v2 = r.z, v3 = r.w;
+                                    qv[0] = r.x, qv[1] = r.y, qv[2] = r.z, qv[3] = r.w;
                                 }
                             }
+                            const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
                             if (sb.layer_stamp != layer_stamp) {
                                 touched.push_back(si);
                                 sb.layer_stamp = layer_stamp;
@@ -2232,7 +2228,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 } else if (const auto* fcm = !loop_deltas
                                                  ? lookup_fast_clip_map(c.clip, d, compiled_map, direct_slots)
                                                  : nullptr;
-                           fcm && !(has_root && fcm->has_root)) {
+                           fcm) {
+                    if (has_root && fcm->has_root) {
+                        const float rw = cw * (l == 0 ? 1.0f : lw);
+                        for (uint32_t rfc : fcm->root_first_curves) {
+                            const Vector3 p0 = root_at(c, rfc, c.prev_nt);
+                            const Vector3 p1 = root_at(c, rfc, c.nt);
+                            root_delta.x += (p1.x - p0.x) * rw;
+                            root_delta.y += (p1.y - p0.y) * rw;
+                            root_delta.z += (p1.z - p0.z) * rw;
+                        }
+                    }
                     const auto* fb = fcm->binds.data();
                     const size_t nfb = fcm->binds.size();
                     const float ws0 = (cstate == 0) ? cw : 0.0f;
@@ -2243,13 +2249,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                         switch (e.mode) {
                             case AnimatorRuntime::FastBind::kRotQuat: {
-                                float v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-                                const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                                if (n > 1e-8f) {
-                                    v0 /= n, v1 /= n, v2 /= n, v3 /= n;
-                                } else {
-                                    v0 = v1 = v2 = 0.0f, v3 = 1.0f;
-                                }
+                                float qv[4] = {src[0], src[1], src[2], src[3]};
+                                normalize_quat_inline(qv);
+                                const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
                                 if (sb.layer_stamp != layer_stamp) {
                                     touched.push_back(e.slot_idx);
                                     sb.layer_stamp = layer_stamp;
@@ -2430,9 +2432,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         } else {
                             out[0] = acc[0], out[1] = acc[1], out[2] = acc[2], out[3] = acc[3];
                         }
+#if !RADICAL_ANIM_NEON
                         if (total != 1.0f) {
                             out[0] /= total, out[1] /= total, out[2] /= total, out[3] /= total;
                         }
+#endif
                         normalize_quat_inline(out);
                     } else {
                         out[0] = s.def[0], out[1] = s.def[1], out[2] = s.def[2], out[3] = s.def[3];
@@ -2441,6 +2445,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     return;
                 }
                 if (total > 0.0f) {
+#if RADICAL_ANIM_NEON
+                    if (wd_rest > 0.0f) {
+                        const float inv_t = 1.0f / total;
+                        for (int i = 0; i < s.width; i++) out[i] = (acc[i] + wd_rest * s.def[i]) * inv_t;
+                    } else if (total == 1.0f) {
+                        for (int i = 0; i < s.width; i++) out[i] = acc[i];
+                    } else {
+                        const float inv_t = 1.0f / total;
+                        for (int i = 0; i < s.width; i++) out[i] = acc[i] * inv_t;
+                    }
+#else
                     if (wd_rest > 0.0f) {
                         for (int i = 0; i < s.width; i++) out[i] = (acc[i] + wd_rest * s.def[i]) / total;
                     } else if (total == 1.0f) {
@@ -2448,6 +2463,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     } else {
                         for (int i = 0; i < s.width; i++) out[i] = acc[i] / total;
                     }
+#endif
                     for (int i = s.width; i < 4; i++) out[i] = 0.0f;
                 } else {
                     std::memcpy(out, s.def, sizeof s.def);
@@ -2540,7 +2556,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         }
     }
 
-    if (!used_single_fast_path && !skip_multi_eval && !rt->root_motion) {
+    if (!used_single_fast_path && !skip_multi_eval) {
         auto& mp = rt->multi_pose;
         mp.valid = true;
         mp.out_stamp = out_stamp;
@@ -3321,10 +3337,10 @@ std::shared_ptr<const std::vector<Animator*>> snapshot_active_animators(uint64_t
 }
 
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
-    static profile::Counter* const counter = profile::counter("anim: animators");
-    profile::Scope timed(counter);
     ensure_animator_hooks();
     if (which == 1 && g_active_animators.fixed_count() == 0) return;
+    static profile::Counter* const counter = profile::counter("anim: animators");
+    profile::Scope timed(counter);
     const uint32_t start_creation = next_object_creation();
     uint64_t snap_insert_ver = 0;
     std::shared_ptr<const std::vector<Animator*>> anims = snapshot_active_animators(snap_insert_ver);

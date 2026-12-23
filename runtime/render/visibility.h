@@ -40,8 +40,12 @@ enum class VisibilityMessage : uint8_t { BecameVisible, BecameInvisible, WillRen
 // The player's side: sends `message` to the scripts on `go` (render can't run scripts itself).
 // When `filter_by_game_object` is true, culling skips queueing GameObjects whose visibility-message
 // listener cache proves they have no matching MonoBehaviour handler.
+// `batch_hook` (optional) brackets each visibility_after_cull() dispatch batch (begin=true / begin=false)
+// so the player can amortize phase save/restore and DispatchScope setup across all callbacks in the cull.
 using VisibilityMessageHook = void (*)(GameObject* go, VisibilityMessage message);
-void set_visibility_message_hook(VisibilityMessageHook hook, bool filter_by_game_object = false);
+using VisibilityBatchHook = void (*)(bool begin);
+void set_visibility_message_hook(VisibilityMessageHook hook, bool filter_by_game_object = false,
+                                 VisibilityBatchHook batch_hook = nullptr);
 
 // A script class with OnBecameVisible or OnBecameInvisible exists: stamps, the visible set and its messages from now on.
 void visibility_track_became_messages();

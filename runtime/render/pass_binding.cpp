@@ -2052,6 +2052,8 @@ struct Material::PassDrawPlan {
     float last_cam_ortho_size = 0.0f;
     bool last_cam_ortho = false;
     bool last_world_identity = false;
+    uint32_t last_world_tcache_epoch = 0;
+    uint32_t last_world_ver = 0;
     bool has_time_stamp = false;
     uint32_t last_time_bits = 0;
     uint32_t last_dt_bits = 0;
@@ -2685,7 +2687,17 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
     }
 
     if (!lay.per_draw_env_patches.empty()) {
-        if (!(world_is_identity && plan.last_world_identity && plan.last_draw_cam_ver == cam.gl_ver)) {
+        const uint32_t cur_tepoch =
+            (scratch && scratch->tcache && scratch->world_idx != detail::TransformWorldCache::kInvalid)
+                ? scratch->tcache->tcache_epoch
+                : 0u;
+        const uint32_t cur_wver =
+            cur_tepoch ? scratch->tcache->world_ver_at(scratch->world_idx) : 0u;
+        const bool same_world =
+            plan.last_draw_cam_ver == cam.gl_ver &&
+            ((world_is_identity && plan.last_world_identity) ||
+             (cur_wver != 0u && cur_wver == plan.last_world_ver && cur_tepoch == plan.last_world_tcache_epoch));
+        if (!same_world) {
             uint32_t touched = 0;
             for (const auto& ep : lay.per_draw_env_patches) {
                 auto& cb = plan.cbs[ep.cb_idx];
@@ -2696,6 +2708,8 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
             }
             if (touched) bump_touched(touched);
             plan.last_world_identity = world_is_identity;
+            plan.last_world_tcache_epoch = cur_tepoch;
+            plan.last_world_ver = cur_wver;
             plan.last_draw_cam_ver = cam.gl_ver;
         }
     }

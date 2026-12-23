@@ -9,6 +9,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define RADICAL_CULL_NEON 1
+#else
+#define RADICAL_CULL_NEON 0
+#endif
+
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/env_switch.h"
@@ -63,6 +70,17 @@ struct Frustum {
         float ax, ay, az;  // |a|, |b|, |c|
     };
     Plane planes[6];
+#if RADICAL_CULL_NEON
+    // SoA layout of the 6 clip planes (planes 0..3 in [0..3], planes 4..5 + duplicated 4..5 in [4..7])
+    // for branchless 4-wide NEONv1 AABB-vs-frustum testing on ARMv7 Cortex-A9.
+    alignas(16) float pa[8]{};
+    alignas(16) float pb[8]{};
+    alignas(16) float pc[8]{};
+    alignas(16) float pd[8]{};
+    alignas(16) float pax[8]{};
+    alignas(16) float pay[8]{};
+    alignas(16) float paz[8]{};
+#endif
     // Axis-aligned orthographic fast path (6 muls instead of 36, bit-identical for finite AABBs).
     float sx = 0, asx = 0, d0 = 0, d1 = 0;
     float sy = 0, asy = 0, d2 = 0, d3 = 0;
@@ -95,6 +113,29 @@ struct Frustum {
                 break;
             }
         }
+#if RADICAL_CULL_NEON
+        if (f.valid) {
+            for (int i = 0; i < 6; ++i) {
+                f.pa[i] = f.planes[i].a;
+                f.pb[i] = f.planes[i].b;
+                f.pc[i] = f.planes[i].c;
+                f.pd[i] = f.planes[i].d;
+                f.pax[i] = f.planes[i].ax;
+                f.pay[i] = f.planes[i].ay;
+                f.paz[i] = f.planes[i].az;
+            }
+            for (int i = 6; i < 8; ++i) {
+                const Plane& p = f.planes[i - 2];
+                f.pa[i] = p.a;
+                f.pb[i] = p.b;
+                f.pc[i] = p.c;
+                f.pd[i] = p.d;
+                f.pax[i] = p.ax;
+                f.pay[i] = p.ay;
+                f.paz[i] = p.az;
+            }
+        }
+#endif
         if (f.valid && r3[0] == 0.0f && r3[1] == 0.0f && r3[2] == 0.0f && r3[3] == 1.0f &&
             r0[1] == 0.0f && r0[2] == 0.0f && r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f) {
             f.ortho_axis_aligned = true;
@@ -125,12 +166,38 @@ struct Frustum {
             if ((cz + d4) + ez < 0.0f || (-cz + d5) + ez < 0.0f) return false;
             return true;
         }
+#if RADICAL_CULL_NEON
+        const float32x4_t cx = vdupq_n_f32(c.x);
+        const float32x4_t cy = vdupq_n_f32(c.y);
+        const float32x4_t cz = vdupq_n_f32(c.z);
+        const float32x4_t ex = vdupq_n_f32(e.x);
+        const float32x4_t ey = vdupq_n_f32(e.y);
+        const float32x4_t ez = vdupq_n_f32(e.z);
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        float32x4_t d0 = vmlaq_f32(vld1q_f32(pd + 0), vld1q_f32(pa + 0), cx);
+        d0 = vmlaq_f32(d0, vld1q_f32(pb + 0), cy);
+        d0 = vmlaq_f32(d0, vld1q_f32(pc + 0), cz);
+        float32x4_t r0 = vmulq_f32(vld1q_f32(pax + 0), ex);
+        r0 = vmlaq_f32(r0, vld1q_f32(pay + 0), ey);
+        r0 = vmlaq_f32(r0, vld1q_f32(paz + 0), ez);
+        float32x4_t d1 = vmlaq_f32(vld1q_f32(pd + 4), vld1q_f32(pa + 4), cx);
+        d1 = vmlaq_f32(d1, vld1q_f32(pb + 4), cy);
+        d1 = vmlaq_f32(d1, vld1q_f32(pc + 4), cz);
+        float32x4_t r1 = vmulq_f32(vld1q_f32(pax + 4), ex);
+        r1 = vmlaq_f32(r1, vld1q_f32(pay + 4), ey);
+        r1 = vmlaq_f32(r1, vld1q_f32(paz + 4), ez);
+        const uint32x4_t miss = vorrq_u32(vcltq_f32(vaddq_f32(d0, r0), zero), vcltq_f32(vaddq_f32(d1, r1), zero));
+        const uint32x2_t m2 = vorr_u32(vget_low_u32(miss), vget_high_u32(miss));
+        const uint32x2_t m1 = vpmax_u32(m2, m2);
+        return vget_lane_u32(m1, 0) == 0u;
+#else
         for (const Plane& p : planes) {
             const float dist = p.a * c.x + p.b * c.y + p.c * c.z + p.d;
             const float radius = p.ax * e.x + p.ay * e.y + p.az * e.z;
             if (dist + radius < 0.0f) return false;
         }
         return true;
+#endif
     }
 
     // True only when `pt` is strictly inside all 6 clip planes (with a small margin to avoid boundary rounding
@@ -604,14 +671,14 @@ void SceneCull::cull_meshes() {
             }
             if (mi + 1 < n_mr && mr_data[mi + 1]->class_id == ClassID::MeshRenderer) {
                 const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + 1]);
-                if (rigid->batch_count == 0) {
-                    if (const Transform* pt = rigid->game_object ? rigid->game_object->transform() : nullptr) {
-                        tcache.prefetch_entry(pt);
-                    }
-                } else if (!rigid->cull_cache.tf_is_null) {
+                if (!rigid->cull_cache.tf_is_null) {
                     if (const Transform* pt = rigid->cull_cache.render_tf;
                         pt && rigid->cull_cache.graveyard_epoch == gy_epoch) {
                         tcache.prefetch_entry(pt);
+                    } else if (rigid->batch_count == 0) {
+                        if (const Transform* pt = rigid->game_object ? rigid->game_object->transform() : nullptr) {
+                            tcache.prefetch_entry(pt);
+                        }
                     }
                 }
             }
@@ -653,10 +720,11 @@ void SceneCull::cull_meshes() {
         // active_in_hierarchy(); `mc_epoch` bumps on every Mesh revision, Mesh/MeshFilter retire,
         // MeshFilter slot write, and MeshFilter attach/detach. Only an external `batch_root_id`
         // Transform pointer (`bcount != 0 && broot != 0`) depends on `gy_epoch`.
-        const bool mesh_epoch_ok = cc.valid && !rigid->has_custom_bounds &&
-                                   cc.mesh_cull_epoch == mc_epoch &&
-                                   cc.cached_first_submesh == rigid->first_submesh &&
-                                   cc.cached_batch_count == bcount;
+        const bool mesh_topo_ok = cc.valid && !rigid->has_custom_bounds &&
+                                  cc.mesh_cull_epoch == mc_epoch &&
+                                  cc.cached_first_submesh == rigid->first_submesh &&
+                                  cc.cached_batch_count == bcount;
+        const bool mesh_epoch_ok = mesh_topo_ok && !cc.mesh_is_dynamic;
         if (mesh_epoch_ok && bcount != 0 && broot == 0 && cc.tf_is_null) {
             if (!cc.has_bounds) continue;
             if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
@@ -697,6 +765,11 @@ void SceneCull::cull_meshes() {
         if (mesh_epoch_ok) {
             mesh = const_cast<Mesh*>(cc.mesh);
             mesh_same = true;
+        } else if (mesh_topo_ok && cc.mesh) {
+            // Dynamic mesh (cull_dynamic_ == true): mc_epoch guarantees pointer liveness and unchanged MeshFilter slot.
+            mesh = const_cast<Mesh*>(cc.mesh);
+            if (bcount && rigid->first_submesh + bcount > mesh->submesh_count()) continue;
+            mesh_same = (cc.mesh_rev == mesh->revision());
         } else {
             const MeshFilter* mf = rigid->cached_mesh_filter();
             if (mf) mf->watch_cull();
@@ -717,8 +790,10 @@ void SceneCull::cull_meshes() {
         Vector3 wc, we;
         bool has_extents = false;
         if (!rigid->has_custom_bounds && cc.valid && tf_same && mesh_same) {
-            cc.graveyard_epoch = gy_epoch;
-            cc.mesh_cull_epoch = mc_epoch;
+            if (cc.graveyard_epoch != gy_epoch) cc.graveyard_epoch = gy_epoch;
+            if (cc.mesh_cull_epoch != mc_epoch) cc.mesh_cull_epoch = mc_epoch;
+            const bool dyn = mesh ? mesh->is_cull_dynamic() : false;
+            if (cc.mesh_is_dynamic != dyn) cc.mesh_is_dynamic = dyn;
             if (!cc.has_bounds) continue;
             wc = cc.wc;
             we = cc.we;
@@ -752,6 +827,7 @@ void SceneCull::cull_meshes() {
                 cc.mesh = mesh;
                 cc.mesh_creation = mesh ? mesh->creation : 0;
                 cc.mesh_rev = mesh ? mesh->revision() : 0;
+                cc.mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
                 cc.render_tf = t;
                 cc.tf_creation = t ? t->creation : 0;
                 cc.tf_is_null = (t == nullptr);
@@ -790,6 +866,7 @@ void SceneCull::cull_meshes() {
             cc.mesh = mesh;
             cc.mesh_creation = mesh ? mesh->creation : 0;
             cc.mesh_rev = mesh ? mesh->revision() : 0;
+            cc.mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
             cc.render_tf = t;
             cc.tf_creation = t ? t->creation : 0;
             cc.tf_is_null = (t == nullptr);
@@ -1326,7 +1403,12 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     // can disable or destroy an object on the list.
     {
         const uint64_t off_before = visibility_off_events();
-        visibility_after_cull();
+        {
+            static profile::Counter* const c_vis = profile::counter("render: visibility_after_cull");
+            std::optional<profile::Scope> sc_vis;
+            if (profile::enabled()) sc_vis.emplace(c_vis);
+            visibility_after_cull();
+        }
         after.done = true;
         if (after_cull) {
             ScopedVisibleList vis(cam, &list);
@@ -1334,6 +1416,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
         if (cam->is_destroyed()) return;
         if (visibility_off_events() != off_before) {
+            static profile::Counter* const c_vis = profile::counter("render: visibility_after_cull");
+            std::optional<profile::Scope> sc_vis;
+            if (profile::enabled()) sc_vis.emplace(c_vis);
             list.erase(std::remove_if(list.begin(), list.end(),
                                       [](const Drawable& d) {
                                           if (d.kind == Drawable::CanvasC) return d.obj->is_destroyed();

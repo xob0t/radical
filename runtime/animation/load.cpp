@@ -1483,7 +1483,16 @@ void ClipData::sample_subset_dynamic(float t, float* out, const CurveSubset& sub
             } else {
                 const float* row1 = dense.data() + size_t(i1) * dense_count;
                 if (dense_mostly_full) {
-                    for (uint32_t i = 0; i < dense_count; i++) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
+                    uint32_t i = 0;
+#if defined(__ARM_NEON)
+                    const float32x4_t vw = vdupq_n_f32(w);
+                    for (; i + 4 <= dense_count; i += 4) {
+                        const float32x4_t v0 = vld1q_f32(row0 + i);
+                        const float32x4_t v1 = vld1q_f32(row1 + i);
+                        vst1q_f32(out_d + i, vmlaq_f32(v0, vsubq_f32(v1, v0), vw));
+                    }
+#endif
+                    for (; i < dense_count; i++) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
                 } else {
                     for (uint32_t i : subset.dense_idx) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
                 }

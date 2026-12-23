@@ -355,7 +355,15 @@ public:
     static uint64_t physics3d_revision();
     void watch_physics3d() { physics3d_watched_ = true; }
     void watch_cull() const noexcept { cull_watched_ = true; }
-    void changed() { revision_ = next_revision(physics3d_watched_, cull_watched_); }
+    bool is_cull_dynamic() const noexcept { return cull_dynamic_; }
+    void changed() {
+        bool bump = false;
+        if (cull_watched_ && !cull_dynamic_) {
+            cull_dynamic_ = true;
+            bump = true;
+        }
+        revision_ = next_revision(physics3d_watched_, bump);
+    }
     bool dynamic = false;  // MarkDynamic: a hint only (every span is written once anyway)
     bool readable = true;
 
@@ -453,6 +461,7 @@ private:
     bool ever_mutated_ = false;   // true once cleared or overwritten: skip BlobTable interning for dynamic updates
     bool physics3d_watched_ = false;
     mutable bool cull_watched_ = false;
+    bool cull_dynamic_ = false;
 };
 
 class Shader final : public Object {

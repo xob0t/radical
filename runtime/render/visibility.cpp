@@ -19,6 +19,7 @@ namespace {
 using detail::g_visibility;
 
 VisibilityMessageHook g_hook = nullptr;
+VisibilityBatchHook g_batch_hook = nullptr;
 // The last frame in which a camera rendered (0: none yet). isVisible is "drawn in that frame or in this one".
 uint32_t g_last_rendered = 0;
 // A camera rendered in this frame; one has ever rendered.
@@ -88,8 +89,10 @@ void enable_stamps() {
 
 }  // namespace
 
-void set_visibility_message_hook(VisibilityMessageHook hook, bool filter_by_game_object) {
+void set_visibility_message_hook(VisibilityMessageHook hook, bool filter_by_game_object,
+                                 VisibilityBatchHook batch_hook) {
     g_hook = hook;
+    g_batch_hook = hook ? batch_hook : nullptr;
     g_visibility.filter_by_go = (hook != nullptr) && filter_by_game_object;
 }
 
@@ -138,6 +141,15 @@ bool visibility_after_cull() {
         if (r) ids.push_back(r->instance_id);
     g_entered.clear();
     bool ran = false;
+    struct BatchGuard {
+        VisibilityBatchHook fn;
+        explicit BatchGuard(VisibilityBatchHook f) : fn(f) {
+            if (fn) fn(true);
+        }
+        ~BatchGuard() {
+            if (fn) fn(false);
+        }
+    } batch_guard(g_batch_hook);
     for (int32_t id : ids) {
         Object* o = find_object(id);
         auto* r = o && !o->is_destroyed() ? fast_object_cast<Renderer>(o) : nullptr;
@@ -145,8 +157,7 @@ bool visibility_after_cull() {
         // Unity's order: in turn, each checked when its turn comes. One an earlier handler turned off still gets its
         // message but doesn't become visible (its stamp was cleared with it).
         if (r->visible_slot < 0 && r->seen_frame == g_visibility.frame && renderer_on(r)) set_add(r);
-        g_scratch_ids.push_back(r->game_object->instance_id);
-        send_to_collected(VisibilityMessage::BecameVisible);
+        if (g_hook) g_hook(r->game_object, VisibilityMessage::BecameVisible);
         ran = true;
     }
     for (int32_t id : will_render) {
