@@ -463,8 +463,10 @@ public:
             out_ += "0.0";
             return;
         }
+        // Emit exact double representation (matching Unity's RapidJSON writer) so +/-FLT_MAX
+        // never rounds above FLT_MAX and round-trips losslessly through FromJson.
         char buf[64];
-        std::snprintf(buf, sizeof buf, "%.9g", double(v));
+        std::snprintf(buf, sizeof buf, "%.17g", double(v));
         append_float_buf(buf);
     }
 

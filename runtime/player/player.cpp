@@ -44,6 +44,7 @@
 #include "navigation/scene.h"
 #endif
 #ifdef RADICAL_PHYSICS3D
+#include "bindings/box_collider.h"
 #include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
@@ -3942,6 +3943,16 @@ void for_each_native_ref(Object* o, F&& f) {
 #ifdef RADICAL_PHYSICS3D
         case ClassID::MeshCollider:
             by_id(static_cast<physics3d::MeshCollider*>(o)->mesh_id);
+            by_id(static_cast<physics3d::MeshCollider*>(o)->material_id);
+            break;
+        case ClassID::BoxCollider:
+            by_id(static_cast<BoxCollider*>(o)->material_id);
+            break;
+        case ClassID::SphereCollider:
+            by_id(static_cast<physics3d::SphereCollider*>(o)->material_id);
+            break;
+        case ClassID::CapsuleCollider:
+            by_id(static_cast<physics3d::CapsuleCollider*>(o)->material_id);
             break;
 #endif
         case ClassID::MeshFilter: {
@@ -4102,6 +4113,7 @@ bool is_unloadable_asset_class(const Object* o) {
         case ClassID::TextAsset:
         case ClassID::Font:
         case ClassID::PhysicsMaterial2D:
+        case ClassID::PhysicsMaterial:
             return true;
         case ClassID::Placeholder:
             return !static_cast<const Placeholder*>(o)->component;
@@ -4493,7 +4505,8 @@ enum NativeRefMask : uint32_t {
     kRefAnim = 1u << 9,
     kRefAudioClip = 1u << 10,
     kRefPhysMat2D = 1u << 11,
-    kRefOther = 1u << 12,
+    kRefPhysMat3D = 1u << 12,
+    kRefOther = 1u << 13,
     kRefAll = ~0u,
 };
 
@@ -4527,6 +4540,8 @@ uint32_t object_ref_category(const Object* o) {
             return kRefAudioClip;
         case ClassID::PhysicsMaterial2D:
             return kRefPhysMat2D;
+        case ClassID::PhysicsMaterial:
+            return kRefPhysMat3D;
         case ClassID::MonoBehaviour:
             // Standalone ScriptableObjects have game_object == nullptr and aren't in GameObject::components.
             return static_cast<const MonoBehaviour*>(o)->game_object ? kRefComponent : kRefOther;
@@ -4574,6 +4589,11 @@ constexpr uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::ParticleSystemRenderer:
             return mask | kRefMaterial | kRefTexture | kRefMesh;
         case ClassID::MeshCollider:
+            return mask | kRefMesh | kRefPhysMat3D;
+        case ClassID::BoxCollider:
+        case ClassID::SphereCollider:
+        case ClassID::CapsuleCollider:
+            return mask | kRefPhysMat3D;
         case ClassID::MeshFilter:
             return mask | kRefMesh;
         case ClassID::ParticleSystem:
@@ -4639,6 +4659,9 @@ std::vector<ClassID> native_ref_source_classes_for_test() {
         ClassID::ParticleSystemRenderer,
 #ifdef RADICAL_PHYSICS3D
         ClassID::MeshCollider,
+        ClassID::BoxCollider,
+        ClassID::SphereCollider,
+        ClassID::CapsuleCollider,
 #endif
         ClassID::MeshFilter,
         ClassID::Tilemap,

@@ -1,0 +1,10 @@
+BEGIN navmesh-raycast default
+nmray label=clear-area0 ret=0 hit=0 mask=1 dist=p:30012 pos=p:50000,p:20833,p:0 n=p:0,p:0,p:0
+nmray label=clear-cross ret=0 hit=0 mask=4 dist=p:80004 pos=p:100000,p:20833,p:0 n=p:0,p:0,p:0
+nmray label=blocked-area ret=1 hit=1 mask=4 dist=p:40009 pos=p:60000,p:20833,p:0 n=p:-10000,p:0,p:0
+nmray label=blocked-north ret=1 hit=1 mask=0 dist=p:35010 pos=p:20000,p:20833,p:35000 n=p:0,p:0,p:-10000
+nmray label=blocked-west ret=1 hit=1 mask=0 dist=p:13359 pos=p:6667,p:20833,p:0 n=p:10000,p:0,p:0
+nmray label=same-point ret=0 hit=0 mask=1 dist=p:833 pos=p:20000,p:20833,p:0 n=p:0,p:0,p:0
+nmray label=off-mesh ret=0 hit=0 mask=0 dist=inf pos=inf n=p:0,p:0,p:0
+nmray label=zero-mask ret=0 hit=0 mask=0 dist=inf pos=inf n=p:0,p:0,p:0
+END

@@ -268,7 +268,11 @@ void material_response(const Surface& authored, serialize::SerializedFile* level
         auto* ground = player::create_game_object("Ground");
         ground->transform()->set_position({x, -0.5f, 0});
         auto* box = new BoxCollider();
-        box->material = material;
+        if (material) {
+            auto* pm = new PhysicsMaterial();
+            pm->surface = *material;
+            box->material_id = pm->instance_id;
+        }
         ground->add_component(box);
         auto* go = player::create_game_object("Ball");
         go->transform()->set_position({x, 0.5f, 0});
@@ -624,12 +628,16 @@ void creation() {
     expect(cap && cap->shape.direction == 1 && cap->shape.height == 2 && cap->shape.radius == 0.5f,
            "AddComponent creates a Y capsule");
     if (!cap) return;
+    auto* mat_a = new PhysicsMaterial();
+    mat_a->surface = settings().default_material;
+    auto* mat_b = new PhysicsMaterial();
+    mat_b->surface = Surface{};
     cap->shape = {{1, 2, 3}, 0.3f, 4, 2};
     cap->enabled = false;
     cap->is_trigger = true;
-    cap->material = settings().default_material;
+    cap->material_id = mat_a->instance_id;
     auto* copy = fast_object_cast<CapsuleCollider>(player::instantiate(cap));
-    expect(copy && copy != cap && !copy->enabled && copy->is_trigger && copy->material == cap->material &&
+    expect(copy && copy != cap && !copy->enabled && copy->is_trigger && copy->material_id == cap->material_id &&
            copy->shape.direction == 2 &&
            copy->shape.radius == 0.3f && copy->shape.height == 4 && copy->shape.center.z == 3,
            "Instantiate copies authored capsule properties");
@@ -643,23 +651,23 @@ void creation() {
     ball->shape = {{1, 2, 3}, 0.3f};
     ball->enabled = false;
     ball->is_trigger = true;
-    ball->material = Surface{};
+    ball->material_id = mat_b->instance_id;
     auto* clone_ball = fast_object_cast<SphereCollider>(player::instantiate(ball));
     expect(clone_ball && clone_ball != ball && !clone_ball->enabled && clone_ball->is_trigger &&
-           clone_ball->shape.radius == 0.3f && clone_ball->shape.center.y == 2 && clone_ball->material == ball->material,
+           clone_ball->shape.radius == 0.3f && clone_ball->shape.center.y == 2 && clone_ball->material_id == ball->material_id,
            "Instantiate copies authored sphere properties");
 
     static int box_type, mesh_type;
     il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "BoxCollider"; };
     auto* box = fast_object_cast<BoxCollider>(player::add_component(go, reinterpret_cast<Il2CppClass*>(&box_type)));
-    if (box) box->material = settings().default_material;
+    if (box) box->material_id = mat_a->instance_id;
     auto* clone_box = fast_object_cast<BoxCollider>(player::instantiate(box));
-    expect(clone_box && clone_box->material == settings().default_material, "Instantiate copies box material");
+    expect(clone_box && clone_box->material_id == mat_a->instance_id, "Instantiate copies box material");
     il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "MeshCollider"; };
     auto* mesh = fast_object_cast<MeshCollider>(player::add_component(go, reinterpret_cast<Il2CppClass*>(&mesh_type)));
-    if (mesh) mesh->material = settings().default_material;
+    if (mesh) mesh->material_id = mat_a->instance_id;
     auto* clone_mesh = fast_object_cast<MeshCollider>(player::instantiate(mesh));
-    expect(clone_mesh && clone_mesh->material == settings().default_material, "Instantiate copies mesh material");
+    expect(clone_mesh && clone_mesh->material_id == mat_a->instance_id, "Instantiate copies mesh material");
 }
 
 }  // namespace
@@ -684,7 +692,8 @@ int main() {
     auto* mesh = fast_object_cast<MeshCollider>(assets::load(assets::db().find(level, 21)));
     expect(settings().default_material == fallback, "PhysicsManager default PhysicMaterial pointer");
     expect(settings().auto_sync_transforms, "PhysicsManager enables automatic Transform sync");
-    expect(box && box->material == authored && mesh && mesh->material == authored,
+    expect(box && physics_material(box->material_id) && physics_material(box->material_id)->surface == authored &&
+           mesh && physics_material(mesh->material_id) && physics_material(mesh->material_id)->surface == authored,
            "box and mesh read shared Unity 2020 material properties");
     auto* c = fast_object_cast<CharacterController>(assets::load(assets::db().find(level, 6)));
     expect(box && c && box->game_object && c->game_object && box->game_object->transform() && c->game_object->transform(),
@@ -708,11 +717,12 @@ int main() {
            force->values.relative_force.y == -2 && force->values.torque.z == 6 && force->values.relative_torque.x == 4,
            "serialized ConstantForce, enabled state and all four vectors");
     auto* cap = fast_object_cast<CapsuleCollider>(assets::load(assets::db().find(level, 12)));
-    expect(cap && cap->material == authored, "capsule reads shared material");
+    expect(cap && physics_material(cap->material_id) && physics_material(cap->material_id)->surface == authored,
+           "capsule reads shared material");
     expect(cap && cap->game_object && cap->game_object->transform(), "serialized capsule attaches to its GameObject");
     if (!g_failures) capsule_properties(cap);
     auto* ball = fast_object_cast<SphereCollider>(assets::load(assets::db().find(level, 15)));
-    expect(ball && !ball->material, "null material inherits the project default");
+    expect(ball && !ball->material_id, "null material inherits the project default");
     expect(ball && ball->game_object && ball->game_object->transform() && fast_object_cast<Behaviour>(ball) &&
            fast_object_cast<Component>(ball), "serialized sphere attaches as a component and behaviour");
     if (!g_failures) sphere_properties(ball);

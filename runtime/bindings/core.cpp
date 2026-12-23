@@ -13,7 +13,9 @@
 #include <memory>
 #include <mutex>
 
+#include "assets/assets.h"
 #include "assets/settings.h"
+#include "bindings/box_collider.h"
 #include "core/animation_curve.h"
 #include "core/gradient.h"
 #include "core/log.h"
@@ -22,11 +24,16 @@
 #include "core/rect_offset.h"
 #include "core/unity_math.h"
 #include "core/profile.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/world.h"
+#endif
 #include "player/active.h"
 #include "player/director.h"
 #include "player/player.h"
 #include "render/matrix.h"
+#include "render/objects.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "bindings/direct.h"
@@ -347,6 +354,67 @@ RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject_Injected(UnityE
     std::string n = name && name->begin ? managed::to_utf8(name) : std::string("New Game Object");
     GameObject* go = player::create_game_object(n, self);
     RLOG("objects", "new GameObject('%s') -> %d", go->name.c_str(), go->instance_id);
+}
+
+static GameObject* create_primitive_object(int32_t primitive_type) {
+    static const char* const kNames[6] = {"Sphere", "Capsule", "Cylinder", "Cube", "Plane", "Quad"};
+    if (primitive_type < 0 || primitive_type >= 6) return nullptr;
+    GameObject* go = player::create_game_object(kNames[primitive_type]);
+    render::Mesh* mesh = render::primitive_mesh(primitive_type);
+
+    auto* mf = new render::MeshFilter();
+    mf->managed_class = render::render_classes().mesh_filter;
+    mf->shared_mesh = mesh;
+    go->add_component(mf);
+
+    auto* mr = new render::MeshRenderer();
+    mr->managed_class = render::render_classes().mesh_renderer;
+    if (render::Material* mat = render::default_primitive_material()) mr->push_shared_material(mat);
+    go->add_component(mr);
+
+    switch (primitive_type) {
+        case 3: {  // Cube
+            auto* bc = new BoxCollider();
+            bc->managed_class = assets::engine_class(int32_t(ClassID::BoxCollider));
+            go->add_component(bc);
+            break;
+        }
+#ifdef RADICAL_PHYSICS3D
+        case 0: {  // Sphere
+            auto* sc = new physics3d::SphereCollider();
+            sc->managed_class = assets::engine_class(int32_t(ClassID::SphereCollider));
+            go->add_component(sc);
+            break;
+        }
+        case 1:  // Capsule
+        case 2: {  // Cylinder
+            auto* cc = new physics3d::CapsuleCollider();
+            cc->managed_class = assets::engine_class(int32_t(ClassID::CapsuleCollider));
+            go->add_component(cc);
+            break;
+        }
+        case 4:  // Plane
+        case 5: {  // Quad
+            auto* mc = new physics3d::MeshCollider();
+            mc->managed_class = assets::engine_class(int32_t(ClassID::MeshCollider));
+            mc->mesh_id = mesh ? mesh->instance_id : 0;
+            go->add_component(mc);
+            break;
+        }
+#endif
+        default: break;
+    }
+    return go;
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CreatePrimitive_Injected(UnityEngine.PrimitiveType)", intptr_t,
+              game_object_create_primitive, (int32_t primitive_type)) {
+    return managed::return_object(create_primitive_object(primitive_type));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CreatePrimitive(UnityEngine.PrimitiveType)", Il2CppObject*,
+              game_object_create_primitive_direct, (int32_t primitive_type)) {
+    return managed::wrapper_of(create_primitive_object(primitive_type));
 }
 
 static Component* add_component_with_type(intptr_t self, Il2CppReflectionType* type) {

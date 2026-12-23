@@ -29,6 +29,9 @@
 #include "gfx/gpu_cost.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/world.h"
+#endif
 #include "player/director.h"
 #include "player/first_use.h"
 #include "player/player.h"
@@ -633,6 +636,11 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
         case ClassID::PhysicsMaterial2D:
             h.add(sizeof(physics2d::PhysicsMaterial2D));
             break;
+#ifdef RADICAL_PHYSICS3D
+        case ClassID::PhysicsMaterial:
+            h.add(sizeof(physics3d::PhysicsMaterial));
+            break;
+#endif
         case ClassID::Grid:
             h.add(sizeof(render::Grid));
             break;

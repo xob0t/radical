@@ -1,0 +1,1 @@
+`GameObject.CreatePrimitive`: names, active state, cached shared primitive meshes and their bounds, `MeshRenderer` with default material (`default` case), and matching 3D colliders (`physics3d` case).

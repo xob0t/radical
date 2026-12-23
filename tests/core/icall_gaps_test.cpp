@@ -714,6 +714,26 @@ void test_json_utility(MockHeap& heap) {
         expect(d->i64 == std::numeric_limits<int64_t>::min(), "exact INT64_MIN parsed");
         expect(d->u64 == std::numeric_limits<uint64_t>::max(), "exact UINT64_MAX parsed");
         expect(d->f64 == 0.0, "1e-400 underflows cleanly to 0.0");
+
+        // +/-FLT_MAX ToJson -> FromJson round-trip must succeed losslessly while 1e39 overflows cleanly.
+        const float fmax = std::numeric_limits<float>::max();
+        for (float extreme : {fmax, -fmax}) {
+            src->f32 = extreme;
+            ManagedSpanWrapper f_out{};
+            to_json_inj(src_obj, false, &f_out);
+            const std::string f_json = consume_out_string(f_out);
+            Utf16Span f_sp(f_json);
+            d->f32 = 0.0f;
+            expect(from_json_inj(&f_sp.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) ==
+                       dst_obj,
+                   "ToJson -> FromJson round-trip of +/-FLT_MAX succeeds");
+            expect(d->f32 == extreme, "+/-FLT_MAX round-trips bit-exact through JsonUtility");
+        }
+        Utf16Span f39(R"({"f32":1e39})");
+        d->f32 = 1.25f;
+        expect(from_json_inj(&f39.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
+               "1e39 float overflow handled cleanly");
+        expect_near(d->f32, 1.25f, 1e-6f, "1e39 leaves prior float value intact");
     }
 
     // ISerializationCallbackReceiver callbacks execute on ToJson and FromJson / FromJsonOverwrite.

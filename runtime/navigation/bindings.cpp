@@ -144,6 +144,21 @@ RADICAL_ICALL("UnityEngine.AI.NavMesh::SamplePosition_Injected(UnityEngine.Vecto
     return sample_filter(point, hit, distance, -1, mask);
 }
 
+RADICAL_ICALL("UnityEngine.AI.NavMesh::RaycastFilter_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.AI.NavMeshHit&,System.Int32,System.Int32)",
+              bool, raycast_filter, (const Vector3* source, const Vector3* target, Hit* hit, int type, int mask)) {
+    if (!hit) return false;
+#ifdef RADICAL_NAVMESH
+    if (source && target) return raycast(*source, *target, mask, *hit, type);
+#endif
+    *hit = {};
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.AI.NavMesh::Raycast_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.AI.NavMeshHit&,System.Int32)",
+              bool, raycast_all, (const Vector3* source, const Vector3* target, Hit* hit, int mask)) {
+    return raycast_filter(source, target, hit, -1, mask);
+}
+
 bool calculate(const Vector3* from, const Vector3* to, int mask, intptr_t id, int type = -1,
                const float* costs = nullptr) {
     auto p = lookup(id);

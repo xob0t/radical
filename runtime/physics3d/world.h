@@ -10,6 +10,19 @@ namespace radical::physics3d {
 
 void clear_ignored_collisions(uint32_t collider_serial);
 
+class PhysicsMaterial final : public Object {
+public:
+    PhysicsMaterial() : Object(ClassID::PhysicsMaterial, DeferRegister{}) { register_object(); }
+    ~PhysicsMaterial() override { begin_destroy(); }
+
+    Surface surface{};
+};
+
+PhysicsMaterial* physics_material(int32_t id);
+int32_t load_material_id(serialize::SerializedFile* file, const serialize::unity::PPtr& material);
+Surface surface_of(int32_t material_id);
+void note_material_changed(const PhysicsMaterial* m);
+
 class MeshCollider final : public Behaviour {
 public:
     MeshCollider() : Behaviour(ClassID::MeshCollider, DeferRegister{}) { register_object(); }
@@ -25,7 +38,8 @@ public:
     int32_t mesh_id = 0;
     bool convex = false;
     bool is_trigger = false;
-    std::optional<Surface> material;
+    int32_t material_id = 0;
+    bool material_instanced = false;
 };
 
 struct SphereShape {
@@ -47,7 +61,8 @@ public:
 
     bool is_trigger = false;
     SphereShape shape;
-    std::optional<Surface> material;
+    int32_t material_id = 0;
+    bool material_instanced = false;
 };
 
 float scaled_radius(const SphereShape& shape, Vector3 scale);
@@ -74,7 +89,8 @@ public:
 
     bool is_trigger = false;
     CapsuleShape shape;
-    std::optional<Surface> material;
+    int32_t material_id = 0;
+    bool material_instanced = false;
 };
 
 struct CapsuleGeometry {
@@ -119,6 +135,7 @@ struct Settings {
     bool queries_hit_triggers = true;
     bool auto_sync_transforms = false;
     Surface default_material{};
+    int32_t default_material_id = 0;
     Settings() { layers.fill(~0u); }
 };
 
@@ -173,6 +190,7 @@ void shutdown();
 }  // namespace radical::physics3d
 
 namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics3d::PhysicsMaterial, ClassID::PhysicsMaterial);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::MeshCollider, ClassID::MeshCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::SphereCollider, ClassID::SphereCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CapsuleCollider, ClassID::CapsuleCollider);

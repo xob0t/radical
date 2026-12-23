@@ -1,0 +1,12 @@
+BEGIN physics3d-collider-material default
+initial-shared 1
+mat-props b=p:8000 df=p:2000 sf=p:3000 bc=3 fc=2
+shared-same 1
+inst-diff 1
+inst-cached 1
+shared-unchanged p:8000 instB=p:0
+set-mat 1
+clear-mat 1
+bounceA y=p:5704 vy=p:21600
+bounceB y=p:4990 vy=p:0
+END

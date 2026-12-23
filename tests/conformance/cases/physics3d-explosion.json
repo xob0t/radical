@@ -1,0 +1,5 @@
+{
+  "probe": "physics3d-explosion",
+  "fps": 50,
+  "opt_in": true
+}

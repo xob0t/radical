@@ -1,9 +1,11 @@
 // Unity 2020 PhysicsScene bindings. All loaded levels share the default scene.
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
 
 #include "bindings/marshal.h"
+#include "core/unity_math.h"
 #include "physics3d/world.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -115,6 +117,126 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Query_SphereCast_Injected(UnityEngine.P
     const Ray ray{*origin, *direction};
     const Sphere sphere{radius};
     return cast(scene, &ray, &sphere, distance, mask, interaction, hit);
+}
+
+bool make_capsule_query(const Vector3& p1, const Vector3& p2, float radius, Shape& shape, Pose& pose) {
+    if (!(radius > 0.f) || !std::isfinite(radius)) return false;
+    if (!std::isfinite(p1.x) || !std::isfinite(p1.y) || !std::isfinite(p1.z) ||
+        !std::isfinite(p2.x) || !std::isfinite(p2.y) || !std::isfinite(p2.z))
+        return false;
+    const Vector3 diff{p2.x - p1.x, p2.y - p1.y, p2.z - p1.z};
+    const Vector3 center{0.5f * (p1.x + p2.x), 0.5f * (p1.y + p2.y), 0.5f * (p1.z + p2.z)};
+    const float len = unity_math::length(diff);
+    if (len <= 1e-6f) {
+        shape = Sphere{radius};
+        pose = Pose{center, {0, 0, 0, 1}};
+    } else {
+        shape = Capsule{radius, 0.5f * len};
+        pose = Pose{center, unity_math::from_to({0, 1, 0}, diff)};
+    }
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.PhysicsScene::Query_CapsuleCast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)",
+              bool, physics_capsule_cast, (const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius,
+                                           const Vector3* direction, float distance, RaycastHit* hit,
+                                           int32_t mask, int32_t interaction)) {
+    if (hit) *hit = {};
+    if (!physics_scene_valid(handle) || !p1 || !p2 || !direction || !mask || !(distance > 0)) return false;
+    Shape shape;
+    Pose pose;
+    if (!make_capsule_query(*p1, *p2, radius, shape, pose)) return false;
+    const auto* scene = query_scene(uint32_t(mask));
+    if (!scene) return false;
+    auto result = scene->sweep(shape, pose, *direction, cast_distance(distance),
+                               query_mask(mask, interaction), InitialOverlap::Exclude);
+    if (!result) return false;
+    const auto value = payload(*result);
+    if (!value.collider) return false;
+    if (hit) *hit = value;
+    return true;
+}
+
+std::vector<RaycastHit> capsule_cast_all(const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius,
+                                         const Vector3* direction, float distance, int32_t mask, int32_t interaction) {
+    std::vector<RaycastHit> values;
+    if (!physics_scene_valid(handle) || !p1 || !p2 || !direction || !mask || !(distance > 0)) return values;
+    Shape shape;
+    Pose pose;
+    if (!make_capsule_query(*p1, *p2, radius, shape, pose)) return values;
+    const auto* scene = query_scene(uint32_t(mask));
+    if (scene) {
+        scene->sweep_all(shape, pose, *direction, cast_distance(distance), query_mask(mask, interaction),
+            InitialOverlap::Exclude,
+            [](void* ctx, const Hit& hit) {
+                auto value = payload(hit);
+                if (value.collider) static_cast<std::vector<RaycastHit>*>(ctx)->push_back(value);
+                return true;
+            }, &values);
+    }
+    return values;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::Query_CapsuleCastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, physics_capsule_cast_all_native,
+              (const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius, const Vector3* direction,
+               float distance, int32_t mask, int32_t interaction, managed::BlittableArrayWrapper* out)) {
+    bindings::fill_blittable_array(out, capsule_cast_all(handle, p1, p2, radius, direction, distance, mask, interaction));
+}
+
+RADICAL_ICALL("UnityEngine.Physics::Query_CapsuleCastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
+              Il2CppArray*, physics_capsule_cast_all,
+              (const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius, const Vector3* direction,
+               float distance, int32_t mask, int32_t interaction)) {
+    auto values = capsule_cast_all(handle, p1, p2, radius, direction, distance, mask, interaction);
+    auto* k = managed::find_class("UnityEngine", "RaycastHit");
+    auto* result = k ? il2cpp::il2cpp_array_new(k, values.size()) : nullptr;
+    if (result && !values.empty())
+        std::memcpy(managed::array_data(result), values.data(), values.size() * sizeof(RaycastHit));
+    return result;
+}
+
+int32_t capsule_cast_nonalloc_impl(const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius,
+                                   const Vector3* direction, RaycastHit* dst, uint32_t capacity, float distance,
+                                   int32_t mask, int32_t interaction) {
+    if (!physics_scene_valid(handle) || !p1 || !p2 || !direction || !dst || !capacity || !mask || !(distance > 0))
+        return 0;
+    Shape shape;
+    Pose pose;
+    if (!make_capsule_query(*p1, *p2, radius, shape, pose)) return 0;
+    const auto* scene = query_scene(uint32_t(mask));
+    if (!scene) return 0;
+    struct Buffer { RaycastHit* values; uint32_t capacity, count; };
+    Buffer out{dst, capacity, 0};
+    scene->sweep_all(shape, pose, *direction, cast_distance(distance), query_mask(mask, interaction),
+        InitialOverlap::Exclude,
+        [](void* ctx, const Hit& hit) {
+            auto& buffer = *static_cast<Buffer*>(ctx);
+            auto value = payload(hit);
+            if (value.collider) buffer.values[buffer.count++] = value;
+            return buffer.count < buffer.capacity;
+        }, &out);
+    return int32_t(out.count);
+}
+
+RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_CapsuleCastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,UnityEngine.RaycastHit[],System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
+              int32_t, physics_capsule_cast_nonalloc,
+              (const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius, const Vector3* direction,
+               Il2CppArray* results, float distance, int32_t mask, int32_t interaction)) {
+    if (!results) return 0;
+    return capsule_cast_nonalloc_impl(handle, p1, p2, radius, direction,
+                                      static_cast<RaycastHit*>(managed::array_data(results)),
+                                      il2cpp::il2cpp_array_length(results), distance, mask, interaction);
+}
+
+RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_CapsuleCastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,UnityEngine.Bindings.ManagedSpanWrapper&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
+              int32_t, physics_capsule_cast_nonalloc_native,
+              (const int32_t* handle, const Vector3* p1, const Vector3* p2, float radius, const Vector3* direction,
+               managed::ManagedSpanWrapper* results, float distance, int32_t mask, int32_t interaction)) {
+    if (!results || !results->begin || results->length <= 0) return 0;
+    return capsule_cast_nonalloc_impl(handle, p1, p2, radius, direction,
+                                      static_cast<RaycastHit*>(results->begin), uint32_t(results->length),
+                                      distance, mask, interaction);
 }
 
 // Allocating calls return an empty managed array on a miss. Delay allocation

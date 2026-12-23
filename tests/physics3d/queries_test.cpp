@@ -990,6 +990,74 @@ void layer_filtered_dirty_sync() {
     physics3d::shutdown();
 }
 
+void capsule_cast_icalls() {
+    auto get_scene = test_icall<void (*)(int32_t*)>(
+        "UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto cap_cast = test_icall<bool (*)(const int32_t*, const Vector3*, const Vector3*, float, const Vector3*, float,
+                                        Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Query_CapsuleCast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto cap_nonalloc_span = test_icall<int32_t (*)(const int32_t*, const Vector3*, const Vector3*, float,
+                                                    const Vector3*, managed::ManagedSpanWrapper*, float, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_CapsuleCastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,UnityEngine.Bindings.ManagedSpanWrapper&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    if (g_failures) return;
+
+    int32_t scene = 0;
+    get_scene(&scene);
+
+    constexpr int layer_a = 12, layer_b = 13;
+    auto* wall = box(5.f, layer_a);
+    wall->size = {1.f, 4.f, 4.f};
+    auto* trig = box(2.5f, layer_a);
+    trig->size = {1.f, 4.f, 4.f};
+    trig->is_trigger = true;
+    auto* layer_box = box(3.5f, layer_b);
+    layer_box->size = {1.f, 4.f, 4.f};
+    physics3d::sync_transforms();
+
+    const Vector3 p1{0, -0.5f, 0}, p2{0, 0.5f, 0}, dir{1, 0, 0};
+    Hit hit{};
+    // Ignore triggers -> hits Wall at x=4.5, dist=4.0.
+    expect(cap_cast(&scene, &p1, &p2, 0.5f, &dir, 10.f, &hit, 1 << layer_a, 1) && hit.collider == wall->instance_id &&
+               std::abs(hit.distance - 4.0f) < 1e-3f && hit.normal.x < -0.99f,
+           "CapsuleCast ignores trigger and hits solid wall");
+    // Collide triggers -> hits TriggerWall at x=2.0, dist=1.5.
+    expect(cap_cast(&scene, &p1, &p2, 0.5f, &dir, 10.f, &hit, 1 << layer_a, 2) && hit.collider == trig->instance_id &&
+               std::abs(hit.distance - 1.5f) < 1e-3f,
+           "CapsuleCast collides with trigger when QueryTriggerInteraction.Collide");
+    // Tilted capsule hits Wall at dist = 3.75 (p2.x=0.5 + radius=0.25 -> leading edge at x=0.75, wall at 4.5).
+    const Vector3 tp1{0, -0.5f, -0.5f}, tp2{0.5f, 0.5f, 0.5f};
+    expect(cap_cast(&scene, &tp1, &tp2, 0.25f, &dir, 10.f, &hit, 1 << layer_a, 1) && hit.collider == wall->instance_id &&
+               std::abs(hit.distance - 3.75f) < 1e-3f,
+           "CapsuleCast handles tilted capsule orientation");
+    // Layer mask filtering.
+    expect(cap_cast(&scene, &p1, &p2, 0.5f, &dir, 10.f, &hit, 1 << layer_b, 1) && hit.collider == layer_box->instance_id &&
+               std::abs(hit.distance - 2.5f) < 1e-3f,
+           "CapsuleCast honors layer mask");
+    // Degenerate p1 == p2 falls back to sphere sweep.
+    const Vector3 zero{0, 0, 0};
+    expect(cap_cast(&scene, &zero, &zero, 0.5f, &dir, 10.f, &hit, 1 << layer_a, 1) && hit.collider == wall->instance_id &&
+               std::abs(hit.distance - 4.0f) < 1e-3f,
+           "CapsuleCast handles degenerate p1 == p2 as sphere sweep");
+    // Initial overlap with TriggerWall is excluded; sweep hits Wall behind it at dist = 1.5.
+    const Vector3 ov1{2.5f, -0.5f, 0}, ov2{2.5f, 0.5f, 0};
+    expect(cap_cast(&scene, &ov1, &ov2, 0.5f, &dir, 10.f, &hit, 1 << layer_a, 2) && hit.collider == wall->instance_id &&
+               std::abs(hit.distance - 1.5f) < 1e-3f,
+           "CapsuleCast excludes initial overlap");
+    // NonAlloc returns both TriggerWall and Wall.
+    Hit hits[4]{};
+    managed::ManagedSpanWrapper span{hits, 4};
+    expect(cap_nonalloc_span(&scene, &p1, &p2, 0.5f, &dir, &span, 10.f, 1 << layer_a, 2) == 2,
+           "CapsuleCastNonAlloc collects both trigger and solid hits");
+    // Miss resets hit.
+    expect(!cap_cast(&scene, &p1, &p2, 0.5f, &dir, 2.f, &hit, 1 << layer_a, 1) && hit.collider == 0 && hit.distance == 0.f,
+           "CapsuleCast miss zeroes RaycastHit");
+
+    retire_object(layer_box);
+    retire_object(trig);
+    retire_object(wall);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1000,6 +1068,7 @@ int main() {
     dirty_transform_sync();
     pruner_rebuild_and_shear_fast_path();
     layer_filtered_dirty_sync();
+    capsule_cast_icalls();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }

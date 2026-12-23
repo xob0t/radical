@@ -2,9 +2,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
+#include "assets/assets.h"
 #include "bindings/box_collider.h"
 #include "bindings/direct.h"
+#include "bindings/marshal.h"
 #include "physics3d/scene.h"
 #include "physics3d/world.h"
 #include "player/active.h"
@@ -18,14 +21,6 @@ namespace {
 
 CharacterController* controller(Il2CppObject* self) {
     return object_cast<CharacterController>(managed::cached_ptr(self));
-}
-
-SphereCollider* sphere(Il2CppObject* self) {
-    return object_cast<SphereCollider>(managed::cached_ptr(self));
-}
-
-CapsuleCollider* capsule(Il2CppObject* self) {
-    return object_cast<CapsuleCollider>(managed::cached_ptr(self));
 }
 
 Behaviour* native_collider(Object* obj) {
@@ -62,18 +57,161 @@ RADICAL_DIRECT_GET("UnityEngine.Collider::get_enabled()", bool, collider_enabled
 RADICAL_DIRECT_SET("UnityEngine.Collider::set_enabled(System.Boolean)", collider_set_enabled,
                    collider_set_enabled_native, bool)
 
-RADICAL_ICALL("UnityEngine.Collider::get_isTrigger()", bool, collider_get_trigger, (Il2CppObject* self)) {
-    auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self)));
+RADICAL_ICALL("UnityEngine.Collider::get_isTrigger_Injected(System.IntPtr)", bool, collider_get_trigger_native,
+              (intptr_t self)) {
+    auto* flag = trigger_flag(object_from_ptr(self));
     return flag && *flag;
 }
-RADICAL_ICALL("UnityEngine.Collider::set_isTrigger(System.Boolean)", void, collider_set_trigger,
-              (Il2CppObject* self, bool value)) {
-    auto* obj = object_from_ptr(managed::cached_ptr(self));
+RADICAL_ICALL("UnityEngine.Collider::set_isTrigger_Injected(System.IntPtr,System.Boolean)", void,
+              collider_set_trigger_native, (intptr_t self, bool value)) {
+    auto* obj = object_from_ptr(self);
     if (auto* flag = trigger_flag(obj); flag && *flag != value) {
         *flag = value;
         note_state_changed(static_cast<Component*>(obj));
     }
 }
+RADICAL_DIRECT_GET("UnityEngine.Collider::get_isTrigger()", bool, collider_get_trigger, collider_get_trigger_native)
+RADICAL_DIRECT_SET("UnityEngine.Collider::set_isTrigger(System.Boolean)", collider_set_trigger,
+                   collider_set_trigger_native, bool)
+
+struct ColliderMaterialSlot {
+    Behaviour* comp = nullptr;
+    int32_t* material_id = nullptr;
+    bool* instanced = nullptr;
+};
+
+ColliderMaterialSlot collider_material_slot(Object* obj) {
+    if (auto* c = fast_object_cast<BoxCollider>(obj)) return {c, &c->material_id, &c->material_instanced};
+    if (auto* c = fast_object_cast<SphereCollider>(obj)) return {c, &c->material_id, &c->material_instanced};
+    if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return {c, &c->material_id, &c->material_instanced};
+    if (auto* c = fast_object_cast<MeshCollider>(obj)) return {c, &c->material_id, &c->material_instanced};
+    return {};
+}
+
+PhysicsMaterial* collider_shared_material(intptr_t self) {
+    auto slot = collider_material_slot(object_from_ptr(self));
+    return slot.material_id ? physics_material(*slot.material_id) : nullptr;
+}
+
+void collider_set_material_impl(intptr_t self, intptr_t value) {
+    auto slot = collider_material_slot(object_from_ptr(self));
+    if (!slot.comp) return;
+    auto* mat = object_cast<PhysicsMaterial>(value);
+    const int32_t next = mat ? mat->instance_id : 0;
+    *slot.instanced = false;
+    if (*slot.material_id != next) {
+        *slot.material_id = next;
+        note_state_changed(slot.comp);
+    }
+}
+
+PhysicsMaterial* collider_instanced_material(intptr_t self) {
+    auto slot = collider_material_slot(object_from_ptr(self));
+    if (!slot.comp) return nullptr;
+    PhysicsMaterial* cur = physics_material(*slot.material_id);
+    if (*slot.instanced && cur) return cur;
+    auto* inst = new PhysicsMaterial();
+    inst->managed_class = assets::engine_class(int32_t(ClassID::PhysicsMaterial));
+    if (cur) {
+        inst->name = cur->name + " (Instance)";
+        inst->surface = cur->surface;
+    } else {
+        inst->name = "Default (Instance)";
+        inst->surface = surface_of(0);
+    }
+    *slot.material_id = inst->instance_id;
+    *slot.instanced = true;
+    return inst;
+}
+
+RADICAL_ICALL("UnityEngine.Collider::get_sharedMaterial_Injected(System.IntPtr)", intptr_t,
+              collider_get_shared_material_native, (intptr_t self)) {
+    return managed::return_object(collider_shared_material(self));
+}
+RADICAL_ICALL("UnityEngine.Collider::set_sharedMaterial_Injected(System.IntPtr,System.IntPtr)", void,
+              collider_set_shared_material_native, (intptr_t self, intptr_t value)) {
+    collider_set_material_impl(self, value);
+}
+RADICAL_ICALL("UnityEngine.Collider::get_material_Injected(System.IntPtr)", intptr_t,
+              collider_get_material_native, (intptr_t self)) {
+    return managed::return_object(collider_instanced_material(self));
+}
+RADICAL_ICALL("UnityEngine.Collider::set_material_Injected(System.IntPtr,System.IntPtr)", void,
+              collider_set_material_native, (intptr_t self, intptr_t value)) {
+    collider_set_material_impl(self, value);
+}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Collider::get_sharedMaterial()", collider_get_shared_material,
+                       collider_shared_material)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Collider::set_sharedMaterial(UnityEngine.PhysicMaterial)",
+                       collider_set_shared_material, collider_set_shared_material_native)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Collider::get_material()", collider_get_material, collider_instanced_material)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Collider::set_material(UnityEngine.PhysicMaterial)",
+                       collider_set_material, collider_set_material_native)
+
+// --- PhysicsMaterial (Unity 6) / PhysicMaterial (Unity 2020) ------------------------------------
+
+void create_dynamics_material(Il2CppObject* self, std::string name) {
+    if (!self) return;
+    auto* m = new PhysicsMaterial();
+    m->name = std::move(name);
+    m->managed_class = il2cpp::il2cpp_object_get_class(self);
+    managed::bind_wrapper(m, self);
+}
+
+RADICAL_ICALL("UnityEngine.PhysicsMaterial::Internal_CreateDynamicsMaterial_Injected(UnityEngine.PhysicsMaterial,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, physics_material_create_native, (Il2CppObject* self, managed::ManagedSpanWrapper* name)) {
+    create_dynamics_material(self, name ? managed::to_utf8(name) : std::string());
+}
+
+RADICAL_ICALL("UnityEngine.PhysicMaterial::Internal_CreateDynamicsMaterial(UnityEngine.PhysicMaterial,System.String)",
+              void, physic_material_create_direct, (Il2CppObject* self, Il2CppString* name)) {
+    create_dynamics_material(self, managed::to_utf8(name));
+}
+
+float clamp_friction(float v, float fallback) {
+    if (std::isnan(v)) return fallback;
+    return v > 0.f ? std::min(v, std::numeric_limits<float>::max()) : 0.f;
+}
+
+float clamp_bounciness(float v, float fallback) {
+    if (!std::isfinite(v)) return fallback;
+    return std::clamp(v, 0.f, 1.f);
+}
+
+Combine clamp_combine(int32_t v) {
+    return (v >= 0 && v <= 3) ? Combine(v) : Combine::Average;
+}
+
+#define PMAT_PROP(name, type, cs6, cs2020, getter_expr, setter_expr)                                               \
+    RADICAL_ICALL("UnityEngine.PhysicsMaterial::get_" #name "_Injected(System.IntPtr)", type,                      \
+                  pmat_get_##name##_native, (intptr_t self)) {                                                     \
+        auto* m = object_cast<PhysicsMaterial>(self);                                                              \
+        return m ? type(getter_expr) : type{};                                                                     \
+    }                                                                                                              \
+    RADICAL_ICALL("UnityEngine.PhysicsMaterial::set_" #name "_Injected(System.IntPtr," cs6 ")", void,              \
+                  pmat_set_##name##_native, (intptr_t self, type v)) {                                             \
+        if (auto* m = object_cast<PhysicsMaterial>(self)) {                                                        \
+            const auto before = m->surface;                                                                        \
+            setter_expr;                                                                                           \
+            if (!(m->surface == before)) note_material_changed(m);                                                 \
+        }                                                                                                          \
+    }                                                                                                              \
+    RADICAL_DIRECT_GET("UnityEngine.PhysicMaterial::get_" #name "()", type, pmat_get_##name,                       \
+                       pmat_get_##name##_native)                                                                   \
+    RADICAL_DIRECT_SET("UnityEngine.PhysicMaterial::set_" #name "(" cs2020 ")", pmat_set_##name,                   \
+                       pmat_set_##name##_native, type)
+
+PMAT_PROP(bounciness, float, "System.Single", "System.Single", m->surface.bounciness,
+          m->surface.bounciness = clamp_bounciness(v, m->surface.bounciness))
+PMAT_PROP(dynamicFriction, float, "System.Single", "System.Single", m->surface.dynamic_friction,
+          m->surface.dynamic_friction = clamp_friction(v, m->surface.dynamic_friction))
+PMAT_PROP(staticFriction, float, "System.Single", "System.Single", m->surface.static_friction,
+          m->surface.static_friction = clamp_friction(v, m->surface.static_friction))
+PMAT_PROP(frictionCombine, int32_t, "UnityEngine.PhysicsMaterialCombine", "UnityEngine.PhysicMaterialCombine",
+          m->surface.friction_combine, m->surface.friction_combine = clamp_combine(v))
+PMAT_PROP(bounceCombine, int32_t, "UnityEngine.PhysicsMaterialCombine", "UnityEngine.PhysicMaterialCombine",
+          m->surface.bounce_combine, m->surface.bounce_combine = clamp_combine(v))
+#undef PMAT_PROP
 
 render::Mesh* shared_mesh(intptr_t self) {
     auto* c = object_cast<MeshCollider>(self);
@@ -182,77 +320,102 @@ RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,
             c->center.z + t * a.z + scale * v.z};
 }
 
-RADICAL_ICALL("UnityEngine.SphereCollider::get_center_Injected(UnityEngine.Vector3&)", void, sphere_get_center,
-              (Il2CppObject* self, Vector3* ret)) {
-    auto* c = sphere(self);
+RADICAL_ICALL("UnityEngine.SphereCollider::get_center_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              sphere_get_center_native, (intptr_t self, Vector3* ret)) {
+    auto* c = object_cast<SphereCollider>(self);
     if (ret) *ret = c ? c->shape.center : Vector3{};
 }
-RADICAL_ICALL("UnityEngine.SphereCollider::set_center_Injected(UnityEngine.Vector3&)", void, sphere_set_center,
-              (Il2CppObject* self, const Vector3* value)) {
-    if (auto* c = sphere(self); c && value &&
+RADICAL_ICALL("UnityEngine.SphereCollider::set_center_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              sphere_set_center_native, (intptr_t self, const Vector3* value)) {
+    if (auto* c = object_cast<SphereCollider>(self); c && value &&
         (c->shape.center.x != value->x || c->shape.center.y != value->y || c->shape.center.z != value->z)) {
         c->shape.center = *value;
         note_state_changed(c);
     }
 }
-RADICAL_ICALL("UnityEngine.SphereCollider::get_radius()", float, sphere_get_radius, (Il2CppObject* self)) {
-    auto* c = sphere(self);
+RADICAL_ICALL("UnityEngine.SphereCollider::get_radius_Injected(System.IntPtr)", float, sphere_get_radius_native,
+              (intptr_t self)) {
+    auto* c = object_cast<SphereCollider>(self);
     return c ? c->shape.radius : 0.f;
 }
-RADICAL_ICALL("UnityEngine.SphereCollider::set_radius(System.Single)", void, sphere_set_radius,
-              (Il2CppObject* self, float value)) {
-    if (auto* c = sphere(self); c && c->shape.radius != value) {
+RADICAL_ICALL("UnityEngine.SphereCollider::set_radius_Injected(System.IntPtr,System.Single)", void,
+              sphere_set_radius_native, (intptr_t self, float value)) {
+    if (auto* c = object_cast<SphereCollider>(self); c && c->shape.radius != value) {
         c->shape.radius = value;
         note_state_changed(c);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.SphereCollider::get_center_Injected(UnityEngine.Vector3&)", sphere_get_center,
+                     sphere_get_center_native, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.SphereCollider::set_center_Injected(UnityEngine.Vector3&)", sphere_set_center,
+                     sphere_set_center_native, const Vector3*)
+RADICAL_DIRECT_GET("UnityEngine.SphereCollider::get_radius()", float, sphere_get_radius, sphere_get_radius_native)
+RADICAL_DIRECT_SET("UnityEngine.SphereCollider::set_radius(System.Single)", sphere_set_radius,
+                   sphere_set_radius_native, float)
 
-RADICAL_ICALL("UnityEngine.CapsuleCollider::get_center_Injected(UnityEngine.Vector3&)", void, capsule_get_center,
-              (Il2CppObject* self, Vector3* ret)) {
-    auto* c = capsule(self);
+RADICAL_ICALL("UnityEngine.CapsuleCollider::get_center_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              capsule_get_center_native, (intptr_t self, Vector3* ret)) {
+    auto* c = object_cast<CapsuleCollider>(self);
     if (ret) *ret = c ? c->shape.center : Vector3{};
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::set_center_Injected(UnityEngine.Vector3&)", void, capsule_set_center,
-              (Il2CppObject* self, const Vector3* value)) {
-    if (auto* c = capsule(self); c && value &&
+RADICAL_ICALL("UnityEngine.CapsuleCollider::set_center_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              capsule_set_center_native, (intptr_t self, const Vector3* value)) {
+    if (auto* c = object_cast<CapsuleCollider>(self); c && value &&
         (c->shape.center.x != value->x || c->shape.center.y != value->y || c->shape.center.z != value->z)) {
         c->shape.center = *value;
         note_state_changed(c);
     }
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::get_radius()", float, capsule_get_radius, (Il2CppObject* self)) {
-    auto* c = capsule(self);
+RADICAL_ICALL("UnityEngine.CapsuleCollider::get_radius_Injected(System.IntPtr)", float, capsule_get_radius_native,
+              (intptr_t self)) {
+    auto* c = object_cast<CapsuleCollider>(self);
     return c ? c->shape.radius : 0.f;
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::set_radius(System.Single)", void, capsule_set_radius,
-              (Il2CppObject* self, float value)) {
-    if (auto* c = capsule(self); c && c->shape.radius != value) {
+RADICAL_ICALL("UnityEngine.CapsuleCollider::set_radius_Injected(System.IntPtr,System.Single)", void,
+              capsule_set_radius_native, (intptr_t self, float value)) {
+    if (auto* c = object_cast<CapsuleCollider>(self); c && c->shape.radius != value) {
         c->shape.radius = value;
         note_state_changed(c);
     }
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::get_height()", float, capsule_get_height, (Il2CppObject* self)) {
-    auto* c = capsule(self);
+RADICAL_ICALL("UnityEngine.CapsuleCollider::get_height_Injected(System.IntPtr)", float, capsule_get_height_native,
+              (intptr_t self)) {
+    auto* c = object_cast<CapsuleCollider>(self);
     return c ? c->shape.height : 0.f;
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::set_height(System.Single)", void, capsule_set_height,
-              (Il2CppObject* self, float value)) {
-    if (auto* c = capsule(self); c && c->shape.height != value) {
+RADICAL_ICALL("UnityEngine.CapsuleCollider::set_height_Injected(System.IntPtr,System.Single)", void,
+              capsule_set_height_native, (intptr_t self, float value)) {
+    if (auto* c = object_cast<CapsuleCollider>(self); c && c->shape.height != value) {
         c->shape.height = value;
         note_state_changed(c);
     }
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::get_direction()", int32_t, capsule_get_direction, (Il2CppObject* self)) {
-    auto* c = capsule(self);
+RADICAL_ICALL("UnityEngine.CapsuleCollider::get_direction_Injected(System.IntPtr)", int32_t,
+              capsule_get_direction_native, (intptr_t self)) {
+    auto* c = object_cast<CapsuleCollider>(self);
     return c ? c->shape.direction : 0;
 }
-RADICAL_ICALL("UnityEngine.CapsuleCollider::set_direction(System.Int32)", void, capsule_set_direction,
-              (Il2CppObject* self, int32_t value)) {
-    if (auto* c = capsule(self); c && unsigned(value) < 3 && c->shape.direction != value) {
+RADICAL_ICALL("UnityEngine.CapsuleCollider::set_direction_Injected(System.IntPtr,System.Int32)", void,
+              capsule_set_direction_native, (intptr_t self, int32_t value)) {
+    if (auto* c = object_cast<CapsuleCollider>(self); c && unsigned(value) < 3 && c->shape.direction != value) {
         c->shape.direction = value;
         note_state_changed(c);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.CapsuleCollider::get_center_Injected(UnityEngine.Vector3&)", capsule_get_center,
+                     capsule_get_center_native, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.CapsuleCollider::set_center_Injected(UnityEngine.Vector3&)", capsule_set_center,
+                     capsule_set_center_native, const Vector3*)
+RADICAL_DIRECT_GET("UnityEngine.CapsuleCollider::get_radius()", float, capsule_get_radius, capsule_get_radius_native)
+RADICAL_DIRECT_SET("UnityEngine.CapsuleCollider::set_radius(System.Single)", capsule_set_radius,
+                   capsule_set_radius_native, float)
+RADICAL_DIRECT_GET("UnityEngine.CapsuleCollider::get_height()", float, capsule_get_height, capsule_get_height_native)
+RADICAL_DIRECT_SET("UnityEngine.CapsuleCollider::set_height(System.Single)", capsule_set_height,
+                   capsule_set_height_native, float)
+RADICAL_DIRECT_GET("UnityEngine.CapsuleCollider::get_direction()", int32_t, capsule_get_direction,
+                   capsule_get_direction_native)
+RADICAL_DIRECT_SET("UnityEngine.CapsuleCollider::set_direction(System.Int32)", capsule_set_direction,
+                   capsule_set_direction_native, int32_t)
 
 #define CONTROLLER_FLOAT(name, field)                                                                              \
     RADICAL_ICALL("UnityEngine.CharacterController::get_" #name "()", float, cc_get_##name, (Il2CppObject* self)) { \

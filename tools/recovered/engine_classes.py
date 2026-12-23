@@ -36,7 +36,7 @@ ENGINE_CLASSES = {
     104: "UnityEngine.RenderSettings", 108: "UnityEngine.Light", 111: "UnityEngine.Animation",
     114: "UnityEngine.MonoBehaviour",
     115: "UnityEngine.MonoScript", 117: "UnityEngine.Texture3D", 120: "UnityEngine.LineRenderer", 128: "UnityEngine.Font",
-    135: "UnityEngine.SphereCollider",
+    134: "UnityEngine.PhysicsMaterial", 135: "UnityEngine.SphereCollider",
     136: "UnityEngine.CapsuleCollider", 137: "UnityEngine.SkinnedMeshRenderer", 143: "UnityEngine.CharacterController",
     144: "UnityEngine.CharacterJoint",
     165: "UnityEngine.AudioHighPassFilter", 169: "UnityEngine.AudioLowPassFilter",
