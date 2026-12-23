@@ -651,13 +651,11 @@ RADICAL_ICALL("UnityEngine.Renderer::set_receiveShadows_Injected(System.IntPtr,S
     if (auto* r = object_cast<Renderer>(self)) r->receive_shadows = v;
 }
 
-#ifndef __vita__
 // Older players pass the managed Renderer as the receiver.
 RADICAL_DIRECT_PROP("UnityEngine.Renderer", shadowCastingMode, int32_t, "UnityEngine.Rendering.ShadowCastingMode",
                     renderer_get_cast, renderer_set_cast)
 RADICAL_DIRECT_PROP("UnityEngine.Renderer", receiveShadows, bool, "System.Boolean", renderer_get_receive,
                     renderer_set_receive)
-#endif
 
 RADICAL_ICALL("UnityEngine.Renderer::get_renderingLayerMask_Injected(System.IntPtr)", uint32_t, renderer_get_layer_mask,
               (intptr_t self)) {
@@ -690,10 +688,8 @@ RADICAL_ICALL("UnityEngine.Renderer::get_isPartOfStaticBatch_Injected(System.Int
     return mr && mr->batch_count != 0;
 }
 
-#ifndef __vita__
 RADICAL_DIRECT_GET("UnityEngine.Renderer::get_isPartOfStaticBatch()", bool, renderer_is_part_of_static_batch_direct,
                    renderer_is_part_of_static_batch)
-#endif
 
 RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               renderer_get_l2w, (intptr_t self, Matrix4* ret)) {
