@@ -450,7 +450,7 @@ inline void flush_legacy_prepass_fast() {
 // Graphics.Blit(src, dst) is pending or the device render target has not yet been synced to g_target_rt.
 extern bool g_deferred_blit_or_target_dirty;
 void flush_deferred_blit_and_sync_target();
-bool stencil_override_active();
+bool transient_overrides_active();
 struct ScopedClearTransientOverrides {
     const StencilOverride* saved_stencil = nullptr;
     uint8_t saved_reserved_stencil = 0;

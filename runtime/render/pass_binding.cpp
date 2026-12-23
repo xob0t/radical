@@ -6450,7 +6450,7 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
                                     detail::TransformWorldCache::kInvalid);
 }
 
-bool detail::stencil_override_active() { return g_stencil_override != nullptr; }
+bool detail::transient_overrides_active() { return g_stencil_override != nullptr || g_light_scissor_active; }
 
 detail::ScopedClearTransientOverrides::ScopedClearTransientOverrides()
     : saved_stencil(g_stencil_override),

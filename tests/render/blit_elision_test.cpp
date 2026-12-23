@@ -705,6 +705,146 @@ int main() {
         rt->release();
     }
 
+    // 4m. Regression: Incoming overwrite Blit to deferred dst must NOT cancel when StencilOverride(color_off=true)
+    //     is active or when pass is out-of-range (e.g. pass=1 on single-pass Hidden/BlitCopy); both must flush so
+    //     dst preserves the earlier deferred Blit's pixels.
+    {
+        render::reset_blit_elision_stats_for_test();
+        auto* a = render::get_temporary(24, 24, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        auto* b = render::get_temporary(24, 24, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        auto* c = render::get_temporary(24, 24, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        clear_rt(dev, a, 1.0f, 0.0f, 0.0f, 1.0f);  // red
+        clear_rt(dev, b, 0.0f, 0.0f, 1.0f, 1.0f);  // blue
+        clear_rt(dev, c, 0.0f, 1.0f, 0.0f, 1.0f);  // green
+
+        // Case 1: StencilOverride(color_off=true) on incoming Blit(c, b)
+        render::blit(a, b, nullptr, -1);
+        render::StencilOverride ovr{};
+        ovr.color_off = true;
+        render::set_stencil_override(&ovr);
+        render::blit(c, b, nullptr, -1);
+        render::set_stencil_override(nullptr);
+
+        auto st = render::blit_elision_stats_for_test();
+        uint8_t px[4] = {};
+        expect(st.deferred == 1 && st.cancelled == 0 && st.flushed == 1,
+               "overwrite Blit under StencilOverride(color_off=true) flushes instead of cancelling");
+        expect(read_rt_pixel(b, 12, 12, px) && close_to(px[0], 255) && close_to(px[1], 0) && close_to(px[2], 0),
+               "b preserves a's red pixels when incoming Blit(c, b) had color_off=true");
+
+        // Case 2: Out-of-range pass=1 on incoming Blit(c, b, nullptr, 1)
+        render::reset_blit_elision_stats_for_test();
+        clear_rt(dev, b, 0.0f, 0.0f, 1.0f, 1.0f);  // blue
+        render::blit(a, b, nullptr, -1);
+        render::blit(c, b, nullptr, 1);
+
+        st = render::blit_elision_stats_for_test();
+        expect(st.deferred == 1 && st.cancelled == 0 && st.flushed == 1,
+               "overwrite Blit with out-of-range pass=1 flushes instead of cancelling");
+        expect(read_rt_pixel(b, 12, 12, px) && close_to(px[0], 255) && close_to(px[1], 0) && close_to(px[2], 0),
+               "b preserves a's red pixels when incoming Blit(c, b, nullptr, 1) drew nothing");
+
+        render::set_active_target(nullptr);
+        render::release_temporary(a);
+        render::release_temporary(b);
+        render::release_temporary(c);
+    }
+
+    // 4n. Regression: Stale src->color (descriptor mutated without Release/Create) must NOT be handed off to dst.
+    {
+        // Case 1: Format mutated (R8G8B8A8_UNorm -> R8G8B8A8_SRGB) without Release/Create
+        render::reset_blit_elision_stats_for_test();
+        auto* src = new render::RenderTexture();
+        src->width = 32;
+        src->height = 32;
+        src->color_format = render::fmt::R8G8B8A8_UNorm;
+        src->depth_format = render::fmt::None;
+        expect(src->create(), "created 32x32 UNorm src for stale descriptor regression");
+        clear_rt(dev, src, 1.0f, 0.0f, 0.0f, 1.0f);  // red
+
+        // Mutate color_format without Release/Create (created_gformat stays UNorm != SRGB).
+        src->color_format = render::fmt::R8G8B8A8_SRGB;
+        auto* dst = render::get_temporary(32, 32, render::fmt::R8G8B8A8_SRGB, render::fmt::None, 1, 1, 0, 2, 1);
+        render::blit(src, dst, nullptr, -1);
+        retire_object(src);
+
+        auto st = render::blit_elision_stats_for_test();
+        uint8_t px[4] = {};
+        expect(st.deferred == 0 && st.handoffs == 0,
+               "stale src created_gformat != color_format rejects deferral and handoff");
+        expect(dst->attachments_ready() && read_rt_pixel(dst, 16, 16, px) &&
+                   close_to(px[0], 255) && close_to(px[1], 0) && close_to(px[2], 0),
+               "dst receives red pixels via normal blit and stays attachments_ready()");
+        render::set_active_target(nullptr);
+        render::release_temporary(dst);
+
+        // Case 2: Size mutated (32x32 -> 64x64) without Release/Create
+        render::reset_blit_elision_stats_for_test();
+        auto* src_sz = new render::RenderTexture();
+        src_sz->width = 32;
+        src_sz->height = 32;
+        src_sz->color_format = render::fmt::R8G8B8A8_UNorm;
+        src_sz->depth_format = render::fmt::None;
+        expect(src_sz->create(), "created 32x32 src for stale size regression");
+        src_sz->width = 64;
+        src_sz->height = 64;
+        auto* dst64 = render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        render::blit(src_sz, dst64, nullptr, -1);
+        retire_object(src_sz);
+
+        st = render::blit_elision_stats_for_test();
+        expect(st.deferred == 0 && st.handoffs == 0 && dst64->color &&
+                   dst64->color->desc.width == 64 && dst64->color->desc.height == 64 && dst64->attachments_ready(),
+               "stale 32x32 src resized to 64x64 without Release/Create never hands off 32x32 color to 64x64 dst");
+        render::set_active_target(nullptr);
+        render::release_temporary(dst64);
+    }
+
+    // 4o. Regression: Round-trip copy_back cancellation on target_texture camera restores RenderTexture.active to
+    //     target (NOT the just-released final_out temporary) for subsequent camera hooks.
+    {
+        auto* target = new render::RenderTexture();
+        target->width = 32;
+        target->height = 32;
+        target->color_format = render::fmt::R8G8B8A8_UNorm;
+        target->depth_format = render::fmt::D24_UNorm_S8_UInt;
+        expect(target->create(), "created 32x32 target for copy_back active-target regression");
+
+        Camera* cam0 = make_camera(0, 2, false);
+        cam0->target_texture = target;
+        cam0->background = {0.0f, 1.0f, 0.0f, 1.0f};  // green
+        Camera* cam1 = make_camera(1, 2, false);
+
+        render::RenderTexture* active_in_cam1_precull = nullptr;
+        render::RenderTexture* seen_final_out = nullptr;
+        render::reset_blit_elision_stats_for_test();
+        render::CameraHooks hooks;
+        hooks.image_effect_count = [&](Camera* c) { return c == cam0 ? 1 : 0; };
+        hooks.image_effect = [&](Camera*, int, render::RenderTexture* in, render::RenderTexture* out) {
+            seen_final_out = out;
+            render::blit(in, out, nullptr, -1);
+        };
+        hooks.pre_cull = [&](Camera* c) {
+            if (c == cam1) {
+                active_in_cam1_precull = render::active_target();
+                // Clearing active target in cam1.pre_cull must target `target` cleanly (not released final_out).
+                render::gl_clear(false, true, {1.0f, 0.0f, 1.0f, 1.0f}, 0.0f);  // magenta
+            }
+        };
+        render::render_frame({cam0, cam1}, hooks, "blit_elision_test");
+
+        auto st = render::blit_elision_stats_for_test();
+        uint8_t px[4] = {};
+        expect(st.deferred == 1 && st.cancelled == 1 && st.flushed == 0,
+               "copy_back round-trip cancelled with 0 flushes");
+        expect(active_in_cam1_precull == target && active_in_cam1_precull != seen_final_out,
+               "cam1.OnPreCull sees RenderTexture.active == target (not released final_out)");
+        expect(read_rt_pixel(target, 16, 16, px) && close_to(px[0], 255) && close_to(px[1], 0) && close_to(px[2], 255),
+               "GL.Clear during cam1.OnPreCull synced and wrote magenta into target");
+        cam0->target_texture = nullptr;
+        target->release();
+    }
+
     // 5. Counting non-HDR device (Vita model): prove exact 0 BlitCopy draws & 0 extra color RT allocations for:
     //    - 3-effect chain with 2 pass-throughs + 1 final direct-to-screen draw (only 1 draw total, 1 color RT);
     //    - PostProcessLayer pattern Blit(temp, dst); ReleaseTemporary(temp) (0 draws, 0 extra color RT).
