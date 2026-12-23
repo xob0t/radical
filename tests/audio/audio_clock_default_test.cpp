@@ -13,6 +13,7 @@
 #include "audio/clip.h"
 #include "audio/mixer.h"
 #include "player/timing.h"
+#include "render/texture_pack_preload.h"
 #include "test_env.h"
 
 using namespace radical;
@@ -104,8 +105,72 @@ void policy_overrides_e2e() {
     audio::shutdown();
 }
 
+void vita_thread_affinity_policy() {
+    using NT = platform::NativeThread;
+    // Core 0 is dedicated to the main gameplay/render thread: no engine NativeThread may land on it.
+    for (NT::Priority p : {NT::Priority::Low, NT::Priority::Normal, NT::Priority::High, NT::Priority::Realtime}) {
+        for (NT::Affinity a : {NT::Affinity::Default, NT::Affinity::Core1, NT::Affinity::Core2, NT::Affinity::Cores12}) {
+            const int mask = NT::vita_affinity_mask(p, a);
+            expect((mask & NT::kVitaCpuMaskUser0) == 0 && mask != 0,
+                   "Vita affinity mask never includes Core 0 (main thread)");
+        }
+    }
+
+    // Default affinities isolate Realtime (Core 1) from Low malloc-calling workers (Core 2), while
+    // keeping Normal/High multi-core capable (Cores 1|2, e.g. pre-gameplay shader compilation).
+    expect(NT::vita_affinity_mask(NT::Priority::Realtime) == NT::kVitaCpuMaskUser1,
+           "Vita default affinity: Priority::Realtime pins to Core 1");
+    expect(NT::vita_affinity_mask(NT::Priority::Low) == NT::kVitaCpuMaskUser2,
+           "Vita default affinity: Priority::Low pins to Core 2 (disjoint from Realtime)");
+    expect(NT::vita_affinity_mask(NT::Priority::Normal) == (NT::kVitaCpuMaskUser1 | NT::kVitaCpuMaskUser2),
+           "Vita default affinity: Priority::Normal uses Cores 1|2");
+    expect(NT::vita_affinity_mask(NT::Priority::High) == (NT::kVitaCpuMaskUser1 | NT::kVitaCpuMaskUser2),
+           "Vita default affinity: Priority::High uses Cores 1|2");
+
+    // Explicit overrides.
+    expect(NT::vita_affinity_mask(NT::Priority::Normal, NT::Affinity::Core1) == NT::kVitaCpuMaskUser1,
+           "Vita explicit Affinity::Core1 maps to Core 1");
+    expect(NT::vita_affinity_mask(NT::Priority::Normal, NT::Affinity::Core2) == NT::kVitaCpuMaskUser2,
+           "Vita explicit Affinity::Core2 maps to Core 2");
+    expect(NT::vita_affinity_mask(NT::Priority::Low, NT::Affinity::Cores12) ==
+               (NT::kVitaCpuMaskUser1 | NT::kVitaCpuMaskUser2),
+           "Vita explicit Affinity::Cores12 maps to Cores 1|2");
+
+    // Audio thread placement invariants: audio output (Realtime) runs alone on Core 1 while all
+    // three malloc-calling audio workers (stream, mem, load) run at identical Low priority on Core 2.
+    const int out_mask = NT::vita_affinity_mask(audio::kAudioOutThread.priority, audio::kAudioOutThread.affinity);
+    const int stream_mask =
+        NT::vita_affinity_mask(audio::kAudioStreamThread.priority, audio::kAudioStreamThread.affinity);
+    const int mem_mask = NT::vita_affinity_mask(audio::kAudioMemThread.priority, audio::kAudioMemThread.affinity);
+    const int load_mask = NT::vita_affinity_mask(audio::kAudioLoadThread.priority, audio::kAudioLoadThread.affinity);
+    expect(audio::kAudioOutThread.priority == NT::Priority::Realtime && out_mask == NT::kVitaCpuMaskUser1,
+           "audio_out runs at Realtime on Core 1");
+    expect(audio::kAudioStreamThread.priority == NT::Priority::Low &&
+               audio::kAudioMemThread.priority == NT::Priority::Low &&
+               audio::kAudioLoadThread.priority == NT::Priority::Low,
+           "audio_stream, audio_mem, audio_load share identical Priority::Low (no intra-core priority preemption)");
+    expect(stream_mask == NT::kVitaCpuMaskUser2 && mem_mask == NT::kVitaCpuMaskUser2 && load_mask == NT::kVitaCpuMaskUser2,
+           "audio_stream, audio_mem, audio_load all pin to Core 2");
+    expect((out_mask & (stream_mask | mem_mask | load_mask)) == 0,
+           "audio_out core mask is strictly disjoint from all audio workers (prevents __malloc_lock inversion)");
+
+    // Texture-pack preloader allocates during gameplay: must also sit at Priority::Low on Core 2,
+    // disjoint from Realtime audio_out on Core 1 and equal in priority to Core 2 audio workers.
+    using TPPreloader = render::texture_pack::Preloader;
+    const int tp_mask = NT::vita_affinity_mask(TPPreloader::kThreadPriority, TPPreloader::kThreadAffinity);
+    expect(TPPreloader::kThreadPriority == NT::Priority::Low && tp_mask == NT::kVitaCpuMaskUser2 &&
+               (out_mask & tp_mask) == 0,
+           "texture_pack_preload runs at Priority::Low on Core 2 (disjoint from Core 1 audio_out)");
+
+    // RingBufferPool default slot/byte bounds.
+    expect(audio::RingBufferPool::kDefaultMaxBuffers == 24 &&
+               audio::RingBufferPool::kDefaultMaxTotalBytes == 4 * 1024 * 1024,
+           "RingBufferPool defaults: 24 slots within 4 MiB total cap");
+}
+
 void table() {
     policy_table();
+    vita_thread_affinity_policy();
     struct Row {
         const char* kind;
         const char* clock;

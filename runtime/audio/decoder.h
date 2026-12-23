@@ -173,6 +173,27 @@ bool prewarm_vorbis_setup(const Fsb5Sound& sound);
 // Tests: override RADICAL_AUDIO_VORBIS_SHARED (-1 = follow env, 0 = per decoder, 1 = shared).
 void set_vorbis_shared_for_tests(int mode);
 
+// Bounded pool of initialized libvorbis decode states (vorbis_dsp_state + vorbis_block + packet/window/seek
+// scratch buffers), keyed by shared Vorbis setup. Eliminates the hundreds of per-voice libvorbis malloc/free
+// calls (res0_look decodemap, MDCT tables, floor looks, block arena) on open/close and saves ~1.5-2.5 ms of
+// setup CPU per voice open on PS Vita.
+struct VorbisDspPoolStats {
+    uint64_t acquires = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t returns = 0;
+    uint64_t evicted = 0;
+    uint64_t dropped_full = 0;
+    uint64_t dropped_oversize = 0;
+    uint64_t dropped_failed = 0;
+    size_t pooled_count = 0;
+};
+VorbisDspPoolStats vorbis_dsp_pool_stats();
+// Frees all pooled Vorbis DSP states outside the pool mutex (audio::shutdown, tests).
+void clear_vorbis_dsp_pool();
+// Tests: clears the pool, resets stats, and sets the maximum pooled slot count (0 disables pooling).
+void reset_vorbis_dsp_pool_for_tests(size_t max_slots = 16);
+
 uint32_t crc32(const uint8_t* data, size_t size);
 
 }  // namespace radical::audio

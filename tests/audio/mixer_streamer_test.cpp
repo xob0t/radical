@@ -4651,8 +4651,388 @@ void test_decode_once_preempted_by_urgent_load() {
     ClipAudio::set_decode_cache(0, 3.0);
 }
 
+void test_vorbis_dsp_pool_and_reuse() {
+    std::printf("VorbisDspPool reuse, bit-exactness, eviction, poisoned drop, MT & Mixer integration:\n");
+    // Helper: encode a Vorbis FSB5 bank at an arbitrary sample rate & frequency, returning its parsed Fsb5Sound
+    // and raw sound-data bytes (both MemoryBytes and a non-memory Bytes wrapper that forces window_ reads).
+    auto build_vorbis_sound = [](int rate, double hz, int64_t want_frames, Fsb5Sound& out_sound,
+                                 std::vector<uint8_t>& out_data) -> bool {
+        std::vector<int16_t> pcm(size_t(want_frames) * 2);
+        for (int64_t i = 0; i < want_frames; ++i) {
+            const double t = double(i) / double(rate);
+            const float l = float(std::sin(2.0 * 3.14159265358979323846 * hz * t) * 0.6);
+            const float r = float(std::cos(2.0 * 3.14159265358979323846 * (hz * 1.25) * t) * 0.5);
+            pcm[size_t(i) * 2] = int16_t(std::lrintf(l * 32767.0f));
+            pcm[size_t(i) * 2 + 1] = int16_t(std::lrintf(r * 32767.0f));
+        }
+        vorbis_info vi;
+        vorbis_info_init(&vi);
+        if (vorbis_encode_init_vbr(&vi, 2, rate, 0.7f) != 0) {
+            vorbis_info_clear(&vi);
+            return false;
+        }
+        vorbis_comment vc;
+        vorbis_comment_init(&vc);
+        vorbis_dsp_state vd;
+        vorbis_block vb;
+        vorbis_analysis_init(&vd, &vi);
+        vorbis_block_init(&vd, &vb);
+        ogg_packet h_id, h_comm, h_code;
+        vorbis_analysis_headerout(&vd, &vc, &h_id, &h_comm, &h_code);
+        const uint32_t setup_crc = crc32(h_code.packet, size_t(h_code.bytes));
+
+        out_data.clear();
+        std::vector<VorbisSeekEntry> seek_table;
+        int64_t total_samples = 0;
+        const int64_t seek_stride = rate / 4;
+        int64_t next_seek = seek_stride;
+        auto emit_blocks = [&] {
+            while (vorbis_analysis_blockout(&vd, &vb) == 1) {
+                vorbis_analysis(&vb, nullptr);
+                vorbis_bitrate_addblock(&vb);
+                ogg_packet op;
+                while (vorbis_bitrate_flushpacket(&vd, &op)) {
+                    if (op.granulepos >= next_seek) {
+                        seek_table.push_back(VorbisSeekEntry{uint32_t(op.granulepos), uint32_t(out_data.size())});
+                        next_seek = op.granulepos + seek_stride;
+                    }
+                    const uint16_t sz = uint16_t(op.bytes);
+                    out_data.push_back(uint8_t(sz & 0xff));
+                    out_data.push_back(uint8_t(sz >> 8));
+                    out_data.insert(out_data.end(), op.packet, op.packet + op.bytes);
+                    if (op.granulepos > total_samples) total_samples = op.granulepos;
+                }
+            }
+        };
+        for (int64_t at = 0; at < want_frames; at += 1024) {
+            const int n = int(std::min<int64_t>(1024, want_frames - at));
+            float** buf = vorbis_analysis_buffer(&vd, n);
+            for (int i = 0; i < n; ++i) {
+                buf[0][i] = float(pcm[size_t(at + i) * 2]) / 32768.0f;
+                buf[1][i] = float(pcm[size_t(at + i) * 2 + 1]) / 32768.0f;
+            }
+            vorbis_analysis_wrote(&vd, n);
+            emit_blocks();
+        }
+        vorbis_analysis_wrote(&vd, 0);
+        emit_blocks();
+        out_data.push_back(0);
+        out_data.push_back(0);
+        vorbis_block_clear(&vb);
+        vorbis_dsp_clear(&vd);
+        vorbis_comment_clear(&vc);
+        vorbis_info_clear(&vi);
+
+        out_sound = Fsb5Sound{};
+        out_sound.codec = Codec::Vorbis;
+        out_sound.channels = 2;
+        out_sound.rate = rate;
+        out_sound.samples = total_samples > 0 ? std::min(total_samples, want_frames) : want_frames;
+        out_sound.data_size = out_data.size();
+        out_sound.vorbis_crc = setup_crc;
+        out_sound.vorbis_seek = std::move(seek_table);
+        return true;
+    };
+
+    // Non-memory Bytes wrapper so VorbisDecoder exercises its 128 KiB window_ path.
+    struct WindowedBytes final : Bytes {
+        explicit WindowedBytes(std::vector<uint8_t> b) : bytes_(std::move(b)) {}
+        uint64_t size() const override { return bytes_.size(); }
+        bool read(uint64_t offset, void* dst, size_t len) override {
+            if (offset > bytes_.size() || len > bytes_.size() - offset) return false;
+            std::memcpy(dst, bytes_.data() + offset, len);
+            return true;
+        }
+        bool in_memory() const override { return false; }
+        std::vector<uint8_t> bytes_;
+    };
+
+    Fsb5Sound snd_a, snd_b, snd_c;
+    std::vector<uint8_t> data_a, data_b, data_c;
+    check(build_vorbis_sound(44100, 440.0, 22050, snd_a, data_a) &&
+              build_vorbis_sound(44100, 880.0, 22050, snd_b, data_b) &&
+              build_vorbis_sound(48000, 660.0, 24000, snd_c, data_c),
+          "vorbis pool: encoded 3 distinct Vorbis clips (2 setups)");
+    auto mem_a = std::make_shared<MemoryBytes>(data_a);
+    auto mem_b = std::make_shared<MemoryBytes>(data_b);
+    auto mem_c = std::make_shared<MemoryBytes>(data_c);
+    auto win_b = std::make_shared<WindowedBytes>(data_b);
+
+    auto decode_all = [](const Fsb5Sound& s, const std::shared_ptr<Bytes>& b, int64_t seek_to = 0) {
+        std::string err;
+        auto d = make_decoder(s, b, &err);
+        std::vector<float> out;
+        if (!d) return out;
+        if (seek_to > 0 && !d->seek(seek_to)) return out;
+        out.resize(size_t(s.samples - seek_to) * size_t(s.channels));
+        int64_t got = 0;
+        while (got < s.samples - seek_to) {
+            const int64_t n = d->read(out.data() + got * s.channels, s.samples - seek_to - got);
+            if (n <= 0) break;
+            got += n;
+        }
+        out.resize(size_t(got) * size_t(s.channels));
+        return out;
+    };
+
+    // 1. Capture ground-truth unpooled reference PCM (RADICAL_AUDIO_VORBIS_SHARED=0).
+    // Choose a seek target past the first seek-table entry (nonzero byte offset) so dsp_->seek is exercised.
+    constexpr int64_t kSeekTarget = 16000;
+    check(!snd_b.vorbis_seek.empty() && int64_t(snd_b.vorbis_seek[0].sample) <= kSeekTarget &&
+              snd_b.vorbis_seek[0].offset > 0,
+          "vorbis pool: clip B seek table has nonzero byte offset before target %lld (first entry sample=%u off=%u)",
+          (long long)kSeekTarget, snd_b.vorbis_seek.empty() ? 0u : snd_b.vorbis_seek[0].sample,
+          snd_b.vorbis_seek.empty() ? 0u : snd_b.vorbis_seek[0].offset);
+    set_vorbis_shared_for_tests(0);
+    const std::vector<float> ref_a = decode_all(snd_a, mem_a);
+    const std::vector<float> ref_b = decode_all(snd_b, mem_b);
+    const std::vector<float> ref_b_seek = decode_all(snd_b, mem_b, kSeekTarget);
+    const std::vector<float> ref_c = decode_all(snd_c, mem_c);
+    check(!ref_a.empty() && !ref_b.empty() && !ref_b_seek.empty() && !ref_c.empty() && ref_a != ref_b,
+          "vorbis pool: unpooled reference decodes valid & distinct");
+
+    // 2. Pooled reuse: leave clip A mid-stream with unread overlap samples, then reuse its slot for clip B
+    //    and verify bit-for-bit identical PCM (full and seeked) with 0 stale state.
+    set_vorbis_shared_for_tests(1);
+    reset_vorbis_dsp_pool_for_tests(4);
+    {
+        std::string err;
+        auto d_a = make_decoder(snd_a, mem_a, &err);
+        check(d_a != nullptr, "vorbis pool: first decoder opens");
+        std::vector<float> partial(4096 * 2);
+        const int64_t got_a = d_a ? d_a->read(partial.data(), 4096) : 0;
+        check(got_a == 4096, "vorbis pool: partial read of clip A succeeded");
+        d_a.reset();  // returns dirty mid-stream slot to pool
+        const auto st1 = vorbis_dsp_pool_stats();
+        check(st1.acquires == 1 && st1.misses == 1 && st1.hits == 0 && st1.returns == 1 && st1.pooled_count == 1,
+              "vorbis pool: dirty clip A slot returned to pool (pooled=%llu)",
+              (unsigned long long)st1.pooled_count);
+
+        const std::vector<float> pooled_b = decode_all(snd_b, mem_b);
+        const auto st2 = vorbis_dsp_pool_stats();
+        check(st2.hits == 1 && st2.misses == 1 && st2.pooled_count == 1,
+              "vorbis pool: clip B reused clip A's pooled DSP slot (hits=%llu misses=%llu)",
+              (unsigned long long)st2.hits, (unsigned long long)st2.misses);
+        check(pooled_b.size() == ref_b.size() &&
+                  std::memcmp(pooled_b.data(), ref_b.data(), ref_b.size() * sizeof(float)) == 0,
+              "vorbis pool: reused slot decodes clip B bit-exact with zero stale state");
+
+        const std::vector<float> pooled_b_seek = decode_all(snd_b, mem_b, kSeekTarget);
+        check(pooled_b_seek.size() == ref_b_seek.size() &&
+                  std::memcmp(pooled_b_seek.data(), ref_b_seek.data(), ref_b_seek.size() * sizeof(float)) == 0,
+              "vorbis pool: reused slot seeked decode (nonzero seek-table offset) is bit-exact");
+
+        // 3. Steady-state zero-alloc during read + seek on BOTH in-memory and windowed (file-backed) hits.
+        std::vector<float> scratch(size_t(snd_b.samples) * 2);
+        {
+            auto d_mem = make_decoder(snd_b, mem_b, &err);
+            uint64_t read_allocs = 0, read_frees = 0;
+            {
+                TrackHeap th;
+                int64_t done = 0;
+                while (done < snd_b.samples) {
+                    const int64_t n = d_mem->read(scratch.data() + done * 2, snd_b.samples - done);
+                    if (n <= 0) break;
+                    done += n;
+                }
+                d_mem->seek(kSeekTarget);
+                d_mem->read(scratch.data(), 2048);
+                read_allocs = th.allocs();
+                read_frees = th.frees();
+            }
+            check(read_allocs == 0 && read_frees == 0,
+                  "vorbis pool: in-memory hit read+seek does 0 C++ heap allocs/frees (allocs=%llu frees=%llu)",
+                  (unsigned long long)read_allocs, (unsigned long long)read_frees);
+        }
+        {
+            // Warm one windowed slot first, then verify second windowed open reuses the 128 KiB window_ with 0 allocs.
+            const std::vector<float> win_first = decode_all(snd_b, win_b);
+            check(win_first.size() == ref_b.size() &&
+                      std::memcmp(win_first.data(), ref_b.data(), ref_b.size() * sizeof(float)) == 0,
+                  "vorbis pool: windowed first decode bit-exact");
+            auto d_win = make_decoder(snd_b, win_b, &err);
+            uint64_t win_allocs = 0, win_frees = 0;
+            {
+                TrackHeap th;
+                int64_t done = 0;
+                while (done < snd_b.samples) {
+                    const int64_t n = d_win->read(scratch.data() + done * 2, snd_b.samples - done);
+                    if (n <= 0) break;
+                    done += n;
+                }
+                d_win->seek(kSeekTarget);
+                d_win->read(scratch.data(), 2048);
+                win_allocs = th.allocs();
+                win_frees = th.frees();
+            }
+            check(win_allocs == 0 && win_frees == 0,
+                  "vorbis pool: file-backed windowed hit read+seek does 0 C++ heap allocs/frees (allocs=%llu frees=%llu)",
+                  (unsigned long long)win_allocs, (unsigned long long)win_frees);
+        }
+    }
+
+    // 4. Capacity bound & cross-setup LRU eviction.
+    reset_vorbis_dsp_pool_for_tests(2);
+    {
+        std::string err;
+        auto d1 = make_decoder(snd_a, mem_a, &err);
+        auto d2 = make_decoder(snd_a, mem_a, &err);
+        auto d3 = make_decoder(snd_a, mem_a, &err);
+        d1.reset();
+        d2.reset();
+        d3.reset();  // 3rd of same setup exceeds max_slots=2 -> dropped_full
+        const auto st_full = vorbis_dsp_pool_stats();
+        check(st_full.pooled_count == 2 && st_full.dropped_full == 1 && st_full.evicted == 0,
+              "vorbis pool: enforces max_slots=2 on same setup (pooled=%llu dropped_full=%llu)",
+              (unsigned long long)st_full.pooled_count, (unsigned long long)st_full.dropped_full);
+
+        // Setup C (48 kHz) arrives when pool holds 2 setup-A slots -> evicts oldest setup-A slot.
+        auto dc = make_decoder(snd_c, mem_c, &err);
+        dc.reset();
+        const auto st_ev = vorbis_dsp_pool_stats();
+        check(st_ev.pooled_count == 2 && st_ev.evicted == 1,
+              "vorbis pool: cross-setup release evicts oldest other-setup slot (evicted=%llu pooled=%llu)",
+              (unsigned long long)st_ev.evicted, (unsigned long long)st_ev.pooled_count);
+
+        // Re-acquiring setup C now hits the pool!
+        const std::vector<float> pooled_c = decode_all(snd_c, mem_c);
+        const auto st_hit = vorbis_dsp_pool_stats();
+        check(st_hit.hits == 1 && pooled_c.size() == ref_c.size() &&
+                  std::memcmp(pooled_c.data(), ref_c.data(), ref_c.size() * sizeof(float)) == 0,
+              "vorbis pool: evicted-in setup C hits pool and decodes bit-exact");
+    }
+
+    // 5. Poisoned decoder (corrupt Vorbis packet -> packet_errors > 0) is NOT returned to pool.
+    reset_vorbis_dsp_pool_for_tests(4);
+    {
+        std::vector<uint8_t> corrupt = {0x04, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00};
+        Fsb5Sound bad_snd = snd_a;
+        bad_snd.data_size = corrupt.size();
+        bad_snd.vorbis_seek.clear();
+        auto bad_mem = std::make_shared<MemoryBytes>(corrupt);
+        std::string err;
+        auto d_bad = make_decoder(bad_snd, bad_mem, &err);
+        std::vector<float> tmp(512 * 2);
+        if (d_bad) d_bad->read(tmp.data(), 512);
+        const uint64_t perrs = d_bad ? d_bad->packet_errors() : 0;
+        d_bad.reset();
+        const auto st_bad = vorbis_dsp_pool_stats();
+        check(perrs > 0 && st_bad.dropped_failed == 1 && st_bad.pooled_count == 0,
+              "vorbis pool: corrupt decoder dropped, not pooled (packet_errors=%llu dropped_failed=%llu pooled=%llu)",
+              (unsigned long long)perrs, (unsigned long long)st_bad.dropped_failed,
+              (unsigned long long)st_bad.pooled_count);
+    }
+
+    // 6. Multi-threaded stress test: 4 threads concurrently opening, seeking, decoding, and returning
+    //    across 2 setups must stay bit-exact with zero races.
+    reset_vorbis_dsp_pool_for_tests(8);
+    {
+        std::atomic<int> mt_mismatches{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < 24; ++i) {
+                    const int pick = (t + i) % 3;
+                    if (pick == 0) {
+                        const auto got = decode_all(snd_a, mem_a);
+                        if (got.size() != ref_a.size() ||
+                            std::memcmp(got.data(), ref_a.data(), ref_a.size() * sizeof(float)) != 0)
+                            mt_mismatches.fetch_add(1);
+                    } else if (pick == 1) {
+                        const auto got = decode_all(snd_b, mem_b, kSeekTarget);
+                        if (got.size() != ref_b_seek.size() ||
+                            std::memcmp(got.data(), ref_b_seek.data(), ref_b_seek.size() * sizeof(float)) != 0)
+                            mt_mismatches.fetch_add(1);
+                    } else {
+                        const auto got = decode_all(snd_c, mem_c);
+                        if (got.size() != ref_c.size() ||
+                            std::memcmp(got.data(), ref_c.data(), ref_c.size() * sizeof(float)) != 0)
+                            mt_mismatches.fetch_add(1);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        const auto st_mt = vorbis_dsp_pool_stats();
+        check(mt_mismatches.load() == 0 && st_mt.acquires == 96 && st_mt.hits >= 80 && st_mt.pooled_count <= 8,
+              "vorbis pool MT stress: 96 concurrent decodes bit-exact (mismatches=%d hits=%llu pooled=%llu)",
+              mt_mismatches.load(), (unsigned long long)st_mt.hits, (unsigned long long)st_mt.pooled_count);
+    }
+
+    // 7. End-to-end Mixer integration: BOTH MemWorker (CompressedInMemory) and Streamer (Streaming)
+    //    reuse pooled rings AND pooled Vorbis DSP states.
+    reset_vorbis_dsp_pool_for_tests(16);
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(0, 3.0);
+        int64_t samples = 0;
+        const std::vector<uint8_t> bank = make_vorbis_bank(44100, 22050, &samples);
+        std::string err;
+        auto mem_clip = ClipAudio::load("pool_e2e_mem", std::make_shared<MemoryBytes>(bank),
+                                        LoadType::CompressedInMemory, &err);
+        auto stream_clip = ClipAudio::load("pool_e2e_stream", std::make_shared<WindowedBytes>(bank),
+                                           LoadType::Streaming, &err);
+        check(mem_clip != nullptr && stream_clip != nullptr,
+              "vorbis+ring pool e2e: loaded CompressedInMemory and Streaming Vorbis clips");
+        if (mem_clip && stream_clip) {
+            MixerConfig cfg;
+            cfg.rate = 44100;
+            cfg.block = 512;
+            cfg.frame_driven = false;
+            cfg.memory_buffer_ms = 500;
+            cfg.stream_buffer_ms = 1000;
+            Mixer m(cfg);
+            std::vector<float> out(512 * 2, 0.0f);
+
+            for (int round = 0; round < 4; ++round) {
+                Source sm, ss;
+                sm.clip = mem_clip;
+                ss.clip = stream_clip;
+                m.play(sm);
+                m.play(ss);
+                check(wait_for([&] {
+                          return sm.stream && sm.stream->opened() && ss.stream && ss.stream->opened();
+                      }),
+                      "vorbis+ring pool e2e: round %d mem+stream voices opened", round);
+                m.render(out.data(), 512);
+                m.stop(sm);
+                m.stop(ss);
+                m.render(out.data(), 512);
+                m.render(out.data(), 512);
+                m.collect();
+                sm.stream.reset();
+                ss.stream.reset();
+                const uint64_t want_returns = uint64_t((round + 1) * 2);
+                const bool both_returned = wait_for([&] {
+                    return m.ring_pool_stats().returns >= want_returns &&
+                           vorbis_dsp_pool_stats().returns >= want_returns;
+                });
+                check(both_returned,
+                      "vorbis+ring pool e2e: round %d returned both rings and Vorbis DSP states (ring=%llu dsp=%llu)",
+                      round, (unsigned long long)m.ring_pool_stats().returns,
+                      (unsigned long long)vorbis_dsp_pool_stats().returns);
+            }
+            const auto rp = m.ring_pool_stats();
+            const auto vp = vorbis_dsp_pool_stats();
+            m.stop_workers();
+            check(rp.returns == 8 && rp.hits >= 6,
+                  "vorbis+ring pool e2e: both Streamer and MemWorker reused pooled rings (hits=%llu returns=%llu)",
+                  (unsigned long long)rp.hits, (unsigned long long)rp.returns);
+            check(vp.returns == 8 && vp.hits >= 6,
+                  "vorbis+ring pool e2e: both Streamer and MemWorker reused pooled Vorbis DSP states (hits=%llu returns=%llu)",
+                  (unsigned long long)vp.hits, (unsigned long long)vp.returns);
+        }
+    }
+
+    clear_vorbis_dsp_pool();
+    check(vorbis_dsp_pool_stats().pooled_count == 0, "vorbis pool: clear_vorbis_dsp_pool() empties pool");
+    reset_vorbis_dsp_pool_for_tests(16);
+    set_vorbis_shared_for_tests(-1);
+}
+
 int main() {
     test_ring_buffer_pool_and_mixer_reuse();
+    test_vorbis_dsp_pool_and_reuse();
     test_decode_once_preempted_by_urgent_load();
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();

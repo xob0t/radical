@@ -106,11 +106,43 @@ public:
     // decoder's work included, may hold it off its core.
     enum class Priority : uint8_t { Low, Normal, High, Realtime };
 
+    // PS Vita user-core affinity placement (PC: ignored). Core 0 is dedicated to the main gameplay/render thread
+    // (hosts/vita/game_main.cpp).
+    enum class Affinity : uint8_t { Default, Core1, Core2, Cores12 };
+
+    // PS Vita kernel CPU affinity mask constants (matching SCE_KERNEL_CPU_MASK_USER_0/1/2 in threadmgr.h).
+    static constexpr int kVitaCpuMaskUser0 = 0x10000;
+    static constexpr int kVitaCpuMaskUser1 = 0x20000;
+    static constexpr int kVitaCpuMaskUser2 = 0x40000;
+
+    // Resolves the PS Vita CPU affinity mask for a NativeThread.
+    // - Priority::Realtime (audio output) is isolated on Core 1.
+    // - Priority::Low (background malloc-calling workers: audio stream/mem/load, texture-pack preloader,
+    //   first-use, frame writer) defaults to Core 2 so prio-143 Realtime audio output on Core 1 can never
+    //   preempt a Low worker holding vitasdk newlib's global non-PI __malloc_lock (which would stall Core 0).
+    // - Priority::Normal / High default to Cores 1|2 (e.g., pre-gameplay shader compiler workers).
+    // - Explicit Core1 / Core2 / Cores12 overrides let utility threads whose steady-state loops are
+    //   allocation-free (log, console, resume; thread exit deletes the callable during teardown) stay on
+    //   Core 1 so they never priority-preempt equal-priority Low workers on Core 2.
+    static constexpr int vita_affinity_mask(Priority priority, Affinity affinity = Affinity::Default) noexcept {
+        switch (affinity) {
+            case Affinity::Core1: return kVitaCpuMaskUser1;
+            case Affinity::Core2: return kVitaCpuMaskUser2;
+            case Affinity::Cores12: return kVitaCpuMaskUser1 | kVitaCpuMaskUser2;
+            case Affinity::Default:
+                if (priority == Priority::Realtime) return kVitaCpuMaskUser1;
+                if (priority == Priority::Low) return kVitaCpuMaskUser2;
+                return kVitaCpuMaskUser1 | kVitaCpuMaskUser2;
+        }
+        return kVitaCpuMaskUser1 | kVitaCpuMaskUser2;
+    }
+
     // Starts `body` on a new thread. name: the kernel's name for it (Vita, at most 31 characters).
     // stack_bytes: its stack on the Vita (PC: the system's default). False if it couldn't be made.
     // A thread already started must be joined first.
     template <class F>
-    bool start(const char* name, F&& body, size_t stack_bytes = kDefaultStack, Priority priority = Priority::Normal) {
+    bool start(const char* name, F&& body, size_t stack_bytes = kDefaultStack, Priority priority = Priority::Normal,
+               Affinity affinity = Affinity::Default) {
         if (joinable()) return false;
         std::unique_ptr<Body> b;
         try {
@@ -118,7 +150,7 @@ public:
         } catch (...) {
             return false;
         }
-        return start_body(name, std::move(b), stack_bytes, priority);
+        return start_body(name, std::move(b), stack_bytes, priority, affinity);
     }
     // Waits for the body to return. Safe to call when nothing was started, or twice.
     void join();
@@ -137,7 +169,8 @@ private:
         void run() override { f_(); }
         F f_;
     };
-    bool start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes, Priority priority);
+    bool start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes, Priority priority,
+                    Affinity affinity);
 
 #ifdef __vita__
     int uid_ = -1;

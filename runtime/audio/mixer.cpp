@@ -1015,20 +1015,22 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     if (!config_.frame_driven &&
         (g_fail_streamer_start_for_tests.load(std::memory_order_acquire) ||
          !streamer_.start("radical_audio_stream", [this] { streamer_main(); },
-                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low))) {
+                          platform::NativeThread::kDefaultStack, kAudioStreamThread.priority,
+                          kAudioStreamThread.affinity))) {
         // No thread for the streamer: render() fills the streams itself, as in a frame-driven run.
         RWARN("audio", "no streamer thread: streams are decoded by the mixer as it renders");
         config_.frame_driven = true;
     }
     if (!config_.frame_driven) {
-        // Low priority (equal to radical_audio_stream and radical_audio_mem, below main and
-        // radical_audio_out): prevents multi-chunk decode_once loops on Vita from priority-starving
-        // audio workers while they hold newlib's global non-PI __malloc_lock or streams_mutex_.
-        // Urgent play loads still preempt decode_once between kDecodePieceFrames chunks.
+        // Low priority on Core 2 (equal to radical_audio_stream and radical_audio_mem, isolated from
+        // Core 0 main and Core 1 Realtime radical_audio_out): prevents Realtime audio output from
+        // preempting a worker holding newlib's global non-PI __malloc_lock, and equal priority with
+        // cooperative yields prevents multi-chunk decode_once or decode bursts from starving peers.
         loader_running_ =
             !g_fail_loader_start_for_tests.load(std::memory_order_acquire) &&
             loader_.start("radical_audio_load", [this] { loader_main(); },
-                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low);
+                          platform::NativeThread::kDefaultStack, kAudioLoadThread.priority,
+                          kAudioLoadThread.affinity);
         if (!loader_running_) RWARN("audio", "no loader thread: the streamer reads clips itself");
     }
 }
@@ -1053,7 +1055,8 @@ bool Mixer::ensure_mem_worker() {
         }
     }
     if (mem_worker_.start("radical_audio_mem", [this] { mem_worker_main(); },
-                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low)) {
+                          platform::NativeThread::kDefaultStack, kAudioMemThread.priority,
+                          kAudioMemThread.affinity)) {
         mem_running_.store(true, std::memory_order_release);
         return true;
     }
@@ -3974,7 +3977,10 @@ void Mixer::mem_worker_main() {
         for (const auto& s : reseeking) {
             if (s->cancelled.load() || s->released.load()) continue;
             s->note_worker(Stream::Owner::MemWorker);
-            done += s->reseek_on_worker(prefill(), capacity_for(*s->clip(), s->mixer_decodable_snapshot()));
+            if (s->reseek_on_worker(prefill(), capacity_for(*s->clip(), s->mixer_decodable_snapshot()))) {
+                done++;
+                platform::yield_thread();
+            }
         }
         for (const auto& s : opening) {
             if (s->cancelled.load() || s->released.load() || s->settled()) continue;
@@ -3990,13 +3996,23 @@ void Mixer::mem_worker_main() {
                 continue;
             }
             s->note_worker(Stream::Owner::MemWorker);
-            done += open_on_worker(*s, true, OpenTimes::Opener::MemWorker);
+            if (open_on_worker(*s, true, OpenTimes::Opener::MemWorker)) {
+                done++;
+                platform::yield_thread();
+            }
         }
         std::sort(fills.begin(), fills.end(), by_held);
         for (const auto& w : fills) {
             if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
             w.second->note_worker(Stream::Owner::MemWorker);
-            done += w.second->fill(8192);
+            const size_t got = w.second->fill(8192);
+            if (got > 0) {
+                done += got;
+                // Cooperatively yield between 8192-frame decode chunks so equal-priority workers
+                // (radical_audio_stream, radical_audio_load) sharing Core 2 on Vita's FIFO scheduler
+                // never starve during heavy multi-voice in-memory decode bursts.
+                platform::yield_thread();
+            }
         }
         if (opening.empty() && fills.empty() && !prewarming.empty()) {
             for (const auto& s : prewarming) {
@@ -4014,7 +4030,10 @@ void Mixer::mem_worker_main() {
                     break;
                 }
                 s->note_worker(Stream::Owner::MemWorker);
-                done += open_prewarm_on_worker(*s, true, OpenTimes::Opener::MemWorker);
+                if (open_prewarm_on_worker(*s, true, OpenTimes::Opener::MemWorker)) {
+                    done++;
+                    platform::yield_thread();
+                }
                 break;
             }
         }
@@ -4067,7 +4086,11 @@ void Mixer::streamer_main() {
         for (const auto& s : cached) {
             if (s->cancelled.load() || s->released.load() || s->settled()) continue;
             s->note_worker(Stream::Owner::Streamer);
-            opened += open_on_worker(*s, true, OpenTimes::Opener::Streamer);
+            const bool did_open = open_on_worker(*s, true, OpenTimes::Opener::Streamer);
+            if (did_open) opened++;
+            // Yield after both completed opens and partial memory-only opens that hit NeedsFile
+            // (which already built the decoder and decoded read-ahead frames).
+            if (did_open || s->needs_file()) platform::yield_thread();
         }
         return opened;
     };
@@ -4116,10 +4139,12 @@ void Mixer::streamer_main() {
                 if (cached_pending_.exchange(false)) done += open_cached();
                 if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
                 w.second->note_worker(Stream::Owner::Streamer);
-                done += w.second->fill(8192);
+                const size_t got = w.second->fill(8192);
+                done += got;
                 w.second->topped_up = true;
                 low = low || w.second->low();
                 critical = critical || w.second->critical();
+                if (got > 0) platform::yield_thread();
             }
         }
         if (cached_pending_.exchange(false)) done += open_cached();
@@ -4140,7 +4165,10 @@ void Mixer::streamer_main() {
             for (const auto& s : reseeking) {
                 if (s->cancelled.load() || s->released.load() || !s->needs_reseek()) continue;
                 s->note_worker(Stream::Owner::Streamer);
-                done += s->reseek_on_worker(prefill(), capacity_for(*s->clip(), s->mixer_decodable_snapshot()));
+                if (s->reseek_on_worker(prefill(), capacity_for(*s->clip(), s->mixer_decodable_snapshot()))) {
+                    done++;
+                    platform::yield_thread();
+                }
                 break;
             }
         }
@@ -4161,6 +4189,7 @@ void Mixer::streamer_main() {
                     open_on_worker(*s, false, OpenTimes::Opener::Streamer);
                 }
                 done++;
+                platform::yield_thread();
                 break;
             }
         }
@@ -4172,10 +4201,12 @@ void Mixer::streamer_main() {
             if (open_pending_.exchange(false)) break;
             if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
             w.second->note_worker(Stream::Owner::Streamer);
-            done += w.second->fill(8192);
+            const size_t got = w.second->fill(8192);
+            done += got;
             w.second->topped_up = true;
             low = low || w.second->low();
             critical = critical || w.second->critical();
+            if (got > 0) platform::yield_thread();
         }
         streams_low_.store(low, std::memory_order_relaxed);
         // Background pre-warm opens (AudioClip.LoadAudioData on streaming clips): one per pass once no live
@@ -4197,6 +4228,7 @@ void Mixer::streamer_main() {
                     open_prewarm_on_worker(*s, false, OpenTimes::Opener::Streamer);
                 }
                 done++;
+                platform::yield_thread();
                 break;
             }
         }
@@ -4311,11 +4343,13 @@ void Mixer::loader_main() {
         }
         if (vorbis_prewarm) {
             (void)audio::prewarm_vorbis_setup(vorbis_key.channels, vorbis_key.rate, vorbis_key.crc);
+            platform::yield_thread();
             continue;
         }
         if (upgrade) {
             give_way();
             clip->upgrade_read_ahead(give_way);
+            platform::yield_thread();
             continue;
         }
         if (decode) {
@@ -4396,6 +4430,7 @@ void Mixer::loader_main() {
         }
         if (wake_mem) mem_wake_.notify();
         if (wake_streamer) streamer_wake_.notify();  // its streams can open now
+        platform::yield_thread();
     }
 }
 

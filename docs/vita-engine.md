@@ -534,10 +534,17 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
   the clip read those samples; the mixer fills them itself, as it does PCM clips. Frame-driven runs (a WAV, a
   deterministic null mixer) decode at the Play, so their output differs from main's by that rounding after a clip
   repeats; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
-- **In pieces.** The loader runs at `Priority::Low` (equal to `radical_audio_mem` and `radical_audio_stream` so it
-  cannot priority-starve a worker holding `__malloc_lock` or `streams_mutex_`), decodes 4096 frames at a time (about
-  4 ms on the console), yields cooperatively (`platform::yield_thread()`) between pieces, and immediately re-checks its
-  queues so a play's read or full-cache upgrade goes first.
+- **Core isolation & cooperative yielding.** On PS Vita (`runtime/core/native_thread.h`, `runtime/audio/mixer.h`),
+  Core 0 is dedicated to the main gameplay/render thread (`hosts/vita/game_main.cpp`), Core 1 runs the
+  `Priority::Realtime` output thread (`radical_audio_out`) plus utility threads whose steady-state loops are
+  allocation-free (`radical_log`, `radical_console`, `radical_resume`; thread exit deletes the callable during
+  teardown), and Core 2 runs the equal-priority `Priority::Low` gameplay background workers (`radical_audio_stream`,
+  `radical_audio_mem`, `radical_audio_load`, `radical_tp_preload`, `radical_first_use`, `radical_frames`). Isolating
+  `radical_audio_out` (prio 143) from the `Priority::Low` (prio 167) workers eliminates prio-143 → prio-167 → prio-159
+  priority inversions on vitasdk newlib's global non-PI `__malloc_lock`, while equal priority plus cooperative
+  `platform::yield_thread()` between decode/open/fill chunks prevents any one worker from FIFO-starving its peers on
+  Core 2. The loader decodes 4096 frames at a time (about 4 ms on the console), yields between pieces, and immediately
+  re-checks its queues so a play's read or full-cache upgrade goes first.
 - **Memory.** The budget is 8 MiB on desktop / 20 MiB on PS Vita (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts
   every buffer of samples that lives, also one a clip has let go while a voice still reads it. A decode that finds no
   room lets go of unpinned clips no voice started for 2 s, coldest first by exponentially decayed play heat (12 s
@@ -554,10 +561,13 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
   kernel semaphores across scene changes. That led to #591 (`platform::Mutex` and `core/kernel_objects_vita.cpp`). On PC
   under AddressSanitizer, a stress test of the cache (24 sources, 6 clips played, stopped and dropped in real time)
   found nothing.
-- **Rings.** A compressed clip in memory is decoded 1 s ahead on desktop / 0.5 s ahead on PS Vita
+- **Rings & Vorbis DSP pool.** A compressed clip in memory is decoded 1 s ahead on desktop / 0.5 s ahead on PS Vita
   (`RADICAL_AUDIO_MEMORY_BUFFER_MS`), not the 3 s (1.5 s on PS Vita) a file's stream needs: what a voice cut off early
   had decoded ahead was 16% of all decoding in PlagueRoot's bench. Stream float rings are recycled through a bounded
-  `RingBufferPool` (freed/allocated outside mutexes) to avoid per-stream `__malloc_lock` churn.
+  `RingBufferPool` (up to 24 buffers / 4 MiB, freed/allocated outside mutexes), and initialized libvorbis decode states
+  (`vorbis_dsp_state`, `vorbis_block`, packet/window/seek buffers) are recycled per shared setup through a bounded
+  `VorbisDspPool` (`runtime/audio/decoder.cpp`, up to 16 slots, LRU cross-setup eviction) to eliminate the hundreds of
+  per-voice `res0_look`/`mdct_init`/`floor_look` `_ogg_malloc`/`_ogg_free` calls and `__malloc_lock` churn on open/close.
 - **Shared setups.** A Vorbis setup header's codebooks are unpacked and their decode tables built once and shared by
   every decoder of it (`RADICAL_AUDIO_VORBIS_SHARED=0`: per decoder). A voice's decoder is made in 1.1 ms instead of
   9–12.

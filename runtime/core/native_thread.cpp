@@ -51,7 +51,11 @@ int entry(SceSize, void* argp) noexcept {
 
 }  // namespace
 
-bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes, Priority priority) {
+bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes, Priority priority,
+                              Affinity affinity_hint) {
+    static_assert(kVitaCpuMaskUser0 == SCE_KERNEL_CPU_MASK_USER_0, "Vita CPU mask User 0 mismatch");
+    static_assert(kVitaCpuMaskUser1 == SCE_KERNEL_CPU_MASK_USER_1, "Vita CPU mask User 1 mismatch");
+    static_assert(kVitaCpuMaskUser2 == SCE_KERNEL_CPU_MASK_USER_2, "Vita CPU mask User 2 mismatch");
     if (stack_bytes < 64 * 1024) stack_bytes = 64 * 1024;
     stack_bytes = (stack_bytes + 4095) & ~size_t(4095);
     // Ordinary attributes: no SCE_KERNEL_THREAD_ATTR_VM (native_thread.h). The creating thread's
@@ -66,11 +70,10 @@ bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size
     }
     // Isolate engine worker threads onto user Cores 1–2 so real-time audio mixing and background
     // decode/stream/load/log bursts never preempt the main gameplay/render thread pinned to Core 0
-    // (hosts/vita/game_main.cpp). Realtime threads (audio output) get Core 1; background workers
-    // share Cores 1–2 at lower priority. Fall back to default affinity if the environment rejects it.
-    const int affinity = (priority == Priority::Realtime)
-                             ? SCE_KERNEL_CPU_MASK_USER_1
-                             : (SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
+    // (hosts/vita/game_main.cpp). Realtime threads (audio output) get Core 1 and Low workers get Core 2
+    // so prio-143 audio output never preempts a prio-167 worker holding newlib's global non-PI
+    // __malloc_lock. Fall back to default affinity if the environment rejects it.
+    const int affinity = vita_affinity_mask(priority, affinity_hint);
     SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, prio,
                                               SceSize(stack_bytes), 0, affinity, nullptr);
     if (uid < 0 && affinity != SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT) {
@@ -102,7 +105,7 @@ bool NativeThread::joinable() const { return uid_ >= 0; }
 
 #else
 
-bool NativeThread::start_body(const char*, std::unique_ptr<Body> body, size_t, Priority) {
+bool NativeThread::start_body(const char*, std::unique_ptr<Body> body, size_t, Priority, Affinity) {
     Body* raw = body.release();  // the thread deletes it, and may be done before the constructor returns
     try {
         thread_ = std::thread([raw] {
