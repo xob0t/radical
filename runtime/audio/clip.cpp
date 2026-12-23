@@ -175,12 +175,13 @@ constexpr int64_t kDecodeChunk = 4096;
 constexpr uint64_t kMaxDecodeBudgetBytes = 1024ull * 1024ull * 1024ull;  // 1 GiB cap: fits int64_t and 32-bit size_t
 constexpr double kMaxDecodeSeconds = 3600.0;                             // 1 hour cap
 constexpr uint32_t kMultiInstanceDecodePlays = 4;
-constexpr uint64_t kMaxMultiInstanceClipBytes = 4ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxMultiInstanceClipBytes = 3ull * 512ull * 1024ull;  // 1.5 MiB
 
 // The decoded samples' bytes, or 0 when the clip can't be held (over single-clip byte cap, invalid format, or overflow).
 // The standard single-clip byte cap is derived from `max_sec` as stereo 48 kHz PCM16 equivalent so mono and lower-rate
 // clips qualify by actual decoded memory footprint. High-fanout clips (plays_since_evict >= 4) may exceed the standard
-// cap up to min(budget / 4, 4 MiB) so one shared PCM buffer replaces many simultaneous compressed streams.
+// cap up to min(budget / 16, 1.5 MiB) so hot medium SFX share one PCM buffer without letting giant multi-megabyte
+// ambient/loop clips burn worker CPU and evict shorter combat SFX.
 uint64_t decoded_size(int channels, int rate, int64_t frames, uint32_t plays_since_evict) {
     if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate || frames <= 0) return 0;
     const double max_sec = g_decode_max_seconds.load(std::memory_order_relaxed);
@@ -193,7 +194,7 @@ uint64_t decoded_size(int channels, int rate, int64_t frames, uint32_t plays_sin
     if (plays_since_evict >= kMultiInstanceDecodePlays) {
         const int64_t budget = g_decode_budget.load(std::memory_order_relaxed);
         if (budget > 0) {
-            const uint64_t multi_cap = std::min<uint64_t>(uint64_t(budget) / 4, kMaxMultiInstanceClipBytes);
+            const uint64_t multi_cap = std::min<uint64_t>(uint64_t(budget) / 16, kMaxMultiInstanceClipBytes);
             cap = std::max(cap, multi_cap);
         }
     }

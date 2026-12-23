@@ -32,13 +32,13 @@ void policy_table() {
     // Platform default constants (desktop vs PS Vita).
     const auto desk = audio::default_audio_policy(false);
     expect(desk.decode_cache_mib == 8.0 && desk.decode_seconds == 3.0 && desk.memory_buffer_ms == 1000 &&
-               desk.stream_buffer_ms == 3000,
-           "desktop defaults: 8 MiB decode cache, 3.0 s max clip, 1000 ms mem ring, 3000 ms stream ring");
+               desk.stream_buffer_ms == 3000 && desk.max_real_voices == 0,
+           "desktop defaults: 8 MiB decode cache, 3.0 s max clip, 1000 ms mem ring, 3000 ms stream ring, uncapped voices");
 
     const auto vita = audio::default_audio_policy(true);
     expect(vita.decode_cache_mib == 32.0 && vita.decode_seconds == 5.5 && vita.memory_buffer_ms == 500 &&
-               vita.stream_buffer_ms == 1500,
-           "PS Vita defaults: 32 MiB decode cache, 5.5 s max clip, 500 ms mem ring, 1500 ms stream ring");
+               vita.stream_buffer_ms == 1500 && vita.max_real_voices == 24,
+           "PS Vita defaults: 32 MiB decode cache, 5.5 s max clip, 500 ms mem ring, 1500 ms stream ring, 24 real voices");
 
     // Resolved defaults (real-time vs frame-driven).
     const auto vita_rt = audio::resolve_audio_policy(true, false, "", "", "", "", false);

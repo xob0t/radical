@@ -5995,7 +5995,343 @@ void test_skip_zero_and_underrun_fast_path() {
     }
 }
 
+void test_vita_core2_underrun_and_start_silent_fixes() {
+    std::printf("PlayScheduled volume==0 prefill, start_silent->audible decode_once, prefill_skipped priority & loader backoff:\n");
+    constexpr int kRate = 48000;
+    constexpr int kBlock = 1024;
+    const std::vector<uint8_t> vbank = make_vorbis_sine_bank(kRate, 440.0, 0.35f);
+
+    // 1. PlayScheduled(at > now) with volume == 0 (fade-in / AHDSR Attack) must NOT skip prefill,
+    //    must start cleanly with 0 reseek stall and 0 underruns when volume ramps > 0, and must still
+    //    promote into decode_once on repeat plays; explicit mute==true still skips prefill.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(8 * 1024 * 1024, 5.0);
+        std::string err;
+        auto clip = ClipAudio::load("sched_fadein_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                    LoadType::CompressedInMemory, &err);
+        auto muted_clip = ClipAudio::load("sched_muted_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                          LoadType::CompressedInMemory, &err);
+        check(clip && muted_clip, "sched fade-in: loaded Vorbis clips");
+        if (clip && muted_clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            cfg.memory_buffer_ms = 500;
+            Mixer m(cfg);
+            std::vector<float> out(size_t(kBlock) * 2);
+
+            Source s;
+            s.clip = clip;
+            s.volume = 0.0f;  // fade-in starts at 0
+            const double start_dsp = double(kBlock * 4) / double(kRate);
+            m.play(s, Mixer::When::AtDsp, start_dsp);
+            check(wait_for([&] { return s.stream && s.stream->opened(); }),
+                  "sched fade-in: PlayScheduled(at > now, vol=0) opened during lookahead");
+            check(!s.stream->skip_prefill.load() && !s.stream->prefill_skipped() &&
+                      s.stream->available() >= size_t(kBlock) * 4 && s.stream->capacity() > size_t(kBlock),
+                  "sched fade-in: PlayScheduled(at > now, vol=0) prefilled full ring (avail=%llu cap=%llu)",
+                  (unsigned long long)s.stream->available(), (unsigned long long)s.stream->capacity());
+
+            // Advance 4 blocks to the scheduled start while still volume == 0, then 1 block after
+            // scheduled start raise volume > 0 (simulating AHDSR Attack ramp one frame after dsp).
+            for (int b = 0; b < 5; ++b) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            s.volume = 1.0f;
+            m.update_params(s);
+            m.render(out.data(), kBlock);
+            m.collect();
+            float peak = 0.0f;
+            for (float v : out) peak = std::max(peak, std::fabs(v));
+            check(!s.stream->needs_reseek() && peak > 0.05f && m.stats().underruns.load() == 0,
+                  "sched fade-in: audible immediately after volume ramp with no reseek stall (peak=%.3f underruns=%llu)",
+                  double(peak), (unsigned long long)m.stats().underruns.load());
+
+            // 2nd PlayScheduled at volume == 0 triggers decode_once promotion automatically!
+            Source s2;
+            s2.clip = clip;
+            s2.volume = 0.0f;
+            m.play(s2, Mixer::When::AtDsp, m.dsp_time() + double(kBlock * 4) / double(kRate));
+            check(wait_for([&] { return clip->decoded(); }),
+                  "sched fade-in: repeated PlayScheduled(vol=0) promotes clip to decode_once");
+
+            // Explicit mute == true on PlayScheduled STILL skips prefill.
+            Source sm;
+            sm.clip = muted_clip;
+            sm.mute = true;
+            m.play(sm, Mixer::When::AtDsp, m.dsp_time() + double(kBlock * 4) / double(kRate));
+            check(wait_for([&] { return sm.stream && sm.stream->opened(); }),
+                  "sched muted: stream opened");
+            check(sm.stream->prefill_skipped() && sm.stream->available() == 0,
+                  "sched muted: explicit mute==true still skips prefill (avail=%llu)",
+                  (unsigned long long)sm.stream->available());
+
+            m.stop(s);
+            m.stop(s2);
+            m.stop(sm);
+            m.stop_workers();
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+
+    // 2. Non-scheduled start_silent (volume == 0) -> update_params(volume > 0) counts play exactly once,
+    //    promotes to decode_once on repeat, sets mem_open_pending_ when clearing skip_prefill on an
+    //    unsettled stream, and wakes prefill_skipped() streams ahead of kMaxConcurrentReseeks = 2.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(8 * 1024 * 1024, 5.0);
+        std::string err;
+        auto clip = ClipAudio::load("start_silent_promo_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "start_silent promo: loaded Vorbis clip");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.real_voices = 8;
+            cfg.virtual_voices = 16;
+            cfg.frame_driven = false;
+            cfg.memory_buffer_ms = 500;
+            Mixer m(cfg);
+            std::vector<float> out(size_t(kBlock) * 2);
+
+            // Play #1 at volume == 0: not counted while silent; counted ONCE on first audible update_params().
+            Source s1;
+            s1.clip = clip;
+            s1.volume = 0.0f;
+            m.play(s1);
+            check(clip->plays_since_evict() == 0 && !clip->decoded(),
+                  "start_silent promo: silent play does not count before becoming audible (plays=%u)",
+                  clip->plays_since_evict());
+            s1.volume = 0.25f;
+            m.update_params(s1);
+            s1.volume = 0.6f;
+            m.update_params(s1);
+            s1.volume = 1.0f;
+            m.update_params(s1);
+            check(clip->plays_since_evict() == 1 && !clip->decoded(),
+                  "start_silent promo: multiple audible update_params count play #1 exactly once (plays=%u)",
+                  clip->plays_since_evict());
+
+            // Play #2 at volume == 0 -> update_params(volume > 0) counts play #2 once AND triggers decode_once!
+            Source s2;
+            s2.clip = clip;
+            s2.volume = 0.0f;
+            m.play(s2);
+            check(clip->plays_since_evict() == 1,
+                  "start_silent promo: play #2 stays at plays=1 while still silent");
+            s2.volume = 0.5f;
+            m.update_params(s2);
+            s2.volume = 1.0f;
+            m.update_params(s2);
+            check(clip->plays_since_evict() == 2,
+                  "start_silent promo: play #2 counted once on audible transition (plays=%u)",
+                  clip->plays_since_evict());
+            check(wait_for([&] { return clip->decoded(); }),
+                  "start_silent promo: start_silent -> update_params(vol>0) triggered decode_once promotion");
+
+            m.stop(s1);
+            m.stop(s2);
+
+            // Verify clearing skip_prefill on an unsettled stream sets mem_open_pending_.
+            auto clip2 = ClipAudio::load("start_silent_pending_flag", std::make_shared<MemoryBytes>(vbank),
+                                         LoadType::CompressedInMemory, &err);
+            std::atomic<bool> gate_hit{false};
+            std::atomic<bool> gate_release{false};
+            m.set_mem_worker_open_hook([&] {
+                if (!gate_hit.exchange(true, std::memory_order_acq_rel)) {
+                    while (!gate_release.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+            Source sg;
+            sg.clip = clip2;
+            m.play(sg);
+            check(wait_for([&] { return gate_hit.load(std::memory_order_acquire); }),
+                  "start_silent pending: mem_worker held inside hook");
+            Source sp;
+            sp.clip = clip2;
+            sp.volume = 0.0f;
+            m.play(sp);
+            m.set_mem_open_pending_for_test(false);
+            sp.volume = 1.0f;
+            m.update_params(sp);
+            check(!sp.stream->skip_prefill.load() && m.mem_open_pending_for_test(),
+                  "start_silent pending: update_params cleared skip_prefill and set mem_open_pending_");
+            gate_release.store(true, std::memory_order_release);
+            m.set_mem_worker_open_hook(nullptr);
+            check(wait_for([&] { return sp.stream->opened() && sp.stream->available() >= size_t(kBlock) * 4; }),
+                  "start_silent pending: unsettled stream opened directly with full prefill");
+            m.stop(sg);
+            m.stop(sp);
+
+            // Verify 4 prefill_skipped() wakeups bypass kMaxConcurrentReseeks = 2 and complete cleanly.
+            auto clip3 = ClipAudio::load("prefill_skipped_burst", std::make_shared<MemoryBytes>(vbank),
+                                         LoadType::CompressedInMemory, &err);
+            std::vector<Source> burst(4);
+            for (auto& bs : burst) {
+                bs.clip = clip3;
+                bs.loop = true;
+                bs.volume = 0.0f;
+                m.play(bs);
+            }
+            check(wait_for([&] {
+                      for (const auto& bs : burst)
+                          if (!bs.stream || !bs.stream->opened() || !bs.stream->prefill_skipped()) return false;
+                      return true;
+                  }),
+                  "prefill_skipped burst: all 4 silent streams opened with prefill_skipped=true");
+            for (int b = 0; b < 2; ++b) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            // Hold mem_worker while waking all 4 simultaneously so we can observe all 4 enter kReseeking!
+            std::atomic<bool> burst_hold{false};
+            std::atomic<bool> burst_go{false};
+            m.set_mem_worker_open_hook([&] {
+                if (!burst_hold.exchange(true, std::memory_order_acq_rel)) {
+                    while (!burst_go.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+            Source hold_src;
+            hold_src.clip = clip3;
+            m.play(hold_src);
+            check(wait_for([&] { return burst_hold.load(std::memory_order_acquire); }),
+                  "prefill_skipped burst: mem_worker held for simultaneous wakeup");
+            for (auto& bs : burst) {
+                bs.volume = 1.0f;
+                m.update_params(bs);
+            }
+            m.render(out.data(), kBlock);
+            m.collect();
+            int reseeking_now = 0;
+            for (const auto& bs : burst)
+                if (bs.stream->needs_reseek()) reseeking_now++;
+            check(reseeking_now == 4,
+                  "prefill_skipped burst: all 4 first-audible wakeups bypassed kMaxConcurrentReseeks=2 (got %d)",
+                  reseeking_now);
+            burst_go.store(true, std::memory_order_release);
+            m.set_mem_worker_open_hook(nullptr);
+            check(wait_for([&] {
+                      for (const auto& bs : burst)
+                          if (!bs.stream->opened() || bs.stream->prefill_skipped() ||
+                              bs.stream->available() < size_t(kBlock))
+                              return false;
+                      return true;
+                  }),
+                  "prefill_skipped burst: all 4 wakeups expanded and prefilled cleanly");
+            for (auto& bs : burst) m.stop(bs);
+            m.stop(hold_src);
+            m.stop_workers();
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+
+    // 3. loader_main() background decode_once backs off when mem_low_ / streams_low_ / mem_open_pending_ /
+    //    open_pending_ is set, while still servicing urgent load_queue_ reads immediately!
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(8 * 1024 * 1024, 5.0);
+        const std::vector<uint8_t> long_vbank = make_vorbis_sine_bank(kRate * 2, 330.0, 0.35f);
+        std::string err;
+        auto decode_clip = ClipAudio::load("loader_backoff_vorbis", std::make_shared<MemoryBytes>(long_vbank),
+                                           LoadType::CompressedInMemory, &err);
+        BankSpec spec;
+        spec.samples = 4096;
+        const std::vector<uint8_t> urgent_bank = make_bank(spec);
+        auto urgent_clip = ClipAudio::deferred(
+            "loader_backoff_urgent", LoadType::CompressedInMemory, 2, 44100, spec.samples,
+            [urgent_bank](std::string*, double*) -> std::shared_ptr<Bytes> {
+                return std::make_shared<MemoryBytes>(urgent_bank);
+            });
+        check(decode_clip != nullptr, "loader backoff: loaded 2 s Vorbis clip");
+        if (decode_clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            cfg.worker_idle_ms = 500;
+            Mixer m(cfg);
+
+            std::atomic<int> steps{0};
+            std::atomic<bool> step1_hit{false};
+            std::atomic<bool> step1_release{false};
+            m.set_loader_decode_step_hook([&](bool done) {
+                steps.fetch_add(1, std::memory_order_relaxed);
+                if (!done && !step1_hit.exchange(true, std::memory_order_acq_rel)) {
+                    while (!step1_release.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+
+            // Trigger decode_once via 2 plays. Wait for both streams to finish opening/filling so
+            // mem_worker_ settles into its 500 ms idle sleep before arming mem_low_ for the backoff check.
+            Source s1, s2;
+            s1.clip = decode_clip;
+            s2.clip = decode_clip;
+            m.play(s1);
+            m.play(s2);
+            check(wait_for([&] {
+                      return step1_hit.load(std::memory_order_acquire) && s1.stream && s1.stream->opened() &&
+                             !s1.stream->wants_fill() && s2.stream && s2.stream->opened() && !s2.stream->wants_fill();
+                  }),
+                  "loader backoff: paused at step 1 after mem_worker finished opening streams");
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));  // let mem_worker enter 500 ms idle wait
+            m.set_mem_low_for_test(true);
+            step1_release.store(true, std::memory_order_release);
+            const int steps_paused = steps.load(std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(35));
+            const int steps_after_wait = steps.load(std::memory_order_relaxed);
+            check(steps_after_wait == steps_paused && !decode_clip->decoded(),
+                  "loader backoff: decode_once backed off while mem_low_=true (steps %d -> %d)",
+                  steps_paused, steps_after_wait);
+
+            // While mem_low_ is STILL true, an urgent load_clip() must wake loader_main and finish immediately!
+            const auto t0 = std::chrono::steady_clock::now();
+            m.load_clip(urgent_clip, Mixer::LoadPriority::Urgent);
+            const bool urgent_ready = wait_for([&] { return urgent_clip->ready(); });
+            const auto urgent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count();
+            const int steps_during_urgent = steps.load(std::memory_order_relaxed);
+            check(urgent_ready && urgent_ms < 50 && steps_during_urgent == steps_paused,
+                  "loader backoff: urgent load_queue_ serviced in %lld ms while decode_once stayed backed off "
+                  "(steps=%d)",
+                  (long long)urgent_ms, steps_during_urgent);
+
+            // Also verify open_pending_ keeps decode_once backed off once mem_low_ clears.
+            m.set_open_pending_for_test(true);
+            m.set_mem_low_for_test(false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            const int steps_open_pending = steps.load(std::memory_order_relaxed);
+            check(steps_open_pending == steps_paused && !decode_clip->decoded(),
+                  "loader backoff: open_pending_=true also holds off background decode_once (steps=%d)",
+                  steps_open_pending);
+
+            // Clearing all busy flags lets decode_once resume and finish promptly!
+            m.set_open_pending_for_test(false);
+            check(wait_for([&] { return decode_clip->decoded(); }) && steps.load(std::memory_order_relaxed) > steps_paused,
+                  "loader backoff: decode_once resumed and completed once workers_busy cleared (steps=%d)",
+                  steps.load(std::memory_order_relaxed));
+
+            m.set_loader_decode_step_hook(nullptr);
+            m.stop(s1);
+            m.stop(s2);
+            m.stop_workers();
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+}
+
 int main() {
+    test_vita_core2_underrun_and_start_silent_fixes();
     test_fast_open_mixer_decodable_while_mem_worker_busy();
     test_pending_burst_decode_once_and_live_stream_upgrade();
     test_skip_zero_and_underrun_fast_path();

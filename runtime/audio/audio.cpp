@@ -408,10 +408,10 @@ void start() {
     cfg.block = am.dsp_buffer_size > 0 ? am.dsp_buffer_size : 1024;
     cfg.real_voices = am.real_voices > 0 ? am.real_voices : 32;
 #if defined(__vita__)
-    // Desktop Unity scenes commonly ship m_RealVoiceCount=32..64, which saturates Vita's 444 MHz
-    // single-thread Vorbis decoder and mixer during SFX bursts. Cap to 16 real voices by default;
-    // excess voices run virtual with O(1) cursor advance and zero decode CPU.
-    constexpr int kVitaMaxRealVoices = 16;
+    // Desktop Unity scenes commonly ship m_RealVoiceCount=32..64. Core 1 audio_out has headroom for
+    // 24 real voices (~18-26% CPU on PS Vita), eliminating virtual-voice thrash during dense bursts
+    // while still capping excessive counts to O(1) virtual cursor advance and zero decode CPU.
+    constexpr int kVitaMaxRealVoices = kVitaAudioDefaults.max_real_voices;
     if (cfg.real_voices > kVitaMaxRealVoices) cfg.real_voices = kVitaMaxRealVoices;
 #endif
     if (const std::string rv = env("RADICAL_AUDIO_REAL_VOICES"); !rv.empty()) {

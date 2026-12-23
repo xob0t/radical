@@ -2255,32 +2255,67 @@ void test_decode_once_byte_budget_and_multi_instance() {
         check(!stereo_clip->wants_decode(),
               "byte budget: stereo 0.40 s still rejected at plays=3 (< 4)");
 
-        // 2. High-fanout multi-instance cap (plays >= 4): budget = 2 MiB -> budget/4 = 512 KiB.
-        //    76.8 KiB <= 512 KiB now qualifies at plays == 4!
+        // 2. High-fanout multi-instance cap (plays >= 4): budget = 2 MiB -> budget/16 = 128 KiB.
+        //    76.8 KiB <= 128 KiB now qualifies at plays == 4!
         stereo_clip->count_play();
         stereo_clip->note_play();
         check(stereo_clip->plays_since_evict() == 4 && stereo_clip->wants_decode() && stereo_clip->claim_decode() &&
                   stereo_clip->decode_once() && stereo_clip->decoded(),
-              "multi-instance cap: stereo clip over standard cap qualifies at plays >= 4 (<= min(budget/4, 4 MiB))");
+              "multi-instance cap: stereo clip over standard cap qualifies at plays >= 4 (<= min(budget/16, 1.5 MiB))");
 
-        // 3. Budget/4 bound still enforced even at plays >= 4.
+        // 3. Budget/16 bound still enforced even at plays >= 4.
         ClipAudio::evict_decoded(INT64_MAX, 0.0);
         check(mono_clip->open_mixer_decodable(0) == nullptr,
               "open_mixer_decodable: returns null again after eviction");
-        ClipAudio::set_decode_cache(200 * 1024, 0.25);  // budget/4 = 50 KiB < 76.8 KiB
+        ClipAudio::set_decode_cache(200 * 1024, 0.25);  // budget/16 = 12.5 KiB < 76.8 KiB
         for (int i = 0; i < 6; i++) {
             stereo_clip->count_play();
             stereo_clip->note_play();
         }
         check(!stereo_clip->wants_decode(),
-              "multi-instance cap: rejects clip exceeding budget/4 even at plays >= 4");
+              "multi-instance cap: rejects clip exceeding budget/16 even at plays >= 4");
 
-        // 4. max_sec == 0 still disables decode-once even at plays >= 4.
+        // 4. Tight 1.5 MiB absolute multi-instance ceiling on 32 MiB Vita budget:
+        //    a hot < 1 MiB combat clip promotes, while a giant > 1.5 MiB (9.0 s stereo = 1.65 MiB)
+        //    ambient/loop clip is rejected even at plays >= 4.
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(32 * 1024 * 1024, 5.5);
+        auto make_ima_clip = [](const char* name, int channels, int64_t frames) -> std::shared_ptr<ClipAudio> {
+            // IMA ADPCM block: 36 bytes per channel = 64 samples (4-byte header + 32 nibble bytes).
+            const int64_t blocks = (frames + 63) / 64;
+            std::vector<uint8_t> payload(size_t(blocks) * 36u * size_t(channels), 0);
+            SoundSpec spec;
+            spec.rate_index = 9;  // 48000 Hz
+            spec.ch_index = channels == 1 ? 0 : 1;
+            spec.samples = uint64_t(blocks * 64);
+            spec.payload = std::move(payload);
+            const std::vector<uint8_t> bank = build_fsb5(Codec::IMAADPCM, {spec}, 1, 32);
+            std::string err;
+            return ClipAudio::load(name, std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
+        };
+        auto combat_clip = make_ima_clip("combat-2s-stereo", 2, 48000 * 2);  // ~375 KiB (< 1 MiB)
+        auto giant_clip = make_ima_clip("ambient-9s-stereo", 2, 48000 * 9);  // ~1.65 MiB (> 1.5 MiB)
+        check(combat_clip && giant_clip, "multi-instance 1.5 MiB cap: created <1 MiB combat and >1.5 MiB giant clips");
+        if (combat_clip && giant_clip) {
+            for (int i = 0; i < 6; i++) {
+                combat_clip->count_play();
+                combat_clip->note_play();
+                giant_clip->count_play();
+                giant_clip->note_play();
+            }
+            check(combat_clip->wants_decode() && combat_clip->claim_decode() && combat_clip->decode_once() &&
+                      combat_clip->decoded(),
+                  "multi-instance 1.5 MiB cap: hot < 1 MiB combat clip promotes cleanly");
+            check(!giant_clip->wants_decode() && !giant_clip->decoded(),
+                  "multi-instance 1.5 MiB cap: giant > 1.5 MiB clip rejected even at plays >= 4 on 32 MiB budget");
+        }
+
+        // 5. max_sec == 0 still disables decode-once even at plays >= 4.
         ClipAudio::set_decode_cache(8 * 1024 * 1024, 0.0);
         check(!stereo_clip->wants_decode(), "multi-instance cap: max_sec=0 keeps decode-once disabled");
     }
 
-    // 5. Resident PCM16 clip opens via open_mixer_decodable().
+    // 6. Resident PCM16 clip opens via open_mixer_decodable().
     auto pcm_clip = ClipAudio::from_pcm16("resident-pcm", std::vector<int16_t>(256 * 2, 1234), 2, 48000);
     check(pcm_clip && pcm_clip->open_mixer_decodable(10) != nullptr,
           "open_mixer_decodable: succeeds for resident PCM16 clip");
