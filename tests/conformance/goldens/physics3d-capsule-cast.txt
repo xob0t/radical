@@ -1,0 +1,11 @@
+BEGIN physics3d-capsule-cast default
+cap label=upright-ignore hit=1 col=Wall dist=p:40000 pt=p:45000,p:-4000,p:0 n=p:-10000,p:0,p:0
+cap label=upright-collide hit=1 col=TriggerWall dist=p:15000 pt=p:20000,p:-4000,p:0 n=p:-10000,p:0,p:0
+cap label=horiz-z hit=1 col=Wall dist=p:40000 pt=p:45000,p:0,p:-6667 n=p:-10000,p:0,p:0
+cap label=tilted hit=1 col=Wall dist=p:37500 pt=p:45000,p:5000,p:5000 n=p:-10000,p:0,p:0
+cap label=layer8 hit=1 col=LayerBox dist=p:25000 pt=p:30000,p:-4000,p:0 n=p:-10000,p:0,p:0
+cap label=degenerate hit=1 col=Wall dist=p:40000 pt=p:45000,p:0,p:0 n=p:-10000,p:0,p:0
+cap label=initial-overlap hit=1 col=Wall dist=p:15000 pt=p:45000,p:-4000,p:0 n=p:-10000,p:0,p:0
+cap label=miss-short hit=0 col=none dist=p:0 pt=p:0,p:0,p:0 n=p:0,p:0,p:0
+cap label=miss-dir hit=0 col=none dist=p:0 pt=p:0,p:0,p:0 n=p:0,p:0,p:0
+END

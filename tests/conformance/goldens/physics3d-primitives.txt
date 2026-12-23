@@ -1,0 +1,8 @@
+BEGIN create-primitive physics3d
+prim3d type=Sphere col=SphereCollider trigger=0 center=p:0,p:0,p:0 radius=p:5000
+prim3d type=Capsule col=CapsuleCollider trigger=0 center=p:0,p:0,p:0 radius=p:5000 height=p:20000 dir=1
+prim3d type=Cylinder col=CapsuleCollider trigger=0 center=p:0,p:0,p:0 radius=p:5000 height=p:20000 dir=1
+prim3d type=Cube col=BoxCollider trigger=0 center=p:0,p:0,p:0 size=p:10000,p:10000,p:10000
+prim3d type=Plane col=MeshCollider trigger=0 convex=0 sameMesh=1
+prim3d type=Quad col=MeshCollider trigger=0 convex=0 sameMesh=1
+END

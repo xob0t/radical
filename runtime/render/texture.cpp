@@ -165,6 +165,7 @@ void forget_texture(Texture* t) {
 
 void forget_material(Material* m) {
     if (!m) return;
+    forget_primitive_material(m);
     if (g_render_forget_batch > 0) {
         g_materials_to_forget.push_back(m);
         return;
@@ -175,6 +176,7 @@ void forget_material(Material* m) {
 
 void forget_mesh(Mesh* m) {
     if (!m) return;
+    forget_primitive_mesh(m);
     // Scan the tiny 8-slot particle mesh-template cache immediately while `m` is guaranteed alive
     // (particles::forget_mesh reads `m->instance_id`, unlike pointer-only batched helpers).
     particles::forget_mesh(m);

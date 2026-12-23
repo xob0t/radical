@@ -1,0 +1,1 @@
+`Rigidbody.AddExplosionForce`: distance falloff, radius boundary, zero-radius infinite range, `upwardsModifier`, bodies with and without colliders, off-center colliders, and all four `ForceMode` values.

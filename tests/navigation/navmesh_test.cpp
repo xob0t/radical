@@ -811,6 +811,55 @@ void spatial_sample_position() {
     deactivate(2);
 }
 
+void raycast_queries() {
+    auto raycast_icall = binding<bool (*)(const Vector3*, const Vector3*, Hit*, int)>(
+        "UnityEngine.AI.NavMesh::Raycast_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.AI.NavMeshHit&,System.Int32)");
+    auto raycast_filter_icall = binding<bool (*)(const Vector3*, const Vector3*, Hit*, int, int)>(
+        "UnityEngine.AI.NavMesh::RaycastFilter_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.AI.NavMeshHit&,System.Int32,System.Int32)");
+
+    // Tile (0,0) is area 0 on x=[1,2], z=[0,2], portal right (side 0) to tile (1,0) area 31 on x=[2,4], z=[0,2].
+    activate(1, decode(floor_bake()));
+    Hit hit{};
+
+    // Clear ray within tile (0,0).
+    const Vector3 a{1.25f, 0.f, 1.0f}, b{1.75f, 0.f, 1.0f};
+    CHECK(!raycast_icall(&a, &b, &hit, -1));
+    CHECK(!hit.hit && hit.mask == 1 && std::abs(hit.position.x - 1.75f) < 1e-3f &&
+          std::abs(hit.distance - 0.5f) < 1e-3f && hit.normal.x == 0.f && hit.normal.z == 0.f);
+
+    // Clear ray crossing portal from area 0 into area 31.
+    const Vector3 c{3.5f, 0.f, 1.0f};
+    CHECK(!raycast_icall(&a, &c, &hit, -1));
+    CHECK(!hit.hit && hit.mask == int(1u << 31) && std::abs(hit.position.x - 3.5f) < 1e-3f &&
+          std::abs(hit.distance - 2.25f) < 1e-3f);
+
+    // Blocked by area mask at portal x=2.0: reports filtered neighbor's area bit and inward normal (-1,0,0).
+    CHECK(raycast_icall(&a, &c, &hit, 1 << 0));
+    CHECK(hit.hit == 1 && hit.mask == int(1u << 31) && std::abs(hit.position.x - 2.0f) < 1e-3f &&
+          std::abs(hit.distance - 0.75f) < 1e-3f && hit.normal.x < -0.99f);
+
+    // Blocked by solid outer boundary wall at x=1.0: mask is 0, normal points inward (+1,0,0).
+    const Vector3 west{0.0f, 0.f, 1.0f};
+    CHECK(raycast_icall(&a, &west, &hit, -1));
+    CHECK(hit.hit == 1 && hit.mask == 0 && std::abs(hit.position.x - 1.0f) < 1e-3f &&
+          std::abs(hit.distance - 0.25f) < 1e-3f && hit.normal.x > 0.99f);
+
+    // Same start and end point on NavMesh: clear, distance 0, mask 1.
+    CHECK(!raycast_icall(&a, &a, &hit, -1));
+    CHECK(!hit.hit && hit.mask == 1 && std::abs(hit.distance) < 1e-4f);
+
+    // Off-mesh start or zero area mask: returns false with infinite distance/position.
+    const Vector3 far_a{100.f, 0.f, 100.f}, far_b{105.f, 0.f, 100.f};
+    CHECK(!raycast_icall(&far_a, &far_b, &hit, -1) && !hit.hit && hit.mask == 0 && std::isinf(hit.distance));
+    CHECK(!raycast_icall(&a, &b, &hit, 0) && !hit.hit && hit.mask == 0 && std::isinf(hit.distance));
+
+    // Agent-type filtered raycast matches default agent type 0 and rejects unmatched type 99.
+    CHECK(!raycast_filter_icall(&a, &b, &hit, 0, -1) && hit.mask == 1);
+    CHECK(!raycast_filter_icall(&a, &b, &hit, 99, -1) && std::isinf(hit.distance));
+
+    deactivate(1);
+}
+
 }  // namespace
 
 int main() {
@@ -819,6 +868,7 @@ int main() {
     obstacle_unload();
     queries();
     spatial_sample_position();
+    raycast_queries();
     triangulation();
     edge_projection();
     wall_selection();

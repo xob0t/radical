@@ -20,10 +20,12 @@ namespace u = ser::unity;
 struct MaterialData {
     static constexpr int32_t kClassId = 134;
     static const ser::FieldTable kFields;
+    std::string name;
     Surface surface;
     int32_t legacy_friction = 0, legacy_bounce = 0;
 };
 const ser::Field kMaterialFields[] = {
+    RADICAL_SER_FIELD_OPT(MaterialData, "m_Name", String, name),
     RADICAL_SER_FIELD_OPT(MaterialData, "dynamicFriction", F32, surface.dynamic_friction),
     RADICAL_SER_FIELD_OPT(MaterialData, "staticFriction", F32, surface.static_friction),
     RADICAL_SER_FIELD_OPT(MaterialData, "bounciness", F32, surface.bounciness),
@@ -37,6 +39,39 @@ const ser::Field kMaterialFields[] = {
     RADICAL_SER_FIELD_OPT(MaterialData, "m_BounceCombine", I32, surface.bounce_combine),
 };
 const ser::FieldTable MaterialData::kFields{"PhysicMaterial", kMaterialFields, std::size(kMaterialFields)};
+
+std::optional<Surface> decode_surface(const MaterialData& data) {
+    auto s = data.surface;
+    if (!std::isfinite(s.bounciness)) return {};
+    // Unity 2020 assets can store +infinity for grip. Unity 6 writes the largest
+    // finite float instead. Keep the contact response without passing infinity to PhysX.
+    auto friction = [](float value) {
+        return value > 0 ? std::min(value, std::numeric_limits<float>::max()) : 0.f;
+    };
+    s.static_friction = friction(s.static_friction);
+    s.dynamic_friction = friction(s.dynamic_friction);
+    s.bounciness = std::clamp(s.bounciness, 0.f, 1.f);
+    // The unprefixed fields use PhysX order. Unity 6's m_ fields use managed enum order.
+    auto legacy_mode = [](int32_t value) {
+        if (value == 1) return Combine::Minimum;
+        if (value == 2) return Combine::Multiply;
+        return value == 3 ? Combine::Maximum : Combine::Average;
+    };
+    if (data.legacy_friction) s.friction_combine = legacy_mode(data.legacy_friction);
+    if (data.legacy_bounce) s.bounce_combine = legacy_mode(data.legacy_bounce);
+    return s;
+}
+
+Object* load_physics_material(ser::ObjectHandle h) {
+    MaterialData d;
+    if (!assets::db().load_into(h, MaterialData::kFields, &d)) return nullptr;
+    auto* m = new PhysicsMaterial();
+    m->managed_class = assets::engine_class(int32_t(ClassID::PhysicsMaterial));
+    m->name = d.name;
+    if (auto s = decode_surface(d)) m->surface = *s;
+    assets::adopt(h, m);
+    return m;
+}
 
 template<class Shape>
 struct ColliderData {
@@ -69,7 +104,7 @@ Object* load_mesh_collider(ser::ObjectHandle h) {
     c->enabled = d.enabled;
     c->is_trigger = d.is_trigger;
     c->convex = d.convex;
-    c->material = load_surface(h.file, d.material);
+    c->material_id = load_material_id(h.file, d.material);
     assets::adopt(h, c);
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     if (auto* mesh = fast_object_cast<render::Mesh>(assets::load(h.file, d.mesh))) c->mesh_id = mesh->instance_id;
@@ -84,7 +119,8 @@ Component* clone_mesh_collider(const Component* src) {
     c->is_trigger = s->is_trigger;
     c->convex = s->convex;
     c->mesh_id = s->mesh_id;
-    c->material = s->material;
+    c->material_id = s->material_id;
+    c->material_instanced = false;
     return c;
 }
 
@@ -121,7 +157,7 @@ Object* load_collider(ser::ObjectHandle h) {
     c->enabled = d.enabled;
     c->is_trigger = d.is_trigger;
     c->shape = d.shape;
-    c->material = load_surface(h.file, d.material);
+    c->material_id = load_material_id(h.file, d.material);
     assets::adopt(h, c);
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     return c;
@@ -135,7 +171,8 @@ Component* clone_collider(const Component* src) {
     c->enabled = s->enabled;
     c->is_trigger = s->is_trigger;
     c->shape = s->shape;
-    c->material = s->material;
+    c->material_id = s->material_id;
+    c->material_instanced = false;
     return c;
 }
 
@@ -181,6 +218,7 @@ Component* clone_controller(const Component* src) {
 }
 
 const bool g_registered = [] {
+    assets::register_factory(ClassID::PhysicsMaterial, load_physics_material);
     assets::register_factory(ClassID::MeshCollider, load_mesh_collider);
     player::register_component_maker("UnityEngine.MeshCollider", []() -> Component* { return new MeshCollider(); },
                                      clone_mesh_collider);
@@ -232,25 +270,13 @@ std::optional<Surface> load_surface(ser::SerializedFile* file, const u::PPtr& ma
     auto* data = assets::db().get<MaterialData>(file, material);
     if (!data) return {};
     // Copy the five values so a prefab or clone may outlive the serialized file's object table.
-    auto s = data->surface;
-    if (!std::isfinite(s.bounciness)) return {};
-    // Unity 2020 assets can store +infinity for grip. Unity 6 writes the largest
-    // finite float instead. Keep the contact response without passing infinity to PhysX.
-    auto friction = [](float value) {
-        return value > 0 ? std::min(value, std::numeric_limits<float>::max()) : 0.f;
-    };
-    s.static_friction = friction(s.static_friction);
-    s.dynamic_friction = friction(s.dynamic_friction);
-    s.bounciness = std::clamp(s.bounciness, 0.f, 1.f);
-    // The unprefixed fields use PhysX order. Unity 6's m_ fields use managed enum order.
-    auto legacy_mode = [](int32_t value) {
-        if (value == 1) return Combine::Minimum;
-        if (value == 2) return Combine::Multiply;
-        return value == 3 ? Combine::Maximum : Combine::Average;
-    };
-    if (data->legacy_friction) s.friction_combine = legacy_mode(data->legacy_friction);
-    if (data->legacy_bounce) s.bounce_combine = legacy_mode(data->legacy_bounce);
-    return s;
+    return decode_surface(*data);
+}
+
+int32_t load_material_id(ser::SerializedFile* file, const u::PPtr& material) {
+    if (material.null()) return 0;
+    if (auto* pm = fast_object_cast<PhysicsMaterial>(assets::load(file, material))) return pm->instance_id;
+    return 0;
 }
 
 Settings load_settings() {
@@ -278,7 +304,9 @@ Settings load_settings() {
         result.auto_sync_transforms = d.auto_sync_transforms;
         result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
         std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());
-        if (auto m = load_surface(ggm, d.default_material)) result.default_material = *m;
+        result.default_material_id = load_material_id(ggm, d.default_material);
+        if (auto* pm = physics_material(result.default_material_id)) result.default_material = pm->surface;
+        else if (auto m = load_surface(ggm, d.default_material)) result.default_material = *m;
         break;
     }
     return result;

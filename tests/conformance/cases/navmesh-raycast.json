@@ -1,0 +1,5 @@
+{
+  "probe": "navmesh-raycast",
+  "fps": 50,
+  "opt_in": true
+}

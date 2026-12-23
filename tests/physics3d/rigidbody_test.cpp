@@ -1533,6 +1533,123 @@ void targeted_body_dirty_and_query_pose() {
     sync_transforms();
 }
 
+void explosion_force_and_materials() {
+    physics3d::shutdown();
+    set_gravity({0, 0, 0});
+    auto exp_native = test_icall<void (*)(intptr_t, float, const Vector3*, float, float, ForceMode)>(
+        "UnityEngine.Rigidbody::AddExplosionForce_Injected(System.IntPtr,System.Single,UnityEngine.Vector3&,System.Single,System.Single,UnityEngine.ForceMode)");
+    auto exp_direct = test_icall<void (*)(Il2CppObject*, float, const Vector3*, float, float, ForceMode)>(
+        "UnityEngine.Rigidbody::AddExplosionForce_Injected(System.Single,UnityEngine.Vector3&,System.Single,System.Single,UnityEngine.ForceMode)");
+    auto set_mat_native = test_icall<void (*)(intptr_t, intptr_t)>(
+        "UnityEngine.Collider::set_material_Injected(System.IntPtr,System.IntPtr)");
+    auto set_shared_direct = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Collider::set_sharedMaterial(UnityEngine.PhysicMaterial)");
+    auto set_bounce_native = test_icall<void (*)(intptr_t, float)>(
+        "UnityEngine.PhysicsMaterial::set_bounciness_Injected(System.IntPtr,System.Single)");
+    auto set_bounce_comb_native = test_icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.PhysicsMaterial::set_bounceCombine_Injected(System.IntPtr,UnityEngine.PhysicsMaterialCombine)");
+    if (g_failures) return;
+
+    // 1. AddExplosionForce: closest point, falloff, upwardsModifier, offset torque, out-of-range, radius==0.
+    auto make_rb = [](Vector3 pos, bool with_box, Vector3 box_center = {}, Vector3 box_size = {1, 1, 1}) {
+        auto* go = player::create_game_object("ExpBody");
+        go->transform()->set_position(pos);
+        if (with_box) {
+            auto* b = component<BoxCollider>(go);
+            b->center = box_center;
+            b->size = box_size;
+        }
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.mass = 2.f;
+        rb->dynamics.use_gravity = false;
+        rb->dynamics.drag = 0.f;
+        rb->dynamics.angular_drag = 0.f;
+        return rb;
+    };
+    auto* rb_nocol = make_rb({2, 0, 0}, false);
+    auto* rb_box = make_rb({2, 0, 10}, true);
+    auto* rb_off = make_rb({3, 0, 20}, true, {0, 1, 0}, {2, 2, 2});
+    auto* rb_up = make_rb({2, 0, 30}, true);
+    auto* rb_out = make_rb({6, 0, 40}, true);
+    auto* rb_zero = make_rb({10, 0, 50}, true);
+    sync_transforms();
+
+    const Vector3 o0{0, 0, 0}, o1{0, 0, 10}, o2{0, 0, 20}, o3{0, 0, 30}, o4{0, 0, 40}, o5{0, 0, 50};
+    exp_native(intptr_t(rb_nocol), 10.f, &o0, 5.f, 0.f, ForceMode::Impulse);
+    auto* rb_box_ptr = reinterpret_cast<Il2CppObject*>(&rb_box);
+    exp_direct(rb_box_ptr, 10.f, &o1, 5.f, 0.f, ForceMode::Impulse);
+    exp_native(intptr_t(rb_off), 10.f, &o2, 10.f, 0.f, ForceMode::Impulse);
+    exp_native(intptr_t(rb_up), 10.f, &o3, 5.f, 1.5f, ForceMode::Impulse);
+    exp_native(intptr_t(rb_out), 10.f, &o4, 5.f, 0.f, ForceMode::Impulse);
+    exp_native(intptr_t(rb_zero), 10.f, &o5, 0.f, 0.f, ForceMode::Impulse);
+    fixed_update(dt);
+
+    expect_near(rb_nocol->velocity.linear.x, 3.0f, 1e-3, "AddExplosionForce no-collider impulse");
+    expect_near(rb_box->velocity.linear.x, 3.5f, 1e-3, "AddExplosionForce box closest-point falloff (direct)");
+    expect_near(rb_off->velocity.linear.x, 4.0f, 1e-3, "AddExplosionForce offset-box linear");
+    expect_near(rb_off->velocity.angular.z, 6.0f, 1e-3, "AddExplosionForce offset-box torque");
+    expect_near(rb_up->velocity.linear.x, 2.9122f, 1e-3, "AddExplosionForce upwardsModifier vx");
+    expect_near(rb_up->velocity.linear.y, 1.9415f, 1e-3, "AddExplosionForce upwardsModifier vy");
+    expect_near(rb_up->velocity.angular.z, 2.9122f, 1e-3, "AddExplosionForce upwardsModifier wz");
+    expect_near(rb_out->velocity.linear.x, 0.0f, 1e-5, "AddExplosionForce outside radius is no-op");
+    expect_near(rb_zero->velocity.linear.x, 5.0f, 1e-3, "AddExplosionForce radius==0 has no falloff");
+
+    for (auto* rb : {rb_nocol, rb_box, rb_off, rb_up, rb_out, rb_zero})
+        player::destroy_immediate(rb->game_object);
+
+    // 2. Collider.material / PhysicsMaterial runtime update changes PhysX bounce response.
+    physics3d::shutdown();
+    settings().contact_offset = kDefaultContactOffset;
+    set_gravity({0, -20, 0});
+    auto* floor_go = player::create_game_object("Floor");
+    floor_go->transform()->set_position({0, -0.5f, 0});
+    auto* floor_col = component<BoxCollider>(floor_go);
+    floor_col->size = {20, 1, 20};
+
+    auto* bouncy_mat = new PhysicsMaterial();
+    set_bounce_native(intptr_t(bouncy_mat), 0.8f);
+    set_bounce_comb_native(intptr_t(bouncy_mat), int32_t(Combine::Maximum));
+
+    auto* flat_mat = new PhysicsMaterial();
+    set_bounce_native(intptr_t(flat_mat), 0.0f);
+    set_bounce_comb_native(intptr_t(flat_mat), int32_t(Combine::Minimum));
+
+    auto* ball_a = player::create_game_object("BallA");
+    ball_a->transform()->set_position({-2, 0.7f, 0});
+    auto* col_a = component<SphereCollider>(ball_a);
+    set_mat_native(intptr_t(col_a), intptr_t(bouncy_mat));
+    auto* rb_a = component<Rigidbody>(ball_a);
+
+    auto* ball_b = player::create_game_object("BallB");
+    ball_b->transform()->set_position({2, 0.7f, 0});
+    auto* col_b = component<SphereCollider>(ball_b);
+    auto* col_b_ptr = reinterpret_cast<Il2CppObject*>(&col_b);
+    auto* flat_ptr = reinterpret_cast<Il2CppObject*>(&flat_mat);
+    set_shared_direct(col_b_ptr, flat_ptr);
+    auto* rb_b = component<Rigidbody>(ball_b);
+
+    sync_transforms();
+    for (int i = 0; i < 9; ++i) fixed_update(dt);
+    expect(rb_a->velocity.linear.y > 1.0f && std::abs(rb_b->velocity.linear.y) < 0.1f,
+           "Collider.material updates PhysX shape bounciness");
+
+    // Mutating an assigned PhysicsMaterial live-updates the PhysX shape on the next step.
+    set_bounce_native(intptr_t(flat_mat), 0.8f);
+    set_bounce_comb_native(intptr_t(flat_mat), int32_t(Combine::Maximum));
+    ball_b->transform()->set_position({2, 0.7f, 0});
+    rb_b->velocity = {};
+    sync_transforms();
+    for (int i = 0; i < 9; ++i) fixed_update(dt);
+    expect(rb_b->velocity.linear.y > 1.0f, "mutating PhysicsMaterial.bounciness updates live PhysX shape");
+
+    player::destroy_immediate(floor_go);
+    player::destroy_immediate(ball_a);
+    player::destroy_immediate(ball_b);
+    retire_object(bouncy_mat);
+    retire_object(flat_mat);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1579,6 +1696,7 @@ int main() {
     creation();
     physics3d::shutdown();
     targeted_body_dirty_and_query_pose();
+    explosion_force_and_materials();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

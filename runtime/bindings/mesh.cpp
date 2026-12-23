@@ -177,6 +177,42 @@ RADICAL_ICALL("UnityEngine.Mesh::GetTopologyImpl_Injected(System.IntPtr,System.I
     return m ? m->topology(submesh) : 0;
 }
 
+static std::vector<int32_t> read_mesh_triangles(Mesh* m, int32_t submesh, bool apply_base_vertex) {
+    std::vector<int32_t> out;
+    if (!m || !m->readable) return out;
+    auto append_sub = [&](int32_t s) {
+        if (m->topology(s) != 0) return;  // MeshTopology.Triangles
+        std::vector<uint32_t> idx;
+        if (!m->get_indices(s, apply_base_vertex, idx)) return;
+        out.reserve(out.size() + idx.size());
+        for (uint32_t v : idx) out.push_back(int32_t(v));
+    };
+    if (submesh < 0) {
+        for (int32_t s = 0; s < m->submesh_count(); ++s) append_sub(s);
+    } else {
+        append_sub(submesh);
+    }
+    return out;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_triangles_impl,
+              (intptr_t self, int32_t submesh, bool apply_base_vertex, int32_t lod,
+               managed::BlittableArrayWrapper* ret)) {
+    auto tris = read_mesh_triangles(object_cast<Mesh>(self), submesh, apply_base_vertex);
+    bindings::fill_blittable_array(ret, tris);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl(System.Int32,System.Boolean)", Il2CppArray*,
+              mesh_get_triangles_impl_direct, (Il2CppObject* self, int32_t submesh, bool apply_base_vertex)) {
+    auto tris = read_mesh_triangles(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex);
+    auto* int_cls = managed::find_class("System", "Int32");
+    if (!int_cls) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(int_cls, tris.size());
+    if (arr && !tris.empty()) std::memcpy(managed::array_data(arr), tris.data(), tris.size() * sizeof(int32_t));
+    return arr;
+}
+
 RADICAL_ICALL("UnityEngine.Mesh::GetArrayFromChannelImpl_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",
               void, mesh_get_array_from_channel,
               (intptr_t self, int32_t ch, int32_t fmt, int32_t dim, Il2CppArray* out_arr)) {

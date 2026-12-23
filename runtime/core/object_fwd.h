@@ -85,6 +85,7 @@ enum class ClassID : int32_t {
     MeshCollider = 64,
     BoxCollider = 65,
     ConstantForce = 75,
+    PhysicsMaterial = 134,
     SphereCollider = 135,
     CapsuleCollider = 136,
     CharacterController = 143,

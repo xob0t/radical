@@ -1,0 +1,6 @@
+BEGIN find-tag-all default
+tag label=empty nonNull=1 count=0 names=
+tag label=two-active nonNull=1 count=2 names=Alpha,Beta
+tag label=toggled nonNull=1 count=2 names=Beta,Gamma
+tag label=retagged nonNull=1 count=1 names=Gamma
+END

@@ -1,0 +1,8 @@
+BEGIN create-primitive default
+prim type=Sphere name=Sphere active=1 hasMF=1 hasMesh=1 sharedMesh=1 hasMR=1 mrEnabled=1 hasMat=1 sharedMat=1 hasVerts=1 hasTris=1 hasNorms=1 hasUVs=1 bcx=p:0 bcy=p:0 bcz=p:0 bex=p:5000 bey=p:5000 bez=p:5000 disabledMR=1
+prim type=Capsule name=Capsule active=1 hasMF=1 hasMesh=1 sharedMesh=1 hasMR=1 mrEnabled=1 hasMat=1 sharedMat=1 hasVerts=1 hasTris=1 hasNorms=1 hasUVs=1 bcx=p:0 bcy=p:0 bcz=p:0 bex=p:5000 bey=p:10000 bez=p:5000 disabledMR=1
+prim type=Cylinder name=Cylinder active=1 hasMF=1 hasMesh=1 sharedMesh=1 hasMR=1 mrEnabled=1 hasMat=1 sharedMat=1 hasVerts=1 hasTris=1 hasNorms=1 hasUVs=1 bcx=p:0 bcy=p:0 bcz=p:0 bex=p:5000 bey=p:10000 bez=p:5000 disabledMR=1
+prim type=Cube name=Cube active=1 hasMF=1 hasMesh=1 sharedMesh=1 hasMR=1 mrEnabled=1 hasMat=1 sharedMat=1 hasVerts=1 hasTris=1 hasNorms=1 hasUVs=1 bcx=p:0 bcy=p:0 bcz=p:0 bex=p:5000 bey=p:5000 bez=p:5000 hasBox=1 boxSz=p:10000,p:10000,p:10000 disabledMR=1
+prim type=Plane name=Plane active=1 hasMF=1 hasMesh=1 sharedMesh=1 hasMR=1 mrEnabled=1 hasMat=1 sharedMat=1 hasVerts=1 hasTris=1 hasNorms=1 hasUVs=1 bcx=p:0 bcy=p:0 bcz=p:0 bex=p:50000 bey=p:0 bez=p:50000 disabledMR=1
+prim type=Quad name=Quad active=1 hasMF=1 hasMesh=1 sharedMesh=1 hasMR=1 mrEnabled=1 hasMat=1 sharedMat=1 hasVerts=1 hasTris=1 hasNorms=1 hasUVs=1 bcx=p:0 bcy=p:0 bcz=p:0 bex=p:5000 bey=p:5000 bez=p:0 disabledMR=1
+END

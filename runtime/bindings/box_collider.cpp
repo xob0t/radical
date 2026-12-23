@@ -110,7 +110,7 @@ Object* load_box(ser::ObjectHandle h) {
     c->center = {d.center.x, d.center.y, d.center.z};
     c->size = {d.size.x, d.size.y, d.size.z};
 #ifdef RADICAL_PHYSICS3D
-    c->material = physics3d::load_surface(h.file, d.material);
+    c->material_id = physics3d::load_material_id(h.file, d.material);
 #endif
     assets::adopt(h, c);
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
@@ -128,7 +128,8 @@ Component* clone_box(const Component* src) {
     c->center = s->center;
     c->size = s->size;
 #ifdef RADICAL_PHYSICS3D
-    c->material = s->material;
+    c->material_id = s->material_id;
+    c->material_instanced = false;
 #endif
     return c;
 }
@@ -145,7 +146,7 @@ BoxCollider* box(intptr_t self) { return object_cast<BoxCollider>(self); }
 
 // --- Collider (Unity 6 native-pointer bindings) ------------------------------------------------------------------
 
-#ifndef RADICAL_PHYSICS3D  // The scene bindings handle all three collider types.
+#ifndef RADICAL_PHYSICS3D  // The scene bindings handle all collider types.
 RADICAL_ICALL("UnityEngine.Collider::get_enabled_Injected(System.IntPtr)", bool, collider_get_enabled, (intptr_t self)) {
     BoxCollider* c = box(self);
     return c && c->enabled;
@@ -155,7 +156,6 @@ RADICAL_ICALL("UnityEngine.Collider::set_enabled_Injected(System.IntPtr,System.B
               (intptr_t self, bool value)) {
     if (BoxCollider* c = box(self)) player::set_behaviour_enabled(c, value);
 }
-#endif
 
 RADICAL_ICALL("UnityEngine.Collider::get_isTrigger_Injected(System.IntPtr)", bool, collider_get_is_trigger,
               (intptr_t self)) {
@@ -167,11 +167,9 @@ RADICAL_ICALL("UnityEngine.Collider::set_isTrigger_Injected(System.IntPtr,System
               (intptr_t self, bool value)) {
     if (BoxCollider* c = box(self); c && c->is_trigger != value) {
         c->is_trigger = value;
-#ifdef RADICAL_PHYSICS3D
-        physics3d::note_state_changed(c);
-#endif
     }
 }
+#endif
 
 RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
               collider_closest_point, (intptr_t self, const Vector3* position, Vector3* ret)) {

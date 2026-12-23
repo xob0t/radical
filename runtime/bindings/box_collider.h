@@ -19,7 +19,8 @@ public:
     Vector3 center{0, 0, 0};
     Vector3 size{1, 1, 1};
 #ifdef RADICAL_PHYSICS3D
-    std::optional<physics3d::Surface> material;
+    int32_t material_id = 0;
+    bool material_instanced = false;
 #endif
 };
 

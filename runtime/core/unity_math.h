@@ -254,6 +254,31 @@ float perlin_noise(float x, float y);
 uint16_t float_to_half(float f);
 float half_to_float(uint16_t h);
 
+// Mathf.NextPowerOfTwo / ClosestPowerOfTwo / IsPowerOfTwo: exact two's-complement Unity semantics
+// (0 and negative values yield 0 except INT32_MIN which wraps to INT32_MIN; values > 2^30 wrap to INT32_MIN).
+inline int32_t next_power_of_two(int32_t value) {
+    int32_t v = static_cast<int32_t>(static_cast<uint32_t>(value) - 1u);
+    v |= v >> 16;
+    v |= v >> 8;
+    v |= v >> 4;
+    v |= v >> 2;
+    v |= v >> 1;
+    return static_cast<int32_t>(static_cast<uint32_t>(v) + 1u);
+}
+
+inline bool is_power_of_two(int32_t value) {
+    const uint32_t u = static_cast<uint32_t>(value);
+    return (u & (u - 1u)) == 0;
+}
+
+inline int32_t closest_power_of_two(int32_t value) {
+    const int32_t next = next_power_of_two(value);
+    const int32_t prev = next >> 1;
+    const int32_t d_prev = static_cast<int32_t>(static_cast<uint32_t>(value) - static_cast<uint32_t>(prev));
+    const int32_t d_next = static_cast<int32_t>(static_cast<uint32_t>(next) - static_cast<uint32_t>(value));
+    return d_prev < d_next ? prev : next;
+}
+
 inline float gamma_to_linear(float v) {
     if (v <= 0.04045f) return v / 12.92f;
     if (v < 1) return detmath::pow((v + 0.055f) / 1.055f, 2.4f);

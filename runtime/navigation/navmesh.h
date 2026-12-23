@@ -61,6 +61,7 @@ void set_carve_boxes(const std::vector<CarveBox>& boxes);
 
 // -1 selects any agent type. A successful path can be partial. Costs, when supplied, are 32 area costs.
 bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit, int agent_type = -1);
+bool raycast(Vector3 source, Vector3 target, int area_mask, Hit& hit, int agent_type = -1);
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type = -1,
                     const float* costs = nullptr);
 Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,

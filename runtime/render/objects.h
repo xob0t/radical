@@ -661,6 +661,13 @@ const RenderClasses& render_classes();
 Texture2D* white_texture();
 Texture2D* black_texture();
 
+// Cached procedural unit primitive meshes and default material for GameObject.CreatePrimitive.
+// PrimitiveType: 0 Sphere, 1 Capsule, 2 Cylinder, 3 Cube, 4 Plane, 5 Quad.
+Mesh* primitive_mesh(int primitive_type);
+Material* default_primitive_material();
+void forget_primitive_mesh(const Mesh* m);
+void forget_primitive_material(const Material* m);
+
 // Clears references to a destroyed Material/Mesh/Camera across UI and sprite renderers.
 void forget_material(Material* m);
 void forget_mesh(Mesh* m);

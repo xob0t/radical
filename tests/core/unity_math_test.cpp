@@ -119,6 +119,39 @@ void mathf() {
 
     expect(near(um::gamma_to_linear(0.5f), 0.21404f), "GammaToLinearSpace(0.5)");
     expect(near(um::linear_to_gamma(um::gamma_to_linear(0.7f)), 0.7f), "gamma round trip");
+
+    // Power-of-two helpers: exact match to Unity's Mathf.NextPowerOfTwo / ClosestPowerOfTwo / IsPowerOfTwo.
+    struct PotCase {
+        int32_t v, next, closest;
+        bool is_pot;
+    };
+    const PotCase pot_cases[] = {
+        {INT32_MIN, INT32_MIN, -1073741824, true},
+        {-100, 0, 0, false},
+        {-1, 0, 0, false},
+        {0, 0, 0, true},
+        {1, 1, 1, true},
+        {2, 2, 2, true},
+        {3, 4, 4, false},
+        {4, 4, 4, true},
+        {5, 8, 4, false},
+        {6, 8, 8, false},
+        {7, 8, 8, false},
+        {8, 8, 8, true},
+        {9, 16, 8, false},
+        {1023, 1024, 1024, false},
+        {1024, 1024, 1024, true},
+        {1025, 2048, 1024, false},
+        {0x3fffffff, 0x40000000, 0x40000000, false},
+        {0x40000000, 0x40000000, 0x40000000, true},
+        {0x40000001, INT32_MIN, -1073741824, false},
+        {INT32_MAX, INT32_MIN, -1073741824, false},
+    };
+    for (const auto& c : pot_cases) {
+        expect(um::next_power_of_two(c.v) == c.next, "NextPowerOfTwo(" + std::to_string(c.v) + ")");
+        expect(um::closest_power_of_two(c.v) == c.closest, "ClosestPowerOfTwo(" + std::to_string(c.v) + ")");
+        expect(um::is_power_of_two(c.v) == c.is_pot, "IsPowerOfTwo(" + std::to_string(c.v) + ")");
+    }
 }
 
 void random_tests() {
