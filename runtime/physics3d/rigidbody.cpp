@@ -251,8 +251,8 @@ bool Rigidbodies::generation_changed() const {
 
 const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     const uint64_t cgen = class_generation(ClassID::Rigidbody);
-    const uint64_t aep = activity_epoch();
-    const uint64_t rgen = transform_reparent_generation();
+    const uint64_t aep = rigidbody_activity_epoch();
+    const uint64_t rgen = physics3d_reparent_generation();
     if (cgen == active_class_gen_ && aep == active_epoch_ && rgen == active_reparent_gen_) return active_cache_;
     active_cache_.clear();
     has_nested_active_ = false;
@@ -417,7 +417,8 @@ void world_basis(const Transform* t, Quaternion world_rot, Vector3& bx, Vector3&
 }
 
 bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
-                            const Pose* known_uniform_anc_pose, uint64_t known_tver, const Vector3* known_anc_scale) {
+                            const Pose* known_uniform_anc_pose, uint64_t known_tver, const Vector3* known_anc_scale,
+                            const KnownAffine* known_affine, bool defer_unqueryable) {
     auto* ep = find_entry(*rb);
     if (!ep || !ep->id) return false;
     auto* t = rb->transform();
@@ -425,7 +426,7 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     auto& entry = *ep;
     // A body with no queryable shapes cannot affect scene queries; defer its pose update
     // until the next simulation step or Rigidbody::pose() read.
-    if (entry.shapes.empty() || !entry.detect_collisions) {
+    if (defer_unqueryable && (entry.shapes.empty() || !entry.detect_collisions)) {
         entry.pose_dirty = true;
         entry.transform_ver = ~uint64_t(0);
         return true;
@@ -439,6 +440,19 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             return false;
         visible = *known_uniform_anc_pose;
         tver = known_tver;
+    } else if (known_affine) {
+        tver = known_affine->tver;
+        if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
+        visible = known_affine->pose;
+        if (entry.shear_sensitive) {
+            if (!near(known_affine->basis_x, entry.basis_x) ||
+                !near(known_affine->basis_y, entry.basis_y) ||
+                !near(known_affine->basis_z, entry.basis_z))
+                return false;
+        } else {
+            const Vector3 ls{known_affine->basis_x.x, known_affine->basis_y.y, known_affine->basis_z.z};
+            if (!near(ls, entry.lossy_scale)) return false;
+        }
     } else if (!t->parent && t->class_id == ClassID::Transform && !force_shear_risk) {
         tver = t->transform_version;
         if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
@@ -446,15 +460,15 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             return false;
         visible = {t->local_position, t->local_rotation};
     } else {
-        // Fused single bottom-up walk: identical floating-point ops as Transform::position()/rotation(),
-        // while simultaneously accumulating ancestor scale product and shear risk.
+        // Fused single bottom-up walk: compute pose (and basis if shear_risk) in one pass,
+        // avoiding separate Transform::lossy_scale() / world_basis() multi-walks.
+        tver = chain_transform_version(t);
+        if (!shear_risk && !entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
         Vector3 pos = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         Quaternion rot = t->local_rotation;
         Vector3 prod{1, 1, 1};
-        tver = t->transform_version;
         bool seen_dirty_below = t->physics3d_dirty();
         for (const Transform* p = t->parent; p; p = p->parent) {
-            if (p->transform_version > tver) tver = p->transform_version;
             const Vector3& s = p->local_scale;
             const Quaternion& pq = p->local_rotation;
             const bool unit_scale = (s.x == 1.f && s.y == 1.f && s.z == 1.f);
@@ -482,11 +496,16 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
         }
         visible = {pos, rot};
         if (shear_risk) {
+            Vector3 wpos, wx, wy, wz;
+            Quaternion wrot;
+            t->world_pose_and_basis(wpos, wrot, wx, wy, wz);
+            const Quaternion inv = unity_math::inverse(visible.rotation);
+            const Vector3 bx = rotate(inv, wx);
+            const Vector3 by = rotate(inv, wy);
+            const Vector3 bz = rotate(inv, wz);
             if (entry.shear_sensitive) {
-                Vector3 bx, by, bz;
-                world_basis(t, visible.rotation, bx, by, bz);
                 if (!near(bx, entry.basis_x) || !near(by, entry.basis_y) || !near(bz, entry.basis_z)) return false;
-            } else if (!near(t->lossy_scale(), entry.lossy_scale)) {
+            } else if (!near({bx.x, by.y, bz.z}, entry.lossy_scale)) {
                 return false;
             }
         } else if (!near(t->local_scale, entry.own_local_scale) || !near(prod, entry.anc_scale_prod)) {
@@ -508,7 +527,7 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     }
     entry.transform = visible;
     entry.fixed = current;
-    entry.transform_ver = shear_risk ? ~uint64_t(0) : tver;
+    entry.transform_ver = (shear_risk && !known_affine) ? ~uint64_t(0) : tver;
     if (edited || rb->interpolation != 1) entry.previous.reset();
     return true;
 }
@@ -641,7 +660,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     // A filter-only edit publishes new query and simulation masks without
     // changing either endpoint of the displayed interpolation interval.
     if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
-    if (simulate && rb->interpolation == 1) {
+    if (simulate && rb->interpolation == 1 && (!d.kinematic || rb->move_position || rb->move_rotation)) {
         entry.previous = current;
         any_interpolated_ = true;
     }
@@ -716,13 +735,20 @@ bool Rigidbodies::sync_step(Scene& scene) {
         const auto& d = rb->dynamics;
         if (!same_dynamics(d, entry.dynamics)) return false;
         if (entry.detect_collisions != rb->detect_collisions) return false;
-        // Fast path for the ~95% steady-state sleeping/kinematic bodies whose pose, velocity,
+        // Fast path for steady-state kinematic and sleeping bodies whose pose, velocity,
         // forces, sleep state, and kinematic targets have not changed since the last step.
-        if (!entry.pose_dirty && rb->interpolation != 1 && !rb->move_position && !rb->move_rotation &&
+        // Stationary kinematic bodies (even with interpolation == 1) cannot be moved by step(),
+        // and dynamic bodies that actually move during step() capture entry.previous from
+        // entry.fixed inside write_back().
+        if (!entry.pose_dirty && !rb->move_position && !rb->move_rotation &&
             !rb->sleep_changed && !rb->forces.pending &&
             (d.kinematic || (same(entry.velocity.linear, rb->velocity.linear) &&
                              same(entry.velocity.angular, rb->velocity.angular)))) {
-            entry.previous.reset();
+            if (!d.kinematic && rb->interpolation == 1) {
+                any_interpolated_ = true;
+            } else if (entry.previous.has_value()) {
+                entry.previous.reset();
+            }
             continue;
         }
         if (entry.pose_dirty) {
@@ -739,10 +765,9 @@ bool Rigidbodies::sync_step(Scene& scene) {
             entry.transform_ver = tver;
             entry.previous.reset();
         }
-        if (rb->interpolation == 1) {
-            entry.previous = entry.fixed;
+        if (rb->interpolation == 1 && (!d.kinematic || rb->move_position || rb->move_rotation)) {
             any_interpolated_ = true;
-        } else {
+        } else if (entry.previous.has_value()) {
             entry.previous.reset();
         }
         if (!d.kinematic) {
@@ -824,7 +849,7 @@ void Rigidbodies::write_back(const Scene& scene) {
     for (auto* rb : active_bodies()) {
         auto* ep = find_entry(*rb);
         if (!ep || !ep->id) continue;
-        // A kinematic body without a MovePosition/MoveRotation target (and not interpolated)
+        // A kinematic body without a MovePosition/MoveRotation target (and not displayed)
         // cannot be moved by PhysX::simulate; only its velocity can drop back to zero on the
         // step after a MovePosition/MoveRotation.
         if (rb->dynamics.kinematic && !rb->move_position && !rb->move_rotation && !ep->displayed) {
@@ -832,13 +857,13 @@ void Rigidbodies::write_back(const Scene& scene) {
                 if (ep->handle) ep->velocity = rb->velocity = scene.velocity_fast(ep->handle);
                 else if (auto v = scene.velocity(ep->id)) ep->velocity = rb->velocity = *v;
             }
-            note_history(rb, *ep);
+            if (ep->previous.has_value()) ep->previous.reset();
             continue;
         }
         // A dynamic body that entered the step sleeping and stayed sleeping did not move.
         if (!rb->dynamics.kinematic && !ep->displayed && rb->sleeping && ep->handle &&
             scene.sleeping_fast(ep->handle)) {
-            note_history(rb, *ep);
+            if (ep->previous.has_value()) ep->previous.reset();
             rb->move_position.reset();
             rb->move_rotation.reset();
             continue;
@@ -867,14 +892,16 @@ void Rigidbodies::write_back(const Scene& scene) {
         }
         auto* t = rb->transform();
         const uint64_t cur_tver = chain_transform_version(t);
-        if (!entry.displayed && same(entry.fixed, pose) && cur_tver == entry.transform_ver) {
+        const Pose pre_step = entry.fixed;
+        const bool pose_unchanged = same(pre_step, pose);
+        if (!entry.displayed && pose_unchanged && cur_tver == entry.transform_ver) {
             // Unchanged resting/kinematic body: avoid dirtying Transform/render caches.
             if (!now_sleeping || !rb->sleeping) {
                 if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
                 else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
             }
             rb->sleeping = now_sleeping;
-            note_history(rb, entry);
+            if (entry.previous.has_value()) entry.previous.reset();
             rb->move_position.reset();
             rb->move_rotation.reset();
             continue;
@@ -885,7 +912,12 @@ void Rigidbodies::write_back(const Scene& scene) {
         entry.fixed = pose;
         entry.transform_ver = chain_transform_version(t);
         entry.displayed = false;
-        note_history(rb, entry);
+        if (rb->interpolation == 1 && !pose_unchanged) {
+            entry.previous = pre_step;
+            note_history(rb, entry);
+        } else if (entry.previous.has_value()) {
+            entry.previous.reset();
+        }
         if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
         else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
         rb->sleeping = now_sleeping;

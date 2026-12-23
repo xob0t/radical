@@ -43,6 +43,9 @@ public:
     bool empty() const;
     bool generation_changed() const;
     void sync(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals);
+    // Incremental joint sync when only a known subset of Rigidbody actors changed BodyId or scale.
+    void sync_for_bodies(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals,
+                         const uint32_t* changed_creations, size_t changed_count);
 
 private:
     struct Entry {
@@ -57,6 +60,8 @@ private:
     uint64_t active_epoch_ = ~uint64_t(0);
     std::vector<CharacterJoint*> active_cache_;
     const std::vector<CharacterJoint*>& active_joints();
+    void sync_one(CharacterJoint* j, Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals,
+                  bool mark_seen);
     std::unordered_map<uint32_t, Entry> entries_;
 };
 

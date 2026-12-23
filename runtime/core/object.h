@@ -508,6 +508,8 @@ public:
 #ifdef RADICAL_PHYSICS3D
     // Direct slot index in the main-thread Physics3D dirty-transform list (~0u when clean).
     uint32_t physics3d_dirty_slot = ~uint32_t(0);
+    // Per-flush visit dedup (top 29 bits = flush stamp, bottom 3 bits = visit flags).
+    uint32_t physics3d_visit = 0;
 #endif
     // True while this Transform is a driven root Canvas RectTransform, one of its ancestors, or a
     // ScreenSpace-Camera Canvas's worldCamera Transform (or one of its ancestors). Fits in tail padding.

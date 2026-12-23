@@ -1068,8 +1068,9 @@ void record(const float* base, size_t n) {
         opts.async = true;
 #ifdef __vita__
         // On PS Vita, flushing frames.tsv to ux0: every 2 s triggers periodic 0.65-2.0 s SD write stalls
-        // that block audio and texture-pack reads. Batch ~30 s per chunk instead.
-        opts.chunk_rows = 1800;
+        // that block audio and texture-pack reads. Batch 600 rows (~20 s at 30 fps / 10 s at 60 fps)
+        // on the async writer thread and flush explicitly on Vita power/app suspend.
+        opts.chunk_rows = 600;
 #endif
         if (!g_record.open(g_frames_path, cols, opts))
             RERROR("stats", "per-frame record %s: %s; no frames are recorded", g_frames_path.c_str(), g_record.error().c_str());
@@ -1324,6 +1325,10 @@ void run_end() {
     }
 #endif
     end_record();
+}
+
+void flush() {
+    g_record.flush(/*wait=*/true);
 }
 
 void set_frames_file(const std::string& path) {

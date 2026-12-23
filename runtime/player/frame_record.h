@@ -6,6 +6,7 @@
 // (tests/core/frame_record_test.cpp) runs it on its own.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -51,6 +52,10 @@ public:
     // One row of columns().size() values; counts are written as integers, the rest with two
     // decimals.
     Add add(const float* values, size_t count);
+    // Flushes any buffered rows out to the file (or async writer queue). When wait is true in
+    // async mode, blocks until queued chunks have been written and fflush'd. Safe to call from
+    // another thread (e.g. a platform power-suspend callback) while add() runs on the game thread.
+    bool flush(bool wait = false);
     // Writes what is buffered and closes the file. False if any write failed.
     bool close();
 
@@ -70,10 +75,11 @@ private:
         size_t rows = 0;
     };
     bool write(const std::string& bytes);
-    bool flush_chunk();
+    bool flush_chunk_locked();
     void writer_loop();
     void stop_writer();
 
+    mutable platform::Mutex buf_mu_;  // lock order: buf_mu_ before mu_
     std::FILE* file_ = nullptr;
     Sink sink_;
     std::string path_, buffer_, error_;
@@ -83,9 +89,12 @@ private:
     bool async_active_ = false;
     platform::Mutex mu_;
     platform::CondVar cv_;
+    platform::CondVar cv_drained_;
     std::deque<Chunk> queue_;
     bool stop_ = false;
+    bool writer_busy_ = false;
     bool writer_failed_ = false;
+    std::atomic<bool> writer_failed_flag_{false};
     std::string writer_error_;
     size_t writer_written_ = 0, writer_dropped_ = 0;
     platform::NativeThread writer_;

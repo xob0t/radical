@@ -31,6 +31,8 @@ public:
     Forces forces;
     bool sleeping = false;
     bool sleep_changed = false;
+    // Per-flush pose-sync dedup (top 30 bits = flush stamp, bottom 2 bits = flags).
+    uint32_t sync_visit_ = 0;
     std::optional<Vector3> move_position;
     std::optional<Quaternion> move_rotation;
     // Cached pointer into Rigidbodies::actors_ (validated by sync_epoch_).
@@ -77,14 +79,23 @@ public:
     bool sync_step(Scene& scene);
     // Flushes pending non-kinematic MovePosition/MoveRotation targets before a scene query.
     void flush_dynamic_moves(Scene& scene);
+    struct KnownAffine {
+        Pose pose{};
+        Vector3 basis_x{1, 0, 0}, basis_y{0, 1, 0}, basis_z{0, 0, 1};
+        uint64_t tver = 0;
+    };
     // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
     // When known_uniform_anc_pose is provided, every strict ancestor has near-uniform scale with
     // cumulative product known_anc_scale, and known_tver is the max transform_version along the
     // ancestor chain including rb->transform().
+    // When known_affine is provided, top-down affine propagation already computed the world pose and
+    // rotation-frame linear basis (wx/wy/wz rotated by inv(pose.rotation)), avoiding bottom-up walks.
     // Returns false if the caller must collect this body's subtree colliders and call sync_one().
     bool sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk = false,
                    const Pose* known_uniform_anc_pose = nullptr, uint64_t known_tver = 0,
-                   const Vector3* known_anc_scale = nullptr);
+                   const Vector3* known_anc_scale = nullptr,
+                   const KnownAffine* known_affine = nullptr,
+                   bool defer_unqueryable = true);
     // Bitmask of Unity layers (0..31) currently queryable on this Rigidbody's synced actor.
     uint32_t query_layer_mask(const Rigidbody& rb) const;
     bool is_pose_dirty(const Rigidbody& rb) const;

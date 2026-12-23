@@ -468,11 +468,95 @@ void exercise_idle_simulation_skip() {
     shutdown();
 }
 
+void exercise_incremental_static_triggers() {
+    shutdown();
+    // Large stationary sphere trigger, rotated box trigger, and small moving static trigger.
+    auto* arena_go = player::create_game_object("ArenaSphereTrigger");
+    auto* arena_trig = add<SphereCollider>(arena_go);
+    arena_trig->shape.radius = 10.f;
+    arena_trig->is_trigger = true;
+    auto* arena_script = listen(arena_go);
+
+    auto* small_go = player::create_game_object("MovingStaticTrigger");
+    small_go->transform()->set_position({4.f, 0.f, 0.f});
+    auto* small_trig = add<BoxCollider>(small_go);
+    small_trig->size = {1.f, 1.f, 1.f};
+    small_trig->is_trigger = true;
+    auto* small_script = listen(small_go);
+
+    auto* rot_go = player::create_game_object("RotatedBoxTrigger");
+    rot_go->transform()->set_position({-4.f, 0.f, 0.f});
+    rot_go->transform()->set_rotation(Quaternion{0.f, 0.3826834f, 0.f, 0.9238795f});  // 45 deg Y
+    auto* rot_trig = add<BoxCollider>(rot_go);
+    rot_trig->size = {1.f, 1.f, 1.f};
+    rot_trig->is_trigger = true;
+    auto* rot_script = listen(rot_go);
+
+    // Stationary kinematic actor inside arena sphere, outside small & rotated triggers.
+    auto* stat_go = player::create_game_object("StationaryBody");
+    stat_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* stat_rb = add<Rigidbody>(stat_go);
+    stat_rb->dynamics.kinematic = true;
+    auto* stat_col = add<BoxCollider>(stat_go);
+    auto* stat_script = listen(stat_go);
+
+    // Moving kinematic actor inside arena sphere.
+    auto* mov_go = player::create_game_object("MovingBody");
+    mov_go->transform()->set_position({2.f, 0.f, 0.f});
+    auto* mov_rb = add<Rigidbody>(mov_go);
+    mov_rb->dynamics.kinematic = true;
+    auto* mov_col = add<BoxCollider>(mov_go);
+    auto* mov_script = listen(mov_go);
+
+    // Step 1: both actors enter arena sphere trigger (sphere fast-accept path).
+    expect(step() >= 4 && received(arena_script, "OnTriggerEnter", stat_col) &&
+               received(arena_script, "OnTriggerEnter", mov_col) &&
+               !received(small_script, "OnTriggerEnter", stat_col) &&
+               !received(rot_script, "OnTriggerEnter", mov_col),
+           "incremental static triggers: initial sphere trigger fast-accept");
+
+    // Step 2: move ONLY the small static trigger onto the stationary actor.
+    small_go->transform()->set_position({0.25f, 0.f, 0.f});
+    expect(step() >= 4 && received(small_script, "OnTriggerEnter", stat_col) &&
+               received(stat_script, "OnTriggerEnter", small_trig) &&
+               received(arena_script, "OnTriggerStay", stat_col) &&
+               received(arena_script, "OnTriggerStay", mov_col),
+           "incremental static triggers: moving static trigger enters stationary actor while keeping arena Stay");
+
+    // Step 3: move small static trigger away -> Exit on stationary actor; move mov_go into rotated box trigger.
+    small_go->transform()->set_position({6.f, 0.f, 0.f});
+    mov_go->transform()->set_position({-4.f, 0.f, 0.f});
+    expect(step() >= 4 && received(small_script, "OnTriggerExit", stat_col) &&
+               received(rot_script, "OnTriggerEnter", mov_col) &&
+               received(mov_script, "OnTriggerEnter", rot_trig) &&
+               received(arena_script, "OnTriggerStay", mov_col),
+           "incremental static triggers: moving static trigger exits and dynamic actor enters rotated trigger");
+
+    // Step 4: move mov_go outside arena sphere -> exits both arena sphere and rotated box.
+    mov_go->transform()->set_position({25.f, 0.f, 0.f});
+    expect(step() >= 4 && received(arena_script, "OnTriggerExit", mov_col) &&
+               received(rot_script, "OnTriggerExit", mov_col) &&
+               received(arena_script, "OnTriggerStay", stat_col),
+           "incremental static triggers: dynamic actor exits both sphere and rotated box triggers");
+
+    // Step 5: disable arena sphere trigger -> silently drops remaining pair without Exit.
+    player::set_behaviour_enabled(arena_trig, false);
+    expect(step() == 0, "incremental static triggers: disabling static trigger drops cached pair silently");
+
+    retire_object(mov_go);
+    retire_object(stat_go);
+    retire_object(rot_go);
+    retire_object(small_go);
+    retire_object(arena_go);
+    shutdown();
+}
+
 }  // namespace
 
 int main() {
     install_methods();
     exercise_idle_simulation_skip();
+    exercise_incremental_static_triggers();
     exercise();
     shutdown();
     return summary("physics3d_triggers");

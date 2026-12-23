@@ -105,6 +105,8 @@ void frame_end(int frame, double work_seconds);
 // profile::Excluded scope: left out of the frame's work and of every other per-frame figure.
 // The whole-run summary, and frames.tsv.
 void run_end();
+// Flushes buffered frames.tsv rows to disk immediately (thread-safe; e.g. on platform suspend).
+void flush();
 // Where frames.tsv goes ("" for nowhere, the default).
 void set_frames_file(const std::string& path);
 // Columns the host adds to every row of frames.tsv: their names, and a function that appends this

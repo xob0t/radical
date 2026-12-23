@@ -131,12 +131,19 @@ struct ActiveList {
 static constexpr uint64_t kNoQueryLayerBit = uint64_t(1) << 32;
 static constexpr uint64_t kAllSyncLayers = ~uint64_t(0);
 
+struct AffineWalkState {
+    Pose pose{};
+    Vector3 wx{1.f, 0.f, 0.f}, wy{0.f, 1.f, 0.f}, wz{0.f, 0.f, 1.f};
+    uint64_t tver = 0;
+};
+
 struct WalkItem {
     Transform* node;
     Rigidbody* ancestor_rb;
     bool dirty_below_rb;
     bool shear_risk;
     bool parent_uniform_scale = false;
+    int32_t parent_affine_idx = -1;
     Vector3 parent_scale{1.f, 1.f, 1.f};
     Pose parent_pose{};
     uint64_t parent_tver = 0;
@@ -146,12 +153,14 @@ struct DirtyCandidate {
     Transform* t;
     bool shear_risk;
     bool below_rb;
+    bool covered;
 };
 
 struct DirtyBodyItem {
     Rigidbody* rb;
     bool shear_risk;
     bool has_pose = false;
+    int32_t affine_idx = -1;
     Pose pose{};
     uint64_t tver = 0;
     Vector3 anc_scale{1.f, 1.f, 1.f};
@@ -382,6 +391,66 @@ struct SubtreeLayerTable {
     }
 };
 
+// Generation-stamped flat open-addressed map from uint32_t creation -> uint32_t vector index.
+// O(1) duplicate checks for deferred pending lists without heap churn.
+struct PendingIndexTable {
+    struct Entry {
+        uint32_t key = 0;
+        uint32_t gen = 0;
+        uint32_t val = 0;
+    };
+    std::vector<Entry> table;
+    uint32_t gen = 1;
+    size_t count = 0;
+
+    void clear() {
+        count = 0;
+        if (++gen == 0) {
+            for (Entry& e : table) e.gen = 0;
+            gen = 1;
+        }
+    }
+    void grow() {
+        const size_t new_cap = table.empty() ? 64 : table.size() * 2;
+        std::vector<Entry> next(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const Entry& e : table) {
+            if (e.gen != gen) continue;
+            size_t i = (e.key * 2654435761u) & mask;
+            while (next[i].gen == gen) i = (i + 1) & mask;
+            next[i] = e;
+        }
+        table.swap(next);
+    }
+    bool find(uint32_t key, uint32_t& out) const {
+        if (count == 0) return false;
+        const size_t mask = table.size() - 1;
+        size_t i = (key * 2654435761u) & mask;
+        while (table[i].gen == gen) {
+            if (table[i].key == key) {
+                out = table[i].val;
+                return true;
+            }
+            i = (i + 1) & mask;
+        }
+        return false;
+    }
+    void emplace(uint32_t key, uint32_t val) {
+        if (count * 2 >= table.size()) grow();
+        const size_t mask = table.size() - 1;
+        size_t i = (key * 2654435761u) & mask;
+        while (table[i].gen == gen) {
+            if (table[i].key == key) {
+                table[i].val = val;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+        table[i] = {key, gen, val};
+        ++count;
+    }
+};
+
 // Key components by creation serial. A retired component can be freed between
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
@@ -432,6 +501,11 @@ struct World {
     std::vector<Transform*> dirty_buf, subtree_stack;
     std::vector<DirtyCandidate> dirty_candidates;
     std::vector<WalkItem> walk_stack;
+    std::vector<AffineWalkState> walk_affine;
+    std::vector<Rigidbodies::KnownAffine> dirty_body_affines;
+    uint32_t walk_visit_gen = 0;
+    std::vector<uint32_t> changed_body_creations;
+    bool drain_had_overlap_risk = false;
     struct AncMemoSlot {
         const Transform* key = nullptr;
         uint32_t stamp = 0;
@@ -452,11 +526,13 @@ struct World {
     std::vector<CharacterController*> dirty_controllers;
     // Layer-filtered deferred dirty state: queries only flush transforms/components matching their layer mask.
     std::vector<DeferredRoot> pending_roots;
+    PendingIndexTable pending_roots_idx;
     std::vector<DeferredComp<MeshCollider>> pending_meshes;
     std::vector<DeferredComp<BoxCollider>> pending_boxes;
     std::vector<DeferredComp<SphereCollider>> pending_spheres;
     std::vector<DeferredComp<CapsuleCollider>> pending_capsules;
     std::vector<DeferredBody> pending_bodies;
+    PendingIndexTable pending_bodies_idx;
     std::vector<DeferredComp<Rigidbody>> pending_body_shapes;
     std::vector<DeferredComp<CharacterController>> pending_controllers;
     uint64_t pending_dirty_layers = 0;
@@ -496,6 +572,8 @@ ClassCache<CharacterController> controllers(ClassID::CharacterController);
 ClassCache<ConstantForce> constant_forces(ClassID::ConstantForce);
 
 std::atomic<uint64_t> g_activity_epoch{1};
+std::atomic<uint64_t> g_rigidbody_activity_epoch{1};
+std::atomic<uint64_t> g_joint_activity_epoch{1};
 std::atomic<uint64_t> g_structure_epoch{1};
 std::atomic<uint64_t> g_global_structure_epoch{1};
 std::atomic<uint64_t> g_mesh_act_epoch{1};
@@ -639,6 +717,7 @@ void on_game_object_activity(GameObject* go) {
     g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
     g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
     const bool has_rb = go->has_activity_observer(GameObject::kObserverRigidbody);
+    if (has_rb) g_rigidbody_activity_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!go->active_in_hierarchy() && has_rb) {
         for (auto* c : go->components)
             if (auto* rb = fast_object_cast<Rigidbody>(c)) rb->forces = {};
@@ -653,6 +732,8 @@ void on_game_object_activity(GameObject* go) {
         if (!has_rb) enqueue_struct_dirty_one(c);
         if (c->class_id == ClassID::CharacterController) {
             g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+        } else if (c->class_id == ClassID::CharacterJoint) {
+            g_joint_activity_epoch.fetch_add(1, std::memory_order_relaxed);
         }
     }
 }
@@ -669,6 +750,7 @@ void on_component_attach(Component* c) {
     if (!c) return;
     if (c->class_id == ClassID::CharacterJoint) {
         g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_joint_activity_epoch.fetch_add(1, std::memory_order_relaxed);
         g_contact_listen_epoch.fetch_add(1, std::memory_order_relaxed);
         world.dirty_joints = true;
         return;
@@ -678,9 +760,12 @@ void on_component_attach(Component* c) {
         g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
         bump_collider_class_epoch(c->class_id);
         enqueue_struct_dirty_one(c);
-        if (c->class_id == ClassID::Rigidbody && c->game_object) {
-            bump_subtree_collider_epochs(c->game_object->transform());
-            enqueue_struct_subtree(c->game_object->transform());
+        if (c->class_id == ClassID::Rigidbody) {
+            g_rigidbody_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+            if (c->game_object) {
+                bump_subtree_collider_epochs(c->game_object->transform());
+                enqueue_struct_subtree(c->game_object->transform());
+            }
         }
         if (c->class_id == ClassID::CharacterController)
             g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -1596,7 +1681,10 @@ void note_disabled(const Component* c) {
     }
     if (c->class_id == ClassID::CharacterController)
         g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (c->class_id == ClassID::CharacterJoint)
+        g_joint_activity_epoch.fetch_add(1, std::memory_order_relaxed);
     if (c->class_id == ClassID::Rigidbody) {
+        g_rigidbody_activity_epoch.fetch_add(1, std::memory_order_relaxed);
         const_cast<Rigidbody*>(static_cast<const Rigidbody*>(c))->forces = {};
         if (c->game_object) {
             bump_subtree_collider_epochs(c->game_object->transform());
@@ -1673,6 +1761,14 @@ uint64_t activity_epoch() {
     return g_activity_epoch.load(std::memory_order_relaxed);
 }
 
+uint64_t rigidbody_activity_epoch() {
+    return g_rigidbody_activity_epoch.load(std::memory_order_relaxed);
+}
+
+uint64_t joint_activity_epoch() {
+    return g_joint_activity_epoch.load(std::memory_order_relaxed);
+}
+
 SyncStats sync_stats_for_test() { return g_sync_stats; }
 void reset_sync_stats_for_test() { g_sync_stats = {}; }
 
@@ -1708,11 +1804,13 @@ static void prune_unused_hulls() {
 
 static void clear_pending_dirty() {
     world.pending_roots.clear();
+    world.pending_roots_idx.clear();
     world.pending_meshes.clear();
     world.pending_boxes.clear();
     world.pending_spheres.clear();
     world.pending_capsules.clear();
     world.pending_bodies.clear();
+    world.pending_bodies_idx.clear();
     world.pending_body_shapes.clear();
     world.pending_controllers.clear();
     world.pending_dirty_layers = 0;
@@ -2042,11 +2140,16 @@ static BodyStructuralChange sync_body_subtree_and_actor(Rigidbody* rb, BodyId pr
     return {changed, changed && had_joint, convex_rebuilt};
 }
 
-static void finish_body_structural_sync(bool structural, bool replaced_jointed) {
+static void finish_body_structural_sync(bool structural, bool replaced_jointed,
+                                        const uint32_t* changed_creations = nullptr, size_t changed_count = 0) {
     if (!structural) return;
     world.subtree_layers.clear();
     if (replaced_jointed) {
-        world.joints.sync(*world.scene, world.bodies, world.removals);
+        if (changed_creations && changed_count > 0) {
+            world.joints.sync_for_bodies(*world.scene, world.bodies, world.removals, changed_creations, changed_count);
+        } else {
+            world.joints.sync(*world.scene, world.bodies, world.removals);
+        }
         world.removals.flush(*world.scene);
     } else if (!world.joints.empty()) {
         world.dirty_joints = true;
@@ -2056,7 +2159,8 @@ static void finish_body_structural_sync(bool structural, bool replaced_jointed) 
 static void sync_single_body_structural(Rigidbody* rb) {
     const BodyId prev_id = !world.joints.empty() ? world.bodies.id(rb) : no_body;
     const auto res = sync_body_subtree_and_actor(rb, prev_id);
-    finish_body_structural_sync(res.structural, res.replaced_jointed);
+    const uint32_t c = rb->creation;
+    finish_body_structural_sync(res.structural, res.replaced_jointed, &c, 1);
 }
 
 static bool is_uniform_scale_vec(Vector3 s) {
@@ -2082,17 +2186,18 @@ static T* resolve_deferred_obj(T* ptr, int32_t id, uint32_t creation, uint64_t s
 static void add_pending_root(Transform* t, uint64_t cur_flush, uint64_t layers, bool shear_risk, bool below_rb) {
     if (!layers) return;
     world.pending_dirty_layers |= layers;
-    for (auto& existing : world.pending_roots) {
-        if (existing.creation == t->creation) {
-            existing.ptr = t;
-            existing.instance_id = t->instance_id;
-            existing.flush_epoch = cur_flush;
-            existing.layers |= layers;
-            existing.shear_risk |= shear_risk;
-            existing.below_rb |= below_rb;
-            return;
-        }
+    uint32_t idx = 0;
+    if (world.pending_roots_idx.find(t->creation, idx) && idx < world.pending_roots.size()) {
+        auto& existing = world.pending_roots[idx];
+        existing.ptr = t;
+        existing.instance_id = t->instance_id;
+        existing.flush_epoch = cur_flush;
+        existing.layers |= layers;
+        existing.shear_risk |= shear_risk;
+        existing.below_rb |= below_rb;
+        return;
     }
+    world.pending_roots_idx.emplace(t->creation, uint32_t(world.pending_roots.size()));
     world.pending_roots.push_back({t, t->instance_id, t->creation, cur_flush, layers, shear_risk, below_rb});
 }
 
@@ -2100,25 +2205,26 @@ static void add_pending_body(Rigidbody* rb, uint64_t cur_flush, uint64_t layers,
                              bool has_pose, Pose pose, uint64_t tver, Vector3 anc_scale) {
     if (!layers) return;
     const uint64_t tf_ep = world.transform_epoch;
-    for (auto& existing : world.pending_bodies) {
-        if (existing.creation == rb->creation) {
-            existing.ptr = rb;
-            existing.instance_id = rb->instance_id;
-            existing.flush_epoch = cur_flush;
-            existing.layers |= layers;
-            existing.shear_risk |= shear_risk;
-            if (existing.shear_risk) {
-                existing.has_pose = false;
-            } else if (has_pose) {
-                existing.has_pose = true;
-                existing.pose = pose;
-                existing.tver = tver;
-                existing.anc_scale = anc_scale;
-                existing.saved_tf_epoch = tf_ep;
-            }
-            return;
+    uint32_t idx = 0;
+    if (world.pending_bodies_idx.find(rb->creation, idx) && idx < world.pending_bodies.size()) {
+        auto& existing = world.pending_bodies[idx];
+        existing.ptr = rb;
+        existing.instance_id = rb->instance_id;
+        existing.flush_epoch = cur_flush;
+        existing.layers |= layers;
+        existing.shear_risk |= shear_risk;
+        if (existing.shear_risk) {
+            existing.has_pose = false;
+        } else if (has_pose) {
+            existing.has_pose = true;
+            existing.pose = pose;
+            existing.tver = tver;
+            existing.anc_scale = anc_scale;
+            existing.saved_tf_epoch = tf_ep;
         }
+        return;
     }
+    world.pending_bodies_idx.emplace(rb->creation, uint32_t(world.pending_bodies.size()));
     world.pending_bodies.push_back(
         {rb, rb->instance_id, rb->creation, cur_flush, layers, shear_risk, has_pose && !shear_risk, pose, tver,
          anc_scale, tf_ep});
@@ -2263,16 +2369,19 @@ static uint64_t cached_subtree_layers(Transform* root) {
     return mask;
 }
 
-// Drains newly modified physics3d-watched Transforms into world.pending_roots, tagging each
-// with its cached subtree layer mask and clearing physics3d_dirty flags immediately.
+// Drains newly modified physics3d-watched Transforms. When direct_all is true (kAllSyncLayers),
+// candidates remain in world.dirty_candidates for immediate consumption by flush_pending_dirty()
+// without computing cached_subtree_layers or staging through world.pending_roots.
 // Returns true if an overflow forced a full sync_world(false).
-static bool drain_dirty_transforms() {
+static bool drain_dirty_transforms(bool direct_all = false) {
     const uint64_t gen = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     if (take_physics3d_dirty_transforms(world.dirty_buf)) {
         clear_physics3d_dirty_flags(world.dirty_buf);
         sync_world(false);
         return true;
     }
+    world.dirty_candidates.clear();
+    world.drain_had_overlap_risk = false;
     if (world.dirty_buf.empty()) {
         world.transform_epoch = gen;
         return false;
@@ -2281,7 +2390,6 @@ static bool drain_dirty_transforms() {
     // Deduplicate dirty Transforms while physics3d_dirty() flags are still set.
     // Memoize ancestor summary bits (covered / rb-at-or-before-dirty / non-uniform-at-or-before-dirty)
     // when multiple transforms are dirty so sibling bones in a skeleton never re-walk shared ancestors.
-    world.dirty_candidates.clear();
     const bool use_memo = world.dirty_buf.size() > 4;
     size_t memo_mask = 0;
     uint32_t memo_stamp = 0;
@@ -2374,13 +2482,21 @@ static bool drain_dirty_transforms() {
         const bool covered = (anc_info & kAncCovered) != 0;
         const bool need_below_rb = !t_has_rb && ((anc_info & kAncRb) != 0);
         const bool need_shear_risk = (anc_info & kAncNonUniform) != 0;
-        if (covered && !need_shear_risk && !need_below_rb) continue;
-        world.dirty_candidates.push_back({t, need_shear_risk, need_below_rb});
+        // When a dirty ancestor covers this Transform and it does not need dirty_below_rb
+        // propagation for an ancestor Rigidbody, walking that dirty ancestor already visits
+        // this Transform with up-to-date shear_risk from any non-uniform ancestor above or
+        // along the path.
+        if (covered && !need_below_rb) continue;
+        if (covered) world.drain_had_overlap_risk = true;
+        world.dirty_candidates.push_back({t, need_shear_risk, need_below_rb, covered});
     }
     clear_physics3d_dirty_flags(world.dirty_buf);
-    for (const auto& cand : world.dirty_candidates) {
-        const uint64_t layers = cached_subtree_layers(cand.t);
-        add_pending_root(cand.t, cur_flush, layers, cand.shear_risk, cand.below_rb);
+    if (!direct_all) {
+        for (const auto& cand : world.dirty_candidates) {
+            const uint64_t layers = cached_subtree_layers(cand.t);
+            add_pending_root(cand.t, cur_flush, layers, cand.shear_risk, cand.below_rb);
+        }
+        world.dirty_candidates.clear();
     }
     world.transform_epoch = gen;
     return false;
@@ -2403,15 +2519,36 @@ static void drain_matching_pending(std::vector<DeferredComp<T>>& list, uint64_t 
     list.resize(keep);
 }
 
+static uint64_t chain_tver_fast(const Transform* t) {
+    uint64_t v = t->transform_version;
+    for (const Transform* p = t->parent; p; p = p->parent)
+        if (p->transform_version > v) v = p->transform_version;
+    return v;
+}
+
+static void quat_scaled_basis(const Quaternion& q, const Vector3& s, Vector3& bx, Vector3& by, Vector3& bz) {
+    const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    bx = {(1.f - 2.f * (yy + zz)) * s.x, (2.f * (xy + wz)) * s.x, (2.f * (xz - wy)) * s.x};
+    by = {(2.f * (xy - wz)) * s.y, (1.f - 2.f * (xx + zz)) * s.y, (2.f * (yz + wx)) * s.y};
+    bz = {(2.f * (xz + wy)) * s.z, (2.f * (yz - wx)) * s.z, (1.f - 2.f * (xx + yy)) * s.z};
+}
+
 // Resolves a Transform's nearest ancestor Rigidbody together with its world pose, max version,
 // and whether every Transform along the ancestor chain has near-uniform scale (matching sync_pose).
+// For non-uniform ancestor chains, also computes the full world linear basis (out_wx/wy/wz) once.
 static Rigidbody* ancestor_rb_and_uniform_pose(Transform* parent, bool& out_uniform_scale, Vector3& out_scale,
-                                               Pose& out_pose, uint64_t& out_tver) {
+                                               Pose& out_pose, uint64_t& out_tver,
+                                               Vector3& out_wx, Vector3& out_wy, Vector3& out_wz) {
     Rigidbody* rb = nullptr;
     out_uniform_scale = true;
     out_scale = {1.f, 1.f, 1.f};
     out_pose = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 1.f}};
     out_tver = 0;
+    out_wx = {1.f, 0.f, 0.f};
+    out_wy = {0.f, 1.f, 0.f};
+    out_wz = {0.f, 0.f, 1.f};
     if (!parent) return nullptr;
     Vector3 pos = (parent->class_id == ClassID::Transform) ? parent->local_position : parent->effective_local_position();
     Quaternion rot = parent->local_rotation;
@@ -2457,11 +2594,15 @@ static Rigidbody* ancestor_rb_and_uniform_pose(Transform* parent, bool& out_unif
             pos.z += lp.z;
         }
     }
-    if (out_uniform_scale) out_pose = {pos, rot};
+    if (out_uniform_scale) {
+        out_pose = {pos, rot};
+    } else {
+        parent->world_pose_and_basis(out_pose.position, out_pose.rotation, out_wx, out_wy, out_wz);
+    }
     return rb;
 }
 
-static void flush_pending_dirty(uint64_t query_layers) {
+static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates = false) {
     ++g_sync_stats.dirty_syncs;
     const uint64_t cur_flush = graveyard_flush_epoch();
 
@@ -2470,34 +2611,77 @@ static void flush_pending_dirty(uint64_t query_layers) {
     world.dirty_static_spheres.clear();
     world.dirty_static_capsules.clear();
     world.dirty_bodies.clear();
+    world.dirty_body_affines.clear();
     world.dirty_body_shapes.clear();
     world.dirty_controllers.clear();
     world.walk_stack.clear();
+    world.walk_affine.clear();
+    // Bump inline visit generation (top 29 bits on Transform::physics3d_visit, top 30 bits on Rigidbody::sync_visit_).
+    // 29-bit stamp gives 536M flushes before wrap; reset all live objects on wrap.
+    if (++world.walk_visit_gen >= (1u << 29)) {
+        world.walk_visit_gen = 1;
+        for (Transform* o : objects_of_class<Transform>(ClassID::Transform))
+            if (o) o->physics3d_visit = 0;
+        for (Transform* o : objects_of_class<Transform>(ClassID::RectTransform))
+            if (o) o->physics3d_visit = 0;
+        for (Rigidbody* o : objects_of_class<Rigidbody>(ClassID::Rigidbody))
+            if (o) o->sync_visit_ = 0;
+    }
+    const uint32_t node_stamp = world.walk_visit_gen << 3;
+    const uint32_t body_stamp = world.walk_visit_gen << 2;
+
+    constexpr uint32_t kVisitSeen = 1u;
+    constexpr uint32_t kVisitBelowRb = 2u;
+    constexpr uint32_t kVisitShear = 4u;
+    constexpr uint32_t kBodySynced = 1u;
+    constexpr uint32_t kBodySyncedShear = 2u;
+    auto node_mark_visited = [node_stamp](Transform* t, uint32_t flags) -> bool {
+        const uint32_t cur = t->physics3d_visit;
+        if ((cur & ~7u) == node_stamp) {
+            if ((cur & flags) == flags) return true;
+            t->physics3d_visit = cur | flags;
+            return false;
+        }
+        t->physics3d_visit = node_stamp | flags;
+        return false;
+    };
+    auto node_has_visited = [node_stamp](const Transform* t, uint32_t flags) -> bool {
+        const uint32_t cur = t->physics3d_visit;
+        return (cur & ~7u) == node_stamp && (cur & flags) == flags;
+    };
+    auto body_mark_synced = [body_stamp](Rigidbody* rb, uint32_t flags) -> bool {
+        const uint32_t cur = rb->sync_visit_;
+        if ((cur & ~3u) == body_stamp) {
+            if ((cur & flags) == flags) return true;
+            rb->sync_visit_ = cur | flags;
+            return false;
+        }
+        rb->sync_visit_ = body_stamp | flags;
+        return false;
+    };
+    auto body_has_synced = [body_stamp](const Rigidbody* rb, uint32_t flags) -> bool {
+        const uint32_t cur = rb->sync_visit_;
+        return (cur & ~3u) == body_stamp && (cur & flags) == flags;
+    };
 
     struct AncCache {
         Transform* parent = nullptr;
         Rigidbody* anc_rb = nullptr;
         bool uniform = false;
+        int32_t affine_idx = -1;
         Vector3 scale{1.f, 1.f, 1.f};
         Pose pose{};
         uint64_t tver = 0;
     };
-    AncCache anc_cache[4];
+    AncCache anc_cache[16];
     int anc_cache_count = 0;
 
-    size_t keep_roots = 0;
-    for (size_t i = 0; i < world.pending_roots.size(); ++i) {
-        const auto& r = world.pending_roots[i];
-        if ((r.layers & query_layers) == 0) {
-            if (keep_roots != i) world.pending_roots[keep_roots] = r;
-            ++keep_roots;
-            continue;
-        }
-        Transform* root = resolve_deferred_obj(r.ptr, r.instance_id, r.creation, r.flush_epoch, cur_flush);
-        if (!root || !root->physics3d_watched) continue;
+    auto push_walk_root = [&](Transform* root, bool shear_risk, bool below_rb) {
+        if (!root || !root->physics3d_watched) return;
         Transform* rp = root->parent;
         Rigidbody* anc = nullptr;
         bool parent_uniform = true;
+        int32_t parent_affine_idx = -1;
         Vector3 parent_scale{1.f, 1.f, 1.f};
         Pose parent_pose{{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 1.f}};
         uint64_t parent_tver = 0;
@@ -2512,22 +2696,42 @@ static void flush_pending_dirty(uint64_t query_layers) {
             if (hit >= 0) {
                 anc = anc_cache[hit].anc_rb;
                 parent_uniform = anc_cache[hit].uniform;
+                parent_affine_idx = anc_cache[hit].affine_idx;
                 parent_scale = anc_cache[hit].scale;
                 parent_pose = anc_cache[hit].pose;
                 parent_tver = anc_cache[hit].tver;
             } else {
-                anc = ancestor_rb_and_uniform_pose(rp, parent_uniform, parent_scale, parent_pose, parent_tver);
-                if (anc_cache_count < 4) {
-                    anc_cache[anc_cache_count++] = {rp, anc, parent_uniform, parent_scale, parent_pose, parent_tver};
+                Vector3 wx, wy, wz;
+                anc = ancestor_rb_and_uniform_pose(rp, parent_uniform, parent_scale, parent_pose, parent_tver,
+                                                     wx, wy, wz);
+                if (!parent_uniform) {
+                    parent_affine_idx = int32_t(world.walk_affine.size());
+                    world.walk_affine.push_back({parent_pose, wx, wy, wz, parent_tver});
+                }
+                if (anc_cache_count < 16) {
+                    anc_cache[anc_cache_count++] = {rp, anc, parent_uniform, parent_affine_idx, parent_scale,
+                                                    parent_pose, parent_tver};
                 }
             }
         }
+        const bool use_uniform = parent_uniform && !shear_risk;
+        if (!use_uniform && parent_affine_idx < 0 && rp) {
+            Vector3 wx, wy, wz;
+            quat_scaled_basis(parent_pose.rotation, parent_scale, wx, wy, wz);
+            parent_affine_idx = int32_t(world.walk_affine.size());
+            world.walk_affine.push_back({parent_pose, wx, wy, wz, parent_tver});
+        }
         world.walk_stack.push_back(
-            {root, anc, r.below_rb || anc != nullptr, r.shear_risk, parent_uniform && !r.shear_risk, parent_scale,
+            {root, anc, below_rb || anc != nullptr, shear_risk, use_uniform, parent_affine_idx, parent_scale,
              parent_pose, parent_tver});
-    }
-    world.pending_roots.resize(keep_roots);
+    };
 
+    const auto& live_ctrls = controllers.view();
+    const size_t ctrl_count = live_ctrls.size();
+    const GameObject* single_ctrl_go = (ctrl_count == 1 && live_ctrls[0]) ? live_ctrls[0]->game_object : nullptr;
+    const bool filter_layers = (query_layers != kAllSyncLayers);
+
+    // Drain pending component lists before walking (so any pre-existing pending_body_shapes are included).
     drain_matching_pending(world.pending_meshes, query_layers, cur_flush,
                            [](MeshCollider* mc, bool) { world.dirty_meshes.push_back(mc); });
     drain_matching_pending(world.pending_boxes, query_layers, cur_flush,
@@ -2536,6 +2740,319 @@ static void flush_pending_dirty(uint64_t query_layers) {
                            [](SphereCollider* sc, bool) { world.dirty_static_spheres.push_back({sc}); });
     drain_matching_pending(world.pending_capsules, query_layers, cur_flush,
                            [](CapsuleCollider* cc, bool) { world.dirty_static_capsules.push_back({cc}); });
+    drain_matching_pending(world.pending_body_shapes, query_layers, cur_flush,
+                           [](Rigidbody* rb, bool) { world.dirty_body_shapes.push_back(rb); });
+    drain_matching_pending(world.pending_controllers, query_layers, cur_flush,
+                           [](CharacterController* ctrl, bool) { world.dirty_controllers.push_back(ctrl); });
+
+    auto drain_walk_stack = [&]() {
+        while (!world.walk_stack.empty()) {
+            const WalkItem item = world.walk_stack.back();
+            world.walk_stack.pop_back();
+            Transform* node = item.node;
+            if (!node || node->destroyed || node->destroying || !node->physics3d_watched) continue;
+            const uint32_t visit_flags =
+                kVisitSeen | (item.dirty_below_rb ? kVisitBelowRb : 0u) | (item.shear_risk ? kVisitShear : 0u);
+            if (node_mark_visited(node, visit_flags)) continue;
+            ++g_sync_stats.dirty_visits;
+            GameObject* go = node->game_object;
+            if (!go || go->destroying || !player::active_in_hierarchy_for_scripts(go)) continue;
+            // Propagate world pose top-down along both uniform-scale chains and non-uniform-scale
+            // (sheared) chains so animated skeleton bones never fall back to bottom-up ancestor walks.
+            Pose node_pose{};
+            uint64_t node_tver = 0;
+            bool child_uniform_scale = false;
+            int32_t child_affine_idx = -1;
+            Vector3 child_scale{1.f, 1.f, 1.f};
+            bool has_node_affine = false;
+            Vector3 node_wx{1.f, 0.f, 0.f}, node_wy{0.f, 1.f, 0.f}, node_wz{0.f, 0.f, 1.f};
+            const Vector3 lp =
+                (node->class_id == ClassID::Transform) ? node->local_position : node->effective_local_position();
+            const Quaternion& lq = node->local_rotation;
+            const Vector3& ls = node->local_scale;
+            if (item.parent_uniform_scale) {
+                const Quaternion& pq = item.parent_pose.rotation;
+                const bool ident_parent = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
+                const Vector3& ps = item.parent_scale;
+                const bool unit_ps = (ps.x == 1.f && ps.y == 1.f && ps.z == 1.f);
+                const Vector3 slp = unit_ps ? lp : Vector3{lp.x * ps.x, lp.y * ps.y, lp.z * ps.z};
+                Vector3 wpos = ident_parent ? slp : rotate(pq, slp);
+                wpos.x += item.parent_pose.position.x;
+                wpos.y += item.parent_pose.position.y;
+                wpos.z += item.parent_pose.position.z;
+                Quaternion wrot;
+                if (ident_parent) {
+                    wrot = lq;
+                } else if (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f) {
+                    wrot = pq;
+                } else {
+                    wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
+                            pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
+                            pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
+                            pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
+                }
+                node_pose = {wpos, wrot};
+                node_tver = node->transform_version > item.parent_tver ? node->transform_version : item.parent_tver;
+                child_uniform_scale = (ls.x == ls.y && ls.y == ls.z) || is_uniform_scale_vec(ls);
+                child_scale = {ps.x * ls.x, ps.y * ls.y, ps.z * ls.z};
+                if (!child_uniform_scale && !node->children.empty()) {
+                    quat_scaled_basis(wrot, child_scale, node_wx, node_wy, node_wz);
+                    child_affine_idx = int32_t(world.walk_affine.size());
+                    world.walk_affine.push_back({node_pose, node_wx, node_wy, node_wz, node_tver});
+                }
+            } else if (item.parent_affine_idx >= 0) {
+                const AffineWalkState pa = world.walk_affine[item.parent_affine_idx];
+                const Vector3 wpos{
+                    pa.pose.position.x + pa.wx.x * lp.x + pa.wy.x * lp.y + pa.wz.x * lp.z,
+                    pa.pose.position.y + pa.wx.y * lp.x + pa.wy.y * lp.y + pa.wz.y * lp.z,
+                    pa.pose.position.z + pa.wx.z * lp.x + pa.wy.z * lp.y + pa.wz.z * lp.z,
+                };
+                const Quaternion& pq = pa.pose.rotation;
+                Quaternion wrot;
+                if (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f) {
+                    wrot = pq;
+                } else {
+                    wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
+                            pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
+                            pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
+                            pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
+                }
+                node_pose = {wpos, wrot};
+                node_tver = node->transform_version > pa.tver ? node->transform_version : pa.tver;
+                Vector3 lx, ly, lz;
+                quat_scaled_basis(lq, ls, lx, ly, lz);
+                node_wx = {pa.wx.x * lx.x + pa.wy.x * lx.y + pa.wz.x * lx.z,
+                           pa.wx.y * lx.x + pa.wy.y * lx.y + pa.wz.y * lx.z,
+                           pa.wx.z * lx.x + pa.wy.z * lx.y + pa.wz.z * lx.z};
+                node_wy = {pa.wx.x * ly.x + pa.wy.x * ly.y + pa.wz.x * ly.z,
+                           pa.wx.y * ly.x + pa.wy.y * ly.y + pa.wz.y * ly.z,
+                           pa.wx.z * ly.x + pa.wy.z * ly.y + pa.wz.z * ly.z};
+                node_wz = {pa.wx.x * lz.x + pa.wy.x * lz.y + pa.wz.x * lz.z,
+                           pa.wx.y * lz.x + pa.wy.y * lz.y + pa.wz.y * lz.z,
+                           pa.wx.z * lz.x + pa.wy.z * lz.y + pa.wz.z * lz.z};
+                has_node_affine = true;
+                if (!node->children.empty()) {
+                    child_affine_idx = int32_t(world.walk_affine.size());
+                    world.walk_affine.push_back({node_pose, node_wx, node_wy, node_wz, node_tver});
+                }
+            }
+            const Vector3 node_lossy_scale = child_scale;
+            Rigidbody* cur_rb = item.ancestor_rb;
+            bool cur_dirty_below = item.dirty_below_rb;
+            if (go->has_activity_observer(GameObject::kObserverPhysics3D)) {
+                if (go->has_activity_observer(GameObject::kObserverRigidbody)) {
+                    for (Component* comp : go->components) {
+                        if (auto* rb = fast_object_cast<Rigidbody>(comp); rb && !rb->destroying) {
+                            cur_rb = rb;
+                            cur_dirty_below = false;
+                            if (!rb->persistent_asset) {
+                                if (!filter_layers) {
+                                    // Unfiltered flush (fixed_sync / full query_scene): sync pose directly
+                                    // inline with O(1) body dedup, avoiding dirty_bodies buffering and sort.
+                                    const uint32_t bflags = item.shear_risk ? (kBodySynced | kBodySyncedShear) : kBodySynced;
+                                    if (!body_mark_synced(rb, bflags)) {
+                                        Rigidbodies::KnownAffine ka;
+                                        const Rigidbodies::KnownAffine* ka_ptr = nullptr;
+                                        if (has_node_affine) {
+                                            const Quaternion inv = unity_math::inverse(node_pose.rotation);
+                                            ka = {node_pose, rotate(inv, node_wx), rotate(inv, node_wy),
+                                                  rotate(inv, node_wz), node_tver};
+                                            ka_ptr = &ka;
+                                        }
+                                        if (!world.bodies.sync_pose(
+                                                *world.scene, rb, item.shear_risk,
+                                                item.parent_uniform_scale ? &node_pose : nullptr, node_tver,
+                                                item.parent_uniform_scale ? &item.parent_scale : nullptr,
+                                                ka_ptr, false)) {
+                                            world.dirty_body_shapes.push_back(rb);
+                                        }
+                                    }
+                                } else {
+                                    const uint64_t layers = body_dirty_layers(*rb);
+                                    if (layers & query_layers) {
+                                        int32_t body_affine_idx = -1;
+                                        if (has_node_affine) {
+                                            const Quaternion inv = unity_math::inverse(node_pose.rotation);
+                                            body_affine_idx = int32_t(world.dirty_body_affines.size());
+                                            world.dirty_body_affines.push_back(
+                                                {node_pose, rotate(inv, node_wx), rotate(inv, node_wy),
+                                                 rotate(inv, node_wz), node_tver});
+                                        }
+                                        world.dirty_bodies.push_back(
+                                            {rb, item.shear_risk, item.parent_uniform_scale, body_affine_idx,
+                                             node_pose, node_tver, item.parent_scale});
+                                    } else {
+                                        add_pending_body(rb, cur_flush, layers, item.shear_risk,
+                                                         item.parent_uniform_scale, node_pose, node_tver,
+                                                         item.parent_scale);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                // When this node is owned by a Rigidbody and is not dirty below an ancestor Rigidbody,
+                // none of the Mesh/Box/Sphere/Capsule collider cases do any work. Skip the component
+                // scan completely unless this GameObject could host a CharacterController.
+                const bool need_collider_scan =
+                    !cur_rb || cur_dirty_below || ctrl_count > 1 || (ctrl_count == 1 && go == single_ctrl_go);
+                if (need_collider_scan) {
+                    const uint64_t go_layer_bit = unsigned(go->layer) < 32 ? (uint64_t(1) << go->layer) : 0;
+                    for (Component* comp : go->components) {
+                        if (!comp || comp->destroyed || comp->destroying) continue;
+                        switch (comp->class_id) {
+                            case ClassID::MeshCollider: {
+                                auto* mc = static_cast<MeshCollider*>(comp);
+                                if (!mc->enabled || mc->persistent_asset) break;
+                                if (cur_rb) {
+                                    if (cur_dirty_below && mc->convex && !cur_rb->persistent_asset) {
+                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                    }
+                                } else {
+                                    if (!filter_layers || (go_layer_bit & query_layers)) world.dirty_meshes.push_back(mc);
+                                    else add_pending_comp(world.pending_meshes, mc, cur_flush, go_layer_bit);
+                                }
+                                break;
+                            }
+                            case ClassID::BoxCollider: {
+                                auto* bc = static_cast<BoxCollider*>(comp);
+                                if (!bc->enabled || bc->persistent_asset) break;
+                                if (cur_rb) {
+                                    if (cur_dirty_below && !cur_rb->persistent_asset) {
+                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                    }
+                                } else {
+                                    if (!filter_layers || (go_layer_bit & query_layers)) {
+                                        world.dirty_static_boxes.push_back(
+                                            {bc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                    } else {
+                                        add_pending_comp(world.pending_boxes, bc, cur_flush, go_layer_bit);
+                                    }
+                                }
+                                break;
+                            }
+                            case ClassID::SphereCollider: {
+                                auto* sc = static_cast<SphereCollider*>(comp);
+                                if (!sc->enabled || sc->persistent_asset) break;
+                                if (cur_rb) {
+                                    if (cur_dirty_below && !cur_rb->persistent_asset) {
+                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                    }
+                                } else {
+                                    if (!filter_layers || (go_layer_bit & query_layers)) {
+                                        world.dirty_static_spheres.push_back(
+                                            {sc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                    } else {
+                                        add_pending_comp(world.pending_spheres, sc, cur_flush, go_layer_bit);
+                                    }
+                                }
+                                break;
+                            }
+                            case ClassID::CapsuleCollider: {
+                                auto* cc = static_cast<CapsuleCollider*>(comp);
+                                if (!cc->enabled || cc->persistent_asset) break;
+                                if (cur_rb) {
+                                    if (cur_dirty_below && !cur_rb->persistent_asset) {
+                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                    }
+                                } else {
+                                    if (!filter_layers || (go_layer_bit & query_layers)) {
+                                        world.dirty_static_capsules.push_back(
+                                            {cc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                    } else {
+                                        add_pending_comp(world.pending_capsules, cc, cur_flush, go_layer_bit);
+                                    }
+                                }
+                                break;
+                            }
+                            case ClassID::CharacterController: {
+                                auto* ctrl = static_cast<CharacterController*>(comp);
+                                if (ctrl->enabled && !ctrl->persistent_asset) {
+                                    if (!filter_layers || (go_layer_bit & query_layers)) world.dirty_controllers.push_back(ctrl);
+                                    else add_pending_comp(world.pending_controllers, ctrl, cur_flush, go_layer_bit);
+                                }
+                                break;
+                            }
+                            default: break;
+                        }
+                    }
+                }
+            }
+            if (filter_layers && !node->children.empty()) {
+                const bool ch_shear = item.shear_risk || ((ls.x != ls.y || ls.y != ls.z) && !is_uniform_scale_vec(ls));
+                for (Transform* ch : node->children) {
+                    if (!ch || !ch->physics3d_watched) continue;
+                    uint64_t ch_layers = 0;
+                    if (world.subtree_layers.find(ch->creation, ch_layers)) {
+                        if (ch_layers == 0) continue;
+                        if ((ch_layers & query_layers) == 0 &&
+                            (cur_rb == nullptr || cur_dirty_below || own_rigidbody(ch->game_object) != nullptr)) {
+                            add_pending_root(ch, cur_flush, ch_layers, ch_shear, cur_dirty_below);
+                            continue;
+                        }
+                    }
+                    world.walk_stack.push_back(
+                        {ch, cur_rb, cur_dirty_below, ch_shear, child_uniform_scale && !ch_shear, child_affine_idx,
+                         child_scale, node_pose, node_tver});
+                }
+            } else if (!node->children.empty()) {
+                const bool ch_shear = item.shear_risk || !child_uniform_scale;
+                for (Transform* ch : node->children)
+                    if (ch && ch->physics3d_watched)
+                        world.walk_stack.push_back(
+                            {ch, cur_rb, cur_dirty_below, ch_shear, child_uniform_scale && !ch_shear, child_affine_idx,
+                             child_scale, node_pose, node_tver});
+            }
+        }
+    };
+
+    // Walk newly drained top-level dirty candidates first so any deeper deferred pending_roots
+    // from earlier narrow-layer queries are already marked in walk_visited_nodes and skipped
+    // without recomputing ancestor poses.
+    if (consume_candidates && !world.dirty_candidates.empty()) {
+        for (const auto& cand : world.dirty_candidates)
+            push_walk_root(cand.t, cand.shear_risk, cand.below_rb);
+        world.dirty_candidates.clear();
+        drain_walk_stack();
+    }
+
+    const bool had_pending_roots = !world.pending_roots.empty();
+    const bool had_pending_bodies = !world.pending_bodies.empty();
+    size_t keep_roots = 0;
+    for (size_t i = 0; i < world.pending_roots.size(); ++i) {
+        const auto& r = world.pending_roots[i];
+        if ((r.layers & query_layers) == 0) {
+            if (keep_roots != i) world.pending_roots[keep_roots] = r;
+            ++keep_roots;
+            continue;
+        }
+        Transform* root = resolve_deferred_obj(r.ptr, r.instance_id, r.creation, r.flush_epoch, cur_flush);
+        if (root) {
+            const uint32_t need =
+                kVisitSeen | (r.below_rb ? kVisitBelowRb : 0u) | (r.shear_risk ? kVisitShear : 0u);
+            if (!node_has_visited(root, need)) push_walk_root(root, r.shear_risk, r.below_rb);
+        }
+    }
+    world.pending_roots.resize(keep_roots);
+    world.pending_roots_idx.clear();
+    for (size_t i = 0; i < keep_roots; ++i)
+        world.pending_roots_idx.emplace(world.pending_roots[i].creation, uint32_t(i));
+    if (!world.walk_stack.empty()) drain_walk_stack();
+
+    // Drain pending_bodies after walking so bodies already synced by the walk are skipped in O(1).
     {
         auto& list = world.pending_bodies;
         const uint64_t cur_tf_ep = world.transform_epoch;
@@ -2548,204 +3065,39 @@ static void flush_pending_dirty(uint64_t query_layers) {
                 continue;
             }
             if (auto* obj = resolve_deferred_obj(item.ptr, item.instance_id, item.creation, item.flush_epoch, cur_flush)) {
-                const bool pose_fresh = item.has_pose && !item.shear_risk && item.saved_tf_epoch == cur_tf_ep;
-                world.dirty_bodies.push_back(
-                    {obj, item.shear_risk, pose_fresh, item.pose, item.tver, item.anc_scale});
+                if (!filter_layers) {
+                    const uint32_t bflags = item.shear_risk ? (kBodySynced | kBodySyncedShear) : kBodySynced;
+                    if (body_has_synced(obj, bflags)) continue;
+                }
+                bool pose_fresh = false;
+                if (item.has_pose && !item.shear_risk) {
+                    if (item.saved_tf_epoch == cur_tf_ep) {
+                        pose_fresh = true;
+                    } else if (const Transform* bt = obj->transform()) {
+                        pose_fresh = (chain_tver_fast(bt) == item.tver);
+                    }
+                }
+                if (!filter_layers) {
+                    const uint32_t bflags = item.shear_risk ? (kBodySynced | kBodySyncedShear) : kBodySynced;
+                    if (!body_mark_synced(obj, bflags)) {
+                        if (!world.bodies.sync_pose(*world.scene, obj, item.shear_risk,
+                                                    pose_fresh ? &item.pose : nullptr, item.tver,
+                                                    pose_fresh ? &item.anc_scale : nullptr, nullptr, false)) {
+                            world.dirty_body_shapes.push_back(obj);
+                        }
+                    }
+                } else {
+                    world.dirty_bodies.push_back(
+                        {obj, item.shear_risk, pose_fresh, -1, item.pose, item.tver, item.anc_scale});
+                }
             }
         }
         list.resize(keep);
+        world.pending_bodies_idx.clear();
+        for (size_t i = 0; i < keep; ++i)
+            world.pending_bodies_idx.emplace(list[i].creation, uint32_t(i));
     }
-    drain_matching_pending(world.pending_body_shapes, query_layers, cur_flush,
-                           [](Rigidbody* rb, bool) { world.dirty_body_shapes.push_back(rb); });
-    drain_matching_pending(world.pending_controllers, query_layers, cur_flush,
-                           [](CharacterController* ctrl, bool) { world.dirty_controllers.push_back(ctrl); });
 
-    const bool filter_layers = (query_layers != kAllSyncLayers);
-    while (!world.walk_stack.empty()) {
-        const WalkItem item = world.walk_stack.back();
-        world.walk_stack.pop_back();
-        Transform* node = item.node;
-        if (!node || node->destroyed || node->destroying || !node->physics3d_watched) continue;
-        ++g_sync_stats.dirty_visits;
-        GameObject* go = node->game_object;
-        if (!go || go->destroying || !player::active_in_hierarchy_for_scripts(go)) continue;
-        // Propagate world pose top-down along near-uniform-scale ancestor chains so skeleton bones
-        // and moving static colliders avoid repeated bottom-up parent walks.
-        Pose node_pose{};
-        uint64_t node_tver = 0;
-        bool child_uniform_scale = false;
-        Vector3 child_scale{1.f, 1.f, 1.f};
-        if (item.parent_uniform_scale) {
-            const Vector3 lp = (node->class_id == ClassID::Transform) ? node->local_position : node->effective_local_position();
-            const Quaternion& lq = node->local_rotation;
-            const Quaternion& pq = item.parent_pose.rotation;
-            const bool ident_parent = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
-            const Vector3& ps = item.parent_scale;
-            const bool unit_ps = (ps.x == 1.f && ps.y == 1.f && ps.z == 1.f);
-            const Vector3 slp = unit_ps ? lp : Vector3{lp.x * ps.x, lp.y * ps.y, lp.z * ps.z};
-            Vector3 wpos = ident_parent ? slp : rotate(pq, slp);
-            wpos.x += item.parent_pose.position.x;
-            wpos.y += item.parent_pose.position.y;
-            wpos.z += item.parent_pose.position.z;
-            Quaternion wrot;
-            if (ident_parent) {
-                wrot = lq;
-            } else if (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f) {
-                wrot = pq;
-            } else {
-                wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
-                        pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
-                        pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
-                        pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
-            }
-            node_pose = {wpos, wrot};
-            node_tver = node->transform_version > item.parent_tver ? node->transform_version : item.parent_tver;
-            const Vector3& ls = node->local_scale;
-            child_uniform_scale = (ls.x == ls.y && ls.y == ls.z) || is_uniform_scale_vec(ls);
-            child_scale = {ps.x * ls.x, ps.y * ls.y, ps.z * ls.z};
-        }
-        const Vector3 node_lossy_scale = child_scale;
-        Rigidbody* cur_rb = item.ancestor_rb;
-        bool cur_dirty_below = item.dirty_below_rb;
-        if (go->has_activity_observer(GameObject::kObserverPhysics3D)) {
-            if (go->has_activity_observer(GameObject::kObserverRigidbody)) {
-                for (Component* comp : go->components) {
-                    if (auto* rb = fast_object_cast<Rigidbody>(comp); rb && !rb->destroying) {
-                        cur_rb = rb;
-                        cur_dirty_below = false;
-                        if (!rb->persistent_asset) {
-                            const uint64_t layers = body_dirty_layers(*rb);
-                            if (layers & query_layers) {
-                                world.dirty_bodies.push_back(
-                                    {rb, item.shear_risk, item.parent_uniform_scale, node_pose, node_tver,
-                                     item.parent_scale});
-                            } else {
-                                add_pending_body(rb, cur_flush, layers, item.shear_risk, item.parent_uniform_scale,
-                                                 node_pose, node_tver, item.parent_scale);
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            const uint64_t go_layer_bit = unsigned(go->layer) < 32 ? (uint64_t(1) << go->layer) : 0;
-            for (Component* comp : go->components) {
-                if (!comp || comp->destroyed || comp->destroying) continue;
-                switch (comp->class_id) {
-                    case ClassID::MeshCollider: {
-                        auto* mc = static_cast<MeshCollider*>(comp);
-                        if (!mc->enabled || mc->persistent_asset) break;
-                        if (cur_rb) {
-                            if (cur_dirty_below && mc->convex && !cur_rb->persistent_asset) {
-                                const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                        (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                if (layers & query_layers) world.dirty_body_shapes.push_back(cur_rb);
-                                else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                            }
-                        } else {
-                            if (go_layer_bit & query_layers) world.dirty_meshes.push_back(mc);
-                            else add_pending_comp(world.pending_meshes, mc, cur_flush, go_layer_bit);
-                        }
-                        break;
-                    }
-                    case ClassID::BoxCollider: {
-                        auto* bc = static_cast<BoxCollider*>(comp);
-                        if (!bc->enabled || bc->persistent_asset) break;
-                        if (cur_rb) {
-                            if (cur_dirty_below && !cur_rb->persistent_asset) {
-                                const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                        (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                if (layers & query_layers) world.dirty_body_shapes.push_back(cur_rb);
-                                else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                            }
-                        } else {
-                            if (go_layer_bit & query_layers) {
-                                world.dirty_static_boxes.push_back(
-                                    {bc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
-                            } else {
-                                add_pending_comp(world.pending_boxes, bc, cur_flush, go_layer_bit);
-                            }
-                        }
-                        break;
-                    }
-                    case ClassID::SphereCollider: {
-                        auto* sc = static_cast<SphereCollider*>(comp);
-                        if (!sc->enabled || sc->persistent_asset) break;
-                        if (cur_rb) {
-                            if (cur_dirty_below && !cur_rb->persistent_asset) {
-                                const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                        (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                if (layers & query_layers) world.dirty_body_shapes.push_back(cur_rb);
-                                else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                            }
-                        } else {
-                            if (go_layer_bit & query_layers) {
-                                world.dirty_static_spheres.push_back(
-                                    {sc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
-                            } else {
-                                add_pending_comp(world.pending_spheres, sc, cur_flush, go_layer_bit);
-                            }
-                        }
-                        break;
-                    }
-                    case ClassID::CapsuleCollider: {
-                        auto* cc = static_cast<CapsuleCollider*>(comp);
-                        if (!cc->enabled || cc->persistent_asset) break;
-                        if (cur_rb) {
-                            if (cur_dirty_below && !cur_rb->persistent_asset) {
-                                const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                        (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                if (layers & query_layers) world.dirty_body_shapes.push_back(cur_rb);
-                                else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                            }
-                        } else {
-                            if (go_layer_bit & query_layers) {
-                                world.dirty_static_capsules.push_back(
-                                    {cc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
-                            } else {
-                                add_pending_comp(world.pending_capsules, cc, cur_flush, go_layer_bit);
-                            }
-                        }
-                        break;
-                    }
-                    case ClassID::CharacterController: {
-                        auto* ctrl = static_cast<CharacterController*>(comp);
-                        if (ctrl->enabled && !ctrl->persistent_asset) {
-                            if (go_layer_bit & query_layers) world.dirty_controllers.push_back(ctrl);
-                            else add_pending_comp(world.pending_controllers, ctrl, cur_flush, go_layer_bit);
-                        }
-                        break;
-                    }
-                    default: break;
-                }
-            }
-        }
-        if (filter_layers && !node->children.empty()) {
-            const Vector3& ns = node->local_scale;
-            const bool ch_shear = item.shear_risk || ((ns.x != ns.y || ns.y != ns.z) && !is_uniform_scale_vec(ns));
-            for (Transform* ch : node->children) {
-                if (!ch || !ch->physics3d_watched) continue;
-                uint64_t ch_layers = 0;
-                if (world.subtree_layers.find(ch->creation, ch_layers)) {
-                    if (ch_layers == 0) continue;
-                    if ((ch_layers & query_layers) == 0 &&
-                        (cur_rb == nullptr || cur_dirty_below || own_rigidbody(ch->game_object) != nullptr)) {
-                        add_pending_root(ch, cur_flush, ch_layers, ch_shear, cur_dirty_below);
-                        continue;
-                    }
-                }
-                world.walk_stack.push_back(
-                    {ch, cur_rb, cur_dirty_below, item.shear_risk, child_uniform_scale, child_scale, node_pose,
-                     node_tver});
-            }
-        } else {
-            for (Transform* ch : node->children)
-                if (ch && ch->physics3d_watched)
-                    world.walk_stack.push_back(
-                        {ch, cur_rb, cur_dirty_below, item.shear_risk, child_uniform_scale, child_scale, node_pose,
-                         node_tver});
-        }
-    }
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
     auto sort_unique = [&](auto& vec) {
         if (vec.size() > 1) {
@@ -2789,51 +3141,67 @@ static void flush_pending_dirty(uint64_t query_layers) {
                                                      item.has_pose ? &item.scale : nullptr, item.tver, false);
 
     sort_unique(world.dirty_body_shapes);
-    if (world.dirty_bodies.size() > 1) {
-        std::sort(world.dirty_bodies.begin(), world.dirty_bodies.end(),
-                  [](const DirtyBodyItem& a, const DirtyBodyItem& b) { return a.rb->creation < b.rb->creation; });
-        size_t out = 0;
-        for (size_t i = 0; i < world.dirty_bodies.size(); ++i) {
-            if (out > 0 && world.dirty_bodies[out - 1].rb == world.dirty_bodies[i].rb) {
-                auto& dst = world.dirty_bodies[out - 1];
-                dst.shear_risk |= world.dirty_bodies[i].shear_risk;
-                if (dst.shear_risk) {
-                    dst.has_pose = false;
-                } else if (!dst.has_pose && world.dirty_bodies[i].has_pose) {
-                    dst.has_pose = true;
-                    dst.pose = world.dirty_bodies[i].pose;
-                    dst.tver = world.dirty_bodies[i].tver;
-                    dst.anc_scale = world.dirty_bodies[i].anc_scale;
+    if (filter_layers && !world.dirty_bodies.empty()) {
+        const bool bodies_may_dup = had_pending_roots || had_pending_bodies || world.drain_had_overlap_risk;
+        if (bodies_may_dup && world.dirty_bodies.size() > 1) {
+            std::sort(world.dirty_bodies.begin(), world.dirty_bodies.end(),
+                      [](const DirtyBodyItem& a, const DirtyBodyItem& b) { return a.rb->creation < b.rb->creation; });
+            size_t out = 0;
+            for (size_t i = 0; i < world.dirty_bodies.size(); ++i) {
+                if (out > 0 && world.dirty_bodies[out - 1].rb == world.dirty_bodies[i].rb) {
+                    auto& dst = world.dirty_bodies[out - 1];
+                    dst.shear_risk |= world.dirty_bodies[i].shear_risk;
+                    if (dst.shear_risk) {
+                        dst.has_pose = false;
+                        if (dst.affine_idx < 0 && world.dirty_bodies[i].affine_idx >= 0)
+                            dst.affine_idx = world.dirty_bodies[i].affine_idx;
+                    } else if (!dst.has_pose && world.dirty_bodies[i].has_pose) {
+                        dst.has_pose = true;
+                        dst.pose = world.dirty_bodies[i].pose;
+                        dst.tver = world.dirty_bodies[i].tver;
+                        dst.anc_scale = world.dirty_bodies[i].anc_scale;
+                    } else if (dst.affine_idx < 0 && world.dirty_bodies[i].affine_idx >= 0) {
+                        dst.affine_idx = world.dirty_bodies[i].affine_idx;
+                    }
+                } else {
+                    world.dirty_bodies[out++] = world.dirty_bodies[i];
                 }
-            } else {
-                world.dirty_bodies[out++] = world.dirty_bodies[i];
+            }
+            world.dirty_bodies.resize(out);
+        }
+        const size_t initial_shape_dirty = world.dirty_body_shapes.size();
+        for (const auto& item : world.dirty_bodies) {
+            if (initial_shape_dirty &&
+                std::binary_search(world.dirty_body_shapes.begin(),
+                                   world.dirty_body_shapes.begin() + ptrdiff_t(initial_shape_dirty), item.rb,
+                                   by_creation))
+                continue;
+            const Rigidbodies::KnownAffine* ka =
+                item.affine_idx >= 0 ? &world.dirty_body_affines[item.affine_idx] : nullptr;
+            if (!world.bodies.sync_pose(*world.scene, item.rb, item.shear_risk,
+                                        item.has_pose ? &item.pose : nullptr, item.tver,
+                                        item.has_pose ? &item.anc_scale : nullptr, ka, true)) {
+                world.dirty_body_shapes.push_back(item.rb);
             }
         }
-        world.dirty_bodies.resize(out);
-    }
-    const size_t initial_shape_dirty = world.dirty_body_shapes.size();
-    for (const auto& item : world.dirty_bodies) {
-        if (initial_shape_dirty &&
-            std::binary_search(world.dirty_body_shapes.begin(),
-                               world.dirty_body_shapes.begin() + ptrdiff_t(initial_shape_dirty), item.rb, by_creation))
-            continue;
-        if (!world.bodies.sync_pose(*world.scene, item.rb, item.shear_risk,
-                                    item.has_pose ? &item.pose : nullptr, item.tver,
-                                    item.has_pose ? &item.anc_scale : nullptr))
-            world.dirty_body_shapes.push_back(item.rb);
     }
     if (!world.dirty_body_shapes.empty()) {
         sort_unique(world.dirty_body_shapes);
+        world.changed_body_creations.clear();
         bool body_structural = false;
         bool replaced_jointed = false;
         for (auto* rb : world.dirty_body_shapes) {
             const BodyId prev_id = !world.joints.empty() ? world.bodies.id(rb) : no_body;
             const auto res = sync_body_subtree_and_actor(rb, prev_id);
-            body_structural |= res.structural;
+            if (res.structural) {
+                body_structural = true;
+                world.changed_body_creations.push_back(rb->creation);
+            }
             replaced_jointed |= res.replaced_jointed;
             convex_rebuilt |= res.convex_rebuilt;
         }
-        finish_body_structural_sync(body_structural, replaced_jointed);
+        finish_body_structural_sync(body_structural, replaced_jointed, world.changed_body_creations.data(),
+                                    world.changed_body_creations.size());
     }
     if (convex_rebuilt) prune_unused_hulls();
     for (auto* ctrl : world.dirty_controllers) {
@@ -2844,12 +3212,14 @@ static void flush_pending_dirty(uint64_t query_layers) {
 
 static bool sync_dirty_transforms(uint64_t query_layers) {
     bool did_work = false;
+    const bool direct_all = (query_layers == kAllSyncLayers);
     if (world.transform_epoch != Transform::physics3d_change_generation.load(std::memory_order_relaxed)) {
-        if (drain_dirty_transforms()) return true;
+        if (drain_dirty_transforms(direct_all)) return true;
         did_work = true;
     }
-    if ((world.pending_dirty_layers & query_layers) == 0) return did_work;
-    flush_pending_dirty(query_layers);
+    const bool has_direct = direct_all && !world.dirty_candidates.empty();
+    if (!has_direct && (world.pending_dirty_layers & query_layers) == 0) return did_work;
+    flush_pending_dirty(query_layers, has_direct);
     return true;
 }
 
@@ -3331,6 +3701,7 @@ static bool flush_dirty_state_bodies() {
     bool structural = false;
     bool replaced_jointed = false;
     bool convex_rebuilt = false;
+    world.changed_body_creations.clear();
     auto items = std::move(world.dirty_state_bodies);
     world.dirty_state_bodies.clear();
     for (const auto& item : items) {
@@ -3340,12 +3711,16 @@ static bool flush_dirty_state_bodies() {
             continue;
         const BodyId prev_id = world.bodies.id(rb);
         const auto res = sync_body_subtree_and_actor(rb, prev_id);
-        structural |= res.structural;
+        if (res.structural) {
+            structural = true;
+            world.changed_body_creations.push_back(rb->creation);
+        }
         replaced_jointed |= res.replaced_jointed;
         convex_rebuilt |= res.convex_rebuilt;
     }
     if (convex_rebuilt) prune_unused_hulls();
-    finish_body_structural_sync(structural, replaced_jointed);
+    finish_body_structural_sync(structural, replaced_jointed, world.changed_body_creations.data(),
+                                world.changed_body_creations.size());
     return true;
 }
 
