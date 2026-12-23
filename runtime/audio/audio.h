@@ -15,7 +15,7 @@
 //                                         frame's work (frames.tsv work_ms), since a real-time run does it on
 //                                         its own threads. The au_ columns still count the reads and opens.
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
-//   RADICAL_AUDIO_REAL_VOICES=<n>  override AudioManager real voice limit (1..512; Vita defaults to min(m_RealVoiceCount, 16))
+//   RADICAL_AUDIO_REAL_VOICES=<n>  override AudioManager real voice limit (1..512; Vita defaults to min(m_RealVoiceCount, 24))
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
 //   RADICAL_AUDIO_PRELOAD=0      disable eager AudioClip m_PreloadAudioData at scene load (clips load lazily on Play)
 //   RADICAL_AUDIO_KEEP_COMPRESSED=1  keep DecompressOnLoad AudioClips compressed in memory (CompressedInMemory)
@@ -264,15 +264,16 @@ void shutdown();
 // `deterministic` is player::timing::deterministic().
 bool frame_driven_clock(const std::string& kind, const std::string& clock, bool deterministic);
 
-// Platform-specific audio decode cache and ring buffer defaults (desktop vs PS Vita).
+// Platform-specific audio decode cache, ring buffer, and real-voice cap defaults (desktop vs PS Vita).
 struct PlatformAudioDefaults {
     double decode_cache_mib;
     double decode_seconds;
     int memory_buffer_ms;
     int stream_buffer_ms;
+    int max_real_voices;  // 0 = no platform cap (honor AudioManager m_RealVoiceCount)
 };
-constexpr PlatformAudioDefaults kDesktopAudioDefaults{8.0, 3.0, 1000, 3000};
-constexpr PlatformAudioDefaults kVitaAudioDefaults{32.0, 5.5, 500, 1500};
+constexpr PlatformAudioDefaults kDesktopAudioDefaults{8.0, 3.0, 1000, 3000, 0};
+constexpr PlatformAudioDefaults kVitaAudioDefaults{32.0, 5.5, 500, 1500, 24};
 inline constexpr PlatformAudioDefaults default_audio_policy(bool vita
 #if defined(__vita__)
                                                             = true

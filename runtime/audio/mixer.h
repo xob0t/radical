@@ -449,6 +449,7 @@ struct Source {
     int64_t play_frame = 0;  // the clip frame the main voice was played or last seeked at
     bool active = false;   // the main voice was started and not stopped
     bool paused = false;
+    bool decode_noted = false;    // current main play has already been counted/noted for decode_once promotion
     double scheduled_start = -1;  // DSP frame of a PlayScheduled start still ahead, else -1
     uint32_t record = 0;          // the main voice's start record (Mixer::start_records) + 1, 0 for none
     uint32_t oneshot_serial = 0, oneshot_mark = 0, stop_serial = 0;
@@ -692,6 +693,10 @@ public:
     }
     void set_streams_low_for_test(bool low) { streams_low_.store(low, std::memory_order_release); }
     void set_streams_critical_for_test(bool critical) { streams_critical_.store(critical, std::memory_order_release); }
+    void set_mem_low_for_test(bool low) { mem_low_.store(low, std::memory_order_release); }
+    void set_mem_open_pending_for_test(bool pending) { mem_open_pending_.store(pending, std::memory_order_release); }
+    void set_open_pending_for_test(bool pending) { open_pending_.store(pending, std::memory_order_release); }
+    bool open_pending_for_test() const { return open_pending_.load(std::memory_order_acquire); }
     size_t urgent_load_queue_size_for_test() const {
         std::lock_guard<platform::Mutex> lock(load_mutex_);
         return load_queue_.size();
@@ -766,7 +771,7 @@ private:
     double start_time(const Voice& v, int64_t now) const;
     int64_t first_output(const Voice& v, int64_t now) const;
     uint32_t record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
-                         bool scheduled, bool play_noted = false);
+                         bool scheduled, bool play_noted = false, bool count_play = true);
 
     MixerConfig config_;
     std::function<void(const OpenTimes&)> open_hook_;
@@ -910,6 +915,7 @@ private:
     std::atomic<int> worker_reads_{0}, worker_opens_{0};
     std::atomic<bool> streams_low_{false};       // a stream that plays is below half its ring (the streamer's last pass)
     std::atomic<bool> streams_critical_{false};  // a stream that plays is below a quarter of its ring (< 0.25 s)
+    std::atomic<bool> mem_low_{false};           // a MemWorker stream that plays is below half its ring
     std::atomic<bool> cached_pending_{false};    // a Play made a stream whose first part is in memory (streamer_main)
     std::atomic<bool> open_pending_{false};      // a Play made a live Streamer stream waiting to open (streamer_main)
     std::atomic<bool> mem_open_pending_{false};  // a Play/load/reseek made a live MemWorker stream waiting (mem_worker_main)
