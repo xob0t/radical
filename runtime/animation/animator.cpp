@@ -395,9 +395,7 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
             }
             return;
         }
-        float offset = st->cycle_offset;
-        if (st->cycle_offset_param != 0xffffffffu && st->cycle_offset_param != 0)
-            offset = param_float_at(rt, resolve_param_index(*rt.data, st->cycle_offset_param, st->cycle_offset_param_index));
+        const float offset = state_cycle_offset(rt, *st);
         const float dir = state_clip_dir(*st);
         const float prev_nt = dir * p.prev;
         const float nt = dir * p.time;
@@ -1338,10 +1336,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         const State* dst = state_at(*sm, dp.state);
                         const BlendTree* dtree = dst ? dst->tree(motion_set) : nullptr;
                         if (!dtree || dtree->nodes.empty()) continue;
-                        float doff = dst->cycle_offset;
-                        if (dst->cycle_offset_param != 0xffffffffu && dst->cycle_offset_param != 0)
-                            doff = param_float_at(*rt, resolve_param_index(*rt->data, dst->cycle_offset_param,
-                                                                           dst->cycle_offset_param_index));
+                        const float doff = state_cycle_offset(*rt, *dst);
                         const float ddir = state_clip_dir(*dst);
                         if (dtree->nodes[0].children.empty()) {
                             const BlendNode& dl = dtree->nodes[0];
@@ -1380,10 +1375,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 }
                 if (clip && clip->data && !clip->data->bindings.empty()) {
                     const ClipData& d = *clip->data;
-                    float offset = cur_st->cycle_offset;
-                    if (cur_st->cycle_offset_param != 0xffffffffu && cur_st->cycle_offset_param != 0)
-                        offset = param_float_at(*rt, resolve_param_index(*rt->data, cur_st->cycle_offset_param,
-                                                                         cur_st->cycle_offset_param_index));
+                    const float offset = state_cycle_offset(*rt, *cur_st);
                     const float dir = state_clip_dir(*cur_st);
                     const float prev_nt = dir * mr->cur.prev;
                     const float nt = dir * mr->cur.time;
@@ -1555,10 +1547,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                 } else {
                     if (clip && clip->data && a->fire_events && !clip->data->events.empty()) {
-                        float offset = cur_st->cycle_offset;
-                        if (cur_st->cycle_offset_param != 0xffffffffu && cur_st->cycle_offset_param != 0)
-                            offset = param_float_at(*rt, resolve_param_index(*rt->data, cur_st->cycle_offset_param,
-                                                                             cur_st->cycle_offset_param_index));
+                        const float offset = state_cycle_offset(*rt, *cur_st);
                         const float dir = state_clip_dir(*cur_st);
                         const Contribution con{clip, clip->data.get(), 1.0f, dir * mr->cur.prev, dir * mr->cur.time,
                                                mr->cur.fresh, clip->loop_time, clip->length, offset + leaf_cycle_offset,

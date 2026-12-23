@@ -693,9 +693,19 @@ inline const State* state_at(const StateMachine& sm, int32_t i) {
 }
 
 inline float state_speed_multiplier(const AnimatorRuntime& rt, const State& st) {
-    if (st.speed_param != 0xffffffffu && st.speed_param != 0)
-        return param_float_at(rt, resolve_param_index(*rt.data, st.speed_param, st.speed_param_index));
+    if (st.speed_param != 0xffffffffu && st.speed_param != 0) {
+        const int32_t idx = resolve_param_index(*rt.data, st.speed_param, st.speed_param_index);
+        if (idx >= 0) return param_float_at(rt, idx);
+    }
     return 1.0f;
+}
+
+inline float state_cycle_offset(const AnimatorRuntime& rt, const State& st) {
+    if (st.cycle_offset_param != 0xffffffffu && st.cycle_offset_param != 0) {
+        const int32_t idx = resolve_param_index(*rt.data, st.cycle_offset_param, st.cycle_offset_param_index);
+        if (idx >= 0) return param_float_at(rt, idx);
+    }
+    return st.cycle_offset;
 }
 
 // Direction a state maps its normalized time into clip space: a state authored with negative speed plays its clip
