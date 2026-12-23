@@ -451,6 +451,13 @@ inline void flush_legacy_prepass_fast() {
 extern bool g_deferred_blit_or_target_dirty;
 void flush_deferred_blit_and_sync_target();
 bool stencil_override_active();
+struct ScopedClearTransientOverrides {
+    const StencilOverride* saved_stencil = nullptr;
+    uint8_t saved_reserved_stencil = 0;
+    bool saved_light_scissor = false;
+    ScopedClearTransientOverrides();
+    ~ScopedClearTransientOverrides();
+};
 inline void sync_deferred_blit_for_draw() {
     if (__builtin_expect(g_deferred_blit_or_target_dirty, 0)) flush_deferred_blit_and_sync_target();
 }

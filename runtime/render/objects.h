@@ -228,6 +228,7 @@ public:
     // substitutes another format or clamps mips (e.g. sceGxm drawing non-RGBA8 targets as RGBA8 and forcing mips = 1)
     // does not cause every later create() to reallocate.
     gfx::Format created_color_format = gfx::Format::Unknown;
+    int32_t created_gformat = 0;
     int created_mips = 0;
 
     // RenderTexture.Release(): IsCreated is false from then on, and the device textures go at the frame's end (a
@@ -237,10 +238,9 @@ public:
     uintptr_t buffer_token = 0;
 
     bool created() const { return color || depth; }
-    bool attachments_ready() const {
-        return (color || depth) && (color_format == 0 || color) && (depth_format == 0 || depth);
-    }
-    bool is_created() const { return attachments_ready() && !released; }  // RenderTexture.IsCreated
+    // True when every requested attachment exists and matches current width/height/format (no stale or missing color/depth).
+    bool attachments_ready() const;
+    bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
     void apply_descriptor(const RenderTextureDescriptor& d);
     bool create();  // (re)creates the device textures if missing or the size/format changed
     bool create_on(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);

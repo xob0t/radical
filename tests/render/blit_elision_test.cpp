@@ -260,10 +260,13 @@ int main() {
         "UnityEngine.Graphics::Internal_BlitMaterial5_Injected(System.IntPtr,System.IntPtr,System.IntPtr,System.Int32,System.Boolean)");
     auto is_created_icall = icall<bool (*)(intptr_t)>("UnityEngine.RenderTexture::IsCreated_Injected(System.IntPtr)");
     auto release_icall = icall<void (*)(intptr_t)>("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)");
+    auto set_width_icall = icall<void (*)(intptr_t, int32_t)>("UnityEngine.RenderTexture::set_width_Injected(System.IntPtr,System.Int32)");
+    auto set_height_icall = icall<void (*)(intptr_t, int32_t)>("UnityEngine.RenderTexture::set_height_Injected(System.IntPtr,System.Int32)");
     struct RenderBuffer { int32_t id; uintptr_t tok; };
     auto get_color_buf = icall<void (*)(intptr_t, RenderBuffer*)>(
         "UnityEngine.RenderTexture::GetColorBuffer_Injected(System.IntPtr,UnityEngine.RenderBuffer&)");
-    if (!blit_mat5 || !is_created_icall || !release_icall || !get_color_buf) return 1;
+    if (!blit_mat5 || !is_created_icall || !release_icall || !set_width_icall || !set_height_icall || !get_color_buf)
+        return 1;
 
     int bb_w = 0, bb_h = 0;
     dev->backbuffer_size(bb_w, bb_h);
@@ -291,6 +294,8 @@ int main() {
                "Blit(temp, dst) + ReleaseTemporary(temp) hands off with 0 flushes");
         expect(dst->color.get() == orig_temp_color && temp->color == nullptr,
                "dst took ownership of temp's GPU color without allocating a second color surface");
+        expect(is_created_icall(intptr_t(dst)) && dst->depth == nullptr,
+               "dst.IsCreated() stays true immediately after handoff onto fresh depth-bearing dst");
 
         uint8_t px[4] = {};
         expect(read_rt_pixel(dst, 16, 16, px) && close_to(px[0], 0) && close_to(px[1], 255) && close_to(px[2], 255),
@@ -585,6 +590,100 @@ int main() {
         render::render_frame({cam}, hooks, "blit_elision_test");
         auto st = render::blit_elision_stats_for_test();
         expect(st.deferred == 0 && st.flushed == 0, "no-blit OnRenderImage chain leaves blit elision state clean");
+    }
+
+    // 4i. Regression: DestroyImmediate / retire_object(A) while Blit(A, B) is deferred must preserve A's pixels in B.
+    {
+        render::reset_blit_elision_stats_for_test();
+        auto* a = new render::RenderTexture();
+        a->width = 24;
+        a->height = 24;
+        a->color_format = render::fmt::R8G8B8A8_UNorm;
+        a->depth_format = render::fmt::None;
+        expect(a->create(), "created persistent red source A for retire regression");
+        clear_rt(dev, a, 1.0f, 0.0f, 0.0f, 1.0f);  // red
+
+        auto* b = render::get_temporary(24, 24, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        clear_rt(dev, b, 0.0f, 0.0f, 1.0f, 1.0f);  // blue
+
+        render::blit(a, b, nullptr, -1);
+        retire_object(a);  // sets a->destroyed = true before invoking a->on_retire()
+
+        auto st = render::blit_elision_stats_for_test();
+        uint8_t px[4] = {};
+        expect(st.deferred == 1 && (st.handoffs == 1 || st.flushed == 1),
+               "retire_object(A) hands off or materializes pending Blit(A, B) despite A already marked destroyed");
+        expect(read_rt_pixel(b, 12, 12, px) && close_to(px[0], 255) && close_to(px[1], 0) && close_to(px[2], 0),
+               "B contains A's red pixels (not stale blue) after retire_object(A)");
+        render::set_active_target(nullptr);
+        render::release_temporary(b);
+    }
+
+    // 4j. Regression: Release() + resize 32x32->64x64 on depth-bearing dst followed by Blit(temp64, dst) +
+    //     release_temporary(temp64) must drop stale 32x32 depth and recreate 64x64 depth on next bind.
+    {
+        render::reset_blit_elision_stats_for_test();
+        auto* dst = new render::RenderTexture();
+        dst->width = 32;
+        dst->height = 32;
+        dst->color_format = render::fmt::R8G8B8A8_UNorm;
+        dst->depth_format = render::fmt::D24_UNorm_S8_UInt;
+        expect(dst->create() && dst->depth && dst->depth->desc.width == 32 && dst->depth->desc.height == 32,
+               "created 32x32 D24S8 dst");
+
+        release_icall(intptr_t(dst));
+        expect(!is_created_icall(intptr_t(dst)), "Release() marks 32x32 dst not created");
+        set_width_icall(intptr_t(dst), 64);
+        set_height_icall(intptr_t(dst), 64);
+
+        auto* temp64 = render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        clear_rt(dev, temp64, 0.0f, 1.0f, 0.0f, 1.0f);  // green
+        render::blit(temp64, dst, nullptr, -1);
+        render::release_temporary(temp64);
+
+        auto st = render::blit_elision_stats_for_test();
+        expect(st.deferred == 1 && st.handoffs == 1 && st.flushed == 0,
+               "Release()+resize 64x64 dst hands off temp64 color cleanly");
+        expect(dst->color && dst->color->desc.width == 64 && dst->color->desc.height == 64 && dst->depth == nullptr,
+               "handoff dropped stale 32x32 depth instead of pairing it with 64x64 color");
+        expect(is_created_icall(intptr_t(dst)), "dst.IsCreated() is true after 64x64 handoff");
+
+        render::set_active_target(dst);
+        expect(dst->depth && dst->depth->desc.width == 64 && dst->depth->desc.height == 64,
+               "binding dst lazily recreates depth at matching 64x64 dimensions");
+        uint8_t px[4] = {};
+        expect(read_rt_pixel(dst, 32, 32, px) && close_to(px[0], 0) && close_to(px[1], 255) && close_to(px[2], 0),
+               "64x64 dst preserves handed-off green pixels after depth recreation");
+        render::set_active_target(nullptr);
+        dst->release();
+    }
+
+    // 4k. Regression: Materializing a deferred Blit(A, B) while a StencilOverride(color_off=true) is active
+    //     must ignore the override during replay and preserve the override afterwards.
+    {
+        render::reset_blit_elision_stats_for_test();
+        auto* a = render::get_temporary(24, 24, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        auto* b = render::get_temporary(24, 24, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        clear_rt(dev, a, 1.0f, 0.0f, 0.0f, 1.0f);  // red
+        clear_rt(dev, b, 0.0f, 0.0f, 1.0f, 1.0f);  // blue
+
+        render::blit(a, b, nullptr, -1);
+
+        render::StencilOverride ovr{};
+        ovr.color_off = true;
+        render::set_stencil_override(&ovr);
+        uint8_t px[4] = {};
+        const bool ok_read = read_rt_pixel(b, 12, 12, px);
+        render::set_stencil_override(nullptr);
+
+        auto st = render::blit_elision_stats_for_test();
+        expect(st.deferred == 1 && st.flushed == 1,
+               "read_back(B) under StencilOverride(color_off=true) materialized deferred Blit");
+        expect(ok_read && close_to(px[0], 255) && close_to(px[1], 0) && close_to(px[2], 0),
+               "materialized Blit wrote red into B despite active StencilOverride(color_off=true)");
+        render::set_active_target(nullptr);
+        render::release_temporary(a);
+        render::release_temporary(b);
     }
 
     // 5. Counting non-HDR device (Vita model): prove exact 0 BlitCopy draws & 0 extra color RT allocations for:

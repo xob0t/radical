@@ -1213,6 +1213,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         buffer_token = 0;
         color = dev->create_texture(d, nullptr);
         created_color_format = color ? cf : gfx::Format::Unknown;
+        created_gformat = color ? color_format : fmt::None;
         created_mips = color ? levels : 0;
         bump_texture_state_generation();
         if (color) log_if_spilled(temporary ? "RenderTexture(temp)" : "RenderTexture", name, dev, color.get(), false, false);
@@ -1227,6 +1228,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         if (color) bump_texture_state_generation();
         color.reset();
         created_color_format = gfx::Format::Unknown;
+        created_gformat = fmt::None;
         created_mips = 0;
     }
     if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
@@ -1241,6 +1243,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         if (!depth && optional_prewarm) {
             color.reset();
             created_color_format = gfx::Format::Unknown;
+            created_gformat = fmt::None;
             created_mips = 0;
             return false;
         }
@@ -1252,6 +1255,25 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     return created();
 }
 
+bool RenderTexture::attachments_ready() const {
+    if (!color && !depth) return false;
+    if (color_format != fmt::None) {
+        if (!color || color->desc.width != width || color->desc.height != height ||
+            created_gformat != color_format)
+            return false;
+    } else if (color) {
+        return false;
+    }
+    if (depth_format != fmt::None) {
+        if (!depth || depth->desc.width != width || depth->desc.height != height ||
+            depth->desc.format != fmt::to_device(depth_format))
+            return false;
+    } else if (depth) {
+        return false;
+    }
+    return true;
+}
+
 void RenderTexture::release() {
     on_render_texture_releasing(this);
     unbind_render_target(this);
@@ -1260,6 +1282,7 @@ void RenderTexture::release() {
     color.reset();
     depth.reset();
     created_color_format = gfx::Format::Unknown;
+    created_gformat = fmt::None;
     created_mips = 0;
     released = false;
 }

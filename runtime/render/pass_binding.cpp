@@ -6452,6 +6452,21 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
 
 bool detail::stencil_override_active() { return g_stencil_override != nullptr; }
 
+detail::ScopedClearTransientOverrides::ScopedClearTransientOverrides()
+    : saved_stencil(g_stencil_override),
+      saved_reserved_stencil(g_reserved_stencil_bits),
+      saved_light_scissor(g_light_scissor_active) {
+    g_stencil_override = nullptr;
+    g_reserved_stencil_bits = 0;
+    g_light_scissor_active = false;
+}
+
+detail::ScopedClearTransientOverrides::~ScopedClearTransientOverrides() {
+    g_stencil_override = saved_stencil;
+    g_reserved_stencil_bits = saved_reserved_stencil;
+    g_light_scissor_active = saved_light_scissor;
+}
+
 uint64_t detail::pass_draw_plan_builds_for_test() { return g_pass_draw_plan_builds; }
 
 namespace {

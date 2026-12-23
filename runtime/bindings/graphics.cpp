@@ -46,7 +46,7 @@ RenderBuffer render_buffer(intptr_t self, bool depth) {
     auto* rt = object_cast<RenderTexture>(self);
     if (!simple_target(rt)) return {};
     flush_deferred_blit_for(rt);
-    if (!rt->is_created() && !rt->create()) return {};
+    if ((rt->released || !rt->attachments_ready()) && !rt->create()) return {};
     if (!rt->buffer_token) {
         static uintptr_t next = 0;
         next += 2;

@@ -136,8 +136,10 @@ void bind_device_target(RenderTexture* rt);
 void set_pixel_viewport(const Rect& r);
 Material* blit_material();
 
-bool can_swap_color_attachments(const RenderTexture* src, const RenderTexture* dst) {
-    if (!src || !dst || src == dst || src->is_destroyed() || dst->is_destroyed()) return false;
+bool can_swap_color_attachments(const RenderTexture* src, const RenderTexture* dst,
+                                bool allow_retiring_src = false) {
+    if (!src || !dst || src == dst || (!allow_retiring_src && src->is_destroyed()) || dst->is_destroyed())
+        return false;
     if (!src->color || src->released) return false;
     if (src->width <= 0 || src->height <= 0 || src->width != dst->width || src->height != dst->height) return false;
     if (src->color_format == fmt::None || src->color_format != dst->color_format) return false;
@@ -180,18 +182,28 @@ void cancel_deferred_blit() {
     update_deferred_dirty_flag();
 }
 
-bool try_handoff_deferred_blit() {
+bool try_handoff_deferred_blit(bool allow_retiring_src = false) {
     if (!g_deferred_blit.active()) return false;
     RenderTexture* s = g_deferred_blit.src;
     RenderTexture* d = g_deferred_blit.dst;
-    if (!can_swap_color_attachments(s, d)) return false;
-    if (d->released && d->color) {
+    if (!can_swap_color_attachments(s, d, allow_retiring_src)) return false;
+    // If dst had a deferred RenderTexture.Release() pending, drop both its stale color and depth
+    // buffers so neither leaks into src nor gets paired with the new color attachment.
+    if (d->released) {
         d->color.reset();
+        d->depth.reset();
         d->created_color_format = gfx::Format::Unknown;
+        d->created_gformat = fmt::None;
         d->created_mips = 0;
+    } else if (d->depth && (d->depth_format == fmt::None || d->depth->desc.width != d->width ||
+                            d->depth->desc.height != d->height ||
+                            d->depth->desc.format != fmt::to_device(d->depth_format))) {
+        // Never leave a stale/mismatched depth attachment paired with the handed-off color buffer.
+        d->depth.reset();
     }
     std::swap(d->color, s->color);
     std::swap(d->created_color_format, s->created_color_format);
+    std::swap(d->created_gformat, s->created_gformat);
     std::swap(d->created_mips, s->created_mips);
     d->released = false;
     d->buffer_token = 0;
@@ -207,16 +219,31 @@ bool try_handoff_deferred_blit() {
     return true;
 }
 
-void flush_deferred_blit() {
+void flush_deferred_blit(bool allow_retiring_src = false) {
     if (!g_deferred_blit.active() || g_flushing_deferred_blit) return;
     RenderTexture* s = g_deferred_blit.src;
     RenderTexture* d = g_deferred_blit.dst;
     g_deferred_blit = {};
     update_deferred_dirty_flag();
-    if (!s || s->is_destroyed() || !d || d->is_destroyed()) return;
+    if (!s || (!allow_retiring_src && s->is_destroyed()) || !d || d->is_destroyed()) return;
 
     g_blit_elision_stats.flushed++;
     g_flushing_deferred_blit = true;
+    if (s->is_destroyed()) {
+        // Retiring source: Object::retire() already marked s->destroyed before on_retire(), so
+        // shader-based texture_of() would reject s; copy the live GPU color buffer directly.
+        gfx::Device* dev = device();
+        if (dev && s->color && d->create() && d->color) {
+            const gfx::TextureDesc& sd = s->color->desc;
+            const gfx::TextureDesc& dd = d->color->desc;
+            if (sd.width == dd.width && sd.height == dd.height && sd.format == dd.format)
+                dev->copy_texture(s->color.get(), d->color.get());
+        }
+        g_flushing_deferred_blit = false;
+        update_deferred_dirty_flag();
+        return;
+    }
+
     RenderTexture* saved_active = g_active;
     RenderTexture* saved_target_rt = g_target_rt;
     const Rect saved_vp = g_pixel_viewport;
@@ -224,7 +251,12 @@ void flush_deferred_blit() {
     g_current = nullptr;
     touch_gl();
 
-    blit_quad_rect(s, d, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, nullptr);
+    {
+        // Replay with clean transient overrides (no StencilOverride, reserved stencil bits, or light
+        // scissor installed between deferring the Blit and materializing it).
+        ScopedClearTransientOverrides clear_overrides;
+        blit_quad_rect(s, d, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, nullptr);
+    }
 
     g_current = saved_cur;
     g_flushing_deferred_blit = false;
@@ -2800,7 +2832,8 @@ void on_render_texture_retiring(RenderTexture* rt) {
     if (g_deferred_blit.dst == rt) {
         cancel_deferred_blit();
     } else if (g_deferred_blit.src == rt) {
-        if (!try_handoff_deferred_blit()) flush_deferred_blit();
+        if (!try_handoff_deferred_blit(/*allow_retiring_src=*/true))
+            flush_deferred_blit(/*allow_retiring_src=*/true);
     }
 }
 
