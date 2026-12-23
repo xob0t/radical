@@ -121,19 +121,31 @@ public:
     };
 
     // Projects the actual kernel block size and available kernel free memory for grow_and_alloc(size),
-    // mirroring new_shared_block()'s retry release of empty shared blocks and halving step-down when
-    // `kernel_free < block_size_`. If even the smallest feasible block (`align_up(size, granule_)`)
-    // exceeds available memory, returns that smallest feasible block so emergency reclaim still fires.
+    // mirroring new_block_with_retry()'s unconditional release of empty shared blocks when the first
+    // kernel allocation fails (dedicated `need > kernel_free`, or shared `kernel_free < block_size_`)
+    // and new_shared_block()'s halving step-down. If even the smallest feasible block
+    // (`align_up(size, granule_)`) exceeds available memory, returns that smallest feasible block so
+    // emergency reclaim still fires.
     GrowProjection project_grow(size_t size, size_t kernel_free) const {
         size = align_up_size(std::max<size_t>(size, 16), 16);
-        if (size >= block_size_ / 2) return {align_up_size(size, granule_), kernel_free};
+        auto avail_with_empty_shared = [&] {
+            size_t avail = kernel_free;
+            for (const Block* b : blocks_) {
+                if (is_empty_shared(*b)) avail = (SIZE_MAX - avail < b->size) ? SIZE_MAX : avail + b->size;
+            }
+            return avail;
+        };
+        if (size >= block_size_ / 2) {
+            const size_t need = align_up_size(size, granule_);
+            // When `need <= kernel_free`, new_block_with_retry() succeeds without touching empty shared
+            // blocks (preserving idle hysteresis). When `need > kernel_free`, its first try fails and it
+            // unconditionally calls release_empty_shared() before retrying.
+            return {need, need > kernel_free ? avail_with_empty_shared() : kernel_free};
+        }
         const size_t min_block = align_up_size(size, granule_);
         if (min_block == 0 || min_block >= block_size_) return {block_size_, kernel_free};
         if (kernel_free >= block_size_) return {block_size_, kernel_free};
-        size_t avail = kernel_free;
-        for (const Block* b : blocks_) {
-            if (is_empty_shared(*b)) avail = (SIZE_MAX - avail < b->size) ? SIZE_MAX : avail + b->size;
-        }
+        const size_t avail = avail_with_empty_shared();
         if (avail >= block_size_) return {block_size_, avail};
         size_t cand = align_up_size(block_size_ / 2, granule_);
         if (cand >= block_size_) cand = min_block;

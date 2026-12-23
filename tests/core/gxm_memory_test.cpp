@@ -2048,6 +2048,89 @@ void test_two_tier_stepdown_uses_effective_grow_bytes() {
         expect(heap.release_empty_shared() == 72 * kM && be.live_bytes == 0 && be.bad_frees == 0,
                "empty 2 MiB shared recovery test frees cleanly");
     }
+
+    // Case 5: Dedicated request exceeding raw kernel_free vs fitting in raw kernel_free with a recently
+    // emptied 16 MiB shared block (90 MiB capacity: 64 MiB occupied shared + 16 MiB recently emptied shared
+    // -> 10 MiB raw free):
+    //   - 10 MiB dedicated request fits in raw 10 MiB free -> project_grow keeps raw 10 MiB (preserves idle
+    //     hysteresis on the recently emptied 16 MiB shared block without releasing it).
+    //   - 12 MiB dedicated request exceeds raw 10 MiB free -> new_block_with_retry() is guaranteed to release
+    //     the 16 MiB empty shared block (10 + 16 = 26 MiB, 26 - 12 = 14 MiB >= 6 MiB emergency floor):
+    //     MUST stay in SoftProactive with 0 cold evictions and leave 14 MiB kernel free!
+    {
+        FakeBackend be;
+        be.max_bytes = 90 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+        std::vector<std::pair<uint8_t*, size_t>> cold_drawn;
+        for (int i = 0; i < 32; ++i) {
+            size_t g = 0;
+            cold_drawn.push_back({heap.alloc(2 * kM, 64, g), g});
+        }
+        // Open 5th 16 MiB shared block and immediately free its allocation (recently emptied, idle = 0).
+        size_t tmp_g = 0;
+        uint8_t* tmp = heap.alloc(2 * kM, 64, tmp_g);
+        heap.free(tmp, tmp_g);
+        expect(heap.stats().blocks == 5 && heap.has_empty_shared() && (be.max_bytes - be.live_bytes) == 10 * kM,
+               "dedicated empty-16MiB setup: 64 MiB occupied + 16 MiB recently emptied shared (10 MiB raw free)");
+
+        // 10 MiB dedicated fits in raw 10 MiB: project_grow does NOT count the recently emptied shared block,
+        // and allocating it preserves idle hysteresis (5th shared block stays alive!).
+        const GxmHeap::GrowProjection proj10 = heap.project_grow(10 * kM, 10 * kM);
+        expect(proj10.grow_bytes == 10 * kM && proj10.kernel_free == 10 * kM,
+               "10 MiB dedicated fitting in 10 MiB raw free preserves raw kernel_free in project_grow");
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.emergency_kernel_free = 6 * kM;
+        cfg.empty_shared_idle_frames = 180;
+        HeadroomReclaimState st10;
+        size_t ded10_g = 0;
+        uint8_t* ded10 = alloc_with_reclaim(
+            heap, 10 * kM, 256, ded10_g, true, 5, cfg, st10, [&] { return be.max_bytes - be.live_bytes; },
+            [](size_t, ReclaimMode) { return size_t(0); }, [] {});
+        expect(ded10 != nullptr && ded10_g == 10 * kM && heap.stats().blocks == 6 && be.shared_free_calls == 0,
+               "10 MiB dedicated fitting in raw free preserves recently emptied 16 MiB shared block under idle hysteresis");
+        heap.free(ded10, ded10_g);
+
+        // 12 MiB dedicated exceeds raw 10 MiB: project_grow includes guaranteed 16 MiB release (26 MiB avail ->
+        // 14 MiB post-grow >= 6 MiB), so SoftProactive runs with 0 cold evictions and leaves 14 MiB free!
+        const GxmHeap::GrowProjection proj12 = heap.project_grow(12 * kM, 10 * kM);
+        expect(proj12.grow_bytes == 12 * kM && proj12.kernel_free == 26 * kM,
+               "12 MiB dedicated exceeding 10 MiB raw free projects 26 MiB avail via guaranteed empty-shared release");
+        HeadroomReclaimState st12;
+        int soft_calls = 0, hard_calls = 0, cold_evictions = 0;
+        auto reclaim_fn = [&](size_t need, ReclaimMode rmode) -> size_t {
+            if (rmode == ReclaimMode::SoftProactive) {
+                soft_calls++;
+                return 0;
+            }
+            hard_calls++;
+            size_t freed = 0;
+            while (!cold_drawn.empty() && (need == 0 || freed < need)) {
+                auto [p, s] = cold_drawn.back();
+                cold_drawn.pop_back();
+                heap.free(p, s);
+                freed += s;
+                cold_evictions++;
+            }
+            return freed;
+        };
+
+        size_t ded12_g = 0;
+        uint8_t* ded12 = alloc_with_reclaim(
+            heap, 12 * kM, 256, ded12_g, true, 6, cfg, st12, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(ded12 != nullptr && ded12_g == 12 * kM, "12 MiB dedicated alloc succeeds");
+        expect(soft_calls == 1 && hard_calls == 0 && cold_evictions == 0 && st12.proactive_emergency_triggers == 0,
+               "12 MiB dedicated with guaranteed 16 MiB empty-shared release uses SoftProactive only (0 cold evictions)");
+        expect((be.max_bytes - be.live_bytes) == 14 * kM && heap.stats().blocks == 5,
+               "final kernel free is exact 14 MiB after releasing empty 16 MiB shared block and allocating 12 MiB");
+
+        heap.free(ded12, ded12_g);
+        for (auto [q, s] : cold_drawn) heap.free(q, s);
+        expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+               "dedicated empty-16MiB recovery test frees cleanly");
+    }
 }
 
 }  // namespace
