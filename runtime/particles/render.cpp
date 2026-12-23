@@ -3068,6 +3068,7 @@ void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count
         for (size_t i = 0; i < count; i++) draw_renderer(list[i]);
         return;
     }
+    if (!render::material_has_drawable_pass(k0.mat, true)) return;
     const Camera* cur_cam = render::current_camera();
     CameraBasis cam;
     ParticleFrustum frustum;

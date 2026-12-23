@@ -336,6 +336,25 @@ bool affine_differs(const Affine& p, const Affine& q) {
     return d(p.a, q.a) || d(p.b, q.b) || d(p.c, q.c) || d(p.d, q.d) || d(p.tx, q.tx) || d(p.ty, q.ty);
 }
 
+inline bool pose_scalar_close(float u, float v) {
+    return std::isfinite(u) && std::isfinite(v) && std::fabs(u - v) <= 1e-5f * (1.0f + std::fabs(v));
+}
+
+inline bool pose_vec2_close(Vector2 u, Vector2 v) {
+    return pose_scalar_close(u.x, v.x) && pose_scalar_close(u.y, v.y);
+}
+
+inline bool pose_positive_rel_close(float u, float v) {
+    return (u > 0.0f) && (v > 0.0f) && std::isfinite(u) && std::isfinite(v) && std::fabs(u - v) <= 1e-5f * v;
+}
+
+inline bool pose_vec2_within_up_to_sign(Vector2 u, Vector2 v, float tol) {
+    if (!std::isfinite(u.x) || !std::isfinite(u.y) || !std::isfinite(v.x) || !std::isfinite(v.y) || !(tol >= 0.0f))
+        return false;
+    return (std::fabs(u.x - v.x) <= tol && std::fabs(u.y - v.y) <= tol) ||
+           (std::fabs(u.x + v.x) <= tol && std::fabs(u.y + v.y) <= tol);
+}
+
 // R(-angle) * [linear(w), col_z]: the unrotated 2D linear basis of a body's Transform (columns X, Y, Z projected to XY).
 inline void unrotated_linear_basis(const Affine& w, Vector2 col_z, float angle, float out[6]) {
     if (angle != 0.0f) {
@@ -1853,6 +1872,105 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
     rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
 }
 
+// True when `rel` produces the exact same Box2D fixture geometry in host-body local space as `built`
+// (within `affine_differs`'s relative tolerance), e.g. X/Y scale flips on a centered box/capsule or
+// spinning a centered circle. Forces a rebuild whenever any dimension on `rel` or `built` is within
+// 5*b2_linearSlop (0.025) of Box2D's hull-welding / zero-radius / capsule-degeneracy thresholds, and
+// bounds box half-edge matching by the minimum altitude so sheared high-aspect boxes never drift across
+// collinearity. Comparing against `c->built_relative` (never overwriting it when skipped) prevents drift.
+bool shape_pose_equivalent(const Collider2D* c, const Affine& rel, const Affine& built) {
+    if (c->fixtures.empty() || c->error_state != ColliderErrorState::None || c->used_by_effector) return false;
+    // A solid fixture on a dynamic body contributes to Box2D's m_sweep.localCenter; require exact center
+    // equality there so flipping a tiny non-zero serialized offset (e.g. 1e-8) cannot shift localCenter
+    // and perturb integrated body positions by an ULP. Triggers and static/kinematic bodies have zero
+    // mass contribution and use affine_differs's standard 1e-5 tolerance.
+    const bool dynamic_solid = !c->is_trigger && c->host && c->host->GetType() == b2_dynamicBody;
+    auto center_matches = [&](Vector2 u, Vector2 v) {
+        if (dynamic_solid) return std::isfinite(u.x) && std::isfinite(u.y) && u.x == v.x && u.y == v.y;
+        return pose_vec2_close(u, v);
+    };
+    // Box2D's b2ComputeHull welds points within 4*b2_linearSlop (0.02) and drops collinear edges within
+    // 2*b2_linearSlop (0.01); never skip rebuilds when any shape dimension is <= 5*b2_linearSlop (0.025).
+    constexpr float kHullBoundaryMargin = 5.0f * b2_linearSlop;
+    switch (c->class_id) {
+        case ClassID::CircleCollider2D: {
+            if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
+            const float r_new = c->radius * std::max(scale_of(rel, true), scale_of(rel, false));
+            const float r_old = c->radius * std::max(scale_of(built, true), scale_of(built, false));
+            if (!(r_new > kHullBoundaryMargin) || !(r_old > kHullBoundaryMargin)) return false;
+            return pose_positive_rel_close(r_new, r_old);
+        }
+        case ClassID::BoxCollider2D: {
+            if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
+            const float hx = c->size.x * 0.5f, hy = c->size.y * 0.5f;
+            const Vector2 u_new{rel.a * hx, rel.b * hx}, v_new{rel.c * hy, rel.d * hy};
+            const Vector2 u_old{built.a * hx, built.b * hx}, v_old{built.c * hy, built.d * hy};
+            const float lu_new = detmath::hypot(u_new.x, u_new.y);
+            const float lv_new = detmath::hypot(v_new.x, v_new.y);
+            const float lu_old = detmath::hypot(u_old.x, u_old.y);
+            const float lv_old = detmath::hypot(v_old.x, v_old.y);
+            const float area_new = 4.0f * std::fabs(u_new.x * v_new.y - u_new.y * v_new.x);
+            const float area_old = 4.0f * std::fabs(u_old.x * v_old.y - u_old.y * v_old.x);
+            if (!(lu_new > 0.0f) || !(lv_new > 0.0f) || !(area_new > 0.0f) || !std::isfinite(area_new) ||
+                !(lu_old > 0.0f) || !(lv_old > 0.0f) || !(area_old > 0.0f) || !std::isfinite(area_old))
+                return false;
+            const float alt_u_new = area_new / (2.0f * lv_new);
+            const float alt_v_new = area_new / (2.0f * lu_new);
+            const float alt_u_old = area_old / (2.0f * lv_old);
+            const float alt_v_old = area_old / (2.0f * lu_old);
+            const float min_width_new = std::min({2.0f * lu_new, 2.0f * lv_new, alt_u_new, alt_v_new});
+            const float min_width_old = std::min({2.0f * lu_old, 2.0f * lv_old, alt_u_old, alt_v_old});
+            if (!(min_width_new > kHullBoundaryMargin) || !(min_width_old > kHullBoundaryMargin)) return false;
+            // Bound half-edge tolerance by the minimum altitude/half-edge, never by a long sheared edge.
+            const float tol = 1e-5f * std::min({lu_old, lv_old, alt_u_old, alt_v_old});
+            const bool direct = pose_vec2_within_up_to_sign(u_new, u_old, tol) &&
+                                pose_vec2_within_up_to_sign(v_new, v_old, tol);
+            const bool swapped = pose_vec2_within_up_to_sign(u_new, v_old, tol) &&
+                                 pose_vec2_within_up_to_sign(v_new, u_old, tol);
+            if (!direct && !swapped) return false;
+            if (c->edge_radius > 0.0f) {
+                const float er_new = c->edge_radius * std::max(scale_of(rel, true), scale_of(rel, false));
+                const float er_old = c->edge_radius * std::max(scale_of(built, true), scale_of(built, false));
+                if (!pose_positive_rel_close(er_new, er_old)) return false;
+            }
+            return true;
+        }
+        case ClassID::CapsuleCollider2D: {
+            if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
+            const float sx_new = scale_of(rel, true), sy_new = scale_of(rel, false);
+            const float sx_old = scale_of(built, true), sy_old = scale_of(built, false);
+            const bool vertical = c->direction == 0;
+            const float w_new = std::fabs(c->size.x) * sx_new, h_new = std::fabs(c->size.y) * sy_new;
+            const float w_old = std::fabs(c->size.x) * sx_old, h_old = std::fabs(c->size.y) * sy_old;
+            const float r_new = (vertical ? w_new : h_new) * 0.5f;
+            const float r_old = (vertical ? w_old : h_old) * 0.5f;
+            if (!(2.0f * r_new > kHullBoundaryMargin) || !(2.0f * r_old > kHullBoundaryMargin)) return false;
+            const float half_new = std::max(0.0f, (vertical ? h_new : w_new) * 0.5f - r_new);
+            const float half_old = std::max(0.0f, (vertical ? h_old : w_old) * 0.5f - r_old);
+            const bool deg_new = half_new <= b2_linearSlop;
+            const bool deg_old = half_old <= b2_linearSlop;
+            if (deg_new != deg_old) return false;
+            if (deg_new) {
+                if (half_new > 0.5f * b2_linearSlop || half_old > 0.5f * b2_linearSlop) return false;
+                return pose_positive_rel_close(r_new, r_old);
+            }
+            if (!(half_new > kHullBoundaryMargin) || !(half_old > kHullBoundaryMargin)) return false;
+            if (!pose_positive_rel_close(r_new, r_old)) return false;
+            if (!pose_positive_rel_close(half_new, half_old)) return false;
+            Vector2 axis_new = vertical ? Vector2{rel.c, rel.d} : Vector2{rel.a, rel.b};
+            Vector2 axis_old = vertical ? Vector2{built.c, built.d} : Vector2{built.a, built.b};
+            const float len_new = detmath::hypot(axis_new.x, axis_new.y);
+            const float len_old = detmath::hypot(axis_old.x, axis_old.y);
+            if (!(len_new > 0.0f) || !(len_old > 0.0f)) return false;
+            axis_new = {axis_new.x / len_new, axis_new.y / len_new};
+            axis_old = {axis_old.x / len_old, axis_old.y / len_old};
+            return pose_vec2_within_up_to_sign(axis_new, axis_old, 1e-5f);
+        }
+        default:
+            return false;
+    }
+}
+
 void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incremental) {
     if (!c || !c->host) return;
     Transform* t = transform_of(c);
@@ -1898,7 +2016,8 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
         host_pose = rb->synced;
     }
     const bool reshaped = c->built_version != c->shape_version;
-    if (reshaped || affine_differs(relative_to(host_pose, w), c->built_relative)) {
+    const Affine rel = relative_to(host_pose, w);
+    if (reshaped || (affine_differs(rel, c->built_relative) && !shape_pose_equivalent(c, rel, c->built_relative))) {
         // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
         static profile::Counter* p_rebuild = nullptr;
         profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));

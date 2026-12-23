@@ -4160,6 +4160,449 @@ int main() {
         }
     }
 
+    // Symmetry-aware pose check in sync_collider_pose: skip redundant Box2D fixture teardowns and broadphase
+    // rebuilds when a Transform flip or rotation produces the exact same host-space fixture geometry, while
+    // always rebuilding genuinely different shapes and never accumulating drift across small incremental steps.
+    {
+        begin();
+        settings().auto_sync_transforms = true;
+        settings().gravity = {0, 0};
+        ContactFilter all_filter;
+        all_filter.use_triggers = true;
+        all_filter.use_layer_mask = false;
+        constexpr float kPiF = 3.14159265358979323846f;
+        auto rot_z = [](float deg) -> Quaternion {
+            const float half = deg * (kPiF / 180.0f) * 0.5f;
+            return {0.0f, 0.0f, std::sin(half), std::cos(half)};
+        };
+
+        // 1. CircleCollider2D: centered rotation & X/Y flips skip rebuild; off-center & radius changes rebuild.
+        {
+            GameObject* body = make_go("sym_circle_body", {0.0f, 0.0f, 0.0f});
+            add_body(body, 1);  // kinematic
+            GameObject* centered_go = make_go("sym_circle_centered", {0.0f, 0.0f, 0.0f});
+            centered_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_cent = add_circle(centered_go, 1.0f);
+
+            GameObject* off_go = make_go("sym_circle_off", {0.0f, 0.0f, 0.0f});
+            off_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_off = add_circle(off_go, 0.5f);
+            c_off->offset = {2.0f, 0.0f};
+            c_off->changed();
+
+            sync_transforms();
+            const uint32_t cent_seq0 = c_cent->build_seq;
+            const uint32_t off_seq0 = c_off->build_seq;
+
+            // Spin centered circle through arbitrary angles + flip X and Y: zero rebuilds.
+            for (float deg : {17.0f, 45.0f, 90.0f, 180.0f, 273.5f}) {
+                centered_go->transform()->set_local_rotation(rot_z(deg));
+                sync_transforms();
+            }
+            set_scale(centered_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            set_scale(centered_go, {-1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            expect(c_cent->build_seq == cent_seq0,
+                   "symmetry circle: centered rotations and X/Y flips skip fixture rebuild");
+
+            // Non-uniform scale with unchanged max(sx, sy) skips rebuild; larger max(sx, sy) rebuilds.
+            set_scale(centered_go, {2.0f, 1.0f, 1.0f});
+            sync_transforms();
+            const uint32_t cent_seq_scaled = c_cent->build_seq;
+            expect(cent_seq_scaled > cent_seq0,
+                   "symmetry circle: radius-changing scale (2, 1) rebuilds fixture");
+            set_scale(centered_go, {1.0f, 2.0f, 1.0f});
+            sync_transforms();
+            expect(c_cent->build_seq == cent_seq_scaled,
+                   "symmetry circle: non-uniform scale (2,1)->(1,2) with same max scale skips rebuild");
+            set_scale(centered_go, {3.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_cent->build_seq > cent_seq_scaled && !overlap_point({2.8f, 0.0f}, all_filter).empty(),
+                   "symmetry circle: radius growth (1,2)->(3,1) rebuilds and updates overlap");
+
+            // Off-center circle: Y-flip leaves center (2,0) fixed -> skips rebuild; X-flip & rotation -> rebuild!
+            set_scale(off_go, {1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            expect(c_off->build_seq == off_seq0,
+                   "symmetry circle: off-center (2,0) Y-flip keeps center fixed and skips rebuild");
+            set_scale(off_go, {-1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            const uint32_t off_seq_xflip = c_off->build_seq;
+            expect(off_seq_xflip > off_seq0 && !overlap_point({-2.0f, 0.0f}, all_filter).empty(),
+                   "symmetry circle: off-center (2,0) X-flip moves center to (-2,0) and rebuilds");
+            off_go->transform()->set_local_rotation(rot_z(90.0f));
+            sync_transforms();
+            expect(c_off->build_seq > off_seq_xflip && !overlap_point({0.0f, -2.0f}, all_filter).empty(),
+                   "symmetry circle: off-center 90-deg rotation rebuilds at new center");
+
+            destroy(off_go);
+            destroy(centered_go);
+            destroy(body);
+            flush_graveyard();
+        }
+
+        // 2. BoxCollider2D: X/Y/180 flips, square 90-deg, non-square 90-deg, off-center, skew, edge_radius, effector.
+        {
+            GameObject* body = make_go("sym_box_body", {20.0f, 0.0f, 0.0f});
+            add_body(body, 1);  // kinematic
+            GameObject* rect_go = make_go("sym_box_rect", {0.0f, 0.0f, 0.0f});
+            rect_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_rect = add_box(rect_go, {4.0f, 2.0f});
+
+            GameObject* sq_go = make_go("sym_box_sq", {0.0f, 8.0f, 0.0f});
+            sq_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_sq = add_box(sq_go, {2.0f, 2.0f});
+
+            GameObject* off_go = make_go("sym_box_off", {0.0f, -8.0f, 0.0f});
+            off_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_off = add_box(off_go, {2.0f, 2.0f});
+            c_off->offset = {1.5f, 0.0f};
+            c_off->changed();
+
+            GameObject* skew_parent = make_go("sym_skew_parent", {40.0f, 0.0f, 0.0f});
+            set_scale(skew_parent, {2.0f, 1.0f, 1.0f});
+            GameObject* skew_go = make_go("sym_box_skew", {0.0f, 0.0f, 0.0f});
+            skew_go->transform()->set_parent(skew_parent->transform(), false);
+            skew_go->transform()->set_local_rotation(rot_z(30.0f));
+            Collider2D* c_skew = add_box(skew_go, {4.0f, 2.0f});
+
+            GameObject* er_go = make_go("sym_box_er", {60.0f, 0.0f, 0.0f});
+            Collider2D* c_er = add_box(er_go, {2.0f, 2.0f});
+            c_er->edge_radius = 0.25f;
+            c_er->changed();
+
+            GameObject* eff_go = make_go("sym_box_eff", {70.0f, 0.0f, 0.0f});
+            Collider2D* c_eff = add_box(eff_go, {2.0f, 2.0f});
+            c_eff->used_by_effector = true;
+            c_eff->changed();
+
+            sync_transforms();
+            const uint32_t rect_seq0 = c_rect->build_seq;
+            const uint32_t sq_seq0 = c_sq->build_seq;
+            const uint32_t off_seq0 = c_off->build_seq;
+            const uint32_t skew_seq0 = c_skew->build_seq;
+            const uint32_t er_seq0 = c_er->build_seq;
+            const uint32_t eff_seq0 = c_eff->build_seq;
+
+            // Centered 4x2 box: X-flip, Y-flip, and 180-deg rotation preserve geometry -> zero rebuilds.
+            set_scale(rect_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            set_scale(rect_go, {-1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            set_scale(rect_go, {1.0f, 1.0f, 1.0f});
+            rect_go->transform()->set_local_rotation(rot_z(180.0f));
+            sync_transforms();
+            expect(c_rect->build_seq == rect_seq0 && !overlap_point({21.8f, 0.0f}, all_filter).empty(),
+                   "symmetry box: centered X-flip, Y-flip, and 180-deg rotation skip fixture rebuild");
+
+            // Centered 4x2 box rotated 90 deg -> MUST rebuild (2x4 instead of 4x2).
+            rect_go->transform()->set_local_rotation(rot_z(90.0f));
+            sync_transforms();
+            expect(c_rect->build_seq > rect_seq0 && !overlap_point({20.0f, 1.8f}, all_filter).empty() &&
+                       overlap_point({21.8f, 0.0f}, all_filter).empty(),
+                   "symmetry box: non-square 90-deg rotation rebuilds fixture");
+
+            // Centered 2x2 square rotated 90 deg -> swapped axes match -> skips rebuild.
+            sq_go->transform()->set_local_rotation(rot_z(90.0f));
+            sync_transforms();
+            expect(c_sq->build_seq == sq_seq0,
+                   "symmetry box: centered square 90-deg rotation skips fixture rebuild");
+
+            // Off-center box (offset = (1.5, 0)): Y-flip skips rebuild; X-flip rebuilds!
+            set_scale(off_go, {1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            expect(c_off->build_seq == off_seq0,
+                   "symmetry box: off-center (1.5,0) Y-flip skips fixture rebuild");
+            set_scale(off_go, {-1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            expect(c_off->build_seq > off_seq0 && !overlap_point({18.5f, -8.0f}, all_filter).empty() &&
+                       overlap_point({21.5f, -8.0f}, all_filter).empty(),
+                   "symmetry box: off-center (1.5,0) X-flip rebuilds at mirrored center");
+
+            // Skewed 30-deg box under parent scale (2,1): parent X-flip changes parallelogram -> MUST rebuild!
+            set_scale(skew_parent, {-2.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_skew->build_seq > skew_seq0,
+                   "symmetry box: skewed rotated box under parent X-flip rebuilds fixture");
+
+            // Edge-radius box: X-flip with same scale skips rebuild; scale change rebuilds!
+            set_scale(er_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_er->build_seq == er_seq0,
+                   "symmetry box: edge_radius box X-flip at same scale skips rebuild");
+            set_scale(er_go, {-2.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_er->build_seq > er_seq0,
+                   "symmetry box: edge_radius box scale change rebuilds fixture");
+
+            // used_by_effector box: conservatively rebuilds on X-flip.
+            set_scale(eff_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_eff->build_seq > eff_seq0,
+                   "symmetry box: used_by_effector conservatively rebuilds on scale flip");
+
+            destroy(eff_go);
+            destroy(er_go);
+            destroy(skew_go);
+            destroy(skew_parent);
+            destroy(off_go);
+            destroy(sq_go);
+            destroy(rect_go);
+            destroy(body);
+            flush_graveyard();
+        }
+
+        // 3. CapsuleCollider2D: vertical/horizontal flips, 90-deg rotation, off-center, and degenerate circle.
+        {
+            GameObject* body = make_go("sym_cap_body", {-20.0f, 0.0f, 0.0f});
+            add_body(body, 1);
+            GameObject* vcap_go = make_go("sym_vcap", {0.0f, 0.0f, 0.0f});
+            vcap_go->transform()->set_parent(body->transform(), false);
+            auto* c_vcap = new Collider2D(ClassID::CapsuleCollider2D);
+            c_vcap->size = {1.0f, 3.0f};
+            c_vcap->direction = 0;  // Vertical
+            vcap_go->add_component(c_vcap);
+            mark_dirty();
+
+            GameObject* hcap_go = make_go("sym_hcap", {0.0f, 8.0f, 0.0f});
+            hcap_go->transform()->set_parent(body->transform(), false);
+            auto* c_hcap = new Collider2D(ClassID::CapsuleCollider2D);
+            c_hcap->size = {3.0f, 1.0f};
+            c_hcap->direction = 1;  // Horizontal
+            hcap_go->add_component(c_hcap);
+            mark_dirty();
+
+            GameObject* dcap_go = make_go("sym_dcap", {0.0f, -8.0f, 0.0f});
+            dcap_go->transform()->set_parent(body->transform(), false);
+            auto* c_dcap = new Collider2D(ClassID::CapsuleCollider2D);
+            c_dcap->size = {2.0f, 2.0f};  // half == 0 -> single circle
+            c_dcap->direction = 0;
+            dcap_go->add_component(c_dcap);
+            mark_dirty();
+
+            sync_transforms();
+            const uint32_t vseq0 = c_vcap->build_seq;
+            const uint32_t hseq0 = c_hcap->build_seq;
+            const uint32_t dseq0 = c_dcap->build_seq;
+
+            set_scale(vcap_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            set_scale(vcap_go, {-1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            set_scale(vcap_go, {1.0f, 1.0f, 1.0f});
+            vcap_go->transform()->set_local_rotation(rot_z(180.0f));
+            sync_transforms();
+            expect(c_vcap->build_seq == vseq0,
+                   "symmetry capsule: vertical X-flip, Y-flip, and 180-deg rotation skip rebuild");
+
+            vcap_go->transform()->set_local_rotation(rot_z(90.0f));
+            sync_transforms();
+            expect(c_vcap->build_seq > vseq0 && !overlap_point({-18.7f, 0.0f}, all_filter).empty() &&
+                       overlap_point({-20.0f, 1.3f}, all_filter).empty(),
+                   "symmetry capsule: vertical 90-deg rotation rebuilds horizontally");
+
+            set_scale(hcap_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            set_scale(hcap_go, {1.0f, -1.0f, 1.0f});
+            sync_transforms();
+            expect(c_hcap->build_seq == hseq0,
+                   "symmetry capsule: horizontal X-flip and Y-flip skip rebuild");
+
+            dcap_go->transform()->set_local_rotation(rot_z(45.0f));
+            sync_transforms();
+            expect(c_dcap->build_seq == dseq0,
+                   "symmetry capsule: degenerate circle capsule rotation skips rebuild");
+
+            destroy(dcap_go);
+            destroy(hcap_go);
+            destroy(vcap_go);
+            destroy(body);
+            flush_graveyard();
+        }
+
+        // 4. Zero drift accumulation over 1,000 tiny incremental translations and 1,000 tiny rotations:
+        //    c->built_relative is NEVER overwritten when a step is skipped, so cumulative drift always triggers
+        //    rebuilds once the total delta from the built fixtures exceeds tolerance.
+        {
+            GameObject* body = make_go("sym_drift_body", {-50.0f, 0.0f, 0.0f});
+            add_body(body, 1);
+            GameObject* t_go = make_go("sym_drift_trans", {0.0f, 0.0f, 0.0f});
+            t_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_trans = add_box(t_go, {2.0f, 2.0f});
+
+            GameObject* r_go = make_go("sym_drift_rot", {0.0f, 6.0f, 0.0f});
+            r_go->transform()->set_parent(body->transform(), false);
+            Collider2D* c_rot = add_box(r_go, {4.0f, 1.0f});
+
+            sync_transforms();
+            const uint32_t t_seq0 = c_trans->build_seq;
+            const uint32_t r_seq0 = c_rot->build_seq;
+
+            for (int step = 1; step <= 1000; ++step) {
+                t_go->transform()->set_local_position({step * 5e-6f, 0.0f, 0.0f});
+                const float rad = step * 5e-6f;  // 0.005 rad total (~0.286 deg)
+                r_go->transform()->set_local_rotation({0.0f, 0.0f, std::sin(rad * 0.5f), std::cos(rad * 0.5f)});
+                sync_transforms();
+            }
+            expect(c_trans->build_seq > t_seq0 && std::fabs(c_trans->built_relative.tx - 0.005f) < 2e-5f,
+                   "symmetry drift: 1000 tiny translations do not accumulate drift (built_relative.tx tracks 0.005)");
+            expect(c_rot->build_seq > r_seq0 && std::fabs(c_rot->built_relative.b - std::sin(0.005f)) < 2e-5f,
+                   "symmetry drift: 1000 tiny rotations do not accumulate drift (built_relative tracks angle)");
+
+            destroy(r_go);
+            destroy(t_go);
+            destroy(body);
+            flush_graveyard();
+        }
+
+        // 5. Dynamic solid body: centered (offset.x == 0) skips rebuild on X-flip; tiny non-zero serialized
+        //    offset (1e-8) on a dynamic solid body MUST rebuild so Box2D's m_sweep.localCenter stays bit-exact.
+        {
+            GameObject* dyn = make_go("sym_dyn_body", {-70.0f, 0.0f, 0.0f});
+            add_body(dyn, 0);  // Dynamic
+            GameObject* exact_go = make_go("sym_dyn_exact", {0.0f, 0.0f, 0.0f});
+            exact_go->transform()->set_parent(dyn->transform(), false);
+            Collider2D* c_exact = add_box(exact_go, {2.0f, 2.0f}, false);
+            c_exact->offset = {0.0f, 0.5f};
+            c_exact->changed();
+
+            GameObject* tiny_go = make_go("sym_dyn_tiny_off", {0.0f, 0.0f, 0.0f});
+            tiny_go->transform()->set_parent(dyn->transform(), false);
+            Collider2D* c_tiny = add_box(tiny_go, {2.0f, 2.0f}, false);
+            c_tiny->offset = {1e-8f, 0.5f};
+            c_tiny->changed();
+
+            sync_transforms();
+            const uint32_t exact_seq0 = c_exact->build_seq;
+            const uint32_t tiny_seq0 = c_tiny->build_seq;
+
+            set_scale(exact_go, {-1.0f, 1.0f, 1.0f});
+            set_scale(tiny_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_exact->build_seq == exact_seq0,
+                   "symmetry dynamic solid: exact centered (0, 0.5) X-flip skips rebuild");
+            expect(c_tiny->build_seq > tiny_seq0,
+                   "symmetry dynamic solid: tiny non-zero offset.x (1e-8) X-flip rebuilds to keep localCenter exact");
+
+            destroy(tiny_go);
+            destroy(exact_go);
+            destroy(dyn);
+            flush_graveyard();
+        }
+
+        // 6. Shape-validity, hull-welding, and sheared-aspect boundary safety: never skip rebuilds when any
+        //    dimension is within 5*b2_linearSlop (0.025) of Box2D's weld/collinearity/zero-radius thresholds,
+        //    and bound sheared box matching by minimum altitude rather than long edge length.
+        {
+            // 6a. Box (0.020005, 1) scaled to (0.9995, 1) crosses 4*b2_linearSlop -> must rebuild to 0 fixtures!
+            GameObject* b_go = make_go("sym_thin_box", {-90.0f, 0.0f, 0.0f});
+            Collider2D* c_thin_box = add_box(b_go, {0.020005f, 1.0f}, false);
+            sync_transforms();
+            expect(c_thin_box->fixtures.size() == 1, "symmetry boundary: Box (0.020005, 1) starts with 1 fixture");
+            const uint32_t thin_box_seq0 = c_thin_box->build_seq;
+            set_scale(b_go, {0.9995f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_thin_box->build_seq > thin_box_seq0 && c_thin_box->fixtures.empty(),
+                   "symmetry boundary: Box (0.020005, 1) scaled to (0.9995, 1) rebuilds to 0 fixtures");
+
+            // 6b. Box (0.02, 1), offset (0.125, 0), child X-flip with translation 0 -> 0.25 (exact center & extents,
+            //     but floating-point rounding of transformed corners crosses Box2D's 0.02 weld threshold -> 0 fixtures).
+            GameObject* b_off_host = make_go("sym_thin_off_host", {-93.0f, 0.0f, 0.0f});
+            add_body(b_off_host, 1);
+            GameObject* b_off_go = make_go("sym_thin_off_child", {0.0f, 0.0f, 0.0f});
+            b_off_go->transform()->set_parent(b_off_host->transform(), false);
+            Collider2D* c_thin_off = add_box(b_off_go, {0.02f, 1.0f}, true);
+            c_thin_off->offset = {0.125f, 0.0f};
+            c_thin_off->changed();
+            sync_transforms();
+            const uint32_t thin_off_seq0 = c_thin_off->build_seq;
+            b_off_go->transform()->set_local_position({0.25f, 0.0f, 0.0f});
+            set_scale(b_off_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_thin_off->build_seq > thin_off_seq0 && c_thin_off->fixtures.empty(),
+                   "symmetry boundary: Box (0.02, 1) offset (0.125, 0) X-flip + shift 0->0.25 rebuilds to 0 fixtures");
+
+            // 6c. Vertical capsule (0.020005, 1) scaled to (0.9995, 1) drops the middle box -> 2 fixtures & circle-only mass!
+            GameObject* cap_go = make_go("sym_thin_cap", {-100.0f, 0.0f, 0.0f});
+            Rigidbody2D* cap_rb = add_body(cap_go, 0);
+            cap_rb->use_auto_mass = true;
+            auto* c_thin_cap = new Collider2D(ClassID::CapsuleCollider2D);
+            c_thin_cap->size = {0.020005f, 1.0f};
+            c_thin_cap->direction = 0;  // Vertical
+            cap_go->add_component(c_thin_cap);
+            mark_dirty();
+            sync_transforms();
+            const float mass_before = cap_rb->body->GetMass();
+            expect(c_thin_cap->fixtures.size() == 3 && mass_before > 0.01f,
+                   "symmetry boundary: Vertical capsule (0.020005, 1) starts with 3 fixtures");
+            set_scale(cap_go, {0.9995f, 1.0f, 1.0f});
+            sync_transforms();
+            const float mass_after = cap_rb->body->GetMass();
+            expect(c_thin_cap->fixtures.size() == 2 && std::fabs(mass_after - 0.000314002f) < 1e-5f,
+                   "symmetry boundary: Vertical capsule (0.020005, 1) scaled to (0.9995, 1) rebuilds to 2 fixtures and exact mass");
+
+            // 6d. Vertical capsule (0.02, 1), child X-flip with X translation 0.05 -> 0.049999 -> rebuilds to 2 fixtures!
+            GameObject* cap2_host = make_go("sym_thin_cap2_host", {-103.0f, 0.0f, 0.0f});
+            add_body(cap2_host, 1);
+            GameObject* cap2_go = make_go("sym_thin_cap2_child", {0.05f, 0.0f, 0.0f});
+            cap2_go->transform()->set_parent(cap2_host->transform(), false);
+            auto* c_thin_cap2 = new Collider2D(ClassID::CapsuleCollider2D);
+            c_thin_cap2->size = {0.02f, 1.0f};
+            c_thin_cap2->direction = 0;  // Vertical
+            c_thin_cap2->is_trigger = true;
+            cap2_go->add_component(c_thin_cap2);
+            mark_dirty();
+            sync_transforms();
+            const uint32_t cap2_seq0 = c_thin_cap2->build_seq;
+            cap2_go->transform()->set_local_position({0.049999f, 0.0f, 0.0f});
+            set_scale(cap2_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_thin_cap2->build_seq > cap2_seq0 && c_thin_cap2->fixtures.size() == 2,
+                   "symmetry boundary: Vertical capsule (0.02, 1) X-flip + shift 0.05->0.049999 rebuilds to 2 fixtures");
+
+            // 6e. Unit box rotated 45 deg, parent scale (600, 0.018) -> (600, 0.013) with child X-flip:
+            //     high-aspect shear must never tolerate perpendicular drift across collinearity -> 0 fixtures!
+            GameObject* sh_host = make_go("sym_shear_host", {-110.0f, 0.0f, 0.0f});
+            add_body(sh_host, 1);
+            set_scale(sh_host, {600.0f, 0.018f, 1.0f});
+            GameObject* sh_child = make_go("sym_shear_child", {0.0f, 0.0f, 0.0f});
+            sh_child->transform()->set_parent(sh_host->transform(), false);
+            sh_child->transform()->set_local_rotation(rot_z(45.0f));
+            Collider2D* c_shear = add_box(sh_child, {1.0f, 1.0f}, true);
+            sync_transforms();
+            expect(c_shear->fixtures.size() == 1,
+                   "symmetry boundary: rotated unit box under (600, 0.018) starts with 1 fixture");
+            const uint32_t shear_seq0 = c_shear->build_seq;
+            set_scale(sh_host, {600.0f, 0.013f, 1.0f});
+            set_scale(sh_child, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_shear->build_seq > shear_seq0 && c_shear->fixtures.empty(),
+                   "symmetry boundary: rotated unit box (600, 0.018)->(600, 0.013) + X-flip rebuilds to 0 fixtures");
+
+            // 6f. Tiny circle radius 0.000005 scaled to (0, 0) crosses zero-radius validity -> 0 fixtures!
+            GameObject* cir_go = make_go("sym_tiny_cir", {-120.0f, 0.0f, 0.0f});
+            Collider2D* c_tiny_cir = add_circle(cir_go, 0.000005f);
+            sync_transforms();
+            expect(c_tiny_cir->fixtures.size() == 1, "symmetry boundary: Circle r=0.000005 starts with 1 fixture");
+            set_scale(cir_go, {0.0f, 0.0f, 1.0f});
+            sync_transforms();
+            expect(c_tiny_cir->fixtures.empty(),
+                   "symmetry boundary: Circle r=0.000005 scaled to (0, 0) rebuilds to 0 fixtures");
+
+            destroy(cir_go);
+            destroy(sh_child);
+            destroy(sh_host);
+            destroy(cap2_go);
+            destroy(cap2_host);
+            destroy(cap_go);
+            destroy(b_off_go);
+            destroy(b_off_host);
+            destroy(b_go);
+            flush_graveyard();
+        }
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
