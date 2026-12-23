@@ -706,7 +706,7 @@ void test_pose_cache_and_persistent_vb() {
 void test_packed_skin_stream_parity() {
     enum class RigMode { Orthonormal, UniformOrtho, General };
     auto run_packed_case = [](const char* label, RigMode mode, int dim, gfx::AttribFormat idx_fmt,
-                              bool with_weights) {
+                              bool with_weights, bool with_tangents) {
         std::vector<Matrix4> binds(5);
         std::vector<Transform> bones(5);
         if (mode == RigMode::Orthonormal) {
@@ -769,12 +769,14 @@ void test_packed_skin_stream_parity() {
 
         constexpr size_t kVerts = 28;
         Mesh mesh;
-        init_basic_mesh(mesh, kVerts, true, false, binds);
+        init_basic_mesh(mesh, kVerts, true, with_tangents, binds);
         // Inject non-unit source normals AND degenerate zero normals across buckets to verify pack-time normalization.
         std::vector<Vector3> nrm(kVerts);
+        std::vector<Vector4> tan(kVerts);
         for (size_t v = 0; v < kVerts; ++v) {
             const float f = float(v) * 0.41f + 0.3f;
             nrm[v] = ref_unit({std::cos(f), std::sin(f * 0.7f), 0.5f});
+            tan[v] = {nrm[v].z, 0.25f * std::sin(f), -nrm[v].x, (v & 1) ? -1.0f : 1.0f};
         }
         nrm[1] = {3.0f, 4.0f, 0.0f};         // non-unit normal on 1-bone vertex
         nrm[2] = {0.0f, 0.0f, 0.0f};         // zero normal on 1-bone vertex
@@ -784,6 +786,17 @@ void test_packed_skin_stream_parity() {
         nrm[21] = {5.0f, -2.0f, 1.0f};       // non-unit normal on 4-bone / 2-bone vertex
         nrm[26] = {2.0f, 0.0f, 0.0f};        // non-unit normal on 0-bone fallback (must stay raw!)
         mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm.data()), int(kVerts));
+        if (with_tangents) {
+            tan[1] = {0.0f, 3.0f, 4.0f, 1.0f};     // non-unit tangent on 1-bone vertex
+            tan[2] = {0.0f, 0.0f, 0.0f, -1.0f};    // zero tangent on 1-bone vertex
+            tan[7] = {0.03f, -0.04f, 0.0f, 1.0f};  // tiny non-unit tangent on 2-bone vertex
+            tan[8] = {0.0f, 0.0f, 0.0f, 1.0f};     // zero tangent on 2-bone vertex
+            tan[14] = {0.0f, 0.0f, 0.0f, -1.0f};   // zero tangent on 3-bone vertex
+            tan[21] = {6.0f, 0.0f, -8.0f, 1.0f};   // non-unit tangent on 4-bone vertex
+            tan[26] = {3.0f, 0.0f, 0.0f, -1.0f};   // non-unit tangent on 0-bone fallback (must stay raw!)
+            mesh.set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tan.data()),
+                             int(kVerts));
+        }
 
         std::vector<float> wt(kVerts * size_t(dim), 0.0f);
         std::vector<uint32_t> idx32(kVerts * size_t(dim), 0u);
@@ -870,26 +883,43 @@ void test_packed_skin_stream_parity() {
         std::vector<uint8_t> packed;
         uint32_t stride = 0;
         expect(skin_vertices_packed(mesh, poses, packed, stride), "packed skin_vertices_packed");
-        expect_eq(stride, uint32_t(sizeof(SkinnedPosNormal)), "packed stride is 24B");
+        expect_eq(stride, uint32_t(with_tangents ? sizeof(SkinnedVertex) : sizeof(SkinnedPosNormal)),
+                  "packed stride is 24B without tangents and 40B with tangents");
 
         for (size_t v = 0; v < kVerts; ++v) {
             expect(near_v3(got[v].position, ref[v].position, 1e-4f), label);
             expect(near_v3(got[v].normal, ref[v].normal, 1e-4f), label);
-            const auto* pn = reinterpret_cast<const SkinnedPosNormal*>(packed.data()) + v;
-            expect(std::memcmp(&pn->position, &got[v].position, sizeof(Vector3)) == 0 &&
-                       std::memcmp(&pn->normal, &got[v].normal, sizeof(Vector3)) == 0,
-                   "packed SkinnedPosNormal matches skin_vertices bit-for-bit");
+            if (with_tangents) {
+                expect(near_v4(got[v].tangent, ref[v].tangent, 1e-4f), label);
+                const auto* pv = reinterpret_cast<const SkinnedVertex*>(packed.data()) + v;
+                expect(std::memcmp(pv, &got[v], sizeof(SkinnedVertex)) == 0,
+                       "packed SkinnedVertex matches skin_vertices bit-for-bit");
+            } else {
+                const auto* pn = reinterpret_cast<const SkinnedPosNormal*>(packed.data()) + v;
+                expect(std::memcmp(&pn->position, &got[v].position, sizeof(Vector3)) == 0 &&
+                           std::memcmp(&pn->normal, &got[v].normal, sizeof(Vector3)) == 0,
+                       "packed SkinnedPosNormal matches skin_vertices bit-for-bit");
+            }
         }
     };
 
-    run_packed_case("packed orthonormal dim2 u32", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt32, true);
-    run_packed_case("packed uniform-ortho dim2 u16", RigMode::UniformOrtho, 2, gfx::AttribFormat::UInt16, true);
-    run_packed_case("packed general dim2 u32", RigMode::General, 2, gfx::AttribFormat::UInt32, true);
-    run_packed_case("packed orthonormal dim4 u32", RigMode::Orthonormal, 4, gfx::AttribFormat::UInt32, true);
-    run_packed_case("packed uniform-ortho dim4 u16", RigMode::UniformOrtho, 4, gfx::AttribFormat::UInt16, true);
-    run_packed_case("packed general dim4 u8", RigMode::General, 4, gfx::AttribFormat::UInt8, true);
-    run_packed_case("packed orthonormal dim4 float-idx", RigMode::Orthonormal, 4, gfx::AttribFormat::Float32, true);
-    run_packed_case("packed orthonormal no-weights", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt16, false);
+    run_packed_case("packed orthonormal dim2 u32", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt32, true, false);
+    run_packed_case("packed uniform-ortho dim2 u16", RigMode::UniformOrtho, 2, gfx::AttribFormat::UInt16, true, false);
+    run_packed_case("packed general dim2 u32", RigMode::General, 2, gfx::AttribFormat::UInt32, true, false);
+    run_packed_case("packed orthonormal dim4 u32", RigMode::Orthonormal, 4, gfx::AttribFormat::UInt32, true, false);
+    run_packed_case("packed uniform-ortho dim4 u16", RigMode::UniformOrtho, 4, gfx::AttribFormat::UInt16, true, false);
+    run_packed_case("packed general dim4 u8", RigMode::General, 4, gfx::AttribFormat::UInt8, true, false);
+    run_packed_case("packed orthonormal dim4 float-idx", RigMode::Orthonormal, 4, gfx::AttribFormat::Float32, true,
+                    false);
+    run_packed_case("packed orthonormal no-weights", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt16, false, false);
+    // Tangent-bearing PackedSkin stream (40-byte SkinnedVertex) across all rig modes and bone-count buckets.
+    run_packed_case("packed+tan orthonormal dim2 u32", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt32, true, true);
+    run_packed_case("packed+tan uniform-ortho dim4 u16", RigMode::UniformOrtho, 4, gfx::AttribFormat::UInt16, true,
+                    true);
+    run_packed_case("packed+tan general dim4 u8", RigMode::General, 4, gfx::AttribFormat::UInt8, true, true);
+    run_packed_case("packed+tan orthonormal dim4 u32", RigMode::Orthonormal, 4, gfx::AttribFormat::UInt32, true, true);
+    run_packed_case("packed+tan orthonormal no-weights", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt16, false,
+                    true);
 
     // Verify Mesh::revision() invalidates PackedSkinCache on channel/bind_poses edits, and
     // BoneResolveCache re-resolves cleanly when skin.bone_ids changes.
@@ -1156,12 +1186,92 @@ void test_bake_skinned_mesh() {
            "in-place bake matches scaled deformed position");
 }
 
+void test_skin_bone_world_stamp() {
+    std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::trs({1, 0, 0}, {0, 0, 0, 1}, {1, 1, 1})};
+    Mesh mesh;
+    init_basic_mesh(mesh, 4, true, false, binds);
+    const uint32_t idx[8] = {0, 1, 0, 1, 0, 1, 0, 1};
+    const float wt[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    mesh.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt), 4);
+    mesh.set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx), 4);
+
+    Transform root, b0, b1, unrelated;
+    b0.local_position = {1, 0, 0};
+    b1.local_position = {0, 2, 0};
+
+    SkinnedMeshRenderer skin;
+    skin.mesh_id = mesh.instance_id;
+    skin.bone_ids = {b0.instance_id, b1.instance_id};
+
+    detail::TransformWorldCache tcache(/*inline_slots=*/false);
+    tcache.begin_pass(true, 1);
+
+    auto resolve_root = [&](uint32_t& ver) -> Matrix4 {
+        const uint32_t idx = tcache.resolve_idx(&root);
+        ver = tcache.hot[idx].world_ver;
+        return tcache.world_at(idx);
+    };
+
+    uint32_t root_ver = 0;
+    Matrix4 world = resolve_root(root_ver);
+    SkinBonePoses poses;
+    SkinBoneWorldStamp stamp;
+    expect(compute_skin_bone_poses(mesh, skin, world, poses, &tcache, 0, root_ver, &stamp),
+           "world stamp: compute_skin_bone_poses populates stamp");
+    expect(stamp.valid && stamp.bone_world_vers.size() == 2, "world stamp: stamp populated for 2 bones");
+
+    // Next pass with no changes -> fast check hits.
+    tcache.begin_pass(true, 2);
+    world = resolve_root(root_ver);
+    expect(check_skin_bones_unchanged(mesh, skin, 0, root_ver, &tcache, stamp),
+           "world stamp: unchanged root and bones hit");
+
+    // Unrelated transform moves -> still hits!
+    unrelated.local_position = {9, 9, 9};
+    unrelated.mark_transform_changed();
+    tcache.begin_pass(true, 3);
+    world = resolve_root(root_ver);
+    expect(check_skin_bones_unchanged(mesh, skin, 0, root_ver, &tcache, stamp),
+           "world stamp: unrelated transform motion still hits");
+
+    // Bound bone moves -> misses!
+    b1.local_position = {0, 3, 0};
+    b1.mark_transform_changed();
+    tcache.begin_pass(true, 4);
+    world = resolve_root(root_ver);
+    expect(!check_skin_bones_unchanged(mesh, skin, 0, root_ver, &tcache, stamp),
+           "world stamp: bound bone motion invalidates stamp");
+
+    // Recompute stamp on new pose -> hits again!
+    expect(compute_skin_bone_poses(mesh, skin, world, poses, &tcache, 0, root_ver, &stamp),
+           "world stamp: refresh after bone motion");
+    expect(check_skin_bones_unchanged(mesh, skin, 0, root_ver, &tcache, stamp),
+           "world stamp: hits immediately after refresh");
+
+    // Root moves -> root_world_ver changes -> misses!
+    root.local_position = {5, 0, 0};
+    root.mark_transform_changed();
+    tcache.begin_pass(true, 5);
+    world = resolve_root(root_ver);
+    expect(!check_skin_bones_unchanged(mesh, skin, 0, root_ver, &tcache, stamp),
+           "world stamp: root motion invalidates stamp");
+
+    // Refresh, then reset tcache (epoch bump) -> misses!
+    expect(compute_skin_bone_poses(mesh, skin, world, poses, &tcache, 0, root_ver, &stamp),
+           "world stamp: refresh after root motion");
+    tcache.reset_all();
+    world = resolve_root(root_ver);
+    expect(!check_skin_bones_unchanged(mesh, skin, 0, root_ver, &tcache, stamp),
+           "world stamp: tcache epoch reset invalidates stamp");
+}
+
 }  // namespace
 
 int main() {
     test_rigid_single_bone_any_k();
     test_skinning_math_parity();
     test_packed_skin_stream_parity();
+    test_skin_bone_world_stamp();
     test_pose_cache_and_persistent_vb();
     test_pose_epsilon_tolerance();
     test_bake_skinned_mesh();

@@ -83,6 +83,7 @@
 namespace radical::player {
 
 State state;
+bool returns_enumerator(const MethodInfo* method);
 
 namespace {
 
@@ -127,11 +128,35 @@ struct Messages {
     profile::Counter* on_enable_prof = nullptr;
     profile::Counter* on_disable_prof = nullptr;
     profile::Counter* start_prof = nullptr;
+    profile::Counter* on_render_object_prof = nullptr;
+
+    struct CachedMsg {
+        const MethodInfo* method = nullptr;
+        report::MessageSlot* slot = nullptr;
+        profile::Counter* prof = nullptr;
+        mutable void* direct_fn = nullptr;
+        bool is_coro = false;
+        std::string phase;
+    };
+    CachedMsg will_render_msg;
+    CachedMsg became_visible_msg;
+    CachedMsg became_invisible_msg;
+    CachedMsg pre_cull_msg;
+    CachedMsg pre_render_msg;
+    CachedMsg post_render_msg;
+    CachedMsg render_image_msg;
 };
 
 const char* class_assembly_name(Il2CppClass* klass);
+void visibility_batch_hook(bool begin);
 
 std::unordered_map<Il2CppClass*, Messages> g_messages;
+struct MessagesMruEntry {
+    Il2CppClass* klass = nullptr;
+    const Messages* msgs = nullptr;
+};
+MessagesMruEntry g_messages_mru[4];
+uint32_t g_messages_mru_next = 0;
 
 // uGUI's UIBehaviour declares these messages as empty virtuals: a script that doesn't override one has nothing to run,
 // so the lookup stops there instead of sending every UI component an empty call on each activation.
@@ -170,8 +195,15 @@ const Messages& messages_of(Il2CppClass* klass) {
         static const Messages empty;
         return empty;
     }
+    for (const MessagesMruEntry& e : g_messages_mru) {
+        if (e.klass == klass) return *e.msgs;
+    }
     auto it = g_messages.find(klass);
-    if (it != g_messages.end()) return it->second;
+    if (it != g_messages.end()) {
+        g_messages_mru[g_messages_mru_next & 3u] = {klass, &it->second};
+        ++g_messages_mru_next;
+        return it->second;
+    }
     Messages m;
     m.full_name = managed::class_full_name(klass);
     m.default_ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
@@ -196,7 +228,8 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
     // A script's Camera.Render can be the first cull. Enable only the lists its messages need.
     if (m.on_became_visible || m.on_became_invisible || m.on_will_render_object) {
-        render::set_visibility_message_hook(send_visibility_message, /*filter_by_game_object=*/true);
+        render::set_visibility_message_hook(send_visibility_message, /*filter_by_game_object=*/true,
+                                            visibility_batch_hook);
         if (m.on_became_visible || m.on_became_invisible) render::visibility_track_became_messages();
         if (m.on_will_render_object) render::visibility_track_will_render();
     }
@@ -209,8 +242,27 @@ const Messages& messages_of(Il2CppClass* klass) {
     if (m.update) m.update_slot = report::message_slot(m.full_name + ".Update");
     if (m.late_update) m.late_update_slot = report::message_slot(m.full_name + ".LateUpdate");
     if (m.on_render_object) m.on_render_object_slot = report::message_slot(m.full_name + ".OnRenderObject");
-    if (profile::enabled()) {
-        const char* asm_name = class_assembly_name(klass);
+    const bool prof_on = profile::enabled();
+    const char* asm_name = prof_on ? class_assembly_name(klass) : "";
+    auto init_cached_msg = [&](Messages::CachedMsg& out, const MethodInfo* method, const char* msg_name,
+                               bool allow_coro, bool allow_direct_void0) {
+        if (!method) return;
+        out.method = method;
+        out.phase = m.full_name + "." + msg_name;
+        out.slot = report::message_slot(out.phase);
+        out.is_coro = allow_coro && returns_enumerator(method);
+        if (allow_direct_void0 && !out.is_coro && il2cpp::radical_method_direct_void0)
+            out.direct_fn = il2cpp::radical_method_direct_void0(method);
+        if (prof_on) out.prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), msg_name);
+    };
+    init_cached_msg(m.will_render_msg, m.on_will_render_object, "OnWillRenderObject", true, true);
+    init_cached_msg(m.became_visible_msg, m.on_became_visible, "OnBecameVisible", true, true);
+    init_cached_msg(m.became_invisible_msg, m.on_became_invisible, "OnBecameInvisible", true, true);
+    init_cached_msg(m.pre_cull_msg, m.on_pre_cull, "OnPreCull", false, true);
+    init_cached_msg(m.pre_render_msg, m.on_pre_render, "OnPreRender", false, true);
+    init_cached_msg(m.post_render_msg, m.on_post_render, "OnPostRender", false, true);
+    init_cached_msg(m.render_image_msg, m.on_render_image, "OnRenderImage", false, false);
+    if (prof_on) {
         if (m.fixed_update)
             m.fixed_update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "FixedUpdate");
         if (m.update) m.update_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "Update");
@@ -220,6 +272,8 @@ const Messages& messages_of(Il2CppClass* klass) {
         if (m.on_enable) m.on_enable_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "OnEnable");
         if (m.on_disable) m.on_disable_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "OnDisable");
         if (m.start) m.start_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "Start");
+        if (m.on_render_object)
+            m.on_render_object_prof = profile::script_counter(klass, asm_name, m.full_name.c_str(), "OnRenderObject");
     }
     std::string found;
     const std::pair<const char*, const MethodInfo*> all[] = {
@@ -234,7 +288,10 @@ const Messages& messages_of(Il2CppClass* klass) {
     for (auto& p : all)
         if (p.second) found += std::string(found.empty() ? "" : " ") + p.first;
     RLOG("player", "messages of %s: %s", m.full_name.c_str(), found.empty() ? "(none)" : found.c_str());
-    return g_messages.emplace(klass, std::move(m)).first->second;
+    const Messages& inserted = g_messages.emplace(klass, std::move(m)).first->second;
+    g_messages_mru[g_messages_mru_next & 3u] = {klass, &inserted};
+    ++g_messages_mru_next;
+    return inserted;
 }
 
 // Every MonoBehaviour in Unity's execution order (script execution order, then creation), kept until a
@@ -489,7 +546,7 @@ void note_tick_active(MonoBehaviour* mb) {
     if (m.update) g_tick_lists.update.add(mb, m.update, m.update_slot, m.update_prof);
     if (m.late_update) g_tick_lists.late_update.add(mb, m.late_update, m.late_update_slot, m.late_update_prof);
     if (m.on_render_object && mb->did_start)
-        g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot);
+        g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot, m.on_render_object_prof);
 }
 
 // A script has just started: it joins the OnRenderObject list (it is in the others since it was enabled).
@@ -498,8 +555,13 @@ void note_tick_started(MonoBehaviour* mb) {
         mb->game_object->persistent_asset)
         return;
     Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
-    const MethodInfo* oro = klass ? messages_of(klass).on_render_object : nullptr;
-    if (!klass || oro) g_tick_lists.on_render_object.add(mb, oro, klass ? messages_of(klass).on_render_object_slot : nullptr);
+    if (!klass) {
+        g_tick_lists.on_render_object.add(mb, nullptr, nullptr, nullptr);
+        return;
+    }
+    const Messages& m = messages_of(klass);
+    if (m.on_render_object)
+        g_tick_lists.on_render_object.add(mb, m.on_render_object, m.on_render_object_slot, m.on_render_object_prof);
 }
 
 void note_tick_inactive(MonoBehaviour* mb) {
@@ -1077,12 +1139,67 @@ void init_camera_callbacks() {
     }
 }
 
+struct VisBatchFrame {
+    std::string saved_phase;
+    bool has_saved_phase = false;
+    const char* last_phase_ptr = nullptr;
+    uint64_t last_phase_gen = 0;
+};
+std::vector<VisBatchFrame> g_vis_batch_stack;
+std::optional<managed::DispatchScope> g_vis_batch_dispatch;
+
+void visibility_batch_hook(bool begin) {
+    if (begin) {
+        if (g_vis_batch_stack.empty()) g_vis_batch_dispatch.emplace();
+        g_vis_batch_stack.emplace_back();
+    } else if (!g_vis_batch_stack.empty()) {
+        VisBatchFrame frame = std::move(g_vis_batch_stack.back());
+        g_vis_batch_stack.pop_back();
+        if (g_vis_batch_stack.empty()) g_vis_batch_dispatch.reset();
+        if (frame.has_saved_phase) icalls::set_phase(frame.saved_phase);
+    }
+}
+
+void invoke_cached_void0(MonoBehaviour* mb, const Messages::CachedMsg& cm, const char* msg_name) {
+    if (!cm.method || !mb || mb->destroyed) return;
+    Il2CppObject* self = managed::wrapper_of(mb);
+    if (!self) return;
+    std::optional<profile::Scope> prof_sc;
+    if (cm.prof) prof_sc.emplace(cm.prof);
+    report::note_message_begin(cm.slot);
+    if (!cm.is_coro) [[likely]] {
+        auto invoke_direct = il2cpp::radical_invoke_direct_void0;
+        void* dfn = cm.direct_fn;
+        Il2CppException* exc = nullptr;
+        if (dfn && invoke_direct) [[likely]] {
+            exc = invoke_direct(dfn, self);
+        } else {
+            il2cpp::il2cpp_runtime_invoke(cm.method, self, nullptr, &exc);
+            if (!exc && il2cpp::radical_method_direct_void0) {
+                cm.direct_fn = il2cpp::radical_method_direct_void0(cm.method);
+            }
+        }
+        const bool ok = (exc == nullptr);
+        report::note_message(cm.slot, ok);
+        if (!ok) [[unlikely]] {
+            managed::log_invoke_exception(cm.method, exc, report::message_slot_name(cm.slot));
+        }
+    } else {
+        const int32_t mb_id = mb->instance_id;
+        Il2CppObject* ret = nullptr;
+        const bool ok = managed::invoke(cm.method, self, nullptr, report::message_slot_name(cm.slot), &ret);
+        report::note_message(cm.slot, ok);
+        if (ok && ret) start_message_coroutine(mb_id, ret, msg_name);
+    }
+}
+
 // Only the per-camera callback requires enabled scripts. Snapshot recipients before any can mutate the object.
 void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
     const bool will_render = which == render::VisibilityMessage::WillRenderObject;
     const bool visible = which == render::VisibilityMessage::BecameVisible;
-    const MethodInfo* Messages::*member = will_render ? &Messages::on_will_render_object
-                                         : visible ? &Messages::on_became_visible : &Messages::on_became_invisible;
+    const Messages::CachedMsg Messages::*cm_member = will_render ? &Messages::will_render_msg
+                                                     : visible   ? &Messages::became_visible_msg
+                                                                 : &Messages::became_invisible_msg;
     const char* name = will_render ? "OnWillRenderObject" : visible ? "OnBecameVisible" : "OnBecameInvisible";
     if (!go || go->is_destroyed()) return;
     const bool need_cache = !go->visibility_msg_checked();
@@ -1090,6 +1207,8 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
     int32_t ids[16];
     std::vector<int32_t> more;
     size_t n = 0;
+    MonoBehaviour* first_mb = nullptr;
+    const Messages* first_msgs = nullptr;
     bool all_bound = true;
     bool any_will_render = false;
     bool any_became = false;
@@ -1106,24 +1225,62 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
             if (msgs.on_will_render_object) any_will_render = true;
             if (msgs.on_became_visible || msgs.on_became_invisible) any_became = true;
         }
-        if (!(msgs.*member)) continue;
+        if (!(msgs.*cm_member).method) continue;
+        if (n == 0) {
+            first_mb = mb;
+            first_msgs = &msgs;
+        }
         if (n < 16) ids[n++] = mb->instance_id;
         else more.push_back(mb->instance_id);
     }
     if (need_cache && all_bound) go->set_visibility_msg_cache(any_will_render, any_became);
     if (n == 0) return;
-    const std::string saved = icalls::current_phase();
-    auto deliver = [&](int32_t id) {
-        MonoBehaviour* mb = live_mono_behaviour(id);
+
+    const bool batched = !g_vis_batch_stack.empty();
+    std::string local_saved;
+    bool has_local_saved = false;
+    const char* local_phase_ptr = nullptr;
+    uint64_t local_phase_gen = 0;
+    auto deliver_mb = [&](MonoBehaviour* mb, const Messages& msgs) {
         if (!mb || mb->destroyed || (will_render && !active_and_enabled(mb))) return;
-        const MethodInfo* m = messages_of(mb->managed_class).*member;
-        if (!m) return;
-        icalls::set_phase(managed::class_full_name(mb->managed_class.load()) + "." + name);
-        send(mb, m, name, nullptr, true);
+        const Messages::CachedMsg& cm = msgs.*cm_member;
+        if (!cm.method) return;
+        if (batched) {
+            VisBatchFrame& frame = g_vis_batch_stack.back();
+            if (!frame.has_saved_phase) {
+                frame.saved_phase = icalls::current_phase();
+                frame.has_saved_phase = true;
+            }
+            if (frame.last_phase_ptr != cm.phase.c_str() || icalls::phase_generation() != frame.last_phase_gen) {
+                frame.last_phase_gen = icalls::set_phase(cm.phase);
+                frame.last_phase_ptr = cm.phase.c_str();
+            }
+        } else {
+            if (!has_local_saved) {
+                local_saved = icalls::current_phase();
+                has_local_saved = true;
+            }
+            if (local_phase_ptr != cm.phase.c_str() || icalls::phase_generation() != local_phase_gen) {
+                local_phase_gen = icalls::set_phase(cm.phase);
+                local_phase_ptr = cm.phase.c_str();
+            }
+        }
+        invoke_cached_void0(mb, cm, name);
     };
-    for (size_t i = 0; i < n; i++) deliver(ids[i]);
-    for (int32_t id : more) deliver(id);
-    icalls::set_phase(saved);
+    if (n == 1 && more.empty()) {
+        deliver_mb(first_mb, *first_msgs);
+    } else {
+        auto deliver_id = [&](int32_t id) {
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            if (!mb || mb->destroyed || (will_render && !active_and_enabled(mb))) return;
+            Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+            if (!klass) return;
+            deliver_mb(mb, messages_of(klass));
+        };
+        for (size_t i = 0; i < n; i++) deliver_id(ids[i]);
+        for (int32_t id : more) deliver_id(id);
+    }
+    if (has_local_saved) icalls::set_phase(local_saved);
 }
 
 void render_cameras(const std::string& where) {
@@ -1171,38 +1328,53 @@ void render_cameras(const std::string& where) {
         }
     };
     std::vector<int32_t> cam_mb_ids;
-    auto dispatch_camera_message = [&](Camera* cam, const MethodInfo* Messages::*msg, const char* msg_name) {
+    auto dispatch_camera_message = [&](Camera* cam, const Messages::CachedMsg Messages::*cm_member,
+                                       const char* msg_name) {
         if (camera_gone(cam) || !active_in_hierarchy(cam->game_object)) return;
         cam_mb_ids.clear();
+        MonoBehaviour* first_mb = nullptr;
+        const Messages* first_msgs = nullptr;
         for (Component* c : cam->game_object->components) {
             if (c->class_id != ClassID::MonoBehaviour) continue;
             auto* mb = static_cast<MonoBehaviour*>(c);
             if (!mb->enabled || !mb->did_start || mb->destroying || mb->destroyed) continue;
-            if ((messages_of(mb->managed_class).*msg) != nullptr)
+            const Messages& msgs = messages_of(mb->managed_class);
+            if ((msgs.*cm_member).method != nullptr) {
+                if (cam_mb_ids.empty()) {
+                    first_mb = mb;
+                    first_msgs = &msgs;
+                }
                 cam_mb_ids.push_back(mb->instance_id);
+            }
         }
         if (cam_mb_ids.empty()) return;
+        managed::DispatchScope dispatch_scope;
         const std::string phase = label(cam) + " " + msg_name;
+        uint64_t phase_gen = icalls::set_phase(phase);
+        if (cam_mb_ids.size() == 1) {
+            invoke_cached_void0(first_mb, (*first_msgs).*cm_member, msg_name);
+            return;
+        }
         for (int32_t id : cam_mb_ids) {
             if (camera_gone(cam)) return;
             MonoBehaviour* mb = live_mono_behaviour(id);
             if (!mb || !active_and_enabled(mb)) continue;
-            const MethodInfo* m = messages_of(mb->managed_class).*msg;
-            if (!m) continue;
-            icalls::set_phase(phase);
-            send(mb, m, msg_name);
+            const Messages::CachedMsg& cm = messages_of(mb->managed_class).*cm_member;
+            if (!cm.method) continue;
+            if (icalls::phase_generation() != phase_gen) phase_gen = icalls::set_phase(phase);
+            invoke_cached_void0(mb, cm, msg_name);
         }
     };
     render::CameraHooks hooks;
     hooks.pre_cull = [&](Camera* cam) {
         fire_camera_callback(cam, g_camera_cbs.on_pre_cull, g_camera_cbs.fire_pre_cull, "onPreCull",
                              "Camera.FireOnPreCull");
-        dispatch_camera_message(cam, &Messages::on_pre_cull, "OnPreCull");
+        dispatch_camera_message(cam, &Messages::pre_cull_msg, "OnPreCull");
     };
     hooks.pre_render = [&](Camera* cam) {
         fire_camera_callback(cam, g_camera_cbs.on_pre_render, g_camera_cbs.fire_pre_render, "onPreRender",
                              "Camera.FireOnPreRender");
-        dispatch_camera_message(cam, &Messages::on_pre_render, "OnPreRender");
+        dispatch_camera_message(cam, &Messages::pre_render_msg, "OnPreRender");
     };
     hooks.render_object = [&](Camera* cam) {
         if (camera_gone(cam)) return;
@@ -1223,13 +1395,15 @@ void render_cameras(const std::string& where) {
             void* direct_fn = e.direct_fn;
             const MethodInfo* method = e.method;
             report::MessageSlot* slot = e.slot;
+            profile::Counter* prof = e.prof_counter;
             if (!method) [[unlikely]] {
                 Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
                 if (!klass) continue;
                 const Messages& m = messages_of(klass);
                 method = m.on_render_object;
                 if (!method) continue;
-                slot = report::message_slot(m.full_name + ".OnRenderObject");
+                slot = m.on_render_object_slot;
+                prof = m.on_render_object_prof;
                 if (direct_lookup) direct_fn = direct_lookup(method);
             }
             Il2CppObject* self = e.wrapper;
@@ -1242,6 +1416,8 @@ void render_cameras(const std::string& where) {
                 phase_gen = icalls::set_phase(phase);
                 phase_set = true;
             }
+            std::optional<profile::Scope> prof_sc;
+            if (prof) prof_sc.emplace(prof);
             report::note_message_begin(slot);
             Il2CppException* exc = nullptr;
             if (direct_fn && invoke_direct) [[likely]] {
@@ -1265,7 +1441,7 @@ void render_cameras(const std::string& where) {
     hooks.post_render = [&](Camera* cam) {
         fire_camera_callback(cam, g_camera_cbs.on_post_render, g_camera_cbs.fire_post_render, "onPostRender",
                              "Camera.FireOnPostRender");
-        dispatch_camera_message(cam, &Messages::on_post_render, "OnPostRender");
+        dispatch_camera_message(cam, &Messages::post_render_msg, "OnPostRender");
     };
     hooks.image_effect_count = [&](Camera* cam) {
         if (camera_gone(cam) || !active_in_hierarchy(cam->game_object)) return 0;
@@ -1283,24 +1459,32 @@ void render_cameras(const std::string& where) {
         if (camera_gone(cam) || !active_in_hierarchy(cam->game_object)) return;
         int n = 0;
         MonoBehaviour* target = nullptr;
-        const MethodInfo* method = nullptr;
+        const Messages::CachedMsg* cm = nullptr;
         for (Component* c : cam->game_object->components) {
             if (c->class_id != ClassID::MonoBehaviour) continue;
             auto* mb = static_cast<MonoBehaviour*>(c);
             if (!mb->enabled || !mb->did_start || mb->destroying || mb->destroyed) continue;
-            const MethodInfo* m = messages_of(mb->managed_class).on_render_image;
-            if (!m) continue;
+            const Messages::CachedMsg& m = messages_of(mb->managed_class).render_image_msg;
+            if (!m.method) continue;
             if (n++ == index) {
                 target = mb;
-                method = m;
+                cm = &m;
                 break;
             }
         }
-        if (!target) return;
+        if (!target || !cm) return;
         // Destination null: the screen.
+        Il2CppObject* self = managed::wrapper_of(target);
+        if (!self) return;
         void* args[2] = {managed::wrapper_of(src), managed::wrapper_of(dst)};
-        icalls::set_phase(label(cam) + " OnRenderImage");
-        send(target, method, "OnRenderImage", args);
+        const std::string phase = label(cam) + " OnRenderImage";
+        uint64_t phase_gen = icalls::set_phase(phase);
+        std::optional<profile::Scope> prof_sc;
+        if (cm->prof) prof_sc.emplace(cm->prof);
+        report::note_message_begin(cm->slot);
+        const bool ok = managed::invoke(cm->method, self, args, report::message_slot_name(cm->slot));
+        report::note_message(cm->slot, ok);
+        if (icalls::phase_generation() != phase_gen) icalls::set_phase(phase);
     };
     render::render_frame_cameras(cams, hooks, where);
 }

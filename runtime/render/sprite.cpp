@@ -3179,13 +3179,14 @@ void SkinnedMeshRenderer::release_skin_cache() const {
     c.has_poses = false;
     c.poses.poses.clear();
     c.poses.valid.clear();
+    c.world_stamp.clear();
 }
 
 void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
 bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world,
                                      gfx::VertexStream& out_stream, std::unique_ptr<gfx::Buffer>& out_large_buffer,
-                                     TransformWorldCache* tcache) {
+                                     TransformWorldCache* tcache, uint32_t world_idx) {
     if (!skin || skin->is_destroyed()) return false;
     Mesh* mesh = skin->active_mesh();
     if (!mesh || mesh->submesh_count() <= 0 || mesh->bind_poses().empty()) return false;
@@ -3208,6 +3209,7 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     if (c.dev != dev) {
         g_skinned_vb_cache.detach(skin);
         c.has_poses = false;
+        c.world_stamp.clear();
         c.stream = {};
     }
 
@@ -3226,12 +3228,42 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         }
     }
 
+    const uint32_t root_wver =
+        (tcache && world_idx != TransformWorldCache::kInvalid) ? tcache->world_ver_at(world_idx) : 0u;
+    const bool same_mesh = (c.dev == dev && c.mesh == mesh && c.mesh_rev == mesh_rev);
+
+    // Fast path 1b: O(bones) TransformWorldCache version check — when neither the root nor any bound
+    // bone changed world_ver since our last upload, skip world inverse, 2*N bone matrix multiplies,
+    // and N*16 pose float comparisons completely.
+    if (same_mesh && c.has_poses && c.bone_count == skin->bone_ids.size() && c.bone_hash == bhash &&
+        (c.persistent_buf || (c.ring_epoch == cur_ring_ep && c.stream.buffer != nullptr)) &&
+        check_skin_bones_unchanged(*mesh, *skin, bhash, root_wver, tcache, c.world_stamp)) {
+        if (c.persistent_buf) {
+            static profile::Counter* const c_pose_hit = profile::counter("skin: pose_cache_hit");
+            if (profile::enabled()) {
+                profile::Scope sc(c_pose_hit);
+            }
+            c.frame = cur_frame;
+            c.transform_gen = cur_tgen;
+            c.world = world;
+            c.persistent_last_frame = cur_frame;
+            c.consecutive_changes = 0;
+            out_stream = {c.persistent_buf.get(), c.persistent_stride, 0};
+            return true;
+        }
+        c.frame = cur_frame;
+        c.transform_gen = cur_tgen;
+        c.world = world;
+        out_stream = c.stream;
+        return true;
+    }
+
     // Step 1: evaluate local-space bone poses (cheap: O(bones), no normal inverse-transpose yet).
     static SkinBonePoses cur_poses;
-    if (!compute_skin_bone_poses(*mesh, *skin, world, cur_poses, tcache)) return false;
+    static SkinBoneWorldStamp cur_stamp;
+    if (!compute_skin_bone_poses(*mesh, *skin, world, cur_poses, tcache, bhash, root_wver, &cur_stamp)) return false;
 
     const float pose_eps = skin_pose_epsilon();
-    const bool same_mesh = (c.dev == dev && c.mesh == mesh && c.mesh_rev == mesh_rev);
     const bool pose_unchanged = same_mesh && c.has_poses && c.poses.matches(cur_poses, pose_eps);
 
     // Fast path 2: cross-frame pose hit on persistent GPU VB (0 CPU skinning, 0 GPU upload).
@@ -3245,6 +3277,7 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         c.bone_count = skin->bone_ids.size();
         c.bone_hash = bhash;
         c.world = world;
+        c.world_stamp = cur_stamp;
         c.persistent_last_frame = cur_frame;
         c.consecutive_changes = 0;
         out_stream = {c.persistent_buf.get(), c.persistent_stride, 0};
@@ -3259,6 +3292,7 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         c.bone_count = skin->bone_ids.size();
         c.bone_hash = bhash;
         c.world = world;
+        c.world_stamp = cur_stamp;
         out_stream = c.stream;
         return true;
     }
@@ -3278,6 +3312,7 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         c.bone_count = skin->bone_ids.size();
         c.bone_hash = bhash;
         c.world = world;
+        c.world_stamp = cur_stamp;
         if (!pose_unchanged || pose_eps > 0.0f) {
             c.poses = cur_poses;
             c.has_poses = true;
@@ -3373,7 +3408,17 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
     const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
-    Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
+    Mesh* mesh = nullptr;
+    if (rigid) {
+        const auto& cc = rigid->cull_cache;
+        if (cc.valid && cc.mesh && cc.mesh_cull_epoch == mesh_cull_epoch()) {
+            mesh = const_cast<Mesh*>(cc.mesh);
+        } else {
+            mesh = rigid->active_mesh();
+        }
+    } else {
+        mesh = skin->active_mesh();
+    }
     if (!mesh || mesh->submesh_count() <= 0) return;
     const gfx::VertexStream* stream = nullptr;
     gfx::VertexStream deformed;
@@ -3384,7 +3429,7 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, tcache)) {
             draw_world = &effective_world;
         } else {
-            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache)) return;
+            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache, world_idx)) return;
             stream = &deformed;
         }
     }
@@ -5117,7 +5162,11 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     const bool split_deferred = is_deferred_cam && need_prepass;
     bool has_deferred_opaque = false;
     uint32_t forward_opaque_bucket = UINT32_MAX;
-    if (split_deferred) {
+    {
+        static profile::Counter* const c_group = profile::counter("render: group_static_meshes");
+        std::optional<profile::Scope> sc_group;
+        if (profile::enabled() && opaque_end > 1) sc_group.emplace(c_group);
+        if (split_deferred) {
         // In Legacy Deferred (when prepass targets are active), opaque deferred drawables precede
         // forward-only opaque drawables, grouped by receiver light signature (preserving original
         // order within each group). When no prepass targets are needed (e.g. single-pass PrePassFinal),
@@ -5254,6 +5303,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             }
             seg = end;
         }
+    }
     }
 
     static std::vector<gfx::DrawIndexRange> shared_mesh_runs;

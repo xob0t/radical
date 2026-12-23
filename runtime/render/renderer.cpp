@@ -1450,6 +1450,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
     bool drew_to_backbuffer = false;
     auto flush_screen_accum = [&]() {
         if (screen_accum && !screen_accum->is_destroyed()) {
+            static profile::Counter* const c_resolve = profile::counter("render: final_resolve");
+            std::optional<profile::Scope> sc_resolve;
+            if (profile::enabled()) sc_resolve.emplace(c_resolve);
             // Clear g_current around the flush so blit_quad writes the full back buffer, not the incoming camera's rect.
             Camera* saved_cur = g_current;
             g_current = nullptr;
@@ -1494,7 +1497,12 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         if (!live_camera(cam)) continue;
         g_current = cam;
         touch_gl();
-        if (hooks.pre_cull) hooks.pre_cull(cam);
+        if (hooks.pre_cull) {
+            static profile::Counter* const c_cam_hooks = profile::counter("render: camera_hooks");
+            std::optional<profile::Scope> sc;
+            if (profile::enabled()) sc.emplace(c_cam_hooks);
+            hooks.pre_cull(cam);
+        }
         if (!live_camera(cam)) {
             g_current = nullptr;
             touch_gl();
@@ -1517,11 +1525,19 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         ScopedCameraDepthTexture depth_scope;
         bool cam_need_prepass = true;
         const std::function<bool()> prepare = [&]() -> bool {
-            if (hooks.pre_render) hooks.pre_render(cam);
+            if (hooks.pre_render) {
+                static profile::Counter* const c_cam_hooks = profile::counter("render: camera_hooks");
+                std::optional<profile::Scope> sc;
+                if (profile::enabled()) sc.emplace(c_cam_hooks);
+                hooks.pre_render(cam);
+            }
             if (!live_camera(cam)) {
                 camera_gone = true;
                 return false;
             }
+            static profile::Counter* const c_cam_setup = profile::counter("render: camera_setup");
+            std::optional<profile::Scope> sc_setup;
+            if (profile::enabled()) sc_setup.emplace(c_cam_setup);
             effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
             target = live_target(cam);
             scene = target;
@@ -1646,7 +1662,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             // are screen-sized and use the camera's pixel rect directly.
             set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
             if (need_prepass) {
+                sc_setup.reset();
                 render_legacy_shadow(cam, items);
+                if (profile::enabled()) sc_setup.emplace(c_cam_setup);
             } else {
                 g_legacy_shadow = {};
                 g_legacy_spot_shadow = {};
@@ -1656,6 +1674,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             g_gl.proj = camera_projection(cam);
             g_gl.world = Matrix4::identity();
             touch_gl();
+            sc_setup.reset();
             if (dev) {
                 if (dev->gpu_profiling())
                     dev->gpu_set_pass_label(cam->game_object && !cam->game_object->name.empty() ? cam->game_object->name.c_str()
@@ -1665,7 +1684,12 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                                                  ? cam->game_object->name.c_str()
                                                  : "Camera");
                 gpu_scene_stage.emplace(dev, gfx::Device::GpuStage::SceneDraw);
-                clear_camera(dev, cam, fresh_depth);
+                {
+                    static profile::Counter* const c_clear = profile::counter("render: clear_camera");
+                    std::optional<profile::Scope> sc_clear;
+                    if (profile::enabled()) sc_clear.emplace(c_clear);
+                    clear_camera(dev, cam, fresh_depth);
+                }
                 if (!items.empty()) {
                     static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
                     profile::Scope sc(c_draw_items);
@@ -1689,6 +1713,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
         if (hooks.render_object) {
+            static profile::Counter* const c_cam_hooks = profile::counter("render: camera_hooks");
+            std::optional<profile::Scope> sc;
+            if (profile::enabled()) sc.emplace(c_cam_hooks);
             gfx::ScopedGpuStage gpu_scene(dev, gfx::Device::GpuStage::SceneDraw);
             hooks.render_object(cam);
         }
@@ -1698,7 +1725,12 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             touch_gl();
             continue;
         }
-        if (hooks.post_render) hooks.post_render(cam);
+        if (hooks.post_render) {
+            static profile::Counter* const c_cam_hooks = profile::counter("render: camera_hooks");
+            std::optional<profile::Scope> sc;
+            if (profile::enabled()) sc.emplace(c_cam_hooks);
+            hooks.post_render(cam);
+        }
         if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
             g_current = nullptr;
@@ -1775,6 +1807,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             }
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
         } else if (own_src && src && !src->is_destroyed()) {
+            static profile::Counter* const c_resolve = profile::counter("render: final_resolve");
+            std::optional<profile::Scope> sc_resolve;
+            if (profile::enabled()) sc_resolve.emplace(c_resolve);
             // An HDR or render-scaled camera without image effects: its scene goes into the target, into the
             // shared screen accumulation buffer (if a later non-clearing camera has effects), or onto the screen.
             if (RenderTexture* t = live_target(cam)) {

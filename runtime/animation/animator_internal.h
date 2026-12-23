@@ -457,6 +457,7 @@ struct AnimatorRuntime {
         const ClipData* data = nullptr;
         const std::vector<int32_t>* map_ptr = nullptr;
         bool has_root = false;
+        std::vector<uint32_t> root_first_curves;
         std::vector<FastBind> binds;
     };
     std::unordered_map<int32_t, FastClipMap> fast_clip_maps;

@@ -71,6 +71,24 @@ struct SkinBonePoses {
     }
 };
 
+// Per-bone TransformWorldCache version stamp so unchanged skeletons skip bone matrix inversion,
+// 2*N affine matrix multiplies, and N*16 pose float comparisons on cross-frame pose hits.
+struct SkinBoneWorldStamp {
+    uint32_t tcache_epoch = 0;
+    uint32_t root_world_ver = 0;
+    uint64_t graveyard_epoch = 0;
+    std::vector<uint32_t> bone_world_vers;  // 0 = null/destroyed bone
+    bool valid = false;
+
+    void clear() {
+        tcache_epoch = 0;
+        root_world_ver = 0;
+        graveyard_epoch = 0;
+        bone_world_vers.clear();
+        valid = false;
+    }
+};
+
 // Opt-in pose-change tolerance from RADICAL_SKIN_POSE_EPS (default 0.0f = exact memcmp).
 float skin_pose_epsilon();
 // Test hook: non-negative sets an explicit override; negative restores RADICAL_SKIN_POSE_EPS.
@@ -92,10 +110,18 @@ struct TransformWorldCache;
 bool try_rigid_single_bone_world(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
                                  Matrix4& out_world, detail::TransformWorldCache* tcache = nullptr);
 
+// Fast O(bones) check using TransformWorldCache versions: returns true only when `root_world_ver`
+// and every bound bone's world_ver match `stamp` (guaranteeing bit-identical local-space bone poses).
+bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& skin, uint64_t bone_hash,
+                                uint32_t root_world_ver, detail::TransformWorldCache* tcache,
+                                const SkinBoneWorldStamp& stamp);
+
 // Evaluates local-space bone pose matrices for `mesh` and `skin` relative to `world`.
 // Returns false when `mesh` or `skin` lacks usable skin data.
 bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
-                             SkinBonePoses& out, detail::TransformWorldCache* tcache = nullptr);
+                             SkinBonePoses& out, detail::TransformWorldCache* tcache = nullptr,
+                             uint64_t precomputed_bone_hash = 0, uint32_t root_world_ver = 0,
+                             SkinBoneWorldStamp* out_stamp = nullptr);
 
 // Deforms `mesh` using precomputed `poses` into packed bytes (`out_bytes`), selecting stride 40
 // (`SkinnedVertex`) when `mesh` has a non-empty tangent channel (channel 2) or stride 24
