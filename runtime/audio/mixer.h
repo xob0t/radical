@@ -264,6 +264,9 @@ public:
     }
     void set_prewarm_state(PrewarmState s) { prewarm_state_.store(uint8_t(s), std::memory_order_release); }
     bool mixer_decodable_snapshot() const { return mixer_decodable_; }
+    // True once a live compressed worker stream has seamlessly upgraded its decoder to the clip's
+    // decoded-once PCM16 buffer (no longer runs Vorbis/ADPCM decoding on worker fills).
+    bool decoded_upgraded() const { return decoded_upgraded_.load(std::memory_order_acquire); }
     void configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused,
                             std::shared_ptr<SourceShared> src = nullptr);
     void update_catch_up_due(double due_frame) {
@@ -351,6 +354,7 @@ public:
     uint8_t worker_mask() const { return worker_mask_.load(std::memory_order_acquire); }
 
 private:
+    void try_upgrade_to_decoded(int64_t frame);
     size_t fill_frames(int64_t max_frames);
     enum { kUnopened, kOpened, kFailed, kReseeking };
     std::shared_ptr<const ClipAudio> clip_;
@@ -359,6 +363,7 @@ private:
     const Owner owner_ = Owner::Streamer;
     // Captured from the exact byte snapshot bound to decoder_ before state_ becomes kOpened (release).
     bool mixer_decodable_ = false;
+    std::atomic<bool> decoded_upgraded_{false};
     int64_t requested_frame_ = 0;       // immutable after construction
     std::atomic<int64_t> first_frame_{0};
     std::atomic<int> state_{kUnopened};

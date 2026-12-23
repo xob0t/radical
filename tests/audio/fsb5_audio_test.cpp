@@ -2194,6 +2194,85 @@ void test_c_heap_eviction_hysteresis() {
     ClipAudio::set_c_heap_probe(nullptr);
 }
 
+void test_decode_once_byte_budget_and_multi_instance() {
+    auto make_vorbis_clip = [](const char* name, int channels, int64_t frames) -> std::shared_ptr<ClipAudio> {
+        std::vector<uint8_t> vdata;
+        uint32_t crc = 0;
+        if (!encode_fsb5_vorbis(channels, 48000, frames, 0.30f, vdata, crc)) return nullptr;
+        SoundSpec spec;
+        spec.rate_index = 9;  // 48000 Hz
+        spec.ch_index = channels == 1 ? 0 : 1;
+        spec.samples = uint64_t(frames);
+        spec.payload = std::move(vdata);
+        ExtraChunkSpec vc{11, {}};
+        put32(vc.body, crc);
+        spec.chunks.push_back(vc);
+        const std::vector<uint8_t> bank = build_fsb5(Codec::Vorbis, {spec}, 1, 32);
+        std::string err;
+        return ClipAudio::load(name, std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
+    };
+
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    // 1. Byte-budgeted standard cap: max_sec = 0.25 s -> stereo 48 kHz cap = 48,000 B.
+    //    Mono 0.40 s (19,200 frames = 38,400 B <= 48,000 B) qualifies even though duration > 0.25 s;
+    //    Stereo 0.40 s (19,200 frames = 76,800 B > 48,000 B) is rejected at plays < 4.
+    ClipAudio::set_decode_cache(2 * 1024 * 1024, 0.25);
+    auto mono_clip = make_vorbis_clip("mono-0.4s", 1, 19200);
+    auto stereo_clip = make_vorbis_clip("stereo-0.4s", 2, 19200);
+    check(mono_clip && stereo_clip, "byte budget: loaded mono and stereo 0.40 s Vorbis clips");
+    if (mono_clip && stereo_clip) {
+        check(mono_clip->open_mixer_decodable(0) == nullptr,
+              "open_mixer_decodable: returns null for non-decoded Vorbis clip");
+        mono_clip->count_play();
+        mono_clip->note_play();
+        check(mono_clip->wants_decode() && mono_clip->claim_decode() && mono_clip->decode_once() && mono_clip->decoded(),
+              "byte budget: mono 0.40 s (38.4 KiB) qualifies under 0.25 s stereo cap (48 KiB)");
+        check(mono_clip->open_mixer_decodable(0) != nullptr,
+              "open_mixer_decodable: succeeds once Vorbis clip is decoded");
+
+        stereo_clip->count_play();
+        stereo_clip->note_play();
+        check(!stereo_clip->wants_decode(),
+              "byte budget: stereo 0.40 s (76.8 KiB) rejected at plays=1 under 48 KiB standard cap");
+        stereo_clip->count_play();
+        stereo_clip->count_play();
+        check(!stereo_clip->wants_decode(),
+              "byte budget: stereo 0.40 s still rejected at plays=3 (< 4)");
+
+        // 2. High-fanout multi-instance cap (plays >= 4): budget = 2 MiB -> budget/4 = 512 KiB.
+        //    76.8 KiB <= 512 KiB now qualifies at plays == 4!
+        stereo_clip->count_play();
+        stereo_clip->note_play();
+        check(stereo_clip->plays_since_evict() == 4 && stereo_clip->wants_decode() && stereo_clip->claim_decode() &&
+                  stereo_clip->decode_once() && stereo_clip->decoded(),
+              "multi-instance cap: stereo clip over standard cap qualifies at plays >= 4 (<= min(budget/4, 4 MiB))");
+
+        // 3. Budget/4 bound still enforced even at plays >= 4.
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        check(mono_clip->open_mixer_decodable(0) == nullptr,
+              "open_mixer_decodable: returns null again after eviction");
+        ClipAudio::set_decode_cache(200 * 1024, 0.25);  // budget/4 = 50 KiB < 76.8 KiB
+        for (int i = 0; i < 6; i++) {
+            stereo_clip->count_play();
+            stereo_clip->note_play();
+        }
+        check(!stereo_clip->wants_decode(),
+              "multi-instance cap: rejects clip exceeding budget/4 even at plays >= 4");
+
+        // 4. max_sec == 0 still disables decode-once even at plays >= 4.
+        ClipAudio::set_decode_cache(8 * 1024 * 1024, 0.0);
+        check(!stereo_clip->wants_decode(), "multi-instance cap: max_sec=0 keeps decode-once disabled");
+    }
+
+    // 5. Resident PCM16 clip opens via open_mixer_decodable().
+    auto pcm_clip = ClipAudio::from_pcm16("resident-pcm", std::vector<int16_t>(256 * 2, 1234), 2, 48000);
+    check(pcm_clip && pcm_clip->open_mixer_decodable(10) != nullptr,
+          "open_mixer_decodable: succeeds for resident PCM16 clip");
+
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    ClipAudio::set_decode_cache(0, 3.0);
+}
+
 int main() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
@@ -2208,6 +2287,7 @@ int main() {
     test_decode_once_admission_and_eviction_policy();
     test_clip_decompress_safety();
     test_c_heap_eviction_hysteresis();
+    test_decode_once_byte_budget_and_multi_instance();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

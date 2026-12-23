@@ -209,6 +209,7 @@ bool Stream::reseek_on_worker(size_t prefill, size_t full_capacity) {
     }
     const int64_t target = reseek_frame_.load(std::memory_order_acquire);
     const int64_t skipped = reseek_skipped_.load(std::memory_order_acquire);
+    if (target >= 0) try_upgrade_to_decoded(target);
     if (!decoder_ || target < 0 || !decoder_->seek(target)) {
         if (!abandoned()) fail();
         return false;
@@ -264,7 +265,8 @@ DecodeTally& decode_tally() {
 }
 
 Stream::~Stream() {
-    if (state_.load(std::memory_order_relaxed) == kOpened && !mixer_decodable_) {
+    if (state_.load(std::memory_order_relaxed) == kOpened && !mixer_decodable_ &&
+        !decoded_upgraded_.load(std::memory_order_relaxed)) {
         DecodeTally& t = decode_tally();
         const uint64_t frames = write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_relaxed);
         t.unplayed.fetch_add(frames * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
@@ -459,12 +461,21 @@ bool Stream::wants_fill() const {
     return capacity_ - available() >= std::min<size_t>(capacity_ / 4, 8192);
 }
 
+void Stream::try_upgrade_to_decoded(int64_t frame) {
+    if (mixer_decodable_ || decoded_upgraded_.load(std::memory_order_relaxed) || !clip_ || !clip_->decoded()) return;
+    if (frame < 0) frame = 0;
+    if (auto pcm = clip_->open_mixer_decodable(frame)) {
+        decoder_ = std::move(pcm);
+        decoded_upgraded_.store(true, std::memory_order_release);
+    }
+}
+
 size_t Stream::fill(int64_t max_frames) {
     if (error_.load()) return 0;
-    const bool tally = !mixer_decodable_;
+    const bool tally = !mixer_decodable_ && !decoded_upgraded_.load(std::memory_order_relaxed);
     const double t0 = tally ? now_seconds() : 0.0;
     const size_t total = fill_frames(max_frames);
-    if (tally && total > 0) {
+    if (tally && !decoded_upgraded_.load(std::memory_order_relaxed) && total > 0) {
         DecodeTally& t = decode_tally();
         t.frames.fetch_add(uint64_t(total) * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
         t.ns.fetch_add(int64_t((now_seconds() - t0) * 1e9), std::memory_order_relaxed);
@@ -485,6 +496,7 @@ size_t Stream::fill_frames(int64_t max_frames) {
                 finished_.store(true, std::memory_order_release);
                 break;
             }
+            try_upgrade_to_decoded(0);
             if (!decoder_->seek(0)) {
                 error_.store(true);
                 finished_.store(true, std::memory_order_release);
@@ -492,6 +504,8 @@ size_t Stream::fill_frames(int64_t max_frames) {
             }
             position_ = 0;
             finished_.store(false, std::memory_order_release);
+        } else {
+            try_upgrade_to_decoded(position_);
         }
         const size_t at = w % capacity_;
         const int64_t n = std::min<int64_t>({int64_t(room), int64_t(capacity_ - at), length - position_});
@@ -529,8 +543,10 @@ size_t Stream::fill_frames(int64_t max_frames) {
 }
 
 size_t Stream::read(float* dst, size_t frames) {
+    if (frames == 0) return 0;
     size_t r = read_.load(std::memory_order_relaxed);
     const size_t n = std::min(frames, write_.load(std::memory_order_acquire) - r);
+    if (n == 0) return 0;
     for (size_t done = 0; done < n;) {
         const size_t at = (r + done) % capacity_;
         const size_t k = std::min(n - done, capacity_ - at);
@@ -542,8 +558,10 @@ size_t Stream::read(float* dst, size_t frames) {
 }
 
 size_t Stream::skip(size_t frames) {
+    if (frames == 0) return 0;
     const size_t r = read_.load(std::memory_order_relaxed);
     const size_t n = std::min(frames, write_.load(std::memory_order_acquire) - r);
+    if (n == 0) return 0;
     read_.store(r + n, std::memory_order_release);
     return n;
 }
@@ -762,9 +780,13 @@ struct Mixer::Voice {
     int chunk_pos = 0, chunk_len = 0;
     Voice* next_dead = nullptr;  // intrusive link for dead_ and graveyard_
 
-    bool advance(bool loop_now);  // to the next clip frame; false at the end without a loop
-    bool pull(float out[2]) {
+    inline bool pull(float out[2], bool& ring_dry) {
         if (chunk_pos == chunk_len) {
+            if (ring_dry) {
+                out[0] = out[1] = 0;
+                missing++;
+                return false;
+            }
             if (missing > 0) missing -= int64_t(stream->skip(size_t(missing)));
             chunk_len = missing > 0 ? 0 : int(stream->read(chunk, kChunk));
             chunk_pos = 0;
@@ -774,6 +796,7 @@ struct Mixer::Voice {
             if (chunk_len == 0) {
                 out[0] = out[1] = 0;
                 missing++;
+                if (!mixer_fills) ring_dry = true;
                 return false;
             }
         }
@@ -818,6 +841,87 @@ struct Mixer::Voice {
                 out[1] = channels >= 2 ? f[1] : f[0];
                 break;
         }
+        return true;
+    }
+    inline bool pull(float out[2]) {
+        bool dry = false;
+        return pull(out, dry);
+    }
+    inline bool advance(bool loop_now, bool& ring_dry) {
+        cur[0] = next[0];
+        cur[1] = next[1];
+        cur_index++;
+        if (cur_index >= length) {
+            // The loop flag decides now, when the wrap is consumed, not when it was prefetched.
+            if (!loop_now) return false;
+            if (!next_wrapped) {
+                // Turned on at the boundary: wrap here, with the set-aside first frame if there is one.
+                if (held_valid) {
+                    cur[0] = held[0];
+                    cur[1] = held[1];
+                    held_valid = false;
+                } else {
+                    pull(cur, ring_dry);
+                }
+            }
+            cur_index = 0;
+        }
+        next_wrapped = false;
+        if (cur_index + 1 < length) {
+            pull(next, ring_dry);
+        } else if (loop_now) {
+            next_wrapped = true;
+            pull(next, ring_dry);
+        } else {
+            next[0] = next[1] = 0;
+        }
+        return true;
+    }
+    inline bool advance(bool loop_now) {
+        bool dry = false;
+        return advance(loop_now, dry);
+    }
+    // O(1) cursor and missing-frame advance across `adv` clip frames when the stream ring is dry
+    // and cur/next are already silent (no held boundary frame). Exact match to calling advance() `adv` times.
+    bool advance_underrun_fast(uint64_t adv, bool loop_now) {
+        if (adv == 0) return true;
+        const int64_t len = length;
+        if (!loop_now) {
+            if (len <= 0 || cur_index >= len) {
+                cur_index = len;
+                return false;
+            }
+            const uint64_t steps_to_end = uint64_t(len - cur_index);
+            if (adv >= steps_to_end) {
+                const int64_t last_pull = len - 2;
+                if (last_pull > cur_index) missing += last_pull - cur_index;
+                cur_index = len;
+                next_wrapped = false;
+                return false;
+            }
+            const int64_t next_idx = cur_index + int64_t(adv);
+            const int64_t pull_hi = std::min<int64_t>(next_idx, len - 2);
+            if (pull_hi > cur_index) missing += pull_hi - cur_index;
+            cur_index = next_idx;
+            next_wrapped = false;
+            return true;
+        }
+        if (len <= 0) {
+            cur_index = 0;
+            next_wrapped = true;
+            missing += int64_t(adv);
+            return true;
+        }
+        const bool boundary_extra = (cur_index + 1 >= len) && !next_wrapped;
+        missing += int64_t(adv) + (boundary_extra ? 1 : 0);
+        uint64_t pos;
+        if (cur_index < 0) {
+            pos = (adv - 1) % uint64_t(len);
+        } else {
+            pos = (uint64_t(cur_index) % uint64_t(len) + (adv % uint64_t(len))) % uint64_t(len);
+        }
+        cur_index = int64_t(pos);
+        next_wrapped = (cur_index + 1 >= len);
         return true;
     }
     size_t buffered() const {
@@ -1715,6 +1819,43 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
                 return pre;
             }
         }
+        // Fast-open ready mixer_decodable() clips (resident PCM or already decoded once) synchronously
+        // without waiting behind Vorbis low_fills or worker open caps. Zero file I/O and zero decoding:
+        // open_mixer_decodable() only binds a lightweight PCM/ScaledPcm16 decoder, acquires a pooled
+        // ring buffer, and lets the real-time mixer thread fill on demand in mix_voice().
+        if (clip->ready() && clip->mixer_decodable()) {
+            const int64_t clamped = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, clip->length() - 1));
+            const double t0 = now_seconds();
+            if (std::unique_ptr<Decoder> d = clip->open_mixer_decodable(clamped)) {
+                try {
+                    const size_t capacity = capacity_for(*clip, true);
+                    auto s = std::make_shared<Stream>(clip, std::move(d), capacity, loop, true, ring_pool_);
+                    if (start_silent) s->virtual_paused.store(true, std::memory_order_release);
+                    const double t1 = now_seconds();
+                    main_opens_.opens++;
+                    main_opens_.seconds += t1 - t0;
+                    if (open_hook_) {
+                        OpenTimes o;
+                        o.clip = clip.get();
+                        o.frame = clamped;
+                        o.worker = false;
+                        o.opener = OpenTimes::Opener::Main;
+                        o.decoder_seconds = t1 - t0;
+                        o.fill_seconds = 0.0;
+                        o.file_seconds = 0.0;
+                        o.frames = 0;
+                        open_hook_(o);
+                    }
+                    {
+                        std::lock_guard<platform::Mutex> lock(streams_mutex_);
+                        streams_.push_back(s);
+                    }
+                    return s;
+                } catch (const std::bad_alloc&) {
+                    // Fall through to async worker open on transient allocation failure.
+                }
+            }
+        }
         // Assign a single immutable owner worker for this stream's lifetime before inserting it into streams_.
         // Streams of fully-cached clips (in-memory, or streaming clips whose entire data sits in HeadBytes)
         // or deferred non-streaming clips go to mem_worker_ so they never stall behind streamer_'s disk I/O.
@@ -1828,6 +1969,7 @@ void Mixer::play(Source& s, When when, double value) {
     const float init_vol = s.volume * s.attenuation;
     const bool start_silent =
         !config_.frame_driven && (s.mute || combine_voice_gain(init_vol, 1.0f, s.bus_input_scale) == 0.0f);
+    const bool was_pending = !config_.frame_driven && !s.clip->ready();
     bool decode_flag = false;
     std::shared_ptr<Stream> stream = open_stream(s.clip, start, s.loop, &decode_flag, start_silent);
     s.serial++;
@@ -1869,7 +2011,9 @@ void Mixer::play(Source& s, When when, double value) {
     v->due = due;
     v->scheduled = scheduled;
     v->record = record_play(s.clip, start, v->due, false, at > double(dsp_frames()), config_.frame_driven && decode_flag);
-    if (!config_.frame_driven && decode_flag) queue_decode(s.clip);
+    if (!config_.frame_driven && !start_silent &&
+        (decode_flag || (was_pending && s.clip->ready() && s.clip->plays_since_evict() >= 2 && s.clip->wants_decode())))
+        queue_decode(s.clip);
     s.record = v->record;
     v->src = s.shared;
     v->serial = s.serial;
@@ -1904,6 +2048,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     const float init_scale = sanitize_nonneg(volume_scale);
     const bool start_silent =
         !config_.frame_driven && (s.mute || combine_voice_gain(init_vol, init_scale, s.bus_input_scale) == 0.0f);
+    const bool was_pending = !config_.frame_driven && !clip->ready();
     bool decode_flag = false;
     std::shared_ptr<Stream> stream = open_stream(clip, 0, false, &decode_flag, start_silent);
     if (!stream) return;
@@ -1936,7 +2081,9 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
                                    s.shared);
     }
     v->record = record_play(clip, 0, v->due, true, false, config_.frame_driven && decode_flag);
-    if (!config_.frame_driven && decode_flag) queue_decode(clip);
+    if (!config_.frame_driven && !start_silent &&
+        (decode_flag || (was_pending && clip->ready() && clip->plays_since_evict() >= 2 && clip->wants_decode())))
+        queue_decode(clip);
     v->reset_stream(stream, 0);
     v->filters.configure(s.filters, config_.rate);
     v->zone_send = s.zone_send;
@@ -3598,37 +3745,6 @@ int64_t Mixer::first_output(const Voice& v, int64_t now) const {
     return std::max(now, int64_t(candidate));
 }
 
-bool Mixer::Voice::advance(bool loop_now) {
-    cur[0] = next[0];
-    cur[1] = next[1];
-    cur_index++;
-    if (cur_index >= length) {
-        // The loop flag decides now, when the wrap is consumed, not when it was prefetched.
-        if (!loop_now) return false;
-        if (!next_wrapped) {
-            // Turned on at the boundary: wrap here, with the set-aside first frame if there is one.
-            if (held_valid) {
-                cur[0] = held[0];
-                cur[1] = held[1];
-                held_valid = false;
-            } else {
-                pull(cur);
-            }
-        }
-        cur_index = 0;
-    }
-    next_wrapped = false;
-    if (cur_index + 1 < length) {
-        pull(next);
-    } else if (loop_now) {
-        next_wrapped = true;
-        pull(next);
-    } else {
-        next[0] = next[1] = 0;
-    }
-    return true;
-}
-
 void Mixer::mix_distorted(Voice& first, float* dst, int64_t now, int n, bool routed) {
     float* sum = distortion_buf_.data();
     std::fill_n(sum, size_t(n) * 2, 0.f);
@@ -3878,6 +3994,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         }
     }
 
+    bool ring_dry = false;
     if (!config_.frame_driven && !ramp && !v.mixer_fills && (v.mute || vol == 0.0f)) {
         const bool loop_now = st.loop.load(std::memory_order_relaxed);
         if (!v.primed) {
@@ -3885,14 +4002,23 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
             v.cur[0] = v.cur[1] = 0;
             v.cur_index = v.first_frame - 1;
             v.next_wrapped = false;
-            if (!v.pull(v.next) && st.drained()) {
+            if (!v.pull(v.next, ring_dry) && st.drained()) {
                 finish_voice(v);
                 return;
             }
             const double whole = std::floor(start_pos);
             v.frac = uint32_t(std::min(4294967295.0, (start_pos - whole) * 4294967296.0));
             for (int64_t k = int64_t(whole); k > 0; k--) {
-                if (!v.advance(loop_now)) {
+                if (ring_dry && !v.held_valid) {
+                    if (!v.advance_underrun_fast(uint64_t(k), loop_now)) {
+                        finish_voice(v);
+                        return;
+                    }
+                    v.cur[0] = v.cur[1] = 0;
+                    v.next[0] = v.next[1] = 0;
+                    break;
+                }
+                if (!v.advance(loop_now, ring_dry)) {
                     finish_voice(v);
                     return;
                 }
@@ -3901,7 +4027,13 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
         v.frac = uint32_t(total_acc);
         for (uint64_t k = total_acc >> 32; k > 0; k--) {
-            if (!v.advance(loop_now)) {
+            if (ring_dry && !v.held_valid) {
+                if (!v.advance_underrun_fast(k, loop_now)) finish_voice(v);
+                v.cur[0] = v.cur[1] = 0;
+                v.next[0] = v.next[1] = 0;
+                break;
+            }
+            if (!v.advance(loop_now, ring_dry)) {
                 finish_voice(v);
                 break;
             }
@@ -3921,17 +4053,26 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         v.cur[0] = v.cur[1] = 0;
         v.cur_index = v.first_frame - 1;
         v.next_wrapped = false;
-        if (!v.pull(v.next) && st.drained()) {
+        if (!v.pull(v.next, ring_dry) && st.drained()) {
             finish_voice(v);
             return;
         }
         const double whole = std::floor(start_pos);
         v.frac = uint32_t(std::min(4294967295.0, (start_pos - whole) * 4294967296.0));
-        for (int64_t k = int64_t(whole); k > 0; k--)
-            if (!v.advance(loop)) {
+        for (int64_t k = int64_t(whole); k > 0; k--) {
+            if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
+                v.next[1] == 0.0f) {
+                if (!v.advance_underrun_fast(uint64_t(k), loop)) {
+                    finish_voice(v);
+                    return;
+                }
+                break;
+            }
+            if (!v.advance(loop, ring_dry)) {
                 finish_voice(v);
                 return;
             }
+        }
     }
 
     const bool loop_now = st.loop.load(std::memory_order_relaxed);
@@ -3946,35 +4087,68 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
     }
     const bool has_filters = (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
                              (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
-    const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
-    for (int i = s; i < e; i++) {
-        const float f = float(v.frac) * (1.0f / 4294967296.0f);
-        float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
-        float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
-        if (has_filters) v.filters.process(l, r);
-        StereoGains gains = target;
-        if (i < ramp_end) {
-            const float t = float(i - s + 1) / float(kRampFrames);
-            gains.ll = from.ll + (target.ll - from.ll) * t;
-            gains.lr = from.lr + (target.lr - from.lr) * t;
-            gains.rl = from.rl + (target.rl - from.rl) * t;
-            gains.rr = from.rr + (target.rr - from.rr) * t;
-        }
-        if (crossfeed) {
-            dst[2 * i] += l * gains.ll + r * gains.lr;
-            dst[2 * i + 1] += l * gains.rl + r * gains.rr;
-        } else {
-            dst[2 * i] += l * gains.ll;
-            dst[2 * i + 1] += r * gains.rr;
-        }
-        const uint64_t acc = uint64_t(v.frac) + step;
-        v.frac = uint32_t(acc);
-        for (uint64_t k = acc >> 32; k > 0; k--)
-            if (!v.advance(loop_now)) {
-                finish_voice(v);
+    if (!has_filters && !ramp && !crossfeed) {
+        const float gll = target.ll, grr = target.rr;
+        for (int i = s; i < e; i++) {
+            if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
+                v.next[1] == 0.0f) {
+                const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
+                v.frac = uint32_t(total_acc);
+                if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
                 break;
             }
-        if (v.done) break;
+            const float f = float(v.frac) * (1.0f / 4294967296.0f);
+            const float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
+            const float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
+            dst[2 * i] += l * gll;
+            dst[2 * i + 1] += r * grr;
+            const uint64_t acc = uint64_t(v.frac) + step;
+            v.frac = uint32_t(acc);
+            for (uint64_t k = acc >> 32; k > 0; k--)
+                if (!v.advance(loop_now, ring_dry)) {
+                    finish_voice(v);
+                    break;
+                }
+            if (v.done) break;
+        }
+    } else {
+        const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
+        for (int i = s; i < e; i++) {
+            if (!has_filters && ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f &&
+                v.next[0] == 0.0f && v.next[1] == 0.0f) {
+                const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
+                v.frac = uint32_t(total_acc);
+                if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
+                break;
+            }
+            const float f = float(v.frac) * (1.0f / 4294967296.0f);
+            float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
+            float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
+            if (has_filters) v.filters.process(l, r);
+            StereoGains gains = target;
+            if (i < ramp_end) {
+                const float t = float(i - s + 1) / float(kRampFrames);
+                gains.ll = from.ll + (target.ll - from.ll) * t;
+                gains.lr = from.lr + (target.lr - from.lr) * t;
+                gains.rl = from.rl + (target.rl - from.rl) * t;
+                gains.rr = from.rr + (target.rr - from.rr) * t;
+            }
+            if (crossfeed) {
+                dst[2 * i] += l * gains.ll + r * gains.lr;
+                dst[2 * i + 1] += l * gains.rl + r * gains.rr;
+            } else {
+                dst[2 * i] += l * gains.ll;
+                dst[2 * i + 1] += r * gains.rr;
+            }
+            const uint64_t acc = uint64_t(v.frac) + step;
+            v.frac = uint32_t(acc);
+            for (uint64_t k = acc >> 32; k > 0; k--)
+                if (!v.advance(loop_now, ring_dry)) {
+                    finish_voice(v);
+                    break;
+                }
+            if (v.done) break;
+        }
     }
     if (v.missing > missing_before) {
         // Behind: an underrun, unless the stream will never give more (a read or decode error, or the end of a
@@ -4070,9 +4244,10 @@ void Mixer::take_unreferenced_locked(Stream::Owner who, std::vector<std::shared_
 
 void Mixer::mem_worker_main() {
     WorkerThreadLogs worker_logs;
-    std::vector<std::shared_ptr<Stream>> opening, reseeking, prewarming;
+    std::vector<std::shared_ptr<Stream>> fast_opening, opening, reseeking, prewarming;
     std::vector<std::pair<double, std::shared_ptr<Stream>>> low_fills, healthy_fills;
     std::vector<std::shared_ptr<Stream>> dead;
+    fast_opening.reserve(16);
     opening.reserve(32);
     reseeking.reserve(16);
     prewarming.reserve(16);
@@ -4085,10 +4260,12 @@ void Mixer::mem_worker_main() {
         return double(s.available()) / double(std::max(1, rate));
     };
     auto worker_fill_limit = [](const Stream& s) -> int64_t {
+        if (s.decoded_upgraded()) return kWorkerFillFrames;
         const Codec c = s.clip()->codec();
         return (c == Codec::Vorbis || c == Codec::IMAADPCM) ? kCompressedWorkerFillFrames : kWorkerFillFrames;
     };
     while (!quit_.load()) {
+        fast_opening.clear();
         opening.clear();
         reseeking.clear();
         prewarming.clear();
@@ -4107,8 +4284,12 @@ void Mixer::mem_worker_main() {
                         reseeking.push_back(s);
                 } else if (!s->settled()) {
                     if (s->cancelled.load()) continue;
-                    if (ps == Stream::PrewarmState::Live) opening.push_back(s);
-                    else if (ps == Stream::PrewarmState::Queued) prewarming.push_back(s);
+                    if (ps == Stream::PrewarmState::Live) {
+                        if (s->clip()->ready() && s->clip()->mixer_decodable()) fast_opening.push_back(s);
+                        else opening.push_back(s);
+                    } else if (ps == Stream::PrewarmState::Queued) {
+                        prewarming.push_back(s);
+                    }
                 } else if (ps == Stream::PrewarmState::Live && s->streamer_filled() &&
                            !s->virtual_paused.load(std::memory_order_relaxed) && !s->prefill_skipped() &&
                            s->wants_fill()) {
@@ -4117,7 +4298,8 @@ void Mixer::mem_worker_main() {
             }
         }
         dead.clear();  // frees their decoders and rings here, outside the lock
-        if (!opening.empty() && has_mem_worker_open_hook_.load(std::memory_order_relaxed)) {
+        if ((!fast_opening.empty() || !opening.empty()) &&
+            has_mem_worker_open_hook_.load(std::memory_order_relaxed)) {
             std::function<void()> hook;
             {
                 std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
@@ -4126,6 +4308,14 @@ void Mixer::mem_worker_main() {
             if (hook) hook();
         }
         size_t done = 0;
+        // Priority 0: Open ready mixer_decodable() streams (resident PCM / decoded-once) first with no
+        // per-pass cap: each takes microseconds and never runs compressed decoding, so they never stall
+        // behind Vorbis low_fills (e.g. deferred DecompressOnLoad clips that just finished reading).
+        for (const auto& s : fast_opening) {
+            if (s->cancelled.load() || s->released.load() || s->settled()) continue;
+            s->note_worker(Stream::Owner::MemWorker);
+            if (open_on_worker(*s, true, OpenTimes::Opener::MemWorker)) done++;
+        }
         // Priority 1: Always top up low actively playing streams (< half ring, capped at 0.5 s) FIRST
         // so playing voices never underrun behind open bursts or virtual-to-real reseeks.
         std::sort(low_fills.begin(), low_fills.end(), by_held);
@@ -4200,7 +4390,8 @@ void Mixer::mem_worker_main() {
                 }
             }
         }
-        if (opening.empty() && reseeking.empty() && low_fills.empty() && healthy_fills.empty() && !prewarming.empty() &&
+        if (fast_opening.empty() && opening.empty() && reseeking.empty() && low_fills.empty() &&
+            healthy_fills.empty() && !prewarming.empty() &&
             !mem_open_pending_.load(std::memory_order_relaxed)) {
             for (const auto& s : prewarming) {
                 if (s->cancelled.load() || s->released.load() || s->settled()) continue;
@@ -4283,6 +4474,7 @@ void Mixer::streamer_main() {
     };
     auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
     auto worker_fill_limit = [](const Stream& s) -> int64_t {
+        if (s.decoded_upgraded()) return kWorkerFillFrames;
         const Codec c = s.clip()->codec();
         return (c == Codec::Vorbis || c == Codec::IMAADPCM) ? kCompressedWorkerFillFrames : kWorkerFillFrames;
     };
@@ -4561,7 +4753,8 @@ void Mixer::loader_main() {
         }
         if (upgrade) {
             give_way();
-            clip->upgrade_read_ahead(give_way);
+            if (clip->upgrade_read_ahead(give_way) && clip->plays_since_evict() >= 2 && clip->wants_decode())
+                queue_decode(clip);
             platform::yield_thread();
             continue;
         }
@@ -4648,6 +4841,9 @@ void Mixer::loader_main() {
         }
         if (wake_mem) mem_wake_.notify();
         if (wake_streamer) streamer_wake_.notify();  // its streams can open now
+        // Re-check wants_decode() after Pending -> Ready: a PlayOnAwake burst while Pending skipped
+        // open_stream()'s wants_decode() check, so plays_since_evict() >= 2 is already recorded now.
+        if (ok && clip->plays_since_evict() >= 2 && clip->wants_decode()) queue_decode(clip);
         platform::yield_thread();
     }
 }

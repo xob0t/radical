@@ -174,16 +174,31 @@ namespace {
 constexpr int64_t kDecodeChunk = 4096;
 constexpr uint64_t kMaxDecodeBudgetBytes = 1024ull * 1024ull * 1024ull;  // 1 GiB cap: fits int64_t and 32-bit size_t
 constexpr double kMaxDecodeSeconds = 3600.0;                             // 1 hour cap
+constexpr uint32_t kMultiInstanceDecodePlays = 4;
+constexpr uint64_t kMaxMultiInstanceClipBytes = 4ull * 1024ull * 1024ull;
 
-// The decoded samples' bytes, or 0 when the clip can't be held (too long, invalid format, or overflow).
-uint64_t decoded_size(int channels, int rate, int64_t frames) {
+// The decoded samples' bytes, or 0 when the clip can't be held (over single-clip byte cap, invalid format, or overflow).
+// The standard single-clip byte cap is derived from `max_sec` as stereo 48 kHz PCM16 equivalent so mono and lower-rate
+// clips qualify by actual decoded memory footprint. High-fanout clips (plays_since_evict >= 4) may exceed the standard
+// cap up to min(budget / 4, 4 MiB) so one shared PCM buffer replaces many simultaneous compressed streams.
+uint64_t decoded_size(int channels, int rate, int64_t frames, uint32_t plays_since_evict) {
     if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate || frames <= 0) return 0;
     const double max_sec = g_decode_max_seconds.load(std::memory_order_relaxed);
     if (!std::isfinite(max_sec) || max_sec <= 0.0) return 0;
-    if (double(frames) > max_sec * double(rate)) return 0;
     const uint64_t frame_bytes = uint64_t(channels) * sizeof(int16_t);
     if (uint64_t(frames) > kMaxDecodeBudgetBytes / frame_bytes) return 0;
-    return uint64_t(frames) * frame_bytes;
+    const uint64_t bytes = uint64_t(frames) * frame_bytes;
+    const double std_cap_d = max_sec * 48000.0 * 4.0;
+    uint64_t cap = std_cap_d >= double(kMaxDecodeBudgetBytes) ? kMaxDecodeBudgetBytes : uint64_t(std_cap_d);
+    if (plays_since_evict >= kMultiInstanceDecodePlays) {
+        const int64_t budget = g_decode_budget.load(std::memory_order_relaxed);
+        if (budget > 0) {
+            const uint64_t multi_cap = std::min<uint64_t>(uint64_t(budget) / 4, kMaxMultiInstanceClipBytes);
+            cap = std::max(cap, multi_cap);
+        }
+    }
+    if (bytes > cap) return 0;
+    return bytes;
 }
 
 // A clip's decoded samples. Charged to the budget for as long as they live: a clip evicted while a voice still reads
@@ -245,7 +260,8 @@ ClipAudio::DecodeCacheFigures ClipAudio::decode_cache_figures() {
 
 bool ClipAudio::wants_decode() const {
     if (decoded_ready_.load(std::memory_order_acquire) || decode_claimed_.load(std::memory_order_acquire)) return false;
-    if (plays_since_evict_.load(std::memory_order_relaxed) == 0 || !fully_cached()) return false;
+    const uint32_t plays = plays_since_evict_.load(std::memory_order_relaxed);
+    if (plays == 0 || !fully_cached()) return false;
     const double now = now_seconds();
     const double retry_at = decode_retry_after_.load(std::memory_order_acquire);
     if (retry_at > 0.0 && now < retry_at) return false;
@@ -255,7 +271,7 @@ bool ClipAudio::wants_decode() const {
     // Only the compressed codecs a decoder runs on: PCM is read from memory already, and other codecs aren't decoded.
     if (sound_.codec != Codec::Vorbis && sound_.codec != Codec::IMAADPCM) return false;
     const int64_t budget = g_decode_budget.load(std::memory_order_relaxed);
-    const uint64_t bytes = decoded_size(sound_.channels, sound_.rate, sound_.samples);
+    const uint64_t bytes = decoded_size(sound_.channels, sound_.rate, sound_.samples, plays);
     return budget > 0 && bytes > 0 && bytes <= uint64_t(budget);
 }
 
@@ -384,7 +400,8 @@ ClipAudio::DecodeJobPtr ClipAudio::begin_decode() const {
         release_claim();
         return nullptr;
     }
-    const uint64_t bytes = decoded_size(sound_.channels, sound_.rate, sound_.samples);
+    const uint64_t bytes =
+        decoded_size(sound_.channels, sound_.rate, sound_.samples, plays_since_evict_.load(std::memory_order_relaxed));
     if (bytes == 0) {
         release_claim();
         return nullptr;
@@ -1196,7 +1213,7 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
     // any captured SharedFile bank handle immediately once loaded.
     bank.reset();
     open_bank_ = nullptr;
-    state_.store(int(ok ? State::Ready : State::Failed), std::memory_order_release);
+    state_.store(int(ok ? State::Ready : State::Failed), std::memory_order_seq_cst);
     return ok;
 }
 
@@ -1317,6 +1334,33 @@ bool ClipAudio::start_cached(int64_t frame, size_t frames) const {
     const double bytes = bpf > 0 ? std::min(end_frames * double(bpf), double(sound_.data_size))
                                  : end_frames * double(sound_.data_size) / double(sound_.samples);
     return bytes <= double(hb);
+}
+
+std::unique_ptr<Decoder> ClipAudio::open_mixer_decodable(int64_t frame) const {
+    if (!ready()) return nullptr;
+    if (decoded_ready_.load(std::memory_order_acquire)) {
+        std::shared_ptr<Bytes> pcm;
+        {
+            std::lock_guard<platform::Mutex> lock(decoded_lock_);
+            pcm = decoded_;
+        }
+        std::unique_ptr<Decoder> d =
+            !pcm ? nullptr : make_pcm16_decoder(sound_.channels, sound_.rate, sound_.samples, std::move(pcm), kDecodedScale);
+        if (d && frame > 0 && !d->seek(frame)) d.reset();
+        if (d) return d;
+    }
+    const bool is_pcm = (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
+                         sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
+    if (!is_pcm || !fully_cached_.load(std::memory_order_acquire)) return nullptr;
+    std::shared_ptr<Bytes> data;
+    {
+        std::lock_guard<platform::Mutex> lock(data_mutex_);
+        data = data_;
+    }
+    if (!data) return nullptr;
+    std::unique_ptr<Decoder> d = make_decoder(sound_, std::move(data), nullptr);
+    if (d && frame > 0 && !d->seek(frame)) d.reset();
+    return d;
 }
 
 std::unique_ptr<Decoder> ClipAudio::open(int64_t frame, bool* mixer_decodable_out) const {

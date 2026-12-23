@@ -129,7 +129,9 @@ bool NativeThread::joinable() const { return thread_.joinable(); }
 
 void yield_thread() {
 #ifdef __vita__
-    sceKernelDelayThread(1);
+    // Rotate the ready queue of the calling thread's current priority (0) without sleeping on a kernel
+    // timer tick (sceKernelDelayThread(1) sleeps ~1 ms per call on Vita hardware).
+    sceKernelRotateThreadReadyQueue(0);
 #else
     std::this_thread::yield();
 #endif

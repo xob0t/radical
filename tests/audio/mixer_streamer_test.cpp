@@ -5638,7 +5638,367 @@ void test_reseek_slot_reservation_and_mem_worker_priority() {
     }
 }
 
+void test_fast_open_mixer_decodable_while_mem_worker_busy() {
+    std::printf("Fast-open ready mixer_decodable clips while mem_worker is blocked/busy:\n");
+    constexpr int kRate = 44100;
+    constexpr int kBlock = 1024;
+    const std::vector<uint8_t> vbank = make_vorbis_sine_bank(kRate * 2, 330.0, 0.35f);
+    std::string err;
+    auto busy_vorbis =
+        ClipAudio::load("fast_open_busy_vorbis", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+    auto decoded_vorbis =
+        ClipAudio::load("fast_open_decoded_vorbis", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+    auto pcm_clip = ramp_clip("fast_open_pcm", 8192, kRate, 100);
+    check(busy_vorbis && decoded_vorbis && pcm_clip, "fast-open: created test clips");
+    if (!busy_vorbis || !decoded_vorbis || !pcm_clip) return;
+
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    ClipAudio::set_decode_cache(8 * 1024 * 1024, 5.0);
+    decoded_vorbis->count_play();
+    decoded_vorbis->note_play();
+    check(decoded_vorbis->claim_decode() && decoded_vorbis->decode_once() && decoded_vorbis->decoded() &&
+              decoded_vorbis->mixer_decodable(),
+          "fast-open: decoded-once Vorbis clip is ready and mixer_decodable");
+
+    MixerConfig cfg;
+    cfg.rate = kRate;
+    cfg.block = kBlock;
+    cfg.frame_driven = false;
+    cfg.memory_buffer_ms = 500;
+    Mixer m(cfg);
+
+    std::atomic<bool> mem_blocked{false};
+    std::atomic<bool> release_mem{false};
+    m.set_mem_worker_open_hook([&] {
+        if (!mem_blocked.exchange(true, std::memory_order_acq_rel)) {
+            while (!release_mem.load(std::memory_order_acquire))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    // Gate mem_worker_ inside its open hook with a compressed Vorbis voice so it cannot process anything.
+    Source s_gate;
+    s_gate.clip = busy_vorbis;
+    m.play(s_gate);
+    check(wait_for([&] { return mem_blocked.load(std::memory_order_acquire); }),
+          "fast-open: mem_worker_ is deterministically held busy");
+
+    // While mem_worker_ is completely blocked, play both the ready PCM clip and the decoded-once Vorbis clip.
+    Source s_pcm, s_dec;
+    s_pcm.clip = pcm_clip;
+    s_dec.clip = decoded_vorbis;
+    m.play(s_pcm);
+    m.play(s_dec);
+    const bool pcm_instant = s_pcm.stream && s_pcm.stream->opened() && !s_pcm.stream->streamer_filled();
+    const bool dec_instant = s_dec.stream && s_dec.stream->opened() && !s_dec.stream->streamer_filled();
+    const bool gate_still_waiting = s_gate.stream && !s_gate.stream->opened();
+
+    // Render 4 blocks while mem_worker_ is STILL blocked: both fast-opened clips must sound with 0 delay!
+    std::vector<float> out(size_t(kBlock) * 2);
+    float peak = 0.0f;
+    for (int b = 0; b < 4; ++b) {
+        m.render(out.data(), kBlock);
+        for (float v : out) peak = std::max(peak, std::fabs(v));
+        m.collect();
+    }
+    int starts = 0;
+    int64_t delay_max = -1;
+    m.take_starts(starts, delay_max);
+    check(pcm_instant && dec_instant && gate_still_waiting && starts == 2 && delay_max == 0 && peak > 0.01f &&
+              m.stats().underruns.load() == 0,
+          "fast-open: ready PCM (%d) and decoded-once (%d) opened immediately with 0-frame delay (starts=%d, "
+          "delay=%lld, peak=%.3f, underruns=%llu) while mem_worker blocked (%d)",
+          int(pcm_instant), int(dec_instant), starts, (long long)delay_max, double(peak),
+          (unsigned long long)m.stats().underruns.load(), int(gate_still_waiting));
+
+    release_mem.store(true, std::memory_order_release);
+    m.set_mem_worker_open_hook(nullptr);
+    m.stop(s_gate);
+    m.stop(s_pcm);
+    m.stop(s_dec);
+    m.stop_workers();
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    ClipAudio::set_decode_cache(0, 3.0);
+}
+
+void test_pending_burst_decode_once_and_live_stream_upgrade() {
+    std::printf("Pending PlayOnAwake burst triggers decode_once & live Vorbis streams upgrade to PCM:\n");
+    constexpr int kRate = 44100;
+    constexpr int kBlock = 1024;
+    const std::vector<uint8_t> vbank = make_vorbis_sine_bank(kRate, 440.0, 0.35f);  // 1.0 s stereo Vorbis
+
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    ClipAudio::set_decode_cache(8 * 1024 * 1024, 5.0);
+
+    // 1. A single Pending play (plays == 1) must NOT trigger decode_once after clip->read().
+    {
+        auto gated = std::make_shared<GatedBytes>(vbank);
+        auto single_clip = ClipAudio::deferred(
+            "pending_single_vorbis", LoadType::CompressedInMemory, 2, kRate, kRate,
+            [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; }, Codec::Vorbis);
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 250;
+        Mixer m(cfg);
+        Source s;
+        s.clip = single_clip;
+        m.play(s);
+        check(single_clip->state() == ClipAudio::State::Pending && single_clip->plays_since_evict() == 1,
+              "pending single: queued while Pending with 1 play");
+        gated->open_all = true;
+        check(wait_for([&] { return single_clip->ready() && s.stream && s.stream->opened(); }),
+              "pending single: clip read and stream opened");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        check(!single_clip->decoded() && !single_clip->decode_claimed(),
+              "pending single: single play while Pending does NOT trigger decode_once");
+        m.stop(s);
+        m.stop_workers();
+    }
+
+    // 2. Burst of 4 Pending plays triggers decode_once immediately after clip->read(); hold decode_once
+    //    mid-job so all 4 live streams open as Vorbis first, then release decode_once and verify all 4
+    //    live streams seamlessly upgrade to decoded PCM and Vorbis decode_tally stops growing!
+    {
+        auto gated = std::make_shared<GatedBytes>(vbank);
+        auto burst_clip = ClipAudio::deferred(
+            "pending_burst_vorbis", LoadType::CompressedInMemory, 2, kRate, kRate,
+            [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; }, Codec::Vorbis);
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 250;
+        Mixer m(cfg);
+
+        std::atomic<bool> decode_paused{false};
+        std::atomic<bool> release_decode{false};
+        m.set_loader_decode_step_hook([&](bool done) {
+            if (!done && !decode_paused.exchange(true, std::memory_order_acq_rel)) {
+                while (!release_decode.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+
+        constexpr int kBurst = 4;
+        std::vector<Source> sources(kBurst);
+        for (int i = 0; i < kBurst; ++i) {
+            sources[size_t(i)].clip = burst_clip;
+            sources[size_t(i)].loop = true;
+            m.play(sources[size_t(i)]);
+        }
+        check(burst_clip->state() == ClipAudio::State::Pending && burst_clip->plays_since_evict() == kBurst,
+              "pending burst: %d voices queued while Pending (plays=%u)", kBurst, burst_clip->plays_since_evict());
+
+        // Release disk gate: loader reads clip and immediately starts decode_once (pausing at step 1),
+        // while mem_worker opens all 4 live streams as Vorbis (!mixer_decodable_snapshot()).
+        gated->open_all = true;
+        check(wait_for([&] {
+                  if (!burst_clip->ready() || !decode_paused.load(std::memory_order_acquire)) return false;
+                  for (const auto& s : sources)
+                      if (!s.stream || !s.stream->opened()) return false;
+                  return true;
+              }),
+              "pending burst: post-read decode_once started automatically and all %d streams opened as Vorbis", kBurst);
+
+        int vorbis_live = 0;
+        for (const auto& s : sources)
+            if (s.stream && s.stream->streamer_filled() && !s.stream->decoded_upgraded()) vorbis_live++;
+        check(vorbis_live == kBurst, "pending burst: all %d live streams started as Vorbis (%d)", kBurst, vorbis_live);
+
+        // Render a few blocks while still Vorbis so decode_tally advances.
+        std::vector<float> out(size_t(kBlock) * 2);
+        const uint64_t tally_before_vorbis = decode_tally().frames.load(std::memory_order_relaxed);
+        for (int b = 0; b < 16; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        const uint64_t tally_after_vorbis = decode_tally().frames.load(std::memory_order_relaxed);
+        check(tally_after_vorbis > tally_before_vorbis,
+              "live upgrade: Vorbis decode tally grew before decode_once completed (%llu -> %llu us)",
+              (unsigned long long)tally_before_vorbis, (unsigned long long)tally_after_vorbis);
+
+        // Now release decode_once so burst_clip->decoded() publishes, and keep rendering so mem_worker refills
+        // every live stream and upgrades each one to ScaledPcm16Decoder seamlessly!
+        release_decode.store(true, std::memory_order_release);
+        m.set_loader_decode_step_hook(nullptr);
+        check(wait_for([&] { return burst_clip->decoded(); }),
+              "pending burst: decode_once published decoded PCM");
+
+        const bool all_upgraded = wait_for([&] {
+            m.render(out.data(), kBlock);
+            m.collect();
+            for (const auto& s : sources)
+                if (!s.stream || !s.stream->decoded_upgraded()) return false;
+            return true;
+        });
+        check(all_upgraded, "live upgrade: all %d live Vorbis streams upgraded in place to decoded PCM", kBurst);
+
+        // Once all 4 live streams are upgraded, render multiple full loops (64 blocks = ~1.5 s > 1.0 s clip):
+        // Vorbis decode_tally MUST stop growing completely while audio keeps playing cleanly!
+        const uint64_t tally_after_upgrade = decode_tally().frames.load(std::memory_order_relaxed);
+        float peak_after_upgrade = 0.0f;
+        for (int b = 0; b < 64; ++b) {
+            wait_for([&] {
+                for (const auto& s : sources)
+                    if (s.stream->available() < size_t(kBlock)) return false;
+                return true;
+            });
+            m.render(out.data(), kBlock);
+            for (float v : out) peak_after_upgrade = std::max(peak_after_upgrade, std::fabs(v));
+            m.collect();
+        }
+        const uint64_t tally_final = decode_tally().frames.load(std::memory_order_relaxed);
+        check(tally_final == tally_after_upgrade && peak_after_upgrade > 0.1f && m.stats().underruns.load() == 0,
+              "live upgrade: Vorbis decode tally stopped growing after upgrade (%llu == %llu us), audio active "
+              "(peak=%.3f), 0 underruns (%llu)",
+              (unsigned long long)tally_after_upgrade, (unsigned long long)tally_final, double(peak_after_upgrade),
+              (unsigned long long)m.stats().underruns.load());
+
+        for (auto& s : sources) m.stop(s);
+        m.stop_workers();
+    }
+
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    ClipAudio::set_decode_cache(0, 3.0);
+}
+
+void test_skip_zero_and_underrun_fast_path() {
+    std::printf("Stream::skip(0) & empty-ring O(1) underrun fast-path cursor/underrun accounting:\n");
+    // 1. Direct Stream::skip(0) and skip(N) / read(0) / read(N) on an empty ring.
+    {
+        auto clip = ramp_clip("skip_zero_clip", 4096, 44100, 1);
+        auto dec = clip->open(0);
+        Stream st(clip, std::move(dec), 4096, false, true);
+        float buf[16] = {};
+        check(st.available() == 0 && st.skip(0) == 0 && st.skip(100) == 0 && st.read(buf, 0) == 0 &&
+                  st.read(buf, 8) == 0 && st.available() == 0,
+              "skip(0)/empty ring: skip and read return 0 cleanly without moving cursor");
+        st.fill(100);
+        check(st.available() == 100 && st.skip(0) == 0 && st.available() == 100 && st.skip(40) == 40 &&
+                  st.available() == 60,
+              "skip(0)/non-empty ring: skip(0) is a no-op and skip(40) advances exactly 40 frames");
+    }
+
+    // 2. Looping stream underrun across multiple dry blocks with non-1.0 pitch: O(1) fast-path keeps
+    //    exact DSP-locked cursor across wraps and resumes bit-exact once data arrives again.
+    {
+        constexpr int kRate = 44100;
+        constexpr int kBlock = 1024;
+        BankSpec spec;
+        spec.samples = 10000;
+        std::vector<int16_t> pcm;
+        auto gated = std::make_shared<GatedBytes>(make_bank(spec, &pcm));
+        gated->allowed = 0x3c + 8 + 4096 * 4;  // header + 4096 frames prefill
+        std::string err;
+        ClipAudio::set_read_ahead(4096, 8 << 20);
+        auto clip = ClipAudio::load("underrun_loop_fast", gated, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+
+        Source s;
+        s.clip = clip;
+        s.loop = true;
+        s.pitch = 1.5f;  // 1536 clip frames per 1024-sample block: wraps clip multiple times while dry!
+        m.play(s);
+        check(wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; }),
+              "underrun fast-path (loop): opened with 4096 prefill");
+
+        std::vector<float> out(size_t(kBlock) * 2);
+        // 20 blocks * 1024 * 1.5 = 30,720 clip frames (3+ full wraps of the 10,000-frame clip while dry!).
+        bool dry_blocks_silent = true;
+        for (int b = 0; b < 20; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+            if (b >= 4) {  // after prefill (4096 / 1536 = 2.67 blocks) is completely exhausted
+                for (float v : out)
+                    if (v != 0.0f) dry_blocks_silent = false;
+            }
+        }
+        const uint64_t underruns_dry = m.stats().underruns.load();
+        const int64_t expected_pos = (20 * int64_t(kBlock) * 3 / 2) % spec.samples;  // 30720 % 10000 = 720
+        const int64_t actual_pos = m.position(s);
+        check(dry_blocks_silent && underruns_dry >= 16 && actual_pos == expected_pos,
+              "underrun fast-path (loop): dry blocks silent (%d), underruns=%llu, exact wrapped cursor %lld == %lld",
+              int(dry_blocks_silent), (unsigned long long)underruns_dry, (long long)actual_pos,
+              (long long)expected_pos);
+
+        // Release disk gate and verify stream catches up past all missing frames and resumes sounding!
+        gated->open_all = true;
+        float resumed_peak = 0.0f;
+        for (int b = 0; b < 40; ++b) {
+            wait_for([&] { return s.stream->available() >= 2048; });
+            m.render(out.data(), kBlock);
+            if (b >= 30) {
+                for (float v : out) resumed_peak = std::max(resumed_peak, std::fabs(v));
+            }
+            m.collect();
+        }
+        check(resumed_peak > 0.01f && m.is_playing(s),
+              "underrun fast-path (loop): resumes sounding cleanly after disk catches up (peak=%.3f)",
+              double(resumed_peak));
+        m.stop(s);
+        m.stop_workers();
+    }
+
+    // 3. Non-looping stream that runs dry past EOF finishes cleanly at exact clip end via fast-path.
+    {
+        constexpr int kRate = 44100;
+        constexpr int kBlock = 1024;
+        BankSpec spec;
+        spec.samples = 10000;
+        auto gated = std::make_shared<GatedBytes>(make_bank(spec));
+        gated->allowed = 0x3c + 8 + 4096 * 4;
+        std::string err;
+        ClipAudio::set_read_ahead(4096, 8 << 20);
+        auto clip = ClipAudio::load("underrun_oneshot_fast", gated, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+
+        Source s;
+        s.clip = clip;
+        s.loop = false;
+        m.play(s);
+        check(wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; }),
+              "underrun fast-path (non-loop): opened with 4096 prefill");
+
+        std::vector<float> out(size_t(kBlock) * 2);
+        // 9 blocks = 9216 < 10000: still playing (starved). 10th block = 10240 >= 10000: finishes!
+        for (int b = 0; b < 9; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+        const bool alive_at_9 = m.is_playing(s);
+        const int64_t pos_at_9 = m.position(s);
+        m.render(out.data(), kBlock);
+        m.collect();
+        const bool ended_at_10 = !m.is_playing(s);
+        check(alive_at_9 && pos_at_9 == 9 * kBlock && ended_at_10 && m.stats().underruns.load() >= 5,
+              "underrun fast-path (non-loop): exact cursor at block 9 (%lld == %d) and finishes on block 10 (alive=%d, "
+              "ended=%d, underruns=%llu)",
+              (long long)pos_at_9, 9 * kBlock, int(alive_at_9), int(ended_at_10),
+              (unsigned long long)m.stats().underruns.load());
+        gated->open_all = true;
+        m.stop_workers();
+    }
+}
+
 int main() {
+    test_fast_open_mixer_decodable_while_mem_worker_busy();
+    test_pending_burst_decode_once_and_live_stream_upgrade();
+    test_skip_zero_and_underrun_fast_path();
     test_reseek_slot_reservation_and_mem_worker_priority();
     test_ring_buffer_pool_and_mixer_reuse();
     test_vorbis_dsp_pool_and_reuse();

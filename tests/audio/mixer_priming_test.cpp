@@ -652,9 +652,11 @@ void test_primed_sfx_upgrade_and_ring_threshold() {
     cfg.block = 1024;
     cfg.stream_buffer_ms = 3000;
     Mixer mixer(cfg);
-    std::atomic<int> mem_opens{0};
+    std::atomic<int> fast_opens{0};
     mixer.set_open_hook([&](const OpenTimes& o) {
-        if (o.clip == pclip.get() && !o.clip_read && o.opener == OpenTimes::Opener::MemWorker) mem_opens++;
+        if (o.clip == pclip.get() && !o.clip_read &&
+            (o.opener == OpenTimes::Opener::Main || o.opener == OpenTimes::Opener::MemWorker))
+            fast_opens++;
     });
     mixer.prime_clip(pclip);
     wait_for([&] { return pclip->ready(); });
@@ -678,18 +680,20 @@ void test_primed_sfx_upgrade_and_ring_threshold() {
     mixer.collect();
     const size_t reads_before_second = read_count();
     mixer.play(s);
+    const bool opened_immediately = s.stream && s.stream->opened() && !s.stream->streamer_filled();
     wait_for([&] {
         mixer.render(render_buf.data(), 1024);
-        return mem_opens.load() >= 1;
+        return fast_opens.load() >= 1;
     });
     for (int i = 0; i < 12; i++) mixer.render(render_buf.data(), 1024);
     const size_t reads_after_second = read_count();
     mixer.stop(s);
     ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
-    check(primed_partial && upgraded && mem_opens.load() >= 1 && reads_after_second == reads_before_second,
-          "F5c: primed 40 KiB Streaming SFX upgrades on first play -> MemWorker on 2nd play with 0 extra reads "
-          "(partial=%d, upgraded=%d, mem_opens=%d, extra_reads=%llu)",
-          int(primed_partial), int(upgraded), mem_opens.load(),
+    check(primed_partial && upgraded && opened_immediately && fast_opens.load() >= 1 &&
+              reads_after_second == reads_before_second,
+          "F5c: primed 40 KiB Streaming SFX upgrades on first play -> fast-opens immediately on 2nd play with 0 extra reads "
+          "(partial=%d, upgraded=%d, immediate=%d, fast_opens=%d, extra_reads=%llu)",
+          int(primed_partial), int(upgraded), int(opened_immediately), fast_opens.load(),
           (unsigned long long)(reads_after_second - reads_before_second));
 
     // F5d: 3 s ring (132300 frames at 44100 Hz) with 1.0 s (44100 frames) buffered must NOT report low().
