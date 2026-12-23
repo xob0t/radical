@@ -100,6 +100,76 @@ TransitionSweep run_transition_sweep(double max_seconds, Now now, Disabled disab
     return r;
 }
 
+// Result of choosing an adaptive per-frame incremental GC budget.
+struct AdaptiveSliceConfig {
+    // Maximum slice on a light (fixed_steps == 0) frame; <= 0 leaves base_slice_s uncapped.
+    double normal_cap_s = 0.0;
+    // Frame work threshold above which the slice is capped to busy_cap_s.
+    double warn_work_s = 0.018;
+    // Frame work threshold above which the slice is deferred (0 s) until max_defer_frames.
+    double defer_work_s = 0.022;
+    // Cap applied on moderately heavy or fixed-step frames before deferral kicks in.
+    double busy_cap_s = 0.0005;
+    // Whether any fixed_steps > 0 frame is treated as busy (Vita's tight 30/60 FPS CPU budget).
+    bool cap_on_fixed_step = false;
+    // Defer completely on fixed_steps > 0 once frame work reaches this threshold.
+    double fixed_defer_work_s = 0.018;
+    // Guaranteed forward-progress slice once deferred_frames reaches max_defer_frames.
+    double progress_slice_s = 0.0010;
+    int max_defer_frames = 4;
+};
+
+inline AdaptiveSliceConfig default_adaptive_slice_config(bool vita) {
+    AdaptiveSliceConfig cfg;
+    if (vita) {
+        cfg.normal_cap_s = 0.0020;       // 2.0 ms on light fixed=0 frames (down from 3.0 ms)
+        cfg.warn_work_s = 0.015;         // 15 ms: cap to 0.5 ms
+        cfg.defer_work_s = 0.018;        // 18 ms: defer until max_defer_frames
+        cfg.busy_cap_s = 0.0005;         // 0.5 ms
+        cfg.cap_on_fixed_step = true;    // fixed>=1 frames cap to 0.5 ms (or defer >= 15 ms)
+        cfg.fixed_defer_work_s = 0.015;  // 15 ms with fixed>=1: defer
+        cfg.progress_slice_s = 0.0010;   // 1.0 ms forced forward progress every 5th heavy frame
+        cfg.max_defer_frames = 4;
+    } else {
+        cfg.normal_cap_s = 0.0;          // desktop: keep full build/game slice on light frames
+        cfg.warn_work_s = 0.018;
+        cfg.defer_work_s = 0.022;
+        cfg.busy_cap_s = 0.0005;
+        cfg.cap_on_fixed_step = false;
+        cfg.fixed_defer_work_s = 0.018;
+        cfg.progress_slice_s = 0.0010;
+        cfg.max_defer_frames = 4;
+    }
+    return cfg;
+}
+
+// Chooses this frame's incremental GC time budget given how much CPU work the frame has already spent
+// and how many FixedUpdate steps ran. Updates `deferred_frames` so consecutive heavy frames can defer
+// or cap GC slices without starving collection progress indefinitely.
+inline double choose_adaptive_slice(double base_slice_s, double frame_work_s, int fixed_steps, int& deferred_frames,
+                                    const AdaptiveSliceConfig& cfg) {
+    if (!(base_slice_s > 0.0)) {
+        deferred_frames = 0;
+        return 0.0;
+    }
+    const double normal = (cfg.normal_cap_s > 0.0 && cfg.normal_cap_s < base_slice_s) ? cfg.normal_cap_s : base_slice_s;
+    const bool defer_now =
+        frame_work_s >= cfg.defer_work_s || (cfg.cap_on_fixed_step && fixed_steps > 0 && frame_work_s >= cfg.fixed_defer_work_s);
+    const bool cap_now = !defer_now && (frame_work_s >= cfg.warn_work_s || (cfg.cap_on_fixed_step && fixed_steps > 0));
+    if (!defer_now && !cap_now) {
+        deferred_frames = 0;
+        return normal;
+    }
+    if (cfg.max_defer_frames > 0 && deferred_frames >= cfg.max_defer_frames) {
+        deferred_frames = 0;
+        const double prog = cfg.progress_slice_s < base_slice_s ? cfg.progress_slice_s : base_slice_s;
+        return prog > 0.0 ? prog : normal;
+    }
+    deferred_frames++;
+    if (defer_now) return 0.0;
+    return cfg.busy_cap_s < normal ? cfg.busy_cap_s : normal;
+}
+
 // How far a byte counter moved since base, which then moves to the sample. The counter is unsigned and wraps, so the
 // difference is taken modulo its range. A sample below base (half the range or more "ahead") can't be an advance: it
 // counts nothing, and base stays at the last good sample, so the next sample counts from there. GC_get_total_bytes

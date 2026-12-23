@@ -271,6 +271,13 @@ Stream::~Stream() {
     }
 }
 
+namespace {
+std::atomic<uint64_t> g_stream_report_epoch{0};
+inline void bump_stream_report_epoch() { g_stream_report_epoch.fetch_add(1, std::memory_order_release); }
+}  // namespace
+
+uint64_t Stream::report_epoch() { return g_stream_report_epoch.load(std::memory_order_acquire); }
+
 Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* times, bool from_memory,
                              size_t mixer_capacity_frames, bool publish_opened, const CatchUpClock* catch_up) {
     const double t0 = now_seconds();
@@ -280,6 +287,7 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
         // other way).
         if (clip_->ready() && (clip_->channels() < 1 || clip_->channels() > kMaxChannels)) {
             report_.fetch_or(kReportChannels, std::memory_order_release);
+            bump_stream_report_epoch();
             fail();
             if (times) times->ok = false;
             return Opening::Failed;
@@ -481,6 +489,7 @@ size_t Stream::fill_frames(int64_t max_frames) {
                 // Logged by report(), on the main thread: this may be the mixer thread.
                 report_decode_at_.store(position_);
                 report_.fetch_or(kReportDecodeError, std::memory_order_release);
+                bump_stream_report_epoch();
                 error_.store(true);
                 finished_.store(true, std::memory_order_release);
                 break;
@@ -491,6 +500,7 @@ size_t Stream::fill_frames(int64_t max_frames) {
                 warned_short_ = true;
                 report_short_at_.store(position_);
                 report_.fetch_or(kReportShort, std::memory_order_release);
+                bump_stream_report_epoch();
             }
             std::memset(dst, 0, size_t(n) * size_t(channels_) * sizeof(float));
             got = n;
@@ -1138,12 +1148,37 @@ Mixer::~Mixer() {
     if (ring_pool_) ring_pool_->clear();
 }
 
+void Mixer::begin_batch() { ++batch_depth_; }
+
+void Mixer::end_batch() {
+    if (batch_depth_ <= 0) return;
+    if (--batch_depth_ > 0 || batch_cmds_.empty()) return;
+    std::lock_guard<platform::Mutex> lock(queue_mutex_);
+    if (!pending_) {
+        if (free_batches_) {
+            pending_ = free_batches_;
+            free_batches_ = free_batches_->next;
+            pending_->next = nullptr;
+            free_batch_count_--;
+        } else {
+            pending_ = new CommandBatch();
+            pending_->cmds.reserve(256);
+        }
+    }
+    for (Command& c : batch_cmds_) pending_->cmds.push_back(std::move(c));
+    batch_cmds_.clear();
+}
+
 void Mixer::push(Command&& c) {
     flush_staged();  // an open effect edit goes before anything after it
     push_now(std::move(c));
 }
 
 void Mixer::push_now(Command&& c) {
+    if (batch_depth_ > 0) {
+        batch_cmds_.push_back(std::move(c));
+        return;
+    }
     std::lock_guard<platform::Mutex> lock(queue_mutex_);
     if (!pending_) {
         if (free_batches_) {
@@ -1160,18 +1195,22 @@ void Mixer::push_now(Command&& c) {
 }
 
 void Mixer::flush_to_main_locked() {
+    bool pushed = false;
     if (dead_head_) {
         if (graveyard_tail_) graveyard_tail_->next_dead = dead_head_;
         else graveyard_head_ = dead_head_;
         graveyard_tail_ = dead_tail_;
         dead_head_ = dead_tail_ = nullptr;
+        pushed = true;
     }
     if (done_head_) {
         if (retired_tail_) retired_tail_->next = done_head_;
         else retired_head_ = done_head_;
         retired_tail_ = done_tail_;
         done_head_ = done_tail_ = nullptr;
+        pushed = true;
     }
+    if (pushed) collect_pending_.store(true, std::memory_order_release);
 }
 
 Mixer::MainOpens Mixer::take_main_opens() {
@@ -1541,7 +1580,7 @@ void Mixer::collect() {
     }
     Voice* dead = nullptr;
     CommandBatch* retired = nullptr;
-    {
+    if (collect_pending_.exchange(false, std::memory_order_acq_rel)) {
         std::lock_guard<platform::Mutex> lock(queue_mutex_);
         dead = graveyard_head_;
         graveyard_head_ = graveyard_tail_ = nullptr;
@@ -1584,32 +1623,36 @@ void Mixer::collect() {
         delete recycle;
         recycle = next;
     }
-    collect_reports_scratch_.clear();
-    collect_dead_scratch_.clear();
-    {
-        std::lock_guard<platform::Mutex> lock(streams_mutex_);
-        for (const auto& s : streams_)
-            if (s->has_report()) collect_reports_scratch_.push_back(s);
-        // With worker threads, each worker frees the streams it owns once nothing else holds them
-        // (take_unreferenced_locked): a stream's decoder and ring (up to seconds of audio) are not freed on the main
-        // thread. Without them (frame-driven runs), move them out into pre-reserved scratch and destroy outside
-        // streams_mutex_.
-        if (config_.frame_driven) {
-            size_t w = 0;
-            for (size_t r = 0; r < streams_.size(); ++r) {
-                if (streams_[r].use_count() == 1) {
-                    collect_dead_scratch_.push_back(std::move(streams_[r]));
-                } else {
-                    if (w != r) streams_[w] = std::move(streams_[r]);
-                    ++w;
+    const uint64_t rep_epoch = Stream::report_epoch();
+    if (config_.frame_driven || rep_epoch != last_stream_report_epoch_) {
+        last_stream_report_epoch_ = rep_epoch;
+        collect_reports_scratch_.clear();
+        collect_dead_scratch_.clear();
+        {
+            std::lock_guard<platform::Mutex> lock(streams_mutex_);
+            for (const auto& s : streams_)
+                if (s->has_report()) collect_reports_scratch_.push_back(s);
+            // With worker threads, each worker frees the streams it owns once nothing else holds them
+            // (take_unreferenced_locked): a stream's decoder and ring (up to seconds of audio) are not freed on the main
+            // thread. Without them (frame-driven runs), move them out into pre-reserved scratch and destroy outside
+            // streams_mutex_.
+            if (config_.frame_driven) {
+                size_t w = 0;
+                for (size_t r = 0; r < streams_.size(); ++r) {
+                    if (streams_[r].use_count() == 1) {
+                        collect_dead_scratch_.push_back(std::move(streams_[r]));
+                    } else {
+                        if (w != r) streams_[w] = std::move(streams_[r]);
+                        ++w;
+                    }
                 }
+                streams_.resize(w);
             }
-            streams_.resize(w);
         }
+        collect_dead_scratch_.clear();
+        for (const auto& s : collect_reports_scratch_) s->report();  // the log's write outside the lock the streamer takes
+        collect_reports_scratch_.clear();
     }
-    collect_dead_scratch_.clear();
-    for (const auto& s : collect_reports_scratch_) s->report();  // the log's write outside the lock the streamer takes
-    collect_reports_scratch_.clear();
 }
 
 void Mixer::queue_decode(const std::shared_ptr<const ClipAudio>& clip) {
@@ -2041,6 +2084,15 @@ bool Mixer::is_playing(const Source& s) const {
     if (int32_t(s.oneshot_serial - std::max(seen, s.oneshot_mark)) > 0 && s.oneshot_serial != s.oneshot_mark)
         return true;
     return sh.stop_seen.load() == s.stop_serial && sh.oneshots_live.load() > 0;
+}
+
+bool Mixer::has_active_oneshots(const Source& s) const {
+    const SourceShared& sh = *s.shared;
+    const uint32_t seen = sh.oneshot_seen.load(std::memory_order_relaxed);
+    if (int32_t(s.oneshot_serial - std::max(seen, s.oneshot_mark)) > 0 && s.oneshot_serial != s.oneshot_mark)
+        return true;
+    return sh.stop_seen.load(std::memory_order_relaxed) == s.stop_serial &&
+           sh.oneshots_live.load(std::memory_order_relaxed) > 0;
 }
 
 void Mixer::set_listener_volume(float v) {

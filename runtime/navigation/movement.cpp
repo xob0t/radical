@@ -55,11 +55,17 @@ bool Agent::project(Vector3 target, Vector3& result) const {
     return true;
 }
 
+void Agent::stamp_transform_sync(const Transform* t) {
+    sync_global_tgen = transform_change_generation();
+    sync_tr_ver = (t && !t->parent) ? t->transform_version : 0;
+}
+
 void Agent::write_position() {
     if (!update_position) return;
     Transform* t = game_object->transform();
     t->set_position(position);
     last_transform = t->position();
+    stamp_transform_sync(t);
     projection_pending = false;
 }
 
@@ -79,6 +85,8 @@ void Agent::reset_path() {
 void Agent::detach() {
     reset_path();
     manual = bound = stopped = false;
+    sync_global_tgen = 0;
+    sync_tr_ver = 0;
 }
 
 bool Agent::stale() const {
@@ -94,9 +102,14 @@ void Agent::bind() {
     bound = true;
     // A loaded agent already has a projected simulation position while paused. Its
     // authored Transform remains visible until the first advancing AIUpdate.
-    last_transform = game_object->transform()->position();
+    const Transform* t = game_object->transform();
+    last_transform = t->position();
+    stamp_transform_sync(t);
     projection_pending = true;
     boundary = {};
+    move_hint_surface = nullptr;
+    move_hint_ref = 0;
+    move_hint_rev = 0;
 }
 
 void Agent::place_added() {
@@ -291,22 +304,34 @@ void Agent::set_velocity(Vector3 value) {
     manual = true;
 }
 
-void Agent::sync_transform() {
-    if (!bound || !update_position || !active()) return;
-    Vector3 current = game_object->transform()->position();
-    if (distance(current, last_transform) <= 1e-6f) return;
+void Agent::sync_transform_active() {
+    if (!bound || !update_position) return;
+    const Transform* t = game_object->transform();
+    const uint64_t g_tgen = transform_change_generation();
+    if (sync_global_tgen == g_tgen || (!t->parent && sync_tr_ver != 0 && t->transform_version == sync_tr_ver)) return;
+    const Vector3 current = t->position();
+    if (distance(current, last_transform) <= 1e-6f) {
+        stamp_transform_sync(t);
+        return;
+    }
     if (!project(current, position)) {
         detach();
         return;
     }
     last_transform = current;
+    stamp_transform_sync(t);
     projection_pending = true;
     if (has_path()) pending = true;
 }
 
+void Agent::sync_transform() {
+    if (!bound || !update_position || !active()) return;
+    sync_transform_active();
+}
+
 void Agent::step(float dt) {
     if (!on_mesh()) return;
-    sync_transform();
+    sync_transform_active();
     if (!bound || !(dt > 0)) return;
     if (projection_pending) write_position();
     // Queue requests until AIUpdate so scripts can observe pathPending and replace the target during Update.
@@ -372,9 +397,24 @@ void Agent::step(float dt) {
                         corner + 1 == path.corners.size() && distance_to_move >= goal_distance;
         const Vector3 target = arriving ? add(path.corners.back(), {0, settings.base_offset, 0})
                                        : add(position, scale(next_velocity, dt));
-        if (!arriving && distance_to_move <= settings.radius &&
-            move_on_surface(foot(start), foot(target), int(settings.area_mask), settings.agent_type, position)) {
-            position.y += settings.base_offset;
+        if (!arriving && target.x == start.x && target.y == start.y && target.z == start.z) {
+            // Zero displacement this tick: position stays on the current surface point.
+        } else if (!arriving && distance_to_move <= settings.radius) {
+            PolyHint hint{static_cast<Surface*>(move_hint_surface), dtPolyRef(move_hint_ref), move_hint_rev};
+            if (!hint.ref && boundary.surface && boundary.polygon) {
+                hint = {const_cast<Surface*>(static_cast<const Surface*>(boundary.surface)),
+                        dtPolyRef(boundary.polygon), boundary.revision};
+            }
+            if (move_on_surface(foot(start), foot(target), int(settings.area_mask), settings.agent_type, position,
+                                &hint)) {
+                move_hint_surface = hint.surface;
+                move_hint_ref = uint32_t(hint.ref);
+                move_hint_rev = hint.revision;
+                position.y += settings.base_offset;
+            } else if (!project(target, position)) {
+                reset_path();
+                return;
+            }
         } else if (!project(target, position)) {
             reset_path();
             return;
@@ -410,11 +450,15 @@ void Agent::step(float dt) {
 }
 
 void update_agents(float dt) {
-    for (Agent* a : agents.view()) a->step(dt);
+    const auto& view = agents.view();
+    if (view.empty()) return;
+    for (Agent* a : view) a->step(dt);
 }
 
 void sync_agents() {
-    for (Agent* a : agents.view()) a->sync_transform();
+    const auto& view = agents.view();
+    if (view.empty()) return;
+    for (Agent* a : view) a->sync_transform();
 }
 
 }  // namespace radical::navigation

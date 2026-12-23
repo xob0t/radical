@@ -403,9 +403,9 @@ struct AnimatorRuntime {
         StateLengthCacheEntry slot[2];
     };
     std::vector<LayerLengthCache> layer_len_cache;
-    // Per-Animator streamed-curve segment cursors indexed by controller clip_index, avoiding
-    // shared ClipData::seg_cursor thrashing when multiple Animators play the same clip at different phases.
-    std::vector<std::vector<uint16_t>> clip_cursors;
+    // Per-Animator streamed-curve segment cursors & active interval caches indexed by controller clip_index,
+    // avoiding shared ClipData::seg_cursor thrashing when multiple Animators play the same clip at different phases.
+    std::vector<ClipData::StreamedCursor> clip_cursors;
 
     bool bound = false;
     bool paths_full = false;

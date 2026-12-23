@@ -334,12 +334,12 @@ public:
     uint8_t used_slot_count = 0;
     bool ub_use_zero_gaps = false;
     bool ub_direct_uncached_ok = false;
-    // Cached packed default uniform buffers (4-entry ring) for fragment programs whose layout
+    // Cached packed default uniform buffers (8-entry ring) for fragment programs whose layout
     // needs zero-gap fills, F16 conversion, or multi-piece copies so alternating materials with
     // unchanged constant slots copy in one memcpy.
     bool ub_pack_cache_eligible = false;
     struct UbPackCache {
-        static constexpr int kCap = 4;
+        static constexpr int kCap = 8;
         struct Entry {
             bool valid = false;
             uint64_t keys[gxm::BoundUbState::kMaxTrackedSlots]{};
@@ -802,6 +802,8 @@ public:
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
     void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                  uint64_t content_version) override;
+    void set_constants_borrowed(Stage stage, int slot, const void* data, size_t size,
+                                uint64_t content_version) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
     void draw(const DrawCall& call) override;
@@ -1040,6 +1042,8 @@ private:
         static constexpr uint64_t kGenKeyBit = uint64_t(1) << 63;
         alignas(16) uint8_t inline_buf[kInline];
         std::vector<uint8_t> overflow;
+        const uint8_t* borrowed_ptr = nullptr;
+        size_t borrowed_sz = 0;
         size_t sz = 0;
         uint64_t gen = 1;
         uint64_t content_ver = 0;
@@ -1048,16 +1052,19 @@ private:
         // gen | kGenKeyBit (bit 63 = 1). Kept unchanged on byte-identical overwrites.
         uint64_t cache_key = kGenKeyBit | 1u;
         void assign(const void* src, size_t n, uint64_t version = 0, bool is_fragment = false) {
-            if (version != 0 && content_ver == version && sz == n) return;
+            if (!borrowed_ptr && version != 0 && content_ver == version && sz == n) return;
             // For fragment CBs (which rarely contain per-draw world transforms), small CBs, and
             // unversioned uploads, check byte equality to preserve ProgramUbCache skips across
             // material switches. Large versioned vertex CBs (per-draw world matrices) almost always
             // differ, so skip the guaranteed-failing memcmp before copying.
             const size_t cmp_limit = is_fragment ? 512u : 96u;
-            if ((version == 0 || n <= cmp_limit) && sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
+            if (!borrowed_ptr && (version == 0 || n <= cmp_limit) && sz == n &&
+                (n == 0 || std::memcmp(data(), src, n) == 0)) {
                 content_ver = version;
                 return;
             }
+            borrowed_ptr = nullptr;
+            borrowed_sz = 0;
             sz = n;
             if (n <= kInline) {
                 if (n) std::memcpy(inline_buf, src, n);
@@ -1069,10 +1076,70 @@ private:
             ++gen;
             cache_key = version != 0 ? version : (gen | kGenKeyBit);
         }
-        const uint8_t* data() const { return sz <= kInline ? inline_buf : overflow.data(); }
-        size_t size() const { return sz; }
+        void assign_borrowed(const void* src, size_t n, uint64_t version) {
+            borrowed_ptr = static_cast<const uint8_t*>(src);
+            borrowed_sz = n;
+            sz = 0;  // inline_buf/overflow no longer represents this slot
+            content_ver = version;
+            if (version != 0) {
+                cache_key = version;
+            } else {
+                ++gen;
+                cache_key = gen | kGenKeyBit;
+            }
+        }
+        void materialize_borrowed() {
+            if (!borrowed_ptr) return;
+            const uint8_t* src = borrowed_ptr;
+            const size_t n = borrowed_sz;
+            borrowed_ptr = nullptr;
+            borrowed_sz = 0;
+            sz = n;
+            if (n <= kInline) {
+                if (n) std::memcpy(inline_buf, src, n);
+            } else {
+                overflow.resize(n);
+                std::memcpy(overflow.data(), src, n);
+            }
+        }
+        void clear_borrowed() {
+            borrowed_ptr = nullptr;
+            borrowed_sz = 0;
+            content_ver = 0;
+            ++gen;
+            cache_key = gen | kGenKeyBit;
+        }
+        const uint8_t* data() const {
+            return borrowed_ptr ? borrowed_ptr : (sz <= kInline ? inline_buf : overflow.data());
+        }
+        size_t size() const { return borrowed_ptr ? borrowed_sz : sz; }
     };
     ConstSlot constants_[2][kSlots];
+    uint32_t borrowed_mask_[2] = {0, 0};
+    void clear_borrowed_constants() {
+        for (int s = 0; s < 2; ++s) {
+            uint32_t m = borrowed_mask_[s];
+            if (!m) continue;
+            borrowed_mask_[s] = 0;
+            while (m) {
+                const int slot = __builtin_ctz(m);
+                m &= m - 1u;
+                constants_[s][slot].clear_borrowed();
+            }
+        }
+    }
+    void materialize_borrowed_constants() {
+        for (int s = 0; s < 2; ++s) {
+            uint32_t m = borrowed_mask_[s];
+            if (!m) continue;
+            borrowed_mask_[s] = 0;
+            while (m) {
+                const int slot = __builtin_ctz(m);
+                m &= m - 1u;
+                constants_[s][slot].materialize_borrowed();
+            }
+        }
+    }
     GxmTexture* textures_[2][kSlots] = {};
     Sampler samplers_[2][kSlots];
     uint32_t sampler_keys_[2][kSlots] = {};
@@ -2858,7 +2925,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
         p->used_slots[p->used_slot_count++] = uint8_t(__builtin_ctz(m));
     }
     p->ub_pack_cache_eligible = stage == Stage::Fragment && !p->ub_direct_uncached_ok &&
-                                p->default_uniform_bytes > 0 && p->default_uniform_bytes <= 512u &&
+                                p->default_uniform_bytes > 0 && p->default_uniform_bytes <= 1024u &&
                                 p->used_slot_count > 0 && p->used_slot_count <= gxm::BoundUbState::kMaxTrackedSlots;
     return p;
 }
@@ -3926,13 +3993,27 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
 
 void GxmDevice::set_constants(Stage stage, int slot, const void* data, size_t size) {
     if (slot < 0 || slot >= kSlots) return;
+    borrowed_mask_[int(stage)] &= ~(1u << uint32_t(slot));
     constants_[int(stage)][slot].assign(data, size, 0, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                         uint64_t content_version) {
     if (slot < 0 || slot >= kSlots) return;
+    borrowed_mask_[int(stage)] &= ~(1u << uint32_t(slot));
     constants_[int(stage)][slot].assign(data, size, content_version, stage == Stage::Fragment);
+}
+
+void GxmDevice::set_constants_borrowed(Stage stage, int slot, const void* data, size_t size,
+                                       uint64_t content_version) {
+    if (slot < 0 || slot >= kSlots) return;
+    if (!data || !size) {
+        borrowed_mask_[int(stage)] &= ~(1u << uint32_t(slot));
+        constants_[int(stage)][slot].assign(data, size, content_version, stage == Stage::Fragment);
+        return;
+    }
+    borrowed_mask_[int(stage)] |= (1u << uint32_t(slot));
+    constants_[int(stage)][slot].assign_borrowed(data, size, content_version);
 }
 
 void GxmDevice::set_texture(Stage stage, int slot, Texture* t) {
@@ -3950,6 +4031,12 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
 }
 
 void GxmDevice::draw(const DrawCall& c) {
+    struct BorrowedGuard {
+        GxmDevice* dev;
+        ~BorrowedGuard() {
+            if (dev->borrowed_mask_[0] | dev->borrowed_mask_[1]) dev->clear_borrowed_constants();
+        }
+    } borrowed_guard{this};
     auto* vs = static_cast<GxmProgram*>(c.vs);
     auto* ps = static_cast<GxmProgram*>(c.ps);
     if (!vs || !ps || !c.index_count || lost_) return;
@@ -4536,10 +4623,17 @@ void GxmDevice::draw(const DrawCall& c) {
 }
 
 void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
+    struct BorrowedGuard {
+        GxmDevice* dev;
+        ~BorrowedGuard() {
+            if (dev->borrowed_mask_[0] | dev->borrowed_mask_[1]) dev->clear_borrowed_constants();
+        }
+    } borrowed_guard{this};
     if (!ranges || !range_count || lost_) return;
     const bool dumping = scene_prof_active_ && gpu_dump_frame_ >= 0 &&
                          (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1);
     if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || dumping) {
+        if (range_count > 1 && (borrowed_mask_[0] | borrowed_mask_[1])) materialize_borrowed_constants();
         Device::draw_indexed_ranges(c, ranges, range_count);
         return;
     }

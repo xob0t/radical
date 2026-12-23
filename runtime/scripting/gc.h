@@ -11,8 +11,9 @@
 // calls (an older GameAssembly), and stops at once while the game has the GC disabled: Boehm then does no work but
 // still says a collection is in progress, so polling would spend the whole slice for nothing.
 //
-// RADICAL_GC_FRAME_SLICE=<ms> sets the slice (0 turns it off); unset, it is the build's time slice
-// (il2cpp_gc_get_max_time_slice_ns: 3 ms in Unity's default and in Radical's builds).
+// RADICAL_GC_FRAME_SLICE=<ms> (or alias RADICAL_GC_SLICE_MS=<ms>) pins the slice (0 turns it off); unset, it uses
+// the build's time slice (il2cpp_gc_get_max_time_slice_ns: 3 ms in Unity's default and in Radical's builds), adapted
+// to each frame's work and fixed-step load (RADICAL_GC_ADAPTIVE=0 disables adaptation).
 //
 // The slice is checked between calls, so it can be overrun by one call: a call marks a little (Boehm's GC_RATE steps),
 // or runs a whole stop of the world, a collection's start or its end (a few ms on the Vita with dn2cpp's small roots),
@@ -22,8 +23,9 @@
 namespace radical::gc {
 
 // Called once a frame, after the frame's scripts and rendering and before its work time is taken, on the thread that
-// runs managed code.
-void frame_slice();
+// runs managed code. When frame_work_seconds >= 0 and no explicit slice override is active, caps/defers the slice on
+// heavy or fixed-step frames while guaranteeing forward progress via a bounded deferral cap.
+void frame_slice(double frame_work_seconds = -1.0, int fixed_steps = 0);
 
 // Called at natural transition points (Resources.UnloadUnusedAssets() and after unloading scenes in LoadScene(Single))
 // to reclaim dead scene garbage incrementally before the next scene allocates, keeping timed world stops within the

@@ -183,6 +183,42 @@ int main() {
         expect(!r.finished && !r.disabled && r.steps == 5, "transition sweep: respects max_seconds cap");
     }
 
+    // 6. Adaptive frame slice policy (deadline-aware cap/deferral + bounded forward progress).
+    {
+        const AdaptiveSliceConfig vita = default_adaptive_slice_config(true);
+        int deferred = 0;
+        expect(choose_adaptive_slice(0.003, 0.010, 0, deferred, vita) == 0.0020 && deferred == 0,
+               "adaptive (vita): light fixed=0 frame caps 3 ms build slice to 2.0 ms");
+        expect(choose_adaptive_slice(0.001, 0.010, 0, deferred, vita) == 0.0010 && deferred == 0,
+               "adaptive (vita): respects game-lowered base slice");
+        expect(choose_adaptive_slice(0.003, 0.012, 1, deferred, vita) == 0.0005 && deferred == 1,
+               "adaptive (vita): light fixed>=1 frame caps to 0.5 ms");
+        expect(choose_adaptive_slice(0.003, 0.016, 1, deferred, vita) == 0.0 && deferred == 2,
+               "adaptive (vita): heavy fixed>=1 frame defers completely");
+        expect(choose_adaptive_slice(0.003, 0.019, 0, deferred, vita) == 0.0 && deferred == 3,
+               "adaptive (vita): heavy fixed=0 frame (>= 18 ms) defers completely");
+        expect(choose_adaptive_slice(0.003, 0.025, 2, deferred, vita) == 0.0 && deferred == 4,
+               "adaptive (vita): 4th consecutive heavy frame still defers");
+        expect(choose_adaptive_slice(0.003, 0.025, 2, deferred, vita) == 0.0010 && deferred == 0,
+               "adaptive (vita): 5th consecutive heavy frame forces 1.0 ms forward-progress slice and resets counter");
+        // Recovery to a light frame resets deferral counter.
+        expect(choose_adaptive_slice(0.003, 0.020, 1, deferred, vita) == 0.0 && deferred == 1,
+               "adaptive (vita): heavy frame increments deferred again");
+        expect(choose_adaptive_slice(0.003, 0.009, 0, deferred, vita) == 0.0020 && deferred == 0,
+               "adaptive (vita): light frame restores 2.0 ms slice and resets deferred counter");
+        expect(choose_adaptive_slice(0.0, 0.010, 0, deferred, vita) == 0.0 && deferred == 0,
+               "adaptive (vita): zero base slice stays zero");
+
+        const AdaptiveSliceConfig pc = default_adaptive_slice_config(false);
+        deferred = 0;
+        expect(choose_adaptive_slice(0.003, 0.005, 1, deferred, pc) == 0.003 && deferred == 0,
+               "adaptive (pc): light fixed>=1 frame keeps full 3.0 ms slice");
+        expect(choose_adaptive_slice(0.003, 0.019, 0, deferred, pc) == 0.0005 && deferred == 1,
+               "adaptive (pc): >= 18 ms frame caps to 0.5 ms");
+        expect(choose_adaptive_slice(0.003, 0.025, 0, deferred, pc) == 0.0 && deferred == 2,
+               "adaptive (pc): >= 22 ms frame defers");
+    }
+
     std::printf("gc_rules: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

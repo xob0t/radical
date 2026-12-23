@@ -262,6 +262,7 @@ struct QueuedCB {
     uint32_t offset = 0;
     uint32_t size = 0;
     uint64_t version = 0;
+    bool reused = false;  // true if a later queued FinalDraw omitted this slot via last_cb_ver dedup
 };
 
 struct FinalDraw {
@@ -314,6 +315,7 @@ struct Prepass {
     // Consecutive binding deduplication across queued finals (reset after resolve()).
     uint64_t last_cb_ver[2][kTrackedSlots]{};
     uint32_t last_cb_size[2][kTrackedSlots]{};
+    uint32_t last_cb_idx[2][kTrackedSlots]{};
     gfx::Texture* last_tex[2][kTrackedSlots]{};
     bool last_tex_set[2][kTrackedSlots]{};
     gfx::Sampler last_smp[2][kTrackedSlots]{};
@@ -449,7 +451,9 @@ void Prepass::resolve() {
     for (const FinalDraw& draw : finals) {
         for (uint32_t i = 0; i < draw.cb_count; ++i) {
             const QueuedCB& c = cbs[draw.cb_first + i];
-            if (c.version) {
+            if (!c.reused) {
+                dev->set_constants_borrowed(c.stage, c.slot, raw_cb + c.offset, c.size, c.version);
+            } else if (c.version) {
                 dev->set_constants_versioned(c.stage, c.slot, raw_cb + c.offset, c.size, c.version);
             } else {
                 dev->set_constants(c.stage, c.slot, raw_cb + c.offset, c.size);
@@ -701,18 +705,21 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
         const int si = src.stage == gfx::Stage::Vertex ? 0 : 1;
         if (src.version != 0 && src.slot >= 0 && src.slot < Prepass::kTrackedSlots &&
             batch.last_cb_ver[si][src.slot] == src.version && batch.last_cb_size[si][src.slot] == src.size) {
+            batch.cbs[batch.last_cb_idx[si][src.slot]].reused = true;
             continue;
         }
+        const uint32_t cb_idx = uint32_t(batch.cbs.size());
         if (src.slot >= 0 && src.slot < Prepass::kTrackedSlots) {
             batch.last_cb_ver[si][src.slot] = src.version;
             batch.last_cb_size[si][src.slot] = src.size;
+            batch.last_cb_idx[si][src.slot] = cb_idx;
         }
         const uint32_t off = uint32_t(batch.cb_data.size());
         if (src.size > 0 && src.data) {
-            batch.cb_data.resize(size_t(off) + src.size);
-            std::memcpy(batch.cb_data.data() + off, src.data, src.size);
+            const auto* bytes = static_cast<const uint8_t*>(src.data);
+            batch.cb_data.insert(batch.cb_data.end(), bytes, bytes + src.size);
         }
-        batch.cbs.push_back({src.stage, src.slot, off, src.size, src.version});
+        batch.cbs.push_back({src.stage, src.slot, off, src.size, src.version, false});
     }
     draw.cb_count = uint32_t(batch.cbs.size()) - draw.cb_first;
     draw.tex_first = uint32_t(batch.textures.size());
@@ -786,7 +793,7 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
     draw.cb_first = uint32_t(batch.cbs.size());
     draw.cb_count = uint32_t(final.constants.size());
     for (const auto& c : final.constants) {
-        batch.cbs.push_back({c.stage, c.slot, data_base + uint32_t(c.offset), uint32_t(c.size), 0});
+        batch.cbs.push_back({c.stage, c.slot, data_base + uint32_t(c.offset), uint32_t(c.size), 0, true});
     }
     draw.tex_first = uint32_t(batch.textures.size());
     draw.tex_count = uint32_t(final.textures.size());

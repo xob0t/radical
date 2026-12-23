@@ -27,6 +27,12 @@ private:
     CarveBox last{};
     float remaining = 0;
     bool tracking = false;
+    uint64_t cached_global_tgen = 0;
+    uint64_t cached_tr_ver = 0;
+    int cached_shape = -1;
+    Vector3 cached_center{};
+    Vector3 cached_extents{};
+    bool cached_only_stationary = true;
 #endif
 };
 

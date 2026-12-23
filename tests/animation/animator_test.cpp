@@ -6638,6 +6638,68 @@ int main() {
         retire_object(sh);
     }
 
+    // StreamedCursor interval cache exactness + write_eps zero-drift slow-motion skip.
+    {
+        auto d = std::make_shared<anim::ClipData>();
+        // Linear X from 0 -> 1 over [0, 1], Y constant 2, Z constant 3 (multi-segment streamed curves).
+        add_streamed_curve(*d, {{0.0f, 0.0f}, {0.5f, 0.5f}, {1.0f, 1.0f}}, true);
+        add_streamed_curve(*d, {{0.0f, 2.0f}, {1.0f, 2.0f}}, true);
+        add_streamed_curve(*d, {{0.0f, 3.0f}, {1.0f, 3.0f}}, true);
+        anim::Binding bp;
+        bp.path = h("bone");
+        bp.type_id = 4;
+        bp.attribute = anim::kTransformPosition;
+        bp.first_curve = 0;
+        bp.curves = 3;
+        d->bindings = {bp};
+
+        // 1. StreamedCursor active interval cache matches fresh uncached sampling bit-for-bit across
+        //    tiny forward steps, segment boundary crossings, and backward seeks.
+        anim::ClipData::StreamedCursor cur;
+        float cached_out[6] = {}, fresh_out[6] = {};
+        bool cursor_exact = true;
+        const float ts[] = {0.01f, 0.011f, 0.012f, 0.499f, 0.5f, 0.501f, 0.999f, 0.25f, 0.251f};
+        for (float tv : ts) {
+            anim::ClipData::StreamedCursor fresh;
+            d->sample_dynamic(tv, cached_out, &cur);
+            d->sample_dynamic(tv, fresh_out, &fresh);
+            if (std::memcmp(cached_out, fresh_out, 3 * sizeof(float)) != 0) {
+                cursor_exact = false;
+                break;
+            }
+        }
+        expect(cursor_exact, "StreamedCursor active-interval cache matches fresh sampling bit-for-bit");
+
+        // 2. write_eps skips sub-epsilon Transform writes without accumulating drift across 100 tiny steps.
+        AnimationClip* clip = make_clip("SlowMoClip", 1.0f, false, d);
+        anim::StateMachine sm;
+        sm.states = {state("Move", 0)};
+        auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        GameObject* root_go = make_go("slow_root", nullptr);
+        GameObject* bone_go = make_go("bone", root_go->transform());
+        auto* anim_c = new Animator();
+        root_go->add_component(anim_c);
+        anim_c->controller = c;
+        anim_c->ensure_initialized();
+
+        anim::set_write_eps_for_test(1e-3f);
+        anim::reset_skip_write_stats();
+        anim::update_one(anim_c, 0.0f);  // t=0 -> x=0 (initial write)
+        const uint64_t tver0 = transform_change_generation();
+        for (int i = 0; i < 100; ++i) anim::update_one(anim_c, 0.0002f);  // 100 steps of 2e-4 -> total 0.02
+        const auto stats = anim::skip_write_stats();
+        const float final_x = bone_go->transform()->local_position.x;
+        const uint64_t writes_delta = transform_change_generation() - tver0;
+        anim::set_write_eps_for_test(-1.0f);
+        expect(stats.slot_skipped >= 70 && writes_delta > 0 && writes_delta <= 25 &&
+                   std::fabs(final_x - 0.02f) <= 1.05e-3f,
+               "write_eps skips sub-epsilon slow-mo Transform writes without accumulating drift");
+
+        player::destroy_immediate(root_go);
+        retire_object(c);
+        retire_object(clip);
+    }
+
     delete move;
     delete a;
     delete ctrl;

@@ -481,6 +481,14 @@ public:
         (void)content_version;
         set_constants(stage, slot, data, size);
     }
+    // Zero-copy borrowed variant of set_constants_versioned: caller guarantees `data` remains
+    // immutable until the immediately following draw() / draw_checked() / draw_indexed_ranges()
+    // returns (e.g. a PassDrawPlan's StageCB buffer). Backends that pack constants during draw()
+    // (sceGxm) may read directly from `data` without copying into an intermediate shadow buffer.
+    virtual void set_constants_borrowed(Stage stage, int slot, const void* data, size_t size,
+                                        uint64_t content_version) {
+        set_constants_versioned(stage, slot, data, size, content_version);
+    }
     virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
     virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
     virtual void draw(const DrawCall& call) = 0;
