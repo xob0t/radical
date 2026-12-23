@@ -1459,6 +1459,7 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
     cdram_reclaim_cfg_.min_reclaim_bytes = kProactiveReclaimMinBytes;
     cdram_reclaim_cfg_.max_attempts = kProactiveReclaimMaxAttempts;
     cdram_reclaim_cfg_.empty_cooldown_frames = kProactiveReclaimCooldownFrames;
+    cdram_reclaim_cfg_.empty_shared_idle_frames = kTrimEmptyBlockIdleFrames;
     if (const char* e = std::getenv("RADICAL_CDRAM_HEADROOM_MIB"); e && *e) {
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);

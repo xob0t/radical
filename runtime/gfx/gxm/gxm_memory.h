@@ -277,6 +277,27 @@ public:
         return released;
     }
 
+    // Releases shared blocks that hold no live allocations AND have not already been observed
+    // empty by trim_empty_shared() (i.e. blocks emptied by a reclaim pass in progress), preferring
+    // stepped-down blocks (< block_size_) first, up to `target_release_bytes`. Never releases
+    // unused `upload_reserve` blocks or recently-freed blocks already stamped for idle hysteresis.
+    size_t trim_newly_emptied_shared(size_t target_release_bytes) {
+        if (target_release_bytes == 0) return 0;
+        size_t released = 0;
+        for (int pass = 0; pass < 2 && released < target_release_bytes; ++pass) {
+            for (size_t i = blocks_.size(); i-- > 0 && released < target_release_bytes;) {
+                const Block* b = blocks_[i];
+                if (!is_empty_shared(*b) || b->upload_reserve || b->empty_since_stamp != 0) continue;
+                const bool is_stepped = b->size < block_size_;
+                if ((pass == 0) != is_stepped) continue;
+                const size_t sz = b->size;
+                release_block(i);
+                released += sz;
+            }
+        }
+        return released;
+    }
+
     bool has_empty_shared() const {
         for (const Block* b : blocks_)
             if (is_empty_shared(*b)) return true;
@@ -301,8 +322,12 @@ public:
 
     // The unused reserve is always last. A new dedicated block releases it, an ordinary
     // prewarm reaching it adopts it, and the first allocation into it clears the mark.
-    void drop_upload_reserve() {
-        if (!blocks_.empty() && blocks_.back()->upload_reserve) release_block(blocks_.size() - 1);
+    bool drop_upload_reserve() {
+        if (!blocks_.empty() && blocks_.back()->upload_reserve) {
+            release_block(blocks_.size() - 1);
+            return true;
+        }
+        return false;
     }
 
     // Move only the last whole shared block into a load. Keep half a block in the kernel,
@@ -482,6 +507,9 @@ struct HeadroomReclaimConfig {
     // Frames to suppress repeated proactive reclaim after all reclaim tiers were exhausted without
     // avoiding kernel growth (prevents thrashing when a scene's live working set exceeds the floor).
     uint64_t empty_cooldown_frames = 60;
+    // Continuous idle frames required before proactively releasing an already-empty shared block
+    // for a dedicated request (preserves recently active per-frame RT blocks; 0 disables delay).
+    uint64_t empty_shared_idle_frames = 180;
 };
 
 struct HeadroomReclaimState {
@@ -525,10 +553,16 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
     if (allow_reclaim && cfg.target_kernel_free > 0 && !heap.exceeds_limit(size)) {
         size_t kernel_free = query_kernel_free();
         if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
-            if (own && heap.has_empty_shared()) {
-                const size_t deficit = headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
-                if (heap.trim_empty_shared(deficit, current_frame, 0, true) > 0)
-                    kernel_free = query_kernel_free();
+            if (own) {
+                // grow_and_alloc() drops an unused upload_reserve block for dedicated requests
+                // anyway; dropping it first can satisfy headroom with zero texture evictions.
+                if (heap.drop_upload_reserve()) kernel_free = query_kernel_free();
+                if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free) &&
+                    heap.has_empty_shared()) {
+                    const size_t deficit = headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
+                    if (heap.trim_empty_shared(deficit, current_frame, cfg.empty_shared_idle_frames, false) > 0)
+                        kernel_free = query_kernel_free();
+                }
             }
             if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
                 if (state.cooldown_active && current_frame < state.cooldown_until_frame) {
@@ -536,11 +570,13 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                 } else {
                     state.cooldown_active = false;
                     state.proactive_triggers++;
-                    const size_t aligned_need = own ? grow_bytes : align_up_size(std::max<size_t>(size, 16), 16);
-                    const size_t request_bytes = std::max(aligned_need, cfg.min_reclaim_bytes);
+                    const size_t shared_need = align_up_size(std::max<size_t>(size, 16), 16);
                     const size_t max_attempts = std::max<size_t>(1, cfg.max_attempts);
                     bool satisfied = false;
                     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+                        const size_t need =
+                            own ? headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free) : shared_need;
+                        const size_t request_bytes = std::max(need, cfg.min_reclaim_bytes);
                         const size_t reclaimed = reclaim_fn(request_bytes);
                         if (reclaimed == 0) break;
                         state.proactive_bytes_reclaimed += reclaimed;
@@ -561,7 +597,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                             const size_t cur_deficit =
                                 headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
                             if (cur_deficit > 0 && heap.has_empty_shared()) {
-                                if (heap.trim_empty_shared(cur_deficit, current_frame, 0, true) > 0)
+                                if (heap.trim_newly_emptied_shared(cur_deficit) > 0)
                                     kernel_free = query_kernel_free();
                             }
                             if (!should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {

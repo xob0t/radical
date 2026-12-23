@@ -28,7 +28,9 @@ public:
     size_t live_bytes = 0;
     int alloc_calls = 0;
     int own_alloc_calls = 0;
+    int shared_alloc_calls = 0;
     int free_calls = 0;
+    int shared_free_calls = 0;
     int bad_frees = 0;
     int32_t next_uid = 1;
     std::vector<size_t> attempted_sizes;
@@ -37,6 +39,7 @@ public:
         alloc_calls++;
         attempted_sizes.push_back(size);
         if (own) own_alloc_calls++;
+        else shared_alloc_calls++;
         if (live_bytes + size > max_bytes) return {};
         auto* mem = static_cast<uint8_t*>(std::malloc(size));
         if (!mem) return {};
@@ -44,8 +47,9 @@ public:
         return BlockHandle{next_uid++, mem};
     }
 
-    void free_block(BlockHandle handle, size_t size, bool /*own*/) override {
+    void free_block(BlockHandle handle, size_t size, bool own) override {
         free_calls++;
+        if (!own) shared_free_calls++;
         live_bytes -= size;
         std::free(handle.base);
     }
@@ -1040,8 +1044,9 @@ void test_proactive_reclaim_dedicated_alloc() {
     constexpr size_t kBlock = 16 * kM;
     constexpr size_t kGranule = 256 * 1024;
 
-    // 1. Dedicated alloc with empty shared blocks already present: releases ONLY 1 empty shared block
-    //    to recover kernel headroom without evicting any textures or throwing away other prewarmed blocks.
+    // 1. Dedicated alloc with empty shared blocks already present: preserves recently-emptied/prewarmed
+    //    blocks during idle hysteresis, and once continuously idle >= empty_shared_idle_frames releases
+    //    ONLY 1 empty shared block to recover kernel headroom with zero texture evictions.
     {
         FakeBackend be;
         be.max_bytes = 68 * kM;
@@ -1049,20 +1054,36 @@ void test_proactive_reclaim_dedicated_alloc() {
         expect(heap.prewarm(48 * kM) == 48 * kM, "prewarm 3 x 16 MiB shared blocks (20 MiB kernel free)");
         HeadroomReclaimConfig cfg;
         cfg.target_kernel_free = 16 * kM;
+        cfg.empty_shared_idle_frames = 180;
         HeadroomReclaimState st;
 
         int reclaim_calls = 0;
         size_t got = 0;
-        // 10 MiB dedicated at 20 MiB kernel free -> deficit = 6 MiB -> releases 1 x 16 MiB block -> 36 MiB free!
-        uint8_t* ded = alloc_with_reclaim(
+        // Frame 1: blocks were never observed idle yet -> preserved (stamps idle timer), dedicated fits in 20 MiB.
+        uint8_t* ded0 = alloc_with_reclaim(
             heap, 10 * kM, 256, got, true, 1, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
             [&](size_t) {
                 reclaim_calls++;
                 return size_t(0);
             },
             [] {});
+        expect(ded0 != nullptr && got == 10 * kM && heap.stats().blocks == 4 && be.shared_free_calls == 0,
+               "recently prewarmed empty shared blocks are preserved under idle hysteresis");
+        heap.free(ded0, got);
+        st.reset_cooldown();
+        reclaim_calls = 0;
+
+        // Frame 181 (180 continuous idle frames later): 10 MiB dedicated at 20 MiB kernel free -> deficit = 6 MiB ->
+        // releases ONLY 1 x 16 MiB idle shared block -> 36 MiB free -> 0 texture evictions!
+        uint8_t* ded = alloc_with_reclaim(
+            heap, 10 * kM, 256, got, true, 181, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
+            [&](size_t) {
+                reclaim_calls++;
+                return size_t(0);
+            },
+            [] {});
         expect(ded != nullptr && got == 10 * kM && reclaim_calls == 0,
-               "dedicated alloc recovers headroom from one empty shared block with zero texture evictions");
+               "dedicated alloc recovers headroom from one idle empty shared block with zero texture evictions");
         expect(heap.stats().blocks == 3 && (be.max_bytes - be.live_bytes) == 26 * kM,
                "kept 2 warm shared blocks (32 MiB) + 10 MiB dedicated, 26 MiB kernel free >= 16 MiB");
         heap.free(ded, got);
@@ -1113,6 +1134,147 @@ void test_proactive_reclaim_dedicated_alloc() {
         for (uint8_t* p : b0) heap.free(p, 4 * kM);
         expect(heap.release_empty_shared() == 16 * kM && be.live_bytes == 0, "dedicated reclaim test clean");
     }
+}
+
+void test_mixed_per_frame_rt_and_dedicated_no_thrash() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // Fragmented 32 x 2 MiB heap (4 blocks, every 8th freed -> four 2 MiB holes = 8 MiB aggregate free)
+    // + 4 MiB per-frame RT (opens 5th 16 MiB shared block, leaving 10 MiB kernel free)
+    // + 8 MiB per-frame dedicated allocation (fits in 10 MiB kernel free, breaches 16 MiB headroom).
+    // Over 300 frames, proactive trim MUST NOT release the recently active 5th shared block (0 thrashing!).
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<uint8_t*> slots;
+    for (int i = 0; i < 32; ++i) {
+        size_t g = 0;
+        slots.push_back(heap.alloc(2 * kM, 64, g));
+    }
+    for (int i = 0; i < 32; i += 8) {
+        heap.free(slots[i], 2 * kM);
+        slots[i] = nullptr;
+    }
+    expect(heap.stats().blocks == 4 && (be.max_bytes - be.live_bytes) == 26 * kM, "mixed thrash setup");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    cfg.empty_shared_idle_frames = 180;
+    HeadroomReclaimState st;
+
+    // Include two unrelated non-adjacent 2 MiB reclaimable slots in block 0 (slots[2] and slots[4],
+    // separated from freed slots[0] and each other by live odd slots so no 4 MiB hole ever forms):
+    // frame 1 RT growth evicts slots[2] (opens block 4), and frame 61 dedicated alloc (after cooldown
+    // expires) evicts slots[4], verifying trim_newly_emptied_shared never releases recently active block 4!
+    const int unrelated[2] = {2, 4};
+    int next_unrelated = 0;
+    auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+        if (next_unrelated < 2) {
+            const int idx = unrelated[next_unrelated++];
+            heap.free(slots[idx], 2 * kM);
+            slots[idx] = nullptr;
+            return 2 * kM;
+        }
+        return 0;
+    };
+
+    const int shared_allocs_before = be.shared_alloc_calls;
+    const int shared_frees_before = be.shared_free_calls;
+    for (uint64_t frame = 1; frame <= 300; ++frame) {
+        size_t rt_got = 0;
+        uint8_t* rt = alloc_with_reclaim(
+            heap, 4 * kM, 64, rt_got, true, frame, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(rt != nullptr && rt_got == 4 * kM, "mixed per-frame 4 MiB RT alloc frame " + std::to_string(frame));
+        heap.free(rt, rt_got);
+
+        size_t ded_got = 0;
+        uint8_t* ded = alloc_with_reclaim(
+            heap, 8 * kM, 256, ded_got, true, frame, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(ded != nullptr && ded_got == 8 * kM, "mixed per-frame 8 MiB dedicated alloc frame " + std::to_string(frame));
+        heap.free(ded, ded_got);
+
+        const size_t kfree = be.max_bytes - be.live_bytes;
+        if (kfree < cfg.target_kernel_free) {
+            expect(heap.trim_empty_shared(cfg.target_kernel_free - kfree, frame, cfg.empty_shared_idle_frames, false) == 0,
+                   "mixed end-of-frame trim keeps active 5th shared block");
+        }
+    }
+    expect(be.shared_alloc_calls == shared_allocs_before + 1 && be.shared_free_calls == shared_frees_before,
+           "mixed fragmented 4 MiB RT + 8 MiB dedicated opens 5th shared block ONCE and never thrashes over 300 frames");
+
+    for (uint8_t* q : slots)
+        if (q) heap.free(q, 2 * kM);
+    expect(heap.release_empty_shared() == 80 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "mixed per-frame RT + dedicated test frees cleanly");
+}
+
+void test_dedicated_alloc_sizes_reclaim_to_deficit_not_size() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // 90 MiB capacity: 2 x 16 MiB full shared blocks (32 MiB) + 4 x 8 MiB reclaimable dedicated textures (32 MiB)
+    // = 64 MiB used, 26 MiB kernel free. A 16 MiB dedicated request has only a 6 MiB headroom deficit
+    // (26 - 16 = 10; 16 - 10 = 6 MiB). Proactive reclaim must request 6 MiB (not 16 MiB) and evict ONLY ONE
+    // 8 MiB dedicated texture (restoring 34 - 16 = 18 MiB >= 16 MiB headroom), keeping the other 3 textures!
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<std::pair<uint8_t*, size_t>> shared_live;
+    for (int i = 0; i < 8; ++i) {
+        size_t g = 0;
+        shared_live.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    std::vector<std::pair<uint8_t*, size_t>> ded_reclaimable;
+    for (int i = 0; i < 4; ++i) {
+        size_t g = 0;
+        ded_reclaimable.push_back({heap.alloc(8 * kM, 64, g), g});
+    }
+    expect(be.live_bytes == 64 * kM && (be.max_bytes - be.live_bytes) == 26 * kM,
+           "dedicated deficit-sizing setup: 32 MiB shared + 4x8 MiB dedicated = 26 MiB kernel free");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    HeadroomReclaimState st;
+
+    int reclaim_calls = 0;
+    size_t last_req = 0;
+    auto reclaim_fn = [&](size_t need) -> size_t {
+        reclaim_calls++;
+        last_req = need;
+        size_t freed = 0;
+        while (!ded_reclaimable.empty() && freed < need) {
+            auto [p, s] = ded_reclaimable.back();
+            ded_reclaimable.pop_back();
+            heap.free(p, s);
+            freed += s;
+        }
+        return freed;
+    };
+
+    size_t got = 0;
+    uint8_t* ded16 = alloc_with_reclaim(
+        heap, 16 * kM, 256, got, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(ded16 != nullptr && got == 16 * kM, "16 MiB dedicated alloc succeeds");
+    expect(reclaim_calls == 1 && last_req == 6 * kM && ded_reclaimable.size() == 3 && st.proactive_satisfied == 1,
+           "16 MiB dedicated with 6 MiB deficit requests 6 MiB and evicts ONLY 1 of 4 dedicated textures");
+    expect((be.max_bytes - be.live_bytes) == 18 * kM && !st.cooldown_active,
+           "post-grow kernel free is 18 MiB >= 16 MiB target with no cooldown armed");
+
+    heap.free(ded16, got);
+    for (auto [q, s] : ded_reclaimable) heap.free(q, s);
+    for (auto [q, s] : shared_live) heap.free(q, s);
+    expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "dedicated deficit-sizing test frees cleanly");
 }
 
 void test_proactive_reclaim_allow_flag_and_limit() {
@@ -1319,6 +1481,8 @@ int main() {
     test_shared_alloc_stops_evicting_when_headroom_restored();
     test_fragmented_max_attempts_sets_cooldown();
     test_proactive_reclaim_dedicated_alloc();
+    test_mixed_per_frame_rt_and_dedicated_no_thrash();
+    test_dedicated_alloc_sizes_reclaim_to_deficit_not_size();
     test_proactive_reclaim_allow_flag_and_limit();
     test_trim_empty_shared_recovery_and_anti_thrash();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
