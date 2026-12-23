@@ -320,7 +320,7 @@ struct Console {
             stop_req = false;
         }
         if (!thread.start("radical_console", [this] { run(); }, size_t(16) << 10,
-                          platform::NativeThread::Priority::Low)) return false;
+                          platform::NativeThread::Priority::Low, platform::NativeThread::Affinity::Core1)) return false;
         started.store(true);
         return true;
     }
@@ -986,7 +986,8 @@ void log_open(const char* path) {
         s.writer_exited.store(false);
         const bool started = !g_fail_writer_start.load() &&
                              s.thread.start("radical_log", [&s] { writer_main(s); }, size_t(64) << 10,
-                                            platform::NativeThread::Priority::Normal);
+                                            platform::NativeThread::Priority::Normal,
+                                            platform::NativeThread::Affinity::Core1);
         if (!started) {
             s.async.store(false);
             s.writer_exited.store(true);

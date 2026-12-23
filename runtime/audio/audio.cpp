@@ -504,7 +504,7 @@ void start() {
             Mixer* m = mixer_future.get();
             if (m) out->run(*m, g.quit);
             out->close();
-        }, platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Realtime);
+        }, platform::NativeThread::kDefaultStack, kAudioOutThread.priority, kAudioOutThread.affinity);
         if (!started) {
             RERROR("audio", "no thread for the %s output: no audio", kind.c_str());
             g.mode = "none";
@@ -2017,6 +2017,18 @@ void shutdown() {
              "heap, %u failed, %u let go",
              dc.clips, double(dc.used_bytes) / (1024.0 * 1024.0), double(dc.budget_bytes) / (1024.0 * 1024.0),
              dc.seconds * 1000, dc.no_room, dc.failed, dc.evicted);
+        const RingBufferPool::Stats rp = g.mixer->ring_pool_stats();
+        const VorbisDspPoolStats vp = vorbis_dsp_pool_stats();
+        if (rp.acquires || vp.acquires)
+            RLOG("audio",
+                 "pools: rings %llu/%llu hits (%llu returns, %llu full, %llu oversize); "
+                 "vorbis dsp %llu/%llu hits (%llu returns, %llu evicted, %llu full, %llu failed)",
+                 (unsigned long long)rp.hits, (unsigned long long)rp.acquires, (unsigned long long)rp.returns,
+                 (unsigned long long)rp.dropped_full, (unsigned long long)rp.dropped_oversize,
+                 (unsigned long long)vp.hits, (unsigned long long)vp.acquires, (unsigned long long)vp.returns,
+                 (unsigned long long)vp.evicted, (unsigned long long)vp.dropped_full,
+                 (unsigned long long)vp.dropped_failed);
+        clear_vorbis_dsp_pool();
     }
     while (!g_owned_fsb5_clips.empty()) {
         auto it = g_owned_fsb5_clips.begin();

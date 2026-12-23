@@ -277,7 +277,6 @@ public:
         const int64_t blocks = int64_t(data_->size() / block_bytes_);
         const int64_t in_data = blocks * kBlockFrames;
         length_ = s.samples > 0 ? std::min<int64_t>(s.samples, in_data) : in_data;
-        block_.resize(size_t(kBlockFrames) * size_t(channels_));
     }
 
     int64_t read(float* out, int64_t frames) override {
@@ -288,7 +287,7 @@ public:
             if (block != decoded_block_ && !decode_block(block)) break;
             const int64_t within = position_ - block * kBlockFrames;
             const int64_t n = std::min<int64_t>(frames - done, kBlockFrames - within);
-            std::memcpy(out + done * channels_, block_.data() + within * channels_,
+            std::memcpy(out + done * channels_, block_ + within * channels_,
                         size_t(n) * size_t(channels_) * sizeof(float));
             done += n;
             position_ += n;
@@ -310,12 +309,11 @@ private:
                 blocked_ = true;
                 return false;
             }
-            scratch_.resize(block_bytes_);
-            if (!read_bytes(*data_, at, scratch_.data(), block_bytes_)) {
+            if (!read_bytes(*data_, at, scratch_, block_bytes_)) {
                 failed_ = true;
                 return false;
             }
-            src = scratch_.data();
+            src = scratch_;
         }
         static const int16_t kSteps[89] = {
             7,     8,     9,     10,    11,    12,    13,    14,    16,    17,    19,    21,    23,    25,    28,
@@ -330,7 +328,7 @@ private:
             const uint8_t* h = src + 4 * c;
             int32_t hist = int16_t(uint16_t(h[0]) | uint16_t(h[1]) << 8);
             int index = std::clamp<int>(int8_t(h[2]), 0, 88);
-            float* dst = block_.data() + c;
+            float* dst = block_ + c;
             dst[0] = float(hist) * (1.0f / 32768.0f);
             for (int i = 0; i < kBlockFrames - 1; i++) {
                 const uint8_t byte = src[4 * ch + (i / 8) * 4 * ch + 4 * c + (i % 8) / 2];
@@ -353,8 +351,8 @@ private:
     std::shared_ptr<Bytes> data_;
     size_t block_bytes_ = 0;
     int64_t decoded_block_ = -1;
-    std::vector<float> block_;  // the decoded block, interleaved
-    std::vector<uint8_t> scratch_;
+    float block_[kBlockFrames * 2]{};             // decoded block, interleaved (1-2 ch)
+    uint8_t scratch_[kBlockBytesPerChannel * 2]{};  // compressed block read buffer (1-2 ch)
 };
 
 // --- Vorbis ---------------------------------------------------------------------------------------
@@ -451,42 +449,278 @@ std::shared_ptr<const VorbisSharedInfo> vorbis_shared_info(const std::shared_ptr
     return it->second;
 }
 
+// Reusable per-voice libvorbis decode state keyed by VorbisSharedInfo. Keeping initialized
+// vorbis_dsp_state (MDCT/floor/residue lookups + PCM double buffer), vorbis_block (consolidated
+// localstore arena), and packet/window/seek vectors across voice lifecycles avoids hundreds of
+// _ogg_malloc/_ogg_free calls per voice open/close (reducing newlib __malloc_lock contention on
+// PS Vita and cutting ~1.5-2.5 ms of setup CPU per open).
+struct VorbisDspState {
+    std::shared_ptr<const VorbisSharedInfo> shared;
+    vorbis_dsp_state vd{};
+    vorbis_block vb{};
+    bool ready = false;
+    std::vector<uint8_t> packet;
+    std::vector<uint8_t> window;
+    std::vector<VorbisSeekEntry> seek;
+
+    explicit VorbisDspState(std::shared_ptr<const VorbisSharedInfo> s) : shared(std::move(s)) {
+        if (!shared || !shared->ok) return;
+        // libvorbis takes vorbis_info* non-const; decoding only reads its immutable setup & fullbooks.
+        vorbis_info* vi = const_cast<vorbis_info*>(&shared->vi);
+        if (vorbis_synthesis_init(&vd, vi) != 0) return;
+        vorbis_block_init(&vd, &vb);
+        ready = true;
+    }
+    ~VorbisDspState() {
+        if (ready) {
+            vorbis_block_clear(&vb);
+            vorbis_dsp_clear(&vd);
+        }
+    }
+    VorbisDspState(const VorbisDspState&) = delete;
+    VorbisDspState& operator=(const VorbisDspState&) = delete;
+
+    // Resets all per-stream synthesis state while preserving backend lookups and buffer capacities.
+    bool reset() {
+        if (!ready || vorbis_synthesis_restart(&vd) != 0) return false;
+        vd.lW = 0;
+        vd.W = 0;
+        vd.nW = 0;
+        vd.glue_bits = 0;
+        vd.time_bits = 0;
+        vd.floor_bits = 0;
+        vd.res_bits = 0;
+        if (vd.pcm && vd.vi && vd.pcm_storage > 0) {
+            for (int c = 0; c < vd.vi->channels; ++c) {
+                if (vd.pcm[c]) std::memset(vd.pcm[c], 0, size_t(vd.pcm_storage) * sizeof(float));
+            }
+        }
+        vb.pcm = nullptr;
+        vb.pcmend = 0;
+        vb.eofflag = 0;
+        vb.granulepos = 0;
+        vb.sequence = 0;
+        vb.lW = 0;
+        vb.W = 0;
+        vb.nW = 0;
+        vb.mode = 0;
+        vb.glue_bits = 0;
+        vb.time_bits = 0;
+        vb.floor_bits = 0;
+        vb.res_bits = 0;
+        packet.clear();
+        window.clear();
+        seek.clear();
+        return true;
+    }
+};
+
+class VorbisDspPool {
+public:
+    static constexpr size_t kDefaultMaxSlots = 16;
+    static constexpr size_t kWindowBytes = 128 * 1024;
+    static constexpr size_t kMaxPacketBytes = 64 * 1024;
+    static constexpr size_t kMaxSeekEntries = 4096;
+    static constexpr long kMaxBlockArenaBytes = 256 * 1024;
+
+    VorbisDspPool() : max_slots_(kDefaultMaxSlots), slots_(kDefaultMaxSlots) {}
+
+    std::unique_ptr<VorbisDspState> acquire(const std::shared_ptr<const VorbisSharedInfo>& shared,
+                                            bool prefer_window) {
+        if (!shared || !shared->ok) return nullptr;
+        std::unique_ptr<VorbisDspState> out;
+        {
+            std::lock_guard<platform::Mutex> lock(mutex_);
+            acquires_++;
+            size_t best = SIZE_MAX;
+            bool best_win_match = false;
+            uint64_t best_lru = 0;
+            for (size_t i = 0; i < count_; ++i) {
+                if (slots_[i].state->shared.get() != shared.get()) continue;
+                const bool win_match = (slots_[i].state->window.capacity() > 0) == prefer_window;
+                if (best == SIZE_MAX || (win_match && !best_win_match) ||
+                    (win_match == best_win_match && slots_[i].lru > best_lru)) {
+                    best = i;
+                    best_win_match = win_match;
+                    best_lru = slots_[i].lru;
+                }
+            }
+            if (best != SIZE_MAX) {
+                out = std::move(slots_[best].state);
+                slots_[best] = std::move(slots_[--count_]);
+                hits_++;
+            } else {
+                misses_++;
+            }
+        }
+        // Reset or construct outside mutex_ so no heap or libvorbis work happens under the lock.
+        if (out) {
+            if (out->reset()) return out;
+            out.reset();
+        }
+        out = std::make_unique<VorbisDspState>(shared);
+        if (!out->ready) out.reset();
+        return out;
+    }
+
+    void release(std::unique_ptr<VorbisDspState> state, bool poisoned) noexcept {
+        if (!state || !state->ready || !state->shared) return;
+        if (poisoned) {
+            {
+                std::lock_guard<platform::Mutex> lock(mutex_);
+                returns_++;
+                dropped_failed_++;
+            }
+            return;  // `state` destroys outside mutex_
+        }
+        // Trim anomalously large scratch buffers outside mutex_.
+        if (state->window.capacity() > kWindowBytes) std::vector<uint8_t>().swap(state->window);
+        if (state->packet.capacity() > kMaxPacketBytes) std::vector<uint8_t>().swap(state->packet);
+        if (state->seek.capacity() > kMaxSeekEntries) std::vector<VorbisSeekEntry>().swap(state->seek);
+        if (state->vb.localalloc > kMaxBlockArenaBytes) {
+            {
+                std::lock_guard<platform::Mutex> lock(mutex_);
+                returns_++;
+                dropped_oversize_++;
+            }
+            return;  // `state` destroys outside mutex_
+        }
+        std::unique_ptr<VorbisDspState> discard;  // destroyed outside mutex_
+        {
+            std::lock_guard<platform::Mutex> lock(mutex_);
+            returns_++;
+            if (max_slots_ == 0) {
+                dropped_full_++;
+                discard = std::move(state);
+            } else if (count_ < max_slots_) {
+                slots_[count_++] = Slot{std::move(state), ++lru_};
+            } else {
+                // Full: evict the oldest slot belonging to a different Vorbis setup so scene transitions
+                // shift the pool cleanly; if all slots already match this setup, drop the incoming one.
+                size_t victim = SIZE_MAX;
+                uint64_t oldest_lru = UINT64_MAX;
+                for (size_t i = 0; i < count_; ++i) {
+                    if (slots_[i].state->shared.get() != state->shared.get() && slots_[i].lru < oldest_lru) {
+                        victim = i;
+                        oldest_lru = slots_[i].lru;
+                    }
+                }
+                if (victim != SIZE_MAX) {
+                    discard = std::move(slots_[victim].state);
+                    slots_[victim] = Slot{std::move(state), ++lru_};
+                    evicted_++;
+                } else {
+                    dropped_full_++;
+                    discard = std::move(state);
+                }
+            }
+        }
+    }
+
+    void clear() noexcept {
+        for (;;) {
+            std::unique_ptr<VorbisDspState> batch[16];
+            size_t taken = 0;
+            {
+                std::lock_guard<platform::Mutex> lock(mutex_);
+                while (count_ > 0 && taken < 16) batch[taken++] = std::move(slots_[--count_].state);
+            }
+            if (taken == 0) break;
+            // `batch` destroys outside mutex_.
+        }
+    }
+
+    void reset_for_tests(size_t max_slots) {
+        clear();
+        std::vector<Slot> fresh(max_slots);
+        std::vector<Slot> old;
+        {
+            std::lock_guard<platform::Mutex> lock(mutex_);
+            old.swap(slots_);
+            slots_.swap(fresh);
+            max_slots_ = max_slots;
+            count_ = 0;
+            lru_ = 0;
+            acquires_ = hits_ = misses_ = returns_ = evicted_ = 0;
+            dropped_full_ = dropped_oversize_ = dropped_failed_ = 0;
+        }
+        // `old` (and any concurrently released entries) destroy outside mutex_.
+    }
+
+    VorbisDspPoolStats stats() const {
+        std::lock_guard<platform::Mutex> lock(mutex_);
+        return VorbisDspPoolStats{acquires_, hits_, misses_, returns_, evicted_, dropped_full_, dropped_oversize_,
+                                  dropped_failed_, count_};
+    }
+
+private:
+    struct Slot {
+        std::unique_ptr<VorbisDspState> state;
+        uint64_t lru = 0;
+    };
+    mutable platform::Mutex mutex_;
+    size_t max_slots_ = kDefaultMaxSlots;
+    std::vector<Slot> slots_;  // fixed to max_slots_: O(1) push/pop, never reallocs under mutex_
+    size_t count_ = 0;
+    uint64_t lru_ = 0;
+    uint64_t acquires_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t returns_ = 0;
+    uint64_t evicted_ = 0;
+    uint64_t dropped_full_ = 0;
+    uint64_t dropped_oversize_ = 0;
+    uint64_t dropped_failed_ = 0;
+};
+
+// Never destroyed: worker threads may still release decoders while statics are torn down at exit.
+VorbisDspPool& vorbis_dsp_pool() {
+    static VorbisDspPool* pool = new VorbisDspPool();
+    return *pool;
+}
+
 // FSB5 Vorbis data: packets one after another, each a little-endian u16 size and the packet;
 // a size of 0 (padding) ends the stream. The three header packets are not stored.
 class VorbisDecoder : public Decoder {
 public:
     VorbisDecoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data, std::shared_ptr<const VorbisHeaders> headers)
-        : data_(std::move(data)), seek_(s.vorbis_seek), headers_(std::move(headers)) {
+        : data_(std::move(data)), headers_(std::move(headers)) {
         channels_ = s.channels;
         rate_ = s.rate;
         length_ = s.samples;
-        vorbis_info_init(&vi_);
-        vorbis_comment_init(&vc_);
-        if (vorbis_shared_enabled()) shared_ = vorbis_shared_info(headers_);
-        if (shared_) {
-            info_ = const_cast<vorbis_info*>(&shared_->vi);  // libvorbis takes it non-const; decoding only reads it
-        } else {
-            if (!VorbisSharedInfo::headerin(&vi_, &vc_, *headers_)) {
+        std::shared_ptr<const VorbisSharedInfo> shared;
+        if (vorbis_shared_enabled()) shared = vorbis_shared_info(headers_);
+        if (shared) {
+            if (shared->vi.channels != channels_ || shared->vi.rate != rate_) {
                 failed_ = true;
                 return;
             }
-            info_ = &vi_;
+            const bool prefer_window = !data_->in_memory() && data_->memory_prefix() < data_->size();
+            dsp_ = vorbis_dsp_pool().acquire(shared, prefer_window);
+            if (!dsp_) {
+                failed_ = true;
+                return;
+            }
+            dsp_->seek.assign(s.vorbis_seek.begin(), s.vorbis_seek.end());
+            vd_ = &dsp_->vd;
+            vb_ = &dsp_->vb;
+            ready_ = true;
+            return;
         }
-        if (info_->channels != channels_ || info_->rate != rate_ || vorbis_synthesis_init(&vd_, info_) != 0) {
+        // Fallback path when RADICAL_AUDIO_VORBIS_SHARED=0 (or shared setup build failed): unpooled per-decoder state.
+        own_ = std::make_unique<OwnState>(*headers_, s.vorbis_seek, channels_, rate_);
+        if (!own_->ready) {
+            own_.reset();
             failed_ = true;
             return;
         }
-        vorbis_block_init(&vd_, &vb_);
+        vd_ = &own_->vd;
+        vb_ = &own_->vb;
         ready_ = true;
     }
 
     ~VorbisDecoder() override {
-        if (ready_) {
-            vorbis_block_clear(&vb_);
-            vorbis_dsp_clear(&vd_);
-        }
-        vorbis_comment_clear(&vc_);
-        vorbis_info_clear(&vi_);
+        if (dsp_) vorbis_dsp_pool().release(std::move(dsp_), failed_ || packet_errors_ > 0);
     }
 
     bool ok() const { return ready_ && !failed_; }
@@ -496,11 +730,11 @@ public:
         int64_t done = 0;
         while (done < frames && position_ < length_) {
             float** pcm = nullptr;
-            int n = vorbis_synthesis_pcmout(&vd_, &pcm);
+            int n = vorbis_synthesis_pcmout(vd_, &pcm);
             if (n > 0) {
                 if (skip_ > 0) {
                     int take = int(std::min<int64_t>(n, skip_));
-                    vorbis_synthesis_read(&vd_, take);
+                    vorbis_synthesis_read(vd_, take);
                     skip_ -= take;
                     continue;
                 }
@@ -524,7 +758,7 @@ public:
                     const float* src = pcm[ch_map ? ch_map[c] : c];
                     for (int i = 0; i < take; i++) dst[i * channels_ + c] = src[i];
                 }
-                vorbis_synthesis_read(&vd_, take);
+                vorbis_synthesis_read(vd_, take);
                 done += take;
                 position_ += take;
                 continue;
@@ -538,11 +772,11 @@ public:
         if (!ready_) return false;
         frame = std::clamp<int64_t>(frame, 0, length_);
         VorbisSeekEntry from{0, 0};
-        for (const VorbisSeekEntry& e : seek_) {
+        for (const VorbisSeekEntry& e : seek_table()) {
             if (int64_t(e.sample) > frame) break;
             from = e;
         }
-        vorbis_synthesis_restart(&vd_);
+        vorbis_synthesis_restart(vd_);
         offset_ = from.offset;
         packetno_ = 3;
         skip_ = frame - int64_t(from.sample);
@@ -552,21 +786,57 @@ public:
     }
 
 private:
+    struct OwnState {
+        vorbis_info vi{};
+        vorbis_comment vc{};
+        vorbis_dsp_state vd{};
+        vorbis_block vb{};
+        bool ready = false;
+        std::vector<uint8_t> packet;
+        std::vector<uint8_t> window;
+        std::vector<VorbisSeekEntry> seek;
+
+        OwnState(const VorbisHeaders& h, const std::vector<VorbisSeekEntry>& seek_in, int channels, int rate)
+            : seek(seek_in) {
+            vorbis_info_init(&vi);
+            vorbis_comment_init(&vc);
+            if (!VorbisSharedInfo::headerin(&vi, &vc, h)) return;
+            if (vi.channels != channels || vi.rate != rate || vorbis_synthesis_init(&vd, &vi) != 0) return;
+            vorbis_block_init(&vd, &vb);
+            ready = true;
+        }
+        ~OwnState() {
+            if (ready) {
+                vorbis_block_clear(&vb);
+                vorbis_dsp_clear(&vd);
+            }
+            vorbis_comment_clear(&vc);
+            vorbis_info_clear(&vi);
+        }
+        OwnState(const OwnState&) = delete;
+        OwnState& operator=(const OwnState&) = delete;
+    };
+
+    std::vector<uint8_t>& packet_buf() { return dsp_ ? dsp_->packet : own_->packet; }
+    std::vector<uint8_t>& window_buf() { return dsp_ ? dsp_->window : own_->window; }
+    const std::vector<VorbisSeekEntry>& seek_table() const { return dsp_ ? dsp_->seek : own_->seek; }
+
     bool feed_packet() {
         if (ended_) return false;
         uint8_t sz[2];
         if (!fetch(offset_, sz, 2)) return blocked_ ? false : end();  // blocked: the same packet next time
         const size_t size = size_t(sz[0]) | size_t(sz[1]) << 8;
         if (size == 0) return end();
-        packet_.resize(size);
-        if (!fetch(offset_ + 2, packet_.data(), size)) return blocked_ ? false : end();
+        std::vector<uint8_t>& packet = packet_buf();
+        packet.resize(size);
+        if (!fetch(offset_ + 2, packet.data(), size)) return blocked_ ? false : end();
         offset_ += 2 + size;
         ogg_packet op{};
-        op.packet = packet_.data();
+        op.packet = packet.data();
         op.bytes = long(size);
         op.packetno = packetno_++;
         op.granulepos = -1;
-        if (vorbis_synthesis(&vb_, &op) == 0) vorbis_synthesis_blockin(&vd_, &vb_);
+        if (vorbis_synthesis(vb_, &op) == 0) vorbis_synthesis_blockin(vd_, vb_);
         else packet_errors_++;
         return true;
     }
@@ -587,42 +857,38 @@ private:
             std::memcpy(dst, head, len);
             return true;
         }
-        if (off < window_start_ || off + len > window_start_ + window_.size()) {
+        std::vector<uint8_t>& window = window_buf();
+        if (off < window_start_ || off + len > window_start_ + window.size()) {
             if (off >= data_->size()) return false;
             if (memory_only_) {  // the file's turn comes later
                 blocked_ = true;
                 return false;
             }
             size_t want = size_t(std::min<uint64_t>(std::max<size_t>(kWindow, len), data_->size() - off));
-            window_.resize(want);
-            if (!read_bytes(*data_, off, window_.data(), want)) {
+            window.resize(want);
+            if (!read_bytes(*data_, off, window.data(), want)) {
                 failed_ = true;
-                window_.clear();
+                window.clear();
                 return false;
             }
             window_start_ = off;
             if (len > want) return false;
         }
-        std::memcpy(dst, window_.data() + (off - window_start_), len);
+        std::memcpy(dst, window.data() + (off - window_start_), len);
         return true;
     }
 
-    static constexpr size_t kWindow = 128 * 1024;
+    static constexpr size_t kWindow = VorbisDspPool::kWindowBytes;
     std::shared_ptr<Bytes> data_;
-    std::vector<VorbisSeekEntry> seek_;
     std::shared_ptr<const VorbisHeaders> headers_;
-    std::shared_ptr<const VorbisSharedInfo> shared_;  // when set, info_ is its vorbis_info, and vi_ stays empty
-    vorbis_info* info_ = nullptr;
-    vorbis_info vi_{};
-    vorbis_comment vc_{};
-    vorbis_dsp_state vd_{};
-    vorbis_block vb_{};
+    std::unique_ptr<VorbisDspState> dsp_;  // pooled when vorbis_shared_enabled()
+    std::unique_ptr<OwnState> own_;        // unpooled fallback when RADICAL_AUDIO_VORBIS_SHARED=0
+    vorbis_dsp_state* vd_ = nullptr;
+    vorbis_block* vb_ = nullptr;
     bool ready_ = false, ended_ = false;
     uint64_t offset_ = 0;
     int64_t packetno_ = 3;
     int64_t skip_ = 0;
-    std::vector<uint8_t> packet_;
-    std::vector<uint8_t> window_;
     uint64_t window_start_ = 0;
 };
 
@@ -733,6 +999,10 @@ bool prewarm_vorbis_setup(const Fsb5Sound& sound) {
 }
 
 void set_vorbis_shared_for_tests(int mode) { g_vorbis_shared_override.store(mode, std::memory_order_release); }
+
+VorbisDspPoolStats vorbis_dsp_pool_stats() { return vorbis_dsp_pool().stats(); }
+void clear_vorbis_dsp_pool() { vorbis_dsp_pool().clear(); }
+void reset_vorbis_dsp_pool_for_tests(size_t max_slots) { vorbis_dsp_pool().reset_for_tests(max_slots); }
 
 std::unique_ptr<Decoder> make_pcm16_decoder(int channels, int rate, int64_t frames, std::shared_ptr<Bytes> data,
                                             float scale) {

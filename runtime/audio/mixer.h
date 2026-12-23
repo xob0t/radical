@@ -125,12 +125,30 @@ DecodeTally& decode_tally();
 
 struct SourceShared;
 
+// Thread priority & PS Vita core affinity policy for the audio subsystem.
+// Core 0 is dedicated to the main gameplay/render thread (hosts/vita/game_main.cpp).
+// Core 1 runs the zero-malloc Realtime output thread (isolated from Low malloc-calling workers),
+// while Core 2 runs the three equal-priority Low audio workers (stream, mem, load) so prio-143
+// audio output can never preempt a prio-167 worker holding newlib's global non-PI __malloc_lock.
+struct AudioThreadSpec {
+    platform::NativeThread::Priority priority;
+    platform::NativeThread::Affinity affinity;
+};
+inline constexpr AudioThreadSpec kAudioOutThread{platform::NativeThread::Priority::Realtime,
+                                                 platform::NativeThread::Affinity::Core1};
+inline constexpr AudioThreadSpec kAudioStreamThread{platform::NativeThread::Priority::Low,
+                                                    platform::NativeThread::Affinity::Core2};
+inline constexpr AudioThreadSpec kAudioMemThread{platform::NativeThread::Priority::Low,
+                                                 platform::NativeThread::Affinity::Core2};
+inline constexpr AudioThreadSpec kAudioLoadThread{platform::NativeThread::Priority::Low,
+                                                  platform::NativeThread::Affinity::Core2};
+
 // Bounded pool of reusable float ring buffers for Stream::ring_. Eliminates steady-state malloc/free
 // churn (and newlib's global non-PI __malloc_lock contention on PS Vita) when opening/closing voices.
 // Never allocates or frees heap memory while holding its internal mutex.
 class RingBufferPool {
 public:
-    static constexpr size_t kDefaultMaxBuffers = 12;
+    static constexpr size_t kDefaultMaxBuffers = 24;
     // Covers 1.5 s stereo @ 48 kHz (144k floats, ~562 KiB) and 500 ms..1 s memory rings while keeping
     // outlier multi-second buffers out of the pool.
     static constexpr size_t kDefaultMaxFloatsPerBuffer = 192 * 1024;

@@ -913,7 +913,8 @@ void start_resume_watch() {
     if (const char* e = std::getenv("RADICAL_STALL_SECONDS"); e && *e) g_stall_seconds = std::atof(e);
     std::snprintf(g_stall_path, sizeof g_stall_path, "%s/stall.txt", g_out.c_str());
     g_resume_stop.store(false, std::memory_order_release);
-    if (!g_resume_thread.start("radical_resume", watch_resume, 64 * 1024))
+    if (!g_resume_thread.start("radical_resume", watch_resume, 64 * 1024, platform::NativeThread::Priority::Normal,
+                               platform::NativeThread::Affinity::Core1))
         RWARN("host", "resume watch: thread start failed");
 }
 
