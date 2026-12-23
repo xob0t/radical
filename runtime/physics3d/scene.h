@@ -69,6 +69,7 @@ struct Body {
     bool trigger = false;
     Surface surface{};
     uint8_t contact_listen = kContactListenAll;
+    bool trigger_listen = true;
 };
 
 // Local shapes on one actor. An empty list is valid for a moving body without a collider.
@@ -81,6 +82,7 @@ struct Attachment {
     bool trigger = false;
     Surface surface{};
     uint8_t contact_listen = kContactListenAll;
+    bool trigger_listen = true;
 };
 
 // PhysX 4.1 defaults for unit scale, retained when the player has no PhysicsManager fields.
@@ -187,6 +189,7 @@ struct CapsuleController {
     unsigned layer = 0;
     uint32_t collision_mask = ~0u;
     uint32_t collider = 0;
+    bool trigger_listen = true;
 };
 
 struct ControllerMove {
@@ -218,7 +221,7 @@ public:
     // Cooks a static solid synchronously. The caller may discard the arrays on return.
     BodyId add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
                            uint32_t collider, const Surface& surface = {},
-                           uint8_t contact_listen = kContactListenAll);
+                           uint8_t contact_listen = kContactListenAll, bool trigger_listen = true);
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
     uint64_t removal_epoch() const;
@@ -229,6 +232,14 @@ public:
     bool set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled);
     // Update contact listener hint bits on all shapes of an existing actor (static or dynamic).
     void set_contact_listen(BodyId id, uint8_t contact_listen);
+    // Update trigger listener hint bit on all shapes of an actor, one shape of an actor, or a controller.
+    void set_trigger_listen(BodyId id, bool trigger_listen);
+    void set_trigger_listen_shape(BodyId id, uint32_t collider, bool trigger_listen);
+    void set_controller_trigger_listen(ControllerId id, bool trigger_listen);
+    // Discrete trigger overlaps involving one existing actor or controller (used when a listener is
+    // dynamically added to an already-synced collider so existing overlaps stay in Stay rather than Enter).
+    std::vector<TriggerPair> trigger_pairs_for_actor(BodyId id) const;
+    std::vector<TriggerPair> trigger_pairs_for_controller(ControllerId id) const;
     // Keep the actor's mass properties and joints while hiding its shapes from simulation and queries.
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body

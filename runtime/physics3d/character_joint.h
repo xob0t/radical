@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_set>
+
 #include "physics3d/rigidbody.h"
 
 namespace radical::physics3d {
@@ -42,6 +44,7 @@ class CharacterJoints {
 public:
     bool empty() const;
     bool generation_changed() const;
+    bool has_unlinked() const;
     void sync(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals);
     // Incremental joint sync when only a known subset of Rigidbody actors changed BodyId or scale.
     void sync_for_bodies(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals,
@@ -58,7 +61,9 @@ private:
     };
     uint64_t active_class_gen_ = ~uint64_t(0);
     uint64_t active_epoch_ = ~uint64_t(0);
+    bool any_unlinked_ = false;
     std::vector<CharacterJoint*> active_cache_;
+    std::unordered_set<uint32_t> jointed_bodies_;
     const std::vector<CharacterJoint*>& active_joints();
     void sync_one(CharacterJoint* j, Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals,
                   bool mark_seen);

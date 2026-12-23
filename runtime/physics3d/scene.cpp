@@ -104,6 +104,7 @@ struct Dispatcher final : PxCpuDispatcher {
 };
 
 constexpr uint32_t kFilterHasIgnored = 1u << 10;
+constexpr uint32_t kFilterTriggerListen = 1u << 11;
 
 BodyId body_id(const PxRigidActor& actor) { return BodyId(reinterpret_cast<uintptr_t>(actor.userData)); }
 uint32_t collider_id(const PxShape& shape) { return uint32_t(reinterpret_cast<uintptr_t>(shape.userData)); }
@@ -410,11 +411,14 @@ struct DynTriggerHits final : PxOverlapCallback {
     PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
         const auto a = collider_id(source);
         const auto src_filter = source.getSimulationFilterData();
+        const bool src_listen = (src_filter.word2 & kFilterTriggerListen) != 0;
         for (PxU32 i = 0; i < count; ++i) {
             const auto& other = *hits[i].shape;
+            const auto other_filter = other.getSimulationFilterData();
+            if (!src_listen && !(other_filter.word2 & kFilterTriggerListen)) continue;
             const auto b = collider_id(other);
             if (hits[i].actor == source.getActor() ||
-                !shapes_collide(src_filter, a, other.getSimulationFilterData(), b, ignored)) continue;
+                !shapes_collide(src_filter, a, other_filter, b, ignored)) continue;
             pairs.push_back({body_id(*hits[i].actor), {std::min(a, b), std::max(a, b)}});
         }
         return true;
@@ -611,14 +615,78 @@ static bool point_strictly_inside_bounds(const PxVec3& p, const PxBounds3& b) {
            p.z > b.minimum.z && p.z < b.maximum.z;
 }
 
+static bool sphere_box_overlap(const PxVec3& sphere_center, float sphere_r2,
+                               const PxTransform& box_pose, const PxVec3& half, bool box_is_aabb) {
+    const PxVec3 lp = box_is_aabb ? (sphere_center - box_pose.p) : box_pose.transformInv(sphere_center);
+    const float dx = std::max(0.f, std::abs(lp.x) - half.x);
+    const float dy = std::max(0.f, std::abs(lp.y) - half.y);
+    const float dz = std::max(0.f, std::abs(lp.z) - half.z);
+    return dx * dx + dy * dy + dz * dz <= sphere_r2;
+}
+
+static float point_segment_dist_sq(const PxVec3& p, const PxVec3& a, const PxVec3& b) {
+    const PxVec3 ab = b - a;
+    const PxVec3 ap = p - a;
+    const float ab2 = ab.magnitudeSquared();
+    if (ab2 <= 1e-12f) return ap.magnitudeSquared();
+    const float t = std::clamp(ap.dot(ab) / ab2, 0.f, 1.f);
+    return (ap - ab * t).magnitudeSquared();
+}
+
+// Conservative 6-face-axis OBB-vs-OBB separating-axis reject with a small safety margin so grazing
+// edge cases always fall through to PhysX::overlap for bit-identical tie-breaking.
+static bool obb_face_axes_separated(const PxVec3& rel, float lx, float ly, float lz,
+                                    const PxVec3& tb, const PxVec3& u0, const PxVec3& u1, const PxVec3& u2,
+                                    bool trig_is_aabb, const PxQuat& dq, const PxVec3& db) {
+    constexpr float kMargin = 1e-4f;
+    const PxMat33 vm(dq);
+    const PxVec3& v0 = vm.column0;
+    const PxVec3& v1 = vm.column1;
+    const PxVec3& v2 = vm.column2;
+    float r00, r01, r02, r10, r11, r12, r20, r21, r22;
+    if (trig_is_aabb) {
+        r00 = v0.x; r01 = v1.x; r02 = v2.x;
+        r10 = v0.y; r11 = v1.y; r12 = v2.y;
+        r20 = v0.z; r21 = v1.z; r22 = v2.z;
+    } else {
+        r00 = u0.dot(v0); r01 = u0.dot(v1); r02 = u0.dot(v2);
+        r10 = u1.dot(v0); r11 = u1.dot(v1); r12 = u1.dot(v2);
+        r20 = u2.dot(v0); r21 = u2.dot(v1); r22 = u2.dot(v2);
+    }
+    const float a00 = std::abs(r00), a01 = std::abs(r01), a02 = std::abs(r02);
+    if (std::abs(lx) > tb.x + db.x * a00 + db.y * a01 + db.z * a02 + kMargin) return true;
+    const float a10 = std::abs(r10), a11 = std::abs(r11), a12 = std::abs(r12);
+    if (std::abs(ly) > tb.y + db.x * a10 + db.y * a11 + db.z * a12 + kMargin) return true;
+    const float a20 = std::abs(r20), a21 = std::abs(r21), a22 = std::abs(r22);
+    if (std::abs(lz) > tb.z + db.x * a20 + db.y * a21 + db.z * a22 + kMargin) return true;
+    if (std::abs(rel.dot(v0)) > db.x + tb.x * a00 + tb.y * a10 + tb.z * a20 + kMargin) return true;
+    if (std::abs(rel.dot(v1)) > db.y + tb.x * a01 + tb.y * a11 + tb.z * a21 + kMargin) return true;
+    if (std::abs(rel.dot(v2)) > db.z + tb.x * a02 + tb.y * a12 + tb.z * a22 + kMargin) return true;
+    return false;
+}
+
 static bool fast_shape_overlap(const PxGeometryHolder& ga, const PxTransform& pa, const PxBounds3& ba,
                                bool a_aabb_box, bool a_center_inside,
                                const PxGeometryHolder& gb, const PxTransform& pb, const PxBounds3& bb,
                                bool b_aabb_box, bool b_center_inside) {
+    // Callers already verified ba.intersects(bb); two axis-aligned boxes with intersecting AABBs always overlap.
+    if (a_aabb_box && b_aabb_box) return true;
     if (b_aabb_box && a_center_inside && point_strictly_inside_bounds(pa.p, bb)) return true;
     if (a_aabb_box && b_center_inside && point_strictly_inside_bounds(pb.p, ba)) return true;
     const auto ta = ga.getType();
     const auto tb = gb.getType();
+    if (ta == PxGeometryType::eSPHERE && tb == PxGeometryType::eSPHERE) {
+        const float r = ga.sphere().radius + gb.sphere().radius;
+        return (pa.p - pb.p).magnitudeSquared() <= r * r;
+    }
+    if (ta == PxGeometryType::eSPHERE && tb == PxGeometryType::eBOX) {
+        const float r = ga.sphere().radius;
+        return sphere_box_overlap(pa.p, r * r, pb, gb.box().halfExtents, b_aabb_box);
+    }
+    if (tb == PxGeometryType::eSPHERE && ta == PxGeometryType::eBOX) {
+        const float r = gb.sphere().radius;
+        return sphere_box_overlap(pb.p, r * r, pa, ga.box().halfExtents, a_aabb_box);
+    }
     if (tb == PxGeometryType::eBOX && a_center_inside) {
         const PxVec3 lp = pb.transformInv(pa.p);
         const PxVec3 h = gb.box().halfExtents;
@@ -628,10 +696,6 @@ static bool fast_shape_overlap(const PxGeometryHolder& ga, const PxTransform& pa
         const PxVec3 lp = pa.transformInv(pb.p);
         const PxVec3 h = ga.box().halfExtents;
         if (std::abs(lp.x) < h.x && std::abs(lp.y) < h.y && std::abs(lp.z) < h.z) return true;
-    }
-    if (ta == PxGeometryType::eSPHERE && tb == PxGeometryType::eSPHERE) {
-        const float r = ga.sphere().radius + gb.sphere().radius;
-        return (pa.p - pb.p).magnitudeSquared() <= r * r;
     }
     if (tb == PxGeometryType::eSPHERE && a_center_inside) {
         const float r = gb.sphere().radius;
@@ -692,10 +756,14 @@ struct Scene::Impl {
     uint32_t static_trigger_counts[32]{};
     uint32_t dynamic_solid_counts[32]{};
     uint32_t dynamic_trigger_counts[32]{};
+    uint32_t static_listen_counts[32]{};
+    uint32_t dynamic_listen_counts[32]{};
     uint32_t static_solid_mask = 0;
     uint32_t static_trigger_mask = 0;
     uint32_t dynamic_solid_mask = 0;
     uint32_t dynamic_trigger_mask = 0;
+    uint32_t static_listen_mask = 0;
+    uint32_t dynamic_listen_mask = 0;
     // Actors currently owning at least one active trigger query shape (maintained by track_actor_query_layers).
     struct CachedDynShape {
         const PxShape* shape = nullptr;
@@ -706,6 +774,7 @@ struct Scene::Impl {
         uint32_t collider = 0;
         bool is_aabb_box = false;
         bool center_inside = false;
+        bool trigger_listen = true;
     };
     struct CachedShapeMeta {
         const PxShape* shape = nullptr;
@@ -719,7 +788,9 @@ struct Scene::Impl {
         bool is_tri = false;
         bool center_inside = false;
         bool local_pose_ident = false;
+        bool local_rot_ident = false;
         bool local_center_zero = false;
+        bool trigger_listen = true;
     };
     struct DynamicActorCache {
         const PxRigidDynamic* actor = nullptr;
@@ -730,6 +801,8 @@ struct Scene::Impl {
         uint32_t solid_mask_union = 0;
         uint32_t all_layer_union = 0;
         uint32_t all_mask_union = 0;
+        bool solid_any_trigger_listen = false;
+        bool all_any_trigger_listen = false;
         PxVec3 solid_sphere_center{0.f, 0.f, 0.f};
         float solid_sphere_radius = -1.f;
         bool solid_center_zero = false;
@@ -740,6 +813,7 @@ struct Scene::Impl {
         uint32_t step_pose_id = 0;
         PxTransform step_pose{PxIdentity};
         PxTransform last_st_pose{PxIdentity};
+        PxVec3 last_st_acenter{0.f, 0.f, 0.f};
         uint64_t last_st_shape_epoch = 0;
         uint64_t last_st_trig_change_epoch = 0;
         uint64_t last_st_trig_bulk_epoch = 0;
@@ -767,6 +841,7 @@ struct Scene::Impl {
         PxBounds3 bounds = PxBounds3::empty();
         uint32_t layer_union = 0;
         uint32_t mask_union = 0;
+        bool any_trigger_listen = false;
         std::vector<CachedDynShape> trigger_shapes;
         std::vector<DynTriggerPair> dyn_pairs;
     };
@@ -778,10 +853,20 @@ struct Scene::Impl {
         PxBounds3 bounds;
         PxFilterData sim_filter;
         uint32_t collider = 0;
+        PxVec3 box_half{0.f, 0.f, 0.f};
+        PxVec3 rot_c0{1.f, 0.f, 0.f};
+        PxVec3 rot_c1{0.f, 1.f, 0.f};
+        PxVec3 rot_c2{0.f, 0.f, 1.f};
+        PxVec3 cap_p0{0.f, 0.f, 0.f};
+        PxVec3 cap_p1{0.f, 0.f, 0.f};
+        float sphere_r = 0.f;
+        float sphere_r2 = 0.f;
+        bool is_box = false;
         bool is_aabb_box = false;
         bool is_sphere = false;
+        bool is_capsule = false;
         bool center_inside = false;
-        float sphere_r2 = 0.f;
+        bool trigger_listen = true;
     };
     struct StaticTriggerCache {
         const PxRigidStatic* actor = nullptr;
@@ -789,6 +874,7 @@ struct Scene::Impl {
         PxBounds3 bounds = PxBounds3::empty();
         uint32_t layer_union = 0;
         uint32_t mask_union = 0;
+        bool any_trigger_listen = false;
         std::vector<StaticTriggerShape> shapes;
         bool dirty = true;
     };
@@ -800,6 +886,7 @@ struct Scene::Impl {
         uint32_t mask_union = 0;
         uint32_t first_shape = 0;
         uint32_t shape_count = 0;
+        bool any_trigger_listen = false;
     };
     struct DirtyStaticEntry {
         BodyId id = no_body;
@@ -808,6 +895,7 @@ struct Scene::Impl {
         uint32_t mask_union = 0;
         uint32_t first_shape = 0;
         uint32_t shape_count = 0;
+        bool any_trigger_listen = false;
     };
     struct DynTrigEval {
         PxTransform pose{PxIdentity};
@@ -815,20 +903,34 @@ struct Scene::Impl {
         bool need_inc_static = false;
         bool need_full_dyn = false;
     };
+    struct StatDynTrigHot {
+        const PxRigidDynamic* actor = nullptr;
+        PxBounds3 bounds;
+        uint32_t layer_union = 0;
+        uint32_t mask_union = 0;
+        bool any_trigger_listen = false;
+    };
     mutable std::vector<StaticTriggerCache> static_trigger_actors;
+    mutable std::vector<uint32_t> static_trigger_listen_indices;
     BodyIndexMap static_trigger_index;
     mutable std::vector<BodyId> removed_static_trigger_bodies;
     mutable std::vector<uint32_t> trig_dirty_st_indices;
     mutable BodyIdSet trig_dirty_or_removed_st_trig_set;
     mutable uint32_t static_trigger_layer_union = 0;
     mutable uint32_t static_trigger_mask_union = 0;
+    mutable uint32_t static_trigger_listen_layer_union = 0;
+    mutable uint32_t static_trigger_listen_mask_union = 0;
+    mutable bool static_trigger_any_listen = false;
     mutable PxBounds3 static_trigger_union_bounds = PxBounds3::empty();
+    mutable PxBounds3 static_trigger_listen_union_bounds = PxBounds3::empty();
     mutable size_t static_trigger_total_shapes = 0;
+    mutable std::vector<StatDynTrigHot> trig_stat_dyn_hot;
     mutable std::vector<DynamicTriggerCache> dynamic_trigger_actors;
     mutable std::vector<DynamicActorCache> dynamic_actors;
     BodyIndexMap dyn_index_map;
-    mutable uint32_t uninit_st_dyn_count = 0;
-    mutable uint32_t uninit_dyn_count = 0;
+    mutable bool st_need_full_dyn_scan = true;
+    mutable bool dt_need_full_dyn_scan = true;
+    mutable bool dt_skipped_track = false;
     mutable uint32_t st_trig_nonempty_count = 0;
     mutable uint64_t last_st_bulk_seen = 0;
     mutable std::vector<uint32_t> moved_dynamic_stamp;
@@ -958,7 +1060,10 @@ struct Scene::Impl {
                 static_trigger_index.set(id, uint32_t(static_trigger_actors.size()));
                 static_trigger_actors.push_back(std::move(e));
                 ++static_trigger_change_epoch;
-                if (was_empty) ++static_trigger_bulk_epoch;
+                if (was_empty) {
+                    ++static_trigger_bulk_epoch;
+                    st_need_full_dyn_scan = true;
+                }
             }
         } else if (found) {
             const uint32_t last_idx = uint32_t(static_trigger_actors.size() - 1);
@@ -984,14 +1089,10 @@ struct Scene::Impl {
                 e.id = id;
                 dyn_index_map.set(id, uint32_t(dynamic_actors.size()));
                 dynamic_actors.push_back(std::move(e));
-                ++uninit_st_dyn_count;
-                ++uninit_dyn_count;
                 mark_dynamic_moved(id);
             }
         } else if (found) {
             const auto& victim = dynamic_actors[idx];
-            if (!victim.st_cache_valid && uninit_st_dyn_count > 0) --uninit_st_dyn_count;
-            if (!victim.dyn_pose_valid && uninit_dyn_count > 0) --uninit_dyn_count;
             if (!victim.st_trig_pairs.empty() && st_trig_nonempty_count > 0) --st_trig_nonempty_count;
             const uint32_t last_idx = uint32_t(dynamic_actors.size() - 1);
             if (idx != last_idx) {
@@ -1042,8 +1143,10 @@ struct Scene::Impl {
         const bool is_static = st != nullptr;
         auto& solid_counts = is_static ? static_solid_counts : dynamic_solid_counts;
         auto& trigger_counts = is_static ? static_trigger_counts : dynamic_trigger_counts;
+        auto& listen_counts = is_static ? static_listen_counts : dynamic_listen_counts;
         uint32_t& solid_mask = is_static ? static_solid_mask : dynamic_solid_mask;
         uint32_t& trigger_mask = is_static ? static_trigger_mask : dynamic_trigger_mask;
+        uint32_t& listen_mask = is_static ? static_listen_mask : dynamic_listen_mask;
         bool has_trigger_shape = false;
         PxShape* stack_buf[16];
         for (PxU32 offset = 0; offset < total; offset += 16) {
@@ -1057,6 +1160,10 @@ struct Scene::Impl {
                     adjust_layer_mask(trigger_counts, trigger_mask, qfd.word1, delta);
                     has_trigger_shape = true;
                 }
+                const uint32_t layer_bits = qfd.word0 | qfd.word1;
+                if (layer_bits && (shape->getSimulationFilterData().word2 & kFilterTriggerListen)) {
+                    adjust_layer_mask(listen_counts, listen_mask, layer_bits, delta);
+                }
             }
         }
         if (has_trigger_shape) {
@@ -1066,12 +1173,8 @@ struct Scene::Impl {
                 const bool was_empty = dynamic_trigger_actors.empty();
                 track_cached_actor(dynamic_trigger_actors, dy, delta);
                 if (was_empty && !dynamic_trigger_actors.empty()) {
-                    for (auto& da : dynamic_actors) {
-                        if (da.dyn_pose_valid) {
-                            da.dyn_pose_valid = false;
-                            ++uninit_dyn_count;
-                        }
-                    }
+                    dt_need_full_dyn_scan = true;
+                    for (auto& da : dynamic_actors) da.dyn_pose_valid = false;
                 }
             }
         }
@@ -1115,7 +1218,7 @@ struct Scene::Impl {
 
     bool attach(PxRigidActor& actor, const PxGeometry& geometry, const PxTransform& local, unsigned layer,
                 uint32_t mask, uint32_t collider, bool trigger, unsigned ccd, const Surface& surface,
-                uint8_t contact_listen = kContactListenAll) {
+                uint8_t contact_listen = kContactListenAll, bool trigger_listen = true) {
         auto* m = material(surface);
         if (!m) return false;
         Owned<PxShape> shape{sdk->physics->createShape(geometry, *m, true)};
@@ -1129,6 +1232,7 @@ struct Scene::Impl {
         if (trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
         shape->setQueryFilterData(PxFilterData(trigger ? 0 : bit, trigger ? bit : 0, 0, 0));
         uint32_t word2 = (ccd & 0xFFu) | (uint32_t(contact_listen & 3u) << 8);
+        if (trigger_listen) word2 |= kFilterTriggerListen;
         if (collider && ignored.has_any(collider)) word2 |= kFilterHasIgnored;
         shape->setSimulationFilterData(PxFilterData(bit, mask, word2, collider));
         return actor.attachShape(*shape);
@@ -1270,7 +1374,7 @@ bool Scene::has_moving_actors() const {
 
 BodyId Scene::add(const Body& body) {
     const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger,
-                           body.surface, body.contact_listen};
+                           body.surface, body.contact_listen, body.trigger_listen};
     Dynamics d;
     d.kinematic = body.motion == Motion::Kinematic;
     if (body.motion == Motion::Dynamic) d.mass = body.mass;
@@ -1305,7 +1409,8 @@ std::shared_ptr<const ConvexHull> Scene::cook_convex(const std::vector<Vector3>&
 }
 
 BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
-                              uint32_t collider, const Surface& surface, uint8_t contact_listen) {
+                              uint32_t collider, const Surface& surface, uint8_t contact_listen,
+                              bool trigger_listen) {
     auto& w = *impl_;
     const auto transform = px(pose);
     if (!w.next || !transform.isValid() || layer >= 32 || mesh.vertices.size() < 3 ||
@@ -1341,7 +1446,8 @@ BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned laye
     // The attached shape retains its own mesh reference until actor removal.
     Owned<PxRigidActor> actor{physics.createRigidStatic(transform)};
     if (!actor || !w.attach(*actor, PxTriangleMeshGeometry(cooked.get()), PxTransform(PxIdentity),
-                            layer, collision_mask, collider, false, 0, surface, contact_listen)) return no_body;
+                            layer, collision_mask, collider, false, 0, surface, contact_listen, trigger_listen))
+        return no_body;
     return w.insert(std::move(actor));
 }
 
@@ -1366,7 +1472,8 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         Geometry geom;
         if (part.layer >= 32 || !px(part.local).isValid() || !geom.init(part.shape)) return no_body;
         if (!w.attach(*actor, geom.value.any(), px(part.local) * geom.local, part.layer,
-                      part.collision_mask, part.collider, part.trigger, ccd, part.surface, part.contact_listen))
+                      part.collision_mask, part.collider, part.trigger, ccd, part.surface, part.contact_listen,
+                      part.trigger_listen))
             return no_body;
         if (!part.trigger) has_solid = true;
     }
@@ -1554,6 +1661,168 @@ void Scene::set_contact_listen(BodyId id, uint8_t contact_listen) {
     if (changed) impl_->scene->resetFiltering(actor);
 }
 
+void Scene::set_trigger_listen(BodyId id, bool trigger_listen) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return;
+    auto& actor = *it->second;
+    const auto count = actor.getNbShapes();
+    const uint32_t bit = trigger_listen ? kFilterTriggerListen : 0u;
+    bool changed = false;
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!actor.getShapes(&shape, 1, i)) continue;
+        auto filter = shape->getSimulationFilterData();
+        if ((filter.word2 & kFilterTriggerListen) == bit) continue;
+        changed = true;
+        break;
+    }
+    if (!changed) return;
+    impl_->track_actor_query_layers(actor, -1);
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!actor.getShapes(&shape, 1, i)) continue;
+        auto filter = shape->getSimulationFilterData();
+        filter.word2 = (filter.word2 & ~kFilterTriggerListen) | bit;
+        shape->setSimulationFilterData(filter);
+    }
+    impl_->track_actor_query_layers(actor, +1);
+    if (const auto* dy = actor.is<PxRigidDynamic>()) {
+        impl_->invalidate_dynamic_actor(dy);
+    } else if (actor.is<PxRigidStatic>()) {
+        impl_->note_static_dirty(id, false);
+        impl_->mark_static_trigger_dirty(id, false);
+    }
+}
+
+void Scene::set_trigger_listen_shape(BodyId id, uint32_t collider, bool trigger_listen) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return;
+    auto& actor = *it->second;
+    const auto count = actor.getNbShapes();
+    const uint32_t bit = trigger_listen ? kFilterTriggerListen : 0u;
+    bool changed = false;
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!actor.getShapes(&shape, 1, i) || collider_id(*shape) != collider) continue;
+        auto filter = shape->getSimulationFilterData();
+        if ((filter.word2 & kFilterTriggerListen) == bit) continue;
+        changed = true;
+        break;
+    }
+    if (!changed) return;
+    impl_->track_actor_query_layers(actor, -1);
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!actor.getShapes(&shape, 1, i) || collider_id(*shape) != collider) continue;
+        auto filter = shape->getSimulationFilterData();
+        filter.word2 = (filter.word2 & ~kFilterTriggerListen) | bit;
+        shape->setSimulationFilterData(filter);
+    }
+    impl_->track_actor_query_layers(actor, +1);
+    if (const auto* dy = actor.is<PxRigidDynamic>()) {
+        impl_->invalidate_dynamic_actor(dy);
+    } else if (actor.is<PxRigidStatic>()) {
+        impl_->note_static_dirty(id, false);
+        impl_->mark_static_trigger_dirty(id, false);
+    }
+}
+
+void Scene::set_controller_trigger_listen(ControllerId id, bool trigger_listen) {
+    auto it = impl_->controllers.find(id);
+    if (it == impl_->controllers.end()) return;
+    auto& shape = proxy(*it->second);
+    auto filter = shape.getSimulationFilterData();
+    const uint32_t bit = trigger_listen ? kFilterTriggerListen : 0u;
+    if ((filter.word2 & kFilterTriggerListen) == bit) return;
+    filter.word2 = (filter.word2 & ~kFilterTriggerListen) | bit;
+    shape.setSimulationFilterData(filter);
+}
+
+std::vector<TriggerPair> Scene::trigger_pairs_for_actor(BodyId id) const {
+    std::vector<TriggerPair> pairs;
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return pairs;
+    const auto& actor = *it->second;
+    const bool is_static = actor.is<PxRigidStatic>() != nullptr;
+    const PxU32 n = actor.getNbShapes();
+    if (!n) return pairs;
+    std::vector<PxShape*> shapes(n);
+    actor.getShapes(shapes.data(), n);
+    const PxTransform ap = actor.getGlobalPose();
+    for (PxShape* shape : shapes) {
+        if (!shape || !shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
+        const auto qfd = shape->getQueryFilterData();
+        const bool is_trig = qfd.word1 != 0;
+        if (!is_trig && !qfd.word0) continue;
+        const auto sim = shape->getSimulationFilterData();
+        if (!sim.word0 || !sim.word1) continue;
+        const auto gh = shape->getGeometry();
+        if (is_trig && gh.getType() == PxGeometryType::eTRIANGLEMESH) continue;
+        const PxTransform wp = ap * shape->getLocalPose();
+        const QueryMask qmask = is_trig ? QueryMask{sim.word1, sim.word1} : QueryMask{0u, sim.word1};
+        PxQueryFilterData data = query_filter(qmask);
+        if (is_static) data.flags &= ~PxQueryFlag::eSTATIC;
+        if (impl_->prepare_query(qmask, data)) {
+            if (is_static) data.flags &= ~PxQueryFlag::eSTATIC;
+            if (data.flags & (PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC)) {
+                data.flags |= PxQueryFlag::eNO_BLOCK;
+                TriggerHits hits(*shape, impl_->ignored, pairs);
+                impl_->scene->overlap(gh.any(), wp, hits, data);
+            }
+        }
+        if (is_trig && !impl_->controllers.empty()) {
+            const uint32_t ta = collider_id(*shape);
+            const PxBounds3 tb = fast_world_bounds(gh, wp);
+            const bool t_aabb = gh.getType() == PxGeometryType::eBOX && is_identity_quat(wp.q);
+            const bool t_center = is_center_inside_geom(gh.getType());
+            for (const auto& [cid, controller] : impl_->controllers) {
+                auto& c = static_cast<const PxCapsuleController&>(*controller);
+                const PxShape& cshape = proxy(c);
+                const uint32_t cb = collider_id(cshape);
+                if (!shapes_collide(sim, ta, cshape.getSimulationFilterData(), cb, impl_->ignored)) continue;
+                const float cr = c.getRadius();
+                const float chh = c.getHeight() * 0.5f;
+                const PxVec3 cp = px(centre(c));
+                const PxBounds3 cbounds(PxVec3(cp.x - cr, cp.y - chh - cr, cp.z - cr),
+                                        PxVec3(cp.x + cr, cp.y + chh + cr, cp.z + cr));
+                if (!tb.intersects(cbounds)) continue;
+                PxGeometryHolder cgeom;
+                cgeom.storeAny(PxCapsuleGeometry(cr, chh));
+                const PxTransform cpose(cp, PxQuat(PxHalfPi, PxVec3(0, 0, 1)));
+                if (fast_shape_overlap(gh, wp, tb, t_aabb, t_center, cgeom, cpose, cbounds, false, true)) {
+                    pairs.emplace_back(std::min(ta, cb), std::max(ta, cb));
+                }
+            }
+        }
+    }
+    if (pairs.size() > 1) {
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    }
+    return pairs;
+}
+
+std::vector<TriggerPair> Scene::trigger_pairs_for_controller(ControllerId id) const {
+    std::vector<TriggerPair> pairs;
+    auto it = impl_->controllers.find(id);
+    if (it == impl_->controllers.end()) return pairs;
+    auto& c = static_cast<const PxCapsuleController&>(*it->second);
+    const PxShape& source = proxy(c);
+    const auto mask = source.getSimulationFilterData().word1;
+    if (!mask) return pairs;
+    PxQueryFilterData data = query_filter({0, mask});
+    if (!impl_->prepare_query({0, mask}, data)) return pairs;
+    data.flags |= PxQueryFlag::eNO_BLOCK;
+    TriggerHits hits(source, impl_->ignored, pairs);
+    impl_->scene->overlap(PxCapsuleGeometry(c.getRadius(), c.getHeight() * 0.5f),
+                          PxTransform(px(centre(c)), PxQuat(PxHalfPi, PxVec3(0, 0, 1))), hits, data);
+    if (pairs.size() > 1) {
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    }
+    return pairs;
+}
+
 bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled) {
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end()) return false;
@@ -1574,6 +1843,7 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
         auto filter = shape->getSimulationFilterData();
         filter.word0 = enabled ? bit : 0;
         filter.word1 = part.collision_mask;
+        filter.word2 = (filter.word2 & ~kFilterTriggerListen) | (part.trigger_listen ? kFilterTriggerListen : 0u);
         shape->setSimulationFilterData(filter);
         shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0));
     }
@@ -1953,6 +2223,8 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         da.solid_mask_union = 0;
         da.all_layer_union = 0;
         da.all_mask_union = 0;
+        da.solid_any_trigger_listen = false;
+        da.all_any_trigger_listen = false;
         PxBounds3 solid_local_bounds = PxBounds3::empty();
         PxBounds3 all_local_bounds = PxBounds3::empty();
         PxU32 n = 0;
@@ -1973,20 +2245,24 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                 const bool is_solid = qfd.word0 != 0;
                 const bool is_tri = gh.getType() == PxGeometryType::eTRIANGLEMESH;
                 const bool center_in = is_center_inside_geom(gh.getType());
-                const bool lp_ident = lp.p.x == 0.f && lp.p.y == 0.f && lp.p.z == 0.f &&
-                                      lp.q.x == 0.f && lp.q.y == 0.f && lp.q.z == 0.f &&
+                const bool lq_ident = lp.q.x == 0.f && lp.q.y == 0.f && lp.q.z == 0.f &&
                                       (lp.q.w == 1.f || lp.q.w == -1.f);
+                const bool lp_ident = lq_ident && lp.p.x == 0.f && lp.p.y == 0.f && lp.p.z == 0.f;
                 const bool lc_zero = lc.x == 0.f && lc.y == 0.f && lc.z == 0.f;
+                const bool trig_listen = (sim.word2 & kFilterTriggerListen) != 0;
                 if (is_solid && !is_tri) {
                     da.solid_layer_union |= sim.word0;
                     da.solid_mask_union |= sim.word1;
+                    da.solid_any_trigger_listen |= trig_listen;
                     solid_local_bounds.include(lb);
                 }
                 da.all_layer_union |= sim.word0;
                 da.all_mask_union |= sim.word1;
+                da.all_any_trigger_listen |= trig_listen;
                 all_local_bounds.include(lb);
                 da.shape_meta.push_back(
-                    {shape, gh, lp, lc, lr, sim, collider_id(*shape), is_solid, is_tri, center_in, lp_ident, lc_zero});
+                    {shape, gh, lp, lc, lr, sim, collider_id(*shape), is_solid, is_tri, center_in, lp_ident, lq_ident,
+                     lc_zero, trig_listen});
             }
         }
         if (!solid_local_bounds.isEmpty()) {
@@ -2028,6 +2304,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
 
         uint32_t dirty_st_layers = 0;
         uint32_t dirty_st_masks = 0;
+        bool dirty_st_any_listen = false;
         PxBounds3 dirty_st_union_bounds = PxBounds3::empty();
         bool any_st_struct_change = !impl_->removed_static_trigger_bodies.empty();
 
@@ -2043,6 +2320,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
             stc.bounds = PxBounds3::empty();
             stc.layer_union = 0;
             stc.mask_union = 0;
+            stc.any_trigger_listen = false;
             PxU32 n = 0;
             if (PxShape** shapes_ptr = get_shapes(*stc.actor, n)) {
                 const PxTransform ap = stc.actor->getGlobalPose();
@@ -2057,15 +2335,37 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     if (gh.getType() == PxGeometryType::eTRIANGLEMESH) continue;
                     const PxTransform wp = ap * shape->getLocalPose();
                     const PxBounds3 sb = fast_world_bounds(gh, wp);
-                    const bool aabb_box = gh.getType() == PxGeometryType::eBOX && is_identity_quat(wp.q);
+                    const bool is_box = gh.getType() == PxGeometryType::eBOX;
+                    const bool aabb_box = is_box && is_identity_quat(wp.q);
                     const bool is_sph = gh.getType() == PxGeometryType::eSPHERE;
-                    const float sph_r2 = is_sph ? (gh.sphere().radius * gh.sphere().radius) : 0.f;
+                    const bool is_cap = gh.getType() == PxGeometryType::eCAPSULE;
+                    const float sph_r = is_sph ? gh.sphere().radius : (is_cap ? gh.capsule().radius : 0.f);
+                    const float sph_r2 = sph_r * sph_r;
                     const bool center_in = is_center_inside_geom(gh.getType());
+                    const bool trig_listen = (sim.word2 & kFilterTriggerListen) != 0;
+                    PxVec3 box_half(0.f, 0.f, 0.f);
+                    PxVec3 rc0(1.f, 0.f, 0.f), rc1(0.f, 1.f, 0.f), rc2(0.f, 0.f, 1.f);
+                    PxVec3 cap_p0(0.f, 0.f, 0.f), cap_p1(0.f, 0.f, 0.f);
+                    if (is_box) {
+                        box_half = gh.box().halfExtents;
+                        if (!aabb_box) {
+                            const PxMat33 rot(wp.q);
+                            rc0 = rot.column0;
+                            rc1 = rot.column1;
+                            rc2 = rot.column2;
+                        }
+                    } else if (is_cap) {
+                        const PxVec3 axis = wp.q.getBasisVector0() * gh.capsule().halfHeight;
+                        cap_p0 = wp.p - axis;
+                        cap_p1 = wp.p + axis;
+                    }
                     stc.bounds.include(sb);
                     stc.layer_union |= sim.word0;
                     stc.mask_union |= sim.word1;
+                    stc.any_trigger_listen |= trig_listen;
                     stc.shapes.push_back(
-                        {stc.actor, shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, is_sph, center_in, sph_r2});
+                        {stc.actor, shape, gh, wp, sb, sim, collider_id(*shape), box_half, rc0, rc1, rc2,
+                         cap_p0, cap_p1, sph_r, sph_r2, is_box, aabb_box, is_sph, is_cap, center_in, trig_listen});
                 }
             }
             dirty_or_removed_st_set.insert(stc.id);
@@ -2073,6 +2373,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                 dirty_st_indices.push_back(si);
                 dirty_st_layers |= stc.layer_union;
                 dirty_st_masks |= stc.mask_union;
+                dirty_st_any_listen |= stc.any_trigger_listen;
                 dirty_st_union_bounds.include(stc.bounds);
             }
         }
@@ -2080,34 +2381,109 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         if (any_st_struct_change) {
             impl_->static_trigger_layer_union = 0;
             impl_->static_trigger_mask_union = 0;
+            impl_->static_trigger_listen_layer_union = 0;
+            impl_->static_trigger_listen_mask_union = 0;
+            impl_->static_trigger_any_listen = false;
             impl_->static_trigger_union_bounds = PxBounds3::empty();
+            impl_->static_trigger_listen_union_bounds = PxBounds3::empty();
+            impl_->static_trigger_listen_indices.clear();
             impl_->static_trigger_total_shapes = 0;
-            for (const auto& stc : impl_->static_trigger_actors) {
+            for (uint32_t si = 0; si < uint32_t(impl_->static_trigger_actors.size()); ++si) {
+                const auto& stc = impl_->static_trigger_actors[si];
                 if (stc.shapes.empty()) continue;
                 impl_->static_trigger_layer_union |= stc.layer_union;
                 impl_->static_trigger_mask_union |= stc.mask_union;
+                if (stc.any_trigger_listen) {
+                    impl_->static_trigger_any_listen = true;
+                    impl_->static_trigger_listen_layer_union |= stc.layer_union;
+                    impl_->static_trigger_listen_mask_union |= stc.mask_union;
+                    impl_->static_trigger_listen_union_bounds.include(stc.bounds);
+                    impl_->static_trigger_listen_indices.push_back(si);
+                }
                 impl_->static_trigger_union_bounds.include(stc.bounds);
                 impl_->static_trigger_total_shapes += stc.shapes.size();
             }
         }
 
-        if (impl_->static_trigger_total_shapes > 0) {
+        if (impl_->static_trigger_total_shapes > 0 && !impl_->dynamic_actors.empty()) {
             const uint32_t st_layers = impl_->static_trigger_layer_union;
             const uint32_t st_masks = impl_->static_trigger_mask_union;
+            const uint32_t st_listen_layers = impl_->static_trigger_listen_layer_union;
+            const uint32_t st_listen_masks = impl_->static_trigger_listen_mask_union;
             const PxBounds3& st_union_bounds = impl_->static_trigger_union_bounds;
+            const PxBounds3& st_listen_union_bounds = impl_->static_trigger_listen_union_bounds;
 
             auto shape_hits_static_trigger = [&](const Impl::CachedShapeMeta& sm, const PxTransform& dpose,
                                                  const PxVec3& scenter, bool& have_dbounds, PxBounds3& dbounds,
                                                  bool& d_aabb_box, const Impl::StaticTriggerShape& ts) -> bool {
-                // Fast-accept strictly interior center points before computing oriented AABB bounds.
-                if (sm.center_inside) {
+                if (ts.is_box) {
                     if (ts.is_aabb_box) {
-                        if (point_strictly_inside_bounds(dpose.p, ts.bounds)) return true;
-                    } else if (ts.is_sphere) {
-                        if ((dpose.p - ts.world_pose.p).magnitudeSquared() < ts.sphere_r2) return true;
+                        if (sm.center_inside && point_strictly_inside_bounds(dpose.p, ts.bounds)) return true;
+                        if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, ts.bounds)) return false;
+                        const auto sm_type = sm.geom.getType();
+                        if (sm_type == PxGeometryType::eSPHERE) {
+                            const float r = sm.geom.sphere().radius;
+                            return sphere_box_overlap(dpose.p, r * r, ts.world_pose, ts.box_half, true);
+                        }
+                        if (sm_type == PxGeometryType::eBOX && !is_identity_quat(dpose.q)) {
+                            const PxVec3 rel = dpose.p - ts.world_pose.p;
+                            if (obb_face_axes_separated(rel, rel.x, rel.y, rel.z, ts.box_half,
+                                                        ts.rot_c0, ts.rot_c1, ts.rot_c2, true,
+                                                        dpose.q, sm.geom.box().halfExtents)) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, ts.bounds)) return false;
+                        // Local-space sphere-vs-OBB reject and interior-point accept using precomputed OBB axes.
+                        const PxVec3 rel = scenter - ts.world_pose.p;
+                        const float lx = rel.dot(ts.rot_c0);
+                        const float ly = rel.dot(ts.rot_c1);
+                        const float lz = rel.dot(ts.rot_c2);
+                        const float alx = std::abs(lx), aly = std::abs(ly), alz = std::abs(lz);
+                        const float r = sm.local_sphere_radius;
+                        if (alx > ts.box_half.x + r || aly > ts.box_half.y + r || alz > ts.box_half.z + r)
+                            return false;
+                        const auto sm_type = sm.geom.getType();
+                        if (sm_type == PxGeometryType::eSPHERE) {
+                            const float dx = std::max(0.f, alx - ts.box_half.x);
+                            const float dy = std::max(0.f, aly - ts.box_half.y);
+                            const float dz = std::max(0.f, alz - ts.box_half.z);
+                            const float sr = sm.geom.sphere().radius;
+                            return dx * dx + dy * dy + dz * dz <= sr * sr;
+                        }
+                        // For Box/Sphere/Capsule (sm.center_inside), scenter == dpose.p even when local center != 0.
+                        if (sm.center_inside &&
+                            alx < ts.box_half.x && aly < ts.box_half.y && alz < ts.box_half.z) {
+                            return true;
+                        }
+                        if (sm_type == PxGeometryType::eBOX) {
+                            if (obb_face_axes_separated(rel, lx, ly, lz, ts.box_half,
+                                                        ts.rot_c0, ts.rot_c1, ts.rot_c2, false,
+                                                        dpose.q, sm.geom.box().halfExtents)) {
+                                return false;
+                            }
+                        }
                     }
+                } else if (ts.is_sphere) {
+                    const float d2 = (scenter - ts.world_pose.p).magnitudeSquared();
+                    const float rsum = ts.sphere_r + sm.local_sphere_radius;
+                    if (d2 > rsum * rsum) return false;
+                    if (sm.geom.getType() == PxGeometryType::eSPHERE) return true;
+                    if (sm.center_inside && d2 < ts.sphere_r2) return true;
+                    if (sm.geom.getType() == PxGeometryType::eBOX) {
+                        return sphere_box_overlap(ts.world_pose.p, ts.sphere_r2, dpose, sm.geom.box().halfExtents,
+                                                  is_identity_quat(dpose.q));
+                    }
+                } else if (ts.is_capsule) {
+                    const float d2 = point_segment_dist_sq(scenter, ts.cap_p0, ts.cap_p1);
+                    const float rsum = ts.sphere_r + sm.local_sphere_radius;
+                    if (d2 > rsum * rsum) return false;
+                    if (sm.geom.getType() == PxGeometryType::eSPHERE) return true;
+                    if (sm.center_inside && d2 < ts.sphere_r2) return true;
+                } else {
+                    if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, ts.bounds)) return false;
                 }
-                if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, ts.bounds)) return false;
                 if (!have_dbounds) {
                     dbounds = fast_world_bounds(sm.geom, dpose);
                     d_aabb_box = sm.geom.getType() == PxGeometryType::eBOX && is_identity_quat(dpose.q);
@@ -2119,31 +2495,37 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
             };
 
             auto test_dyn_against_stc = [&](Impl::DynamicActorCache& entry, const PxTransform& pose,
-                                            const Impl::StaticTriggerCache& stc) {
+                                            const PxVec3& acenter, const Impl::StaticTriggerCache& stc) {
+                if (!entry.solid_any_trigger_listen && !stc.any_trigger_listen) return;
                 if ((entry.solid_layer_union & stc.mask_union) == 0 ||
                     (entry.solid_mask_union & stc.layer_union) == 0)
                     return;
-                const PxVec3 acenter =
-                    entry.solid_center_zero ? pose.p : pose.transform(entry.solid_sphere_center);
                 if (entry.solid_sphere_radius < 0.f ||
                     !Impl::sphere_intersects_bounds(acenter, entry.solid_sphere_radius, stc.bounds))
                     return;
+                const bool single_shape = entry.shape_meta.size() == 1;
                 for (const auto& sm : entry.shape_meta) {
                     if (!sm.is_solid || sm.is_tri) continue;
+                    if (!sm.trigger_listen && !stc.any_trigger_listen) continue;
                     if ((sm.sim_filter.word0 & stc.mask_union) == 0 ||
                         (sm.sim_filter.word1 & stc.layer_union) == 0)
                         continue;
                     const PxVec3 scenter =
-                        sm.local_center_zero ? pose.p : pose.transform(sm.local_sphere_center);
-                    if (entry.shape_meta.size() > 1 &&
+                        single_shape ? acenter : (sm.local_center_zero ? pose.p : pose.transform(sm.local_sphere_center));
+                    if (!single_shape &&
                         !Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, stc.bounds))
                         continue;
-                    const PxTransform dpose = sm.local_pose_ident ? pose : (pose * sm.local_pose);
+                    const PxTransform dpose =
+                        sm.local_pose_ident
+                            ? pose
+                            : (sm.local_rot_ident && sm.center_inside ? PxTransform(scenter, pose.q)
+                                                                      : (pose * sm.local_pose));
                     bool have_dbounds = false;
                     PxBounds3 dbounds;
                     bool d_aabb_box = false;
                     const uint32_t da = sm.collider;
                     for (const auto& ts : stc.shapes) {
+                        if (!sm.trigger_listen && !ts.trigger_listen) continue;
                         if (!shapes_collide(sm.sim_filter, da, ts.sim_filter, ts.collider, impl_->ignored)) continue;
                         if (shape_hits_static_trigger(sm, dpose, scenter, have_dbounds, dbounds, d_aabb_box, ts)) {
                             const uint32_t tb = ts.collider;
@@ -2158,30 +2540,45 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                 entry.st_trig_pairs.clear();
                 const PxVec3 acenter =
                     entry.solid_center_zero ? pose.p : pose.transform(entry.solid_sphere_center);
+                entry.last_st_acenter = acenter;
+                const PxBounds3& eff_actor_bounds =
+                    entry.solid_any_trigger_listen ? st_union_bounds : st_listen_union_bounds;
                 const bool actor_may_hit =
                     entry.solid_sphere_radius >= 0.f &&
-                    Impl::sphere_intersects_bounds(acenter, entry.solid_sphere_radius, st_union_bounds);
+                    Impl::sphere_intersects_bounds(acenter, entry.solid_sphere_radius, eff_actor_bounds);
                 if (actor_may_hit) {
+                    const bool single_shape = entry.shape_meta.size() == 1;
                     for (const auto& sm : entry.shape_meta) {
                         if (!sm.is_solid || sm.is_tri) continue;
-                        if ((sm.sim_filter.word0 & st_masks) == 0 || (sm.sim_filter.word1 & st_layers) == 0) continue;
-                        const PxVec3 scenter =
-                            sm.local_center_zero ? pose.p : pose.transform(sm.local_sphere_center);
-                        if (entry.shape_meta.size() > 1 &&
-                            !Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, st_union_bounds))
+                        const uint32_t eff_masks = sm.trigger_listen ? st_masks : st_listen_masks;
+                        const uint32_t eff_layers = sm.trigger_listen ? st_layers : st_listen_layers;
+                        if ((sm.sim_filter.word0 & eff_masks) == 0 || (sm.sim_filter.word1 & eff_layers) == 0)
                             continue;
-                        const PxTransform dpose = sm.local_pose_ident ? pose : (pose * sm.local_pose);
+                        const PxVec3 scenter =
+                            single_shape ? acenter
+                                         : (sm.local_center_zero ? pose.p : pose.transform(sm.local_sphere_center));
+                        const PxBounds3& sm_bounds = sm.trigger_listen ? st_union_bounds : st_listen_union_bounds;
+                        if (!single_shape &&
+                            !Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, sm_bounds))
+                            continue;
+                        const PxTransform dpose =
+                            sm.local_pose_ident
+                                ? pose
+                                : (sm.local_rot_ident && sm.center_inside ? PxTransform(scenter, pose.q)
+                                                                          : (pose * sm.local_pose));
                         bool have_dbounds = false;
                         PxBounds3 dbounds;
                         bool d_aabb_box = false;
                         const uint32_t da = sm.collider;
-                        for (const auto& stc : impl_->static_trigger_actors) {
-                            if (stc.shapes.empty()) continue;
+                        auto test_stc = [&](const Impl::StaticTriggerCache& stc) {
+                            if (stc.shapes.empty()) return;
+                            if (!sm.trigger_listen && !stc.any_trigger_listen) return;
                             if ((sm.sim_filter.word0 & stc.mask_union) == 0 ||
                                 (sm.sim_filter.word1 & stc.layer_union) == 0)
-                                continue;
-                            if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, stc.bounds)) continue;
+                                return;
+                            if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, stc.bounds)) return;
                             for (const auto& ts : stc.shapes) {
+                                if (!sm.trigger_listen && !ts.trigger_listen) continue;
                                 if (!shapes_collide(sm.sim_filter, da, ts.sim_filter, ts.collider, impl_->ignored))
                                     continue;
                                 if (shape_hits_static_trigger(sm, dpose, scenter, have_dbounds, dbounds, d_aabb_box,
@@ -2190,6 +2587,12 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                                     entry.st_trig_pairs.push_back({stc.id, {std::min(da, tb), std::max(da, tb)}});
                                 }
                             }
+                        };
+                        if (sm.trigger_listen) {
+                            for (const auto& stc : impl_->static_trigger_actors) test_stc(stc);
+                        } else {
+                            for (uint32_t si : impl_->static_trigger_listen_indices)
+                                test_stc(impl_->static_trigger_actors[si]);
                         }
                     }
                 }
@@ -2202,13 +2605,10 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                 entry.last_st_shape_epoch = entry.shape_epoch;
                 entry.last_st_trig_change_epoch = st_change_epoch;
                 entry.last_st_trig_bulk_epoch = st_bulk_epoch;
-                if (!entry.st_cache_valid) {
-                    entry.st_cache_valid = true;
-                    if (impl_->uninit_st_dyn_count > 0) --impl_->uninit_st_dyn_count;
-                }
+                entry.st_cache_valid = true;
             };
 
-            const bool fast_moved_only = !any_st_struct_change && impl_->uninit_st_dyn_count == 0 &&
+            const bool fast_moved_only = !any_st_struct_change && !impl_->st_need_full_dyn_scan &&
                                          impl_->last_st_bulk_seen == st_bulk_epoch;
             if (fast_moved_only) {
                 for (BodyId mid : impl_->moved_dynamic_ids) {
@@ -2216,7 +2616,9 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     if (!impl_->dyn_index_map.find(mid, didx) || didx >= impl_->dynamic_actors.size()) continue;
                     auto& entry = impl_->dynamic_actors[didx];
                     ensure_dyn_meta(entry);
-                    if ((entry.solid_layer_union & st_masks) == 0 || (entry.solid_mask_union & st_layers) == 0) {
+                    const uint32_t eff_masks = entry.solid_any_trigger_listen ? st_masks : st_listen_masks;
+                    const uint32_t eff_layers = entry.solid_any_trigger_listen ? st_layers : st_listen_layers;
+                    if ((entry.solid_layer_union & eff_masks) == 0 || (entry.solid_mask_union & eff_layers) == 0) {
                         if (!entry.st_trig_pairs.empty()) {
                             entry.st_trig_pairs.clear();
                             if (impl_->st_trig_nonempty_count > 0) --impl_->st_trig_nonempty_count;
@@ -2224,10 +2626,11 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         entry.last_st_shape_epoch = entry.shape_epoch;
                         entry.last_st_trig_change_epoch = st_change_epoch;
                         entry.last_st_trig_bulk_epoch = st_bulk_epoch;
+                        entry.st_cache_valid = false;
                         continue;
                     }
                     const PxTransform& pose = get_dyn_pose(entry);
-                    if (entry.last_st_shape_epoch != entry.shape_epoch ||
+                    if (!entry.st_cache_valid || entry.last_st_shape_epoch != entry.shape_epoch ||
                         !Impl::same_px_transform(entry.last_st_pose, pose)) {
                         update_dyn_full_st(entry, pose);
                     }
@@ -2240,7 +2643,9 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
             } else {
                 for (auto& entry : impl_->dynamic_actors) {
                     ensure_dyn_meta(entry);
-                    if ((entry.solid_layer_union & st_masks) == 0 || (entry.solid_mask_union & st_layers) == 0) {
+                    const uint32_t eff_masks = entry.solid_any_trigger_listen ? st_masks : st_listen_masks;
+                    const uint32_t eff_layers = entry.solid_any_trigger_listen ? st_layers : st_listen_layers;
+                    if ((entry.solid_layer_union & eff_masks) == 0 || (entry.solid_mask_union & eff_layers) == 0) {
                         if (!entry.st_trig_pairs.empty()) {
                             entry.st_trig_pairs.clear();
                             if (impl_->st_trig_nonempty_count > 0) --impl_->st_trig_nonempty_count;
@@ -2248,10 +2653,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         entry.last_st_shape_epoch = entry.shape_epoch;
                         entry.last_st_trig_change_epoch = st_change_epoch;
                         entry.last_st_trig_bulk_epoch = st_bulk_epoch;
-                        if (!entry.st_cache_valid) {
-                            entry.st_cache_valid = true;
-                            if (impl_->uninit_st_dyn_count > 0) --impl_->uninit_st_dyn_count;
-                        }
+                        entry.st_cache_valid = false;
                         continue;
                     }
                     const bool need_full = !entry.st_cache_valid ||
@@ -2279,16 +2681,15 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                                 entry.st_trig_pairs.end());
                         }
                         if (!dirty_st_indices.empty() &&
+                            (entry.solid_any_trigger_listen || dirty_st_any_listen) &&
                             (entry.solid_layer_union & dirty_st_masks) != 0 &&
                             (entry.solid_mask_union & dirty_st_layers) != 0 &&
                             entry.solid_sphere_radius >= 0.f) {
-                            const PxVec3 acenter = entry.solid_center_zero
-                                                       ? entry.last_st_pose.p
-                                                       : entry.last_st_pose.transform(entry.solid_sphere_center);
-                            if (Impl::sphere_intersects_bounds(acenter, entry.solid_sphere_radius,
+                            if (Impl::sphere_intersects_bounds(entry.last_st_acenter, entry.solid_sphere_radius,
                                                                dirty_st_union_bounds)) {
                                 for (uint32_t si : dirty_st_indices) {
-                                    test_dyn_against_stc(entry, entry.last_st_pose, impl_->static_trigger_actors[si]);
+                                    test_dyn_against_stc(entry, entry.last_st_pose, entry.last_st_acenter,
+                                                         impl_->static_trigger_actors[si]);
                                 }
                             }
                         }
@@ -2301,6 +2702,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     }
                     for (const auto& p : entry.st_trig_pairs) pairs.push_back(p.pair);
                 }
+                impl_->st_need_full_dyn_scan = false;
                 impl_->last_st_bulk_seen = st_bulk_epoch;
             }
         }
@@ -2315,19 +2717,26 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         bool dynamic_pruner_ready = false;
         const uint32_t any_static = impl_->static_solid_mask | impl_->static_trigger_mask;
         const uint32_t any_dynamic = impl_->dynamic_solid_mask | impl_->dynamic_trigger_mask;
+        const uint32_t st_listen_mask = impl_->static_listen_mask;
+        const uint32_t dyn_listen_mask = impl_->dynamic_listen_mask;
 
         // First evaluate dynamic triggers (skipping getGlobalPose() when stationary)
         // to compute exact layer/mask/AABB unions before scanning moved dynamic/static actors.
         auto& evals = impl_->trig_dyn_eval;
         evals.resize(impl_->dynamic_trigger_actors.size());
-        uint32_t all_dyn_trig_layers = 0;
-        uint32_t all_dyn_trig_masks = 0;
+        auto& stat_hot = impl_->trig_stat_dyn_hot;
+        stat_hot.clear();
         uint32_t stat_dyn_trig_layers = 0;
         uint32_t stat_dyn_trig_masks = 0;
+        uint32_t stat_dyn_trig_listen_layers = 0;
+        uint32_t stat_dyn_trig_listen_masks = 0;
         PxBounds3 stat_dyn_trig_union_bounds = PxBounds3::empty();
+        PxBounds3 stat_dyn_trig_listen_union_bounds = PxBounds3::empty();
         bool any_stationary_dyn_trig = false;
+        bool any_stat_dyn_trig_has_pairs = false;
         uint32_t inc_st_trig_layers = 0;
         uint32_t inc_st_trig_masks = 0;
+        bool inc_st_any_listen = false;
         PxBounds3 inc_st_trig_union_bounds = PxBounds3::empty();
         bool any_inc_static_trig = false;
 
@@ -2354,6 +2763,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                 entry.bounds = PxBounds3::empty();
                 entry.layer_union = 0;
                 entry.mask_union = 0;
+                entry.any_trigger_listen = false;
                 PxU32 n = 0;
                 if (PxShape** shapes_ptr = get_shapes(*dy, n)) {
                     for (PxU32 i = 0; i < n; ++i) {
@@ -2368,25 +2778,34 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         const PxBounds3 sb = fast_world_bounds(gh, wp);
                         const bool aabb_box = gh.getType() == PxGeometryType::eBOX && is_identity_quat(wp.q);
                         const bool center_in = is_center_inside_geom(gh.getType());
+                        const bool trig_listen = (sim.word2 & kFilterTriggerListen) != 0;
                         entry.bounds.include(sb);
                         entry.layer_union |= sim.word0;
                         entry.mask_union |= sim.word1;
+                        entry.any_trigger_listen |= trig_listen;
                         entry.trigger_shapes.push_back(
-                            {shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in});
+                            {shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in, trig_listen});
                     }
                 }
             }
-            all_dyn_trig_layers |= entry.layer_union;
-            all_dyn_trig_masks |= entry.mask_union;
             if (!need_full_dyn && !entry.trigger_shapes.empty()) {
                 stat_dyn_trig_layers |= entry.layer_union;
                 stat_dyn_trig_masks |= entry.mask_union;
+                if (entry.any_trigger_listen) {
+                    stat_dyn_trig_listen_layers |= entry.layer_union;
+                    stat_dyn_trig_listen_masks |= entry.mask_union;
+                    stat_dyn_trig_listen_union_bounds.include(entry.bounds);
+                }
                 stat_dyn_trig_union_bounds.include(entry.bounds);
+                stat_hot.push_back({entry.actor, entry.bounds, entry.layer_union, entry.mask_union,
+                                    entry.any_trigger_listen});
                 any_stationary_dyn_trig = true;
+                if (!entry.dyn_pairs.empty()) any_stat_dyn_trig_has_pairs = true;
             }
             if (need_inc_static && !entry.trigger_shapes.empty()) {
                 inc_st_trig_layers |= entry.layer_union;
                 inc_st_trig_masks |= entry.mask_union;
+                inc_st_any_listen |= entry.any_trigger_listen;
                 inc_st_trig_union_bounds.include(entry.bounds);
                 any_inc_static_trig = true;
             }
@@ -2416,12 +2835,15 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     PxBounds3 s_bounds = PxBounds3::empty();
                     uint32_t s_layers = 0;
                     uint32_t s_masks = 0;
+                    bool s_any_listen = false;
                     for (PxU32 i = 0; i < n; ++i) {
                         PxShape* shape = shapes_ptr[i];
                         if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
                         const auto qfd = shape->getQueryFilterData();
                         if (!(qfd.word0 | qfd.word1)) continue;
                         const auto sim = shape->getSimulationFilterData();
+                        const bool trig_listen = (sim.word2 & kFilterTriggerListen) != 0;
+                        if (!inc_st_any_listen && !trig_listen) continue;
                         if ((sim.word0 & inc_st_trig_masks) == 0 || (sim.word1 & inc_st_trig_layers) == 0) continue;
                         if (!have_spose) {
                             dirty_or_removed_st_set.insert(bid);
@@ -2437,12 +2859,13 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         s_bounds.include(sb);
                         s_layers |= sim.word0;
                         s_masks |= sim.word1;
+                        s_any_listen |= trig_listen;
                         dirty_st_shapes.push_back(
-                            {shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in});
+                            {shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in, trig_listen});
                     }
                     const uint32_t shape_count = uint32_t(dirty_st_shapes.size()) - first_shape;
                     if (shape_count > 0) {
-                        dirty_st.push_back({bid, s_bounds, s_layers, s_masks, first_shape, shape_count});
+                        dirty_st.push_back({bid, s_bounds, s_layers, s_masks, first_shape, shape_count, s_any_listen});
                     }
                 }
             }
@@ -2453,7 +2876,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         }
 
         // Collect only dynamic actors whose pose or shapes changed AND that can interact with at least
-        // one dynamic trigger, using persistent flat scratch buffers (zero per-step allocations).
+        // one stationary dynamic trigger, using persistent flat scratch buffers (zero per-step allocations).
         auto& dirty_dyn = impl_->trig_dirty_dyn;
         auto& dirty_shapes = impl_->trig_dirty_shapes;
         auto& dirty_or_removed_set = impl_->trig_dirty_or_removed_set;
@@ -2463,89 +2886,128 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         for (BodyId rid : impl_->removed_dynamic_bodies) dirty_or_removed_set.insert(rid);
         impl_->removed_dynamic_bodies.clear();
 
-        auto process_dyn_for_trigs = [&](Impl::DynamicActorCache& da) {
-            ensure_dyn_meta(da);
-            const bool matches_any_dyn =
-                (da.all_layer_union & all_dyn_trig_masks) != 0 &&
-                (da.all_mask_union & all_dyn_trig_layers) != 0;
-            if (!matches_any_dyn) {
-                if (da.last_dyn_shape_epoch != da.shape_epoch) {
-                    if (da.dyn_pose_valid) dirty_or_removed_set.insert(da.id);
-                    da.last_dyn_shape_epoch = da.shape_epoch;
+        const bool force_pose_refresh = impl_->dt_skipped_track;
+        if (!any_stationary_dyn_trig) {
+            impl_->dt_skipped_track = true;
+        } else {
+            impl_->dt_skipped_track = false;
+            // Partition stationary dynamic triggers so listening triggers are contiguous at [0..stat_listen_count).
+            size_t stat_listen_count = 0;
+            for (size_t i = 0; i < stat_hot.size(); ++i) {
+                if (stat_hot[i].any_trigger_listen) {
+                    if (i != stat_listen_count) std::swap(stat_hot[i], stat_hot[stat_listen_count]);
+                    ++stat_listen_count;
                 }
-                if (!da.dyn_pose_valid) {
-                    da.dyn_pose_valid = true;
-                    da.last_dyn_pose = PxTransform(PxVec3(std::numeric_limits<float>::quiet_NaN()));
-                    if (impl_->uninit_dyn_count > 0) --impl_->uninit_dyn_count;
+            }
+            const bool use_hot_reject = stat_hot.size() <= 64;
+            auto process_dyn_for_trigs = [&](Impl::DynamicActorCache& da) {
+                ensure_dyn_meta(da);
+                const uint32_t eff_masks = da.all_any_trigger_listen ? stat_dyn_trig_masks : stat_dyn_trig_listen_masks;
+                const uint32_t eff_layers =
+                    da.all_any_trigger_listen ? stat_dyn_trig_layers : stat_dyn_trig_listen_layers;
+                const bool matches_stat =
+                    (da.all_layer_union & eff_masks) != 0 && (da.all_mask_union & eff_layers) != 0;
+                if (!matches_stat) {
+                    if (da.last_dyn_shape_epoch != da.shape_epoch) {
+                        if (any_stat_dyn_trig_has_pairs && da.dyn_pose_valid) dirty_or_removed_set.insert(da.id);
+                        da.last_dyn_shape_epoch = da.shape_epoch;
+                    }
+                    if (!da.dyn_pose_valid) {
+                        da.dyn_pose_valid = true;
+                        da.last_dyn_pose = PxTransform(PxVec3(std::numeric_limits<float>::quiet_NaN()));
+                    }
+                    return;
                 }
-                return;
-            }
-            const PxTransform& pose = get_dyn_pose(da);
-            if (da.dyn_pose_valid && da.last_dyn_shape_epoch == da.shape_epoch &&
-                Impl::same_px_transform(da.last_dyn_pose, pose)) {
-                return;
-            }
-            da.last_dyn_pose = pose;
-            da.last_dyn_shape_epoch = da.shape_epoch;
-            if (!da.dyn_pose_valid) {
+                const PxTransform& pose = get_dyn_pose(da);
+                if (!force_pose_refresh && da.dyn_pose_valid && da.last_dyn_shape_epoch == da.shape_epoch &&
+                    Impl::same_px_transform(da.last_dyn_pose, pose)) {
+                    return;
+                }
+                da.last_dyn_pose = pose;
+                da.last_dyn_shape_epoch = da.shape_epoch;
                 da.dyn_pose_valid = true;
-                if (impl_->uninit_dyn_count > 0) --impl_->uninit_dyn_count;
-            }
-            dirty_or_removed_set.insert(da.id);
+                if (any_stat_dyn_trig_has_pairs) dirty_or_removed_set.insert(da.id);
 
-            if (!any_stationary_dyn_trig) return;
-            if ((da.all_layer_union & stat_dyn_trig_masks) == 0 ||
-                (da.all_mask_union & stat_dyn_trig_layers) == 0) {
-                return;
-            }
-            const PxVec3 acenter = da.all_center_zero ? pose.p : pose.transform(da.all_sphere_center);
-            if (da.all_sphere_radius < 0.f ||
-                !Impl::sphere_intersects_bounds(acenter, da.all_sphere_radius, stat_dyn_trig_union_bounds)) {
-                return;
-            }
-
-            const uint32_t first_shape = uint32_t(dirty_shapes.size());
-            PxBounds3 d_bounds = PxBounds3::empty();
-            uint32_t d_layers = 0;
-            uint32_t d_masks = 0;
-            for (const auto& sm : da.shape_meta) {
-                if ((sm.sim_filter.word0 & stat_dyn_trig_masks) == 0 ||
-                    (sm.sim_filter.word1 & stat_dyn_trig_layers) == 0) {
-                    continue;
+                const PxVec3 acenter = da.all_center_zero ? pose.p : pose.transform(da.all_sphere_center);
+                const PxBounds3& eff_union_bounds =
+                    da.all_any_trigger_listen ? stat_dyn_trig_union_bounds : stat_dyn_trig_listen_union_bounds;
+                if (da.all_sphere_radius < 0.f ||
+                    !Impl::sphere_intersects_bounds(acenter, da.all_sphere_radius, eff_union_bounds)) {
+                    return;
                 }
-                if (da.shape_meta.size() > 1) {
-                    const PxVec3 scenter =
-                        sm.local_center_zero ? pose.p : pose.transform(sm.local_sphere_center);
-                    if (!Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius,
-                                                        stat_dyn_trig_union_bounds)) {
+                // Reject actors that fall in the empty space between stationary dynamic triggers
+                // before computing oriented world AABBs and CachedDynShape entries.
+                if (use_hot_reject) {
+                    const size_t limit = da.all_any_trigger_listen ? stat_hot.size() : stat_listen_count;
+                    bool hits_any = false;
+                    for (size_t si = 0; si < limit; ++si) {
+                        const auto& st = stat_hot[si];
+                        if (st.actor == da.actor) continue;
+                        if ((da.all_layer_union & st.mask_union) == 0 || (da.all_mask_union & st.layer_union) == 0)
+                            continue;
+                        if (Impl::sphere_intersects_bounds(acenter, da.all_sphere_radius, st.bounds)) {
+                            hits_any = true;
+                            break;
+                        }
+                    }
+                    if (!hits_any) return;
+                }
+
+                const uint32_t first_shape = uint32_t(dirty_shapes.size());
+                PxBounds3 d_bounds = PxBounds3::empty();
+                uint32_t d_layers = 0;
+                uint32_t d_masks = 0;
+                bool d_any_listen = false;
+                const bool single_shape = da.shape_meta.size() == 1;
+                for (const auto& sm : da.shape_meta) {
+                    const uint32_t sm_masks = sm.trigger_listen ? stat_dyn_trig_masks : stat_dyn_trig_listen_masks;
+                    const uint32_t sm_layers = sm.trigger_listen ? stat_dyn_trig_layers : stat_dyn_trig_listen_layers;
+                    if ((sm.sim_filter.word0 & sm_masks) == 0 || (sm.sim_filter.word1 & sm_layers) == 0) {
                         continue;
                     }
+                    const PxVec3 scenter =
+                        single_shape ? acenter
+                                     : (sm.local_center_zero ? pose.p : pose.transform(sm.local_sphere_center));
+                    const PxBounds3& sm_union_bounds =
+                        sm.trigger_listen ? stat_dyn_trig_union_bounds : stat_dyn_trig_listen_union_bounds;
+                    if (!single_shape &&
+                        !Impl::sphere_intersects_bounds(scenter, sm.local_sphere_radius, sm_union_bounds)) {
+                        continue;
+                    }
+                    const PxTransform wp =
+                        sm.local_pose_ident
+                            ? pose
+                            : (sm.local_rot_ident && sm.center_inside ? PxTransform(scenter, pose.q)
+                                                                      : (pose * sm.local_pose));
+                    const PxBounds3 sb = fast_world_bounds(sm.geom, wp);
+                    if (!sb.intersects(sm_union_bounds)) continue;
+                    const bool aabb_box = sm.geom.getType() == PxGeometryType::eBOX && is_identity_quat(wp.q);
+                    d_bounds.include(sb);
+                    d_layers |= sm.sim_filter.word0;
+                    d_masks |= sm.sim_filter.word1;
+                    d_any_listen |= sm.trigger_listen;
+                    dirty_shapes.push_back(
+                        {sm.shape, sm.geom, wp, sb, sm.sim_filter, sm.collider, aabb_box, sm.center_inside,
+                         sm.trigger_listen});
                 }
-                const PxTransform wp = sm.local_pose_ident ? pose : (pose * sm.local_pose);
-                const PxBounds3 sb = fast_world_bounds(sm.geom, wp);
-                if (!sb.intersects(stat_dyn_trig_union_bounds)) continue;
-                const bool aabb_box = sm.geom.getType() == PxGeometryType::eBOX && is_identity_quat(wp.q);
-                d_bounds.include(sb);
-                d_layers |= sm.sim_filter.word0;
-                d_masks |= sm.sim_filter.word1;
-                dirty_shapes.push_back(
-                    {sm.shape, sm.geom, wp, sb, sm.sim_filter, sm.collider, aabb_box, sm.center_inside});
-            }
-            const uint32_t shape_count = uint32_t(dirty_shapes.size()) - first_shape;
-            if (shape_count > 0) {
-                dirty_dyn.push_back({da.actor, da.id, d_bounds, d_layers, d_masks, first_shape, shape_count});
-            }
-        };
+                const uint32_t shape_count = uint32_t(dirty_shapes.size()) - first_shape;
+                if (shape_count > 0) {
+                    dirty_dyn.push_back(
+                        {da.actor, da.id, d_bounds, d_layers, d_masks, first_shape, shape_count, d_any_listen});
+                }
+            };
 
-        if (all_dyn_trig_layers != 0 && all_dyn_trig_masks != 0) {
-            if (impl_->uninit_dyn_count == 0) {
-                for (BodyId mid : impl_->moved_dynamic_ids) {
-                    uint32_t didx = 0;
-                    if (!impl_->dyn_index_map.find(mid, didx) || didx >= impl_->dynamic_actors.size()) continue;
-                    process_dyn_for_trigs(impl_->dynamic_actors[didx]);
+            if (stat_dyn_trig_layers != 0 && stat_dyn_trig_masks != 0) {
+                if (!impl_->dt_need_full_dyn_scan) {
+                    for (BodyId mid : impl_->moved_dynamic_ids) {
+                        uint32_t didx = 0;
+                        if (!impl_->dyn_index_map.find(mid, didx) || didx >= impl_->dynamic_actors.size()) continue;
+                        process_dyn_for_trigs(impl_->dynamic_actors[didx]);
+                    }
+                } else {
+                    for (auto& da : impl_->dynamic_actors) process_dyn_for_trigs(da);
+                    impl_->dt_need_full_dyn_scan = false;
                 }
-            } else {
-                for (auto& da : impl_->dynamic_actors) process_dyn_for_trigs(da);
             }
         }
 
@@ -2556,10 +3018,12 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
 
             if (ev.need_full_static) {
                 entry.static_pairs.clear();
-                if ((any_static & entry.mask_union) != 0) {
+                const uint32_t eff_static_actor = entry.any_trigger_listen ? any_static : st_listen_mask;
+                if ((eff_static_actor & entry.mask_union) != 0) {
                     for (const auto& ts : entry.trigger_shapes) {
                         const uint32_t mask = ts.sim_filter.word1;
-                        if ((any_static & mask) == 0) continue;
+                        const uint32_t eff_static = ts.trigger_listen ? any_static : st_listen_mask;
+                        if ((eff_static & mask) == 0) continue;
                         if (!static_pruner_ready) {
                             impl_->ensure_pruners_built(true, false);
                             static_pruner_ready = true;
@@ -2584,19 +3048,23 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                                        }),
                         entry.static_pairs.end());
                 }
-                if ((any_static & entry.mask_union) != 0 && !entry.trigger_shapes.empty() && !dirty_st.empty()) {
+                const uint32_t eff_static_actor = entry.any_trigger_listen ? any_static : st_listen_mask;
+                if ((eff_static_actor & entry.mask_union) != 0 && !entry.trigger_shapes.empty() && !dirty_st.empty()) {
                     for (const auto& ds : dirty_st) {
+                        if (!entry.any_trigger_listen && !ds.any_trigger_listen) continue;
                         if ((entry.mask_union & ds.layer_union) == 0 || (entry.layer_union & ds.mask_union) == 0)
                             continue;
                         if (!entry.bounds.intersects(ds.bounds)) continue;
                         const Impl::CachedDynShape* sshapes = dirty_st_shapes.data() + ds.first_shape;
                         for (const auto& ts : entry.trigger_shapes) {
+                            if (!ts.trigger_listen && !ds.any_trigger_listen) continue;
                             if ((ts.sim_filter.word1 & ds.layer_union) == 0 ||
                                 (ts.sim_filter.word0 & ds.mask_union) == 0)
                                 continue;
                             if (!ts.bounds.intersects(ds.bounds)) continue;
                             for (uint32_t si = 0; si < ds.shape_count; ++si) {
                                 const auto& ss = sshapes[si];
+                                if (!ts.trigger_listen && !ss.trigger_listen) continue;
                                 if (!shapes_collide(ts.sim_filter, ts.collider, ss.sim_filter, ss.collider,
                                                     impl_->ignored))
                                     continue;
@@ -2617,10 +3085,12 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
 
             if (ev.need_full_dyn) {
                 entry.dyn_pairs.clear();
-                if ((any_dynamic & entry.mask_union) != 0) {
+                const uint32_t eff_dyn_actor = entry.any_trigger_listen ? any_dynamic : dyn_listen_mask;
+                if ((eff_dyn_actor & entry.mask_union) != 0) {
                     for (const auto& ts : entry.trigger_shapes) {
                         const uint32_t mask = ts.sim_filter.word1;
-                        if ((any_dynamic & mask) == 0) continue;
+                        const uint32_t eff_dyn = ts.trigger_listen ? any_dynamic : dyn_listen_mask;
+                        if ((eff_dyn & mask) == 0) continue;
                         if (!dynamic_pruner_ready) {
                             impl_->ensure_pruners_built(false, true);
                             dynamic_pruner_ready = true;
@@ -2634,8 +3104,8 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                 entry.last_dyn_pose = ev.pose;
                 entry.last_dyn_shape_epoch = entry.shape_epoch;
                 entry.dyn_cache_valid = true;
-            } else if (!dirty_or_removed_set.empty()) {
-                if (!entry.dyn_pairs.empty()) {
+            } else if (!dirty_or_removed_set.empty() || !dirty_dyn.empty()) {
+                if (!entry.dyn_pairs.empty() && !dirty_or_removed_set.empty()) {
                     entry.dyn_pairs.erase(
                         std::remove_if(entry.dyn_pairs.begin(), entry.dyn_pairs.end(),
                                        [&](const DynTriggerPair& dp) {
@@ -2643,20 +3113,24 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                                        }),
                         entry.dyn_pairs.end());
                 }
-                if ((any_dynamic & entry.mask_union) != 0 && !entry.trigger_shapes.empty() && !dirty_dyn.empty()) {
+                const uint32_t eff_dyn_actor = entry.any_trigger_listen ? any_dynamic : dyn_listen_mask;
+                if ((eff_dyn_actor & entry.mask_union) != 0 && !entry.trigger_shapes.empty() && !dirty_dyn.empty()) {
                     for (const auto& d : dirty_dyn) {
                         if (d.actor == dy) continue;
+                        if (!entry.any_trigger_listen && !d.any_trigger_listen) continue;
                         if ((entry.mask_union & d.layer_union) == 0 || (entry.layer_union & d.mask_union) == 0)
                             continue;
                         if (!entry.bounds.intersects(d.bounds)) continue;
                         const Impl::CachedDynShape* dshapes = dirty_shapes.data() + d.first_shape;
                         for (const auto& ts : entry.trigger_shapes) {
+                            if (!ts.trigger_listen && !d.any_trigger_listen) continue;
                             if ((ts.sim_filter.word1 & d.layer_union) == 0 ||
                                 (ts.sim_filter.word0 & d.mask_union) == 0)
                                 continue;
                             if (!ts.bounds.intersects(d.bounds)) continue;
                             for (uint32_t si = 0; si < d.shape_count; ++si) {
                                 const auto& ds = dshapes[si];
+                                if (!ts.trigger_listen && !ds.trigger_listen) continue;
                                 if (!shapes_collide(ts.sim_filter, ts.collider, ds.sim_filter, ds.collider,
                                                     impl_->ignored))
                                     continue;
@@ -2688,18 +3162,72 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
     impl_->clear_moved_dynamic();
 
     // CharacterController proxies have eSCENE_QUERY_SHAPE cleared so dynamic queries never see them;
-    // sample each upright controller capsule against triggers directly.
+    // test each upright controller capsule directly against our cached static & dynamic trigger shapes,
+    // avoiding PhysX scene->overlap() and pruner tree rebuilds on every fixed step.
     for (const auto& [id, controller] : impl_->controllers) {
         auto& c = static_cast<const PxCapsuleController&>(*controller);
         const PxShape& source = proxy(c);
-        const auto mask = source.getSimulationFilterData().word1;
-        if (!mask) continue;
-        PxQueryFilterData data = query_filter({0, mask});
-        if (!impl_->prepare_query({0, mask}, data)) continue;
-        data.flags |= PxQueryFlag::eNO_BLOCK;
-        TriggerHits hits(source, impl_->ignored, pairs);
-        impl_->scene->overlap(PxCapsuleGeometry(c.getRadius(), c.getHeight() * 0.5f),
-                              PxTransform(px(centre(c)), PxQuat(PxHalfPi, PxVec3(0, 0, 1))), hits, data);
+        const auto c_filter = source.getSimulationFilterData();
+        const uint32_t c_layer = c_filter.word0;
+        const uint32_t c_mask = c_filter.word1;
+        if (!c_layer || !c_mask) continue;
+        const bool ctrl_listen = (c_filter.word2 & kFilterTriggerListen) != 0;
+        const uint32_t ca = collider_id(source);
+        const float cr = c.getRadius();
+        const float chh = c.getHeight() * 0.5f;
+        const PxVec3 cp = px(centre(c));
+        const PxBounds3 cb(PxVec3(cp.x - cr, cp.y - chh - cr, cp.z - cr),
+                           PxVec3(cp.x + cr, cp.y + chh + cr, cp.z + cr));
+        const PxTransform cpose(cp, PxQuat(PxHalfPi, PxVec3(0, 0, 1)));
+        PxGeometryHolder cgeom;
+        cgeom.storeAny(PxCapsuleGeometry(cr, chh));
+
+        if (impl_->static_trigger_total_shapes > 0) {
+            const uint32_t st_eff_l = ctrl_listen ? impl_->static_trigger_layer_union
+                                                  : impl_->static_trigger_listen_layer_union;
+            const uint32_t st_eff_m = ctrl_listen ? impl_->static_trigger_mask_union
+                                                  : impl_->static_trigger_listen_mask_union;
+            const PxBounds3& st_eff_b = ctrl_listen ? impl_->static_trigger_union_bounds
+                                                    : impl_->static_trigger_listen_union_bounds;
+            if ((c_mask & st_eff_l) != 0 && (c_layer & st_eff_m) != 0 && cb.intersects(st_eff_b)) {
+                auto test_ctrl_stc = [&](const Impl::StaticTriggerCache& stc) {
+                    if (stc.shapes.empty()) return;
+                    if (!ctrl_listen && !stc.any_trigger_listen) return;
+                    if ((c_mask & stc.layer_union) == 0 || (c_layer & stc.mask_union) == 0) return;
+                    if (!cb.intersects(stc.bounds)) return;
+                    for (const auto& ts : stc.shapes) {
+                        if (!ctrl_listen && !ts.trigger_listen) continue;
+                        if (!shapes_collide(c_filter, ca, ts.sim_filter, ts.collider, impl_->ignored)) continue;
+                        if (!cb.intersects(ts.bounds)) continue;
+                        if (fast_shape_overlap(cgeom, cpose, cb, false, true, ts.geom, ts.world_pose, ts.bounds,
+                                               ts.is_aabb_box, ts.center_inside)) {
+                            pairs.emplace_back(std::min(ca, ts.collider), std::max(ca, ts.collider));
+                        }
+                    }
+                };
+                if (ctrl_listen) {
+                    for (const auto& stc : impl_->static_trigger_actors) test_ctrl_stc(stc);
+                } else {
+                    for (uint32_t si : impl_->static_trigger_listen_indices)
+                        test_ctrl_stc(impl_->static_trigger_actors[si]);
+                }
+            }
+        }
+        for (const auto& entry : impl_->dynamic_trigger_actors) {
+            if (entry.trigger_shapes.empty()) continue;
+            if (!ctrl_listen && !entry.any_trigger_listen) continue;
+            if ((c_mask & entry.layer_union) == 0 || (c_layer & entry.mask_union) == 0) continue;
+            if (!cb.intersects(entry.bounds)) continue;
+            for (const auto& ts : entry.trigger_shapes) {
+                if (!ctrl_listen && !ts.trigger_listen) continue;
+                if (!shapes_collide(c_filter, ca, ts.sim_filter, ts.collider, impl_->ignored)) continue;
+                if (!cb.intersects(ts.bounds)) continue;
+                if (fast_shape_overlap(cgeom, cpose, cb, false, true, ts.geom, ts.world_pose, ts.bounds,
+                                       ts.is_aabb_box, ts.center_inside)) {
+                    pairs.emplace_back(std::min(ca, ts.collider), std::max(ca, ts.collider));
+                }
+            }
+        }
     }
     if (pairs.size() > 1) {
         auto& keys = impl_->trig_pair_keys;
@@ -2748,7 +3276,8 @@ ControllerId Scene::add_controller(const CapsuleController& c) {
     // The smaller simulation proxy has no BodyId and trails immediate motion until step().
     shape.setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, false);
     shape.userData = reinterpret_cast<void*>(uintptr_t(c.collider));
-    const uint32_t word2 = (c.collider && w.ignored.has_any(c.collider)) ? kFilterHasIgnored : 0;
+    uint32_t word2 = (c.collider && w.ignored.has_any(c.collider)) ? kFilterHasIgnored : 0;
+    if (c.trigger_listen) word2 |= kFilterTriggerListen;
     shape.setSimulationFilterData(PxFilterData(1u << c.layer, c.collision_mask, word2, 0));
     w.register_collider_shape(c.collider, &shape);
     const auto id = ControllerId(w.next_controller++);

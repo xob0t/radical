@@ -81,7 +81,7 @@ public:
     void flush_dynamic_moves(Scene& scene);
     struct KnownAffine {
         Pose pose{};
-        Vector3 basis_x{1, 0, 0}, basis_y{0, 1, 0}, basis_z{0, 0, 1};
+        Vector3 wx{1, 0, 0}, wy{0, 1, 0}, wz{0, 0, 1};
         uint64_t tver = 0;
     };
     // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
@@ -89,15 +89,23 @@ public:
     // cumulative product known_anc_scale, and known_tver is the max transform_version along the
     // ancestor chain including rb->transform().
     // When known_affine is provided, top-down affine propagation already computed the world pose and
-    // rotation-frame linear basis (wx/wy/wz rotated by inv(pose.rotation)), avoiding bottom-up walks.
+    // world-space linear basis (wx/wy/wz), avoiding bottom-up walks and upfront basis rotations.
     // Returns false if the caller must collect this body's subtree colliders and call sync_one().
     bool sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk = false,
                    const Pose* known_uniform_anc_pose = nullptr, uint64_t known_tver = 0,
                    const Vector3* known_anc_scale = nullptr,
                    const KnownAffine* known_affine = nullptr,
                    bool defer_unqueryable = true);
+    // Updates trigger_listen hint on all synced shapes of rb (or one specific collider shape) in-place.
+    // Returns true if any shape transitioned from false -> true, and sets *already_stepped when the actor
+    // existed before the latest fixed step.
+    bool enable_trigger_listen(Scene& scene, const Rigidbody& rb, uint32_t collider_only = 0,
+                               bool* already_stepped = nullptr);
+    void note_fixed_step() { ++fixed_step_count_; }
     // Bitmask of Unity layers (0..31) currently queryable on this Rigidbody's synced actor.
     uint32_t query_layer_mask(const Rigidbody& rb) const;
+    // True if rb is unsynced or has at least one collider on a strict descendant Transform.
+    bool has_child_colliders(const Rigidbody& rb) const;
     bool is_pose_dirty(const Rigidbody& rb) const;
     bool is_pose_current(const Rigidbody& rb) const;
     // Incremental full sync for one Rigidbody after the caller has populated its pending attachments.
@@ -117,13 +125,29 @@ public:
 
 private:
     struct Entry {
+        // Hot per-step fields packed into the first cache lines (sync_step / sync_pose / write_back).
         BodyId id = no_body;
+        uint32_t query_layer_mask = 0;
         DynamicHandle handle{};
+        uint64_t transform_ver = ~uint64_t(0);
+        bool pose_dirty = false;
+        bool displayed = false;
+        bool detect_collisions = true;
+        bool shear_sensitive = false;
+        bool pending_shear_sensitive = false;
+        bool has_child_colliders = false;
+        bool pending_has_child_colliders = false;
+        bool seen = false;
+        uint8_t contact_listen = kContactListenAll;
         Dynamics dynamics;
         Velocity velocity;
+        std::optional<Pose> previous;
         Pose transform;  // last Transform readback, including parent-space rounding
         Pose fixed;      // simulation pose before presentation
+        Vector3 own_local_scale{1, 1, 1};
+        Vector3 anc_scale_prod{1, 1, 1};
         Vector3 lossy_scale{1, 1, 1};
+        // Cold / structural fields:
         // The actor scale above may predate the current pose (writeback and
         // interpolation). Only share exact samples for the same hierarchy version.
         mutable uint64_t sampled_scale_ver = ~uint64_t(0);
@@ -135,22 +159,11 @@ private:
             }
             return sampled_scale;
         }
-        Vector3 own_local_scale{1, 1, 1};
-        Vector3 anc_scale_prod{1, 1, 1};
         Vector3 basis_x{1, 0, 0}, basis_y{0, 1, 0}, basis_z{0, 0, 1};
-        uint64_t transform_ver = ~uint64_t(0);
-        std::optional<Pose> previous;
-        bool detect_collisions = true;
-        uint8_t contact_listen = kContactListenAll;
-        bool displayed = false;
-        bool pose_dirty = false;
-        bool shear_sensitive = false;
-        bool pending_shear_sensitive = false;
+        uint64_t created_step = 0;
         Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
         std::vector<Pose> relative_poses, pending_relative;
-        uint32_t query_layer_mask = 0;
-        bool seen = false;
         void update_query_layer_mask() {
             uint32_t m = 0;
             if (id && detect_collisions) {
@@ -192,6 +205,7 @@ private:
     Entry& get_or_create_entry(const Rigidbody& rb);
     void bump_entry_epoch();
     uint64_t entry_epoch_ = 0;
+    uint64_t fixed_step_count_ = 0;
     std::unordered_map<uint32_t, Entry> actors_;  // component creation serials, never raw pointers
 };
 
