@@ -237,16 +237,17 @@ public:
     // Releases empty shared blocks back to the backend to recover up to `target_release_bytes` of
     // kernel memory without thrashing active blocks:
     // - Skips unused `upload_reserve` blocks unless `include_upload_reserve` is true.
-    // - Preserves at least `min_retained_free` free bytes across the remaining shared blocks,
-    //   unless a block has stayed continuously empty for at least `idle_frames` frames (when > 0).
+    // - When `idle_frames > 0` (end-of-frame trimming), requires each candidate block to have
+    //   stayed continuously empty for at least `idle_frames` frames so per-frame allocations
+    //   (including fragmented heaps or multi-RT bursts) never thrash kernel blocks.
+    // - When `idle_frames == 0` (immediate demand-driven trimming, e.g. for a dedicated block),
+    //   releases eligible empty shared blocks immediately.
     // - Prefers stepped-down blocks (< block_size_) first to heal kernel tail fragmentation, then
     //   newest full-size blocks.
     // Returns total bytes released back to the backend.
-    size_t trim_empty_shared(size_t target_release_bytes, size_t min_retained_free, uint64_t current_frame,
-                             uint64_t idle_frames, bool include_upload_reserve = false) {
+    size_t trim_empty_shared(size_t target_release_bytes, uint64_t current_frame, uint64_t idle_frames,
+                             bool include_upload_reserve = false) {
         if (target_release_bytes == 0) return 0;
-        // Own blocks are always 100% used, so stats_.reserved - stats_.used equals shared free bytes.
-        size_t shared_free = stats_.reserved - stats_.used;
         const uint64_t stamp = current_frame + 1;
         for (Block* b : blocks_) {
             if (is_empty_shared(*b)) {
@@ -263,16 +264,14 @@ public:
                 if (b->upload_reserve && !include_upload_reserve) continue;
                 const bool is_stepped = b->size < block_size_;
                 if ((pass == 0) != is_stepped) continue;
-                const size_t remaining_free = shared_free >= b->size ? shared_free - b->size : 0;
-                const bool keeps_cushion = remaining_free >= min_retained_free;
-                const bool idle_expired = idle_frames > 0 && b->empty_since_stamp != 0 &&
-                                          stamp >= b->empty_since_stamp &&
-                                          (stamp - b->empty_since_stamp) >= idle_frames;
-                if (!keeps_cushion && !idle_expired) continue;
+                if (idle_frames > 0) {
+                    const bool idle_expired = b->empty_since_stamp != 0 && stamp >= b->empty_since_stamp &&
+                                              (stamp - b->empty_since_stamp) >= idle_frames;
+                    if (!idle_expired) continue;
+                }
                 const size_t sz = b->size;
                 release_block(i);
                 released += sz;
-                shared_free = remaining_free;
             }
         }
         return released;
@@ -486,6 +485,7 @@ struct HeadroomReclaimConfig {
 };
 
 struct HeadroomReclaimState {
+    bool cooldown_active = false;
     uint64_t cooldown_until_frame = 0;
     uint64_t proactive_triggers = 0;
     uint64_t proactive_satisfied = 0;
@@ -493,7 +493,10 @@ struct HeadroomReclaimState {
     uint64_t proactive_skipped_cooldown = 0;
     uint64_t oom_reclaims = 0;
 
-    void reset_cooldown() { cooldown_until_frame = 0; }
+    void reset_cooldown() {
+        cooldown_active = false;
+        cooldown_until_frame = 0;
+    }
 };
 
 // Allocates from `heap`, reclaiming proactively before growing kernel memory when the growth would
@@ -501,11 +504,14 @@ struct HeadroomReclaimState {
 // 1. Fast path: try_alloc_existing() never queries kernel memory or invokes reclaim.
 // 2. If growth would drop kernel free memory below `cfg.target_kernel_free`, tries to recover empty
 //    shared blocks (for dedicated requests) and invokes `reclaim_fn` + `collect_retired` before
-//    requesting a new kernel block.
-// 3. If proactive reclaim exhausts all reclaim tiers without avoiding growth, sets a frame cooldown
-//    so subsequent allocations do not thrash-scan, and falls through cleanly to grow_and_alloc().
-// 4. If grow_and_alloc() fails (true OOM or explicit heap limit), runs on-demand OOM reclaim until
-//    the allocation succeeds or no reclaimable memory remains.
+//    requesting a new kernel block, stopping as soon as the allocation fits in existing blocks OR
+//    kernel headroom is restored.
+// 3. If proactive reclaim exits without avoiding growth or restoring headroom (either because
+//    reclaim tiers were exhausted or `max_attempts` were hit due to fragmentation), sets a frame
+//    cooldown so subsequent growth requests do not thrash-scan, and falls through cleanly to
+//    grow_and_alloc().
+// 4. If grow_and_alloc() fails (true OOM or explicit heap limit), always runs on-demand OOM reclaim
+//    until the allocation succeeds or no reclaimable memory remains.
 template <class QueryKernelFree, class ReclaimFn, class CollectRetiredFn>
 uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& got, bool allow_reclaim,
                             uint64_t current_frame, const HeadroomReclaimConfig& cfg, HeadroomReclaimState& state,
@@ -515,34 +521,28 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
 
     const bool own = heap.needs_own_block(size);
     const size_t grow_bytes = heap.grow_bytes_for(size);
-    bool proactive_returned_zero = false;
 
     if (allow_reclaim && cfg.target_kernel_free > 0 && !heap.exceeds_limit(size)) {
         size_t kernel_free = query_kernel_free();
         if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
             if (own && heap.has_empty_shared()) {
                 const size_t deficit = headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
-                if (heap.trim_empty_shared(deficit, 0, current_frame, 0, true) > 0)
+                if (heap.trim_empty_shared(deficit, current_frame, 0, true) > 0)
                     kernel_free = query_kernel_free();
             }
             if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
-                if (current_frame < state.cooldown_until_frame) {
+                if (state.cooldown_active && current_frame < state.cooldown_until_frame) {
                     state.proactive_skipped_cooldown++;
                 } else {
+                    state.cooldown_active = false;
                     state.proactive_triggers++;
                     const size_t aligned_need = own ? grow_bytes : align_up_size(std::max<size_t>(size, 16), 16);
                     const size_t request_bytes = std::max(aligned_need, cfg.min_reclaim_bytes);
                     const size_t max_attempts = std::max<size_t>(1, cfg.max_attempts);
-                    bool exhausted = false;
-                    size_t total_reclaimed = 0;
+                    bool satisfied = false;
                     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
                         const size_t reclaimed = reclaim_fn(request_bytes);
-                        if (reclaimed == 0) {
-                            exhausted = true;
-                            if (total_reclaimed == 0) proactive_returned_zero = true;
-                            break;
-                        }
-                        total_reclaimed += reclaimed;
+                        if (reclaimed == 0) break;
                         state.proactive_bytes_reclaimed += reclaimed;
                         collect_retired();
                         if (!own) {
@@ -550,25 +550,32 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                                 state.proactive_satisfied++;
                                 return p;
                             }
+                            kernel_free = query_kernel_free();
+                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
+                                state.proactive_satisfied++;
+                                satisfied = true;
+                                break;
+                            }
                         } else {
                             kernel_free = query_kernel_free();
                             const size_t cur_deficit =
                                 headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
                             if (cur_deficit > 0 && heap.has_empty_shared()) {
-                                if (heap.trim_empty_shared(cur_deficit, 0, current_frame, 0, true) > 0)
+                                if (heap.trim_empty_shared(cur_deficit, current_frame, 0, true) > 0)
                                     kernel_free = query_kernel_free();
                             }
                             if (!should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
                                 state.proactive_satisfied++;
+                                satisfied = true;
                                 break;
                             }
                         }
-                        if (reclaimed < request_bytes) {
-                            exhausted = true;
-                            break;
-                        }
+                        if (reclaimed < request_bytes) break;
                     }
-                    if (exhausted) state.cooldown_until_frame = current_frame + cfg.empty_cooldown_frames;
+                    if (!satisfied && cfg.empty_cooldown_frames > 0) {
+                        state.cooldown_active = true;
+                        state.cooldown_until_frame = current_frame + cfg.empty_cooldown_frames;
+                    }
                 }
             }
         }
@@ -577,7 +584,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
     for (;;) {
         if (uint8_t* p = heap.try_alloc_existing(size, align, got)) return p;
         if (uint8_t* p = heap.grow_and_alloc(size, align, got)) return p;
-        if (!allow_reclaim || proactive_returned_zero) return nullptr;
+        if (!allow_reclaim) return nullptr;
         const size_t reclaimed = reclaim_fn(size);
         if (reclaimed == 0) return nullptr;
         state.oom_reclaims++;

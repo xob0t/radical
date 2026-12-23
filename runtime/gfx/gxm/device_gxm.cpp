@@ -189,10 +189,9 @@ public:
     uint8_t* alloc(size_t size, size_t align, size_t& got) { return heap_.alloc(size, align, got); }
     void free(uint8_t* p, size_t size) { heap_.free(p, size); }
     size_t release_empty_shared() { return heap_.release_empty_shared(); }
-    size_t trim_empty_shared(size_t target_release_bytes, size_t min_retained_free, uint64_t current_frame,
-                             uint64_t idle_frames, bool include_upload_reserve = false) {
-        return heap_.trim_empty_shared(target_release_bytes, min_retained_free, current_frame, idle_frames,
-                                       include_upload_reserve);
+    size_t trim_empty_shared(size_t target_release_bytes, uint64_t current_frame, uint64_t idle_frames,
+                             bool include_upload_reserve = false) {
+        return heap_.trim_empty_shared(target_release_bytes, current_frame, idle_frames, include_upload_reserve);
     }
     bool has_empty_shared() const { return heap_.has_empty_shared(); }
     bool needs_own_block(size_t size) const { return heap_.needs_own_block(size); }
@@ -882,7 +881,6 @@ public:
     static constexpr size_t kProactiveReclaimMinBytes = size_t(4) << 20;
     static constexpr size_t kProactiveReclaimMaxAttempts = 4;
     static constexpr uint64_t kProactiveReclaimCooldownFrames = 60;
-    static constexpr size_t kTrimMinRetainedSharedFree = kCdramBlock / 2;  // 8 MiB
     static constexpr uint64_t kTrimEmptyBlockIdleFrames = 180;
 
     size_t prewarm_texture_working_set(size_t additional_bytes) override {
@@ -4845,8 +4843,7 @@ void GxmDevice::present(int vsync) {
         if (kfree < cdram_reclaim_cfg_.target_kernel_free) {
             const size_t need = cdram_reclaim_cfg_.target_kernel_free - kfree;
             const size_t released = heaps_[0]->trim_empty_shared(
-                need, kTrimMinRetainedSharedFree, frame_index_, kTrimEmptyBlockIdleFrames,
-                /*include_upload_reserve=*/false);
+                need, frame_index_, kTrimEmptyBlockIdleFrames, /*include_upload_reserve=*/false);
             if (released > 0) {
                 const size_t kfree_after = query_kernel_cdram_free();
                 RLOG("gxm",
