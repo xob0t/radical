@@ -695,6 +695,7 @@ public:
     // Tests: force streamer_ or loader_ thread startup to fail in Mixer constructors.
     static void set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loader);
     bool cached_pending_for_test() const { return cached_pending_.load(std::memory_order_acquire); }
+    bool mem_open_pending_for_test() const { return mem_open_pending_.load(std::memory_order_acquire); }
     uint64_t streamer_idle_timeouts() const { return streamer_idle_timeouts_.load(std::memory_order_acquire); }
 
     // --- Mixer thread -----------------------------------------------------------------------

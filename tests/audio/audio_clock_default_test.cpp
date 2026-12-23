@@ -222,6 +222,44 @@ void vita_gap_tracker_policy() {
     expect(r_slow.has_prev && r_slow.is_gap && !r_slow.stale_rest && r_slow.gap_seconds > 0.003 && tr.gaps == 2,
            "VitaGapTracker: work >= grain_us is always reported as a real gap even if wait is long");
 
+    // Near-full-grain rest (896 samples > grain_frames/2=512) with a real 1.33 ms underrun and 3 ms
+    // syscall delay must NOT be suppressed as a stale pre-swap tail.
+    {
+        audio::VitaGapTracker astra(kGrain, kRate);
+        auto a0 = astra.on_output(980000, 1000000, 896, kRate);
+        auto a1 = astra.on_output(1020000, 1023000, 1024, kRate);
+        expect(!a0.is_gap && a1.has_prev && a1.is_gap && !a1.stale_rest && astra.gaps == 1 &&
+                   astra.stale_rest_events == 0 && a1.gap_seconds > 0.001,
+               "VitaGapTracker: rest=896 + 20ms work + 3ms syscall wait still reports genuine underrun");
+    }
+
+    // Small rest (320 samples) with an early dry-port and 3 ms scheduling delay (total cadence 11 ms
+    // << 20 ms) must NOT be suppressed as a full-grain blocking wait.
+    {
+        audio::VitaGapTracker hiccup(kGrain, kRate);
+        (void)hiccup.on_output(980000, 1000000, 320, kRate);
+        auto h1 = hiccup.on_output(1008000, 1011000, 1024, kRate);
+        expect(h1.has_prev && h1.is_gap && !h1.stale_rest && hiccup.gaps == 1 && hiccup.stale_rest_events == 0,
+               "VitaGapTracker: short total cadence (11 ms < grain-tick) still reports real gap");
+    }
+
+    // SDK error (rest < 0) invalidates queue estimate instead of fabricating a zero-duration queue
+    // (must not fabricate a gap on short wait or a stale_rest event on long wait).
+    {
+        audio::VitaGapTracker err_tr(kGrain, kRate);
+        (void)err_tr.on_output(1000000, 1000100, -1, kRate);
+        expect(!err_tr.have_drained && err_tr.last_rest_samples == -1,
+               "VitaGapTracker: negative rest_samples invalidates drained_at estimate");
+        auto e_short = err_tr.on_output(1005100, 1005200, -1, kRate);
+        expect(e_short.has_prev && !e_short.is_gap && !e_short.stale_rest && err_tr.gaps == 0 &&
+                   err_tr.stale_rest_events == 0,
+               "VitaGapTracker: SDK error followed by short wait fabricates no gap or stale event");
+        auto e_long = err_tr.on_output(1010200, 1026533, 1024, kRate);
+        expect(e_long.has_prev && !e_long.is_gap && !e_long.stale_rest && err_tr.gaps == 0 &&
+                   err_tr.stale_rest_events == 0 && err_tr.min_stale_rest_samples == UINT64_MAX,
+               "VitaGapTracker: SDK error followed by long wait fabricates no stale_rest event");
+    }
+
     // Port reopen resets last_return/drained_at so the first grain on the new port is not a gap.
     tr.reset();
     t += 500000;

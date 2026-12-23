@@ -1506,6 +1506,7 @@ std::shared_ptr<Stream> Mixer::claim_prewarm(const std::shared_ptr<const ClipAud
                     open_pending_.store(true, std::memory_order_release);
                     streamer_wake_.notify();
                 } else {
+                    mem_open_pending_.store(true, std::memory_order_release);
                     mem_wake_.notify();
                 }
                 if (loader_running_ && !quit_.load() && clip->state() == ClipAudio::State::Pending)
@@ -4001,14 +4002,19 @@ void Mixer::take_unreferenced_locked(Stream::Owner who, std::vector<std::shared_
 void Mixer::mem_worker_main() {
     WorkerThreadLogs worker_logs;
     std::vector<std::shared_ptr<Stream>> opening, reseeking, prewarming;
-    std::vector<std::pair<size_t, std::shared_ptr<Stream>>> fills;
+    std::vector<std::pair<double, std::shared_ptr<Stream>>> low_fills, healthy_fills;
     std::vector<std::shared_ptr<Stream>> dead;
     opening.reserve(32);
     reseeking.reserve(16);
     prewarming.reserve(16);
-    fills.reserve(32);
+    low_fills.reserve(32);
+    healthy_fills.reserve(32);
     dead.reserve(32);
     auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
+    auto buffered_seconds = [](const Stream& s) -> double {
+        const int rate = s.clip() ? s.clip()->rate() : 0;
+        return double(s.available()) / double(std::max(1, rate));
+    };
     auto worker_fill_limit = [](const Stream& s) -> int64_t {
         const Codec c = s.clip()->codec();
         return (c == Codec::Vorbis || c == Codec::IMAADPCM) ? kCompressedWorkerFillFrames : kWorkerFillFrames;
@@ -4017,7 +4023,8 @@ void Mixer::mem_worker_main() {
         opening.clear();
         reseeking.clear();
         prewarming.clear();
-        fills.clear();
+        low_fills.clear();
+        healthy_fills.clear();
         mem_open_pending_.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<platform::Mutex> lock(streams_mutex_);
@@ -4035,7 +4042,7 @@ void Mixer::mem_worker_main() {
                 } else if (ps == Stream::PrewarmState::Live && s->streamer_filled() &&
                            !s->virtual_paused.load(std::memory_order_relaxed) && !s->prefill_skipped() &&
                            s->wants_fill()) {
-                    fills.emplace_back(s->available(), s);
+                    (s->low() ? low_fills : healthy_fills).emplace_back(buffered_seconds(*s), s);
                 }
             }
         }
@@ -4076,11 +4083,22 @@ void Mixer::mem_worker_main() {
                 platform::yield_thread();
             }
         }
-        std::sort(fills.begin(), fills.end(), by_held);
-        for (const auto& w : fills) {
+        // Always service every low stream (< half its ring, capped at 0.5 s) before allowing
+        // mem_open_pending_ to preempt healthy refills, so a short-ring healthy voice with fewer raw
+        // frames can never cause a low longer-ring voice to be skipped.
+        std::sort(low_fills.begin(), low_fills.end(), by_held);
+        for (const auto& w : low_fills) {
             if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
-            // Once all low streams (< 0.5 s buffered) have been serviced, yield immediately to any newly
-            // arrived live open/reseek so healthy in-memory refills never delay SFX attack latency.
+            w.second->note_worker(Stream::Owner::MemWorker);
+            const size_t got = w.second->fill(worker_fill_limit(*w.second));
+            if (got > 0) {
+                done += got;
+                platform::yield_thread();
+            }
+        }
+        std::sort(healthy_fills.begin(), healthy_fills.end(), by_held);
+        for (const auto& w : healthy_fills) {
+            if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
             if (!w.second->low() && mem_open_pending_.load(std::memory_order_acquire)) break;
             w.second->note_worker(Stream::Owner::MemWorker);
             const size_t got = w.second->fill(worker_fill_limit(*w.second));
@@ -4092,7 +4110,7 @@ void Mixer::mem_worker_main() {
                 platform::yield_thread();
             }
         }
-        if (opening.empty() && fills.empty() && !prewarming.empty() &&
+        if (opening.empty() && low_fills.empty() && healthy_fills.empty() && !prewarming.empty() &&
             !mem_open_pending_.load(std::memory_order_relaxed)) {
             for (const auto& s : prewarming) {
                 if (s->cancelled.load() || s->released.load() || s->settled()) continue;

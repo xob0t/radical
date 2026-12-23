@@ -5234,12 +5234,128 @@ void test_vorbis_coarse_seek_bit_exact() {
     }
 }
 
+void test_mem_worker_low_fills_and_prewarm_preemption() {
+    std::printf("mem_worker low fills never skipped behind short healthy ring & queued prewarm sets mem_open_pending:\n");
+    std::string err;
+    // 1. Short (~0.27 s = 12,000 frames) vs long (~2 s = 88,200 frames) looping compressed Vorbis clips on MemWorker:
+    //    short clip has ring capacity ~12,000 (low() < 6,000), long clip has capacity ~22,050 at 500 ms (low() < 11,025).
+    //    Even when short clip is healthy with fewer raw frames than the low long clip and new opens arrive continuously,
+    //    mem_worker_main must service low_fills before preempting healthy_fills (0 underruns).
+    int64_t s_frames = 0, l_frames = 0;
+    const std::vector<uint8_t> short_vbank = make_vorbis_bank(12000, 6000, &s_frames);
+    const std::vector<uint8_t> long_vbank = make_vorbis_bank(88200, 22050, &l_frames);
+    auto short_clip =
+        ClipAudio::load("mem_short_loop", std::make_shared<MemoryBytes>(short_vbank), LoadType::CompressedInMemory, &err);
+    auto long_clip =
+        ClipAudio::load("mem_long_loop", std::make_shared<MemoryBytes>(long_vbank), LoadType::CompressedInMemory, &err);
+    auto sfx_clip =
+        ClipAudio::load("mem_burst_sfx", std::make_shared<MemoryBytes>(short_vbank), LoadType::CompressedInMemory, &err);
+    check(short_clip && long_clip && sfx_clip, "mem_worker low+prewarm: created compressed test clips");
+
+    if (short_clip && long_clip && sfx_clip) {
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 512;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 500;
+        Mixer m(cfg);
+
+        Source s_short, s_long, s_sfx;
+        s_short.clip = short_clip;
+        s_short.loop = true;
+        s_long.clip = long_clip;
+        s_long.loop = true;
+        m.play(s_short);
+        m.play(s_long);
+        check(wait_for([&] {
+                  return s_short.stream && s_short.stream->opened() && !s_short.stream->low() &&
+                         s_long.stream && s_long.stream->opened() && !s_long.stream->low();
+              }),
+              "mem_worker low fills: both short-ring and long-ring streams initialized healthy");
+        check(s_short.stream->capacity() < s_long.stream->capacity(),
+              "mem_worker low fills: short ring capacity (%llu) < long ring capacity (%llu)",
+              (unsigned long long)s_short.stream->capacity(), (unsigned long long)s_long.stream->capacity());
+
+        // Drain long clip into low() while short clip stays healthy (fewer raw frames than long clip),
+        // while continuously firing new MemWorker one-shots so mem_open_pending_ stays active.
+        std::vector<float> out(512 * 2);
+        for (int iter = 0; iter < 40; ++iter) {
+            if (iter % 2 == 0) m.play_one_shot(s_sfx, sfx_clip, 0.5f);
+            m.render(out.data(), 512);
+            m.collect();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(m.stats().underruns.load() == 0,
+              "mem_worker low fills: long-ring low voice never underran under continuous mem_open_pending_ (%llu)",
+              (unsigned long long)m.stats().underruns.load());
+
+        m.stop(s_short);
+        m.stop(s_long);
+        m.stop(s_sfx);
+        m.stop_workers();
+    }
+
+    // 2. Queued prewarm promotion on MemWorker must set mem_open_pending_ before waking mem_worker_.
+    auto prewarm_clip =
+        ClipAudio::load("mem_queued_prewarm", std::make_shared<MemoryBytes>(short_vbank), LoadType::Streaming, &err);
+    auto gate_clip =
+        ClipAudio::load("mem_gate_clip", std::make_shared<MemoryBytes>(short_vbank), LoadType::CompressedInMemory, &err);
+    check(prewarm_clip && gate_clip && prewarm_clip->fully_cached(),
+          "mem_worker prewarm claim: created fully-cached streaming clip");
+    if (prewarm_clip && gate_clip) {
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 512;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 500;
+        Mixer m(cfg);
+
+        std::atomic<bool> in_hook{false};
+        std::atomic<bool> release_hook{false};
+        m.set_mem_worker_open_hook([&] {
+            if (!in_hook.exchange(true, std::memory_order_acq_rel)) {
+                while (!release_hook.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+
+        Source s_gate;
+        s_gate.clip = gate_clip;
+        m.play(s_gate);
+        check(wait_for([&] { return in_hook.load(std::memory_order_acquire); }),
+              "mem_worker prewarm claim: gated mem_worker_ inside open hook (mem_open_pending_ cleared)");
+        check(!m.mem_open_pending_for_test(),
+              "mem_worker prewarm claim: mem_open_pending_ is false while mem_worker_ is in open hook");
+
+        // Prewarm stays Queued while mem_worker_ is held in hook; Play() claims it (Queued -> Live)
+        // and MUST assert mem_open_pending_ = true.
+        check(m.prewarm_stream(prewarm_clip), "mem_worker prewarm claim: prewarm_stream queued clip");
+        check(!m.mem_open_pending_for_test(),
+              "mem_worker prewarm claim: background prewarm does not set mem_open_pending_");
+        Source s_claim;
+        s_claim.clip = prewarm_clip;
+        m.play(s_claim);
+        const bool pending_set = m.mem_open_pending_for_test();
+        release_hook.store(true, std::memory_order_release);
+        m.set_mem_worker_open_hook(nullptr);
+
+        check(pending_set,
+              "mem_worker prewarm claim: claiming Queued MemWorker prewarm sets mem_open_pending_=true");
+        check(wait_for([&] { return s_claim.stream && s_claim.stream->opened(); }),
+              "mem_worker prewarm claim: claimed stream opened promptly after hook release");
+        m.stop(s_gate);
+        m.stop(s_claim);
+        m.stop_workers();
+    }
+}
+
 int main() {
     test_ring_buffer_pool_and_mixer_reuse();
     test_vorbis_dsp_pool_and_reuse();
     test_urgent_load_critical_vs_low_give_way();
     test_burst_opens_skip_healthy_rest_and_mem_preempts();
     test_vorbis_coarse_seek_bit_exact();
+    test_mem_worker_low_fills_and_prewarm_preemption();
     test_decode_once_preempted_by_urgent_load();
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();
