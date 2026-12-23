@@ -2131,6 +2131,159 @@ void test_two_tier_stepdown_uses_effective_grow_bytes() {
         expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
                "dedicated empty-16MiB recovery test frees cleanly");
     }
+
+    // Case 6: Upload reserve + separate recently emptied shared block (10 MiB raw free + 16 MiB
+    // upload_reserve + 16 MiB recently emptied shared + 24 MiB dedicated request).
+    // grow_and_alloc() drops upload_reserve first (10 + 16 = 26 MiB >= 24 MiB) and succeeds WITHOUT
+    // releasing the second empty shared block, leaving only 2 MiB (< 6 MiB emergency!).
+    // project_grow() must NOT over-project 10+16+16=42 MiB; alloc_with_reclaim drops upload_reserve,
+    // enters HardProactive, evicts an 8 MiB cold dedicated block (26+8=34 -> 10 MiB free >= 6 MiB)!
+    {
+        FakeBackend be;
+        be.max_bytes = 90 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+        // 2 x 16 MiB occupied shared (32 MiB) + 2 x 8 MiB cold dedicated (16 MiB) = 48 MiB -> 42 MiB free.
+        std::vector<std::pair<uint8_t*, size_t>> shared_live;
+        for (int i = 0; i < 8; ++i) {
+            size_t g = 0;
+            shared_live.push_back({heap.alloc(4 * kM, 64, g), g});
+        }
+        std::vector<std::pair<uint8_t*, size_t>> cold_ded;
+        for (int i = 0; i < 2; ++i) {
+            size_t g = 0;
+            cold_ded.push_back({heap.alloc(8 * kM, 256, g), g});
+        }
+        // Open a 3rd 16 MiB shared block with 12 MiB used (4 MiB free in block 2 -> 26 MiB kernel free),
+        // call reserve_upload_block() (opens 4th 16 MiB shared block marked upload_reserve -> 10 MiB free),
+        // then free the 12 MiB in block 2 so block 2 is a recently emptied non-reserve 16 MiB shared block!
+        std::vector<std::pair<uint8_t*, size_t>> tmp_blk2;
+        for (int i = 0; i < 3; ++i) {
+            size_t g = 0;
+            tmp_blk2.push_back({heap.alloc(4 * kM, 64, g), g});
+        }
+        expect(heap.reserve_upload_block(6 * kM, 2 * kM, be.max_bytes - be.live_bytes),
+               "upload_reserve opened at 26 MiB free -> 10 MiB raw free");
+        for (auto [q, s] : tmp_blk2) heap.free(q, s);
+        tmp_blk2.clear();
+        expect(heap.stats().blocks == 6 && (be.max_bytes - be.live_bytes) == 10 * kM,
+               "Case 6 setup: 32 MiB shared + 16 MiB cold ded + 16 MiB empty shared + 16 MiB upload_reserve (10 MiB raw free)");
+
+        // project_grow(24 MiB, 10 MiB) must add ONLY upload_reserve (10+16=26 >= 24), NOT the second empty block!
+        const GxmHeap::GrowProjection proj24 = heap.project_grow(24 * kM, 10 * kM);
+        expect(proj24.grow_bytes == 24 * kM && proj24.kernel_free == 26 * kM,
+               "project_grow stops at 26 MiB after upload_reserve drop instead of over-projecting 42 MiB");
+
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.emergency_kernel_free = 6 * kM;
+        cfg.empty_shared_idle_frames = 180;
+        HeadroomReclaimState st;
+
+        int soft_calls = 0, hard_calls = 0;
+        auto reclaim_fn = [&](size_t need, ReclaimMode rmode) -> size_t {
+            if (rmode == ReclaimMode::SoftProactive) {
+                soft_calls++;
+                return 0;
+            }
+            hard_calls++;
+            size_t freed = 0;
+            while (!cold_ded.empty() && (need == 0 || freed < need)) {
+                auto [p, s] = cold_ded.back();
+                cold_ded.pop_back();
+                heap.free(p, s);
+                freed += s;
+            }
+            return freed;
+        };
+
+        size_t ded24_g = 0;
+        uint8_t* ded24 = alloc_with_reclaim(
+            heap, 24 * kM, 256, ded24_g, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(ded24 != nullptr && ded24_g == 24 * kM, "24 MiB dedicated alloc succeeds");
+        expect(soft_calls == 0 && hard_calls == 1 && st.proactive_emergency_triggers == 1 && cold_ded.size() == 1,
+               "24 MiB dedicated drops upload_reserve, enters HardProactive, and evicts 1x8 MiB cold block");
+        expect((be.max_bytes - be.live_bytes) == 10 * kM,
+               "post-grow kernel free is 10 MiB (>= 6 MiB emergency floor), not 2 MiB");
+
+        heap.free(ded24, ded24_g);
+        for (auto [q, s] : cold_ded) heap.free(q, s);
+        for (auto [q, s] : shared_live) heap.free(q, s);
+        expect(heap.release_empty_shared() == 48 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+               "upload_reserve + empty shared test frees cleanly");
+    }
+
+    // Case 7: Dynamic soft -> emergency escalation within one allocation!
+    // 90 MiB capacity: 48 MiB live shared + 8 MiB soft-reclaimable dedicated + 8 MiB cold dedicated +
+    // 16 MiB recently emptied shared = 80 MiB reserved (10 MiB raw free). Requesting 16 MiB dedicated:
+    //   - Initially 16 > 10 projects 10+16=26 MiB (26-16=10 >= 6 MiB) -> starts in SoftProactive.
+    //   - SoftProactive frees the 8 MiB soft dedicated block -> raw free becomes 18 MiB (>= 16 MiB!).
+    //   - Updated projection is 18 MiB (no empty-shared release!) -> 18-16=2 MiB (< 6 MiB emergency!).
+    //   - Loop MUST escalate dynamically to HardProactive, evict the 8 MiB cold dedicated block (26 MiB free),
+    //     and allocate 16 MiB leaving 10 MiB kernel free (>= 6 MiB)!
+    {
+        FakeBackend be;
+        be.max_bytes = 90 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+        std::vector<std::pair<uint8_t*, size_t>> shared_live;
+        for (int i = 0; i < 12; ++i) {
+            size_t g = 0;
+            shared_live.push_back({heap.alloc(4 * kM, 64, g), g});
+        }
+        size_t soft_ded_g = 0, cold_ded_g = 0;
+        uint8_t* soft_ded = heap.alloc(8 * kM, 256, soft_ded_g);
+        uint8_t* cold_ded = heap.alloc(8 * kM, 256, cold_ded_g);
+        // Open 4th 16 MiB shared block and immediately free its allocation (recently emptied, idle = 0).
+        size_t tmp_g = 0;
+        uint8_t* tmp = heap.alloc(4 * kM, 64, tmp_g);
+        heap.free(tmp, tmp_g);
+        expect(heap.stats().blocks == 6 && heap.has_empty_shared() && (be.max_bytes - be.live_bytes) == 10 * kM,
+               "Case 7 setup: 48 MiB shared + 8 MiB soft ded + 8 MiB cold ded + 16 MiB empty shared (10 MiB raw free)");
+
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.emergency_kernel_free = 6 * kM;
+        cfg.empty_shared_idle_frames = 180;
+        HeadroomReclaimState st;
+
+        int soft_calls = 0, hard_calls = 0;
+        auto reclaim_fn = [&](size_t /*need*/, ReclaimMode rmode) -> size_t {
+            if (rmode == ReclaimMode::SoftProactive) {
+                soft_calls++;
+                if (soft_ded) {
+                    heap.free(soft_ded, soft_ded_g);
+                    soft_ded = nullptr;
+                    return soft_ded_g;
+                }
+                return 0;
+            }
+            hard_calls++;
+            if (cold_ded) {
+                heap.free(cold_ded, cold_ded_g);
+                cold_ded = nullptr;
+                return cold_ded_g;
+            }
+            return 0;
+        };
+
+        size_t ded16_g = 0;
+        uint8_t* ded16 = alloc_with_reclaim(
+            heap, 16 * kM, 256, ded16_g, true, 20, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(ded16 != nullptr && ded16_g == 16 * kM, "16 MiB dedicated alloc succeeds");
+        expect(soft_calls == 1 && hard_calls == 1 && st.proactive_emergency_triggers == 1 &&
+                   soft_ded == nullptr && cold_ded == nullptr,
+               "SoftProactive -> HardProactive dynamic escalation fires after raw free crosses 16 MiB");
+        expect((be.max_bytes - be.live_bytes) == 10 * kM && !st.cooldown_active && !st.emergency_cooldown_active,
+               "post-grow kernel free is 10 MiB (>= 6 MiB emergency floor) with neither cooldown spuriously armed");
+
+        heap.free(ded16, ded16_g);
+        for (auto [q, s] : shared_live) heap.free(q, s);
+        expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+               "dynamic soft->emergency escalation test frees cleanly");
+    }
 }
 
 }  // namespace
