@@ -516,6 +516,91 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
     return true;
 }
 
+bool raycast(Vector3 source, Vector3 target, int area_mask, Hit& hit, int agent_type) {
+    hit = {};
+    Filter filter(area_mask);
+    Nearest start(source);
+    start.search_agent(agent_type, filter);
+    if (!start.ref) return false;
+    auto& s = *start.found;
+    auto& active = s.active_mesh();
+    const Vector3 local_end = s.local(target);
+    const float end[3]{local_end.x, local_end.y, local_end.z};
+    if (!dtVisfinite(end)) return false;
+    for (float v : end)
+        if (std::abs(v) > kMaxCoordinate) return false;
+
+    std::vector<dtPolyRef> path(std::max(active.nodes, 16));
+    float t = 0.0f;
+    float normal[3]{0, 0, 0};
+    int count = 0;
+    const dtStatus status = active.query.raycast(start.ref, start.position, end, &filter, &t, normal,
+                                                 path.data(), &count, int(path.size()));
+    if (dtStatusFailed(status) || count <= 0) return false;
+    const dtPolyRef last_ref = path[count - 1];
+    const dtMeshTile* tile = nullptr;
+    const dtPoly* poly = nullptr;
+    if (dtStatusFailed(active.mesh.getTileAndPolyByRef(last_ref, &tile, &poly)) || !tile || !poly) return false;
+
+    if (t >= 1.0f) {
+        float point[3];
+        bool over = false;
+        if (!project_detail(*tile, *poly, end, point, over) &&
+            dtStatusFailed(active.query.closestPointOnPoly(last_ref, end, point, nullptr))) {
+            dtVcopy(point, end);
+        }
+        hit.position = s.world(point);
+        hit.normal = {};
+        hit.distance = unity_math::length(unity_math::sub(hit.position, source));
+        hit.mask = int(1u << poly->getArea());
+        hit.hit = 0;
+        return false;
+    }
+
+    float point[3];
+    dtVlerp(point, start.position, end, t);
+    bool over = false;
+    float projected[3];
+    if (project_detail(*tile, *poly, point, projected, over) ||
+        dtStatusSucceed(active.query.closestPointOnPoly(last_ref, point, projected, nullptr))) {
+        dtVcopy(point, projected);
+    }
+
+    int blocked_mask = 0;
+    float verts[3 * DT_VERTS_PER_POLYGON];
+    for (int i = 0; i < poly->vertCount; ++i) dtVcopy(verts + 3 * i, tile->verts + 3 * poly->verts[i]);
+    float tmin = 0, tmax = 0;
+    int seg_min = -1, seg_max = -1;
+    if (dtIntersectSegmentPoly2D(start.position, end, verts, poly->vertCount, tmin, tmax, seg_min, seg_max) &&
+        seg_max >= 0 && seg_max < poly->vertCount) {
+        const unsigned short nei = poly->neis[seg_max];
+        if (nei & DT_EXT_LINK) {
+            for (unsigned k = poly->firstLink; k != DT_NULL_LINK; k = tile->links[k].next) {
+                const dtLink& link = tile->links[k];
+                if (link.edge != seg_max || !link.ref) continue;
+                const dtMeshTile* nt = nullptr;
+                const dtPoly* np = nullptr;
+                if (dtStatusSucceed(active.mesh.getTileAndPolyByRef(link.ref, &nt, &np)) && np &&
+                    !filter.passFilter(link.ref, nt, np)) {
+                    blocked_mask = int(1u << np->getArea());
+                    break;
+                }
+            }
+        } else if (nei != 0) {
+            const dtPoly& np = tile->polys[nei - 1];
+            const dtPolyRef nref = active.mesh.getPolyRefBase(tile) | dtPolyRef(nei - 1);
+            if (!filter.passFilter(nref, tile, &np)) blocked_mask = int(1u << np.getArea());
+        }
+    }
+
+    hit.position = s.world(point);
+    hit.normal = rotate(s.rotation, {normal[0], normal[1], normal[2]});
+    hit.distance = unity_math::length(unity_math::sub(hit.position, source));
+    hit.mask = blocked_mask;
+    hit.hit = 1;
+    return true;
+}
+
 // A step just outside a corner can be closer to the next wall than to the
 // one the agent is sliding along. Let Detour restrict the search to reachable
 // portals, then project in the selected polygon with Unity's edge arithmetic.

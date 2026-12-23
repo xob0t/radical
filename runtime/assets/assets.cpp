@@ -358,6 +358,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 137: return {"UnityEngine", "SkinnedMeshRenderer"};
 #ifdef RADICAL_PHYSICS3D
         case 64: return {"UnityEngine", "MeshCollider"};
+        case 134: return {"UnityEngine", "PhysicsMaterial"};
         case 135: return {"UnityEngine", "SphereCollider"};
         case 136: return {"UnityEngine", "CapsuleCollider"};
         case 143: return {"UnityEngine", "CharacterController"};
@@ -900,6 +901,8 @@ Il2CppClass* engine_class(int32_t class_id) {
     }
     Il2CppClass* k = nullptr;
     if (EngineClassSpec spec = engine_class_spec(class_id); spec.name) k = managed::find_class(spec.ns, spec.name);
+    // Unity 2020 named class ID 134 PhysicMaterial; Unity 6 renamed it PhysicsMaterial.
+    if (!k && class_id == 134) k = managed::find_class("UnityEngine", "PhysicMaterial");
     if (!k) k = managed::classes.object;
     {
         std::lock_guard<platform::Mutex> lock(cache_mutex);

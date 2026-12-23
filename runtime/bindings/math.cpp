@@ -319,6 +319,18 @@ RADICAL_ICALL("UnityEngine.Mathf::HalfToFloat(System.UInt16)", float, mathf_half
     return um::half_to_float(v);
 }
 
+RADICAL_ICALL("UnityEngine.Mathf::NextPowerOfTwo(System.Int32)", int32_t, mathf_next_power_of_two, (int32_t v)) {
+    return um::next_power_of_two(v);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::ClosestPowerOfTwo(System.Int32)", int32_t, mathf_closest_power_of_two, (int32_t v)) {
+    return um::closest_power_of_two(v);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::IsPowerOfTwo(System.Int32)", bool, mathf_is_power_of_two, (int32_t v)) {
+    return um::is_power_of_two(v);
+}
+
 // --- Random ---------------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Random::InitState(System.Int32)", void, random_init_state, (int32_t seed)) {

@@ -74,6 +74,36 @@ RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, co
 PROPERTY_NATIVE(mass, float, "System.Single", dynamics.mass, v > 0 && std::isfinite(v) ? v : rb->dynamics.mass)
 PROPERTY(drag, float, "System.Single", dynamics.drag, std::max(0.f, v))
 PROPERTY(angularDrag, float, "System.Single", dynamics.angular_drag, std::max(0.f, v))
+RADICAL_ICALL("UnityEngine.Rigidbody::get_linearDamping_Injected(System.IntPtr)", float, rb_get_linear_damping_native,
+              (intptr_t self)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    return rb ? rb->dynamics.drag : 0.f;
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::set_linearDamping_Injected(System.IntPtr,System.Single)", void,
+              rb_set_linear_damping_native, (intptr_t self, float v)) {
+    if (auto* rb = object_cast<Rigidbody>(self)) {
+        const float next = std::max(0.f, v);
+        if (rb->dynamics.drag != next) {
+            rb->dynamics.drag = next;
+            note_body_dirty(rb);
+        }
+    }
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::get_angularDamping_Injected(System.IntPtr)", float, rb_get_angular_damping_native,
+              (intptr_t self)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    return rb ? rb->dynamics.angular_drag : 0.f;
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::set_angularDamping_Injected(System.IntPtr,System.Single)", void,
+              rb_set_angular_damping_native, (intptr_t self, float v)) {
+    if (auto* rb = object_cast<Rigidbody>(self)) {
+        const float next = std::max(0.f, v);
+        if (rb->dynamics.angular_drag != next) {
+            rb->dynamics.angular_drag = next;
+            note_body_dirty(rb);
+        }
+    }
+}
 PROPERTY(maxAngularVelocity, float, "System.Single", dynamics.max_angular_velocity, std::max(0.f, v))
 PROPERTY(maxDepenetrationVelocity, float, "System.Single", dynamics.max_depenetration_velocity,
          v > 0 && std::isfinite(v) ? v : rb->dynamics.max_depenetration_velocity)
@@ -196,6 +226,22 @@ RADICAL_ICALL("UnityEngine.Rigidbody::AddForceAtPosition_Injected(UnityEngine.Ve
     if (auto* rb = body(self); rb && force && position) rb->add_force(mode, *force, {}, position);
 }
 
+RADICAL_ICALL("UnityEngine.Rigidbody::AddExplosionForce_Injected(System.IntPtr,System.Single,UnityEngine.Vector3&,System.Single,System.Single,UnityEngine.ForceMode)",
+              void, rb_add_explosion_force_native,
+              (intptr_t self, float explosion_force, const Vector3* explosion_position, float explosion_radius,
+               float upwards_modifier, ForceMode mode)) {
+    if (auto* rb = object_cast<Rigidbody>(self); rb && explosion_position)
+        rb->add_explosion_force(explosion_force, *explosion_position, explosion_radius, upwards_modifier, mode);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::AddExplosionForce_Injected(System.Single,UnityEngine.Vector3&,System.Single,System.Single,UnityEngine.ForceMode)",
+              void, rb_add_explosion_force,
+              (Il2CppObject* self, float explosion_force, const Vector3* explosion_position, float explosion_radius,
+               float upwards_modifier, ForceMode mode)) {
+    rb_add_explosion_force_native(managed::cached_ptr(self), explosion_force, explosion_position, explosion_radius,
+                                  upwards_modifier, mode);
+}
+
 RADICAL_ICALL("UnityEngine.Rigidbody::get_constraints()", int32_t, rb_get_constraints, (Il2CppObject* self)) {
     auto* rb = body(self);
     return rb ? rb->dynamics.constraints : 0;
@@ -238,6 +284,33 @@ VELOCITY(velocity, linear, *v)
 // Unity 2020 masks explicit angularVelocity assignments in world coordinates.
 VELOCITY(angularVelocity, angular, rb->dynamics.unlocked_rotation(*v))
 #undef VELOCITY
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_linearVelocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_get_linear_velocity_native, (intptr_t self, Vector3* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->velocity.linear : Vector3{};
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::set_linearVelocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_set_linear_velocity_native, (intptr_t self, const Vector3* v)) {
+    if (auto* rb = object_cast<Rigidbody>(self); rb && v && !rb->dynamics.kinematic) {
+        rb->velocity.linear = *v;
+        rb->set_sleeping(false);
+        mark_body_state_dirty(false);
+    }
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::get_angularVelocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_get_angular_velocity_native, (intptr_t self, Vector3* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->velocity.angular : Vector3{};
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::set_angularVelocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_set_angular_velocity_native, (intptr_t self, const Vector3* v)) {
+    if (auto* rb = object_cast<Rigidbody>(self); rb && v && !rb->dynamics.kinematic) {
+        rb->velocity.angular = rb->dynamics.unlocked_rotation(*v);
+        rb->set_sleeping(false);
+        mark_body_state_dirty(false);
+    }
+}
 
 // Unity 6 passes the native body pointer for these pose and mass-property operations; Unity 2020 forwards to them.
 RADICAL_ICALL("UnityEngine.Rigidbody::get_centerOfMass_Injected(System.IntPtr,UnityEngine.Vector3&)", void,

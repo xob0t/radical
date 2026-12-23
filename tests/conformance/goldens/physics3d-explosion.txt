@@ -1,0 +1,13 @@
+BEGIN physics3d-explosion default
+exp name=no-col-impulse v=p:30000,p:0,p:0 w=p:0,p:0,p:0
+exp name=box-impulse v=p:35000,p:0,p:0 w=p:0,p:0,p:0
+exp name=offset-box v=p:40000,p:0,p:0 w=p:0,p:0,p:60000
+exp name=upwards v=p:29122,p:19415,p:0 w=p:0,p:0,p:29122
+exp name=at-radius v=p:5000,p:0,p:0 w=p:0,p:0,p:0
+exp name=outside v=p:0,p:0,p:0 w=p:0,p:0,p:0
+exp name=zero-radius v=p:50000,p:0,p:0 w=p:0,p:0,p:0
+exp name=mode-force v=p:700,p:0,p:0 w=p:0,p:0,p:0
+exp name=mode-velchange v=p:70000,p:0,p:0 w=p:0,p:0,p:0
+exp name=mode-accel v=p:1400,p:0,p:0 w=p:0,p:0,p:0
+exp name=coincident-up v=p:0,p:50000,p:0 w=p:0,p:0,p:0
+END

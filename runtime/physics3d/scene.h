@@ -249,6 +249,8 @@ public:
     // Resolve mass and inertia at the call site. Submit both accumulators once before simulation.
     bool accumulate(BodyId id, Forces& forces, ForceMode mode, Vector3 force, Vector3 torque,
                     const Vector3* position = nullptr) const;
+    bool accumulate_explosion(BodyId id, Forces& forces, float explosion_force, Vector3 explosion_position,
+                              float explosion_radius, float upwards_modifier, ForceMode mode) const;
     void apply(BodyId id, const Forces& forces);
     bool sleeping(BodyId id) const;
     void set_sleeping(BodyId id, bool sleep);

@@ -325,6 +325,7 @@ bool preloadable_class(int32_t cls) {
         case 91:   // AnimatorController
         case 115:  // MonoScript (a class name)
         case 117:  // Texture3D
+        case 134:  // PhysicsMaterial / PhysicMaterial
         case 213:  // Sprite
         case 221:  // AnimatorOverrideController
             return true;

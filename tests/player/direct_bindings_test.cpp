@@ -7,8 +7,10 @@
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
+#include "bindings/box_collider.h"
 #include "bindings/marshal.h"
 #include "core/animation_curve.h"
+#include "core/unity_math.h"
 #include "gfx/caps.h"
 #include "particles/particles.h"
 #include "player/player.h"
@@ -1724,6 +1726,146 @@ void unity2020_direct_sweep() {
     }
 }
 
+void primitives_tags_and_mathf() {
+    auto find_all = test_icall<Il2CppArray* (*)(Il2CppString*)>(
+        "UnityEngine.GameObject::FindGameObjectsWithTag(System.String)");
+    auto create_prim_direct = test_icall<Il2CppObject* (*)(int32_t)>(
+        "UnityEngine.GameObject::CreatePrimitive(UnityEngine.PrimitiveType)");
+    auto create_prim_inj = test_icall<intptr_t (*)(int32_t)>(
+        "UnityEngine.GameObject::CreatePrimitive_Injected(UnityEngine.PrimitiveType)");
+    auto next_pot = test_icall<int32_t (*)(int32_t)>("UnityEngine.Mathf::NextPowerOfTwo(System.Int32)");
+    auto closest_pot = test_icall<int32_t (*)(int32_t)>("UnityEngine.Mathf::ClosestPowerOfTwo(System.Int32)");
+    auto is_pot = test_icall<bool (*)(int32_t)>("UnityEngine.Mathf::IsPowerOfTwo(System.Int32)");
+    if (g_failures) return;
+
+    // Mathf power-of-two icalls.
+    expect(next_pot(-5) == 0 && next_pot(0) == 0 && next_pot(1) == 1 && next_pot(3) == 4 && next_pot(1024) == 1024,
+           "Mathf.NextPowerOfTwo icall");
+    expect(closest_pot(5) == 4 && closest_pot(6) == 8 && closest_pot(0) == 0, "Mathf.ClosestPowerOfTwo icall");
+    expect(is_pot(0) && is_pot(1) && is_pot(256) && !is_pot(3) && !is_pot(-2), "Mathf.IsPowerOfTwo icall");
+
+    // GameObject.FindGameObjectsWithTag direct icall.
+    struct FakeArr {
+        uint32_t len;
+        Il2CppObject* items[8];
+    };
+    static FakeArr s_arr{};
+    auto prev_arr_new = il2cpp::il2cpp_array_new;
+    auto prev_arr_data = il2cpp::il2cpp_array_data_ptr;
+    auto prev_arr_len = il2cpp::il2cpp_array_length;
+    auto prev_go_class = managed::classes.game_object;
+    managed::classes.game_object = klass(object_type);
+    il2cpp::il2cpp_array_new = [](Il2CppClass*, uintptr_t n) -> Il2CppArray* {
+        s_arr = {};
+        s_arr.len = uint32_t(n);
+        return reinterpret_cast<Il2CppArray*>(&s_arr);
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<FakeArr*>(a)->items; };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t { return reinterpret_cast<FakeArr*>(a)->len; };
+
+    auto* g1 = player::create_game_object("TagTargetA");
+    auto* g2 = player::create_game_object("TagTargetB");
+    auto* g3 = player::create_game_object("TagTargetInactive");
+    wrap(g1);
+    wrap(g2);
+    wrap(g3);
+    g1->set_tag("TestFindAllTag");
+    g2->set_tag("TestFindAllTag");
+    g3->set_tag("TestFindAllTag");
+    player::set_active(g3, false);
+
+    Il2CppArray* found = find_all(il2cpp::il2cpp_string_new("TestFindAllTag"));
+    expect(found && il2cpp::il2cpp_array_length(found) == 2,
+           "FindGameObjectsWithTag direct returns active tagged GameObjects");
+    Il2CppArray* missing = find_all(il2cpp::il2cpp_string_new("NoSuchTagAnywhere"));
+    expect(missing && il2cpp::il2cpp_array_length(missing) == 0,
+           "FindGameObjectsWithTag direct returns empty non-null array when no match");
+    player::destroy_immediate(g1);
+    player::destroy_immediate(g2);
+    player::destroy_immediate(g3);
+
+    // GameObject.CreatePrimitive (direct & injected) + primitive mesh caching & outward winding.
+    const char* const expected_names[6] = {"Sphere", "Capsule", "Cylinder", "Cube", "Plane", "Quad"};
+    const Vector3 expected_ext[6] = {
+        {0.5f, 0.5f, 0.5f}, {0.5f, 1.0f, 0.5f}, {0.5f, 1.0f, 0.5f},
+        {0.5f, 0.5f, 0.5f}, {5.0f, 0.0f, 5.0f}, {0.5f, 0.5f, 0.0f},
+    };
+    expect(create_prim_direct(-1) == nullptr && create_prim_direct(6) == nullptr,
+           "CreatePrimitive rejects out-of-range PrimitiveType");
+    for (int t = 0; t < 6; ++t) {
+        Il2CppObject* w = create_prim_direct(t);
+        expect(w != nullptr, "CreatePrimitive direct returns managed wrapper");
+        auto* go = w ? object_cast<GameObject>(managed::cached_ptr(w)) : nullptr;
+        expect(go && go->name == expected_names[t] && go->active_self(), "CreatePrimitive name and active state");
+        if (!go) continue;
+        render::MeshFilter* mf = nullptr;
+        render::MeshRenderer* mr = nullptr;
+        BoxCollider* bc = nullptr;
+        for (Component* c : go->components) {
+            if (auto* x = fast_object_cast<render::MeshFilter>(c)) mf = x;
+            if (auto* x = fast_object_cast<render::MeshRenderer>(c)) mr = x;
+            if (auto* x = fast_object_cast<BoxCollider>(c)) bc = x;
+        }
+        expect(mf && mf->shared_mesh && mr && mr->shared_material(0) != nullptr,
+               "CreatePrimitive attaches MeshFilter, Mesh and MeshRenderer with default material");
+        if (!mf || !mf->shared_mesh || !mr) {
+            player::destroy_immediate(go);
+            continue;
+        }
+        if (t == 3) expect(bc != nullptr, "CreatePrimitive(Cube) attaches BoxCollider");
+        render::Mesh* mesh = mf->shared_mesh;
+        expect(std::fabs(mesh->center.x) < 1e-4f && std::fabs(mesh->center.y) < 1e-4f &&
+                   std::fabs(mesh->center.z) < 1e-4f &&
+                   std::fabs(mesh->extents.x - expected_ext[t].x) < 1e-3f &&
+                   std::fabs(mesh->extents.y - expected_ext[t].y) < 1e-3f &&
+                   std::fabs(mesh->extents.z - expected_ext[t].z) < 1e-3f,
+               "CreatePrimitive mesh bounds match Unity dimensions");
+
+        // Verify outward CW winding on every non-degenerate triangle.
+        std::vector<uint8_t> pos_bytes, norm_bytes;
+        std::vector<uint32_t> idx;
+        expect(mesh->read_channel(0, gfx::AttribFormat::Float32, 3, pos_bytes) &&
+                   mesh->read_channel(1, gfx::AttribFormat::Float32, 3, norm_bytes) &&
+                   mesh->read_indices(0, false, idx) && !idx.empty() && idx.size() % 3 == 0,
+               "CreatePrimitive mesh channels and indices are readable");
+        const auto* pos = reinterpret_cast<const Vector3*>(pos_bytes.data());
+        const auto* norm = reinterpret_cast<const Vector3*>(norm_bytes.data());
+        bool winding_ok = true;
+        for (size_t i = 0; i + 2 < idx.size(); i += 3) {
+            const Vector3 e1 = unity_math::sub(pos[idx[i + 1]], pos[idx[i]]);
+            const Vector3 e2 = unity_math::sub(pos[idx[i + 2]], pos[idx[i]]);
+            const Vector3 fn = unity_math::cross(e1, e2);
+            if (unity_math::dot(fn, fn) < 1e-12f) continue;
+            const Vector3 avg_n = unity_math::add(unity_math::add(norm[idx[i]], norm[idx[i + 1]]), norm[idx[i + 2]]);
+            if (unity_math::dot(fn, avg_n) <= 0.0f) winding_ok = false;
+        }
+        expect(winding_ok, "CreatePrimitive mesh triangles have outward left-handed CW winding");
+
+        // Second call via _Injected reuses the exact same cached Mesh and default Material.
+        intptr_t h2 = create_prim_inj(t);
+        expect(h2 != 0, "CreatePrimitive_Injected returns GCHandle");
+        auto* w2 = h2 ? static_cast<Il2CppObject*>(il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(h2))) : nullptr;
+        auto* go2 = w2 ? object_cast<GameObject>(managed::cached_ptr(w2)) : nullptr;
+        render::MeshFilter* mf2 = nullptr;
+        render::MeshRenderer* mr2 = nullptr;
+        if (go2) {
+            for (Component* c : go2->components) {
+                if (auto* x = fast_object_cast<render::MeshFilter>(c)) mf2 = x;
+                if (auto* x = fast_object_cast<render::MeshRenderer>(c)) mr2 = x;
+            }
+        }
+        expect(mf2 && mf2->shared_mesh == mesh && mr2 && mr2->shared_material(0) == mr->shared_material(0),
+               "CreatePrimitive caches Mesh and Material across calls");
+        player::destroy_immediate(go);
+        if (go2) player::destroy_immediate(go2);
+    }
+
+    il2cpp::il2cpp_array_new = prev_arr_new;
+    il2cpp::il2cpp_array_data_ptr = prev_arr_data;
+    il2cpp::il2cpp_array_length = prev_arr_len;
+    managed::classes.game_object = prev_go_class;
+}
+
 }  // namespace
 
 int main() {
@@ -1748,5 +1890,6 @@ int main() {
     scene_bindings();
     transform_detach_and_gl();
     unity2020_direct_sweep();
+    primitives_tags_and_mathf();
     return summary("direct bindings");
 }

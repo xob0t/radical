@@ -47,6 +47,8 @@ public:
     void set_detect_collisions(bool enabled);
     void set_constraints(int32_t flags);
     void add_force(ForceMode mode, Vector3 force, Vector3 torque = {}, const Vector3* position = nullptr);
+    void add_explosion_force(float explosion_force, Vector3 explosion_position, float explosion_radius,
+                             float upwards_modifier, ForceMode mode);
 };
 
 // Includes colliders on child objects up to the next Rigidbody.

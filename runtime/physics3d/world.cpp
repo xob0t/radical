@@ -35,6 +35,19 @@ bool* trigger_flag(Object* obj) {
     return nullptr;
 }
 
+PhysicsMaterial* physics_material(int32_t id) {
+    if (!id) return nullptr;
+    auto* m = fast_object_cast<PhysicsMaterial>(find_object(id));
+    return m && !m->is_destroyed() ? m : nullptr;
+}
+
+Surface surface_of(int32_t material_id) {
+    if (auto* m = physics_material(material_id)) return m->surface;
+    const auto& s = settings();
+    if (auto* def = physics_material(s.default_material_id)) return def->surface;
+    return s.default_material;
+}
+
 CapsuleGeometry scaled_capsule(const CapsuleShape& shape, Vector3 scale) {
     const float x = std::abs(scale.x), y = std::abs(scale.y), z = std::abs(scale.z);
     constexpr float q = 0.70710678f;
@@ -893,7 +906,7 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
     const bool changed = version != entry.version || entry.shape.revision != mesh.revision();
-    const auto surface = c->material.value_or(settings().default_material);
+    const auto surface = surface_of(c->material_id);
     const uint8_t listen = rb ? uint8_t(kContactListenAll) : contact_listen_for(c->game_object);
     world.has_triggers |= c->is_trigger;
     if (trigger_out) *trigger_out |= c->is_trigger;
@@ -971,7 +984,7 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     if (mark_seen) entry.seen = true;
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
-    const auto surface = c->material.value_or(settings().default_material);
+    const auto surface = surface_of(c->material_id);
     const uint8_t listen = contact_listen_for(c->game_object);
     if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
         entry.surface == surface) {
@@ -1063,7 +1076,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     part.collision_mask = settings().layers[part.layer];
     part.collider = c->creation;
     part.trigger = c->is_trigger;
-    part.surface = c->material.value_or(settings().default_material);
+    part.surface = surface_of(c->material_id);
     world.has_triggers |= part.trigger;
     if (trigger_out) *trigger_out |= part.trigger;
     part.local.position = shape.center;
@@ -1626,6 +1639,24 @@ void note_body_dirty(Rigidbody* rb) {
 
 void note_joints_dirty() {
     world.dirty_joints = true;
+}
+
+void note_material_changed(const PhysicsMaterial* m) {
+    if (!m) return;
+    const int32_t id = m->instance_id;
+    if (project && project->default_material_id == id) {
+        project->default_material = m->surface;
+        mark_dirty();
+        return;
+    }
+    for (auto* c : meshes.view())
+        if (c && c->material_id == id) note_state_changed(c);
+    for (auto* c : boxes.view())
+        if (c && c->material_id == id) note_state_changed(c);
+    for (auto* c : spheres.view())
+        if (c && c->material_id == id) note_state_changed(c);
+    for (auto* c : capsules.view())
+        if (c && c->material_id == id) note_state_changed(c);
 }
 
 void mark_dirty() {
@@ -3137,6 +3168,30 @@ void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const V
         }
     }
     if (scene && scene->accumulate(id, forces, mode, force, torque, position)) {
+        set_sleeping(false);
+        mark_body_state_dirty(false);
+    }
+}
+
+void Rigidbody::add_explosion_force(float explosion_force, Vector3 explosion_position, float explosion_radius,
+                                    float upwards_modifier, ForceMode mode) {
+    if (dynamics.kinematic || destroying || persistent_asset || !player::active_in_hierarchy_for_scripts(game_object) ||
+        game_object->destroying || !transform()) return;
+    if (!world.scene) sync_transforms();
+    const auto* scene = world.scene.get();
+    if (!scene) return;
+    auto id = world.bodies.synced_dynamic(*this);
+    if (!id || query_full_sync_needed()) {
+        sync_single_body_structural(this);
+        id = world.bodies.synced_dynamic(*this);
+        if (!id) {
+            sync_transforms();
+            scene = world.scene.get();
+            id = world.bodies.synced_dynamic(*this);
+        }
+    }
+    if (scene && scene->accumulate_explosion(id, forces, explosion_force, explosion_position, explosion_radius,
+                                             upwards_modifier, mode)) {
         set_sleeping(false);
         mark_body_state_dirty(false);
     }

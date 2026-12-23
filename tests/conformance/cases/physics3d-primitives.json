@@ -1,0 +1,6 @@
+{
+  "probe": "create-primitive",
+  "case": "physics3d",
+  "fps": 50,
+  "opt_in": true
+}

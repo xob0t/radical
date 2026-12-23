@@ -1406,6 +1406,78 @@ bool Scene::accumulate(BodyId id, Forces& forces, ForceMode mode, Vector3 force,
     return true;
 }
 
+bool Scene::accumulate_explosion(BodyId id, Forces& forces, float explosion_force, Vector3 explosion_position,
+                                 float explosion_radius, float upwards_modifier, ForceMode mode) const {
+    auto* rb = impl_->moving(id, false);
+    const PxVec3 origin = px(explosion_position);
+    if (!rb || !std::isfinite(explosion_force) || !origin.isFinite() ||
+        !std::isfinite(explosion_radius) || !std::isfinite(upwards_modifier))
+        return false;
+
+    const PxTransform actor_pose = rb->getGlobalPose();
+    const PxVec3 world_com = actor_pose.transform(rb->getCMassLocalPose().p);
+    const PxU32 shape_count = rb->getNbShapes();
+    PxShape* stack_shapes[16];
+    std::vector<PxShape*> heap_shapes;
+    PxShape** shapes = stack_shapes;
+    if (shape_count > 16) {
+        heap_shapes.resize(shape_count);
+        shapes = heap_shapes.data();
+    }
+    if (shape_count > 0) rb->getShapes(shapes, shape_count);
+
+    auto closest_on_body = [&](const PxVec3& query) -> PxVec3 {
+        bool found = false;
+        float best_d2 = std::numeric_limits<float>::infinity();
+        PxVec3 best_p = world_com;
+        for (PxU32 i = 0; i < shape_count; ++i) {
+            PxShape* s = shapes[i];
+            if (!s || !s->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) continue;
+            const auto gh = s->getGeometry();
+            if (gh.getType() == PxGeometryType::eTRIANGLEMESH) continue;
+            PxVec3 p = query;
+            const float d2 = PxGeometryQuery::pointDistance(query, gh.any(), actor_pose * s->getLocalPose(), &p);
+            if (d2 == 0.0f) return query;
+            if (d2 > 0.f && d2 < best_d2) {
+                best_d2 = d2;
+                best_p = p;
+                found = true;
+            }
+        }
+        return found ? best_p : world_com;
+    };
+
+    const PxVec3 closest = closest_on_body(origin);
+    const float dist = (closest - origin).magnitude();
+    float falloff = 1.0f;
+    if (explosion_radius > 0.0f) {
+        if (dist >= explosion_radius) return false;
+        falloff = 1.0f - dist / explosion_radius;
+    }
+
+    PxVec3 force_origin = origin;
+    PxVec3 apply_point = closest;
+    if (upwards_modifier != 0.0f) {
+        force_origin.y -= upwards_modifier;
+        apply_point = closest_on_body(force_origin);
+    }
+
+    PxVec3 delta = apply_point - force_origin;
+    float len = delta.magnitude();
+    if (len <= 1e-6f) {
+        delta = world_com - force_origin;
+        len = delta.magnitude();
+    }
+    PxVec3 dir;
+    if (len > 1e-6f) dir = delta / len;
+    else if (upwards_modifier != 0.0f) dir = PxVec3(0.0f, upwards_modifier > 0.0f ? 1.0f : -1.0f, 0.0f);
+    else return false;
+
+    const Vector3 f = vec(dir * (explosion_force * falloff));
+    const Vector3 pt = vec(apply_point);
+    return accumulate(id, forces, mode, f, {}, &pt);
+}
+
 void Scene::apply(BodyId id, const Forces& forces) {
     auto* rb = impl_->moving(id, false);
     if (!rb) return;
