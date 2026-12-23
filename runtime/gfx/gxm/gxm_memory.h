@@ -114,6 +114,33 @@ public:
         return size >= block_size_ / 2 ? align_up_size(size, granule_) : block_size_;
     }
 
+    // Effective kernel block size that grow_and_alloc() will obtain for `size` given `kernel_free`,
+    // mirroring new_shared_block()'s halving step-down when `kernel_free < block_size_` (and
+    // accounting for any smaller empty shared blocks that new_block_with_retry() would release first).
+    // If even the smallest feasible block (`align_up(size, granule_)`) exceeds available memory,
+    // returns that smallest feasible block so emergency reclaim still fires.
+    size_t effective_grow_bytes_for(size_t size, size_t kernel_free) const {
+        size = align_up_size(std::max<size_t>(size, 16), 16);
+        if (size >= block_size_ / 2) return align_up_size(size, granule_);
+        const size_t min_block = align_up_size(size, granule_);
+        if (min_block == 0 || min_block >= block_size_) return block_size_;
+        size_t avail = kernel_free;
+        for (const Block* b : blocks_) {
+            if (is_empty_shared(*b)) avail = (SIZE_MAX - avail < b->size) ? SIZE_MAX : avail + b->size;
+        }
+        if (avail >= block_size_) return block_size_;
+        size_t cand = align_up_size(block_size_ / 2, granule_);
+        if (cand >= block_size_) cand = min_block;
+        if (cand < min_block) cand = min_block;
+        for (;;) {
+            if (cand <= avail) return cand;
+            if (cand <= min_block) return min_block;
+            size_t next = align_up_size(cand / 2, granule_);
+            if (next < min_block || next >= cand) next = min_block;
+            cand = next;
+        }
+    }
+
     // Whether `size` would exceed the explicit test limit (set_limit).
     bool exceeds_limit(size_t size) const {
         if (!limit_) return false;
@@ -585,27 +612,32 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
     if (uint8_t* p = heap.try_alloc_existing(size, align, got)) return p;
 
     const bool own = heap.needs_own_block(size);
-    const size_t grow_bytes = heap.grow_bytes_for(size);
     const size_t effective_emergency =
         cfg.target_kernel_free > 0 ? std::min(cfg.emergency_kernel_free, cfg.target_kernel_free) : 0;
 
     if (allow_reclaim && cfg.target_kernel_free > 0 && !heap.exceeds_limit(size)) {
         size_t kernel_free = query_kernel_free();
-        if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
+        size_t eff_grow = heap.effective_grow_bytes_for(size, kernel_free);
+        if (should_reclaim_before_grow(eff_grow, kernel_free, cfg.target_kernel_free)) {
             if (own) {
                 // grow_and_alloc() drops an unused upload_reserve block for dedicated requests
                 // anyway; dropping it first can satisfy headroom with zero texture evictions.
-                if (heap.drop_upload_reserve()) kernel_free = query_kernel_free();
-                if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free) &&
+                if (heap.drop_upload_reserve()) {
+                    kernel_free = query_kernel_free();
+                    eff_grow = heap.effective_grow_bytes_for(size, kernel_free);
+                }
+                if (should_reclaim_before_grow(eff_grow, kernel_free, cfg.target_kernel_free) &&
                     heap.has_empty_shared()) {
-                    const size_t deficit = headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
-                    if (heap.trim_empty_shared(deficit, current_frame, cfg.empty_shared_idle_frames, false) > 0)
+                    const size_t deficit = headroom_deficit(eff_grow, kernel_free, cfg.target_kernel_free);
+                    if (heap.trim_empty_shared(deficit, current_frame, cfg.empty_shared_idle_frames, false) > 0) {
                         kernel_free = query_kernel_free();
+                        eff_grow = heap.effective_grow_bytes_for(size, kernel_free);
+                    }
                 }
             }
-            if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
+            if (should_reclaim_before_grow(eff_grow, kernel_free, cfg.target_kernel_free)) {
                 const bool emergency =
-                    effective_emergency > 0 && should_reclaim_before_grow(grow_bytes, kernel_free, effective_emergency);
+                    effective_emergency > 0 && should_reclaim_before_grow(eff_grow, kernel_free, effective_emergency);
                 const ReclaimMode mode = emergency ? ReclaimMode::HardProactive : ReclaimMode::SoftProactive;
                 const size_t floor_target = emergency ? effective_emergency : cfg.target_kernel_free;
                 bool& cooldown_active = emergency ? state.emergency_cooldown_active : state.cooldown_active;
@@ -622,7 +654,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                     bool satisfied = false;
                     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
                         const size_t need =
-                            own ? headroom_deficit(grow_bytes, kernel_free, floor_target) : shared_need;
+                            own ? headroom_deficit(eff_grow, kernel_free, floor_target) : shared_need;
                         const size_t request_bytes = std::max(need, cfg.min_reclaim_bytes);
                         const size_t reclaimed = reclaim_fn(request_bytes, mode);
                         if (reclaimed == 0) break;
@@ -634,20 +666,24 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                                 return p;
                             }
                             kernel_free = query_kernel_free();
-                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, floor_target)) {
+                            eff_grow = heap.effective_grow_bytes_for(size, kernel_free);
+                            if (!should_reclaim_before_grow(eff_grow, kernel_free, floor_target)) {
                                 state.proactive_satisfied++;
                                 satisfied = true;
                                 break;
                             }
                         } else {
                             kernel_free = query_kernel_free();
-                            const size_t cur_deficit = headroom_deficit(grow_bytes, kernel_free, floor_target);
+                            eff_grow = heap.effective_grow_bytes_for(size, kernel_free);
+                            const size_t cur_deficit = headroom_deficit(eff_grow, kernel_free, floor_target);
                             if (cur_deficit > 0 && heap.has_empty_shared()) {
                                 if (heap.trim_newly_emptied_shared(cur_deficit, current_frame,
-                                                                   cfg.empty_shared_idle_frames) > 0)
+                                                                   cfg.empty_shared_idle_frames) > 0) {
                                     kernel_free = query_kernel_free();
+                                    eff_grow = heap.effective_grow_bytes_for(size, kernel_free);
+                                }
                             }
-                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, floor_target)) {
+                            if (!should_reclaim_before_grow(eff_grow, kernel_free, floor_target)) {
                                 state.proactive_satisfied++;
                                 satisfied = true;
                                 break;
