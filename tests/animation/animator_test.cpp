@@ -6216,6 +6216,137 @@ int main() {
         retire_object(c_upper);
     }
 
+    // AnimWriteDomain::Material unchanged-write skipping and external invalidation:
+    // - Unchanged Kind::Material Animator hits whole_skip without writing slots;
+    // - External Renderer::clear_property_block(), Renderer::edit_property_block(), Material.SetFloat,
+    //   and Renderer::set_shared_material() immediately invalidate AnimWriteDomain::Material so the next
+    //   Animator evaluation restores the animated values cleanly (100% Unity semantics);
+    // - Unrelated SpriteRenderer (not Kind::Material-bound) mutating its property block does NOT bump
+    //   AnimWriteDomain::Material.
+    {
+        const int32_t fade_id = render::property_id("_Fade");
+        const int32_t color_id = render::property_id("_Tint");
+
+        auto* mat = new render::Material();
+        mat->props.set_float(fade_id, 0.35f);  // initially matches clip value to test no-MPB-yet invalidation
+        const float init_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        mat->props.set_vector(color_id, init_tint);
+
+        auto d = std::make_shared<anim::ClipData>();
+        d->constants = {0.35f, 0.25f};
+        anim::Binding bf;
+        bf.path = h("fx");
+        bf.type_id = int32_t(ClassID::SpriteRenderer);
+        bf.custom_type = anim::kCustomRendererMaterial;
+        bf.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+        bf.first_curve = 0;
+        bf.curves = 1;
+        anim::Binding ba;
+        ba.path = h("fx");
+        ba.type_id = int32_t(ClassID::SpriteRenderer);
+        ba.custom_type = anim::kCustomRendererMaterial;
+        ba.attribute = (3u << 28) | (h("_Tint") & 0x0fffffffu);
+        ba.first_curve = 1;
+        ba.curves = 1;
+        d->bindings = {bf, ba};
+
+        AnimationClip* mclip = make_clip("MatSkip", 1.0f, true, d);
+        anim::StateMachine msm;
+        msm.states = {state("Hold", 0)};
+        auto* mctrl = make_ctrl({mclip}, {}, {msm}, {anim::Layer{}});
+
+        GameObject* mroot = make_go("matskip_root", nullptr);
+        GameObject* mfx = make_go("fx", mroot->transform());
+        auto* sr = new render::SpriteRenderer();
+        sr->push_shared_material(mat);
+        mfx->add_component(sr);
+        auto* ma = new Animator();
+        mroot->add_component(ma);
+        ma->controller = mctrl;
+        ma->ensure_initialized();
+
+        // First evaluation writes _Tint.a=0.25 into MPB and observes _Fade==0.35 from material.
+        anim::update_one(ma, 0.0f);
+        auto read_fade = [&]() -> float {
+            if (const auto* pb = sr->property_block_if_any())
+                if (const auto* pv = pb->find(fade_id)) return pv->as_float();
+            if (auto* m = sr->active_material(0))
+                if (const auto* pv = m->props.find(fade_id)) return pv->as_float();
+            return -1.0f;
+        };
+        auto read_tint_a = [&]() -> float {
+            if (const auto* pb = sr->property_block_if_any())
+                if (const auto* pv = pb->find(color_id)) return pv->vec_component(3);
+            if (auto* m = sr->active_material(0))
+                if (const auto* pv = m->props.find(color_id)) return pv->vec_component(3);
+            return -1.0f;
+        };
+        expect(near(read_fade(), 0.35f) && near(read_tint_a(), 0.25f),
+               "Material domain: initial evaluation applies float and color-channel curves");
+
+        // Second evaluation with dt=0 must hit whole_skip with 0 written slots.
+        anim::reset_skip_write_stats();
+        anim::update_one(ma, 0.0f);
+        auto st1 = anim::skip_write_stats();
+        expect(st1.whole_skipped_animators == 1 && st1.slot_written == 0,
+               "Material domain: unchanged Kind::Material Animator hits whole_skip with 0 writes");
+
+        // Unrelated Renderer (even with anim_bound=true from non-Material animation) editing its MPB
+        // must NOT bump AnimWriteDomain::Material.
+        auto* unrelated_sr = new render::SpriteRenderer();
+        unrelated_sr->anim_bound = true;
+        const uint64_t mat_ep_before = anim_write_epoch(AnimWriteDomain::Material);
+        unrelated_sr->edit_property_block().set_float(fade_id, 0.9f);
+        unrelated_sr->clear_property_block();
+        expect(anim_write_epoch(AnimWriteDomain::Material) == mat_ep_before,
+               "Material domain: unrelated Renderer MPB edits do not bump AnimWriteDomain::Material");
+        delete unrelated_sr;
+
+        // External SetPropertyBlock(null) / clear_property_block() must invalidate skip and restore _Tint.a=0.25.
+        sr->clear_property_block();
+        expect(near(read_tint_a(), 1.0f), "Material domain: clear_property_block reverts _Tint.a to material default");
+        anim::update_one(ma, 0.0f);
+        expect(near(read_tint_a(), 0.25f),
+               "Material domain: next Animator tick restores _Tint.a after clear_property_block");
+
+        // External MPB overwrite must invalidate skip and restore _Fade=0.35.
+        sr->edit_property_block().set_float(fade_id, 0.99f);
+        anim::update_one(ma, 0.0f);
+        expect(near(read_fade(), 0.35f),
+               "Material domain: next Animator tick restores _Fade after external MPB write");
+
+        // External Material.SetFloat when _Fade had no MPB override (fell back to Material::props):
+        // clear MPB, let Animator settle with _Fade matching Material::props (0.35), then mutate Material::props.
+        sr->clear_property_block();
+        anim::update_one(ma, 0.0f);  // settles: _Fade not in MPB (matches mat 0.35), _Tint in MPB (0.25)
+        auto set_mat_float = reinterpret_cast<void (*)(intptr_t, int32_t, float)>(
+            icalls::registered_for_test("UnityEngine.Material::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)"));
+        expect(set_mat_float != nullptr, "Material domain: Material.SetFloatImpl icall registered");
+        if (set_mat_float) {
+            set_mat_float(reinterpret_cast<intptr_t>(mat), fade_id, 0.88f);
+            expect(near(read_fade(), 0.88f), "Material domain: external Material.SetFloat updates fallback value");
+            anim::update_one(ma, 0.0f);
+            expect(near(read_fade(), 0.35f),
+                   "Material domain: next Animator tick overrides _Fade into MPB after Material.SetFloat");
+        }
+
+        // External Renderer::set_shared_material() swap must also invalidate skip cleanly.
+        sr->clear_property_block();
+        auto* mat2 = new render::Material();
+        mat2->props.set_float(fade_id, 0.77f);
+        mat2->props.set_vector(color_id, init_tint);
+        sr->set_shared_material(0, mat2);
+        anim::update_one(ma, 0.0f);
+        expect(near(read_fade(), 0.35f) && near(read_tint_a(), 0.25f),
+               "Material domain: next Animator tick re-applies curves after sharedMaterial swap");
+
+        player::destroy_immediate(mroot);
+        retire_object(mctrl);
+        retire_object(mclip);
+        retire_object(mat);
+        retire_object(mat2);
+    }
+
     delete move;
     delete a;
     delete ctrl;

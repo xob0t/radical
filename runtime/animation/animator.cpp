@@ -75,7 +75,8 @@ inline bool slot_value_matches(const Slot& s, const float* a, int32_t a_obj, con
         case Kind::Scale: return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
         case Kind::Rotation: return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
         case Kind::FloatField:
-        case Kind::Registered: return a[0] == b[0];
+        case Kind::Registered:
+        case Kind::Material: return a[0] == b[0];
         default: return false;
     }
 }
@@ -2611,15 +2612,15 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
         const bool skip_on = skip_unchanged_enabled();
         const uint64_t cur_retire_ep = anim_retire_epoch();
-        uint8_t clean_domains = 0;
+        uint16_t clean_domains = 0;
         if (skip_on && rt->written_valid && rt->written_retire_epoch == cur_retire_ep &&
             rt->skippable_domain_mask != 0) {
-            uint8_t mask = rt->skippable_domain_mask;
+            uint16_t mask = rt->skippable_domain_mask;
             while (mask) {
                 const unsigned bit = unsigned(__builtin_ctz(mask));
-                mask &= uint8_t(mask - 1u);
+                mask &= uint16_t(mask - 1u);
                 if (anim_write_epoch(AnimWriteDomain(bit)) == rt->written_epochs[bit])
-                    clean_domains |= uint8_t(1u << bit);
+                    clean_domains |= uint16_t(1u << bit);
             }
         }
         const bool all_skippable_clean =
@@ -2700,14 +2701,14 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 const bool animated = s.out_stamp == out_stamp;
                 if (!animated && base_wd <= 0.0f) {
                     if (s.wrote_valid && s.write_domain < kAnimWriteDomainCount &&
-                        !(clean_domains & uint8_t(1u << s.write_domain))) {
+                        !(clean_domains & uint16_t(1u << s.write_domain))) {
                         s.wrote_valid = false;
                         s.last_write_was_def = false;
                     }
                     continue;
                 }
                 const uint8_t dom = s.write_domain;
-                const bool dom_clean = dom < kAnimWriteDomainCount && ((clean_domains & uint8_t(1u << dom)) != 0);
+                const bool dom_clean = dom < kAnimWriteDomainCount && ((clean_domains & uint16_t(1u << dom)) != 0);
 
                 // Per-slot fast path 1: unanimated WriteDefaults slot that already wrote s.def in a clean pass.
                 // Skips touching SlotBlend and dereferencing Object* o.
@@ -2892,10 +2893,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (skip_on && !write_ran_scripts && !saw_shared_transform) {
                 const uint64_t end_retire_ep = anim_retire_epoch();
                 if (end_retire_ep == cur_retire_ep) {
-                    uint8_t mask = rt->skippable_domain_mask;
+                    uint16_t mask = rt->skippable_domain_mask;
                     while (mask) {
                         const unsigned bit = unsigned(__builtin_ctz(mask));
-                        mask &= uint8_t(mask - 1u);
+                        mask &= uint16_t(mask - 1u);
                         rt->written_epochs[bit] = anim_write_epoch(AnimWriteDomain(bit));
                     }
                     rt->written_retire_epoch = end_retire_ep;

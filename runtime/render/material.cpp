@@ -72,6 +72,7 @@ Shader::~Shader() {
 }
 
 void Material::on_retire() {
+    if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Material);
     material_equiv_forget(this);
     forget_material(this);
 }
@@ -96,6 +97,7 @@ void Material::apply_shader_defaults() {
             }
         }
     }
+    if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Material);
 }
 
 int32_t Material::compute_crc() const {

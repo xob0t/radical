@@ -206,6 +206,12 @@ public:
     Scene& operator=(const Scene&) = delete;
 
     bool empty() const;
+    // True when PhysX simulate()+fetchResults() can have any observable effect (at least one
+    // non-kinematic dynamic body, CharacterController, joint, pending kinematic MovePosition/
+    // MoveRotation target or post-move velocity reset, or pending constraint-ID release).
+    bool needs_simulation_step() const;
+    size_t actor_count() const;
+    bool has_moving_actors() const;
     BodyId add(const Body& body);  // no_body on invalid input or failure
     // Computes the convex envelope of the point cloud. Hulls can be shared by multiple actors.
     std::shared_ptr<const ConvexHull> cook_convex(const std::vector<Vector3>& points);

@@ -517,6 +517,18 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.I
         r->clear_property_block();
         return;
     }
+    // If the user fetched a SpriteRenderer's block via GetPropertyBlock and passed it back with only its unchanged
+    // sprite _MainTex, avoid allocating rare_ or copying+erasing.
+    if (r->class_id == ClassID::SpriteRenderer && mpb->props.all().size() == 1) {
+        auto* sr = static_cast<SpriteRenderer*>(r);
+        if (sr->sprite && !sr->sprite->is_destroyed() && sr->sprite->texture) {
+            const auto& sole = mpb->props.all()[0];
+            if (sole.first == prop_main_tex() && sole.second.texture() == sr->sprite->texture) {
+                r->clear_property_block();
+                return;
+            }
+        }
+    }
     PropertySheet& pb = r->edit_property_block();
     pb = mpb->props;
     // If the user fetched a SpriteRenderer's block via GetPropertyBlock and passed it back unchanged for _MainTex,
@@ -540,7 +552,8 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.I
     MaterialPropertyBlock* mpb = property_block(mpb_ptr);
     if (!r || !mpb) return;
     const PropertySheet* pb = r->property_block_if_any();
-    mpb->props = pb ? *pb : PropertySheet();
+    if (pb) mpb->props = *pb;
+    else mpb->props.clear();
     if (r->class_id == ClassID::SpriteRenderer) {
         auto* sr = static_cast<SpriteRenderer*>(r);
         if (sr->sprite && !sr->sprite->is_destroyed()) {
