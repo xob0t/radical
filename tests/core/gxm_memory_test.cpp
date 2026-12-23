@@ -2284,6 +2284,93 @@ void test_two_tier_stepdown_uses_effective_grow_bytes() {
         expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
                "dynamic soft->emergency escalation test frees cleanly");
     }
+
+    // Case 8: Single allocation-wide `max_attempts` cap across soft -> emergency escalation!
+    // Fragmented 90 MiB heap where SoftProactive runs 2 passes (pass 1 frees non-emptying shared
+    // allocations, pass 2 frees an 8 MiB soft dedicated block flipping raw free 10 -> 18 MiB and
+    // triggering HardProactive), and HardProactive frees non-emptying fragmented cold shared
+    // allocations: total reclaim passes MUST cap at `cfg.max_attempts` (4), NOT 4 + 4 = 8!
+    {
+        FakeBackend be;
+        be.max_bytes = 90 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+        // 3 x 16 MiB shared (24 x 2 MiB) + 8 MiB soft dedicated + 8 MiB pinned dedicated +
+        // 16 MiB recently emptied shared = 80 MiB reserved (10 MiB raw free).
+        std::vector<uint8_t*> slots;
+        for (int i = 0; i < 24; ++i) {
+            size_t g = 0;
+            slots.push_back(heap.alloc(2 * kM, 64, g));
+        }
+        size_t soft_ded_g = 0, pinned_ded_g = 0, tmp_g = 0;
+        uint8_t* soft_ded = heap.alloc(8 * kM, 256, soft_ded_g);
+        uint8_t* pinned_ded = heap.alloc(8 * kM, 256, pinned_ded_g);
+        uint8_t* tmp = heap.alloc(4 * kM, 64, tmp_g);
+        heap.free(tmp, tmp_g);
+        expect(heap.stats().blocks == 6 && (be.max_bytes - be.live_bytes) == 10 * kM,
+               "Case 8 setup: fragmented 90 MiB heap with 10 MiB raw free");
+
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.emergency_kernel_free = 6 * kM;
+        cfg.min_reclaim_bytes = 4 * kM;
+        cfg.max_attempts = 4;
+        cfg.empty_cooldown_frames = 60;
+        cfg.empty_shared_idle_frames = 180;
+        HeadroomReclaimState st;
+
+        // Non-emptying fragmented victims across the 3 shared blocks (odd indices stay live so no block empties).
+        const int soft_shared[3] = {0, 8, 16};
+        const int hard_shared[8] = {2, 10, 18, 4, 12, 20, 6, 14};
+        int next_hard = 0;
+        int soft_calls = 0, hard_calls = 0;
+        auto reclaim_fn = [&](size_t need, ReclaimMode rmode) -> size_t {
+            if (rmode == ReclaimMode::SoftProactive) {
+                soft_calls++;
+                if (soft_calls == 1) {
+                    size_t freed = 0;
+                    for (int idx : soft_shared) {
+                        heap.free(slots[idx], 2 * kM);
+                        slots[idx] = nullptr;
+                        freed += 2 * kM;
+                    }
+                    return freed;  // 6 MiB freed inside shared blocks; raw kernel_free still 10 MiB
+                }
+                if (soft_ded) {
+                    heap.free(soft_ded, soft_ded_g);
+                    soft_ded = nullptr;
+                    return soft_ded_g;  // 8 MiB dedicated -> raw free jumps 10 -> 18 MiB -> emergency!
+                }
+                return 0;
+            }
+            hard_calls++;
+            size_t freed = 0;
+            while (next_hard < 8 && freed < need) {
+                const int idx = hard_shared[next_hard++];
+                heap.free(slots[idx], 2 * kM);
+                slots[idx] = nullptr;
+                freed += 2 * kM;
+            }
+            return freed;
+        };
+
+        size_t ded16_g = 0;
+        uint8_t* ded16 = alloc_with_reclaim(
+            heap, 16 * kM, 256, ded16_g, true, 30, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(ded16 != nullptr && ded16_g == 16 * kM, "Case 8: 16 MiB dedicated alloc succeeds");
+        expect(soft_calls == 2 && hard_calls == 2 && (soft_calls + hard_calls) == int(cfg.max_attempts),
+               "Case 8: combined soft + emergency passes strictly bounded by single allocation-wide max_attempts (4)");
+        expect(st.emergency_cooldown_active && st.emergency_cooldown_until_frame == 90 && !st.cooldown_active,
+               "Case 8: emergency cooldown armed after exhausting budget, soft cooldown not spuriously armed");
+
+        heap.free(ded16, ded16_g);
+        heap.free(pinned_ded, pinned_ded_g);
+        for (uint8_t* q : slots)
+            if (q) heap.free(q, 2 * kM);
+        expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+               "Case 8 budget-cap test frees cleanly");
+    }
 }
 
 }  // namespace

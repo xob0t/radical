@@ -677,13 +677,13 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                 bool hard_exhausted = false;
                 bool soft_satisfied = false;
                 bool hard_satisfied = false;
-                size_t soft_attempts = 0;
-                size_t hard_attempts = 0;
+                size_t attempts = 0;
 
-                // Re-evaluate soft vs emergency tier dynamically on every iteration so freeing
-                // memory in SoftProactive that changes the grow projection (e.g. a dedicated
-                // request that now fits without releasing an empty shared block) can escalate
-                // seamlessly into HardProactive within the same allocation.
+                // Re-evaluate soft vs emergency tier dynamically on every iteration while enforcing
+                // a single allocation-wide `max_attempts` budget across both tiers so freeing memory
+                // in SoftProactive that changes the grow projection (e.g. a dedicated request that
+                // now fits without releasing an empty shared block) can escalate seamlessly into
+                // HardProactive without doubling the per-allocation reclaim cap.
                 for (;;) {
                     if (!should_reclaim_before_grow(proj.grow_bytes, proj.kernel_free, cfg.target_kernel_free)) break;
                     const bool emergency =
@@ -695,9 +695,8 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                     bool& tier_ran = emergency ? hard_ran : soft_ran;
                     bool& tier_exhausted = emergency ? hard_exhausted : soft_exhausted;
                     bool& tier_satisfied = emergency ? hard_satisfied : soft_satisfied;
-                    size_t& tier_attempts = emergency ? hard_attempts : soft_attempts;
 
-                    if (tier_exhausted || tier_attempts >= max_attempts) break;
+                    if (tier_exhausted || attempts >= max_attempts) break;
                     if (!tier_ran) {
                         if (cooldown_active && current_frame < cooldown_until) {
                             state.proactive_skipped_cooldown++;
@@ -708,7 +707,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                         state.proactive_triggers++;
                         if (emergency) state.proactive_emergency_triggers++;
                     }
-                    tier_attempts++;
+                    attempts++;
 
                     const ReclaimMode mode = emergency ? ReclaimMode::HardProactive : ReclaimMode::SoftProactive;
                     const size_t floor_target = emergency ? effective_emergency : cfg.target_kernel_free;
@@ -756,11 +755,11 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                 }
 
                 if (cfg.empty_cooldown_frames > 0) {
-                    if (soft_ran && (soft_exhausted || soft_attempts >= max_attempts) && !soft_satisfied) {
+                    if (soft_ran && !soft_satisfied && (soft_exhausted || (!hard_ran && attempts >= max_attempts))) {
                         state.cooldown_active = true;
                         state.cooldown_until_frame = current_frame + cfg.empty_cooldown_frames;
                     }
-                    if (hard_ran && (hard_exhausted || hard_attempts >= max_attempts) && !hard_satisfied) {
+                    if (hard_ran && !hard_satisfied && (hard_exhausted || attempts >= max_attempts)) {
                         state.emergency_cooldown_active = true;
                         state.emergency_cooldown_until_frame = current_frame + cfg.empty_cooldown_frames;
                     }
