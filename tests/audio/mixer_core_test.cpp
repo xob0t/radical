@@ -1567,7 +1567,104 @@ void test_silent_stream_fast_path() {
           "unmuted Vorbis stream resumes frame-exact after silent fast path (worst=%.6f)", double(worst));
 }
 
+void test_bus_gain_and_silent_voice_ranking() {
+    std::printf("Voice ranking (bus gain, silent exclusion, non-looping/newest tie-break):\n");
+    constexpr int kRate = 48000;
+    auto dc = ClipAudio::from_pcm16("dc", std::vector<int16_t>(kRate, 16384), 1, kRate);  // 0.5 linear
+
+    // 1. Muted / zero-volume voice with priority=0 must NOT steal the sole real-voice slot from an
+    //    audible priority=128 voice.
+    {
+        Rig rig(kRate, 1, 8);
+        Source muted_hi, zero_hi, audible_lo;
+        muted_hi.clip = zero_hi.clip = audible_lo.clip = dc;
+        muted_hi.loop = zero_hi.loop = audible_lo.loop = true;
+        muted_hi.priority = 0;
+        muted_hi.mute = true;
+        muted_hi.volume = 1.0f;
+        zero_hi.priority = 0;
+        zero_hi.volume = 0.0f;
+        audible_lo.priority = 128;
+        audible_lo.volume = 0.5f;  // 0.25 output
+        rig.mixer.play(muted_hi);
+        rig.mixer.play(zero_hi);
+        rig.mixer.play(audible_lo);
+        rig.run(2048);
+        check(std::fabs(rig.l(2047) - 0.25f) < 0.002f,
+              "muted/zero-vol priority=0 voices do not steal real slot from audible priority=128 (got %.4f)",
+              double(rig.l(2047)));
+    }
+
+    // 2. AudioMixerGroup bus faded to 0 (-80 dB), both directly and via a faded parent bus:
+    //    priority=0 voices on the faded bus drop to audibility==0 and do NOT steal real slots
+    //    from audible priority=128 voices on an active UI bus.
+    {
+        Rig rig(kRate, 1, 8);
+        rig.mixer.set_bus(1, 0, 0.0f, 1.0f);  // parent gameplay bus faded to 0 (-80 dB)
+        rig.mixer.set_bus(2, 1, 1.0f, 1.0f);  // child gameplay bus (inherits 0 from parent!)
+        rig.mixer.set_bus(3, 0, 1.0f, 1.0f);  // active UI SFX bus
+        Source faded_gp, ui_sfx;
+        faded_gp.clip = ui_sfx.clip = dc;
+        faded_gp.loop = true;
+        faded_gp.priority = 0;
+        faded_gp.volume = 1.0f;
+        ui_sfx.loop = false;
+        ui_sfx.priority = 128;
+        ui_sfx.volume = 0.6f;  // 0.30 output
+        rig.mixer.set_source_bus(faded_gp, 2, 1.0f);
+        rig.mixer.set_source_bus(ui_sfx, 3, 1.0f);
+        rig.mixer.play(faded_gp);
+        rig.mixer.play(ui_sfx);
+        rig.run(2048);
+        check(std::fabs(rig.l(2047) - 0.30f) < 0.002f,
+              "faded parent bus priority=0 voice does not steal real slot from audible UI bus (got %.4f)",
+              double(rig.l(2047)));
+
+        // Restoring parent bus gain to 1.0 immediately promotes priority=0 gameplay voice back to real!
+        rig.mixer.set_bus(1, 0, 1.0f, 1.0f);
+        rig.run(2048);
+        check(std::fabs(rig.l(4095) - 0.50f) < 0.002f,
+              "restoring parent bus gain promotes priority=0 gameplay voice back to real (got %.4f)",
+              double(rig.l(4095)));
+    }
+
+    // 3. Equal priority & equal audibility tie-breakers:
+    //    (a) non-looping one-shot SFX beats looping ambience;
+    //    (b) among two non-looping voices at equal priority/audibility, newer voice beats older voice.
+    {
+        Rig rig(kRate, 1, 8);
+        auto dc_lo = ClipAudio::from_pcm16("dc_lo", std::vector<int16_t>(kRate, 8192), 1, kRate);   // 0.25
+        auto dc_hi = ClipAudio::from_pcm16("dc_hi", std::vector<int16_t>(kRate, 24576), 1, kRate);  // 0.75
+        Source ambient, sfx_old, sfx_new;
+        ambient.clip = dc_lo;
+        ambient.loop = true;
+        ambient.priority = 128;
+        ambient.volume = 1.0f;
+        sfx_old.clip = dc_hi;
+        sfx_old.loop = false;
+        sfx_old.priority = 128;
+        sfx_old.volume = 1.0f;
+        rig.mixer.play(ambient);
+        rig.mixer.play(sfx_old);
+        rig.run(2048);
+        check(std::fabs(rig.l(2047) - 0.75f) < 0.002f,
+              "equal priority/audibility tie-break: non-looping SFX beats looping ambience (got %.4f)",
+              double(rig.l(2047)));
+
+        sfx_new.clip = dc_lo;
+        sfx_new.loop = false;
+        sfx_new.priority = 128;
+        sfx_new.volume = 1.0f;
+        rig.mixer.play(sfx_new);
+        rig.run(2048);
+        check(std::fabs(rig.l(4095) - 0.25f) < 0.002f,
+              "equal priority/audibility tie-break: newer non-looping voice beats older voice (got %.4f)",
+              double(rig.l(4095)));
+    }
+}
+
 int main() {
+    test_bus_gain_and_silent_voice_ranking();
     test_play_scheduled_intro_loop();
     test_fast_resampling(true);
     test_fast_resampling(false);

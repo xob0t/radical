@@ -514,11 +514,11 @@ void first_play_review_tests() {
               "a clip declared with 0 channels and no length plays by its bank (2 ch), from frame 7000 exactly");
     }
     {
-        // 9b. Explicit seek while waiting on a deferred long (>= 2 s) clip (CompressedInMemory, DecompressOnLoad,
-        //     Streaming): starts at the exact sought frame rather than skipping pre-seek elapsed time or discarding
-        //     a near-end seek.
+        // 9b. Explicit seek while waiting on a deferred long (>= 10 s non-looping) clip (CompressedInMemory,
+        //     DecompressOnLoad, Streaming): starts at the exact sought frame rather than skipping pre-seek elapsed
+        //     time or discarding a near-end seek.
         BankSpec long_spec;
-        long_spec.samples = 88200;  // 2.0 s @ 44100 Hz (at the >= 2 s long-clip catch-up threshold)
+        long_spec.samples = 441000;  // 10.0 s @ 44100 Hz (at the >= 10 s non-looping catch-up threshold)
         std::vector<int16_t> long_pcm;
         const std::vector<uint8_t> long_bank = make_bank(long_spec, &long_pcm);
         auto long_l = [&](int64_t f) { return float(long_pcm[size_t(2 * f)]) / 32768.0f; };
@@ -530,11 +530,11 @@ void first_play_review_tests() {
         };
         const SeekCase cases[] = {
             {LoadType::CompressedInMemory, "CompressedInMemory", 7000, 4096},
-            {LoadType::CompressedInMemory, "CompressedInMemory", 86000, 2200},
+            {LoadType::CompressedInMemory, "CompressedInMemory", 438800, 2200},
             {LoadType::DecompressOnLoad, "DecompressOnLoad", 7000, 4096},
-            {LoadType::DecompressOnLoad, "DecompressOnLoad", 86000, 2200},
+            {LoadType::DecompressOnLoad, "DecompressOnLoad", 438800, 2200},
             {LoadType::Streaming, "Streaming", 7000, 4096},
-            {LoadType::Streaming, "Streaming", 86000, 2200},
+            {LoadType::Streaming, "Streaming", 438800, 2200},
         };
         for (const SeekCase& sc : cases) {
             auto gated = std::make_shared<GatedBytes>(long_bank);
@@ -2650,15 +2650,46 @@ void test_late_open_cursor_catchup() {
         rig.mixer.stop_workers();
     }
 
-    // 4. Long unscheduled streaming clip (>= 2 s) opening late catches up to missed elapsed frames.
+    // 4. Long unscheduled streaming clip (looping >= 2 s, OR non-looping music >= 10 s) opening late catches up
+    //    to missed elapsed frames.
     {
         BankSpec spec;
-        spec.samples = 132300;  // 3.0 s @ 44100 Hz
+        spec.samples = 132300;  // 3.0 s @ 44100 Hz (looping)
         std::vector<int16_t> pcm;
         const std::vector<uint8_t> bank = make_bank(spec, &pcm);
         auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
         auto gated = std::make_shared<GatedBytes>(bank);
-        auto clip = ClipAudio::deferred("long_stream", LoadType::Streaming, 2, 44100, spec.samples,
+        auto clip = ClipAudio::deferred("long_loop_stream", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        s.loop = true;
+        rig.mixer.play(s);  // due = 0
+        rig.run(10240, 1);  // missed = 10240
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 6; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 10240;
+        for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (10240 + f))] == clip_l(10240 + f);
+        check(exact && rig.mixer.stats().underruns.load() == 0,
+              "catch-up looping streaming clip (>= 2s): catches up phase-locked to frame 10240 (s0=%lld exact=%d)",
+              (long long)s0, int(exact));
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+    }
+    {
+        BankSpec spec;
+        spec.samples = 441000;  // 10.0 s @ 44100 Hz (music-length non-looping)
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("long_music_stream", LoadType::Streaming, 2, 44100, spec.samples,
                                         [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
         RtRig rig(44100);
         Source s;
@@ -2675,16 +2706,17 @@ void test_late_open_cursor_catchup() {
         bool exact = s0 == 10240;
         for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (10240 + f))] == clip_l(10240 + f);
         check(exact && rig.mixer.stats().underruns.load() == 0,
-              "catch-up long streaming clip (>= 2s): catches up phase-locked to frame 10240 (s0=%lld exact=%d)",
+              "catch-up music-length non-looping stream (>= 10s): catches up to frame 10240 (s0=%lld exact=%d)",
               (long long)s0, int(exact));
         rig.mixer.stop(s);
         rig.mixer.stop_workers();
     }
 
-    // 5. Short unscheduled one-shot SFX (< 2 s) opening late stays intact at frame 0 (no transient chop).
+    // 5. Unscheduled non-looping SFX (< 10 s, including 0.5 s short and 3.36 s stinger/death SFX) opening late
+    //    must stay intact at frame 0 (never chop off the initial attack transient).
     {
         BankSpec spec;
-        spec.samples = 22050;  // 0.5 s @ 44100 Hz (< 2 s)
+        spec.samples = 22050;  // 0.5 s @ 44100 Hz
         std::vector<int16_t> pcm;
         const std::vector<uint8_t> bank = make_bank(spec, &pcm);
         auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
@@ -2705,6 +2737,52 @@ void test_late_open_cursor_catchup() {
             intact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
         check(intact, "short unscheduled one-shot (< 2s): preserved intact from frame 0 (s0=%lld)", (long long)s0);
         rig.mixer.stop_workers();
+    }
+    {
+        // 5b. Unscheduled non-looping 3.36 s SFX (both Play and PlayOneShot, both CompressedInMemory and Streaming)
+        //     delayed by 8 blocks must start at clip frame 0 with attack transient intact.
+        BankSpec spec;
+        spec.samples = 148176;  // 3.36 s @ 44100 Hz
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+        for (LoadType lt : {LoadType::CompressedInMemory, LoadType::Streaming}) {
+            for (bool as_oneshot : {false, true}) {
+                auto gated = std::make_shared<GatedBytes>(bank);
+                auto clip = ClipAudio::deferred("sfx_3_36s", lt, 2, 44100, spec.samples,
+                                                [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+                RtRig rig(44100);
+                Source s;
+                if (as_oneshot) {
+                    rig.mixer.play_one_shot(s, clip, 1.0f);
+                } else {
+                    s.clip = clip;
+                    rig.mixer.play(s);
+                }
+                rig.run(8192, 1);  // 8 DSP blocks (~186 ms) open delay
+                gated->open_all = true;
+                wait_for([&] {
+                    if (as_oneshot) return clip->ready() && rig.mixer.waiting() == 0;
+                    return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096;
+                });
+                for (int b = 0; b < 6; b++) {
+                    if (!as_oneshot && s.stream && s.stream->streamer_filled()) {
+                        wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+                    }
+                    rig.run(1024, 1);
+                }
+                const int64_t s0 = rig.first_sound();
+                bool intact = s0 >= 8192;
+                for (int64_t f = 0; intact && f < 4096; f++)
+                    intact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+                check(intact && (as_oneshot || (s.stream->first_frame() == 0 && s.stream->catch_up_skipped() == 0)),
+                      "unscheduled non-looping 3.36 s SFX (%s, %s): attack preserved intact from frame 0 (s0=%lld)",
+                      lt == LoadType::Streaming ? "Streaming" : "CompressedInMemory",
+                      as_oneshot ? "PlayOneShot" : "Play", (long long)s0);
+                rig.mixer.stop(s, true);
+                rig.mixer.stop_workers();
+            }
+        }
     }
 
     // 6. Paused before open: paused duration is completely excluded from catch-up on both worker and mixer.
@@ -3962,6 +4040,7 @@ void test_deferred_compressed_in_memory_catchup() {
         RtRig rig_ref(kRate);
         Source r0, r1;
         r0.clip = ref_clip0;
+        r0.loop = true;
         r1.clip = ref_clip1;
         rig_ref.mixer.play(r0);
         rig_ref.mixer.play(r1, Mixer::When::AtDsp, layer1_sec);
@@ -3993,6 +4072,7 @@ void test_deferred_compressed_in_memory_catchup() {
         RtRig rig_test(kRate);
         Source s0, s1;
         s0.clip = clip0;
+        s0.loop = true;
         s1.clip = clip1;
         rig_test.mixer.play(s0);
         rig_test.mixer.play(s1, Mixer::When::AtDsp, layer1_sec);
@@ -4153,6 +4233,7 @@ void test_deferred_compressed_in_memory_catchup() {
             RtRig rig(kRate);
             Source s;
             s.clip = clip;
+            s.loop = true;
             rig.mixer.play(s);
             rig.run(3 * kBlock, 1);  // 3072 unpaused late frames
             rig.mixer.pause(s);
@@ -4211,6 +4292,7 @@ void test_deferred_compressed_in_memory_catchup() {
             RtRig rig2(kRate);
             Source s2;
             s2.clip = clip2;
+            s2.loop = true;
             rig2.mixer.play(s2);
             rig2.run(3 * kBlock, 1);  // 3072 positive-pitch late frames
             s2.pitch = 0.0f;
@@ -5349,7 +5431,215 @@ void test_mem_worker_low_fills_and_prewarm_preemption() {
     }
 }
 
+void test_reseek_slot_reservation_and_mem_worker_priority() {
+    std::printf("Virtual-to-real reseek slot reservation & mem_worker priority order:\n");
+    constexpr int kRate = 44100;
+    constexpr int kBlock = 1024;
+    const std::vector<uint8_t> vbank = make_vorbis_sine_bank(kRate * 3, 440.0, 0.35f);
+    std::string err;
+    auto clip = ClipAudio::load("reseek_storm_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                LoadType::CompressedInMemory, &err);
+    check(clip != nullptr, "reseek storm: loaded CompressedInMemory Vorbis clip");
+    if (!clip) return;
+
+    // 1. Slot-vacation cascade prevention:
+    //    4 real slots occupied by 4 priority-0 voices + 10 virtual priority-128 voices.
+    //    When 1 real voice stops and only 1 real slot opens up, ONLY 1 virtual voice may enter
+    //    needs_reseek() — it must keep its real slot across blocks instead of vacating it and
+    //    cascading the other 9 virtual voices into needs_reseek() simultaneously.
+    {
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.real_voices = 4;
+        cfg.virtual_voices = 32;
+        cfg.memory_buffer_ms = 500;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+
+        std::vector<Source> reals(4), virts(10);
+        for (int i = 0; i < 4; ++i) {
+            reals[i].clip = clip;
+            reals[i].priority = 0;
+            reals[i].loop = true;
+            m.play(reals[i]);
+        }
+        for (int i = 0; i < 10; ++i) {
+            virts[i].clip = clip;
+            virts[i].priority = 128;
+            virts[i].volume = 0.9f - 0.05f * float(i);  // distinct audibilities so virts[0] ranks first
+            virts[i].loop = true;
+            m.play(virts[i]);
+        }
+        check(wait_for([&] {
+                  for (const auto& s : reals)
+                      if (!s.stream || !s.stream->opened() || s.stream->available() < 4096) return false;
+                  for (const auto& s : virts)
+                      if (!s.stream || !s.stream->opened()) return false;
+                  return true;
+              }),
+              "reseek storm: all 4 real + 10 virtual streams opened");
+
+        std::vector<float> out(size_t(kBlock) * 2);
+        for (int b = 0; b < 6; ++b) {
+            wait_for([&] {
+                for (const auto& s : reals)
+                    if (s.stream->available() < size_t(kBlock)) return false;
+                return true;
+            });
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+
+        // Hold mem_worker_ inside its open hook by playing a dummy voice while stopping reals[3],
+        // so virts[0] stays in kReseeking across 5 consecutive DSP blocks.
+        std::atomic<bool> in_hook{false};
+        std::atomic<bool> release_hook{false};
+        m.set_mem_worker_open_hook([&] {
+            if (!in_hook.exchange(true, std::memory_order_acq_rel)) {
+                while (!release_hook.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        Source gate_src;
+        gate_src.clip = clip;
+        gate_src.priority = 200;
+        m.play(gate_src);
+        check(wait_for([&] { return in_hook.load(std::memory_order_acquire); }),
+              "reseek storm: mem_worker_ paused in hook");
+
+        m.stop(reals[3]);  // frees 1 real slot -> virts[0] promotes and enters kReseeking
+        int max_concurrent_reseeking = 0;
+        for (int b = 0; b < 5; ++b) {
+            m.render(out.data(), kBlock);
+            int cur_reseeking = 0;
+            for (const auto& s : virts)
+                if (s.stream->needs_reseek()) cur_reseeking++;
+            max_concurrent_reseeking = std::max(max_concurrent_reseeking, cur_reseeking);
+        }
+        check(max_concurrent_reseeking == 1 && virts[0].stream->needs_reseek(),
+              "reseek storm: single freed slot keeps exactly 1 voice reseeking across 5 blocks (max=%d)",
+              max_concurrent_reseeking);
+        bool others_paused = true;
+        for (int i = 1; i < 10; ++i) others_paused &= virts[i].stream->virtual_paused.load();
+        check(others_paused, "reseek storm: remaining 9 virtual voices stayed virtual_paused without cascading");
+
+        // Now release mem_worker_ and verify virts[0] finishes reseeking and plays with 0 underruns.
+        release_hook.store(true, std::memory_order_release);
+        m.set_mem_worker_open_hook(nullptr);
+        check(wait_for([&] { return virts[0].stream->opened() && virts[0].stream->available() >= size_t(kBlock); }),
+              "reseek storm: virts[0] completed reseek after worker release");
+        for (int b = 0; b < 4; ++b) {
+            wait_for([&] {
+                for (int i = 0; i < 3; ++i)
+                    if (reals[i].stream->available() < size_t(kBlock)) return false;
+                return virts[0].stream->available() >= size_t(kBlock);
+            });
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+        check(m.stats().underruns.load() == 0,
+              "reseek storm: 0 underruns across active real voices and promoted voice (%llu)",
+              (unsigned long long)m.stats().underruns.load());
+
+        for (auto& s : reals) m.stop(s);
+        for (auto& s : virts) m.stop(s);
+        m.stop(gate_src);
+        m.stop_workers();
+    }
+
+    // 2. Simultaneous mass promotion + new SFX open:
+    //    Stopping all 4 real voices promotes 4 virtual voices at once, capped to kMaxConcurrentReseeks (2),
+    //    while a newly played priority-0 SFX opens promptly ahead of queued reseeks with 0 underruns.
+    {
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.real_voices = 4;
+        cfg.virtual_voices = 32;
+        cfg.memory_buffer_ms = 500;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+
+        std::vector<Source> reals(4), virts(6);
+        for (int i = 0; i < 4; ++i) {
+            reals[i].clip = clip;
+            reals[i].priority = 0;
+            reals[i].loop = true;
+            m.play(reals[i]);
+        }
+        for (int i = 0; i < 6; ++i) {
+            virts[i].clip = clip;
+            virts[i].priority = 128;
+            virts[i].loop = true;
+            m.play(virts[i]);
+        }
+        check(wait_for([&] {
+                  for (const auto& s : reals)
+                      if (!s.stream || !s.stream->opened()) return false;
+                  for (const auto& s : virts)
+                      if (!s.stream || !s.stream->opened()) return false;
+                  return true;
+              }),
+              "mass promotion: initial streams opened");
+
+        std::vector<float> out(size_t(kBlock) * 2);
+        for (int b = 0; b < 4; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+
+        // Hold mem_worker_ while stopping all 4 real voices simultaneously.
+        std::atomic<bool> in_hook{false};
+        std::atomic<bool> release_hook{false};
+        m.set_mem_worker_open_hook([&] {
+            if (!in_hook.exchange(true, std::memory_order_acq_rel)) {
+                while (!release_hook.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        Source gate_src;
+        gate_src.clip = clip;
+        gate_src.priority = 200;
+        m.play(gate_src);
+        check(wait_for([&] { return in_hook.load(std::memory_order_acquire); }),
+              "mass promotion: mem_worker_ paused in hook");
+
+        for (auto& s : reals) m.stop(s);
+        m.render(out.data(), kBlock);
+        int concurrent_reseeking = 0;
+        for (const auto& s : virts)
+            if (s.stream->needs_reseek()) concurrent_reseeking++;
+        check(concurrent_reseeking <= 2,
+              "mass promotion: concurrent reseeks capped at <= 2 (got %d)", concurrent_reseeking);
+
+        // Fire a new priority-0 SFX while reseeks are queued, release hook, verify it opens promptly!
+        Source death_sfx;
+        death_sfx.clip = clip;
+        death_sfx.priority = 0;
+        death_sfx.loop = false;
+        m.play(death_sfx);
+        release_hook.store(true, std::memory_order_release);
+        m.set_mem_worker_open_hook(nullptr);
+        check(wait_for([&] { return death_sfx.stream && death_sfx.stream->opened(); }),
+              "mass promotion: newly played priority-0 SFX opened promptly ahead of reseeks");
+        for (int b = 0; b < 6; ++b) {
+            m.render(out.data(), kBlock);
+            m.collect();
+        }
+        check(m.stats().underruns.load() == 0,
+              "mass promotion: 0 underruns during mass promotion + new SFX open (%llu)",
+              (unsigned long long)m.stats().underruns.load());
+
+        for (auto& s : virts) m.stop(s);
+        m.stop(gate_src);
+        m.stop(death_sfx);
+        m.stop_workers();
+    }
+}
+
 int main() {
+    test_reseek_slot_reservation_and_mem_worker_priority();
     test_ring_buffer_pool_and_mixer_reuse();
     test_vorbis_dsp_pool_and_reuse();
     test_urgent_load_critical_vs_low_give_way();

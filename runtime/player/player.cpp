@@ -3028,8 +3028,10 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 sc.particle_systems.push_back({static_cast<particles::ParticleSystem*>(c), c->instance_id, index});
             } else if (cid == ClassID::AudioSource) {
                 // Play On Awake: an enabled source with it wakes with its GameObject (queued only, played after the
-                // frame's scripts: audio::update_frame).
-                if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
+                // frame's scripts: audio::update_frame). Deactivating immediately stops active voices (Unity semantics).
+                auto* src = static_cast<audio::AudioSourceComponent*>(c);
+                if (activating) audio::note_awake(src);
+                else audio::stop_source(src);
 #ifdef RADICAL_NAVMESH
             } else if (cid == ClassID::NavMeshAgent) {
                 if (!activating) static_cast<navigation::Agent*>(c)->detach();
@@ -3419,8 +3421,14 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     if (audio::is_source_filter(b->class_id)) audio::refresh_filters(b->game_object);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
     if (b->class_id == ClassID::Camera) sync_camera_enable_order(static_cast<Camera*>(b));
-    if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
-        audio::note_awake(static_cast<audio::AudioSourceComponent*>(b));
+    if (b->class_id == ClassID::AudioSource) {
+        auto* src = static_cast<audio::AudioSourceComponent*>(b);
+        if (enabled) {
+            if (b->game_object && active_in_hierarchy(b->game_object)) audio::note_awake(src);
+        } else {
+            audio::stop_source(src);
+        }
+    }
     // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
     if (b->class_id == ClassID::CanvasGroup && b->game_object && !b->persistent_asset)
         send_hierarchy_message(b->game_object, "OnCanvasGroupChanged");
@@ -5267,7 +5275,8 @@ int run(const Options& options) {
                 tick_coroutines(WaitKind::FixedUpdate, where);
             }
             flush_pending_destroys(fixed_pass_destroys);
-            audio::update_fixed(step_dt);
+            const float audio_fixed_dt = (state.time_scale > 1e-6) ? float(step_dt / state.time_scale) : step_dt;
+            audio::update_fixed(audio_fixed_dt);
             player_loop::end_fixed_step();
             state_hash::fixed_step(frame, steps);  // RADICAL_STATE_HASH=fixed only
             steps++;

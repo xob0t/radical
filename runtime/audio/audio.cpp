@@ -1269,7 +1269,7 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     const bool settings_same =
         motion.spatial_cached && p.spatial() && listener.id && t && spatial_settings_unchanged(motion, s);
 
-    if (!starting && settings_same && motion.listener_id == listener.id) {
+    if (!starting && !motion.just_started && settings_same && motion.listener_id == listener.id) {
         // Resolve source position using ancestor-chain version hash (avoids parent quaternion walks for static sources).
         if (g_tgen == motion.cached_global_tgen) {
             pos = motion.cached_src_pos;
@@ -1363,21 +1363,31 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
         }
         if (motion.beyond_max_silent || motion.listener_id != listener.id || motion.fixed != fixed ||
             (starting && !g.mixer->is_playing(source))) {
+            const bool fresh_start = starting && !g.mixer->is_playing(source);
             motion = {};
             motion.listener_id = listener.id;
             motion.fixed = fixed;
             motion.position = pos;
             motion.listener_position = listener.position;
+            motion.just_started = fresh_start;
         } else if (starting) {
             // A new one-shot shares the live source's pitch. Don't consume this frame's motion twice.
             doppler = source.doppler;
+        } else if (motion.just_started) {
+            // First update after Play(): re-seed from the post-spawn/post-teleport transform so pooled
+            // emitters moved right after Play() never produce a single-frame teleport velocity spike.
+            motion.position = pos;
+            motion.listener_position = listener.position;
+            motion.velocity = {};
+            motion.just_started = false;
         } else {
             if (dt > 0 && distance > 0 && p.doppler_level > 0) {
                 const Vector3 velocity = fixed ? motion.velocity : scale(sub(pos, motion.position), 1 / dt);
                 const Vector3 listener_velocity = scale(sub(listener.position, motion.listener_position), 1 / dt);
                 const float radial = dot(sub(velocity, listener_velocity), offset) / distance;
-                // Offline Unity 2020 tone sweeps: linear shift at 340 units/s, scaled by spatial blend.
-                doppler = std::max(0.0f, 1 - radial * (blend * p.doppler_level * g.doppler_factor / 340.0f));
+                // Offline Unity 2020 tone sweeps: linear shift at 340 units/s, scaled by spatial blend,
+                // clamped to [0, 3] so extreme relative velocities or teleports never blow up voice pitch.
+                doppler = std::clamp(1.0f - radial * (blend * p.doppler_level * g.doppler_factor / 340.0f), 0.0f, 3.0f);
             }
             if (!fixed) motion.position = pos;
             motion.listener_position = listener.position;
@@ -1442,8 +1452,15 @@ void update_fixed(float dt) {
         if (s->spatial_deferred || !m.fixed || !s->game_object) continue;
         if (auto* t = s->game_object->transform()) {
             const Vector3 pos = t->position();
-            m.velocity = unity_math::scale(unity_math::sub(pos, m.position), 1 / dt);
-            m.position = pos;
+            if (m.just_started) {
+                // First fixed step after Play(): snap to post-spawn/teleport position with zero velocity.
+                m.position = pos;
+                m.velocity = {};
+                m.just_started = false;
+            } else {
+                m.velocity = unity_math::scale(unity_math::sub(pos, m.position), 1 / dt);
+                m.position = pos;
+            }
         }
     }
 }
@@ -1715,6 +1732,18 @@ void sync_source_spatial(AudioSourceComponent* s) {
     if (s->spatial.spatial()) sync_spatial(*s, active_listener(), 0, true);
 }
 
+void stop_source(AudioSourceComponent* s) {
+    if (!s) return;
+    forget_awake(s);
+    s->awake_touched = true;
+    s->motion = {};
+    s->spatial_deferred = false;
+    s->source.attenuation = s->source.doppler = 1.0f;
+    s->source.spatial_pan = {};
+    remove_active_source(s);
+    if (g.mixer) g.mixer->stop(s->source, true);
+}
+
 void note_awake(AudioSourceComponent* s) {
     if (!s || !s->play_on_awake || !s->enabled || s->awake_queued || s->destroying || s->destroyed ||
         !g_clip_tables_alive)
@@ -1772,7 +1801,7 @@ void update_frame(float delta_time, float unscaled_delta_time) {
                     s->spatial_deferred = false;
                     s->motion.listener_id = 0;
                 }
-                sync_spatial(*s, listener, (s->source.paused || was_deferred) ? 0 : delta_time, was_deferred);
+                sync_spatial(*s, listener, (s->source.paused || was_deferred) ? 0 : unscaled_delta_time, was_deferred);
             }
             g.mixer->end_batch();
         }

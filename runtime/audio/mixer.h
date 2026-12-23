@@ -740,6 +740,8 @@ private:
     void ensure_bus_buf(int bus_id, std::unique_ptr<float[]>& out_buf);
     void finish_voice(Voice& v);
     void retire_to_dead(Voice* v);
+    void wake_reseek(Stream::Owner owner);
+    float voice_bus_gain(const Voice& v) const;
     float effective_audibility(const Voice& v) const;
     bool voice_better(const Voice& a, const Voice& b) const;
     void admit_voice(Voice* v);
@@ -814,6 +816,9 @@ private:
     size_t worst_idx_ = 0;
     bool worst_valid_ = false;
     uint64_t next_voice_seq_ = 0;
+    static constexpr int kMaxConcurrentReseeks = 2;
+    int in_flight_reseeks_ = 0;
+    int reseeks_started_ = 0;
     std::unique_ptr<Voice*[]> order_;
     size_t order_count_ = 0;
     Voice* dead_head_ = nullptr;             // retired this block, spliced to graveyard_ next block
@@ -832,6 +837,7 @@ private:
     int configured_bus_count_ = 0;
     bool bus_order_dirty_ = false;
     bool bus_has_audio_[kMaxBuses] = {};
+    uint64_t bus_sidechain_mask_ = 0;
     std::atomic<uint64_t> bus_cycle_mask_{0};
     std::atomic<uint64_t> sends_refused_{0};
     float master_ = 1, master_target_ = 1;

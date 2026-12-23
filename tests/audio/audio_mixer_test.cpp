@@ -521,6 +521,56 @@ int main(int argc, char** argv) {
     audio::update_frame(0.016f, 0.016f);
     expect(m->is_playing(a->source), "an enabled source plays on awake");
 
+    // Unity semantics: GameObject.SetActive(false) and AudioSource.enabled = false immediately stop active
+    // voices (main and one-shots), and Play / PlayDelayed / PlayScheduled / PlayOneShot are ignored while
+    // disabled or inactive in the hierarchy.
+    using PlayDelay = void (*)(intptr_t, double);
+    using PlayOneShot = void (*)(intptr_t, intptr_t, float);
+    auto play_delay = icall<PlayDelay>("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Double)");
+    auto play_oneshot =
+        icall<PlayOneShot>("UnityEngine.AudioSource::PlayOneShotHelper_Injected(System.IntPtr,System.IntPtr,System.Single)");
+    expect(play_delay && play_oneshot, "Play_Injected and PlayOneShotHelper_Injected resolve");
+    if (play_delay && play_oneshot) {
+        const auto ha = reinterpret_cast<intptr_t>(a);
+        const auto hd = reinterpret_cast<intptr_t>(d);
+        const auto hclip = reinterpret_cast<intptr_t>(clip);
+        // Deactivating GameObject stops active voice immediately.
+        expect(m->is_playing(a->source), "a is playing before SetActive(false)");
+        player::set_active(go_a, false);
+        expect(!m->is_playing(a->source), "GameObject.SetActive(false) immediately stops active voice");
+        // Play / PlayDelayed / PlayScheduled / PlayOneShot on inactive GameObject are ignored.
+        play(ha, 0);
+        expect(!m->is_playing(a->source), "Play() on inactive GameObject is ignored");
+        play_delay(ha, -0.1);
+        expect(!m->is_playing(a->source), "PlayDelayed() on inactive GameObject is ignored");
+        play_delay(ha, m->dsp_time() + 0.1);
+        expect(!m->is_playing(a->source), "PlayScheduled() on inactive GameObject is ignored");
+        play_oneshot(ha, hclip, 1.0f);
+        expect(!m->is_playing(a->source), "PlayOneShot() on inactive GameObject is ignored");
+
+        // Deactivating parent GameObject immediately stops active child AudioSource.
+        expect(m->is_playing(d->source), "child d is playing before parent SetActive(false)");
+        player::set_active(parent, false);
+        expect(!m->is_playing(d->source), "parent SetActive(false) immediately stops active child AudioSource");
+        play(hd, 0);
+        expect(!m->is_playing(d->source), "Play() on child of inactive parent is ignored");
+
+        // Disabling AudioSource (enabled = false) immediately stops active voice and blocks Play*().
+        player::set_active(go_a, true);
+        a->play_on_awake = false;
+        play(ha, 0);
+        expect(m->is_playing(a->source), "Play() succeeds after GameObject re-activated");
+        player::set_behaviour_enabled(a, false);
+        expect(!m->is_playing(a->source), "AudioSource.enabled = false immediately stops active voice");
+        play(ha, 0);
+        play_delay(ha, -0.1);
+        play_oneshot(ha, hclip, 1.0f);
+        expect(!m->is_playing(a->source), "Play / PlayDelayed / PlayOneShot on disabled AudioSource are ignored");
+        player::set_behaviour_enabled(a, true);
+        play(ha, 0);
+        expect(m->is_playing(a->source), "Play() succeeds once AudioSource is re-enabled");
+    }
+
     m->stop(a->source);
     m->stop(d->source);
     test_room(*m, argc, argv);

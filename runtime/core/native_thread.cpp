@@ -147,6 +147,11 @@ void WakeSignal::notify() {
     if (sema_ >= 0) sceKernelSignalSema(sema_, 1);  // already signalled: the kernel refuses a second count, as meant
 }
 
+bool WakeSignal::try_notify() {
+    if (sema_ >= 0) sceKernelSignalSema(sema_, 1);
+    return true;
+}
+
 bool WakeSignal::wait() {
     if (sema_ < 0) {
         sceKernelDelayThread(1000);  // no semaphore: poll, never spin
@@ -177,6 +182,15 @@ void WakeSignal::notify() {
         set_ = true;
     }
     cv_.notify_one();
+}
+
+bool WakeSignal::try_notify() {
+    std::unique_lock<platform::Mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    set_ = true;
+    lock.unlock();
+    cv_.notify_one();
+    return true;
 }
 
 bool WakeSignal::wait() {

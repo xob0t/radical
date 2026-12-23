@@ -58,6 +58,9 @@ public:
     WakeSignal& operator=(const WakeSignal&) = delete;
 
     void notify();
+    // Non-blocking notify safe for real-time audio threads: returns true if signalled immediately,
+    // false if the PC lock was contended (Vita's kernel semaphore always succeeds without blocking).
+    bool try_notify();
     // Until notified. True if notified (false only if the signal couldn't be made).
     bool wait();
     // Until notified or `seconds` passed (a value <= 0 only takes a pending notify). True if notified.
