@@ -200,6 +200,50 @@ void test_spatial(audio::Mixer& mixer) {
     mixer.unpause(s.source);
     check_gain(0.5, "paused one-shot resumes dry after switching to 2D");
     mixer.stop(s.source);
+
+    // Doppler regressions:
+    // 1. Pooled emitter calling Play() BEFORE teleporting to muzzle must not produce a teleport velocity spike
+    //    on its first update_fixed() or update_frame(), and must track real velocity on the following step.
+    blend(src, 1);
+    doppler(src, 1);
+    velocity(src, 1);  // Fixed
+    near_dist(src, 2000);
+    far_dist(src, 4000);
+    listener_position.set_position({0, 0, 0});
+    position.set_position({0, 0, 5000});  // old pool position far away
+    audio::route_source(&s);
+    mixer.play(s.source);
+    position.set_position({0, 0, 500});   // teleport to muzzle right after Play()
+    audio::update_fixed(0.02f);           // first fixed step snaps to muzzle with 0 velocity
+    audio::update_frame(0.02f, 0.02f);
+    expect(std::fabs(s.source.doppler - 1.0f) < 1e-4f,
+           "pooled fixed emitter teleport after Play() produces no Doppler spike");
+    position.set_position({0, 0, 498});   // real approach: -100 units/s
+    audio::update_fixed(0.02f);
+    audio::update_frame(0.02f, 0.02f);
+    expect(std::fabs(s.source.doppler - (1.0f + 100.0f / 340.0f)) < 1e-3f,
+           "subsequent fixed step tracks real approach velocity after initial snap");
+
+    // 2. Extreme supersonic approach velocity clamps Doppler to 3.0 (never explodes voice pitch).
+    position.set_position({0, 0, 100});   // -19900 units/s jump while already playing
+    audio::update_fixed(0.02f);
+    audio::update_frame(0.02f, 0.02f);
+    expect(s.source.doppler <= 3.0f && std::fabs(s.source.doppler - 3.0f) < 1e-4f,
+           "extreme approach velocity clamps Doppler multiplier to 3.0");
+    mixer.stop(s.source);
+
+    // 3. Slow-motion time-scaled delta_time (0.0002 s) vs real unscaled_delta_time (0.02 s):
+    //    Doppler must divide by unscaled_delta_time so slow-mo never multiplies velocity by 100x.
+    velocity(src, 2);  // Dynamic
+    position.set_position({0, 0, 500});
+    audio::route_source(&s);
+    mixer.play(s.source);
+    audio::update_frame(0.0002f, 0.02f);  // clears just_started at 500
+    position.set_position({0, 0, 498});   // 2 units in 0.02 s unscaled = 100 units/s (would be 10,000 with scaled dt!)
+    audio::update_frame(0.0002f, 0.02f);
+    expect(std::fabs(s.source.doppler - (1.0f + 100.0f / 340.0f)) < 1e-3f,
+           "slow-motion update_frame uses unscaled_delta_time for Doppler (no 100x velocity explosion)");
+    mixer.stop(s.source);
 }
 
 void test_panning(audio::Mixer& mixer) {

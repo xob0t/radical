@@ -108,6 +108,7 @@ struct SourceMotion {
     bool cached_fixed_vel = false;
     bool cached_zero_beyond_max = false;
     bool beyond_max_silent = false;
+    bool just_started = false;
     uint64_t cached_global_tgen = 0;
     uint64_t cached_chain_ver = 0;
     Vector3 cached_src_pos{};
@@ -183,6 +184,9 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
 void route_source(AudioSourceComponent* s);
 // Flushes a deferred 3D spatial sync (e.g. when a muted or zero-volume playing source becomes audible).
 void sync_source_spatial(AudioSourceComponent* s);
+// Stops any active voice (main and one-shots), cancels queued Play On Awake, and clears spatial motion
+// history when an AudioSource is disabled or its GameObject is deactivated. Main thread.
+void stop_source(AudioSourceComponent* s);
 // A source may have just woken (created, loaded, enabled, or its GameObject activated): with playOnAwake and
 // enabled it is queued for update_frame, which plays it if it is still active, enabled, playOnAwake and untouched.
 // Costs nothing for sources that never wake with playOnAwake. Main thread.

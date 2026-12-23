@@ -236,13 +236,21 @@ RADICAL_ICALL("UnityEngine.AudioHighPassFilter::set_cutoffFrequency_Injected(Sys
     low_set_cutoff(self, hz);
 }
 
+// Unity ignores Play / PlayDelayed / PlayScheduled / PlayOneShot on a disabled AudioSource or an
+// inactive GameObject. Standalone synthetic unit-test sources without a GameObject remain playable when enabled.
+bool source_can_play(const AudioSourceComponent* s) {
+    if (!s || !s->enabled) return false;
+    if (s->game_object && !s->game_object->active_in_hierarchy()) return false;
+    return true;
+}
+
 // Play() and the obsolete Play(ulong delay): delay in samples at 44.1 kHz.
 RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System.UInt64)", void, audio_source_play_helper,
               (intptr_t self, uint64_t delay)) {
     audio::MainCall timed(true);
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
-    if (!s || !m) return;
+    if (!source_can_play(s) || !m) return;
     note_play("Play", s, s->clip, double(delay));
     s->awake_touched = true;
     audio::route_source(s);
@@ -257,7 +265,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Doubl
     audio::MainCall timed(true);
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
-    if (!s || !m) return;
+    if (!source_can_play(s) || !m) return;
     note_play(delay > 0 ? "PlayScheduled" : delay < 0 ? "PlayDelayed" : "Play", s, s->clip, delay);
     s->awake_touched = true;
     audio::route_source(s);
@@ -273,7 +281,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper_Injected(System.IntPtr
     auto* s = source_of(self);
     auto* c = object_cast<AudioClip>(clip);
     audio::Mixer* m = audio::mixer();
-    if (!s || !c || !m) return;
+    if (!source_can_play(s) || !c || !m) return;
     volume_scale = std::isfinite(volume_scale) ? std::max(0.0f, volume_scale) : 0.0f;
     note_play("PlayOneShot", s, c, volume_scale);
     audio::route_source(s);
