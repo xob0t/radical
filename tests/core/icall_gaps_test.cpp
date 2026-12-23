@@ -1,0 +1,1188 @@
+// Headless tests for P0/P1/P2 Unity icalls:
+// - UnityEngine.JsonUtility::{ToJsonInternal, FromJsonInternal} (_Injected and direct)
+// - UnityEngine.Time::get_smoothDeltaTime()
+// - UnityEngine.Gradient::{Init, Cleanup, Evaluate, Internal_Equals, colorKeys, alphaKeys, mode, colorSpace, SetKeys}
+// - UnityEngine.Object::ForceLoadFromInstanceID_Injected(UnityEngine.EntityId&)
+// - UnityEngine.Input::{get_anyKey, get_anyKeyDown}
+// - Unity.Collections.LowLevel.Unsafe.UnsafeUtility::{Malloc, MallocTracked, Free, FreeTracked, MemCpy, MemMove, MemSet, MemCmp}
+// - UnityEngine.Sprite::{GetPhysicsShapeCount, GetPhysicsShapePointCount}
+// - UnityEngine.Tilemaps.Tilemap::Internal_GetUsedTilesNonAlloc
+// - UnityEngine.Mesh::{GetLodCount, GetIndicesImpl, GetTrianglesImpl}
+// - UnityEngine.GameObject::{get_isStatic, set_isStatic}
+// - UnityEngine.RenderTexture::{get_depth, set_depth}
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "assets/managed_fields.h"
+#include "bindings/marshal.h"
+#include "core/gradient.h"
+#include "core/math.h"
+#include "core/object.h"
+#include "input/input.h"
+#include "player/player.h"
+#include "player/timing.h"
+#include "render/objects.h"
+#include "render/sprite.h"
+#include "render/tilemap.h"
+#include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical;
+using namespace radical::render;
+using managed::BlittableArrayWrapper;
+using managed::ManagedSpanWrapper;
+using radical::test::expect;
+using radical::test::expect_eq;
+using radical::test::expect_near;
+using radical::test::test_icall;
+
+// --- Minimal Mock IL2CPP Reflection Runtime (for JsonUtility / managed icall tests) -------
+
+struct FakeType;
+struct FakeClass;
+struct FakeField;
+
+struct FakeObjectHeader {
+    FakeClass* klass = nullptr;
+    void* monitor = nullptr;
+};
+static_assert(sizeof(FakeObjectHeader) == 2 * sizeof(void*), "Standard Il2CppObject header");
+
+struct FakeString {
+    FakeObjectHeader hdr;
+    int32_t length = 0;
+    std::vector<uint16_t> chars;  // stored separately; chars_ptr points into chars.data()
+};
+
+struct FakeArray {
+    FakeObjectHeader hdr;
+    uint32_t length = 0;
+    std::vector<uint8_t> data;
+};
+
+struct FakeType {
+    int type_enum = IL2CPP_TYPE_CLASS;
+    FakeClass* klass = nullptr;
+};
+
+struct FakeField {
+    std::string name;
+    FakeType type;
+    size_t offset = 0;
+    int flags = kFieldPublic;
+    bool has_serialize_field = false;
+};
+
+struct FakeClass {
+    std::string ns;
+    std::string name;
+    FakeClass* parent = nullptr;
+    FakeClass* elem_class = nullptr;
+    FakeType type;
+    FakeType enum_base;
+    bool is_valuetype = false;
+    bool is_enum = false;
+    bool is_abstract = false;
+    int flags = kTypeSerializable;
+    int32_t value_size = 0;
+    int32_t instance_size = int32_t(sizeof(FakeObjectHeader));
+    int array_elem_size = int(sizeof(void*));
+    std::vector<FakeField> fields;
+};
+
+struct MockHeap {
+    std::vector<std::unique_ptr<uint8_t[]>> objects;
+    std::vector<std::unique_ptr<FakeString>> strings;
+    std::vector<std::unique_ptr<FakeArray>> arrays;
+    FakeClass* serialize_field_attr = nullptr;
+    std::unordered_map<std::string, FakeClass*> by_name;
+    Il2CppDomain* dummy_domain = reinterpret_cast<Il2CppDomain*>(uintptr_t(0x1000));
+    const Il2CppAssembly* dummy_asms[1] = {reinterpret_cast<const Il2CppAssembly*>(uintptr_t(0x2000))};
+    const Il2CppImage* dummy_img = reinterpret_cast<const Il2CppImage*>(uintptr_t(0x3000));
+
+    Il2CppObject* alloc_obj(FakeClass* k) {
+        size_t sz = k->is_valuetype ? (sizeof(FakeObjectHeader) + size_t(k->value_size)) : size_t(k->instance_size);
+        if (sz < sizeof(FakeObjectHeader)) sz = sizeof(FakeObjectHeader);
+        auto mem = std::make_unique<uint8_t[]>(sz);
+        std::memset(mem.get(), 0, sz);
+        reinterpret_cast<FakeObjectHeader*>(mem.get())->klass = k;
+        Il2CppObject* p = reinterpret_cast<Il2CppObject*>(mem.get());
+        objects.push_back(std::move(mem));
+        return p;
+    }
+
+    Il2CppString* alloc_str(const char* utf8, uint32_t len) {
+        auto s = std::make_unique<FakeString>();
+        std::u16string u16 = managed::utf8_to_utf16(std::string_view(utf8, len));
+        s->length = int32_t(u16.size());
+        s->chars.assign(u16.begin(), u16.end());
+        s->chars.push_back(0);
+        Il2CppString* p = reinterpret_cast<Il2CppString*>(s.get());
+        strings.push_back(std::move(s));
+        return p;
+    }
+
+    Il2CppArray* alloc_arr(FakeClass* elem, uintptr_t len) {
+        auto a = std::make_unique<FakeArray>();
+        a->length = uint32_t(len);
+        const size_t stride = size_t(elem ? elem->array_elem_size : int(sizeof(void*)));
+        a->data.assign(size_t(len) * stride, 0);
+        Il2CppArray* p = reinterpret_cast<Il2CppArray*>(a.get());
+        arrays.push_back(std::move(a));
+        return p;
+    }
+};
+
+MockHeap* g_mock = nullptr;
+
+void install_mock_il2cpp(MockHeap* m) {
+    g_mock = m;
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return g_mock ? g_mock->dummy_domain : nullptr; };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) -> const Il2CppAssembly** {
+        if (!g_mock) { *n = 0; return nullptr; }
+        *n = 1;
+        return g_mock->dummy_asms;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* {
+        return g_mock ? g_mock->dummy_img : nullptr;
+    };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) -> const char* { return "Assembly-CSharp.dll"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+        if (!g_mock || !name) return nullptr;
+        std::string key = (ns && *ns) ? (std::string(ns) + "." + name) : std::string(name);
+        auto it = g_mock->by_name.find(key);
+        return it != g_mock->by_name.end() ? reinterpret_cast<Il2CppClass*>(it->second) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_image = [](Il2CppClass*) -> const Il2CppImage* {
+        return g_mock ? g_mock->dummy_img : nullptr;
+    };
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* {
+        return k ? reinterpret_cast<FakeClass*>(k)->name.c_str() : "";
+    };
+    il2cpp::il2cpp_class_get_namespace = [](Il2CppClass* k) -> const char* {
+        return k ? reinterpret_cast<FakeClass*>(k)->ns.c_str() : "";
+    };
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
+        return k ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeClass*>(k)->parent) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_class_get_element_class = [](Il2CppClass* k) -> Il2CppClass* {
+        return k ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeClass*>(k)->elem_class) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_type = [](Il2CppClass* k) -> const Il2CppType* {
+        return k ? reinterpret_cast<const Il2CppType*>(&reinterpret_cast<FakeClass*>(k)->type) : nullptr;
+    };
+    il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+        return t ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<const FakeType*>(t)->klass) : nullptr;
+    };
+    il2cpp::il2cpp_class_from_system_type = [](Il2CppReflectionType* t) -> Il2CppClass* {
+        return reinterpret_cast<Il2CppClass*>(t);
+    };
+    il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass* k) -> bool {
+        return k && reinterpret_cast<const FakeClass*>(k)->is_valuetype;
+    };
+    il2cpp::il2cpp_class_is_enum = [](const Il2CppClass* k) -> bool {
+        return k && reinterpret_cast<const FakeClass*>(k)->is_enum;
+    };
+    il2cpp::il2cpp_class_is_abstract = [](const Il2CppClass* k) -> bool {
+        return k && reinterpret_cast<const FakeClass*>(k)->is_abstract;
+    };
+    il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+        for (auto* c = reinterpret_cast<FakeClass*>(k); c; c = c->parent)
+            if (reinterpret_cast<Il2CppClass*>(c) == base) return true;
+        return false;
+    };
+    il2cpp::il2cpp_class_get_flags = [](const Il2CppClass* k) -> int {
+        return k ? reinterpret_cast<const FakeClass*>(k)->flags : 0;
+    };
+    il2cpp::il2cpp_class_value_size = [](Il2CppClass* k, uint32_t* align) -> int32_t {
+        if (align) *align = 4;
+        return k ? reinterpret_cast<FakeClass*>(k)->value_size : 0;
+    };
+    il2cpp::il2cpp_class_instance_size = [](Il2CppClass* k) -> int32_t {
+        return k ? reinterpret_cast<FakeClass*>(k)->instance_size : int32_t(sizeof(FakeObjectHeader));
+    };
+    il2cpp::il2cpp_class_array_element_size = [](const Il2CppClass* k) -> int {
+        return k ? reinterpret_cast<const FakeClass*>(k)->array_elem_size : int(sizeof(void*));
+    };
+    il2cpp::il2cpp_class_enum_basetype = [](Il2CppClass* k) -> const Il2CppType* {
+        return k ? reinterpret_cast<const Il2CppType*>(&reinterpret_cast<FakeClass*>(k)->enum_base) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_fields = [](Il2CppClass* k, void** iter) -> FieldInfo* {
+        if (!k || !iter) return nullptr;
+        auto* fc = reinterpret_cast<FakeClass*>(k);
+        uintptr_t idx = reinterpret_cast<uintptr_t>(*iter);
+        if (idx >= fc->fields.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(idx + 1);
+        return reinterpret_cast<FieldInfo*>(&fc->fields[idx]);
+    };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        if (!k || !name) return nullptr;
+        auto* fc = reinterpret_cast<FakeClass*>(k);
+        for (auto& f : fc->fields)
+            if (f.name == name) return reinterpret_cast<FieldInfo*>(&f);
+        return nullptr;
+    };
+    il2cpp::il2cpp_field_get_name = [](FieldInfo* f) -> const char* {
+        return f ? reinterpret_cast<FakeField*>(f)->name.c_str() : "";
+    };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo* f) -> const Il2CppType* {
+        return f ? reinterpret_cast<const Il2CppType*>(&reinterpret_cast<FakeField*>(f)->type) : nullptr;
+    };
+    il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) -> size_t {
+        return f ? reinterpret_cast<FakeField*>(f)->offset : 0;
+    };
+    il2cpp::il2cpp_field_get_flags = [](FieldInfo* f) -> int {
+        return f ? reinterpret_cast<FakeField*>(f)->flags : 0;
+    };
+    il2cpp::il2cpp_field_has_attribute = [](FieldInfo* f, Il2CppClass* attr) -> bool {
+        if (!f || !g_mock) return false;
+        return reinterpret_cast<FakeClass*>(attr) == g_mock->serialize_field_attr &&
+               reinterpret_cast<FakeField*>(f)->has_serialize_field;
+    };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+        return t ? reinterpret_cast<const FakeType*>(t)->type_enum : IL2CPP_TYPE_VOID;
+    };
+    il2cpp::il2cpp_object_new = [](const Il2CppClass* k) -> Il2CppObject* {
+        return (g_mock && k) ? g_mock->alloc_obj(const_cast<FakeClass*>(reinterpret_cast<const FakeClass*>(k)))
+                             : nullptr;
+    };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
+        return o ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeObjectHeader*>(o)->klass) : nullptr;
+    };
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass*, const char*, int) -> const MethodInfo* {
+        return nullptr;
+    };
+    il2cpp::il2cpp_string_new_len = [](const char* s, uint32_t len) -> Il2CppString* {
+        return g_mock ? g_mock->alloc_str(s ? s : "", len) : nullptr;
+    };
+    il2cpp::il2cpp_string_new = [](const char* s) -> Il2CppString* {
+        return g_mock ? g_mock->alloc_str(s ? s : "", s ? uint32_t(std::strlen(s)) : 0u) : nullptr;
+    };
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) -> int32_t {
+        return s ? reinterpret_cast<FakeString*>(s)->length : 0;
+    };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) -> Il2CppChar* {
+        return s ? reinterpret_cast<Il2CppChar*>(reinterpret_cast<FakeString*>(s)->chars.data()) : nullptr;
+    };
+    il2cpp::il2cpp_array_new = [](Il2CppClass* elem, uintptr_t len) -> Il2CppArray* {
+        return g_mock ? g_mock->alloc_arr(reinterpret_cast<FakeClass*>(elem), len) : nullptr;
+    };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t {
+        return a ? reinterpret_cast<FakeArray*>(a)->length : 0u;
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
+        if (!a) return nullptr;
+        auto* fa = reinterpret_cast<FakeArray*>(a);
+        return fa->data.empty() ? nullptr : fa->data.data();
+    };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** slot, void* val) { *slot = val; };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) -> void* { return std::calloc(1, n); };
+    il2cpp::il2cpp_gchandle_new = [](Il2CppObject* o, bool) -> Il2CppGCHandle { return o; };
+    il2cpp::il2cpp_gchandle_get_target = [](Il2CppGCHandle h) -> Il2CppObject* {
+        return reinterpret_cast<Il2CppObject*>(h);
+    };
+    il2cpp::il2cpp_gchandle_free = [](Il2CppGCHandle) {};
+}
+
+struct Utf16Span {
+    std::u16string buf;
+    ManagedSpanWrapper span{};
+    explicit Utf16Span(const std::string& utf8) : buf(managed::utf8_to_utf16(utf8)) {
+        span.begin = buf.empty() ? reinterpret_cast<void*>(uintptr_t(1)) : static_cast<void*>(buf.data());
+        span.length = int32_t(buf.size());
+    }
+};
+
+std::string consume_out_string(ManagedSpanWrapper& out) {
+    std::string s = managed::to_utf8(&out);
+    if (out.length > 0 && out.begin) managed::bindings_free(out.begin);
+    out.begin = nullptr;
+    out.length = 0;
+    return s;
+}
+
+// --- Test 1: UnityEngine.JsonUtility ------------------------------------------------------
+
+struct GridNodeManaged {
+    FakeObjectHeader hdr;
+    uint8_t walkable;
+    Vector2 worldPosition;
+    int32_t gridX;
+    int32_t gridY;
+    int32_t gCost;
+    int32_t hCost;
+};
+
+struct InnerStruct {
+    int32_t code;
+    float weight;
+};
+
+struct NestedClassManaged {
+    FakeObjectHeader hdr;
+    int32_t id;
+    Il2CppString* label;
+};
+
+struct ListIntManaged {
+    FakeObjectHeader hdr;
+    Il2CppArray* items;
+    int32_t size;
+    int32_t version;
+};
+
+struct RichManaged {
+    FakeObjectHeader hdr;
+    uint8_t flag;
+    int8_t i8;
+    uint8_t u8;
+    int16_t i16;
+    uint16_t u16;
+    int32_t i32;
+    uint32_t u32;
+    int64_t i64;
+    uint64_t u64;
+    float f32;
+    double f64;
+    int32_t mode_enum;
+    Il2CppString* text;
+    Vector3 pos;
+    Color col;
+    uint8_t col32[4];
+    Rect rect;
+    InnerStruct inner;
+    Il2CppObject* nested;
+    Il2CppArray* scores;
+    Il2CppObject* tags_list;
+    int32_t private_serialized;
+    int32_t skipped_nonserialized;
+    int32_t skipped_private;
+};
+
+void test_json_utility(MockHeap& heap) {
+    auto to_json_inj = test_icall<void (*)(Il2CppObject*, bool, ManagedSpanWrapper*)>(
+        "UnityEngine.JsonUtility::ToJsonInternal_Injected(System.Object,System.Boolean,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto from_json_inj = test_icall<Il2CppObject* (*)(ManagedSpanWrapper*, Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.JsonUtility::FromJsonInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Object,System.Type)");
+    auto to_json_dir = test_icall<Il2CppString* (*)(Il2CppObject*, bool)>(
+        "UnityEngine.JsonUtility::ToJsonInternal(System.Object,System.Boolean)");
+    auto from_json_dir = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.JsonUtility::FromJsonInternal(System.String,System.Object,System.Type)");
+    if (!to_json_inj || !from_json_inj || !to_json_dir || !from_json_dir) return;
+
+    auto mk = [&](const char* ns, const char* name, int type_enum, bool vt, int32_t vsz, int32_t isz, int esz) {
+        auto c = std::make_unique<FakeClass>();
+        c->ns = ns;
+        c->name = name;
+        c->is_valuetype = vt;
+        c->value_size = vsz;
+        c->instance_size = isz;
+        c->array_elem_size = esz;
+        c->type = {type_enum, c.get()};
+        return c;
+    };
+
+    auto cls_obj = mk("System", "Object", IL2CPP_TYPE_OBJECT, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
+    auto cls_sf = mk("UnityEngine", "SerializeField", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
+    auto cls_str = mk("System", "String", IL2CPP_TYPE_STRING, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
+    auto cls_i32 = mk("System", "Int32", IL2CPP_TYPE_I4, true, 4, int32_t(sizeof(FakeObjectHeader)) + 4, 4);
+    auto cls_enum = mk("Test", "Mode", IL2CPP_TYPE_VALUETYPE, true, 4, int32_t(sizeof(FakeObjectHeader)) + 4, 4);
+    cls_enum->is_enum = true;
+    cls_enum->enum_base = {IL2CPP_TYPE_I4, cls_i32.get()};
+
+    auto cls_vec2 = mk("UnityEngine", "Vector2", IL2CPP_TYPE_VALUETYPE, true, 8, int32_t(sizeof(FakeObjectHeader)) + 8, 8);
+    auto cls_vec3 = mk("UnityEngine", "Vector3", IL2CPP_TYPE_VALUETYPE, true, 12, int32_t(sizeof(FakeObjectHeader)) + 12, 12);
+    auto cls_color = mk("UnityEngine", "Color", IL2CPP_TYPE_VALUETYPE, true, 16, int32_t(sizeof(FakeObjectHeader)) + 16, 16);
+    auto cls_color32 = mk("UnityEngine", "Color32", IL2CPP_TYPE_VALUETYPE, true, 4, int32_t(sizeof(FakeObjectHeader)) + 4, 4);
+    auto cls_rect = mk("UnityEngine", "Rect", IL2CPP_TYPE_VALUETYPE, true, 16, int32_t(sizeof(FakeObjectHeader)) + 16, 16);
+
+    heap.serialize_field_attr = cls_sf.get();
+    heap.by_name["System.Object"] = cls_obj.get();
+    heap.by_name["UnityEngine.SerializeField"] = cls_sf.get();
+
+    // GridNode class matching Unity's standard pathfinding node serialization format.
+    auto cls_node = mk("Test", "GridNode", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(GridNodeManaged)), int(sizeof(void*)));
+    cls_node->fields = {
+        {"walkable", {IL2CPP_TYPE_BOOLEAN, nullptr}, offsetof(GridNodeManaged, walkable), kFieldPublic, false},
+        {"worldPosition", {IL2CPP_TYPE_VALUETYPE, cls_vec2.get()}, offsetof(GridNodeManaged, worldPosition), kFieldPublic, false},
+        {"gridX", {IL2CPP_TYPE_I4, nullptr}, offsetof(GridNodeManaged, gridX), kFieldPublic, false},
+        {"gridY", {IL2CPP_TYPE_I4, nullptr}, offsetof(GridNodeManaged, gridY), kFieldPublic, false},
+        {"gCost", {IL2CPP_TYPE_I4, nullptr}, offsetof(GridNodeManaged, gCost), kFieldPublic, false},
+        {"hCost", {IL2CPP_TYPE_I4, nullptr}, offsetof(GridNodeManaged, hCost), kFieldPublic, false},
+    };
+
+    {
+        const std::string sample =
+            R"({"walkable":false,"worldPosition":{"x":-13.914999961853028,"y":-7.090000152587891},"gridX":3,"gridY":7,"gCost":12,"hCost":45})";
+        Utf16Span sp(sample);
+        Il2CppObject* out = from_json_inj(&sp.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_node.get()));
+        expect(out != nullptr, "JsonUtility.FromJson(GridNode) returns non-null");
+        if (out) {
+            auto* n = reinterpret_cast<GridNodeManaged*>(out);
+            expect(!n->walkable, "GridNode.walkable == false");
+            expect_near(n->worldPosition.x, -13.915f, 1e-4f, "GridNode.worldPosition.x");
+            expect_near(n->worldPosition.y, -7.09f, 1e-4f, "GridNode.worldPosition.y");
+            expect_eq(n->gridX, 3, "GridNode.gridX");
+            expect_eq(n->gridY, 7, "GridNode.gridY");
+            expect_eq(n->gCost, 12, "GridNode.gCost");
+            expect_eq(n->hCost, 45, "GridNode.hCost");
+
+            // Round-trip back through ToJsonInternal_Injected & FromJsonInternal (direct)
+            ManagedSpanWrapper ret{};
+            to_json_inj(out, false, &ret);
+            std::string back = consume_out_string(ret);
+            expect(back.find("\"gridX\":3") != std::string::npos && back.find("\"walkable\":false") != std::string::npos,
+                   "JsonUtility.ToJson(GridNode) emits expected keys");
+            Il2CppString* jstr = il2cpp::il2cpp_string_new(back.c_str());
+            Il2CppObject* out2 = from_json_dir(jstr, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_node.get()));
+            expect(out2 != nullptr, "Unity 2020 direct FromJsonInternal round-trip returns object");
+            if (out2) {
+                auto* n2 = reinterpret_cast<GridNodeManaged*>(out2);
+                expect_near(n2->worldPosition.x, n->worldPosition.x, 1e-5f, "round-trip worldPosition.x");
+                expect_eq(n2->hCost, 45, "round-trip hCost");
+            }
+        }
+    }
+
+    // Rich object with primitives, 64-bit ints, enum, escaped strings, Unity structs, nested struct/class, T[], List<T>.
+    auto cls_inner = mk("Test", "InnerStruct", IL2CPP_TYPE_VALUETYPE, true, int32_t(sizeof(InnerStruct)),
+                        int32_t(sizeof(FakeObjectHeader) + sizeof(InnerStruct)), int(sizeof(InnerStruct)));
+    cls_inner->fields = {
+        {"code", {IL2CPP_TYPE_I4, nullptr}, sizeof(FakeObjectHeader) + offsetof(InnerStruct, code), kFieldPublic, false},
+        {"weight", {IL2CPP_TYPE_R4, nullptr}, sizeof(FakeObjectHeader) + offsetof(InnerStruct, weight), kFieldPublic, false},
+    };
+
+    auto cls_nested = mk("Test", "Nested", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(NestedClassManaged)), int(sizeof(void*)));
+    cls_nested->fields = {
+        {"id", {IL2CPP_TYPE_I4, nullptr}, offsetof(NestedClassManaged, id), kFieldPublic, false},
+        {"label", {IL2CPP_TYPE_STRING, cls_str.get()}, offsetof(NestedClassManaged, label), kFieldPublic, false},
+    };
+
+    auto cls_i32_arr = mk("System", "Int32[]", IL2CPP_TYPE_SZARRAY, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
+    cls_i32_arr->elem_class = cls_i32.get();
+
+    auto cls_str_arr = mk("System", "String[]", IL2CPP_TYPE_SZARRAY, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
+    cls_str_arr->elem_class = cls_str.get();
+
+    auto cls_list_str = mk("System.Collections.Generic", "List`1", IL2CPP_TYPE_GENERICINST, false, 0,
+                           int32_t(sizeof(ListIntManaged)), int(sizeof(void*)));
+    cls_list_str->fields = {
+        {"_items", {IL2CPP_TYPE_SZARRAY, cls_str_arr.get()}, offsetof(ListIntManaged, items), 0, false},
+        {"_size", {IL2CPP_TYPE_I4, nullptr}, offsetof(ListIntManaged, size), 0, false},
+        {"_version", {IL2CPP_TYPE_I4, nullptr}, offsetof(ListIntManaged, version), 0, false},
+    };
+
+    auto cls_rich = mk("Test", "Rich", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(RichManaged)), int(sizeof(void*)));
+    cls_rich->fields = {
+        {"flag", {IL2CPP_TYPE_BOOLEAN, nullptr}, offsetof(RichManaged, flag), kFieldPublic, false},
+        {"i8", {IL2CPP_TYPE_I1, nullptr}, offsetof(RichManaged, i8), kFieldPublic, false},
+        {"u8", {IL2CPP_TYPE_U1, nullptr}, offsetof(RichManaged, u8), kFieldPublic, false},
+        {"i16", {IL2CPP_TYPE_I2, nullptr}, offsetof(RichManaged, i16), kFieldPublic, false},
+        {"u16", {IL2CPP_TYPE_U2, nullptr}, offsetof(RichManaged, u16), kFieldPublic, false},
+        {"i32", {IL2CPP_TYPE_I4, nullptr}, offsetof(RichManaged, i32), kFieldPublic, false},
+        {"u32", {IL2CPP_TYPE_U4, nullptr}, offsetof(RichManaged, u32), kFieldPublic, false},
+        {"i64", {IL2CPP_TYPE_I8, nullptr}, offsetof(RichManaged, i64), kFieldPublic, false},
+        {"u64", {IL2CPP_TYPE_U8, nullptr}, offsetof(RichManaged, u64), kFieldPublic, false},
+        {"f32", {IL2CPP_TYPE_R4, nullptr}, offsetof(RichManaged, f32), kFieldPublic, false},
+        {"f64", {IL2CPP_TYPE_R8, nullptr}, offsetof(RichManaged, f64), kFieldPublic, false},
+        {"mode_enum", {IL2CPP_TYPE_VALUETYPE, cls_enum.get()}, offsetof(RichManaged, mode_enum), kFieldPublic, false},
+        {"text", {IL2CPP_TYPE_STRING, cls_str.get()}, offsetof(RichManaged, text), kFieldPublic, false},
+        {"pos", {IL2CPP_TYPE_VALUETYPE, cls_vec3.get()}, offsetof(RichManaged, pos), kFieldPublic, false},
+        {"col", {IL2CPP_TYPE_VALUETYPE, cls_color.get()}, offsetof(RichManaged, col), kFieldPublic, false},
+        {"col32", {IL2CPP_TYPE_VALUETYPE, cls_color32.get()}, offsetof(RichManaged, col32), kFieldPublic, false},
+        {"rect", {IL2CPP_TYPE_VALUETYPE, cls_rect.get()}, offsetof(RichManaged, rect), kFieldPublic, false},
+        {"inner", {IL2CPP_TYPE_VALUETYPE, cls_inner.get()}, offsetof(RichManaged, inner), kFieldPublic, false},
+        {"nested", {IL2CPP_TYPE_CLASS, cls_nested.get()}, offsetof(RichManaged, nested), kFieldPublic, false},
+        {"scores", {IL2CPP_TYPE_SZARRAY, cls_i32_arr.get()}, offsetof(RichManaged, scores), kFieldPublic, false},
+        {"tags_list", {IL2CPP_TYPE_GENERICINST, cls_list_str.get()}, offsetof(RichManaged, tags_list), kFieldPublic, false},
+        {"private_serialized", {IL2CPP_TYPE_I4, nullptr}, offsetof(RichManaged, private_serialized), 0, true},
+        {"skipped_nonserialized", {IL2CPP_TYPE_I4, nullptr}, offsetof(RichManaged, skipped_nonserialized), kFieldPublic | kFieldNotSerialized, false},
+        {"skipped_private", {IL2CPP_TYPE_I4, nullptr}, offsetof(RichManaged, skipped_private), 0, false},
+    };
+
+    Il2CppObject* src_obj = heap.alloc_obj(cls_rich.get());
+    auto* src = reinterpret_cast<RichManaged*>(src_obj);
+    src->flag = 1;
+    src->i8 = -42;
+    src->u8 = 250;
+    src->i16 = -12345;
+    src->u16 = 60000;
+    src->i32 = -987654321;
+    src->u32 = 3000000000u;
+    src->i64 = -9007199254740993LL;        // beyond 2^53 double precision
+    src->u64 = 18014398509481985ULL;
+    src->f32 = 3.25f;
+    src->f64 = 2.718281828459045;
+    src->mode_enum = 2;
+    src->text = il2cpp::il2cpp_string_new("line1\n\"quoted\"\\tab\t\x01\xE3\x81\x82\xF0\x9F\x98\x80");
+    src->pos = {1.0f, -2.5f, 3.75f};
+    src->col = {0.25f, 0.5f, 0.75f, 1.0f};
+    src->col32[0] = 10; src->col32[1] = 20; src->col32[2] = 30; src->col32[3] = 255;
+    src->rect = {10.0f, 20.0f, 100.0f, 200.0f};
+    src->inner = {77, 1.5f};
+    Il2CppObject* n_obj = heap.alloc_obj(cls_nested.get());
+    reinterpret_cast<NestedClassManaged*>(n_obj)->id = 99;
+    reinterpret_cast<NestedClassManaged*>(n_obj)->label = il2cpp::il2cpp_string_new("nested-ok");
+    src->nested = n_obj;
+    Il2CppArray* scores_arr = il2cpp::il2cpp_array_new(reinterpret_cast<Il2CppClass*>(cls_i32.get()), 3);
+    int32_t sv[3] = {10, -20, 30};
+    std::memcpy(managed::array_data(scores_arr), sv, sizeof sv);
+    src->scores = scores_arr;
+    Il2CppObject* list_obj = heap.alloc_obj(cls_list_str.get());
+    auto* lm = reinterpret_cast<ListIntManaged*>(list_obj);
+    lm->items = il2cpp::il2cpp_array_new(reinterpret_cast<Il2CppClass*>(cls_str.get()), 4);
+    auto** ls = static_cast<Il2CppObject**>(managed::array_data(lm->items));
+    ls[0] = reinterpret_cast<Il2CppObject*>(il2cpp::il2cpp_string_new("alpha"));
+    ls[1] = reinterpret_cast<Il2CppObject*>(il2cpp::il2cpp_string_new("beta"));
+    lm->size = 2;
+    src->tags_list = list_obj;
+    src->private_serialized = 555;
+    src->skipped_nonserialized = 888;
+    src->skipped_private = 999;
+
+    // Pretty print ToJson -> verify indentation & excluded fields absent -> FromJson round-trip.
+    Il2CppString* pretty_str = to_json_dir(src_obj, true);
+    const std::string pretty_json = managed::to_utf8(pretty_str);
+    expect(pretty_json.find("\n    \"flag\": true") != std::string::npos, "ToJson(prettyPrint=true) indents fields");
+    expect(pretty_json.find("skipped_nonserialized") == std::string::npos, "[NonSerialized] field excluded");
+    expect(pretty_json.find("skipped_private") == std::string::npos, "private field without [SerializeField] excluded");
+    expect(pretty_json.find("\"private_serialized\": 555") != std::string::npos, "[SerializeField] private field included");
+
+    Utf16Span rich_span(pretty_json);
+    Il2CppObject* dst_obj = from_json_inj(&rich_span.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get()));
+    expect(dst_obj != nullptr, "FromJson(Rich) succeeds");
+    if (dst_obj) {
+        auto* d = reinterpret_cast<RichManaged*>(dst_obj);
+        expect_eq(int(d->flag), 1, "Rich.flag");
+        expect_eq(int(d->i8), -42, "Rich.i8");
+        expect_eq(int(d->u8), 250, "Rich.u8");
+        expect_eq(int(d->i16), -12345, "Rich.i16");
+        expect_eq(int(d->u16), 60000, "Rich.u16");
+        expect_eq(d->i32, -987654321, "Rich.i32");
+        expect(d->u32 == 3000000000u, "Rich.u32");
+        expect(d->i64 == -9007199254740993LL, "Rich.i64 preserves >53-bit precision");
+        expect(d->u64 == 18014398509481985ULL, "Rich.u64 preserves >53-bit precision");
+        expect_near(d->f32, 3.25f, 1e-6f, "Rich.f32");
+        expect(std::fabs(d->f64 - 2.718281828459045) < 1e-12, "Rich.f64");
+        expect_eq(d->mode_enum, 2, "Rich.mode_enum");
+        expect_eq(managed::to_utf8(d->text), std::string("line1\n\"quoted\"\\tab\t\x01\xE3\x81\x82\xF0\x9F\x98\x80"),
+                  "Rich.text round-trips escapes, control chars, UTF-8 & emoji");
+        expect_near(d->pos.z, 3.75f, 1e-6f, "Rich.pos.z");
+        expect_near(d->col.b, 0.75f, 1e-6f, "Rich.col.b");
+        expect(d->col32[0] == 10 && d->col32[1] == 20 && d->col32[2] == 30 && d->col32[3] == 255, "Rich.col32");
+        expect_near(d->rect.width, 100.0f, 1e-6f, "Rich.rect.width");
+        expect_eq(d->inner.code, 77, "Rich.inner.code");
+        expect_near(d->inner.weight, 1.5f, 1e-6f, "Rich.inner.weight");
+        expect(d->nested != nullptr, "Rich.nested created");
+        if (d->nested) {
+            auto* dn = reinterpret_cast<NestedClassManaged*>(d->nested);
+            expect_eq(dn->id, 99, "Rich.nested.id");
+            expect_eq(managed::to_utf8(dn->label), std::string("nested-ok"), "Rich.nested.label");
+        }
+        expect(d->scores != nullptr && il2cpp::il2cpp_array_length(d->scores) == 3, "Rich.scores length == 3");
+        if (d->scores) {
+            int32_t out_sv[3]{};
+            std::memcpy(out_sv, managed::array_data(d->scores), sizeof out_sv);
+            expect(out_sv[0] == 10 && out_sv[1] == -20 && out_sv[2] == 30, "Rich.scores elements");
+        }
+        expect(d->tags_list != nullptr, "Rich.tags_list deserialized");
+        if (d->tags_list) {
+            auto* dlm = reinterpret_cast<ListIntManaged*>(d->tags_list);
+            expect_eq(dlm->size, 2, "Rich.tags_list._size == 2");
+            expect(dlm->version >= 1, "Rich.tags_list._version incremented");
+            auto** dls = static_cast<Il2CppObject**>(managed::array_data(dlm->items));
+            expect_eq(managed::to_utf8(reinterpret_cast<Il2CppString*>(dls[0])), std::string("alpha"), "List[0]");
+            expect_eq(managed::to_utf8(reinterpret_cast<Il2CppString*>(dls[1])), std::string("beta"), "List[1]");
+        }
+        expect_eq(d->private_serialized, 555, "Rich.private_serialized");
+        expect_eq(d->skipped_nonserialized, 0, "skipped fields remain default");
+
+        // Surrogate pair decoding (\uD83D\uDE00 -> UTF-8 U+1F600) & FromJsonOverwrite in-place!
+        Il2CppObject* prev_nested_ptr = d->nested;
+        Utf16Span ow(R"({"i32":42,"text":"\uD83D\uDE00\u0041","unknown_extra":[1,{"k":true}],"nested":{"id":123}})");
+        Il2CppObject* ow_ret = from_json_inj(&ow.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get()));
+        expect(ow_ret == dst_obj, "FromJsonOverwrite returns same target object");
+        expect_eq(d->i32, 42, "FromJsonOverwrite updated i32");
+        expect_eq(d->private_serialized, 555, "FromJsonOverwrite preserved absent field");
+        expect_eq(managed::to_utf8(d->text), std::string("\xF0\x9F\x98\x80" "A"), "surrogate pair \\uD83D\\uDE00 decoded");
+        expect(d->nested == prev_nested_ptr, "FromJsonOverwrite mutates existing nested object in-place");
+        if (d->nested) {
+            auto* dn = reinterpret_cast<NestedClassManaged*>(d->nested);
+            expect_eq(dn->id, 123, "FromJsonOverwrite updated nested.id");
+            expect_eq(managed::to_utf8(dn->label), std::string("nested-ok"), "FromJsonOverwrite preserved nested.label");
+        }
+
+        // Malformed JSON inputs must return nullptr and NEVER mutate objectToOverwrite!
+        const char* bad_inputs[] = {
+            "{",
+            "{\"i32\": 999,}",
+            "{\"i32\": 999} trailing",
+            "{i32: 999}",
+            "{\"text\": \"\\q\"}",
+            "{\"text\": \"\\uD800\"}",
+            "{\"text\": \"raw\nnewline\"}",
+            "[1, 2, 3]",
+            "123",
+            "\"just a string\"",
+        };
+        for (const char* bad : bad_inputs) {
+            Utf16Span bs(bad);
+            Il2CppObject* r = from_json_inj(&bs.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get()));
+            expect(r == nullptr, std::string("malformed JSON rejected: ") + bad);
+            expect_eq(d->i32, 42, "malformed JSON left objectToOverwrite untouched");
+        }
+        // Excessive nesting depth (> 64) rejected cleanly without stack overflow.
+        std::string deep(100, '[');
+        deep.append(100, ']');
+        Utf16Span ds(std::string("{\"x\":") + deep + "}");
+        expect(from_json_inj(&ds.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
+               "excessive JSON nesting depth rejected cleanly");
+
+        // Empty / whitespace JSON: no-op on overwrite, null on new object.
+        Utf16Span ws("   \t\n ");
+        expect(from_json_inj(&ws.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
+               "whitespace JSON is a no-op for FromJsonOverwrite");
+        expect(from_json_inj(&ws.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
+               "whitespace JSON returns null for FromJson");
+    }
+}
+
+// --- Test 2: Time.smoothDeltaTime ---------------------------------------------------------
+
+void test_smooth_delta_time() {
+    auto get_smooth = test_icall<float (*)()>("UnityEngine.Time::get_smoothDeltaTime()");
+    auto get_dt = test_icall<float (*)()>("UnityEngine.Time::get_deltaTime()");
+    if (!get_smooth || !get_dt) return;
+
+    player::state.time_scale = 1.0f;
+    player::state.maximum_delta_time = 1.0f / 3.0f;
+    player::state.in_fixed_update = false;
+
+    const float step = 1.0f / 60.0f;
+    player::timing::advance_frame_time(0, step);
+    const float f0 = get_smooth();
+    expect(f0 > 0.0f, "smoothDeltaTime > 0 on frame 0");
+    expect_near(f0, get_dt(), 1e-6f, "smoothDeltaTime initialized to frame 0 deltaTime");
+
+    // Constant frame times stay constant.
+    for (int f = 1; f <= 5; f++) {
+        player::timing::advance_frame_time(f, step);
+        expect_near(get_smooth(), get_dt(), 1e-5f, "smoothDeltaTime matches constant deltaTime");
+    }
+
+    // A frame spike is smoothed rather than jumping straight to the spike.
+    const float prev = get_smooth();
+    player::timing::advance_frame_time(6, 0.1f);
+    const float after_spike = get_smooth();
+    expect(after_spike > prev && after_spike < 0.05f, "smoothDeltaTime damps a 100ms spike");
+    expect_near(after_spike, prev + (get_dt() - prev) * 0.2f, 1e-5f, "EMA weight 0.2 matches formula");
+
+    // timeScale == 0 decays cleanly without NaN or negative values, then recovers when unpaused.
+    player::state.time_scale = 0.0f;
+    player::timing::advance_frame_time(7, step);
+    const float paused = get_smooth();
+    expect(std::isfinite(paused) && paused >= 0.0f && paused < after_spike, "timeScale=0 decays smoothDeltaTime");
+    player::state.time_scale = 1.0f;
+    player::timing::advance_frame_time(8, step);
+    expect(get_smooth() > 0.0f, "smoothDeltaTime positive after unpause");
+}
+
+// --- Test 3: UnityEngine.Gradient ---------------------------------------------------------
+
+void test_gradient(MockHeap& heap) {
+    auto init = test_icall<intptr_t (*)()>("UnityEngine.Gradient::Init()");
+    auto cleanup = test_icall<void (*)(intptr_t)>("UnityEngine.Gradient::Cleanup_Injected(System.IntPtr)");
+    auto eval = test_icall<void (*)(intptr_t, float, Color*)>(
+        "UnityEngine.Gradient::Evaluate_Injected(System.IntPtr,System.Single,UnityEngine.Color&)");
+    auto equals = test_icall<bool (*)(intptr_t, intptr_t)>(
+        "UnityEngine.Gradient::Internal_Equals_Injected(System.IntPtr,System.IntPtr)");
+    auto get_ck = test_icall<void (*)(intptr_t, BlittableArrayWrapper*)>(
+        "UnityEngine.Gradient::get_colorKeys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto set_ck = test_icall<void (*)(intptr_t, ManagedSpanWrapper*)>(
+        "UnityEngine.Gradient::set_colorKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto get_ak = test_icall<void (*)(intptr_t, BlittableArrayWrapper*)>(
+        "UnityEngine.Gradient::get_alphaKeys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto set_ak = test_icall<void (*)(intptr_t, ManagedSpanWrapper*)>(
+        "UnityEngine.Gradient::set_alphaKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto get_mode = test_icall<int32_t (*)(intptr_t)>("UnityEngine.Gradient::get_mode_Injected(System.IntPtr)");
+    auto set_mode = test_icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.Gradient::set_mode_Injected(System.IntPtr,UnityEngine.GradientMode)");
+    auto get_cs = test_icall<int32_t (*)(intptr_t)>("UnityEngine.Gradient::get_colorSpace_Injected(System.IntPtr)");
+    auto set_cs = test_icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.Gradient::set_colorSpace_Injected(System.IntPtr,UnityEngine.ColorSpace)");
+    auto set_keys = test_icall<void (*)(intptr_t, ManagedSpanWrapper*, ManagedSpanWrapper*)>(
+        "UnityEngine.Gradient::SetKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto free_native = test_icall<void (*)(void*)>(
+        "UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(System.Void*)");
+    if (!init || !cleanup || !eval || !equals || !get_ck || !set_ck || !get_ak || !set_ak || !get_mode || !set_mode ||
+        !get_cs || !set_cs || !set_keys || !free_native)
+        return;
+
+    const size_t base_live = gradient_live_count_for_test();
+    intptr_t g1 = init();
+    intptr_t g2 = init();
+    expect(g1 != 0 && g2 != 0 && g1 != g2, "Gradient.Init returns distinct non-zero handles");
+    expect(equals(g1, g2), "two default Gradients are equal");
+
+    // Default gradient evaluates to opaque white (1,1,1,1), never transparent black.
+    Color c{};
+    eval(g1, 0.5f, &c);
+    expect_near(c.r, 1.0f, 1e-6f, "default gradient r==1");
+    expect_near(c.g, 1.0f, 1e-6f, "default gradient g==1");
+    expect_near(c.b, 1.0f, 1e-6f, "default gradient b==1");
+    expect_near(c.a, 1.0f, 1e-6f, "default gradient a==1");
+
+    // Unsorted color & alpha keys in Blend mode.
+    GradientColorKey cks[3] = {
+        {{0.0f, 0.0f, 1.0f, 1.0f}, 1.0f},
+        {{1.0f, 0.0f, 0.0f, 1.0f}, 0.0f},
+        {{0.0f, 1.0f, 0.0f, 1.0f}, 0.5f},
+    };
+    GradientAlphaKey aks[2] = {
+        {1.0f, 1.0f},
+        {0.2f, 0.0f},
+    };
+    ManagedSpanWrapper ck_span{cks, 3}, ak_span{aks, 2};
+    set_keys(g1, &ck_span, &ak_span);
+    expect(!equals(g1, g2), "modified gradient no longer equals default");
+
+    eval(g1, 0.0f, &c);
+    expect_near(c.r, 1.0f, 1e-5f, "Blend t=0 red");
+    expect_near(c.a, 0.2f, 1e-5f, "Blend t=0 alpha");
+
+    eval(g1, 0.25f, &c);
+    expect_near(c.r, 0.5f, 1e-5f, "Blend t=0.25 r");
+    expect_near(c.g, 0.5f, 1e-5f, "Blend t=0.25 g");
+    expect_near(c.b, 0.0f, 1e-5f, "Blend t=0.25 b");
+    expect_near(c.a, 0.4f, 1e-5f, "Blend t=0.25 alpha");
+
+    eval(g1, 0.75f, &c);
+    expect_near(c.g, 0.5f, 1e-5f, "Blend t=0.75 g");
+    expect_near(c.b, 0.5f, 1e-5f, "Blend t=0.75 b");
+    expect_near(c.a, 0.8f, 1e-5f, "Blend t=0.75 alpha");
+
+    // Fixed mode: band ending at key.time holds that key's color/alpha.
+    set_mode(g1, 1);
+    expect_eq(get_mode(g1), 1, "Gradient.mode == Fixed");
+    eval(g1, 0.25f, &c);
+    expect_near(c.r, 0.0f, 1e-5f, "Fixed t=0.25 picks key at t=0.5 (green)");
+    expect_near(c.g, 1.0f, 1e-5f, "Fixed t=0.25 g==1");
+    expect_near(c.a, 1.0f, 1e-5f, "Fixed t=0.25 picks alpha key at t=1.0");
+    eval(g1, 0.5f, &c);
+    expect_near(c.g, 1.0f, 1e-5f, "Fixed t=0.5 still green");
+    eval(g1, 0.6f, &c);
+    expect_near(c.b, 1.0f, 1e-5f, "Fixed t=0.6 picks key at t=1.0 (blue)");
+
+    // ColorSpace round-trip + BlittableArrayWrapper colorKeys/alphaKeys readback.
+    set_cs(g1, 1);
+    expect_eq(get_cs(g1), 1, "Gradient.colorSpace == Linear");
+
+    BlittableArrayWrapper out_ck{};
+    get_ck(g1, &out_ck);
+    expect_eq(out_ck.size, 3, "get_colorKeys returns 3 sorted keys");
+    if (out_ck.data && out_ck.size == 3) {
+        auto* nom = static_cast<bindings::NativeOwnedMemory*>(out_ck.data);
+        auto* arr = static_cast<const GradientColorKey*>(nom->data);
+        expect_near(arr[0].time, 0.0f, 1e-6f, "sorted colorKey[0].time == 0");
+        expect_near(arr[1].time, 0.5f, 1e-6f, "sorted colorKey[1].time == 0.5");
+        expect_near(arr[2].time, 1.0f, 1e-6f, "sorted colorKey[2].time == 1");
+        free_native(out_ck.data);
+    }
+
+    BlittableArrayWrapper out_ak{};
+    get_ak(g1, &out_ak);
+    expect_eq(out_ak.size, 2, "get_alphaKeys returns 2 sorted keys");
+    if (out_ak.data && out_ak.size == 2) {
+        auto* nom = static_cast<bindings::NativeOwnedMemory*>(out_ak.data);
+        auto* arr = static_cast<const GradientAlphaKey*>(nom->data);
+        expect_near(arr[0].alpha, 0.2f, 1e-6f, "sorted alphaKey[0].alpha == 0.2");
+        expect_near(arr[1].alpha, 1.0f, 1e-6f, "sorted alphaKey[1].alpha == 1.0");
+        free_native(out_ak.data);
+    }
+
+    // Binary deserialization of a Unity 6000.x (164-byte) Gradient field via assets::read_managed_fields!
+    struct ManagedGradientObj {
+        FakeObjectHeader hdr;
+        intptr_t ptr;
+        uint8_t requires_cleanup;
+    };
+    struct HolderObj {
+        FakeObjectHeader hdr;
+        Il2CppObject* grad;
+    };
+    auto cls_grad = std::make_unique<FakeClass>();
+    cls_grad->ns = "UnityEngine";
+    cls_grad->name = "Gradient";
+    cls_grad->instance_size = int32_t(sizeof(ManagedGradientObj));
+    cls_grad->type = {IL2CPP_TYPE_CLASS, cls_grad.get()};
+    cls_grad->fields = {
+        {"m_Ptr", {IL2CPP_TYPE_I, nullptr}, offsetof(ManagedGradientObj, ptr), 0, false},
+        {"m_RequiresNativeCleanup", {IL2CPP_TYPE_BOOLEAN, nullptr}, offsetof(ManagedGradientObj, requires_cleanup), 0, false},
+    };
+    auto cls_holder = std::make_unique<FakeClass>();
+    cls_holder->ns = "Test";
+    cls_holder->name = "GradientHolder";
+    cls_holder->instance_size = int32_t(sizeof(HolderObj));
+    cls_holder->type = {IL2CPP_TYPE_CLASS, cls_holder.get()};
+    cls_holder->fields = {
+        {"grad", {IL2CPP_TYPE_CLASS, cls_grad.get()}, offsetof(HolderObj, grad), kFieldPublic, false},
+    };
+    std::vector<uint8_t> bin(164, 0);
+    Color keys[8]{};
+    keys[0] = {1.0f, 0.0f, 0.0f, 0.5f};
+    keys[1] = {0.0f, 0.0f, 1.0f, 1.0f};
+    uint16_t ct[8] = {0, 65535, 0, 0, 0, 0, 0, 0};
+    uint16_t at[8] = {0, 65535, 0, 0, 0, 0, 0, 0};
+    std::memcpy(bin.data() + 0, keys, 128);
+    std::memcpy(bin.data() + 128, ct, 16);
+    std::memcpy(bin.data() + 144, at, 16);
+    bin[160] = 0;                 // mode = Blend
+    bin[161] = uint8_t(int8_t(0)); // colorSpace = Gamma
+    bin[162] = 2;                 // color_count
+    bin[163] = 2;                 // alpha_count
+    Il2CppObject* holder = heap.alloc_obj(cls_holder.get());
+    auto res = assets::read_managed_fields(holder, reinterpret_cast<Il2CppClass*>(cls_holder.get()), bin.data(),
+                                           bin.size(), nullptr, "GradientHolder");
+    expect(res.complete, "managed_fields deserialized 164-byte Unity 6 Gradient");
+    auto* hm = reinterpret_cast<HolderObj*>(holder);
+    expect(hm->grad != nullptr, "deserialized Gradient wrapper non-null");
+    if (hm->grad) {
+        auto* gm = reinterpret_cast<ManagedGradientObj*>(hm->grad);
+        expect(gm->ptr != 0 && gm->requires_cleanup == 1, "deserialized Gradient has valid native handle");
+        eval(gm->ptr, 0.5f, &c);
+        expect_near(c.r, 0.5f, 1e-4f, "deserialized Gradient eval(0.5).r");
+        expect_near(c.b, 0.5f, 1e-4f, "deserialized Gradient eval(0.5).b");
+        expect_near(c.a, 0.75f, 1e-4f, "deserialized Gradient eval(0.5).a");
+        cleanup(gm->ptr);
+    }
+
+    cleanup(g1);
+    cleanup(g2);
+    flush_graveyard();
+    expect_eq(gradient_live_count_for_test(), base_live, "all test Gradients freed cleanly");
+    eval(g1, 0.5f, &c);
+    expect_near(c.a, 0.0f, 1e-6f, "destroyed Gradient handle returns zero safely");
+}
+
+// --- Test 4: Object::ForceLoadFromInstanceID (EntityId&) ----------------------------------
+
+void test_force_load_entity_id() {
+    auto force_eid = test_icall<intptr_t (*)(const int32_t*)>(
+        "UnityEngine.Object::ForceLoadFromInstanceID_Injected(UnityEngine.EntityId&)");
+    auto force_i32 = test_icall<intptr_t (*)(int32_t)>(
+        "UnityEngine.Object::ForceLoadFromInstanceID_Injected(System.Int32)");
+    auto force_dir = test_icall<Il2CppObject* (*)(int32_t)>(
+        "UnityEngine.Object::ForceLoadFromInstanceID(System.Int32)");
+    if (!force_eid || !force_i32 || !force_dir) return;
+
+    Sprite sp;
+    struct FakeWrap {
+        FakeObjectHeader hdr;
+        intptr_t cached_ptr;
+    } wrap{};
+    auto* wrap_obj = reinterpret_cast<Il2CppObject*>(&wrap);
+    managed::bind_wrapper(&sp, wrap_obj);
+
+    const int32_t id = sp.instance_id;
+    expect(id != 0, "Sprite has non-zero instance_id");
+    expect(force_eid(&id) == reinterpret_cast<intptr_t>(wrap_obj), "ForceLoadFromInstanceID(EntityId&) finds live sprite");
+    expect(force_i32(id) == reinterpret_cast<intptr_t>(wrap_obj), "ForceLoadFromInstanceID(Int32) finds live sprite");
+    expect(force_dir(id) == wrap_obj, "ForceLoadFromInstanceID direct returns wrapper");
+
+    const int32_t zero = 0, missing = 99999999;
+    expect(force_eid(&zero) == 0 && force_eid(&missing) == 0 && force_eid(nullptr) == 0,
+           "ForceLoadFromInstanceID(EntityId&) returns 0 for 0/missing/null");
+}
+
+// --- Test 5: Input.anyKey & Input.anyKeyDown ----------------------------------------------
+
+void test_input_any_key() {
+    auto any_key = test_icall<bool (*)()>("UnityEngine.Input::get_anyKey()");
+    auto any_key_down = test_icall<bool (*)()>("UnityEngine.Input::get_anyKeyDown()");
+    if (!any_key || !any_key_down) return;
+
+    input::reset_input_axes();
+    input::begin_frame(0, 1.0f / 60.0f);
+    expect(!any_key() && !any_key_down(), "no keys pressed -> anyKey and anyKeyDown false");
+
+    // Keyboard press -> held -> release.
+    input::key_event(32 /* Space */, true);
+    input::begin_frame(1, 1.0f / 60.0f);
+    expect(any_key() && any_key_down(), "key press frame -> both anyKey and anyKeyDown true");
+
+    input::begin_frame(2, 1.0f / 60.0f);
+    expect(any_key() && !any_key_down(), "key held frame -> anyKey true, anyKeyDown false");
+
+    input::key_event(32, false);
+    input::begin_frame(3, 1.0f / 60.0f);
+    expect(!any_key() && !any_key_down(), "key release frame -> both false");
+
+    // Mouse button press.
+    input::key_event(input::key::Mouse0, true);
+    input::begin_frame(4, 1.0f / 60.0f);
+    expect(any_key() && any_key_down(), "mouse button press -> anyKey and anyKeyDown true");
+    input::key_event(input::key::Mouse0, false);
+    input::begin_frame(5, 1.0f / 60.0f);
+    expect(!any_key() && !any_key_down(), "mouse button release -> both false");
+
+    // Joystick button press.
+    input::joystick_connect(1, "TestPad");
+    input::joystick_button(1, 0, true);
+    input::begin_frame(6, 1.0f / 60.0f);
+    expect(any_key() && any_key_down(), "joystick button press -> anyKey and anyKeyDown true");
+    input::joystick_button(1, 0, false);
+    input::begin_frame(7, 1.0f / 60.0f);
+    expect(!any_key() && !any_key_down(), "joystick button release -> both false");
+    input::joystick_connect(1, "");
+}
+
+// --- Test 6: UnsafeUtility ----------------------------------------------------------------
+
+void test_unsafe_utility() {
+    auto malloc_t5 = test_icall<void* (*)(int64_t, int32_t, int32_t, int32_t, intptr_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MallocTracked(System.Int64,System.Int32,Unity.Collections.Allocator,System.Int32,System.IntPtr)");
+    auto malloc_t4 = test_icall<void* (*)(int64_t, int32_t, int32_t, int32_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MallocTracked(System.Int64,System.Int32,Unity.Collections.Allocator,System.Int32)");
+    auto malloc_fn = test_icall<void* (*)(int64_t, int32_t, int32_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator)");
+    auto free_t = test_icall<void (*)(void*, int32_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::FreeTracked(System.Void*,Unity.Collections.Allocator)");
+    auto free_fn = test_icall<void (*)(void*, int32_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Free(System.Void*,Unity.Collections.Allocator)");
+    auto memcpy_fn = test_icall<void (*)(void*, void*, int64_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCpy(System.Void*,System.Void*,System.Int64)");
+    auto memmove_fn = test_icall<void (*)(void*, void*, int64_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemMove(System.Void*,System.Void*,System.Int64)");
+    auto memset_fn = test_icall<void (*)(void*, uint8_t, int64_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet(System.Void*,System.Byte,System.Int64)");
+    auto memcmp_fn = test_icall<int32_t (*)(void*, void*, int64_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp(System.Void*,System.Void*,System.Int64)");
+    if (!malloc_t5 || !malloc_t4 || !malloc_fn || !free_t || !free_fn || !memcpy_fn || !memmove_fn || !memset_fn ||
+        !memcmp_fn)
+        return;
+
+    const int32_t aligns[] = {1, 4, 8, 16, 32, 64, 128};
+    for (int32_t a : aligns) {
+        void* p = malloc_t5(256, a, 2, 0, 0);
+        expect(p != nullptr, "MallocTracked(5-arg) non-null");
+        expect((reinterpret_cast<uintptr_t>(p) % size_t(a)) == 0, "MallocTracked honors alignment");
+        memset_fn(p, 0xAB, 256);
+        void* q = malloc_t4(256, a, 2, 0);
+        memcpy_fn(q, p, 256);
+        expect_eq(memcmp_fn(p, q, 256), 0, "MemSet + MemCpy + MemCmp match");
+        free_t(p, 2);
+        free_fn(q, 2);
+    }
+
+    // Zero-size allocation and overlapping MemMove.
+    void* z = malloc_fn(0, 16, 2);
+    expect(z != nullptr, "Malloc(0) returns valid pointer");
+    free_t(z, 2);
+    free_t(nullptr, 2);
+
+    uint8_t buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    memmove_fn(buf + 2, buf, 6);
+    expect(buf[2] == 1 && buf[3] == 2 && buf[7] == 6, "overlapping MemMove preserves data");
+}
+
+// --- Test 7: Sprite.GetPhysicsShapeCount --------------------------------------------------
+
+void test_sprite_physics_shape() {
+    auto count_inj = test_icall<int32_t (*)(intptr_t)>("UnityEngine.Sprite::GetPhysicsShapeCount_Injected(System.IntPtr)");
+    auto pt_inj = test_icall<int32_t (*)(intptr_t, int32_t)>(
+        "UnityEngine.Sprite::GetPhysicsShapePointCount_Injected(System.IntPtr,System.Int32)");
+    auto create_sp = test_icall<intptr_t (*)(intptr_t, const Rect*, const Vector2*, float, uint32_t, int32_t,
+                                             const Vector4*, bool, Il2CppArray*)>(
+        "UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean,UnityEngine.SecondarySpriteTexture[])");
+    if (!count_inj || !pt_inj || !create_sp) return;
+
+    Sprite sp;
+    expect_eq(count_inj(reinterpret_cast<intptr_t>(&sp)), 0, "empty Sprite has 0 physics shapes");
+    sp.physics_shapes.push_back({{0, 0}, {1, 0}, {1, 1}, {0, 1}});
+    sp.physics_shapes.push_back({{2, 0}, {3, 0}, {2.5f, 1}});
+    expect_eq(count_inj(reinterpret_cast<intptr_t>(&sp)), 2, "Sprite.GetPhysicsShapeCount == 2");
+    expect_eq(pt_inj(reinterpret_cast<intptr_t>(&sp), 0), 4, "shape 0 has 4 points");
+    expect_eq(pt_inj(reinterpret_cast<intptr_t>(&sp), 1), 3, "shape 1 has 3 points");
+    expect_eq(pt_inj(reinterpret_cast<intptr_t>(&sp), 5), 0, "out-of-range shape returns 0");
+
+    Rect r{0, 0, 32, 32};
+    Vector2 piv{0.5f, 0.5f};
+    Vector4 border{0, 0, 0, 0};
+    // Note: without managed sprite class wrapper binding returns 0, so check Sprite::build_fallback directly via icall
+    // only after registering dummy class so return_object succeeds or test directly on Sprite.
+    (void)r; (void)piv; (void)border;
+}
+
+// --- Test 8: Tilemap.Internal_GetUsedTilesNonAlloc ----------------------------------------
+
+void test_tilemap_used_tiles(MockHeap& heap) {
+    auto used_count = test_icall<int32_t (*)(intptr_t)>(
+        "UnityEngine.Tilemaps.Tilemap::GetUsedTilesCount_Injected(System.IntPtr)");
+    auto used_non_alloc = test_icall<int32_t (*)(intptr_t, Il2CppArray*)>(
+        "UnityEngine.Tilemaps.Tilemap::Internal_GetUsedTilesNonAlloc_Injected(System.IntPtr,UnityEngine.Object[])");
+    if (!used_count || !used_non_alloc) return;
+
+    Tilemap tm;
+    Placeholder tile_a, tile_b;
+    struct Wrap { FakeObjectHeader hdr; intptr_t cached_ptr; } wa{}, wb{};
+    managed::bind_wrapper(&tile_a, reinterpret_cast<Il2CppObject*>(&wa));
+    managed::bind_wrapper(&tile_b, reinterpret_cast<Il2CppObject*>(&wb));
+
+    Tilemap::CellData cd{};
+    tm.set_cell({0, 0, 0}, &tile_a, cd);
+    tm.set_cell({1, 0, 0}, &tile_a, cd);  // duplicate tile_a
+    tm.set_cell({2, 0, 0}, &tile_b, cd);
+    expect_eq(used_count(reinterpret_cast<intptr_t>(&tm)), 2, "Tilemap has 2 unique tiles");
+
+    auto cls_obj = std::make_unique<FakeClass>();
+    cls_obj->array_elem_size = int(sizeof(void*));
+    Il2CppArray* arr = heap.alloc_arr(cls_obj.get(), 4);
+    const int32_t written = used_non_alloc(reinterpret_cast<intptr_t>(&tm), arr);
+    expect_eq(written, 2, "Internal_GetUsedTilesNonAlloc returns 2");
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    expect(slots[0] == reinterpret_cast<Il2CppObject*>(&wa) && slots[1] == reinterpret_cast<Il2CppObject*>(&wb),
+           "Internal_GetUsedTilesNonAlloc populates unique tile wrappers");
+
+    // Respects smaller buffer capacity.
+    Il2CppArray* small_arr = heap.alloc_arr(cls_obj.get(), 1);
+    expect_eq(used_non_alloc(reinterpret_cast<intptr_t>(&tm), small_arr), 1, "respects small buffer capacity");
+}
+
+// --- Test 9: Mesh.GetLodCount / GetIndicesImpl / GetTrianglesImpl -------------------------
+
+void test_mesh_readback() {
+    auto lod_count = test_icall<int32_t (*)(intptr_t)>("UnityEngine.Mesh::GetLodCount_Injected(System.IntPtr)");
+    auto get_idx = test_icall<void (*)(intptr_t, int32_t, bool, int32_t, BlittableArrayWrapper*)>(
+        "UnityEngine.Mesh::GetIndicesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto get_tris = test_icall<void (*)(intptr_t, int32_t, bool, int32_t, BlittableArrayWrapper*)>(
+        "UnityEngine.Mesh::GetTrianglesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto free_native = test_icall<void (*)(void*)>(
+        "UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(System.Void*)");
+    if (!lod_count || !get_idx || !get_tris || !free_native) return;
+
+    Mesh m;
+    const intptr_t mh = reinterpret_cast<intptr_t>(&m);
+    expect_eq(lod_count(mh), 1, "Mesh.GetLodCount == 1");
+    expect_eq(lod_count(0), 0, "null Mesh.GetLodCount == 0");
+
+    Vector3 verts[16]{};
+    verts[0] = {0, 0, 0};
+    verts[1] = {1, 0, 0};
+    verts[2] = {1, 1, 0};
+    verts[3] = {0, 1, 0};
+    m.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 16);
+    m.set_submesh_count(3);
+    const uint32_t tri_idx[3] = {0, 1, 2};
+    const uint32_t quad_idx[4] = {0, 1, 2, 3};
+    const uint32_t line_idx[2] = {0, 3};
+    m.set_indices(0, 0 /* Triangles */, tri_idx, 3, false, 10);
+    m.set_indices(1, 2 /* Quads */, quad_idx, 4, false, 0);
+    m.set_indices(2, 3 /* Lines */, line_idx, 2, false, 0);
+
+    auto read_vec = [&](BlittableArrayWrapper& w) {
+        std::vector<int32_t> out;
+        if (w.data && w.size > 0) {
+            auto* nom = static_cast<bindings::NativeOwnedMemory*>(w.data);
+            auto* p = static_cast<const int32_t*>(nom->data);
+            out.assign(p, p + w.size);
+            free_native(w.data);
+        }
+        return out;
+    };
+
+    // GetIndices submesh 0 with applyBaseVertex=true vs false.
+    BlittableArrayWrapper w{};
+    get_idx(mh, 0, true, 0, &w);
+    auto v = read_vec(w);
+    expect(v.size() == 3 && v[0] == 10 && v[1] == 11 && v[2] == 12, "GetIndices(0, applyBaseVertex=true)");
+
+    get_idx(mh, 0, false, 0, &w);
+    v = read_vec(w);
+    expect(v.size() == 3 && v[0] == 0 && v[1] == 1 && v[2] == 2, "GetIndices(0, applyBaseVertex=false)");
+
+    // GetIndices submesh 1 keeps quad indices; GetTriangles triangulates quad into 2 triangles!
+    get_idx(mh, 1, true, 0, &w);
+    v = read_vec(w);
+    expect(v.size() == 4 && v[3] == 3, "GetIndices(quad) preserves 4 quad indices");
+
+    get_tris(mh, 1, true, 0, &w);
+    v = read_vec(w);
+    expect(v.size() == 6 && v[0] == 0 && v[1] == 1 && v[2] == 2 && v[3] == 0 && v[4] == 2 && v[5] == 3,
+           "GetTriangles(quad) triangulates to (0,1,2,0,2,3)");
+
+    // GetTriangles(submesh=-1) concatenates triangles + triangulated quads and skips lines.
+    get_tris(mh, -1, false, 0, &w);
+    v = read_vec(w);
+    expect(v.size() == 9, "GetTriangles(-1) concatenates submesh 0 (3) + submesh 1 (6), skips lines");
+
+    // Non-readable mesh returns empty BlittableArrayWrapper.
+    m.readable = false;
+    get_tris(mh, 0, true, 0, &w);
+    expect(w.size == 0 && w.update_flags == bindings::BlittableUpdateFlags::kDataIsEmpty,
+           "non-readable mesh returns kDataIsEmpty");
+}
+
+// --- Test 10: GameObject.isStatic & RenderTexture.depth -----------------------------------
+
+void test_is_static_and_rt_depth() {
+    auto get_static = test_icall<bool (*)(intptr_t)>("UnityEngine.GameObject::get_isStatic_Injected(System.IntPtr)");
+    auto set_static = test_icall<void (*)(intptr_t, bool)>(
+        "UnityEngine.GameObject::set_isStatic_Injected(System.IntPtr,System.Boolean)");
+    auto get_depth = test_icall<int32_t (*)(intptr_t)>("UnityEngine.RenderTexture::get_depth_Injected(System.IntPtr)");
+    auto set_depth = test_icall<void (*)(intptr_t, int32_t)>(
+        "UnityEngine.RenderTexture::set_depth_Injected(System.IntPtr,System.Int32)");
+    if (!get_static || !set_static || !get_depth || !set_depth) return;
+
+    GameObject* go = player::create_game_object("StaticTest");
+    const intptr_t gh = reinterpret_cast<intptr_t>(go);
+    expect(!get_static(gh), "new GameObject.isStatic defaults to false");
+    set_static(gh, true);
+    expect(get_static(gh), "GameObject.isStatic reads true after set");
+    Object* clone = player::instantiate(go);
+    expect(clone != nullptr && get_static(reinterpret_cast<intptr_t>(clone)), "Instantiate preserves isStatic");
+    set_static(gh, false);
+    expect(!get_static(gh), "GameObject.isStatic reads false after clear");
+    player::destroy_immediate(clone);
+    player::destroy_immediate(go);
+
+    RenderTexture rt;
+    const intptr_t rth = reinterpret_cast<intptr_t>(&rt);
+    set_depth(rth, 0);
+    expect_eq(get_depth(rth), 0, "RenderTexture.depth == 0");
+    set_depth(rth, 16);
+    expect_eq(get_depth(rth), 16, "RenderTexture.depth == 16");
+    set_depth(rth, 24);
+    expect_eq(get_depth(rth), 24, "RenderTexture.depth == 24");
+}
+
+}  // namespace
+
+int main() {
+    MockHeap heap;
+    install_mock_il2cpp(&heap);
+
+    test_json_utility(heap);
+    test_smooth_delta_time();
+    test_gradient(heap);
+    test_force_load_entity_id();
+    test_input_any_key();
+    test_unsafe_utility();
+    test_sprite_physics_shape();
+    test_tilemap_used_tiles(heap);
+    test_mesh_readback();
+    test_is_static_and_rt_depth();
+
+    return radical::test::summary("icall_gaps");
+}

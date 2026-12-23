@@ -124,6 +124,10 @@ RADICAL_ICALL("UnityEngine.Input::GetKeyUpInt(UnityEngine.KeyCode)", bool, input
     return v;
 }
 
+RADICAL_ICALL("UnityEngine.Input::get_anyKey()", bool, input_get_any_key, ()) { return input::any_key(); }
+
+RADICAL_ICALL("UnityEngine.Input::get_anyKeyDown()", bool, input_get_any_key_down, ()) { return input::any_key_down(); }
+
 RADICAL_ICALL("UnityEngine.Input::GetKeyString(System.String)", bool, input_get_key_string_direct, (Il2CppString* name)) {
     return key_by_name(managed::to_utf8(name), 0);
 }

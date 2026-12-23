@@ -721,7 +721,18 @@ RADICAL_ICALL("UnityEngine.Object::FindObjectsOfType(System.Type,System.Boolean)
 
 RADICAL_ICALL("UnityEngine.Object::ForceLoadFromInstanceID_Injected(System.Int32)", intptr_t, object_force_load,
               (int32_t instance_id)) {
-    return managed::return_object(find_object(instance_id));
+    return instance_id ? managed::return_object(find_object(instance_id)) : 0;
+}
+
+// Unity 6000.3 passes EntityId by reference (TileData.get_sprite, etc.).
+RADICAL_ICALL("UnityEngine.Object::ForceLoadFromInstanceID_Injected(UnityEngine.EntityId&)", intptr_t,
+              object_force_load_entity_id, (const int32_t* instance_id)) {
+    return (instance_id && *instance_id) ? managed::return_object(find_object(*instance_id)) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Object::ForceLoadFromInstanceID(System.Int32)", Il2CppObject*, object_force_load_direct,
+              (int32_t instance_id)) {
+    return instance_id ? managed::wrapper_of(find_object(instance_id)) : nullptr;
 }
 
 RADICAL_ICALL("UnityEngine.Object::ToString_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,

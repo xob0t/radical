@@ -15,6 +15,7 @@
 #include "animation/objects.h"
 #include "core/animation_curve.h"
 #include "core/cond_var.h"
+#include "core/gradient.h"
 #include "core/log.h"
 #include "core/native_handle_table.h"
 #include "core/profile.h"
@@ -2936,6 +2937,181 @@ size_t rect_offset_live_count_for_test() {
 size_t rect_offset_graveyard_size_for_test() {
     return NativeHandleTable<NativeRectOffset>::global().graveyard_size();
 }
+
+namespace {
+
+void gradient_bracket(const float* times, int n, bool fixed, float t, int& lo, int& hi, float& f) {
+    f = 0.0f;
+    if (n <= 1 || t <= times[0]) {
+        lo = hi = 0;
+        return;
+    }
+    if (t >= times[n - 1]) {
+        lo = hi = n - 1;
+        return;
+    }
+    int i = 0;
+    while (i + 1 < n && times[i + 1] < t) i++;
+    if (fixed) {
+        lo = hi = i + 1;  // Fixed: each key's value holds over the interval ending at its time
+        return;
+    }
+    lo = i;
+    hi = i + 1;
+    const float span = times[hi] - times[lo];
+    f = span > 0.0f ? (t - times[lo]) / span : 0.0f;
+}
+
+}  // namespace
+
+NativeGradient::NativeGradient() {
+    colors[0] = colors[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+    color_times[0] = 0.0f;
+    color_times[1] = 1.0f;
+    alphas[0] = alphas[1] = 1.0f;
+    alpha_times[0] = 0.0f;
+    alpha_times[1] = 1.0f;
+    color_count = 2;
+    alpha_count = 2;
+    mode = 0;
+    color_space = -1;
+}
+
+Color NativeGradient::evaluate(float t) const {
+    const float ct = std::clamp(t, 0.0f, 1.0f);
+    const bool fixed = (mode == 1);
+    int lo = 0, hi = 0;
+    float f = 0.0f;
+    const int nc = std::clamp<int>(color_count, 1, 8);
+    const int na = std::clamp<int>(alpha_count, 1, 8);
+    gradient_bracket(color_times, nc, fixed, ct, lo, hi, f);
+    Color c;
+    c.r = colors[lo].r + (colors[hi].r - colors[lo].r) * f;
+    c.g = colors[lo].g + (colors[hi].g - colors[lo].g) * f;
+    c.b = colors[lo].b + (colors[hi].b - colors[lo].b) * f;
+    gradient_bracket(alpha_times, na, fixed, ct, lo, hi, f);
+    c.a = alphas[lo] + (alphas[hi] - alphas[lo]) * f;
+    return c;
+}
+
+void NativeGradient::set_color_keys(const GradientColorKey* keys, size_t count) {
+    if (!keys || count == 0) {
+        colors[0] = colors[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+        color_times[0] = 0.0f;
+        color_times[1] = 1.0f;
+        color_count = 2;
+        return;
+    }
+    const size_t n = std::min<size_t>(count, 8);
+    GradientColorKey sorted[8];
+    for (size_t i = 0; i < n; i++) {
+        sorted[i] = keys[i];
+        sorted[i].time = std::clamp(sorted[i].time, 0.0f, 1.0f);
+    }
+    std::stable_sort(sorted, sorted + n,
+                     [](const GradientColorKey& a, const GradientColorKey& b) { return a.time < b.time; });
+    color_count = uint8_t(n);
+    for (size_t i = 0; i < n; i++) {
+        colors[i] = {sorted[i].color.r, sorted[i].color.g, sorted[i].color.b, 1.0f};
+        color_times[i] = sorted[i].time;
+    }
+}
+
+void NativeGradient::set_alpha_keys(const GradientAlphaKey* keys, size_t count) {
+    if (!keys || count == 0) {
+        alphas[0] = alphas[1] = 1.0f;
+        alpha_times[0] = 0.0f;
+        alpha_times[1] = 1.0f;
+        alpha_count = 2;
+        return;
+    }
+    const size_t n = std::min<size_t>(count, 8);
+    GradientAlphaKey sorted[8];
+    for (size_t i = 0; i < n; i++) {
+        sorted[i] = keys[i];
+        sorted[i].time = std::clamp(sorted[i].time, 0.0f, 1.0f);
+    }
+    std::stable_sort(sorted, sorted + n,
+                     [](const GradientAlphaKey& a, const GradientAlphaKey& b) { return a.time < b.time; });
+    alpha_count = uint8_t(n);
+    for (size_t i = 0; i < n; i++) {
+        alphas[i] = sorted[i].alpha;
+        alpha_times[i] = sorted[i].time;
+    }
+}
+
+void NativeGradient::get_color_keys(std::vector<GradientColorKey>& out) const {
+    const int nc = std::clamp<int>(color_count, 1, 8);
+    out.resize(size_t(nc));
+    for (int i = 0; i < nc; i++) {
+        out[size_t(i)] = {{colors[i].r, colors[i].g, colors[i].b, 1.0f}, color_times[i]};
+    }
+}
+
+void NativeGradient::get_alpha_keys(std::vector<GradientAlphaKey>& out) const {
+    const int na = std::clamp<int>(alpha_count, 1, 8);
+    out.resize(size_t(na));
+    for (int i = 0; i < na; i++) {
+        out[size_t(i)] = {alphas[i], alpha_times[i]};
+    }
+}
+
+bool NativeGradient::equals(const NativeGradient& o) const {
+    if (mode != o.mode || color_space != o.color_space || color_count != o.color_count || alpha_count != o.alpha_count)
+        return false;
+    const int nc = std::clamp<int>(color_count, 1, 8);
+    const int na = std::clamp<int>(alpha_count, 1, 8);
+    for (int i = 0; i < nc; i++) {
+        if (colors[i].r != o.colors[i].r || colors[i].g != o.colors[i].g || colors[i].b != o.colors[i].b ||
+            color_times[i] != o.color_times[i])
+            return false;
+    }
+    for (int i = 0; i < na; i++) {
+        if (alphas[i] != o.alphas[i] || alpha_times[i] != o.alpha_times[i]) return false;
+    }
+    return true;
+}
+
+intptr_t create_gradient() { return NativeHandleTable<NativeGradient>::global().create(); }
+
+intptr_t create_gradient(const NativeGradient& copy) {
+    return NativeHandleTable<NativeGradient>::global().create(copy);
+}
+
+NativeGradient* gradient_from_ptr(intptr_t handle) {
+    return NativeHandleTable<NativeGradient>::global().lookup(handle);
+}
+
+Color evaluate_gradient(intptr_t handle, float t) {
+    if (profile::on_main()) {
+        if (NativeGradient* g = NativeHandleTable<NativeGradient>::global().lookup(handle)) return g->evaluate(t);
+        return {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    Color out{0.0f, 0.0f, 0.0f, 0.0f};
+    NativeHandleTable<NativeGradient>::global().with_handle(handle, [&](const NativeGradient& g) { out = g.evaluate(t); });
+    return out;
+}
+
+bool copy_gradient(intptr_t handle, NativeGradient& out) {
+    return NativeHandleTable<NativeGradient>::global().with_handle(handle, [&](const NativeGradient& g) { out = g; });
+}
+
+bool update_gradient(intptr_t handle, const NativeGradient& value) {
+    return NativeHandleTable<NativeGradient>::global().with_handle(handle, [&](NativeGradient& g) { g = value; });
+}
+
+bool gradients_equal(intptr_t a, intptr_t b) {
+    if (a == b) return a != 0;
+    NativeGradient ga, gb;
+    if (!copy_gradient(a, ga) || !copy_gradient(b, gb)) return false;
+    return ga.equals(gb);
+}
+
+void destroy_gradient(intptr_t handle) { NativeHandleTable<NativeGradient>::global().destroy(handle); }
+
+size_t gradient_live_count_for_test() { return NativeHandleTable<NativeGradient>::global().live_count(); }
+
+size_t gradient_graveyard_size_for_test() { return NativeHandleTable<NativeGradient>::global().graveyard_size(); }
 
 float NativeAnimationCurve::evaluate(float time) const {
     mutex.lock_shared();

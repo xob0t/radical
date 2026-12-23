@@ -157,6 +157,25 @@ RADICAL_ICALL("UnityEngine.Sprite::get_pivot_Injected(System.IntPtr,UnityEngine.
     if (ret) *ret = s ? s->pivot_pixels() : Vector2{0, 0};
 }
 
+RADICAL_ICALL("UnityEngine.Sprite::GetPhysicsShapeCount_Injected(System.IntPtr)", int32_t,
+              sprite_get_physics_shape_count, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? int32_t(s->physics_shapes.size()) : 0;
+}
+
+RADICAL_DIRECT_GET("UnityEngine.Sprite::GetPhysicsShapeCount()", int32_t, sprite_get_physics_shape_count_direct,
+                   sprite_get_physics_shape_count)
+
+RADICAL_ICALL("UnityEngine.Sprite::GetPhysicsShapePointCount_Injected(System.IntPtr,System.Int32)", int32_t,
+              sprite_get_physics_shape_point_count, (intptr_t self, int32_t shape_idx)) {
+    auto* s = object_cast<Sprite>(self);
+    if (!s || shape_idx < 0 || size_t(shape_idx) >= s->physics_shapes.size()) return 0;
+    return int32_t(s->physics_shapes[size_t(shape_idx)].size());
+}
+
+RADICAL_DIRECT_CALL1("UnityEngine.Sprite::GetPhysicsShapePointCount(System.Int32)", int32_t,
+                     sprite_get_physics_shape_point_count_direct, sprite_get_physics_shape_point_count, int32_t)
+
 RADICAL_ICALL("UnityEngine.Sprite::GetSecondaryTextureCount_Injected(System.IntPtr)", int32_t,
               sprite_get_secondary_texture_count, (intptr_t self)) {
     auto* s = object_cast<Sprite>(self);
@@ -255,6 +274,12 @@ RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngi
     sp->extrude = extrude;
     if (border) sp->border = *border;
     sp->build_fallback_quad();
+    if (fallback_physics && sp->positions.size() >= 4) {
+        sp->physics_shapes.push_back({{sp->positions[0].x, sp->positions[0].y},
+                                      {sp->positions[1].x, sp->positions[1].y},
+                                      {sp->positions[2].x, sp->positions[2].y},
+                                      {sp->positions[3].x, sp->positions[3].y}});
+    }
     return managed::return_object(sp);
 }
 

@@ -11,6 +11,58 @@
 
 using namespace radical;
 using namespace radical::render;
+using bindings::BlittableArrayWrapper;
+
+namespace {
+
+void collect_mesh_indices(const Mesh* m, int32_t submesh, bool apply_base_vertex, bool triangles_only,
+                          std::vector<int32_t>& out) {
+    out.clear();
+    if (!m || !m->readable) return;
+    const int nsub = m->submesh_count();
+    if (nsub <= 0) return;
+    const int first = submesh < 0 ? 0 : submesh;
+    const int last = submesh < 0 ? nsub : (submesh < nsub ? submesh + 1 : first);
+    std::vector<uint32_t> tmp;
+    for (int s = first; s < last; s++) {
+        if (!m->get_indices(s, apply_base_vertex, tmp) || tmp.empty()) continue;
+        if (!triangles_only) {
+            out.reserve(out.size() + tmp.size());
+            for (uint32_t idx : tmp) out.push_back(int32_t(idx));
+            continue;
+        }
+        const int topo = m->topology(s);
+        if (topo == 0) {  // MeshTopology.Triangles
+            out.reserve(out.size() + tmp.size());
+            for (uint32_t idx : tmp) out.push_back(int32_t(idx));
+        } else if (topo == 2) {  // MeshTopology.Quads -> 2 triangles per quad
+            const size_t quads = tmp.size() / 4;
+            out.reserve(out.size() + quads * 6);
+            for (size_t q = 0; q < quads; q++) {
+                const int32_t i0 = int32_t(tmp[q * 4 + 0]);
+                const int32_t i1 = int32_t(tmp[q * 4 + 1]);
+                const int32_t i2 = int32_t(tmp[q * 4 + 2]);
+                const int32_t i3 = int32_t(tmp[q * 4 + 3]);
+                out.push_back(i0);
+                out.push_back(i1);
+                out.push_back(i2);
+                out.push_back(i0);
+                out.push_back(i2);
+                out.push_back(i3);
+            }
+        }
+    }
+}
+
+Il2CppArray* int32_managed_array(const std::vector<int32_t>& items) {
+    static Il2CppClass* i32_cls = managed::find_class("System", "Int32");
+    if (!i32_cls) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(i32_cls, items.size());
+    if (arr && !items.empty()) std::memcpy(managed::array_data(arr), items.data(), items.size() * sizeof(int32_t));
+    return arr;
+}
+
+}  // namespace
 
 RADICAL_ICALL("UnityEngine.Mesh::Internal_Create(UnityEngine.Mesh)", void, mesh_create, (Il2CppObject* self)) {
     auto* m = new Mesh();
@@ -177,6 +229,39 @@ RADICAL_ICALL("UnityEngine.Mesh::GetTopologyImpl_Injected(System.IntPtr,System.I
     return m ? m->topology(submesh) : 0;
 }
 
+RADICAL_ICALL("UnityEngine.Mesh::GetLodCount_Injected(System.IntPtr)", int32_t, mesh_get_lod_count, (intptr_t self)) {
+    auto* m = object_cast<Mesh>(self);
+    return m ? 1 : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_indices_6000_3,
+              (intptr_t self, int32_t submesh, bool apply_base_vertex, int32_t /*lod*/, BlittableArrayWrapper* ret)) {
+    std::vector<int32_t> out;
+    collect_mesh_indices(object_cast<Mesh>(self), submesh, apply_base_vertex, false, out);
+    bindings::fill_blittable_array(ret, out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_indices_6000_0,
+              (intptr_t self, int32_t submesh, bool apply_base_vertex, BlittableArrayWrapper* ret)) {
+    mesh_get_indices_6000_3(self, submesh, apply_base_vertex, 0, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_triangles_6000_3,
+              (intptr_t self, int32_t submesh, bool apply_base_vertex, int32_t /*lod*/, BlittableArrayWrapper* ret)) {
+    std::vector<int32_t> out;
+    collect_mesh_indices(object_cast<Mesh>(self), submesh, apply_base_vertex, true, out);
+    bindings::fill_blittable_array(ret, out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl_Injected(System.IntPtr,System.Int32,System.Boolean,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_triangles_6000_0,
+              (intptr_t self, int32_t submesh, bool apply_base_vertex, BlittableArrayWrapper* ret)) {
+    mesh_get_triangles_6000_3(self, submesh, apply_base_vertex, 0, ret);
+}
+
 RADICAL_ICALL("UnityEngine.Mesh::GetArrayFromChannelImpl_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",
               void, mesh_get_array_from_channel,
               (intptr_t self, int32_t ch, int32_t fmt, int32_t dim, Il2CppArray* out_arr)) {
@@ -260,6 +345,20 @@ RADICAL_ICALL("UnityEngine.Mesh::GetIndexCountImpl(System.Int32)", uint32_t, mes
 
 RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetTopologyImpl(System.Int32)", int32_t, mesh_get_topology_direct,
                      mesh_get_topology, int32_t)
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndicesImpl(System.Int32,System.Boolean)", Il2CppArray*, mesh_get_indices_direct,
+              (Il2CppObject* self, int32_t submesh, bool apply_base_vertex)) {
+    std::vector<int32_t> out;
+    collect_mesh_indices(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, false, out);
+    return int32_managed_array(out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl(System.Int32,System.Boolean)", Il2CppArray*,
+              mesh_get_triangles_direct, (Il2CppObject* self, int32_t submesh, bool apply_base_vertex)) {
+    std::vector<int32_t> out;
+    collect_mesh_indices(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, true, out);
+    return int32_managed_array(out);
+}
 RADICAL_DIRECT_VOID4(
     "UnityEngine.Mesh::GetArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",
     mesh_get_array_from_channel_direct, mesh_get_array_from_channel, int32_t, int32_t, int32_t, Il2CppArray*)

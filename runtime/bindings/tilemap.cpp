@@ -657,6 +657,31 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetUsedTilesCount_Injected(System.I
     return n;
 }
 
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::Internal_GetUsedTilesNonAlloc_Injected(System.IntPtr,UnityEngine.Object[])",
+              int32_t, tilemap_get_used_tiles_non_alloc, (intptr_t self, Il2CppArray* used_tiles)) {
+    Tilemap* tm = tilemap(self);
+    if (!tm || !used_tiles) return 0;
+    const uint32_t cap = il2cpp::il2cpp_array_length(used_tiles);
+    if (cap == 0) return 0;
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(used_tiles));
+    std::vector<bool> used(tm->assets.size(), false);
+    uint32_t n = 0;
+    for (const Tilemap::Tile& t : tm->tiles) {
+        if (n >= cap) break;
+        if (t.asset >= used.size() || used[t.asset]) continue;
+        Object* asset = tm->asset_of(t);
+        if (!asset) continue;
+        used[t.asset] = true;
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(used_tiles), &slots[n++], managed::wrapper_of(asset));
+    }
+    return int32_t(n);
+}
+
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::Internal_GetUsedTilesNonAlloc(UnityEngine.Object[])", int32_t,
+              tilemap_get_used_tiles_non_alloc_direct, (Il2CppObject* self, Il2CppArray* used_tiles)) {
+    return tilemap_get_used_tiles_non_alloc(managed::cached_ptr(self), used_tiles);
+}
+
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetUsedSpritesCount_Injected(System.IntPtr)", int32_t,
               tilemap_get_used_sprites_count, (intptr_t self)) {
     Tilemap* tm = tilemap(self);

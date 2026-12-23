@@ -166,6 +166,7 @@ void Sprite::on_retire() {
     std::vector<Vector3>().swap(positions);
     std::vector<Vector2>().swap(uvs);
     std::vector<uint16_t>().swap(indices);
+    std::vector<std::vector<Vector2>>().swap(physics_shapes);
 }
 
 Sprite::~Sprite() {
@@ -5700,6 +5701,14 @@ const ser::Field kSpriteRDFields[] = {
 };
 SER_TABLE(kSpriteRDTable, "SpriteRenderData", kSpriteRDFields);
 
+const ser::ArrayOps kSpriteVec2VecOps = {&u::Vector2::kFields, ser::vec_resize<std::vector<u::Vector2>>,
+                                         ser::vec_at<std::vector<u::Vector2>>};
+const ser::Field kSpritePhysicsShapeElemFields[] = {{"", ser::FieldKind::Array, 0, nullptr, &kSpriteVec2VecOps}};
+const ser::FieldTable kSpritePhysicsShapeElemTable = {"PhysicsShape", kSpritePhysicsShapeElemFields, 1};
+const ser::ArrayOps kSpritePhysicsShapeVecOps = {
+    &kSpritePhysicsShapeElemTable, ser::vec_resize<std::vector<std::vector<u::Vector2>>>,
+    ser::vec_at<std::vector<std::vector<u::Vector2>>>};
+
 struct SpriteData {
     std::string name;
     u::Rect rect{0, 0, 0, 0};
@@ -5710,6 +5719,7 @@ struct SpriteData {
     uint32_t extrude = 0;
     bool is_polygon = false;
     SpriteRDData rd;
+    std::vector<std::vector<u::Vector2>> physics_shapes;
 };
 const ser::Field kSpriteFields[] = {
     SER_FLD(SpriteData, "m_Name", String, name),
@@ -5721,6 +5731,7 @@ const ser::Field kSpriteFields[] = {
     SER_FLD(SpriteData, "m_Extrude", U32, extrude),
     SER_FLD(SpriteData, "m_IsPolygon", Bool, is_polygon),
     SER_STRUCT(SpriteData, "m_RD", rd, &kSpriteRDTable),
+    SER_ARRAY(SpriteData, "m_PhysicsShape", physics_shapes, &kSpritePhysicsShapeVecOps),
 };
 SER_TABLE(kSpriteTable, "Sprite", kSpriteFields);
 
@@ -5918,6 +5929,15 @@ Object* load_sprite(ser::ObjectHandle h) {
     sp->settings_raw = rd.settings_raw;
     sp->uv_transform = {rd.uv_transform.x, rd.uv_transform.y, rd.uv_transform.z, rd.uv_transform.w};
     sp->downscale_multiplier = rd.downscale_multiplier;
+    if (!d.physics_shapes.empty()) {
+        sp->physics_shapes.reserve(d.physics_shapes.size());
+        for (const auto& poly : d.physics_shapes) {
+            std::vector<Vector2> out;
+            out.reserve(poly.size());
+            for (const u::Vector2& pt : poly) out.push_back({pt.x, pt.y});
+            sp->physics_shapes.push_back(std::move(out));
+        }
+    }
 
     // Decode tight sprite geometry from m_RD.m_VertexData + m_RD.m_IndexBuffer.
     // Untrusted sizes: sprite indices are 16-bit, so more than 65536 vertices can't be addressed (and the
