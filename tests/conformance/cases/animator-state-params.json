@@ -1,0 +1,5 @@
+{
+  "probe": "animator-state-params",
+  "fps": 50,
+  "ulps": 4
+}

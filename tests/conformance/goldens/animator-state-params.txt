@@ -1,0 +1,22 @@
+BEGIN animator-state-params default
+frame i=0 state=SpeedValid x=f:00000000 norm=f:00000000 mult=f:40000000 len=f:3F000000
+frame i=1 state=SpeedValid x=f:3D23D706 norm=f:3D23D706 mult=f:40000000 len=f:3F000000
+frame i=2 state=SpeedValid x=f:3DA3D706 norm=f:3DA3D706 mult=f:40000000 len=f:3F000000
+frame i=3 state=SpeedValid x=f:3DF5C289 norm=f:3DF5C289 mult=f:40000000 len=f:3F000000
+frame i=4 state=SpeedMissing x=f:00000000 norm=f:00000000 mult=f:3F800000 len=f:3F800000
+frame i=5 state=SpeedMissing x=f:3CA3D706 norm=f:3CA3D706 mult=f:3F800000 len=f:3F800000
+frame i=6 state=SpeedMissing x=f:3D23D706 norm=f:3D23D706 mult=f:3F800000 len=f:3F800000
+frame i=7 state=SpeedMissing x=f:3D75C289 norm=f:3D75C289 mult=f:3F800000 len=f:3F800000
+frame i=8 state=TimeMissing x=f:00000000 norm=f:00000000 mult=f:3F800000 len=f:3F800000
+frame i=9 state=TimeMissing x=f:3CA3D706 norm=f:3CA3D706 mult=f:3F800000 len=f:3F800000
+frame i=10 state=TimeMissing x=f:3D23D706 norm=f:3D23D706 mult=f:3F800000 len=f:3F800000
+frame i=11 state=TimeMissing x=f:3D75C289 norm=f:3D75C289 mult=f:3F800000 len=f:3F800000
+frame i=12 state=CycleValid x=f:3F19999A norm=f:00000000 mult=f:3F800000 len=f:3F800000
+frame i=13 state=CycleValid x=f:3F1EB852 norm=f:3CA3D706 mult=f:3F800000 len=f:3F800000
+frame i=14 state=CycleValid x=f:3F23D70A norm=f:3D23D706 mult=f:3F800000 len=f:3F800000
+frame i=15 state=CycleValid x=f:3F28F5C3 norm=f:3D75C289 mult=f:3F800000 len=f:3F800000
+frame i=16 state=CycleMissing x=f:3E800000 norm=f:00000000 mult=f:3F800000 len=f:3F800000
+frame i=17 state=CycleMissing x=f:3E8A3D70 norm=f:3CA3D706 mult=f:3F800000 len=f:3F800000
+frame i=18 state=CycleMissing x=f:3E947AE1 norm=f:3D23D706 mult=f:3F800000 len=f:3F800000
+frame i=19 state=CycleMissing x=f:3E9EB851 norm=f:3D75C289 mult=f:3F800000 len=f:3F800000
+END

@@ -792,8 +792,11 @@ bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine&
         return true;
     }
     if (st->time_param != 0xffffffffu && st->time_param != 0) {
-        p.time = param_float_at(rt, resolve_param_index(*rt.data, st->time_param, st->time_param_index));
-        return false;
+        const int32_t idx = resolve_param_index(*rt.data, st->time_param, st->time_param_index);
+        if (idx >= 0) {
+            p.time = param_float_at(rt, idx);
+            return false;
+        }
     }
     bool clip_loop = false;
     const float len = state_length_cached(a, rt, layer, slot_idx, p.state, *st, motion_set,

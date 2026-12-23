@@ -6700,6 +6700,173 @@ int main() {
         retire_object(clip);
     }
 
+    // Dangling Animator state parameter lookups (speed_param, time_param, cycle_offset_param) must fall back to
+    // Unity's defaults (1.0f speed multiplier, normal playback advancement, authored cycle_offset) rather than 0.0f,
+    // across both unfinalized and finalize()'d controllers and both single-clip fast path and gather() paths.
+    for (int do_finalize = 0; do_finalize <= 1; ++do_finalize) {
+        auto ramp_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = h("body");
+            b.type_id = 4;
+            b.attribute = anim::kTransformPosition;
+            b.curves = 3;
+            b.first_curve = 0;
+            ramp_data->bindings.push_back(b);
+            add_streamed_curve(*ramp_data, {{0.0f, 0.0f}, {1.0f, 1.0f}}, true);
+            add_streamed_curve(*ramp_data, {{0.0f, 0.0f}}, false);
+            add_streamed_curve(*ramp_data, {{0.0f, 0.0f}}, false);
+        }
+        AnimationClip* ramp = make_clip("DanglingRamp", 1.0f, true, ramp_data);
+        AnimationClip* ev_only = event_clip("DanglingEvOnly", 1.0f, true, {{0.3f, "EvHit"}});
+
+        anim::StateMachine sm;
+        // 0: SpeedMissing (dangling speed_param, authored speed = 2.0) -> speedMultiplier = 1.0, length = 0.5
+        anim::State s_speed_missing = state("SpeedMissing", 0);
+        s_speed_missing.speed = 2.0f;
+        s_speed_missing.speed_param = h("DeletedSpeedParam");
+
+        // 1: SpeedValid (valid speed_param = 0.0 then 2.5)
+        anim::State s_speed_valid = state("SpeedValid", 0);
+        s_speed_valid.speed = 1.0f;
+        s_speed_valid.speed_param = h("SpeedScale");
+
+        // 2: TimeMissing (dangling time_param) -> falls through to normal playback advancement
+        anim::State s_time_missing = state("TimeMissing", 0);
+        s_time_missing.time_param = h("DeletedTimeParam");
+
+        // 3: TimeValid (valid time_param = 0.4)
+        anim::State s_time_valid = state("TimeValid", 0);
+        s_time_valid.time_param = h("MotionTime");
+
+        // 4: CycleMissing (dangling cycle_offset_param, authored cycle_offset = 0.25)
+        anim::State s_cycle_missing = state("CycleMissing", 0);
+        s_cycle_missing.cycle_offset = 0.25f;
+        s_cycle_missing.cycle_offset_param = h("DeletedCycleParam");
+
+        // 5: CycleValid (valid cycle_offset_param overrides authored 0.25)
+        anim::State s_cycle_valid = state("CycleValid", 0);
+        s_cycle_valid.cycle_offset = 0.25f;
+        s_cycle_valid.cycle_offset_param = h("CycleOff");
+
+        // 6: CycleMissingEvOnly (empty bindings clip with event at 0.3, authored cycle_offset = 0.25, dangling param)
+        anim::State s_cycle_ev = state("CycleMissingEvOnly", 1);
+        s_cycle_ev.cycle_offset = 0.25f;
+        s_cycle_ev.cycle_offset_param = h("DeletedCycleParam");
+
+        sm.states = {s_speed_missing, s_speed_valid, s_time_missing, s_time_valid,
+                     s_cycle_missing, s_cycle_valid, s_cycle_ev};
+
+        anim::StateMachine sm_upper;
+        sm_upper.states = {state("UpperIdle", 1)};
+        anim::Layer base_l, upper_l;
+        base_l.state_machine = 0;
+        upper_l.state_machine = 1;
+        upper_l.default_weight = 0.0f;  // 0 tests single-clip fast path; >0 tests gather() path
+
+        auto* dc = new RuntimeAnimatorController(ClassID::AnimatorController);
+        dc->clips = {ramp, ev_only};
+        auto d = std::make_shared<anim::ControllerData>();
+        d->parameters = {{h("SpeedScale"), anim::kParamFloat, 0.0f},
+                         {h("MotionTime"), anim::kParamFloat, 0.4f},
+                         {h("CycleOff"), anim::kParamFloat, 0.6f}};
+        d->state_machines = {sm, sm_upper};
+        d->layers = {base_l, upper_l};
+        if (do_finalize) d->finalize();
+        dc->data = std::move(d);
+
+        GameObject* go = make_go("dangling_root", nullptr);
+        Transform* btr = make_go("body", go->transform())->transform();
+        auto* da = new Animator();
+        go->add_component(da);
+        da->controller = dc;
+        da->ensure_initialized();
+
+        // 1. Dangling speed_param: speedMultiplier == 1.0, finite length, playback advances normally.
+        anim::StateInfo si;
+        anim::play(da, int32_t(h("SpeedMissing")), 0, 0.0f, false);
+        anim::update_one(da, 0.0f);  // hold_entry frame
+        anim::update_one(da, 0.1f);  // advances by 0.1 * |2.0| * 1.0 / 1.0 = 0.2
+        expect(anim::state_info(da, 0, false, &si) && near(si.speed_multiplier, 1.0f) && near(si.length, 0.5f) &&
+                   near(si.normalized_time, 0.2f) && near(btr->local_position.x, 0.2f),
+               do_finalize ? "dangling speed_param (finalized): speedMultiplier=1, length=0.5, playback advances"
+                           : "dangling speed_param (unfinalized): speedMultiplier=1, length=0.5, playback advances");
+
+        // 2. Valid speed_param: 0.0 freezes playback (inf length), 2.5 advances at 2.5x.
+        anim::play(da, int32_t(h("SpeedValid")), 0, 0.0f, false);
+        anim::update_one(da, 0.0f);
+        anim::update_one(da, 0.1f);
+        expect(anim::state_info(da, 0, false, &si) && near(si.speed_multiplier, 0.0f) && std::isinf(si.length) &&
+                   near(si.normalized_time, 0.0f),
+               do_finalize ? "valid speed_param=0 (finalized): freezes playback"
+                           : "valid speed_param=0 (unfinalized): freezes playback");
+        anim::set_float(da, int32_t(h("SpeedScale")), 2.5f);
+        anim::update_one(da, 0.1f);
+        expect(anim::state_info(da, 0, false, &si) && near(si.speed_multiplier, 2.5f) && near(si.length, 0.4f) &&
+                   near(si.normalized_time, 0.25f) && near(btr->local_position.x, 0.25f),
+               do_finalize ? "valid speed_param=2.5 (finalized): scales playback and length"
+                           : "valid speed_param=2.5 (unfinalized): scales playback and length");
+
+        // 3. Dangling time_param: falls through to normal playback advancement instead of freezing at 0.
+        anim::play(da, int32_t(h("TimeMissing")), 0, 0.0f, false);
+        anim::update_one(da, 0.0f);
+        anim::update_one(da, 0.15f);
+        expect(anim::state_info(da, 0, false, &si) && near(si.normalized_time, 0.15f) &&
+                   near(btr->local_position.x, 0.15f),
+               do_finalize ? "dangling time_param (finalized): playback advances normally"
+                           : "dangling time_param (unfinalized): playback advances normally");
+
+        // 4. Valid time_param: still drives state time from the parameter.
+        anim::play(da, int32_t(h("TimeValid")), 0, 0.0f, false);
+        anim::update_one(da, 0.15f);
+        expect(anim::state_info(da, 0, false, &si) && near(si.normalized_time, 0.4f) &&
+                   near(btr->local_position.x, 0.4f),
+               do_finalize ? "valid time_param (finalized): drives time from parameter"
+                           : "valid time_param (unfinalized): drives time from parameter");
+
+        // 5. Dangling cycle_offset_param: preserves authored cycle_offset (0.25) on both fast path and gather() path.
+        anim::play(da, int32_t(h("CycleMissing")), 0, 0.0f, false);
+        anim::update_one(da, 0.0f);
+        anim::update_one(da, 0.1f);
+        expect(near(btr->local_position.x, 0.35f),
+               do_finalize ? "dangling cycle_offset_param (finalized, fast path): preserves authored cycle_offset"
+                           : "dangling cycle_offset_param (unfinalized, fast path): preserves authored cycle_offset");
+        anim::set_layer_weight(da, 1, 0.5f);  // activate upper layer to exercise gather() path
+        anim::update_one(da, 0.1f);
+        expect(near(btr->local_position.x, 0.45f),
+               do_finalize ? "dangling cycle_offset_param (finalized, gather path): preserves authored cycle_offset"
+                           : "dangling cycle_offset_param (unfinalized, gather path): preserves authored cycle_offset");
+        anim::set_layer_weight(da, 1, 0.0f);
+
+        // 6. Valid cycle_offset_param: overrides authored cycle_offset (including 0.0).
+        anim::play(da, int32_t(h("CycleValid")), 0, 0.0f, false);
+        anim::update_one(da, 0.0f);
+        expect(near(btr->local_position.x, 0.6f),
+               do_finalize ? "valid cycle_offset_param=0.6 (finalized): overrides authored cycle_offset"
+                           : "valid cycle_offset_param=0.6 (unfinalized): overrides authored cycle_offset");
+        anim::set_float(da, int32_t(h("CycleOff")), 0.0f);
+        anim::update_one(da, 0.1f);
+        expect(near(btr->local_position.x, 0.1f),
+               do_finalize ? "valid cycle_offset_param=0 (finalized): overrides authored cycle_offset to 0"
+                           : "valid cycle_offset_param=0 (unfinalized): overrides authored cycle_offset to 0");
+
+        // 7. Dangling cycle_offset_param on empty-bindings clip: event at 0.3 fires when nt crosses 0.05 (0.25+0.05).
+        g_log_target = go;
+        g_event_log.clear();
+        anim::play(da, int32_t(h("CycleMissingEvOnly")), 0, 0.0f, false);
+        anim::update_one(da, 0.0f);  // nt=0, clip_t=0.25
+        anim::update_one(da, 0.1f);  // nt=0.1, clip_t=0.35 -> crosses 0.3
+        g_log_target = nullptr;
+        expect(g_event_log.size() == 1 && g_event_log[0] == "EvHit",
+               do_finalize ? "dangling cycle_offset_param (finalized, events-only clip): authored offset applies to events"
+                           : "dangling cycle_offset_param (unfinalized, events-only clip): authored offset applies to events");
+
+        player::destroy_immediate(go);
+        retire_object(dc);
+        retire_object(ev_only);
+        retire_object(ramp);
+    }
+
     delete move;
     delete a;
     delete ctrl;
