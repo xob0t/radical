@@ -4460,6 +4460,14 @@ bool material_has_drawable_pass(Material* material, bool camera_pass_only,
     const ShaderData& sd = *material->shader->data;
     const SubShader* sub = sd.active();
     if (!sub) return false;
+    auto pass_has_program = [&](const ShaderPass& p, const std::vector<std::string>& kw,
+                                bool spot_cookie = false) -> bool {
+        const ProgramVariant* vs = select_variant(sd, p.vs, kw);
+        const ProgramVariant* ps = select_variant(sd, p.ps, kw);
+        if (!vs || !ps) return false;
+        const PairPrograms pp = pair_programs(*vs, *ps, spot_cookie);
+        return pp.vs != nullptr && pp.ps != nullptr;
+    };
     auto scan_passes = [&]() -> bool {
         const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
         for (const ShaderPass& pass : sub->passes) {
@@ -4469,14 +4477,25 @@ bool material_has_drawable_pass(Material* material, bool camera_pass_only,
                 continue;
             }
             if (pass.type != 0) continue;
-            const ProgramVariant* vs = select_variant(sd, pass.vs, *kws);
-            const ProgramVariant* ps = select_variant(sd, pass.ps, *kws);
-            if (!vs || !ps) continue;
-            const PairPrograms pp = pair_programs(*vs, *ps);
-            if (pp.vs && pp.ps) return true;
-            if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase &&
-                classify_lit_pass(sd, *sub, pass, *kws) != 0)
-                return true;
+            if (pass_has_program(pass, *kws)) return true;
+            if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase) {
+                // draw_pass_lit() runs ForwardBase lit variants (DIRECTIONAL / VERTEXLIGHT_ON) and
+                // independently emits the subshader's ForwardAdd pass even when ForwardBase itself
+                // lacks a compiled stage or variant.
+                std::vector<std::string> lit_kw;
+                for (bool vl : {false, true}) {
+                    lit_kw.assign(kws->begin(), kws->end());
+                    add_base_keywords(lit_kw, vl);
+                    if (pass_has_program(pass, lit_kw)) return true;
+                }
+                if (const ShaderPass* add = add_pass_of(*sub)) {
+                    for (int k = 0; k < int(AddKind::Count); ++k) {
+                        lit_kw.assign(kws->begin(), kws->end());
+                        lit_kw.emplace_back(add_kind_keyword(AddKind(k)));
+                        if (pass_has_program(*add, lit_kw, k == int(AddKind::SpotCookie))) return true;
+                    }
+                }
+            }
         }
         return false;
     };

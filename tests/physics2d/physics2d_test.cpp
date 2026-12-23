@@ -4490,6 +4490,74 @@ int main() {
             destroy(dyn);
             flush_graveyard();
         }
+
+        // 6. Shape-validity & hull-welding boundary safety: approximate symmetry must NEVER skip a scale
+        //    change that crosses Box2D's hull-welding (4*b2_linearSlop = 0.02) or zero-radius boundary,
+        //    while exact pure reflections on thin valid shapes still skip cleanly.
+        {
+            // 6a. Box (0.020005, 1) scaled to (0.9995, 1) crosses 4*b2_linearSlop -> must rebuild to 0 fixtures!
+            GameObject* b_go = make_go("sym_thin_box", {-90.0f, 0.0f, 0.0f});
+            Collider2D* c_thin_box = add_box(b_go, {0.020005f, 1.0f}, false);
+            sync_transforms();
+            expect(c_thin_box->fixtures.size() == 1, "symmetry boundary: Box (0.020005, 1) starts with 1 fixture");
+            const uint32_t thin_box_seq0 = c_thin_box->build_seq;
+            // Pure X-flip at exact same scale (-1, 1) keeps bit-identical corners -> still skips rebuild.
+            set_scale(b_go, {-1.0f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_thin_box->build_seq == thin_box_seq0 && c_thin_box->fixtures.size() == 1,
+                   "symmetry boundary: Box (0.020005, 1) exact X-flip (-1, 1) still skips rebuild");
+            // Scaling to (0.9995, 1) drops width below 4*b2_linearSlop (0.02) -> must rebuild to 0 fixtures.
+            set_scale(b_go, {0.9995f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_thin_box->build_seq > thin_box_seq0 && c_thin_box->fixtures.empty(),
+                   "symmetry boundary: Box (0.020005, 1) scaled to (0.9995, 1) rebuilds to 0 fixtures");
+
+            // 6b. Even a sub-1e-5 scale tweak across 4*b2_linearSlop rebuilds!
+            GameObject* b2_go = make_go("sym_thin_box2", {-95.0f, 0.0f, 0.0f});
+            Collider2D* c_thin_box2 = add_box(b2_go, {0.0200001f, 1.0f}, false);
+            sync_transforms();
+            expect(c_thin_box2->fixtures.size() == 1, "symmetry boundary: Box (0.0200001, 1) starts with 1 fixture");
+            const uint32_t thin_box2_seq0 = c_thin_box2->build_seq;
+            set_scale(b2_go, {-0.999992f, 1.0f, 1.0f});
+            sync_transforms();
+            expect(c_thin_box2->build_seq > thin_box2_seq0 && c_thin_box2->fixtures.empty(),
+                   "symmetry boundary: Box (0.0200001, 1) scaled to (-0.999992, 1) rebuilds to 0 fixtures");
+
+            // 6c. Vertical capsule (0.020005, 1) scaled to (0.9995, 1) drops the middle box -> 2 fixtures & circle-only mass!
+            GameObject* cap_go = make_go("sym_thin_cap", {-100.0f, 0.0f, 0.0f});
+            Rigidbody2D* cap_rb = add_body(cap_go, 0);
+            cap_rb->use_auto_mass = true;
+            auto* c_thin_cap = new Collider2D(ClassID::CapsuleCollider2D);
+            c_thin_cap->size = {0.020005f, 1.0f};
+            c_thin_cap->direction = 0;  // Vertical
+            cap_go->add_component(c_thin_cap);
+            mark_dirty();
+            sync_transforms();
+            const float mass_before = cap_rb->body->GetMass();
+            expect(c_thin_cap->fixtures.size() == 3 && mass_before > 0.01f,
+                   "symmetry boundary: Vertical capsule (0.020005, 1) starts with 3 fixtures");
+            set_scale(cap_go, {0.9995f, 1.0f, 1.0f});
+            sync_transforms();
+            const float mass_after = cap_rb->body->GetMass();
+            expect(c_thin_cap->fixtures.size() == 2 && std::fabs(mass_after - 0.000314002f) < 1e-5f,
+                   "symmetry boundary: Vertical capsule (0.020005, 1) scaled to (0.9995, 1) rebuilds to 2 fixtures and exact mass");
+
+            // 6d. Tiny circle radius 0.000005 scaled to (0, 0) crosses zero-radius validity -> 0 fixtures!
+            GameObject* cir_go = make_go("sym_tiny_cir", {-105.0f, 0.0f, 0.0f});
+            Collider2D* c_tiny_cir = add_circle(cir_go, 0.000005f);
+            sync_transforms();
+            expect(c_tiny_cir->fixtures.size() == 1, "symmetry boundary: Circle r=0.000005 starts with 1 fixture");
+            set_scale(cir_go, {0.0f, 0.0f, 1.0f});
+            sync_transforms();
+            expect(c_tiny_cir->fixtures.empty(),
+                   "symmetry boundary: Circle r=0.000005 scaled to (0, 0) rebuilds to 0 fixtures");
+
+            destroy(cir_go);
+            destroy(cap_go);
+            destroy(b2_go);
+            destroy(b_go);
+            flush_graveyard();
+        }
     }
 
     if (g_failures) {

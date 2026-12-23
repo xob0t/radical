@@ -22,6 +22,7 @@
 #include "render/camera.h"
 #include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
+#include "render/lighting.h"
 #include "render/line.h"
 #include "render/material.h"
 #include "render/renderer.h"
@@ -5407,6 +5408,112 @@ int main() {
         mat->shader = sh_undrawable;
         expect(material_has_drawable_pass(mat, true),
                "undrawable: GrabPass shader remains drawable when device supports grabs()");
+
+        // ForwardAdd preservation: a shader whose ForwardBase pass has NO fragment stage/variants (ps.variants
+        // empty) but whose ForwardAdd pass IS compiled must remain drawable and emit the ForwardAdd draw when a
+        // point light is active (and return false once ForwardAdd also lacks compiled programs).
+        {
+            set_device_for_test(&dev);
+            auto* sh_add_only = new Shader();
+            auto sd_add = std::make_shared<ShaderData>();
+            sd_add->name = "Test/ForwardAddOnly";
+            sd_add->ok = true;
+            sd_add->keyword_names = {"POINT"};
+            sd_add->keyword_flags = {0};
+            SubShader sub_add;
+            ShaderPass p_base;
+            p_base.type = 0;
+            p_base.tags["LightMode"] = "ForwardBase";
+            ProgramVariant base_vs;
+            base_vs.key.shader = sd_add->name;
+            base_vs.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+            p_base.vs.variants.push_back(std::move(base_vs));
+            // Deliberately leave p_base.ps.variants empty so ForwardBase cannot bind!
+            sub_add.passes.push_back(std::move(p_base));
+
+            ShaderPass p_add;
+            p_add.type = 0;
+            p_add.tags["LightMode"] = "ForwardAdd";
+            ProgramVariant add_vs, add_ps;
+            add_vs.key.shader = sd_add->name;
+            add_ps.key.shader = sd_add->name;
+            add_vs.keywords = {0};
+            add_ps.keywords = {0};
+            add_vs.key.keywords = {"POINT"};
+            add_ps.key.keywords = {"POINT"};
+            add_vs.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+            add_ps.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+            p_add.vs.variants.push_back(std::move(add_vs));
+            p_add.ps.variants.push_back(std::move(add_ps));
+            sub_add.passes.push_back(std::move(p_add));
+            sd_add->subshaders.push_back(std::move(sub_add));
+            sh_add_only->data = std::move(sd_add);
+
+            auto* mat_add = new Material();
+            mat_add->shader = sh_add_only;
+            expect(material_has_drawable_pass(mat_add, true),
+                   "undrawable: ForwardBase with missing PS variants + compiled ForwardAdd stays drawable");
+
+            auto* l_go = new GameObject();
+            auto* l_tr = new Transform();
+            l_tr->local_position = {0, 0, -2};
+            l_go->add_component(l_tr);
+            auto* pt = new Light();
+            pt->type = Light::Point;
+            pt->range = 10.0f;
+            pt->intensity = 2.0f;
+            l_go->add_component(pt);
+
+            auto* add_sr_go = new GameObject();
+            add_sr_go->layer = 4;
+            auto* add_sr_t = new Transform();
+            add_sr_go->add_component(add_sr_t);
+            auto* add_sr = make_sprite_renderer(add_sr_go, sp, mat_add);
+            cam->culling_mask = 1u << 4;
+            set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+            note_light_changed();
+            begin_camera_lighting();
+            dev.draw_calls = 0;
+            render_camera_scene_components(cam, 5);
+            expect_eq(dev.draw_calls, 1,
+                      "undrawable: sprite with missing ForwardBase PS + compiled ForwardAdd emits ForwardAdd draw");
+
+            // When ForwardAdd also has no compiled program, material becomes undrawable (0 draws, 0 writes).
+            auto* sh_no_lit = new Shader();
+            auto sd_no_lit = std::make_shared<ShaderData>();
+            sd_no_lit->name = "Test/ForwardNone";
+            sd_no_lit->ok = true;
+            SubShader sub_none;
+            ShaderPass pb2, pa2;
+            pb2.type = 0;
+            pb2.tags["LightMode"] = "ForwardBase";
+            pa2.type = 0;
+            pa2.tags["LightMode"] = "ForwardAdd";
+            ProgramVariant empty_vs, empty_ps;
+            empty_vs.key.shader = sd_no_lit->name;
+            empty_ps.key.shader = sd_no_lit->name;
+            pa2.vs.variants.push_back(std::move(empty_vs));
+            pa2.ps.variants.push_back(std::move(empty_ps));
+            sub_none.passes.push_back(std::move(pb2));
+            sub_none.passes.push_back(std::move(pa2));
+            sd_no_lit->subshaders.push_back(std::move(sub_none));
+            sh_no_lit->data = std::move(sd_no_lit);
+            mat_add->shader = sh_no_lit;
+            expect(!material_has_drawable_pass(mat_add, true),
+                   "undrawable: ForwardBase + ForwardAdd with no compiled programs is undrawable");
+            dev.draw_calls = 0;
+            dev.write_buffer_calls = 0;
+            render_camera_scene_components(cam, 6);
+            expect_eq(dev.draw_calls, 0, "undrawable: uncompiled ForwardBase+ForwardAdd emits 0 draws");
+            expect_eq(dev.write_buffer_calls, 0, "undrawable: uncompiled ForwardBase+ForwardAdd does 0 buffer writes");
+
+            cam->culling_mask = ~0u;
+            for (Object* o : std::vector<Object*>{add_sr, add_sr_t, add_sr_go, pt, l_tr, l_go, mat_add, sh_no_lit,
+                                                  sh_add_only})
+                retire_object(o);
+            flush_graveyard();
+            note_light_changed();
+        }
 
         set_device_for_test(nullptr);
         for (Object* o : std::vector<Object*>{tr, tr_t, tr_go, lr, lr_t, lr_go, ss, ss_t, ss_go, pr, ps, ps_t, ps_go,
