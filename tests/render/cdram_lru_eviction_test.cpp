@@ -801,6 +801,89 @@ int main() {
         set_cold_lru_idle_frames_for_test(0);
     }
 
+    // --- Test 8: Two-tier ReclaimMode (SoftProactive vs HardProactive vs Oom) ---
+    // SoftProactive (16 MiB headroom) reclaims ONLY never-drawn prewarmed textures + genuinely idle
+    // (>= kProactiveTempRtMinIdleFrames) temp RTs, NEVER invoking main/pack reclaim or cold-LRU eviction.
+    // HardProactive (emergency floor) preserves recently active temp RTs while invoking main + cold-LRU.
+    // Oom reclaims everything including same-frame idle pooled temp RTs.
+    {
+        dev.fast_budget = SIZE_MAX;
+        set_cold_lru_idle_frames_for_test(10);
+        // Drain any stale cold textures first, then re-upload tex_switch and age it past both
+        // cold-LRU (10 frames) and kProactiveTempRtMinIdleFrames (60 frames).
+        advance_frames(10);
+        reclaim_cold_textures(0);
+        reset_cold_texture_reclaim_stats_for_test();
+
+        expect(tex_switch->gpu() != nullptr && tex_switch->tex != nullptr, "T8: cold candidate uploaded");
+
+        // Create an idle temporary RT that will age past kProactiveTempRtMinIdleFrames (60 frames).
+        RenderTexture* old_temp_rt = get_temporary(64, 64, fmt::R8G8B8A8_UNorm, fmt::None, 1, 1, 0, 2, 1);
+        expect(old_temp_rt && old_temp_rt->create(), "T8: old idle temp RT created");
+        release_temporary(old_temp_rt);
+
+        advance_frames(int(kProactiveTempRtMinIdleFrames));
+
+        // Create a distinct recently-active same-frame temporary RT (128x32 = 16 KiB so get_temporary
+        // does not reuse old_temp_rt; must survive both SoftProactive and HardProactive).
+        RenderTexture* fresh_temp_rt = get_temporary(128, 32, fmt::R8G8B8A8_UNorm, fmt::None, 1, 1, 0, 2, 1);
+        expect(fresh_temp_rt && fresh_temp_rt != old_temp_rt && fresh_temp_rt->create(),
+               "T8: fresh active temp RT created");
+        release_temporary(fresh_temp_rt);
+
+        // Prewarm a never-drawn texture (4 KiB).
+        auto* go_pw3 = new GameObject();
+        go_pw3->scene_handle = 52;
+        go_pw3->add_component(new Transform(), false);
+        auto* sr_pw3 = new SpriteRenderer();
+        go_pw3->add_component(sr_pw3, false);
+        Texture2D* tex_pw3 = make_runtime_tex(32, 32, "unused_prewarm_3", false);  // 4 KiB
+        auto* sp_pw3 = new Sprite();
+        sp_pw3->texture = tex_pw3;
+        sr_pw3->sprite = sp_pw3;
+        const ScenePrewarmStats pw3 = prewarm_scene_textures(52);
+        expect(pw3.textures_uploaded == 1 && tex_pw3->tex != nullptr, "T8: never-drawn prewarm uploaded");
+
+        int main_reclaim_calls = 0;
+        gfx::set_reclaim_handler([&](size_t) -> size_t {
+            main_reclaim_calls++;
+            return 0;
+        });
+
+        // 8a. SoftProactive (and backwards-compatible proactive=true): reclaims unused prewarmed (4 KiB) +
+        //     genuinely idle temp RT (16 KiB), NEVER touches fresh temp RT, main handler, or drawn cold texture!
+        const size_t r_soft = gfx::reclaim_memory(0, gfx::ReclaimMode::SoftProactive);
+        expect(r_soft == 4 * 1024 + 16 * 1024,
+               "T8: SoftProactive reclaims exact never-drawn prewarm (4 KiB) + idle>=60 temp RT (16 KiB)");
+        expect(tex_pw3->tex == nullptr, "T8: SoftProactive evicted never-drawn prewarm texture");
+        expect(!old_temp_rt->created(), "T8: SoftProactive evicted idle>=60 temp RT");
+        expect(fresh_temp_rt->created(), "T8: SoftProactive preserved fresh active temp RT");
+        expect(main_reclaim_calls == 0, "T8: SoftProactive did NOT invoke main/texture-pack reclaim handler");
+        expect(tex_switch->tex != nullptr && cold_texture_reclaim_stats().evictions == 0,
+               "T8: SoftProactive NEVER evicted drawn cold-LRU texture");
+
+        // Backwards-compatible bool overload (proactive=true) also maps to SoftProactive.
+        expect(gfx::reclaim_memory(0, /*proactive=*/true) == 0 && main_reclaim_calls == 0 &&
+                   tex_switch->tex != nullptr && fresh_temp_rt->created(),
+               "T8: reclaim_memory(0, true) maps to SoftProactive (0 cold evictions, fresh RT preserved)");
+
+        // 8b. HardProactive (emergency floor): preserves fresh temp RT, DOES invoke main + cold-LRU!
+        const size_t r_hard = gfx::reclaim_memory(0, gfx::ReclaimMode::HardProactive);
+        expect(r_hard == 16 * 1024, "T8: HardProactive reclaims drawn cold-LRU texture (16 KiB)");
+        expect(main_reclaim_calls == 1, "T8: HardProactive invoked main reclaim handler");
+        expect(tex_switch->tex == nullptr && cold_texture_reclaim_stats().evictions == 1,
+               "T8: HardProactive evicted drawn cold-LRU texture under emergency pressure");
+        expect(fresh_temp_rt->created(), "T8: HardProactive still preserved fresh active temp RT");
+
+        // 8c. Oom: evicts the same-frame idle pooled temp RT immediately!
+        const size_t r_oom = gfx::reclaim_memory(0, gfx::ReclaimMode::Oom);
+        expect(r_oom >= 16 * 1024 && !fresh_temp_rt->created(),
+               "T8: Oom reclaim immediately evicted same-frame idle temp RT");
+
+        gfx::set_reclaim_handler(nullptr);
+        set_cold_lru_idle_frames_for_test(0);
+    }
+
     set_device_for_test(nullptr);
     std::printf("cdram_lru_eviction tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

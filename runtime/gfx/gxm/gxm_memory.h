@@ -509,18 +509,32 @@ inline size_t headroom_deficit(size_t grow_bytes, size_t kernel_free, size_t tar
     return grow_bytes - (kernel_free - target_kernel_free);
 }
 
-// Policy parameters for proactive kernel-headroom reclamation before growing a GxmHeap.
+// Policy parameters for two-tier proactive kernel-headroom reclamation before growing a GxmHeap:
+//   - Tier 1 (SoftProactive, `target_kernel_free`, default 16 MiB): reclaims only zero-reupload-risk
+//     resources (never-drawn prewarmed textures + genuinely idle pooled temporary RTs). Allows a
+//     legitimate active working set to grow into the 5th 16 MiB Vita CDRAM block (80 MiB reserved,
+//     10 MiB kernel free) with zero cold-LRU evictions and zero re-uploads.
+//   - Tier 2 (HardProactive, `emergency_kernel_free`, default 6 MiB): when growing would drop kernel
+//     free memory below this tight emergency floor (e.g. past 80 MiB where a stepped-down 8 MiB block
+//     would leave only 2 MiB free), invokes full reclaim (including cold-LRU textures and texture-pack
+//     pages, while still preserving active per-frame pooled RTs) to avoid 0 MiB free / LPDDR spill.
+//   - Oom: on genuine grow_and_alloc() failure, always runs full OOM reclaim (including same-frame
+//     idle pooled RTs) regardless of proactive cooldowns.
 struct HeadroomReclaimConfig {
-    // Keep at least this many bytes of kernel CDRAM free after a growth (0 disables proactive reclaim).
+    // Tier 1 soft-proactive floor: keep at least this many bytes of kernel CDRAM free after growth
+    // via zero-reupload-risk reclaim (0 disables all proactive reclaim).
     size_t target_kernel_free = size_t(16) << 20;
+    // Tier 2 hard-proactive emergency floor (clamped to <= target_kernel_free; 0 disables Tier 2).
+    size_t emergency_kernel_free = size_t(6) << 20;
     // Minimum bytes requested per proactive reclaim pass so small allocations reclaim a cushion in
     // one scan instead of rescanning all textures on every small upload.
     size_t min_reclaim_bytes = size_t(4) << 20;
     // Maximum proactive reclaim passes per allocation (bounds fragmentation retries and retired-only
     // reclaims whose GPU fences are still in flight).
     size_t max_attempts = 4;
-    // Frames to suppress repeated proactive reclaim after all reclaim tiers were exhausted without
-    // avoiding kernel growth (prevents thrashing when a scene's live working set exceeds the floor).
+    // Frames to suppress repeated proactive reclaim (tracked independently per tier) after a tier
+    // exits without avoiding kernel growth (prevents thrashing when a scene's live working set
+    // exceeds that tier's floor).
     uint64_t empty_cooldown_frames = 60;
     // Continuous idle frames required before proactively releasing an already-empty shared block
     // for a dedicated request (preserves recently active per-frame RT blocks; 0 disables delay).
@@ -530,7 +544,10 @@ struct HeadroomReclaimConfig {
 struct HeadroomReclaimState {
     bool cooldown_active = false;
     uint64_t cooldown_until_frame = 0;
+    bool emergency_cooldown_active = false;
+    uint64_t emergency_cooldown_until_frame = 0;
     uint64_t proactive_triggers = 0;
+    uint64_t proactive_emergency_triggers = 0;
     uint64_t proactive_satisfied = 0;
     uint64_t proactive_bytes_reclaimed = 0;
     uint64_t proactive_skipped_cooldown = 0;
@@ -539,22 +556,26 @@ struct HeadroomReclaimState {
     void reset_cooldown() {
         cooldown_active = false;
         cooldown_until_frame = 0;
+        emergency_cooldown_active = false;
+        emergency_cooldown_until_frame = 0;
     }
 };
 
-// Allocates from `heap`, reclaiming proactively before growing kernel memory when the growth would
-// breach `cfg.target_kernel_free`:
+// Allocates from `heap`, using two-tier proactive reclamation before growing kernel memory when
+// growth would breach `cfg.target_kernel_free`:
 // 1. Fast path: try_alloc_existing() never queries kernel memory or invokes reclaim.
-// 2. If growth would drop kernel free memory below `cfg.target_kernel_free`, tries to recover empty
-//    shared blocks (for dedicated requests) and invokes `reclaim_fn` + `collect_retired` before
-//    requesting a new kernel block, stopping as soon as the allocation fits in existing blocks OR
-//    kernel headroom is restored.
-// 3. If proactive reclaim exits without avoiding growth or restoring headroom (either because
-//    reclaim tiers were exhausted or `max_attempts` were hit due to fragmentation), sets a frame
-//    cooldown so subsequent growth requests do not thrash-scan, and falls through cleanly to
-//    grow_and_alloc().
-// 4. If grow_and_alloc() fails (true OOM or explicit heap limit), always runs on-demand OOM reclaim
-//    until the allocation succeeds or no reclaimable memory remains.
+// 2. If growth would drop kernel free memory below `cfg.target_kernel_free`, first tries to recover
+//    an unused upload_reserve or idle empty shared block (for dedicated requests). If kernel free
+//    memory still breaches the target, selects Tier 2 (`ReclaimMode::HardProactive`, floor
+//    `emergency_kernel_free`) when growth would drop below the emergency floor, else Tier 1
+//    (`ReclaimMode::SoftProactive`, floor `target_kernel_free`).
+// 3. Invokes `reclaim_fn(request_bytes, mode)` + `collect_retired`, stopping as soon as the
+//    allocation fits in existing blocks OR post-grow kernel free memory meets that tier's floor.
+// 4. If a proactive tier exits without avoiding growth or restoring its floor, arms that tier's
+//    independent frame cooldown (so SoftProactive cooldown never blocks escalating to HardProactive
+//    if memory later enters the emergency zone), and falls through cleanly to grow_and_alloc().
+// 5. If grow_and_alloc() fails (true OOM or explicit heap limit), always runs on-demand
+//    `ReclaimMode::Oom` reclaim until the allocation succeeds or no reclaimable memory remains.
 template <class QueryKernelFree, class ReclaimFn, class CollectRetiredFn>
 uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& got, bool allow_reclaim,
                             uint64_t current_frame, const HeadroomReclaimConfig& cfg, HeadroomReclaimState& state,
@@ -565,6 +586,8 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
 
     const bool own = heap.needs_own_block(size);
     const size_t grow_bytes = heap.grow_bytes_for(size);
+    const size_t effective_emergency =
+        cfg.target_kernel_free > 0 ? std::min(cfg.emergency_kernel_free, cfg.target_kernel_free) : 0;
 
     if (allow_reclaim && cfg.target_kernel_free > 0 && !heap.exceeds_limit(size)) {
         size_t kernel_free = query_kernel_free();
@@ -581,19 +604,27 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                 }
             }
             if (should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
-                if (state.cooldown_active && current_frame < state.cooldown_until_frame) {
+                const bool emergency =
+                    effective_emergency > 0 && should_reclaim_before_grow(grow_bytes, kernel_free, effective_emergency);
+                const ReclaimMode mode = emergency ? ReclaimMode::HardProactive : ReclaimMode::SoftProactive;
+                const size_t floor_target = emergency ? effective_emergency : cfg.target_kernel_free;
+                bool& cooldown_active = emergency ? state.emergency_cooldown_active : state.cooldown_active;
+                uint64_t& cooldown_until =
+                    emergency ? state.emergency_cooldown_until_frame : state.cooldown_until_frame;
+                if (cooldown_active && current_frame < cooldown_until) {
                     state.proactive_skipped_cooldown++;
                 } else {
-                    state.cooldown_active = false;
+                    cooldown_active = false;
                     state.proactive_triggers++;
+                    if (emergency) state.proactive_emergency_triggers++;
                     const size_t shared_need = align_up_size(std::max<size_t>(size, 16), 16);
                     const size_t max_attempts = std::max<size_t>(1, cfg.max_attempts);
                     bool satisfied = false;
                     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
                         const size_t need =
-                            own ? headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free) : shared_need;
+                            own ? headroom_deficit(grow_bytes, kernel_free, floor_target) : shared_need;
                         const size_t request_bytes = std::max(need, cfg.min_reclaim_bytes);
-                        const size_t reclaimed = reclaim_fn(request_bytes, /*proactive=*/true);
+                        const size_t reclaimed = reclaim_fn(request_bytes, mode);
                         if (reclaimed == 0) break;
                         state.proactive_bytes_reclaimed += reclaimed;
                         collect_retired();
@@ -603,21 +634,20 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                                 return p;
                             }
                             kernel_free = query_kernel_free();
-                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
+                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, floor_target)) {
                                 state.proactive_satisfied++;
                                 satisfied = true;
                                 break;
                             }
                         } else {
                             kernel_free = query_kernel_free();
-                            const size_t cur_deficit =
-                                headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
+                            const size_t cur_deficit = headroom_deficit(grow_bytes, kernel_free, floor_target);
                             if (cur_deficit > 0 && heap.has_empty_shared()) {
                                 if (heap.trim_newly_emptied_shared(cur_deficit, current_frame,
                                                                    cfg.empty_shared_idle_frames) > 0)
                                     kernel_free = query_kernel_free();
                             }
-                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
+                            if (!should_reclaim_before_grow(grow_bytes, kernel_free, floor_target)) {
                                 state.proactive_satisfied++;
                                 satisfied = true;
                                 break;
@@ -626,8 +656,8 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                         if (reclaimed < request_bytes) break;
                     }
                     if (!satisfied && cfg.empty_cooldown_frames > 0) {
-                        state.cooldown_active = true;
-                        state.cooldown_until_frame = current_frame + cfg.empty_cooldown_frames;
+                        cooldown_active = true;
+                        cooldown_until = current_frame + cfg.empty_cooldown_frames;
                     }
                 }
             }
@@ -638,7 +668,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
         if (uint8_t* p = heap.try_alloc_existing(size, align, got)) return p;
         if (uint8_t* p = heap.grow_and_alloc(size, align, got)) return p;
         if (!allow_reclaim) return nullptr;
-        const size_t reclaimed = reclaim_fn(size, /*proactive=*/false);
+        const size_t reclaimed = reclaim_fn(size, ReclaimMode::Oom);
         if (reclaimed == 0) return nullptr;
         state.oom_reclaims++;
         collect_retired();

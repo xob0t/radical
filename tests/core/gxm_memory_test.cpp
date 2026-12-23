@@ -10,6 +10,7 @@
 namespace {
 
 using namespace radical::gfx::gxm;
+using radical::gfx::ReclaimMode;
 
 int g_passed = 0, g_failed = 0;
 
@@ -614,7 +615,8 @@ void test_proactive_reclaim_vita_geometry_and_headroom() {
         kernel_queries++;
         return kfree();
     };
-    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t need, ReclaimMode rmode) -> size_t {
+        expect(rmode == ReclaimMode::SoftProactive, "4->5 block reclaim uses SoftProactive");
         reclaim_calls++;
         size_t freed = 0;
         for (auto it = live_textures.begin(); it != live_textures.end();) {
@@ -693,7 +695,7 @@ void test_proactive_reclaim_fragmentation_and_retired_fences() {
         // Pass 0 frees ptrs[0] (block 0) and ptrs[8] (block 1): 4 MiB freed, max contiguous 2 MiB.
         // Pass 1 frees ptrs[1] (block 0, adjacent to ptrs[0] -> coalesces to 4 MiB!) and ptrs[9].
         int pass = 0;
-        auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+        auto reclaim_fn = [&](size_t /*need*/, ReclaimMode /*mode*/) -> size_t {
             if (pass == 0) {
                 pass++;
                 heap.free(ptrs[0], 2 * kM);
@@ -746,7 +748,7 @@ void test_proactive_reclaim_fragmentation_and_retired_fences() {
         RetiredQueue<std::pair<uint8_t*, size_t>> retired;
         uint64_t gpu_done_scene = 5;
         bool in_flight_retired = false;
-        auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+        auto reclaim_fn = [&](size_t /*need*/, ReclaimMode /*mode*/) -> size_t {
             if (in_flight_retired) return 0;
             in_flight_retired = true;
             // Texture still read by in-flight scene 6 (> gpu_done_scene == 5).
@@ -805,10 +807,16 @@ void test_proactive_reclaim_no_thrash_cooldown_and_oom_fallback() {
     expect(be.alloc_calls == 4 && (be.max_bytes - be.live_bytes) == 26 * kM, "cooldown test setup");
 
     int reclaim_calls = 0;
+    int soft_calls = 0;
+    int hard_calls = 0;
+    int oom_calls = 0;
     bool oom_can_reclaim = false;
-    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, ReclaimMode rmode) -> size_t {
         reclaim_calls++;
-        if (oom_can_reclaim && !live.empty()) {
+        if (rmode == ReclaimMode::SoftProactive) soft_calls++;
+        else if (rmode == ReclaimMode::HardProactive) hard_calls++;
+        else oom_calls++;
+        if (rmode == ReclaimMode::Oom && oom_can_reclaim && !live.empty()) {
             auto [p, s] = live.back();
             live.pop_back();
             heap.free(p, s);
@@ -817,12 +825,13 @@ void test_proactive_reclaim_no_thrash_cooldown_and_oom_fallback() {
         return 0;
     };
 
-    // Frame 10: 4 MiB alloc triggers proactive reclaim once, gets 0, sets cooldown [10..70), grows 5th 16 MiB block.
+    // Frame 10: 4 MiB alloc triggers SoftProactive once (26 - 16 = 10 >= 6 MiB emergency floor),
+    // gets 0, sets soft cooldown [10..70), grows 5th 16 MiB block.
     size_t got = 0;
     uint8_t* p0 = alloc_with_reclaim(
         heap, 4 * kM, 64, got, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
-    expect(p0 != nullptr && be.alloc_calls == 5 && reclaim_calls == 1 && st.cooldown_until_frame == 70,
-           "empty proactive reclaim falls through to clean growth and sets cooldown");
+    expect(p0 != nullptr && be.alloc_calls == 5 && soft_calls == 1 && hard_calls == 0 && st.cooldown_until_frame == 70,
+           "empty SoftProactive reclaim falls through to clean growth and sets soft cooldown");
     live.push_back({p0, got});
 
     // Fill the rest of the 5th block (12 MiB): zero reclaims (existing block).
@@ -834,36 +843,38 @@ void test_proactive_reclaim_no_thrash_cooldown_and_oom_fallback() {
     }
     expect(reclaim_calls == 1 && be.alloc_calls == 5, "allocs inside new 5th block trigger zero reclaims");
 
-    // Frame 20 (still in cooldown < 70): next 4 MiB needs step-down 8 MiB block (kernel_free = 10 MiB < 16 MiB).
-    // Cooldown skips proactive reclaim (zero thrashing!) and step-down succeeds cleanly.
+    // Frame 20 (still in soft cooldown < 70): next 4 MiB needs step-down 8 MiB block (kernel_free = 10 MiB;
+    // post-grow breaches 6 MiB emergency floor). Soft cooldown MUST NOT suppress escalating to HardProactive!
+    // HardProactive runs once, gets 0, arms emergency cooldown [20..80), and step-down succeeds cleanly.
     uint8_t* p1 = alloc_with_reclaim(
         heap, 4 * kM, 64, got, true, 20, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
-    expect(p1 != nullptr && reclaim_calls == 1 && st.proactive_skipped_cooldown == 1,
-           "cooldown suppresses repeated proactive reclaim scans while live working set grows");
+    expect(p1 != nullptr && hard_calls == 1 && st.proactive_emergency_triggers == 1 &&
+               st.emergency_cooldown_until_frame == 80,
+           "entering emergency zone escalates to HardProactive even while soft cooldown is active");
     live.push_back({p1, got});
 
     // Fill remaining 4 MiB of the 8 MiB step-down block (now 88 MiB reserved, 2 MiB kernel free).
     uint8_t* p2 = alloc_with_reclaim(
         heap, 4 * kM, 64, got, true, 25, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
-    expect(p2 != nullptr && reclaim_calls == 1, "remaining 4 MiB of step-down block fits");
+    expect(p2 != nullptr && reclaim_calls == 2, "remaining 4 MiB of step-down block fits");
     live.push_back({p2, got});
 
-    // Frame 30 (still in proactive cooldown!), true OOM: 4 MiB won't fit in 2 MiB kernel tail.
-    // Proactive reclaim is skipped by cooldown, grow_and_alloc fails, and OOM reclaim MUST STILL RUN!
+    // Frame 30 (still in emergency cooldown < 80!), true OOM: 4 MiB won't fit in 2 MiB kernel tail.
+    // HardProactive is skipped by emergency cooldown, grow_and_alloc fails, and OOM reclaim MUST STILL RUN!
     oom_can_reclaim = true;
     uint8_t* p3 = alloc_with_reclaim(
         heap, 4 * kM, 64, got, true, 30, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
-    expect(p3 != nullptr && st.oom_reclaims == 1 && reclaim_calls == 2,
-           "OOM reclaim still fires on true OOM even while proactive cooldown is active");
+    expect(p3 != nullptr && st.proactive_skipped_cooldown == 1 && st.oom_reclaims == 1 && oom_calls == 1,
+           "OOM reclaim still fires on true OOM even while emergency proactive cooldown is active");
     live.push_back({p3, got});
 
-    // Once cooldown expires (frame 70), proactive reclaim is active again, and on-demand OOM reclaim
+    // Once emergency cooldown expires (frame 80), HardProactive is active again, and on-demand OOM reclaim
     // STILL runs after grow_and_alloc fails (so a cold texture becoming fence-ready on OOM is recovered).
     oom_can_reclaim = false;
     uint8_t* p4 = alloc_with_reclaim(
-        heap, 4 * kM, 64, got, true, 70, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
-    expect(p4 == nullptr && st.proactive_triggers == 2 && reclaim_calls == 4 && st.oom_reclaims == 1,
-           "expired cooldown re-enables proactive reclaim and still attempts OOM reclaim on failed grow");
+        heap, 4 * kM, 64, got, true, 80, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p4 == nullptr && hard_calls == 2 && oom_calls == 2 && st.proactive_triggers == 3 && st.oom_reclaims == 1,
+           "expired emergency cooldown re-enables HardProactive and still attempts OOM reclaim on failed grow");
 
     for (auto [p, s] : live) heap.free(p, s);
     expect(heap.release_empty_shared() == 88 * kM && be.live_bytes == 0 && be.bad_frees == 0,
@@ -893,7 +904,7 @@ void test_proactive_zero_does_not_skip_recoverable_oom() {
     // Simulate a cold texture whose GPU fence is not yet done during proactive reclaim (call #1 returns 0),
     // then finishes by the time grow_and_alloc fails with true OOM (call #2 frees 4 MiB).
     int calls = 0;
-    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, ReclaimMode /*mode*/) -> size_t {
         calls++;
         if (calls == 1) return 0;  // proactive pass: fence still in flight
         auto [p, s] = live.back();
@@ -945,7 +956,7 @@ void test_shared_alloc_stops_evicting_when_headroom_restored() {
     HeadroomReclaimState st;
 
     int reclaim_calls = 0;
-    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, ReclaimMode /*mode*/) -> size_t {
         reclaim_calls++;
         if (ded_reclaimable.empty()) return 0;
         auto [p, s] = ded_reclaimable.back();
@@ -991,7 +1002,7 @@ void test_fragmented_max_attempts_sets_cooldown() {
     const int victims[10] = {0, 2, 8, 10, 16, 18, 24, 26, 4, 12};
     int next_victim = 0;
     int reclaim_calls = 0;
-    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t need, ReclaimMode /*mode*/) -> size_t {
         reclaim_calls++;
         size_t freed = 0;
         while (next_victim < 10 && freed < need) {
@@ -1005,6 +1016,7 @@ void test_fragmented_max_attempts_sets_cooldown() {
 
     HeadroomReclaimConfig cfg;
     cfg.target_kernel_free = 16 * kM;
+    cfg.emergency_kernel_free = 0;  // single-tier soft cooldown check across repeated growths
     cfg.min_reclaim_bytes = 4 * kM;
     cfg.max_attempts = 4;
     cfg.empty_cooldown_frames = 60;
@@ -1062,7 +1074,7 @@ void test_proactive_reclaim_dedicated_alloc() {
         // Frame 1: blocks were never observed idle yet -> preserved (stamps idle timer), dedicated fits in 20 MiB.
         uint8_t* ded0 = alloc_with_reclaim(
             heap, 10 * kM, 256, got, true, 1, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
-            [&](size_t, bool) {
+            [&](size_t, ReclaimMode) {
                 reclaim_calls++;
                 return size_t(0);
             },
@@ -1077,7 +1089,7 @@ void test_proactive_reclaim_dedicated_alloc() {
         // releases ONLY 1 x 16 MiB idle shared block -> 36 MiB free -> 0 texture evictions!
         uint8_t* ded = alloc_with_reclaim(
             heap, 10 * kM, 256, got, true, 181, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
-            [&](size_t, bool) {
+            [&](size_t, ReclaimMode) {
                 reclaim_calls++;
                 return size_t(0);
             },
@@ -1113,7 +1125,7 @@ void test_proactive_reclaim_dedicated_alloc() {
         cfg.max_attempts = 4;
         HeadroomReclaimState st;
 
-        auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+        auto reclaim_fn = [&](size_t need, ReclaimMode /*mode*/) -> size_t {
             size_t freed = 0;
             while (!b1.empty() && freed < need) {
                 heap.free(b1.back(), 4 * kM);
@@ -1174,7 +1186,7 @@ void test_mixed_per_frame_rt_and_dedicated_no_thrash() {
     // expires) evicts slots[4], verifying trim_newly_emptied_shared never releases recently active block 4!
     const int unrelated[2] = {2, 4};
     int next_unrelated = 0;
-    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, ReclaimMode /*mode*/) -> size_t {
         if (next_unrelated < 2) {
             const int idx = unrelated[next_unrelated++];
             heap.free(slots[idx], 2 * kM);
@@ -1259,9 +1271,9 @@ void test_pooled_rt_and_dedicated_no_thrash_across_capacities() {
             int pooled_rt_evictions = 0;
             uint64_t cur_frame = 0;
 
-            auto reclaim_fn = [&](size_t /*need*/, bool proactive) -> size_t {
+            auto reclaim_fn = [&](size_t /*need*/, ReclaimMode rmode) -> size_t {
                 if (!pooled_rt) return 0;
-                if (mode == 0 && proactive && cur_frame >= pooled_rt_last_used &&
+                if (mode == 0 && rmode != ReclaimMode::Oom && cur_frame >= pooled_rt_last_used &&
                     (cur_frame - pooled_rt_last_used) < 60) {
                     return 0;
                 }
@@ -1353,7 +1365,7 @@ void test_dedicated_alloc_sizes_reclaim_to_deficit_not_size() {
 
     int reclaim_calls = 0;
     size_t last_req = 0;
-    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t need, ReclaimMode /*mode*/) -> size_t {
         reclaim_calls++;
         last_req = need;
         size_t freed = 0;
@@ -1405,7 +1417,7 @@ void test_proactive_reclaim_allow_flag_and_limit() {
     HeadroomReclaimState st;
     int reclaim_calls = 0;
     size_t last_req = 0;
-    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+    auto reclaim_fn = [&](size_t need, ReclaimMode /*mode*/) -> size_t {
         reclaim_calls++;
         last_req = need;
         if (!filler.empty()) {
@@ -1562,6 +1574,267 @@ void test_trim_empty_shared_recovery_and_anti_thrash() {
            "trim anti-thrash test frees cleanly");
 }
 
+void test_two_tier_soft_opens_5th_block_zero_cold_evictions() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // Vita post-init 90 MiB CDRAM: 54 MiB drawn (cold-LRU eligible) + 10 MiB unused prewarmed = 64 MiB
+    // across 4 x 16 MiB blocks (26 MiB kernel free). Active working set then grows by 16 MiB to 70 MiB:
+    //   1. SoftProactive (16 MiB floor) first reclaims all 10 MiB of never-drawn prewarmed textures.
+    //   2. Once unused prewarmed is exhausted, SoftProactive NEVER evicts drawn cold-LRU textures.
+    //   3. Heap cleanly opens the 5th 16 MiB block (80 MiB reserved, 10 MiB kernel free) with 0 cold evictions!
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.emergency_kernel_free = 6 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    HeadroomReclaimState st;
+
+    std::vector<std::pair<uint8_t*, size_t>> drawn_cold;
+    std::vector<std::pair<uint8_t*, size_t>> unused_prewarm;
+    std::vector<std::pair<uint8_t*, size_t>> active_new;
+    int prewarm_evictions = 0;
+    int cold_evictions = 0;
+
+    auto reclaim_fn = [&](size_t need, ReclaimMode rmode) -> size_t {
+        size_t freed = 0;
+        while (!unused_prewarm.empty() && (need == 0 || freed < need)) {
+            auto [p, s] = unused_prewarm.back();
+            unused_prewarm.pop_back();
+            heap.free(p, s);
+            freed += s;
+            prewarm_evictions++;
+        }
+        if (rmode != ReclaimMode::SoftProactive) {
+            while (!drawn_cold.empty() && (need == 0 || freed < need)) {
+                auto [p, s] = drawn_cold.back();
+                drawn_cold.pop_back();
+                heap.free(p, s);
+                freed += s;
+                cold_evictions++;
+            }
+        }
+        return freed;
+    };
+
+    for (int i = 0; i < 27; ++i) {
+        size_t g = 0;
+        drawn_cold.push_back({heap.alloc(2 * kM, 64, g), g});
+    }
+    for (int i = 0; i < 5; ++i) {
+        size_t g = 0;
+        unused_prewarm.push_back({heap.alloc(2 * kM, 64, g), g});
+    }
+    expect(heap.stats().blocks == 4 && heap.stats().used == 64 * kM && (be.max_bytes - be.live_bytes) == 26 * kM,
+           "70 MiB working-set setup: 54 MiB drawn + 10 MiB unused prewarmed = 64 MiB (26 MiB free)");
+
+    // Grow active working set by 16 MiB (8 x 2 MiB -> 70 MiB total live drawn textures).
+    for (int i = 0; i < 8; ++i) {
+        size_t g = 0;
+        uint8_t* p = alloc_with_reclaim(
+            heap, 2 * kM, 64, g, true, uint64_t(100 + i), cfg, st, [&] { return be.max_bytes - be.live_bytes; },
+            reclaim_fn, [] {});
+        expect(p != nullptr && g == 2 * kM, "70 MiB active alloc " + std::to_string(i));
+        active_new.push_back({p, g});
+    }
+
+    expect(unused_prewarm.empty() && prewarm_evictions == 5,
+           "SoftProactive reclaimed all 10 MiB of never-drawn prewarmed textures before growing");
+    expect(cold_evictions == 0, "SoftProactive evicted ZERO drawn cold-LRU textures for 70 MiB active working set");
+    expect(st.proactive_emergency_triggers == 0 && st.oom_reclaims == 0,
+           "70 MiB working set triggered 0 emergency reclaims and 0 OOM reclaims");
+    expect(heap.stats().blocks == 5 && heap.stats().reserved == 80 * kM && heap.stats().used == 70 * kM &&
+               (be.max_bytes - be.live_bytes) == 10 * kM,
+           "70 MiB working set cleanly opened 5th 16 MiB block with 10 MiB kernel CDRAM free");
+
+    for (auto [p, s] : active_new) heap.free(p, s);
+    for (auto [p, s] : drawn_cold) heap.free(p, s);
+    expect(heap.release_empty_shared() == 80 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "70 MiB active working-set test frees cleanly");
+}
+
+void test_two_tier_hard_emergency_and_oom_evict_cold_lru() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // Vita 90 MiB CDRAM: scene fills 4 blocks (64 MiB drawn), opens 5th block via SoftProactive
+    // (arming soft cooldown [100..160)), then fills all 80 MiB (10 MiB kernel free).
+    // Next 4 MiB allocation on frame 110 (still inside soft cooldown!) would step down an 8 MiB
+    // block (leaving 2 MiB < 6 MiB emergency floor): MUST escalate to HardProactive and evict cold LRU!
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.emergency_kernel_free = 6 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    HeadroomReclaimState st;
+
+    std::vector<std::pair<uint8_t*, size_t>> cold_drawn;
+    std::vector<std::pair<uint8_t*, size_t>> pinned_live;
+    std::vector<std::pair<uint8_t*, size_t>> same_frame_temp_rt;
+    int soft_calls = 0, hard_calls = 0, oom_calls = 0;
+
+    auto reclaim_fn = [&](size_t need, ReclaimMode rmode) -> size_t {
+        if (rmode == ReclaimMode::SoftProactive) {
+            soft_calls++;
+            return 0;  // no unused prewarmed or idle>=60 temp RTs
+        }
+        if (rmode == ReclaimMode::HardProactive) hard_calls++;
+        else oom_calls++;
+        size_t freed = 0;
+        if (rmode == ReclaimMode::Oom) {
+            while (!same_frame_temp_rt.empty() && (need == 0 || freed < need)) {
+                auto [p, s] = same_frame_temp_rt.back();
+                same_frame_temp_rt.pop_back();
+                heap.free(p, s);
+                freed += s;
+            }
+        }
+        while (!cold_drawn.empty() && (need == 0 || freed < need)) {
+            auto [p, s] = cold_drawn.back();
+            cold_drawn.pop_back();
+            heap.free(p, s);
+            freed += s;
+        }
+        return freed;
+    };
+
+    // Fill 4 blocks = 64 MiB: 14 x 4 MiB pinned live + 2 x 4 MiB cold-LRU drawn (8 MiB cold).
+    for (int i = 0; i < 14; ++i) {
+        size_t g = 0;
+        pinned_live.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    for (int i = 0; i < 2; ++i) {
+        size_t g = 0;
+        cold_drawn.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    expect(heap.stats().blocks == 4 && (be.max_bytes - be.live_bytes) == 26 * kM, "emergency test 4-block setup");
+
+    // Frame 100: open 5th block with 4 x 4 MiB live allocations (one of them a same-frame pooled RT).
+    for (int i = 0; i < 4; ++i) {
+        size_t g = 0;
+        uint8_t* p = alloc_with_reclaim(
+            heap, 4 * kM, 64, g, true, 100, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+        expect(p != nullptr && g == 4 * kM, "fill 5th block alloc " + std::to_string(i));
+        if (i == 3) same_frame_temp_rt.push_back({p, g});
+        else pinned_live.push_back({p, g});
+    }
+    expect(heap.stats().blocks == 5 && (be.max_bytes - be.live_bytes) == 10 * kM && soft_calls == 1 &&
+               hard_calls == 0 && cold_drawn.size() == 2 && st.cooldown_active && st.cooldown_until_frame == 160,
+           "5th block opened via SoftProactive (0 cold evictions, soft cooldown armed)");
+
+    // Frame 110 (still inside soft cooldown!): next 4 MiB threatens 6th block (< 6 MiB emergency floor).
+    // HardProactive MUST fire, evict one 4 MiB cold-LRU texture, and keep kernel_free at 10 MiB (no 6th block)!
+    size_t g = 0;
+    uint8_t* e0 = alloc_with_reclaim(
+        heap, 4 * kM, 64, g, true, 110, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(e0 != nullptr && g == 4 * kM && hard_calls == 1 && st.proactive_emergency_triggers == 1 &&
+               cold_drawn.size() == 1 && heap.stats().blocks == 5 && (be.max_bytes - be.live_bytes) == 10 * kM &&
+               same_frame_temp_rt.size() == 1,
+           "HardProactive evicts cold LRU at <= 6 MiB floor, preserves same-frame RT, and avoids 6th block");
+    pinned_live.push_back({e0, g});
+
+    // Frame 111: evict second 4 MiB cold-LRU texture via HardProactive (still 5 blocks, 10 MiB free).
+    uint8_t* e1 = alloc_with_reclaim(
+        heap, 4 * kM, 64, g, true, 111, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(e1 != nullptr && hard_calls == 2 && cold_drawn.empty() && heap.stats().blocks == 5 &&
+               (be.max_bytes - be.live_bytes) == 10 * kM,
+           "second HardProactive pass drains remaining cold LRU and still avoids 6th block");
+    pinned_live.push_back({e1, g});
+
+    // Frame 112: cold LRU is now empty! HardProactive returns 0, arms emergency cooldown [112..172),
+    // and opens the 8 MiB stepped-down block cleanly (2 MiB kernel free).
+    uint8_t* e2 = alloc_with_reclaim(
+        heap, 4 * kM, 64, g, true, 112, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(e2 != nullptr && hard_calls == 3 && st.emergency_cooldown_active &&
+               st.emergency_cooldown_until_frame == 172 && heap.stats().blocks == 6 &&
+               (be.max_bytes - be.live_bytes) == 2 * kM,
+           "exhausted HardProactive sets emergency cooldown and opens 8 MiB step-down block");
+    pinned_live.push_back({e2, g});
+
+    // Fill remaining 4 MiB of the 8 MiB step-down block (88 MiB used, 2 MiB kernel free).
+    uint8_t* e3 = alloc_with_reclaim(
+        heap, 4 * kM, 64, g, true, 113, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(e3 != nullptr && heap.stats().used == 88 * kM, "step-down block filled to 88 MiB");
+    pinned_live.push_back({e3, g});
+
+    // Frame 114 (inside emergency cooldown!): genuine OOM (4 MiB won't fit in 2 MiB tail).
+    // OOM reclaim MUST STILL RUN and evict the same-frame temp RT to avoid LPDDR spill!
+    uint8_t* oom_p = alloc_with_reclaim(
+        heap, 4 * kM, 64, g, true, 114, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(oom_p != nullptr && oom_calls == 1 && st.oom_reclaims == 1 && same_frame_temp_rt.empty() &&
+               st.proactive_skipped_cooldown == 1,
+           "genuine OOM still runs ReclaimMode::Oom during emergency cooldown and reclaims same-frame RT");
+    pinned_live.push_back({oom_p, g});
+
+    for (auto [p, s] : pinned_live) heap.free(p, s);
+    expect(heap.release_empty_shared() == 88 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "emergency + OOM test frees cleanly");
+}
+
+void test_two_tier_empty_shared_recovery_downgrades_emergency_to_soft() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // 4 x 16 MiB live + 1 x 8 MiB empty stepped-down shared block (idle >= 180 frames) out of 82 MiB
+    // (10 MiB kernel free). A 10 MiB dedicated request starts at 10 - 10 = 0 (< 6 MiB emergency!),
+    // releases the idle 8 MiB block -> 18 MiB free -> 18 - 10 = 8 MiB (>= 6 MiB emergency, < 16 MiB soft).
+    // Must downgrade to SoftProactive (NOT HardProactive)!
+    FakeBackend be;
+    be.max_bytes = 82 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<std::pair<uint8_t*, size_t>> live;
+    for (int i = 0; i < 16; ++i) {
+        size_t g = 0;
+        live.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    size_t tmp_ded_g = 0, tmp_sh_g = 0;
+    uint8_t* tmp_ded = heap.alloc(10 * kM, 256, tmp_ded_g);
+    uint8_t* tmp_sh = heap.alloc(4 * kM, 64, tmp_sh_g);
+    heap.free(tmp_sh, tmp_sh_g);
+    heap.free(tmp_ded, tmp_ded_g);
+    expect(heap.stats().blocks == 5 && heap.stats().reserved == 72 * kM && (be.max_bytes - be.live_bytes) == 10 * kM,
+           "downgrade setup: 4x16 live + 1x8 empty stepped-down block, 10 MiB kernel free");
+
+    // Stamp the empty 8 MiB block as idle on frame 1 so by frame 200 it is eligible for trim_empty_shared.
+    expect(heap.trim_empty_shared(1 * kM, 1, 180, false) == 0, "stamp idle timer on empty 8 MiB block");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.emergency_kernel_free = 6 * kM;
+    cfg.empty_shared_idle_frames = 180;
+    HeadroomReclaimState st;
+
+    int soft_calls = 0, hard_calls = 0;
+    auto reclaim_fn = [&](size_t /*need*/, ReclaimMode rmode) -> size_t {
+        if (rmode == ReclaimMode::SoftProactive) soft_calls++;
+        else if (rmode == ReclaimMode::HardProactive) hard_calls++;
+        return 0;
+    };
+
+    size_t got = 0;
+    uint8_t* ded = alloc_with_reclaim(
+        heap, 10 * kM, 256, got, true, 200, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(ded != nullptr && got == 10 * kM && soft_calls == 1 && hard_calls == 0 &&
+               st.proactive_emergency_triggers == 0 && (be.max_bytes - be.live_bytes) == 8 * kM,
+           "releasing idle 8 MiB shared block lifts post-grow free to 8 MiB and downgrades HardProactive to SoftProactive");
+
+    heap.free(ded, got);
+    for (auto [p, s] : live) heap.free(p, s);
+    expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "emergency-to-soft downgrade test frees cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -1591,6 +1864,9 @@ int main() {
     test_dedicated_alloc_sizes_reclaim_to_deficit_not_size();
     test_proactive_reclaim_allow_flag_and_limit();
     test_trim_empty_shared_recovery_and_anti_thrash();
+    test_two_tier_soft_opens_5th_block_zero_cold_evictions();
+    test_two_tier_hard_emergency_and_oom_evict_cold_lru();
+    test_two_tier_empty_shared_recovery_downgrades_emergency_to_soft();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
