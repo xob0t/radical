@@ -383,7 +383,8 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
     if (want > had) {
         decoder_->set_memory_only(from_memory);
         const Codec c = clip_->codec();
-        const bool compressed = (c == Codec::Vorbis || c == Codec::IMAADPCM);
+        const bool compressed = !mixer_decodable_ && !decoded_upgraded_.load(std::memory_order_relaxed) &&
+                                (c == Codec::Vorbis || c == Codec::IMAADPCM);
         const size_t step = compressed ? size_t(Mixer::kCompressedWorkerFillFrames) : want - had;
         size_t rem = want - had;
         while (rem > 0) {
