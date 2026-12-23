@@ -20,9 +20,9 @@ void collect_mesh_indices(const Mesh* m, int32_t submesh, bool apply_base_vertex
     out.clear();
     if (!m || !m->readable) return;
     const int nsub = m->submesh_count();
-    if (nsub <= 0) return;
-    const int first = submesh < 0 ? 0 : submesh;
-    const int last = submesh < 0 ? nsub : (submesh < nsub ? submesh + 1 : first);
+    if (nsub <= 0 || submesh < -1 || submesh >= nsub) return;
+    const int first = (submesh == -1) ? 0 : submesh;
+    const int last = (submesh == -1) ? nsub : (submesh + 1);
     std::vector<uint32_t> tmp;
     for (int s = first; s < last; s++) {
         if (!m->get_indices(s, apply_base_vertex, tmp) || tmp.empty()) continue;

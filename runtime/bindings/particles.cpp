@@ -887,12 +887,10 @@ PSR_PROP(applyActiveColorSpace, bool, "System.Boolean", apply_active_color_space
 
 #undef PSR_PROP
 
-#ifndef __vita__
 RADICAL_DIRECT_GET("UnityEngine.ParticleSystemRenderer::get_velocityScale()", float, psr_get_velocity_scale_direct,
                    psr_get_velocityScale)
 RADICAL_DIRECT_SET("UnityEngine.ParticleSystemRenderer::set_velocityScale(System.Single)",
                    psr_set_velocity_scale_direct, psr_set_velocityScale, float)
-#endif
 
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,
               psr_get_maskInteraction, (intptr_t self)) {

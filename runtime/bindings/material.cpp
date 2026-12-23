@@ -75,6 +75,7 @@ RADICAL_ICALL("UnityEngine.Material::set_shader_Injected(System.IntPtr,System.In
     if (auto* m = object_cast<Material>(self)) {
         m->shader = object_cast<Shader>(shader);
         m->apply_shader_defaults();
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -85,17 +86,26 @@ RADICAL_ICALL("UnityEngine.Material::SetPass_Injected(System.IntPtr,System.Int32
 
 RADICAL_ICALL("UnityEngine.Material::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)", void,
               material_set_float, (intptr_t self, int32_t name, float v)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_float(name, v);
+    if (auto* m = object_cast<Material>(self)) {
+        m->props.set_float(name, v);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
               material_set_color, (intptr_t self, int32_t name, const Color* c)) {
-    if (auto* m = object_cast<Material>(self); m && c) m->props.set_vector(name, &c->r);
+    if (auto* m = object_cast<Material>(self); m && c) {
+        m->props.set_vector(name, &c->r);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl_Injected(System.IntPtr,System.Int32,System.IntPtr)", void,
               material_set_texture, (intptr_t self, int32_t name, intptr_t tex)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_texture(name, object_cast<Texture>(tex));
+    if (auto* m = object_cast<Material>(self)) {
+        m->props.set_texture(name, object_cast<Texture>(tex));
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetFloatImpl_Injected(System.IntPtr,System.Int32)", float, material_get_float,
@@ -142,6 +152,7 @@ RADICAL_ICALL("UnityEngine.Material::CopyPropertiesFromMaterial_Injected(System.
         m->props = o->props;
         m->keywords = o->keywords;
         m->touch_keywords();
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -209,7 +220,10 @@ RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,Uni
 
 RADICAL_ICALL("UnityEngine.Material::SetIntImpl_Injected(System.IntPtr,System.Int32,System.Int32)", void, material_set_int,
               (intptr_t self, int32_t name, int32_t v)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_float(name, float(v));
+    if (auto* m = object_cast<Material>(self)) {
+        m->props.set_float(name, float(v));
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetIntImpl_Injected(System.IntPtr,System.Int32)", int32_t, material_get_int,
@@ -230,7 +244,10 @@ RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.
 
 RADICAL_ICALL("UnityEngine.Material::SetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)", void,
               material_set_matrix, (intptr_t self, int32_t name, const Matrix4* mat)) {
-    if (auto* m = object_cast<Material>(self); m && mat) m->props.set_matrix(name, mat->m);
+    if (auto* m = object_cast<Material>(self); m && mat) {
+        m->props.set_matrix(name, mat->m);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)", void,
@@ -310,6 +327,7 @@ RADICAL_ICALL("UnityEngine.Material::SetTextureOffsetImpl_Injected(System.IntPtr
         st[2] = off->x;
         st[3] = off->y;
         m->props.set_texture_st(name, st);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -321,6 +339,7 @@ RADICAL_ICALL("UnityEngine.Material::SetTextureScaleImpl_Injected(System.IntPtr,
         st[0] = sc->x;
         st[1] = sc->y;
         m->props.set_texture_st(name, st);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -377,6 +396,44 @@ RADICAL_ICALL("UnityEngine.Material::GetTextureImpl(System.Int32)", Il2CppObject
     const PropValue* v = m ? m->props.find(name) : nullptr;
     return managed::wrapper_of(v ? v->texture() : nullptr);
 }
+
+static ManagedSpanWrapper material_string_span(Il2CppString* s) {
+    if (!s) return {};
+    return {il2cpp::il2cpp_string_chars(s), il2cpp::il2cpp_string_length(s)};
+}
+
+RADICAL_ICALL("UnityEngine.Material::EnableKeyword(System.String)", void, material_enable_keyword_direct,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    auto span = material_string_span(kw);
+    material_enable_keyword(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.Material::DisableKeyword(System.String)", void, material_disable_keyword_direct,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    auto span = material_string_span(kw);
+    material_disable_keyword(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled(System.String)", bool, material_is_keyword_enabled_direct,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    auto span = material_string_span(kw);
+    return material_is_keyword_enabled(managed::cached_ptr(self), &span);
+}
+
+RADICAL_DIRECT_CALL0("UnityEngine.Material::GetShaderKeywords()", Il2CppArray*, material_get_keywords_direct,
+                     material_get_keywords)
+RADICAL_DIRECT_VOID1("UnityEngine.Material::SetShaderKeywords(System.String[])", material_set_keywords_direct,
+                     material_set_keywords, Il2CppArray*)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Material::CopyPropertiesFromMaterial(UnityEngine.Material)",
+                       material_copy_properties_direct, material_copy_properties)
+RADICAL_DIRECT_CALL1("UnityEngine.Material::SetPass(System.Int32)", bool, material_set_pass_direct, material_set_pass,
+                     int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Material::get_passCount()", int32_t, material_get_pass_count_direct,
+                   material_get_pass_count)
+RADICAL_DIRECT_PROP("UnityEngine.Material", renderQueue, int32_t, "System.Int32", material_get_render_queue,
+                    material_set_render_queue)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::SetTextureScaleImpl_Injected(System.Int32,UnityEngine.Vector2&)",
+                     material_set_tex_scale_direct, material_set_tex_scale, int32_t, const Vector2*)
 
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 

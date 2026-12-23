@@ -743,6 +743,14 @@ RADICAL_ICALL("UnityEngine.Object::ToString_Injected(System.IntPtr,UnityEngine.B
     managed::set_out_string(ret, s);
 }
 
+RADICAL_ICALL("UnityEngine.Object::ToString(UnityEngine.Object)", Il2CppString*, object_to_string_direct,
+              (Il2CppObject* self)) {
+    Object* o = object_from_ptr(managed::cached_ptr(self));
+    std::string s;
+    if (o) s = o->effective_name() + " (" + managed::class_full_name(class_of_object(o)) + ")";
+    return il2cpp::il2cpp_string_new(s.c_str());
+}
+
 // --- TextAsset -------------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.TextAsset::get_bytes_Injected(System.IntPtr)", Il2CppArray*, text_asset_get_bytes,
@@ -764,6 +772,13 @@ RADICAL_DIRECT_GET("UnityEngine.TextAsset::get_bytes()", Il2CppArray*, text_asse
 
 RADICAL_ICALL("UnityEngine.TextAsset::Internal_CreateInstance_Injected(UnityEngine.TextAsset,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, text_asset_create, (Il2CppObject* self, ManagedSpanWrapper* text)) {
+    auto* t = new TextAsset();
+    t->bytes = managed::to_utf8(text);
+    managed::bind_wrapper(t, self);
+}
+
+RADICAL_ICALL("UnityEngine.TextAsset::Internal_CreateInstance(UnityEngine.TextAsset,System.String)", void,
+              text_asset_create_direct, (Il2CppObject* self, Il2CppString* text)) {
     auto* t = new TextAsset();
     t->bytes = managed::to_utf8(text);
     managed::bind_wrapper(t, self);

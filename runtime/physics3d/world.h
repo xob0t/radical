@@ -153,6 +153,8 @@ struct SyncStats {
     uint64_t full_syncs = 0;
     uint64_t dirty_syncs = 0;
     uint64_t dirty_visits = 0;
+    uint64_t sim_steps = 0;
+    uint64_t trigger_evals = 0;
 };
 SyncStats sync_stats_for_test();
 void reset_sync_stats_for_test();

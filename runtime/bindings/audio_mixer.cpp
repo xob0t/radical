@@ -131,6 +131,15 @@ RADICAL_ICALL("UnityEngine.Audio.AudioMixer::FindMatchingGroups_Injected(System.
     return arr;
 }
 
+RADICAL_ICALL("UnityEngine.Audio.AudioMixer::TransitionToSnapshots(UnityEngine.Audio.AudioMixerSnapshot[],System.Single[],System.Single)",
+              void, audio_mixer_transition_to_snapshots_direct,
+              (Il2CppObject* self, Il2CppArray* snapshots, Il2CppArray* weights, float seconds)) {
+    ManagedSpanWrapper w =
+        weights ? ManagedSpanWrapper{managed::array_data(weights), int32_t(il2cpp::il2cpp_array_length(weights))}
+                : ManagedSpanWrapper{nullptr, 0};
+    audio_mixer_transition_to_snapshots(managed::cached_ptr(self), snapshots, &w, seconds);
+}
+
 RADICAL_ICALL("UnityEngine.Audio.AudioMixer::FindMatchingGroups(System.String)", Il2CppArray*,
               audio_mixer_find_matching_groups_direct, (Il2CppObject* self, Il2CppString* sub_path)) {
     auto path = string_span(sub_path);

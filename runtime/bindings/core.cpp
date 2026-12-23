@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -109,22 +110,30 @@ RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(Sys
 
 // --- Unity.Collections.LowLevel.Unsafe.UnsafeUtility -------------------------------------
 // Portable aligned allocator backed by std::malloc/std::free so NativeArray / UnsafeUtility
-// work identically on Windows, Linux, and PS Vita (newlib) for any power-of-2 alignment.
+// work identically on Windows, Linux, and PS Vita (newlib) for any valid power-of-2 alignment.
 namespace {
+
+constexpr int32_t kMaxUnsafeAlignment = 1 << 20;  // 1 MiB cap prevents alignment-overhead overflow
+
+bool valid_unsafe_size(int64_t size, size_t& out) {
+    if (size <= 0 || uint64_t(size) > uint64_t(std::numeric_limits<size_t>::max())) return false;
+    out = size_t(size);
+    return true;
+}
 
 void* unsafe_alloc_aligned(int64_t size, int32_t alignment) {
     if (size < 0) return nullptr;
-    size_t align = alignment > 0 ? size_t(alignment) : alignof(std::max_align_t);
-    if (align < sizeof(void*)) align = sizeof(void*);
-    // Round up to power of two if caller passed a non-power-of-two alignment.
-    if ((align & (align - 1u)) != 0u) {
-        size_t p2 = sizeof(void*);
-        while (p2 < align && p2 <= (size_t(1) << 20)) p2 <<= 1;
-        align = p2;
-    }
-    const size_t payload = size > 0 ? size_t(size) : size_t(1);
-    if (payload > (SIZE_MAX - align - sizeof(void*))) return nullptr;
-    void* raw = std::malloc(payload + align + sizeof(void*));
+    // Unity requires alignment to be a positive power of two (e.g. 1, 2, 4, 8, 16, ...).
+    if (alignment <= 0 || alignment > kMaxUnsafeAlignment) return nullptr;
+    const uint32_t raw_align = uint32_t(alignment);
+    if ((raw_align & (raw_align - 1u)) != 0u) return nullptr;
+    const size_t align = std::max<size_t>(size_t(raw_align), sizeof(void*));
+    // Validate 64-bit size BEFORE narrowing to 32-bit size_t on ARMv7 / Vita.
+    const uint64_t payload64 = size > 0 ? uint64_t(size) : uint64_t(1);
+    const uint64_t overhead64 = uint64_t(align) + uint64_t(sizeof(void*));
+    const uint64_t max_size = uint64_t(std::numeric_limits<size_t>::max());
+    if (overhead64 > max_size || payload64 > max_size - overhead64) return nullptr;
+    void* raw = std::malloc(size_t(payload64 + overhead64));
     if (!raw) return nullptr;
     const uintptr_t base = reinterpret_cast<uintptr_t>(raw) + sizeof(void*);
     const uintptr_t aligned = (base + (align - 1u)) & ~(align - 1u);
@@ -144,6 +153,13 @@ void unsafe_free_aligned(void* memory) {
 
 RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator)",
               void*, unsafe_utility_malloc, (int64_t size, int32_t alignment, int32_t /*allocator*/)) {
+    return unsafe_alloc_aligned(size, alignment);
+}
+
+// Unity 6000.3 added a trailing IntPtr parameter to UnsafeUtility.Malloc.
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator,System.IntPtr)",
+              void*, unsafe_utility_malloc_4,
+              (int64_t size, int32_t alignment, int32_t /*allocator*/, intptr_t /*safety*/)) {
     return unsafe_alloc_aligned(size, alignment);
 }
 
@@ -171,23 +187,27 @@ RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::FreeTracked(Syst
 
 RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCpy(System.Void*,System.Void*,System.Int64)", void,
               unsafe_utility_memcpy, (void* destination, void* source, int64_t size)) {
-    if (destination && source && size > 0) std::memcpy(destination, source, size_t(size));
+    size_t n = 0;
+    if (destination && source && valid_unsafe_size(size, n)) std::memcpy(destination, source, n);
 }
 
 RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemMove(System.Void*,System.Void*,System.Int64)", void,
               unsafe_utility_memmove, (void* destination, void* source, int64_t size)) {
-    if (destination && source && size > 0) std::memmove(destination, source, size_t(size));
+    size_t n = 0;
+    if (destination && source && valid_unsafe_size(size, n)) std::memmove(destination, source, n);
 }
 
 RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet(System.Void*,System.Byte,System.Int64)", void,
               unsafe_utility_memset, (void* destination, uint8_t value, int64_t size)) {
-    if (destination && size > 0) std::memset(destination, int(value), size_t(size));
+    size_t n = 0;
+    if (destination && valid_unsafe_size(size, n)) std::memset(destination, int(value), n);
 }
 
 RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp(System.Void*,System.Void*,System.Int64)",
               int32_t, unsafe_utility_memcmp, (void* ptr1, void* ptr2, int64_t size)) {
-    if (!ptr1 || !ptr2 || size <= 0) return 0;
-    return int32_t(std::memcmp(ptr1, ptr2, size_t(size)));
+    size_t n = 0;
+    if (!ptr1 || !ptr2 || !valid_unsafe_size(size, n)) return 0;
+    return int32_t(std::memcmp(ptr1, ptr2, n));
 }
 
 // --- Object ------------------------------------------------------------------------------
@@ -308,6 +328,13 @@ RADICAL_ICALL("UnityEngine.ScriptableObject::CreateScriptableObject(UnityEngine.
 RADICAL_ICALL("UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromType_Injected(System.Type,System.Boolean)",
               intptr_t, scriptable_object_create_from_type, (Il2CppReflectionType* type, bool apply_defaults)) {
     return managed::return_object(player::create_scriptable_object(class_of(type)));
+}
+
+RADICAL_ICALL("UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromType(System.Type,System.Boolean)",
+              Il2CppObject*, scriptable_object_create_from_type_direct,
+              (Il2CppReflectionType* type, bool apply_defaults)) {
+    (void)apply_defaults;
+    return managed::wrapper_of(player::create_scriptable_object(class_of(type)));
 }
 
 RADICAL_ICALL("UnityEngine.ScriptableObject::SetDirty_Injected(System.IntPtr)", void, scriptable_object_set_dirty,
@@ -762,6 +789,8 @@ RADICAL_DIRECT_GET("UnityEngine.GameObject::get_activeSelf()", bool, game_object
                    game_object_get_active_self)
 RADICAL_DIRECT_GET("UnityEngine.GameObject::get_activeInHierarchy()", bool, game_object_active_hierarchy_direct,
                    game_object_get_active_in_hierarchy)
+RADICAL_DIRECT_PROP("UnityEngine.GameObject", active, bool, "System.Boolean", game_object_get_active,
+                    game_object_set_active_obsolete)
 RADICAL_DIRECT_PROP("UnityEngine.GameObject", isStatic, bool, "System.Boolean", game_object_get_is_static,
                     game_object_set_is_static)
 RADICAL_DIRECT_GET_OBJ("UnityEngine.Component::get_gameObject()", component_game_object_direct, game_object_of)
@@ -1258,6 +1287,12 @@ RADICAL_DIRECT_VOID0("UnityEngine.Transform::DetachChildren()", transform_detach
 RADICAL_DIRECT_GET("UnityEngine.Transform::get_childCount()", int32_t, transform_child_count_direct,
                    transform_get_child_count)
 RADICAL_DIRECT_CALL1_OBJ("UnityEngine.Transform::GetChild(System.Int32)", transform_get_child_direct, child_at, int32_t)
+RADICAL_ICALL("UnityEngine.Transform::IsChildOf(UnityEngine.Transform)", bool, transform_is_child_of_direct,
+              (Il2CppObject* self, Il2CppObject* parent)) {
+    return transform_is_child_of(managed::cached_ptr(self), managed::cached_ptr(parent));
+}
+RADICAL_DIRECT_VOID0("UnityEngine.Transform::SetAsFirstSibling()", transform_set_as_first_sibling_direct,
+                     transform_set_as_first_sibling)
 RADICAL_DIRECT_VOID1("UnityEngine.Transform::get_position_Injected(UnityEngine.Vector3&)",
                      transform_get_position_direct, transform_get_position, Vector3*)
 RADICAL_DIRECT_VOID1("UnityEngine.Transform::set_position_Injected(UnityEngine.Vector3&)",
@@ -1424,6 +1459,9 @@ RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", b
 RADICAL_ICALL("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)", void, transform_set_has_changed,
               (intptr_t self, bool v)) {}
 
+RADICAL_DIRECT_PROP("UnityEngine.Transform", hasChanged, bool, "System.Boolean", transform_get_has_changed,
+                    transform_set_has_changed)
+
 // Unity 2020's list-based Mesh setters pass the backing array and the used range separately.
 // Return the array itself, including spare capacity, without pinning or copying its contents.
 RADICAL_ICALL("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)", Il2CppArray*, extract_array_from_list,
@@ -1530,6 +1568,27 @@ RADICAL_ICALL("UnityEngine.RectTransform::set_pivot_Injected(System.IntPtr,Unity
         rt->mark_transform_changed();
     }
 }
+
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::get_anchorMin_Injected(UnityEngine.Vector2&)",
+                     rect_transform_get_anchor_min_direct, rect_transform_get_anchor_min, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::set_anchorMin_Injected(UnityEngine.Vector2&)",
+                     rect_transform_set_anchor_min_direct, rect_transform_set_anchor_min, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::get_anchorMax_Injected(UnityEngine.Vector2&)",
+                     rect_transform_get_anchor_max_direct, rect_transform_get_anchor_max, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::set_anchorMax_Injected(UnityEngine.Vector2&)",
+                     rect_transform_set_anchor_max_direct, rect_transform_set_anchor_max, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::get_anchoredPosition_Injected(UnityEngine.Vector2&)",
+                     rect_transform_get_anchored_pos_direct, rect_transform_get_anchored_pos, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::set_anchoredPosition_Injected(UnityEngine.Vector2&)",
+                     rect_transform_set_anchored_pos_direct, rect_transform_set_anchored_pos, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::get_sizeDelta_Injected(UnityEngine.Vector2&)",
+                     rect_transform_get_size_delta_direct, rect_transform_get_size_delta, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::set_sizeDelta_Injected(UnityEngine.Vector2&)",
+                     rect_transform_set_size_delta_direct, rect_transform_set_size_delta, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::get_pivot_Injected(UnityEngine.Vector2&)",
+                     rect_transform_get_pivot_direct, rect_transform_get_pivot, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::set_pivot_Injected(UnityEngine.Vector2&)",
+                     rect_transform_set_pivot_direct, rect_transform_set_pivot, Vector2*)
 
 RADICAL_ICALL("UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected(System.IntPtr)", void,
               rect_transform_force_update, (intptr_t self)) {}
@@ -1837,6 +1896,58 @@ RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(System.IntPtr,UnityEngine
             rect->height - float(ro->top + ro->bottom)};
 }
 
+// RectOffset and AnimationCurve are plain System.Object wrappers storing their native handle in m_Ptr.
+static intptr_t direct_m_ptr(Il2CppObject* self) {
+    intptr_t ptr = 0;
+    managed::instance_field(self, "m_Ptr", &ptr);
+    return ptr;
+}
+
+RADICAL_ICALL("UnityEngine.RectOffset::get_left()", int32_t, rect_offset_get_left_direct, (Il2CppObject* self)) {
+    return rect_offset_get_left(direct_m_ptr(self));
+}
+RADICAL_ICALL("UnityEngine.RectOffset::set_left(System.Int32)", void, rect_offset_set_left_direct,
+              (Il2CppObject* self, int32_t v)) {
+    rect_offset_set_left(direct_m_ptr(self), v);
+}
+RADICAL_ICALL("UnityEngine.RectOffset::get_right()", int32_t, rect_offset_get_right_direct, (Il2CppObject* self)) {
+    return rect_offset_get_right(direct_m_ptr(self));
+}
+RADICAL_ICALL("UnityEngine.RectOffset::set_right(System.Int32)", void, rect_offset_set_right_direct,
+              (Il2CppObject* self, int32_t v)) {
+    rect_offset_set_right(direct_m_ptr(self), v);
+}
+RADICAL_ICALL("UnityEngine.RectOffset::get_top()", int32_t, rect_offset_get_top_direct, (Il2CppObject* self)) {
+    return rect_offset_get_top(direct_m_ptr(self));
+}
+RADICAL_ICALL("UnityEngine.RectOffset::set_top(System.Int32)", void, rect_offset_set_top_direct,
+              (Il2CppObject* self, int32_t v)) {
+    rect_offset_set_top(direct_m_ptr(self), v);
+}
+RADICAL_ICALL("UnityEngine.RectOffset::get_bottom()", int32_t, rect_offset_get_bottom_direct, (Il2CppObject* self)) {
+    return rect_offset_get_bottom(direct_m_ptr(self));
+}
+RADICAL_ICALL("UnityEngine.RectOffset::set_bottom(System.Int32)", void, rect_offset_set_bottom_direct,
+              (Il2CppObject* self, int32_t v)) {
+    rect_offset_set_bottom(direct_m_ptr(self), v);
+}
+RADICAL_ICALL("UnityEngine.RectOffset::get_horizontal()", int32_t, rect_offset_get_horizontal_direct,
+              (Il2CppObject* self)) {
+    return rect_offset_get_horizontal(direct_m_ptr(self));
+}
+RADICAL_ICALL("UnityEngine.RectOffset::get_vertical()", int32_t, rect_offset_get_vertical_direct,
+              (Il2CppObject* self)) {
+    return rect_offset_get_vertical(direct_m_ptr(self));
+}
+RADICAL_ICALL("UnityEngine.RectOffset::Add_Injected(UnityEngine.Rect&,UnityEngine.Rect&)", void,
+              rect_offset_add_direct, (Il2CppObject* self, const Rect* rect, Rect* ret)) {
+    rect_offset_add(direct_m_ptr(self), rect, ret);
+}
+RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(UnityEngine.Rect&,UnityEngine.Rect&)", void,
+              rect_offset_remove_direct, (Il2CppObject* self, const Rect* rect, Rect* ret)) {
+    rect_offset_remove(direct_m_ptr(self), rect, ret);
+}
+
 // --- AnimationCurve ------------------------------------------------------------------------
 //
 // Unity marks these bindings thread-safe. Every icall holds the curve (acquire_animation_curve keeps
@@ -2120,6 +2231,39 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::set_postWrapMode_Injected(System.IntP
         std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
         c->post_wrap_mode = mode;
     }
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Equals(System.IntPtr)", bool, anim_curve_equals_direct,
+              (Il2CppObject* self, intptr_t other)) {
+    return anim_curve_equals(direct_curve_handle(self), other);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::SetKeys(UnityEngine.Keyframe[])", void, anim_curve_set_keys_direct,
+              (Il2CppObject* self, Il2CppArray* keys)) {
+    ManagedSpanWrapper span =
+        keys ? ManagedSpanWrapper{managed::array_data(keys), int32_t(il2cpp::il2cpp_array_length(keys))}
+             : ManagedSpanWrapper{nullptr, 0};
+    anim_curve_set_keys_impl(direct_curve_handle(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::get_preWrapMode()", int32_t, anim_curve_get_pre_wrap_direct,
+              (Il2CppObject* self)) {
+    return anim_curve_get_pre_wrap(direct_curve_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::set_preWrapMode(UnityEngine.WrapMode)", void,
+              anim_curve_set_pre_wrap_direct, (Il2CppObject* self, int32_t mode)) {
+    anim_curve_set_pre_wrap(direct_curve_handle(self), mode);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::get_postWrapMode()", int32_t, anim_curve_get_post_wrap_direct,
+              (Il2CppObject* self)) {
+    return anim_curve_get_post_wrap(direct_curve_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::set_postWrapMode(UnityEngine.WrapMode)", void,
+              anim_curve_set_post_wrap_direct, (Il2CppObject* self, int32_t mode)) {
+    anim_curve_set_post_wrap(direct_curve_handle(self), mode);
 }
 
 // --- Gradient ------------------------------------------------------------------------------

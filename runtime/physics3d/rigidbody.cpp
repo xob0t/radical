@@ -641,7 +641,10 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     // A filter-only edit publishes new query and simulation masks without
     // changing either endpoint of the displayed interpolation interval.
     if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
-    if (simulate && rb->interpolation == 1) entry.previous = current;
+    if (simulate && rb->interpolation == 1) {
+        entry.previous = current;
+        any_interpolated_ = true;
+    }
     if (!entry.id) return entry.id != prev_id || !near(entry.lossy_scale, prev_scale);
     if (!d.kinematic) {
         if (!same(entry.velocity.linear, rb->velocity.linear)) scene.set_velocity(entry.id, rb->velocity.linear);
@@ -652,8 +655,14 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     if (rb->move_position || rb->move_rotation) {
         Pose target{rb->move_position.value_or(current.position), rb->move_rotation.value_or(current.rotation)};
         // Keep a pending target cancelable until the simulation consumes it.
-        if (!d.kinematic) scene.set_pose(entry.id, target);
-        else if (simulate) scene.move_kinematic(entry.id, target);
+        if (!d.kinematic) {
+            scene.set_pose(entry.id, target);
+        } else if (simulate && !scene.move_kinematic(entry.id, target)) {
+            // Rejected invalid kinematic targets (e.g. zero/NaN quaternion) must still be consumed
+            // on this fixed step so they cannot block a subsequent valid MovePosition/MoveRotation.
+            rb->move_position.reset();
+            rb->move_rotation.reset();
+        }
     }
     if (!d.kinematic) {
         // A removed shape can leave a resting body unsupported.
@@ -670,6 +679,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
 }
 
 void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
+    if (simulate) any_interpolated_ = false;
     for (auto* rb : active_bodies()) sync_one(scene, rb, simulate, true);
     const size_t before = actors_.size();
     removals.collect(actors_);
@@ -696,6 +706,7 @@ inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
 }
 
 bool Rigidbodies::sync_step(Scene& scene) {
+    any_interpolated_ = false;
     const auto& active = active_bodies();
     if (active.size() != actors_.size()) return false;
     for (auto* rb : active) {
@@ -728,8 +739,12 @@ bool Rigidbodies::sync_step(Scene& scene) {
             entry.transform_ver = tver;
             entry.previous.reset();
         }
-        if (rb->interpolation == 1) entry.previous = entry.fixed;
-        else entry.previous.reset();
+        if (rb->interpolation == 1) {
+            entry.previous = entry.fixed;
+            any_interpolated_ = true;
+        } else {
+            entry.previous.reset();
+        }
         if (!d.kinematic) {
             if (!same(entry.velocity.linear, rb->velocity.linear)) scene.set_velocity(entry.id, rb->velocity.linear);
             if (!same(entry.velocity.angular, rb->velocity.angular))
@@ -752,7 +767,10 @@ bool Rigidbodies::sync_step(Scene& scene) {
         } else if (rb->move_position || rb->move_rotation) {
             const Pose target{rb->move_position.value_or(entry.fixed.position),
                               rb->move_rotation.value_or(entry.fixed.rotation)};
-            scene.move_kinematic(entry.id, target);
+            if (!scene.move_kinematic(entry.id, target)) {
+                rb->move_position.reset();
+                rb->move_rotation.reset();
+            }
         }
     }
     return true;
@@ -777,6 +795,10 @@ unsigned hierarchy_depth(Transform* t) {
     return depth;
 }
 }  // namespace
+
+bool Rigidbodies::needs_write_back_without_step() const {
+    return has_history_ || presenting_ || any_interpolated_;
+}
 
 void Rigidbodies::write_back(const Scene& scene) {
     has_history_ = false;

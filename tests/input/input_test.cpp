@@ -1343,6 +1343,79 @@ int main(int argc, char** argv) {
     test_touch_to_mouse();
     test_back_touch();
 
+    // Direct Unity 2020 Input icalls: anyKey, anyKeyDown, ResetInputAxes, GetButton*, mousePresent,
+    // compositionString, touchSupported, multiTouchEnabled, simulateMouseWithTouches.
+    {
+        using test::test_icall;
+        auto any_key = test_icall<bool (*)()>("UnityEngine.Input::get_anyKey()");
+        auto any_key_down = test_icall<bool (*)()>("UnityEngine.Input::get_anyKeyDown()");
+        auto reset_axes = test_icall<void (*)()>("UnityEngine.Input::ResetInputAxes()");
+        auto mouse_present = test_icall<bool (*)()>("UnityEngine.Input::get_mousePresent()");
+        auto comp_str = test_icall<Il2CppString* (*)()>("UnityEngine.Input::get_compositionString()");
+        auto get_btn = test_icall<bool (*)(Il2CppString*)>("UnityEngine.Input::GetButton(System.String)");
+        auto get_btn_down = test_icall<bool (*)(Il2CppString*)>("UnityEngine.Input::GetButtonDown(System.String)");
+        auto get_btn_up = test_icall<bool (*)(Il2CppString*)>("UnityEngine.Input::GetButtonUp(System.String)");
+        auto touch_sup = test_icall<bool (*)()>("UnityEngine.Input::get_touchSupported()");
+        auto get_mt = test_icall<bool (*)()>("UnityEngine.Input::get_multiTouchEnabled()");
+        auto set_mt = test_icall<void (*)(bool)>("UnityEngine.Input::set_multiTouchEnabled(System.Boolean)");
+        auto get_sim = test_icall<bool (*)()>("UnityEngine.Input::get_simulateMouseWithTouches()");
+        auto set_sim = test_icall<void (*)(bool)>("UnityEngine.Input::set_simulateMouseWithTouches(System.Boolean)");
+        if (any_key && any_key_down && reset_axes && mouse_present && comp_str && get_btn && get_btn_down &&
+            get_btn_up && touch_sup && get_mt && set_mt && get_sim && set_sim) {
+            auto prev_len = il2cpp::il2cpp_string_length;
+            auto prev_chars = il2cpp::il2cpp_string_chars;
+            auto prev_new = il2cpp::il2cpp_string_new;
+            il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(s->text.size()); };
+            il2cpp::il2cpp_string_chars = [](Il2CppString* s) {
+                return reinterpret_cast<Il2CppChar*>(s->text.data());
+            };
+            il2cpp::il2cpp_string_new = [](const char* s) {
+                static Il2CppString result;
+                result.text = managed::utf8_to_utf16(s ? s : "");
+                return &result;
+            };
+            input::release_all();
+            input::begin_frame(100, 0.05f);
+            expect(!any_key() && !any_key_down(), "get_anyKey / get_anyKeyDown false when idle");
+            input::key_event(input::keycode_from_enum_name("D"), true);
+            input::begin_frame(101, 0.05f);
+            Il2CppString horiz{u"Horizontal"};
+            expect(any_key() && any_key_down(), "get_anyKey / get_anyKeyDown true on key press");
+            expect(get_btn(&horiz) && get_btn_down(&horiz) && !get_btn_up(&horiz),
+                   "direct GetButton / GetButtonDown match axis button press");
+            expect(std::fabs(input::get_axis("Horizontal", false)) > 0.01f, "Horizontal axis moved before reset");
+            input::key_event(input::keycode_from_enum_name("D"), false);
+            input::begin_frame(102, 0.05f);
+            expect(!get_btn(&horiz) && !get_btn_down(&horiz) && get_btn_up(&horiz),
+                   "direct GetButtonUp matches axis button release");
+            input::key_event(input::keycode_from_enum_name("D"), true);
+            input::begin_frame(103, 0.05f);
+            reset_axes();
+            expect_eq(input::get_axis("Horizontal", false), 0.0f, "ResetInputAxes zeros smoothed axis");
+            expect(!any_key() && !any_key_down(), "ResetInputAxes clears anyKey / anyKeyDown");
+
+            input::mouse_present(false);
+            expect(!mouse_present(), "get_mousePresent reflects false");
+            input::mouse_present(true);
+            expect(mouse_present(), "get_mousePresent reflects true");
+            Il2CppString* cs = comp_str();
+            expect(cs && cs->text.empty(), "get_compositionString returns empty string");
+            input::set_touch_supported(true);
+            expect(touch_sup(), "get_touchSupported reflects true");
+            set_mt(false);
+            expect(!get_mt(), "multiTouchEnabled round-trip false");
+            set_mt(true);
+            expect(get_mt(), "multiTouchEnabled round-trip true");
+            set_sim(false);
+            expect(!get_sim(), "simulateMouseWithTouches round-trip false");
+            set_sim(true);
+            expect(get_sim(), "simulateMouseWithTouches round-trip true");
+            il2cpp::il2cpp_string_length = prev_len;
+            il2cpp::il2cpp_string_chars = prev_chars;
+            il2cpp::il2cpp_string_new = prev_new;
+        }
+    }
+
     const std::string backtouch_script_path = (tmp.path() / "backtouch.txt").string();
     const std::string backtouch_script =
         "frame 0 backtouch 0 down 0.25 0.75\n"

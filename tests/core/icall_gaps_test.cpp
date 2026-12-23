@@ -15,11 +15,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "bindings/marshal.h"
 #include "core/gradient.h"
@@ -34,6 +36,8 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/io.h"
+#include "serialize/serialized_file.h"
 #include "test_assert.h"
 
 namespace {
@@ -84,6 +88,12 @@ struct FakeField {
     bool has_serialize_field = false;
 };
 
+struct FakeMethod {
+    std::string name;
+    int argc = 0;
+    void (*fn)(Il2CppObject* obj) = nullptr;
+};
+
 struct FakeClass {
     std::string ns;
     std::string name;
@@ -99,6 +109,7 @@ struct FakeClass {
     int32_t instance_size = int32_t(sizeof(FakeObjectHeader));
     int array_elem_size = int(sizeof(void*));
     std::vector<FakeField> fields;
+    std::vector<FakeMethod> methods;
 };
 
 struct MockHeap {
@@ -261,7 +272,20 @@ void install_mock_il2cpp(MockHeap* m) {
     il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
         return o ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeObjectHeader*>(o)->klass) : nullptr;
     };
-    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass*, const char*, int) -> const MethodInfo* {
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
+        if (!k || !name) return nullptr;
+        auto* fc = reinterpret_cast<FakeClass*>(k);
+        for (const auto& m : fc->methods) {
+            if (m.name == name && m.argc == argc) return reinterpret_cast<const MethodInfo*>(&m);
+        }
+        return nullptr;
+    };
+    il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void**, Il2CppException** exc) -> Il2CppObject* {
+        if (exc) *exc = nullptr;
+        if (m) {
+            const auto* fm = reinterpret_cast<const FakeMethod*>(m);
+            if (fm->fn) fm->fn(static_cast<Il2CppObject*>(obj));
+        }
         return nullptr;
     };
     il2cpp::il2cpp_string_new_len = [](const char* s, uint32_t len) -> Il2CppString* {
@@ -396,6 +420,7 @@ void test_json_utility(MockHeap& heap) {
 
     auto cls_obj = mk("System", "Object", IL2CPP_TYPE_OBJECT, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
     auto cls_sf = mk("UnityEngine", "SerializeField", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
+    auto cls_cb = mk("UnityEngine", "ISerializationCallbackReceiver", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
     auto cls_str = mk("System", "String", IL2CPP_TYPE_STRING, false, 0, int32_t(sizeof(FakeObjectHeader)), int(sizeof(void*)));
     auto cls_i32 = mk("System", "Int32", IL2CPP_TYPE_I4, true, 4, int32_t(sizeof(FakeObjectHeader)) + 4, 4);
     auto cls_enum = mk("Test", "Mode", IL2CPP_TYPE_VALUETYPE, true, 4, int32_t(sizeof(FakeObjectHeader)) + 4, 4);
@@ -411,6 +436,7 @@ void test_json_utility(MockHeap& heap) {
     heap.serialize_field_attr = cls_sf.get();
     heap.by_name["System.Object"] = cls_obj.get();
     heap.by_name["UnityEngine.SerializeField"] = cls_sf.get();
+    heap.by_name["UnityEngine.ISerializationCallbackReceiver"] = cls_cb.get();
 
     // GridNode class matching Unity's standard pathfinding node serialization format.
     auto cls_node = mk("Test", "GridNode", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(GridNodeManaged)), int(sizeof(void*)));
@@ -656,6 +682,83 @@ void test_json_utility(MockHeap& heap) {
                "whitespace JSON is a no-op for FromJsonOverwrite");
         expect(from_json_inj(&ws.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
                "whitespace JSON returns null for FromJson");
+
+        // Numeric overflow / out-of-range / underflow boundary cases (zero UB).
+        d->i8 = 7;
+        d->u8 = 8;
+        d->i32 = 42;
+        d->u32 = 43;
+        d->i64 = 44;
+        d->u64 = 45;
+        d->f32 = 1.5f;
+        d->f64 = 2.5;
+        Utf16Span oob(
+            R"({"i8":999,"u8":-5,"i32":1e100,"u32":-1,"i64":99999999999999999999999999,"u64":1e100,"f32":1e100,"f64":1e400})");
+        expect(from_json_inj(&oob.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
+               "numeric overflow JSON succeeds cleanly without UB");
+        expect_eq(int(d->i8), 7, "out-of-range i8 (999) leaves prior value intact");
+        expect_eq(int(d->u8), 8, "negative u8 (-5) leaves prior value intact");
+        expect_eq(d->i32, 42, "out-of-range i32 (1e100) leaves prior value intact");
+        expect(d->u32 == 43u, "negative u32 (-1) leaves prior value intact");
+        expect(d->i64 == 44, "ERANGE i64 leaves prior value intact");
+        expect(d->u64 == 45u, "out-of-range u64 (1e100) leaves prior value intact");
+        expect_near(d->f32, 1.5f, 1e-6f, "float overflow (1e100) leaves prior value intact");
+        expect(std::fabs(d->f64 - 2.5) < 1e-12, "double overflow (1e400) leaves prior value intact");
+
+        // Exact 64-bit integer limits and double underflow -> 0.0.
+        Utf16Span limits_json(
+            R"({"i64":-9223372036854775808,"u64":18446744073709551615,"f64":1e-400})");
+        expect(from_json_inj(&limits_json.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) ==
+                   dst_obj,
+               "exact 64-bit bounds and underflow parse cleanly");
+        expect(d->i64 == std::numeric_limits<int64_t>::min(), "exact INT64_MIN parsed");
+        expect(d->u64 == std::numeric_limits<uint64_t>::max(), "exact UINT64_MAX parsed");
+        expect(d->f64 == 0.0, "1e-400 underflows cleanly to 0.0");
+    }
+
+    // ISerializationCallbackReceiver callbacks execute on ToJson and FromJson / FromJsonOverwrite.
+    struct CallbackObj {
+        FakeObjectHeader hdr;
+        int32_t value;
+        int32_t before_calls;
+        int32_t after_calls;
+    };
+    auto cls_cb_impl = mk("Test", "CallbackTarget", IL2CPP_TYPE_CLASS, false, 0, int32_t(sizeof(CallbackObj)),
+                          int(sizeof(void*)));
+    cls_cb_impl->parent = cls_cb.get();
+    cls_cb_impl->fields = {
+        {"value", {IL2CPP_TYPE_I4, nullptr}, offsetof(CallbackObj, value), kFieldPublic, false},
+    };
+    cls_cb_impl->methods = {
+        {"OnBeforeSerialize", 0,
+         [](Il2CppObject* o) {
+             auto* cb = reinterpret_cast<CallbackObj*>(o);
+             cb->before_calls++;
+             cb->value += 100;
+         }},
+        {"OnAfterDeserialize", 0,
+         [](Il2CppObject* o) {
+             auto* cb = reinterpret_cast<CallbackObj*>(o);
+             cb->after_calls++;
+             cb->value += 1;
+         }},
+    };
+    Il2CppObject* cb_src = heap.alloc_obj(cls_cb_impl.get());
+    auto* cbs = reinterpret_cast<CallbackObj*>(cb_src);
+    cbs->value = 7;
+    ManagedSpanWrapper cb_out{};
+    to_json_inj(cb_src, false, &cb_out);
+    const std::string cb_json = consume_out_string(cb_out);
+    expect_eq(cbs->before_calls, 1, "OnBeforeSerialize invoked during ToJson");
+    expect(cb_json.find("\"value\":107") != std::string::npos, "ToJson observed OnBeforeSerialize mutation");
+
+    Utf16Span cb_sp(cb_json);
+    Il2CppObject* cb_dst = from_json_inj(&cb_sp.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_cb_impl.get()));
+    expect(cb_dst != nullptr, "FromJson(CallbackTarget) succeeded");
+    if (cb_dst) {
+        auto* cbd = reinterpret_cast<CallbackObj*>(cb_dst);
+        expect_eq(cbd->after_calls, 1, "OnAfterDeserialize invoked during FromJson");
+        expect_eq(cbd->value, 108, "OnAfterDeserialize observed deserialized value");
     }
 }
 
@@ -865,7 +968,91 @@ void test_gradient(MockHeap& heap) {
         expect_near(c.r, 0.5f, 1e-4f, "deserialized Gradient eval(0.5).r");
         expect_near(c.b, 0.5f, 1e-4f, "deserialized Gradient eval(0.5).b");
         expect_near(c.a, 0.75f, 1e-4f, "deserialized Gradient eval(0.5).a");
+
+        // Clone via clone_managed_fields: produces an independent NativeGradient handle.
+        Il2CppObject* cloned_holder = heap.alloc_obj(cls_holder.get());
+        assets::ObjectRemap empty_remap;
+        assets::clone_managed_fields(holder, cloned_holder, reinterpret_cast<Il2CppClass*>(cls_holder.get()),
+                                     empty_remap);
+        auto* chm = reinterpret_cast<HolderObj*>(cloned_holder);
+        expect(chm->grad != nullptr && chm->grad != hm->grad, "cloned Gradient is a distinct wrapper");
+        if (chm->grad) {
+            auto* cgm = reinterpret_cast<ManagedGradientObj*>(chm->grad);
+            expect(cgm->ptr != 0 && cgm->ptr != gm->ptr && cgm->requires_cleanup == 1,
+                   "cloned Gradient owns an independent native handle with cleanup flag");
+            expect(equals(cgm->ptr, gm->ptr), "cloned Gradient equals source Gradient");
+            cleanup(cgm->ptr);
+            flush_graveyard();
+            // Cleaning up the clone must leave the source Gradient intact.
+            eval(gm->ptr, 0.5f, &c);
+            expect_near(c.a, 0.75f, 1e-4f, "source Gradient remains valid after clone cleanup");
+        }
         cleanup(gm->ptr);
+    }
+
+    // Legacy Unity pre-2022.2 (168-byte) Gradient binary deserialization via a synthetic 2021.3.45f1 SerializedFile.
+    {
+        auto make_legacy_sf = [](const char* ver_str) {
+            std::vector<uint8_t> meta;
+            for (const char* p = ver_str; *p; ++p) meta.push_back(uint8_t(*p));
+            meta.push_back(0);
+            auto push_u32 = [&](uint32_t v) {
+                for (int i = 0; i < 4; i++) meta.push_back(uint8_t((v >> (8 * i)) & 0xFF));
+            };
+            push_u32(5);      // platform
+            meta.push_back(0);  // enable_type_tree = false
+            push_u32(0);      // type_count
+            push_u32(0);      // object_count
+            push_u32(0);      // script_count
+            push_u32(0);      // ext_count
+            meta.push_back(0);  // user_info ""
+            const uint32_t meta_sz = uint32_t(meta.size());
+            const uint32_t total = 20u + meta_sz;
+            std::vector<uint8_t> bytes(total, 0);
+            auto be32 = [&](size_t off, uint32_t v) {
+                bytes[off + 0] = uint8_t((v >> 24) & 0xFF);
+                bytes[off + 1] = uint8_t((v >> 16) & 0xFF);
+                bytes[off + 2] = uint8_t((v >> 8) & 0xFF);
+                bytes[off + 3] = uint8_t(v & 0xFF);
+            };
+            be32(0, meta_sz);
+            be32(4, total);
+            be32(8, 17);
+            be32(12, total);
+            std::memcpy(bytes.data() + 20, meta.data(), meta.size());
+            return serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(bytes)),
+                                                   "legacy.assets", nullptr);
+        };
+        auto legacy_sf = make_legacy_sf("2021.3.45f1");
+        expect(legacy_sf != nullptr && legacy_sf->unity_version() == "2021.3.45f1",
+               "synthetic 2021.3.45f1 SerializedFile opens");
+        std::vector<uint8_t> bin168(168, 0);
+        Color lkeys[8]{};
+        lkeys[0] = {0.0f, 1.0f, 0.0f, 0.25f};
+        lkeys[1] = {0.0f, 0.0f, 1.0f, 0.75f};
+        uint16_t lct[8] = {0, 65535, 0, 0, 0, 0, 0, 0};
+        uint16_t lat[8] = {0, 65535, 0, 0, 0, 0, 0, 0};
+        std::memcpy(bin168.data() + 0, lkeys, 128);
+        std::memcpy(bin168.data() + 128, lct, 16);
+        std::memcpy(bin168.data() + 144, lat, 16);
+        int32_t lmode = 1;  // Fixed
+        std::memcpy(bin168.data() + 160, &lmode, 4);
+        bin168[164] = 2;  // color_count
+        bin168[165] = 2;  // alpha_count
+        Il2CppObject* lholder = heap.alloc_obj(cls_holder.get());
+        auto lres = assets::read_managed_fields(lholder, reinterpret_cast<Il2CppClass*>(cls_holder.get()),
+                                                bin168.data(), bin168.size(), legacy_sf.get(), "LegacyGradientHolder");
+        expect(lres.complete, "managed_fields deserialized 168-byte Unity 2021 Gradient");
+        auto* lhm = reinterpret_cast<HolderObj*>(lholder);
+        if (lhm->grad) {
+            auto* lgm = reinterpret_cast<ManagedGradientObj*>(lhm->grad);
+            expect_eq(get_mode(lgm->ptr), 1, "legacy 168-byte Gradient preserved Fixed mode");
+            expect_eq(get_cs(lgm->ptr), -1, "legacy 168-byte Gradient defaults colorSpace to Uninitialized (-1)");
+            eval(lgm->ptr, 0.5f, &c);
+            expect_near(c.b, 1.0f, 1e-4f, "legacy 168-byte Fixed Gradient eval(0.5) picks second key");
+            expect_near(c.a, 0.75f, 1e-4f, "legacy 168-byte Fixed Gradient alpha");
+            cleanup(lgm->ptr);
+        }
     }
 
     cleanup(g1);
@@ -955,6 +1142,8 @@ void test_unsafe_utility() {
         "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MallocTracked(System.Int64,System.Int32,Unity.Collections.Allocator,System.Int32,System.IntPtr)");
     auto malloc_t4 = test_icall<void* (*)(int64_t, int32_t, int32_t, int32_t)>(
         "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MallocTracked(System.Int64,System.Int32,Unity.Collections.Allocator,System.Int32)");
+    auto malloc_4 = test_icall<void* (*)(int64_t, int32_t, int32_t, intptr_t)>(
+        "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator,System.IntPtr)");
     auto malloc_fn = test_icall<void* (*)(int64_t, int32_t, int32_t)>(
         "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator)");
     auto free_t = test_icall<void (*)(void*, int32_t)>(
@@ -969,8 +1158,8 @@ void test_unsafe_utility() {
         "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet(System.Void*,System.Byte,System.Int64)");
     auto memcmp_fn = test_icall<int32_t (*)(void*, void*, int64_t)>(
         "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp(System.Void*,System.Void*,System.Int64)");
-    if (!malloc_t5 || !malloc_t4 || !malloc_fn || !free_t || !free_fn || !memcpy_fn || !memmove_fn || !memset_fn ||
-        !memcmp_fn)
+    if (!malloc_t5 || !malloc_t4 || !malloc_4 || !malloc_fn || !free_t || !free_fn || !memcpy_fn || !memmove_fn ||
+        !memset_fn || !memcmp_fn)
         return;
 
     const int32_t aligns[] = {1, 4, 8, 16, 32, 64, 128};
@@ -986,7 +1175,21 @@ void test_unsafe_utility() {
         free_fn(q, 2);
     }
 
-    // Zero-size allocation and overlapping MemMove.
+    // Unity 6000.3 4-arg Malloc overload.
+    void* m4 = malloc_4(64, 32, 2, 0);
+    expect(m4 != nullptr && (reinterpret_cast<uintptr_t>(m4) % 32u) == 0, "Malloc(4-arg) honors 32-byte alignment");
+    free_fn(m4, 2);
+
+    // Invalid size / 64-bit overflow and invalid alignment rejection.
+    expect(malloc_fn(-1, 16, 2) == nullptr, "Malloc rejects negative size");
+    expect(malloc_fn(std::numeric_limits<int64_t>::max(), 16, 2) == nullptr, "Malloc rejects INT64_MAX size");
+    expect(malloc_fn(64, 0, 2) == nullptr, "Malloc rejects alignment 0");
+    expect(malloc_fn(64, -8, 2) == nullptr, "Malloc rejects negative alignment");
+    expect(malloc_fn(64, 3, 2) == nullptr, "Malloc rejects non-power-of-two alignment 3");
+    expect(malloc_fn(64, 6, 2) == nullptr, "Malloc rejects non-power-of-two alignment 6");
+    expect(malloc_fn(64, 1 << 25, 2) == nullptr, "Malloc rejects oversized alignment");
+
+    // Zero-size allocation and overlapping MemMove + negative size safety.
     void* z = malloc_fn(0, 16, 2);
     expect(z != nullptr, "Malloc(0) returns valid pointer");
     free_t(z, 2);
@@ -995,18 +1198,22 @@ void test_unsafe_utility() {
     uint8_t buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     memmove_fn(buf + 2, buf, 6);
     expect(buf[2] == 1 && buf[3] == 2 && buf[7] == 6, "overlapping MemMove preserves data");
+    memcpy_fn(buf, buf, -4);
+    memmove_fn(buf, buf, -4);
+    memset_fn(buf, 0xFF, -4);
+    expect_eq(memcmp_fn(buf, buf + 1, -4), 0, "MemCmp negative size returns 0 safely");
+    expect(buf[0] == 1, "negative-size MemSet/MemCpy did not touch buffer");
 }
 
-// --- Test 7: Sprite.GetPhysicsShapeCount --------------------------------------------------
+// --- Test 7: Sprite.GetPhysicsShapeCount & m_PhysicsShape binary load ---------------------
 
 void test_sprite_physics_shape() {
     auto count_inj = test_icall<int32_t (*)(intptr_t)>("UnityEngine.Sprite::GetPhysicsShapeCount_Injected(System.IntPtr)");
     auto pt_inj = test_icall<int32_t (*)(intptr_t, int32_t)>(
-        "UnityEngine.Sprite::GetPhysicsShapePointCount_Injected(System.IntPtr,System.Int32)");
-    auto create_sp = test_icall<intptr_t (*)(intptr_t, const Rect*, const Vector2*, float, uint32_t, int32_t,
-                                             const Vector4*, bool, Il2CppArray*)>(
-        "UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean,UnityEngine.SecondarySpriteTexture[])");
-    if (!count_inj || !pt_inj || !create_sp) return;
+        "UnityEngine.Sprite::Internal_GetPhysicsShapePointCount_Injected(System.IntPtr,System.Int32)");
+    auto pt_dir = test_icall<int32_t (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Sprite::Internal_GetPhysicsShapePointCount(System.Int32)");
+    if (!count_inj || !pt_inj || !pt_dir) return;
 
     Sprite sp;
     expect_eq(count_inj(reinterpret_cast<intptr_t>(&sp)), 0, "empty Sprite has 0 physics shapes");
@@ -1017,12 +1224,155 @@ void test_sprite_physics_shape() {
     expect_eq(pt_inj(reinterpret_cast<intptr_t>(&sp), 1), 3, "shape 1 has 3 points");
     expect_eq(pt_inj(reinterpret_cast<intptr_t>(&sp), 5), 0, "out-of-range shape returns 0");
 
-    Rect r{0, 0, 32, 32};
-    Vector2 piv{0.5f, 0.5f};
-    Vector4 border{0, 0, 0, 0};
-    // Note: without managed sprite class wrapper binding returns 0, so check Sprite::build_fallback directly via icall
-    // only after registering dummy class so return_object succeeds or test directly on Sprite.
-    (void)r; (void)piv; (void)border;
+    // Unity 2020 direct Internal_GetPhysicsShapePointCount.
+    struct Wrap { FakeObjectHeader hdr; intptr_t cached_ptr; } sw{};
+    managed::bind_wrapper(&sp, reinterpret_cast<Il2CppObject*>(&sw));
+    expect_eq(pt_dir(reinterpret_cast<Il2CppObject*>(&sw), 0), 4, "direct Internal_GetPhysicsShapePointCount(0) == 4");
+
+    // Binary deserialization of Sprite.m_PhysicsShape from a synthetic format-17 SerializedFile.
+    {
+        struct NodeSpec {
+            uint8_t level;
+            const char* type;
+            const char* name;
+            int32_t size;
+            uint32_t meta;
+        };
+        const NodeSpec nodes[] = {
+            {0, "Sprite", "Base", -1, 0},
+            {1, "string", "m_Name", -1, 0},
+            {2, "Array", "Array", -1, 0x4000},
+            {3, "int", "size", 4, 0},
+            {3, "char", "data", 1, 0},
+            {1, "vector", "m_PhysicsShape", -1, 0},
+            {2, "Array", "Array", -1, 0x4000},
+            {3, "int", "size", 4, 0},
+            {3, "vector", "data", -1, 0},
+            {4, "Array", "Array", -1, 0x4000},
+            {5, "int", "size", 4, 0},
+            {5, "Vector2f", "data", 8, 0},
+            {6, "float", "x", 4, 0},
+            {6, "float", "y", 4, 0},
+        };
+        std::string strbuf;
+        auto add_str = [&](const char* s) -> uint32_t {
+            uint32_t off = uint32_t(strbuf.size());
+            strbuf.append(s);
+            strbuf.push_back('\0');
+            return off;
+        };
+        std::vector<uint32_t> type_offs, name_offs;
+        for (const auto& n : nodes) {
+            type_offs.push_back(add_str(n.type));
+            name_offs.push_back(add_str(n.name));
+        }
+
+        // Encode Sprite payload: m_Name="PolyTile", m_PhysicsShape=[4 pts, 3 pts].
+        std::vector<uint8_t> payload;
+        auto pu32 = [&](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; i++) b.push_back(uint8_t((v >> (8 * i)) & 0xFF));
+        };
+        auto pu16 = [&](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(uint8_t(v & 0xFF));
+            b.push_back(uint8_t((v >> 8) & 0xFF));
+        };
+        auto pf32 = [&](std::vector<uint8_t>& b, float f) {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            pu32(b, u);
+        };
+        const char* sname = "PolyTile";
+        pu32(payload, uint32_t(std::strlen(sname)));
+        payload.insert(payload.end(), sname, sname + std::strlen(sname));  // 8 bytes -> 4-aligned
+        pu32(payload, 2);  // 2 shapes
+        // Shape 0: 4 points
+        pu32(payload, 4);
+        const float s0[8] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.5f, 0.5f, -0.5f, 0.5f};
+        for (float f : s0) pf32(payload, f);
+        // Shape 1: 3 points
+        pu32(payload, 3);
+        const float s1[6] = {0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f};
+        for (float f : s1) pf32(payload, f);
+
+        std::vector<uint8_t> meta;
+        const char* ver = "6000.0.60f1";
+        meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+        pu32(meta, 5);    // platform
+        meta.push_back(1);  // enable_type_tree = true
+        pu32(meta, 1);    // type_count = 1
+        // Type 0: class_id = 213 (Sprite), is_stripped = 0, script_type_index = -1, hash[16] = 0
+        pu32(meta, 213);
+        meta.push_back(0);
+        pu16(meta, 0xFFFF);
+        meta.insert(meta.end(), 16, 0);
+        // TypeTree blob (format 17: 24 bytes per node)
+        pu32(meta, uint32_t(std::size(nodes)));
+        pu32(meta, uint32_t(strbuf.size()));
+        for (size_t i = 0; i < std::size(nodes); i++) {
+            pu16(meta, 1);              // version
+            meta.push_back(nodes[i].level);
+            meta.push_back(0);          // type_flags
+            pu32(meta, type_offs[i]);
+            pu32(meta, name_offs[i]);
+            pu32(meta, uint32_t(nodes[i].size));
+            pu32(meta, uint32_t(i));    // index
+            pu32(meta, nodes[i].meta);
+        }
+        meta.insert(meta.end(), strbuf.begin(), strbuf.end());
+        // Object table: 1 object at offset 0
+        pu32(meta, 1);
+        while ((20 + meta.size()) % 4 != 0) meta.push_back(0);  // align(4) for path_id
+        pu32(meta, 42); pu32(meta, 0);            // path_id = 42
+        pu32(meta, 0);                            // byte_start = 0
+        pu32(meta, uint32_t(payload.size()));     // byte_size
+        pu32(meta, 0);                            // type_index = 0
+        pu32(meta, 0);                            // script_count = 0
+        pu32(meta, 0);                            // ext_count = 0
+        meta.push_back(0);                        // user_info ""
+
+        const uint32_t meta_sz = uint32_t(meta.size());
+        uint32_t data_off = (20u + meta_sz + 15u) & ~15u;
+        const uint32_t total = data_off + uint32_t(payload.size());
+        std::vector<uint8_t> bytes(total, 0);
+        auto be32 = [&](size_t off, uint32_t v) {
+            bytes[off + 0] = uint8_t((v >> 24) & 0xFF);
+            bytes[off + 1] = uint8_t((v >> 16) & 0xFF);
+            bytes[off + 2] = uint8_t((v >> 8) & 0xFF);
+            bytes[off + 3] = uint8_t(v & 0xFF);
+        };
+        be32(0, meta_sz);
+        be32(4, total);
+        be32(8, 17);
+        be32(12, data_off);
+        std::memcpy(bytes.data() + 20, meta.data(), meta.size());
+        std::memcpy(bytes.data() + data_off, payload.data(), payload.size());
+
+        std::string err;
+        auto sf = serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(bytes)),
+                                                  "sprite_phys.assets", nullptr, &err);
+        expect(sf != nullptr && sf->objects().size() == 1, "synthetic Sprite SerializedFile opens (" + err + ")");
+        if (sf && sf->objects().size() == 1) {
+            FakeClass fake_uobj;
+            fake_uobj.ns = "UnityEngine";
+            fake_uobj.name = "Object";
+            Il2CppClass* prev_uobj = managed::classes.object;
+            managed::classes.object = reinterpret_cast<Il2CppClass*>(&fake_uobj);
+            Object* loaded = assets::load(serialize::ObjectHandle{sf.get(), &sf->objects()[0]});
+            managed::classes.object = prev_uobj;
+            auto* lsp = fast_object_cast<Sprite>(loaded);
+            expect(lsp != nullptr, "assets::load deserialized synthetic Sprite");
+            if (lsp) {
+                const intptr_t lh = reinterpret_cast<intptr_t>(lsp);
+                expect_eq(count_inj(lh), 2, "deserialized Sprite.m_PhysicsShape count == 2");
+                expect_eq(pt_inj(lh, 0), 4, "deserialized Sprite physics shape 0 has 4 points");
+                expect_eq(pt_inj(lh, 1), 3, "deserialized Sprite physics shape 1 has 3 points");
+                expect_near(lsp->physics_shapes[0][0].x, -0.5f, 1e-6f, "deserialized physics shape[0][0].x");
+                expect_near(lsp->physics_shapes[1][2].y, 1.0f, 1e-6f, "deserialized physics shape[1][2].y");
+                assets::forget_object(lsp);
+                delete lsp;
+            }
+        }
+    }
 }
 
 // --- Test 8: Tilemap.Internal_GetUsedTilesNonAlloc ----------------------------------------
@@ -1044,13 +1394,22 @@ void test_tilemap_used_tiles(MockHeap& heap) {
     tm.set_cell({0, 0, 0}, &tile_a, cd);
     tm.set_cell({1, 0, 0}, &tile_a, cd);  // duplicate tile_a
     tm.set_cell({2, 0, 0}, &tile_b, cd);
-    expect_eq(used_count(reinterpret_cast<intptr_t>(&tm)), 2, "Tilemap has 2 unique tiles");
+    // Simulate duplicate asset-table entries referencing the same resolved tile asset Object*.
+    const uint32_t dup_slot = uint32_t(tm.assets.size());
+    tm.assets.push_back(tile_a.instance_id);
+    Tilemap::Tile extra{};
+    extra.pos = {3, 0, 0};
+    extra.asset = dup_slot;
+    tm.tiles.push_back(extra);
+
+    expect_eq(used_count(reinterpret_cast<intptr_t>(&tm)), 2,
+              "GetUsedTilesCount deduplicates duplicate asset-table slots by resolved Object*");
 
     auto cls_obj = std::make_unique<FakeClass>();
     cls_obj->array_elem_size = int(sizeof(void*));
     Il2CppArray* arr = heap.alloc_arr(cls_obj.get(), 4);
     const int32_t written = used_non_alloc(reinterpret_cast<intptr_t>(&tm), arr);
-    expect_eq(written, 2, "Internal_GetUsedTilesNonAlloc returns 2");
+    expect_eq(written, 2, "Internal_GetUsedTilesNonAlloc deduplicates duplicate asset-table slots");
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
     expect(slots[0] == reinterpret_cast<Il2CppObject*>(&wa) && slots[1] == reinterpret_cast<Il2CppObject*>(&wb),
            "Internal_GetUsedTilesNonAlloc populates unique tile wrappers");
@@ -1126,6 +1485,14 @@ void test_mesh_readback() {
     get_tris(mh, -1, false, 0, &w);
     v = read_vec(w);
     expect(v.size() == 9, "GetTriangles(-1) concatenates submesh 0 (3) + submesh 1 (6), skips lines");
+
+    // submesh < -1 (e.g. -2) is rejected as out-of-range (only -1 means all submeshes).
+    get_idx(mh, -2, true, 0, &w);
+    expect(w.size == 0 && w.update_flags == bindings::BlittableUpdateFlags::kDataIsEmpty,
+           "GetIndices(-2) rejected as out-of-range");
+    get_tris(mh, -2, true, 0, &w);
+    expect(w.size == 0 && w.update_flags == bindings::BlittableUpdateFlags::kDataIsEmpty,
+           "GetTriangles(-2) rejected as out-of-range");
 
     // Non-readable mesh returns empty BlittableArrayWrapper.
     m.readable = false;

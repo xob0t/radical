@@ -13,13 +13,16 @@
 // - Strict RFC 8259 parsing validates the entire input before mutating objectToOverwrite; malformed
 //   JSON logs a warning and returns null without modifying the target or causing UB.
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,6 +31,7 @@
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/mutex.h"
 #include "core/object.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -62,9 +66,11 @@ struct JsonValue {
 
     bool to_double(double& out) const {
         if (kind == Kind::Number) {
+            errno = 0;
             char* end = nullptr;
-            double v = std::strtod(sval.c_str(), &end);
-            if (!end || end == sval.c_str() || !std::isfinite(v)) return false;
+            const double v = std::strtod(sval.c_str(), &end);
+            // Reject overflow (ERANGE with |v| > 1 / non-finite), allow harmless underflow to 0.0.
+            if (!end || *end != '\0' || !std::isfinite(v) || (errno == ERANGE && std::fabs(v) > 1.0)) return false;
             out = v;
             return true;
         }
@@ -75,64 +81,80 @@ struct JsonValue {
         return false;
     }
 
-    bool to_i64(int64_t& out) const {
+    bool to_float(float& out) const {
+        double d = 0.0;
+        if (!to_double(d)) return false;
+        if (std::fabs(d) > double(std::numeric_limits<float>::max())) return false;
+        const float f = float(d);
+        if (!std::isfinite(f)) return false;
+        out = f;
+        return true;
+    }
+
+    template <class T>
+    bool to_signed(T& out) const {
+        int64_t iv = 0;
         if (kind == Kind::Number) {
             const bool has_frac = sval.find('.') != std::string::npos || sval.find('e') != std::string::npos ||
                                   sval.find('E') != std::string::npos;
             if (!has_frac) {
+                errno = 0;
                 char* end = nullptr;
-                long long v = std::strtoll(sval.c_str(), &end, 10);
-                if (end && *end == '\0') {
-                    out = int64_t(v);
-                    return true;
-                }
+                const long long v = std::strtoll(sval.c_str(), &end, 10);
+                if (errno == ERANGE || !end || *end != '\0') return false;
+                iv = int64_t(v);
+            } else {
+                double d = 0.0;
+                if (!to_double(d)) return false;
+                // Strict upper bound 2^63 (double(INT64_MAX) rounds up to 2^63, which is UB to cast).
+                if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) return false;
+                iv = int64_t(d);
             }
-            double d = 0.0;
-            if (to_double(d)) {
-                out = int64_t(d);
-                return true;
-            }
+        } else if (kind == Kind::Bool) {
+            iv = bval ? 1 : 0;
+        } else {
             return false;
         }
-        if (kind == Kind::Bool) {
-            out = bval ? 1 : 0;
-            return true;
-        }
-        return false;
+        if (iv < int64_t(std::numeric_limits<T>::min()) || iv > int64_t(std::numeric_limits<T>::max())) return false;
+        out = T(iv);
+        return true;
     }
 
-    bool to_u64(uint64_t& out) const {
+    template <class T>
+    bool to_unsigned(T& out) const {
+        uint64_t uv = 0;
         if (kind == Kind::Number) {
             const bool has_frac = sval.find('.') != std::string::npos || sval.find('e') != std::string::npos ||
                                   sval.find('E') != std::string::npos;
             if (!has_frac) {
                 if (!sval.empty() && sval[0] == '-') {
-                    int64_t sv = 0;
-                    if (to_i64(sv)) {
-                        out = uint64_t(sv);
-                        return true;
+                    if (sval == "-0") {
+                        uv = 0;
+                    } else {
+                        return false;
                     }
-                    return false;
+                } else {
+                    errno = 0;
+                    char* end = nullptr;
+                    const unsigned long long v = std::strtoull(sval.c_str(), &end, 10);
+                    if (errno == ERANGE || !end || *end != '\0') return false;
+                    uv = uint64_t(v);
                 }
-                char* end = nullptr;
-                unsigned long long v = std::strtoull(sval.c_str(), &end, 10);
-                if (end && *end == '\0') {
-                    out = uint64_t(v);
-                    return true;
-                }
+            } else {
+                double d = 0.0;
+                if (!to_double(d)) return false;
+                // Strict upper bound 2^64 (double(UINT64_MAX) rounds up to 2^64, which is UB to cast).
+                if (d < 0.0 || d >= 18446744073709551616.0) return false;
+                uv = uint64_t(d);
             }
-            double d = 0.0;
-            if (to_double(d)) {
-                out = d < 0.0 ? uint64_t(int64_t(d)) : uint64_t(d);
-                return true;
-            }
+        } else if (kind == Kind::Bool) {
+            uv = bval ? 1u : 0u;
+        } else {
             return false;
         }
-        if (kind == Kind::Bool) {
-            out = bval ? 1u : 0u;
-            return true;
-        }
-        return false;
+        if (uv > uint64_t(std::numeric_limits<T>::max())) return false;
+        out = T(uv);
+        return true;
     }
 };
 
@@ -559,18 +581,20 @@ private:
 // --- IL2CPP Reflection Helpers for Unity JsonUtility --------------------------------------
 
 struct JsonReflection {
+    platform::Mutex mutex;
+    std::atomic<bool> resolved_domain{false};
     Il2CppClass* serialize_field = nullptr;
     Il2CppClass* scriptable_object = nullptr;
     Il2CppClass* mono_behaviour = nullptr;
     Il2CppClass* unity_object = nullptr;
     Il2CppClass* callback_receiver = nullptr;
     uint32_t object_header = uint32_t(2 * sizeof(void*));
-    bool resolved_domain = false;
 
     void refresh() {
-        if (resolved_domain) return;
+        if (resolved_domain.load(std::memory_order_acquire)) return;
+        std::lock_guard<platform::Mutex> lock(mutex);
+        if (resolved_domain.load(std::memory_order_relaxed)) return;
         if (!il2cpp::il2cpp_domain_get || !il2cpp::il2cpp_domain_get()) return;
-        resolved_domain = true;
         serialize_field = managed::find_class("UnityEngine", "SerializeField");
         scriptable_object = managed::find_class("UnityEngine", "ScriptableObject");
         mono_behaviour = managed::find_class("UnityEngine", "MonoBehaviour");
@@ -580,13 +604,14 @@ struct JsonReflection {
             const int32_t sz = il2cpp::il2cpp_class_instance_size(obj);
             if (sz > 0) object_header = uint32_t(sz);
         }
+        resolved_domain.store(true, std::memory_order_release);
     }
 };
 
 JsonReflection& jref() {
-    static JsonReflection r;
-    r.refresh();
-    return r;
+    static auto* r = new JsonReflection();
+    r->refresh();
+    return *r;
 }
 
 bool safe_cstr_eq(const char* a, const char* b) { return a && b && std::strcmp(a, b) == 0; }
@@ -1149,83 +1174,61 @@ void read_primitive(const JsonValue& jv, int t, uint8_t* slot) {
             return;
         }
         case IL2CPP_TYPE_CHAR: {
-            uint64_t u = 0;
-            if (jv.to_u64(u)) {
-                uint16_t v = uint16_t(u);
+            uint16_t v = 0;
+            if (jv.to_unsigned(v)) {
                 std::memcpy(slot, &v, 2);
             } else if (jv.kind == JsonValue::Kind::String && !jv.sval.empty()) {
                 std::u16string u16 = managed::utf8_to_utf16(jv.sval);
                 if (!u16.empty()) {
-                    uint16_t v = uint16_t(u16[0]);
+                    v = uint16_t(u16[0]);
                     std::memcpy(slot, &v, 2);
                 }
             }
             return;
         }
         case IL2CPP_TYPE_I1: {
-            int64_t iv = 0;
-            if (jv.to_i64(iv)) {
-                int8_t v = int8_t(iv);
-                std::memcpy(slot, &v, 1);
-            }
+            int8_t v = 0;
+            if (jv.to_signed(v)) std::memcpy(slot, &v, 1);
             return;
         }
         case IL2CPP_TYPE_U1: {
-            uint64_t uv = 0;
-            if (jv.to_u64(uv)) {
-                uint8_t v = uint8_t(uv);
-                std::memcpy(slot, &v, 1);
-            }
+            uint8_t v = 0;
+            if (jv.to_unsigned(v)) std::memcpy(slot, &v, 1);
             return;
         }
         case IL2CPP_TYPE_I2: {
-            int64_t iv = 0;
-            if (jv.to_i64(iv)) {
-                int16_t v = int16_t(iv);
-                std::memcpy(slot, &v, 2);
-            }
+            int16_t v = 0;
+            if (jv.to_signed(v)) std::memcpy(slot, &v, 2);
             return;
         }
         case IL2CPP_TYPE_U2: {
-            uint64_t uv = 0;
-            if (jv.to_u64(uv)) {
-                uint16_t v = uint16_t(uv);
-                std::memcpy(slot, &v, 2);
-            }
+            uint16_t v = 0;
+            if (jv.to_unsigned(v)) std::memcpy(slot, &v, 2);
             return;
         }
         case IL2CPP_TYPE_I4: {
-            int64_t iv = 0;
-            if (jv.to_i64(iv)) {
-                int32_t v = int32_t(iv);
-                std::memcpy(slot, &v, 4);
-            }
+            int32_t v = 0;
+            if (jv.to_signed(v)) std::memcpy(slot, &v, 4);
             return;
         }
         case IL2CPP_TYPE_U4: {
-            uint64_t uv = 0;
-            if (jv.to_u64(uv)) {
-                uint32_t v = uint32_t(uv);
-                std::memcpy(slot, &v, 4);
-            }
+            uint32_t v = 0;
+            if (jv.to_unsigned(v)) std::memcpy(slot, &v, 4);
             return;
         }
         case IL2CPP_TYPE_I8: {
-            int64_t iv = 0;
-            if (jv.to_i64(iv)) std::memcpy(slot, &iv, 8);
+            int64_t v = 0;
+            if (jv.to_signed(v)) std::memcpy(slot, &v, 8);
             return;
         }
         case IL2CPP_TYPE_U8: {
-            uint64_t uv = 0;
-            if (jv.to_u64(uv)) std::memcpy(slot, &uv, 8);
+            uint64_t v = 0;
+            if (jv.to_unsigned(v)) std::memcpy(slot, &v, 8);
             return;
         }
         case IL2CPP_TYPE_R4: {
-            double d = 0.0;
-            if (jv.to_double(d)) {
-                float v = float(d);
-                std::memcpy(slot, &v, 4);
-            }
+            float v = 0.0f;
+            if (jv.to_float(v)) std::memcpy(slot, &v, 4);
             return;
         }
         case IL2CPP_TYPE_R8: {
@@ -1241,21 +1244,21 @@ void read_primitive(const JsonValue& jv, int t, uint8_t* slot) {
 void read_f32_field(const JsonValue& obj, std::string_view k1, std::string_view k2, float& dst) {
     const JsonValue* v = obj.find(k1);
     if (!v && !k2.empty()) v = obj.find(k2);
-    double d = 0.0;
-    if (v && v->to_double(d)) dst = float(d);
+    float f = 0.0f;
+    if (v && v->to_float(f)) dst = f;
 }
 
 void read_i32_field(const JsonValue& obj, std::string_view k1, std::string_view k2, int32_t& dst) {
     const JsonValue* v = obj.find(k1);
     if (!v && !k2.empty()) v = obj.find(k2);
-    int64_t iv = 0;
-    if (v && v->to_i64(iv)) dst = int32_t(iv);
+    int32_t iv = 0;
+    if (v && v->to_signed(iv)) dst = iv;
 }
 
 void read_u8_field(const JsonValue& obj, std::string_view k, uint8_t& dst) {
     const JsonValue* v = obj.find(k);
-    uint64_t uv = 0;
-    if (v && v->to_u64(uv)) dst = uint8_t(uv);
+    uint8_t uv = 0;
+    if (v && v->to_unsigned(uv)) dst = uv;
 }
 
 void read_builtin_struct(const JsonValue& jv, BuiltinStruct bs, uint8_t* slot) {
@@ -1376,8 +1379,8 @@ void read_builtin_struct(const JsonValue& jv, BuiltinStruct bs, uint8_t* slot) {
             std::memcpy(&bits, slot, 4);
             read_i32_field(jv, "m_Bits", "m_Mask", bits);
             if (const JsonValue* val = jv.find("value"); val) {
-                int64_t iv = 0;
-                if (val->to_i64(iv)) bits = int32_t(iv);
+                int32_t iv = 0;
+                if (val->to_signed(iv)) bits = iv;
             }
             std::memcpy(slot, &bits, 4);
             return;

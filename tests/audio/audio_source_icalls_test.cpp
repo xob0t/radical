@@ -943,6 +943,28 @@ int main(int argc, char** argv) {
     expect(std::fabs(v_limited - ceil_m12) < 0.005f,
            "bus limiter icall clamps routed voice to -12 dBFS ceiling");
 
+    // AudioSource.mute (Unity 6 injected + Unity 2020 direct) silences mixed output and restores on unmute.
+    {
+        auto get_mute = icall<bool (*)(intptr_t)>("UnityEngine.AudioSource::get_mute_Injected(System.IntPtr)");
+        auto set_mute = icall<void (*)(intptr_t, bool)>("UnityEngine.AudioSource::set_mute_Injected(System.IntPtr,System.Boolean)");
+        auto get_mute_direct = icall<bool (*)(Il2CppObject*)>("UnityEngine.AudioSource::get_mute()");
+        auto set_mute_direct = icall<void (*)(Il2CppObject*, bool)>("UnityEngine.AudioSource::set_mute(System.Boolean)");
+        expect(get_mute && set_mute && get_mute_direct && set_mute_direct, "AudioSource.mute icalls resolve");
+        if (get_mute && set_mute && get_mute_direct && set_mute_direct) {
+            intptr_t tone_native = tone_self;
+            auto* tone_obj = reinterpret_cast<Il2CppObject*>(&tone_native);
+            expect(!get_mute(tone_self) && !get_mute_direct(tone_obj), "AudioSource.mute defaults to false");
+            set_mute_direct(tone_obj, true);
+            expect(get_mute(tone_self) && get_mute_direct(tone_obj), "direct set_mute updates mute state");
+            const float v_muted = tail_sample();
+            expect(std::fabs(v_muted) < 1e-6f, "AudioSource.mute=true silences mixed output");
+            set_mute(tone_self, false);
+            expect(!get_mute(tone_self) && !get_mute_direct(tone_obj), "injected set_mute clears mute state");
+            const float v_unmuted = tail_sample();
+            expect(std::fabs(v_unmuted - ceil_m12) < 0.005f, "AudioSource.mute=false restores mixed output");
+        }
+    }
+
     // AudioSource.time getter (Unity 6 injected + Unity 2020 direct) matches set_time / position.
     {
         auto set_t = icall<void (*)(intptr_t, float)>(

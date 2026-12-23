@@ -352,7 +352,7 @@ struct AnimatorBindCache {
     bool apply_root_motion = false;
     bool has_on_animator_move = false;
     bool root_motion = false;
-    uint8_t skippable_domain_mask = 0;
+    uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
 
     std::vector<SlotTemplate> slots;
@@ -529,7 +529,7 @@ struct AnimatorRuntime {
     } multi_pose;
 
     // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
-    uint8_t skippable_domain_mask = 0;
+    uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
     bool written_valid = false;
     std::vector<int32_t> non_skippable_slots;

@@ -164,6 +164,7 @@ public:
     bool has_property_block = false;
     bool has_custom_bounds = false;
     bool has_primary_shared_ = false;
+    bool anim_material_bound = false;  // bound by an Animator Kind::Material curve (fits existing padding)
     Material* primary_shared_material_ = nullptr;
     std::unique_ptr<Rare> rare_;
     // O(1) slot in sprite.cpp's active-renderer layer buckets (-1 when not listed).
@@ -199,7 +200,7 @@ public:
     void forget_materials(const std::vector<const Material*>& sorted);
 
     const PropertySheet* property_block_if_any() const { return (has_property_block && rare_) ? &rare_->property_block : nullptr; }
-    PropertySheet& edit_property_block();
+    PropertySheet& edit_property_block(bool from_animator = false);
     void clear_property_block();
     void forget_property_block_texture(const Texture* t);
     void forget_property_block_textures(const std::vector<const Texture*>& sorted);

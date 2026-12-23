@@ -2811,12 +2811,15 @@ static void flush_pending_dirty(uint64_t query_layers) {
     recompute_pending_dirty_layers();
 }
 
-static void sync_dirty_transforms(uint64_t query_layers) {
+static bool sync_dirty_transforms(uint64_t query_layers) {
+    bool did_work = false;
     if (world.transform_epoch != Transform::physics3d_change_generation.load(std::memory_order_relaxed)) {
-        if (drain_dirty_transforms()) return;
+        if (drain_dirty_transforms()) return true;
+        did_work = true;
     }
-    if ((world.pending_dirty_layers & query_layers) == 0) return;
+    if ((world.pending_dirty_layers & query_layers) == 0) return did_work;
     flush_pending_dirty(query_layers);
+    return true;
 }
 
 void sync_transforms() { sync_world(false, true); }
@@ -3296,14 +3299,23 @@ static void sync_for_fixed_step() {
         sync_world(true);
         return;
     }
-    sync_dirty_transforms(kAllSyncLayers);
-    if (full_sync_needed() && !try_sync_structural_incremental()) {
+    const bool tf_work = sync_dirty_transforms(kAllSyncLayers);
+    if (tf_work && full_sync_needed() && !try_sync_structural_incremental()) {
         sync_world(true);
         return;
     }
-    if (!world.scene || !flush_dirty_state_bodies() ||
-        (full_sync_needed() && !try_sync_structural_incremental()) ||
-        !world.bodies.sync_step(*world.scene)) {
+    if (!world.scene) {
+        sync_world(true);
+        return;
+    }
+    const bool had_dirty_bodies = !world.dirty_state_bodies.empty();
+    if (had_dirty_bodies) {
+        if (!flush_dirty_state_bodies() || (full_sync_needed() && !try_sync_structural_incremental())) {
+            sync_world(true);
+            return;
+        }
+    }
+    if (!world.bodies.sync_step(*world.scene)) {
         sync_world(true);
         return;
     }
@@ -3327,33 +3339,48 @@ void fixed_update(float seconds) {
     // An empty scene skips the simulation and fetch. PhysX returns released constraint IDs
     // to the pool at fetch, so even an otherwise idle step would reorder the next joint group.
     if (!world.scene || world.scene->empty()) return;
-    {
-        std::optional<profile::Scope> sc;
-        if (prof) sc.emplace(c_step);
-        if (!world.scene->step(seconds)) {
-            RWARN("physics3d", "PhysX step failed");
-            return;
+
+    const bool run_step = world.scene->needs_simulation_step() || !world.touching.empty();
+    if (run_step) {
+        {
+            std::optional<profile::Scope> sc;
+            if (prof) sc.emplace(c_step);
+            ++g_sync_stats.sim_steps;
+            if (!world.scene->step(seconds)) {
+                RWARN("physics3d", "PhysX step failed");
+                return;
+            }
         }
-    }
-    {
+        {
+            std::optional<profile::Scope> sc;
+            if (prof) sc.emplace(c_writeback);
+            world.bodies.write_back(*world.scene);
+            // The actors already have these poses. Later callback edits must remain visible.
+            clear_physics3d_dirty_transforms();
+            world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
+        }
+    } else if (world.bodies.needs_write_back_without_step()) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_writeback);
         world.bodies.write_back(*world.scene);
-        // The actors already have these poses. Later callback edits must remain visible.
-        clear_physics3d_dirty_transforms();
-        world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     }
+
+    // Trigger overlap sampling only needs two or more actors with at least one moving participant
+    // (static/static pairs never generate trigger messages).
+    const bool can_have_triggers = world.has_triggers && world.scene->actor_count() >= 2 &&
+                                   world.scene->has_moving_actors();
     std::vector<TriggerPair> triggers;
-    if (world.has_triggers) {
+    if (can_have_triggers) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_triggers);
+        ++g_sync_stats.trigger_evals;
         triggers = world.scene->trigger_pairs();
     }
-    {
+    if (run_step || !triggers.empty() || !world.overlaps.empty()) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_dispatch);
-        dispatch_collisions();
-        dispatch_triggers(triggers);
+        if (run_step) dispatch_collisions();
+        if (!triggers.empty() || !world.overlaps.empty()) dispatch_triggers(triggers);
     }
 }
 

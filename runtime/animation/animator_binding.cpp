@@ -425,6 +425,7 @@ uint8_t slot_write_domain(Kind kind, const Object* target, const Property* prop)
         case Kind::RendererEnabled: return uint8_t(AnimWriteDomain::RendererEnabled);
         case Kind::FloatField: return uint8_t(AnimWriteDomain::FloatField);
         case Kind::Sprite: return uint8_t(AnimWriteDomain::Sprite);
+        case Kind::Material: return uint8_t(AnimWriteDomain::Material);
         case Kind::Registered:
             return (prop && prop->pure && prop->write_domain < kAnimWriteDomainCount) ? prop->write_domain
                                                                                       : kAnimWriteDomainNone;
@@ -436,6 +437,12 @@ bool slots_alias_field(const Slot& a, const Slot& b) {
     if (a.target != b.target || a.kind != b.kind) return false;
     if (a.kind == Kind::FloatField) return a.offset == b.offset;
     if (a.kind == Kind::Registered) return a.prop == b.prop;
+    if (a.kind == Kind::Material) {
+        if (a.prop_id != b.prop_id) return false;
+        // Scalar writes (comp < 0) overwrite the whole property and broadcast across all 4 components,
+        // so they alias every component of the same property ID; only distinct vector components do not alias.
+        return a.comp < 0 || b.comp < 0 || a.comp == b.comp;
+    }
     return true;  // Position, Rotation, Scale, Active, Enabled, Sprite (any distinct SlotKey aliasing the same field)
 }
 
@@ -447,9 +454,9 @@ void add_non_skippable_slot(AnimatorRuntime& rt, int32_t index, const Slot& s) {
 }
 
 void recompute_skippable_domain_mask(AnimatorRuntime& rt) {
-    uint8_t mask = 0;
+    uint16_t mask = 0;
     for (const Slot& s : rt.slots)
-        if (s.write_domain < kAnimWriteDomainCount) mask |= uint8_t(1u << s.write_domain);
+        if (s.write_domain < kAnimWriteDomainCount) mask |= uint16_t(1u << s.write_domain);
     rt.skippable_domain_mask = mask;
 }
 
@@ -598,12 +605,12 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             const float cur = pv ? pv->vec_component(s.comp < 0 ? 0 : s.comp) : 0.0f;
             if (cur == v[0]) return false;
             if (s.comp < 0) {
-                r->edit_property_block().set_float(s.prop_id, v[0]);
+                r->edit_property_block(from_animator).set_float(s.prop_id, v[0]);
             } else {
                 float vec[4] = {0, 0, 0, 0};
                 if (pv) pv->copy_vec4(vec);
                 vec[s.comp] = v[0];
-                r->edit_property_block().set_vector(s.prop_id, vec);
+                r->edit_property_block(from_animator).set_vector(s.prop_id, vec);
             }
             return true;
         }
@@ -925,6 +932,12 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
             }
         }
         register_bound_target(owner_anim_creation, target, AnimWriteDomain(dom));
+        if (s.kind == Kind::Material) {
+            auto* r = static_cast<render::Renderer*>(target);
+            r->anim_material_bound = true;
+            if (render::Material* m = r->active_material(0)) m->anim_bound = true;
+            if (render::Material* sm = r->shared_material(0)) sm->anim_bound = true;
+        }
         if (aliased) {
             rt.slots[size_t(index)].write_domain = kAnimWriteDomainNone;
             add_non_skippable_slot(rt, index, rt.slots[size_t(index)]);
@@ -934,7 +947,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
             }
             recompute_skippable_domain_mask(rt);
         } else {
-            rt.skippable_domain_mask |= uint8_t(1u << dom);
+            rt.skippable_domain_mask |= uint16_t(1u << dom);
         }
     } else if (s.kind != Kind::Root) {
         add_non_skippable_slot(rt, index, rt.slots[size_t(index)]);

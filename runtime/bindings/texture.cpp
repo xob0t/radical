@@ -664,6 +664,12 @@ RADICAL_ICALL("UnityEngine.ImageConversion::LoadImage_Injected(System.IntPtr,Uni
     return ok;
 }
 
+RADICAL_ICALL("UnityEngine.ImageConversion::LoadImage(UnityEngine.Texture2D,System.Byte[],System.Boolean)", bool,
+              image_conversion_load_image_direct, (Il2CppObject* tex, Il2CppArray* data, bool mark_non_readable)) {
+    auto span = pixel_span(data);
+    return image_conversion_load_image(managed::cached_ptr(tex), &span, mark_non_readable);
+}
+
 // --- RenderTexture ---------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RenderTexture::Internal_Create(UnityEngine.RenderTexture)", void, render_texture_create_object,
