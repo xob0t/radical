@@ -269,7 +269,10 @@ size_t temp_rt_idle_budget() {
 void ensure_temp_rt_reclaim_installed() {
     if (g_temp_rt_reclaim_installed) return;
     g_temp_rt_reclaim_installed = true;
-    gfx::set_temp_rt_reclaim_handler([](size_t bytes) { return reclaim_idle_temporaries(bytes); });
+    gfx::set_temp_rt_reclaim_handler([](size_t bytes) {
+        const uint64_t min_idle = gfx::reclaiming_proactively() ? kProactiveTempRtMinIdleFrames : 0;
+        return reclaim_idle_temporaries(bytes, min_idle);
+    });
 }
 
 void trim_temporary_pool() {
@@ -2517,10 +2520,15 @@ size_t idle_temporary_color_bytes() {
 
 void set_temp_rt_budget_for_test(size_t bytes) { g_temp_rt_budget_override = bytes; }
 
-size_t reclaim_idle_temporaries(size_t bytes_needed) {
+size_t reclaim_idle_temporaries(size_t bytes_needed, uint64_t min_idle_frames) {
     std::vector<RenderTexture*> idle;
-    for (RenderTexture* rt : g_temporaries)
-        if (rt && !rt->temporary_in_use && rt->created()) idle.push_back(rt);
+    for (RenderTexture* rt : g_temporaries) {
+        if (!rt || rt->temporary_in_use || !rt->created()) continue;
+        if (min_idle_frames > 0 && g_frame >= rt->temporary_last_used &&
+            uint64_t(g_frame - rt->temporary_last_used) < min_idle_frames)
+            continue;
+        idle.push_back(rt);
+    }
     if (idle.empty()) return 0;
     std::stable_sort(idle.begin(), idle.end(), [](const RenderTexture* a, const RenderTexture* b) {
         return a->temporary_last_used < b->temporary_last_used;

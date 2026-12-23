@@ -167,8 +167,11 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
                              uint32_t flags, int dimension, int volume_depth);
 void release_temporary(RenderTexture* rt);
 void forget_temporary(RenderTexture* rt);
+// Minimum idle render frames (~1 s at 60 fps) before proactive headroom reclaim evicts a pooled
+// temporary RT (preserving active per-frame pooled RTs; genuine OOM passes min_idle_frames = 0).
+inline constexpr uint64_t kProactiveTempRtMinIdleFrames = 60;
 // Releases idle temporary RTs to free GPU memory under allocation pressure (returns estimated bytes freed).
-size_t reclaim_idle_temporaries(size_t bytes_needed = 0);
+size_t reclaim_idle_temporaries(size_t bytes_needed = 0, uint64_t min_idle_frames = 0);
 // Pre-allocates the screen camera's post-process temporary RT into the idle pool at scene load.
 void prewarm_postfx_temporary_rt();
 // Current estimated color-target bytes held by idle created temporary RTs (for tests and stats).

@@ -653,7 +653,11 @@ void set_prewarm_reclaim_handler(ReclaimHandler handler);
 void set_temp_rt_reclaim_handler(ReclaimHandler handler);
 void set_cold_texture_reclaim_handler(ReclaimHandler handler);
 // For backends: what the handlers gave back (0 without any, or from inside one).
-size_t reclaim_memory(size_t bytes);
+// When `proactive` is true, handlers may preserve recently active per-frame pooled resources
+// (such as pooled temporary render targets) while still reclaiming unused prewarmed textures,
+// genuinely idle temporaries, and cold LRU textures.
+size_t reclaim_memory(size_t bytes, bool proactive = false);
+bool reclaiming_proactively();
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
 // never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"
 // on the Vita, whose display is always shown.

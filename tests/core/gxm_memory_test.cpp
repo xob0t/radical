@@ -28,7 +28,9 @@ public:
     size_t live_bytes = 0;
     int alloc_calls = 0;
     int own_alloc_calls = 0;
+    int shared_alloc_calls = 0;
     int free_calls = 0;
+    int shared_free_calls = 0;
     int bad_frees = 0;
     int32_t next_uid = 1;
     std::vector<size_t> attempted_sizes;
@@ -37,6 +39,7 @@ public:
         alloc_calls++;
         attempted_sizes.push_back(size);
         if (own) own_alloc_calls++;
+        else shared_alloc_calls++;
         if (live_bytes + size > max_bytes) return {};
         auto* mem = static_cast<uint8_t*>(std::malloc(size));
         if (!mem) return {};
@@ -44,8 +47,9 @@ public:
         return BlockHandle{next_uid++, mem};
     }
 
-    void free_block(BlockHandle handle, size_t size, bool /*own*/) override {
+    void free_block(BlockHandle handle, size_t size, bool own) override {
         free_calls++;
+        if (!own) shared_free_calls++;
         live_bytes -= size;
         std::free(handle.base);
     }
@@ -511,6 +515,1053 @@ void test_shared_block_stepdown_uses_kernel_tail() {
            "all memory freed cleanly");
 }
 
+void test_should_reclaim_before_grow_and_deficit() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kTarget = 16 * kM;
+    constexpr size_t kBlock = 16 * kM;
+
+    // Disabled when target == 0.
+    expect(!should_reclaim_before_grow(kBlock, 0, 0) && headroom_deficit(kBlock, 0, 0) == 0,
+           "target 0 disables proactive reclaim");
+
+    // Vita shared-block progression (90 -> 74 -> 58 -> 42 -> 26 MiB free).
+    expect(!should_reclaim_before_grow(kBlock, 74 * kM, kTarget) && headroom_deficit(kBlock, 74 * kM, kTarget) == 0,
+           "74 MiB free -> 16 MiB grow stays above 16 MiB headroom");
+    expect(!should_reclaim_before_grow(kBlock, 42 * kM, kTarget) && headroom_deficit(kBlock, 42 * kM, kTarget) == 0,
+           "42 MiB free -> 16 MiB grow leaves 26 MiB >= 16 MiB");
+    expect(!should_reclaim_before_grow(kBlock, 32 * kM, kTarget) && headroom_deficit(kBlock, 32 * kM, kTarget) == 0,
+           "32 MiB free -> 16 MiB grow leaves exact 16 MiB headroom");
+    expect(should_reclaim_before_grow(kBlock, 31 * kM, kTarget) && headroom_deficit(kBlock, 31 * kM, kTarget) == 1 * kM,
+           "31 MiB free -> 16 MiB grow breaches 16 MiB headroom by 1 MiB");
+    expect(should_reclaim_before_grow(kBlock, 26 * kM, kTarget) && headroom_deficit(kBlock, 26 * kM, kTarget) == 6 * kM,
+           "Vita 4->5 block (26 MiB free) triggers proactive reclaim with 6 MiB deficit");
+    expect(should_reclaim_before_grow(kBlock, 16 * kM, kTarget) && headroom_deficit(kBlock, 16 * kM, kTarget) == 16 * kM,
+           "16 MiB free at target triggers proactive reclaim");
+    expect(should_reclaim_before_grow(kBlock, 10 * kM, kTarget) && headroom_deficit(kBlock, 10 * kM, kTarget) == 22 * kM,
+           "10 MiB free below target triggers proactive reclaim");
+    expect(should_reclaim_before_grow(kBlock, 0, kTarget) && headroom_deficit(kBlock, 0, kTarget) == 32 * kM,
+           "0 MiB free triggers proactive reclaim without underflow");
+
+    // Dedicated allocations (>= 8 MiB).
+    expect(!should_reclaim_before_grow(10 * kM, 26 * kM, kTarget) && headroom_deficit(10 * kM, 26 * kM, kTarget) == 0,
+           "10 MiB dedicated at 26 MiB free leaves exact 16 MiB headroom");
+    expect(should_reclaim_before_grow(10 * kM, 25 * kM, kTarget) && headroom_deficit(10 * kM, 25 * kM, kTarget) == 1 * kM,
+           "10 MiB dedicated at 25 MiB free breaches headroom by 1 MiB");
+}
+
+void test_try_alloc_existing_vs_grow_and_alloc() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 64 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    size_t got = 0;
+    // Empty heap: try_alloc_existing never allocates a kernel block.
+    expect(heap.try_alloc_existing(1 * kM, 64, got) == nullptr && be.alloc_calls == 0,
+           "try_alloc_existing on empty heap allocates no kernel block");
+
+    // grow_and_alloc opens one shared block and fits the request.
+    uint8_t* p0 = heap.grow_and_alloc(4 * kM, 64, got);
+    expect(p0 != nullptr && got == 4 * kM && be.alloc_calls == 1, "grow_and_alloc opens shared block");
+
+    // Subsequent shared alloc fits via try_alloc_existing with zero kernel calls.
+    uint8_t* p1 = heap.try_alloc_existing(4 * kM, 64, got);
+    expect(p1 != nullptr && got == 4 * kM && be.alloc_calls == 1, "try_alloc_existing reuses existing shared block");
+
+    // Dedicated request (>= 8 MiB) never fits in existing shared blocks.
+    expect(heap.try_alloc_existing(8 * kM, 64, got) == nullptr && be.alloc_calls == 1,
+           "try_alloc_existing refuses dedicated size without growing");
+    uint8_t* ded = heap.grow_and_alloc(8 * kM, 64, got);
+    expect(ded != nullptr && got == 8 * kM && be.alloc_calls == 2 && be.own_alloc_calls == 1,
+           "grow_and_alloc opens dedicated block for >= 8 MiB");
+
+    heap.free(ded, 8 * kM);
+    heap.free(p1, 4 * kM);
+    heap.free(p0, 4 * kM);
+    expect(heap.release_empty_shared() == kBlock && be.live_bytes == 0 && be.bad_frees == 0,
+           "try_alloc_existing vs grow_and_alloc frees cleanly");
+}
+
+void test_proactive_reclaim_vita_geometry_and_headroom() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // Simulate PS Vita post-init CDRAM: 90 MiB total free in kernel.
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    HeadroomReclaimState st;
+
+    auto kfree = [&] { return be.max_bytes - be.live_bytes; };
+
+    struct FakeTex {
+        uint8_t* ptr = nullptr;
+        size_t size = 0;
+        bool reclaimable = false;
+    };
+    std::vector<FakeTex> live_textures;
+    int reclaim_calls = 0;
+    int kernel_queries = 0;
+    auto query_kfree = [&] {
+        kernel_queries++;
+        return kfree();
+    };
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+        reclaim_calls++;
+        size_t freed = 0;
+        for (auto it = live_textures.begin(); it != live_textures.end();) {
+            if (!it->reclaimable) {
+                ++it;
+                continue;
+            }
+            heap.free(it->ptr, it->size);
+            freed += it->size;
+            it = live_textures.erase(it);
+            if (need > 0 && freed >= need) break;
+        }
+        return freed;
+    };
+
+    // Allocate 64 MiB (4 x 16 MiB blocks: 32 x 2 MiB textures, half live and half unused prewarmed).
+    // Kernel free drops 90 -> 74 -> 58 -> 42 -> 26 MiB: all >= 16 MiB headroom, so zero reclaims.
+    for (int i = 0; i < 32; ++i) {
+        size_t got = 0;
+        uint8_t* p = alloc_with_reclaim(heap, 2 * kM, 256, got, true, 1, cfg, st, query_kfree, reclaim_fn, [] {});
+        expect(p != nullptr && got == 2 * kM, "initial 64 MiB fill alloc " + std::to_string(i));
+        live_textures.push_back({p, got, (i % 2) == 1});
+    }
+    expect(be.alloc_calls == 4 && kfree() == 26 * kM, "4 shared blocks allocated, 26 MiB kernel CDRAM free");
+    expect(reclaim_calls == 0 && st.proactive_triggers == 0, "growth above headroom never triggers reclaim");
+    expect(kernel_queries == 4, "normal allocs from existing blocks never query kernel memory");
+
+    // Next 2 MiB allocation would require opening a 5th 16 MiB block (dropping kernel_free 26 -> 10 < 16 MiB).
+    // Proactive reclaim must fire FIRST, reclaim a 4 MiB batch (2 x 2 MiB unused prewarmed textures),
+    // and satisfy the 2 MiB allocation inside the existing 4 blocks without growing kernel memory!
+    size_t got = 0;
+    uint8_t* p_next = alloc_with_reclaim(heap, 2 * kM, 256, got, true, 2, cfg, st, query_kfree, reclaim_fn, [] {});
+    expect(p_next != nullptr && got == 2 * kM, "2 MiB alloc succeeds after proactive reclaim");
+    expect(be.alloc_calls == 4 && kfree() == 26 * kM, "5th kernel block avoided; kernel CDRAM stays at 26 MiB");
+    expect(reclaim_calls == 1 && st.proactive_triggers == 1 && st.proactive_satisfied == 1,
+           "exactly one proactive reclaim pass satisfied the allocation");
+    expect(st.proactive_bytes_reclaimed == 4 * kM, "proactive reclaim requested 4 MiB minimum cushion");
+    live_textures.push_back({p_next, got, false});
+
+    // Another 2 MiB allocation now fits inside the remaining 2 MiB cushion with zero reclaim and zero kernel queries.
+    const int queries_before = kernel_queries;
+    uint8_t* p_cushion = alloc_with_reclaim(heap, 2 * kM, 256, got, true, 2, cfg, st, query_kfree, reclaim_fn, [] {});
+    expect(p_cushion != nullptr && be.alloc_calls == 4 && reclaim_calls == 1 && kernel_queries == queries_before,
+           "reclaimed 4 MiB cushion absorbs follow-up allocation without rescanning or growing");
+    live_textures.push_back({p_cushion, got, false});
+
+    for (const auto& t : live_textures) heap.free(t.ptr, t.size);
+    expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "vita geometry test frees cleanly");
+}
+
+void test_proactive_reclaim_fragmentation_and_retired_fences() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // 1. Fragmentation retry: first 4 MiB reclaim frees non-adjacent 2 MiB spans across 2 blocks
+    //    (cannot fit 4 MiB contiguous); second pass frees adjacent 2 MiB spans that coalesce into 4 MiB.
+    {
+        FakeBackend be;
+        be.max_bytes = 42 * kM;  // 2 x 16 MiB = 32 MiB reserved, 10 MiB kernel free (< 16 MiB headroom)
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.min_reclaim_bytes = 4 * kM;
+        cfg.max_attempts = 4;
+        HeadroomReclaimState st;
+
+        // Fill 2 blocks with 16 x 2 MiB allocations: [0..7] in block 0, [8..15] in block 1.
+        std::vector<uint8_t*> ptrs;
+        for (int i = 0; i < 16; ++i) {
+            size_t g = 0;
+            ptrs.push_back(heap.alloc(2 * kM, 64, g));
+        }
+        expect(be.alloc_calls == 2 && (be.max_bytes - be.live_bytes) == 10 * kM, "fragmentation setup");
+
+        // Pass 0 frees ptrs[0] (block 0) and ptrs[8] (block 1): 4 MiB freed, max contiguous 2 MiB.
+        // Pass 1 frees ptrs[1] (block 0, adjacent to ptrs[0] -> coalesces to 4 MiB!) and ptrs[9].
+        int pass = 0;
+        auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+            if (pass == 0) {
+                pass++;
+                heap.free(ptrs[0], 2 * kM);
+                ptrs[0] = nullptr;
+                heap.free(ptrs[8], 2 * kM);
+                ptrs[8] = nullptr;
+                return 4 * kM;
+            }
+            if (pass == 1) {
+                pass++;
+                heap.free(ptrs[1], 2 * kM);
+                ptrs[1] = nullptr;
+                heap.free(ptrs[9], 2 * kM);
+                ptrs[9] = nullptr;
+                return 4 * kM;
+            }
+            return 0;
+        };
+
+        size_t got = 0;
+        uint8_t* big = alloc_with_reclaim(
+            heap, 4 * kM, 64, got, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+        expect(big != nullptr && got == 4 * kM && be.alloc_calls == 2 && pass == 2 && st.proactive_satisfied == 1,
+               "fragmentation retry coalesces freed spans across 2 passes without growing kernel memory");
+        heap.free(big, got);
+        for (uint8_t* p : ptrs)
+            if (p) heap.free(p, 2 * kM);
+        expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0, "fragmentation test frees cleanly");
+    }
+
+    // 2. GPU fence safety: reclaimed textures still in flight stay in RetiredQueue and are NEVER freed
+    //    prematurely; alloc_with_reclaim safely grows instead of corrupting in-flight GPU memory.
+    {
+        FakeBackend be;
+        be.max_bytes = 42 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.min_reclaim_bytes = 4 * kM;
+        cfg.max_attempts = 4;
+        HeadroomReclaimState st;
+
+        std::vector<uint8_t*> ptrs;
+        for (int i = 0; i < 8; ++i) {
+            size_t g = 0;
+            ptrs.push_back(heap.alloc(4 * kM, 64, g));
+        }
+        expect(be.alloc_calls == 2 && (be.max_bytes - be.live_bytes) == 10 * kM, "retired fence setup");
+
+        RetiredQueue<std::pair<uint8_t*, size_t>> retired;
+        uint64_t gpu_done_scene = 5;
+        bool in_flight_retired = false;
+        auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+            if (in_flight_retired) return 0;
+            in_flight_retired = true;
+            // Texture still read by in-flight scene 6 (> gpu_done_scene == 5).
+            retired.push({ptrs[0], 4 * kM}, 6);
+            ptrs[0] = nullptr;
+            return 4 * kM;
+        };
+        auto collect_fn = [&] {
+            retired.collect([&](uint64_t s) { return s <= gpu_done_scene; },
+                            [&](std::pair<uint8_t*, size_t> a) { heap.free(a.first, a.second); });
+        };
+
+        size_t got = 0;
+        uint8_t* p = alloc_with_reclaim(
+            heap, 4 * kM, 64, got, true, 20, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            collect_fn);
+        expect(p != nullptr && got == 4 * kM && heap.stats().blocks == 3 && heap.stats().reserved == 40 * kM &&
+                   retired.size() == 1,
+               "in-flight retired allocation is NOT freed prematurely; heap grows cleanly via 8 MiB step-down");
+
+        // Once scene 6 completes, collect_retired frees it cleanly.
+        gpu_done_scene = 6;
+        collect_fn();
+        expect(retired.empty(), "retired allocation freed once GPU fence completes");
+
+        heap.free(p, got);
+        for (uint8_t* q : ptrs)
+            if (q) heap.free(q, 4 * kM);
+        expect(heap.release_empty_shared() == 40 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+               "retired fence test frees cleanly");
+    }
+}
+
+void test_proactive_reclaim_no_thrash_cooldown_and_oom_fallback() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    HeadroomReclaimState st;
+
+    std::vector<std::pair<uint8_t*, size_t>> live;
+    // Fill 4 x 16 MiB = 64 MiB with 100% live (non-reclaimable) allocations -> 26 MiB kernel free.
+    for (int i = 0; i < 16; ++i) {
+        size_t g = 0;
+        uint8_t* p = heap.alloc(4 * kM, 64, g);
+        live.push_back({p, g});
+    }
+    expect(be.alloc_calls == 4 && (be.max_bytes - be.live_bytes) == 26 * kM, "cooldown test setup");
+
+    int reclaim_calls = 0;
+    bool oom_can_reclaim = false;
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+        reclaim_calls++;
+        if (oom_can_reclaim && !live.empty()) {
+            auto [p, s] = live.back();
+            live.pop_back();
+            heap.free(p, s);
+            return s;
+        }
+        return 0;
+    };
+
+    // Frame 10: 4 MiB alloc triggers proactive reclaim once, gets 0, sets cooldown [10..70), grows 5th 16 MiB block.
+    size_t got = 0;
+    uint8_t* p0 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p0 != nullptr && be.alloc_calls == 5 && reclaim_calls == 1 && st.cooldown_until_frame == 70,
+           "empty proactive reclaim falls through to clean growth and sets cooldown");
+    live.push_back({p0, got});
+
+    // Fill the rest of the 5th block (12 MiB): zero reclaims (existing block).
+    for (int i = 0; i < 3; ++i) {
+        uint8_t* p = alloc_with_reclaim(
+            heap, 4 * kM, 64, got, true, 15, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+        expect(p != nullptr, "fill 5th block " + std::to_string(i));
+        live.push_back({p, got});
+    }
+    expect(reclaim_calls == 1 && be.alloc_calls == 5, "allocs inside new 5th block trigger zero reclaims");
+
+    // Frame 20 (still in cooldown < 70): next 4 MiB needs step-down 8 MiB block (kernel_free = 10 MiB < 16 MiB).
+    // Cooldown skips proactive reclaim (zero thrashing!) and step-down succeeds cleanly.
+    uint8_t* p1 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 20, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p1 != nullptr && reclaim_calls == 1 && st.proactive_skipped_cooldown == 1,
+           "cooldown suppresses repeated proactive reclaim scans while live working set grows");
+    live.push_back({p1, got});
+
+    // Fill remaining 4 MiB of the 8 MiB step-down block (now 88 MiB reserved, 2 MiB kernel free).
+    uint8_t* p2 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 25, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p2 != nullptr && reclaim_calls == 1, "remaining 4 MiB of step-down block fits");
+    live.push_back({p2, got});
+
+    // Frame 30 (still in proactive cooldown!), true OOM: 4 MiB won't fit in 2 MiB kernel tail.
+    // Proactive reclaim is skipped by cooldown, grow_and_alloc fails, and OOM reclaim MUST STILL RUN!
+    oom_can_reclaim = true;
+    uint8_t* p3 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 30, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p3 != nullptr && st.oom_reclaims == 1 && reclaim_calls == 2,
+           "OOM reclaim still fires on true OOM even while proactive cooldown is active");
+    live.push_back({p3, got});
+
+    // Once cooldown expires (frame 70), proactive reclaim is active again, and on-demand OOM reclaim
+    // STILL runs after grow_and_alloc fails (so a cold texture becoming fence-ready on OOM is recovered).
+    oom_can_reclaim = false;
+    uint8_t* p4 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 70, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p4 == nullptr && st.proactive_triggers == 2 && reclaim_calls == 4 && st.oom_reclaims == 1,
+           "expired cooldown re-enables proactive reclaim and still attempts OOM reclaim on failed grow");
+
+    for (auto [p, s] : live) heap.free(p, s);
+    expect(heap.release_empty_shared() == 88 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "cooldown and OOM fallback test frees cleanly");
+}
+
+void test_proactive_zero_does_not_skip_recoverable_oom() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 32 * kM;  // 2 x 16 MiB = full CDRAM, 0 MiB kernel free
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<std::pair<uint8_t*, size_t>> live;
+    for (int i = 0; i < 8; ++i) {
+        size_t g = 0;
+        live.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    expect(be.live_bytes == 32 * kM, "recoverable OOM setup fills CDRAM");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    HeadroomReclaimState st;
+
+    // Simulate a cold texture whose GPU fence is not yet done during proactive reclaim (call #1 returns 0),
+    // then finishes by the time grow_and_alloc fails with true OOM (call #2 frees 4 MiB).
+    int calls = 0;
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+        calls++;
+        if (calls == 1) return 0;  // proactive pass: fence still in flight
+        auto [p, s] = live.back();
+        live.pop_back();
+        heap.free(p, s);
+        return s;
+    };
+
+    size_t got = 0;
+    uint8_t* p = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p != nullptr && got == 4 * kM && calls == 2 && st.proactive_triggers == 1 && st.oom_reclaims == 1,
+           "zero proactive reclaim never skips on-demand OOM reclaim when cold texture becomes fence-ready");
+    live.push_back({p, got});
+
+    for (auto [q, s] : live) heap.free(q, s);
+    expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "recoverable OOM test frees cleanly");
+}
+
+void test_shared_alloc_stops_evicting_when_headroom_restored() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // 90 MiB capacity: 2 x 16 MiB full shared blocks (32 MiB) + 4 x 8 MiB reclaimable dedicated textures (32 MiB)
+    // = 64 MiB used, 26 MiB kernel free. Requesting a 4 MiB shared texture needs a 16 MiB shared block (26 - 16 = 10 < 16).
+    // Evicting ONE 8 MiB dedicated texture restores kernel_free to 34 MiB (34 - 16 = 18 >= 16), so eviction MUST stop!
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<std::pair<uint8_t*, size_t>> shared_live;
+    for (int i = 0; i < 8; ++i) {
+        size_t g = 0;
+        shared_live.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    std::vector<std::pair<uint8_t*, size_t>> ded_reclaimable;
+    for (int i = 0; i < 4; ++i) {
+        size_t g = 0;
+        ded_reclaimable.push_back({heap.alloc(8 * kM, 64, g), g});
+    }
+    expect(be.live_bytes == 64 * kM && (be.max_bytes - be.live_bytes) == 26 * kM,
+           "shared headroom-restored setup: 32 MiB shared + 4x8 MiB dedicated = 26 MiB kernel free");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    HeadroomReclaimState st;
+
+    int reclaim_calls = 0;
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+        reclaim_calls++;
+        if (ded_reclaimable.empty()) return 0;
+        auto [p, s] = ded_reclaimable.back();
+        ded_reclaimable.pop_back();
+        heap.free(p, s);
+        return s;
+    };
+
+    size_t got = 0;
+    uint8_t* p = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 5, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p != nullptr && got == 4 * kM, "4 MiB shared alloc succeeds after restoring kernel headroom");
+    expect(reclaim_calls == 1 && ded_reclaimable.size() == 3 && st.proactive_satisfied == 1 && !st.cooldown_active,
+           "stops after evicting ONE 8 MiB dedicated texture once post-grow headroom (18 MiB) >= 16 MiB");
+    expect((be.max_bytes - be.live_bytes) == 18 * kM, "post-grow kernel free is 18 MiB >= 16 MiB target");
+    shared_live.push_back({p, got});
+
+    for (auto [q, s] : ded_reclaimable) heap.free(q, s);
+    for (auto [q, s] : shared_live) heap.free(q, s);
+    expect(heap.release_empty_shared() == 48 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "shared headroom-restored test frees cleanly");
+}
+
+void test_fragmented_max_attempts_sets_cooldown() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // 90 MiB capacity: 4 x 16 MiB full shared blocks (32 x 2 MiB) -> 26 MiB kernel free.
+    // 4 fragmented reclaim passes each free two non-adjacent 2 MiB holes (4 MiB per pass, never contiguous 4 MiB).
+    // After hitting max_attempts == 4 without fitting or restoring headroom, cooldown MUST be set (even at frame 0!).
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<uint8_t*> slots;
+    for (int i = 0; i < 32; ++i) {
+        size_t g = 0;
+        slots.push_back(heap.alloc(2 * kM, 64, g));
+    }
+    expect(be.live_bytes == 64 * kM && (be.max_bytes - be.live_bytes) == 26 * kM, "4-pass fragmented cooldown setup");
+
+    // Non-adjacent indices (even indices in each block) so no two freed 2 MiB slots ever coalesce into 4 MiB.
+    const int victims[10] = {0, 2, 8, 10, 16, 18, 24, 26, 4, 12};
+    int next_victim = 0;
+    int reclaim_calls = 0;
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+        reclaim_calls++;
+        size_t freed = 0;
+        while (next_victim < 10 && freed < need) {
+            const int idx = victims[next_victim++];
+            heap.free(slots[idx], 2 * kM);
+            slots[idx] = nullptr;
+            freed += 2 * kM;
+        }
+        return freed;
+    };
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    HeadroomReclaimState st;
+
+    // Frame 0: 4 MiB contiguous alloc hits all 4 fragmented reclaim passes without fitting, sets cooldown, grows 5th block.
+    size_t got = 0;
+    uint8_t* p0 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got, true, 0, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p0 != nullptr && reclaim_calls == 4 && st.proactive_triggers == 1 && st.cooldown_active &&
+               st.cooldown_until_frame == 60,
+           "hitting max_attempts due to fragmentation sets cooldown even at frame 0");
+
+    // Fill the rest of the 5th block, then request another 4 MiB on frame 0 (requiring 8 MiB step-down):
+    // cooldown MUST suppress another 4-pass scan in the same frame!
+    std::vector<std::pair<uint8_t*, size_t>> extra = {{p0, got}};
+    for (int i = 0; i < 3; ++i) {
+        size_t g = 0;
+        extra.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    size_t got1 = 0;
+    uint8_t* p1 = alloc_with_reclaim(
+        heap, 4 * kM, 64, got1, true, 0, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(p1 != nullptr && reclaim_calls == 4 && st.proactive_skipped_cooldown == 1,
+           "same-frame growth after fragmented 4-pass miss skips proactive reclaim via cooldown");
+    extra.push_back({p1, got1});
+
+    for (auto [q, s] : extra) heap.free(q, s);
+    for (uint8_t* q : slots)
+        if (q) heap.free(q, 2 * kM);
+    expect(heap.release_empty_shared() == 88 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "fragmented 4-pass cooldown test frees cleanly");
+}
+
+void test_proactive_reclaim_dedicated_alloc() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+
+    // 1. Dedicated alloc with empty shared blocks already present: preserves recently-emptied/prewarmed
+    //    blocks during idle hysteresis, and once continuously idle >= empty_shared_idle_frames releases
+    //    ONLY 1 empty shared block to recover kernel headroom with zero texture evictions.
+    {
+        FakeBackend be;
+        be.max_bytes = 68 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+        expect(heap.prewarm(48 * kM) == 48 * kM, "prewarm 3 x 16 MiB shared blocks (20 MiB kernel free)");
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.empty_shared_idle_frames = 180;
+        HeadroomReclaimState st;
+
+        int reclaim_calls = 0;
+        size_t got = 0;
+        // Frame 1: blocks were never observed idle yet -> preserved (stamps idle timer), dedicated fits in 20 MiB.
+        uint8_t* ded0 = alloc_with_reclaim(
+            heap, 10 * kM, 256, got, true, 1, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
+            [&](size_t, bool) {
+                reclaim_calls++;
+                return size_t(0);
+            },
+            [] {});
+        expect(ded0 != nullptr && got == 10 * kM && heap.stats().blocks == 4 && be.shared_free_calls == 0,
+               "recently prewarmed empty shared blocks are preserved under idle hysteresis");
+        heap.free(ded0, got);
+        st.reset_cooldown();
+        reclaim_calls = 0;
+
+        // Frame 181 (180 continuous idle frames later): 10 MiB dedicated at 20 MiB kernel free -> deficit = 6 MiB ->
+        // releases ONLY 1 x 16 MiB idle shared block -> 36 MiB free -> 0 texture evictions!
+        uint8_t* ded = alloc_with_reclaim(
+            heap, 10 * kM, 256, got, true, 181, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
+            [&](size_t, bool) {
+                reclaim_calls++;
+                return size_t(0);
+            },
+            [] {});
+        expect(ded != nullptr && got == 10 * kM && reclaim_calls == 0,
+               "dedicated alloc recovers headroom from one idle empty shared block with zero texture evictions");
+        expect(heap.stats().blocks == 3 && (be.max_bytes - be.live_bytes) == 26 * kM,
+               "kept 2 warm shared blocks (32 MiB) + 10 MiB dedicated, 26 MiB kernel free >= 16 MiB");
+        heap.free(ded, got);
+        expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0, "dedicated empty-shared test clean");
+    }
+
+    // 2. Dedicated alloc when all shared blocks hold reclaimable textures: proactive reclaim empties a
+    //    shared block, releases it back to kernel CDRAM, and preserves headroom.
+    {
+        FakeBackend be;
+        be.max_bytes = 48 * kM;
+        GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+        std::vector<uint8_t*> b0, b1;
+        for (int i = 0; i < 4; ++i) {
+            size_t g = 0;
+            b0.push_back(heap.alloc(4 * kM, 64, g));
+        }
+        for (int i = 0; i < 4; ++i) {
+            size_t g = 0;
+            b1.push_back(heap.alloc(4 * kM, 64, g));
+        }
+        expect((be.max_bytes - be.live_bytes) == 16 * kM, "2 full blocks leave 16 MiB kernel free");
+
+        HeadroomReclaimConfig cfg;
+        cfg.target_kernel_free = 16 * kM;
+        cfg.min_reclaim_bytes = 4 * kM;
+        cfg.max_attempts = 4;
+        HeadroomReclaimState st;
+
+        auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+            size_t freed = 0;
+            while (!b1.empty() && freed < need) {
+                heap.free(b1.back(), 4 * kM);
+                b1.pop_back();
+                freed += 4 * kM;
+            }
+            return freed;
+        };
+
+        size_t got = 0;
+        // Frame 200 (>= 180 frames after frame-0 prewarm in b1): proactive reclaim empties b1 and trims it.
+        uint8_t* ded = alloc_with_reclaim(
+            heap, 10 * kM, 256, got, true, 200, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+        expect(ded != nullptr && got == 10 * kM && st.proactive_satisfied == 1,
+               "dedicated alloc reclaims and releases emptied shared block to preserve headroom");
+        expect(b1.empty() && (be.max_bytes - be.live_bytes) == 22 * kM,
+               "emptied shared block returned to kernel; 22 MiB kernel free >= 16 MiB after 10 MiB dedicated alloc");
+        heap.free(ded, got);
+        for (uint8_t* p : b0) heap.free(p, 4 * kM);
+        expect(heap.release_empty_shared() == 16 * kM && be.live_bytes == 0, "dedicated reclaim test clean");
+    }
+}
+
+void test_mixed_per_frame_rt_and_dedicated_no_thrash() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // Fragmented 32 x 2 MiB heap (4 blocks, every 8th freed -> four 2 MiB holes = 8 MiB aggregate free)
+    // + 4 MiB per-frame RT (opens 5th 16 MiB shared block, leaving 10 MiB kernel free)
+    // + 8 MiB per-frame dedicated allocation (fits in 10 MiB kernel free, breaches 16 MiB headroom).
+    // Over 300 frames, proactive trim MUST NOT release the recently active 5th shared block (0 thrashing!).
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<uint8_t*> slots;
+    for (int i = 0; i < 32; ++i) {
+        size_t g = 0;
+        slots.push_back(heap.alloc(2 * kM, 64, g));
+    }
+    for (int i = 0; i < 32; i += 8) {
+        heap.free(slots[i], 2 * kM);
+        slots[i] = nullptr;
+    }
+    expect(heap.stats().blocks == 4 && (be.max_bytes - be.live_bytes) == 26 * kM, "mixed thrash setup");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    cfg.empty_cooldown_frames = 60;
+    cfg.empty_shared_idle_frames = 180;
+    HeadroomReclaimState st;
+
+    // Include two unrelated non-adjacent 2 MiB reclaimable slots in block 0 (slots[2] and slots[4],
+    // separated from freed slots[0] and each other by live odd slots so no 4 MiB hole ever forms):
+    // frame 1 RT growth evicts slots[2] (opens block 4), and frame 61 dedicated alloc (after cooldown
+    // expires) evicts slots[4], verifying trim_newly_emptied_shared never releases recently active block 4!
+    const int unrelated[2] = {2, 4};
+    int next_unrelated = 0;
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
+        if (next_unrelated < 2) {
+            const int idx = unrelated[next_unrelated++];
+            heap.free(slots[idx], 2 * kM);
+            slots[idx] = nullptr;
+            return 2 * kM;
+        }
+        return 0;
+    };
+
+    const int shared_allocs_before = be.shared_alloc_calls;
+    const int shared_frees_before = be.shared_free_calls;
+    for (uint64_t frame = 1; frame <= 300; ++frame) {
+        size_t rt_got = 0;
+        uint8_t* rt = alloc_with_reclaim(
+            heap, 4 * kM, 64, rt_got, true, frame, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(rt != nullptr && rt_got == 4 * kM, "mixed per-frame 4 MiB RT alloc frame " + std::to_string(frame));
+        heap.free(rt, rt_got);
+
+        size_t ded_got = 0;
+        uint8_t* ded = alloc_with_reclaim(
+            heap, 8 * kM, 256, ded_got, true, frame, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn,
+            [] {});
+        expect(ded != nullptr && ded_got == 8 * kM, "mixed per-frame 8 MiB dedicated alloc frame " + std::to_string(frame));
+        heap.free(ded, ded_got);
+
+        const size_t kfree = be.max_bytes - be.live_bytes;
+        if (kfree < cfg.target_kernel_free) {
+            expect(heap.trim_empty_shared(cfg.target_kernel_free - kfree, frame, cfg.empty_shared_idle_frames, false) == 0,
+                   "mixed end-of-frame trim keeps active 5th shared block");
+        }
+    }
+    expect(be.shared_alloc_calls == shared_allocs_before + 1 && be.shared_free_calls == shared_frees_before,
+           "mixed fragmented 4 MiB RT + 8 MiB dedicated opens 5th shared block ONCE and never thrashes over 300 frames");
+
+    for (uint8_t* q : slots)
+        if (q) heap.free(q, 2 * kM);
+    expect(heap.release_empty_shared() == 80 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "mixed per-frame RT + dedicated test frees cleanly");
+}
+
+void test_pooled_rt_and_dedicated_no_thrash_across_capacities() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    const size_t capacities_mib[4] = {90, 96, 100, 103};
+
+    // Test both layers across 90, 96, 100, and 103 MiB capacities over 300 frames:
+    //   mode 0 (Layer 1): pooled-RT reclaim honors `proactive` (preserves pooled RTs idle < 60 frames).
+    //   mode 1 (Layer 2): adversarial reclaim handler IGNORES `proactive` and ALWAYS evicts the pooled
+    //                     4 MiB RT every time proactive reclaim runs; GxmHeap's `last_alloc_stamp` age
+    //                     guard in `trim_newly_emptied_shared()` must STILL prevent shared block thrashing!
+    for (int mode = 0; mode < 2; ++mode) {
+        for (size_t cap_mib : capacities_mib) {
+            FakeBackend be;
+            be.max_bytes = cap_mib * kM;
+            GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+            std::vector<uint8_t*> slots;
+            for (int i = 0; i < 32; ++i) {
+                size_t g = 0;
+                slots.push_back(heap.alloc(2 * kM, 64, g));
+            }
+            for (int i = 0; i < 32; i += 8) {
+                heap.free(slots[i], 2 * kM);
+                slots[i] = nullptr;
+            }
+            expect(heap.stats().blocks == 4 && be.live_bytes == 64 * kM,
+                   "pooled RT thrash setup cap=" + std::to_string(cap_mib) + " mode=" + std::to_string(mode));
+
+            HeadroomReclaimConfig cfg;
+            cfg.target_kernel_free = 16 * kM;
+            cfg.min_reclaim_bytes = 4 * kM;
+            cfg.max_attempts = 4;
+            cfg.empty_cooldown_frames = 60;
+            cfg.empty_shared_idle_frames = 180;
+            HeadroomReclaimState st;
+
+            uint8_t* pooled_rt = nullptr;
+            size_t pooled_rt_size = 0;
+            uint64_t pooled_rt_last_used = 0;
+            int pooled_rt_evictions = 0;
+            uint64_t cur_frame = 0;
+
+            auto reclaim_fn = [&](size_t /*need*/, bool proactive) -> size_t {
+                if (!pooled_rt) return 0;
+                if (mode == 0 && proactive && cur_frame >= pooled_rt_last_used &&
+                    (cur_frame - pooled_rt_last_used) < 60) {
+                    return 0;
+                }
+                const size_t sz = pooled_rt_size;
+                heap.free(pooled_rt, sz);
+                pooled_rt = nullptr;
+                pooled_rt_size = 0;
+                pooled_rt_evictions++;
+                return sz;
+            };
+
+            const int shared_allocs_before = be.shared_alloc_calls;
+            const int shared_frees_before = be.shared_free_calls;
+            for (uint64_t frame = 1; frame <= 300; ++frame) {
+                cur_frame = frame;
+                if (!pooled_rt) {
+                    pooled_rt = alloc_with_reclaim(
+                        heap, 4 * kM, 64, pooled_rt_size, true, frame, cfg, st,
+                        [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+                    expect(pooled_rt != nullptr && pooled_rt_size == 4 * kM,
+                           "pooled 4 MiB RT alloc cap=" + std::to_string(cap_mib));
+                }
+                // Release RT back to temporary pool (stays allocated, marked used on this frame).
+                pooled_rt_last_used = frame;
+
+                // Per-frame 8 MiB dedicated allocation (breaches 16 MiB headroom at 90/96/100/103 MiB!).
+                size_t ded_got = 0;
+                uint8_t* ded = alloc_with_reclaim(
+                    heap, 8 * kM, 256, ded_got, true, frame, cfg, st,
+                    [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+                expect(ded != nullptr && ded_got == 8 * kM,
+                       "per-frame 8 MiB dedicated alloc cap=" + std::to_string(cap_mib));
+                heap.free(ded, ded_got);
+
+                const size_t kfree = be.max_bytes - be.live_bytes;
+                if (kfree < cfg.target_kernel_free) {
+                    expect(heap.trim_empty_shared(cfg.target_kernel_free - kfree, frame, cfg.empty_shared_idle_frames,
+                                                  false) == 0,
+                           "end-of-frame trim keeps active 5th shared block cap=" + std::to_string(cap_mib));
+                }
+            }
+            expect(be.shared_alloc_calls == shared_allocs_before + 1 && be.shared_free_calls == shared_frees_before,
+                   "pooled 4 MiB RT + 8 MiB dedicated zero shared thrash over 300 frames cap=" +
+                       std::to_string(cap_mib) + " mode=" + std::to_string(mode));
+            if (mode == 0) {
+                expect(pooled_rt_evictions == 0,
+                       "Layer 1 preserves active per-frame pooled RT with 0 evictions cap=" + std::to_string(cap_mib));
+            }
+
+            if (pooled_rt) heap.free(pooled_rt, pooled_rt_size);
+            for (uint8_t* q : slots)
+                if (q) heap.free(q, 2 * kM);
+            expect(heap.release_empty_shared() == 80 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+                   "pooled RT thrash test frees cleanly cap=" + std::to_string(cap_mib));
+        }
+    }
+}
+
+void test_dedicated_alloc_sizes_reclaim_to_deficit_not_size() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    // 90 MiB capacity: 2 x 16 MiB full shared blocks (32 MiB) + 4 x 8 MiB reclaimable dedicated textures (32 MiB)
+    // = 64 MiB used, 26 MiB kernel free. A 16 MiB dedicated request has only a 6 MiB headroom deficit
+    // (26 - 16 = 10; 16 - 10 = 6 MiB). Proactive reclaim must request 6 MiB (not 16 MiB) and evict ONLY ONE
+    // 8 MiB dedicated texture (restoring 34 - 16 = 18 MiB >= 16 MiB headroom), keeping the other 3 textures!
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    std::vector<std::pair<uint8_t*, size_t>> shared_live;
+    for (int i = 0; i < 8; ++i) {
+        size_t g = 0;
+        shared_live.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    std::vector<std::pair<uint8_t*, size_t>> ded_reclaimable;
+    for (int i = 0; i < 4; ++i) {
+        size_t g = 0;
+        ded_reclaimable.push_back({heap.alloc(8 * kM, 64, g), g});
+    }
+    expect(be.live_bytes == 64 * kM && (be.max_bytes - be.live_bytes) == 26 * kM,
+           "dedicated deficit-sizing setup: 32 MiB shared + 4x8 MiB dedicated = 26 MiB kernel free");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    cfg.min_reclaim_bytes = 4 * kM;
+    cfg.max_attempts = 4;
+    HeadroomReclaimState st;
+
+    int reclaim_calls = 0;
+    size_t last_req = 0;
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+        reclaim_calls++;
+        last_req = need;
+        size_t freed = 0;
+        while (!ded_reclaimable.empty() && freed < need) {
+            auto [p, s] = ded_reclaimable.back();
+            ded_reclaimable.pop_back();
+            heap.free(p, s);
+            freed += s;
+        }
+        return freed;
+    };
+
+    size_t got = 0;
+    uint8_t* ded16 = alloc_with_reclaim(
+        heap, 16 * kM, 256, got, true, 10, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(ded16 != nullptr && got == 16 * kM, "16 MiB dedicated alloc succeeds");
+    expect(reclaim_calls == 1 && last_req == 6 * kM && ded_reclaimable.size() == 3 && st.proactive_satisfied == 1,
+           "16 MiB dedicated with 6 MiB deficit requests 6 MiB and evicts ONLY 1 of 4 dedicated textures");
+    expect((be.max_bytes - be.live_bytes) == 18 * kM && !st.cooldown_active,
+           "post-grow kernel free is 18 MiB >= 16 MiB target with no cooldown armed");
+
+    heap.free(ded16, got);
+    for (auto [q, s] : ded_reclaimable) heap.free(q, s);
+    for (auto [q, s] : shared_live) heap.free(q, s);
+    expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "dedicated deficit-sizing test frees cleanly");
+}
+
+void test_proactive_reclaim_allow_flag_and_limit() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 42 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    size_t g0 = 0, g1 = 0;
+    uint8_t* a0 = heap.alloc(4 * kM, 64, g0);
+    // Fill rest of block 0 and block 1 so kernel_free = 10 MiB (< 16 MiB target).
+    std::vector<std::pair<uint8_t*, size_t>> filler;
+    for (int i = 0; i < 7; ++i) {
+        size_t g = 0;
+        filler.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    expect((be.max_bytes - be.live_bytes) == 10 * kM, "allow_reclaim setup");
+
+    HeadroomReclaimConfig cfg;
+    cfg.target_kernel_free = 16 * kM;
+    HeadroomReclaimState st;
+    int reclaim_calls = 0;
+    size_t last_req = 0;
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
+        reclaim_calls++;
+        last_req = need;
+        if (!filler.empty()) {
+            auto [p, s] = filler.back();
+            filler.pop_back();
+            heap.free(p, s);
+            return s;
+        }
+        return 0;
+    };
+
+    // allow_reclaim == false never invokes reclaim even below headroom.
+    uint8_t* a1 = alloc_with_reclaim(
+        heap, 2 * kM, 64, g1, false, 1, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(a1 != nullptr && reclaim_calls == 0 && st.proactive_triggers == 0,
+           "allow_reclaim=false skips proactive reclaim");
+
+    // Explicit heap limit (limit_cdram_for_tests): bypasses proactive reclaim and uses exact `size` in OOM reclaim.
+    heap.set_limit(heap.stats().used + 1024);
+    size_t g2 = 0;
+    uint8_t* a2 = alloc_with_reclaim(
+        heap, 64 * 1024, 64, g2, true, 2, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+    expect(a2 != nullptr && st.proactive_triggers == 0 && st.oom_reclaims == 1 && last_req == 64 * 1024,
+           "explicit heap limit bypasses proactive reclaim and passes exact size to OOM reclaim");
+    heap.set_limit(0);
+
+    heap.free(a2, g2);
+    heap.free(a1, g1);
+    heap.free(a0, g0);
+    for (auto [p, s] : filler) heap.free(p, s);
+    expect(heap.release_empty_shared() == 40 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "allow_reclaim and limit test frees cleanly");
+}
+
+void test_trim_empty_shared_recovery_and_anti_thrash() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 90 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    // 1. Scene unload recovery: 5 x 16 MiB + 1 x 8 MiB stepped-down block = 88 MiB reserved (2 MiB kernel free).
+    //    Blocks 0..1 stay live (24 MiB used); blocks 2, 3, 4 (16 MiB each) and 5 (8 MiB stepped-down) become empty.
+    std::vector<std::pair<uint8_t*, size_t>> keep, unload;
+    for (int i = 0; i < 6; ++i) {
+        size_t g = 0;
+        keep.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    for (int i = 0; i < 16; ++i) {
+        size_t g = 0;
+        unload.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    expect(heap.stats().blocks == 6 && heap.stats().reserved == 88 * kM && (be.max_bytes - be.live_bytes) == 2 * kM,
+           "trim setup reaches 5x16 + 8 MiB step-down (2 MiB kernel free)");
+
+    for (auto [p, s] : unload) heap.free(p, s);
+    unload.clear();
+
+    // Need 14 MiB to restore 16 MiB headroom: idle hysteresis prevents immediate release on frame 10,
+    // then after 180 continuous idle frames (frame 190) releases 8 MiB stepped-down FIRST then 1 x 16 MiB = 24 MiB.
+    expect(heap.trim_empty_shared(14 * kM, 10, 180, false) == 0 && heap.stats().blocks == 6,
+           "end-of-frame trim enforces idle hysteresis before releasing emptied blocks");
+    expect(heap.trim_empty_shared(14 * kM, 189, 180, false) == 0 && heap.stats().blocks == 6,
+           "end-of-frame trim keeps emptied blocks at 179 idle frames");
+    const size_t rel = heap.trim_empty_shared(14 * kM, 190, 180, false);
+    expect(rel == 24 * kM && (be.max_bytes - be.live_bytes) == 26 * kM && heap.stats().blocks == 4,
+           "trim releases stepped-down 8 MiB block first then 16 MiB block after 180 idle frames, restoring 26 MiB free");
+    for (const auto& bi : heap.block_infos())
+        expect(bi.size == kBlock, "stepped-down tail block was released first");
+
+    // 2. Fragmented per-frame RT anti-thrash (reproduces 32 x 2 MiB with four 2 MiB holes = 8 MiB aggregate free
+    //    + a 4 MiB RT allocated/freed every frame in block 4): MUST perform zero kernel releases/reallocs!
+    {
+        FakeBackend fb;
+        fb.max_bytes = 90 * kM;
+        GxmHeap fh(fb, kBlock, kGranule, "CDRAM");
+        std::vector<uint8_t*> slots;
+        for (int i = 0; i < 32; ++i) {
+            size_t g = 0;
+            slots.push_back(fh.alloc(2 * kM, 64, g));
+        }
+        // Free every 8th 2 MiB allocation -> 4 separate 2 MiB holes (8 MiB aggregate free, max contiguous 2 MiB).
+        for (int i = 0; i < 32; i += 8) {
+            fh.free(slots[i], 2 * kM);
+            slots[i] = nullptr;
+        }
+        expect(fh.stats().blocks == 4 && (fh.stats().reserved - fh.stats().used) == 8 * kM,
+               "fragmented anti-thrash setup: 4 blocks with 8 MiB aggregate free in 2 MiB holes");
+        const int allocs_before = fb.alloc_calls;
+        const int frees_before = fb.free_calls;
+        for (uint64_t frame = 1; frame <= 300; ++frame) {
+            size_t rt_got = 0;
+            uint8_t* rt = fh.alloc(4 * kM, 64, rt_got);
+            expect(rt != nullptr && rt_got == 4 * kM, "fragmented per-frame 4 MiB RT alloc frame " + std::to_string(frame));
+            fh.free(rt, rt_got);
+            const size_t trimmed = fh.trim_empty_shared(6 * kM, frame, 180, false);
+            expect(trimmed == 0, "fragmented per-frame RT never trims active 5th block");
+        }
+        expect(fb.alloc_calls == allocs_before + 1 && fb.free_calls == frees_before,
+               "fragmented 32x2 MiB + 4 MiB per-frame RT opens 5th block ONCE and never thrashes across 300 frames");
+        // After 180 frames without the RT, the 5th block cleanly releases.
+        expect(fh.trim_empty_shared(6 * kM, 301, 180, false) == 0, "first idle frame after RT stops starts timer");
+        expect(fh.trim_empty_shared(6 * kM, 481, 180, false) == 16 * kM && fh.stats().blocks == 4,
+               "5th block releases once continuously idle for 180 frames");
+        for (uint8_t* q : slots)
+            if (q) fh.free(q, 2 * kM);
+        expect(fh.release_empty_shared() == 64 * kM && fb.live_bytes == 0 && fb.bad_frees == 0,
+               "fragmented per-frame RT test frees cleanly");
+    }
+
+    // 3. Anti-thrash timer reset: fill remaining 4 blocks to 64 MiB, open 5th block with a transient 2 MiB RT.
+    std::vector<std::pair<uint8_t*, size_t>> full4;
+    for (int i = 0; i < 10; ++i) {
+        size_t g = 0;
+        full4.push_back({heap.alloc(4 * kM, 64, g), g});
+    }
+    size_t rt_g = 0;
+    uint8_t* rt = heap.alloc(2 * kM, 64, rt_g);
+    expect(heap.stats().blocks == 5 && (be.max_bytes - be.live_bytes) == 10 * kM, "5th block holds transient RT");
+    heap.free(rt, rt_g);
+
+    // Frame 100: first observed empty -> kept (0 idle frames).
+    expect(heap.trim_empty_shared(6 * kM, 100, 180, false) == 0 && heap.stats().blocks == 5,
+           "anti-thrash keeps empty block on frame 0 of idleness");
+    // Frame 279 (179 frames later): still kept.
+    expect(heap.trim_empty_shared(6 * kM, 279, 180, false) == 0 && heap.stats().blocks == 5,
+           "anti-thrash keeps empty block at 179 idle frames");
+    // Reallocating into block 4 resets the idle timer.
+    rt = heap.alloc(2 * kM, 64, rt_g);
+    expect(rt != nullptr && heap.stats().blocks == 5, "transient RT reuses kept block without kernel alloc");
+    heap.free(rt, rt_g);
+    expect(heap.trim_empty_shared(6 * kM, 280, 180, false) == 0 && heap.stats().blocks == 5,
+           "reusing block resets idle timer");
+    // Staying continuously empty for 180 frames (280 -> 460) finally releases it to recover kernel CDRAM!
+    expect(heap.trim_empty_shared(6 * kM, 460, 180, false) == 16 * kM && heap.stats().blocks == 4 &&
+               (be.max_bytes - be.live_bytes) == 26 * kM,
+           "continuously empty block releases after 180 idle frames to recover kernel CDRAM");
+
+    // 4. upload_reserve block is protected from trim unless include_upload_reserve == true.
+    //    Free 4 MiB in block 3 so reserve_upload_block can open block 4 as upload_reserve (kernel_free = 26 MiB).
+    heap.free(full4.back().first, full4.back().second);
+    full4.pop_back();
+    expect(heap.reserve_upload_block(6 * kM, 2 * kM, be.max_bytes - be.live_bytes), "open upload_reserve block");
+    expect(heap.stats().blocks == 5 && (be.max_bytes - be.live_bytes) == 10 * kM, "upload_reserve active");
+    expect(heap.trim_empty_shared(6 * kM, 500, 0, false) == 0 && heap.stats().blocks == 5,
+           "trim with include_upload_reserve=false protects upload_reserve block");
+    expect(heap.trim_empty_shared(6 * kM, 500, 0, true) == 16 * kM && heap.stats().blocks == 4,
+           "trim with include_upload_reserve=true releases upload_reserve block for dedicated demand");
+
+    for (auto [p, s] : full4) heap.free(p, s);
+    for (auto [p, s] : keep) heap.free(p, s);
+    expect(heap.release_empty_shared() == 64 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "trim anti-thrash test frees cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -526,6 +1577,20 @@ int main() {
     test_can_prewarm_cdram();
     test_may_rename_upload();
     test_shared_block_stepdown_uses_kernel_tail();
+    test_should_reclaim_before_grow_and_deficit();
+    test_try_alloc_existing_vs_grow_and_alloc();
+    test_proactive_reclaim_vita_geometry_and_headroom();
+    test_proactive_reclaim_fragmentation_and_retired_fences();
+    test_proactive_reclaim_no_thrash_cooldown_and_oom_fallback();
+    test_proactive_zero_does_not_skip_recoverable_oom();
+    test_shared_alloc_stops_evicting_when_headroom_restored();
+    test_fragmented_max_attempts_sets_cooldown();
+    test_proactive_reclaim_dedicated_alloc();
+    test_mixed_per_frame_rt_and_dedicated_no_thrash();
+    test_pooled_rt_and_dedicated_no_thrash_across_capacities();
+    test_dedicated_alloc_sizes_reclaim_to_deficit_not_size();
+    test_proactive_reclaim_allow_flag_and_limit();
+    test_trim_empty_shared_recovery_and_anti_thrash();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
