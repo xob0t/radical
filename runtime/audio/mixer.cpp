@@ -3008,13 +3008,13 @@ void Mixer::mix_block(float* out) {
     // slots in the sorted order, including when one-shots have different gains.
     for (size_t i = order_count_; i > 0; --i) {
         auto* v = order_[i - 1];
-        if (!v->primed && !v->stream->opened()) continue;
+        if (v->resync_pending) continue;
         if (v->filters.params.distortion > 0)
             v->next_distorted = std::exchange(v->src->first_distorted, i);
     }
     for (size_t i = 0; i < order_count_; i++) {
         Voice* v = order_[i];
-        if (v->done || (!v->primed && !v->stream->opened()) ||
+        if (v->done || v->resync_pending ||
             (v->filters.params.distortion > 0 && !v->src->first_distorted))
             continue;
         const bool audible = int(i) < config_.real_voices;
