@@ -347,11 +347,13 @@ int main() {
         expect(gfx::reclaim_memory(16384, /*proactive=*/true) >= 16384 && !rt3->created(),
                "temp pool: proactive reclaim evicts pooled RT once idle >= kProactiveTempRtMinIdleFrames");
 
-        // Re-create and immediately test OOM reclaim (proactive = false): must reclaim even on same frame.
+        // Re-create and verify HardProactive still preserves same-frame pooled RT while Oom evicts immediately.
         render::RenderTexture* rt4 =
             render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
-        expect(rt4 && rt4->create(), "temp pool: RT re-created for OOM reclaim check");
+        expect(rt4 && rt4->create(), "temp pool: RT re-created for HardProactive/OOM reclaim check");
         render::release_temporary(rt4);
+        expect(gfx::reclaim_memory(16384, gfx::ReclaimMode::HardProactive) == 0 && rt4->created(),
+               "temp pool: HardProactive reclaim preserves same-frame active pooled RT");
         expect(gfx::reclaim_memory(16384, /*proactive=*/false) >= 16384 && !rt4->created(),
                "temp pool: OOM reclaim immediately evicts same-frame idle pooled RT");
         // Depth-only temporaries (no color attachment, e.g. shadow/depth targets) must not be retained

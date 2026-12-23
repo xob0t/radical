@@ -645,18 +645,35 @@ using ReclaimHandler = std::function<size_t(size_t bytes)>;
 void set_reclaim_handler(ReclaimHandler handler);
 // Secondary reclaim handlers invoked in priority order under device-memory pressure before
 // spilling to slower memory (sceGxm: LPDDR):
-//   1. prewarm reclaim: drops never-drawn prewarmed textures (zero GPU wait, reloadable from disk);
+//   1. prewarm reclaim: drops never-drawn prewarmed textures (zero GPU wait, zero re-upload risk);
 //   2. temp RT reclaim: drops idle pooled temporary render targets;
 //   3. main reclaim (`set_reclaim_handler`): evicts texture-pack pages;
 //   4. cold texture reclaim: LRU-evicts idle, GPU-finished, reloadable non-readable Texture2Ds.
 void set_prewarm_reclaim_handler(ReclaimHandler handler);
 void set_temp_rt_reclaim_handler(ReclaimHandler handler);
 void set_cold_texture_reclaim_handler(ReclaimHandler handler);
+// Aggressiveness level for `reclaim_memory`:
+//   - SoftProactive: zero-reupload-risk headroom reclaim (only never-drawn prewarmed textures and
+//     genuinely idle pooled temporary RTs). Never evicts already-drawn textures (texture-pack
+//     pages or cold-LRU Texture2Ds) and never stalls on the GPU.
+//   - HardProactive: emergency headroom reclaim when kernel free memory would drop below a tight
+//     emergency floor. Runs all handlers (including texture-pack pages and cold-LRU textures)
+//     while still preserving recently active per-frame pooled temporary RTs.
+//   - Oom: last-resort reclaim after an allocation failed. Runs all handlers, including
+//     same-frame idle pooled temporary RTs.
+enum class ReclaimMode : uint8_t {
+    SoftProactive,
+    HardProactive,
+    Oom,
+};
 // For backends: what the handlers gave back (0 without any, or from inside one).
-// When `proactive` is true, handlers may preserve recently active per-frame pooled resources
-// (such as pooled temporary render targets) while still reclaiming unused prewarmed textures,
-// genuinely idle temporaries, and cold LRU textures.
-size_t reclaim_memory(size_t bytes, bool proactive = false);
+size_t reclaim_memory(size_t bytes, ReclaimMode mode = ReclaimMode::Oom);
+inline size_t reclaim_memory(size_t bytes, bool proactive) {
+    return reclaim_memory(bytes, proactive ? ReclaimMode::SoftProactive : ReclaimMode::Oom);
+}
+ReclaimMode current_reclaim_mode();
+// True while SoftProactive or HardProactive reclaim is active (used by pooled-RT reclaim to
+// preserve recently active per-frame targets while allowing OOM reclaim to drop them immediately).
 bool reclaiming_proactively();
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
 // never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"

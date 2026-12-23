@@ -875,10 +875,14 @@ public:
     // prewarm from filling CDRAM or forcing mid-fight LPDDR spills.
     static constexpr size_t kPrewarmMinUsableCdramActive = size_t(24) << 20;
     static constexpr size_t kPrewarmMinUsableCdramInactive = size_t(32) << 20;
-    // Proactive CDRAM headroom reclamation: keep at least one shared block (16 MiB) of kernel
-    // CDRAM free by reclaiming unused prewarmed textures, idle temporary RTs, texture-pack pages,
-    // and cold LRU textures before growing into kernel CDRAM below this threshold.
-    static constexpr size_t kDefaultCdramHeadroom = kCdramBlock;  // 16 MiB
+    // Two-tier proactive CDRAM headroom reclamation:
+    //   - Tier 1 (16 MiB soft floor): reclaims zero-reupload-risk resources (never-drawn prewarmed
+    //     textures + idle pooled temporary RTs) before growing below 16 MiB kernel CDRAM free.
+    //   - Tier 2 (6 MiB emergency floor): invokes full reclaim (including texture-pack pages and
+    //     cold-LRU textures) only if growing would drop kernel CDRAM below 6 MiB, avoiding 0 MiB
+    //     free / LPDDR spill without thrashing legitimate 64-80 MiB working sets.
+    static constexpr size_t kDefaultCdramHeadroom = kCdramBlock;          // 16 MiB
+    static constexpr size_t kDefaultCdramEmergencyHeadroom = size_t(6) << 20;  // 6 MiB
     static constexpr size_t kProactiveReclaimMinBytes = size_t(4) << 20;
     static constexpr size_t kProactiveReclaimMaxAttempts = 4;
     static constexpr uint64_t kProactiveReclaimCooldownFrames = 60;
@@ -1457,6 +1461,7 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
     heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, kCdramBlock, 256 * 1024, "CDRAM");
     heaps_[1] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) << 20, 4096, "LPDDR");
     cdram_reclaim_cfg_.target_kernel_free = kDefaultCdramHeadroom;
+    cdram_reclaim_cfg_.emergency_kernel_free = kDefaultCdramEmergencyHeadroom;
     cdram_reclaim_cfg_.min_reclaim_bytes = kProactiveReclaimMinBytes;
     cdram_reclaim_cfg_.max_attempts = kProactiveReclaimMaxAttempts;
     cdram_reclaim_cfg_.empty_cooldown_frames = kProactiveReclaimCooldownFrames;
@@ -1466,7 +1471,17 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
         const long v = std::strtol(e, &end, 10);
         if (end != e && *end == '\0' && v >= 0 && v <= 96) {
             cdram_reclaim_cfg_.target_kernel_free = size_t(v) << 20;
+            if (cdram_reclaim_cfg_.emergency_kernel_free > cdram_reclaim_cfg_.target_kernel_free)
+                cdram_reclaim_cfg_.emergency_kernel_free = cdram_reclaim_cfg_.target_kernel_free;
             RLOG("gxm", "CDRAM headroom reclaim target overridden to %ld MiB (RADICAL_CDRAM_HEADROOM_MIB)", v);
+        }
+    }
+    if (const char* e = std::getenv("RADICAL_CDRAM_EMERGENCY_MIB"); e && *e) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0' && v >= 0 && v <= 96) {
+            cdram_reclaim_cfg_.emergency_kernel_free = size_t(v) << 20;
+            RLOG("gxm", "CDRAM emergency reclaim floor overridden to %ld MiB (RADICAL_CDRAM_EMERGENCY_MIB)", v);
         }
     }
 
@@ -1692,9 +1707,10 @@ void GxmDevice::shutdown() {
     if (!skip_draws_.empty()) RLOG("gxm", "RADICAL_GXM_SKIP_DRAWS: %llu draws not submitted", (unsigned long long)skipped_draws_);
     if (cdram_reclaim_state_.proactive_triggers > 0 || cdram_reclaim_state_.oom_reclaims > 0) {
         RLOG("gxm",
-             "CDRAM reclaim summary: proactive triggers %llu (satisfied %llu, reclaimed %.2f MiB, "
+             "CDRAM reclaim summary: proactive triggers %llu (emergency %llu, satisfied %llu, reclaimed %.2f MiB, "
              "cooldown-skipped %llu), OOM reclaims %llu",
              (unsigned long long)cdram_reclaim_state_.proactive_triggers,
+             (unsigned long long)cdram_reclaim_state_.proactive_emergency_triggers,
              (unsigned long long)cdram_reclaim_state_.proactive_satisfied,
              double(cdram_reclaim_state_.proactive_bytes_reclaimed) / 1048576.0,
              (unsigned long long)cdram_reclaim_state_.proactive_skipped_cooldown,
@@ -1965,12 +1981,13 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
     };
     if (heap == 0) {
         const uint64_t triggers_before = cdram_reclaim_state_.proactive_triggers;
+        const uint64_t emergency_before = cdram_reclaim_state_.proactive_emergency_triggers;
         const uint64_t satisfied_before = cdram_reclaim_state_.proactive_satisfied;
         const uint64_t bytes_before = cdram_reclaim_state_.proactive_bytes_reclaimed;
         uint8_t* p = gxm::alloc_with_reclaim(
             heaps_[0]->raw(), size, align, got, allow_reclaim, frame_index_, cdram_reclaim_cfg_, cdram_reclaim_state_,
             [&] { return query_kernel_cdram_free(); },
-            [&](size_t bytes, bool proactive) { return reclaim_memory(bytes, proactive); },
+            [&](size_t bytes, ReclaimMode mode) { return reclaim_memory(bytes, mode); },
             [&] { collect_retired(); });
         if (cdram_reclaim_state_.proactive_triggers != triggers_before) {
             static const bool mem_log = [] {
@@ -1980,13 +1997,15 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
             if (proactive_reclaim_logs_ < (mem_log ? size_t(256) : size_t(16))) {
                 const size_t kfree = query_kernel_cdram_free();
                 const gxm::HeapStats cs = heaps_[0]->stats();
+                const char* tier =
+                    cdram_reclaim_state_.proactive_emergency_triggers != emergency_before ? "emergency" : "soft";
                 const char* outcome = cdram_reclaim_state_.proactive_satisfied != satisfied_before
                                           ? (p ? "kept headroom" : "oom")
                                           : (p ? "grew below headroom" : "oom");
                 RLOG("gxm",
-                     "proactive CDRAM reclaim #%zu: req %.1f KiB -> %s (reclaimed %.2f MiB; CDRAM used %.1f/%.1f MiB, "
+                     "proactive CDRAM reclaim #%zu (%s): req %.1f KiB -> %s (reclaimed %.2f MiB; CDRAM used %.1f/%.1f MiB, "
                      "kern_free %.1f MiB)",
-                     ++proactive_reclaim_logs_, double(size) / 1024.0, outcome,
+                     ++proactive_reclaim_logs_, tier, double(size) / 1024.0, outcome,
                      double(cdram_reclaim_state_.proactive_bytes_reclaimed - bytes_before) / 1048576.0,
                      double(cs.used) / 1048576.0, double(cs.reserved) / 1048576.0,
                      kfree == SIZE_MAX ? -1.0 : double(kfree) / 1048576.0);
