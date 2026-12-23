@@ -244,7 +244,6 @@ RADICAL_ICALL("UnityEngine.Light::set_cookieSize2D_Injected(System.IntPtr,UnityE
     if (v) set_light(self, &Light::cookie_size, v->x);
 }
 
-#ifndef __vita__
 // Unity 2020 passes a managed receiver, even for the injected Color accessors.
 // Forward to the native bindings so both paths invalidate the same lighting caches.
 RADICAL_DIRECT_PROP("UnityEngine.Light", type, int32_t, "UnityEngine.LightType", light_get_type, light_set_type)
@@ -268,7 +267,6 @@ RADICAL_DIRECT_VOID1("UnityEngine.Light::get_color_Injected(UnityEngine.Color&)"
                      light_get_color, Color*)
 RADICAL_DIRECT_VOID1("UnityEngine.Light::set_color_Injected(UnityEngine.Color&)", light_set_color_direct,
                      light_set_color, const Color*)
-#endif
 
 // --- RenderSettings (the active scene's) ---------------------------------------------------------------------------
 
