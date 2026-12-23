@@ -207,6 +207,18 @@ public:
         any_.store(false, std::memory_order_release);
         return b;
     }
+    // Non-blocking, zero-allocation clear for operator new's OOM handler.
+    size_t try_clear_for_oom() noexcept {
+        if (!any_.load(std::memory_order_acquire)) return 0;
+        std::unique_lock<platform::Mutex> lk(m_, std::try_to_lock);
+        if (!lk.owns_lock()) return 0;
+        const size_t b = bytes_;
+        chunks_.clear();
+        held_bytes() -= b;
+        bytes_ = 0;
+        any_.store(false, std::memory_order_release);
+        return b;
+    }
     size_t bytes() const {
         std::lock_guard<platform::Mutex> lk(m_);
         return bytes_;
@@ -242,6 +254,16 @@ inline size_t evict_used_everywhere() {
     std::lock_guard<platform::Mutex> lk(registry().m);
     size_t freed = 0;
     for (Store* s : registry().stores) freed += s->evict_used(now);
+    return freed;
+}
+
+// Non-blocking, zero-allocation emergency clear of every prefetch Store for operator new's OOM handler.
+inline size_t try_clear_everywhere_for_oom() noexcept {
+    if (held_bytes().load(std::memory_order_relaxed) == 0) return 0;
+    std::unique_lock<platform::Mutex> lk(registry().m, std::try_to_lock);
+    if (!lk.owns_lock()) return 0;
+    size_t freed = 0;
+    for (Store* s : registry().stores) freed += s->try_clear_for_oom();
     return freed;
 }
 

@@ -110,6 +110,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "audio/clip.h"
 #include "core/data_pack_check.h"
 #include "core/kernel_objects.h"
 #include "core/log.h"
@@ -135,10 +136,16 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/block_cache.h"
+#include "serialize/prefetch.h"
 
 using namespace radical;
 
 extern "C" size_t radical_win32_recover_replace_tree(const char* root) __attribute__((weak));
+extern "C" {
+void radical_vita_heap_set_reserves(size_t soft_bytes, size_t hard_bytes);
+size_t radical_vita_heap_soft_reserve();
+size_t radical_vita_heap_hard_reserve();
+}
 
 // il2cpp_static.cpp: the IL2CPP API, linked.
 void* radical_il2cpp_static_resolve(const char* name, void*);
@@ -1273,17 +1280,29 @@ void on_terminate() {
     __real_abort();
 }
 
-// operator new found no memory: log where while the failing call's stack is still there (std::terminate's backtrace,
-// after the throw, can't get past the unwinder), then the C heap's state. Once: the handler then goes, and the failed
-// new throws std::bad_alloc as before. Nothing here allocates, waits or locks: the lines go through the log's no-wait
-// route (stack buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
+// operator new found no memory: try non-blocking, zero-allocation cache evictions first so transient caches
+// cannot push a mandatory allocation over the ceiling; if nothing can be freed, log where while the failing
+// call's stack is still there (std::terminate's backtrace, after the throw, can't get past the unwinder), then
+// the C heap's and kernel's state. Once: the handler then goes, and the failed new throws std::bad_alloc.
+// Nothing here allocates, waits or blocks on a mutex: the lines go through the log's no-wait route (stack
+// buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
 // The game host's mallinfo reads atomic counters without locking, even if GC stopped the lock owner.
 void on_new_failed() {
-    // First try releasing the serialized-file block cache (non-blocking try_lock, std::free only) so a transient
-    // boosted cache cannot push an allocation over the C heap ceiling; if anything was freed, return so operator new
-    // retries once.
+    // 1. Serialized-file block cache (try_lock, std::free only).
     if (const size_t freed = serialize::BlockCache::try_release_shared_for_oom(); freed > 0) {
         RLOG_NOWAIT("native", "operator new low on C heap: dropped serialized-file block cache (%u KiB) and retrying",
+                    unsigned(freed >> 10));
+        return;
+    }
+    // 2. Audio decode-once PCM cache (try_lock, stack batch, std::free only; empty TLSF pools return to kernel).
+    if (const size_t freed = audio::ClipAudio::try_evict_decoded_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "operator new low on C heap: evicted audio decode cache (%u KiB) and retrying",
+                    unsigned(freed >> 10));
+        return;
+    }
+    // 3. Serialized prefetch read-ahead buffers (try_lock, std::free only).
+    if (const size_t freed = serialize::prefetch::try_clear_everywhere_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "operator new low on C heap: dropped serialized prefetch buffers (%u KiB) and retrying",
                     unsigned(freed >> 10));
         return;
     }
@@ -1297,8 +1316,40 @@ void on_new_failed() {
     _Unwind_Backtrace(print_frame_nowait, &n);
     // Integers only: newlib's floating-point formatting allocates.
     const auto mi = mallinfo();
-    RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u)", unsigned(mi.uordblks),
-                  unsigned(mi.arena), unsigned(mi.usmblks));
+    SceKernelFreeMemorySizeInfo fm{};
+    fm.size = sizeof fm;
+    size_t free_user = 0;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0)
+        free_user = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_user));
+    RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u); kernel user free: %u bytes",
+                  unsigned(mi.uordblks), unsigned(mi.arena), unsigned(mi.usmblks), unsigned(free_user));
+}
+
+void configure_heap_reserves() {
+    const size_t default_soft_mib = radical_vita_heap_soft_reserve() >> 20;
+    const size_t default_hard_mib = radical_vita_heap_hard_reserve() >> 20;
+    auto parse_mib = [](const char* name, size_t fallback, size_t cap, bool& overridden) -> size_t {
+        const char* e = std::getenv(name);
+        if (!e || !*e) return fallback;
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (errno == ERANGE || end == e || *end != '\0' || v < 0) {
+            RWARN("host", "%s=%s invalid; keeping %zu MiB", name, e, fallback);
+            return fallback;
+        }
+        overridden = true;
+        return std::min(size_t(v), cap);
+    };
+    bool soft_set = false, hard_set = false;
+    const size_t soft_mib = parse_mib("RADICAL_VITA_USER_RESERVE_MIB", default_soft_mib, 128, soft_set);
+    size_t hard_mib = parse_mib("RADICAL_VITA_EMERGENCY_RESERVE_MIB", default_hard_mib, 64, hard_set);
+    if (hard_mib > soft_mib) hard_mib = soft_mib;
+    if (soft_set || hard_set) {
+        radical_vita_heap_set_reserves(soft_mib << 20, hard_mib << 20);
+    }
+    RLOG("host", "Vita C heap reserves: soft %zu MiB (caches), emergency %zu MiB (OOM floor)",
+         radical_vita_heap_soft_reserve() >> 20, radical_vita_heap_hard_reserve() >> 20);
 }
 
 // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
@@ -1529,6 +1580,7 @@ int run_game() {
     }
     profile::set_main_thread();
     set_clocks();
+    configure_heap_reserves();
     platform::log_mutex_bench();
     RLOG("mem", "start: %s", platform::kernel_object_summary().c_str());
     // TEST-ONLY: RADICAL_VITA_CDRAM_BALLAST_MIB=<n> takes n MiB of kernel CDRAM for the whole run before GXM starts, so

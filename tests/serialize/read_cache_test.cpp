@@ -797,6 +797,12 @@ void prefetch_read_ahead() {
     sf->prefetch_ranges(listed, 16 * 1024, 128 * 1024);
     expect(sf->drop_prefetched() > 0 && sf->prefetched_bytes() == 0 && held_bytes().load() == held0,
            "drop_prefetched frees what wasn't read");
+    // Non-blocking emergency OOM clear drops every store's chunks and returns 0 on repeat.
+    sf->prefetch_ranges(listed, 16 * 1024, 128 * 1024);
+    const size_t oom_before = sf->prefetched_bytes();
+    expect(oom_before > 0 && try_clear_everywhere_for_oom() == oom_before && sf->prefetched_bytes() == 0 &&
+               held_bytes().load() == held0 && try_clear_everywhere_for_oom() == 0,
+           "try_clear_everywhere_for_oom drops all prefetched chunks once");
     // A run that overlaps a held chunk is dropped, and the runs after it are still kept.
     {
         std::vector<Range> first = {{offsets[0], uint32_t(kSize)}};

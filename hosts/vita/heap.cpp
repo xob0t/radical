@@ -106,4 +106,12 @@ int _malloc_trim_r(_reent*, size_t) { return 0; }  // empty blocks are returned 
 size_t radical_vita_heap_headroom() {
     return heap.headroom(RADICAL_VITA_HEAP_MB * radical::vita::MiB);
 }
+
+void radical_vita_heap_set_reserves(size_t soft_bytes, size_t hard_bytes) {
+    heap.set_soft_reserve(soft_bytes);
+    heap.set_hard_reserve(hard_bytes);
+}
+
+size_t radical_vita_heap_soft_reserve() { return heap.soft_reserve(); }
+size_t radical_vita_heap_hard_reserve() { return heap.hard_reserve(); }
 }  // extern "C"

@@ -22,13 +22,14 @@ void verify(bool condition, const char* expression, int line) {
 struct FakeKernel {
     static inline size_t remaining = 320 * MiB;
     static inline size_t max_block = SIZE_MAX;
+    static inline size_t min_reserve = emergency_reserve;
     static inline int next_id = 1;
     struct Block { void* base; size_t bytes; };
     static inline std::map<int, Block> blocks;
 
     static size_t available() { return remaining; }
     static void* acquire(size_t size, int& uid) {
-        check(!(size % 4096) && size <= remaining - user_reserve);
+        check(!(size % 4096) && remaining >= min_reserve && size <= remaining - min_reserve);
         if (size > max_block) return nullptr;
         void* p = ::operator new(size, std::align_val_t(4096));
         remaining -= size;
@@ -57,12 +58,12 @@ void growth() {
     }
     check(h.live() >= 200 * MiB && h.high_water() == h.committed());
     const size_t peak = h.high_water();
-    check(!h.allocate(80 * MiB));  // would eat into the kernel reserve
+    check(!h.allocate(112 * MiB));  // would eat into the emergency reserve (120 MiB left - 12 MiB floor = 108 MiB)
     for (void* ptr : buffers) h.free(ptr);
     check(h.committed() == 0 && h.live() == 0 && h.high_water() == peak);
 
     // Small objects don't pin the pool of temporary buffers. Idle pool space shouldn't
-    // count against optional cache growth, but kernel headroom is always respected.
+    // count against optional cache growth, but soft kernel headroom is always respected.
     auto tiny = h.allocate(64);
     auto temp = h.allocate(256 * 1024);
     check(tiny && temp && FakeKernel::blocks.size() == 2);
@@ -92,6 +93,98 @@ void growth() {
     FakeKernel::max_block = SIZE_MAX;
 }
 
+void large_reuses_existing_tlsf_pool() {
+    NativeHeap h;
+    // Commit a 4 MiB buffers pool, pin it with a small buffer, and leave > 3 MiB free inside it.
+    void* pin = h.allocate(64 * 1024);
+    void* tmp = h.allocate(1 * MiB);
+    check(pin && tmp && FakeKernel::blocks.size() == 1);
+    h.free(tmp);
+    check(FakeKernel::blocks.size() == 1 && h.committed() == 4 * MiB);
+
+    // Simulate the exact Vita crash state: 45 MiB free kernel RAM (below 48 MiB soft user_reserve)
+    // while existing TLSF pools hold plenty of free space, and a 2.39 MiB (2,510,440 B) mesh buffer
+    // is requested. It must reuse the existing TLSF pool with ZERO new kernel blocks.
+    const size_t saved_remaining = FakeKernel::remaining;
+    FakeKernel::remaining = 45 * MiB;
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
+    constexpr size_t kMeshBytes = 2510440;
+    auto* mesh = static_cast<unsigned char*>(h.allocate(kMeshBytes));
+    check(mesh && h.usable(mesh) >= kMeshBytes);
+    check(FakeKernel::blocks.size() == 1 && FakeKernel::remaining == 45 * MiB);
+    mesh[0] = 0x5a;
+    mesh[kMeshBytes - 1] = 0xa5;
+    h.free(mesh);
+    check(FakeKernel::blocks.size() == 1);  // pin still holds the pool
+    h.free(pin);
+    check(FakeKernel::blocks.empty() && h.committed() == 0 && h.live() == 0);
+    FakeKernel::remaining = saved_remaining;
+}
+
+void emergency_reserve_and_oom_recovery() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. Cross-class pool reuse before crossing soft_reserve: a small pool with > 3 MiB free
+    //    satisfies a 2.39 MiB request without dipping into the kernel below soft_reserve.
+    void* small_pin = h.allocate(64);
+    check(small_pin && FakeKernel::blocks.size() == 1);
+    FakeKernel::remaining = 45 * MiB;
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
+    constexpr size_t kMeshBytes = 2510440;
+    void* borrowed = h.allocate(kMeshBytes);
+    check(borrowed && h.usable(borrowed) >= kMeshBytes);
+    check(FakeKernel::blocks.size() == 1 && FakeKernel::remaining == 45 * MiB);
+    h.free(borrowed);
+    h.free(small_pin);
+    check(FakeKernel::blocks.empty());
+
+    // 2. When no existing pool fits and kernel free is 45 MiB (< 48 MiB soft reserve, > 12 MiB
+    //    emergency floor), optional headroom() is 0 (caches back off), while mandatory allocate()
+    //    succeeds via the emergency reserve instead of crashing with 45 MiB free!
+    FakeKernel::remaining = 45 * MiB;
+    check(h.headroom(192 * MiB) == 0 && h.emergency_growth_room() == 45 * MiB - emergency_reserve);
+    void* large_emerg = h.allocate(kMeshBytes);
+    check(large_emerg && h.usable(large_emerg) >= kMeshBytes && FakeKernel::blocks.size() == 1);
+    void* small_emerg = h.allocate(128);
+    check(small_emerg && FakeKernel::blocks.size() == 2);
+    // Emergency pool is capped at 1 MiB (not a full 4 MiB pool) to conserve emergency kernel RAM.
+    check(h.committed() < kMeshBytes + 2 * MiB);
+    h.free(large_emerg);
+    h.free(small_emerg);
+    check(FakeKernel::blocks.empty() && FakeKernel::remaining == 45 * MiB);
+
+    // 3. Hard emergency floor is strictly respected; freeing a cached block allows an OOM retry
+    //    (modeling on_new_failed() dropping caches) to immediately succeed.
+    FakeKernel::remaining = emergency_reserve + 4 * MiB;
+    void* cache_buf = h.allocate(1 * MiB);  // commits a 1 MiB emergency pool (3 MiB above floor left)
+    check(cache_buf && FakeKernel::blocks.size() == 1);
+    void* too_big = h.allocate(3500 * 1024);  // needs > 3 MiB: fails at emergency floor
+    check(!too_big);
+    // Simulated on_new_failed(): dropping cache_buf releases its empty pool back to the kernel.
+    h.free(cache_buf);
+    check(FakeKernel::blocks.empty() && FakeKernel::remaining == emergency_reserve + 4 * MiB);
+    void* retry_ok = h.allocate(3500 * 1024);
+    check(retry_ok && h.usable(retry_ok) >= 3500 * 1024);
+    h.free(retry_ok);
+    check(FakeKernel::blocks.empty());
+
+    // 4. Configurable soft & hard reserves (hard clamps to soft when soft < hard).
+    h.set_soft_reserve(24 * MiB);
+    h.set_hard_reserve(8 * MiB);
+    FakeKernel::min_reserve = 8 * MiB;
+    FakeKernel::remaining = 30 * MiB;
+    check(h.soft_reserve() == 24 * MiB && h.hard_reserve() == 8 * MiB);
+    check(h.growth_room() == 6 * MiB && h.headroom(192 * MiB) == 6 * MiB);
+    FakeKernel::remaining = 8 * MiB;
+    check(!h.allocate(1));
+    h.set_soft_reserve(6 * MiB);
+    check(h.hard_reserve() == 6 * MiB);
+
+    FakeKernel::min_reserve = emergency_reserve;
+    FakeKernel::remaining = saved_remaining;
+}
+
 void semantics() {
     NativeHeap h;
     check(!h.allocate(SIZE_MAX) && !h.calloc(SIZE_MAX / 2 + 1, 2));
@@ -116,7 +209,7 @@ void semantics() {
     p = static_cast<unsigned char*>(h.resize(p, 32));
     check(p && p[31] == 0xab && !h.resize(p, 0));
     check(!h.live() && !h.committed());
-    FakeKernel::remaining = user_reserve;
+    FakeKernel::remaining = emergency_reserve;
     check(!h.allocate(1));
     FakeKernel::remaining = 0;
     check(!h.allocate(1));
@@ -155,6 +248,8 @@ void churn() {
 
 int main() {
     growth();
+    large_reuses_existing_tlsf_pool();
+    emergency_reserve_and_oom_recovery();
     semantics();
     churn();
 }

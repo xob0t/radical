@@ -671,20 +671,37 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     SceneOpScope scope;
     DeferActiveSceneChanged defer_active(load_mode == 0);
     bool unloaded_single_scenes = false;
+    bool same_single_scene = false;
     if (load_mode == 0) {
         // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
         std::vector<int32_t> to_unload;
+        to_unload.reserve(g_scenes.size());
+        if (g_scenes.size() == 1) {
+            const SceneRecord& prev = g_scenes[0];
+            if (idx >= 0) {
+                same_single_scene = (prev.build_index == idx);
+            } else if (!name_or_path.empty()) {
+                same_single_scene = (to_lower_ascii(prev.path) == to_lower_ascii(name_or_path) ||
+                                     to_lower_ascii(prev.name) == to_lower_ascii(scene_name_from_path(name_or_path)));
+            }
+        }
         for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
         render::reset_lightmaps();
         unloaded_single_scenes = !to_unload.empty();
+        // When transitioning to a different scene, reclaim unreferenced assets from the old scene(s)
+        // before loading the new scene's meshes and textures to avoid a 2x peak memory spike.
+        // Same-scene reloads keep the post-load path so identical level assets stay cached.
+        if (unloaded_single_scenes && !same_single_scene) {
+            unload_unused_assets("LoadScene(Single)");
+        }
     }
     if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
         first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[size_t(idx)]));
     assets::LoadedScene loaded;
     if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
-        if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
+        if (unloaded_single_scenes && same_single_scene) unload_unused_assets("LoadScene(Single)");
         return 0;
     }
     first_use::scene_objects_loaded();
@@ -701,7 +718,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     navigation::update_obstacles(0);  // include the newly assigned scene before Awake queries
     navigation::activate(rec.handle, std::move(loaded.navmesh));
 #endif
-    if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
+    if (unloaded_single_scenes && same_single_scene) unload_unused_assets("LoadScene(Single)");
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
     RLOG("scene", "%s",
          scene_load_log_line(idx, rec.name, load_mode, rec.handle, loaded.game_objects.size(), loaded.scripts.size(),

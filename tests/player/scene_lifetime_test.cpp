@@ -601,6 +601,103 @@ int main() {
         flush_graveyard();
     }
 
+    // 10. LoadScene(Single) pre-load asset reclamation:
+    //     - Switching to a different scene unloads unreferenced old-scene assets BEFORE populating
+    //       the new scene (avoiding a 2x peak memory spike) while preserving DontDestroyOnLoad assets.
+    //     - Reloading the same scene keeps shared assets alive during populate so they stay cached,
+    //       and still unloads unreferenced assets after the load finishes.
+    {
+        auto* ddol_tex = new render::Texture2D();
+        ddol_tex->persistent_asset = true;
+        const int32_t ddol_tex_id = ddol_tex->instance_id;
+
+        auto* ddol_go = new GameObject();
+        ddol_go->add_component(new Transform());
+        ddol_go->scene_handle = -1;  // DontDestroyOnLoad
+        auto* ddol_light = new render::Light();
+        ddol_light->cookie_id = ddol_tex_id;
+        ddol_go->add_component(ddol_light);
+
+        render::Texture2D* old_tex = nullptr;
+        int32_t old_tex_id = 0;
+        player::load_scene_for_test(
+            "LevelA", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                old_tex = new render::Texture2D();
+                old_tex->persistent_asset = true;
+                old_tex_id = old_tex->instance_id;
+                auto* go = new GameObject();
+                go->add_component(new Transform());
+                auto* light = new render::Light();
+                light->cookie_id = old_tex_id;
+                go->add_component(light);
+                gos.push_back(go);
+            },
+            nullptr);
+        expect(old_tex != nullptr && find_object(old_tex_id) == old_tex, "LevelA holds old_tex");
+
+        // Transition to a DIFFERENT scene (LevelA -> LevelB): old_tex must be unloaded BEFORE LevelB populates.
+        bool old_gone_before_fill = false;
+        bool ddol_kept_before_fill = false;
+        int32_t level_b_shared_id = 0;
+        int32_t level_b_stale_id = 0;
+        player::load_scene_for_test(
+            "LevelB", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                old_gone_before_fill = (find_object(old_tex_id) == nullptr);
+                ddol_kept_before_fill = (find_object(ddol_tex_id) == ddol_tex);
+                auto* s_tex = new render::Texture2D();
+                s_tex->persistent_asset = true;
+                level_b_shared_id = s_tex->instance_id;
+                auto* st_tex = new render::Texture2D();
+                st_tex->persistent_asset = true;
+                level_b_stale_id = st_tex->instance_id;
+                auto* go = new GameObject();
+                go->add_component(new Transform());
+                auto* l1 = new render::Light();
+                l1->cookie_id = level_b_shared_id;
+                auto* l2 = new render::Light();
+                l2->cookie_id = level_b_stale_id;
+                go->add_component(l1);
+                go->add_component(l2);
+                gos.push_back(go);
+            },
+            nullptr);
+        expect(old_gone_before_fill,
+               "LoadScene(Single) to a different scene unloads old-scene assets before loading the new scene");
+        expect(ddol_kept_before_fill && find_object(ddol_tex_id) == ddol_tex,
+               "LoadScene(Single) pre-load unload preserves DontDestroyOnLoad assets");
+
+        // Reload the SAME scene (LevelB -> LevelB): shared assets stay alive during populate so they aren't evicted
+        // and re-read; assets not re-referenced by the reload are still unloaded post-load.
+        bool shared_alive_during_reload = false;
+        bool stale_alive_during_reload = false;
+        player::load_scene_for_test(
+            "LevelB", 0,
+            [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                shared_alive_during_reload = (find_object(level_b_shared_id) != nullptr);
+                stale_alive_during_reload = (find_object(level_b_stale_id) != nullptr);
+                auto* go = new GameObject();
+                go->add_component(new Transform());
+                auto* l1 = new render::Light();
+                l1->cookie_id = level_b_shared_id;
+                go->add_component(l1);
+                gos.push_back(go);
+            },
+            nullptr);
+        expect(shared_alive_during_reload && stale_alive_during_reload,
+               "LoadScene(Single) same-scene reload keeps assets alive during populate");
+        expect(find_object(level_b_shared_id) != nullptr,
+               "LoadScene(Single) same-scene reload preserves re-bound shared asset");
+        expect(find_object(level_b_stale_id) == nullptr,
+               "LoadScene(Single) same-scene reload still unloads unreferenced assets post-load");
+
+        player::unload_scene_runtime(player::active_scene_handle());
+        player::destroy_immediate(ddol_go);
+        player::unload_unused_assets("test-cleanup");
+        flush_graveyard();
+    }
+
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;
 }

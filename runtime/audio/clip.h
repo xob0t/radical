@@ -143,6 +143,9 @@ public:
     static uint64_t evict_decoded(int64_t need_bytes, double idle_seconds);
     // When the C heap is below its reserve (set_c_heap_probe): every decoded clip not played in the last second.
     static uint64_t evict_decoded_for_heap();
+    // Non-blocking, zero-allocation emergency eviction for operator new's OOM handler: uses try_lock
+    // on every mutex and frees unpinned decoded PCM buffers outside all locks. Returns bytes actually freed.
+    static size_t try_evict_decoded_for_oom() noexcept;
     static constexpr double kEvictIdleSeconds = 2.0;
     static constexpr double kDecodeRepeatWindowSeconds = 15.0;
     static constexpr double kDecodeHeatHalfLifeSeconds = 12.0;
