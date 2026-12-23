@@ -446,6 +446,21 @@ using ::radical::render::flush_legacy_prepass;
 inline void flush_legacy_prepass_fast() {
     if (__builtin_expect(g_legacy_prepass_has_finals, 0)) ::radical::render::flush_legacy_prepass();
 }
+// Fast inline guard for deferred identity-blit elision (renderer.cpp): true only while a deferred
+// Graphics.Blit(src, dst) is pending or the device render target has not yet been synced to g_target_rt.
+extern bool g_deferred_blit_or_target_dirty;
+void flush_deferred_blit_and_sync_target();
+bool transient_overrides_active();
+struct ScopedClearTransientOverrides {
+    const StencilOverride* saved_stencil = nullptr;
+    uint8_t saved_reserved_stencil = 0;
+    bool saved_light_scissor = false;
+    ScopedClearTransientOverrides();
+    ~ScopedClearTransientOverrides();
+};
+inline void sync_deferred_blit_for_draw() {
+    if (__builtin_expect(g_deferred_blit_or_target_dirty, 0)) flush_deferred_blit_and_sync_target();
+}
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
 struct ShadowCutout {
     gfx::Texture* texture = nullptr;  // null for a solid caster

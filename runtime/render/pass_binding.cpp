@@ -935,6 +935,7 @@ namespace {
 // and target, for the first object that uses it, as Unity does. Where the device can't copy mid-frame (sceGxm) the
 // texture stays as it was.
 void grab(const ShaderPass& pass) {
+    sync_deferred_blit_for_draw();
     gfx::Device* dev = device();
     if (!dev || !dev->grabs()) return;
     struct Grab {
@@ -1050,6 +1051,7 @@ namespace detail {
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
 bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry) {
+    sync_deferred_blit_for_draw();
     if (pass.type == 2) {
         grab(pass);
         return false;  // GrabPass captures the target; it does not emit a geometry/stencil draw
@@ -1863,6 +1865,7 @@ bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, 
 }
 
 bool submit_transient_draw(const TransientDraw& draw) {
+    sync_deferred_blit_for_draw();
     gfx::Device* dev = device();
     if (!dev || !draw.material || draw.material->is_destroyed() || !draw.material->shader ||
         draw.material->shader->is_destroyed() || !draw.material->shader->data)
@@ -4311,6 +4314,7 @@ bool material_allows_onepass_lit_sprite_batching(const Material* mat, OnePassLig
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call) {
+    sync_deferred_blit_for_draw();
     flush_legacy_prepass_fast();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
@@ -4368,6 +4372,7 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
                               bool world_is_identity) {
+    sync_deferred_blit_for_draw();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4417,6 +4422,7 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
                                        const SpriteSecondaryTexRef* sec_tex, size_t sec_count,
                                        const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
                                        bool world_is_identity) {
+    sync_deferred_blit_for_draw();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4453,6 +4459,7 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
 }
 
 bool submit_plain_particle_draw(Material* material, Texture* override_tex, const gfx::DrawCall& call) {
+    sync_deferred_blit_for_draw();
     flush_legacy_prepass_fast();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
@@ -4758,6 +4765,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
                              bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated,
                              bool env_unchanged) {
+    sync_deferred_blit_for_draw();
     flush_legacy_prepass();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
@@ -6066,6 +6074,7 @@ void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& wor
 }
 
 bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call) {
+    sync_deferred_blit_for_draw();
     if (!device() || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data)
         return false;
@@ -6436,8 +6445,26 @@ void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& wor
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
                       const gfx::VertexStream* skinned) {
+    sync_deferred_blit_for_draw();
     detail::submit_mesh_draw_cached(mesh, submesh, world, material, override_props, extra_keywords, skinned, nullptr,
                                     detail::TransformWorldCache::kInvalid);
+}
+
+bool detail::transient_overrides_active() { return g_stencil_override != nullptr || g_light_scissor_active; }
+
+detail::ScopedClearTransientOverrides::ScopedClearTransientOverrides()
+    : saved_stencil(g_stencil_override),
+      saved_reserved_stencil(g_reserved_stencil_bits),
+      saved_light_scissor(g_light_scissor_active) {
+    g_stencil_override = nullptr;
+    g_reserved_stencil_bits = 0;
+    g_light_scissor_active = false;
+}
+
+detail::ScopedClearTransientOverrides::~ScopedClearTransientOverrides() {
+    g_stencil_override = saved_stencil;
+    g_reserved_stencil_bits = saved_reserved_stencil;
+    g_light_scissor_active = saved_light_scissor;
 }
 
 uint64_t detail::pass_draw_plan_builds_for_test() { return g_pass_draw_plan_builds; }

@@ -61,6 +61,7 @@ int g_frame = 0;
 bool g_target_is_texture = false;
 RenderTexture* g_target_rt = nullptr;  // the device's colour target now; null: the back buffer
 int g_target_w = 0, g_target_h = 0;
+bool g_deferred_blit_or_target_dirty = false;
 
 float parse_render_scale(const char* env_value) {
     if (!env_value || !*env_value) return 1.0f;
@@ -107,6 +108,176 @@ uint64_t g_last_canvas_sweep_camera_gen = 0;
 FrameSweepStats g_frame_sweep_stats{};
 
 inline void touch_gl() { ++g_gl_ver; }
+
+// Deferred identity Graphics.Blit(src, dst) elision: when an identity BlitCopy (no material,
+// default full UV, no flip, no sub-viewport, matching 2D color format/dimensions) targets or reads
+// a temporary RenderTexture, record the copy and defer GPU work. If src is released/retired before
+// any conflicting read or write, swap src->color into dst->color in O(1) (eliminating both the
+// fullscreen BlitCopy draw and any eager GPU allocation of dst->color while keeping dst->depth).
+// If overwritten, dst-released, or cancelled by a copy_back round-trip, drop it with zero GPU work;
+// on any earlier conflicting read/write/clear/mutation, materialize it transparently.
+struct DeferredBlit {
+    RenderTexture* src = nullptr;
+    RenderTexture* dst = nullptr;
+    bool active() const { return src != nullptr && dst != nullptr; }
+};
+DeferredBlit g_deferred_blit;
+bool g_device_target_dirty = false;
+bool g_flushing_deferred_blit = false;
+BlitElisionStats g_blit_elision_stats{};
+
+inline void update_deferred_dirty_flag() {
+    g_deferred_blit_or_target_dirty = g_deferred_blit.active() || g_device_target_dirty;
+}
+
+void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
+                    float u0, float v0, float u1, float v1, const Rect* dst_vp = nullptr);
+void bind_device_target(RenderTexture* rt);
+void set_pixel_viewport(const Rect& r);
+Material* blit_material();
+
+bool blit_material_usable() {
+    Material* bm = blit_material();
+    if (!bm || bm->is_destroyed() || !bm->shader || bm->shader->is_destroyed() || !bm->shader->data) return false;
+    const SubShader* sub = bm->shader->data->active();
+    return sub && !sub->passes.empty();
+}
+
+bool can_swap_color_attachments(const RenderTexture* src, const RenderTexture* dst,
+                                bool allow_retiring_src = false) {
+    if (!src || !dst || src == dst || (!allow_retiring_src && src->is_destroyed()) || dst->is_destroyed())
+        return false;
+    if (!src->color || src->released) return false;
+    if (src->width <= 0 || src->height <= 0 || src->width != dst->width || src->height != dst->height) return false;
+    if (src->color_format == fmt::None || src->color_format != dst->color_format) return false;
+    if (src->dimension != 2 || dst->dimension != 2 || src->volume_depth != 1 || dst->volume_depth != 1) return false;
+    if (src->msaa != 1 || dst->msaa != 1) return false;
+    if (src->use_mipmap || dst->use_mipmap || src->mip_count > 1 || dst->mip_count > 1) return false;
+    if (src->srgb != dst->srgb) return false;
+    if (src->buffer_token != 0 || dst->buffer_token != 0) return false;
+    // Validate src->color matches src's live descriptor (reject stale GPU texture if mutated without Release/Create).
+    const gfx::TextureDesc& sd = src->color->desc;
+    if (sd.width != src->width || sd.height != src->height || src->created_gformat != src->color_format ||
+        (sd.mips != 1 && src->created_mips != 1))
+        return false;
+    if (dst->color && !dst->released) {
+        const gfx::TextureDesc& dd = dst->color->desc;
+        if (sd.width != dd.width || sd.height != dd.height || sd.format != dd.format || sd.mips != dd.mips)
+            return false;
+    }
+    if (texture_pending_draw(src->color.get())) return false;
+    if (dst->color && texture_pending_draw(dst->color.get())) return false;
+    return true;
+}
+
+bool can_defer_identity_blit(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
+                             float u0, float v0, float u1, float v1, const Rect* dst_vp) {
+    if (g_flushing_deferred_blit || mat != nullptr || pass != -1 || flip_v || dst_vp != nullptr) return false;
+    if (u0 != 0.0f || v0 != 0.0f || u1 != 1.0f || v1 != 1.0f) return false;
+    if (transient_overrides_active() || !device() || !blit_material_usable()) return false;
+    auto* src_rt = src ? fast_object_cast<RenderTexture>(src) : nullptr;
+    if (!can_swap_color_attachments(src_rt, dst)) return false;
+    const bool src_temp = src_rt->temporary && src_rt->temporary_in_use;
+    const bool dst_temp = dst->temporary && dst->temporary_in_use;
+    return src_temp || dst_temp;
+}
+
+void cancel_deferred_blit() {
+    if (!g_deferred_blit.active()) return;
+    g_deferred_blit = {};
+    g_blit_elision_stats.cancelled++;
+    update_deferred_dirty_flag();
+}
+
+bool try_handoff_deferred_blit(bool allow_retiring_src = false) {
+    if (!g_deferred_blit.active()) return false;
+    RenderTexture* s = g_deferred_blit.src;
+    RenderTexture* d = g_deferred_blit.dst;
+    if (!can_swap_color_attachments(s, d, allow_retiring_src)) return false;
+    // If dst had a deferred RenderTexture.Release() pending, drop both its stale color and depth
+    // buffers so neither leaks into src nor gets paired with the new color attachment.
+    if (d->released) {
+        d->color.reset();
+        d->depth.reset();
+        d->created_color_format = gfx::Format::Unknown;
+        d->created_gformat = fmt::None;
+        d->created_mips = 0;
+    } else if (d->depth && (d->depth_format == fmt::None || d->depth->desc.width != d->width ||
+                            d->depth->desc.height != d->height ||
+                            d->depth->desc.format != fmt::to_device(d->depth_format))) {
+        // Never leave a stale/mismatched depth attachment paired with the handed-off color buffer.
+        d->depth.reset();
+    }
+    std::swap(d->color, s->color);
+    std::swap(d->created_color_format, s->created_color_format);
+    std::swap(d->created_gformat, s->created_gformat);
+    std::swap(d->created_mips, s->created_mips);
+    d->released = false;
+    d->buffer_token = 0;
+    s->buffer_token = 0;
+    bump_texture_state_generation();
+    g_deferred_blit = {};
+    g_blit_elision_stats.handoffs++;
+    if (g_target_rt == s) {
+        if (gfx::Device* dev = device()) dev->set_render_target(nullptr, nullptr);
+        g_device_target_dirty = true;
+    }
+    update_deferred_dirty_flag();
+    return true;
+}
+
+void flush_deferred_blit(bool allow_retiring_src = false) {
+    if (!g_deferred_blit.active() || g_flushing_deferred_blit) return;
+    RenderTexture* s = g_deferred_blit.src;
+    RenderTexture* d = g_deferred_blit.dst;
+    g_deferred_blit = {};
+    update_deferred_dirty_flag();
+    if (!s || (!allow_retiring_src && s->is_destroyed()) || !d || d->is_destroyed()) return;
+
+    g_blit_elision_stats.flushed++;
+    g_flushing_deferred_blit = true;
+    if (s->is_destroyed()) {
+        // Retiring source: Object::retire() already marked s->destroyed before on_retire(), so
+        // shader-based texture_of() would reject s; copy the live GPU color buffer directly.
+        gfx::Device* dev = device();
+        if (dev && s->color && d->create() && d->color) {
+            const gfx::TextureDesc& sd = s->color->desc;
+            const gfx::TextureDesc& dd = d->color->desc;
+            if (sd.width == dd.width && sd.height == dd.height && sd.format == dd.format)
+                dev->copy_texture(s->color.get(), d->color.get());
+        }
+        g_flushing_deferred_blit = false;
+        update_deferred_dirty_flag();
+        return;
+    }
+
+    RenderTexture* saved_active = g_active;
+    RenderTexture* saved_target_rt = g_target_rt;
+    const Rect saved_vp = g_pixel_viewport;
+    Camera* saved_cur = g_current;
+    g_current = nullptr;
+    touch_gl();
+
+    {
+        // Replay with clean transient overrides (no StencilOverride, reserved stencil bits, or light
+        // scissor installed between deferring the Blit and materializing it).
+        ScopedClearTransientOverrides clear_overrides;
+        blit_quad_rect(s, d, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, nullptr);
+    }
+
+    g_current = saved_cur;
+    g_flushing_deferred_blit = false;
+    g_active = saved_active;
+    if (saved_target_rt != d) {
+        bind_device_target(saved_target_rt);
+        set_pixel_viewport(saved_vp);
+    } else {
+        g_device_target_dirty = false;
+        set_pixel_viewport(saved_vp);
+    }
+    touch_gl();
+    update_deferred_dirty_flag();
+}
 
 std::string shot_out_dir() {
     const char* env = std::getenv("RADICAL_RENDER_PROBE_DIR");
@@ -315,10 +486,13 @@ void trim_temporary_pool() {
 }
 
 void bind_device_target(RenderTexture* rt) {
+    if (!g_flushing_deferred_blit && rt && g_deferred_blit.dst == rt) flush_deferred_blit();
+    g_device_target_dirty = false;
+    update_deferred_dirty_flag();
     gfx::Device* dev = device();
     if (!dev) return;
     if (rt) {
-        if (rt->released || !rt->created()) rt->create();
+        if (rt->released || !rt->attachments_ready()) rt->create();
         dev->set_render_target(rt->color.get(), rt->depth.get());
         g_target_is_texture = true;
         g_target_rt = rt;
@@ -346,6 +520,7 @@ void set_pixel_viewport(const Rect& r) {
     if (!dev) return;
     const Rect snapped = snap_pixel_rect(r);
     g_pixel_viewport = snapped;
+    if (g_device_target_dirty) return;
     gfx::Viewport v;
     v.x = int(snapped.x);
     v.width = int(snapped.width);
@@ -487,8 +662,6 @@ bool hdr_screen_through_temporary(const Camera* cam) {
     return int(pr.x) == 0 && int(pr.y) == 0 && int(pr.width) == w && int(pr.height) == h;
 }
 
-void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
-                    float u0, float v0, float u1, float v1, const Rect* dst_vp = nullptr);
 void blit_quad(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v);
 
 // Blits a UV sub-rectangle of `src` into all of `dst` with Hidden/BlitCopy, or clears `dst` to transparent black
@@ -540,6 +713,9 @@ gfx::Device* g_test_device = nullptr;
 }
 
 void set_device_for_test(gfx::Device* dev) {
+    g_deferred_blit = {};
+    g_device_target_dirty = false;
+    update_deferred_dirty_flag();
     particles::release_gpu_resources();
     g_test_device = dev;
     for (Ring& r : g_ring) {
@@ -1340,6 +1516,7 @@ void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false)
 }  // namespace
 
 void render_camera_scene(Camera* cam) {
+    sync_deferred_blit_for_draw();
     gfx::Device* dev = device();
     if (!cam || cam->is_destroyed() || !dev) return;
     // Camera.Render may come from a script mid-frame (OnPostRender, OnRenderObject): what it changes is put back,
@@ -1655,6 +1832,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             begin_camera_lighting();
             items = resolve_queue(cam);
             depth_scope.bind(cam, items);
+            sync_deferred_blit_for_draw();
             g_active = scene;
             bind_device_target(scene);
             const bool need_prepass = dev && camera_needs_legacy_prepass_targets(cam, items);
@@ -1777,6 +1955,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             static profile::Counter* const c_img_fx = profile::counter("render: image_effects");
             profile::Scope sc_fx(c_img_fx);
             RenderTexture* in = src;
+            bool src_released = false;
             for (int i = 0; i < effects; i++) {
                 if (!in || in->is_destroyed()) break;
                 RenderTexture* out = i + 1 < effects
@@ -1790,7 +1969,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                     gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
                     hooks.image_effect(cam, i, in, out);
                 }
-                if (in != src && !in->is_destroyed()) release_temporary(in);
+                if (in == src) {
+                    if (own_src && !src->is_destroyed()) {
+                        release_temporary(src);
+                        src_released = true;
+                    }
+                } else if (!in->is_destroyed()) {
+                    release_temporary(in);
+                }
                 if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
                     if (out && out != final_out && !out->is_destroyed()) release_temporary(out);
                     in = nullptr;
@@ -1800,15 +1986,31 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             }
             if (copy_back) {
                 if (!copy_back->is_destroyed() && in && in == final_out && !final_out->is_destroyed()) {
-                    gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
-                    blit_quad_rect(final_out, copy_back, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f,
-                                   copy_back == src ? nullptr : &cam_pr);
+                    if (copy_back == src && g_deferred_blit.src == copy_back && g_deferred_blit.dst == final_out) {
+                        // Round-trip identity blit (src -> final_out -> src): both copies cancel out.
+                        // Restore logical active target to copy_back (matching blit_quad_rect(final_out, copy_back))
+                        // so g_active/g_target_rt never point at the just-released final_out temporary.
+                        cancel_deferred_blit();
+                        g_active = copy_back;
+                        g_target_rt = copy_back;
+                        g_target_is_texture = true;
+                        g_target_w = copy_back->width;
+                        g_target_h = copy_back->height;
+                        g_pixel_viewport = {0.0f, 0.0f, float(copy_back->width), float(copy_back->height)};
+                        g_device_target_dirty = true;
+                        touch_gl();
+                        update_deferred_dirty_flag();
+                    } else {
+                        gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
+                        blit_quad_rect(final_out, copy_back, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f,
+                                       copy_back == src ? nullptr : &cam_pr);
+                    }
                 }
                 if (final_out && !final_out->is_destroyed()) release_temporary(final_out);
             } else if (!final_out) {
                 drew_to_backbuffer = true;
             }
-            if (own_src && src && !src->is_destroyed()) release_temporary(src);
+            if (own_src && !src_released && src && !src->is_destroyed()) release_temporary(src);
         } else if (own_src && src && !src->is_destroyed()) {
             static profile::Counter* const c_resolve = profile::counter("render: final_resolve");
             std::optional<profile::Scope> sc_resolve;
@@ -1848,6 +2050,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         touch_gl();
     }
     flush_screen_accum();
+    flush_deferred_blit();
     if (saved_active && saved_active->is_destroyed()) saved_active = nullptr;
     g_active = saved_active;
     bind_device_target(g_active);
@@ -1876,6 +2079,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
 }
 
 void present_frame() {
+    flush_deferred_blit();
     gfx::Device* dev = device();
     if (dev) {
         static profile::Counter* const c_present = profile::counter("render: present");
@@ -1944,6 +2148,7 @@ bool set_pass(Material* m, int pass) {
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
     render_counters().draw_mesh_now++;
     if (!g_pass.valid || !mesh || mesh->is_destroyed() || !device()) return;
+    sync_deferred_blit_for_draw();
     const SubShader* sub = g_pass.shader->active();
     if (!sub) return;
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
@@ -1979,6 +2184,38 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
                     float u0, float v0, float u1, float v1, const Rect* dst_vp) {
     if (src && src->is_destroyed()) src = nullptr;
     if (dst && dst->is_destroyed()) dst = nullptr;
+    if (!g_flushing_deferred_blit && can_defer_identity_blit(src, dst, mat, pass, flip_v, u0, v0, u1, v1, dst_vp)) {
+        auto* src_rt = fast_object_cast<RenderTexture>(src);
+        if (g_deferred_blit.active()) {
+            if (g_deferred_blit.dst == dst && g_deferred_blit.dst != src_rt) {
+                cancel_deferred_blit();
+            } else {
+                flush_deferred_blit();
+            }
+        }
+        g_deferred_blit = {src_rt, dst};
+        g_active = dst;
+        g_target_rt = dst;
+        g_target_is_texture = true;
+        g_target_w = dst->width;
+        g_target_h = dst->height;
+        g_pixel_viewport = {0.0f, 0.0f, float(dst->width), float(dst->height)};
+        g_device_target_dirty = true;
+        g_blit_elision_stats.deferred++;
+        touch_gl();
+        update_deferred_dirty_flag();
+        return;
+    }
+    if (!g_flushing_deferred_blit && g_deferred_blit.active()) {
+        const bool full_overwrite = mat == nullptr && (pass == -1 || pass == 0) && dst_vp == nullptr &&
+                                    dst == g_deferred_blit.dst && src != g_deferred_blit.dst &&
+                                    !transient_overrides_active() && device() && blit_material_usable();
+        if (full_overwrite) {
+            cancel_deferred_blit();
+        } else {
+            flush_deferred_blit();
+        }
+    }
     if (!mat) mat = blit_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data || !device())
         return;
@@ -2021,6 +2258,7 @@ void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vecto
     if (dst && dst->is_destroyed()) dst = nullptr;
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data || !device())
         return;
+    sync_deferred_blit_for_draw();
     static const int32_t blur_offsets = property_id("_BlurOffsets");
     if (count > 0) {
         const float bo[4] = {offsets[0].x, offsets[0].y, 0.0f, 0.0f};
@@ -2294,6 +2532,7 @@ void quad_batch_draw_now(RenderTexture* target, float half_w, float half_h, cons
     if (!target || target->is_destroyed() || !q.material || q.material->is_destroyed() || !q.material->shader ||
         q.material->shader->is_destroyed() || !q.material->shader->data || !device())
         return;
+    sync_deferred_blit_for_draw();
     PropertySheet override_props;
     fill_quad_props(q, override_props);
     const QuadPackPlan plan = resolve_quad_pack(q, override_props, 0);
@@ -2362,6 +2601,7 @@ void gl_load_identity() {
 void gl_clear(bool depth, bool color, const Color& c, float z) {
     gfx::Device* dev = device();
     if (!dev) return;
+    sync_deferred_blit_for_draw();
     bind_device_target(g_active);
     const float rgba[4] = {c.r, c.g, c.b, c.a};
     dev->clear(color, rgba, depth, 1.0f - z, depth, 0);
@@ -2426,6 +2666,7 @@ void gl_end() {
         case 2: topo = gfx::Topology::LineStrip; break;
         default: break;  // TRIANGLES
     }
+    sync_deferred_blit_for_draw();
     bind_device_target(g_active);
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
     draw_immediate(*tris, topo, *g_pass.shader, g_pass.pass, p, g_pass.keywords, g_gl.world);
@@ -2439,6 +2680,7 @@ bool read_back(RenderTexture* rt, int x, int y, int w, int h, std::vector<uint8_
     gfx::Device* dev = device();
     if (!dev) return false;
     if (rt) {
+        if (g_deferred_blit.dst == rt) flush_deferred_blit();
         if (!rt->gpu()) return false;
         return dev->read_pixels(rt->color.get(), x, y, w, h, rgba);
     }
@@ -2498,6 +2740,13 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
 
 void release_temporary(RenderTexture* rt) {
     if (!rt || !rt->temporary) return;
+    if (g_deferred_blit.active()) {
+        if (g_deferred_blit.src == rt) {
+            if (!try_handoff_deferred_blit()) flush_deferred_blit();
+        } else if (g_deferred_blit.dst == rt) {
+            cancel_deferred_blit();
+        }
+    }
     rt->buffer_token = 0;
     if (rt->depth) {
         if (gfx::Device* dev = gfx::existing_device()) dev->discard_depth_stencil(rt->depth.get());
@@ -2508,6 +2757,7 @@ void release_temporary(RenderTexture* rt) {
 
 void forget_temporary(RenderTexture* rt) {
     if (!rt) return;
+    on_render_texture_retiring(rt);
     g_temporaries.erase(std::remove(g_temporaries.begin(), g_temporaries.end(), rt), g_temporaries.end());
 }
 
@@ -2581,6 +2831,49 @@ void mark_render_texture_released() { g_render_texture_release_pending.store(tru
 
 FrameSweepStats frame_sweep_stats_for_test() { return g_frame_sweep_stats; }
 void reset_frame_sweep_stats_for_test() { g_frame_sweep_stats = FrameSweepStats{}; }
+
+bool is_deferred_blit_dst(const RenderTexture* rt) { return rt && g_deferred_blit.dst == rt; }
+
+void flush_deferred_blit_for(const RenderTexture* rt) {
+    if (!rt || g_flushing_deferred_blit || !g_deferred_blit.active()) return;
+    if (g_deferred_blit.src == rt || g_deferred_blit.dst == rt) flush_deferred_blit();
+}
+
+void on_render_texture_releasing(RenderTexture* rt) {
+    if (!rt || g_flushing_deferred_blit || !g_deferred_blit.active()) return;
+    if (g_deferred_blit.dst == rt) {
+        cancel_deferred_blit();
+    } else if (g_deferred_blit.src == rt) {
+        if (!(rt->temporary && try_handoff_deferred_blit())) flush_deferred_blit();
+    }
+}
+
+void on_render_texture_retiring(RenderTexture* rt) {
+    if (!rt || g_flushing_deferred_blit || !g_deferred_blit.active()) return;
+    if (g_deferred_blit.dst == rt) {
+        cancel_deferred_blit();
+    } else if (g_deferred_blit.src == rt) {
+        if (!try_handoff_deferred_blit(/*allow_retiring_src=*/true))
+            flush_deferred_blit(/*allow_retiring_src=*/true);
+    }
+}
+
+BlitElisionStats blit_elision_stats_for_test() { return g_blit_elision_stats; }
+void reset_blit_elision_stats_for_test() { g_blit_elision_stats = BlitElisionStats{}; }
+
+namespace detail {
+void flush_deferred_blit_and_sync_target() {
+    if (g_flushing_deferred_blit) return;
+    if (g_deferred_blit.active()) flush_deferred_blit();
+    if (g_device_target_dirty) {
+        const Rect saved_vp = g_pixel_viewport;
+        RenderTexture* target = (g_target_rt && !g_target_rt->is_destroyed()) ? g_target_rt : nullptr;
+        if (g_active && g_active->is_destroyed()) g_active = nullptr;
+        bind_device_target(target);
+        set_pixel_viewport(saved_vp);
+    }
+}
+}  // namespace detail
 
 // Queued draws outlive the frame they were queued in (a camera's own items wait for that camera,
 // items queued after rendering wait for the next frame), so before the graveyard frees anything

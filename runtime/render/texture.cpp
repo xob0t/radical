@@ -1105,6 +1105,7 @@ gfx::Texture* Cubemap::gpu() {
 // --- RenderTexture -----------------------------------------------------------------------
 
 void RenderTexture::on_retire() {
+    on_render_texture_retiring(this);
     bump_texture_state_generation();
     forget_temporary(this);
     forget_texture(this);
@@ -1116,6 +1117,7 @@ void RenderTexture::on_retire() {
 RenderTexture::~RenderTexture() {
     begin_destroy();
     if (!retired_) {
+        on_render_texture_retiring(this);
         forget_temporary(this);
         forget_texture(this);
         unbind_render_target(this);
@@ -1123,6 +1125,7 @@ RenderTexture::~RenderTexture() {
 }
 
 void RenderTexture::apply_descriptor(const RenderTextureDescriptor& d) {
+    flush_deferred_blit_for(this);
     const bool size_changed = (width != d.width || height != d.height);
     width = d.width;
     height = d.height;
@@ -1164,6 +1167,7 @@ bool is_hdr_target_format(gfx::Format f) {
 bool RenderTexture::create() { return create_on(device()); }
 
 bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_reclaim) {
+    if (is_deferred_blit_dst(this)) flush_deferred_blit_for(this);
     released = false;
     if (!dev || width <= 0 || height <= 0) return false;
     int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
@@ -1197,6 +1201,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     if (want_color && (!color || color->desc.width != width || color->desc.height != height ||
                        (color->desc.format != cf && created_color_format != cf) ||
                        (color->desc.mips != levels && created_mips != levels))) {
+        flush_deferred_blit_for(this);
         gfx::TextureDesc d;
         d.width = width;
         d.height = height;
@@ -1208,6 +1213,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         buffer_token = 0;
         color = dev->create_texture(d, nullptr);
         created_color_format = color ? cf : gfx::Format::Unknown;
+        created_gformat = color ? color_format : fmt::None;
         created_mips = color ? levels : 0;
         bump_texture_state_generation();
         if (color) log_if_spilled(temporary ? "RenderTexture(temp)" : "RenderTexture", name, dev, color.get(), false, false);
@@ -1215,12 +1221,20 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
             depth.reset();
             return false;
         }
+    } else if (want_color && color) {
+        // Reused existing device color texture (e.g., Unity GraphicsFormat changed to another format
+        // mapping to the same device gfx::Format); keep created_gformat/created_mips synchronized so
+        // attachments_ready() holds immediately after create_on().
+        created_gformat = color_format;
+        if (color->desc.mips == levels) created_mips = levels;
     }
     if (!want_color) {
+        flush_deferred_blit_for(this);
         buffer_token = 0;
         if (color) bump_texture_state_generation();
         color.reset();
         created_color_format = gfx::Format::Unknown;
+        created_gformat = fmt::None;
         created_mips = 0;
     }
     if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
@@ -1235,6 +1249,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         if (!depth && optional_prewarm) {
             color.reset();
             created_color_format = gfx::Format::Unknown;
+            created_gformat = fmt::None;
             created_mips = 0;
             return false;
         }
@@ -1246,19 +1261,42 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     return created();
 }
 
+bool RenderTexture::attachments_ready() const {
+    if (!color && !depth) return false;
+    if (color_format != fmt::None) {
+        const int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
+        if (!color || color->desc.width != width || color->desc.height != height ||
+            created_gformat != color_format || (color->desc.mips != levels && created_mips != levels))
+            return false;
+    } else if (color) {
+        return false;
+    }
+    if (depth_format != fmt::None) {
+        if (!depth || depth->desc.width != width || depth->desc.height != height ||
+            depth->desc.format != fmt::to_device(depth_format))
+            return false;
+    } else if (depth) {
+        return false;
+    }
+    return true;
+}
+
 void RenderTexture::release() {
+    on_render_texture_releasing(this);
     unbind_render_target(this);
     buffer_token = 0;
     if (color || depth) bump_texture_state_generation();
     color.reset();
     depth.reset();
     created_color_format = gfx::Format::Unknown;
+    created_gformat = fmt::None;
     created_mips = 0;
     released = false;
 }
 
 gfx::Texture* RenderTexture::gpu() {
-    if (released || !created()) create();
+    if (is_deferred_blit_dst(this)) flush_deferred_blit_for(this);
+    if (released || !attachments_ready()) create();
     return color.get();
 }
 
