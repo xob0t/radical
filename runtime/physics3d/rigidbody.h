@@ -94,6 +94,9 @@ public:
     void refresh_generation();
     void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene);
+    // True when write_back() still has interpolation history or displayed poses to maintain
+    // even if Scene::step() was skipped (e.g. interpolated kinematic bodies).
+    bool needs_write_back_without_step() const;
     Pose pose(const Rigidbody& rb, bool synchronized = false) const;
     void prepare_teleport(Rigidbody& rb);
     void interpolate(float fraction);
@@ -161,6 +164,7 @@ private:
     bool has_history_ = false;
     bool presenting_ = false;
     bool has_nested_active_ = false;
+    bool any_interpolated_ = false;
     uint64_t active_class_gen_ = ~uint64_t(0);
     uint64_t active_epoch_ = ~uint64_t(0);
     uint64_t active_reparent_gen_ = ~uint64_t(0);

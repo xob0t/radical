@@ -2166,7 +2166,7 @@ static std::atomic<uint64_t> g_transform_change_gen{1};
 static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
 static std::atomic<uint64_t> g_canvas_drive_gen{1};
-static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
+static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
 // Main-thread dirty list of Transforms with physics_subtree_count > 0 (O(1) swap-and-pop via physics_dirty_slot).
 static std::vector<Transform*> g_physics_dirty_transforms;
 static std::atomic<bool> g_physics_dirty_overflow{false};

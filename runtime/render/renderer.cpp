@@ -1946,6 +1946,7 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
         return;
     // Graphics.Blit sets the material's main texture to the source.
     mat->props.set_texture(builtins().main_tex, src);
+    note_anim_target_write(mat, AnimWriteDomain::Material, false);
     MatrixState saved = g_gl;
     set_active_target(dst);
     if (dst_vp) set_pixel_viewport(*dst_vp);
@@ -1986,6 +1987,7 @@ void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vecto
     if (count > 0) {
         const float bo[4] = {offsets[0].x, offsets[0].y, 0.0f, 0.0f};
         mat->props.set_vector(blur_offsets, bo);
+        note_anim_target_write(mat, AnimWriteDomain::Material, false);
     }
     PropertySheet bound;
     bound.set_texture(builtins().main_tex, src);

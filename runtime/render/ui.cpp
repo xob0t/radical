@@ -4393,7 +4393,10 @@ void notify_pixel_perfect_moved_renderers() {
     std::vector<DimensionTarget> targets;
     for (Canvas* c : *active) {
         if (!live_active_canvas(c)) continue;
-        if (c->effective_render_mode() == 2 || !c->effective_pixel_perfect()) {
+        Canvas* root = c->root_canvas();
+        const int32_t eff_mode = root ? root->render_mode : c->render_mode;
+        const bool eff_pp = c->override_pixel_perfect ? c->pixel_perfect : (root ? root->pixel_perfect : c->pixel_perfect);
+        if (eff_mode == 2 || !eff_pp) {
             c->pp_watching = false;
             c->pp_last_sync_transform_gen = 0;
             continue;
@@ -4467,9 +4470,14 @@ void prepare_canvases() {
         all_driven = true;
         if (!active->empty()) {
             bool any_rt_moved = false;
+            Canvas* driven_stack[16];
+            std::vector<Canvas*> driven_extra;
+            size_t driven_stack_n = 0;
             for (Canvas* c : *active) {
                 if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
                     last_root_count++;
+                    if (driven_stack_n < 16) driven_stack[driven_stack_n++] = c;
+                    else driven_extra.push_back(c);
                     bool notified = false;
                     bool rt_moved = false;
                     update_canvas_rect_transform(c, notify_dims, &screen_rect, &notified, &rt_moved);
@@ -4494,18 +4502,29 @@ void prepare_canvases() {
                     }
                     return p != nullptr;
                 };
-                for (Canvas* c : *active) {
-                    if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
-                        if (!c->driven_valid) {
-                            all_driven = false;
-                            break;
-                        }
-                        const Transform* rt = c->game_object ? c->game_object->transform() : nullptr;
-                        const Camera* cam = (c->render_mode == 1) ? c->live_world_camera() : nullptr;
-                        const Transform* ct = (cam && cam->game_object) ? cam->game_object->transform() : nullptr;
-                        if (rt != c->driven_rt || cam != c->driven_cam ||
-                            chain_stale(rt ? rt->parent : nullptr, c->driven_parent_chain, c->driven_parent_depth) ||
-                            (cam && chain_stale(ct, c->driven_cam_chain, c->driven_cam_depth))) {
+                auto check_root = [&](Canvas* c) -> bool {
+                    if (!live_active_canvas(c) || !c->is_root_canvas()) return true;
+                    if (!c->driven_valid) return false;
+                    const Transform* rt = c->game_object ? c->game_object->transform() : nullptr;
+                    const Camera* cam = (c->render_mode == 1) ? c->live_world_camera() : nullptr;
+                    if (rt != c->driven_rt || cam != c->driven_cam) return false;
+                    if (!cam && c->driven_parent_depth == 0 && rt && !rt->parent) return true;
+                    const Transform* ct = (cam && cam->game_object) ? cam->game_object->transform() : nullptr;
+                    if (chain_stale(rt ? rt->parent : nullptr, c->driven_parent_chain, c->driven_parent_depth) ||
+                        (cam && chain_stale(ct, c->driven_cam_chain, c->driven_cam_depth))) {
+                        return false;
+                    }
+                    return true;
+                };
+                for (size_t i = 0; i < driven_stack_n; ++i) {
+                    if (!check_root(driven_stack[i])) {
+                        all_driven = false;
+                        break;
+                    }
+                }
+                if (all_driven) {
+                    for (Canvas* c : driven_extra) {
+                        if (!check_root(c)) {
                             all_driven = false;
                             break;
                         }

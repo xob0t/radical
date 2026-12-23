@@ -302,10 +302,177 @@ void exercise() {
            "removing static and dynamic triggers clears cached overlaps cleanly");
 }
 
+void exercise_idle_simulation_skip() {
+    shutdown();
+    reset_sync_stats_for_test();
+
+    // 1. Empty 3D physics world: fixed_update skips simulation step and trigger evals.
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0 && sync_stats_for_test().trigger_evals == 0,
+           "idle skip: empty world runs 0 sim steps and 0 trigger evals");
+
+    // 2. Static-only BoxCollider: skips PhysX step while still syncing transforms for queries
+    //    even with auto_sync_transforms == false.
+    settings().auto_sync_transforms = false;
+    auto* static_go = player::create_game_object("StaticOnly");
+    static_go->transform()->set_position({0, 0, 0});
+    add<BoxCollider>(static_go);
+    sync_transforms();
+    reset_sync_stats_for_test();
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0 && sync_stats_for_test().trigger_evals == 0,
+           "idle skip: static-only collider skips PhysX step and trigger evals");
+    expect(query_scene()->raycast({0, 0, -5}, {0, 0, 1}, 10).has_value(),
+           "idle skip: raycast hits static-only collider");
+
+    // Move static collider with auto_sync_transforms=false, run fixed_update, verify query sees new pose.
+    static_go->transform()->set_position({10, 0, 0});
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0,
+           "idle skip: moving static collider still skips PhysX step");
+    expect(!query_scene()->raycast({0, 0, -5}, {0, 0, 1}, 10).has_value() &&
+               query_scene()->raycast({10, 0, -5}, {0, 0, 1}, 10).has_value(),
+           "idle skip: fixed_update still syncs moved static collider for queries");
+
+    // 3. Single kinematic Rigidbody + trigger SphereCollider (e.g. volume proxy alone in a 2D scene):
+    //    removing static_go triggers one cleanup step to flush PhysX pool slots, then steady-state is 0 steps and 0 trigger evals.
+    retire_object(static_go);
+    fixed_update(0.02f);  // flushes static_go removal
+
+    auto* proxy_go = player::create_game_object("KinProxy");
+    proxy_go->transform()->set_position({1, 0, 0});
+    auto* proxy_rb = add<Rigidbody>(proxy_go);
+    proxy_rb->dynamics.kinematic = true;
+    proxy_rb->dynamics.use_gravity = false;
+    auto* proxy_sphere = add<SphereCollider>(proxy_go);
+    proxy_sphere->is_trigger = true;
+    auto* proxy_script = listen(proxy_go);
+    fixed_update(0.02f);
+    reset_sync_stats_for_test();
+    for (int i = 0; i < 5; ++i) {
+        proxy_go->transform()->set_position({float(i + 2), 0, 0});
+        fixed_update(0.02f);
+    }
+    expect(sync_stats_for_test().sim_steps == 0 && sync_stats_for_test().trigger_evals == 0,
+           "idle skip: lone moving kinematic trigger proxy skips both PhysX step and trigger_pairs");
+
+    // 4. Adding a second static trigger wakes trigger_pairs while STILL skipping PhysX step,
+    //    and delivers OnTriggerEnter/Stay/Exit accurately.
+    auto* vol_go = player::create_game_object("StaticVol");
+    vol_go->transform()->set_position({6, 0, 0});
+    auto* vol_box = add<BoxCollider>(vol_go);
+    vol_box->is_trigger = true;
+    auto* vol_script = listen(vol_go);
+    reset_sync_stats_for_test();
+    expect(step() >= 4 && received(proxy_script, "OnTriggerEnter", vol_box) &&
+               received(vol_script, "OnTriggerEnter", proxy_sphere),
+           "idle skip: kinematic proxy enters static trigger volume with sim_steps skipped");
+    expect(sync_stats_for_test().sim_steps == 0 && sync_stats_for_test().trigger_evals == 1,
+           "idle skip: kinematic-vs-static trigger runs trigger_pairs with 0 PhysX sim steps");
+
+    proxy_go->transform()->set_position({20, 0, 0});
+    expect(step() >= 2 && received(proxy_script, "OnTriggerExit", vol_box) &&
+               received(vol_script, "OnTriggerExit", proxy_sphere),
+           "idle skip: kinematic proxy exits static trigger cleanly");
+    expect(sync_stats_for_test().sim_steps == 0,
+           "idle skip: kinematic trigger exit still runs 0 PhysX sim steps");
+
+    // 5. Kinematic MovePosition & MoveRotation wake PhysX step for target + velocity-clear steps,
+    //    report accurate linear & angular velocities, then return to idle.
+    reset_sync_stats_for_test();
+    proxy_rb->move_position = Vector3{22, 0, 0};
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1 &&
+               std::abs(proxy_go->transform()->position().x - 22.f) < 1e-3f &&
+               std::abs(proxy_rb->velocity.linear.x - 100.f) < 1e-2f,
+           "idle skip: kinematic MovePosition wakes PhysX step, reaches target, and sets linear velocity");
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 2 &&
+               std::abs(proxy_rb->velocity.linear.x) < 1e-4f &&
+               std::abs(proxy_rb->velocity.linear.y) < 1e-4f &&
+               std::abs(proxy_rb->velocity.linear.z) < 1e-4f,
+           "idle skip: post-MovePosition step runs once and resets kinematic linear velocity to zero");
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 2,
+           "idle skip: kinematic body returns to idle after velocity reset step");
+
+    // Kinematic MoveRotation: wakes for target + velocity-clear, sets then clears angular velocity, returns to idle.
+    reset_sync_stats_for_test();
+    constexpr float kHalfSqrt2 = 0.70710678f;
+    proxy_rb->move_rotation = Quaternion{0, kHalfSqrt2, 0, kHalfSqrt2};  // 90 deg around Y
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1 && std::abs(proxy_rb->velocity.angular.y) > 10.f,
+           "idle skip: kinematic MoveRotation wakes PhysX step and sets angular velocity");
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 2 &&
+               std::abs(proxy_rb->velocity.angular.x) < 1e-4f &&
+               std::abs(proxy_rb->velocity.angular.y) < 1e-4f &&
+               std::abs(proxy_rb->velocity.angular.z) < 1e-4f,
+           "idle skip: post-MoveRotation step resets kinematic angular velocity to zero");
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 2,
+           "idle skip: kinematic body returns to idle after MoveRotation velocity reset");
+
+    // 5b. Rejected invalid kinematic target (zero quaternion) is consumed on its fixed step and must
+    //     never block a subsequent valid MovePosition.
+    reset_sync_stats_for_test();
+    proxy_rb->move_rotation = Quaternion{0, 0, 0, 0};
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0 && !proxy_rb->move_rotation.has_value(),
+           "idle skip: rejected invalid kinematic MoveRotation is consumed without stepping");
+    proxy_rb->move_position = Vector3{25, 0, 0};
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1 &&
+               std::abs(proxy_go->transform()->position().x - 25.f) < 1e-3f,
+           "idle skip: subsequent valid MovePosition succeeds after rejected MoveRotation");
+    fixed_update(0.02f);  // velocity clear step
+    fixed_update(0.02f);  // back to idle
+    expect(sync_stats_for_test().sim_steps == 2,
+           "idle skip: returns to idle after recovery MovePosition");
+
+    // 6. Switching isKinematic false -> wakes PhysX step immediately and applies gravity;
+    //    switching back to true -> returns to idle.
+    proxy_rb->dynamics.kinematic = false;
+    proxy_rb->dynamics.use_gravity = true;
+    note_body_dirty(proxy_rb);
+    const float y_before = proxy_go->transform()->position().y;
+    reset_sync_stats_for_test();
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1 && proxy_go->transform()->position().y < y_before,
+           "idle skip: switching to dynamic wakes PhysX step immediately");
+    proxy_rb->dynamics.kinematic = true;
+    note_body_dirty(proxy_rb);
+    fixed_update(0.02f);
+    reset_sync_stats_for_test();
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0,
+           "idle skip: switching back to kinematic returns to idle");
+
+    // 7. Adding/enabling CharacterController wakes PhysX step; disabling returns to idle (after removal flush).
+    auto* cc_go = player::create_game_object("IdleCC");
+    auto* cc = add<CharacterController>(cc_go);
+    reset_sync_stats_for_test();
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1,
+           "idle skip: active CharacterController wakes PhysX step");
+    player::set_behaviour_enabled(cc, false);
+    fixed_update(0.02f);  // flushes controller removal
+    reset_sync_stats_for_test();
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0,
+           "idle skip: disabling CharacterController returns to idle");
+
+    retire_object(cc_go);
+    retire_object(vol_go);
+    retire_object(proxy_go);
+    shutdown();
+}
+
 }  // namespace
 
 int main() {
     install_methods();
+    exercise_idle_simulation_skip();
     exercise();
     shutdown();
     return summary("physics3d_triggers");

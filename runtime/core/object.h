@@ -325,7 +325,8 @@ enum class AnimWriteDomain : uint8_t {
     Sprite = 5,            // SpriteRenderer::sprite
     Collider2D = 6,        // Collider2D properties (physics2d/animated.cpp)
     RenderProp = 7,        // Renderer/SpriteRenderer/CanvasGroup/TrailRenderer registered bool/int props
-    Count = 8,
+    Material = 8,          // Renderer MaterialPropertyBlock / Material::props animated properties
+    Count = 9,
 };
 inline constexpr uint8_t kAnimWriteDomainCount = uint8_t(AnimWriteDomain::Count);
 inline constexpr uint8_t kAnimWriteDomainNone = 0xffu;

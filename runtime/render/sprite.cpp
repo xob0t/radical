@@ -615,6 +615,10 @@ Material* Renderer::get_or_clone_material(size_t index) {
     if (inst.size() <= index) inst.resize(index + 1, nullptr);
     inst[index] = clone;
     clone->note_renderer_ref(this);
+    if (anim_material_bound && index == 0) {
+        clone->anim_bound = true;
+        note_anim_target_write(this, AnimWriteDomain::Material, false);
+    }
     return clone;
 }
 
@@ -623,6 +627,11 @@ void Renderer::push_shared_material(Material* m) {
     if (!has_primary_shared_) {
         primary_shared_material_ = m;
         has_primary_shared_ = true;
+        if (anim_material_bound) {
+            if (m) m->anim_bound = true;
+            if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+            note_anim_target_write(this, AnimWriteDomain::Material, false);
+        }
     } else {
         ensure_rare().extra_shared.push_back(m);
     }
@@ -633,6 +642,11 @@ void Renderer::set_shared_material(size_t index, Material* m) {
     if (index == 0) {
         primary_shared_material_ = m;
         has_primary_shared_ = true;
+        if (anim_material_bound) {
+            if (m) m->anim_bound = true;
+            if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+            note_anim_target_write(this, AnimWriteDomain::Material, false);
+        }
     } else {
         if (!has_primary_shared_) {
             primary_shared_material_ = nullptr;
@@ -654,6 +668,11 @@ void Renderer::set_material(size_t index, Material* m) {
         if (!has_primary_shared_ || !primary_shared_material_) {
             primary_shared_material_ = m;
             has_primary_shared_ = true;
+        }
+        if (anim_material_bound) {
+            if (m) m->anim_bound = true;
+            if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+            note_anim_target_write(this, AnimWriteDomain::Material, false);
         }
     } else {
         if (!has_primary_shared_) {
@@ -690,6 +709,10 @@ void Renderer::set_shared_materials(Material* const* mats, size_t count) {
         if (mats[i]) mats[i]->note_renderer_ref(this);
     primary_shared_material_ = mats[0];
     has_primary_shared_ = true;
+    if (anim_material_bound) {
+        if (mats[0]) mats[0]->anim_bound = true;
+        note_anim_target_write(this, AnimWriteDomain::Material, false);
+    }
     if (count > 1) {
         ensure_rare().extra_shared.assign(mats + 1, mats + count);
     } else if (rare_) {
@@ -699,6 +722,7 @@ void Renderer::set_shared_materials(Material* const* mats, size_t count) {
 }
 
 void Renderer::clear_materials() {
+    if (anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
     if (primary_shared_material_ && !primary_shared_material_->is_destroyed())
         primary_shared_material_->clear_sole_renderer(this);
     primary_shared_material_ = nullptr;
@@ -714,12 +738,25 @@ void Renderer::clear_materials() {
 }
 
 void Renderer::forget_material(const Material* m) {
-    if (primary_shared_material_ == m) primary_shared_material_ = nullptr;
-    if (!rare_) return;
-    for (Material*& slot : rare_->extra_shared)
-        if (slot == m) slot = nullptr;
-    for (Material*& slot : rare_->instanced_materials)
-        if (slot == m) slot = nullptr;
+    bool cleared0 = false;
+    if (primary_shared_material_ == m) {
+        primary_shared_material_ = nullptr;
+        cleared0 = true;
+    }
+    if (rare_) {
+        for (Material*& slot : rare_->extra_shared)
+            if (slot == m) slot = nullptr;
+        for (size_t i = 0; i < rare_->instanced_materials.size(); ++i) {
+            if (rare_->instanced_materials[i] == m) {
+                rare_->instanced_materials[i] = nullptr;
+                if (i == 0) cleared0 = true;
+            }
+        }
+    }
+    if (cleared0 && anim_material_bound) {
+        if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+        note_anim_target_write(this, AnimWriteDomain::Material, false);
+    }
 }
 
 void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
@@ -730,22 +767,38 @@ void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
     auto gone = [&](const Material* m) {
         return m && !lt(m, lo) && !lt(hi, m) && std::binary_search(sorted.begin(), sorted.end(), m, lt);
     };
-    if (gone(primary_shared_material_)) primary_shared_material_ = nullptr;
-    if (!rare_) return;
-    for (Material*& slot : rare_->extra_shared)
-        if (gone(slot)) slot = nullptr;
-    for (Material*& slot : rare_->instanced_materials)
-        if (gone(slot)) slot = nullptr;
+    bool cleared0 = false;
+    if (gone(primary_shared_material_)) {
+        primary_shared_material_ = nullptr;
+        cleared0 = true;
+    }
+    if (rare_) {
+        for (Material*& slot : rare_->extra_shared)
+            if (gone(slot)) slot = nullptr;
+        for (size_t i = 0; i < rare_->instanced_materials.size(); ++i) {
+            if (gone(rare_->instanced_materials[i])) {
+                rare_->instanced_materials[i] = nullptr;
+                if (i == 0) cleared0 = true;
+            }
+        }
+    }
+    if (cleared0 && anim_material_bound) {
+        if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+        note_anim_target_write(this, AnimWriteDomain::Material, false);
+    }
 }
 
-PropertySheet& Renderer::edit_property_block() {
+PropertySheet& Renderer::edit_property_block(bool from_animator) {
     has_property_block = true;
+    if (anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, from_animator);
     return ensure_rare().property_block;
 }
 
 void Renderer::clear_property_block() {
+    const bool had = has_property_block || (rare_ && !rare_->property_block.empty());
     has_property_block = false;
     if (rare_) rare_->property_block.clear();
+    if (had && anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
 }
 
 void Renderer::forget_property_block_texture(const Texture* t) {

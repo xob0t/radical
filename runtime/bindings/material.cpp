@@ -75,6 +75,7 @@ RADICAL_ICALL("UnityEngine.Material::set_shader_Injected(System.IntPtr,System.In
     if (auto* m = object_cast<Material>(self)) {
         m->shader = object_cast<Shader>(shader);
         m->apply_shader_defaults();
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -85,17 +86,26 @@ RADICAL_ICALL("UnityEngine.Material::SetPass_Injected(System.IntPtr,System.Int32
 
 RADICAL_ICALL("UnityEngine.Material::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)", void,
               material_set_float, (intptr_t self, int32_t name, float v)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_float(name, v);
+    if (auto* m = object_cast<Material>(self)) {
+        m->props.set_float(name, v);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
               material_set_color, (intptr_t self, int32_t name, const Color* c)) {
-    if (auto* m = object_cast<Material>(self); m && c) m->props.set_vector(name, &c->r);
+    if (auto* m = object_cast<Material>(self); m && c) {
+        m->props.set_vector(name, &c->r);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl_Injected(System.IntPtr,System.Int32,System.IntPtr)", void,
               material_set_texture, (intptr_t self, int32_t name, intptr_t tex)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_texture(name, object_cast<Texture>(tex));
+    if (auto* m = object_cast<Material>(self)) {
+        m->props.set_texture(name, object_cast<Texture>(tex));
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetFloatImpl_Injected(System.IntPtr,System.Int32)", float, material_get_float,
@@ -142,6 +152,7 @@ RADICAL_ICALL("UnityEngine.Material::CopyPropertiesFromMaterial_Injected(System.
         m->props = o->props;
         m->keywords = o->keywords;
         m->touch_keywords();
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -209,7 +220,10 @@ RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,Uni
 
 RADICAL_ICALL("UnityEngine.Material::SetIntImpl_Injected(System.IntPtr,System.Int32,System.Int32)", void, material_set_int,
               (intptr_t self, int32_t name, int32_t v)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_float(name, float(v));
+    if (auto* m = object_cast<Material>(self)) {
+        m->props.set_float(name, float(v));
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetIntImpl_Injected(System.IntPtr,System.Int32)", int32_t, material_get_int,
@@ -230,7 +244,10 @@ RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.
 
 RADICAL_ICALL("UnityEngine.Material::SetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)", void,
               material_set_matrix, (intptr_t self, int32_t name, const Matrix4* mat)) {
-    if (auto* m = object_cast<Material>(self); m && mat) m->props.set_matrix(name, mat->m);
+    if (auto* m = object_cast<Material>(self); m && mat) {
+        m->props.set_matrix(name, mat->m);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)", void,
@@ -310,6 +327,7 @@ RADICAL_ICALL("UnityEngine.Material::SetTextureOffsetImpl_Injected(System.IntPtr
         st[2] = off->x;
         st[3] = off->y;
         m->props.set_texture_st(name, st);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 
@@ -321,6 +339,7 @@ RADICAL_ICALL("UnityEngine.Material::SetTextureScaleImpl_Injected(System.IntPtr,
         st[0] = sc->x;
         st[1] = sc->y;
         m->props.set_texture_st(name, st);
+        note_anim_target_write(m, AnimWriteDomain::Material, false);
     }
 }
 

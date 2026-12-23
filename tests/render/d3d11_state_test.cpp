@@ -454,6 +454,80 @@ void test_d3d11_gpu_behavior() {
               "GPU: blend_override=false uses c.state.blend directly");
     }
 
+    // GPU Test 6: DXBC vertex shader declaring unread NORMAL0/TANGENT0 (ISGN ReadWriteMask == 0)
+    // omits them from Program::inputs (matching Vita GXM / enabling sprite batching) while still
+    // building a valid ID3D11InputLayout and rendering correctly without NORMAL/TANGENT vertex streams.
+    {
+        const char* vs_unused_attrs_src =
+            "struct VSIn {"
+            "  float3 pos : POSITION;"
+            "  float3 normal : NORMAL;"
+            "  float4 tangent : TANGENT;"
+            "  float2 uv : TEXCOORD0;"
+            "};"
+            "struct VSOut {"
+            "  float4 pos : SV_Position;"
+            "  float2 uv : TEXCOORD0;"
+            "};"
+            "VSOut main(VSIn i) {"
+            "  VSOut o;"
+            "  o.pos = float4(i.pos, 1.0);"
+            "  o.uv = i.uv;"
+            "  return o;"
+            "}";
+        const char* ps_uv_src =
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
+            "  return float4(0.0, uv.x, uv.y, 1.0);"
+            "}";
+        auto vs_u = compile_test_shader(dev, d3d_compile, Stage::Vertex, "vs_unused_attrs", vs_unused_attrs_src);
+        auto ps_u = compile_test_shader(dev, d3d_compile, Stage::Fragment, "ps_uv", ps_uv_src);
+        check(vs_u && ps_u, "GPU: compiled VS with unread NORMAL0/TANGENT0 and PS");
+        if (vs_u && ps_u) {
+            bool has_pos = false, has_uv = false, has_norm = false, has_tan = false;
+            for (const ProgramInput& in : vs_u->inputs) {
+                if (in.semantic == Semantic::Position) has_pos = true;
+                if (in.semantic == Semantic::TexCoord && in.index == 0) has_uv = true;
+                if (in.semantic == Semantic::Normal) has_norm = true;
+                if (in.semantic == Semantic::Tangent) has_tan = true;
+            }
+            check(has_pos && has_uv && !has_norm && !has_tan,
+                  "GPU: Program::inputs keeps read POSITION0/TEXCOORD0 and omits unread NORMAL0/TANGENT0");
+
+            struct Vert {
+                float x, y, z, u, v;
+            };
+            const Vert verts[3] = {
+                {-1.0f, -1.0f, 0.5f, 1.0f, 0.5f},
+                {-1.0f,  3.0f, 0.5f, 1.0f, 0.5f},
+                { 3.0f, -1.0f, 0.5f, 1.0f, 0.5f},
+            };
+            const uint16_t idx[3] = {0, 1, 2};
+            auto vb = dev->create_buffer(BufferKind::Vertex, sizeof(verts), verts, BufferUsage::Static);
+            auto ib = dev->create_buffer(BufferKind::Index, sizeof(idx), idx, BufferUsage::Static);
+            const VertexAttrib attribs[2] = {
+                {Semantic::Position, 0, AttribFormat::Float32, 3, 0, 0},
+                {Semantic::TexCoord, 0, AttribFormat::Float32, 2, 0, 12},
+            };
+            DrawCall c;
+            c.vs = vs_u.get();
+            c.ps = ps_u.get();
+            c.streams[0] = {vb.get(), sizeof(Vert), 0};
+            c.stream_count = 1;
+            c.attribs = attribs;
+            c.attrib_count = 2;
+            c.index_buffer = ib.get();
+            c.index_count = 3;
+            c.state.ztest = 8;
+            c.state.zwrite = false;
+            c.state.cull = 0;
+
+            dev->clear(true, red, false, 0, false, 0);
+            dev->draw(c);
+            check(pixel_is(dev, color.get(), 32, 32, 0, 255, 128),
+                  "GPU: draw with unread NORMAL0/TANGENT0 creates valid InputLayout and renders exact pixels");
+        }
+    }
+
     dev->set_render_target(nullptr, nullptr);
 #endif
 }

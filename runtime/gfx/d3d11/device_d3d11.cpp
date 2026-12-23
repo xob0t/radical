@@ -303,11 +303,13 @@ D3D11_TEXTURE_ADDRESS_MODE address(Wrap w) {
     return D3D11_TEXTURE_ADDRESS_WRAP;
 }
 
-// DXBC input signature (ISGN): the vertex attributes a program reads.
-// The input signature: the vertex attributes a program reads, and (in system_values) the
-// generated values it reads.
-std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage stage, uint32_t& system_values) {
+// DXBC input signature (ISGN): the vertex attributes declared by a program (all_out, needed by
+// ID3D11Device::CreateInputLayout) and the subset actually read (return value, ReadWriteMask != 0,
+// matching Vita GXM's compiled attribute table), plus the generated system values it reads.
+std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage stage, uint32_t& system_values,
+                                     std::vector<ProgramInput>* all_out = nullptr) {
     std::vector<ProgramInput> out;
+    if (all_out) all_out->clear();
     system_values = 0;
     if (size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return out;
     uint32_t chunks = 0;
@@ -330,6 +332,7 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage sta
             std::memcpy(&comp_type, e + 12, 4);
             std::memcpy(&reg, e + 16, 4);
             uint8_t mask = e[20];
+            uint8_t rw_mask = e[21];
             if (sysval != 0) {
                 // D3D_NAME: 1 POSITION, 6 VERTEX_ID, 7 PRIMITIVE_ID, 8 INSTANCE_ID, 9 IS_FRONT_FACE,
                 // 10 SAMPLE_INDEX; clip and cull distances are 2 and 3.
@@ -353,7 +356,12 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage sta
             in.components = uint8_t(comps);
             if (in.semantic == Semantic::Other)
                 RWARN("d3d11", "vertex input %s%u has no mesh channel", reinterpret_cast<const char*>(data + name_off), sem_index);
-            out.push_back(in);
+            if (all_out) all_out->push_back(in);
+            // DXBC ISGN ReadWriteMask (byte 21) is 0 for declared vertex inputs that the
+            // shader never reads (e.g. Shader Graph's unused NORMAL0/TANGENT0). CreateInputLayout
+            // still requires the full ISGN (all_out), while Program::inputs reports only read
+            // attributes to match Vita GXM and enable CPU-transform sprite batching.
+            if (rw_mask != 0) out.push_back(in);
         }
     }
     return out;
@@ -400,6 +408,7 @@ public:
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
     std::vector<uint8_t> blob;  // vertex programs: kept for input layouts
+    std::vector<ProgramInput> layout_inputs;  // full ISGN (including ReadWriteMask == 0) for CreateInputLayout
 };
 
 class D3D11Device : public Device {
@@ -1240,7 +1249,7 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
     if (stage == Stage::Vertex) {
         hr = dev_->CreateVertexShader(blob, size, nullptr, &p->vs);
         p->blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
-        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
+        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values, &p->layout_inputs);
     } else {
         hr = dev_->CreatePixelShader(blob, size, nullptr, &p->ps);
         parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
@@ -1612,7 +1621,7 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
     D3D11_INPUT_ELEMENT_DESC elems[32];
     int n = 0;
     default_slot = -1;
-    for (const ProgramInput& in : vs->inputs) {
+    for (const ProgramInput& in : vs->layout_inputs) {
         if (n >= 32) break;
         const VertexAttrib* a = nullptr;
         for (int i = 0; i < count; i++)

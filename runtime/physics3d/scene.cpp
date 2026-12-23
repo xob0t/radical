@@ -613,6 +613,10 @@ struct Scene::Impl {
     uint64_t static_bulk_epoch = 1;
     uint64_t static_trigger_epoch = 1;
     uint64_t removal_epoch = 1;
+    uint32_t non_kinematic_dynamic_count = 0;
+    bool kinematic_target_pending = false;
+    bool kinematic_velocity_pending_clear = false;
+    bool removal_pending_step = false;
 
     static bool sphere_intersects_bounds(const PxVec3& c, float r, const PxBounds3& b) {
         return c.x + r >= b.minimum.x && c.x - r <= b.maximum.x &&
@@ -864,6 +868,8 @@ struct Scene::Impl {
         track_actor_query_layers(*actor, +1);
         if (const auto* dy = actor->is<PxRigidDynamic>()) {
             track_cached_actor(dynamic_actors, dy, +1);
+            if (!dy->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC))
+                ++non_kinematic_dynamic_count;
         } else {
             note_static_dirty(id, false);
         }
@@ -908,6 +914,22 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, floa
 }
 
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
+
+bool Scene::needs_simulation_step() const {
+    const auto& w = *impl_;
+    return w.non_kinematic_dynamic_count != 0 ||
+           !w.controllers.empty() ||
+           !w.joints.empty() ||
+           w.kinematic_target_pending ||
+           w.kinematic_velocity_pending_clear ||
+           w.removal_pending_step;
+}
+
+size_t Scene::actor_count() const { return impl_->actors.size(); }
+
+bool Scene::has_moving_actors() const {
+    return !impl_->dynamic_actors.empty() || !impl_->controllers.empty();
+}
 
 BodyId Scene::add(const Body& body) {
     const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger,
@@ -1031,9 +1053,12 @@ bool Scene::remove(BodyId id) {
     if (actor == w.actors.end()) return false;
     if (const auto* dy = actor->second->is<PxRigidDynamic>()) {
         for (auto it = w.joints.begin(); it != w.joints.end();) {
-            if (it->second.owner == id || it->second.connected == id) it = w.joints.erase(it);
-            else ++it;
+            if (it->second.owner == id || it->second.connected == id) {
+                it = w.joints.erase(it);
+            } else ++it;
         }
+        if (!dy->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC) && w.non_kinematic_dynamic_count > 0)
+            --w.non_kinematic_dynamic_count;
         w.track_cached_actor(w.dynamic_actors, dy, -1);
         if (!w.dynamic_trigger_actors.empty()) w.removed_dynamic_bodies.push_back(id);
     } else {
@@ -1042,13 +1067,20 @@ bool Scene::remove(BodyId id) {
     w.track_actor_query_layers(*actor->second, -1);
     w.unregister_actor_shapes(*actor->second);
     w.actors.erase(actor);
+    w.removal_pending_step = true;
     ++w.removal_epoch;
     return true;
 }
 
 uint64_t Scene::removal_epoch() const { return impl_->removal_epoch; }
 
-bool Scene::remove_joint(JointId id) { return impl_->joints.erase(id) != 0; }
+bool Scene::remove_joint(JointId id) {
+    if (impl_->joints.erase(id) != 0) {
+        impl_->removal_pending_step = true;
+        return true;
+    }
+    return false;
+}
 
 JointId Scene::add_character_joint(BodyId owner, BodyId connected, Quaternion rest, const CharacterConstraint& c) {
     auto& w = *impl_;
@@ -1142,7 +1174,15 @@ bool Scene::set_motion(BodyId id, const Dynamics& d) {
     if (it == impl_->actors.end()) return false;
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return false;
+    const bool was_kinematic = rb->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
     configure_motion(*rb, d);
+    if (was_kinematic != d.kinematic) {
+        if (d.kinematic) {
+            if (impl_->non_kinematic_dynamic_count > 0) --impl_->non_kinematic_dynamic_count;
+        } else {
+            ++impl_->non_kinematic_dynamic_count;
+        }
+    }
     const auto mode = collision_mode(d);
     const auto count = rb->getNbShapes();
     for (PxU32 i = 0; i < count; ++i) {
@@ -1394,6 +1434,7 @@ bool Scene::move_kinematic(BodyId id, Pose target) {
     auto* rb = impl_->moving(id, true);
     if (!rb || !px(target).isValid()) return false;
     rb->setKinematicTarget(px(target));
+    impl_->kinematic_target_pending = true;
     return true;
 }
 
@@ -1435,7 +1476,12 @@ bool Scene::step(float seconds) {
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
     impl_->scene->simulate(seconds);
     PxU32 error = 0;
-    return impl_->scene->fetchResults(true, &error) && !error;
+    const bool ok = impl_->scene->fetchResults(true, &error) && !error;
+    const bool had_kin_target = impl_->kinematic_target_pending;
+    impl_->kinematic_target_pending = false;
+    impl_->kinematic_velocity_pending_clear = had_kin_target;
+    impl_->removal_pending_step = false;
+    return ok;
 }
 
 std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->contacts.reports); }

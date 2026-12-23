@@ -51,6 +51,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/line.h"
+#include "render/renderer.h"
 #include "render/sprite.h"
 #include "render/ui.h"
 #include "render/visibility.h"
@@ -6214,6 +6215,427 @@ int main() {
         retire_object(mctrl);
         retire_object(c_base);
         retire_object(c_upper);
+    }
+
+    // AnimWriteDomain::Material unchanged-write skipping and external invalidation:
+    // - Unchanged Kind::Material Animator hits whole_skip without writing slots;
+    // - External Renderer::clear_property_block(), Renderer::edit_property_block(), Material.SetFloat,
+    //   and Renderer::set_shared_material() immediately invalidate AnimWriteDomain::Material so the next
+    //   Animator evaluation restores the animated values cleanly (100% Unity semantics);
+    // - Unrelated SpriteRenderer (not Kind::Material-bound) mutating its property block does NOT bump
+    //   AnimWriteDomain::Material.
+    {
+        const int32_t fade_id = render::property_id("_Fade");
+        const int32_t color_id = render::property_id("_Tint");
+
+        auto* mat = new render::Material();
+        mat->props.set_float(fade_id, 0.35f);  // initially matches clip value to test no-MPB-yet invalidation
+        const float init_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        mat->props.set_vector(color_id, init_tint);
+
+        auto d = std::make_shared<anim::ClipData>();
+        d->constants = {0.35f, 0.25f};
+        anim::Binding bf;
+        bf.path = h("fx");
+        bf.type_id = int32_t(ClassID::SpriteRenderer);
+        bf.custom_type = anim::kCustomRendererMaterial;
+        bf.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+        bf.first_curve = 0;
+        bf.curves = 1;
+        anim::Binding ba;
+        ba.path = h("fx");
+        ba.type_id = int32_t(ClassID::SpriteRenderer);
+        ba.custom_type = anim::kCustomRendererMaterial;
+        ba.attribute = (3u << 28) | (h("_Tint") & 0x0fffffffu);
+        ba.first_curve = 1;
+        ba.curves = 1;
+        d->bindings = {bf, ba};
+
+        AnimationClip* mclip = make_clip("MatSkip", 1.0f, true, d);
+        anim::StateMachine msm;
+        msm.states = {state("Hold", 0)};
+        auto* mctrl = make_ctrl({mclip}, {}, {msm}, {anim::Layer{}});
+
+        GameObject* mroot = make_go("matskip_root", nullptr);
+        GameObject* mfx = make_go("fx", mroot->transform());
+        auto* sr = new render::SpriteRenderer();
+        sr->push_shared_material(mat);
+        mfx->add_component(sr);
+        auto* ma = new Animator();
+        mroot->add_component(ma);
+        ma->controller = mctrl;
+        ma->ensure_initialized();
+
+        // First evaluation writes _Tint.a=0.25 into MPB and observes _Fade==0.35 from material.
+        anim::update_one(ma, 0.0f);
+        auto read_fade = [&]() -> float {
+            if (const auto* pb = sr->property_block_if_any())
+                if (const auto* pv = pb->find(fade_id)) return pv->as_float();
+            if (auto* m = sr->active_material(0))
+                if (const auto* pv = m->props.find(fade_id)) return pv->as_float();
+            return -1.0f;
+        };
+        auto read_tint_a = [&]() -> float {
+            if (const auto* pb = sr->property_block_if_any())
+                if (const auto* pv = pb->find(color_id)) return pv->vec_component(3);
+            if (auto* m = sr->active_material(0))
+                if (const auto* pv = m->props.find(color_id)) return pv->vec_component(3);
+            return -1.0f;
+        };
+        expect(near(read_fade(), 0.35f) && near(read_tint_a(), 0.25f),
+               "Material domain: initial evaluation applies float and color-channel curves");
+
+        // Second evaluation with dt=0 must hit whole_skip with 0 written slots.
+        anim::reset_skip_write_stats();
+        anim::update_one(ma, 0.0f);
+        auto st1 = anim::skip_write_stats();
+        expect(st1.whole_skipped_animators == 1 && st1.slot_written == 0,
+               "Material domain: unchanged Kind::Material Animator hits whole_skip with 0 writes");
+
+        // Unrelated Renderer (even with anim_bound=true from non-Material animation) editing its MPB
+        // must NOT bump AnimWriteDomain::Material.
+        auto* unrelated_sr = new render::SpriteRenderer();
+        unrelated_sr->anim_bound = true;
+        const uint64_t mat_ep_before = anim_write_epoch(AnimWriteDomain::Material);
+        unrelated_sr->edit_property_block().set_float(fade_id, 0.9f);
+        unrelated_sr->clear_property_block();
+        expect(anim_write_epoch(AnimWriteDomain::Material) == mat_ep_before,
+               "Material domain: unrelated Renderer MPB edits do not bump AnimWriteDomain::Material");
+        delete unrelated_sr;
+
+        // External SetPropertyBlock(null) / clear_property_block() must invalidate skip and restore _Tint.a=0.25.
+        sr->clear_property_block();
+        expect(near(read_tint_a(), 1.0f), "Material domain: clear_property_block reverts _Tint.a to material default");
+        anim::update_one(ma, 0.0f);
+        expect(near(read_tint_a(), 0.25f),
+               "Material domain: next Animator tick restores _Tint.a after clear_property_block");
+
+        // External MPB overwrite must invalidate skip and restore _Fade=0.35.
+        sr->edit_property_block().set_float(fade_id, 0.99f);
+        anim::update_one(ma, 0.0f);
+        expect(near(read_fade(), 0.35f),
+               "Material domain: next Animator tick restores _Fade after external MPB write");
+
+        // External Material.SetFloat when _Fade had no MPB override (fell back to Material::props):
+        // clear MPB, let Animator settle with _Fade matching Material::props (0.35), then mutate Material::props.
+        sr->clear_property_block();
+        anim::update_one(ma, 0.0f);  // settles: _Fade not in MPB (matches mat 0.35), _Tint in MPB (0.25)
+        auto set_mat_float = reinterpret_cast<void (*)(intptr_t, int32_t, float)>(
+            icalls::registered_for_test("UnityEngine.Material::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)"));
+        expect(set_mat_float != nullptr, "Material domain: Material.SetFloatImpl icall registered");
+        if (set_mat_float) {
+            set_mat_float(reinterpret_cast<intptr_t>(mat), fade_id, 0.88f);
+            expect(near(read_fade(), 0.88f), "Material domain: external Material.SetFloat updates fallback value");
+            anim::update_one(ma, 0.0f);
+            expect(near(read_fade(), 0.35f),
+                   "Material domain: next Animator tick overrides _Fade into MPB after Material.SetFloat");
+        }
+
+        // External Renderer::set_shared_material() swap must also invalidate skip cleanly.
+        sr->clear_property_block();
+        auto* mat2 = new render::Material();
+        mat2->props.set_float(fade_id, 0.77f);
+        mat2->props.set_vector(color_id, init_tint);
+        sr->set_shared_material(0, mat2);
+        anim::update_one(ma, 0.0f);
+        expect(near(read_fade(), 0.35f) && near(read_tint_a(), 0.25f),
+               "Material domain: next Animator tick re-applies curves after sharedMaterial swap");
+
+        player::destroy_immediate(mroot);
+        retire_object(mctrl);
+        retire_object(mclip);
+        retire_object(mat);
+        retire_object(mat2);
+    }
+
+    // Regression tests for AnimWriteDomain::Material edge cases (PR #930 review):
+    // 1. Kind::MaterialRef swapping material mid-evaluation (after an earlier Kind::Material slot) must
+    //    not suppress re-applying the animated property onto the new material on the next evaluation.
+    {
+        const int32_t fade_id = render::property_id("_Fade");
+        auto* mat_a = new render::Material();
+        mat_a->props.set_float(fade_id, 0.35f);
+        auto* mat_b = new render::Material();
+        mat_b->props.set_float(fade_id, 0.95f);
+
+        auto d = std::make_shared<anim::ClipData>();
+        // Slot 0: Kind::Material constant 0.35 (matches mat_a, so frame 0 creates no MPB).
+        // Slot 1: Kind::MaterialRef swaps sharedMaterial[0] from mat_a (t=0) to mat_b (t>=0.5).
+        d->constants = {0.35f};
+        add_streamed_curve(*d, {{0.0f, 0.0f}, {0.5f, 1.0f}}, false);
+        d->pptrs.resize(2);
+        d->pptr_ids = {mat_a->instance_id, mat_b->instance_id};
+        d->pptr_resolved = {1, 1};
+
+        anim::Binding b_mat;
+        b_mat.path = h("fx");
+        b_mat.type_id = int32_t(ClassID::SpriteRenderer);
+        b_mat.custom_type = anim::kCustomRendererMaterial;
+        b_mat.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+        b_mat.first_curve = 1;  // constant curve (streamed=1, dense=0, constant index 0 => slot 1)
+        b_mat.curves = 1;
+
+        anim::Binding b_ref;
+        b_ref.path = h("fx");
+        b_ref.type_id = int32_t(ClassID::SpriteRenderer);
+        b_ref.custom_type = anim::kCustomRenderer;
+        b_ref.attribute = 0;  // sharedMaterial[0]
+        b_ref.first_curve = 0;  // streamed curve 0
+        b_ref.curves = 1;
+        b_ref.is_pptr = true;
+        d->bindings = {b_mat, b_ref};
+
+        AnimationClip* clip = make_clip("MatSwapMidEval", 1.0f, false, d);
+        anim::StateMachine sm;
+        sm.states = {state("Swap", 0)};
+        auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        GameObject* root_go = make_go("matswap_root", nullptr);
+        GameObject* fx_go = make_go("fx", root_go->transform());
+        auto* sr = new render::SpriteRenderer();
+        sr->push_shared_material(mat_a);
+        fx_go->add_component(sr);
+        auto* anim_c = new Animator();
+        root_go->add_component(anim_c);
+        anim_c->controller = c;
+        anim_c->ensure_initialized();
+
+        auto read_fade = [&]() -> float {
+            if (const auto* pb = sr->property_block_if_any())
+                if (const auto* pv = pb->find(fade_id)) return pv->as_float();
+            if (auto* m = sr->active_material(0))
+                if (const auto* pv = m->props.find(fade_id)) return pv->as_float();
+            return -1.0f;
+        };
+
+        // t=0: mat_a is active, _Fade==0.35 matches mat_a (no MPB).
+        anim::update_one(anim_c, 0.0f);
+        expect(sr->active_material(0) == mat_a && near(read_fade(), 0.35f),
+               "MaterialRef mid-eval: t=0 keeps mat_a and _Fade=0.35");
+        // t=0.6: Slot 0 runs first (still sees mat_a==0.35), then Slot 1 swaps to mat_b (0.95).
+        anim::update_one(anim_c, 0.6f);
+        expect(sr->active_material(0) == mat_b,
+               "MaterialRef mid-eval: t=0.6 swaps sharedMaterial to mat_b");
+        // Next tick (same pose, dt=0): must NOT skip Slot 0; must write _Fade=0.35 over mat_b's 0.95.
+        anim::update_one(anim_c, 0.0f);
+        expect(near(read_fade(), 0.35f),
+               "MaterialRef mid-eval: next tick restores _Fade=0.35 on swapped mat_b (not 0.95)");
+
+        player::destroy_immediate(root_go);
+        retire_object(c);
+        retire_object(clip);
+        retire_object(mat_a);
+        retire_object(mat_b);
+    }
+
+    // 2. Retiring an instanced material (both single retire and batch forget_materials) falls back to the
+    //    shared material and marks it anim_bound so subsequent Material.SetFloat invalidates the cache.
+    {
+        const int32_t fade_id = render::property_id("_Fade");
+        auto set_mat_float = reinterpret_cast<void (*)(intptr_t, int32_t, float)>(
+            icalls::registered_for_test("UnityEngine.Material::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)"));
+
+        for (int mode = 0; mode < 2; ++mode) {
+            auto* shared = new render::Material();
+            shared->props.set_float(fade_id, 0.35f);
+            auto* inst = new render::Material();
+            inst->props.set_float(fade_id, 0.35f);
+
+            auto d = std::make_shared<anim::ClipData>();
+            d->constants = {0.35f};
+            anim::Binding bf;
+            bf.path = h("fx");
+            bf.type_id = int32_t(ClassID::SpriteRenderer);
+            bf.custom_type = anim::kCustomRendererMaterial;
+            bf.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+            bf.first_curve = 0;
+            bf.curves = 1;
+            d->bindings = {bf};
+
+            AnimationClip* clip = make_clip("InstFallback", 1.0f, true, d);
+            anim::StateMachine sm;
+            sm.states = {state("Hold", 0)};
+            auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+            GameObject* root_go = make_go("instfb_root", nullptr);
+            GameObject* fx_go = make_go("fx", root_go->transform());
+            auto* sr = new render::SpriteRenderer();
+            sr->push_shared_material(shared);
+            sr->set_material(0, inst);  // instanced material active before bind
+            fx_go->add_component(sr);
+            auto* anim_c = new Animator();
+            root_go->add_component(anim_c);
+            anim_c->controller = c;
+            anim_c->ensure_initialized();
+
+            anim::update_one(anim_c, 0.0f);
+            // Retire instanced material: single path (mode 0) vs batch forget_materials path (mode 1).
+            if (mode == 0) {
+                retire_object(inst);
+            } else {
+                std::vector<const render::Material*> batch{inst};
+                sr->forget_materials(batch);
+                retire_object(inst);
+            }
+            expect(sr->active_material(0) == shared,
+                   mode == 0 ? "Instanced retire (single): Renderer falls back to shared material"
+                             : "Instanced retire (batch): Renderer falls back to shared material");
+
+            // Settle Animator on fallback shared material (still 0.35 -> no MPB).
+            anim::update_one(anim_c, 0.0f);
+            // Now mutate fallback shared material externally via Material.SetFloat -> must bump epoch & restore 0.35.
+            if (set_mat_float) set_mat_float(reinterpret_cast<intptr_t>(shared), fade_id, 0.88f);
+            anim::update_one(anim_c, 0.0f);
+            const auto* pb = sr->property_block_if_any();
+            const auto* pv = pb ? pb->find(fade_id) : nullptr;
+            expect(pv && near(pv->as_float(), 0.35f),
+                   mode == 0 ? "Instanced retire (single): Material.SetFloat on fallback shared restores _Fade=0.35"
+                             : "Instanced retire (batch): Material.SetFloat on fallback shared restores _Fade=0.35");
+
+            player::destroy_immediate(root_go);
+            retire_object(c);
+            retire_object(clip);
+            retire_object(shared);
+        }
+    }
+
+    // 3. Scalar (comp = -1) and vector component (comp = 3) on the same Material property alias:
+    //    changing scalar followed by constant alpha must keep alpha at 0.25 (not overwritten by scalar 0.77).
+    {
+        const int32_t prop_id = render::property_id("_MixProp");
+        auto* mat = new render::Material();
+        const float init_v[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        mat->props.set_vector(prop_id, init_v);
+
+        auto d = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d, {{0.0f, 0.10f}, {1.0f, 0.77f}}, true);
+        d->constants = {0.25f};
+
+        anim::Binding b_scalar;
+        b_scalar.path = h("fx");
+        b_scalar.type_id = int32_t(ClassID::SpriteRenderer);
+        b_scalar.custom_type = anim::kCustomRendererMaterial;
+        b_scalar.attribute = (8u << 28) | (h("_MixProp") & 0x0fffffffu);
+        b_scalar.first_curve = 0;  // streamed curve
+        b_scalar.curves = 1;
+
+        anim::Binding b_alpha;
+        b_alpha.path = h("fx");
+        b_alpha.type_id = int32_t(ClassID::SpriteRenderer);
+        b_alpha.custom_type = anim::kCustomRendererMaterial;
+        b_alpha.attribute = (3u << 28) | (h("_MixProp") & 0x0fffffffu);
+        b_alpha.first_curve = 1;  // constant curve 0.25
+        b_alpha.curves = 1;
+        d->bindings = {b_scalar, b_alpha};
+
+        AnimationClip* clip = make_clip("ScalarVecAlias", 1.0f, false, d);
+        anim::StateMachine sm;
+        sm.states = {state("Run", 0)};
+        auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        GameObject* root_go = make_go("sv_alias_root", nullptr);
+        GameObject* fx_go = make_go("fx", root_go->transform());
+        auto* sr = new render::SpriteRenderer();
+        sr->push_shared_material(mat);
+        fx_go->add_component(sr);
+        auto* anim_c = new Animator();
+        root_go->add_component(anim_c);
+        anim_c->controller = c;
+        anim_c->ensure_initialized();
+
+        anim::update_one(anim_c, 0.0f);
+        anim::update_one(anim_c, 1.0f);
+        const auto* pb = sr->property_block_if_any();
+        const auto* pv = pb ? pb->find(prop_id) : nullptr;
+        expect(pv && near(pv->vec_component(0), 0.77f, 1e-3f) && near(pv->vec_component(3), 0.25f, 1e-3f),
+               "Material scalar+vector alias: changing scalar (0.77) does not clobber constant alpha (0.25)");
+
+        player::destroy_immediate(root_go);
+        retire_object(c);
+        retire_object(clip);
+        retire_object(mat);
+    }
+
+    // 4. Graphics.BlitMultiTap mutating _BlurOffsets on an Animator-bound Material must invalidate
+    //    AnimWriteDomain::Material so the next Animator tick restores _BlurOffsets.x=0.35 (not 0.90).
+    {
+        struct MinimalDevice final : gfx::Device {
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc&, const void*, size_t) override { return nullptr; }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override { return nullptr; }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t, const gfx::ProgramLayout*) override { return nullptr; }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void draw(const gfx::DrawCall&) override {}
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+        MinimalDevice dev;
+        render::set_device_for_test(&dev);
+
+        const int32_t blur_id = render::property_id("_BlurOffsets");
+        auto* sh = new render::Shader();
+        sh->data = std::make_shared<render::ShaderData>();
+        auto* mat = new render::Material();
+        mat->shader = sh;
+        const float init_bo[4] = {0.35f, 0.0f, 0.0f, 0.0f};
+        mat->props.set_vector(blur_id, init_bo);
+
+        auto d = std::make_shared<anim::ClipData>();
+        d->constants = {0.35f};
+        anim::Binding bb;
+        bb.path = h("fx");
+        bb.type_id = int32_t(ClassID::SpriteRenderer);
+        bb.custom_type = anim::kCustomRendererMaterial;
+        bb.attribute = (0u << 28) | (h("_BlurOffsets") & 0x0fffffffu);
+        bb.first_curve = 0;
+        bb.curves = 1;
+        d->bindings = {bb};
+
+        AnimationClip* clip = make_clip("BlurAnim", 1.0f, true, d);
+        anim::StateMachine sm;
+        sm.states = {state("Hold", 0)};
+        auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        GameObject* root_go = make_go("blur_root", nullptr);
+        GameObject* fx_go = make_go("fx", root_go->transform());
+        auto* sr = new render::SpriteRenderer();
+        sr->push_shared_material(mat);
+        fx_go->add_component(sr);
+        auto* anim_c = new Animator();
+        root_go->add_component(anim_c);
+        anim_c->controller = c;
+        anim_c->ensure_initialized();
+
+        // Settle Animator (_BlurOffsets.x == 0.35 matches mat -> no MPB yet).
+        anim::update_one(anim_c, 0.0f);
+        const Vector2 tap[1] = {{0.90f, 0.0f}};
+        render::blit_multi_tap(nullptr, nullptr, mat, tap, 1);
+        expect(near(mat->props.find(blur_id)->vec_component(0), 0.90f),
+               "BlitMultiTap invalidation: BlitMultiTap updates _BlurOffsets.x to 0.90");
+        anim::update_one(anim_c, 0.0f);
+        const auto* pb = sr->property_block_if_any();
+        const auto* pv = pb ? pb->find(blur_id) : nullptr;
+        expect(pv && near(pv->vec_component(0), 0.35f),
+               "BlitMultiTap invalidation: next Animator tick restores _BlurOffsets.x=0.35 (not 0.90)");
+
+        render::set_device_for_test(nullptr);
+        player::destroy_immediate(root_go);
+        retire_object(c);
+        retire_object(clip);
+        retire_object(mat);
+        retire_object(sh);
     }
 
     delete move;
