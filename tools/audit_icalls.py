@@ -152,17 +152,22 @@ def _scan_cpp_file(path: Path, base_dir: Path) -> list[tuple[str, str]]:
     return out
 
 
+CPP_SCAN_SUFFIXES = frozenset({".cpp", ".h", ".hpp"})
+
+
 def extract_cpp_icalls(cpp_dir: Path) -> tuple[dict[str, dict], int]:
-    """Scans all *.cpp files under `cpp_dir` for dn2cpp_radical_resolve_icall("...").
+    """Scans all *.cpp/*.h/*.hpp files under `cpp_dir` for dn2cpp_radical_resolve_icall("...").
 
     Returns (refs_by_icall, file_count), where each value is
     {"occurrences": int, "files": list[str]}.
     """
     if not cpp_dir.is_dir():
         raise ValueError(f"--cpp-dir is not a directory: {cpp_dir}")
-    cpp_files = sorted(cpp_dir.rglob("*.cpp"))
+    cpp_files = sorted(
+        p for p in cpp_dir.rglob("*") if p.is_file() and p.suffix.lower() in CPP_SCAN_SUFFIXES
+    )
     if not cpp_files:
-        raise ValueError(f"no .cpp files found under --cpp-dir: {cpp_dir}")
+        raise ValueError(f"no .cpp/.h/.hpp files found under --cpp-dir: {cpp_dir}")
 
     counts: dict[str, int] = defaultdict(int)
     files_map: dict[str, set[str]] = defaultdict(set)

@@ -182,6 +182,10 @@ class ExtractInputsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cpp = Path(d) / "cpp"
             (cpp / "sub").mkdir(parents=True)
+            (cpp / "generated.h").write_text(
+                'inline void inline_icall() { dn2cpp_radical_resolve_icall("UnityEngine.Light::get_color_Injected(UnityEngine.Color&)"); }\n',
+                encoding="utf-8",
+            )
             (cpp / "generated_b1.cpp").write_text(
                 'void f() { dn2cpp_radical_resolve_icall("UnityEngine.Screen::get_width()"); '
                 'dn2cpp_radical_resolve_icall("UnityEngine.Screen::get_width()"); }\n'
@@ -193,7 +197,11 @@ class ExtractInputsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             refs, nfiles = audit.extract_cpp_icalls(cpp)
-            self.assertEqual(nfiles, 2)
+            self.assertEqual(nfiles, 3)
+            self.assertEqual(
+                refs["UnityEngine.Light::get_color_Injected(UnityEngine.Color&)"],
+                {"occurrences": 1, "files": ["generated.h"]},
+            )
             self.assertEqual(
                 refs["UnityEngine.Screen::get_width()"],
                 {"occurrences": 3, "files": ["generated_b1.cpp", "sub/generated_b2.cpp"]},
@@ -210,7 +218,7 @@ class ExtractInputsTest(unittest.TestCase):
                 audit.extract_cpp_icalls(missing)
             empty = Path(d) / "empty"
             empty.mkdir()
-            with self.assertRaisesRegex(ValueError, "no .cpp files"):
+            with self.assertRaisesRegex(ValueError, "no .cpp/.h/.hpp files"):
                 audit.extract_cpp_icalls(empty)
 
     def test_extract_list_icalls_comments_and_duplicates(self):
