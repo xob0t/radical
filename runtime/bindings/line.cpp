@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "bindings/direct.h"
 #include "player/player.h"
 #include "render/line.h"
 #include "scripting/icalls.h"
@@ -296,6 +297,9 @@ LINE_FIELD(TrailRenderer, trail, "time", float, time, "System.Single", trail)
 LINE_FIELD(TrailRenderer, trail, "minVertexDistance", float, min_vertex_distance, "System.Single", trail)
 LINE_FIELD(TrailRenderer, trail, "autodestruct", bool, autodestruct, "System.Boolean", trail)
 LINE_FIELD(TrailRenderer, trail, "emitting", bool, emitting, "System.Boolean", trail)
+
+RADICAL_DIRECT_PROP("UnityEngine.TrailRenderer", widthMultiplier, float, "System.Single", trail_get_width_multiplier,
+                    trail_set_width_multiplier)
 
 // --- TrailRenderer's points ----------------------------------------------------------------------------------------
 

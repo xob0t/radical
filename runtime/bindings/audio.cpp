@@ -313,6 +313,21 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_loop_Injected(System.IntPtr)", bool,
     return s ? s->source.loop : false;
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::get_mute_Injected(System.IntPtr)", bool, audio_source_get_mute, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    return s ? s->source.mute : false;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_mute_Injected(System.IntPtr,System.Boolean)", void, audio_source_set_mute,
+              (intptr_t self, bool mute)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    if (!s) return;
+    s->source.mute = mute;
+    if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::get_volume_Injected(System.IntPtr)", float, audio_source_get_volume,
               (intptr_t self)) {
     audio::MainCall timed;
@@ -628,6 +643,8 @@ RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::SetPitch(UnityEngine.AudioSource,
                      audio_source_set_pitch_direct, audio_source_set_pitch, float)
 RADICAL_DIRECT_PROP("UnityEngine.AudioSource", loop, bool, "System.Boolean", audio_source_get_loop,
                     audio_source_set_loop)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", mute, bool, "System.Boolean", audio_source_get_mute,
+                    audio_source_set_mute)
 RADICAL_DIRECT_PROP("UnityEngine.AudioSource", playOnAwake, bool, "System.Boolean", audio_source_get_play_on_awake,
                     audio_source_set_play_on_awake)
 RADICAL_DIRECT_PROP("UnityEngine.AudioSource", panStereo, float, "System.Single", audio_source_get_pan_stereo,

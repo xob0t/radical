@@ -793,6 +793,8 @@ RADICAL_ICALL("UnityEngine.AnimationClip::get_length_Injected(System.IntPtr)", f
     AnimationClip* c = clip(self);
     return c ? c->length : 0.0f;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_length()", float, animation_clip_get_length_direct,
+                   animation_clip_get_length)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_startTime_Injected(System.IntPtr)", float, animation_clip_get_start_time,
               (intptr_t self)) {
     AnimationClip* c = clip(self);

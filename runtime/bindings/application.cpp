@@ -408,6 +408,11 @@ RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(Syste
     managed::send_log_callback(managed::exception_log_condition(message), trace, 4);
 }
 
+RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException(System.Exception,UnityEngine.Object)", void,
+              debug_internal_log_exception_direct, (Il2CppException* exception, Il2CppObject* context)) {
+    debug_internal_log_exception(exception, managed::cached_ptr(context));
+}
+
 RADICAL_ICALL("UnityEngine.Application::SetLogCallbackDefined(System.Boolean)", void, application_set_log_callback_defined,
               (bool defined)) {
     managed::set_log_callback_defined(defined);
@@ -440,6 +445,10 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceName_Injected(UnityEngine.Bindin
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystem_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_os, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "Windows");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystem()", Il2CppString*, system_info_get_os_direct, ()) {
+    return il2cpp::il2cpp_string_new("Windows");
 }
 
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystemFamily()", int32_t, system_info_get_os_family, ()) {

@@ -378,6 +378,44 @@ RADICAL_ICALL("UnityEngine.Material::GetTextureImpl(System.Int32)", Il2CppObject
     return managed::wrapper_of(v ? v->texture() : nullptr);
 }
 
+static ManagedSpanWrapper material_string_span(Il2CppString* s) {
+    if (!s) return {};
+    return {il2cpp::il2cpp_string_chars(s), il2cpp::il2cpp_string_length(s)};
+}
+
+RADICAL_ICALL("UnityEngine.Material::EnableKeyword(System.String)", void, material_enable_keyword_direct,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    auto span = material_string_span(kw);
+    material_enable_keyword(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.Material::DisableKeyword(System.String)", void, material_disable_keyword_direct,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    auto span = material_string_span(kw);
+    material_disable_keyword(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled(System.String)", bool, material_is_keyword_enabled_direct,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    auto span = material_string_span(kw);
+    return material_is_keyword_enabled(managed::cached_ptr(self), &span);
+}
+
+RADICAL_DIRECT_CALL0("UnityEngine.Material::GetShaderKeywords()", Il2CppArray*, material_get_keywords_direct,
+                     material_get_keywords)
+RADICAL_DIRECT_VOID1("UnityEngine.Material::SetShaderKeywords(System.String[])", material_set_keywords_direct,
+                     material_set_keywords, Il2CppArray*)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Material::CopyPropertiesFromMaterial(UnityEngine.Material)",
+                       material_copy_properties_direct, material_copy_properties)
+RADICAL_DIRECT_CALL1("UnityEngine.Material::SetPass(System.Int32)", bool, material_set_pass_direct, material_set_pass,
+                     int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Material::get_passCount()", int32_t, material_get_pass_count_direct,
+                   material_get_pass_count)
+RADICAL_DIRECT_PROP("UnityEngine.Material", renderQueue, int32_t, "System.Int32", material_get_render_queue,
+                    material_set_render_queue)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::SetTextureScaleImpl_Injected(System.Int32,UnityEngine.Vector2&)",
+                     material_set_tex_scale_direct, material_set_tex_scale, int32_t, const Vector2*)
+
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_create, ()) {

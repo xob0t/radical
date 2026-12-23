@@ -107,6 +107,13 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMeshNow2_Injected(System.IntPt
     draw_mesh_now(object_cast<Mesh>(mesh), submesh, *matrix);
 }
 
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Graphics::Internal_DrawMeshNow1_Injected(UnityEngine.Mesh,System.Int32,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+    graphics_draw_mesh_now1_direct, graphics_draw_mesh_now1, int32_t, const Vector3*, const Quaternion*)
+RADICAL_DIRECT_VOID2(
+    "UnityEngine.Graphics::Internal_DrawMeshNow2_Injected(UnityEngine.Mesh,System.Int32,UnityEngine.Matrix4x4&)",
+    graphics_draw_mesh_now2_direct, graphics_draw_mesh_now2, int32_t, const Matrix4*)
+
 RADICAL_ICALL("UnityEngine.Graphics::Blit2_Injected(System.IntPtr,System.IntPtr)", void, graphics_blit2,
               (intptr_t source, intptr_t dest)) {
     blit(object_cast<Texture>(source), object_cast<RenderTexture>(dest), nullptr, -1);
@@ -134,6 +141,15 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMultiTap4_Injected(System.IntP
               void, graphics_blit_multi_tap4, (intptr_t source, intptr_t dest, intptr_t mat, ManagedSpanWrapper* offsets)) {
     blit_multi_tap(object_cast<Texture>(source), object_cast<RenderTexture>(dest), object_cast<Material>(mat),
                    offsets ? static_cast<const Vector2*>(offsets->begin) : nullptr, offsets ? offsets->length : 0);
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMultiTap4(UnityEngine.Texture,UnityEngine.RenderTexture,UnityEngine.Material,UnityEngine.Vector2[])",
+              void, graphics_blit_multi_tap4_direct,
+              (Il2CppObject* source, Il2CppObject* dest, Il2CppObject* mat, Il2CppArray* offsets)) {
+    ManagedSpanWrapper span =
+        offsets ? ManagedSpanWrapper{managed::array_data(offsets), int32_t(il2cpp::il2cpp_array_length(offsets))}
+                : ManagedSpanWrapper{nullptr, 0};
+    graphics_blit_multi_tap4(managed::cached_ptr(source), managed::cached_ptr(dest), managed::cached_ptr(mat), &span);
 }
 
 RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMultiTap5_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)",

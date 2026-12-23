@@ -366,13 +366,30 @@ RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,Syst
     }
 }
 
+RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasImpl(UnityEngine.Camera[])", int32_t, camera_get_all_direct,
+              (Il2CppArray* cams)) {
+    return camera_get_all(cams);
+}
+
 RADICAL_DIRECT_PROP("UnityEngine.Camera", depth, float, "System.Single", camera_get_depth, camera_set_depth)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", cullingMask, int32_t, "System.Int32", camera_get_culling_mask,
                     camera_set_culling_mask)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", clearFlags, int32_t, "UnityEngine.CameraClearFlags", camera_get_clear_flags,
+                    camera_set_clear_flags)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", depthTextureMode, int32_t, "UnityEngine.DepthTextureMode",
+                    camera_get_depth_texture_mode, camera_set_depth_texture_mode)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", orthographic, bool, "System.Boolean", camera_get_orthographic,
+                    camera_set_orthographic)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", orthographicSize, float, "System.Single", camera_get_ortho_size,
+                    camera_set_ortho_size)
 RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_rect_Injected(UnityEngine.Rect&)", camera_get_rect_direct,
                      camera_get_rect, Rect*)
 RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)", camera_set_rect_direct,
                      camera_set_rect, Rect*)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_projectionMatrix_Injected(UnityEngine.Matrix4x4&)",
+                     camera_get_proj_direct, camera_get_proj, Matrix4*)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_worldToCameraMatrix_Injected(UnityEngine.Matrix4x4&)",
+                     camera_get_w2c_direct, camera_get_w2c, Matrix4*)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", renderingPath, int32_t, "UnityEngine.RenderingPath",
                     camera_get_rendering_path, camera_set_rendering_path)
 RADICAL_DIRECT_PROP("UnityEngine.Camera", allowHDR, bool, "System.Boolean", camera_get_allow_hdr,
@@ -532,3 +549,26 @@ RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(System.IntPtr,Uni
 RADICAL_DIRECT_VOID3(
     "UnityEngine.Camera::ViewportPointToRay_Injected(UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
     camera_viewport_point_to_ray_direct, camera_viewport_point_to_ray, const Vector2*, int32_t, Ray*)
+RADICAL_DIRECT_VOID0("UnityEngine.Camera::Render()", camera_render_direct, camera_render)
+RADICAL_DIRECT_GET("UnityEngine.Camera::get_pixelWidth()", int32_t, camera_get_pixel_width_direct,
+                   camera_get_pixel_width)
+RADICAL_DIRECT_GET("UnityEngine.Camera::get_pixelHeight()", int32_t, camera_get_pixel_height_direct,
+                   camera_get_pixel_height)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_pixelRect_Injected(UnityEngine.Rect&)", camera_get_pixel_rect_direct,
+                     camera_get_pixel_rect, Rect*)
+RADICAL_DIRECT_GET("UnityEngine.Camera::get_targetDisplay()", int32_t, camera_get_target_display_direct,
+                   camera_get_target_display)
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Camera::ScreenPointToRay_Injected(UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
+    camera_screen_point_to_ray_direct, camera_screen_point_to_ray, const Vector2*, int32_t, Ray*)
+RADICAL_DIRECT_VOID2("UnityEngine.Camera::ScreenToViewportPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+                     camera_screen_to_viewport_direct, camera_screen_to_viewport, const Vector3*, Vector3*)
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Camera::ScreenToWorldPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+    camera_screen_to_world_direct, camera_screen_to_world, const Vector3*, int32_t, Vector3*)
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Camera::ViewportToWorldPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+    camera_viewport_to_world_direct, camera_viewport_to_world, const Vector3*, int32_t, Vector3*)
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Camera::WorldToViewportPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+    camera_world_to_viewport_direct, camera_world_to_viewport, const Vector3*, int32_t, Vector3*)

@@ -64,7 +64,9 @@ void test_direct_bindings(audio::AudioMixer* mx, audio::AudioMixerGroup* music, 
     auto get = icall<bool (*)(Il2CppObject*, Il2CppString*, float*)>(
         "UnityEngine.Audio.AudioMixer::GetFloat(System.String,System.Single&)");
     auto clear = icall<bool (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Audio.AudioMixer::ClearFloat(System.String)");
-    if (!find || !owner || !get_group || !set_group || !set || !get || !clear) {
+    auto transition_snaps = icall<void (*)(Il2CppObject*, Il2CppArray*, Il2CppArray*, float)>(
+        "UnityEngine.Audio.AudioMixer::TransitionToSnapshots(UnityEngine.Audio.AudioMixerSnapshot[],System.Single[],System.Single)");
+    if (!find || !owner || !get_group || !set_group || !set || !get || !clear || !transition_snaps) {
         expect(false, "the direct audio mixer bindings are registered");
         return;
     }
@@ -123,6 +125,36 @@ void test_direct_bindings(audio::AudioMixer* mx, audio::AudioMixerGroup* music, 
     expect(clear(mixer, name) && get(mixer, name, &v) && v == 0, "direct ClearFloat restores the snapshot");
     expect(!set(mixer, unknown, 1) && !get(mixer, unknown, &v) && !clear(mixer, unknown),
            "direct parameter calls reject unknown names");
+
+    // Unity 2020 TransitionToSnapshots(AudioMixerSnapshot[], float[], float) blends snapshot weights directly.
+    if (mx->snapshots.size() >= 2) {
+        auto* s0 = fast_object_cast<audio::AudioMixerSnapshot>(find_object(mx->snapshots[0].object_id));
+        auto* s1 = fast_object_cast<audio::AudioMixerSnapshot>(find_object(mx->snapshots[1].object_id));
+        if (s0 && s1) {
+            static int snap_type;
+            s0->managed_class = reinterpret_cast<Il2CppClass*>(&snap_type);
+            s1->managed_class = reinterpret_cast<Il2CppClass*>(&snap_type);
+            struct MockArray {
+                uint32_t len;
+                void* data;
+            };
+            Il2CppObject* snap_elems[2] = {managed::wrapper_of(s0), managed::wrapper_of(s1)};
+            float weight_elems[2] = {0.25f, 0.75f};
+            MockArray snap_arr{2, snap_elems};
+            MockArray weight_arr{2, weight_elems};
+            auto prev_len = il2cpp::il2cpp_array_length;
+            auto prev_data = il2cpp::il2cpp_array_data_ptr;
+            il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<MockArray*>(a)->len; };
+            il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) { return reinterpret_cast<MockArray*>(a)->data; };
+            transition_snaps(mixer, reinterpret_cast<Il2CppArray*>(&snap_arr),
+                             reinterpret_cast<Il2CppArray*>(&weight_arr), 0.0f);
+            il2cpp::il2cpp_array_length = prev_len;
+            il2cpp::il2cpp_array_data_ptr = prev_data;
+            const float expected = 0.25f * mx->snapshots[0].values[2] + 0.75f * mx->snapshots[1].values[2];
+            expect(std::fabs(mx->value(2) - expected) < 1e-4f,
+                   "direct TransitionToSnapshots blends snapshot weights into mixer parameters");
+        }
+    }
 }
 
 // ReverbProbe.cs builds the same graph in Unity 2020. Optionally use its actual serialized mixer

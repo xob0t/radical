@@ -144,11 +144,14 @@ RADICAL_ICALL("UnityEngine.Sprite::get_spriteAtlasTextureScale_Injected(System.I
     return s ? s->downscale_multiplier : 1.0f;
 }
 
+static Texture2D* sprite_alpha_split_texture(intptr_t self) {
+    auto* s = object_cast<Sprite>(self);
+    return (s && s->alpha_texture && !s->alpha_texture->is_destroyed()) ? s->alpha_texture : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.Sprite::get_associatedAlphaSplitTexture_Injected(System.IntPtr)", intptr_t,
               sprite_get_alpha_split_texture, (intptr_t self)) {
-    auto* s = object_cast<Sprite>(self);
-    Texture2D* tex = (s && s->alpha_texture && !s->alpha_texture->is_destroyed()) ? s->alpha_texture : nullptr;
-    return managed::return_object(tex);
+    return managed::return_object(sprite_alpha_split_texture(self));
 }
 
 RADICAL_ICALL("UnityEngine.Sprite::get_pivot_Injected(System.IntPtr,UnityEngine.Vector2&)", void, sprite_get_pivot,
@@ -218,6 +221,33 @@ RADICAL_ICALL("UnityEngine.Sprite::get_uv_Injected(System.IntPtr)", Il2CppArray*
     if (n > 0) std::memcpy(managed::array_data(arr), s->uvs.data(), n * sizeof(Vector2));
     return arr;
 }
+
+RADICAL_DIRECT_CALL0("UnityEngine.Sprite::GetPackingMode()", int32_t, sprite_get_packing_mode_direct,
+                     sprite_get_packing_mode)
+RADICAL_DIRECT_CALL0("UnityEngine.Sprite::GetPacked()", int32_t, sprite_get_packed_direct, sprite_get_packed)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::GetTextureRect_Injected(UnityEngine.Rect&)", sprite_get_texture_rect_direct,
+                     sprite_get_texture_rect, Rect*)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::GetInnerUVs_Injected(UnityEngine.Vector4&)", sprite_get_inner_uvs_direct,
+                     sprite_get_inner_uvs, Vector4*)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::GetOuterUVs_Injected(UnityEngine.Vector4&)", sprite_get_outer_uvs_direct,
+                     sprite_get_outer_uvs, Vector4*)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::GetPadding_Injected(UnityEngine.Vector4&)", sprite_get_padding_direct,
+                     sprite_get_padding, Vector4*)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::get_bounds_Injected(UnityEngine.Bounds&)", sprite_get_bounds_direct,
+                     sprite_get_bounds, Bounds*)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::get_rect_Injected(UnityEngine.Rect&)", sprite_get_rect_direct,
+                     sprite_get_rect, Rect*)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::get_border_Injected(UnityEngine.Vector4&)", sprite_get_border_direct,
+                     sprite_get_border, Vector4*)
+RADICAL_DIRECT_GET("UnityEngine.Sprite::get_pixelsPerUnit()", float, sprite_get_ppu_direct, sprite_get_ppu)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Sprite::get_associatedAlphaSplitTexture()", sprite_get_alpha_split_texture_direct,
+                       sprite_alpha_split_texture)
+RADICAL_DIRECT_VOID1("UnityEngine.Sprite::get_pivot_Injected(UnityEngine.Vector2&)", sprite_get_pivot_direct,
+                     sprite_get_pivot, Vector2*)
+RADICAL_DIRECT_GET("UnityEngine.Sprite::get_vertices()", Il2CppArray*, sprite_get_vertices_direct, sprite_get_vertices)
+RADICAL_DIRECT_GET("UnityEngine.Sprite::get_triangles()", Il2CppArray*, sprite_get_triangles_direct,
+                   sprite_get_triangles)
+RADICAL_DIRECT_GET("UnityEngine.Sprite::get_uv()", Il2CppArray*, sprite_get_uv_direct, sprite_get_uv)
 
 RADICAL_ICALL("UnityEngine.Sprite::OverrideGeometry_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, sprite_override_geometry_injected,
@@ -618,6 +648,11 @@ RADICAL_ICALL("UnityEngine.Renderer::set_sortingOrder_Injected(System.IntPtr,Sys
     }
 }
 
+RADICAL_DIRECT_PROP("UnityEngine.Renderer", sortingLayerID, int32_t, "System.Int32", renderer_get_sorting_layer_id,
+                    renderer_set_sorting_layer_id)
+RADICAL_DIRECT_PROP("UnityEngine.Renderer", sortingOrder, int32_t, "System.Int32", renderer_get_sorting_order,
+                    renderer_set_sorting_order)
+
 RADICAL_ICALL("UnityEngine.Renderer::get_rendererPriority_Injected(System.IntPtr)", int32_t, renderer_get_priority,
               (intptr_t self)) {
     auto* r = object_cast<Renderer>(self);
@@ -711,11 +746,14 @@ RADICAL_ICALL("UnityEngine.Renderer::get_worldToLocalMatrix_Injected(System.IntP
 
 // --- SpriteRenderer -------------------------------------------------------------------------
 
+static Sprite* sprite_renderer_sprite(intptr_t self) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return (sr && sr->sprite && !sr->sprite->is_destroyed()) ? sr->sprite : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_sprite_Injected(System.IntPtr)", intptr_t, sprite_renderer_get_sprite,
               (intptr_t self)) {
-    auto* sr = object_cast<SpriteRenderer>(self);
-    Sprite* sp = (sr && sr->sprite && !sr->sprite->is_destroyed()) ? sr->sprite : nullptr;
-    return managed::return_object(sp);
+    return managed::return_object(sprite_renderer_sprite(self));
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,System.IntPtr)", void, sprite_renderer_set_sprite,
@@ -744,6 +782,15 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::set_color_Injected(System.IntPtr,Unit
         }
     }
 }
+
+RADICAL_DIRECT_GET_OBJ("UnityEngine.SpriteRenderer::get_sprite()", sprite_renderer_get_sprite_direct,
+                       sprite_renderer_sprite)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.SpriteRenderer::set_sprite(UnityEngine.Sprite)", sprite_renderer_set_sprite_direct,
+                       sprite_renderer_set_sprite)
+RADICAL_DIRECT_VOID1("UnityEngine.SpriteRenderer::get_color_Injected(UnityEngine.Color&)",
+                     sprite_renderer_get_color_direct, sprite_renderer_get_color, Color*)
+RADICAL_DIRECT_VOID1("UnityEngine.SpriteRenderer::set_color_Injected(UnityEngine.Color&)",
+                     sprite_renderer_set_color_direct, sprite_renderer_set_color, const Color*)
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipX_Injected(System.IntPtr)", bool, sprite_renderer_get_flip_x,
               (intptr_t self)) {

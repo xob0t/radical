@@ -42,10 +42,14 @@ RADICAL_ICALL("UnityEngine.Canvas::get_isRootCanvas_Injected(System.IntPtr)", bo
     return c && c->is_root_canvas();
 }
 
+static Canvas* canvas_root_canvas(intptr_t self) {
+    auto* c = object_cast<Canvas>(self);
+    return c ? c->root_canvas() : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.Canvas::get_rootCanvas_Injected(System.IntPtr)", intptr_t, canvas_get_root_canvas,
               (intptr_t self)) {
-    auto* c = object_cast<Canvas>(self);
-    return managed::return_object(c ? c->root_canvas() : nullptr);
+    return managed::return_object(canvas_root_canvas(self));
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_pixelRect_Injected(System.IntPtr,UnityEngine.Rect&)", void,
@@ -225,10 +229,14 @@ RADICAL_ICALL("UnityEngine.Canvas::set_sortingLayerName_Injected(System.IntPtr,U
     if (auto* c = object_cast<Canvas>(self)) c->sorting_layer_id = assets::sorting_layer_id(managed::to_utf8(name));
 }
 
+static Camera* canvas_world_camera(intptr_t self) {
+    auto* c = object_cast<Canvas>(self);
+    return c ? c->effective_world_camera() : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.Canvas::get_worldCamera_Injected(System.IntPtr)", intptr_t, canvas_get_world_camera,
               (intptr_t self)) {
-    auto* c = object_cast<Canvas>(self);
-    return managed::return_object(c ? c->effective_world_camera() : nullptr);
+    return managed::return_object(canvas_world_camera(self));
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera_Injected(System.IntPtr,System.IntPtr)", void,
@@ -284,27 +292,42 @@ RADICAL_ICALL("UnityEngine.Canvas::UpdateCanvasRectTransform_Injected(System.Int
     if (auto* c = object_cast<Canvas>(self)) c->update_rect_transform(true);
 }
 
-// Unity 2020 passes managed wrappers and expects a wrapper back for the default material.
+// Unity 2020 passes managed wrappers and expects a wrapper back for object getters and default materials.
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Canvas::get_worldCamera()", canvas_get_world_camera_direct, canvas_world_camera)
 RADICAL_DIRECT_SET_OBJ("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)", canvas_set_world_camera_direct,
                        canvas_set_world_camera)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Canvas::get_rootCanvas()", canvas_get_root_canvas_direct, canvas_root_canvas)
 RADICAL_DIRECT_GET("UnityEngine.Canvas::get_renderMode()", int32_t, canvas_get_render_mode_direct,
                    canvas_get_render_mode)
 RADICAL_DIRECT_GET("UnityEngine.Canvas::get_isRootCanvas()", bool, canvas_get_is_root_direct, canvas_get_is_root)
+RADICAL_DIRECT_GET("UnityEngine.Canvas::get_renderOrder()", int32_t, canvas_get_render_order_direct,
+                   canvas_get_render_order)
 RADICAL_DIRECT_VOID1("UnityEngine.Canvas::get_renderingDisplaySize_Injected(UnityEngine.Vector2&)",
                      canvas_get_rendering_display_size_direct, canvas_get_rendering_display_size, Vector2*)
 RADICAL_DIRECT_PROP("UnityEngine.Canvas", scaleFactor, float, "System.Single", canvas_get_scale_factor,
                     canvas_set_scale_factor)
+RADICAL_DIRECT_PROP("UnityEngine.Canvas", referencePixelsPerUnit, float, "System.Single", canvas_get_reference_ppu,
+                    canvas_set_reference_ppu)
 RADICAL_DIRECT_PROP("UnityEngine.Canvas", targetDisplay, int32_t, "System.Int32", canvas_get_target_display,
                     canvas_set_target_display)
 RADICAL_DIRECT_PROP("UnityEngine.Canvas", pixelPerfect, bool, "System.Boolean", canvas_get_pixel_perfect,
                     canvas_set_pixel_perfect)
 RADICAL_DIRECT_PROP("UnityEngine.Canvas", overridePixelPerfect, bool, "System.Boolean",
                     canvas_get_override_pixel_perfect, canvas_set_override_pixel_perfect)
-RADICAL_DIRECT_GET("UnityEngine.Canvas::get_overrideSorting()", bool, canvas_get_override_sorting_direct,
-                   canvas_get_override_sorting)
+RADICAL_DIRECT_PROP("UnityEngine.Canvas", overrideSorting, bool, "System.Boolean", canvas_get_override_sorting,
+                    canvas_set_override_sorting)
+RADICAL_DIRECT_PROP("UnityEngine.Canvas", sortingLayerID, int32_t, "System.Int32", canvas_get_sorting_layer_id,
+                    canvas_set_sorting_layer_id)
+RADICAL_DIRECT_PROP("UnityEngine.Canvas", sortingOrder, int32_t, "System.Int32", canvas_get_sorting_order,
+                    canvas_set_sorting_order)
 
 RADICAL_ICALL("UnityEngine.Canvas::GetDefaultCanvasMaterial()", Il2CppObject*, canvas_get_default_material_direct, ()) {
     return managed::wrapper_of(default_canvas_material());
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::GetETC1SupportedCanvasMaterial()", Il2CppObject*, canvas_get_etc1_material_direct,
+              ()) {
+    return managed::wrapper_of(default_canvas_etc1_material());
 }
 
 // --- CanvasGroup ---------------------------------------------------------------------------
@@ -375,6 +398,15 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::set_ignoreParentGroups_Injected(System.I
               canvas_group_set_ignore_parent_groups, (intptr_t self, bool v)) {
     if (auto* cg = object_cast<CanvasGroup>(self)) set_group_value(cg, cg->ignore_parent_groups, v);
 }
+
+RADICAL_DIRECT_PROP("UnityEngine.CanvasGroup", alpha, float, "System.Single", canvas_group_get_alpha,
+                    canvas_group_set_alpha)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasGroup", interactable, bool, "System.Boolean", canvas_group_get_interactable,
+                    canvas_group_set_interactable)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasGroup", blocksRaycasts, bool, "System.Boolean", canvas_group_get_blocks_raycasts,
+                    canvas_group_set_blocks_raycasts)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasGroup", ignoreParentGroups, bool, "System.Boolean",
+                    canvas_group_get_ignore_parent_groups, canvas_group_set_ignore_parent_groups)
 
 // --- CanvasRenderer ------------------------------------------------------------------------
 
@@ -517,12 +549,16 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,Sy
     mats[size_t(index)] = m;
 }
 
+static Material* cr_material_at(intptr_t self, int32_t index) {
+    auto* cr = object_cast<CanvasRenderer>(self);
+    if (!cr || !cr->data() || index < 0 || size_t(index) >= cr->data()->materials.size()) return nullptr;
+    Material* m = cr->data()->materials[size_t(index)];
+    return (m && !m->is_destroyed()) ? m : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetMaterial_Injected(System.IntPtr,System.Int32)", intptr_t, cr_get_material,
               (intptr_t self, int32_t index)) {
-    auto* cr = object_cast<CanvasRenderer>(self);
-    if (!cr || !cr->data() || index < 0 || size_t(index) >= cr->data()->materials.size()) return 0;
-    Material* m = cr->data()->materials[size_t(index)];
-    return managed::return_object((m && !m->is_destroyed()) ? m : nullptr);
+    return managed::return_object(cr_material_at(self, index));
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)", void,
@@ -712,11 +748,32 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::Clear_Injected(System.IntPtr)", void,
     if (auto* cr = object_cast<CanvasRenderer>(self)) cr->clear();
 }
 
-RADICAL_DIRECT_GET("UnityEngine.CanvasRenderer::get_cull()", bool, cr_get_cull_direct, cr_get_cull)
-RADICAL_DIRECT_SET("UnityEngine.CanvasRenderer::set_materialCount(System.Int32)", cr_set_material_count_direct,
-                   cr_set_material_count, int32_t)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasRenderer", cull, bool, "System.Boolean", cr_get_cull, cr_set_cull)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasRenderer", hasPopInstruction, bool, "System.Boolean", cr_get_has_pop,
+                    cr_set_has_pop)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasRenderer", materialCount, int32_t, "System.Int32", cr_get_material_count,
+                    cr_set_material_count)
+RADICAL_DIRECT_PROP("UnityEngine.CanvasRenderer", popMaterialCount, int32_t, "System.Int32", cr_get_pop_material_count,
+                    cr_set_pop_material_count)
+RADICAL_DIRECT_GET("UnityEngine.CanvasRenderer::get_absoluteDepth()", int32_t, cr_get_absolute_depth_direct,
+                   cr_get_absolute_depth)
+RADICAL_DIRECT_GET("UnityEngine.CanvasRenderer::get_hasMoved()", bool, cr_get_has_moved_direct, cr_get_has_moved)
+RADICAL_DIRECT_VOID1("UnityEngine.CanvasRenderer::SetColor_Injected(UnityEngine.Color&)", cr_set_color_direct,
+                     cr_set_color, const Color*)
+RADICAL_DIRECT_VOID1("UnityEngine.CanvasRenderer::GetColor_Injected(UnityEngine.Color&)", cr_get_color_direct,
+                     cr_get_color, Color*)
+RADICAL_DIRECT_VOID1("UnityEngine.CanvasRenderer::EnableRectClipping_Injected(UnityEngine.Rect&)",
+                     cr_enable_rect_clipping_direct, cr_enable_rect_clipping, const Rect*)
+RADICAL_DIRECT_VOID0("UnityEngine.CanvasRenderer::DisableRectClipping()", cr_disable_rect_clipping_direct,
+                     cr_disable_rect_clipping)
+RADICAL_DIRECT_VOID1("UnityEngine.CanvasRenderer::set_clippingSoftness_Injected(UnityEngine.Vector2&)",
+                     cr_set_clipping_softness_direct, cr_set_clipping_softness, const Vector2*)
+RADICAL_DIRECT_CALL1_OBJ("UnityEngine.CanvasRenderer::GetMaterial(System.Int32)", cr_get_material_direct,
+                         cr_material_at, int32_t)
 RADICAL_DIRECT_VOID_OBJ1("UnityEngine.CanvasRenderer::SetMaterial(UnityEngine.Material,System.Int32)",
                          cr_set_material_direct, cr_set_material, int32_t)
+RADICAL_DIRECT_VOID_OBJ1("UnityEngine.CanvasRenderer::SetPopMaterial(UnityEngine.Material,System.Int32)",
+                         cr_set_pop_material_direct, cr_set_pop_material, int32_t)
 RADICAL_DIRECT_SET_OBJ("UnityEngine.CanvasRenderer::SetTexture(UnityEngine.Texture)", cr_set_texture_direct,
                        cr_set_texture)
 RADICAL_DIRECT_SET_OBJ("UnityEngine.CanvasRenderer::SetAlphaTexture(UnityEngine.Texture)",
@@ -955,6 +1012,23 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PointInRectangle_Injected(Unity
     auto* rt = object_cast<RectTransform>(rt_ptr);
     if (!rt || !sp) return false;
     return rect_contains_screen_point(rt, *sp, object_cast<Camera>(cam_ptr), offset ? *offset : Vector4{0, 0, 0, 0});
+}
+
+RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(UnityEngine.RectTransform,UnityEngine.Canvas,UnityEngine.Rect&)",
+              void, rtu_pixel_adjust_rect_direct, (Il2CppObject* rt, Il2CppObject* canvas, Rect* ret)) {
+    rtu_pixel_adjust_rect(managed::cached_ptr(rt), managed::cached_ptr(canvas), ret);
+}
+
+RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,UnityEngine.Transform,UnityEngine.Canvas,UnityEngine.Vector2&)",
+              void, rtu_pixel_adjust_point_direct,
+              (const Vector2* point, Il2CppObject* elem, Il2CppObject* canvas, Vector2* ret)) {
+    rtu_pixel_adjust_point(point, managed::cached_ptr(elem), managed::cached_ptr(canvas), ret);
+}
+
+RADICAL_ICALL("UnityEngine.RectTransformUtility::PointInRectangle_Injected(UnityEngine.Vector2&,UnityEngine.RectTransform,UnityEngine.Camera,UnityEngine.Vector4&)",
+              bool, rtu_point_in_rectangle_direct,
+              (const Vector2* sp, Il2CppObject* rt, Il2CppObject* cam, const Vector4* offset)) {
+    return rtu_point_in_rectangle(sp, managed::cached_ptr(rt), managed::cached_ptr(cam), offset);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetInheritedAlpha_Injected(System.IntPtr)", float, cr_get_inherited_alpha,

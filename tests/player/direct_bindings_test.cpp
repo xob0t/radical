@@ -6,18 +6,24 @@
 
 #include "animation/data.h"
 #include "animation/objects.h"
+#include "assets/asset_objects.h"
+#include "bindings/marshal.h"
+#include "core/animation_curve.h"
 #include "gfx/caps.h"
 #include "particles/particles.h"
 #include "player/player.h"
 #include "player/player_internal.h"
+#include "player/screen.h"
 #include "render/camera.h"
 #include "render/lighting.h"
+#include "render/line.h"
 #include "render/objects.h"
 #include "render/sprite.h"
 #include "render/ui.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
 #include "text/font.h"
+#include "text/layout.h"
 
 using namespace radical;
 using namespace radical::test;
@@ -1007,6 +1013,717 @@ void transform_detach_and_gl() {
     gl_v3(0.0f, 0.0f, 0.1f);
 }
 
+void unity2020_direct_sweep() {
+    // 1. TrailRenderer widthMultiplier and AnimationClip.length.
+    {
+        auto get_wm = test_icall<float (*)(Il2CppObject*)>("UnityEngine.TrailRenderer::get_widthMultiplier()");
+        auto set_wm = test_icall<void (*)(Il2CppObject*, float)>(
+            "UnityEngine.TrailRenderer::set_widthMultiplier(System.Single)");
+        auto clip_len = test_icall<float (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_length()");
+        if (!get_wm || !set_wm || !clip_len) return;
+        auto* tr = new render::TrailRenderer();
+        auto* tr_w = wrap(tr);
+        set_wm(tr_w, 2.75f);
+        expect(get_wm(tr_w) == 2.75f && tr->width_multiplier == 2.75f, "TrailRenderer direct widthMultiplier");
+        auto* clip = new AnimationClip();
+        clip->length = 3.5f;
+        expect(clip_len(wrap(clip)) == 3.5f, "AnimationClip direct length");
+    }
+
+    // 2. Camera Unity 2020 direct sweep.
+    {
+        auto get_all = test_icall<int32_t (*)(Il2CppArray*)>(
+            "UnityEngine.Camera::GetAllCamerasImpl(UnityEngine.Camera[])");
+        auto render_cam = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Camera::Render()");
+        auto get_cf = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_clearFlags()");
+        auto set_cf = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.Camera::set_clearFlags(UnityEngine.CameraClearFlags)");
+        auto get_dtm = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_depthTextureMode()");
+        auto set_dtm = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.Camera::set_depthTextureMode(UnityEngine.DepthTextureMode)");
+        auto get_ortho = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Camera::get_orthographic()");
+        auto set_ortho = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Camera::set_orthographic(System.Boolean)");
+        auto get_osize = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Camera::get_orthographicSize()");
+        auto set_osize = test_icall<void (*)(Il2CppObject*, float)>(
+            "UnityEngine.Camera::set_orthographicSize(System.Single)");
+        auto get_pw = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_pixelWidth()");
+        auto get_ph = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_pixelHeight()");
+        auto get_pr = test_icall<void (*)(Il2CppObject*, Rect*)>(
+            "UnityEngine.Camera::get_pixelRect_Injected(UnityEngine.Rect&)");
+        auto get_td = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_targetDisplay()");
+        auto get_proj = test_icall<void (*)(Il2CppObject*, render::Matrix4*)>(
+            "UnityEngine.Camera::get_projectionMatrix_Injected(UnityEngine.Matrix4x4&)");
+        auto get_w2c = test_icall<void (*)(Il2CppObject*, render::Matrix4*)>(
+            "UnityEngine.Camera::get_worldToCameraMatrix_Injected(UnityEngine.Matrix4x4&)");
+        struct Ray {
+            Vector3 origin, direction;
+        };
+        auto sp_ray = test_icall<void (*)(Il2CppObject*, const Vector2*, int32_t, Ray*)>(
+            "UnityEngine.Camera::ScreenPointToRay_Injected(UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)");
+        auto s2v = test_icall<void (*)(Il2CppObject*, const Vector3*, Vector3*)>(
+            "UnityEngine.Camera::ScreenToViewportPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
+        auto s2w = test_icall<void (*)(Il2CppObject*, const Vector3*, int32_t, Vector3*)>(
+            "UnityEngine.Camera::ScreenToWorldPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)");
+        auto v2w = test_icall<void (*)(Il2CppObject*, const Vector3*, int32_t, Vector3*)>(
+            "UnityEngine.Camera::ViewportToWorldPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)");
+        auto w2v = test_icall<void (*)(Il2CppObject*, const Vector3*, int32_t, Vector3*)>(
+            "UnityEngine.Camera::WorldToViewportPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)");
+        if (!get_all || !render_cam || !get_cf || !set_cf || !get_dtm || !set_dtm || !get_ortho || !set_ortho ||
+            !get_osize || !set_osize || !get_pw || !get_ph || !get_pr || !get_td || !get_proj || !get_w2c ||
+            !sp_ray || !s2v || !s2w || !v2w || !w2v)
+            return;
+
+        auto* go = player::create_game_object("SweepCam");
+        auto* c = new Camera();
+        go->add_component(c);
+        auto* rt = new render::RenderTexture();
+        rt->width = 320;
+        rt->height = 160;
+        c->target_texture = rt;
+        auto* cw = wrap(c, camera_type);
+
+        set_cf(cw, 2);
+        set_dtm(cw, 5);
+        set_ortho(cw, true);
+        set_osize(cw, 4.0f);
+        Rect pr{};
+        get_pr(cw, &pr);
+        expect(get_cf(cw) == 2 && get_dtm(cw) == 5 && get_ortho(cw) && get_osize(cw) == 4.0f &&
+                   get_pw(cw) == 320 && get_ph(cw) == 160 && pr.width == 320 && pr.height == 160 &&
+                   get_td(cw) == 0,
+               "Camera direct properties and pixel dimensions");
+
+        render::Matrix4 proj{}, w2c{};
+        get_proj(cw, &proj);
+        get_w2c(cw, &w2c);
+        expect(std::fabs(proj.at(1, 1) - 0.25f) < 1e-4f && std::fabs(w2c.at(2, 2) + 1.0f) < 1e-4f,
+               "Camera direct projection and worldToCamera matrices");
+
+        const Vector3 screen_pt{160.0f, 80.0f, 5.0f};
+        Vector3 vp{}, world_s{}, world_v{}, back_vp{};
+        s2v(cw, &screen_pt, &vp);
+        expect_near(vp.x, 0.5f, 1e-5f, "ScreenToViewportPoint x");
+        expect_near(vp.y, 0.5f, 1e-5f, "ScreenToViewportPoint y");
+        s2w(cw, &screen_pt, 2, &world_s);
+        v2w(cw, &vp, 2, &world_v);
+        w2v(cw, &world_s, 2, &back_vp);
+        expect_near(world_s.x, world_v.x, 1e-4f, "ScreenToWorldPoint matches ViewportToWorldPoint");
+        expect_near(back_vp.x, 0.5f, 1e-4f, "WorldToViewportPoint round-trips screen center");
+
+        const Vector2 center_px{160.0f, 80.0f};
+        Ray ray{};
+        sp_ray(cw, &center_px, 2, &ray);
+        expect_near(ray.direction.z, 1.0f, 1e-4f, "ScreenPointToRay forward direction");
+
+        // GetAllCamerasImpl populates a managed Camera[] buffer.
+        struct MockObjArray {
+            uint32_t len;
+            Il2CppObject* items[8];
+        } cam_arr{8, {}};
+        auto prev_len = il2cpp::il2cpp_array_length;
+        auto prev_data = il2cpp::il2cpp_array_data_ptr;
+        il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<MockObjArray*>(a)->len; };
+        il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
+            return reinterpret_cast<MockObjArray*>(a)->items;
+        };
+        const int32_t count = get_all(reinterpret_cast<Il2CppArray*>(&cam_arr));
+        il2cpp::il2cpp_array_length = prev_len;
+        il2cpp::il2cpp_array_data_ptr = prev_data;
+        bool found_self = false;
+        for (int32_t i = 0; i < count; ++i)
+            if (cam_arr.items[i] == cw) found_self = true;
+        expect(count > 0 && found_self, "GetAllCamerasImpl returns managed camera wrappers");
+        render_cam(cw);  // safe no-op without device
+    }
+
+    // 3. Core, Object.ToString, TextAsset, SystemInfo.GetOperatingSystem, Transform, GameObject.active.
+    {
+        auto to_str = test_icall<Il2CppString* (*)(Il2CppObject*)>("UnityEngine.Object::ToString(UnityEngine.Object)");
+        auto go_get_active = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.GameObject::get_active()");
+        auto go_set_active = test_icall<void (*)(Il2CppObject*, bool)>(
+            "UnityEngine.GameObject::set_active(System.Boolean)");
+        auto is_child_of = test_icall<bool (*)(Il2CppObject*, Il2CppObject*)>(
+            "UnityEngine.Transform::IsChildOf(UnityEngine.Transform)");
+        auto first_sib = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Transform::SetAsFirstSibling()");
+        auto get_changed = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Transform::get_hasChanged()");
+        auto set_changed = test_icall<void (*)(Il2CppObject*, bool)>(
+            "UnityEngine.Transform::set_hasChanged(System.Boolean)");
+        auto create_so = test_icall<Il2CppObject* (*)(Il2CppReflectionType*, bool)>(
+            "UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromType(System.Type,System.Boolean)");
+        auto create_ta = test_icall<void (*)(Il2CppObject*, Il2CppString*)>(
+            "UnityEngine.TextAsset::Internal_CreateInstance(UnityEngine.TextAsset,System.String)");
+        auto get_os = test_icall<Il2CppString* (*)()>("UnityEngine.SystemInfo::GetOperatingSystem()");
+        auto log_exc = test_icall<void (*)(Il2CppException*, Il2CppObject*)>(
+            "UnityEngine.DebugLogHandler::Internal_LogException(System.Exception,UnityEngine.Object)");
+        if (!to_str || !go_get_active || !go_set_active || !is_child_of || !first_sib || !get_changed ||
+            !set_changed || !create_so || !create_ta || !get_os || !log_exc)
+            return;
+
+        auto* parent = player::create_game_object("P");
+        auto* a = player::create_game_object("A");
+        auto* b = player::create_game_object("B");
+        player::set_parent(a->transform(), parent->transform(), false);
+        player::set_parent(b->transform(), parent->transform(), false);
+        auto* pw = wrap(parent->transform());
+        auto* bw = wrap(b->transform());
+        expect(is_child_of(bw, pw) && !is_child_of(pw, bw), "Transform direct IsChildOf");
+        first_sib(bw);
+        expect(parent->transform()->children[0] == b->transform(), "Transform direct SetAsFirstSibling");
+        set_changed(bw, false);
+        expect(get_changed(bw), "Transform direct hasChanged");
+
+        auto* gow = wrap(a);
+        go_set_active(gow, false);
+        expect(!go_get_active(gow), "GameObject direct set_active(false)");
+        go_set_active(gow, true);
+        expect(go_get_active(gow), "GameObject direct set_active(true)");
+
+        auto prev_name = il2cpp::il2cpp_class_get_name;
+        auto prev_ns = il2cpp::il2cpp_class_get_namespace;
+        auto prev_decl = il2cpp::il2cpp_class_get_declaring_type;
+        il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "GameObject"; };
+        il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) { return "UnityEngine"; };
+        il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        Il2CppString* s = to_str(gow);
+        expect(s && managed::to_utf8(s) == "A (UnityEngine.GameObject)", "Object.ToString direct formats name and type");
+        il2cpp::il2cpp_class_get_name = prev_name;
+        il2cpp::il2cpp_class_get_namespace = prev_ns;
+        il2cpp::il2cpp_class_get_declaring_type = prev_decl;
+
+        Wrapper ta_wrap{0, klass(object_type), 0};
+        create_ta(reinterpret_cast<Il2CppObject*>(&ta_wrap), il2cpp::il2cpp_string_new("hello"));
+        auto* ta = object_cast<TextAsset>(ta_wrap.cached_ptr);
+        expect(ta && ta->bytes == "hello", "TextAsset direct Internal_CreateInstance binds bytes");
+
+        auto* os = get_os();
+        expect(os && managed::to_utf8(os) == "Windows", "SystemInfo direct GetOperatingSystem");
+        (void)create_so;
+        (void)log_exc;
+    }
+
+    // 4. Material and Graphics direct wrappers.
+    {
+        auto en_kw = test_icall<void (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Material::EnableKeyword(System.String)");
+        auto dis_kw = test_icall<void (*)(Il2CppObject*, Il2CppString*)>(
+            "UnityEngine.Material::DisableKeyword(System.String)");
+        auto is_kw = test_icall<bool (*)(Il2CppObject*, Il2CppString*)>(
+            "UnityEngine.Material::IsKeywordEnabled(System.String)");
+        auto get_kws = test_icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Material::GetShaderKeywords()");
+        auto set_kws = test_icall<void (*)(Il2CppObject*, Il2CppArray*)>(
+            "UnityEngine.Material::SetShaderKeywords(System.String[])");
+        auto copy_mat = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+            "UnityEngine.Material::CopyPropertiesFromMaterial(UnityEngine.Material)");
+        auto set_pass = test_icall<bool (*)(Il2CppObject*, int32_t)>("UnityEngine.Material::SetPass(System.Int32)");
+        auto pass_cnt = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Material::get_passCount()");
+        auto get_rq = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Material::get_renderQueue()");
+        auto set_rq = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Material::set_renderQueue(System.Int32)");
+        auto set_ts = test_icall<void (*)(Il2CppObject*, int32_t, const Vector2*)>(
+            "UnityEngine.Material::SetTextureScaleImpl_Injected(System.Int32,UnityEngine.Vector2&)");
+        auto blit_mt = test_icall<void (*)(Il2CppObject*, Il2CppObject*, Il2CppObject*, Il2CppArray*)>(
+            "UnityEngine.Graphics::Internal_BlitMultiTap4(UnityEngine.Texture,UnityEngine.RenderTexture,UnityEngine.Material,UnityEngine.Vector2[])");
+        auto draw_now1 = test_icall<void (*)(Il2CppObject*, int32_t, const Vector3*, const Quaternion*)>(
+            "UnityEngine.Graphics::Internal_DrawMeshNow1_Injected(UnityEngine.Mesh,System.Int32,UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+        auto draw_now2 = test_icall<void (*)(Il2CppObject*, int32_t, const render::Matrix4*)>(
+            "UnityEngine.Graphics::Internal_DrawMeshNow2_Injected(UnityEngine.Mesh,System.Int32,UnityEngine.Matrix4x4&)");
+        if (!en_kw || !dis_kw || !is_kw || !get_kws || !set_kws || !copy_mat || !set_pass || !pass_cnt || !get_rq ||
+            !set_rq || !set_ts || !blit_mt || !draw_now1 || !draw_now2)
+            return;
+
+        auto* m1 = new render::Material();
+        auto* m2 = new render::Material();
+        auto* w1 = wrap(m1);
+        auto* w2 = wrap(m2);
+        Il2CppChar kw_u16[] = {'_', 'E', 'M', 'I', 'S', 'S', 'I', 'O', 'N', 0};
+        auto* kw = reinterpret_cast<Il2CppString*>(kw_u16);
+        en_kw(w1, kw);
+        expect(is_kw(w1, kw), "Material direct EnableKeyword / IsKeywordEnabled");
+        set_rq(w1, 3000);
+        expect(get_rq(w1) == 3000 && pass_cnt(w1) == 0 && !set_pass(w1, 0), "Material direct renderQueue / passCount");
+        const Vector2 scale{2.0f, 3.0f};
+        const int32_t prop = render::property_id("_MainTex");
+        set_ts(w1, prop, &scale);
+        copy_mat(w2, w1);
+        float st[4] = {};
+        if (const auto* pv = m2->props.find(prop)) pv->copy_st(st);
+        expect(is_kw(w2, kw) && st[0] == 2.0f && st[1] == 3.0f,
+               "Material direct SetTextureScaleImpl + CopyPropertiesFromMaterial");
+        dis_kw(w1, kw);
+        expect(!is_kw(w1, kw), "Material direct DisableKeyword");
+
+        struct MockStrArr {
+            uint32_t len;
+            Il2CppString* items[2];
+        } kws_in{1, {kw, nullptr}};
+        auto prev_len = il2cpp::il2cpp_array_length;
+        auto prev_data = il2cpp::il2cpp_array_data_ptr;
+        il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<MockStrArr*>(a)->len; };
+        il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<MockStrArr*>(a)->items; };
+        set_kws(w1, reinterpret_cast<Il2CppArray*>(&kws_in));
+        il2cpp::il2cpp_array_length = prev_len;
+        il2cpp::il2cpp_array_data_ptr = prev_data;
+        expect(is_kw(w1, kw), "Material direct SetShaderKeywords");
+
+        Vector3 z3{0, 0, 0};
+        Quaternion qi{0, 0, 0, 1};
+        render::Matrix4 mi = render::Matrix4::identity();
+        draw_now1(nullptr, 0, &z3, &qi);
+        draw_now2(nullptr, 0, &mi);
+        blit_mt(nullptr, nullptr, nullptr, nullptr);
+    }
+
+    // 5. UGUI (Canvas, CanvasGroup, CanvasRenderer, RectTransform, RectTransformUtility) and Sprite/Renderer.
+    {
+        auto c_get_cam = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Canvas::get_worldCamera()");
+        auto c_get_root = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Canvas::get_rootCanvas()");
+        auto c_get_ro = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_renderOrder()");
+        auto c_set_ppu = test_icall<void (*)(Il2CppObject*, float)>(
+            "UnityEngine.Canvas::set_referencePixelsPerUnit(System.Single)");
+        auto c_get_ppu = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Canvas::get_referencePixelsPerUnit()");
+        auto c_set_os = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Canvas::set_overrideSorting(System.Boolean)");
+        auto c_set_sl = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Canvas::set_sortingLayerID(System.Int32)");
+        auto c_get_sl = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_sortingLayerID()");
+        auto c_set_so = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Canvas::set_sortingOrder(System.Int32)");
+        auto c_get_so = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_sortingOrder()");
+        auto c_etc1 = test_icall<Il2CppObject* (*)()>("UnityEngine.Canvas::GetETC1SupportedCanvasMaterial()");
+
+        auto cg_set_a = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CanvasGroup::set_alpha(System.Single)");
+        auto cg_get_a = test_icall<float (*)(Il2CppObject*)>("UnityEngine.CanvasGroup::get_alpha()");
+        auto cg_set_i = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.CanvasGroup::set_interactable(System.Boolean)");
+        auto cg_get_i = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasGroup::get_interactable()");
+        auto cg_set_b = test_icall<void (*)(Il2CppObject*, bool)>(
+            "UnityEngine.CanvasGroup::set_blocksRaycasts(System.Boolean)");
+        auto cg_get_b = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasGroup::get_blocksRaycasts()");
+        auto cg_set_ig = test_icall<void (*)(Il2CppObject*, bool)>(
+            "UnityEngine.CanvasGroup::set_ignoreParentGroups(System.Boolean)");
+        auto cg_get_ig = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasGroup::get_ignoreParentGroups()");
+
+        auto cr_set_cull = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.CanvasRenderer::set_cull(System.Boolean)");
+        auto cr_set_col = test_icall<void (*)(Il2CppObject*, const Color*)>(
+            "UnityEngine.CanvasRenderer::SetColor_Injected(UnityEngine.Color&)");
+        auto cr_get_col = test_icall<void (*)(Il2CppObject*, Color*)>(
+            "UnityEngine.CanvasRenderer::GetColor_Injected(UnityEngine.Color&)");
+        auto cr_en_clip = test_icall<void (*)(Il2CppObject*, const Rect*)>(
+            "UnityEngine.CanvasRenderer::EnableRectClipping_Injected(UnityEngine.Rect&)");
+        auto cr_dis_clip = test_icall<void (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::DisableRectClipping()");
+        auto cr_soft = test_icall<void (*)(Il2CppObject*, const Vector2*)>(
+            "UnityEngine.CanvasRenderer::set_clippingSoftness_Injected(UnityEngine.Vector2&)");
+        auto cr_get_mc = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_materialCount()");
+        auto cr_get_mat = test_icall<Il2CppObject* (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.CanvasRenderer::GetMaterial(System.Int32)");
+        auto cr_set_pop = test_icall<void (*)(Il2CppObject*, Il2CppObject*, int32_t)>(
+            "UnityEngine.CanvasRenderer::SetPopMaterial(UnityEngine.Material,System.Int32)");
+        auto cr_set_pmc = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.CanvasRenderer::set_popMaterialCount(System.Int32)");
+        auto cr_set_hp = test_icall<void (*)(Il2CppObject*, bool)>(
+            "UnityEngine.CanvasRenderer::set_hasPopInstruction(System.Boolean)");
+        auto cr_ad = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_absoluteDepth()");
+        auto cr_hm = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_hasMoved()");
+
+        auto rt_set_amin = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::set_anchorMin_Injected(UnityEngine.Vector2&)");
+        auto rt_get_amin = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::get_anchorMin_Injected(UnityEngine.Vector2&)");
+        auto rt_set_amax = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::set_anchorMax_Injected(UnityEngine.Vector2&)");
+        auto rt_get_amax = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::get_anchorMax_Injected(UnityEngine.Vector2&)");
+        auto rt_set_apos = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::set_anchoredPosition_Injected(UnityEngine.Vector2&)");
+        auto rt_get_apos = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::get_anchoredPosition_Injected(UnityEngine.Vector2&)");
+        auto rt_set_sd = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::set_sizeDelta_Injected(UnityEngine.Vector2&)");
+        auto rt_get_sd = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::get_sizeDelta_Injected(UnityEngine.Vector2&)");
+        auto rt_set_piv = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::set_pivot_Injected(UnityEngine.Vector2&)");
+        auto rt_get_piv = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransform::get_pivot_Injected(UnityEngine.Vector2&)");
+
+        auto rtu_rect = test_icall<void (*)(Il2CppObject*, Il2CppObject*, Rect*)>(
+            "UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(UnityEngine.RectTransform,UnityEngine.Canvas,UnityEngine.Rect&)");
+        auto rtu_pt = test_icall<void (*)(const Vector2*, Il2CppObject*, Il2CppObject*, Vector2*)>(
+            "UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,UnityEngine.Transform,UnityEngine.Canvas,UnityEngine.Vector2&)");
+        auto rtu_in = test_icall<bool (*)(const Vector2*, Il2CppObject*, Il2CppObject*, const Vector4*)>(
+            "UnityEngine.RectTransformUtility::PointInRectangle_Injected(UnityEngine.Vector2&,UnityEngine.RectTransform,UnityEngine.Camera,UnityEngine.Vector4&)");
+
+        auto r_set_sl = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.Renderer::set_sortingLayerID(System.Int32)");
+        auto r_get_sl = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::get_sortingLayerID()");
+        auto r_set_so = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.Renderer::set_sortingOrder(System.Int32)");
+        auto r_get_so = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::get_sortingOrder()");
+
+        auto sr_set_sp = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+            "UnityEngine.SpriteRenderer::set_sprite(UnityEngine.Sprite)");
+        auto sr_get_sp = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.SpriteRenderer::get_sprite()");
+        auto sr_set_col = test_icall<void (*)(Il2CppObject*, const Color*)>(
+            "UnityEngine.SpriteRenderer::set_color_Injected(UnityEngine.Color&)");
+        auto sr_get_col = test_icall<void (*)(Il2CppObject*, Color*)>(
+            "UnityEngine.SpriteRenderer::get_color_Injected(UnityEngine.Color&)");
+
+        auto sp_ppu = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Sprite::get_pixelsPerUnit()");
+        auto sp_rect = test_icall<void (*)(Il2CppObject*, Rect*)>("UnityEngine.Sprite::get_rect_Injected(UnityEngine.Rect&)");
+        auto sp_trect = test_icall<void (*)(Il2CppObject*, Rect*)>(
+            "UnityEngine.Sprite::GetTextureRect_Injected(UnityEngine.Rect&)");
+        auto sp_border = test_icall<void (*)(Il2CppObject*, Vector4*)>(
+            "UnityEngine.Sprite::get_border_Injected(UnityEngine.Vector4&)");
+        auto sp_bounds = test_icall<void (*)(Il2CppObject*, bindings::Bounds*)>(
+            "UnityEngine.Sprite::get_bounds_Injected(UnityEngine.Bounds&)");
+        auto sp_pivot = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+            "UnityEngine.Sprite::get_pivot_Injected(UnityEngine.Vector2&)");
+        auto sp_inner = test_icall<void (*)(Il2CppObject*, Vector4*)>(
+            "UnityEngine.Sprite::GetInnerUVs_Injected(UnityEngine.Vector4&)");
+        auto sp_outer = test_icall<void (*)(Il2CppObject*, Vector4*)>(
+            "UnityEngine.Sprite::GetOuterUVs_Injected(UnityEngine.Vector4&)");
+        auto sp_pad = test_icall<void (*)(Il2CppObject*, Vector4*)>(
+            "UnityEngine.Sprite::GetPadding_Injected(UnityEngine.Vector4&)");
+        auto sp_packed = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Sprite::GetPacked()");
+        auto sp_pmode = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Sprite::GetPackingMode()");
+        auto sp_alpha = test_icall<Il2CppObject* (*)(Il2CppObject*)>(
+            "UnityEngine.Sprite::get_associatedAlphaSplitTexture()");
+        auto sp_verts = test_icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Sprite::get_vertices()");
+        auto sp_tris = test_icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Sprite::get_triangles()");
+        auto sp_uvs = test_icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Sprite::get_uv()");
+
+        if (!c_get_cam || !c_get_root || !c_get_ro || !c_set_ppu || !c_get_ppu || !c_set_os || !c_set_sl ||
+            !c_get_sl || !c_set_so || !c_get_so || !c_etc1 || !cg_set_a || !cg_get_a || !cg_set_i || !cg_get_i ||
+            !cg_set_b || !cg_get_b || !cg_set_ig || !cg_get_ig || !cr_set_cull || !cr_set_col || !cr_get_col ||
+            !cr_en_clip || !cr_dis_clip || !cr_soft || !cr_get_mc || !cr_get_mat || !cr_set_pop || !cr_set_pmc ||
+            !cr_set_hp || !cr_ad || !cr_hm || !rt_set_amin || !rt_get_amin || !rt_set_amax || !rt_get_amax ||
+            !rt_set_apos || !rt_get_apos || !rt_set_sd || !rt_get_sd || !rt_set_piv || !rt_get_piv || !rtu_rect ||
+            !rtu_pt || !rtu_in || !r_set_sl || !r_get_sl || !r_set_so || !r_get_so || !sr_set_sp || !sr_get_sp ||
+            !sr_set_col || !sr_get_col || !sp_ppu || !sp_rect || !sp_trect || !sp_border || !sp_bounds || !sp_pivot ||
+            !sp_inner || !sp_outer || !sp_pad || !sp_packed || !sp_pmode || !sp_alpha || !sp_verts || !sp_tris ||
+            !sp_uvs)
+            return;
+
+        auto* c = new render::Canvas();
+        auto* cam = new Camera();
+        c->world_camera = cam;
+        c->render_order = 3;
+        auto* cw = wrap(c);
+        auto* camw = wrap(cam, camera_type);
+        c_set_ppu(cw, 200.0f);
+        c_set_os(cw, true);
+        c_set_sl(cw, 42);
+        c_set_so(cw, 7);
+        expect(c_get_cam(cw) == camw && c_get_root(cw) == cw && c_get_ro(cw) == 3 && c_get_ppu(cw) == 200.0f &&
+                   c->override_sorting && c_get_sl(cw) == 42 && c_get_so(cw) == 7,
+               "Canvas direct getters/setters and wrapper identity");
+        (void)c_etc1();
+
+        auto* cg = new render::CanvasGroup();
+        auto* cgw = wrap(cg);
+        cg_set_a(cgw, 0.5f);
+        cg_set_i(cgw, false);
+        cg_set_b(cgw, false);
+        cg_set_ig(cgw, true);
+        expect(cg_get_a(cgw) == 0.5f && !cg_get_i(cgw) && !cg_get_b(cgw) && cg_get_ig(cgw),
+               "CanvasGroup direct properties");
+
+        auto* cr = new render::CanvasRenderer();
+        auto* crw = wrap(cr);
+        auto* mat = new render::Material();
+        auto* matw = wrap(mat);
+        cr_set_cull(crw, true);
+        const Color col{0.2f, 0.4f, 0.6f, 0.8f};
+        Color col_out{};
+        cr_set_col(crw, &col);
+        cr_get_col(crw, &col_out);
+        const Rect clip_r{1, 2, 30, 40};
+        const Vector2 soft{2, 3};
+        cr_en_clip(crw, &clip_r);
+        cr_soft(crw, &soft);
+        cr->ensure_data().materials.push_back(mat);
+        cr_set_pmc(crw, 1);
+        cr_set_pop(crw, matw, 0);
+        cr_set_hp(crw, true);
+        expect(cr->cull && col_out.b == 0.6f && cr->has_rect_clipping && cr_get_mc(crw) == 1 &&
+                   cr_get_mat(crw, 0) == matw && cr->has_pop_instruction && cr_ad(crw) == -1 && !cr_hm(crw),
+               "CanvasRenderer direct properties and material wrapper");
+        cr_dis_clip(crw);
+        expect(!cr->has_rect_clipping, "CanvasRenderer direct DisableRectClipping");
+
+        auto* rt = new RectTransform();
+        auto* rtw = wrap(rt);
+        Vector2 v1{0.1f, 0.2f}, v2{0.8f, 0.9f}, v3{10, 20}, v4{100, 50}, v5{0.25f, 0.75f}, vo{};
+        rt_set_amin(rtw, &v1);
+        rt_set_amax(rtw, &v2);
+        rt_set_apos(rtw, &v3);
+        rt_set_sd(rtw, &v4);
+        rt_set_piv(rtw, &v5);
+        rt_get_amin(rtw, &vo);
+        expect(vo.x == 0.1f && vo.y == 0.2f, "RectTransform direct anchorMin");
+        rt_get_amax(rtw, &vo);
+        expect(vo.x == 0.8f && vo.y == 0.9f, "RectTransform direct anchorMax");
+        rt_get_apos(rtw, &vo);
+        expect(vo.x == 10 && vo.y == 20, "RectTransform direct anchoredPosition");
+        rt_get_sd(rtw, &vo);
+        expect(vo.x == 100 && vo.y == 50, "RectTransform direct sizeDelta");
+        rt_get_piv(rtw, &vo);
+        expect(vo.x == 0.25f && vo.y == 0.75f, "RectTransform direct pivot");
+
+        Rect adj_r{};
+        Vector2 pt_in{1.25f, 2.75f}, pt_out{};
+        rtu_rect(rtw, nullptr, &adj_r);
+        rtu_pt(&pt_in, rtw, nullptr, &pt_out);
+        expect(adj_r.width == 100 && pt_out.x == 1.25f && !rtu_in(&pt_in, nullptr, nullptr, nullptr),
+               "RectTransformUtility direct PixelAdjustRect / PixelAdjustPoint / PointInRectangle");
+
+        auto* sr = new render::SpriteRenderer();
+        auto* srw = wrap(sr);
+        r_set_sl(srw, 123);
+        r_set_so(srw, 9);
+        expect(r_get_sl(srw) == 123 && r_get_so(srw) == 9, "Renderer direct sortingLayerID / sortingOrder");
+
+        auto* sp = new render::Sprite();
+        sp->rect = {0, 0, 64, 32};
+        sp->texture_rect = {0, 0, 64, 32};
+        sp->border = {1, 2, 3, 4};
+        sp->pixels_per_unit = 32.0f;
+        sp->pivot_norm = {0.5f, 0.5f};
+        auto* alpha_tex = new render::Texture2D();
+        auto* alpha_w = wrap(alpha_tex);
+        sp->alpha_texture = alpha_tex;
+        sp->build_fallback_quad();
+        auto* spw = wrap(sp);
+        sr_set_sp(srw, spw);
+        sr_set_col(srw, &col);
+        Color sr_col{};
+        sr_get_col(srw, &sr_col);
+        expect(sr_get_sp(srw) == spw && sr_col.g == 0.4f, "SpriteRenderer direct sprite / color");
+
+        Rect sr_r{}, sr_tr{};
+        Vector4 b4{}, iuv{}, ouv{}, pad{};
+        bindings::Bounds sb{};
+        Vector2 spiv{};
+        sp_rect(spw, &sr_r);
+        sp_trect(spw, &sr_tr);
+        sp_border(spw, &b4);
+        sp_bounds(spw, &sb);
+        sp_pivot(spw, &spiv);
+        sp_inner(spw, &iuv);
+        sp_outer(spw, &ouv);
+        sp_pad(spw, &pad);
+        expect(sp_ppu(spw) == 32.0f && sr_r.width == 64 && sr_tr.height == 32 && b4.w == 4 &&
+                   spiv.x == 32.0f && sp_alpha(spw) == alpha_w && sp_packed(spw) == 0 && sp_pmode(spw) >= 0,
+               "Sprite direct geometry, border, pivot and alphaSplitTexture");
+    }
+
+    // 6. m_Ptr-backed non-UnityEngine.Object types: RectOffset, AnimationCurve, Font & TextGenerator.
+    // Use async_type whose mocked m_Ptr sits at offsetof(Wrapper, operation) != 0 so reading m_CachedPtr would fail!
+    {
+        auto ro_create = test_icall<intptr_t (*)()>("UnityEngine.RectOffset::InternalCreate()");
+        auto ro_destroy = test_icall<void (*)(intptr_t)>("UnityEngine.RectOffset::InternalDestroy(System.IntPtr)");
+        auto ro_sl = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RectOffset::set_left(System.Int32)");
+        auto ro_gl = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RectOffset::get_left()");
+        auto ro_sr = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RectOffset::set_right(System.Int32)");
+        auto ro_gr = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RectOffset::get_right()");
+        auto ro_st = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RectOffset::set_top(System.Int32)");
+        auto ro_gt = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RectOffset::get_top()");
+        auto ro_sb = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RectOffset::set_bottom(System.Int32)");
+        auto ro_gb = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RectOffset::get_bottom()");
+        auto ro_gh = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RectOffset::get_horizontal()");
+        auto ro_gv = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RectOffset::get_vertical()");
+        auto ro_add = test_icall<void (*)(Il2CppObject*, const Rect*, Rect*)>(
+            "UnityEngine.RectOffset::Add_Injected(UnityEngine.Rect&,UnityEngine.Rect&)");
+        auto ro_rem = test_icall<void (*)(Il2CppObject*, const Rect*, Rect*)>(
+            "UnityEngine.RectOffset::Remove_Injected(UnityEngine.Rect&,UnityEngine.Rect&)");
+
+        auto ac_create = test_icall<intptr_t (*)(Il2CppArray*)>(
+            "UnityEngine.AnimationCurve::Internal_Create(UnityEngine.Keyframe[])");
+        auto ac_destroy = test_icall<void (*)(intptr_t)>("UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)");
+        auto ac_eq = test_icall<bool (*)(Il2CppObject*, intptr_t)>(
+            "UnityEngine.AnimationCurve::Internal_Equals(System.IntPtr)");
+        auto ac_setk = test_icall<void (*)(Il2CppObject*, Il2CppArray*)>(
+            "UnityEngine.AnimationCurve::SetKeys(UnityEngine.Keyframe[])");
+        auto ac_len = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.AnimationCurve::get_length()");
+        auto ac_spre = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.AnimationCurve::set_preWrapMode(UnityEngine.WrapMode)");
+        auto ac_gpre = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.AnimationCurve::get_preWrapMode()");
+        auto ac_spost = test_icall<void (*)(Il2CppObject*, int32_t)>(
+            "UnityEngine.AnimationCurve::set_postWrapMode(UnityEngine.WrapMode)");
+        auto ac_gpost = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.AnimationCurve::get_postWrapMode()");
+
+        auto font_create = test_icall<void (*)(Il2CppObject*, Il2CppString*)>(
+            "UnityEngine.Font::Internal_CreateFont(UnityEngine.Font,System.String)");
+        auto font_has = test_icall<bool (*)(Il2CppObject*, int32_t)>("UnityEngine.Font::HasCharacter(System.Int32)");
+        auto font_size = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Font::get_fontSize()");
+        auto font_dyn = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Font::get_dynamic()");
+
+        auto tg_create = test_icall<intptr_t (*)()>("UnityEngine.TextGenerator::Internal_Create()");
+        auto tg_destroy = test_icall<void (*)(intptr_t)>("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)");
+        auto tg_pop = test_icall<bool (*)(Il2CppObject*, Il2CppString*, Il2CppObject*, const Color*, int32_t, float,
+                                          float, int32_t, bool, bool, int32_t, int32_t, int32_t, int32_t, bool, int32_t,
+                                          float, float, float, float, bool, bool, uint32_t*)>(
+            "UnityEngine.TextGenerator::Populate_Internal_Injected(System.String,UnityEngine.Font,UnityEngine.Color&,System.Int32,System.Single,System.Single,UnityEngine.FontStyle,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Boolean,UnityEngine.TextAnchor,System.Single,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.UInt32&)");
+        auto tg_rect = test_icall<void (*)(Il2CppObject*, Rect*)>(
+            "UnityEngine.TextGenerator::get_rectExtents_Injected(UnityEngine.Rect&)");
+        auto tg_vc = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.TextGenerator::get_vertexCount()");
+        auto tg_cc = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.TextGenerator::get_characterCount()");
+        auto tg_lc = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.TextGenerator::get_lineCount()");
+        auto tg_bf = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.TextGenerator::get_fontSizeUsedForBestFit()");
+        auto tg_gv = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+            "UnityEngine.TextGenerator::GetVerticesInternal(System.Object)");
+        auto tg_gc = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+            "UnityEngine.TextGenerator::GetCharactersInternal(System.Object)");
+        auto tg_gl = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+            "UnityEngine.TextGenerator::GetLinesInternal(System.Object)");
+
+        if (!ro_create || !ro_destroy || !ro_sl || !ro_gl || !ro_sr || !ro_gr || !ro_st || !ro_gt || !ro_sb ||
+            !ro_gb || !ro_gh || !ro_gv || !ro_add || !ro_rem || !ac_create || !ac_destroy || !ac_eq || !ac_setk ||
+            !ac_len || !ac_spre || !ac_gpre || !ac_spost || !ac_gpost || !font_create || !font_has || !font_size ||
+            !font_dyn || !tg_create || !tg_destroy || !tg_pop || !tg_rect || !tg_vc || !tg_cc || !tg_lc || !tg_bf ||
+            !tg_gv || !tg_gc || !tg_gl)
+            return;
+
+        // cached_ptr intentionally 0; m_Ptr lives in Wrapper::operation.
+        Wrapper ro_w{0, klass(async_type), ro_create()};
+        auto* ro = reinterpret_cast<Il2CppObject*>(&ro_w);
+        ro_sl(ro, 4);
+        ro_sr(ro, 6);
+        ro_st(ro, 8);
+        ro_sb(ro, 10);
+        Rect base{10, 20, 100, 50}, added{}, removed{};
+        ro_add(ro, &base, &added);
+        ro_rem(ro, &base, &removed);
+        expect(ro_gl(ro) == 4 && ro_gr(ro) == 6 && ro_gt(ro) == 8 && ro_gb(ro) == 10 && ro_gh(ro) == 10 &&
+                   ro_gv(ro) == 18 && added.width == 110 && removed.width == 90 && removed.x == 14,
+               "RectOffset direct bindings read m_Ptr and adjust rects");
+        ro_destroy(ro_w.operation);
+
+        Wrapper ac_w{0, klass(async_type), ac_create(nullptr)};
+        auto* ac = reinterpret_cast<Il2CppObject*>(&ac_w);
+        struct MockKfArr {
+            uint32_t len;
+            NativeKeyframe keys[2];
+        } kf_arr{2, {{0.0f, 1.0f, 0, 0, 0, 0, 0}, {1.0f, 2.0f, 0, 0, 0, 0, 0}}};
+        auto prev_len = il2cpp::il2cpp_array_length;
+        auto prev_data = il2cpp::il2cpp_array_data_ptr;
+        il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<MockKfArr*>(a)->len; };
+        il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<MockKfArr*>(a)->keys; };
+        ac_setk(ac, reinterpret_cast<Il2CppArray*>(&kf_arr));
+        il2cpp::il2cpp_array_length = prev_len;
+        il2cpp::il2cpp_array_data_ptr = prev_data;
+        ac_spre(ac, 2);
+        ac_spost(ac, 4);
+        expect(ac_len(ac) == 2 && ac_gpre(ac) == 2 && ac_gpost(ac) == 4 && ac_eq(ac, ac_w.operation),
+               "AnimationCurve direct SetKeys / wrapMode / Internal_Equals read m_Ptr");
+        ac_destroy(ac_w.operation);
+
+        Wrapper font_w{0, klass(object_type), 0};
+        auto* font_obj = reinterpret_cast<Il2CppObject*>(&font_w);
+        font_create(font_obj, il2cpp::il2cpp_string_new("TestFont"));
+        auto* f = object_cast<text::Font>(font_w.cached_ptr);
+        expect(f && f->name == "TestFont" && font_size(font_obj) == int32_t(f->font_size) && !font_dyn(font_obj) &&
+                   !font_has(font_obj, 'A'),
+               "Font direct Internal_CreateFont / fontSize / dynamic / HasCharacter");
+
+        Wrapper tg_w{0, klass(async_type), tg_create()};
+        auto* tg = reinterpret_cast<Il2CppObject*>(&tg_w);
+        uint32_t err = 0;
+        const Color white{1, 1, 1, 1};
+        const bool ok = tg_pop(tg, il2cpp::il2cpp_string_new("Hi"), font_obj, &white, 0, 1.0f, 1.0f, 0, false, false,
+                               10, 40, 0, 0, true, 0, 100.0f, 50.0f, 0.5f, 0.5f, false, false, &err);
+        Rect ext{};
+        tg_rect(tg, &ext);
+        expect(ok && err == 0 && tg_lc(tg) >= 0 && tg_cc(tg) >= 0 && tg_vc(tg) >= 0 && tg_bf(tg) >= 0,
+               "TextGenerator direct Populate_Internal / counts / rectExtents read m_Ptr");
+        tg_destroy(tg_w.operation);
+    }
+
+    // 7. PlayerPrefs, Screen (12-byte Unity 2020 Resolution vs 16-byte Unity 6 Resolution), ImageConversion, Physics2D.
+    {
+        auto pp_si = test_icall<bool (*)(Il2CppString*, int32_t)>(
+            "UnityEngine.PlayerPrefs::TrySetInt(System.String,System.Int32)");
+        auto pp_sf = test_icall<bool (*)(Il2CppString*, float)>(
+            "UnityEngine.PlayerPrefs::TrySetFloat(System.String,System.Single)");
+        auto pp_ss = test_icall<bool (*)(Il2CppString*, Il2CppString*)>(
+            "UnityEngine.PlayerPrefs::TrySetSetString(System.String,System.String)");
+        auto pp_gi = test_icall<int32_t (*)(Il2CppString*, int32_t)>(
+            "UnityEngine.PlayerPrefs::GetInt(System.String,System.Int32)");
+        auto pp_gf = test_icall<float (*)(Il2CppString*, float)>(
+            "UnityEngine.PlayerPrefs::GetFloat(System.String,System.Single)");
+        auto pp_gs = test_icall<Il2CppString* (*)(Il2CppString*, Il2CppString*)>(
+            "UnityEngine.PlayerPrefs::GetString(System.String,System.String)");
+        auto pp_has = test_icall<bool (*)(Il2CppString*)>("UnityEngine.PlayerPrefs::HasKey(System.String)");
+        auto pp_del = test_icall<void (*)(Il2CppString*)>("UnityEngine.PlayerPrefs::DeleteKey(System.String)");
+
+        auto scr_set = test_icall<void (*)(int32_t, int32_t, int32_t, int32_t)>(
+            "UnityEngine.Screen::SetResolution(System.Int32,System.Int32,UnityEngine.FullScreenMode,System.Int32)");
+        auto scr_res = test_icall<Il2CppArray* (*)()>("UnityEngine.Screen::get_resolutions()");
+        auto scr_cur = test_icall<void (*)(void*)>(
+            "UnityEngine.Screen::get_currentResolution_Injected(UnityEngine.Resolution&)");
+        auto scr_cap = test_icall<void (*)(Il2CppString*, int32_t, int32_t)>(
+            "UnityEngine.ScreenCapture::CaptureScreenshot(System.String,System.Int32,UnityEngine.ScreenCapture/StereoScreenCaptureMode)");
+        auto load_img = test_icall<bool (*)(Il2CppObject*, Il2CppArray*, bool)>(
+            "UnityEngine.ImageConversion::LoadImage(UnityEngine.Texture2D,System.Byte[],System.Boolean)");
+        auto cf_check = test_icall<void (*)(void*)>(
+            "UnityEngine.ContactFilter2D::CheckConsistency_Injected(UnityEngine.ContactFilter2D&)");
+        auto p2d_arr = test_icall<int32_t (*)(int32_t*, Vector3*, Vector3*, float, int32_t, Il2CppArray*)>(
+            "UnityEngine.PhysicsScene2D::GetRayIntersectionArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.RaycastHit2D[])");
+        auto p2d_all = test_icall<Il2CppArray* (*)(int32_t*, Vector3*, Vector3*, float, int32_t)>(
+            "UnityEngine.Physics2D::GetRayIntersectionAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32)");
+        if (!pp_si || !pp_sf || !pp_ss || !pp_gi || !pp_gf || !pp_gs || !pp_has || !pp_del || !scr_set || !scr_res ||
+            !scr_cur || !scr_cap || !load_img || !cf_check || !p2d_arr || !p2d_all)
+            return;
+
+        Il2CppChar k1[] = {'k', '1', 0}, k2[] = {'k', '2', 0}, k3[] = {'k', '3', 0};
+        Il2CppChar v3[] = {'v', 'a', 'l', 0}, defv[] = {'d', 'e', 'f', 0};
+        auto* s1 = reinterpret_cast<Il2CppString*>(k1);
+        auto* s2 = reinterpret_cast<Il2CppString*>(k2);
+        auto* s3 = reinterpret_cast<Il2CppString*>(k3);
+        auto* sv3 = reinterpret_cast<Il2CppString*>(v3);
+        auto* sdef = reinterpret_cast<Il2CppString*>(defv);
+        pp_si(s1, 42);
+        pp_sf(s2, 1.5f);
+        pp_ss(s3, sv3);
+        expect(pp_has(s1) && pp_gi(s1, 0) == 42 && pp_gf(s2, 0.0f) == 1.5f && managed::to_utf8(pp_gs(s3, sdef)) == "val",
+               "PlayerPrefs direct TrySet / Get / HasKey");
+        pp_del(s3);
+        expect(!pp_has(s3) && pp_gs(s3, sdef) == sdef, "PlayerPrefs direct DeleteKey and default string return");
+
+        // Screen.get_currentResolution_Injected respects 12-byte Unity 2020 Resolution without overwriting sentinel.
+        static int res_type = 0;
+        static int32_t res_size = 12;
+        auto prev_find = il2cpp::il2cpp_class_from_name;
+        auto prev_vsz = il2cpp::il2cpp_class_value_size;
+        il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+            if (!std::strcmp(ns, "UnityEngine") && !std::strcmp(name, "Resolution")) return klass(res_type);
+            return nullptr;
+        };
+        il2cpp::il2cpp_class_value_size = [](Il2CppClass* k, uint32_t*) -> int32_t {
+            return k == klass(res_type) ? res_size : 0;
+        };
+        struct GuardedLegacy {
+            int32_t w, h, hz;
+            uint32_t sentinel;
+        } gl{0, 0, 0, 0xDEADBEEFu};
+        scr_cur(&gl);
+        expect(gl.sentinel == 0xDEADBEEFu, "get_currentResolution_Injected writes 12 bytes for Unity 2020 Resolution");
+        res_size = 16;
+        struct GuardedModern {
+            int32_t w, h;
+            uint32_t num, den;
+            uint32_t sentinel;
+        } gm{0, 0, 0, 0, 0xCAFEBABEu};
+        scr_cur(&gm);
+        expect(gm.sentinel == 0xCAFEBABEu && gm.den >= 1,
+               "get_currentResolution_Injected writes 16 bytes for Unity 6 Resolution");
+        il2cpp::il2cpp_class_from_name = prev_find;
+        il2cpp::il2cpp_class_value_size = prev_vsz;
+
+        scr_set(800, 600, 3, 60);
+        auto* tex = new render::Texture2D();
+        expect(!load_img(wrap(tex), nullptr, false), "ImageConversion direct LoadImage rejects null byte[]");
+        int32_t scene2d = 0;
+        Vector3 o{0, 0, 0}, d{0, 0, 1};
+        expect(p2d_arr(&scene2d, &o, &d, 10.0f, -1, nullptr) == 0,
+               "PhysicsScene2D direct GetRayIntersectionArray handles null array");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1030,5 +1747,6 @@ int main() {
     canvas_renderer();
     scene_bindings();
     transform_detach_and_gl();
+    unity2020_direct_sweep();
     return summary("direct bindings");
 }
