@@ -89,7 +89,8 @@ std::string thread_report(size_t top = 6);
 
 // Cooperatively yields the current thread's time slice to other runnable threads of equal priority.
 // PS Vita: sceKernelDelayThread(1) (1 us delay so the kernel schedules equal-priority READY threads;
-// sceKernelDelayThread(0) returns SCE_KERNEL_ERROR_INVALID_ARGUMENT and does not yield).
+// sceKernelDelayThread(0) returns SCE_KERNEL_ERROR_INVALID_ARGUMENT and does not yield, and PSP's
+// sceKernelRotateThreadReadyQueue is not available on Vita).
 // PC/Linux: std::this_thread::yield().
 void yield_thread();
 

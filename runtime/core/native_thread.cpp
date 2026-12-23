@@ -129,6 +129,9 @@ bool NativeThread::joinable() const { return thread_.joinable(); }
 
 void yield_thread() {
 #ifdef __vita__
+    // 1 us delay via Vita's microsecond timer so the kernel schedules equal-priority READY threads
+    // (sceKernelDelayThread(0) returns SCE_KERNEL_ERROR_INVALID_ARGUMENT; PSP's
+    // sceKernelRotateThreadReadyQueue does not exist in Vita/vitasdk userland).
     sceKernelDelayThread(1);
 #else
     std::this_thread::yield();

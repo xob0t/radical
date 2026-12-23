@@ -161,6 +161,10 @@ public:
     // When `mixer_decodable_out` is non-null, receives whether the exact byte snapshot bound to the returned
     // decoder is fully resident PCM (safe to decode on the real-time mixer thread).
     std::unique_ptr<Decoder> open(int64_t frame, bool* mixer_decodable_out = nullptr) const;
+    // Fast-path decoder open that ONLY succeeds when the clip is ready and currently mixer-decodable
+    // (either decoded once into PCM16 or fully resident PCM). Returns null immediately without
+    // constructing a compressed decoder if the clip is not mixer-decodable or was concurrently evicted.
+    std::unique_ptr<Decoder> open_mixer_decodable(int64_t frame) const;
 
     const std::string& name() const { return name_; }
     int channels() const { return ready() ? sound_.channels : declared_.channels; }
@@ -193,10 +197,11 @@ public:
     bool start_cached(int64_t frame, size_t frames) const;
     // Plays of it so far (the mixer counts each voice made, main thread): 0 for its first.
     uint32_t count_play() const {
-        plays_since_evict_.fetch_add(1, std::memory_order_relaxed);
+        plays_since_evict_.fetch_add(1, std::memory_order_seq_cst);
         return plays_.fetch_add(1, std::memory_order_relaxed);
     }
     uint32_t plays() const { return plays_.load(std::memory_order_relaxed); }
+    uint32_t plays_since_evict() const { return plays_since_evict_.load(std::memory_order_seq_cst); }
 
     // A streaming clip's first read takes its bank's header and the start of its sound in one read of up to
     // `bytes` (32 KiB by default), and keeps the sound's part, so a voice's first frames need no read of the file.
