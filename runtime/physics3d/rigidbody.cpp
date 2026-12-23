@@ -655,8 +655,14 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     if (rb->move_position || rb->move_rotation) {
         Pose target{rb->move_position.value_or(current.position), rb->move_rotation.value_or(current.rotation)};
         // Keep a pending target cancelable until the simulation consumes it.
-        if (!d.kinematic) scene.set_pose(entry.id, target);
-        else if (simulate) scene.move_kinematic(entry.id, target);
+        if (!d.kinematic) {
+            scene.set_pose(entry.id, target);
+        } else if (simulate && !scene.move_kinematic(entry.id, target)) {
+            // Rejected invalid kinematic targets (e.g. zero/NaN quaternion) must still be consumed
+            // on this fixed step so they cannot block a subsequent valid MovePosition/MoveRotation.
+            rb->move_position.reset();
+            rb->move_rotation.reset();
+        }
     }
     if (!d.kinematic) {
         // A removed shape can leave a resting body unsupported.
@@ -761,7 +767,10 @@ bool Rigidbodies::sync_step(Scene& scene) {
         } else if (rb->move_position || rb->move_rotation) {
             const Pose target{rb->move_position.value_or(entry.fixed.position),
                               rb->move_rotation.value_or(entry.fixed.rotation)};
-            scene.move_kinematic(entry.id, target);
+            if (!scene.move_kinematic(entry.id, target)) {
+                rb->move_position.reset();
+                rb->move_rotation.reset();
+            }
         }
     }
     return true;

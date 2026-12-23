@@ -629,6 +629,7 @@ void Renderer::push_shared_material(Material* m) {
         has_primary_shared_ = true;
         if (anim_material_bound) {
             if (m) m->anim_bound = true;
+            if (Material* fallback = active_material(0)) fallback->anim_bound = true;
             note_anim_target_write(this, AnimWriteDomain::Material, false);
         }
     } else {
@@ -643,6 +644,7 @@ void Renderer::set_shared_material(size_t index, Material* m) {
         has_primary_shared_ = true;
         if (anim_material_bound) {
             if (m) m->anim_bound = true;
+            if (Material* fallback = active_material(0)) fallback->anim_bound = true;
             note_anim_target_write(this, AnimWriteDomain::Material, false);
         }
     } else {
@@ -669,6 +671,7 @@ void Renderer::set_material(size_t index, Material* m) {
         }
         if (anim_material_bound) {
             if (m) m->anim_bound = true;
+            if (Material* fallback = active_material(0)) fallback->anim_bound = true;
             note_anim_target_write(this, AnimWriteDomain::Material, false);
         }
     } else {
@@ -750,7 +753,10 @@ void Renderer::forget_material(const Material* m) {
             }
         }
     }
-    if (cleared0 && anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
+    if (cleared0 && anim_material_bound) {
+        if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+        note_anim_target_write(this, AnimWriteDomain::Material, false);
+    }
 }
 
 void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
@@ -776,7 +782,10 @@ void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
             }
         }
     }
-    if (cleared0 && anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
+    if (cleared0 && anim_material_bound) {
+        if (Material* fallback = active_material(0)) fallback->anim_bound = true;
+        note_anim_target_write(this, AnimWriteDomain::Material, false);
+    }
 }
 
 PropertySheet& Renderer::edit_property_block(bool from_animator) {

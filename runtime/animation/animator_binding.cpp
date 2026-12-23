@@ -437,7 +437,12 @@ bool slots_alias_field(const Slot& a, const Slot& b) {
     if (a.target != b.target || a.kind != b.kind) return false;
     if (a.kind == Kind::FloatField) return a.offset == b.offset;
     if (a.kind == Kind::Registered) return a.prop == b.prop;
-    if (a.kind == Kind::Material) return a.prop_id == b.prop_id && a.comp == b.comp;
+    if (a.kind == Kind::Material) {
+        if (a.prop_id != b.prop_id) return false;
+        // Scalar writes (comp < 0) overwrite the whole property and broadcast across all 4 components,
+        // so they alias every component of the same property ID; only distinct vector components do not alias.
+        return a.comp < 0 || b.comp < 0 || a.comp == b.comp;
+    }
     return true;  // Position, Rotation, Scale, Active, Enabled, Sprite (any distinct SlotKey aliasing the same field)
 }
 
@@ -931,6 +936,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
             auto* r = static_cast<render::Renderer*>(target);
             r->anim_material_bound = true;
             if (render::Material* m = r->active_material(0)) m->anim_bound = true;
+            if (render::Material* sm = r->shared_material(0)) sm->anim_bound = true;
         }
         if (aliased) {
             rt.slots[size_t(index)].write_domain = kAnimWriteDomainNone;

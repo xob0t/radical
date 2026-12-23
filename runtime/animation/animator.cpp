@@ -2686,13 +2686,16 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 }
                 local_written++;
                 const bool changed = write_slot(s, o, v, obj, pre_wrap, true, resolved_pre_obj(si, animated, obj));
-                if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject))
-                    applied_scripts.push_back(target);
+                if (changed) {
+                    if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
+                    else if (kind == Kind::MaterialRef) rt->written_valid = false;
+                }
             }
             g_skip_stats.slot_written += local_written;
         } else {
             bool write_ran_scripts = false;
             bool saw_shared_transform = false;
+            bool saw_material_ref_change = false;
             size_t local_skipped = 0;
             size_t local_written = 0;
             for (size_t si = 0; si < nslots; si++) {
@@ -2874,6 +2877,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 }
                 if (changed) {
                     if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
+                    if (kind == Kind::MaterialRef) {
+                        // Swapping a Renderer's material mid-evaluation invalidates earlier Kind::Material slots
+                        // that observed the old material's defaults without creating an MPB override.
+                        saw_material_ref_change = true;
+                        clean_domains &= ~uint16_t(1u << uint8_t(AnimWriteDomain::Material));
+                        rt->written_valid = false;
+                    }
                     // Active, BehaviourEnabled, RendererEnabled (OnBecameInvisible), and non-pure Registered writes
                     // may invoke scripts that mutate scene properties or retire animation assets mid-pass.
                     if (slot_may_run_scripts(kind, prop) || kind == Kind::RendererEnabled) {
@@ -2890,7 +2900,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             }
             g_skip_stats.slot_skipped += local_skipped;
             g_skip_stats.slot_written += local_written;
-            if (skip_on && !write_ran_scripts && !saw_shared_transform) {
+            if (skip_on && !write_ran_scripts && !saw_shared_transform && !saw_material_ref_change) {
                 const uint64_t end_retire_ep = anim_retire_epoch();
                 if (end_retire_ep == cur_retire_ep) {
                     uint16_t mask = rt->skippable_domain_mask;

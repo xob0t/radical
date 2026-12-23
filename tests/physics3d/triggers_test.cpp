@@ -377,19 +377,58 @@ void exercise_idle_simulation_skip() {
     expect(sync_stats_for_test().sim_steps == 0,
            "idle skip: kinematic trigger exit still runs 0 PhysX sim steps");
 
-    // 5. Kinematic MovePosition wakes PhysX step for the target step + velocity-clear step, then returns to idle.
+    // 5. Kinematic MovePosition & MoveRotation wake PhysX step for target + velocity-clear steps,
+    //    report accurate linear & angular velocities, then return to idle.
     reset_sync_stats_for_test();
     proxy_rb->move_position = Vector3{22, 0, 0};
     fixed_update(0.02f);
     expect(sync_stats_for_test().sim_steps == 1 &&
-               std::abs(proxy_go->transform()->position().x - 22.f) < 1e-3f,
-           "idle skip: kinematic MovePosition wakes PhysX step and reaches target");
+               std::abs(proxy_go->transform()->position().x - 22.f) < 1e-3f &&
+               std::abs(proxy_rb->velocity.linear.x - 100.f) < 1e-2f,
+           "idle skip: kinematic MovePosition wakes PhysX step, reaches target, and sets linear velocity");
     fixed_update(0.02f);
-    expect(sync_stats_for_test().sim_steps == 2,
-           "idle skip: post-MovePosition step runs once to reset kinematic velocity");
+    expect(sync_stats_for_test().sim_steps == 2 &&
+               std::abs(proxy_rb->velocity.linear.x) < 1e-4f &&
+               std::abs(proxy_rb->velocity.linear.y) < 1e-4f &&
+               std::abs(proxy_rb->velocity.linear.z) < 1e-4f,
+           "idle skip: post-MovePosition step runs once and resets kinematic linear velocity to zero");
     fixed_update(0.02f);
     expect(sync_stats_for_test().sim_steps == 2,
            "idle skip: kinematic body returns to idle after velocity reset step");
+
+    // Kinematic MoveRotation: wakes for target + velocity-clear, sets then clears angular velocity, returns to idle.
+    reset_sync_stats_for_test();
+    constexpr float kHalfSqrt2 = 0.70710678f;
+    proxy_rb->move_rotation = Quaternion{0, kHalfSqrt2, 0, kHalfSqrt2};  // 90 deg around Y
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1 && std::abs(proxy_rb->velocity.angular.y) > 10.f,
+           "idle skip: kinematic MoveRotation wakes PhysX step and sets angular velocity");
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 2 &&
+               std::abs(proxy_rb->velocity.angular.x) < 1e-4f &&
+               std::abs(proxy_rb->velocity.angular.y) < 1e-4f &&
+               std::abs(proxy_rb->velocity.angular.z) < 1e-4f,
+           "idle skip: post-MoveRotation step resets kinematic angular velocity to zero");
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 2,
+           "idle skip: kinematic body returns to idle after MoveRotation velocity reset");
+
+    // 5b. Rejected invalid kinematic target (zero quaternion) is consumed on its fixed step and must
+    //     never block a subsequent valid MovePosition.
+    reset_sync_stats_for_test();
+    proxy_rb->move_rotation = Quaternion{0, 0, 0, 0};
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 0 && !proxy_rb->move_rotation.has_value(),
+           "idle skip: rejected invalid kinematic MoveRotation is consumed without stepping");
+    proxy_rb->move_position = Vector3{25, 0, 0};
+    fixed_update(0.02f);
+    expect(sync_stats_for_test().sim_steps == 1 &&
+               std::abs(proxy_go->transform()->position().x - 25.f) < 1e-3f,
+           "idle skip: subsequent valid MovePosition succeeds after rejected MoveRotation");
+    fixed_update(0.02f);  // velocity clear step
+    fixed_update(0.02f);  // back to idle
+    expect(sync_stats_for_test().sim_steps == 2,
+           "idle skip: returns to idle after recovery MovePosition");
 
     // 6. Switching isKinematic false -> wakes PhysX step immediately and applies gravity;
     //    switching back to true -> returns to idle.
