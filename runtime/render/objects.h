@@ -237,7 +237,10 @@ public:
     uintptr_t buffer_token = 0;
 
     bool created() const { return color || depth; }
-    bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
+    bool attachments_ready() const {
+        return (color || depth) && (color_format == 0 || color) && (depth_format == 0 || depth);
+    }
+    bool is_created() const { return attachments_ready() && !released; }  // RenderTexture.IsCreated
     void apply_descriptor(const RenderTextureDescriptor& d);
     bool create();  // (re)creates the device textures if missing or the size/format changed
     bool create_on(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);

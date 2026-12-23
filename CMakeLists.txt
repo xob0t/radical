@@ -777,6 +777,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
   radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR GPU)
   radical_add_test(camera_stacking SOURCES tests/render/camera_stacking_test.cpp RUNTIME BUILD_DIR GPU)
+  # Deferred identity Graphics.Blit(src, dst) elision and OnRenderImage chain handoff (hidden window).
+  radical_add_test(blit_elision SOURCES tests/render/blit_elision_test.cpp RUNTIME BUILD_DIR GPU)
   # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.
   radical_add_test(variant_select SOURCES tests/render/variant_select_test.cpp RUNTIME)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).

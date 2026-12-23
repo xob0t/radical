@@ -688,12 +688,13 @@ RADICAL_ICALL("UnityEngine.RenderTexture::Create_Injected(System.IntPtr)", bool,
 RADICAL_ICALL("UnityEngine.RenderTexture::IsCreated_Injected(System.IntPtr)", bool, render_texture_is_created,
               (intptr_t self)) {
     auto* rt = object_cast<RenderTexture>(self);
-    return rt && rt->is_created();
+    return rt && (rt->is_created() || is_deferred_blit_dst(rt));
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)", void, render_texture_release,
               (intptr_t self)) {
     if (auto* rt = object_cast<RenderTexture>(self)) {
+        on_render_texture_releasing(rt);
         rt->buffer_token = 0;
         if (rt->created()) {
             rt->released = true;
@@ -717,6 +718,7 @@ RADICAL_ICALL("UnityEngine.RenderTexture::set_width_Injected(System.IntPtr,Syste
               (intptr_t self, int32_t v)) {
     if (auto* rt = object_cast<RenderTexture>(self)) {
         if (rt->width != v) {
+            flush_deferred_blit_for(rt);
             rt->width = v;
             bump_texture_state_generation();
         }
@@ -727,6 +729,7 @@ RADICAL_ICALL("UnityEngine.RenderTexture::set_height_Injected(System.IntPtr,Syst
               (intptr_t self, int32_t v)) {
     if (auto* rt = object_cast<RenderTexture>(self)) {
         if (rt->height != v) {
+            flush_deferred_blit_for(rt);
             rt->height = v;
             bump_texture_state_generation();
         }
@@ -735,7 +738,12 @@ RADICAL_ICALL("UnityEngine.RenderTexture::set_height_Injected(System.IntPtr,Syst
 
 RADICAL_ICALL("UnityEngine.RenderTexture::set_depthStencilFormat_Injected(System.IntPtr,UnityEngine.Experimental.Rendering.GraphicsFormat)",
               void, render_texture_set_depth_format, (intptr_t self, int32_t f)) {
-    if (auto* rt = object_cast<RenderTexture>(self)) rt->depth_format = f;
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        if (rt->depth_format != f) {
+            flush_deferred_blit_for(rt);
+            rt->depth_format = f;
+        }
+    }
 }
 
 // RenderTexture.graphicsFormat (and through it .format): the target's colour format, pooled temporaries and camera
@@ -749,24 +757,42 @@ RADICAL_ICALL("UnityEngine.RenderTexture::GetColorFormat_Injected(System.IntPtr,
 RADICAL_ICALL("UnityEngine.RenderTexture::SetColorFormat_Injected(System.IntPtr,UnityEngine.Experimental.Rendering.GraphicsFormat)",
               void, render_texture_set_color_format, (intptr_t self, int32_t f)) {
     if (auto* rt = object_cast<RenderTexture>(self)) {
-        rt->color_format = f;
-        rt->graphics_format = f;
+        if (rt->color_format != f || rt->graphics_format != f) {
+            flush_deferred_blit_for(rt);
+            rt->color_format = f;
+            rt->graphics_format = f;
+        }
     }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::SetMipMapCount_Injected(System.IntPtr,System.Int32)", void,
               render_texture_set_mip_count, (intptr_t self, int32_t n)) {
-    if (auto* rt = object_cast<RenderTexture>(self)) rt->mip_count = n;
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        if (rt->mip_count != n) {
+            flush_deferred_blit_for(rt);
+            rt->mip_count = n;
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::set_useMipMap_Injected(System.IntPtr,System.Boolean)", void,
               render_texture_set_use_mipmap, (intptr_t self, bool v)) {
-    if (auto* rt = object_cast<RenderTexture>(self)) rt->use_mipmap = v;
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        if (rt->use_mipmap != v) {
+            flush_deferred_blit_for(rt);
+            rt->use_mipmap = v;
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::SetSRGBReadWrite_Injected(System.IntPtr,System.Boolean)", void,
               render_texture_set_srgb, (intptr_t self, bool v)) {
-    if (auto* rt = object_cast<RenderTexture>(self)) rt->srgb = v;
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        if (rt->srgb != v) {
+            flush_deferred_blit_for(rt);
+            rt->srgb = v;
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::SetShadowSamplingMode_Injected(System.IntPtr,UnityEngine.Rendering.ShadowSamplingMode)",

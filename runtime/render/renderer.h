@@ -193,6 +193,23 @@ struct FrameSweepStats {
 };
 FrameSweepStats frame_sweep_stats_for_test();
 void reset_frame_sweep_stats_for_test();
+
+// Deferred identity-blit elision (renderer.cpp): called by RenderTexture lifecycle and bindings
+// so a pending Graphics.Blit(src, dst) with no material is handed off, cancelled, or materialized
+// before any conflicting read, write, descriptor mutation, or release.
+bool is_deferred_blit_dst(const RenderTexture* rt);
+void flush_deferred_blit_for(const RenderTexture* rt);
+void on_render_texture_releasing(RenderTexture* rt);
+void on_render_texture_retiring(RenderTexture* rt);
+
+struct BlitElisionStats {
+    uint64_t deferred = 0;   // identity Graphics.Blit(src, dst) calls deferred
+    uint64_t handoffs = 0;   // zero-copy color-attachment handoffs on src release/retire
+    uint64_t cancelled = 0;  // deferred blits cancelled (overwritten, dst released, or copy_back round-trip)
+    uint64_t flushed = 0;    // deferred blits materialized as real Hidden/BlitCopy draws
+};
+BlitElisionStats blit_elision_stats_for_test();
+void reset_blit_elision_stats_for_test();
 // Visits every native Object* referenced by queued draws, staged quads, or active pass overrides (for UnloadUnusedAssets).
 void for_each_queued_draw_object(void (*fn)(Object*, void*), void* ctx);
 
