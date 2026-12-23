@@ -2357,7 +2357,7 @@ void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t
     Tilemap* tm = r->tilemap();
     if (!tm) return;
     Material* mat = tilemap_material(r);
-    if (!mat) return;
+    if (!mat || !material_has_drawable_pass(mat, true)) return;
     const Matrix4 world = renderer_world(r);
 
     if (tiles) {  // Individual mode: build the given tiles now (they are adjacent in the sorted list)

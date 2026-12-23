@@ -1869,6 +1869,7 @@ bool submit_transient_draw(const TransientDraw& draw) {
     const ShaderData& sd = *draw.material->shader->data;
     const SubShader* sub = sd.active();
     if (!sub) return false;
+    if (!material_has_drawable_pass(draw.material, draw.camera_pass_only, draw.extra_keywords)) return false;
 
     constexpr int kMaxStreams = 16;
     const int n = std::min(draw.stream_count, kMaxStreams);
@@ -4450,7 +4451,8 @@ bool submit_plain_particle_draw(Material* material, Texture* override_tex, const
     return ok;
 }
 
-bool material_has_drawable_pass(Material* material, bool camera_pass_only) {
+bool material_has_drawable_pass(Material* material, bool camera_pass_only,
+                                const std::vector<std::string>* extra_keywords) {
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data)
@@ -4458,41 +4460,49 @@ bool material_has_drawable_pass(Material* material, bool camera_pass_only) {
     const ShaderData& sd = *material->shader->data;
     const SubShader* sub = sd.active();
     if (!sub) return false;
-    Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, nullptr, camera_pass_only, false);
+    auto scan_passes = [&]() -> bool {
+        const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
+        for (const ShaderPass& pass : sub->passes) {
+            if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+            if (pass.type == 2) {
+                if (dev->grabs()) return true;
+                continue;
+            }
+            if (pass.type != 0) continue;
+            const ProgramVariant* vs = select_variant(sd, pass.vs, *kws);
+            const ProgramVariant* ps = select_variant(sd, pass.ps, *kws);
+            if (!vs || !ps) continue;
+            const PairPrograms pp = pair_programs(*vs, *ps);
+            if (pp.vs && pp.ps) return true;
+            if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase &&
+                classify_lit_pass(sd, *sub, pass, *kws) != 0)
+                return true;
+        }
+        return false;
+    };
+    Material::PassCache* pc = resolve_material_pass_cache(material, sd, sub, extra_keywords, camera_pass_only, false);
     if (pc) {
         if (!pc->drawable_pass_checked) {
             pc->drawable_pass_checked = true;
             if (pc->valid_single_pass) {
-                pc->has_drawable_pass =
-                    (pc->grab_pass_index >= 0) || (pc->programs.vs != nullptr && pc->programs.ps != nullptr);
-            } else {
-                bool any = false;
-                const std::vector<std::string>* kws = merge_keywords(material->keywords, nullptr);
-                for (const ShaderPass& pass : sub->passes) {
-                    if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
-                    if (pass.type == 2) {
-                        if (dev->grabs()) {
-                            any = true;
+                bool ok = (pc->grab_pass_index >= 0) || (pc->programs.vs != nullptr && pc->programs.ps != nullptr);
+                if (!ok && pc->lit_base) {
+                    Material::LitPasses& lp = lit_passes(material, sd, sub, pc->single_pass_index);
+                    for (int ei = 0; ei < Material::LitPasses::kEntries; ++ei) {
+                        if (lit_entry(lp, material, sd, sub, ei) != nullptr) {
+                            ok = true;
                             break;
                         }
-                        continue;
-                    }
-                    if (pass.type != 0) continue;
-                    const ProgramVariant* vs = select_variant(sd, pass.vs, *kws);
-                    const ProgramVariant* ps = select_variant(sd, pass.ps, *kws);
-                    if (!vs || !ps) continue;
-                    const PairPrograms pp = pair_programs(*vs, *ps);
-                    if (pp.vs && pp.ps) {
-                        any = true;
-                        break;
                     }
                 }
-                pc->has_drawable_pass = any;
+                pc->has_drawable_pass = ok;
+            } else {
+                pc->has_drawable_pass = scan_passes();
             }
         }
         return pc->has_drawable_pass;
     }
-    return true;
+    return scan_passes();
 }
 namespace {
 

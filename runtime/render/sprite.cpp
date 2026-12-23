@@ -2124,6 +2124,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
     if (sprite_is_zero_alpha_noop(sr, mat, pretested_stencil)) return;
+    if (!material_has_drawable_pass(mat, true)) return;
 
     // Early mask visibility check before any sliced/tiled mesh build, flip copy, or transient buffer upload.
     StencilOverride local_stencil;
@@ -3463,6 +3464,16 @@ bool sprite_shape_cache_enabled() {
 void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& world) {
     if (!ss || ss->is_destroyed() || !ss->enabled || ss->force_rendering_off || !ss->game_object) return;
     if (ss->segments.empty() || ss->positions.empty() || ss->uv0.size() < ss->positions.size()) return;
+    Material* shape_mat0 = ss->active_material_0();
+    if (!shape_mat0) shape_mat0 = default_sprite_material();
+    const bool mat0_drawable = material_has_drawable_pass(shape_mat0, true);
+    bool mat1_drawable = mat0_drawable;
+    if (ss->shared_material_count() >= 2) {
+        Material* shape_mat1 = ss->active_material(1);
+        if (!shape_mat1) shape_mat1 = default_sprite_material();
+        mat1_drawable = material_has_drawable_pass(shape_mat1, true);
+    }
+    if (!mat0_drawable && !mat1_drawable) return;
     static std::vector<Color> scratch_col;
     static PropertySheet overrides;
 
@@ -3518,8 +3529,9 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
                 const bool has_pb = pb && !pb->all().empty();
                 for (const SpriteShapeRenderer::CachedSegment& seg : ss->gpu_geo_.segments) {
                     const bool fill = seg.geom_index == 0;
-                    Material* mat = (fill || ss->shared_material_count() < 2) ? ss->active_material_0()
-                                                                              : ss->active_material(1);
+                    const bool use_mat0 = fill || ss->shared_material_count() < 2;
+                    if (!(use_mat0 ? mat0_drawable : mat1_drawable)) continue;
+                    Material* mat = use_mat0 ? ss->active_material_0() : ss->active_material(1);
                     if (!mat) mat = default_sprite_material();
                     if (!mat) continue;
                     Texture* tex = nullptr;
@@ -3595,7 +3607,9 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
             continue;
         }
         const bool fill = seg.geom_index == 0;
-        Material* mat = ss->active_material(fill || ss->shared_material_count() < 2 ? 0 : 1);
+        const bool use_mat0 = fill || ss->shared_material_count() < 2;
+        if (!(use_mat0 ? mat0_drawable : mat1_drawable)) continue;
+        Material* mat = ss->active_material(use_mat0 ? 0 : 1);
         if (!mat) mat = default_sprite_material();
         if (!mat) continue;
         Texture* tex = nullptr;
@@ -3718,11 +3732,20 @@ void draw_strip(const Renderer* lr, const LineGeometry& geo) {
 }
 
 void draw_line_renderer(const LineRenderer* lr, const Vector3& cam_forward) {
+    Material* mat = lr->active_material(0);
+    if (!mat) mat = default_sprite_material();
+    if (!material_has_drawable_pass(mat, true)) return;
     static LineGeometry geo;
     if (build_line_geometry(lr, cam_forward, geo)) draw_strip(lr, geo);
 }
 
 void draw_trail_renderer(TrailRenderer* tr, const Vector3& cam_forward) {
+    Material* mat = tr->active_material(0);
+    if (!mat) mat = default_sprite_material();
+    if (!material_has_drawable_pass(mat, true)) {
+        if (tr && tr->game_object) tr->update();
+        return;
+    }
     static LineGeometry geo;
     if (build_trail_geometry(tr, cam_forward, geo)) draw_strip(tr, geo);
 }
@@ -4397,6 +4420,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
     Material* mat0 = sr0->active_material_0();
     if (!mat0) mat0 = default_sprite_material();
     if (sprite_is_zero_alpha_noop(sr0, mat0)) return;
+    if (!material_has_drawable_pass(mat0, true)) return;
     // Pure read-only mask planning: NEVER mutate the dynamic stencil bit cache during batch lookahead.
     MaskPlan plan0;
     if (!plan_mask_test(sr0, plan0)) return;

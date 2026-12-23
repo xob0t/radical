@@ -5199,5 +5199,222 @@ int main() {
         flush_graveyard();
     }
 
+    // Undrawable-shader early-out: when a material's active pass has no compiled program for the active device
+    // (e.g. a GrabPass / distortion shader with no Cg program on Vita), SpriteRenderer, ParticleSystemRenderer,
+    // SpriteShapeRenderer, LineRenderer, TrailRenderer, and submit_transient_draw must bail out BEFORE CPU
+    // geometry generation and transient VB/IB ring buffer writes (zero write_buffer_calls and zero draw_calls),
+    // and must immediately resume drawing when the shader or keywords switch to a drawable variant or when a
+    // GrabPass device supports grabs.
+    {
+        CountingDevice dev;
+        dev.supports_grabs = false;
+        set_device_for_test(&dev);
+
+        auto make_shader = [&](const char* name, bool has_prog, bool with_grab_pass,
+                               bool kw_has_prog = false) -> Shader* {
+            auto* sh = new Shader();
+            auto sd = std::make_shared<ShaderData>();
+            sd->name = name;
+            sd->ok = true;
+            sd->keyword_names = {"DRAWABLE_KW"};
+            sd->keyword_flags = {1};  // local keyword
+            SubShader sub;
+            if (with_grab_pass) {
+                ShaderPass gp;
+                gp.type = 2;  // GrabPass
+                gp.grab_name = "_GrabTexture";
+                sub.passes.push_back(std::move(gp));
+            }
+            ShaderPass pass;
+            pass.type = 0;
+            ProgramVariant vs_base, ps_base;
+            vs_base.key.shader = name;
+            ps_base.key.shader = name;
+            if (has_prog) {
+                vs_base.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+                ps_base.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+            }
+            pass.vs.variants.push_back(std::move(vs_base));
+            pass.ps.variants.push_back(std::move(ps_base));
+            if (kw_has_prog) {
+                ProgramVariant vs_kw, ps_kw;
+                vs_kw.key.shader = name;
+                ps_kw.key.shader = name;
+                vs_kw.keywords = {0};
+                ps_kw.keywords = {0};
+                vs_kw.key.keywords = {"DRAWABLE_KW"};
+                ps_kw.key.keywords = {"DRAWABLE_KW"};
+                vs_kw.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+                ps_kw.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+                pass.vs.variants.push_back(std::move(vs_kw));
+                pass.ps.variants.push_back(std::move(ps_kw));
+            }
+            sub.passes.push_back(std::move(pass));
+            sd->subshaders.push_back(std::move(sub));
+            sh->data = std::move(sd);
+            return sh;
+        };
+
+        auto* sh_undrawable = make_shader("Test/NoCgDistort", false, true, true);
+        auto* sh_drawable = make_shader("Test/DrawableSprite", true, false, false);
+        auto* mat = new Material();
+        mat->shader = sh_undrawable;
+        auto* tex = make_1x1_rgba_texture(200);
+        auto* sp = make_quad_sprite(tex);
+
+        auto* cam_go = new GameObject();
+        auto* cam_t = new Transform();
+        cam_go->add_component(cam_t);
+        cam_t->local_position = {0, 0, -10};
+        auto* cam = new Camera();
+        cam_go->add_component(cam);
+        cam->orthographic = true;
+        cam->orthographic_size = 5.0f;
+        cam->culling_mask = ~0u;
+
+        // 1. SpriteRenderer (flipped + tinted -> would normally write transient VB & IB): zero writes when undrawable.
+        auto* sr_go = new GameObject();
+        auto* sr_t = new Transform();
+        sr_go->add_component(sr_t);
+        auto* sr = make_sprite_renderer(sr_go, sp, mat);
+        sr->flip_x = true;
+        sr->color = {1.0f, 0.5f, 0.25f, 1.0f};
+
+        // 2. ParticleSystemRenderer (with 4 live particles): zero writes when undrawable.
+        auto* ps_go = new GameObject();
+        auto* ps_t = new Transform();
+        ps_go->add_component(ps_t);
+        auto* ps = new particles::ParticleSystem();
+        ps_go->add_component(ps);
+        particles::emit(ps, 4);
+        auto* pr = new particles::ParticleSystemRenderer();
+        ps_go->add_component(pr);
+        pr->set_shared_material(0, mat);
+        pr->enabled = true;
+
+        // 2b. SpriteShapeRenderer: zero writes and zero geometry_pool allocations when undrawable.
+        auto* ss_go = new GameObject();
+        auto* ss_t = new Transform();
+        ss_go->add_component(ss_t);
+        auto* ss = new SpriteShapeRenderer();
+        ss_go->add_component(ss);
+        ss->set_shared_material(0, mat);
+        ss->fill_texture = tex;
+        ss->set_mesh_data_count(4, 6, 0);
+        ss->positions = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+        ss->uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        ss->indices = {0, 1, 2, 0, 2, 3};
+        ss->segments.push_back({0, 6, 4, 0});
+        ss->prepared = true;
+        ss->enabled = true;
+
+        // 3. LineRenderer & TrailRenderer: zero writes when undrawable (and TrailRenderer still updates points).
+        auto* lr_go = new GameObject();
+        auto* lr_t = new Transform();
+        lr_go->add_component(lr_t);
+        auto* lr = new LineRenderer();
+        lr_go->add_component(lr);
+        lr->set_shared_material(0, mat);
+        lr->positions = {{0, 0, 0}, {2, 0, 0}};
+        lr->enabled = true;
+
+        auto* tr_go = new GameObject();
+        auto* tr_t = new Transform();
+        tr_go->add_component(tr_t);
+        auto* tr = new TrailRenderer();
+        tr_go->add_component(tr);
+        tr->set_shared_material(0, mat);
+        tr->time = 5.0f;
+        tr->emitting = true;
+        tr->enabled = true;
+        tr->points.push_back({{-1, 0, 0}, 0.0f});
+        tr->points.push_back({{1, 0, 0}, 0.0f});
+        tr->updated_frame = -1;
+
+        // Pre-warm texture upload before measuring buffer writes.
+        (void)tex->gpu();
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        dev.create_buffer_calls = 0;
+
+        expect(!material_has_drawable_pass(mat, true),
+               "undrawable: GrabPass + no-program pass is undrawable when !dev.grabs()");
+        render_camera_scene_components(cam, 1);
+        particles::draw_renderer(pr);
+        particles::ParticleBatchKey forced_key;
+        forced_key.mat = mat;
+        forced_key.ok = true;
+        const particles::ParticleSystemRenderer* batch_arr[2] = {pr, pr};
+        particles::draw_renderer_batch(batch_arr, 2, &forced_key);
+
+        // Direct submit_transient_draw with undrawable material also skips transient ring writes.
+        const Vector3 tri_pos[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        const uint16_t tri_idx[3] = {0, 1, 2};
+        TransientStream tstream;
+        tstream.attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+        tstream.data = tri_pos;
+        tstream.stride = sizeof(Vector3);
+        tstream.vertex_count = 3;
+        TransientDraw tdraw;
+        tdraw.material = mat;
+        tdraw.streams = &tstream;
+        tdraw.stream_count = 1;
+        tdraw.indices = tri_idx;
+        tdraw.index_count = 3;
+        tdraw.camera_pass_only = true;
+        expect(!submit_transient_draw(tdraw), "undrawable: submit_transient_draw returns false");
+
+        expect_eq(dev.draw_calls, 0, "undrawable: zero GPU draw calls emitted");
+        expect_eq(dev.write_buffer_calls, 0,
+                  "undrawable: zero transient ring write_buffer calls for sprite/particle/line/trail/transient");
+        expect_eq(dev.create_buffer_calls, 0,
+                  "undrawable: zero GPU buffer allocations for skipped sprite/particle/line/trail draws");
+        expect_eq(tr->updated_frame, player::state.frame_count,
+                  "undrawable: TrailRenderer::update() still runs when shader is undrawable");
+
+        // Enabling a keyword that resolves a compiled variant invalidates PassCache and resumes drawing!
+        mat->keywords.push_back("DRAWABLE_KW");
+        mat->touch_keywords();
+        expect(material_has_drawable_pass(mat, true),
+               "undrawable: enabling drawable keyword invalidates cache and becomes drawable");
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 2);
+        expect_eq(dev.draw_calls, 5,
+                  "undrawable: sprite, particle, shape, line, and trail all draw after keyword switches to drawable variant");
+        expect(dev.write_buffer_calls > 0, "undrawable: transient uploads resume once shader is drawable");
+
+        // Disabling keyword returns to zero writes, then swapping mat->shader to drawable shader resumes drawing.
+        mat->keywords.clear();
+        mat->touch_keywords();
+        expect(!material_has_drawable_pass(mat, true), "undrawable: clearing keyword returns to undrawable");
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 3);
+        expect_eq(dev.draw_calls, 0, "undrawable: zero draws after clearing drawable keyword");
+        expect_eq(dev.write_buffer_calls, 0, "undrawable: zero transient writes after clearing drawable keyword");
+
+        mat->shader = sh_drawable;
+        expect(material_has_drawable_pass(mat, true), "undrawable: swapping to drawable shader invalidates cache");
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 4);
+        expect_eq(dev.draw_calls, 5, "undrawable: all 5 renderers draw after swapping to drawable shader");
+
+        // GrabPass preservation: when device supports grabs, a GrabPass shader stays drawable (never falsely skipped).
+        CountingDevice grab_dev;
+        grab_dev.supports_grabs = true;
+        set_device_for_test(&grab_dev);
+        mat->shader = sh_undrawable;
+        expect(material_has_drawable_pass(mat, true),
+               "undrawable: GrabPass shader remains drawable when device supports grabs()");
+
+        set_device_for_test(nullptr);
+        for (Object* o : std::vector<Object*>{tr, tr_t, tr_go, lr, lr_t, lr_go, ss, ss_t, ss_go, pr, ps, ps_t, ps_go,
+                                              sr, sr_t, sr_go, cam, cam_t, cam_go, sp, tex, mat, sh_drawable,
+                                              sh_undrawable})
+            retire_object(o);
+        flush_graveyard();
+    }
+
     return radical::test::summary("sprite_batch");
 }

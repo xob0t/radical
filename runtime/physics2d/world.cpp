@@ -336,6 +336,18 @@ bool affine_differs(const Affine& p, const Affine& q) {
     return d(p.a, q.a) || d(p.b, q.b) || d(p.c, q.c) || d(p.d, q.d) || d(p.tx, q.tx) || d(p.ty, q.ty);
 }
 
+inline bool pose_scalar_close(float u, float v) {
+    return std::isfinite(u) && std::isfinite(v) && std::fabs(u - v) <= 1e-5f * (1.0f + std::fabs(v));
+}
+
+inline bool pose_vec2_close(Vector2 u, Vector2 v) {
+    return pose_scalar_close(u.x, v.x) && pose_scalar_close(u.y, v.y);
+}
+
+inline bool pose_vec2_close_up_to_sign(Vector2 u, Vector2 v) {
+    return pose_vec2_close(u, v) || pose_vec2_close(u, {-v.x, -v.y});
+}
+
 // R(-angle) * [linear(w), col_z]: the unrotated 2D linear basis of a body's Transform (columns X, Y, Z projected to XY).
 inline void unrotated_linear_basis(const Affine& w, Vector2 col_z, float angle, float out[6]) {
     if (angle != 0.0f) {
@@ -1853,6 +1865,76 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
     rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
 }
 
+// True when `rel` produces the exact same Box2D fixture geometry in host-body local space as `built`
+// (within `affine_differs`'s tolerance), e.g. X/Y scale flips on a centered box/capsule or spinning a
+// centered circle. Comparing against `c->built_relative` (never overwriting it when skipped) avoids
+// drift accumulation across frames while skipping redundant fixture teardowns and broadphase rebuilds.
+bool shape_pose_equivalent(const Collider2D* c, const Affine& rel, const Affine& built) {
+    if (c->fixtures.empty() || c->error_state != ColliderErrorState::None || c->used_by_effector) return false;
+    // A solid fixture on a dynamic body contributes to Box2D's m_sweep.localCenter; require exact center
+    // equality there so flipping a tiny non-zero serialized offset (e.g. 1e-8) cannot shift localCenter
+    // and perturb integrated body positions by an ULP. Triggers and static/kinematic bodies have zero
+    // mass contribution and use affine_differs's standard 1e-5 tolerance.
+    const bool dynamic_solid = !c->is_trigger && c->host && c->host->GetType() == b2_dynamicBody;
+    auto center_matches = [&](Vector2 u, Vector2 v) {
+        if (dynamic_solid) return std::isfinite(u.x) && std::isfinite(u.y) && u.x == v.x && u.y == v.y;
+        return pose_vec2_close(u, v);
+    };
+    switch (c->class_id) {
+        case ClassID::CircleCollider2D: {
+            if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
+            const float r_new = c->radius * std::max(scale_of(rel, true), scale_of(rel, false));
+            const float r_old = c->radius * std::max(scale_of(built, true), scale_of(built, false));
+            return pose_scalar_close(r_new, r_old);
+        }
+        case ClassID::BoxCollider2D: {
+            if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
+            const float hx = c->size.x * 0.5f, hy = c->size.y * 0.5f;
+            const Vector2 u_new{rel.a * hx, rel.b * hx}, v_new{rel.c * hy, rel.d * hy};
+            const Vector2 u_old{built.a * hx, built.b * hx}, v_old{built.c * hy, built.d * hy};
+            const bool direct = pose_vec2_close_up_to_sign(u_new, u_old) && pose_vec2_close_up_to_sign(v_new, v_old);
+            const bool swapped = pose_vec2_close_up_to_sign(u_new, v_old) && pose_vec2_close_up_to_sign(v_new, u_old);
+            if (!direct && !swapped) return false;
+            if (c->edge_radius > 0.0f) {
+                const float er_new = c->edge_radius * std::max(scale_of(rel, true), scale_of(rel, false));
+                const float er_old = c->edge_radius * std::max(scale_of(built, true), scale_of(built, false));
+                if (!pose_scalar_close(er_new, er_old)) return false;
+            }
+            return true;
+        }
+        case ClassID::CapsuleCollider2D: {
+            if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
+            const float sx_new = scale_of(rel, true), sy_new = scale_of(rel, false);
+            const float sx_old = scale_of(built, true), sy_old = scale_of(built, false);
+            const bool vertical = c->direction == 0;
+            const float w_new = std::fabs(c->size.x) * sx_new, h_new = std::fabs(c->size.y) * sy_new;
+            const float w_old = std::fabs(c->size.x) * sx_old, h_old = std::fabs(c->size.y) * sy_old;
+            const float r_new = (vertical ? w_new : h_new) * 0.5f;
+            const float r_old = (vertical ? w_old : h_old) * 0.5f;
+            if (!pose_scalar_close(r_new, r_old)) return false;
+            const float half_new = std::max(0.0f, (vertical ? h_new : w_new) * 0.5f - r_new);
+            const float half_old = std::max(0.0f, (vertical ? h_old : w_old) * 0.5f - r_old);
+            const bool deg_new = half_new <= b2_linearSlop;
+            const bool deg_old = half_old <= b2_linearSlop;
+            if (deg_new != deg_old) return false;
+            if (deg_new) return true;
+            if (!pose_scalar_close(half_new, half_old)) return false;
+            Vector2 axis_new = vertical ? Vector2{rel.c, rel.d} : Vector2{rel.a, rel.b};
+            Vector2 axis_old = vertical ? Vector2{built.c, built.d} : Vector2{built.a, built.b};
+            const float len_new = detmath::hypot(axis_new.x, axis_new.y);
+            const float len_old = detmath::hypot(axis_old.x, axis_old.y);
+            if (!(len_new > 0.0f) || !(len_old > 0.0f)) return false;
+            axis_new = {axis_new.x / len_new, axis_new.y / len_new};
+            axis_old = {axis_old.x / len_old, axis_old.y / len_old};
+            const float span = std::max({1.0f, half_old, r_old});
+            return pose_vec2_close_up_to_sign({axis_new.x * span, axis_new.y * span},
+                                              {axis_old.x * span, axis_old.y * span});
+        }
+        default:
+            return false;
+    }
+}
+
 void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incremental) {
     if (!c || !c->host) return;
     Transform* t = transform_of(c);
@@ -1898,7 +1980,8 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
         host_pose = rb->synced;
     }
     const bool reshaped = c->built_version != c->shape_version;
-    if (reshaped || affine_differs(relative_to(host_pose, w), c->built_relative)) {
+    const Affine rel = relative_to(host_pose, w);
+    if (reshaped || (affine_differs(rel, c->built_relative) && !shape_pose_equivalent(c, rel, c->built_relative))) {
         // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
         static profile::Counter* p_rebuild = nullptr;
         profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
