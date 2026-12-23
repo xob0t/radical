@@ -67,11 +67,10 @@ public:
                                        std::vector<int16_t>(size_t(hw_grain) * 2)};
         int which = 0;
         float prev_l = 0.0f, prev_r = 0.0f;
-        // Gaps (output.h, note_gap): a grain handed over after the port's queue, as it stood when the last one was
-        // taken (sceAudioOutGetRestSample then), would have played out. The listener heard silence for that long.
-        // (The rest read again just before a grain says nothing: on a console it reads 0 for most grains that come
-        // in time.)
-        SceUInt64 last_return = 0, drained_at = 0;
+        // Gaps (output.h, VitaGapTracker): detect grains handed over after the port genuinely ran dry,
+        // filtering out stale sceAudioOutGetRestSample() readings where sceAudioOutOutput() still blocks
+        // waiting on already-queued audio.
+        VitaGapTracker tracker(hw_grain, kHardwareRate);
         while (!quit.load(std::memory_order_relaxed)) {
             const SceUInt64 t_mix = sceKernelGetProcessTimeWide();
             mixer.render(mix.data(), mix_frames);
@@ -96,14 +95,7 @@ public:
                     o[i] = float_to_s16(mix[size_t(i)], clipped_);
                 }
             }
-            if (last_return != 0) {
-                const SceUInt64 t = sceKernelGetProcessTimeWide();
-                note_grain(double(t - last_return) / 1e6);
-                if (t > drained_at) {
-                    gaps_++;
-                    note_gap(double(t - drained_at) / 1e6);
-                }
-            }
+            const SceUInt64 t_before = sceKernelGetProcessTimeWide();
             // Two buffers: the port may still read the one queued last.
             int r = sceAudioOutOutput(port_, o);
             if (r < 0) {
@@ -116,7 +108,7 @@ public:
                     sceKernelDelayThread(20000);
                     reopened = open_port();
                 }
-                last_return = 0;
+                tracker.reset();
                 if (!reopened) {
                     RERROR_NOWAIT("audio", "sceAudioOut is gone: mixing on the wall clock (no sound) from now on");
                     make_null_output()->run(mixer, quit);
@@ -124,9 +116,18 @@ public:
                 }
                 continue;  // this grain is lost; the next one goes to the new port
             }
-            last_return = sceKernelGetProcessTimeWide();
+            const SceUInt64 t_after = sceKernelGetProcessTimeWide();
             const int rest = sceAudioOutGetRestSample(port_);
-            drained_at = last_return + SceUInt64(rest > 0 ? rest : 0) * 1000000u / kHardwareRate;
+            const VitaGapTracker::GrainResult gr = tracker.on_output(t_before, t_after, rest, kHardwareRate);
+            if (gr.has_prev) {
+                note_grain(gr.grain_interval_seconds);
+                if (gr.is_gap) {
+                    gaps_++;
+                    note_gap(gr.gap_seconds);
+                }
+            }
+            stale_rest_ = tracker.stale_rest_events;
+            min_stale_rest_ = tracker.min_stale_rest_samples;
             which ^= 1;
             frames_ += uint64_t(hw_grain);
         }
@@ -136,8 +137,18 @@ public:
     void close() override {
         if (port_ < 0) return;
         sceAudioOutReleasePort(port_);
-        RLOG_NOWAIT("audio", "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits, %llu grains after the port ran dry",
-                    (unsigned long long)frames_, (unsigned long long)clipped_, (unsigned long long)gaps_);
+        if (stale_rest_ > 0) {
+            RLOG_NOWAIT("audio",
+                        "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits, %llu grains after the port "
+                        "ran dry (%llu stale rest readings, min %llu samples)",
+                        (unsigned long long)frames_, (unsigned long long)clipped_, (unsigned long long)gaps_,
+                        (unsigned long long)stale_rest_, (unsigned long long)min_stale_rest_);
+        } else {
+            RLOG_NOWAIT("audio",
+                        "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits, %llu grains after the port "
+                        "ran dry",
+                        (unsigned long long)frames_, (unsigned long long)clipped_, (unsigned long long)gaps_);
+        }
         port_ = -1;
     }
 
@@ -161,7 +172,7 @@ private:
     int grain_;
     int mix_rate_ = kHardwareRate;
     int port_ = -1;
-    uint64_t frames_ = 0, clipped_ = 0, gaps_ = 0;
+    uint64_t frames_ = 0, clipped_ = 0, gaps_ = 0, stale_rest_ = 0, min_stale_rest_ = UINT64_MAX;
 };
 
 }  // namespace

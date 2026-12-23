@@ -149,11 +149,11 @@ inline constexpr AudioThreadSpec kAudioLoadThread{platform::NativeThread::Priori
 // Never allocates or frees heap memory while holding its internal mutex.
 class RingBufferPool {
 public:
-    static constexpr size_t kDefaultMaxBuffers = 24;
+    static constexpr size_t kDefaultMaxBuffers = 32;
     // Covers 1.5 s stereo @ 48 kHz (144k floats, ~562 KiB) and 500 ms..1 s memory rings while keeping
     // outlier multi-second buffers out of the pool.
     static constexpr size_t kDefaultMaxFloatsPerBuffer = 192 * 1024;
-    static constexpr size_t kDefaultMaxTotalBytes = 4 * 1024 * 1024;
+    static constexpr size_t kDefaultMaxTotalBytes = 8 * 1024 * 1024;
 
     struct Stats {
         uint64_t acquires = 0;
@@ -610,8 +610,16 @@ public:
     static constexpr int kPrimeQuietMs = 50;
     // The streamer and the in-memory worker look again at least this often with nothing to do.
     static constexpr int kWorkerIdleMs = 4;
-    // A decode-once's piece between two looks at the loader's queues: 4096 frames, about 4 ms on the PS Vita.
-    static constexpr int64_t kDecodePieceFrames = 4096;
+    // Frames decoded per cooperative worker fill pass:
+    // - Compressed streams (Vorbis/IMA ADPCM) decode in 2048-frame chunks (~3 ms stereo Vorbis on PS Vita;
+    //   VorbisDecoder already buffers 128 KiB compressed windows so disk I/O stays coalesced) so Core 2
+    //   workers yield promptly and never hold Core 0 behind a __malloc_lock handoff convoy.
+    // - Uncompressed PCM streams keep 8192-frame reads (32 KiB stereo PCM16, ~0.02 ms CPU) to avoid
+    //   quadrupling storage read syscalls on slow media.
+    static constexpr int64_t kWorkerFillFrames = 8192;
+    static constexpr int64_t kCompressedWorkerFillFrames = 2048;
+    // A decode-once's piece between two looks at the loader's queues: 2048 frames (~3 ms on the PS Vita).
+    static constexpr int64_t kDecodePieceFrames = 2048;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
     // (tracing). Set before any play, load_clip, or prime_clip.
@@ -678,6 +686,7 @@ public:
         return ring_pool_ ? ring_pool_->stats() : RingBufferPool::Stats{};
     }
     void set_streams_low_for_test(bool low) { streams_low_.store(low, std::memory_order_release); }
+    void set_streams_critical_for_test(bool critical) { streams_critical_.store(critical, std::memory_order_release); }
     size_t urgent_load_queue_size_for_test() const {
         std::lock_guard<platform::Mutex> lock(load_mutex_);
         return load_queue_.size();
@@ -686,6 +695,7 @@ public:
     // Tests: force streamer_ or loader_ thread startup to fail in Mixer constructors.
     static void set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loader);
     bool cached_pending_for_test() const { return cached_pending_.load(std::memory_order_acquire); }
+    bool mem_open_pending_for_test() const { return mem_open_pending_.load(std::memory_order_acquire); }
     uint64_t streamer_idle_timeouts() const { return streamer_idle_timeouts_.load(std::memory_order_acquire); }
 
     // --- Mixer thread -----------------------------------------------------------------------
@@ -887,9 +897,11 @@ private:
     bool loader_running_ = false;
     // Worker figures (take_worker), and the voices waiting (mixer thread).
     std::atomic<int> worker_reads_{0}, worker_opens_{0};
-    std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
-    std::atomic<bool> cached_pending_{false};  // a Play made a stream whose first part is in memory (streamer_main)
-    std::atomic<bool> open_pending_{false};    // a Play made a live Streamer stream waiting to open (streamer_main)
+    std::atomic<bool> streams_low_{false};       // a stream that plays is below half its ring (the streamer's last pass)
+    std::atomic<bool> streams_critical_{false};  // a stream that plays is below a quarter of its ring (< 0.25 s)
+    std::atomic<bool> cached_pending_{false};    // a Play made a stream whose first part is in memory (streamer_main)
+    std::atomic<bool> open_pending_{false};      // a Play made a live Streamer stream waiting to open (streamer_main)
+    std::atomic<bool> mem_open_pending_{false};  // a Play/load/reseek made a live MemWorker stream waiting (mem_worker_main)
     // Lock-free wake requests set by the mixer thread on worker reseek and drained on the main thread in collect().
     std::atomic<bool> reseek_wake_mem_{false};
     std::atomic<bool> reseek_wake_streamer_{false};

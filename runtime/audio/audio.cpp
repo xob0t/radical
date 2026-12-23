@@ -443,7 +443,7 @@ void start() {
     //
     // Short compressed clips are decoded once, when repeated within ClipAudio::kDecodeRepeatWindowSeconds, and kept
     // as 16-bit samples (ClipAudio::decode_once): a sound effect a fight plays hundreds of times is decoded once, not
-    // once a play. Defaults: 8 MiB / 3.0 s on desktop; 20 MiB / 5.5 s on PS Vita (still guarded by the C-heap
+    // once a play. Defaults: 8 MiB / 3.0 s on desktop; 32 MiB / 5.5 s on PS Vita (still guarded by the C-heap
     // headroom probe so dense combat banks stay cached without thrashing). RADICAL_AUDIO_DECODE_CACHE=<MiB> sets
     // the budget, 0 turns it off; RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
 #if defined(__vita__)

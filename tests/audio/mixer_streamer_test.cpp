@@ -5026,13 +5026,336 @@ void test_vorbis_dsp_pool_and_reuse() {
 
     clear_vorbis_dsp_pool();
     check(vorbis_dsp_pool_stats().pooled_count == 0, "vorbis pool: clear_vorbis_dsp_pool() empties pool");
-    reset_vorbis_dsp_pool_for_tests(16);
+    reset_vorbis_dsp_pool_for_tests(24);
     set_vorbis_shared_for_tests(-1);
+}
+
+void test_urgent_load_critical_vs_low_give_way() {
+    std::printf("urgent load ignores non-critical streams_low_ (gives way only on streams_critical_):\n");
+    // Build a > 256 KiB PCM bank so read_chunked() invokes the yield callback between chunks as well as before read.
+    BankSpec spec;
+    spec.samples = 160000;  // 160k stereo PCM16 frames = 640 KiB -> 3 chunks of 256 KiB
+    const std::vector<uint8_t> big_bank = make_bank(spec);
+
+    std::atomic<int> reads{0};
+    auto urgent_clip = ClipAudio::deferred(
+        "urgent_big_bank", LoadType::CompressedInMemory, 2, 44100, spec.samples,
+        [&](std::string*, double*) -> std::shared_ptr<Bytes> {
+            reads.fetch_add(1, std::memory_order_relaxed);
+            return std::make_shared<MemoryBytes>(big_bank);
+        });
+
+    MixerConfig cfg;
+    cfg.rate = 44100;
+    cfg.block = 512;
+    cfg.frame_driven = false;
+    cfg.worker_idle_ms = 500;  // keep idle streamer from overwriting streams_low_/streams_critical_
+    Mixer m(cfg);
+
+    // Non-critical streams_low_=true must NOT stall urgent Play reads (would sleep 3 * 100 ms = 300 ms before fix).
+    m.set_streams_low_for_test(true);
+    m.set_streams_critical_for_test(false);
+    const auto t0 = std::chrono::steady_clock::now();
+    m.load_clip(urgent_clip, Mixer::LoadPriority::Urgent);
+    const bool ready_fast = wait_for([&] { return urgent_clip->ready(); });
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    m.set_streams_low_for_test(false);
+
+    check(ready_fast && reads.load() == 1, "urgent load: completed multi-chunk read while streams_low_=true");
+    check(elapsed_ms < 150,
+          "urgent load: did not sleep 100 ms/chunk when streams_low_=true & streams_critical_=false (%lld ms)",
+          (long long)elapsed_ms);
+
+    // When streams_critical_=true, urgent load still completes cleanly (bounded 20 ms/chunk, never deadlocks).
+    auto crit_clip = ClipAudio::deferred(
+        "urgent_during_critical", LoadType::CompressedInMemory, 2, 44100, 2048,
+        [&](std::string*, double*) -> std::shared_ptr<Bytes> {
+            BankSpec small;
+            small.samples = 2048;
+            return std::make_shared<MemoryBytes>(make_bank(small));
+        });
+    m.set_streams_critical_for_test(true);
+    m.load_clip(crit_clip, Mixer::LoadPriority::Urgent);
+    const bool crit_ready = wait_for([&] { return crit_clip->ready(); });
+    m.set_streams_critical_for_test(false);
+    m.stop_workers();
+    check(crit_ready, "urgent load: still progresses cleanly while streams_critical_=true");
+}
+
+void test_burst_opens_skip_healthy_rest_and_mem_preempts() {
+    std::printf("burst live opens skip healthy rest fills & mem_worker open preempts healthy fills:\n");
+    // Build a long file-backed streaming bank (4 s = ~704 KiB > 32 KiB read-ahead) and 6 streaming banks
+    // (1 s = ~176 KiB > 32 KiB read-ahead) plus in-memory Vorbis banks.
+    BankSpec long_spec;
+    long_spec.samples = 44100 * 4;
+    const std::vector<uint8_t> long_bank = make_bank(long_spec);
+    BankSpec short_spec;
+    short_spec.samples = 44100;
+    const std::vector<uint8_t> short_bank = make_bank(short_spec);
+
+    struct AtomicDelayBytes : public Bytes {
+        explicit AtomicDelayBytes(std::vector<uint8_t> b) : bytes_(std::move(b)) {}
+        uint64_t size() const override { return bytes_.size(); }
+        bool in_memory() const override { return false; }
+        bool read(uint64_t off, void* dst, size_t len) override {
+            reads.fetch_add(1, std::memory_order_relaxed);
+            if (off > bytes_.size() || len > bytes_.size() - off) return false;
+            const int d = delay_ms.load(std::memory_order_acquire);
+            if (d > 0) std::this_thread::sleep_for(std::chrono::milliseconds(d));
+            std::memcpy(dst, bytes_.data() + off, len);
+            return true;
+        }
+        std::atomic<int> delay_ms{0};
+        std::atomic<int> reads{0};
+        std::vector<uint8_t> bytes_;
+    };
+
+    std::string err;
+    auto bgm_bytes = std::make_shared<AtomicDelayBytes>(long_bank);
+    auto bgm = ClipAudio::load("burst_bgm", bgm_bytes, LoadType::Streaming, &err);
+    std::vector<std::shared_ptr<ClipAudio>> sfx;
+    for (int i = 0; i < 6; ++i) {
+        sfx.push_back(ClipAudio::load(("burst_sfx_" + std::to_string(i)).c_str(),
+                                      std::make_shared<LoggedBytes>(short_bank), LoadType::Streaming, &err));
+    }
+
+    int64_t vsamp = 0;
+    const std::vector<uint8_t> vbank = make_vorbis_bank(44100 * 2, 11025, &vsamp);
+    auto vmem_bg =
+        ClipAudio::load("mem_bg_vorbis", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+    auto vmem_sfx =
+        ClipAudio::load("mem_sfx_vorbis", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+    check(bgm && vmem_bg && vmem_sfx, "burst opens: created test clips");
+
+    if (bgm && vmem_bg && vmem_sfx) {
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 512;
+        cfg.frame_driven = false;
+        cfg.stream_buffer_ms = 1500;
+        cfg.memory_buffer_ms = 500;
+        Mixer m(cfg);
+
+        Source s_bgm, s_vbg;
+        s_bgm.clip = bgm;
+        s_bgm.loop = true;
+        s_vbg.clip = vmem_bg;
+        s_vbg.loop = true;
+        m.play(s_bgm);
+        m.play(s_vbg);
+        check(wait_for([&] {
+                  return s_bgm.stream && s_bgm.stream->opened() && !s_bgm.stream->low() &&
+                         s_vbg.stream && s_vbg.stream->opened() && !s_vbg.stream->low();
+              }),
+              "burst opens: background streaming & mem_worker streams became healthy");
+        check(s_bgm.stream->owner() == Stream::Owner::Streamer && s_vbg.stream->owner() == Stream::Owner::MemWorker,
+              "burst opens: background streams owned by Streamer and MemWorker respectively");
+
+        // Drain ~200 ms from healthy bgm (still > 0.5 s buffered -> sits in `rest`, not `urgent`), then
+        // make bgm reads slow (40 ms) so any interleaved `rest` fill during the 6-stream burst is observable.
+        std::vector<float> tmp(512 * 2);
+        for (int b = 0; b < 18; ++b) m.render(tmp.data(), 512);
+        bgm_bytes->delay_ms.store(40, std::memory_order_release);
+
+        // Fire a burst of 6 non-start-cached streaming plays (start_frame=16384 > 32 KiB read-ahead so
+        // they go through streamer_main's `opening` queue) + 3 mem_worker plays simultaneously.
+        std::vector<Source> burst(6);
+        const auto t_burst = std::chrono::steady_clock::now();
+        for (int i = 0; i < 6; ++i) {
+            burst[i].clip = sfx[i];
+            burst[i].start_frame = 16384;
+            m.play(burst[i]);
+        }
+        std::vector<Source> mburst(3);
+        for (int i = 0; i < 3; ++i) {
+            mburst[i].clip = vmem_sfx;
+            m.play(mburst[i]);
+        }
+
+        const bool all_opened = wait_for([&] {
+            for (const auto& s : burst)
+                if (!s.stream || !s.stream->opened()) return false;
+            for (const auto& s : mburst)
+                if (!s.stream || !s.stream->opened()) return false;
+            return true;
+        });
+        const auto burst_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_burst).count();
+        bgm_bytes->delay_ms.store(0, std::memory_order_release);
+
+        bool owners_ok = true;
+        for (const auto& s : burst)
+            if (!s.stream || s.stream->owner() != Stream::Owner::Streamer) owners_ok = false;
+        for (const auto& s : mburst)
+            if (!s.stream || s.stream->owner() != Stream::Owner::MemWorker) owners_ok = false;
+        check(all_opened && owners_ok,
+              "burst opens: all 6 Streamer and 3 MemWorker burst voices opened cleanly (%lld ms)",
+              (long long)burst_ms);
+        check(burst_ms < 200,
+              "burst opens: queued live opens were not starved behind slow healthy rest fills (%lld ms)",
+              (long long)burst_ms);
+
+        for (auto& s : burst) m.stop(s);
+        for (auto& s : mburst) m.stop(s);
+        m.stop(s_bgm);
+        m.stop(s_vbg);
+        m.stop_workers();
+    }
+}
+
+void test_vorbis_coarse_seek_bit_exact() {
+    std::printf("vorbis coarse seek with cooperative skip yields preserves bit-exact PCM:\n");
+    // Build a 1.5 s Vorbis bank with sparse seek entries (every ~0.5 s = 22050 frames), then seek
+    // 10000 frames past a seek entry (crossing multiple kSeekYieldFrames=2048 yield points).
+    int64_t total = 0;
+    const std::vector<uint8_t> vbank = make_vorbis_bank(66150, 22050, &total);
+    std::string err;
+    auto clip = ClipAudio::load("vorbis_coarse_seek", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+    check(clip != nullptr && clip->length() > 35000, "vorbis coarse seek: loaded clip (%lld frames)",
+          clip ? (long long)clip->length() : 0LL);
+    if (clip) {
+        const int64_t target = 10000;
+        const int64_t check_frames = 2048;
+        auto seq = clip->open(0);
+        auto seeked = clip->open(target);
+        check(seq && seeked, "vorbis coarse seek: opened sequential and seeked decoders");
+        if (seq && seeked) {
+            std::vector<float> ref(size_t(target + check_frames) * 2, 0.0f);
+            std::vector<float> got(size_t(check_frames) * 2, 0.0f);
+            const int64_t n_ref = seq->read(ref.data(), target + check_frames);
+            const int64_t n_got = seeked->read(got.data(), check_frames);
+            double max_diff = 0.0;
+            for (int64_t i = 0; i < check_frames * 2; ++i)
+                max_diff = std::max(max_diff, std::fabs(double(ref[size_t(target * 2 + i)] - got[size_t(i)])));
+            check(n_ref == target + check_frames && n_got == check_frames && max_diff < 1e-4,
+                  "vorbis coarse seek: decoded output matches sequential decode (max_diff=%.6g)", max_diff);
+        }
+    }
+}
+
+void test_mem_worker_low_fills_and_prewarm_preemption() {
+    std::printf("mem_worker low fills never skipped behind short healthy ring & queued prewarm sets mem_open_pending:\n");
+    std::string err;
+    // 1. Short (~0.27 s = 12,000 frames) vs long (~2 s = 88,200 frames) looping compressed Vorbis clips on MemWorker:
+    //    short clip has ring capacity ~12,000 (low() < 6,000), long clip has capacity ~22,050 at 500 ms (low() < 11,025).
+    //    Even when short clip is healthy with fewer raw frames than the low long clip and new opens arrive continuously,
+    //    mem_worker_main must service low_fills before preempting healthy_fills (0 underruns).
+    int64_t s_frames = 0, l_frames = 0;
+    const std::vector<uint8_t> short_vbank = make_vorbis_bank(12000, 6000, &s_frames);
+    const std::vector<uint8_t> long_vbank = make_vorbis_bank(88200, 22050, &l_frames);
+    auto short_clip =
+        ClipAudio::load("mem_short_loop", std::make_shared<MemoryBytes>(short_vbank), LoadType::CompressedInMemory, &err);
+    auto long_clip =
+        ClipAudio::load("mem_long_loop", std::make_shared<MemoryBytes>(long_vbank), LoadType::CompressedInMemory, &err);
+    auto sfx_clip =
+        ClipAudio::load("mem_burst_sfx", std::make_shared<MemoryBytes>(short_vbank), LoadType::CompressedInMemory, &err);
+    check(short_clip && long_clip && sfx_clip, "mem_worker low+prewarm: created compressed test clips");
+
+    if (short_clip && long_clip && sfx_clip) {
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 512;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 500;
+        Mixer m(cfg);
+
+        Source s_short, s_long, s_sfx;
+        s_short.clip = short_clip;
+        s_short.loop = true;
+        s_long.clip = long_clip;
+        s_long.loop = true;
+        m.play(s_short);
+        m.play(s_long);
+        check(wait_for([&] {
+                  return s_short.stream && s_short.stream->opened() && !s_short.stream->low() &&
+                         s_long.stream && s_long.stream->opened() && !s_long.stream->low();
+              }),
+              "mem_worker low fills: both short-ring and long-ring streams initialized healthy");
+        check(s_short.stream->capacity() < s_long.stream->capacity(),
+              "mem_worker low fills: short ring capacity (%llu) < long ring capacity (%llu)",
+              (unsigned long long)s_short.stream->capacity(), (unsigned long long)s_long.stream->capacity());
+
+        // Drain long clip into low() while short clip stays healthy (fewer raw frames than long clip),
+        // while continuously firing new MemWorker one-shots so mem_open_pending_ stays active.
+        std::vector<float> out(512 * 2);
+        for (int iter = 0; iter < 40; ++iter) {
+            if (iter % 2 == 0) m.play_one_shot(s_sfx, sfx_clip, 0.5f);
+            m.render(out.data(), 512);
+            m.collect();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(m.stats().underruns.load() == 0,
+              "mem_worker low fills: long-ring low voice never underran under continuous mem_open_pending_ (%llu)",
+              (unsigned long long)m.stats().underruns.load());
+
+        m.stop(s_short);
+        m.stop(s_long);
+        m.stop(s_sfx);
+        m.stop_workers();
+    }
+
+    // 2. Queued prewarm promotion on MemWorker must set mem_open_pending_ before waking mem_worker_.
+    auto prewarm_clip =
+        ClipAudio::load("mem_queued_prewarm", std::make_shared<MemoryBytes>(short_vbank), LoadType::Streaming, &err);
+    auto gate_clip =
+        ClipAudio::load("mem_gate_clip", std::make_shared<MemoryBytes>(short_vbank), LoadType::CompressedInMemory, &err);
+    check(prewarm_clip && gate_clip && prewarm_clip->fully_cached(),
+          "mem_worker prewarm claim: created fully-cached streaming clip");
+    if (prewarm_clip && gate_clip) {
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 512;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 500;
+        Mixer m(cfg);
+
+        std::atomic<bool> in_hook{false};
+        std::atomic<bool> release_hook{false};
+        m.set_mem_worker_open_hook([&] {
+            if (!in_hook.exchange(true, std::memory_order_acq_rel)) {
+                while (!release_hook.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+
+        Source s_gate;
+        s_gate.clip = gate_clip;
+        m.play(s_gate);
+        check(wait_for([&] { return in_hook.load(std::memory_order_acquire); }),
+              "mem_worker prewarm claim: gated mem_worker_ inside open hook (mem_open_pending_ cleared)");
+        check(!m.mem_open_pending_for_test(),
+              "mem_worker prewarm claim: mem_open_pending_ is false while mem_worker_ is in open hook");
+
+        // Prewarm stays Queued while mem_worker_ is held in hook; Play() claims it (Queued -> Live)
+        // and MUST assert mem_open_pending_ = true.
+        check(m.prewarm_stream(prewarm_clip), "mem_worker prewarm claim: prewarm_stream queued clip");
+        check(!m.mem_open_pending_for_test(),
+              "mem_worker prewarm claim: background prewarm does not set mem_open_pending_");
+        Source s_claim;
+        s_claim.clip = prewarm_clip;
+        m.play(s_claim);
+        const bool pending_set = m.mem_open_pending_for_test();
+        release_hook.store(true, std::memory_order_release);
+        m.set_mem_worker_open_hook(nullptr);
+
+        check(pending_set,
+              "mem_worker prewarm claim: claiming Queued MemWorker prewarm sets mem_open_pending_=true");
+        check(wait_for([&] { return s_claim.stream && s_claim.stream->opened(); }),
+              "mem_worker prewarm claim: claimed stream opened promptly after hook release");
+        m.stop(s_gate);
+        m.stop(s_claim);
+        m.stop_workers();
+    }
 }
 
 int main() {
     test_ring_buffer_pool_and_mixer_reuse();
     test_vorbis_dsp_pool_and_reuse();
+    test_urgent_load_critical_vs_low_give_way();
+    test_burst_opens_skip_healthy_rest_and_mem_preempts();
+    test_vorbis_coarse_seek_bit_exact();
+    test_mem_worker_low_fills_and_prewarm_preemption();
     test_decode_once_preempted_by_urgent_load();
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();

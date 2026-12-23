@@ -12,6 +12,7 @@
 #include "audio/audio.h"
 #include "audio/clip.h"
 #include "audio/mixer.h"
+#include "audio/output.h"
 #include "player/timing.h"
 #include "render/texture_pack_preload.h"
 #include "test_env.h"
@@ -35,18 +36,18 @@ void policy_table() {
            "desktop defaults: 8 MiB decode cache, 3.0 s max clip, 1000 ms mem ring, 3000 ms stream ring");
 
     const auto vita = audio::default_audio_policy(true);
-    expect(vita.decode_cache_mib == 20.0 && vita.decode_seconds == 5.5 && vita.memory_buffer_ms == 500 &&
+    expect(vita.decode_cache_mib == 32.0 && vita.decode_seconds == 5.5 && vita.memory_buffer_ms == 500 &&
                vita.stream_buffer_ms == 1500,
-           "PS Vita defaults: 20 MiB decode cache, 5.5 s max clip, 500 ms mem ring, 1500 ms stream ring");
+           "PS Vita defaults: 32 MiB decode cache, 5.5 s max clip, 500 ms mem ring, 1500 ms stream ring");
 
     // Resolved defaults (real-time vs frame-driven).
     const auto vita_rt = audio::resolve_audio_policy(true, false, "", "", "", "", false);
-    expect(vita_rt.decode_cache_bytes == 20ull * 1024 * 1024 && vita_rt.decode_seconds == 5.5 &&
+    expect(vita_rt.decode_cache_bytes == 32ull * 1024 * 1024 && vita_rt.decode_seconds == 5.5 &&
                vita_rt.memory_buffer_ms == 500 && vita_rt.stream_buffer_ms == 1500,
            "PS Vita real-time resolved defaults match Vita budget & ring policy");
 
     const auto vita_fd = audio::resolve_audio_policy(true, true, "", "", "", "", false);
-    expect(vita_fd.decode_cache_bytes == 20ull * 1024 * 1024 && vita_fd.decode_seconds == 5.5 &&
+    expect(vita_fd.decode_cache_bytes == 32ull * 1024 * 1024 && vita_fd.decode_seconds == 5.5 &&
                vita_fd.memory_buffer_ms == 0 && vita_fd.stream_buffer_ms == 500,
            "PS Vita frame-driven resolved defaults keep memory_buffer_ms=0 and stream_buffer_ms=500");
 
@@ -62,7 +63,7 @@ void policy_table() {
 
     // Invalid env values fall back to the platform defaults (not hardcoded desktop numbers).
     const auto bad = audio::resolve_audio_policy(true, false, "bogus", "-5", "bogus", "99999", false);
-    expect(bad.decode_cache_bytes == 20ull * 1024 * 1024 && bad.decode_seconds == 5.5 &&
+    expect(bad.decode_cache_bytes == 32ull * 1024 * 1024 && bad.decode_seconds == 5.5 &&
                bad.memory_buffer_ms == 500 && bad.stream_buffer_ms == 1500,
            "PS Vita invalid env strings fall back to Vita defaults");
 
@@ -162,15 +163,115 @@ void vita_thread_affinity_policy() {
                (out_mask & tp_mask) == 0,
            "texture_pack_preload runs at Priority::Low on Core 2 (disjoint from Core 1 audio_out)");
 
-    // RingBufferPool default slot/byte bounds.
-    expect(audio::RingBufferPool::kDefaultMaxBuffers == 24 &&
-               audio::RingBufferPool::kDefaultMaxTotalBytes == 4 * 1024 * 1024,
-           "RingBufferPool defaults: 24 slots within 4 MiB total cap");
+    // RingBufferPool default slot/byte bounds and cooperative worker chunk sizes.
+    expect(audio::RingBufferPool::kDefaultMaxBuffers == 32 &&
+               audio::RingBufferPool::kDefaultMaxTotalBytes == 8 * 1024 * 1024,
+           "RingBufferPool defaults: 32 slots within 8 MiB total cap");
+    expect(audio::Mixer::kWorkerFillFrames == 8192 && audio::Mixer::kCompressedWorkerFillFrames == 2048 &&
+               audio::Mixer::kDecodePieceFrames == 2048,
+           "worker decode chunk sizes: 8192 PCM / 2048 compressed & decode_once (~3 ms stereo Vorbis on Vita)");
+}
+
+void vita_gap_tracker_policy() {
+    constexpr int kRate = 48000;
+    constexpr int kGrain = 1024;  // 21333 us
+    audio::VitaGapTracker tr(kGrain, kRate);
+    expect(tr.grain_us == 21333 && tr.blocking_wait_us == 2666,
+           "VitaGapTracker: 1024-frame @ 48 kHz -> 21333 us grain, 2666 us (2x64-sample) blocking threshold");
+
+    // Grain 0 (initial): establishes baseline, never reports a gap.
+    uint64_t t = 1000000;
+    auto r0 = tr.on_output(t, t + 100, 1024, kRate);
+    expect(!r0.has_prev && !r0.is_gap && !r0.stale_rest && tr.gaps == 0,
+           "VitaGapTracker: initial grain has no previous interval or gap");
+
+    // Grain 1 (normal healthy grain): 5 ms mix, 16.333 ms blocking wait inside sceAudioOutOutput.
+    t = tr.last_return + 5000;
+    auto r1 = tr.on_output(t, t + 16333, 960, kRate);
+    expect(r1.has_prev && !r1.is_gap && !r1.stale_rest && tr.gaps == 0 && tr.stale_rest_events == 0,
+           "VitaGapTracker: normal healthy grain reports zero gaps");
+
+    // Grain 2: sceAudioOutGetRestSample returns a stale 64..320 sample reading from the expiring
+    // active buffer, then on grain 3 a normal 6 ms mix passes drained_at while sceAudioOutOutput
+    // still blocks ~15.3 ms waiting on the queued grain -> classified as stale_rest, NOT a gap.
+    for (int stale : {320, 256, 192, 128, 64}) {
+        t = tr.last_return + 4000;
+        (void)tr.on_output(t, t + 17333, stale, kRate);
+        t = tr.last_return + 7000;  // > 320/48000 (6.67 ms), < 21.33 ms
+        auto rs = tr.on_output(t, t + 14333, 960, kRate);
+        expect(rs.has_prev && !rs.is_gap && rs.stale_rest,
+               "VitaGapTracker: stale rest=" + std::to_string(stale) +
+                   " with 14.3 ms blocking wait is filtered as stale_rest");
+    }
+    expect(tr.gaps == 0 && tr.stale_rest_events == 5 && tr.min_stale_rest_samples == 64,
+           "VitaGapTracker: all 5 stale 64..320 readings filtered with min_stale_rest_samples==64");
+
+    // Genuine dry-port underrun even when rest was small (64 samples = 1.333 ms): work=5.7 ms,
+    // port actually ran dry so sceAudioOutOutput returns immediately (wait=100 us < 2666 us).
+    t = tr.last_return + 3000;
+    (void)tr.on_output(t, t + 18333, 64, kRate);
+    t = tr.last_return + 5700;
+    auto r_dry = tr.on_output(t, t + 100, 1024, kRate);
+    expect(r_dry.has_prev && r_dry.is_gap && !r_dry.stale_rest && r_dry.gap_seconds > 0.004 && tr.gaps == 1,
+           "VitaGapTracker: genuine dry port (short wait=100 us) is still reported as a real gap");
+
+    // Genuine slow-mix underrun: work=25 ms >= grain_us (21.333 ms) is ALWAYS reported as a real
+    // gap regardless of wait_us.
+    t = tr.last_return + 25000;
+    auto r_slow = tr.on_output(t, t + 5000, 1024, kRate);
+    expect(r_slow.has_prev && r_slow.is_gap && !r_slow.stale_rest && r_slow.gap_seconds > 0.003 && tr.gaps == 2,
+           "VitaGapTracker: work >= grain_us is always reported as a real gap even if wait is long");
+
+    // Near-full-grain rest (896 samples > grain_frames/2=512) with a real 1.33 ms underrun and 3 ms
+    // syscall delay must NOT be suppressed as a stale pre-swap tail.
+    {
+        audio::VitaGapTracker astra(kGrain, kRate);
+        auto a0 = astra.on_output(980000, 1000000, 896, kRate);
+        auto a1 = astra.on_output(1020000, 1023000, 1024, kRate);
+        expect(!a0.is_gap && a1.has_prev && a1.is_gap && !a1.stale_rest && astra.gaps == 1 &&
+                   astra.stale_rest_events == 0 && a1.gap_seconds > 0.001,
+               "VitaGapTracker: rest=896 + 20ms work + 3ms syscall wait still reports genuine underrun");
+    }
+
+    // Small rest (320 samples) with an early dry-port and 3 ms scheduling delay (total cadence 11 ms
+    // << 20 ms) must NOT be suppressed as a full-grain blocking wait.
+    {
+        audio::VitaGapTracker hiccup(kGrain, kRate);
+        (void)hiccup.on_output(980000, 1000000, 320, kRate);
+        auto h1 = hiccup.on_output(1008000, 1011000, 1024, kRate);
+        expect(h1.has_prev && h1.is_gap && !h1.stale_rest && hiccup.gaps == 1 && hiccup.stale_rest_events == 0,
+               "VitaGapTracker: short total cadence (11 ms < grain-tick) still reports real gap");
+    }
+
+    // SDK error (rest < 0) invalidates queue estimate instead of fabricating a zero-duration queue
+    // (must not fabricate a gap on short wait or a stale_rest event on long wait).
+    {
+        audio::VitaGapTracker err_tr(kGrain, kRate);
+        (void)err_tr.on_output(1000000, 1000100, -1, kRate);
+        expect(!err_tr.have_drained && err_tr.last_rest_samples == -1,
+               "VitaGapTracker: negative rest_samples invalidates drained_at estimate");
+        auto e_short = err_tr.on_output(1005100, 1005200, -1, kRate);
+        expect(e_short.has_prev && !e_short.is_gap && !e_short.stale_rest && err_tr.gaps == 0 &&
+                   err_tr.stale_rest_events == 0,
+               "VitaGapTracker: SDK error followed by short wait fabricates no gap or stale event");
+        auto e_long = err_tr.on_output(1010200, 1026533, 1024, kRate);
+        expect(e_long.has_prev && !e_long.is_gap && !e_long.stale_rest && err_tr.gaps == 0 &&
+                   err_tr.stale_rest_events == 0 && err_tr.min_stale_rest_samples == UINT64_MAX,
+               "VitaGapTracker: SDK error followed by long wait fabricates no stale_rest event");
+    }
+
+    // Port reopen resets last_return/drained_at so the first grain on the new port is not a gap.
+    tr.reset();
+    t += 500000;
+    auto r_reopen = tr.on_output(t, t + 100, 1024, kRate);
+    expect(!r_reopen.has_prev && !r_reopen.is_gap && tr.gaps == 2,
+           "VitaGapTracker: reset() clears state across port reopen");
 }
 
 void table() {
     policy_table();
     vita_thread_affinity_policy();
+    vita_gap_tracker_policy();
     struct Row {
         const char* kind;
         const char* clock;
