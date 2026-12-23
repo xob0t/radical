@@ -31,15 +31,21 @@ void FrameRecord::writer_loop() {
             std::unique_lock<platform::Mutex> lock(mu_);
             cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
             if (queue_.empty()) {
-                if (stop_) return;
+                if (stop_) {
+                    cv_drained_.notify_all();
+                    return;
+                }
                 continue;
             }
             chunk = std::move(queue_.front());
             queue_.pop_front();
+            writer_busy_ = true;
         }
-        if (writer_failed_) {
+        if (writer_failed_flag_.load(std::memory_order_acquire)) {
             std::lock_guard<platform::Mutex> lock(mu_);
             writer_dropped_ += chunk.rows;
+            writer_busy_ = false;
+            if (queue_.empty()) cv_drained_.notify_all();
             continue;
         }
         bool ok = false;
@@ -58,9 +64,12 @@ void FrameRecord::writer_loop() {
             writer_written_ += chunk.rows;
         } else {
             writer_failed_ = true;
+            writer_failed_flag_.store(true, std::memory_order_release);
             writer_error_ = std::move(err);
             writer_dropped_ += chunk.rows;
         }
+        writer_busy_ = false;
+        if (queue_.empty() || writer_failed_) cv_drained_.notify_all();
     }
 }
 
@@ -71,6 +80,7 @@ void FrameRecord::stop_writer() {
         stop_ = true;
     }
     cv_.notify_all();
+    cv_drained_.notify_all();
     writer_.join();
     async_active_ = false;
     written_ = writer_written_;
@@ -81,7 +91,9 @@ void FrameRecord::stop_writer() {
     }
     queue_.clear();
     stop_ = false;
+    writer_busy_ = false;
     writer_failed_ = false;
+    writer_failed_flag_.store(false, std::memory_order_relaxed);
     writer_error_.clear();
     writer_written_ = 0;
     writer_dropped_ = 0;
@@ -89,6 +101,7 @@ void FrameRecord::stop_writer() {
 
 bool FrameRecord::open(const std::string& path, const std::vector<std::string>& columns, const Options& options, Sink sink) {
     close();
+    std::lock_guard<platform::Mutex> buf_lock(buf_mu_);
     buffer_.clear();
     error_.clear();
     buffered_ = written_ = dropped_ = 0;
@@ -117,7 +130,9 @@ bool FrameRecord::open(const std::string& path, const std::vector<std::string>& 
     if (!write(header)) return false;
     if (options_.async) {
         stop_ = false;
+        writer_busy_ = false;
         writer_failed_ = false;
+        writer_failed_flag_.store(false, std::memory_order_relaxed);
         writer_error_.clear();
         writer_written_ = 0;
         writer_dropped_ = 0;
@@ -128,7 +143,7 @@ bool FrameRecord::open(const std::string& path, const std::vector<std::string>& 
     return true;
 }
 
-bool FrameRecord::flush_chunk() {
+bool FrameRecord::flush_chunk_locked() {
     if (!buffered_) return true;
     const size_t rows = buffered_;
     buffered_ = 0;
@@ -165,18 +180,64 @@ bool FrameRecord::flush_chunk() {
     return true;
 }
 
-FrameRecord::Add FrameRecord::add(const float* values, size_t count) {
-    if (async_active_ && open_ && !failed_) {
-        std::lock_guard<platform::Mutex> lock(mu_);
-        if (writer_failed_) {
-            failed_ = true;
-            error_ = writer_error_;
-            dropped_ += buffered_ + 1;  // buffered rows plus this row
-            buffered_ = 0;
-            buffer_.clear();
-            return Add::Failed;
-        }
+bool FrameRecord::flush(bool wait) {
+    bool is_async = false;
+    {
+        std::lock_guard<platform::Mutex> buf_lock(buf_mu_);
+        if (!open_) return !failed_;
+        if (failed_) return false;
+        if (!flush_chunk_locked()) return false;
+        is_async = async_active_;
     }
+    if (wait && is_async) {
+        std::unique_lock<platform::Mutex> lock(mu_);
+        cv_drained_.wait(lock, [&] { return (queue_.empty() && !writer_busy_) || stop_ || writer_failed_; });
+        return !writer_failed_;
+    }
+    return true;
+}
+
+FrameRecord::Add FrameRecord::add(const float* values, size_t count) {
+    std::string line;
+    size_t cols = 0;
+    {
+        std::lock_guard<platform::Mutex> buf_lock(buf_mu_);
+        if (async_active_ && open_ && !failed_ && writer_failed_flag_.load(std::memory_order_acquire)) {
+            std::lock_guard<platform::Mutex> lock(mu_);
+            if (writer_failed_) {
+                failed_ = true;
+                error_ = writer_error_;
+                dropped_ += buffered_ + 1;  // buffered rows plus this row
+                buffered_ = 0;
+                buffer_.clear();
+                return Add::Failed;
+            }
+        }
+        if (!recording()) {
+            if (open_) dropped_++;
+            return Add::Off;
+        }
+        if (written_ + buffered_ >= options_.max_rows) {
+            truncated_ = true;
+            dropped_++;
+            flush_chunk_locked();
+            return failed_ ? Add::Failed : Add::Truncated;
+        }
+        cols = columns_;
+    }
+    line.reserve(cols * 8 + 2);
+    char buf[32];
+    for (size_t c = 0; c < cols; c++) {
+        const float v = c < count ? values[c] : 0.0f;
+        // Counts as integers, times and sizes with two decimals.
+        if (v == float(int64_t(v)) && v < 1e9f && v > -1e9f) std::snprintf(buf, sizeof buf, "%lld", (long long)v);
+        else std::snprintf(buf, sizeof buf, "%.2f", double(v));
+        if (c) line += '\t';
+        line += buf;
+    }
+    line += '\n';
+
+    std::lock_guard<platform::Mutex> buf_lock(buf_mu_);
     if (!recording()) {
         if (open_) dropped_++;
         return Add::Off;
@@ -184,31 +245,31 @@ FrameRecord::Add FrameRecord::add(const float* values, size_t count) {
     if (written_ + buffered_ >= options_.max_rows) {
         truncated_ = true;
         dropped_++;
-        flush_chunk();
+        flush_chunk_locked();
         return failed_ ? Add::Failed : Add::Truncated;
     }
-    char buf[32];
-    for (size_t c = 0; c < columns_; c++) {
-        const float v = c < count ? values[c] : 0.0f;
-        // Counts as integers, times and sizes with two decimals.
-        if (v == float(int64_t(v)) && v < 1e9f && v > -1e9f) std::snprintf(buf, sizeof buf, "%lld", (long long)v);
-        else std::snprintf(buf, sizeof buf, "%.2f", double(v));
-        if (c) buffer_ += '\t';
-        buffer_ += buf;
-    }
-    buffer_ += '\n';
+    buffer_ += line;
     buffered_++;
-    if (buffered_ >= options_.chunk_rows && !flush_chunk()) return Add::Failed;
+    if (buffered_ >= options_.chunk_rows && !flush_chunk_locked()) return Add::Failed;
     return Add::Ok;
 }
 
 bool FrameRecord::close() {
-    if (!open_) return !failed_;
-    if (!failed_) flush_chunk();
-    else dropped_ += buffered_;
-    buffered_ = 0;
-    buffer_.clear();
-    stop_writer();
+    bool was_async = false;
+    {
+        std::lock_guard<platform::Mutex> buf_lock(buf_mu_);
+        if (!open_) return !failed_;
+        if (!failed_) flush_chunk_locked();
+        else dropped_ += buffered_;
+        buffered_ = 0;
+        buffer_.clear();
+        was_async = async_active_;
+        open_ = false;
+    }
+    if (was_async) {
+        stop_writer();
+    }
+    std::lock_guard<platform::Mutex> buf_lock(buf_mu_);
     if (file_) {
         if (std::fclose(file_) != 0 && !failed_) {
             failed_ = true;
@@ -216,7 +277,6 @@ bool FrameRecord::close() {
         }
         file_ = nullptr;
     }
-    open_ = false;
     return !failed_;
 }
 

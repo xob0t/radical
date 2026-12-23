@@ -1650,6 +1650,65 @@ void explosion_force_and_materials() {
     physics3d::shutdown();
 }
 
+void nonuniform_affine_sync_and_kinematic_interp() {
+    physics3d::shutdown();
+    settings().auto_sync_transforms = true;
+    auto* parent = player::create_game_object("ScaledParent");
+    parent->transform()->local_scale = {2.f, 1.f, 0.5f};
+    auto* child = player::create_game_object("KinematicChild");
+    child->transform()->set_parent(parent->transform(), false);
+    child->transform()->set_local_position({1.f, 0.f, 0.f});
+    auto* rb = component<Rigidbody>(child);
+    rb->dynamics.kinematic = true;
+    rb->interpolation = 1;
+    component<BoxCollider>(child);
+
+    // Unrelated static collider whose enable/disable must not break Rigidbody tracking.
+    auto* prop = player::create_game_object("UnrelatedProp");
+    prop->transform()->set_position({50.f, 0.f, 0.f});
+    auto* prop_col = component<BoxCollider>(prop);
+
+    sync_transforms();
+    fixed_update(dt);
+    // Child world X = 2.0 (parent scale.x=2 * local_pos.x=1).
+    auto hit1 = query_scene()->raycast({2.f, 5.f, 0.f}, {0.f, -1.f, 0.f}, 10.f);
+    expect(hit1.has_value(), "non-uniform parent affine sync: initial raycast hits child at x=2");
+
+    // Translate parent: top-down affine propagation updates child to x=5 without losing accuracy.
+    parent->transform()->set_local_position({3.f, 0.f, 0.f});
+    player::set_behaviour_enabled(prop_col, false);
+    fixed_update(dt);
+    auto hit2 = query_scene()->raycast({5.f, 5.f, 0.f}, {0.f, -1.f, 0.f}, 10.f);
+    expect(hit2.has_value(), "non-uniform parent affine sync: translated child hit at x=5");
+
+    // Interpolated kinematic without MovePosition must stay at its Transform pose during interpolate().
+    interpolate(0.5f);
+    expect_near(child->transform()->position().x, 5.f, 1e-4, "stationary interpolated kinematic stays at x=5");
+    reset_interpolation();
+
+    // Now MovePosition on the same interpolated kinematic body must interpolate smoothly.
+    rb->move_position = Vector3{7.f, 0.f, 0.f};
+    fixed_update(dt);
+    interpolate(0.5f);
+    expect_near(child->transform()->position().x, 6.f, 1e-3, "MovePosition interpolated kinematic mid-step x=6");
+    reset_interpolation();
+    expect_near(child->transform()->position().x, 7.f, 1e-3, "MovePosition interpolated kinematic restored x=7");
+
+    // Deactivating & reactivating Rigidbody updates active_bodies() cleanly.
+    player::set_active(child, false);
+    fixed_update(dt);
+    expect(!query_scene()->raycast({7.f, 5.f, 0.f}, {0.f, -1.f, 0.f}, 10.f).has_value(),
+           "deactivated Rigidbody removed from scene");
+    player::set_active(child, true);
+    fixed_update(dt);
+    expect(query_scene()->raycast({7.f, 5.f, 0.f}, {0.f, -1.f, 0.f}, 10.f).has_value(),
+           "reactivated Rigidbody restored to scene");
+
+    player::destroy_immediate(prop);
+    player::destroy_immediate(parent);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1697,6 +1756,7 @@ int main() {
     physics3d::shutdown();
     targeted_body_dirty_and_query_pose();
     explosion_force_and_materials();
+    nonuniform_affine_sync_and_kinematic_interp();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

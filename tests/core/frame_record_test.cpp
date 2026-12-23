@@ -2,10 +2,12 @@
 // chunks while the run goes, so a crash loses at most one chunk; the row limit is reported as a
 // truncation, not passed over silently; a write error stops the record and is reported; a file that
 // can't be created is reported. Writes under the build folder (ctest's working directory).
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "player/frame_record.h"
@@ -148,6 +150,43 @@ int main() {
         expect(!r.close() && r.failed() && r.rows_written() == 5 && r.rows_dropped() == 10,
                "async sink failure reported on close: written=" + std::to_string(r.rows_written()) +
                    " dropped=" + std::to_string(r.rows_dropped()));
+    }
+    {
+        // Explicit flush(true) drains partial chunks (< chunk_rows) to disk immediately in async
+        // mode and stays thread-safe with concurrent add() calls (e.g. Vita power-suspend flush).
+        FrameRecord r;
+        FrameRecord::Options o;
+        o.chunk_rows = 600;
+        o.max_rows = 10000;
+        o.async = true;
+        expect(r.open(path, cols, o), "async flush record opens");
+        for (int i = 0; i < 37; i++) {
+            const float row[] = {float(i), 16.5f, 1};
+            expect(r.add(row, 3) == FrameRecord::Add::Ok, "pre-flush row accepted");
+        }
+        // Before flush, fewer than chunk_rows have been added so file still only has the header.
+        expect(lines_of(path).size() == 1, "partial chunk stays buffered before flush");
+        expect(r.flush(true), "flush(true) succeeds on partial async chunk");
+        std::vector<std::string> l = lines_of(path);
+        expect(l.size() == 1 + 37 && l.back() == "36\t16.50\t1",
+               "flush(true) wrote all 37 buffered rows to disk (" + std::to_string(l.size() - 1) + ")");
+
+        // Concurrent flush(true) from another thread while add() appends more rows.
+        std::atomic<bool> done{false};
+        std::thread flusher([&] {
+            while (!done.load(std::memory_order_acquire)) r.flush(true);
+            r.flush(true);
+        });
+        for (int i = 37; i < 200; i++) {
+            const float row[] = {float(i), 33.25f, 2};
+            r.add(row, 3);
+        }
+        done.store(true, std::memory_order_release);
+        flusher.join();
+        expect(r.close() && !r.failed() && !r.truncated(), "concurrent flush record closes cleanly");
+        l = lines_of(path);
+        expect(l.size() == 1 + 200 && r.rows_written() == 200 && l.back() == "199\t33.25\t2",
+               "all 200 rows present after concurrent flushes (" + std::to_string(l.size() - 1) + ")");
     }
     std::remove(path.c_str());
     std::printf("frame record: %d passed, %d failed\n", g_passed, g_failed);

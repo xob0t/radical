@@ -871,6 +871,12 @@ int on_power(int, int, int info, void*) {
     RLOG("host", "power notification 0x%08X", unsigned(info));
     if (info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND))
         trophy::set_suspended(true);
+    // Flush buffered frames.tsv rows and log before the OS suspends or terminates the app
+    // (including PS-button LiveArea suspend, reported as bit 0x20000000 on Vita hardware).
+    if (info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND | 0x20000000)) {
+        player::stats::flush();
+        log_flush();
+    }
     if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME | SCE_POWER_CB_APP_RESUME))
         trophy::set_suspended(false);
     if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME)) apply_clocks("resumed: power callback");

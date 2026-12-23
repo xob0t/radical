@@ -194,7 +194,7 @@ bool CharacterJoints::generation_changed() const {
 
 const std::vector<CharacterJoint*>& CharacterJoints::active_joints() {
     const uint64_t cgen = class_generation(ClassID::CharacterJoint);
-    const uint64_t aep = activity_epoch();
+    const uint64_t aep = joint_activity_epoch();
     if (cgen == active_class_gen_ && aep == active_epoch_) return active_cache_;
     auto order = [](const CharacterJoint* j) {
         return std::tuple{j->group_creation ? j->group_creation : j->creation,
@@ -210,45 +210,68 @@ const std::vector<CharacterJoint*>& CharacterJoints::active_joints() {
     return active_cache_;
 }
 
+void CharacterJoints::sync_one(CharacterJoint* j, Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals,
+                               bool mark_seen) {
+    if (j->destroying || j->persistent_asset || !j->game_object ||
+        !player::active_in_hierarchy_for_scripts(j->game_object)) return;
+    auto* t = j->game_object->transform();
+    auto* rb = attached_rigidbody(t);
+    if (!rb || rb->game_object != j->game_object) return;
+    auto* other = j->connected_body();
+    const BodyId owner = bodies.id(rb), connected = bodies.id(other);
+    if (!owner || (!connected && !j->world_connection) || owner == connected) return;
+
+    auto& e = entries_[j->creation];
+    if (mark_seen) e.seen = true;
+    removals.replace_disabled_joint(j->creation, e.id);
+    auto* target = other ? other->transform() : nullptr;
+    // Only a late or replacement Rigidbody needs a new frame. Actor rebuilds keep it.
+    if (j->owner_creation_ != rb->creation) j->capture_frame();
+    const uint64_t tv = joint_transform_version(t);
+    const uint64_t tgt_v = target ? joint_transform_version(target) : 0;
+    if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
+        e.t_version == tv && e.target_version == tgt_v) return;
+    auto c = j->settings;
+    c.anchor = scaled(c.anchor, bodies.collider_scale(*rb, tv));
+    c.connected_anchor = target ? scaled(j->solver_anchor_, bodies.collider_scale(*other, tgt_v)) : j->solver_anchor_;
+    e.t_version = tv;
+    e.target_version = tgt_v;
+    if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
+        near(e.anchor, c.anchor) && near(e.connected_anchor, c.connected_anchor)) return;
+    if (e.id != no_joint) scene.remove_joint(e.id);
+    e.id = scene.add_character_joint(owner, connected, j->rest_, c);
+    e.owner = owner;
+    e.connected = connected;
+    e.anchor = c.anchor;
+    e.connected_anchor = c.connected_anchor;
+    e.revision = j->revision;
+}
+
 void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals) {
     // D6 insertion order affects the iterative solve. Restore each group's order
     // without changing component creation or script scheduling.
     for (auto* j : active_joints()) {
-        if (j->destroying || j->persistent_asset || !j->game_object ||
-            !player::active_in_hierarchy_for_scripts(j->game_object)) continue;
-        auto* t = j->game_object->transform();
-        auto* rb = attached_rigidbody(t);
-        if (!rb || rb->game_object != j->game_object) continue;
-        auto* other = j->connected_body();
-        const BodyId owner = bodies.id(rb), connected = bodies.id(other);
-        if (!owner || (!connected && !j->world_connection) || owner == connected) continue;
-
-        auto& e = entries_[j->creation];
-        e.seen = true;
-        removals.replace_disabled_joint(j->creation, e.id);
-        auto* target = other ? other->transform() : nullptr;
-        // Only a late or replacement Rigidbody needs a new frame. Actor rebuilds keep it.
-        if (j->owner_creation_ != rb->creation) j->capture_frame();
-        const uint64_t tv = joint_transform_version(t);
-        const uint64_t tgt_v = target ? joint_transform_version(target) : 0;
-        if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
-            e.t_version == tv && e.target_version == tgt_v) continue;
-        auto c = j->settings;
-        c.anchor = scaled(c.anchor, bodies.root_scale(*rb, tv));
-        c.connected_anchor = target ? scaled(j->solver_anchor_, bodies.root_scale(*other, tgt_v)) : j->solver_anchor_;
-        e.t_version = tv;
-        e.target_version = tgt_v;
-        if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
-            near(e.anchor, c.anchor) && near(e.connected_anchor, c.connected_anchor)) continue;
-        if (e.id != no_joint) scene.remove_joint(e.id);
-        e.id = scene.add_character_joint(owner, connected, j->rest_, c);
-        e.owner = owner;
-        e.connected = connected;
-        e.anchor = c.anchor;
-        e.connected_anchor = c.connected_anchor;
-        e.revision = j->revision;
+        sync_one(j, scene, bodies, removals, true);
     }
     removals.collect(entries_);
+}
+
+void CharacterJoints::sync_for_bodies(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals,
+                                      const uint32_t* changed_creations, size_t changed_count) {
+    if (!changed_creations || changed_count == 0) return;
+    auto is_changed = [&](uint32_t c) -> bool {
+        if (!c) return false;
+        for (size_t i = 0; i < changed_count; ++i)
+            if (changed_creations[i] == c) return true;
+        return false;
+    };
+    for (auto* j : active_joints()) {
+        if (j->owner_creation_ != 0 && !is_changed(j->owner_creation_) && !is_changed(j->connected_creation_)) {
+            auto it = entries_.find(j->creation);
+            if (it != entries_.end() && it->second.id != no_joint) continue;
+        }
+        sync_one(j, scene, bodies, removals, false);
+    }
 }
 
 }  // namespace radical::physics3d
