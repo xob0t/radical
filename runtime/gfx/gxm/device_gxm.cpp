@@ -169,6 +169,11 @@ public:
         RERROR("gxm", "%s: free of %p, which no block holds", name, ptr);
     }
 
+    size_t cap_remaining() const {
+        if (!cap_) return SIZE_MAX;
+        return cap_ > held_ ? cap_ - held_ : 0;
+    }
+
 private:
     SceKernelMemBlockType type_;
     const char* name_;
@@ -184,6 +189,12 @@ public:
     uint8_t* alloc(size_t size, size_t align, size_t& got) { return heap_.alloc(size, align, got); }
     void free(uint8_t* p, size_t size) { heap_.free(p, size); }
     size_t release_empty_shared() { return heap_.release_empty_shared(); }
+    size_t trim_empty_shared(size_t target_release_bytes, size_t min_retained_free, uint64_t current_frame,
+                             uint64_t idle_frames, bool include_upload_reserve = false) {
+        return heap_.trim_empty_shared(target_release_bytes, min_retained_free, current_frame, idle_frames,
+                                       include_upload_reserve);
+    }
+    bool has_empty_shared() const { return heap_.has_empty_shared(); }
     bool needs_own_block(size_t size) const { return heap_.needs_own_block(size); }
     bool can_fit_shared(size_t size, size_t align, bool include_reserve = true) const {
         return heap_.can_fit_shared(size, align, include_reserve);
@@ -192,6 +203,8 @@ public:
     bool reserve_upload_block(uint64_t bytes, size_t largest, size_t kernel_free) {
         return heap_.reserve_upload_block(bytes, largest, kernel_free);
     }
+    size_t cap_remaining() const { return backend_.cap_remaining(); }
+    gxm::GxmHeap& raw() { return heap_; }
     const gxm::HeapStats& stats() const { return heap_.stats(); }
     std::vector<gxm::GxmHeap::BlockInfo> block_infos() const { return heap_.block_infos(); }
     const char* name() const { return heap_.name(); }
@@ -862,9 +875,19 @@ public:
     // prewarm from filling CDRAM or forcing mid-fight LPDDR spills.
     static constexpr size_t kPrewarmMinUsableCdramActive = size_t(24) << 20;
     static constexpr size_t kPrewarmMinUsableCdramInactive = size_t(32) << 20;
+    // Proactive CDRAM headroom reclamation: keep at least one shared block (16 MiB) of kernel
+    // CDRAM free by reclaiming unused prewarmed textures, idle temporary RTs, texture-pack pages,
+    // and cold LRU textures before growing into kernel CDRAM below this threshold.
+    static constexpr size_t kDefaultCdramHeadroom = kCdramBlock;  // 16 MiB
+    static constexpr size_t kProactiveReclaimMinBytes = size_t(4) << 20;
+    static constexpr size_t kProactiveReclaimMaxAttempts = 4;
+    static constexpr uint64_t kProactiveReclaimCooldownFrames = 60;
+    static constexpr size_t kTrimMinRetainedSharedFree = kCdramBlock / 2;  // 8 MiB
+    static constexpr uint64_t kTrimEmptyBlockIdleFrames = 180;
 
     size_t prewarm_texture_working_set(size_t additional_bytes) override {
         if (!heaps_[0]) return 0;
+        cdram_reclaim_state_.reset_cooldown();
         const gxm::HeapStats st = heaps_[0]->stats();
         const gxm::FreeMemory fm = gxm::free_memory();
         if (fm.cdram_for_textures <= kPrewarmMinUsableCdramActive) return st.reserved;
@@ -878,6 +901,7 @@ public:
     }
     void reserve_texture_uploads(uint64_t total_bytes, size_t largest_bytes) override {
         if (lost_ || !heaps_[0]) return;
+        cdram_reclaim_state_.reset_cooldown();
         if (!total_bytes) {
             heaps_[0]->drop_upload_reserve();
             return;
@@ -905,6 +929,7 @@ private:
     Allocation alloc_texture_memory(size_t size, size_t align, bool fast_only, bool no_reclaim = false) {
         return alloc(0, size, align, !fast_only, AllocKind::Texture, !no_reclaim);
     }
+    size_t query_kernel_cdram_free() const;
     void collect_retired();
     void* fixed_alloc(SceKernelMemBlockType type, size_t size);
     void* usse_alloc(bool vertex, size_t size, unsigned& offset);
@@ -1293,6 +1318,10 @@ private:
     size_t lpddr_depth_bytes_ = 0;    // live + retired depth/stencil targets in LPDDR
     size_t buffer_bytes_ = 0;         // live + retired vertex/index buffer allocations, tracked directly
     size_t lpddr_spill_logs_ = 0;
+    size_t proactive_reclaim_logs_ = 0;
+    uint64_t frame_index_ = 0;
+    gxm::HeadroomReclaimConfig cdram_reclaim_cfg_{};
+    gxm::HeadroomReclaimState cdram_reclaim_state_{};
 
     size_t draws_ = 0, scenes_ = 0;
 
@@ -1428,6 +1457,18 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
     // CDRAM blocks are 256 KiB-granular; heap blocks of 16 MiB, LPDDR ones of 4 MiB.
     heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, kCdramBlock, 256 * 1024, "CDRAM");
     heaps_[1] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) << 20, 4096, "LPDDR");
+    cdram_reclaim_cfg_.target_kernel_free = kDefaultCdramHeadroom;
+    cdram_reclaim_cfg_.min_reclaim_bytes = kProactiveReclaimMinBytes;
+    cdram_reclaim_cfg_.max_attempts = kProactiveReclaimMaxAttempts;
+    cdram_reclaim_cfg_.empty_cooldown_frames = kProactiveReclaimCooldownFrames;
+    if (const char* e = std::getenv("RADICAL_CDRAM_HEADROOM_MIB"); e && *e) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0' && v >= 0 && v <= 96) {
+            cdram_reclaim_cfg_.target_kernel_free = size_t(v) << 20;
+            RLOG("gxm", "CDRAM headroom reclaim target overridden to %ld MiB (RADICAL_CDRAM_HEADROOM_MIB)", v);
+        }
+    }
 
     void* vdm = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE);
     void* vring = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE);
@@ -1649,6 +1690,16 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
 void GxmDevice::shutdown() {
     // Reverse order of init. Also runs after a failed init, so every step checks what exists.
     if (!skip_draws_.empty()) RLOG("gxm", "RADICAL_GXM_SKIP_DRAWS: %llu draws not submitted", (unsigned long long)skipped_draws_);
+    if (cdram_reclaim_state_.proactive_triggers > 0 || cdram_reclaim_state_.oom_reclaims > 0) {
+        RLOG("gxm",
+             "CDRAM reclaim summary: proactive triggers %llu (satisfied %llu, reclaimed %.2f MiB, "
+             "cooldown-skipped %llu), OOM reclaims %llu",
+             (unsigned long long)cdram_reclaim_state_.proactive_triggers,
+             (unsigned long long)cdram_reclaim_state_.proactive_satisfied,
+             double(cdram_reclaim_state_.proactive_bytes_reclaimed) / 1048576.0,
+             (unsigned long long)cdram_reclaim_state_.proactive_skipped_cooldown,
+             (unsigned long long)cdram_reclaim_state_.oom_reclaims);
+    }
     if (ctx_) {
         end_scene();
         sceGxmFinish(ctx_);
@@ -1876,6 +1927,19 @@ void GxmDevice::release_program(GxmProgram* p) {
 
 // --- memory ----------------------------------------------------------------------------------
 
+size_t GxmDevice::query_kernel_cdram_free() const {
+    SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    size_t kfree = SIZE_MAX;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0) kfree = gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
+    if (heaps_[0]) {
+        const size_t cap_rem = heaps_[0]->cap_remaining();
+        if (cap_rem != SIZE_MAX) kfree = std::min(kfree, cap_rem);
+    }
+    return kfree;
+}
+
 Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind, bool allow_reclaim) {
     collect_retired();
     Allocation a;
@@ -1899,15 +1963,37 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
         }
         return a;
     };
-    for (;;) {
+    if (heap == 0) {
+        const uint64_t triggers_before = cdram_reclaim_state_.proactive_triggers;
+        const uint64_t satisfied_before = cdram_reclaim_state_.proactive_satisfied;
+        const uint64_t bytes_before = cdram_reclaim_state_.proactive_bytes_reclaimed;
+        uint8_t* p = gxm::alloc_with_reclaim(
+            heaps_[0]->raw(), size, align, got, allow_reclaim, frame_index_, cdram_reclaim_cfg_, cdram_reclaim_state_,
+            [&] { return query_kernel_cdram_free(); }, [&](size_t bytes) { return reclaim_memory(bytes); },
+            [&] { collect_retired(); });
+        if (cdram_reclaim_state_.proactive_triggers != triggers_before) {
+            static const bool mem_log = [] {
+                const char* v = std::getenv("RADICAL_MEM_LOG");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            if (proactive_reclaim_logs_ < (mem_log ? size_t(256) : size_t(16))) {
+                const size_t kfree = query_kernel_cdram_free();
+                const gxm::HeapStats cs = heaps_[0]->stats();
+                const char* outcome = cdram_reclaim_state_.proactive_satisfied != satisfied_before
+                                          ? (p ? "kept headroom" : "oom")
+                                          : (p ? "grew below headroom" : "oom");
+                RLOG("gxm",
+                     "proactive CDRAM reclaim #%zu: req %.1f KiB -> %s (reclaimed %.2f MiB; CDRAM used %.1f/%.1f MiB, "
+                     "kern_free %.1f MiB)",
+                     ++proactive_reclaim_logs_, double(size) / 1024.0, outcome,
+                     double(cdram_reclaim_state_.proactive_bytes_reclaimed - bytes_before) / 1048576.0,
+                     double(cs.used) / 1048576.0, double(cs.reserved) / 1048576.0,
+                     kfree == SIZE_MAX ? -1.0 : double(kfree) / 1048576.0);
+            }
+        }
+        if (p) return record(p, 0);
+    } else {
         if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) return record(p, heap);
-        // CDRAM: what the reclaim handlers can give back first (never-drawn prewarmed textures,
-        // idle temp RTs, texture pack pages), then LPDDR. Optional prewarm sets allow_reclaim=false
-        // so it never evicts existing resources or spills.
-        if (!allow_reclaim || heap != 0 || !reclaim_memory(size)) break;
-        collect_retired();
-        // Dedicated allocations (>= block_size / 2) need kernel CDRAM back from emptied shared blocks.
-        if (heaps_[0]->needs_own_block(size)) heaps_[0]->release_empty_shared();
     }
     if (fallback && heap == 0) {
         if (uint8_t* p = heaps_[1]->alloc(size, align, got)) {
@@ -4752,7 +4838,24 @@ void GxmDevice::present(int vsync) {
     }
     transient_wrap_epoch_++;
     renamed_frame_bytes_ = 0;
+    frame_index_++;
     collect_retired();
+    if (heaps_[0] && cdram_reclaim_cfg_.target_kernel_free > 0 && heaps_[0]->has_empty_shared()) {
+        const size_t kfree = query_kernel_cdram_free();
+        if (kfree < cdram_reclaim_cfg_.target_kernel_free) {
+            const size_t need = cdram_reclaim_cfg_.target_kernel_free - kfree;
+            const size_t released = heaps_[0]->trim_empty_shared(
+                need, kTrimMinRetainedSharedFree, frame_index_, kTrimEmptyBlockIdleFrames,
+                /*include_upload_reserve=*/false);
+            if (released > 0) {
+                const size_t kfree_after = query_kernel_cdram_free();
+                RLOG("gxm",
+                     "CDRAM headroom trim released %.1f MiB of empty shared block(s) (kern_free %.1f -> %.1f MiB)",
+                     double(released) / 1048576.0, double(kfree) / 1048576.0,
+                     kfree_after == SIZE_MAX ? -1.0 : double(kfree_after) / 1048576.0);
+            }
+        }
+    }
     bind(c, d);
     viewport_ = vp;
 }
