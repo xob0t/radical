@@ -247,10 +247,60 @@ RADICAL_ICALL("UnityEngine.PlayerPrefs::TrySetSetString_Injected(UnityEngine.Bin
     return true;
 }
 
+RADICAL_ICALL("UnityEngine.PlayerPrefs::TrySetInt(System.String,System.Int32)", bool, prefs_set_int_direct,
+              (Il2CppString* key, int32_t value)) {
+    Pref p;
+    p.type = 'i';
+    p.i = value;
+    set(managed::to_utf8(key), p);
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::TrySetFloat(System.String,System.Single)", bool, prefs_set_float_direct,
+              (Il2CppString* key, float value)) {
+    Pref p;
+    p.type = 'f';
+    p.f = value;
+    set(managed::to_utf8(key), p);
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::TrySetSetString(System.String,System.String)", bool, prefs_set_string_direct,
+              (Il2CppString* key, Il2CppString* value)) {
+    Pref p;
+    p.type = 's';
+    p.s = managed::to_utf8(value);
+    set(managed::to_utf8(key), p);
+    return true;
+}
+
 RADICAL_ICALL("UnityEngine.PlayerPrefs::GetInt(System.String,System.Int32)", int32_t, prefs_get_int_direct,
               (Il2CppString* key, int32_t default_value)) {
     const Pref* p = find(managed::to_utf8(key), 'i');
     return p ? p->i : default_value;
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::GetFloat(System.String,System.Single)", float, prefs_get_float_direct,
+              (Il2CppString* key, float default_value)) {
+    const Pref* p = find(managed::to_utf8(key), 'f');
+    return p ? p->f : default_value;
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::GetString(System.String,System.String)", Il2CppString*, prefs_get_string_direct,
+              (Il2CppString* key, Il2CppString* default_value)) {
+    const Pref* p = find(managed::to_utf8(key), 's');
+    return p ? il2cpp::il2cpp_string_new(p->s.c_str())
+             : (default_value ? default_value : il2cpp::il2cpp_string_new(""));
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::HasKey(System.String)", bool, prefs_has_key_direct, (Il2CppString* key)) {
+    load();
+    return g_prefs.count(managed::to_utf8(key)) != 0;
+}
+
+RADICAL_ICALL("UnityEngine.PlayerPrefs::DeleteKey(System.String)", void, prefs_delete_key_direct, (Il2CppString* key)) {
+    load();
+    if (g_prefs.erase(managed::to_utf8(key)) > 0) g_dirty = true;
 }
 
 RADICAL_ICALL("UnityEngine.PlayerPrefs::GetInt_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)", int32_t,

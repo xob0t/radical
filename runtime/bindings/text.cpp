@@ -84,6 +84,13 @@ RADICAL_ICALL("UnityEngine.Font::Internal_CreateFont_Injected(UnityEngine.Font,U
     f->name = managed::to_utf8(name);
 }
 
+RADICAL_ICALL("UnityEngine.Font::Internal_CreateFont(UnityEngine.Font,System.String)", void, font_create_direct,
+              (Il2CppObject* self, Il2CppString* name)) {
+    auto* f = new Font();
+    managed::bind_wrapper(f, self);
+    f->name = managed::to_utf8(name);
+}
+
 // new Font(path): a font file from disk.
 RADICAL_ICALL("UnityEngine.Font::Internal_CreateFontFromPath_Injected(UnityEngine.Font,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, font_create_from_path, (Il2CppObject* self, ManagedSpanWrapper* path)) {
@@ -187,6 +194,10 @@ RADICAL_ICALL("UnityEngine.Font::get_material()", Il2CppObject*, font_get_materi
 
 RADICAL_DIRECT_SET_OBJ("UnityEngine.Font::set_material(UnityEngine.Material)", font_set_material_direct,
                        font_set_material)
+RADICAL_DIRECT_CALL1("UnityEngine.Font::HasCharacter(System.Int32)", bool, font_has_character_direct,
+                     font_has_character, int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Font::get_fontSize()", int32_t, font_get_font_size_direct, font_get_font_size)
+RADICAL_DIRECT_GET("UnityEngine.Font::get_dynamic()", bool, font_get_dynamic_direct, font_get_dynamic)
 
 RADICAL_ICALL("UnityEngine.Font::get_fontNames_Injected(System.IntPtr)", Il2CppArray*, font_get_font_names,
               (intptr_t self)) {
@@ -369,4 +380,67 @@ RADICAL_ICALL("UnityEngine.TextGenerator::GetLinesArray_Injected(System.IntPtr,U
               void, text_generator_get_lines_array, (intptr_t ptr, BlittableArrayWrapper* ret)) {
     TextGeneratorHandle* h = handle(ptr);
     bindings::fill_blittable_array(ret, h ? h->layout.lines : std::vector<text::UILineInfo>{});
+}
+
+// Unity 2020 TextGenerator is a System.Object storing its native handle in m_Ptr.
+static intptr_t text_generator_ptr(Il2CppObject* self) {
+    intptr_t ptr = 0;
+    managed::instance_field(self, "m_Ptr", &ptr);
+    return ptr;
+}
+
+RADICAL_ICALL(
+    "UnityEngine.TextGenerator::Populate_Internal_Injected(System.String,UnityEngine.Font,UnityEngine.Color&,System.Int32,System.Single,System.Single,UnityEngine.FontStyle,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Boolean,UnityEngine.TextAnchor,System.Single,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.UInt32&)",
+    bool, text_generator_populate_direct,
+    (Il2CppObject* self, Il2CppString* str, Il2CppObject* font, const Color* color, int32_t font_size, float scale,
+     float line_spacing, int32_t style, bool rich, bool best_fit, int32_t min_size, int32_t max_size,
+     int32_t v_overflow, int32_t h_overflow, bool update_bounds, int32_t anchor, float extents_x, float extents_y,
+     float pivot_x, float pivot_y, bool out_of_bounds, bool align_by_geometry, uint32_t* error)) {
+    ManagedSpanWrapper span =
+        str ? ManagedSpanWrapper{il2cpp::il2cpp_string_chars(str), il2cpp::il2cpp_string_length(str)}
+            : ManagedSpanWrapper{nullptr, 0};
+    return text_generator_populate(text_generator_ptr(self), &span, managed::cached_ptr(font), color, font_size, scale,
+                                   line_spacing, style, rich, best_fit, min_size, max_size, v_overflow, h_overflow,
+                                   update_bounds, anchor, extents_x, extents_y, pivot_x, pivot_y, out_of_bounds,
+                                   align_by_geometry, error);
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_rectExtents_Injected(UnityEngine.Rect&)", void,
+              text_generator_rect_extents_direct, (Il2CppObject* self, Rect* ret)) {
+    text_generator_rect_extents(text_generator_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_vertexCount()", int32_t, text_generator_vertex_count_direct,
+              (Il2CppObject* self)) {
+    return text_generator_vertex_count(text_generator_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_characterCount()", int32_t, text_generator_character_count_direct,
+              (Il2CppObject* self)) {
+    return text_generator_character_count(text_generator_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_lineCount()", int32_t, text_generator_line_count_direct,
+              (Il2CppObject* self)) {
+    return text_generator_line_count(text_generator_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::get_fontSizeUsedForBestFit()", int32_t, text_generator_best_fit_size_direct,
+              (Il2CppObject* self)) {
+    return text_generator_best_fit_size(text_generator_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::GetVerticesInternal(System.Object)", void,
+              text_generator_get_vertices_direct, (Il2CppObject* self, Il2CppObject* list)) {
+    text_generator_get_vertices(text_generator_ptr(self), list);
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::GetCharactersInternal(System.Object)", void,
+              text_generator_get_characters_direct, (Il2CppObject* self, Il2CppObject* list)) {
+    text_generator_get_characters(text_generator_ptr(self), list);
+}
+
+RADICAL_ICALL("UnityEngine.TextGenerator::GetLinesInternal(System.Object)", void, text_generator_get_lines_direct,
+              (Il2CppObject* self, Il2CppObject* list)) {
+    text_generator_get_lines(text_generator_ptr(self), list);
 }

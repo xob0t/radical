@@ -179,6 +179,14 @@ RADICAL_ICALL("UnityEngine.Input::get_inputString()", Il2CppString*, input_get_s
     return il2cpp::il2cpp_string_new_utf16(reinterpret_cast<const Il2CppChar*>(text.data()), int32_t(text.size()));
 }
 
+RADICAL_ICALL("UnityEngine.Input::get_anyKey()", bool, input_get_any_key, ()) { return input::any_key(); }
+
+RADICAL_ICALL("UnityEngine.Input::get_anyKeyDown()", bool, input_get_any_key_down, ()) {
+    return input::any_key_down();
+}
+
+RADICAL_ICALL("UnityEngine.Input::ResetInputAxes()", void, input_reset_input_axes, ()) { input::reset_input_axes(); }
+
 // --- axes and buttons ----------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Input::GetAxis(System.String)", float, input_get_axis_direct, (Il2CppString* name)) {
@@ -187,6 +195,19 @@ RADICAL_ICALL("UnityEngine.Input::GetAxis(System.String)", float, input_get_axis
 
 RADICAL_ICALL("UnityEngine.Input::GetAxisRaw(System.String)", float, input_get_axis_raw_direct, (Il2CppString* name)) {
     return axis(managed::to_utf8(name), true);
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetButton(System.String)", bool, input_get_button_direct, (Il2CppString* name)) {
+    return button(managed::to_utf8(name), 0);
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetButtonDown(System.String)", bool, input_get_button_down_direct,
+              (Il2CppString* name)) {
+    return button(managed::to_utf8(name), 1);
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetButtonUp(System.String)", bool, input_get_button_up_direct, (Il2CppString* name)) {
+    return button(managed::to_utf8(name), 2);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxis__Unmanaged(System.Byte*,System.Int32)", float,
@@ -268,6 +289,10 @@ RADICAL_ICALL("UnityEngine.Input::GetMousePresentInternal()", bool, input_get_mo
     return input::mouse_present();
 }
 
+RADICAL_ICALL("UnityEngine.Input::get_mousePresent()", bool, input_get_mouse_present_direct, ()) {
+    return input::mouse_present();
+}
+
 RADICAL_ICALL("UnityEngine.Input::get_mousePosition_Injected(UnityEngine.Vector3&)", void, input_get_mouse_position,
               (Vector3* ret)) {
     float x, y;
@@ -300,6 +325,28 @@ RADICAL_ICALL("UnityEngine.Input::CheckDisabled()", bool, input_check_disabled, 
 
 RADICAL_ICALL("UnityEngine.Input::GetTouchSupportedInternal()", bool, input_get_touch_supported, ()) {
     return input::touch_supported();
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_touchSupported()", bool, input_get_touch_supported_direct, ()) {
+    return input::touch_supported();
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_multiTouchEnabled()", bool, input_get_multi_touch_enabled, ()) {
+    return input::multi_touch_enabled();
+}
+
+RADICAL_ICALL("UnityEngine.Input::set_multiTouchEnabled(System.Boolean)", void, input_set_multi_touch_enabled,
+              (bool value)) {
+    input::set_multi_touch_enabled(value);
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_simulateMouseWithTouches()", bool, input_get_simulate_mouse_with_touches, ()) {
+    return input::simulate_mouse_with_touches();
+}
+
+RADICAL_ICALL("UnityEngine.Input::set_simulateMouseWithTouches(System.Boolean)", void,
+              input_set_simulate_mouse_with_touches, (bool value)) {
+    input::set_simulate_mouse_with_touches(value);
 }
 
 RADICAL_ICALL("UnityEngine.Input::get_touchCount()", int32_t, input_get_touch_count, ()) { return input::touch_count(); }
@@ -348,4 +395,8 @@ RADICAL_ICALL("UnityEngine.Input::GetLastPenContactEvent_Injected(UnityEngine.Pe
 RADICAL_ICALL("UnityEngine.Input::get_compositionString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               input_get_composition_string, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "");
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_compositionString()", Il2CppString*, input_get_composition_string_direct, ()) {
+    return il2cpp::il2cpp_string_new("");
 }

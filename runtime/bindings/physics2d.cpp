@@ -900,6 +900,28 @@ RADICAL_ICALL("UnityEngine.Physics2D::GetRayIntersectionAll_Internal_Injected(Un
     if (o && d) ray_intersection(*o, *d, dist, mask, hits);
     fill_hit_array(ret, hits);
 }
+RADICAL_ICALL("UnityEngine.PhysicsScene2D::GetRayIntersectionArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.RaycastHit2D[])",
+              int32_t, physics_scene2d_ray_intersection_array_direct,
+              (int32_t * s, Vector3* o, Vector3* d, float dist, int32_t mask, Il2CppArray* out)) {
+    ManagedSpanWrapper span =
+        out ? ManagedSpanWrapper{managed::array_data(out), int32_t(il2cpp::il2cpp_array_length(out))}
+            : ManagedSpanWrapper{nullptr, 0};
+    return physics_scene2d_ray_intersection_array(s, o, d, dist, mask, &span);
+}
+RADICAL_ICALL("UnityEngine.Physics2D::GetRayIntersectionAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32)",
+              Il2CppArray*, physics2d_ray_intersection_all_direct,
+              (int32_t * s, Vector3* o, Vector3* d, float dist, int32_t mask)) {
+    (void)s;
+    SmallBuf<Hit, 32> hits;
+    if (o && d) ray_intersection(*o, *d, dist, mask, hits);
+    Il2CppClass* hit_class = managed::find_class("UnityEngine", "RaycastHit2D");
+    if (!hit_class) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(hit_class, hits.size());
+    if (!arr) return nullptr;
+    auto* dst = static_cast<RaycastHit2D*>(managed::array_data(arr));
+    for (size_t i = 0; i < hits.size(); i++) dst[i] = to_managed(hits[i]);
+    return arr;
+}
 
 // Overlaps.
 namespace {
@@ -1122,6 +1144,10 @@ RADICAL_ICALL("UnityEngine.ContactFilter2D::CheckConsistency()", void,
     f->min_normal_angle = std::clamp(f->min_normal_angle, 0.0f, 359.9999f);
     f->max_normal_angle = std::clamp(f->max_normal_angle, 0.0f, 359.9999f);
     if (f->min_depth > f->max_depth) std::swap(f->min_depth, f->max_depth);
+}
+RADICAL_ICALL("UnityEngine.ContactFilter2D::CheckConsistency_Injected(UnityEngine.ContactFilter2D&)", void,
+              contact_filter2d_check_injected, (ContactFilter * f)) {
+    contact_filter2d_check(f);
 }
 RADICAL_ICALL("UnityEngine.ContactFilter2D::IsFilteringNormalAngle_Injected(UnityEngine.ContactFilter2D&,UnityEngine.Vector2&)",
               bool, contact_filter2d_filters_normal, (ContactFilter * f, Vector2* n)) {

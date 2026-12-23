@@ -20,9 +20,26 @@ struct Resolution {
     int32_t width, height;
     RefreshRate refresh;
 };
+struct ResolutionLegacy {
+    int32_t width, height, refresh_rate;
+};
 static_assert(sizeof(Resolution) == 16, "UnityEngine.Resolution");
+static_assert(sizeof(ResolutionLegacy) == 12, "Unity 2020 UnityEngine.Resolution");
 
 Resolution to_unity(const screen::Resolution& r) { return {r.width, r.height, {r.numerator, r.denominator}}; }
+
+ResolutionLegacy to_unity_legacy(const screen::Resolution& r) {
+    const uint32_t hz = r.denominator ? (r.numerator + r.denominator / 2) / r.denominator : r.numerator;
+    return {r.width, r.height, int32_t(hz)};
+}
+
+bool resolution_is_modern(Il2CppClass* k, bool default_modern) {
+    if (!k || !il2cpp::il2cpp_class_value_size) return default_modern;
+    const int32_t sz = il2cpp::il2cpp_class_value_size(k, nullptr);
+    if (sz == int32_t(sizeof(Resolution))) return true;
+    if (sz == int32_t(sizeof(ResolutionLegacy))) return false;
+    return default_modern;
+}
 
 }  // namespace
 
@@ -46,13 +63,28 @@ RADICAL_ICALL("UnityEngine.Screen::set_fullScreenMode(UnityEngine.FullScreenMode
 }
 
 RADICAL_ICALL("UnityEngine.Screen::get_currentResolution_Injected(UnityEngine.Resolution&)", void,
-              screen_get_current_resolution, (Resolution* ret)) {
-    *ret = to_unity(screen::current_resolution());
+              screen_get_current_resolution, (void* ret)) {
+    if (!ret) return;
+    Il2CppClass* k = managed::find_class("UnityEngine", "Resolution");
+    if (resolution_is_modern(k, true)) {
+        const Resolution v = to_unity(screen::current_resolution());
+        std::memcpy(ret, &v, sizeof v);
+    } else {
+        const ResolutionLegacy v = to_unity_legacy(screen::current_resolution());
+        std::memcpy(ret, &v, sizeof v);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Screen::SetResolution_Injected(System.Int32,System.Int32,UnityEngine.FullScreenMode,UnityEngine.RefreshRate&)",
               void, screen_set_resolution, (int32_t width, int32_t height, int32_t mode, const RefreshRate* rate)) {
     screen::set_resolution(width, height, mode, rate ? rate->numerator : 0, rate ? rate->denominator : 1);
+}
+
+RADICAL_ICALL("UnityEngine.Screen::SetResolution(System.Int32,System.Int32,UnityEngine.FullScreenMode,System.Int32)",
+              void, screen_set_resolution_direct,
+              (int32_t width, int32_t height, int32_t mode, int32_t preferred_refresh_rate)) {
+    const uint32_t hz = preferred_refresh_rate > 0 ? uint32_t(preferred_refresh_rate) : 0u;
+    screen::set_resolution(width, height, mode, hz, 1u);
 }
 
 RADICAL_ICALL("UnityEngine.Screen::get_resolutions_Injected(UnityEngine.Bindings.BlittableArrayWrapper&)", void,
@@ -65,6 +97,22 @@ RADICAL_ICALL("UnityEngine.Screen::get_resolutions_Injected(UnityEngine.Bindings
     ret->size = int32_t(modes.size());
     ret->update_flags =
         modes.empty() ? bindings::BlittableUpdateFlags::kDataIsEmpty : bindings::BlittableUpdateFlags::kDataIsNativePointer;
+}
+
+RADICAL_ICALL("UnityEngine.Screen::get_resolutions()", Il2CppArray*, screen_get_resolutions_direct, ()) {
+    Il2CppClass* k = managed::find_class("UnityEngine", "Resolution");
+    if (!k) return nullptr;
+    const auto& src = screen::resolutions();
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(k, src.size());
+    if (!arr || src.empty()) return arr;
+    if (resolution_is_modern(k, false)) {
+        auto* dst = static_cast<Resolution*>(managed::array_data(arr));
+        for (size_t i = 0; i < src.size(); i++) dst[i] = to_unity(src[i]);
+    } else {
+        auto* dst = static_cast<ResolutionLegacy*>(managed::array_data(arr));
+        for (size_t i = 0; i < src.size(); i++) dst[i] = to_unity_legacy(src[i]);
+    }
+    return arr;
 }
 
 // --- Cursor ------------------------------------------------------------------------------
@@ -116,6 +164,13 @@ RADICAL_ICALL("UnityEngineInternal.DisplayInternal::PrimaryDisplayIndex()", int3
 // stereo mode are ignored: the shot is the back buffer's own size.
 RADICAL_ICALL("UnityEngine.ScreenCapture::CaptureScreenshot_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,UnityEngine.ScreenCapture/StereoScreenCaptureMode)",
               void, screen_capture_screenshot, (managed::ManagedSpanWrapper* filename, int32_t /*super_size*/, int32_t /*stereo*/)) {
+    std::string path = managed::to_utf8(filename);
+    if (!path.empty()) render::request_screenshot(path);
+}
+
+RADICAL_ICALL("UnityEngine.ScreenCapture::CaptureScreenshot(System.String,System.Int32,UnityEngine.ScreenCapture/StereoScreenCaptureMode)",
+              void, screen_capture_screenshot_direct,
+              (Il2CppString* filename, int32_t /*super_size*/, int32_t /*stereo*/)) {
     std::string path = managed::to_utf8(filename);
     if (!path.empty()) render::request_screenshot(path);
 }
