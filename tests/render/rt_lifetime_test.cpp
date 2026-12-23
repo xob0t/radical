@@ -329,6 +329,31 @@ int main() {
         gfx::set_reclaim_handler(nullptr);
         expect(reclaimed >= 16384 && !rt2->created() && !fallback_called,
                "temp pool: gfx::reclaim_memory() frees idle temporary RT before fallback handler");
+
+        // Proactive headroom reclaim preserves recently used pooled temporary RTs (< kProactiveTempRtMinIdleFrames)
+        // so active per-frame post-process RTs are not evicted/reallocated every frame, while still reclaiming
+        // genuinely idle temporaries once they age past kProactiveTempRtMinIdleFrames and allowing OOM reclaim
+        // (proactive = false) to evict same-frame idle temporaries immediately.
+        render::RenderTexture* rt3 =
+            render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        expect(rt3 && rt3->create(), "temp pool: active RT created for proactive reclaim check");
+        render::release_temporary(rt3);
+        expect(gfx::reclaim_memory(16384, /*proactive=*/true) == 0 && rt3->created(),
+               "temp pool: proactive reclaim preserves same-frame pooled RT");
+        for (uint64_t f = 0; f < render::kProactiveTempRtMinIdleFrames - 1; ++f) render::render_frame({}, {}, "");
+        expect(gfx::reclaim_memory(16384, /*proactive=*/true) == 0 && rt3->created(),
+               "temp pool: proactive reclaim preserves pooled RT below idle threshold");
+        render::render_frame({}, {}, "");
+        expect(gfx::reclaim_memory(16384, /*proactive=*/true) >= 16384 && !rt3->created(),
+               "temp pool: proactive reclaim evicts pooled RT once idle >= kProactiveTempRtMinIdleFrames");
+
+        // Re-create and immediately test OOM reclaim (proactive = false): must reclaim even on same frame.
+        render::RenderTexture* rt4 =
+            render::get_temporary(64, 64, render::fmt::R8G8B8A8_UNorm, render::fmt::None, 1, 1, 0, 2, 1);
+        expect(rt4 && rt4->create(), "temp pool: RT re-created for OOM reclaim check");
+        render::release_temporary(rt4);
+        expect(gfx::reclaim_memory(16384, /*proactive=*/false) >= 16384 && !rt4->created(),
+               "temp pool: OOM reclaim immediately evicts same-frame idle pooled RT");
         // Depth-only temporaries (no color attachment, e.g. shadow/depth targets) must not be retained
         // past 15 idle frames even when the color pool budget has plenty of headroom.
         render::RenderTexture* depth_only =

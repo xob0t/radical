@@ -614,7 +614,7 @@ void test_proactive_reclaim_vita_geometry_and_headroom() {
         kernel_queries++;
         return kfree();
     };
-    auto reclaim_fn = [&](size_t need) -> size_t {
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
         reclaim_calls++;
         size_t freed = 0;
         for (auto it = live_textures.begin(); it != live_textures.end();) {
@@ -693,7 +693,7 @@ void test_proactive_reclaim_fragmentation_and_retired_fences() {
         // Pass 0 frees ptrs[0] (block 0) and ptrs[8] (block 1): 4 MiB freed, max contiguous 2 MiB.
         // Pass 1 frees ptrs[1] (block 0, adjacent to ptrs[0] -> coalesces to 4 MiB!) and ptrs[9].
         int pass = 0;
-        auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+        auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
             if (pass == 0) {
                 pass++;
                 heap.free(ptrs[0], 2 * kM);
@@ -746,7 +746,7 @@ void test_proactive_reclaim_fragmentation_and_retired_fences() {
         RetiredQueue<std::pair<uint8_t*, size_t>> retired;
         uint64_t gpu_done_scene = 5;
         bool in_flight_retired = false;
-        auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+        auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
             if (in_flight_retired) return 0;
             in_flight_retired = true;
             // Texture still read by in-flight scene 6 (> gpu_done_scene == 5).
@@ -806,7 +806,7 @@ void test_proactive_reclaim_no_thrash_cooldown_and_oom_fallback() {
 
     int reclaim_calls = 0;
     bool oom_can_reclaim = false;
-    auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
         reclaim_calls++;
         if (oom_can_reclaim && !live.empty()) {
             auto [p, s] = live.back();
@@ -893,7 +893,7 @@ void test_proactive_zero_does_not_skip_recoverable_oom() {
     // Simulate a cold texture whose GPU fence is not yet done during proactive reclaim (call #1 returns 0),
     // then finishes by the time grow_and_alloc fails with true OOM (call #2 frees 4 MiB).
     int calls = 0;
-    auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
         calls++;
         if (calls == 1) return 0;  // proactive pass: fence still in flight
         auto [p, s] = live.back();
@@ -945,7 +945,7 @@ void test_shared_alloc_stops_evicting_when_headroom_restored() {
     HeadroomReclaimState st;
 
     int reclaim_calls = 0;
-    auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
         reclaim_calls++;
         if (ded_reclaimable.empty()) return 0;
         auto [p, s] = ded_reclaimable.back();
@@ -991,7 +991,7 @@ void test_fragmented_max_attempts_sets_cooldown() {
     const int victims[10] = {0, 2, 8, 10, 16, 18, 24, 26, 4, 12};
     int next_victim = 0;
     int reclaim_calls = 0;
-    auto reclaim_fn = [&](size_t need) -> size_t {
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
         reclaim_calls++;
         size_t freed = 0;
         while (next_victim < 10 && freed < need) {
@@ -1062,7 +1062,7 @@ void test_proactive_reclaim_dedicated_alloc() {
         // Frame 1: blocks were never observed idle yet -> preserved (stamps idle timer), dedicated fits in 20 MiB.
         uint8_t* ded0 = alloc_with_reclaim(
             heap, 10 * kM, 256, got, true, 1, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
-            [&](size_t) {
+            [&](size_t, bool) {
                 reclaim_calls++;
                 return size_t(0);
             },
@@ -1077,7 +1077,7 @@ void test_proactive_reclaim_dedicated_alloc() {
         // releases ONLY 1 x 16 MiB idle shared block -> 36 MiB free -> 0 texture evictions!
         uint8_t* ded = alloc_with_reclaim(
             heap, 10 * kM, 256, got, true, 181, cfg, st, [&] { return be.max_bytes - be.live_bytes; },
-            [&](size_t) {
+            [&](size_t, bool) {
                 reclaim_calls++;
                 return size_t(0);
             },
@@ -1113,7 +1113,7 @@ void test_proactive_reclaim_dedicated_alloc() {
         cfg.max_attempts = 4;
         HeadroomReclaimState st;
 
-        auto reclaim_fn = [&](size_t need) -> size_t {
+        auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
             size_t freed = 0;
             while (!b1.empty() && freed < need) {
                 heap.free(b1.back(), 4 * kM);
@@ -1124,8 +1124,9 @@ void test_proactive_reclaim_dedicated_alloc() {
         };
 
         size_t got = 0;
+        // Frame 200 (>= 180 frames after frame-0 prewarm in b1): proactive reclaim empties b1 and trims it.
         uint8_t* ded = alloc_with_reclaim(
-            heap, 10 * kM, 256, got, true, 5, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+            heap, 10 * kM, 256, got, true, 200, cfg, st, [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
         expect(ded != nullptr && got == 10 * kM && st.proactive_satisfied == 1,
                "dedicated alloc reclaims and releases emptied shared block to preserve headroom");
         expect(b1.empty() && (be.max_bytes - be.live_bytes) == 22 * kM,
@@ -1173,7 +1174,7 @@ void test_mixed_per_frame_rt_and_dedicated_no_thrash() {
     // expires) evicts slots[4], verifying trim_newly_emptied_shared never releases recently active block 4!
     const int unrelated[2] = {2, 4};
     int next_unrelated = 0;
-    auto reclaim_fn = [&](size_t /*need*/) -> size_t {
+    auto reclaim_fn = [&](size_t /*need*/, bool /*proactive*/) -> size_t {
         if (next_unrelated < 2) {
             const int idx = unrelated[next_unrelated++];
             heap.free(slots[idx], 2 * kM);
@@ -1215,6 +1216,110 @@ void test_mixed_per_frame_rt_and_dedicated_no_thrash() {
            "mixed per-frame RT + dedicated test frees cleanly");
 }
 
+void test_pooled_rt_and_dedicated_no_thrash_across_capacities() {
+    constexpr size_t kM = 1024u * 1024u;
+    constexpr size_t kBlock = 16 * kM;
+    constexpr size_t kGranule = 256 * 1024;
+    const size_t capacities_mib[4] = {90, 96, 100, 103};
+
+    // Test both layers across 90, 96, 100, and 103 MiB capacities over 300 frames:
+    //   mode 0 (Layer 1): pooled-RT reclaim honors `proactive` (preserves pooled RTs idle < 60 frames).
+    //   mode 1 (Layer 2): adversarial reclaim handler IGNORES `proactive` and ALWAYS evicts the pooled
+    //                     4 MiB RT every time proactive reclaim runs; GxmHeap's `last_alloc_stamp` age
+    //                     guard in `trim_newly_emptied_shared()` must STILL prevent shared block thrashing!
+    for (int mode = 0; mode < 2; ++mode) {
+        for (size_t cap_mib : capacities_mib) {
+            FakeBackend be;
+            be.max_bytes = cap_mib * kM;
+            GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+            std::vector<uint8_t*> slots;
+            for (int i = 0; i < 32; ++i) {
+                size_t g = 0;
+                slots.push_back(heap.alloc(2 * kM, 64, g));
+            }
+            for (int i = 0; i < 32; i += 8) {
+                heap.free(slots[i], 2 * kM);
+                slots[i] = nullptr;
+            }
+            expect(heap.stats().blocks == 4 && be.live_bytes == 64 * kM,
+                   "pooled RT thrash setup cap=" + std::to_string(cap_mib) + " mode=" + std::to_string(mode));
+
+            HeadroomReclaimConfig cfg;
+            cfg.target_kernel_free = 16 * kM;
+            cfg.min_reclaim_bytes = 4 * kM;
+            cfg.max_attempts = 4;
+            cfg.empty_cooldown_frames = 60;
+            cfg.empty_shared_idle_frames = 180;
+            HeadroomReclaimState st;
+
+            uint8_t* pooled_rt = nullptr;
+            size_t pooled_rt_size = 0;
+            uint64_t pooled_rt_last_used = 0;
+            int pooled_rt_evictions = 0;
+            uint64_t cur_frame = 0;
+
+            auto reclaim_fn = [&](size_t /*need*/, bool proactive) -> size_t {
+                if (!pooled_rt) return 0;
+                if (mode == 0 && proactive && cur_frame >= pooled_rt_last_used &&
+                    (cur_frame - pooled_rt_last_used) < 60) {
+                    return 0;
+                }
+                const size_t sz = pooled_rt_size;
+                heap.free(pooled_rt, sz);
+                pooled_rt = nullptr;
+                pooled_rt_size = 0;
+                pooled_rt_evictions++;
+                return sz;
+            };
+
+            const int shared_allocs_before = be.shared_alloc_calls;
+            const int shared_frees_before = be.shared_free_calls;
+            for (uint64_t frame = 1; frame <= 300; ++frame) {
+                cur_frame = frame;
+                if (!pooled_rt) {
+                    pooled_rt = alloc_with_reclaim(
+                        heap, 4 * kM, 64, pooled_rt_size, true, frame, cfg, st,
+                        [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+                    expect(pooled_rt != nullptr && pooled_rt_size == 4 * kM,
+                           "pooled 4 MiB RT alloc cap=" + std::to_string(cap_mib));
+                }
+                // Release RT back to temporary pool (stays allocated, marked used on this frame).
+                pooled_rt_last_used = frame;
+
+                // Per-frame 8 MiB dedicated allocation (breaches 16 MiB headroom at 90/96/100/103 MiB!).
+                size_t ded_got = 0;
+                uint8_t* ded = alloc_with_reclaim(
+                    heap, 8 * kM, 256, ded_got, true, frame, cfg, st,
+                    [&] { return be.max_bytes - be.live_bytes; }, reclaim_fn, [] {});
+                expect(ded != nullptr && ded_got == 8 * kM,
+                       "per-frame 8 MiB dedicated alloc cap=" + std::to_string(cap_mib));
+                heap.free(ded, ded_got);
+
+                const size_t kfree = be.max_bytes - be.live_bytes;
+                if (kfree < cfg.target_kernel_free) {
+                    expect(heap.trim_empty_shared(cfg.target_kernel_free - kfree, frame, cfg.empty_shared_idle_frames,
+                                                  false) == 0,
+                           "end-of-frame trim keeps active 5th shared block cap=" + std::to_string(cap_mib));
+                }
+            }
+            expect(be.shared_alloc_calls == shared_allocs_before + 1 && be.shared_free_calls == shared_frees_before,
+                   "pooled 4 MiB RT + 8 MiB dedicated zero shared thrash over 300 frames cap=" +
+                       std::to_string(cap_mib) + " mode=" + std::to_string(mode));
+            if (mode == 0) {
+                expect(pooled_rt_evictions == 0,
+                       "Layer 1 preserves active per-frame pooled RT with 0 evictions cap=" + std::to_string(cap_mib));
+            }
+
+            if (pooled_rt) heap.free(pooled_rt, pooled_rt_size);
+            for (uint8_t* q : slots)
+                if (q) heap.free(q, 2 * kM);
+            expect(heap.release_empty_shared() == 80 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+                   "pooled RT thrash test frees cleanly cap=" + std::to_string(cap_mib));
+        }
+    }
+}
+
 void test_dedicated_alloc_sizes_reclaim_to_deficit_not_size() {
     constexpr size_t kM = 1024u * 1024u;
     constexpr size_t kBlock = 16 * kM;
@@ -1248,7 +1353,7 @@ void test_dedicated_alloc_sizes_reclaim_to_deficit_not_size() {
 
     int reclaim_calls = 0;
     size_t last_req = 0;
-    auto reclaim_fn = [&](size_t need) -> size_t {
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
         reclaim_calls++;
         last_req = need;
         size_t freed = 0;
@@ -1300,7 +1405,7 @@ void test_proactive_reclaim_allow_flag_and_limit() {
     HeadroomReclaimState st;
     int reclaim_calls = 0;
     size_t last_req = 0;
-    auto reclaim_fn = [&](size_t need) -> size_t {
+    auto reclaim_fn = [&](size_t need, bool /*proactive*/) -> size_t {
         reclaim_calls++;
         last_req = need;
         if (!filler.empty()) {
@@ -1482,6 +1587,7 @@ int main() {
     test_fragmented_max_attempts_sets_cooldown();
     test_proactive_reclaim_dedicated_alloc();
     test_mixed_per_frame_rt_and_dedicated_no_thrash();
+    test_pooled_rt_and_dedicated_no_thrash_across_capacities();
     test_dedicated_alloc_sizes_reclaim_to_deficit_not_size();
     test_proactive_reclaim_allow_flag_and_limit();
     test_trim_empty_shared_recovery_and_anti_thrash();

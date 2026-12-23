@@ -234,6 +234,9 @@ public:
         return freed;
     }
 
+    // Tracks the current render frame so shared-block allocations record their last-use age.
+    void set_frame(uint64_t frame) { current_frame_ = frame; }
+
     // Releases empty shared blocks back to the backend to recover up to `target_release_bytes` of
     // kernel memory without thrashing active blocks:
     // - Skips unused `upload_reserve` blocks unless `include_upload_reserve` is true.
@@ -247,6 +250,7 @@ public:
     // Returns total bytes released back to the backend.
     size_t trim_empty_shared(size_t target_release_bytes, uint64_t current_frame, uint64_t idle_frames,
                              bool include_upload_reserve = false) {
+        current_frame_ = current_frame;
         if (target_release_bytes == 0) return 0;
         const uint64_t stamp = current_frame + 1;
         for (Block* b : blocks_) {
@@ -280,14 +284,22 @@ public:
     // Releases shared blocks that hold no live allocations AND have not already been observed
     // empty by trim_empty_shared() (i.e. blocks emptied by a reclaim pass in progress), preferring
     // stepped-down blocks (< block_size_) first, up to `target_release_bytes`. Never releases
-    // unused `upload_reserve` blocks or recently-freed blocks already stamped for idle hysteresis.
-    size_t trim_newly_emptied_shared(size_t target_release_bytes) {
+    // unused `upload_reserve` blocks, recently-freed blocks already stamped for idle hysteresis,
+    // or blocks allocated into within `min_alloc_age_frames` frames (protects active per-frame
+    // pooled RT blocks even if a reclaim handler evicts a recently allocated resource from them).
+    size_t trim_newly_emptied_shared(size_t target_release_bytes, uint64_t current_frame,
+                                     uint64_t min_alloc_age_frames) {
+        current_frame_ = current_frame;
         if (target_release_bytes == 0) return 0;
+        const uint64_t stamp = current_frame + 1;
         size_t released = 0;
         for (int pass = 0; pass < 2 && released < target_release_bytes; ++pass) {
             for (size_t i = blocks_.size(); i-- > 0 && released < target_release_bytes;) {
                 const Block* b = blocks_[i];
                 if (!is_empty_shared(*b) || b->upload_reserve || b->empty_since_stamp != 0) continue;
+                if (min_alloc_age_frames > 0 && b->last_alloc_stamp != 0 &&
+                    (stamp < b->last_alloc_stamp || (stamp - b->last_alloc_stamp) < min_alloc_age_frames))
+                    continue;
                 const bool is_stepped = b->size < block_size_;
                 if ((pass == 0) != is_stepped) continue;
                 const size_t sz = b->size;
@@ -391,6 +403,7 @@ private:
         bool own = false;               // one allocation's own block
         bool upload_reserve = false;    // ordinary allocations may take it, optional renames may not
         uint64_t empty_since_stamp = 0; // frame+1 when first observed empty by trim_empty_shared (0 = not empty)
+        uint64_t last_alloc_stamp = 0;  // frame+1 of most recent suballocation in this shared block
     };
 
     static bool is_empty_shared(const Block& b) {
@@ -408,6 +421,7 @@ private:
             if (pad + size < len) b.free.emplace(start + size, len - pad - size);
             b.upload_reserve = false;
             b.empty_since_stamp = 0;
+            b.last_alloc_stamp = current_frame_ + 1;
             return b.base + start;
         }
         return nullptr;
@@ -476,6 +490,7 @@ private:
     std::vector<Block*> blocks_;
     HeapStats stats_;
     size_t limit_ = 0;
+    uint64_t current_frame_ = 0;
 };
 
 // Returns true when growing the heap by `grow_bytes` would leave kernel free memory strictly
@@ -545,6 +560,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                             uint64_t current_frame, const HeadroomReclaimConfig& cfg, HeadroomReclaimState& state,
                             QueryKernelFree&& query_kernel_free, ReclaimFn&& reclaim_fn,
                             CollectRetiredFn&& collect_retired) {
+    heap.set_frame(current_frame);
     if (uint8_t* p = heap.try_alloc_existing(size, align, got)) return p;
 
     const bool own = heap.needs_own_block(size);
@@ -577,7 +593,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                         const size_t need =
                             own ? headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free) : shared_need;
                         const size_t request_bytes = std::max(need, cfg.min_reclaim_bytes);
-                        const size_t reclaimed = reclaim_fn(request_bytes);
+                        const size_t reclaimed = reclaim_fn(request_bytes, /*proactive=*/true);
                         if (reclaimed == 0) break;
                         state.proactive_bytes_reclaimed += reclaimed;
                         collect_retired();
@@ -597,7 +613,8 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
                             const size_t cur_deficit =
                                 headroom_deficit(grow_bytes, kernel_free, cfg.target_kernel_free);
                             if (cur_deficit > 0 && heap.has_empty_shared()) {
-                                if (heap.trim_newly_emptied_shared(cur_deficit) > 0)
+                                if (heap.trim_newly_emptied_shared(cur_deficit, current_frame,
+                                                                   cfg.empty_shared_idle_frames) > 0)
                                     kernel_free = query_kernel_free();
                             }
                             if (!should_reclaim_before_grow(grow_bytes, kernel_free, cfg.target_kernel_free)) {
@@ -621,7 +638,7 @@ uint8_t* alloc_with_reclaim(GxmHeap& heap, size_t size, size_t align, size_t& go
         if (uint8_t* p = heap.try_alloc_existing(size, align, got)) return p;
         if (uint8_t* p = heap.grow_and_alloc(size, align, got)) return p;
         if (!allow_reclaim) return nullptr;
-        const size_t reclaimed = reclaim_fn(size);
+        const size_t reclaimed = reclaim_fn(size, /*proactive=*/false);
         if (reclaimed == 0) return nullptr;
         state.oom_reclaims++;
         collect_retired();

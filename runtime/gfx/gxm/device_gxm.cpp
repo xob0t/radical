@@ -193,6 +193,7 @@ public:
                              bool include_upload_reserve = false) {
         return heap_.trim_empty_shared(target_release_bytes, current_frame, idle_frames, include_upload_reserve);
     }
+    void set_frame(uint64_t frame) { heap_.set_frame(frame); }
     bool has_empty_shared() const { return heap_.has_empty_shared(); }
     bool needs_own_block(size_t size) const { return heap_.needs_own_block(size); }
     bool can_fit_shared(size_t size, size_t align, bool include_reserve = true) const {
@@ -1968,7 +1969,8 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
         const uint64_t bytes_before = cdram_reclaim_state_.proactive_bytes_reclaimed;
         uint8_t* p = gxm::alloc_with_reclaim(
             heaps_[0]->raw(), size, align, got, allow_reclaim, frame_index_, cdram_reclaim_cfg_, cdram_reclaim_state_,
-            [&] { return query_kernel_cdram_free(); }, [&](size_t bytes) { return reclaim_memory(bytes); },
+            [&] { return query_kernel_cdram_free(); },
+            [&](size_t bytes, bool proactive) { return reclaim_memory(bytes, proactive); },
             [&] { collect_retired(); });
         if (cdram_reclaim_state_.proactive_triggers != triggers_before) {
             static const bool mem_log = [] {
@@ -4838,6 +4840,7 @@ void GxmDevice::present(int vsync) {
     transient_wrap_epoch_++;
     renamed_frame_bytes_ = 0;
     frame_index_++;
+    if (heaps_[0]) heaps_[0]->set_frame(frame_index_);
     collect_retired();
     if (heaps_[0] && cdram_reclaim_cfg_.target_kernel_free > 0 && heaps_[0]->has_empty_shared()) {
         const size_t kfree = query_kernel_cdram_free();
