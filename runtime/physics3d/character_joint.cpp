@@ -192,6 +192,12 @@ bool CharacterJoints::generation_changed() const {
     return joints.generation() != class_generation(ClassID::CharacterJoint);
 }
 
+bool CharacterJoints::has_unlinked() const {
+    return any_unlinked_ ||
+           active_class_gen_ != class_generation(ClassID::CharacterJoint) ||
+           active_epoch_ != joint_activity_epoch();
+}
+
 const std::vector<CharacterJoint*>& CharacterJoints::active_joints() {
     const uint64_t cgen = class_generation(ClassID::CharacterJoint);
     const uint64_t aep = joint_activity_epoch();
@@ -202,11 +208,13 @@ const std::vector<CharacterJoint*>& CharacterJoints::active_joints() {
     };
     active_cache_.clear();
     for (auto* j : joints.view([&](auto* a, auto* b) { return order(a) < order(b); })) {
-        if (j && !j->persistent_asset && player::active_in_hierarchy_for_scripts(j->game_object))
+        if (j && !j->persistent_asset && j->game_object && j->game_object->active_in_hierarchy() &&
+            !j->game_object->persistent_asset)
             active_cache_.push_back(j);
     }
     active_class_gen_ = cgen;
     active_epoch_ = aep;
+    any_unlinked_ = true;
     return active_cache_;
 }
 
@@ -216,10 +224,16 @@ void CharacterJoints::sync_one(CharacterJoint* j, Scene& scene, const Rigidbodie
         !player::active_in_hierarchy_for_scripts(j->game_object)) return;
     auto* t = j->game_object->transform();
     auto* rb = attached_rigidbody(t);
-    if (!rb || rb->game_object != j->game_object) return;
+    if (!rb || rb->game_object != j->game_object) {
+        any_unlinked_ = true;
+        return;
+    }
     auto* other = j->connected_body();
     const BodyId owner = bodies.id(rb), connected = bodies.id(other);
-    if (!owner || (!connected && !j->world_connection) || owner == connected) return;
+    if (!owner || (!connected && !j->world_connection) || owner == connected) {
+        any_unlinked_ = true;
+        return;
+    }
 
     auto& e = entries_[j->creation];
     if (mark_seen) e.seen = true;
@@ -227,6 +241,8 @@ void CharacterJoints::sync_one(CharacterJoint* j, Scene& scene, const Rigidbodie
     auto* target = other ? other->transform() : nullptr;
     // Only a late or replacement Rigidbody needs a new frame. Actor rebuilds keep it.
     if (j->owner_creation_ != rb->creation) j->capture_frame();
+    jointed_bodies_.insert(rb->creation);
+    if (other) jointed_bodies_.insert(other->creation);
     const uint64_t tv = joint_transform_version(t);
     const uint64_t tgt_v = target ? joint_transform_version(target) : 0;
     if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
@@ -245,12 +261,16 @@ void CharacterJoints::sync_one(CharacterJoint* j, Scene& scene, const Rigidbodie
     e.anchor = c.anchor;
     e.connected_anchor = c.connected_anchor;
     e.revision = j->revision;
+    if (e.id == no_joint) any_unlinked_ = true;
 }
 
 void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals) {
     // D6 insertion order affects the iterative solve. Restore each group's order
     // without changing component creation or script scheduling.
-    for (auto* j : active_joints()) {
+    const auto& list = active_joints();
+    any_unlinked_ = false;
+    jointed_bodies_.clear();
+    for (auto* j : list) {
         sync_one(j, scene, bodies, removals, true);
     }
     removals.collect(entries_);
@@ -259,16 +279,29 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch
 void CharacterJoints::sync_for_bodies(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals,
                                       const uint32_t* changed_creations, size_t changed_count) {
     if (!changed_creations || changed_count == 0) return;
+    const auto& list = active_joints();
+    if (!any_unlinked_) {
+        bool any_hit = false;
+        for (size_t i = 0; i < changed_count; ++i) {
+            if (changed_creations[i] && jointed_bodies_.find(changed_creations[i]) != jointed_bodies_.end()) {
+                any_hit = true;
+                break;
+            }
+        }
+        if (!any_hit) return;
+    }
     auto is_changed = [&](uint32_t c) -> bool {
         if (!c) return false;
         for (size_t i = 0; i < changed_count; ++i)
             if (changed_creations[i] == c) return true;
         return false;
     };
-    for (auto* j : active_joints()) {
-        if (j->owner_creation_ != 0 && !is_changed(j->owner_creation_) && !is_changed(j->connected_creation_)) {
-            auto it = entries_.find(j->creation);
-            if (it != entries_.end() && it->second.id != no_joint) continue;
+    const bool had_unlinked = any_unlinked_;
+    if (had_unlinked) any_unlinked_ = false;
+    for (auto* j : list) {
+        if (!had_unlinked && j->owner_creation_ != 0 &&
+            !is_changed(j->owner_creation_) && !is_changed(j->connected_creation_)) {
+            continue;
         }
         sync_one(j, scene, bodies, removals, false);
     }

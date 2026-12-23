@@ -551,12 +551,130 @@ void exercise_incremental_static_triggers() {
     shutdown();
 }
 
+void exercise_listener_aware_trigger_filtering() {
+    shutdown();
+    settings().auto_sync_transforms = true;
+
+    // 1. Overlapping trigger + dynamic body with no OnTrigger* scripts on either side: 0 callbacks.
+    auto* trig_go = player::create_game_object("SilentTrig");
+    trig_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* trig_col = add<BoxCollider>(trig_go);
+    trig_col->is_trigger = true;
+
+    auto* dyn_go = player::create_game_object("SilentDyn");
+    dyn_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* dyn_rb = add<Rigidbody>(dyn_go);
+    dyn_rb->dynamics.kinematic = true;
+    auto* dyn_col = add<BoxCollider>(dyn_go);
+
+    // Sync before first fixed step, then attach a listener BEFORE the first step:
+    // must still receive OnTriggerEnter on the first step (not misclassified as pre-existing overlap).
+    sync_transforms();
+    auto* pre_script = listen(trig_go);
+    expect(step() == 2 && received(pre_script, "OnTriggerEnter", dyn_col) &&
+               received(pre_script, "OnTriggerStay", dyn_col),
+           "listener attached after sync_transforms but before first step still gets OnTriggerEnter");
+    retire_object(pre_script);
+
+    // 2. Post-step AddComponent mid-overlap: actor already existed in an earlier step while overlapping
+    //    with no listener, then a listener is attached mid-overlap -> Stay (no spurious Enter), then Exit on separation.
+    auto* late_trig_go = player::create_game_object("LateTrig");
+    late_trig_go->transform()->set_position({10.f, 0.f, 0.f});
+    auto* late_trig_col = add<BoxCollider>(late_trig_go);
+    late_trig_col->is_trigger = true;
+
+    auto* late_dyn_go = player::create_game_object("LateDyn");
+    late_dyn_go->transform()->set_position({10.f, 0.f, 0.f});
+    auto* late_dyn_rb = add<Rigidbody>(late_dyn_go);
+    late_dyn_rb->dynamics.kinematic = true;
+    auto* late_dyn_col = add<BoxCollider>(late_dyn_go);
+
+    expect(step() == 0, "no listeners on late pair produces zero callbacks");
+    // Exercise pure MonoBehaviour removal path (next_object_creation unchanged) before attaching new listener.
+    auto* decoy_go = player::create_game_object("Decoy");
+    auto* decoy_mb = listen(decoy_go);
+    expect(step() == 0, "decoy listener step");
+    retire_object(decoy_mb);
+    expect(step() == 0, "pure MonoBehaviour removal keeps listener delta tracking in sync");
+
+    auto* late_script = listen(late_trig_go);
+    expect(step() == 1 && !received(late_script, "OnTriggerEnter", late_dyn_col) &&
+               received(late_script, "OnTriggerStay", late_dyn_col),
+           "listener attached mid-overlap after prior step seeds Stay without spurious Enter");
+    late_dyn_go->transform()->set_position({25.f, 0.f, 0.f});
+    expect(step() == 1 && received(late_script, "OnTriggerExit", late_dyn_col),
+           "late listener receives OnTriggerExit upon separation");
+    late_dyn_go->transform()->set_position({10.f, 0.f, 0.f});
+    expect(step() == 2 && received(late_script, "OnTriggerEnter", late_dyn_col) &&
+               received(late_script, "OnTriggerStay", late_dyn_col),
+           "re-entering after separation fires OnTriggerEnter and OnTriggerStay");
+    retire_object(late_dyn_go);
+    retire_object(late_trig_go);
+
+    // 3. CharacterController direct cached trigger overlap: rotated box, capsule, sphere, dynamic trigger,
+    //    one-sided listening (only trigger listens vs only controller listens), and layer mismatch.
+    auto* cap_trig_go = player::create_game_object("CapTrig");
+    cap_trig_go->transform()->set_position({40.f, 0.f, 0.f});
+    auto* cap_trig = add<CapsuleCollider>(cap_trig_go);
+    cap_trig->is_trigger = true;
+    auto* cap_script = listen(cap_trig_go);
+
+    auto* rot_trig_go = player::create_game_object("RotBoxTrig");
+    rot_trig_go->transform()->set_position({43.f, 0.f, 0.f});
+    rot_trig_go->transform()->set_rotation({0.f, 0.3826834f, 0.f, 0.9238795f});
+    auto* rot_trig = add<BoxCollider>(rot_trig_go);
+    rot_trig->is_trigger = true;
+    // Deliberately NO listener on rot_trig_go!
+
+    auto* dt_go = player::create_game_object("DynTrigCtrl");
+    dt_go->transform()->set_position({46.f, 0.f, 0.f});
+    auto* dt_rb = add<Rigidbody>(dt_go);
+    dt_rb->dynamics.kinematic = true;
+    auto* dt_col = add<SphereCollider>(dt_go);
+    dt_col->is_trigger = true;
+    dt_col->shape.radius = 1.f;
+    auto* dt_script = listen(dt_go);
+
+    auto* ctrl_go = player::create_game_object("SilentCtrl");
+    ctrl_go->transform()->set_position({40.f, 0.f, 0.f});
+    auto* ctrl = add<CharacterController>(ctrl_go);
+
+    // Controller has NO listener yet; overlaps listening capsule trigger -> cap_script gets Enter.
+    expect(step() >= 2 && received(cap_script, "OnTriggerEnter", ctrl),
+           "non-listening CharacterController triggers listening static CapsuleCollider");
+    // Move to non-listening rotated box trigger -> 0 callbacks.
+    expect(move(ctrl, {3.f, 0.f, 0.f}) == 0 && step() >= 1 && received(cap_script, "OnTriggerExit", ctrl),
+           "CharacterController exits capsule trigger into silent rotated box");
+    expect(step() == 0, "non-listening controller in non-listening rotated box produces zero callbacks");
+
+    // Attach listener to CharacterController dynamically mid-overlap -> Stay on rotated box, then Enter on dynamic sphere.
+    auto* ctrl_script = listen(ctrl_go);
+    expect(step() == 1 && !received(ctrl_script, "OnTriggerEnter", rot_trig) &&
+               received(ctrl_script, "OnTriggerStay", rot_trig),
+           "dynamically attached controller listener seeds Stay in non-listening rotated box trigger");
+    expect(move(ctrl, {3.f, 0.f, 0.f}) == 0 && step() >= 3 &&
+               received(ctrl_script, "OnTriggerExit", rot_trig) &&
+               received(ctrl_script, "OnTriggerEnter", dt_col) &&
+               received(dt_script, "OnTriggerEnter", ctrl),
+           "CharacterController exits rotated box and enters dynamic sphere trigger");
+
+    retire_object(ctrl_go);
+    retire_object(dt_go);
+    retire_object(rot_trig_go);
+    retire_object(cap_trig_go);
+    retire_object(decoy_go);
+    retire_object(dyn_go);
+    retire_object(trig_go);
+    shutdown();
+}
+
 }  // namespace
 
 int main() {
     install_methods();
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
+    exercise_listener_aware_trigger_filtering();
     exercise();
     shutdown();
     return summary("physics3d_triggers");

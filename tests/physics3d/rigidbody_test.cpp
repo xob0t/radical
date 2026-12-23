@@ -1709,6 +1709,93 @@ void nonuniform_affine_sync_and_kinematic_interp() {
     physics3d::shutdown();
 }
 
+// Ragdoll-like nested kinematic Rigidbody hierarchy: intermediate bones under a Rigidbody with
+// no child colliders stay covered by dirty ancestors without redundant re-walks, while attaching
+// a child collider flips has_child_colliders so moving the intermediate bone updates the parent actor.
+// Also exercises CharacterJoints::sync_for_bodies() + has_unlinked() when unrelated bodies change.
+void has_child_colliders_and_incremental_joints() {
+    physics3d::shutdown();
+    settings().auto_sync_transforms = true;
+
+    auto* root_go = player::create_game_object("Pelvis");
+    root_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* root_rb = component<Rigidbody>(root_go);
+    root_rb->dynamics.kinematic = true;
+    component<BoxCollider>(root_go);
+
+    auto* mid_go = player::create_game_object("Spine");
+    player::set_parent(mid_go->transform(), root_go->transform(), false);
+    mid_go->transform()->set_local_position({0.f, 2.f, 0.f});
+
+    auto* head_go = player::create_game_object("Head");
+    player::set_parent(head_go->transform(), mid_go->transform(), false);
+    head_go->transform()->set_local_position({0.f, 3.f, 0.f});
+    auto* head_rb = component<Rigidbody>(head_go);
+    head_rb->dynamics.kinematic = true;
+    component<BoxCollider>(head_go);
+
+    // Jointed chain alongside the ragdoll to verify unrelated body changes skip joint rebuilds cleanly.
+    auto* j_anchor = player::create_game_object("JAnchor");
+    j_anchor->transform()->set_position({20.f, 5.f, 0.f});
+    auto* j_anchor_rb = component<Rigidbody>(j_anchor);
+    j_anchor_rb->dynamics.kinematic = true;
+    component<SphereCollider>(j_anchor);
+
+    auto* j_hang = player::create_game_object("JHang");
+    j_hang->transform()->set_position({20.f, 4.f, 0.f});
+    auto* j_hang_rb = component<Rigidbody>(j_hang);
+    j_hang_rb->dynamics.use_gravity = true;
+    component<SphereCollider>(j_hang);
+    auto* cj = component<CharacterJoint>(j_hang);
+    cj->settings.low.limit = cj->settings.high.limit = 0;
+    cj->settings.swing1.limit = cj->settings.swing2.limit = 0;
+    cj->connect(j_anchor_rb);
+
+    fixed_update(dt);
+    expect(query_scene()->raycast({0.f, 5.f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value(),
+           "initial head bone hit at y=5");
+
+    // Move pelvis and intermediate spine together in the same step (pelvis has no child colliders).
+    root_go->transform()->set_position({5.f, 0.f, 0.f});
+    mid_go->transform()->set_local_position({0.f, 3.f, 0.f});
+    fixed_update(dt);
+    expect(query_scene()->raycast({5.f, 0.f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value() &&
+               query_scene()->raycast({5.f, 6.f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value() &&
+               !query_scene()->raycast({0.f, 5.f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value(),
+           "moving pelvis + intermediate bone updates both pelvis and head bones");
+
+    // Now attach a child BoxCollider to the intermediate Spine bone -> Pelvis now has_child_colliders == true.
+    component<BoxCollider>(mid_go);
+    fixed_update(dt);
+    expect(query_scene()->raycast({5.f, 3.f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value(),
+           "child collider attached to intermediate bone is raycastable on Pelvis actor");
+
+    // Move ONLY the intermediate Spine bone while Pelvis is also dirty -> Pelvis compound shape must move to y=1.5!
+    root_go->transform()->set_position({6.f, 0.f, 0.f});
+    mid_go->transform()->set_local_position({0.f, 1.5f, 0.f});
+    fixed_update(dt);
+    expect(query_scene()->raycast({6.f, 1.5f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value() &&
+               !query_scene()->raycast({6.f, 3.f, -3.f}, {0.f, 0.f, 1.f}, 6.f).has_value(),
+           "moving intermediate bone with child collider rebuilds parent Rigidbody compound pose");
+
+    // Spawn, rebuild, and destroy unrelated non-jointed Rigidbodies while the joint holds j_hang up.
+    auto* extra = player::create_game_object("ExtraRB");
+    extra->transform()->set_position({-10.f, 0.f, 0.f});
+    auto* extra_rb = component<Rigidbody>(extra);
+    extra_rb->dynamics.kinematic = true;
+    component<BoxCollider>(extra);
+    for (int i = 0; i < 10; ++i) fixed_update(dt);
+    player::destroy_immediate(extra);
+    for (int i = 0; i < 10; ++i) fixed_update(dt);
+    expect(j_hang->transform()->position().y > 3.5f,
+           "CharacterJoint stays linked across unrelated Rigidbody additions and removals");
+
+    player::destroy_immediate(j_hang);
+    player::destroy_immediate(j_anchor);
+    player::destroy_immediate(root_go);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1757,6 +1844,7 @@ int main() {
     targeted_body_dirty_and_query_pose();
     explosion_force_and_materials();
     nonuniform_affine_sync_and_kinematic_interp();
+    has_child_colliders_and_incremental_joints();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

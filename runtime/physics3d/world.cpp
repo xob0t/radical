@@ -85,6 +85,7 @@ struct StaticCollider {
     unsigned layer = 0;
     uint32_t mask = 0;
     bool trigger = false;
+    bool trigger_listen = true;
     bool seen = false;
     Surface surface{};
     uint8_t contact_listen = kContactListenAll;
@@ -95,6 +96,7 @@ struct StaticCollider {
     int32_t mesh_id = 0;
     render::Mesh* mesh_ptr = nullptr;
     uint64_t mesh_flush_epoch = 0;
+    uint64_t created_step = 0;
 };
 
 struct ControllerEntry {
@@ -102,6 +104,7 @@ struct ControllerEntry {
     BodyId query_body = no_body;
     CapsuleController capsule;
     bool seen = false;
+    uint64_t created_step = 0;
 };
 
 using ColliderPair = std::pair<uint32_t, uint32_t>;
@@ -226,6 +229,8 @@ struct ColliderRef {
     bool is_trigger = false;
     bool valid = false;
     uint8_t trig_stay_mask = 0;  // 1 if collider go or body go has OnTriggerStay
+    uint64_t forget_pass_epoch = 0;
+    bool forget_valid = false;
 };
 
 // Full scene synchronization publishes the entire reverse index at once.
@@ -560,6 +565,13 @@ struct World {
     uint64_t trig_meta_struct = 0;
     uint64_t trig_meta_reparent = 0;
     uint64_t trig_meta_mb_gen = 0;
+    uint64_t forget_pass_epoch = 0;
+    uint64_t fixed_step_count = 0;
+    uint64_t mb_listen_gen = 0;
+    size_t mb_listen_count = 0;
+    bool mb_listen_inited = false;
+    uint32_t last_mb_creation = 0;
+    uint32_t last_mb_next_creation = 0;
     std::array<uint32_t, 32> synced_layers{};
 };
 World world;
@@ -746,6 +758,155 @@ uint8_t contact_listen_for(const GameObject* go) {
     return bits;
 }
 
+bool trigger_listen_for(const GameObject* go) {
+    constexpr uint8_t kAnyTrig = player::kPhysicsTriggerEnter3D | player::kPhysicsTriggerStay3D |
+                                 player::kPhysicsTriggerExit3D;
+    return (player::physics3d_message_mask(go) & kAnyTrig) != 0;
+}
+
+void merge_overlaps(const std::vector<TriggerPair>& added) {
+    if (added.empty()) return;
+    world.overlaps.insert(world.overlaps.end(), added.begin(), added.end());
+    std::sort(world.overlaps.begin(), world.overlaps.end());
+    world.overlaps.erase(std::unique(world.overlaps.begin(), world.overlaps.end()), world.overlaps.end());
+}
+
+void refresh_listeners_for_go(GameObject* go) {
+    if (!world.scene || !go || go->destroyed || go->destroying || go->persistent_asset) return;
+    auto update_static = [&](auto& map, uint32_t creation) {
+        auto it = map.find(creation);
+        if (it == map.end() || !it->second.id || it->second.trigger_listen) return;
+        it->second.trigger_listen = true;
+        world.scene->set_trigger_listen(it->second.id, true);
+        if (it->second.created_step < world.fixed_step_count) {
+            merge_overlaps(world.scene->trigger_pairs_for_actor(it->second.id));
+        }
+    };
+    Transform* t = go->transform();
+    Rigidbody* own_rb = nullptr;
+    for (Component* comp : go->components) {
+        if (!comp || comp->destroyed || comp->destroying) continue;
+        switch (comp->class_id) {
+            case ClassID::Rigidbody:
+                own_rb = static_cast<Rigidbody*>(comp);
+                break;
+            case ClassID::BoxCollider:
+                update_static(world.boxes, comp->creation);
+                break;
+            case ClassID::SphereCollider:
+                update_static(world.spheres, comp->creation);
+                break;
+            case ClassID::CapsuleCollider:
+                update_static(world.capsules, comp->creation);
+                break;
+            case ClassID::MeshCollider:
+                update_static(world.meshes, comp->creation);
+                update_static(world.convexes, comp->creation);
+                break;
+            case ClassID::CharacterController: {
+                auto it = world.controllers.find(comp->creation);
+                if (it != world.controllers.end() && it->second.id != no_controller &&
+                    !it->second.capsule.trigger_listen) {
+                    it->second.capsule.trigger_listen = true;
+                    world.scene->set_controller_trigger_listen(it->second.id, true);
+                    if (it->second.created_step < world.fixed_step_count) {
+                        merge_overlaps(world.scene->trigger_pairs_for_controller(it->second.id));
+                    }
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+    if (own_rb) {
+        bool already_stepped = false;
+        if (world.bodies.enable_trigger_listen(*world.scene, *own_rb, 0, &already_stepped) && already_stepped) {
+            if (BodyId bid = world.bodies.id(own_rb))
+                merge_overlaps(world.scene->trigger_pairs_for_actor(bid));
+        }
+    } else if (t) {
+        if (Rigidbody* anc_rb = attached_rigidbody(t)) {
+            bool seeded_rb = false;
+            bool already_stepped = false;
+            for (Component* comp : go->components) {
+                if (!comp || comp->destroyed || comp->destroying) continue;
+                bool* tf = trigger_flag(comp);
+                if (tf && *tf) {
+                    if (world.bodies.enable_trigger_listen(*world.scene, *anc_rb, comp->creation, &already_stepped))
+                        seeded_rb = true;
+                }
+            }
+            if (seeded_rb && already_stepped) {
+                if (BodyId bid = world.bodies.id(anc_rb))
+                    merge_overlaps(world.scene->trigger_pairs_for_actor(bid));
+            }
+        }
+    }
+}
+
+void refresh_new_monobehaviour_listeners() {
+    const uint64_t cur_mb_gen = class_generation(ClassID::MonoBehaviour);
+    if (cur_mb_gen == world.mb_listen_gen) return;
+    const uint32_t cur_next = next_object_creation();
+    if (!world.scene) {
+        world.mb_listen_gen = cur_mb_gen;
+        world.last_mb_creation = cur_next;
+        world.last_mb_next_creation = cur_next;
+        world.mb_listen_inited = false;
+        return;
+    }
+    // If no Object of any kind has been created since our last check, all MonoBehaviour
+    // generation changes were destructions only; skip taking an ObjectSnapshot entirely
+    // and keep mb_listen_count in sync so the next creation still uses the O(adds) tail scan.
+    if (world.mb_listen_inited && cur_next == world.last_mb_next_creation) {
+        const uint64_t dg = cur_mb_gen >= world.mb_listen_gen ? (cur_mb_gen - world.mb_listen_gen) : 0;
+        if (dg <= world.mb_listen_count) world.mb_listen_count -= size_t(dg);
+        else world.mb_listen_inited = false;
+        world.mb_listen_gen = cur_mb_gen;
+        return;
+    }
+    const uint64_t prev_gen = world.mb_listen_gen;
+    const size_t prev_count = world.mb_listen_count;
+    const bool was_inited = world.mb_listen_inited;
+    world.mb_listen_gen = cur_mb_gen;
+    world.last_mb_next_creation = cur_next;
+
+    // Single-copy snapshot (no secondary vector allocation). register_object() appends to the
+    // class vector (+1 gen, +1 size) and begin_destroy() swap-and-pops (+1 gen, -1 size), so
+    // adds = (dg + dn) / 2 and removes = (dg - dn) / 2.
+    ObjectSnapshot snap = objects_of_class_raw(ClassID::MonoBehaviour);
+    const size_t cur_count = snap.size();
+    world.mb_listen_count = cur_count;
+    world.mb_listen_inited = true;
+
+    size_t start_idx = 0;
+    if (was_inited && cur_mb_gen >= prev_gen) {
+        const int64_t dg = int64_t(cur_mb_gen - prev_gen);
+        const int64_t dn = int64_t(cur_count) - int64_t(prev_count);
+        const int64_t adds = (dg + dn) / 2;
+        const int64_t removes = (dg - dn) / 2;
+        if (adds <= 0) return;
+        if (removes == 0 && prev_count + size_t(adds) == cur_count) start_idx = prev_count;
+    }
+
+    const uint32_t cutoff = world.last_mb_creation;
+    uint32_t next_cutoff = cutoff;
+    constexpr uint8_t kAnyTrig = player::kPhysicsTriggerEnter3D | player::kPhysicsTriggerStay3D |
+                                 player::kPhysicsTriggerExit3D;
+    const auto& objs = snap.objects();
+    for (size_t i = start_idx; i < cur_count; ++i) {
+        auto* mb = static_cast<MonoBehaviour*>(objs[i]);
+        if (!mb || mb->destroying || mb->persistent_asset || mb->creation < cutoff) continue;
+        if (mb->creation >= next_cutoff) next_cutoff = mb->creation + 1;
+        GameObject* go = mb->game_object;
+        if (!go || !go->has_activity_observer(GameObject::kObserverPhysics3D)) continue;
+        if (player::physics3d_message_mask(go) & kAnyTrig) {
+            refresh_listeners_for_go(go);
+        }
+    }
+    world.last_mb_creation = next_cutoff;
+}
+
 void on_component_attach(Component* c) {
     if (!c) return;
     if (c->class_id == ClassID::CharacterJoint) {
@@ -774,10 +935,13 @@ void on_component_attach(Component* c) {
     if (c->class_id == ClassID::MonoBehaviour && c->game_object &&
         c->game_object->has_activity_observer(GameObject::kObserverPhysics3D)) {
         Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire);
-        if (!klass || (player::physics3d_message_mask(c->game_object) &
-                       (player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionStay3D |
-                        player::kPhysicsCollisionExit3D))) {
-            // Contact listener bits only affect simulation steps, not scene queries or CharacterController.Move.
+        const uint8_t msg_mask = klass ? player::physics3d_message_mask(c->game_object) : 0x3Fu;
+        constexpr uint8_t kAnyCol = player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionStay3D |
+                                    player::kPhysicsCollisionExit3D;
+        constexpr uint8_t kAnyTrig = player::kPhysicsTriggerEnter3D | player::kPhysicsTriggerStay3D |
+                                     player::kPhysicsTriggerExit3D;
+        if (msg_mask & (kAnyCol | kAnyTrig)) {
+            // Listener bits only affect simulation steps, not scene queries or CharacterController.Move.
             // Bump only the collider classes on this GameObject (and its subtree if it owns a Rigidbody)
             // so untouched static collider classes stay clean during sync_world().
             g_contact_listen_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -785,6 +949,8 @@ void on_component_attach(Component* c) {
                 if (!comp) continue;
                 bump_collider_class_epoch(comp->class_id);
                 enqueue_struct_dirty_one(comp);
+                if (comp->class_id == ClassID::CharacterController)
+                    g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
             }
             if (c->game_object->has_activity_observer(GameObject::kObserverRigidbody)) {
                 bump_subtree_collider_epochs(c->game_object->transform());
@@ -993,6 +1159,10 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
     const bool changed = version != entry.version || entry.shape.revision != mesh.revision();
     const auto surface = surface_of(c->material_id);
     const uint8_t listen = rb ? uint8_t(kContactListenAll) : contact_listen_for(c->game_object);
+    const bool trig_listen = rb
+        ? (c->is_trigger ? (trigger_listen_for(c->game_object) || trigger_listen_for(rb->game_object))
+                         : trigger_listen_for(rb->game_object))
+        : trigger_listen_for(c->game_object);
     world.has_triggers |= c->is_trigger;
     if (trigger_out) *trigger_out |= c->is_trigger;
     if (!rb && entry.id && !changed && layer == entry.layer && mask == entry.mask &&
@@ -1000,6 +1170,10 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
         if (entry.contact_listen != listen) {
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
+        }
+        if (entry.trigger_listen != trig_listen) {
+            world.scene->set_trigger_listen(entry.id, trig_listen);
+            entry.trigger_listen = trig_listen;
         }
         return false;
     }
@@ -1015,16 +1189,22 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
         }
+        if (entry.trigger_listen != trig_listen) {
+            world.scene->set_trigger_listen(entry.id, trig_listen);
+            entry.trigger_listen = trig_listen;
+        }
         world.scene->set_static_pose(entry.id, {t->position(), t->rotation()});
         return false;
     }
     const bool hull_changed = next_geom.hull != entry.shape.geometry.hull;
+    const bool had_id = entry.id != no_body;
     if (entry.id) world.scene->remove(entry.id);
     if (changed) entry.shape = {mesh.revision(), std::move(next_geom)};
     entry.version = version;
     entry.layer = layer;
     entry.mask = mask;
     entry.trigger = c->is_trigger;
+    entry.trigger_listen = trig_listen;
     entry.surface = surface;
     entry.contact_listen = listen;
     entry.id = no_body;
@@ -1032,11 +1212,12 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
     if (!shape.valid()) return hull_changed;
     if (rb) {
         world.colliders.set_owner_rb(c->creation, rb, graveyard_flush_epoch());
-        world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger, surface});
+        world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger, surface, listen, trig_listen});
     } else {
         world.colliders.set_owner_rb(c->creation, nullptr, 0);
         entry.id = world.scene->add({shape, {t->position(), t->rotation()}, Motion::Static,
-                                     1, layer, mask, c->creation, c->is_trigger, surface, listen});
+                                     1, layer, mask, c->creation, c->is_trigger, surface, listen, trig_listen});
+        if (!had_id && entry.id) entry.created_step = world.fixed_step_count;
     }
     return hull_changed;
 }
@@ -1071,11 +1252,16 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     const auto mask = settings().layers[layer];
     const auto surface = surface_of(c->material_id);
     const uint8_t listen = contact_listen_for(c->game_object);
+    const bool trig_listen = trigger_listen_for(c->game_object);
     if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
         entry.surface == surface) {
         if (entry.id && entry.contact_listen != listen) {
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
+        }
+        if (entry.id && entry.trigger_listen != trig_listen) {
+            world.scene->set_trigger_listen(entry.id, trig_listen);
+            entry.trigger_listen = trig_listen;
         }
         return false;
     }
@@ -1098,10 +1284,15 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
         }
+        if (entry.trigger_listen != trig_listen) {
+            world.scene->set_trigger_listen(entry.id, trig_listen);
+            entry.trigger_listen = trig_listen;
+        }
         world.scene->set_static_pose(entry.id, {pos, rot});
         return false;
     }
 
+    const uint64_t prev_created_step = entry.id ? entry.created_step : world.fixed_step_count;
     if (entry.id) world.scene->remove(entry.id);
     const int32_t cached_mesh_id = entry.mesh_id;
     render::Mesh* cached_mesh_ptr = entry.mesh_ptr;
@@ -1114,6 +1305,8 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     entry.seen = mark_seen;
     entry.surface = surface;
     entry.contact_listen = listen;
+    entry.trigger_listen = trig_listen;
+    entry.created_step = prev_created_step;
     entry.basis_a = a;
     entry.basis_b = b;
     entry.basis_c = cv;
@@ -1144,7 +1337,7 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     if (det < 0) {
         for (size_t i = 0; i < data.indices.size(); i += 3) std::swap(data.indices[i + 1], data.indices[i + 2]);
     }
-    entry.id = world.scene->add_static_mesh(data, {pos, rot}, layer, mask, c->creation, surface, listen);
+    entry.id = world.scene->add_static_mesh(data, {pos, rot}, layer, mask, c->creation, surface, listen, trig_listen);
     return false;
 }
 
@@ -1171,6 +1364,9 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
             world.colliders.set_owner_rb(c->creation, rb, graveyard_flush_epoch());
             if (body_attached) body_attached->push_back(c);
             if (!rb->persistent_asset) {
+                part.trigger_listen = part.trigger
+                    ? (trigger_listen_for(c->game_object) || trigger_listen_for(rb->game_object))
+                    : trigger_listen_for(rb->game_object);
                 const bool same_root = (t == rb->transform());
                 const Vector3 ls = same_root ? world.bodies.collider_scale(*rb, version) : t->lossy_scale();
                 if (geometry(shape, ls, part)) world.bodies.attach(rb, t, part, same_root ? &ls : nullptr);
@@ -1183,12 +1379,17 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     auto& entry = statics[c->creation];
     if (mark_seen) entry.seen = true;
     const uint8_t listen = (check_listen || !entry.id) ? contact_listen_for(c->game_object) : entry.contact_listen;
+    const bool trig_listen = (check_listen || !entry.id) ? trigger_listen_for(c->game_object) : entry.trigger_listen;
     // Transform versions use one monotonic counter, including reparenting. Avoid rebuilding unchanged statics.
     if (version == entry.version && same(shape, entry.shape) && part.layer == entry.layer &&
         part.collision_mask == entry.mask && part.trigger == entry.trigger && part.surface == entry.surface) {
         if (entry.id && entry.contact_listen != listen) {
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
+        }
+        if (entry.id && entry.trigger_listen != trig_listen) {
+            world.scene->set_trigger_listen(entry.id, trig_listen);
+            entry.trigger_listen = trig_listen;
         }
         return;
     }
@@ -1216,6 +1417,10 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
         }
+        if (entry.trigger_listen != trig_listen) {
+            world.scene->set_trigger_listen(entry.id, trig_listen);
+            entry.trigger_listen = trig_listen;
+        }
         const Pose next_pose{wcenter, wrot * entry.cached_shape_rot};
         if (!same_pose(next_pose, entry.cached_pose)) {
             entry.cached_pose = next_pose;
@@ -1225,6 +1430,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
         return;
     }
 
+    const uint64_t prev_created_step = entry.id ? entry.created_step : world.fixed_step_count;
     if (entry.id) world.scene->remove(entry.id);
     entry = {};
     entry.version = version;
@@ -1232,10 +1438,12 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     entry.layer = part.layer;
     entry.mask = part.collision_mask;
     entry.trigger = part.trigger;
+    entry.trigger_listen = trig_listen;
     entry.seen = mark_seen;
     entry.surface = part.surface;
     entry.contact_listen = listen;
     entry.cached_scale = ls;
+    entry.created_step = prev_created_step;
     if (!geometry(shape, ls, part)) return;
     entry.cached_shape_rot = part.local.rotation;
     Body body;
@@ -1248,6 +1456,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     body.trigger = part.trigger;
     body.surface = part.surface;
     body.contact_listen = listen;
+    body.trigger_listen = trig_listen;
     entry.id = world.scene->add(body);
     entry.handle = entry.id ? world.scene->static_handle(entry.id) : StaticHandle{};
 }
@@ -1274,15 +1483,22 @@ void sync_controller(CharacterController* c, Transform* t, bool mark_seen = true
     next.slope_limit_degrees = std::clamp(shape.slope_limit, 0.f, 90.f);
     next.layer = c->game_object->layer;
     next.collision_mask = settings().layers[next.layer];
+    next.trigger_listen = trigger_listen_for(c->game_object);
 
     const auto& old = entry.capsule;
     if (entry.id != no_controller && same(old.position, next.position) && old.radius == next.radius &&
         old.height == next.height && old.skin_width == next.skin_width && old.step_offset == next.step_offset &&
         old.slope_limit_degrees == next.slope_limit_degrees && old.layer == next.layer &&
-        old.collision_mask == next.collision_mask)
+        old.collision_mask == next.collision_mask) {
+        if (old.trigger_listen != next.trigger_listen) {
+            world.scene->set_controller_trigger_listen(entry.id, next.trigger_listen);
+            entry.capsule.trigger_listen = next.trigger_listen;
+        }
         return;
+    }
+    const uint64_t prev_created_step = entry.id != no_controller ? entry.created_step : world.fixed_step_count;
     remove_controller(entry);
-    entry = {world.scene->add_controller(next), no_body, next, mark_seen};
+    entry = {world.scene->add_controller(next), no_body, next, mark_seen, prev_created_step};
     if (entry.id == no_controller) return;
 
     // Unity queries see 80% of both dimensions (physics3d-controller probe).
@@ -1385,10 +1601,24 @@ bool solid_pair(const Participant& a, const Participant& b) {
 // Removal does not send Exit. Forget the pair even if the collider is enabled again
 // before the next fixed step, including when game code synchronized inside a callback.
 void forget_inactive_pairs() {
-    auto& pairs = world.overlaps;
-    pairs.erase(std::remove_if(pairs.begin(), pairs.end(), [](TriggerPair pair) {
-        return !participant(pair.first).collider || !participant(pair.second).collider;
-    }), pairs.end());
+    if (world.overlaps.empty() && world.touching.empty()) return;
+    if (!world.overlaps.empty()) {
+        const uint64_t pass = ++world.forget_pass_epoch;
+        auto is_valid = [pass](uint32_t serial) -> bool {
+            if (auto* ref = world.colliders.find(serial)) {
+                if (ref->forget_pass_epoch == pass) return ref->forget_valid;
+                const bool ok = participant(serial).collider != nullptr;
+                ref->forget_pass_epoch = pass;
+                ref->forget_valid = ok;
+                return ok;
+            }
+            return false;
+        };
+        auto& pairs = world.overlaps;
+        pairs.erase(std::remove_if(pairs.begin(), pairs.end(), [&is_valid](TriggerPair pair) {
+            return !is_valid(pair.first) || !is_valid(pair.second);
+        }), pairs.end());
+    }
     for (auto it = world.touching.begin(); it != world.touching.end();) {
         auto a = participant(it->first.first), b = participant(it->first.second);
         if (!solid_pair(a, b) || a.body_id() != it->second.body_a || b.body_id() != it->second.body_b)
@@ -1574,12 +1804,35 @@ void dispatch_triggers(const std::vector<TriggerPair>& current) {
             }
         }
     };
-    for (auto pair : previous)
-        if (!std::binary_search(current.begin(), current.end(), pair))
-            send(pair, player::Physics3DMessage::TriggerExit);
-    for (auto pair : current)
-        if (!std::binary_search(previous.begin(), previous.end(), pair))
-            send(pair, player::Physics3DMessage::TriggerEnter);
+    // Both `previous` and `current` are sorted unique vectors; linear merge finds Exits and Enters
+    // in O(N + M) instead of two O(N log M) binary-search passes while preserving Unity order
+    // (all Exits in previous order, then all Enters in current order, then all Stays in current order).
+    {
+        size_t pi = 0, ci = 0;
+        const size_t pn = previous.size(), cn = current.size();
+        while (pi < pn) {
+            while (ci < cn && current[ci] < previous[pi]) ++ci;
+            if (ci < cn && current[ci] == previous[pi]) {
+                ++pi;
+                ++ci;
+            } else {
+                send(previous[pi++], player::Physics3DMessage::TriggerExit);
+            }
+        }
+    }
+    {
+        size_t pi = 0, ci = 0;
+        const size_t pn = previous.size(), cn = current.size();
+        while (ci < cn) {
+            while (pi < pn && previous[pi] < current[ci]) ++pi;
+            if (pi < pn && previous[pi] == current[ci]) {
+                ++pi;
+                ++ci;
+            } else {
+                send(current[ci++], player::Physics3DMessage::TriggerEnter);
+            }
+        }
+    }
     // Unity also sends Stay on the entering step (physics3d-trigger probe).
     for (auto pair : current) {
         const uint64_t mep = world.trigger_meta_epoch;
@@ -2016,6 +2269,10 @@ static void sync_world(bool simulate, bool force_all = false) {
     world.removals.collect(world.controllers);
     world.removals.flush(*world.scene);
     world.has_pending_dynamic_move = false;
+    world.mb_listen_gen = class_generation(ClassID::MonoBehaviour);
+    world.last_mb_creation = next_object_creation();
+    world.last_mb_next_creation = world.last_mb_creation;
+    world.mb_listen_inited = false;
     forget_inactive_pairs();
 }
 
@@ -2151,7 +2408,7 @@ static void finish_body_structural_sync(bool structural, bool replaced_jointed,
             world.joints.sync(*world.scene, world.bodies, world.removals);
         }
         world.removals.flush(*world.scene);
-    } else if (!world.joints.empty()) {
+    } else if (!world.joints.empty() && world.joints.has_unlinked()) {
         world.dirty_joints = true;
     }
 }
@@ -2444,11 +2701,18 @@ static bool drain_dirty_transforms(bool direct_all = false) {
 
     for (Transform* t : world.dirty_buf) {
         if (!t || t->destroyed || t->destroying || !t->physics3d_watched) continue;
-        const bool t_has_rb = own_rigidbody(t->game_object) != nullptr;
+        GameObject* tgo = t->game_object;
+        if (!tgo || tgo->destroying || tgo->persistent_asset) continue;
         uint8_t anc_info = 0;
         if (!use_memo) {
+            bool seen_rb = false;
             for (Transform* p = t->parent; p; p = p->parent) {
-                if (own_rigidbody(p->game_object)) anc_info |= kAncRb;
+                if (!seen_rb) {
+                    if (Rigidbody* prb = own_rigidbody(p->game_object)) {
+                        seen_rb = true;
+                        if (world.bodies.has_child_colliders(*prb)) anc_info |= kAncRb;
+                    }
+                }
                 const Vector3& s = p->local_scale;
                 if ((s.x != s.y || s.y != s.z) && !is_uniform_scale_vec(s)) anc_info |= kAncNonUniform;
                 if (p->physics3d_dirty() && !p->destroyed && !p->destroying) {
@@ -2462,7 +2726,9 @@ static bool drain_dirty_transforms(bool direct_all = false) {
                 if (memo_find(p, anc_info)) break;
                 if (p->physics3d_dirty() && !p->destroyed && !p->destroying) {
                     uint8_t info = kAncCovered;
-                    if (own_rigidbody(p->game_object)) info |= kAncRb;
+                    if (Rigidbody* prb = own_rigidbody(p->game_object)) {
+                        if (world.bodies.has_child_colliders(*prb)) info |= kAncRb;
+                    }
                     const Vector3& s = p->local_scale;
                     if ((s.x != s.y || s.y != s.z) && !is_uniform_scale_vec(s)) info |= kAncNonUniform;
                     memo_put(p, info);
@@ -2473,20 +2739,22 @@ static bool drain_dirty_transforms(bool direct_all = false) {
             }
             for (size_t ci = world.drain_chain.size(); ci-- > 0;) {
                 const Transform* p = world.drain_chain[ci];
-                if (own_rigidbody(p->game_object)) anc_info |= kAncRb;
+                if (Rigidbody* prb = own_rigidbody(p->game_object)) {
+                    anc_info = (anc_info & ~kAncRb) | (world.bodies.has_child_colliders(*prb) ? kAncRb : 0u);
+                }
                 const Vector3& s = p->local_scale;
                 if ((s.x != s.y || s.y != s.z) && !is_uniform_scale_vec(s)) anc_info |= kAncNonUniform;
                 memo_put(p, anc_info);
             }
         }
         const bool covered = (anc_info & kAncCovered) != 0;
-        const bool need_below_rb = !t_has_rb && ((anc_info & kAncRb) != 0);
-        const bool need_shear_risk = (anc_info & kAncNonUniform) != 0;
+        const bool need_below_rb = ((anc_info & kAncRb) != 0) && (own_rigidbody(tgo) == nullptr);
         // When a dirty ancestor covers this Transform and it does not need dirty_below_rb
         // propagation for an ancestor Rigidbody, walking that dirty ancestor already visits
-        // this Transform with up-to-date shear_risk from any non-uniform ancestor above or
-        // along the path.
+        // this Transform with up-to-date shear_risk (and skips inactive subtrees).
         if (covered && !need_below_rb) continue;
+        if (!tgo->active_in_hierarchy()) continue;
+        const bool need_shear_risk = (anc_info & kAncNonUniform) != 0;
         if (covered) world.drain_had_overlap_risk = true;
         world.dirty_candidates.push_back({t, need_shear_risk, need_below_rb, covered});
     }
@@ -2677,7 +2945,9 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
     int anc_cache_count = 0;
 
     auto push_walk_root = [&](Transform* root, bool shear_risk, bool below_rb) {
-        if (!root || !root->physics3d_watched) return;
+        if (!root || root->destroyed || root->destroying || !root->physics3d_watched) return;
+        GameObject* rgo = root->game_object;
+        if (!rgo || rgo->destroying || !rgo->active_in_hierarchy() || rgo->persistent_asset) return;
         Transform* rp = root->parent;
         Rigidbody* anc = nullptr;
         bool parent_uniform = true;
@@ -2747,274 +3017,299 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
 
     auto drain_walk_stack = [&]() {
         while (!world.walk_stack.empty()) {
-            const WalkItem item = world.walk_stack.back();
+            WalkItem item = world.walk_stack.back();
             world.walk_stack.pop_back();
-            Transform* node = item.node;
-            if (!node || node->destroyed || node->destroying || !node->physics3d_watched) continue;
-            const uint32_t visit_flags =
-                kVisitSeen | (item.dirty_below_rb ? kVisitBelowRb : 0u) | (item.shear_risk ? kVisitShear : 0u);
-            if (node_mark_visited(node, visit_flags)) continue;
-            ++g_sync_stats.dirty_visits;
-            GameObject* go = node->game_object;
-            if (!go || go->destroying || !player::active_in_hierarchy_for_scripts(go)) continue;
-            // Propagate world pose top-down along both uniform-scale chains and non-uniform-scale
-            // (sheared) chains so animated skeleton bones never fall back to bottom-up ancestor walks.
-            Pose node_pose{};
-            uint64_t node_tver = 0;
-            bool child_uniform_scale = false;
-            int32_t child_affine_idx = -1;
-            Vector3 child_scale{1.f, 1.f, 1.f};
-            bool has_node_affine = false;
-            Vector3 node_wx{1.f, 0.f, 0.f}, node_wy{0.f, 1.f, 0.f}, node_wz{0.f, 0.f, 1.f};
-            const Vector3 lp =
-                (node->class_id == ClassID::Transform) ? node->local_position : node->effective_local_position();
-            const Quaternion& lq = node->local_rotation;
-            const Vector3& ls = node->local_scale;
-            if (item.parent_uniform_scale) {
-                const Quaternion& pq = item.parent_pose.rotation;
-                const bool ident_parent = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
-                const Vector3& ps = item.parent_scale;
-                const bool unit_ps = (ps.x == 1.f && ps.y == 1.f && ps.z == 1.f);
-                const Vector3 slp = unit_ps ? lp : Vector3{lp.x * ps.x, lp.y * ps.y, lp.z * ps.z};
-                Vector3 wpos = ident_parent ? slp : rotate(pq, slp);
-                wpos.x += item.parent_pose.position.x;
-                wpos.y += item.parent_pose.position.y;
-                wpos.z += item.parent_pose.position.z;
-                Quaternion wrot;
-                if (ident_parent) {
-                    wrot = lq;
-                } else if (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f) {
-                    wrot = pq;
-                } else {
-                    wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
-                            pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
-                            pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
-                            pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
-                }
-                node_pose = {wpos, wrot};
-                node_tver = node->transform_version > item.parent_tver ? node->transform_version : item.parent_tver;
-                child_uniform_scale = (ls.x == ls.y && ls.y == ls.z) || is_uniform_scale_vec(ls);
-                child_scale = {ps.x * ls.x, ps.y * ls.y, ps.z * ls.z};
-                if (!child_uniform_scale && !node->children.empty()) {
-                    quat_scaled_basis(wrot, child_scale, node_wx, node_wy, node_wz);
-                    child_affine_idx = int32_t(world.walk_affine.size());
-                    world.walk_affine.push_back({node_pose, node_wx, node_wy, node_wz, node_tver});
-                }
-            } else if (item.parent_affine_idx >= 0) {
-                const AffineWalkState pa = world.walk_affine[item.parent_affine_idx];
-                const Vector3 wpos{
-                    pa.pose.position.x + pa.wx.x * lp.x + pa.wy.x * lp.y + pa.wz.x * lp.z,
-                    pa.pose.position.y + pa.wx.y * lp.x + pa.wy.y * lp.y + pa.wz.y * lp.z,
-                    pa.pose.position.z + pa.wx.z * lp.x + pa.wy.z * lp.y + pa.wz.z * lp.z,
-                };
-                const Quaternion& pq = pa.pose.rotation;
-                Quaternion wrot;
-                if (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f) {
-                    wrot = pq;
-                } else {
-                    wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
-                            pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
-                            pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
-                            pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
-                }
-                node_pose = {wpos, wrot};
-                node_tver = node->transform_version > pa.tver ? node->transform_version : pa.tver;
-                Vector3 lx, ly, lz;
-                quat_scaled_basis(lq, ls, lx, ly, lz);
-                node_wx = {pa.wx.x * lx.x + pa.wy.x * lx.y + pa.wz.x * lx.z,
-                           pa.wx.y * lx.x + pa.wy.y * lx.y + pa.wz.y * lx.z,
-                           pa.wx.z * lx.x + pa.wy.z * lx.y + pa.wz.z * lx.z};
-                node_wy = {pa.wx.x * ly.x + pa.wy.x * ly.y + pa.wz.x * ly.z,
-                           pa.wx.y * ly.x + pa.wy.y * ly.y + pa.wz.y * ly.z,
-                           pa.wx.z * ly.x + pa.wy.z * ly.y + pa.wz.z * ly.z};
-                node_wz = {pa.wx.x * lz.x + pa.wy.x * lz.y + pa.wz.x * lz.z,
-                           pa.wx.y * lz.x + pa.wy.y * lz.y + pa.wz.y * lz.z,
-                           pa.wx.z * lz.x + pa.wy.z * lz.y + pa.wz.z * lz.z};
-                has_node_affine = true;
-                if (!node->children.empty()) {
-                    child_affine_idx = int32_t(world.walk_affine.size());
-                    world.walk_affine.push_back({node_pose, node_wx, node_wy, node_wz, node_tver});
-                }
-            }
-            const Vector3 node_lossy_scale = child_scale;
-            Rigidbody* cur_rb = item.ancestor_rb;
-            bool cur_dirty_below = item.dirty_below_rb;
-            if (go->has_activity_observer(GameObject::kObserverPhysics3D)) {
-                if (go->has_activity_observer(GameObject::kObserverRigidbody)) {
-                    for (Component* comp : go->components) {
-                        if (auto* rb = fast_object_cast<Rigidbody>(comp); rb && !rb->destroying) {
-                            cur_rb = rb;
-                            cur_dirty_below = false;
-                            if (!rb->persistent_asset) {
-                                if (!filter_layers) {
-                                    // Unfiltered flush (fixed_sync / full query_scene): sync pose directly
-                                    // inline with O(1) body dedup, avoiding dirty_bodies buffering and sort.
-                                    const uint32_t bflags = item.shear_risk ? (kBodySynced | kBodySyncedShear) : kBodySynced;
-                                    if (!body_mark_synced(rb, bflags)) {
-                                        Rigidbodies::KnownAffine ka;
-                                        const Rigidbodies::KnownAffine* ka_ptr = nullptr;
-                                        if (has_node_affine) {
-                                            const Quaternion inv = unity_math::inverse(node_pose.rotation);
-                                            ka = {node_pose, rotate(inv, node_wx), rotate(inv, node_wy),
-                                                  rotate(inv, node_wz), node_tver};
-                                            ka_ptr = &ka;
-                                        }
-                                        if (!world.bodies.sync_pose(
-                                                *world.scene, rb, item.shear_risk,
-                                                item.parent_uniform_scale ? &node_pose : nullptr, node_tver,
-                                                item.parent_uniform_scale ? &item.parent_scale : nullptr,
-                                                ka_ptr, false)) {
-                                            world.dirty_body_shapes.push_back(rb);
-                                        }
-                                    }
-                                } else {
-                                    const uint64_t layers = body_dirty_layers(*rb);
-                                    if (layers & query_layers) {
-                                        int32_t body_affine_idx = -1;
-                                        if (has_node_affine) {
-                                            const Quaternion inv = unity_math::inverse(node_pose.rotation);
-                                            body_affine_idx = int32_t(world.dirty_body_affines.size());
-                                            world.dirty_body_affines.push_back(
-                                                {node_pose, rotate(inv, node_wx), rotate(inv, node_wy),
-                                                 rotate(inv, node_wz), node_tver});
-                                        }
-                                        world.dirty_bodies.push_back(
-                                            {rb, item.shear_risk, item.parent_uniform_scale, body_affine_idx,
-                                             node_pose, node_tver, item.parent_scale});
-                                    } else {
-                                        add_pending_body(rb, cur_flush, layers, item.shear_risk,
-                                                         item.parent_uniform_scale, node_pose, node_tver,
-                                                         item.parent_scale);
-                                    }
-                                }
-                            }
-                            break;
+            for (;;) {
+                Transform* node = item.node;
+                if (!node || node->destroyed || node->destroying || !node->physics3d_watched) break;
+                const uint32_t visit_flags =
+                    kVisitSeen | (item.dirty_below_rb ? kVisitBelowRb : 0u) | (item.shear_risk ? kVisitShear : 0u);
+                if (node_mark_visited(node, visit_flags)) break;
+                ++g_sync_stats.dirty_visits;
+                GameObject* go = node->game_object;
+                if (!go || go->destroying || go->persistent_asset) break;
+                const bool has_children = !node->children.empty();
+                if (has_children) __builtin_prefetch(node->children[0], 0, 1);
+                const bool has_p3d = go->has_activity_observer(GameObject::kObserverPhysics3D);
+                const bool has_rb = has_p3d && go->has_activity_observer(GameObject::kObserverRigidbody);
+                // Propagate world pose top-down along both uniform-scale chains and non-uniform-scale
+                // (sheared) chains so animated skeleton bones never fall back to bottom-up ancestor walks.
+                Pose node_pose{};
+                uint64_t node_tver = 0;
+                bool child_uniform_scale = false;
+                int32_t child_affine_idx = -1;
+                Vector3 child_scale{1.f, 1.f, 1.f};
+                bool has_node_affine = false;
+                Vector3 node_wx{1.f, 0.f, 0.f}, node_wy{0.f, 1.f, 0.f}, node_wz{0.f, 0.f, 1.f};
+                const Vector3 lp =
+                    (node->class_id == ClassID::Transform) ? node->local_position : node->effective_local_position();
+                const Quaternion& lq = node->local_rotation;
+                const Vector3& ls = node->local_scale;
+                if (item.parent_uniform_scale) {
+                    const Quaternion& pq = item.parent_pose.rotation;
+                    const bool ident_parent = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
+                    const Vector3& ps = item.parent_scale;
+                    Vector3 wpos = item.parent_pose.position;
+                    if (lp.x != 0.f || lp.y != 0.f || lp.z != 0.f) {
+                        const bool unit_ps = (ps.x == 1.f && ps.y == 1.f && ps.z == 1.f);
+                        const Vector3 slp = unit_ps ? lp : Vector3{lp.x * ps.x, lp.y * ps.y, lp.z * ps.z};
+                        const Vector3 off = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f) ? slp : rotate(pq, slp);
+                        wpos.x += off.x;
+                        wpos.y += off.y;
+                        wpos.z += off.z;
+                    }
+                    Quaternion wrot;
+                    if (ident_parent) {
+                        wrot = lq;
+                    } else if (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f) {
+                        wrot = pq;
+                    } else {
+                        wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
+                                pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
+                                pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
+                                pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
+                    }
+                    node_pose = {wpos, wrot};
+                    node_tver = node->transform_version > item.parent_tver ? node->transform_version : item.parent_tver;
+                    if (has_children || (has_p3d && !has_rb)) {
+                        child_scale = {ps.x * ls.x, ps.y * ls.y, ps.z * ls.z};
+                    }
+                    if (has_children) {
+                        child_uniform_scale = (ls.x == ls.y && ls.y == ls.z) || is_uniform_scale_vec(ls);
+                        if (!child_uniform_scale) {
+                            quat_scaled_basis(wrot, child_scale, node_wx, node_wy, node_wz);
+                            child_affine_idx = int32_t(world.walk_affine.size());
+                            world.walk_affine.push_back({node_pose, node_wx, node_wy, node_wz, node_tver});
+                        }
+                    }
+                } else if (item.parent_affine_idx >= 0) {
+                    const AffineWalkState pa = world.walk_affine[item.parent_affine_idx];
+                    Vector3 wpos = pa.pose.position;
+                    if (lp.x != 0.f || lp.y != 0.f || lp.z != 0.f) {
+                        wpos.x += pa.wx.x * lp.x + pa.wy.x * lp.y + pa.wz.x * lp.z;
+                        wpos.y += pa.wx.y * lp.x + pa.wy.y * lp.y + pa.wz.y * lp.z;
+                        wpos.z += pa.wx.z * lp.x + pa.wy.z * lp.y + pa.wz.z * lp.z;
+                    }
+                    const Quaternion& pq = pa.pose.rotation;
+                    const bool ident_lq = (lq.x == 0.f && lq.y == 0.f && lq.z == 0.f && lq.w == 1.f);
+                    Quaternion wrot;
+                    if (ident_lq) {
+                        wrot = pq;
+                    } else {
+                        wrot = {pq.w * lq.x + pq.x * lq.w + pq.y * lq.z - pq.z * lq.y,
+                                pq.w * lq.y - pq.x * lq.z + pq.y * lq.w + pq.z * lq.x,
+                                pq.w * lq.z + pq.x * lq.y - pq.y * lq.x + pq.z * lq.w,
+                                pq.w * lq.w - pq.x * lq.x - pq.y * lq.y - pq.z * lq.z};
+                    }
+                    node_pose = {wpos, wrot};
+                    node_tver = node->transform_version > pa.tver ? node->transform_version : pa.tver;
+                    if (has_children || has_rb) {
+                        if (ident_lq) {
+                            node_wx = {pa.wx.x * ls.x, pa.wx.y * ls.x, pa.wx.z * ls.x};
+                            node_wy = {pa.wy.x * ls.y, pa.wy.y * ls.y, pa.wy.z * ls.y};
+                            node_wz = {pa.wz.x * ls.z, pa.wz.y * ls.z, pa.wz.z * ls.z};
+                        } else {
+                            Vector3 lx, ly, lz;
+                            quat_scaled_basis(lq, ls, lx, ly, lz);
+                            node_wx = {pa.wx.x * lx.x + pa.wy.x * lx.y + pa.wz.x * lx.z,
+                                       pa.wx.y * lx.x + pa.wy.y * lx.y + pa.wz.y * lx.z,
+                                       pa.wx.z * lx.x + pa.wy.z * lx.y + pa.wz.z * lx.z};
+                            node_wy = {pa.wx.x * ly.x + pa.wy.x * ly.y + pa.wz.x * ly.z,
+                                       pa.wx.y * ly.x + pa.wy.y * ly.y + pa.wz.y * ly.z,
+                                       pa.wx.z * ly.x + pa.wy.z * ly.y + pa.wz.z * ly.z};
+                            node_wz = {pa.wx.x * lz.x + pa.wy.x * lz.y + pa.wz.x * lz.z,
+                                       pa.wx.y * lz.x + pa.wy.y * lz.y + pa.wz.y * lz.z,
+                                       pa.wx.z * lz.x + pa.wy.z * lz.y + pa.wz.z * lz.z};
+                        }
+                        has_node_affine = true;
+                        if (has_children) {
+                            child_affine_idx = int32_t(world.walk_affine.size());
+                            world.walk_affine.push_back({node_pose, node_wx, node_wy, node_wz, node_tver});
                         }
                     }
                 }
-                // When this node is owned by a Rigidbody and is not dirty below an ancestor Rigidbody,
-                // none of the Mesh/Box/Sphere/Capsule collider cases do any work. Skip the component
-                // scan completely unless this GameObject could host a CharacterController.
-                const bool need_collider_scan =
-                    !cur_rb || cur_dirty_below || ctrl_count > 1 || (ctrl_count == 1 && go == single_ctrl_go);
-                if (need_collider_scan) {
-                    const uint64_t go_layer_bit = unsigned(go->layer) < 32 ? (uint64_t(1) << go->layer) : 0;
-                    for (Component* comp : go->components) {
-                        if (!comp || comp->destroyed || comp->destroying) continue;
-                        switch (comp->class_id) {
-                            case ClassID::MeshCollider: {
-                                auto* mc = static_cast<MeshCollider*>(comp);
-                                if (!mc->enabled || mc->persistent_asset) break;
-                                if (cur_rb) {
-                                    if (cur_dirty_below && mc->convex && !cur_rb->persistent_asset) {
-                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
-                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                                    }
-                                } else {
-                                    if (!filter_layers || (go_layer_bit & query_layers)) world.dirty_meshes.push_back(mc);
-                                    else add_pending_comp(world.pending_meshes, mc, cur_flush, go_layer_bit);
-                                }
-                                break;
-                            }
-                            case ClassID::BoxCollider: {
-                                auto* bc = static_cast<BoxCollider*>(comp);
-                                if (!bc->enabled || bc->persistent_asset) break;
-                                if (cur_rb) {
-                                    if (cur_dirty_below && !cur_rb->persistent_asset) {
-                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
-                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                                    }
-                                } else {
-                                    if (!filter_layers || (go_layer_bit & query_layers)) {
-                                        world.dirty_static_boxes.push_back(
-                                            {bc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                const Vector3 node_lossy_scale = child_scale;
+                Rigidbody* cur_rb = item.ancestor_rb;
+                bool cur_dirty_below = item.dirty_below_rb;
+                if (has_p3d) {
+                    if (has_rb) {
+                        for (Component* comp : go->components) {
+                            if (auto* rb = fast_object_cast<Rigidbody>(comp); rb && !rb->destroying) {
+                                cur_rb = rb;
+                                cur_dirty_below = false;
+                                if (!rb->persistent_asset) {
+                                    if (!filter_layers) {
+                                        // Unfiltered flush (fixed_sync / full query_scene): sync pose directly
+                                        // inline with O(1) body dedup, avoiding dirty_bodies buffering and sort.
+                                        const uint32_t bflags =
+                                            item.shear_risk ? (kBodySynced | kBodySyncedShear) : kBodySynced;
+                                        if (!body_mark_synced(rb, bflags)) {
+                                            Rigidbodies::KnownAffine ka;
+                                            const Rigidbodies::KnownAffine* ka_ptr = nullptr;
+                                            if (has_node_affine) {
+                                                ka = {node_pose, node_wx, node_wy, node_wz, node_tver};
+                                                ka_ptr = &ka;
+                                            }
+                                            if (!world.bodies.sync_pose(
+                                                    *world.scene, rb, item.shear_risk,
+                                                    item.parent_uniform_scale ? &node_pose : nullptr, node_tver,
+                                                    item.parent_uniform_scale ? &item.parent_scale : nullptr,
+                                                    ka_ptr, false)) {
+                                                world.dirty_body_shapes.push_back(rb);
+                                            }
+                                        }
                                     } else {
-                                        add_pending_comp(world.pending_boxes, bc, cur_flush, go_layer_bit);
+                                        const uint64_t layers = body_dirty_layers(*rb);
+                                        if (layers & query_layers) {
+                                            int32_t body_affine_idx = -1;
+                                            if (has_node_affine) {
+                                                body_affine_idx = int32_t(world.dirty_body_affines.size());
+                                                world.dirty_body_affines.push_back(
+                                                    {node_pose, node_wx, node_wy, node_wz, node_tver});
+                                            }
+                                            world.dirty_bodies.push_back(
+                                                {rb, item.shear_risk, item.parent_uniform_scale, body_affine_idx,
+                                                 node_pose, node_tver, item.parent_scale});
+                                        } else {
+                                            add_pending_body(rb, cur_flush, layers, item.shear_risk,
+                                                             item.parent_uniform_scale, node_pose, node_tver,
+                                                             item.parent_scale);
+                                        }
                                     }
                                 }
                                 break;
                             }
-                            case ClassID::SphereCollider: {
-                                auto* sc = static_cast<SphereCollider*>(comp);
-                                if (!sc->enabled || sc->persistent_asset) break;
-                                if (cur_rb) {
-                                    if (cur_dirty_below && !cur_rb->persistent_asset) {
-                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
-                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                                    }
-                                } else {
-                                    if (!filter_layers || (go_layer_bit & query_layers)) {
-                                        world.dirty_static_spheres.push_back(
-                                            {sc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                        }
+                    }
+                    // When this node is owned by a Rigidbody and is not dirty below an ancestor Rigidbody,
+                    // none of the Mesh/Box/Sphere/Capsule collider cases do any work. Skip the component
+                    // scan completely unless this GameObject could host a CharacterController.
+                    const bool need_collider_scan =
+                        !cur_rb || cur_dirty_below || ctrl_count > 1 || (ctrl_count == 1 && go == single_ctrl_go);
+                    if (need_collider_scan) {
+                        const uint64_t go_layer_bit = unsigned(go->layer) < 32 ? (uint64_t(1) << go->layer) : 0;
+                        for (Component* comp : go->components) {
+                            if (!comp || comp->destroyed || comp->destroying) continue;
+                            switch (comp->class_id) {
+                                case ClassID::MeshCollider: {
+                                    auto* mc = static_cast<MeshCollider*>(comp);
+                                    if (!mc->enabled || mc->persistent_asset) break;
+                                    if (cur_rb) {
+                                        if (cur_dirty_below && mc->convex && !cur_rb->persistent_asset) {
+                                            const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                    (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                        }
                                     } else {
-                                        add_pending_comp(world.pending_spheres, sc, cur_flush, go_layer_bit);
+                                        if (!filter_layers || (go_layer_bit & query_layers)) world.dirty_meshes.push_back(mc);
+                                        else add_pending_comp(world.pending_meshes, mc, cur_flush, go_layer_bit);
                                     }
+                                    break;
                                 }
-                                break;
-                            }
-                            case ClassID::CapsuleCollider: {
-                                auto* cc = static_cast<CapsuleCollider*>(comp);
-                                if (!cc->enabled || cc->persistent_asset) break;
-                                if (cur_rb) {
-                                    if (cur_dirty_below && !cur_rb->persistent_asset) {
-                                        const uint64_t layers = body_dirty_layers(*cur_rb) |
-                                                                (cur_rb->detect_collisions ? go_layer_bit : 0);
-                                        if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
-                                        else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
-                                    }
-                                } else {
-                                    if (!filter_layers || (go_layer_bit & query_layers)) {
-                                        world.dirty_static_capsules.push_back(
-                                            {cc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                case ClassID::BoxCollider: {
+                                    auto* bc = static_cast<BoxCollider*>(comp);
+                                    if (!bc->enabled || bc->persistent_asset) break;
+                                    if (cur_rb) {
+                                        if (cur_dirty_below && !cur_rb->persistent_asset) {
+                                            const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                    (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                        }
                                     } else {
-                                        add_pending_comp(world.pending_capsules, cc, cur_flush, go_layer_bit);
+                                        if (!filter_layers || (go_layer_bit & query_layers)) {
+                                            world.dirty_static_boxes.push_back(
+                                                {bc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                        } else {
+                                            add_pending_comp(world.pending_boxes, bc, cur_flush, go_layer_bit);
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
-                            }
-                            case ClassID::CharacterController: {
-                                auto* ctrl = static_cast<CharacterController*>(comp);
-                                if (ctrl->enabled && !ctrl->persistent_asset) {
-                                    if (!filter_layers || (go_layer_bit & query_layers)) world.dirty_controllers.push_back(ctrl);
-                                    else add_pending_comp(world.pending_controllers, ctrl, cur_flush, go_layer_bit);
+                                case ClassID::SphereCollider: {
+                                    auto* sc = static_cast<SphereCollider*>(comp);
+                                    if (!sc->enabled || sc->persistent_asset) break;
+                                    if (cur_rb) {
+                                        if (cur_dirty_below && !cur_rb->persistent_asset) {
+                                            const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                    (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                        }
+                                    } else {
+                                        if (!filter_layers || (go_layer_bit & query_layers)) {
+                                            world.dirty_static_spheres.push_back(
+                                                {sc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                        } else {
+                                            add_pending_comp(world.pending_spheres, sc, cur_flush, go_layer_bit);
+                                        }
+                                    }
+                                    break;
                                 }
-                                break;
+                                case ClassID::CapsuleCollider: {
+                                    auto* cc = static_cast<CapsuleCollider*>(comp);
+                                    if (!cc->enabled || cc->persistent_asset) break;
+                                    if (cur_rb) {
+                                        if (cur_dirty_below && !cur_rb->persistent_asset) {
+                                            const uint64_t layers = body_dirty_layers(*cur_rb) |
+                                                                    (cur_rb->detect_collisions ? go_layer_bit : 0);
+                                            if (!filter_layers || (layers & query_layers)) world.dirty_body_shapes.push_back(cur_rb);
+                                            else add_pending_comp(world.pending_body_shapes, cur_rb, cur_flush, layers);
+                                        }
+                                    } else {
+                                        if (!filter_layers || (go_layer_bit & query_layers)) {
+                                            world.dirty_static_capsules.push_back(
+                                                {cc, item.parent_uniform_scale, node_pose, node_lossy_scale, node_tver});
+                                        } else {
+                                            add_pending_comp(world.pending_capsules, cc, cur_flush, go_layer_bit);
+                                        }
+                                    }
+                                    break;
+                                }
+                                case ClassID::CharacterController: {
+                                    auto* ctrl = static_cast<CharacterController*>(comp);
+                                    if (ctrl->enabled && !ctrl->persistent_asset) {
+                                        if (!filter_layers || (go_layer_bit & query_layers)) world.dirty_controllers.push_back(ctrl);
+                                        else add_pending_comp(world.pending_controllers, ctrl, cur_flush, go_layer_bit);
+                                    }
+                                    break;
+                                }
+                                default: break;
                             }
-                            default: break;
                         }
                     }
                 }
-            }
-            if (filter_layers && !node->children.empty()) {
-                const bool ch_shear = item.shear_risk || ((ls.x != ls.y || ls.y != ls.z) && !is_uniform_scale_vec(ls));
-                for (Transform* ch : node->children) {
-                    if (!ch || !ch->physics3d_watched) continue;
-                    uint64_t ch_layers = 0;
-                    if (world.subtree_layers.find(ch->creation, ch_layers)) {
-                        if (ch_layers == 0) continue;
-                        if ((ch_layers & query_layers) == 0 &&
-                            (cur_rb == nullptr || cur_dirty_below || own_rigidbody(ch->game_object) != nullptr)) {
-                            add_pending_root(ch, cur_flush, ch_layers, ch_shear, cur_dirty_below);
-                            continue;
-                        }
-                    }
-                    world.walk_stack.push_back(
-                        {ch, cur_rb, cur_dirty_below, ch_shear, child_uniform_scale && !ch_shear, child_affine_idx,
-                         child_scale, node_pose, node_tver});
-                }
-            } else if (!node->children.empty()) {
+                if (!has_children) break;
                 const bool ch_shear = item.shear_risk || !child_uniform_scale;
-                for (Transform* ch : node->children)
-                    if (ch && ch->physics3d_watched)
+                const bool ch_uniform = child_uniform_scale && !ch_shear;
+                Transform* next_inline = nullptr;
+                for (Transform* ch : node->children) {
+                    if (!ch || !ch->physics3d_watched || ch->destroyed || ch->destroying) continue;
+                    GameObject* cgo = ch->game_object;
+                    if (!cgo || cgo->destroying || !cgo->active_self() || cgo->persistent_asset) continue;
+                    if (filter_layers) {
+                        uint64_t ch_layers = 0;
+                        if (world.subtree_layers.find(ch->creation, ch_layers)) {
+                            if (ch_layers == 0) continue;
+                            if ((ch_layers & query_layers) == 0 &&
+                                (cur_rb == nullptr || cur_dirty_below || own_rigidbody(cgo) != nullptr)) {
+                                add_pending_root(ch, cur_flush, ch_layers, ch_shear, cur_dirty_below);
+                                continue;
+                            }
+                        }
+                    }
+                    if (!next_inline) {
+                        next_inline = ch;
+                    } else {
                         world.walk_stack.push_back(
-                            {ch, cur_rb, cur_dirty_below, ch_shear, child_uniform_scale && !ch_shear, child_affine_idx,
+                            {ch, cur_rb, cur_dirty_below, ch_shear, ch_uniform, child_affine_idx,
                              child_scale, node_pose, node_tver});
+                    }
+                }
+                if (!next_inline) break;
+                item = {next_inline, cur_rb, cur_dirty_below, ch_shear, ch_uniform, child_affine_idx,
+                        child_scale, node_pose, node_tver};
             }
         }
     };
@@ -3371,6 +3666,7 @@ static bool try_sync_structural_incremental() {
     }
 
     bool body_structural = false;
+    world.changed_body_creations.clear();
     if (!body_tasks.empty()) {
         if (body_tasks.size() > 1) {
             std::sort(body_tasks.begin(), body_tasks.end(),
@@ -3385,17 +3681,26 @@ static bool try_sync_structural_incremental() {
             Rigidbody* rb = resolve_deferred_obj(bt.ptr, bt.instance_id, bt.creation, bt.flush_epoch, cur_flush);
             if (!rb || rb->persistent_asset || !rb->game_object ||
                 !player::active_in_hierarchy_for_scripts(rb->game_object) || rb->game_object->destroying) {
-                body_structural |= world.bodies.remove_one(bt.creation, world.removals);
+                if (world.bodies.remove_one(bt.creation, world.removals)) {
+                    body_structural = true;
+                    world.changed_body_creations.push_back(bt.creation);
+                }
                 continue;
             }
             sync_body_subtree_shapes(rb);
             convex_rebuilt |= !world.dirty_meshes.empty();
-            body_structural |= world.bodies.sync_one(*world.scene, rb, false, false);
+            if (world.bodies.sync_one(*world.scene, rb, false, false)) {
+                body_structural = true;
+                world.changed_body_creations.push_back(rb->creation);
+            }
         }
     }
     if (convex_rebuilt) prune_unused_hulls();
-    if (joints_dirty || (body_structural && !world.joints.empty())) {
+    if (joints_dirty) {
         world.joints.sync(*world.scene, world.bodies, world.removals);
+    } else if (body_structural && !world.joints.empty()) {
+        world.joints.sync_for_bodies(*world.scene, world.bodies, world.removals,
+                                     world.changed_body_creations.data(), world.changed_body_creations.size());
     }
     if (controllers_dirty) {
         for (auto& [_, e] : world.controllers) e.seen = false;
@@ -3725,6 +4030,7 @@ static bool flush_dirty_state_bodies() {
 }
 
 static void sync_for_fixed_step() {
+    refresh_new_monobehaviour_listeners();
     if (full_sync_needed() && !try_sync_structural_incremental()) {
         sync_world(true);
         return;
@@ -3812,6 +4118,8 @@ void fixed_update(float seconds) {
         if (run_step) dispatch_collisions();
         if (!triggers.empty() || !world.overlaps.empty()) dispatch_triggers(triggers);
     }
+    ++world.fixed_step_count;
+    world.bodies.note_fixed_step();
 }
 
 int32_t move(CharacterController* c, Vector3 displacement) {

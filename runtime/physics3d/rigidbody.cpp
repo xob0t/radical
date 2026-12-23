@@ -256,14 +256,18 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     if (cgen == active_class_gen_ && aep == active_epoch_ && rgen == active_reparent_gen_) return active_cache_;
     active_cache_.clear();
     has_nested_active_ = false;
-    for (auto* rb : bodies.view()) {
-        if (rb && !rb->destroying && !rb->persistent_asset &&
-            player::active_in_hierarchy_for_scripts(rb->game_object) && !rb->game_object->destroying) {
-            active_cache_.push_back(rb);
-            if (!has_nested_active_) {
-                if (Transform* t = rb->transform(); t && t->parent && attached_rigidbody(t->parent) != nullptr)
-                    has_nested_active_ = true;
-            }
+    ObjectSnapshot snap = objects_of_class_raw(ClassID::Rigidbody);
+    const auto& raw = snap.objects();
+    active_cache_.reserve(raw.size());
+    for (Object* obj : raw) {
+        auto* rb = static_cast<Rigidbody*>(obj);
+        if (!rb || rb->destroying || rb->persistent_asset) continue;
+        GameObject* go = rb->game_object;
+        if (!go || !go->active_in_hierarchy() || go->persistent_asset || go->destroying) continue;
+        active_cache_.push_back(rb);
+        if (!has_nested_active_) {
+            if (Transform* t = rb->transform(); t && t->parent && attached_rigidbody(t->parent) != nullptr)
+                has_nested_active_ = true;
         }
     }
     active_class_gen_ = cgen;
@@ -338,7 +342,12 @@ void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part, const Vec
     auto& entry = get_or_create_entry(*rb);
     entry.pending.push_back(part);
     entry.pending_relative.push_back(rel);
-    if (t != root || std::holds_alternative<Convex>(part.shape)) entry.pending_shear_sensitive = true;
+    if (t != root) {
+        entry.pending_has_child_colliders = true;
+        entry.pending_shear_sensitive = true;
+    } else if (std::holds_alternative<Convex>(part.shape)) {
+        entry.pending_shear_sensitive = true;
+    }
 }
 
 Pose Rigidbodies::Entry::simulation_pose(Pose current) const {
@@ -386,9 +395,32 @@ void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
     ep->update_query_layer_mask();
 }
 
+bool Rigidbodies::enable_trigger_listen(Scene& scene, const Rigidbody& rb, uint32_t collider_only,
+                                        bool* already_stepped) {
+    auto* ep = find_entry(rb);
+    if (!ep || !ep->id) return false;
+    bool turned_on = false;
+    for (auto& s : ep->shapes) {
+        if (collider_only && s.collider != collider_only) continue;
+        if (!s.trigger_listen) {
+            s.trigger_listen = true;
+            turned_on = true;
+            if (collider_only) scene.set_trigger_listen_shape(ep->id, collider_only, true);
+        }
+    }
+    if (turned_on && !collider_only) scene.set_trigger_listen(ep->id, true);
+    if (turned_on && already_stepped) *already_stepped = (ep->created_step < fixed_step_count_);
+    return turned_on;
+}
+
 uint32_t Rigidbodies::query_layer_mask(const Rigidbody& rb) const {
     const auto* ep = find_entry(rb);
     return ep ? ep->query_layer_mask : 0;
+}
+
+bool Rigidbodies::has_child_colliders(const Rigidbody& rb) const {
+    const auto* ep = find_entry(rb);
+    return !ep || !ep->id || ep->has_child_colliders;
 }
 
 bool Rigidbodies::is_pose_dirty(const Rigidbody& rb) const {
@@ -445,12 +477,26 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
         if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
         visible = known_affine->pose;
         if (entry.shear_sensitive) {
-            if (!near(known_affine->basis_x, entry.basis_x) ||
-                !near(known_affine->basis_y, entry.basis_y) ||
-                !near(known_affine->basis_z, entry.basis_z))
-                return false;
+            const Quaternion inv = unity_math::inverse(visible.rotation);
+            const Vector3 bx = rotate(inv, known_affine->wx);
+            const Vector3 by = rotate(inv, known_affine->wy);
+            const Vector3 bz = rotate(inv, known_affine->wz);
+            if (!near(bx, entry.basis_x) || !near(by, entry.basis_y) || !near(bz, entry.basis_z)) return false;
         } else {
-            const Vector3 ls{known_affine->basis_x.x, known_affine->basis_y.y, known_affine->basis_z.z};
+            // Diagonal of R^T * W = {dot(col0(R), wx), dot(col1(R), wy), dot(col2(R), wz)}.
+            const Quaternion& q = visible.rotation;
+            const float x2 = q.x * 2.f, y2 = q.y * 2.f, z2 = q.z * 2.f;
+            const float xx = q.x * x2, yy = q.y * y2, zz = q.z * z2;
+            const float xy = q.x * y2, xz = q.x * z2, yz = q.y * z2;
+            const float wx_ = q.w * x2, wy_ = q.w * y2, wz_ = q.w * z2;
+            const Vector3& ax = known_affine->wx;
+            const Vector3& ay = known_affine->wy;
+            const Vector3& az = known_affine->wz;
+            const Vector3 ls{
+                (1.f - (yy + zz)) * ax.x + (xy + wz_) * ax.y + (xz - wy_) * ax.z,
+                (xy - wz_) * ay.x + (1.f - (xx + zz)) * ay.y + (yz + wx_) * ay.z,
+                (xz + wy_) * az.x + (yz - wx_) * az.y + (1.f - (xx + yy)) * az.z,
+            };
             if (!near(ls, entry.lossy_scale)) return false;
         }
     } else if (!t->parent && t->class_id == ClassID::Transform && !force_shear_risk) {
@@ -590,13 +636,15 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         const auto& a = entry.shapes[i];
         const auto& b = entry.pending[i];
         geometry_changed = !same_geometry(a, entry.relative_poses[i], b, entry.pending_relative[i]);
-        filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
+        filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask ||
+                          a.trigger_listen != b.trigger_listen;
     }
     if (filter_changed && !geometry_changed && entry.id &&
         scene.set_layers(entry.id, entry.pending, entry.detect_collisions)) {
         for (size_t i = 0; i < entry.shapes.size(); ++i) {
             entry.shapes[i].layer = entry.pending[i].layer;
             entry.shapes[i].collision_mask = entry.pending[i].collision_mask;
+            entry.shapes[i].trigger_listen = entry.pending[i].trigger_listen;
         }
         entry.update_query_layer_mask();
         filter_changed = false;
@@ -624,6 +672,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             entry.relative_poses.swap(entry.pending_relative);
             entry.id = scene.add_moving(current, d, entry.shapes);
             entry.handle = entry.id ? scene.dynamic_handle(entry.id) : DynamicHandle{};
+            if (!prev_id && entry.id) entry.created_step = fixed_step_count_;
             // Inertia comes from every solid shape even when contact detection is disabled.
             entry.detect_collisions = true;
             entry.contact_listen = listen_mask;
@@ -644,6 +693,8 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     const bool became_shear_sensitive = entry.pending_shear_sensitive && !entry.shear_sensitive;
     entry.shear_sensitive = entry.pending_shear_sensitive;
     entry.pending_shear_sensitive = false;
+    entry.has_child_colliders = entry.pending_has_child_colliders;
+    entry.pending_has_child_colliders = false;
     entry.pending.clear();
     entry.pending_relative.clear();
     entry.transform = visible;
@@ -727,8 +778,14 @@ inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
 bool Rigidbodies::sync_step(Scene& scene) {
     any_interpolated_ = false;
     const auto& active = active_bodies();
-    if (active.size() != actors_.size()) return false;
-    for (auto* rb : active) {
+    const size_t n = active.size();
+    if (n != actors_.size()) return false;
+    Rigidbody* const* data = active.data();
+    for (size_t i = 0; i < n; ++i) {
+        if (i + 2 < n) __builtin_prefetch(data[i + 2], 0, 1);
+        if (i + 1 < n && data[i + 1]->sync_epoch_ == entry_epoch_)
+            __builtin_prefetch(data[i + 1]->sync_entry_, 0, 1);
+        Rigidbody* rb = data[i];
         auto* ep = find_entry(*rb);
         if (!ep || !ep->id) return false;
         auto& entry = *ep;

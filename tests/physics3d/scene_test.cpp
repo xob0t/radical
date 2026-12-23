@@ -949,6 +949,67 @@ void ignore_collision() {
     CHECK(!s->is_collision_ignored(31, 32));
 }
 
+void trigger_listen_and_fast_overlap() {
+    auto s = Scene::create({0, 0, 0});
+    CHECK(s);
+    // 1. Both trigger_listen == false -> skipped by trigger_pairs().
+    Body st_trig{Box{{1, 1, 1}}, {{0, 0, 0}, {0, 0.3826834f, 0, 0.9238795f}}, Motion::Static, 1, 0, ~0u, 100, true};
+    st_trig.trigger_listen = false;
+    const auto st_id = s->add(st_trig);
+    CHECK(st_id != no_body);
+
+    // Kinematic actor with an offset-local-center box (tests scenter == dpose.p interior fast-accept on rotated box).
+    Dynamics kd;
+    kd.kinematic = true;
+    Attachment att{Box{{0.25f, 0.25f, 0.25f}}, {{0.5f, 0, 0}}, 0, ~0u, 101, false};
+    att.trigger_listen = false;
+    const auto dy_id = s->add_moving({{-0.4f, 0, 0}, {0, 0, 0.258819f, 0.9659258f}}, kd, {att});
+    CHECK(dy_id != no_body);
+
+    CHECK(s->trigger_pairs().empty());
+    // trigger_pairs_for_actor still discovers the physical overlap for mid-overlap seeding.
+    CHECK(s->trigger_pairs_for_actor(st_id) == (std::vector<TriggerPair>{{100, 101}}));
+    CHECK(s->trigger_pairs_for_actor(dy_id) == (std::vector<TriggerPair>{{100, 101}}));
+
+    // Enabling trigger_listen on the shape immediately exposes the pair in trigger_pairs().
+    s->set_trigger_listen_shape(dy_id, 101, true);
+    CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{100, 101}}));
+
+    // Move dynamic box cleanly outside rotated box (conservative OBB face-axis reject path).
+    CHECK(s->set_pose(dy_id, {{1.8f, 0, 0}, {0, 0, 0.258819f, 0.9659258f}}));
+    CHECK(s->trigger_pairs().empty());
+
+    // Disable dynamic listener and enable static trigger listener -> still reports when overlapping.
+    s->set_trigger_listen_shape(dy_id, 101, false);
+    s->set_trigger_listen(st_id, true);
+    CHECK(s->set_pose(dy_id, {{-0.4f, 0, 0}, {0, 0, 0.258819f, 0.9659258f}}));
+    CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{100, 101}}));
+
+    // 2. Capsule static trigger fast path (inside & outside).
+    Body cap_trig{Capsule{0.5f, 1.0f}, {{10, 0, 0}}, Motion::Static, 1, 0, ~0u, 102, true};
+    cap_trig.trigger_listen = true;
+    const auto cap_id = s->add(cap_trig);
+    CHECK(cap_id != no_body);
+    CHECK(s->set_pose(dy_id, {{9.5f, 0, 0}}));  // world shape center = (10, 0, 0), inside capsule
+    CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{101, 102}}));
+    CHECK(s->set_pose(dy_id, {{12.5f, 0, 0}}));  // world shape center = (13, 0, 0), outside capsule
+    CHECK(s->trigger_pairs().empty());
+
+    // 3. CharacterController listener toggle + direct cached trigger query.
+    Body silent_box{Box{{1, 1, 1}}, {{20, 0, 0}}, Motion::Static, 1, 0, ~0u, 103, true};
+    silent_box.trigger_listen = false;
+    CHECK(s->add(silent_box) != no_body);
+    CapsuleController cc{{20, 0, 0}};
+    cc.collider = 104;
+    cc.trigger_listen = false;
+    const auto cid = s->add_controller(cc);
+    CHECK(cid != no_controller);
+    CHECK(s->trigger_pairs().empty());
+    CHECK(s->trigger_pairs_for_controller(cid) == (std::vector<TriggerPair>{{103, 104}}));
+    s->set_controller_trigger_listen(cid, true);
+    CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{103, 104}}));
+}
+
 }  // namespace
 
 int main() {
@@ -978,5 +1039,6 @@ int main() {
     controller_climbing();
     controller_lifetime();
     ignore_collision();
+    trigger_listen_and_fast_overlap();
     std::puts("Physics3D scene tests passed");
 }
