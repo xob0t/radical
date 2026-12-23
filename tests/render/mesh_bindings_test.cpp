@@ -159,6 +159,110 @@ void test_float16_channel_conversion() {
                dst[3] == -1.0f / 16777216.0f,
            "Float16 -> Float32 decodes normal and subnormal values accurately");
 }
+
+struct BoneWeight {
+    float w0, w1, w2, w3;
+    int32_t i0, i1, i2, i3;
+};
+static_assert(sizeof(BoneWeight) == 32, "BoneWeight layout");
+
+void test_bone_weights_and_bindposes() {
+    auto has_bw = test_icall<bool (*)(Obj)>("UnityEngine.Mesh::HasBoneWeights()");
+    auto set_bw = test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.Mesh::SetBoneWeightsImpl(UnityEngine.BoneWeight[])");
+    auto get_bw_na =
+        test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.Mesh::GetBoneWeightsNonAllocImpl(UnityEngine.BoneWeight[])");
+    auto get_bw_6000 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*)>(
+        "UnityEngine.Mesh::GetBoneWeightsImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto set_bw_6000 = test_icall<void (*)(intptr_t, const bindings::ManagedSpanWrapper*)>(
+        "UnityEngine.Mesh::SetBoneWeightsImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto bp_count = test_icall<int32_t (*)(Obj)>("UnityEngine.Mesh::GetBindposeCount()");
+    auto set_bp = test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.Mesh::set_bindposes(UnityEngine.Matrix4x4[])");
+    auto get_bp_na =
+        test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.Mesh::GetBindposesNonAllocImpl(UnityEngine.Matrix4x4[])");
+    auto get_bp_6000 = test_icall<void (*)(intptr_t, bindings::BlittableArrayWrapper*)>(
+        "UnityEngine.Mesh::get_bindposes_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    auto set_bp_6000 = test_icall<void (*)(intptr_t, const bindings::ManagedSpanWrapper*)>(
+        "UnityEngine.Mesh::set_bindposes_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    if (g_failures) return;
+
+    intptr_t ptr = 0;
+    Obj self = reinterpret_cast<Obj>(&ptr);
+    Mesh mesh;
+    managed::bind_wrapper(&mesh, self);
+
+    const Vector3 pos[2] = {{0, 0, 0}, {1, 2, 3}};
+    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 2);
+    expect(!has_bw(self) && bp_count(self) == 0, "fresh mesh has no bone weights or bindposes");
+
+    // Single-bone rigid mesh with channel 13 (dim=1) only and no channel 12 (as Unity exports 1-bone parts).
+    const uint32_t rigid_idx[2] = {3u, 5u};
+    mesh.set_channel(13, gfx::AttribFormat::UInt32, 1, reinterpret_cast<const uint8_t*>(rigid_idx), 2);
+    expect(has_bw(self), "channel 13 alone reports HasBoneWeights");
+    BoneWeight rigid_out[2]{};
+    Array rigid_arr{rigid_out, 2};
+    get_bw_na(self, rigid_arr.managed());
+    expect(rigid_out[0].w0 == 1.0f && rigid_out[0].w1 == 0.0f && rigid_out[0].i0 == 3 &&
+               rigid_out[1].w0 == 1.0f && rigid_out[1].i0 == 5,
+           "channel 13 dim=1 without channel 12 synthesizes weight0=1.0");
+
+    // Direct Unity 2020 round-trip of 4-bone weights + bindposes.
+    BoneWeight bw_in[2] = {
+        {0.75f, 0.25f, 0.0f, 0.0f, 1, 2, 0, 0},
+        {0.5f, 0.3f, 0.15f, 0.05f, 0, 1, 2, 3},
+    };
+    Array bw_in_arr{bw_in, 2};
+    set_bw(self, bw_in_arr.managed());
+    expect(mesh.has_channel(12) && mesh.has_channel(13), "SetBoneWeightsImpl writes channels 12 and 13");
+    BoneWeight bw_out[2]{};
+    Array bw_out_arr{bw_out, 2};
+    get_bw_na(self, bw_out_arr.managed());
+    expect(!std::memcmp(bw_in, bw_out, sizeof(bw_in)), "boneWeights direct non-alloc round-trip matches");
+
+    Matrix4 bp_in[2] = {Matrix4::identity(), Matrix4::identity()};
+    bp_in[0].m[12] = 1.5f;
+    bp_in[1].m[13] = -2.25f;
+    Array bp_in_arr{bp_in, 2};
+    set_bp(self, bp_in_arr.managed());
+    expect(bp_count(self) == 2 && mesh.bind_poses().size() == 2, "set_bindposes stores native bind poses");
+    Matrix4 bp_out[2]{};
+    Array bp_out_arr{bp_out, 2};
+    get_bp_na(self, bp_out_arr.managed());
+    expect(!std::memcmp(bp_in, bp_out, sizeof(bp_in)), "bindposes direct non-alloc round-trip matches");
+
+    // Unity 6000 _Injected span/blittable round-trip.
+    bindings::ManagedSpanWrapper bw_span{bw_in, 2};
+    set_bw_6000(managed::cached_ptr(self), &bw_span);
+    bindings::BlittableArrayWrapper bw_ret{};
+    get_bw_6000(managed::cached_ptr(self), &bw_ret);
+    expect(bw_ret.size == 2 && bw_ret.data != nullptr, "Unity 6000 GetBoneWeightsImpl_Injected returns 2 weights");
+    if (bw_ret.data) {
+        const auto* owned = static_cast<const bindings::NativeOwnedMemory*>(bw_ret.data);
+        expect(!std::memcmp(bw_in, owned->data, sizeof(bw_in)), "Unity 6000 boneWeights payload matches");
+        managed::bindings_free(bw_ret.data);
+    }
+
+    bindings::ManagedSpanWrapper bp_span{bp_in, 2};
+    set_bp_6000(managed::cached_ptr(self), &bp_span);
+    bindings::BlittableArrayWrapper bp_ret{};
+    get_bp_6000(managed::cached_ptr(self), &bp_ret);
+    expect(bp_ret.size == 2 && bp_ret.data != nullptr, "Unity 6000 get_bindposes_Injected returns 2 matrices");
+    if (bp_ret.data) {
+        const auto* owned = static_cast<const bindings::NativeOwnedMemory*>(bp_ret.data);
+        expect(!std::memcmp(bp_in, owned->data, sizeof(bp_in)), "Unity 6000 bindposes payload matches");
+        managed::bindings_free(bp_ret.data);
+    }
+
+    // Non-readable mesh hides boneWeights and rejects writes.
+    mesh.readable = false;
+    expect(!has_bw(self), "non-readable mesh hides HasBoneWeights");
+    mesh.readable = true;
+
+    // Empty array clears channels 12/13 and bindposes.
+    set_bw(self, nullptr);
+    set_bp(self, nullptr);
+    expect(!has_bw(self) && !mesh.has_channel(12) && !mesh.has_channel(13) && bp_count(self) == 0,
+           "null boneWeights and bindposes clear native skin data");
+}
 }  // namespace
 
 int main() {
@@ -171,5 +275,6 @@ int main() {
     test_filter(self);
     test_mesh(self, mesh);
     test_float16_channel_conversion();
+    test_bone_weights_and_bindposes();
     return summary("mesh_bindings");
 }

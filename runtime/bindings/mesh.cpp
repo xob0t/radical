@@ -12,8 +12,145 @@
 using namespace radical;
 using namespace radical::render;
 using bindings::BlittableArrayWrapper;
+using bindings::ManagedSpanWrapper;
 
 namespace {
+
+// UnityEngine.BoneWeight (sequential 32-byte layout: weight0..3, boneIndex0..3).
+struct BoneWeight {
+    float weight0;
+    float weight1;
+    float weight2;
+    float weight3;
+    int32_t bone_index0;
+    int32_t bone_index1;
+    int32_t bone_index2;
+    int32_t bone_index3;
+};
+static_assert(sizeof(BoneWeight) == 32, "UnityEngine.BoneWeight layout");
+
+void collect_mesh_bone_weights(const Mesh* m, std::vector<BoneWeight>& out) {
+    out.clear();
+    if (!m || !m->readable || m->vertex_count() <= 0 || !m->has_channel(13)) return;
+    const MeshBlob* ib = m->channel(13);
+    if (!ib || (ib->flags & MeshBlob::kNoCpuData) || !ib->data() || ib->dim == 0) return;
+
+    const size_t nv = size_t(m->vertex_count());
+    if (ib->count() < nv) return;
+
+    std::vector<uint8_t> wbuf;
+    const bool has_weights = m->has_channel(12) && m->get_channel(12, gfx::AttribFormat::Float32, 4, wbuf) &&
+                             wbuf.size() >= nv * 4 * sizeof(float);
+    const auto* wsrc = has_weights ? reinterpret_cast<const float*>(wbuf.data()) : nullptr;
+
+    out.assign(nv, BoneWeight{});
+    const int idim = std::min<int>(ib->dim, 4);
+    const uint8_t* raw = ib->data();
+    const size_t stride = ib->element_bytes();
+    const size_t comp_bytes = gfx::attrib_format_bytes(ib->format);
+
+    for (size_t v = 0; v < nv; ++v) {
+        BoneWeight& bw = out[v];
+        if (wsrc) {
+            bw.weight0 = wsrc[v * 4 + 0];
+            bw.weight1 = wsrc[v * 4 + 1];
+            bw.weight2 = wsrc[v * 4 + 2];
+            bw.weight3 = wsrc[v * 4 + 3];
+        } else {
+            // Single-bone rigid skinned meshes omit BlendWeight (channel 12) and store only BlendIndices (dim=1).
+            bw.weight0 = 1.0f;
+        }
+        int32_t idx[4] = {0, 0, 0, 0};
+        const uint8_t* p = raw + v * stride;
+        for (int j = 0; j < idim; ++j) {
+            const uint8_t* c = p + size_t(j) * comp_bytes;
+            switch (ib->format) {
+                case gfx::AttribFormat::UInt32: {
+                    uint32_t u = 0;
+                    std::memcpy(&u, c, sizeof(u));
+                    idx[j] = int32_t(u);
+                    break;
+                }
+                case gfx::AttribFormat::SInt32: {
+                    int32_t s = 0;
+                    std::memcpy(&s, c, sizeof(s));
+                    idx[j] = s;
+                    break;
+                }
+                case gfx::AttribFormat::UInt16: {
+                    uint16_t u = 0;
+                    std::memcpy(&u, c, sizeof(u));
+                    idx[j] = int32_t(u);
+                    break;
+                }
+                case gfx::AttribFormat::SInt16: {
+                    int16_t s = 0;
+                    std::memcpy(&s, c, sizeof(s));
+                    idx[j] = int32_t(s);
+                    break;
+                }
+                case gfx::AttribFormat::UInt8:
+                    idx[j] = int32_t(*c);
+                    break;
+                case gfx::AttribFormat::SInt8:
+                    idx[j] = int32_t(static_cast<int8_t>(*c));
+                    break;
+                default: {
+                    float f[4] = {};
+                    ib->read_floats(int(v), f);
+                    idx[j] = int32_t(f[j]);
+                    break;
+                }
+            }
+        }
+        bw.bone_index0 = idx[0];
+        bw.bone_index1 = idx[1];
+        bw.bone_index2 = idx[2];
+        bw.bone_index3 = idx[3];
+    }
+}
+
+void write_mesh_bone_weights(Mesh* m, const BoneWeight* src, size_t count) {
+    if (!m) return;
+    if (!m->readable) {
+        RWARN("mesh", "'%s': boneWeights not set: the mesh isn't readable", m->name.c_str());
+        return;
+    }
+    if (!src || count == 0) {
+        m->set_channel(12, gfx::AttribFormat::Float32, 4, nullptr, 0, false);
+        m->set_channel(13, gfx::AttribFormat::UInt32, 4, nullptr, 0, false);
+        return;
+    }
+    std::vector<float> weights(count * 4);
+    std::vector<uint32_t> indices(count * 4);
+    for (size_t i = 0; i < count; ++i) {
+        const BoneWeight& bw = src[i];
+        weights[i * 4 + 0] = bw.weight0;
+        weights[i * 4 + 1] = bw.weight1;
+        weights[i * 4 + 2] = bw.weight2;
+        weights[i * 4 + 3] = bw.weight3;
+        indices[i * 4 + 0] = bw.bone_index0 > 0 ? uint32_t(bw.bone_index0) : 0u;
+        indices[i * 4 + 1] = bw.bone_index1 > 0 ? uint32_t(bw.bone_index1) : 0u;
+        indices[i * 4 + 2] = bw.bone_index2 > 0 ? uint32_t(bw.bone_index2) : 0u;
+        indices[i * 4 + 3] = bw.bone_index3 > 0 ? uint32_t(bw.bone_index3) : 0u;
+    }
+    m->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(weights.data()), int(count), false);
+    m->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(indices.data()), int(count), false);
+}
+
+void write_mesh_bindposes(Mesh* m, const Matrix4* src, size_t count) {
+    if (!m) return;
+    if (!m->readable) {
+        RWARN("mesh", "'%s': bindposes not set: the mesh isn't readable", m->name.c_str());
+        return;
+    }
+    if (!src || count == 0) {
+        m->set_bind_poses({});
+        return;
+    }
+    std::vector<Matrix4> poses(src, src + count);
+    m->set_bind_poses(poses);
+}
 
 void collect_mesh_indices(const Mesh* m, int32_t submesh, bool apply_base_vertex, bool triangles_only,
                           std::vector<int32_t>& out) {
@@ -294,6 +431,63 @@ RADICAL_ICALL("UnityEngine.Mesh::GetAllocArrayFromChannelImpl_Injected(System.In
     return arr;
 }
 
+RADICAL_ICALL("UnityEngine.Mesh::HasBoneWeights_Injected(System.IntPtr)", bool, mesh_has_bone_weights,
+              (intptr_t self)) {
+    auto* m = object_cast<Mesh>(self);
+    return m && m->readable && m->vertex_count() > 0 && m->has_channel(13);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBoneWeightsImpl_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_bone_weights_6000, (intptr_t self, BlittableArrayWrapper* ret)) {
+    std::vector<BoneWeight> out;
+    collect_mesh_bone_weights(object_cast<Mesh>(self), out);
+    bindings::fill_blittable_array(ret, out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetBoneWeightsImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, mesh_set_bone_weights_6000, (intptr_t self, const ManagedSpanWrapper* span)) {
+    const auto* src = (span && span->begin && span->length > 0) ? static_cast<const BoneWeight*>(span->begin) : nullptr;
+    const size_t count = (span && span->length > 0) ? size_t(span->length) : 0;
+    write_mesh_bone_weights(object_cast<Mesh>(self), src, count);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBoneWeightsNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, mesh_get_bone_weights_nonalloc_6000, (intptr_t self, ManagedSpanWrapper* span)) {
+    std::vector<BoneWeight> out;
+    collect_mesh_bone_weights(object_cast<Mesh>(self), out);
+    bindings::fill_span(span, out);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBindposeCount_Injected(System.IntPtr)", int32_t, mesh_get_bindpose_count,
+              (intptr_t self)) {
+    auto* m = object_cast<Mesh>(self);
+    return m ? int32_t(m->bind_poses().size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::get_bindposes_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, mesh_get_bindposes_6000, (intptr_t self, BlittableArrayWrapper* ret)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m) {
+        bindings::fill_blittable_array(ret, nullptr, 0, sizeof(Matrix4));
+        return;
+    }
+    bindings::fill_blittable_array(ret, m->bind_poses());
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::set_bindposes_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, mesh_set_bindposes_6000, (intptr_t self, const ManagedSpanWrapper* span)) {
+    const auto* src = (span && span->begin && span->length > 0) ? static_cast<const Matrix4*>(span->begin) : nullptr;
+    const size_t count = (span && span->length > 0) ? size_t(span->length) : 0;
+    write_mesh_bindposes(object_cast<Mesh>(self), src, count);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBindposesNonAllocImpl_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, mesh_get_bindposes_nonalloc_6000, (intptr_t self, ManagedSpanWrapper* span)) {
+    auto* m = object_cast<Mesh>(self);
+    if (!m) return;
+    bindings::fill_span(span, m->bind_poses());
+}
+
 // Unity 2020 passes the managed Mesh as the receiver. Bounds still travels by reference
 // through an _Injected method, but without the explicit IntPtr in the registered name.
 RADICAL_DIRECT_GET("UnityEngine.Mesh::get_canAccess()", bool, mesh_can_access_direct, mesh_can_access)
@@ -366,3 +560,74 @@ RADICAL_DIRECT_CALL3(
     "UnityEngine.Mesh::GetAllocArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32)",
     Il2CppArray*, mesh_get_alloc_array_from_channel_direct, mesh_get_alloc_array_from_channel, int32_t, int32_t,
     int32_t)
+
+RADICAL_DIRECT_GET("UnityEngine.Mesh::HasBoneWeights()", bool, mesh_has_bone_weights_direct, mesh_has_bone_weights)
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBoneWeightsImpl()", Il2CppArray*, mesh_get_bone_weights_direct,
+              (Il2CppObject* self)) {
+    static Il2CppClass* bw_cls = managed::find_class("UnityEngine", "BoneWeight");
+    if (!bw_cls) return nullptr;
+    std::vector<BoneWeight> out;
+    collect_mesh_bone_weights(object_cast<Mesh>(managed::cached_ptr(self)), out);
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(bw_cls, out.size());
+    if (arr && !out.empty()) std::memcpy(managed::array_data(arr), out.data(), out.size() * sizeof(BoneWeight));
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetBoneWeightsImpl(UnityEngine.BoneWeight[])", void, mesh_set_bone_weights_direct,
+              (Il2CppObject* self, Il2CppArray* weights)) {
+    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
+    if (!weights) {
+        write_mesh_bone_weights(m, nullptr, 0);
+        return;
+    }
+    const size_t n = size_t(il2cpp::il2cpp_array_length(weights));
+    const auto* src = n ? static_cast<const BoneWeight*>(managed::array_data(weights)) : nullptr;
+    write_mesh_bone_weights(m, src, n);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBoneWeightsNonAllocImpl(UnityEngine.BoneWeight[])", void,
+              mesh_get_bone_weights_nonalloc_direct, (Il2CppObject* self, Il2CppArray* out_arr)) {
+    if (!out_arr) return;
+    std::vector<BoneWeight> out;
+    collect_mesh_bone_weights(object_cast<Mesh>(managed::cached_ptr(self)), out);
+    const size_t cap = size_t(il2cpp::il2cpp_array_length(out_arr));
+    const size_t n = std::min(cap, out.size());
+    if (n > 0) std::memcpy(managed::array_data(out_arr), out.data(), n * sizeof(BoneWeight));
+}
+
+RADICAL_DIRECT_GET("UnityEngine.Mesh::GetBindposeCount()", int32_t, mesh_get_bindpose_count_direct,
+                   mesh_get_bindpose_count)
+
+RADICAL_ICALL("UnityEngine.Mesh::get_bindposes()", Il2CppArray*, mesh_get_bindposes_direct, (Il2CppObject* self)) {
+    static Il2CppClass* mat_cls = managed::find_class("UnityEngine", "Matrix4x4");
+    if (!mat_cls) return nullptr;
+    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
+    if (!m) return il2cpp::il2cpp_array_new(mat_cls, 0);
+    const auto& poses = m->bind_poses();
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(mat_cls, poses.size());
+    if (arr && !poses.empty()) std::memcpy(managed::array_data(arr), poses.data(), poses.size() * sizeof(Matrix4));
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::set_bindposes(UnityEngine.Matrix4x4[])", void, mesh_set_bindposes_direct,
+              (Il2CppObject* self, Il2CppArray* poses)) {
+    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
+    if (!poses) {
+        write_mesh_bindposes(m, nullptr, 0);
+        return;
+    }
+    const size_t n = size_t(il2cpp::il2cpp_array_length(poses));
+    const auto* src = n ? static_cast<const Matrix4*>(managed::array_data(poses)) : nullptr;
+    write_mesh_bindposes(m, src, n);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBindposesNonAllocImpl(UnityEngine.Matrix4x4[])", void,
+              mesh_get_bindposes_nonalloc_direct, (Il2CppObject* self, Il2CppArray* out_arr)) {
+    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
+    if (!m || !out_arr) return;
+    const auto& poses = m->bind_poses();
+    const size_t cap = size_t(il2cpp::il2cpp_array_length(out_arr));
+    const size_t n = std::min(cap, poses.size());
+    if (n > 0) std::memcpy(managed::array_data(out_arr), poses.data(), n * sizeof(Matrix4));
+}
