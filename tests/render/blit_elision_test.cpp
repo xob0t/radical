@@ -686,6 +686,25 @@ int main() {
         render::release_temporary(b);
     }
 
+    // 4l. Regression: Switching color_format between two Unity GraphicsFormats that share the same device
+    //     gfx::Format (e.g. R8G8B8A8_UNorm <-> R8G8B8A8_SRGB -> RGBA8) keeps the GPU color texture and
+    //     establishes attachments_ready() == true after create()/gpu() without re-entering create() forever.
+    {
+        auto* rt = new render::RenderTexture();
+        rt->width = 16;
+        rt->height = 16;
+        rt->color_format = render::fmt::R8G8B8A8_UNorm;
+        rt->depth_format = render::fmt::None;
+        expect(rt->create() && rt->attachments_ready(), "initial R8G8B8A8_UNorm RT is attachments_ready");
+        gfx::Texture* orig = rt->color.get();
+
+        rt->color_format = render::fmt::R8G8B8A8_SRGB;
+        expect(!rt->attachments_ready(), "changing color_format marks attachments_ready false until synced");
+        expect(rt->gpu() == orig && rt->attachments_ready(),
+               "gpu()/create() reuses same RGBA8 texture and restores attachments_ready() == true");
+        rt->release();
+    }
+
     // 5. Counting non-HDR device (Vita model): prove exact 0 BlitCopy draws & 0 extra color RT allocations for:
     //    - 3-effect chain with 2 pass-throughs + 1 final direct-to-screen draw (only 1 draw total, 1 color RT);
     //    - PostProcessLayer pattern Blit(temp, dst); ReleaseTemporary(temp) (0 draws, 0 extra color RT).

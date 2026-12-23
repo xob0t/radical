@@ -1221,6 +1221,12 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
             depth.reset();
             return false;
         }
+    } else if (want_color && color) {
+        // Reused existing device color texture (e.g., Unity GraphicsFormat changed to another format
+        // mapping to the same device gfx::Format); keep created_gformat/created_mips synchronized so
+        // attachments_ready() holds immediately after create_on().
+        created_gformat = color_format;
+        if (color->desc.mips == levels) created_mips = levels;
     }
     if (!want_color) {
         flush_deferred_blit_for(this);
@@ -1258,8 +1264,9 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
 bool RenderTexture::attachments_ready() const {
     if (!color && !depth) return false;
     if (color_format != fmt::None) {
+        const int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
         if (!color || color->desc.width != width || color->desc.height != height ||
-            created_gformat != color_format)
+            created_gformat != color_format || (color->desc.mips != levels && created_mips != levels))
             return false;
     } else if (color) {
         return false;
