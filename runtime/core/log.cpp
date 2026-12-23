@@ -415,8 +415,11 @@ struct Log {
     uint64_t queued = 0, done = 0;
     // Admission tickets: a caller takes `next_ticket` and goes in when `serving` reaches it.
     uint64_t next_ticket = 0, serving = 0;
-    // Stream ranges the file didn't take (merged when they touch).
-    std::vector<std::pair<uint64_t, uint64_t>> lost;
+    // Stream ranges the file didn't take (merged when they touch; fixed-capacity so writer_main never
+    // allocates on Core 1 even after repeated write failures). Overflow ranges coalesce into the last slot.
+    static constexpr size_t kMaxLostRanges = 64;
+    std::pair<uint64_t, uint64_t> lost[kMaxLostRanges]{};
+    size_t lost_count = 0;
     std::atomic<bool> async{false};  // a writer takes the queue; cleared by the writer at its last empty check
     bool stop = false, writer_idle = false, held = false;
     std::atomic<ThreadToken> writer{kNoThread};
@@ -512,16 +515,23 @@ struct QLock {
 };
 
 bool overlaps_lost(const Log& s, uint64_t begin, uint64_t end) {
-    for (const auto& r : s.lost)
-        if (r.first < end && begin < r.second) return true;
+    for (size_t i = 0; i < s.lost_count; i++)
+        if (s.lost[i].first < end && begin < s.lost[i].second) return true;
     return false;
 }
 
 void add_lost(Log& s, uint64_t begin, uint64_t end) {
     if (begin >= end) return;
     s.lost_bytes += end - begin;
-    if (!s.lost.empty() && s.lost.back().second >= begin) s.lost.back().second = std::max(s.lost.back().second, end);
-    else s.lost.emplace_back(begin, end);
+    if (s.lost_count > 0 && s.lost[s.lost_count - 1].second >= begin) {
+        s.lost[s.lost_count - 1].second = std::max(s.lost[s.lost_count - 1].second, end);
+    } else if (s.lost_count < Log::kMaxLostRanges) {
+        s.lost[s.lost_count++] = {begin, end};
+    } else {
+        // Coalesce overflow into the last slot without allocating: callers in [last.first, end) may
+        // conservatively retry a direct write rather than missing a lost range.
+        s.lost[Log::kMaxLostRanges - 1].second = std::max(s.lost[Log::kMaxLostRanges - 1].second, end);
+    }
 }
 
 // The emergency route's write of whole lines: direct OS file write; takes no lock and no CV notify.
@@ -975,7 +985,7 @@ void log_open(const char* path) {
         s.read = s.used = 0;
         s.queued = s.done = 0;
         s.next_ticket = s.serving = 0;
-        s.lost.clear();
+        s.lost_count = 0;
         s.lines = s.bytes = s.writes = s.waits = s.lost_bytes = 0;
         s.wait_seconds = s.longest_write = 0;
         s.stop = false;

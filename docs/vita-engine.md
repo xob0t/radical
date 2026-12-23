@@ -535,15 +535,16 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
   deterministic null mixer) decode at the Play, so their output differs from main's by that rounding after a clip
   repeats; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
 - **Core isolation & cooperative yielding.** On PS Vita (`runtime/core/native_thread.h`, `runtime/audio/mixer.h`),
-  Core 0 is dedicated to the main gameplay/render thread (`hosts/vita/game_main.cpp`), Core 1 runs the zero-malloc
-  `Priority::Realtime` output thread (`radical_audio_out`) plus zero-malloc utility threads (`radical_log`,
-  `radical_console`, `radical_resume`), and Core 2 runs the three equal-priority `Priority::Low` audio workers
-  (`radical_audio_stream`, `radical_audio_mem`, `radical_audio_load`). Isolating `radical_audio_out` (prio 143) from
-  the `Priority::Low` (prio 167) workers eliminates prio-143 → prio-167 → prio-159 priority inversions on vitasdk
-  newlib's global non-PI `__malloc_lock`, while equal priority plus cooperative `platform::yield_thread()` between
-  decode/open/fill chunks prevents any one worker from FIFO-starving its peers on Core 2. The loader decodes 4096
-  frames at a time (about 4 ms on the console), yields between pieces, and immediately re-checks its queues so a
-  play's read or full-cache upgrade goes first.
+  Core 0 is dedicated to the main gameplay/render thread (`hosts/vita/game_main.cpp`), Core 1 runs the
+  `Priority::Realtime` output thread (`radical_audio_out`) plus utility threads whose steady-state loops are
+  allocation-free (`radical_log`, `radical_console`, `radical_resume`; thread exit deletes the callable during
+  teardown), and Core 2 runs the equal-priority `Priority::Low` gameplay background workers (`radical_audio_stream`,
+  `radical_audio_mem`, `radical_audio_load`, `radical_tp_preload`, `radical_first_use`, `radical_frames`). Isolating
+  `radical_audio_out` (prio 143) from the `Priority::Low` (prio 167) workers eliminates prio-143 → prio-167 → prio-159
+  priority inversions on vitasdk newlib's global non-PI `__malloc_lock`, while equal priority plus cooperative
+  `platform::yield_thread()` between decode/open/fill chunks prevents any one worker from FIFO-starving its peers on
+  Core 2. The loader decodes 4096 frames at a time (about 4 ms on the console), yields between pieces, and immediately
+  re-checks its queues so a play's read or full-cache upgrade goes first.
 - **Memory.** The budget is 8 MiB on desktop / 20 MiB on PS Vita (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts
   every buffer of samples that lives, also one a clip has let go while a voice still reads it. A decode that finds no
   room lets go of unpinned clips no voice started for 2 s, coldest first by exponentially decayed play heat (12 s

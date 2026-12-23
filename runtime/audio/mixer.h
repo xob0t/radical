@@ -127,9 +127,10 @@ struct SourceShared;
 
 // Thread priority & PS Vita core affinity policy for the audio subsystem.
 // Core 0 is dedicated to the main gameplay/render thread (hosts/vita/game_main.cpp).
-// Core 1 runs the zero-malloc Realtime output thread (isolated from Low malloc-calling workers),
-// while Core 2 runs the three equal-priority Low audio workers (stream, mem, load) so prio-143
-// audio output can never preempt a prio-167 worker holding newlib's global non-PI __malloc_lock.
+// Core 1 runs the Realtime output thread (steady-state mix loop is allocation-free, isolated from Low
+// malloc-calling workers), while Core 2 runs the three equal-priority Low audio workers (stream, mem,
+// load) so prio-143 audio output can never preempt a prio-167 worker holding newlib's global non-PI
+// __malloc_lock.
 struct AudioThreadSpec {
     platform::NativeThread::Priority priority;
     platform::NativeThread::Affinity affinity;

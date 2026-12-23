@@ -170,6 +170,12 @@ public:
     // prepared and pooled. Leases handed out stay valid. Safe to call twice.
     void stop();
 
+    // PS Vita thread placement: matches other gameplay malloc-calling background workers (Low on Core 2)
+    // so Realtime audio output on Core 1 never preempts it while holding newlib's global __malloc_lock
+    // and it cannot priority-preempt Core 2 audio workers.
+    static constexpr platform::NativeThread::Priority kThreadPriority = platform::NativeThread::Priority::Low;
+    static constexpr platform::NativeThread::Affinity kThreadAffinity = platform::NativeThread::Affinity::Core2;
+
     // Serials at or above this are the upper band: what the game draws now (a draw's group, a group
     // named for now). Below it, the lower band: groups named for later, read behind the upper band's and
     // dropped first when room is short.

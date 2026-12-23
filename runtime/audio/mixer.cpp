@@ -4086,10 +4086,11 @@ void Mixer::streamer_main() {
         for (const auto& s : cached) {
             if (s->cancelled.load() || s->released.load() || s->settled()) continue;
             s->note_worker(Stream::Owner::Streamer);
-            if (open_on_worker(*s, true, OpenTimes::Opener::Streamer)) {
-                opened++;
-                platform::yield_thread();
-            }
+            const bool did_open = open_on_worker(*s, true, OpenTimes::Opener::Streamer);
+            if (did_open) opened++;
+            // Yield after both completed opens and partial memory-only opens that hit NeedsFile
+            // (which already built the decoder and decoded read-ahead frames).
+            if (did_open || s->needs_file()) platform::yield_thread();
         }
         return opened;
     };

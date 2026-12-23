@@ -4776,10 +4776,17 @@ void test_vorbis_dsp_pool_and_reuse() {
     };
 
     // 1. Capture ground-truth unpooled reference PCM (RADICAL_AUDIO_VORBIS_SHARED=0).
+    // Choose a seek target past the first seek-table entry (nonzero byte offset) so dsp_->seek is exercised.
+    constexpr int64_t kSeekTarget = 16000;
+    check(!snd_b.vorbis_seek.empty() && int64_t(snd_b.vorbis_seek[0].sample) <= kSeekTarget &&
+              snd_b.vorbis_seek[0].offset > 0,
+          "vorbis pool: clip B seek table has nonzero byte offset before target %lld (first entry sample=%u off=%u)",
+          (long long)kSeekTarget, snd_b.vorbis_seek.empty() ? 0u : snd_b.vorbis_seek[0].sample,
+          snd_b.vorbis_seek.empty() ? 0u : snd_b.vorbis_seek[0].offset);
     set_vorbis_shared_for_tests(0);
     const std::vector<float> ref_a = decode_all(snd_a, mem_a);
     const std::vector<float> ref_b = decode_all(snd_b, mem_b);
-    const std::vector<float> ref_b_seek = decode_all(snd_b, mem_b, 9000);
+    const std::vector<float> ref_b_seek = decode_all(snd_b, mem_b, kSeekTarget);
     const std::vector<float> ref_c = decode_all(snd_c, mem_c);
     check(!ref_a.empty() && !ref_b.empty() && !ref_b_seek.empty() && !ref_c.empty() && ref_a != ref_b,
           "vorbis pool: unpooled reference decodes valid & distinct");
@@ -4810,10 +4817,10 @@ void test_vorbis_dsp_pool_and_reuse() {
                   std::memcmp(pooled_b.data(), ref_b.data(), ref_b.size() * sizeof(float)) == 0,
               "vorbis pool: reused slot decodes clip B bit-exact with zero stale state");
 
-        const std::vector<float> pooled_b_seek = decode_all(snd_b, mem_b, 9000);
+        const std::vector<float> pooled_b_seek = decode_all(snd_b, mem_b, kSeekTarget);
         check(pooled_b_seek.size() == ref_b_seek.size() &&
                   std::memcmp(pooled_b_seek.data(), ref_b_seek.data(), ref_b_seek.size() * sizeof(float)) == 0,
-              "vorbis pool: reused slot seeked decode is bit-exact");
+              "vorbis pool: reused slot seeked decode (nonzero seek-table offset) is bit-exact");
 
         // 3. Steady-state zero-alloc during read + seek on BOTH in-memory and windowed (file-backed) hits.
         std::vector<float> scratch(size_t(snd_b.samples) * 2);
@@ -4828,7 +4835,7 @@ void test_vorbis_dsp_pool_and_reuse() {
                     if (n <= 0) break;
                     done += n;
                 }
-                d_mem->seek(9000);
+                d_mem->seek(kSeekTarget);
                 d_mem->read(scratch.data(), 2048);
                 read_allocs = th.allocs();
                 read_frees = th.frees();
@@ -4853,7 +4860,7 @@ void test_vorbis_dsp_pool_and_reuse() {
                     if (n <= 0) break;
                     done += n;
                 }
-                d_win->seek(9000);
+                d_win->seek(kSeekTarget);
                 d_win->read(scratch.data(), 2048);
                 win_allocs = th.allocs();
                 win_frees = th.frees();
@@ -4932,7 +4939,7 @@ void test_vorbis_dsp_pool_and_reuse() {
                             std::memcmp(got.data(), ref_a.data(), ref_a.size() * sizeof(float)) != 0)
                             mt_mismatches.fetch_add(1);
                     } else if (pick == 1) {
-                        const auto got = decode_all(snd_b, mem_b, 9000);
+                        const auto got = decode_all(snd_b, mem_b, kSeekTarget);
                         if (got.size() != ref_b_seek.size() ||
                             std::memcmp(got.data(), ref_b_seek.data(), ref_b_seek.size() * sizeof(float)) != 0)
                             mt_mismatches.fetch_add(1);
@@ -4995,7 +5002,15 @@ void test_vorbis_dsp_pool_and_reuse() {
                 m.collect();
                 sm.stream.reset();
                 ss.stream.reset();
-                wait_for([&] { return m.ring_pool_stats().returns >= uint64_t((round + 1) * 2); });
+                const uint64_t want_returns = uint64_t((round + 1) * 2);
+                const bool both_returned = wait_for([&] {
+                    return m.ring_pool_stats().returns >= want_returns &&
+                           vorbis_dsp_pool_stats().returns >= want_returns;
+                });
+                check(both_returned,
+                      "vorbis+ring pool e2e: round %d returned both rings and Vorbis DSP states (ring=%llu dsp=%llu)",
+                      round, (unsigned long long)m.ring_pool_stats().returns,
+                      (unsigned long long)vorbis_dsp_pool_stats().returns);
             }
             const auto rp = m.ring_pool_stats();
             const auto vp = vorbis_dsp_pool_stats();

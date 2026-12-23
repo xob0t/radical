@@ -117,12 +117,13 @@ public:
 
     // Resolves the PS Vita CPU affinity mask for a NativeThread.
     // - Priority::Realtime (audio output) is isolated on Core 1.
-    // - Priority::Low (background malloc-calling workers: audio stream/mem/load, first-use, frame writer)
-    //   defaults to Core 2 so prio-143 Realtime audio output on Core 1 can never preempt a Low worker
-    //   holding vitasdk newlib's global non-PI __malloc_lock (which would stall Core 0 main thread).
+    // - Priority::Low (background malloc-calling workers: audio stream/mem/load, texture-pack preloader,
+    //   first-use, frame writer) defaults to Core 2 so prio-143 Realtime audio output on Core 1 can never
+    //   preempt a Low worker holding vitasdk newlib's global non-PI __malloc_lock (which would stall Core 0).
     // - Priority::Normal / High default to Cores 1|2 (e.g., pre-gameplay shader compiler workers).
-    // - Explicit Core1 / Core2 / Cores12 overrides let zero-malloc utility threads (log, console, resume)
-    //   stay on Core 1 so they never priority-preempt equal-priority Low workers on Core 2.
+    // - Explicit Core1 / Core2 / Cores12 overrides let utility threads whose steady-state loops are
+    //   allocation-free (log, console, resume; thread exit deletes the callable during teardown) stay on
+    //   Core 1 so they never priority-preempt equal-priority Low workers on Core 2.
     static constexpr int vita_affinity_mask(Priority priority, Affinity affinity = Affinity::Default) noexcept {
         switch (affinity) {
             case Affinity::Core1: return kVitaCpuMaskUser1;

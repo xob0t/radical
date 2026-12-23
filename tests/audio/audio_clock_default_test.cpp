@@ -13,6 +13,7 @@
 #include "audio/clip.h"
 #include "audio/mixer.h"
 #include "player/timing.h"
+#include "render/texture_pack_preload.h"
 #include "test_env.h"
 
 using namespace radical;
@@ -152,6 +153,14 @@ void vita_thread_affinity_policy() {
            "audio_stream, audio_mem, audio_load all pin to Core 2");
     expect((out_mask & (stream_mask | mem_mask | load_mask)) == 0,
            "audio_out core mask is strictly disjoint from all audio workers (prevents __malloc_lock inversion)");
+
+    // Texture-pack preloader allocates during gameplay: must also sit at Priority::Low on Core 2,
+    // disjoint from Realtime audio_out on Core 1 and equal in priority to Core 2 audio workers.
+    using TPPreloader = render::texture_pack::Preloader;
+    const int tp_mask = NT::vita_affinity_mask(TPPreloader::kThreadPriority, TPPreloader::kThreadAffinity);
+    expect(TPPreloader::kThreadPriority == NT::Priority::Low && tp_mask == NT::kVitaCpuMaskUser2 &&
+               (out_mask & tp_mask) == 0,
+           "texture_pack_preload runs at Priority::Low on Core 2 (disjoint from Core 1 audio_out)");
 
     // RingBufferPool default slot/byte bounds.
     expect(audio::RingBufferPool::kDefaultMaxBuffers == 24 &&

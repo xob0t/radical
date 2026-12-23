@@ -157,7 +157,8 @@ bool Preloader::start() {
     if (started_) return true;
     if (stop_) return false;
     // The worker waits for this lock before it looks at anything.
-    started_ = thread_.start("radical_tp_preload", [this] { run(); }, platform::NativeThread::kDefaultStack);
+    started_ = thread_.start("radical_tp_preload", [this] { run(); }, platform::NativeThread::kDefaultStack,
+                             kThreadPriority, kThreadAffinity);
     return started_;
 }
 
