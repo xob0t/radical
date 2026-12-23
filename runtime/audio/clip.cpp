@@ -729,6 +729,72 @@ uint64_t ClipAudio::evict_decoded_for_heap() {
     return n;
 }
 
+size_t ClipAudio::try_evict_decoded_for_oom() noexcept {
+    if (g_decode_used.load(std::memory_order_relaxed) <= 0) return 0;
+    constexpr size_t kBatch = 32;
+    std::shared_ptr<const ClipAudio> batch[kBatch];
+    size_t cursor = 0;
+    size_t total_freed = 0;
+    for (;;) {
+        size_t count = 0;
+        bool done = false;
+        {
+            std::unique_lock<platform::Mutex> lock(g_decoded_lock, std::try_to_lock);
+            if (!lock.owns_lock()) break;
+            auto& v = *g_decoded_clips;
+            while (cursor < v.size() && count < kBatch) {
+                if (auto c = v[cursor].lock()) {
+                    if (!c->decoded()) {
+                        c->in_decoded_list_ = false;
+                        v[cursor].reset();
+                    }
+                    // Always destroy shared_ptr<const ClipAudio> outside g_decoded_lock.
+                    batch[count++] = std::move(c);
+                }
+                cursor++;
+            }
+            if (cursor >= v.size()) {
+                size_t w = 0;
+                for (size_t r = 0; r < v.size(); r++) {
+                    if (!v[r].expired()) {
+                        if (w != r) v[w] = std::move(v[r]);
+                        w++;
+                    }
+                }
+                v.resize(w);
+                done = true;
+            }
+        }
+        for (size_t i = 0; i < count; i++) {
+            const auto& c = batch[i];
+            if (c->decoded()) {
+                std::shared_ptr<Bytes> gone;
+                uint64_t bytes = 0;
+                {
+                    std::unique_lock<platform::Mutex> clip_lock(c->decoded_lock_, std::try_to_lock);
+                    if (clip_lock.owns_lock() && c->decoded_) {
+                        bytes = c->decoded_->size();
+                        c->decoded_ready_.store(false, std::memory_order_release);
+                        gone = std::move(c->decoded_);
+                        c->decoded_.reset();
+                        c->plays_since_evict_.store(0, std::memory_order_relaxed);
+                        c->decode_claimed_.store(false, std::memory_order_release);
+                    }
+                }
+                if (gone) {
+                    std::weak_ptr<Bytes> probe = gone;
+                    gone.reset();
+                    g_decode_evicted.fetch_add(1, std::memory_order_relaxed);
+                    if (probe.expired()) total_freed += size_t(bytes);
+                }
+            }
+            batch[i].reset();
+        }
+        if (done) break;
+    }
+    return total_freed;
+}
+
 void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget, uint64_t prime_budget) {
     g_read_ahead_bytes.store(bytes);
     g_read_ahead_budget.store(int64_t(budget));

@@ -2191,6 +2191,22 @@ void test_c_heap_eviction_hysteresis() {
     check(ClipAudio::evict_decoded_for_heap() >= 1 && !c1->decoded(),
           "heap hysteresis: headroom < kCHeapEvictReserveBytes evicts idle decoded clips");
 
+    // Non-blocking emergency OOM eviction drops even freshly-played unpinned clips, returns freed bytes,
+    // and returns 0 on a second call (or when bytes are pinned by an open decoder) so on_new_failed never loops.
+    g_hyst_heap_free = 11 * 1024 * 1024;
+    c1->note_play();
+    c2->note_play();
+    check(c1->decode_once() && c1->decoded(), "oom evict: c1 decoded");
+    check(c2->decode_once() && c2->decoded(), "oom evict: c2 decoded");
+    auto pinned_dec = c2->open_mixer_decodable(0);
+    check(pinned_dec != nullptr, "oom evict: opened mixer decoder pinning c2");
+    const size_t freed1 = ClipAudio::try_evict_decoded_for_oom();
+    check(freed1 > 0 && !c1->decoded() && !c2->decoded(),
+          "oom evict: drops all decoded clips and reports freed bytes of unpinned clip");
+    check(ClipAudio::try_evict_decoded_for_oom() == 0,
+          "oom evict: second call returns 0 even while pinned decoder still holds c2 buffer");
+    pinned_dec.reset();
+
     ClipAudio::set_c_heap_probe(nullptr);
 }
 
