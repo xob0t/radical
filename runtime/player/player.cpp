@@ -3332,6 +3332,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = new GameObject();
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
+        dst_go->is_static = src_go->is_static;
         dst_go->set_tag_id(src_go->tag_id());
         dst_go->set_active_self(src_go->active_self());
         dst_go->scene_handle = target_scene;

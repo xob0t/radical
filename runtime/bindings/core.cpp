@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -16,6 +17,7 @@
 #include "assets/settings.h"
 #include "bindings/box_collider.h"
 #include "core/animation_curve.h"
+#include "core/gradient.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/object.h"
@@ -111,6 +113,108 @@ RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::Free(System.Void*)", void
 RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(System.Void*)", void,
               bindings_free_native_owned, (void* p)) {
     managed::bindings_free(p);
+}
+
+// --- Unity.Collections.LowLevel.Unsafe.UnsafeUtility -------------------------------------
+// Portable aligned allocator backed by std::malloc/std::free so NativeArray / UnsafeUtility
+// work identically on Windows, Linux, and PS Vita (newlib) for any valid power-of-2 alignment.
+namespace {
+
+constexpr int32_t kMaxUnsafeAlignment = 1 << 20;  // 1 MiB cap prevents alignment-overhead overflow
+
+bool valid_unsafe_size(int64_t size, size_t& out) {
+    if (size <= 0 || uint64_t(size) > uint64_t(std::numeric_limits<size_t>::max())) return false;
+    out = size_t(size);
+    return true;
+}
+
+void* unsafe_alloc_aligned(int64_t size, int32_t alignment) {
+    if (size < 0) return nullptr;
+    // Unity requires alignment to be a positive power of two (e.g. 1, 2, 4, 8, 16, ...).
+    if (alignment <= 0 || alignment > kMaxUnsafeAlignment) return nullptr;
+    const uint32_t raw_align = uint32_t(alignment);
+    if ((raw_align & (raw_align - 1u)) != 0u) return nullptr;
+    const size_t align = std::max<size_t>(size_t(raw_align), sizeof(void*));
+    // Validate 64-bit size BEFORE narrowing to 32-bit size_t on ARMv7 / Vita.
+    const uint64_t payload64 = size > 0 ? uint64_t(size) : uint64_t(1);
+    const uint64_t overhead64 = uint64_t(align) + uint64_t(sizeof(void*));
+    const uint64_t max_size = uint64_t(std::numeric_limits<size_t>::max());
+    if (overhead64 > max_size || payload64 > max_size - overhead64) return nullptr;
+    void* raw = std::malloc(size_t(payload64 + overhead64));
+    if (!raw) return nullptr;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(raw) + sizeof(void*);
+    const uintptr_t aligned = (base + (align - 1u)) & ~(align - 1u);
+    void* ptr = reinterpret_cast<void*>(aligned);
+    std::memcpy(static_cast<uint8_t*>(ptr) - sizeof(void*), &raw, sizeof(void*));
+    return ptr;
+}
+
+void unsafe_free_aligned(void* memory) {
+    if (!memory) return;
+    void* raw = nullptr;
+    std::memcpy(&raw, static_cast<uint8_t*>(memory) - sizeof(void*), sizeof(void*));
+    std::free(raw);
+}
+
+}  // namespace
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator)",
+              void*, unsafe_utility_malloc, (int64_t size, int32_t alignment, int32_t /*allocator*/)) {
+    return unsafe_alloc_aligned(size, alignment);
+}
+
+// Unity 6000.3 added a trailing IntPtr parameter to UnsafeUtility.Malloc.
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Malloc(System.Int64,System.Int32,Unity.Collections.Allocator,System.IntPtr)",
+              void*, unsafe_utility_malloc_4,
+              (int64_t size, int32_t alignment, int32_t /*allocator*/, intptr_t /*safety*/)) {
+    return unsafe_alloc_aligned(size, alignment);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MallocTracked(System.Int64,System.Int32,Unity.Collections.Allocator,System.Int32)",
+              void*, unsafe_utility_malloc_tracked_4,
+              (int64_t size, int32_t alignment, int32_t /*allocator*/, int32_t /*callstacks_to_skip*/)) {
+    return unsafe_alloc_aligned(size, alignment);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MallocTracked(System.Int64,System.Int32,Unity.Collections.Allocator,System.Int32,System.IntPtr)",
+              void*, unsafe_utility_malloc_tracked_5,
+              (int64_t size, int32_t alignment, int32_t /*allocator*/, int32_t /*callstacks_to_skip*/, intptr_t /*safety*/)) {
+    return unsafe_alloc_aligned(size, alignment);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::Free(System.Void*,Unity.Collections.Allocator)", void,
+              unsafe_utility_free, (void* memory, int32_t /*allocator*/)) {
+    unsafe_free_aligned(memory);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::FreeTracked(System.Void*,Unity.Collections.Allocator)",
+              void, unsafe_utility_free_tracked, (void* memory, int32_t /*allocator*/)) {
+    unsafe_free_aligned(memory);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCpy(System.Void*,System.Void*,System.Int64)", void,
+              unsafe_utility_memcpy, (void* destination, void* source, int64_t size)) {
+    size_t n = 0;
+    if (destination && source && valid_unsafe_size(size, n)) std::memcpy(destination, source, n);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemMove(System.Void*,System.Void*,System.Int64)", void,
+              unsafe_utility_memmove, (void* destination, void* source, int64_t size)) {
+    size_t n = 0;
+    if (destination && source && valid_unsafe_size(size, n)) std::memmove(destination, source, n);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet(System.Void*,System.Byte,System.Int64)", void,
+              unsafe_utility_memset, (void* destination, uint8_t value, int64_t size)) {
+    size_t n = 0;
+    if (destination && valid_unsafe_size(size, n)) std::memset(destination, int(value), n);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp(System.Void*,System.Void*,System.Int64)",
+              int32_t, unsafe_utility_memcmp, (void* ptr1, void* ptr2, int64_t size)) {
+    size_t n = 0;
+    if (!ptr1 || !ptr2 || !valid_unsafe_size(size, n)) return 0;
+    return int32_t(std::memcmp(ptr1, ptr2, n));
 }
 
 // --- Object ------------------------------------------------------------------------------
@@ -563,6 +667,17 @@ RADICAL_ICALL("UnityEngine.GameObject::get_scene_Injected(System.IntPtr,UnityEng
     *ret = go ? go->scene_handle : 0;
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::get_isStatic_Injected(System.IntPtr)", bool, game_object_get_is_static,
+              (intptr_t self)) {
+    GameObject* go = object_cast<GameObject>(self);
+    return go && go->is_static;
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_isStatic_Injected(System.IntPtr,System.Boolean)", void,
+              game_object_set_is_static, (intptr_t self, bool value)) {
+    if (GameObject* go = object_cast<GameObject>(self)) go->is_static = value;
+}
+
 // --- Component, Behaviour, MonoBehaviour -------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Component::get_gameObject_Injected(System.IntPtr)", intptr_t, component_get_game_object,
@@ -744,6 +859,8 @@ RADICAL_DIRECT_GET("UnityEngine.GameObject::get_activeInHierarchy()", bool, game
                    game_object_get_active_in_hierarchy)
 RADICAL_DIRECT_PROP("UnityEngine.GameObject", active, bool, "System.Boolean", game_object_get_active,
                     game_object_set_active_obsolete)
+RADICAL_DIRECT_PROP("UnityEngine.GameObject", isStatic, bool, "System.Boolean", game_object_get_is_static,
+                    game_object_set_is_static)
 RADICAL_DIRECT_GET_OBJ("UnityEngine.Component::get_gameObject()", component_game_object_direct, game_object_of)
 
 RADICAL_ICALL("UnityEngine.Component::get_transform()", Il2CppObject*, component_transform_direct,
@@ -2215,4 +2332,205 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::get_postWrapMode()", int32_t, anim_cu
 RADICAL_ICALL("UnityEngine.AnimationCurve::set_postWrapMode(UnityEngine.WrapMode)", void,
               anim_curve_set_post_wrap_direct, (Il2CppObject* self, int32_t mode)) {
     anim_curve_set_post_wrap(direct_curve_handle(self), mode);
+}
+
+// --- Gradient ------------------------------------------------------------------------------
+
+namespace {
+
+intptr_t direct_gradient_handle(Il2CppObject* self) {
+    intptr_t ptr = 0;
+    managed::instance_field(self, "m_Ptr", &ptr);
+    return ptr;
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Gradient::Init()", intptr_t, gradient_init, ()) { return create_gradient(); }
+
+RADICAL_ICALL("UnityEngine.Gradient::Cleanup_Injected(System.IntPtr)", void, gradient_cleanup, (intptr_t self)) {
+    destroy_gradient(self);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::Cleanup()", void, gradient_cleanup_direct, (Il2CppObject* self)) {
+    destroy_gradient(direct_gradient_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::Evaluate_Injected(System.IntPtr,System.Single,UnityEngine.Color&)", void,
+              gradient_evaluate, (intptr_t self, float time, Color* ret)) {
+    if (!ret) return;
+    *ret = evaluate_gradient(self, time);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::Evaluate_Injected(System.Single,UnityEngine.Color&)", void,
+              gradient_evaluate_direct, (Il2CppObject* self, float time, Color* ret)) {
+    gradient_evaluate(direct_gradient_handle(self), time, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::Internal_Equals_Injected(System.IntPtr,System.IntPtr)", bool,
+              gradient_internal_equals, (intptr_t self, intptr_t other)) {
+    return gradients_equal(self, other);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::Internal_Equals(System.IntPtr)", bool, gradient_internal_equals_direct,
+              (Il2CppObject* self, intptr_t other)) {
+    return gradients_equal(direct_gradient_handle(self), other);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_colorKeys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, gradient_get_color_keys, (intptr_t self, BlittableArrayWrapper* ret)) {
+    if (!ret) return;
+    bindings::fill_blittable_array(ret, nullptr, 0, 0);
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    std::vector<GradientColorKey> keys;
+    g.get_color_keys(keys);
+    bindings::fill_blittable_array(ret, keys);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_colorKeys()", Il2CppArray*, gradient_get_color_keys_direct,
+              (Il2CppObject* self)) {
+    NativeGradient g;
+    std::vector<GradientColorKey> keys;
+    if (copy_gradient(direct_gradient_handle(self), g)) g.get_color_keys(keys);
+    Il2CppClass* elem = managed::find_class("UnityEngine", "GradientColorKey");
+    if (!elem) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, keys.size());
+    if (arr && !keys.empty())
+        std::memcpy(managed::array_data(arr), keys.data(), keys.size() * sizeof(GradientColorKey));
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_colorKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_set_color_keys, (intptr_t self, ManagedSpanWrapper* span)) {
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    const auto* keys = (span && span->begin && span->length > 0)
+                           ? static_cast<const GradientColorKey*>(span->begin)
+                           : nullptr;
+    g.set_color_keys(keys, keys ? size_t(span->length) : 0u);
+    update_gradient(self, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_colorKeys(UnityEngine.GradientColorKey[])", void,
+              gradient_set_color_keys_direct, (Il2CppObject* self, Il2CppArray* arr)) {
+    const intptr_t h = direct_gradient_handle(self);
+    NativeGradient g;
+    if (!copy_gradient(h, g)) return;
+    const size_t n = arr ? il2cpp::il2cpp_array_length(arr) : 0u;
+    const auto* keys = n ? static_cast<const GradientColorKey*>(managed::array_data(arr)) : nullptr;
+    g.set_color_keys(keys, n);
+    update_gradient(h, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_alphaKeys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, gradient_get_alpha_keys, (intptr_t self, BlittableArrayWrapper* ret)) {
+    if (!ret) return;
+    bindings::fill_blittable_array(ret, nullptr, 0, 0);
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    std::vector<GradientAlphaKey> keys;
+    g.get_alpha_keys(keys);
+    bindings::fill_blittable_array(ret, keys);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_alphaKeys()", Il2CppArray*, gradient_get_alpha_keys_direct,
+              (Il2CppObject* self)) {
+    NativeGradient g;
+    std::vector<GradientAlphaKey> keys;
+    if (copy_gradient(direct_gradient_handle(self), g)) g.get_alpha_keys(keys);
+    Il2CppClass* elem = managed::find_class("UnityEngine", "GradientAlphaKey");
+    if (!elem) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, keys.size());
+    if (arr && !keys.empty())
+        std::memcpy(managed::array_data(arr), keys.data(), keys.size() * sizeof(GradientAlphaKey));
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_alphaKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_set_alpha_keys, (intptr_t self, ManagedSpanWrapper* span)) {
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    const auto* keys = (span && span->begin && span->length > 0)
+                           ? static_cast<const GradientAlphaKey*>(span->begin)
+                           : nullptr;
+    g.set_alpha_keys(keys, keys ? size_t(span->length) : 0u);
+    update_gradient(self, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_alphaKeys(UnityEngine.GradientAlphaKey[])", void,
+              gradient_set_alpha_keys_direct, (Il2CppObject* self, Il2CppArray* arr)) {
+    const intptr_t h = direct_gradient_handle(self);
+    NativeGradient g;
+    if (!copy_gradient(h, g)) return;
+    const size_t n = arr ? il2cpp::il2cpp_array_length(arr) : 0u;
+    const auto* keys = n ? static_cast<const GradientAlphaKey*>(managed::array_data(arr)) : nullptr;
+    g.set_alpha_keys(keys, n);
+    update_gradient(h, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_mode_Injected(System.IntPtr)", int32_t, gradient_get_mode, (intptr_t self)) {
+    NativeGradient g;
+    return copy_gradient(self, g) ? g.mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_mode_Injected(System.IntPtr,UnityEngine.GradientMode)", void,
+              gradient_set_mode, (intptr_t self, int32_t mode)) {
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    g.mode = mode;
+    update_gradient(self, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_mode()", int32_t, gradient_get_mode_direct, (Il2CppObject* self)) {
+    return gradient_get_mode(direct_gradient_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_mode(UnityEngine.GradientMode)", void, gradient_set_mode_direct,
+              (Il2CppObject* self, int32_t mode)) {
+    gradient_set_mode(direct_gradient_handle(self), mode);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_colorSpace_Injected(System.IntPtr)", int32_t, gradient_get_color_space,
+              (intptr_t self)) {
+    NativeGradient g;
+    return copy_gradient(self, g) ? g.color_space : -1;
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::set_colorSpace_Injected(System.IntPtr,UnityEngine.ColorSpace)", void,
+              gradient_set_color_space, (intptr_t self, int32_t space)) {
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    g.color_space = space;
+    update_gradient(self, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::SetKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_set_keys,
+              (intptr_t self, ManagedSpanWrapper* color_keys, ManagedSpanWrapper* alpha_keys)) {
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    const auto* ck = (color_keys && color_keys->begin && color_keys->length > 0)
+                         ? static_cast<const GradientColorKey*>(color_keys->begin)
+                         : nullptr;
+    const auto* ak = (alpha_keys && alpha_keys->begin && alpha_keys->length > 0)
+                         ? static_cast<const GradientAlphaKey*>(alpha_keys->begin)
+                         : nullptr;
+    g.set_color_keys(ck, ck ? size_t(color_keys->length) : 0u);
+    g.set_alpha_keys(ak, ak ? size_t(alpha_keys->length) : 0u);
+    update_gradient(self, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::SetKeys(UnityEngine.GradientColorKey[],UnityEngine.GradientAlphaKey[])", void,
+              gradient_set_keys_direct, (Il2CppObject* self, Il2CppArray* color_keys, Il2CppArray* alpha_keys)) {
+    const intptr_t h = direct_gradient_handle(self);
+    NativeGradient g;
+    if (!copy_gradient(h, g)) return;
+    const size_t cn = color_keys ? il2cpp::il2cpp_array_length(color_keys) : 0u;
+    const size_t an = alpha_keys ? il2cpp::il2cpp_array_length(alpha_keys) : 0u;
+    const auto* ck = cn ? static_cast<const GradientColorKey*>(managed::array_data(color_keys)) : nullptr;
+    const auto* ak = an ? static_cast<const GradientAlphaKey*>(managed::array_data(alpha_keys)) : nullptr;
+    g.set_color_keys(ck, cn);
+    g.set_alpha_keys(ak, an);
+    update_gradient(h, g);
 }

@@ -664,6 +664,7 @@ public:
     int32_t layer = 0;
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
+    bool is_static = false;
     // When it last became active in hierarchy (made active, or activated again): GameObject.Find returns the earliest,
     // as Unity's active-object list does.
     uint32_t activation_seq = next_activation_seq();

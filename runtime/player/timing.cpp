@@ -231,6 +231,12 @@ void advance_frame_time(int frame, float dt, int64_t ticks) {
         state.unscaled_delta_time = kStartupDeltaTime;
         state.delta_time = kStartupDeltaTime * state.time_scale;
     }
+    if (frame == 0) {
+        state.smooth_delta_time = state.delta_time;
+    } else {
+        constexpr float kSmoothWeight = 0.2f;
+        state.smooth_delta_time += (state.delta_time - state.smooth_delta_time) * kSmoothWeight;
+    }
 }
 
 double frame_work_seconds() { return now() - g_frame_start - g_frame_excluded; }

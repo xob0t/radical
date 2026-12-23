@@ -282,6 +282,7 @@ add_library(radical_runtime OBJECT
   runtime/bindings/camera.cpp
   runtime/bindings/box_collider.cpp
   runtime/bindings/application.cpp
+  runtime/bindings/json_utility.cpp
   runtime/bindings/math.cpp
   runtime/core/unity_math.cpp
 )
@@ -740,6 +741,10 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(prefs_delete SOURCES tests/core/prefs_delete_test.cpp RUNTIME BUILD_DIR)
   # PlayerPrefs escaping/persistence, AnimationCurve Hermite/WrapMode/BlittableArrayWrapper and MaterialPropertyBlock texture safety.
   radical_add_test(prefs_and_curve SOURCES tests/core/prefs_and_curve_test.cpp RUNTIME BUILD_DIR)
+  # P0/P1/P2 Unity icalls: JsonUtility, Time.smoothDeltaTime, Gradient, ForceLoadFromInstanceID(EntityId&),
+  # Input.anyKey/anyKeyDown, UnsafeUtility, Sprite.GetPhysicsShapeCount, Tilemap.GetUsedTilesNonAlloc,
+  # Mesh.GetIndices/GetTriangles/GetLodCount, GameObject.isStatic, RenderTexture.depth.
+  radical_add_test(icall_gaps SOURCES tests/core/icall_gaps_test.cpp RUNTIME BUILD_DIR)
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   radical_add_test(director SOURCES tests/player/director_test.cpp RUNTIME BUILD_DIR)
   # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.

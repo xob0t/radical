@@ -1528,6 +1528,8 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_object_new(const Il2CppClass* klass) 
     if (sz < sizeof(Dn2CppObject)) sz = sizeof(Dn2CppObject);
     auto* o = static_cast<Dn2CppObject*>(dn2cpp_alloc(sz));
     o->type = klass->ti;
+    if (klass->ti && (klass->ti->flags & DN2CPP_TF_VALUETYPE) == 0 && klass->ti->finalizer() != nullptr)
+        dn2cpp_register_finalizer(o);
     return reinterpret_cast<Il2CppObject*>(o);
 }
 

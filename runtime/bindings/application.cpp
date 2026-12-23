@@ -280,6 +280,10 @@ RADICAL_ICALL("UnityEngine.Time::get_deltaTime()", float, time_get_delta_time, (
     return state.in_fixed_update ? state.fixed_step_delta_time : state.delta_time;
 }
 
+RADICAL_ICALL("UnityEngine.Time::get_smoothDeltaTime()", float, time_get_smooth_delta_time, ()) {
+    return state.smooth_delta_time;
+}
+
 RADICAL_ICALL("UnityEngine.Time::get_unscaledDeltaTime()", float, time_get_unscaled_delta_time, ()) {
     return state.unscaled_delta_time;
 }

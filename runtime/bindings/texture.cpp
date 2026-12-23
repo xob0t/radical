@@ -826,15 +826,22 @@ RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_width(System.Int32)", render_
 RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_height(System.Int32)", render_texture_set_height_direct,
                    render_texture_set_height, int32_t)
 
-RADICAL_ICALL("UnityEngine.RenderTexture::get_depth()", int32_t, render_texture_depth_direct, (Il2CppObject* self)) {
-    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+RADICAL_ICALL("UnityEngine.RenderTexture::get_depth_Injected(System.IntPtr)", int32_t, render_texture_get_depth,
+              (intptr_t self)) {
+    auto* rt = object_cast<RenderTexture>(self);
     return rt ? fmt::depth_bits(rt->depth_format) : 0;
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::set_depth(System.Int32)", void, render_texture_set_depth_direct,
-              (Il2CppObject* self, int32_t bits)) {
-    render_texture_set_depth_format(managed::cached_ptr(self), fmt::depth_from_bits(std::min(bits, 24)));
+RADICAL_ICALL("UnityEngine.RenderTexture::set_depth_Injected(System.IntPtr,System.Int32)", void,
+              render_texture_set_depth, (intptr_t self, int32_t bits)) {
+    render_texture_set_depth_format(self, fmt::depth_from_bits(std::min(bits, 24)));
 }
+
+RADICAL_DIRECT_GET("UnityEngine.RenderTexture::get_depth()", int32_t, render_texture_depth_direct,
+                   render_texture_get_depth)
+
+RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_depth(System.Int32)", render_texture_set_depth_direct,
+                   render_texture_set_depth, int32_t)
 
 RADICAL_ICALL("UnityEngine.RenderTexture::get_graphicsFormat()", int32_t, render_texture_format_direct, (Il2CppObject* self)) {
     return render_texture_get_color_format(managed::cached_ptr(self), false);

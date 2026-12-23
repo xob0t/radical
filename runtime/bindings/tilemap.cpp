@@ -6,6 +6,7 @@
 // AnimatedTile, rule tiles, the game's own). Cells a scene holds are already resolved in its data.
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -650,11 +651,33 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetUsedTilesCount_Injected(System.I
               tilemap_get_used_tiles_count, (intptr_t self)) {
     Tilemap* tm = tilemap(self);
     if (!tm) return 0;
-    std::vector<bool> used(tm->assets.size(), false);
-    int32_t n = 0;
+    std::unordered_set<Object*> seen;
     for (const Tilemap::Tile& t : tm->tiles)
-        if (t.asset < used.size() && !used[t.asset] && tm->asset_of(t)) used[t.asset] = true, n++;
-    return n;
+        if (Object* asset = tm->asset_of(t)) seen.insert(asset);
+    return int32_t(seen.size());
+}
+
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::Internal_GetUsedTilesNonAlloc_Injected(System.IntPtr,UnityEngine.Object[])",
+              int32_t, tilemap_get_used_tiles_non_alloc, (intptr_t self, Il2CppArray* used_tiles)) {
+    Tilemap* tm = tilemap(self);
+    if (!tm || !used_tiles) return 0;
+    const uint32_t cap = il2cpp::il2cpp_array_length(used_tiles);
+    if (cap == 0) return 0;
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(used_tiles));
+    std::unordered_set<Object*> seen;
+    uint32_t n = 0;
+    for (const Tilemap::Tile& t : tm->tiles) {
+        if (n >= cap) break;
+        Object* asset = tm->asset_of(t);
+        if (!asset || !seen.insert(asset).second) continue;
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(used_tiles), &slots[n++], managed::wrapper_of(asset));
+    }
+    return int32_t(n);
+}
+
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::Internal_GetUsedTilesNonAlloc(UnityEngine.Object[])", int32_t,
+              tilemap_get_used_tiles_non_alloc_direct, (Il2CppObject* self, Il2CppArray* used_tiles)) {
+    return tilemap_get_used_tiles_non_alloc(managed::cached_ptr(self), used_tiles);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetUsedSpritesCount_Injected(System.IntPtr)", int32_t,

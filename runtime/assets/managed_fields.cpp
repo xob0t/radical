@@ -11,6 +11,7 @@
 #include "assets/assets.h"
 #include "core/animation_curve.h"
 #include "core/env_switch.h"
+#include "core/gradient.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/rect_offset.h"
@@ -43,6 +44,7 @@ enum class Kind : uint8_t {
     List,            // List<T>
     RectOffset,      // UnityEngine.RectOffset (4 int32s: left, right, top, bottom)
     AnimationCurve,  // UnityEngine.AnimationCurve (vector<Keyframe> + pre/post infinity + rotationOrder)
+    Gradient,        // UnityEngine.Gradient (8 ColorRGBA keys + 8 ctimes + 8 atimes + mode/colorSpace/counts)
     PropertyName,    // UnityEngine.PropertyName: serialized as a string, held as its int id (core/property_name.h)
     Unsupported,     // serialized by Unity, but not by us: stop
 };
@@ -406,12 +408,19 @@ int plain_struct_size(const char* name) {
 
 // UnityEngine types with native serialization we don't reproduce.
 bool natively_serialized(Il2CppClass* k) {
-    static const char* names[] = {"Gradient", "GUIStyle", "SphericalHarmonicsL2", "LazyLoadReference`1",
-                                  "GUIContent"};
+    static const char* names[] = {"GUIStyle", "SphericalHarmonicsL2", "LazyLoadReference`1", "GUIContent"};
     const char* n = il2cpp::il2cpp_class_get_name(k);
     for (const char* s : names)
         if (std::strcmp(s, n) == 0) return true;
     return false;
+}
+
+bool gradient_has_color_space(const ser::SerializedFile* file) {
+    if (!file) return true;  // default to Unity 2022.2+ / 6000.x layout
+    const std::string& v = file->unity_version();
+    int major = 0, minor = 0;
+    if (std::sscanf(v.c_str(), "%d.%d", &major, &minor) < 2) return true;
+    return major > 2022 || (major == 2022 && minor >= 2);
 }
 
 int primitive_size(int t, bool* is_bool) {
@@ -583,6 +592,18 @@ TypeInfo classify_class(Il2CppClass* k, bool as_element) {
         }
         if (std::strcmp(n, "AnimationCurve") == 0) {
             ti.kind = Kind::AnimationCurve;
+            if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
+                ti.field_off0 = il2cpp::il2cpp_field_get_offset(f);
+                ti.has_field0 = true;
+            }
+            if (FieldInfo* f = find_field_hier(k, "m_RequiresNativeCleanup")) {
+                ti.field_off1 = il2cpp::il2cpp_field_get_offset(f);
+                ti.has_field1 = true;
+            }
+            return ti;
+        }
+        if (std::strcmp(n, "Gradient") == 0) {
+            ti.kind = Kind::Gradient;
             if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
                 ti.field_off0 = il2cpp::il2cpp_field_get_offset(f);
                 ti.has_field0 = true;
@@ -983,6 +1004,58 @@ private:
                 if (text) *text = "AnimationCurve[" + std::to_string(count) + "]";
                 return true;
             }
+            case Kind::Gradient: {
+                Color keys[8]{};
+                uint16_t ctimes[8]{};
+                uint16_t atimes[8]{};
+                if (!r_.bytes(keys, sizeof keys) || !r_.bytes(ctimes, sizeof ctimes) || !r_.bytes(atimes, sizeof atimes))
+                    return fail("ran past the end of Gradient");
+                NativeGradient ng;
+                if (gradient_has_color_space(file_)) {
+                    uint8_t tail[4]{};
+                    if (!r_.bytes(tail, sizeof tail)) return fail("ran past the end of Gradient");
+                    ng.mode = int32_t(tail[0]);
+                    ng.color_space = int32_t(static_cast<int8_t>(tail[1]));
+                    ng.color_count = uint8_t(std::clamp<int>(tail[2], 1, 8));
+                    ng.alpha_count = uint8_t(std::clamp<int>(tail[3], 1, 8));
+                } else {
+                    int32_t mode = r_.i32();
+                    uint8_t counts[2]{};
+                    if (!r_.ok() || !r_.bytes(counts, sizeof counts)) return fail("ran past the end of Gradient");
+                    r_.align(4);
+                    ng.mode = mode;
+                    ng.color_space = -1;
+                    ng.color_count = uint8_t(std::clamp<int>(counts[0], 1, 8));
+                    ng.alpha_count = uint8_t(std::clamp<int>(counts[1], 1, 8));
+                }
+                for (int i = 0; i < 8; i++) {
+                    ng.colors[i] = {keys[i].r, keys[i].g, keys[i].b, 1.0f};
+                    ng.alphas[i] = keys[i].a;
+                    ng.color_times[i] = float(ctimes[i]) / 65535.0f;
+                    ng.alpha_times[i] = float(atimes[i]) / 65535.0f;
+                }
+
+                Il2CppObject* grad = *reinterpret_cast<Il2CppObject**>(slot);
+                if (!grad) grad = il2cpp::il2cpp_object_new(ti.klass);
+                if (!grad) return fail("cannot create UnityEngine.Gradient");
+                if (ti.has_field0) {
+                    auto* gb = reinterpret_cast<uint8_t*>(grad);
+                    intptr_t ptr = 0;
+                    std::memcpy(&ptr, gb + ti.field_off0, sizeof ptr);
+                    if (!update_gradient(ptr, ng)) {
+                        intptr_t np = create_gradient(ng);
+                        std::memcpy(gb + ti.field_off0, &np, sizeof np);
+                        if (ti.has_field1) {
+                            uint8_t one = 1;
+                            std::memcpy(gb + ti.field_off1, &one, 1);
+                        }
+                    }
+                }
+                managed::store_ref(holder, slot, grad);
+                if (text) *text = "Gradient[" + std::to_string(ng.color_count) + "c," +
+                                  std::to_string(ng.alpha_count) + "a]";
+                return true;
+            }
             case Kind::Array:
             case Kind::List: {
                 int32_t count = r_.i32();
@@ -1323,6 +1396,29 @@ private:
                 managed::store_ref(dst_holder, dst_slot, dst_c);
                 return;
             }
+            case Kind::Gradient: {
+                Il2CppObject* src_g = *reinterpret_cast<Il2CppObject**>(src_slot);
+                if (!src_g) {
+                    managed::store_ref(dst_holder, dst_slot, nullptr);
+                    return;
+                }
+                Il2CppObject* dst_g = il2cpp::il2cpp_object_new(ti.klass);
+                if (!dst_g) return;
+                if (ti.has_field0) {
+                    intptr_t sp = 0;
+                    std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_g) + ti.field_off0, sizeof sp);
+                    NativeGradient copy;
+                    intptr_t dp = copy_gradient(sp, copy) ? create_gradient(copy) : create_gradient();
+                    auto* db = reinterpret_cast<uint8_t*>(dst_g);
+                    std::memcpy(db + ti.field_off0, &dp, sizeof dp);
+                    if (ti.has_field1) {
+                        uint8_t one = 1;
+                        std::memcpy(db + ti.field_off1, &one, 1);
+                    }
+                }
+                managed::store_ref(dst_holder, dst_slot, dst_g);
+                return;
+            }
             case Kind::Unsupported: {
                 if (ti.klass && !ti.is_valuetype) {
                     Il2CppObject* s = *reinterpret_cast<Il2CppObject**>(src_slot);
@@ -1360,7 +1456,7 @@ public:
         for (const FieldPlan& f : plan.fields) {
             if (f.type.kind == Kind::Skip || f.type.kind == Kind::Primitive || f.type.kind == Kind::PlainStruct ||
                 f.type.kind == Kind::PropertyName || f.type.kind == Kind::String || f.type.kind == Kind::RectOffset ||
-                f.type.kind == Kind::AnimationCurve || f.type.kind == Kind::Unsupported)
+                f.type.kind == Kind::AnimationCurve || f.type.kind == Kind::Gradient || f.type.kind == Kind::Unsupported)
                 continue;
             scan_value(f.type, base + f.offset, depth);
         }
@@ -1376,6 +1472,7 @@ private:
             case Kind::String:
             case Kind::RectOffset:
             case Kind::AnimationCurve:
+            case Kind::Gradient:
             case Kind::Unsupported:
                 return;
             case Kind::ObjectRef: {
@@ -1429,7 +1526,7 @@ private:
         const TypeInfo& et = *container.elem_info;
         if (et.kind == Kind::Skip || et.kind == Kind::Primitive || et.kind == Kind::PlainStruct ||
             et.kind == Kind::PropertyName || et.kind == Kind::String || et.kind == Kind::RectOffset ||
-            et.kind == Kind::AnimationCurve || et.kind == Kind::Unsupported)
+            et.kind == Kind::AnimationCurve || et.kind == Kind::Gradient || et.kind == Kind::Unsupported)
             return;
         const auto* data = static_cast<const uint8_t*>(managed::array_data(arr));
         const int stride = container.elem_stride;

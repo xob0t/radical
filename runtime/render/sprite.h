@@ -52,6 +52,7 @@ public:
     std::vector<Vector3> positions;
     std::vector<Vector2> uvs;
     std::vector<uint16_t> indices;
+    std::vector<std::vector<Vector2>> physics_shapes;
     Vector3 bounds_center{0, 0, 0};
     Vector3 bounds_extents{0, 0, 0};
 
