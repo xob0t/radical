@@ -562,7 +562,9 @@ void test_mpb_pass_draw_plan_parity(SpyDevice& spy) {
         lfin_ps->stage = gfx::Stage::Fragment;
         lfin_ps->reads_slots = false;  // single-pass eligible
 
-        auto& bp = lsh.data->subshaders[0].passes.emplace_back();
+        auto& passes = lsh.data->subshaders[0].passes;
+        passes.resize(2);
+        auto& bp = passes[0];
         bp.tags["LightMode"] = "PrePassBase";
         bp.state.cull.value = 0.0f;
         bp.state.zwrite.value = 1.0f;
@@ -572,7 +574,7 @@ void test_mpb_pass_draw_plan_parity(SpyDevice& spy) {
         bpv.program = lbase_ps;
         bpv.cbs.push_back({-1, "", 0, 16, {{p_scale, "_SpawnScale", 0, 0, 1}}});
 
-        auto& fp = lsh.data->subshaders[0].passes.emplace_back();
+        auto& fp = passes[1];
         fp.tags["LightMode"] = "PrePassFinal";
         fp.state.cull.value = 0.0f;
         fp.state.zwrite.value = 0.0f;
@@ -631,8 +633,105 @@ void test_mpb_pass_draw_plan_parity(SpyDevice& spy) {
         expect(std::fabs(read_f32(cb0_plain, 0) - 1.0f) < 1e-6f &&
                    std::fabs(read_f32(cb0_plain, 16) - 1.0f) < 1e-6f,
                "mpb legacy: plain draw after MPB retains original material CB values");
+
+        // Case F2: PrePassBase PassState property (_Cull / _ZWrite) overridden via MPB stays on cached path!
+        const int32_t p_bp_cull = property_id("_TestLegacyBaseCull");
+        const int32_t p_bp_zwrite = property_id("_TestLegacyBaseZWrite");
+        bp.state.cull.prop = p_bp_cull;
+        bp.state.cull.value = 2.0f;    // Back
+        bp.state.zwrite.prop = p_bp_zwrite;
+        bp.state.zwrite.value = 1.0f;  // On
+        fp.state.cull.value = 2.0f;
+        // Make PrePassFinal read _LightBuffer so PrePassBase actually runs and receives &base_state.
+        lfin_ps->reads_slots = true;
+        fpv.textures.push_back({property_id("_LightBuffer"), "_LightBuffer", 0, 0});
+        fp.ps.cache = std::make_shared<VariantCache>();
+        // Warm cache with default cull=2, zwrite=1.
+        spy.reset_recording();
+        queue_mesh(&mesh, 0, Matrix4::identity(), &lmat, 0, &cam, nullptr);
+        render_camera_scene(&cam);
+        expect_eq(spy.draws.size(), size_t(2), "mpb legacy base state: baseline emits base + final");
+        expect_eq(int(spy.draws[0].state.cull), 2, "mpb legacy base state: baseline base cull=2");
+
+        // Override PrePassBase _Cull -> 0 (Off) via MPB without rebuilding plan.
+        const uint64_t builds_before_bp_state = detail::pass_draw_plan_builds_for_test();
+        MaterialPropertyBlock bp_cull_mpb;
+        bp_cull_mpb.props.set_float(p_bp_cull, 0.0f);
+        spy.reset_recording();
+        queue_mesh(&mesh, 0, Matrix4::identity(), &lmat, 0, &cam, &bp_cull_mpb);
+        render_camera_scene(&cam);
+        expect_eq(detail::pass_draw_plan_builds_for_test(), builds_before_bp_state,
+                  "mpb legacy base state: MPB base state override stays on cached PassDrawPlan");
+        expect_eq(spy.draws.size(), size_t(2), "mpb legacy base state: cull=0 override emits base + final");
+        expect_eq(int(spy.draws[0].state.cull), 0, "mpb legacy base state: PrePassBase received MPB cull=0");
+
+        // Override PrePassBase _ZWrite -> 0 via MPB -> rejected from Legacy Deferred (NotLegacy, 0 draws).
+        MaterialPropertyBlock bp_zw_mpb;
+        bp_zw_mpb.props.set_float(p_bp_zwrite, 0.0f);
+        spy.reset_recording();
+        queue_mesh(&mesh, 0, Matrix4::identity(), &lmat, 0, &cam, &bp_zw_mpb);
+        render_camera_scene(&cam);
+        expect_eq(spy.draws.size(), size_t(0), "mpb legacy base state: MPB zwrite=0 rejects deferred prepass");
+
         rt.release();
     }
+}
+
+// 4. Regression test: clone_material_pass_caches remaps TexPlan::MatProp::cached_props_ver so
+//    mutating a cloned Material's texture cannot falsely match src's texture_version().
+void test_clone_draw_plan_remaps_tex_version(SpyDevice& spy) {
+    const int32_t p_tex = property_id("_MainTex");
+
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    sh.data->subshaders.resize(1);
+    auto vs = std::make_shared<SlotProg>();
+    vs->stage = gfx::Stage::Vertex;
+    auto ps = std::make_shared<SlotProg>();
+    ps->stage = gfx::Stage::Fragment;
+    auto& pass = sh.data->subshaders[0].passes.emplace_back();
+    pass.state.cull.value = 0.0f;
+    pass.vs.variants.emplace_back().program = vs;
+    auto& pv = pass.ps.variants.emplace_back();
+    pv.program = ps;
+    pv.textures.push_back({p_tex, "_MainTex", 0, 0});
+
+    Texture2D t1, t2, t3;
+    init_tex2d(t1, 4, 4);
+    init_tex2d(t2, 4, 4);
+    init_tex2d(t3, 4, 4);
+
+    Mesh mesh;
+    init_mesh(mesh);
+
+    // Advance src.props.texture_version() to 3 (1 -> 2 -> 3) with final texture T2.
+    Material src;
+    src.shader = &sh;
+    src.props.set_texture(p_tex, &t1);  // tex_ver = 2
+    src.props.set_texture(p_tex, &t2);  // tex_ver = 3
+    expect_eq(src.props.texture_version(), uint64_t(3), "clone texver: src starts at tex_ver=3");
+
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &src, nullptr);
+    expect(spy.draws.size() == 1 && spy.draws[0].textures[{int(gfx::Stage::Fragment), 0}] == t2.tex.get(),
+           "clone texver: src binds T2 and populates MatProp cache at tex_ver=3");
+
+    // Clone src -> dst: copy-assigning props sets dst.props.texture_version() to 2.
+    Material dst;
+    dst.shader = src.shader;
+    dst.props = src.props;
+    dst.keywords = src.keywords;
+    expect_eq(dst.props.texture_version(), uint64_t(2), "clone texver: cloned dst starts at tex_ver=2");
+    clone_material_pass_caches(src, dst);
+
+    // Now set_texture(T3) bumps dst.props.texture_version() from 2 -> 3 (matching src's old tex_ver=3!).
+    dst.props.set_texture(p_tex, &t3);
+    expect_eq(dst.props.texture_version(), uint64_t(3), "clone texver: dst set_texture(T3) reaches tex_ver=3");
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &dst, nullptr);
+    expect(spy.draws.size() == 1 && spy.draws[0].textures[{int(gfx::Stage::Fragment), 0}] == t3.tex.get(),
+           "clone texver: dst binds T3 (no stale T2 hit from unremapped cached_props_ver)");
 }
 
 // 3. Lightmapped Forward meshes (ForwardBase + ForwardAdd + MPB + static batch) on PassDrawPlan fast path.
@@ -666,8 +765,10 @@ void test_lightmapped_forward_pass_draw_plan(SpyDevice& spy) {
     auto ps_add = std::make_shared<SlotProg>();
     ps_add->stage = gfx::Stage::Fragment;
 
-    // Pass 0: ForwardBase
-    auto& base = sh.data->subshaders[0].passes.emplace_back();
+    // Pass 0: ForwardBase, Pass 1: ForwardAdd
+    auto& lm_passes = sh.data->subshaders[0].passes;
+    lm_passes.resize(2);
+    auto& base = lm_passes[0];
     base.tags["LightMode"] = "ForwardBase";
     base.state.cull.value = 0.0f;
     {
@@ -691,7 +792,7 @@ void test_lightmapped_forward_pass_draw_plan(SpyDevice& spy) {
     add_base_ps(ps_lm_dir_mask, {0, 1, 2, 3}, true, true);
 
     // Pass 1: ForwardAdd (for realtime point light)
-    auto& add = sh.data->subshaders[0].passes.emplace_back();
+    auto& add = lm_passes[1];
     add.tags["LightMode"] = "ForwardAdd";
     add.state.cull.value = 0.0f;
     {
@@ -848,6 +949,25 @@ void test_lightmapped_forward_pass_draw_plan(SpyDevice& spy) {
                "lm forward + mpb: ForwardAdd received MPB _Color");
     }
 
+    // Draw 5: Variant mutation / program swap on ForwardLightmapCache invalidates cleanly.
+    {
+        auto ps_lm_dir_mask_v2 = std::make_shared<SlotProg>();
+        ps_lm_dir_mask_v2->stage = gfx::Stage::Fragment;
+        base.ps.variants[3].program = ps_lm_dir_mask_v2;
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 2 && spy.draws[0].ps == ps_lm_dir_mask_v2.get(),
+               "lm forward: swapping ProgramVariant::program invalidates ForwardLightmapCache slot");
+
+        // Clearing program to null skips ForwardBase without using stale pointer.
+        base.ps.variants[3].program.reset();
+        spy.reset_recording();
+        render_camera_scene(&cam);
+        expect(spy.draws.size() == 1 && spy.draws[0].ps == ps_add.get(),
+               "lm forward: nulling ProgramVariant::program cleanly skips ForwardBase");
+        base.ps.variants[3].program = ps_lm_dir_mask;
+    }
+
     rt.release();
     global_properties().erase(p_lmhdr);
     reset_lightmaps();
@@ -862,6 +982,7 @@ int main() {
 
     test_property_sheet_texture_version(spy);
     test_mpb_pass_draw_plan_parity(spy);
+    test_clone_draw_plan_remaps_tex_version(spy);
     test_lightmapped_forward_pass_draw_plan(spy);
 
     set_device_for_test(nullptr);
