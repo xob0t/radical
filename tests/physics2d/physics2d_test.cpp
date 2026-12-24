@@ -4603,6 +4603,246 @@ int main() {
         }
     }
 
+    // 32. Rigidbody2D interpolation vs external Transform/body edits (e.g., teleport while Time.timeScale == 0
+    //     or between FixedUpdate steps, ancestor moves, Z-only edits, scale flips, SyncTransforms, and direct
+    //     Rigidbody2D.position / rotation / interpolation changes).
+    for (int cache_mode = 0; cache_mode < 2; cache_mode++) {
+        const bool cache_on = cache_mode == 1;
+        auto near_f = [](float a, float b, float tol = 1e-4f) { return std::fabs(a - b) <= tol; };
+        auto rot_z_deg = [](float deg) -> Quaternion {
+            const float rad = deg * 0.5f * (3.14159265358979323846f / 180.0f);
+            return {0.0f, 0.0f, std::sin(rad), std::cos(rad)};
+        };
+        const char* tag = cache_on ? "[cached] " : "[uncached] ";
+
+        // 32a. Teleport Transform.position while Time.timeScale == 0 (0 FixedUpdate steps, multiple frame_update
+        //      interpolation calls) -> keeps teleported position, and resuming FixedUpdate picks it up into Box2D.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* go = make_go("interp_tp_pos", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb = add_body(go, 1);  // kinematic
+            rb->interpolation = 1;
+            set_body_velocity(rb, {10.0f, 0.0f});
+            fixed_update(0.02f, 0.02);  // 0 -> 0.2
+            fixed_update(0.02f, 0.04);  // 0.2 -> 0.4
+            frame_update(0.005f, 0.045);  // t = 0.25 -> x = 0.25
+            expect(near_f(go->transform()->position().x, 0.25f),
+                   (std::string(tag) + "interp teleport pos: initial sub-step interpolates to 0.25").c_str());
+
+            // Simulate Time.timeScale == 0: teleport Transform, then run multiple frame_updates at frozen time.
+            go->transform()->set_position({50.0f, 12.0f, 0.0f});
+            for (int f = 0; f < 4; f++) frame_update(0.0f, 0.045);
+            const Vector3 held = go->transform()->position();
+            expect(near_f(held.x, 50.0f) && near_f(held.y, 12.0f),
+                   (std::string(tag) + "interp teleport pos: Transform keeps teleport across zero-timeScale frames").c_str());
+
+            // Resume FixedUpdate: sync() must push the teleported Transform into Box2D, then step from (50, 12).
+            fixed_update(0.02f, 0.06);  // 50.0 -> 50.2
+            const Pose after_resume = body_pose(rb);
+            expect(near_f(after_resume.x, 50.2f) && near_f(after_resume.y, 12.0f) &&
+                       near_f(go->transform()->position().x, 50.2f),
+                   (std::string(tag) + "interp teleport pos: resumed FixedUpdate steps Box2D from teleported pose").c_str());
+            frame_update(0.01f, 0.07);  // t = 0.5 -> 50.1
+            expect(near_f(go->transform()->position().x, 50.1f),
+                   (std::string(tag) + "interp teleport pos: interpolation resumes smoothly after next step").c_str());
+
+            // Also verify teleport + SyncTransforms() before frame_update does not snap back to stale interval.
+            go->transform()->set_position({-30.0f, 4.0f, 0.0f});
+            sync_transforms();
+            frame_update(0.0f, 0.07);
+            frame_update(0.0f, 0.07);
+            expect(near_f(go->transform()->position().x, -30.0f) && near_f(go->transform()->position().y, 4.0f) &&
+                       near_f(body_pose(rb).x, -30.0f),
+                   (std::string(tag) + "interp teleport pos: SyncTransforms after teleport clears stale interpolation").c_str());
+            destroy(go);
+        }
+
+        // 32b. External Transform.rotation edit while Time.timeScale == 0 / between FixedUpdate steps.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* go = make_go("interp_tp_rot", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb = add_body(go, 1);
+            rb->interpolation = 1;
+            set_body_angular_velocity(rb, 90.0f / 0.02f);  // +90 deg per step -> 0 -> 90 deg
+            fixed_update(0.02f, 0.02);
+            frame_update(0.01f, 0.03);  // t = 0.5 -> 45 deg
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            expect(near_f(transform_pose(go->transform()).angle, 45.0f * kDegToRad, 1e-3f),
+                   (std::string(tag) + "interp teleport rot: initial sub-step interpolates to 45 deg").c_str());
+
+            go->transform()->set_rotation(rot_z_deg(150.0f));
+            frame_update(0.0f, 0.03);
+            frame_update(0.005f, 0.035);
+            expect(near_f(transform_pose(go->transform()).angle, 150.0f * kDegToRad, 1e-3f),
+                   (std::string(tag) + "interp teleport rot: external rotation edit survives subsequent interpolations").c_str());
+
+            set_body_angular_velocity(rb, 0.0f);
+            fixed_update(0.02f, 0.04);
+            expect(near_f(body_pose(rb).angle, 150.0f * kDegToRad, 1e-3f),
+                   (std::string(tag) + "interp teleport rot: resumed FixedUpdate syncs edited rotation into Box2D").c_str());
+            destroy(go);
+        }
+
+        // 32c. External ancestor Transform move (plain parent) and nested interpolated Rigidbody2D parent/child.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* anc = make_go("interp_anc", {0.0f, 0.0f, 0.0f});
+            GameObject* child = make_go("interp_child", {0.0f, 0.0f, 0.0f});
+            child->transform()->set_parent(anc->transform(), false);
+            Rigidbody2D* rb = add_body(child, 1);
+            rb->interpolation = 1;
+            set_body_velocity(rb, {10.0f, 0.0f});
+            fixed_update(0.02f, 0.02);  // world x: 0 -> 0.2
+            frame_update(0.01f, 0.03);  // t = 0.5 -> world x: 0.1
+            expect(near_f(child->transform()->position().x, 0.1f),
+                   (std::string(tag) + "interp ancestor move: child interpolates before ancestor edit").c_str());
+
+            anc->transform()->set_position({100.0f, -5.0f, 0.0f});  // child world pos becomes (100.1, -5)
+            frame_update(0.0f, 0.03);
+            frame_update(0.005f, 0.035);
+            expect(near_f(child->transform()->position().x, 100.1f) &&
+                       near_f(child->transform()->position().y, -5.0f),
+                   (std::string(tag) + "interp ancestor move: moving ancestor preserves child world pose").c_str());
+            fixed_update(0.02f, 0.04);  // 100.1 -> 100.3
+            expect(near_f(body_pose(rb).x, 100.3f) && near_f(body_pose(rb).y, -5.0f),
+                   (std::string(tag) + "interp ancestor move: resumed FixedUpdate syncs moved child into Box2D").c_str());
+            destroy(child);
+            destroy(anc);
+
+            // Nested interpolated Rigidbody2D parent + child: both must keep interpolating across multiple sub-step
+            // frames without the parent's write falsely cancelling the child's interpolation.
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* p_go = make_go("interp_nest_p", {0.0f, 0.0f, 0.0f});
+            GameObject* c_go = make_go("interp_nest_c", {0.0f, 2.0f, 0.0f});
+            c_go->transform()->set_parent(p_go->transform(), false);
+            Rigidbody2D* p_rb = add_body(p_go, 1);
+            Rigidbody2D* c_rb = add_body(c_go, 1);
+            p_rb->interpolation = 1;
+            c_rb->interpolation = 1;
+            set_body_velocity(p_rb, {10.0f, 0.0f});  // 0 -> 0.2
+            set_body_velocity(c_rb, {0.0f, 20.0f});  // y: 2.0 -> 2.4, x stays 0.0
+            fixed_update(0.02f, 0.02);
+            frame_update(0.005f, 0.025);  // t = 0.25: p=(0.05,0), c=(0.0,2.1)
+            const Vector3 p25 = p_go->transform()->position();
+            const Vector3 c25 = c_go->transform()->position();
+            frame_update(0.01f, 0.035);  // t = 0.75: p=(0.15,0), c=(0.0,2.3)
+            const Vector3 p75 = p_go->transform()->position();
+            const Vector3 c75 = c_go->transform()->position();
+            expect(near_f(p25.x, 0.05f) && near_f(c25.x, 0.0f) && near_f(c25.y, 2.1f) &&
+                       near_f(p75.x, 0.15f) && near_f(c75.x, 0.0f) && near_f(c75.y, 2.3f),
+                   (std::string(tag) + "interp nested bodies: parent and child both interpolate cleanly across frames").c_str());
+            destroy(c_go);
+            destroy(p_go);
+        }
+
+        // 32d. Normal uninterrupted interpolation (Interpolate=1 and Extrapolate=2) + local_scale.x sprite flip.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* go1 = make_go("interp_smooth_1", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb1 = add_body(go1, 1);
+            rb1->interpolation = 1;
+            set_body_velocity(rb1, {20.0f, 10.0f});  // (0,0) -> (0.4, 0.2)
+
+            GameObject* go2 = make_go("interp_smooth_2", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb2 = add_body(go2, 1);
+            rb2->interpolation = 2;  // Extrapolate (interpolated in physics2d)
+            set_body_velocity(rb2, {20.0f, 0.0f});
+
+            fixed_update(0.02f, 0.02);
+            frame_update(0.005f, 0.025);  // t = 0.25 -> (0.1, 0.05)
+            const Vector3 a1 = go1->transform()->position();
+            const Vector3 a2 = go2->transform()->position();
+            // Flipping sprite facing via local_scale.x must NOT cancel 2D interpolation.
+            set_scale(go1, {-1.0f, 1.0f, 1.0f});
+            frame_update(0.01f, 0.035);  // t = 0.75 -> (0.3, 0.15)
+            const Vector3 b1 = go1->transform()->position();
+            const Vector3 b2 = go2->transform()->position();
+            expect(near_f(a1.x, 0.1f) && near_f(a1.y, 0.05f) && near_f(b1.x, 0.3f) && near_f(b1.y, 0.15f) &&
+                       near_f(a2.x, 0.1f) && near_f(b2.x, 0.3f),
+                   (std::string(tag) + "interp smooth: Interpolate/Extrapolate advance smoothly across sub-steps and scale flips").c_str());
+            destroy(go2);
+            destroy(go1);
+        }
+
+        // 32e. Z-only edit on a 2D Transform preserves Z cleanly and keeps 2D interpolation active.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* go = make_go("interp_z_only", {0.0f, 0.0f, 1.0f});
+            Rigidbody2D* rb = add_body(go, 1);
+            rb->interpolation = 1;
+            set_body_velocity(rb, {20.0f, 0.0f});  // x: 0 -> 0.4
+            fixed_update(0.02f, 0.02);
+            frame_update(0.005f, 0.025);  // t = 0.25 -> (0.1, 0, 1)
+            const Vector3 p0 = go->transform()->position();
+            // Edit ONLY Z (keeping x, y unchanged).
+            go->transform()->set_position({p0.x, p0.y, 7.5f});
+            frame_update(0.01f, 0.035);  // t = 0.75 -> (0.3, 0, 7.5)
+            const Vector3 p1 = go->transform()->position();
+            expect(near_f(p0.x, 0.1f) && near_f(p0.z, 1.0f) && near_f(p1.x, 0.3f) && near_f(p1.y, 0.0f) &&
+                       near_f(p1.z, 7.5f),
+                   (std::string(tag) + "interp Z-only edit: preserves new Z and continues 2D interpolation").c_str());
+            destroy(go);
+        }
+
+        // 32f. Direct Rigidbody2D.position / rotation / interpolation=None / SetActive(false) stop stale interpolation.
+        {
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, 0};
+            GameObject* go_pos = make_go("interp_rb_pos", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb_pos = add_body(go_pos, 1);
+            rb_pos->interpolation = 1;
+            set_body_velocity(rb_pos, {20.0f, 0.0f});
+
+            GameObject* go_rot = make_go("interp_rb_rot", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb_rot = add_body(go_rot, 1);
+            rb_rot->interpolation = 1;
+            set_body_angular_velocity(rb_rot, 90.0f / 0.02f);
+
+            GameObject* go_none = make_go("interp_rb_none", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb_none = add_body(go_none, 1);
+            rb_none->interpolation = 1;
+            set_body_velocity(rb_none, {20.0f, 0.0f});
+
+            GameObject* go_inact = make_go("interp_rb_inact", {0.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb_inact = add_body(go_inact, 1);
+            rb_inact->interpolation = 1;
+            set_body_velocity(rb_inact, {20.0f, 0.0f});
+
+            fixed_update(0.02f, 0.02);  // pos bodies at x = 0.4, rot body at 90 deg
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            set_body_position(rb_pos, {99.0f, 0.0f});
+            set_body_angle(rb_rot, 135.0f * kDegToRad);
+            rb_none->interpolation = 0;
+            body_changed(rb_none);
+            player::set_active(go_inact, false);
+
+            frame_update(0.005f, 0.025);  // t = 0.25: none should snap back to stale pre-step interval
+            expect(near_f(go_pos->transform()->position().x, 0.4f) && near_f(body_pose(rb_pos).x, 99.0f) &&
+                       near_f(transform_pose(go_rot->transform()).angle, 90.0f * kDegToRad, 1e-3f) &&
+                       near_f(body_pose(rb_rot).angle, 135.0f * kDegToRad, 1e-3f) &&
+                       near_f(go_none->transform()->position().x, 0.4f) &&
+                       near_f(go_inact->transform()->position().x, 0.4f),
+                   (std::string(tag) + "interp invalidation: set_body_position / set_body_angle / interpolation=None / SetActive(false) stop stale writes").c_str());
+            destroy(go_inact);
+            destroy(go_none);
+            destroy(go_rot);
+            destroy(go_pos);
+        }
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
