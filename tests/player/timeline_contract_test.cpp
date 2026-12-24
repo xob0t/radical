@@ -2529,6 +2529,240 @@ int main() {
         }
     }
 
+    // 12. AnimationTrack root-position localScale scaling under Animator.applyRootMotion.
+    {
+        auto pos_near = [](const Vector3& a, float x, float y, float z) {
+            return near(a.x, x) && near(a.y, y) && near(a.z, z);
+        };
+        auto make_root_pos_clip = [](const char* name, float len, const std::vector<std::pair<float, float>>& kx,
+                                     const std::vector<std::pair<float, float>>& ky,
+                                     const std::vector<std::pair<float, float>>& kz) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            d->bindings.push_back(b);
+            add_curve(*d, kx);
+            add_curve(*d, ky);
+            add_curve(*d, kz);
+            d->has_root_curve = true;
+            d->root_binding = 0;
+            d->start = 0.0f;
+            d->stop = len;
+            auto* c = new AnimationClip();
+            c->name = name;
+            c->length = len;
+            c->data = std::move(d);
+            return c;
+        };
+        auto apply_offset = [](PlayableDirector::AnimationClipState& c, const anim::TrackOffsetSource& src,
+                               const Vector3& clip_pos, const Vector3& clip_euler, bool remove_start = false) {
+            c.root_offset = anim::timeline_root_offset(src, clip_pos, clip_euler, c.offset_pos, c.offset_rot);
+            c.remove_start = remove_start;
+        };
+
+        // 12a. apply_root_motion = true with local_scale = (-1, 1, 1): remove_start = false, remove_start = true,
+        //      unscaled offset_pos, and offset_rot applied after local_scale.
+        {
+            AnimationClip* diag = make_root_pos_clip("RootDiag", 2.0f, {{0.0f, 0.0f}, {2.0f, 2.64f}},
+                                                     {{0.0f, 0.0f}, {2.0f, -1.88f}}, {{0.0f, 0.0f}});
+            GameObject* o = make_go("scale-rm-false-rso");
+            Animator* a = actor("scale-rm-actor", 0, true);
+            a->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            a->game_object->transform()->local_scale = {-1.0f, 1.0f, 1.0f};
+            PlayableDirector* d = director(2.0, o, nullptr, 0, 0, 0, a, diag);
+            anim::TrackOffsetSource src;
+            src.track_offset = 0;  // ApplyTransformOffsets
+            apply_offset(d->animation_tracks[0].layers[0][0], src, {10.0f, 5.0f, 0.0f}, {0, 0, 0}, false);
+            player::director_play(d);
+            player::director_advance(d, 2.0);
+            animate();
+            expect(pos_near(a->game_object->transform()->local_position, 7.36f, 3.12f, 0.0f),
+                   "root-scale rm=true rso=false: flips root_pos.x (-2.64) while leaving offset_pos (10, 5) unscaled");
+            player::director_stop(d);
+
+            // remove_start = true: relative displacement (3, 3, 0) scales by (-1, 1, 1) -> (-3, 3, 0), offset unscaled.
+            AnimationClip* shifted = make_root_pos_clip("RootShifted", 1.0f, {{0.0f, 1.0f}, {1.0f, 4.0f}},
+                                                        {{0.0f, 2.0f}, {1.0f, 5.0f}}, {{0.0f, 0.0f}});
+            GameObject* o2 = make_go("scale-rm-true-rso");
+            Animator* a2 = actor("scale-rm-rso-actor", 0, true);
+            a2->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            a2->game_object->transform()->local_scale = {-1.0f, 1.0f, 1.0f};
+            PlayableDirector* d2 = director(1.0, o2, nullptr, 0, 0, 0, a2, shifted);
+            apply_offset(d2->animation_tracks[0].layers[0][0], src, {-2.59f, -1.89f, 0.0f}, {0, 0, 0}, true);
+            player::director_play(d2);
+            animate();
+            const bool at_start = pos_near(a2->game_object->transform()->local_position, -2.59f, -1.89f, 0.0f);
+            player::director_advance(d2, 1.0);
+            animate();
+            expect(at_start && pos_near(a2->game_object->transform()->local_position, -5.59f, 1.11f, 0.0f),
+                   "root-scale rm=true rso=true: scales relative displacement by (-1, 1, 1) with unscaled offset_pos");
+            player::director_stop(d2);
+
+            // offset_rot applied after local_scale: walk(1)=(1,0,0) -> scale(-1,1,1)=(-1,0,0) -> rotZ(90)=(0,-1,0) + (10,0,0).
+            GameObject* o3 = make_go("scale-rm-rot");
+            Animator* a3 = actor("scale-rm-rot-actor", 0, true);
+            a3->game_object->transform()->local_scale = {-1.0f, 1.0f, 1.0f};
+            PlayableDirector* d3 = director(2.0, o3, nullptr, 0, 0, 0, a3, walk);
+            anim::TrackOffsetSource rot_src;
+            rot_src.track_offset = 0;
+            rot_src.position = {10.0f, 0.0f, 0.0f};
+            rot_src.euler = {0.0f, 0.0f, 90.0f};
+            apply_offset(d3->animation_tracks[0].layers[0][0], rot_src, {0, 0, 0}, {0, 0, 0}, false);
+            player::director_play(d3);
+            player::director_advance(d3, 1.0);
+            animate();
+            expect(pos_near(a3->game_object->transform()->local_position, 10.0f, -1.0f, 0.0f),
+                   "root-scale rm=true: local_scale applies before offset_rot (Z 90 deg) and offset_pos");
+            player::director_stop(d3);
+        }
+
+        // 12b. apply_root_motion = true with local_scale = (-2, 2, 2) and infinite clip + infinite offset position.
+        {
+            AnimationClip* inf_clip = make_root_pos_clip("RootInfinite", 1.0f, {{0.0f, 0.0f}, {1.0f, 1.0f}},
+                                                         {{0.0f, -0.345f}, {1.0f, 0.0f}}, {{0.0f, 0.0f}});
+            GameObject* o = make_go("scale-rm-infinite");
+            Animator* a = actor("scale-rm-infinite-actor", 0, true);
+            a->game_object->transform()->set_local_position({2.74f, -5.46f, 0.0f});
+            a->game_object->transform()->local_scale = {-2.0f, 2.0f, 2.0f};
+            PlayableDirector* d = director(1.0, o, nullptr, 0, 0, 0, a, inf_clip);
+            auto& c = d->animation_tracks[0].layers[0][0];
+            c.infinite = true;
+            c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
+            anim::TrackOffsetSource src;
+            src.track_offset = 0;
+            apply_offset(c, src, {2.74f, -4.77f, 0.0f}, {0, 0, 0}, false);
+            player::director_play(d);
+            animate();
+            const bool t0_ok = pos_near(a->game_object->transform()->local_position, 2.74f, -5.46f, 0.0f);
+            player::director_advance(d, 1.0);
+            animate();
+            const bool t1_ok = pos_near(a->game_object->transform()->local_position, 0.74f, -4.77f, 0.0f);
+            expect(t0_ok && t1_ok,
+                   "root-scale rm=true infinite: scales curve by (-2, 2, 2) while leaving infinite offset_pos unscaled");
+            player::director_stop(d);
+        }
+
+        // 12c. apply_root_motion = true with unkeyed root position (rotation-only clip): rest_p must NOT be scaled.
+        {
+            auto rot_data = std::make_shared<anim::ClipData>();
+            anim::Binding rb;
+            rb.path = 0;
+            rb.attribute = anim::kTransformEuler;
+            rb.type_id = 4;
+            rb.curves = 3;
+            rb.first_curve = 0;
+            rot_data->bindings.push_back(rb);
+            add_curve(*rot_data, {{0.0f, 0.0f}});
+            add_curve(*rot_data, {{0.0f, 0.0f}});
+            add_curve(*rot_data, {{0.0f, 45.0f}});
+            rot_data->start = 0.0f;
+            rot_data->stop = 1.0f;
+            auto* rot_only = new AnimationClip();
+            rot_only->name = "RootRotOnlyScale";
+            rot_only->length = 1.0f;
+            rot_only->data = std::move(rot_data);
+
+            GameObject* o = make_go("scale-rm-unkeyed-pos");
+            Animator* a = actor("scale-rm-unkeyed-actor", 0, true);
+            a->game_object->transform()->set_local_position({2.0f, 3.0f, 0.0f});
+            a->game_object->transform()->local_scale = {-2.0f, 3.0f, 1.0f};
+            PlayableDirector* d = director(1.0, o, nullptr, 0, 0, 0, a, rot_only);
+            anim::TrackOffsetSource src;
+            src.track_offset = 0;
+            src.position = {0.0f, 10.0f, 0.0f};
+            apply_offset(d->animation_tracks[0].layers[0][0], src, {0, 0, 0}, {0, 0, 0}, false);
+            player::director_play(d);
+            player::director_advance(d, 0.5);
+            animate();
+            expect(pos_near(a->game_object->transform()->local_position, 2.0f, 13.0f, 0.0f),
+                   "root-scale rm=true unkeyed root position: rest_p is not scaled by local_scale");
+            player::director_stop(d);
+        }
+
+        // 12d. apply_root_motion = false with non-unit local_scale (both with controller and without):
+        //      root_pos must NOT be scaled.
+        {
+            GameObject* o1 = make_go("scale-no-rm-ctrl");
+            Animator* a1 = actor("scale-no-rm-ctrl-actor", 0, false);
+            a1->controller = idle_controller();
+            a1->runtime.reset();
+            a1->ensure_initialized();
+            a1->game_object->transform()->local_scale = {-1.0f, 1.0f, 1.0f};
+            PlayableDirector* d1 = director(2.0, o1, nullptr, 0, 0, 0, a1, walk);
+            anim::TrackOffsetSource src1;
+            src1.track_offset = 0;  // ApplyTransformOffsets
+            src1.has_controller = true;
+            apply_offset(d1->animation_tracks[0].layers[0][0], src1, {1.0f, 2.0f, 0.0f}, {0, 0, 0}, false);
+            player::director_play(d1);
+            player::director_advance(d1, 1.5);
+            animate();
+            expect(pos_near(a1->game_object->transform()->local_position, 2.5f, 2.0f, 0.0f),
+                   "root-scale rm=false has_controller=true: (-1, 1, 1) does not scale root_pos");
+            player::director_stop(d1);
+
+            AnimationClip* small_clip = make_root_pos_clip("RootSmallScale", 1.0f, {{0.0f, 0.5f}}, {{0.0f, -0.3f}},
+                                                           {{0.0f, 0.0f}});
+            GameObject* o2 = make_go("scale-no-rm-small");
+            Animator* a2 = actor("scale-no-rm-small-actor", 0, false);
+            a2->game_object->transform()->local_scale = {0.048f, 0.145f, 0.145f};
+            PlayableDirector* d2 = director(1.0, o2, nullptr, 0, 0, 0, a2, small_clip);
+            auto& c2 = d2->animation_tracks[0].layers[0][0];
+            c2.infinite = true;
+            c2.pre_time = c2.post_time = std::numeric_limits<double>::infinity();
+            anim::TrackOffsetSource src2;
+            src2.track_offset = 0;
+            apply_offset(c2, src2, {0.192f, 1.557f, 0.0f}, {0, 0, 0}, false);
+            player::director_play(d2);
+            animate();
+            expect(pos_near(a2->game_object->transform()->local_position, 0.692f, 1.257f, 0.0f),
+                   "root-scale rm=false: (0.048, 0.145, 0.145) does not scale root_pos");
+            player::director_stop(d2);
+        }
+
+        // 12e. Overlapping 2-clip blend on an AnimationTrack with apply_root_motion = true and local_scale = (-1, 1, 1).
+        {
+            AnimationClip* clip_a = make_root_pos_clip("BlendRootA", 2.0f, {{0.0f, 2.0f}}, {{0.0f, 0.0f}}, {{0.0f, 0.0f}});
+            AnimationClip* clip_b = make_root_pos_clip("BlendRootB", 2.0f, {{0.0f, 4.0f}}, {{0.0f, 0.0f}}, {{0.0f, 0.0f}});
+            GameObject* o = make_go("scale-rm-blend");
+            Animator* a = actor("scale-rm-blend-actor", 0, true);
+            a->game_object->transform()->local_scale = {-1.0f, 1.0f, 1.0f};
+            PlayableDirector* d = director(3.0, o, nullptr, 0, 0, 0, a, clip_a);
+            anim::TrackOffsetSource src;
+            src.track_offset = 0;
+            auto& ca = d->animation_tracks[0].layers[0][0];
+            ca.start = 0.0;
+            ca.end = 2.0;
+            ca.mix_out = 1.0;
+            apply_offset(ca, src, {0.0f, 0.0f, 0.0f}, {0, 0, 0}, false);
+
+            PlayableDirector::AnimationClipState cb{};
+            cb.start = 1.0;
+            cb.end = 3.0;
+            cb.mix_in = 1.0;
+            cb.clip_id = clip_b->instance_id;
+            apply_offset(cb, src, {1.0f, 0.0f, 0.0f}, {0, 0, 0}, false);
+            d->animation_tracks[0].layers[0].push_back(cb);
+
+            player::director_play(d);
+            player::director_advance(d, 0.5);  // clip_a only: -2.0
+            animate();
+            const bool a_only = near(x_of(a), -2.0);
+            player::director_advance(d, 1.0);  // t = 1.5: 50/50 blend of (-2.0) and (-4.0 + 1.0 = -3.0) -> -2.5
+            animate();
+            const bool mid_blend = near(x_of(a), -2.5);
+            player::director_advance(d, 1.0);  // t = 2.5: clip_b only: -3.0
+            animate();
+            const bool b_only = near(x_of(a), -3.0);
+            expect(a_only && mid_blend && b_only,
+                   "root-scale rm=true 2-clip blend: scales each clip's root_pos before offset and blending (-2.0 -> -2.5 -> -3.0)");
+            player::director_stop(d);
+        }
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;
