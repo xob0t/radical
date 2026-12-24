@@ -79,7 +79,7 @@ std::atomic<gfx::Device::DeviceImageFn> g_image_fn{nullptr};
 // Staging (texture_subst.h, stage_held): textures of at least kStageMinBytes of texels, up to the budget in all, while
 // the C heap keeps kStageHeapReserve free besides the texture's decode.
 constexpr uint64_t kStageMinBytes = 256 * 1024;
-constexpr int64_t kStageHeapReserve = int64_t(32) << 20;
+constexpr int64_t kStageHeapReserve = int64_t(12) << 20;  // headroom kept above platform reserve (BlockCache keeps 4 MiB + 8 MiB boost)
 size_t stage_budget() {
     static const size_t bytes = [] {
         const char* on = std::getenv("RADICAL_TEXTURE_STAGE");

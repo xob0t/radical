@@ -63,13 +63,14 @@ void growth() {
     check(h.committed() == 0 && h.live() == 0 && h.high_water() == peak);
 
     // Small objects don't pin the pool of temporary buffers. Idle pool space shouldn't
-    // count against optional cache growth, but soft kernel headroom is always respected.
+    // count against optional cache growth, and reusable pool space counts toward headroom.
     auto tiny = h.allocate(64);
     auto temp = h.allocate(256 * 1024);
     check(tiny && temp && FakeKernel::blocks.size() == 2);
     h.free(temp);
     check(h.committed() == 4 * MiB && h.headroom(32 * MiB) > 31 * MiB);
-    check(h.headroom(32) == 0 && h.headroom(SIZE_MAX) == FakeKernel::remaining - user_reserve);
+    check(h.headroom(32) == 0 &&
+          h.headroom(SIZE_MAX) == (FakeKernel::remaining - user_reserve) + h.reusable_pool_bytes());
     h.free(tiny);
 
     // An older pool can be returned while allocations in a newer one remain live.
@@ -246,10 +247,92 @@ void churn() {
 }
 }  // namespace
 
+void headroom_reusable_pools_and_late_vita_state() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. Large non-pooled allocations add equally to committed() and live(), so they contribute
+    //    zero reusable TLSF pool space.
+    void* big = h.allocate(5 * MiB);
+    check(big && h.committed() == h.live() && h.reusable_pool_bytes() == 0);
+    h.free(big);
+    check(h.committed() == 0 && h.live() == 0);
+
+    // 2. Late-session Vita state: ~152 MiB committed across 4 MiB TLSF pools with ~100 MiB live
+    //    and ~52 MiB idle inside existing pools, 74 MiB free kernel RAM (26 MiB above soft_reserve),
+    //    192 MiB soft budget. Headroom must include reusable TLSF pool space and 8 x 1 MiB chunks
+    //    (BlockCache's 8 MiB scene-load arena) must reuse existing pools with ZERO kernel allocs.
+    std::vector<void*> pins;
+    std::vector<void*> temps;
+    constexpr int kPools = 38;  // 38 * 4 MiB = 152 MiB committed
+    for (int i = 0; i < kPools; ++i) {
+        // 2.6 MiB pinned + 1.1 MiB temporary per 4 MiB buffers pool -> forces a fresh 4 MiB pool
+        // each iteration, then freeing temps leaves ~1.3+ MiB free in every pool (~52 MiB idle total).
+        void* p1 = h.allocate(1300 * 1024);
+        void* p2 = h.allocate(1300 * 1024);
+        void* t = h.allocate(1100 * 1024);
+        check(p1 && p2 && t);
+        pins.push_back(p1);
+        pins.push_back(p2);
+        temps.push_back(t);
+    }
+    for (void* t : temps) h.free(t);
+    temps.clear();
+
+    const size_t committed_late = h.committed();
+    const size_t live_late = h.live();
+    check(committed_late >= 150 * MiB && live_late >= 95 * MiB && live_late <= 105 * MiB);
+    check(committed_late - live_late >= 48 * MiB);
+
+    FakeKernel::remaining = 74 * MiB;
+    const size_t growth = h.growth_room();
+    const size_t reusable = h.reusable_pool_bytes();
+    check(growth == 26 * MiB);
+    check(reusable >= 36 * MiB && reusable <= committed_late - live_late);
+    const size_t hr = h.headroom(192 * MiB);
+    check(hr == growth + reusable && hr >= 62 * MiB && hr <= 192 * MiB - live_late);
+
+    // Budget cap is strictly respected even when growth + reusable exceeds budget - live.
+    check(h.headroom(live_late + 10 * MiB) == 10 * MiB);
+    check(h.headroom(live_late) == 0);
+
+    // 8 x 1 MiB pool-eligible chunks fit directly in existing TLSF pools with zero kernel growth.
+    const size_t blocks_before = FakeKernel::blocks.size();
+    std::vector<void*> chunks;
+    for (int i = 0; i < 8; ++i) {
+        void* c = h.allocate(1 * MiB);
+        check(c && h.usable(c) >= 1 * MiB);
+        chunks.push_back(c);
+    }
+    check(FakeKernel::blocks.size() == blocks_before && FakeKernel::remaining == 74 * MiB);
+    for (void* c : chunks) h.free(c);
+
+    // When kernel free drops to or below soft_reserve (45 MiB < 48 MiB), headroom() MUST return 0
+    // even when ~50 MiB is idle across committed TLSF pools, so optional caches back off and evict
+    // instead of risking fragmented or non-poolable fallbacks into the emergency reserve.
+    FakeKernel::remaining = 45 * MiB;
+    check(h.growth_room() == 0 && h.reusable_pool_bytes() >= 36 * MiB && h.headroom(192 * MiB) == 0);
+    FakeKernel::remaining = user_reserve;
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
+    // Just above soft_reserve (49 MiB -> 1 MiB growth_room), reusable pool space is active again.
+    FakeKernel::remaining = user_reserve + 1 * MiB;
+    check(h.growth_room() == 1 * MiB && h.headroom(192 * MiB) == 1 * MiB + h.reusable_pool_bytes());
+    check(h.headroom(live_late + 8 * MiB) == 8 * MiB);
+
+    // At or below hard_reserve (12 MiB), headroom() also reports 0.
+    FakeKernel::remaining = emergency_reserve;
+    check(h.headroom(192 * MiB) == 0);
+
+    for (void* p : pins) h.free(p);
+    check(h.committed() == 0 && h.live() == 0 && FakeKernel::blocks.empty());
+    FakeKernel::remaining = saved_remaining;
+}
+
 int main() {
     growth();
     large_reuses_existing_tlsf_pool();
     emergency_reserve_and_oom_recovery();
+    headroom_reusable_pools_and_late_vita_state();
     semantics();
     churn();
 }

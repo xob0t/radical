@@ -151,14 +151,30 @@ public:
     size_t growth_room() const { return room_above(soft_reserve()); }
     size_t emergency_growth_room() const { return room_above(hard_reserve()); }
 
-    // Optional work spends a budget of live bytes. Charging whole pools here prevents the
-    // serialized-file cache from growing even when most of the heap is reusable. The kernel
-    // limit still respects soft_reserve so optional caches back off well before OOM.
+    // Conservative estimate of idle space inside already-committed TLSF pools that pool-eligible
+    // allocations can reuse without requesting new kernel blocks. Large non-pooled regions add
+    // equally to committed() and live(), so committed() - live() comes solely from TLSF pools
+    // (idle blocks plus small per-pool metadata); discount by 25% for metadata and fragmentation.
+    size_t reusable_pool_bytes() const {
+        const size_t c = committed();
+        const size_t l = live();
+        const size_t idle = c > l ? c - l : 0;
+        return (idle / 4) * 3;
+    }
+
+    // Optional work spends a budget of live bytes and can reuse idle TLSF pool space in addition
+    // to kernel growth above soft_reserve. Once kernel free RAM drops to or below soft_reserve
+    // (growth_room() == 0), report 0 so optional caches back off and evict rather than risking
+    // non-poolable or fragmented allocations falling through into the emergency reserve.
     size_t headroom(size_t budget) const {
         const size_t current = live();
         if (current >= budget) return 0;
-        const size_t room = growth_room();
-        return room < budget - current ? room : budget - current;
+        const size_t growth = growth_room();
+        if (growth == 0) return 0;
+        const size_t budget_room = budget - current;
+        const size_t reusable = reusable_pool_bytes();
+        const size_t room = growth > SIZE_MAX - reusable ? SIZE_MAX : growth + reusable;
+        return room < budget_room ? room : budget_room;
     }
 
     // Caller serializes all operations below with newlib's malloc lock.

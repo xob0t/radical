@@ -24,19 +24,46 @@ void* alloc_mem(size_t n) {
     return std::malloc(n);
 }
 
-size_t band_cluster_blocks(size_t capacity) {
-    // Only fetch aligned multi-block clusters on random-in-band misses when the cache is large enough (>= 8 MiB) to
-    // hold a scene's working bands without thrashing and amplifying read bytes.
-    if (capacity >= 3072) return 16;  // 64 KiB clusters for >= 12 MiB cache
-    if (capacity >= 2048) return 8;   // 32 KiB clusters for >= 8 MiB cache
-    return 1;
+size_t chunks_for_blocks(size_t cap) noexcept {
+    return cap ? (cap + BlockCache::kChunkBlocks - 1) / BlockCache::kChunkBlocks : 0;
+}
+
+size_t chunk_blocks_at(size_t cap, size_t chunk_idx) noexcept {
+    const size_t base = chunk_idx * BlockCache::kChunkBlocks;
+    return std::min(BlockCache::kChunkBlocks, cap - base);
+}
+
+void free_chunks(uint8_t** chunks, size_t count) noexcept {
+    if (!chunks) return;
+    for (size_t c = 0; c < count; c++) std::free(chunks[c]);
+    std::free(chunks);
+}
+
+uint8_t** alloc_chunks(size_t cap, size_t& out_count) {
+    out_count = chunks_for_blocks(cap);
+    if (!out_count) return nullptr;
+    auto** chunks = static_cast<uint8_t**>(alloc_mem(out_count * sizeof(uint8_t*)));
+    if (!chunks) {
+        out_count = 0;
+        return nullptr;
+    }
+    for (size_t c = 0; c < out_count; c++) chunks[c] = nullptr;
+    for (size_t c = 0; c < out_count; c++) {
+        chunks[c] = static_cast<uint8_t*>(alloc_mem(chunk_blocks_at(cap, c) * BlockCache::kBlock));
+        if (!chunks[c]) {
+            free_chunks(chunks, out_count);
+            out_count = 0;
+            return nullptr;
+        }
+    }
+    return chunks;
 }
 }  // namespace
 
 BlockCache::BlockCache(size_t blocks) : capacity_(blocks ? blocks : 1) {}
 
 BlockCache::~BlockCache() {
-    std::free(arena_);
+    free_chunks(chunks_, chunk_count_);
     std::free(slots_);
     clear_scratch_pool_locked();
 }
@@ -118,13 +145,28 @@ void BlockCache::shrink_after_startup() {
          before_cap, target, double(before_cap * kBlock) / 1048576.0, double(target * kBlock) / 1048576.0);
 }
 
+size_t BlockCache::grow_peak_bytes_locked(size_t target) const noexcept {
+    if (target > SIZE_MAX / (kBlock + sizeof(Slot))) return SIZE_MAX;
+    size_t arena_delta = target * kBlock;
+    if (chunks_ && target > capacity_) {
+        // In-place chunked grow keeps all existing full chunks and only allocates
+        // new chunks (plus a replacement if capacity_ ended on a partial chunk).
+        const size_t full_old = capacity_ / kChunkBlocks;
+        arena_delta = (target - full_old * kChunkBlocks) * kBlock;
+    }
+    const size_t table_bytes = chunks_for_blocks(target) * sizeof(uint8_t*);
+    const size_t slots_bytes = target * sizeof(Slot);
+    if (arena_delta > SIZE_MAX - slots_bytes || arena_delta + slots_bytes > SIZE_MAX - table_bytes) return SIZE_MAX;
+    return arena_delta + slots_bytes + table_bytes;
+}
+
 void BlockCache::begin_boost_locked(size_t min_blocks, size_t free_bytes) {
     if (boost_depth_ == 0) boost_restore_blocks_ = capacity_;
     boost_depth_++;
     if (capacity_ >= min_blocks) return;
     // Try the requested boost; if heap headroom is below kBoostHeadroomBytes or malloc fails, halve down.
     for (size_t target = min_blocks; target > capacity_; target /= 2) {
-        const size_t needed = target * (kBlock + sizeof(Slot));
+        const size_t needed = grow_peak_bytes_locked(target);
         if (free_bytes != SIZE_MAX) {
             if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
         }
@@ -173,7 +215,7 @@ void BlockCache::boost_for_frame(size_t min_blocks) {
     if (frame_boosted_) {
         // Already holding a frame boost at a smaller size (e.g. halved earlier); try growing in place.
         for (size_t target = min_blocks; target > capacity_; target /= 2) {
-            const size_t needed = target * (kBlock + sizeof(Slot));
+            const size_t needed = grow_peak_bytes_locked(target);
             if (free_bytes != SIZE_MAX) {
                 if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
             }
@@ -226,7 +268,8 @@ void BlockCache::end_frame() {
 size_t BlockCache::try_release_for_oom() noexcept {
     std::unique_lock<platform::Mutex> lk(m_, std::try_to_lock);
     if (!lk.owns_lock()) return 0;
-    size_t freed = arena_bytes_ + (slots_ ? capacity_ * sizeof(Slot) : 0);
+    size_t freed = arena_bytes_ + (chunks_ ? chunk_count_ * sizeof(uint8_t*) : 0) +
+                   (slots_ ? capacity_ * sizeof(Slot) : 0);
     for (const ScratchBuf& b : scratch_pool_) freed += b.cap;
     clear_scratch_pool_locked();
     size_t new_cap = capacity_;
@@ -243,7 +286,7 @@ size_t BlockCache::try_release_for_oom() noexcept {
     // Suppress another frame boost for the rest of this frame after an OOM drop.
     frame_boost_tried_ = true;
     frame_boost_tried_fast_.store(true, std::memory_order_release);
-    if (arena_ || slots_) drop_arena_locked(new_cap);
+    if (chunks_ || slots_) drop_arena_locked(new_cap);
     else capacity_ = new_cap;
     return freed;
 }
@@ -302,14 +345,16 @@ void BlockCache::push_front(int i) {
 }
 
 bool BlockCache::ensure_arena_locked() {
-    if (arena_) return true;
+    if (chunks_) return true;
     const size_t wanted = capacity_;
     for (size_t cap = wanted; cap >= 1; cap = cap > 1 ? cap / 2 : 0) {
-        auto* a = static_cast<uint8_t*>(alloc_mem(cap * kBlock));
-        auto* s = a ? static_cast<Slot*>(alloc_mem(cap * sizeof(Slot))) : nullptr;
-        if (a && s) {
+        size_t n_chunks = 0;
+        uint8_t** c = alloc_chunks(cap, n_chunks);
+        auto* s = c ? static_cast<Slot*>(alloc_mem(cap * sizeof(Slot))) : nullptr;
+        if (c && s) {
             for (size_t i = 0; i < cap; i++) s[i] = Slot{};
-            arena_ = a;
+            chunks_ = c;
+            chunk_count_ = n_chunks;
             arena_bytes_ = cap * kBlock;
             slots_ = s;
             capacity_ = cap;
@@ -317,7 +362,7 @@ bool BlockCache::ensure_arena_locked() {
                 RWARN("io", "serialized-file block cache reduced initial arena from %zu to %zu blocks", wanted, cap);
             return true;
         }
-        std::free(a);
+        free_chunks(c, n_chunks);
         std::free(s);
         if (cap == 1) break;
     }
@@ -346,7 +391,7 @@ void BlockCache::insert_locked(const Key& k, const uint8_t* data, uint32_t len) 
         slots_[size_t(i)].used = true;
         map_[k] = i;
     }
-    std::memcpy(arena_ + size_t(i) * kBlock, data, len);
+    std::memcpy(block_ptr(size_t(i)), data, len);
     slots_[size_t(i)].len = len;
     push_front(i);
 }
@@ -489,7 +534,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
             const int i = it->second;
             unlink(i);
             push_front(i);
-            take(k, arena_ + size_t(i) * kBlock, slots_[size_t(i)].len);
+            take(k, block_ptr(size_t(i)), slots_[size_t(i)].len);
             stats_.hits++;
             k++;
             continue;
@@ -506,7 +551,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
                 const int i = it->second;
                 unlink(i);
                 push_front(i);
-                take(k, arena_ + size_t(i) * kBlock, slots_[size_t(i)].len);
+                take(k, block_ptr(size_t(i)), slots_[size_t(i)].len);
                 stats_.hits++;
                 k++;
                 continue;
@@ -580,9 +625,10 @@ void BlockCache::forget(uint64_t owner) {
 }
 
 void BlockCache::drop_arena_locked(size_t new_cap) noexcept {
-    std::free(arena_);
+    free_chunks(chunks_, chunk_count_);
     std::free(slots_);
-    arena_ = nullptr;
+    chunks_ = nullptr;
+    chunk_count_ = 0;
     arena_bytes_ = 0;
     slots_ = nullptr;
     capacity_ = new_cap;
@@ -597,31 +643,76 @@ bool BlockCache::resize_locked(size_t blocks) {
     const size_t new_cap = blocks ? blocks : 1;
     clear_scratch_pool_locked();
     if (new_cap == capacity_) return true;
-    if (!arena_) {
+    if (new_cap > SIZE_MAX / kBlock || new_cap > SIZE_MAX / sizeof(Slot)) return false;
+    if (!chunks_) {
         capacity_ = new_cap;
         return true;
     }
     const bool shrinking = new_cap < capacity_;
-    // Repack up to new_cap most-recently-used blocks into a right-sized malloc arena so shrunk memory returns to
-    // the heap and a failed grow never invokes operator new / the Vita new_handler. If shrinking cannot allocate
-    // the smaller repack arena under memory pressure, free the arena and drop cached blocks instead (which cannot
-    // fail) so the cache never remains stuck at its boosted size.
-    if (new_cap > SIZE_MAX / kBlock || new_cap > SIZE_MAX / sizeof(Slot)) return false;
-    auto* new_arena = static_cast<uint8_t*>(alloc_mem(new_cap * kBlock));
-    auto* new_slots = new_arena ? static_cast<Slot*>(alloc_mem(new_cap * sizeof(Slot))) : nullptr;
-    if (!new_arena || !new_slots) {
-        std::free(new_arena);
-        std::free(new_slots);
-        if (shrinking) {
-            RWARN("io",
-                  "serialized-file block cache shrink %zu -> %zu blocks could not allocate repack arena; dropping "
-                  "cached blocks",
-                  capacity_, new_cap);
-            drop_arena_locked(new_cap);
-            return true;
+    if (!shrinking) {
+        // Growing: preserve all existing full chunks in place and only allocate the additional chunks
+        // (plus a replacement if the old tail chunk was partial). Allocates solely via alloc_mem
+        // (never operator new / Vita new_handler) and rolls back cleanly on partial OOM.
+        const size_t full_old = capacity_ / kChunkBlocks;
+        const size_t new_count = chunks_for_blocks(new_cap);
+        auto** new_chunks = static_cast<uint8_t**>(alloc_mem(new_count * sizeof(uint8_t*)));
+        auto* new_slots = new_chunks ? static_cast<Slot*>(alloc_mem(new_cap * sizeof(Slot))) : nullptr;
+        if (!new_chunks || !new_slots) {
+            std::free(new_chunks);
+            std::free(new_slots);
+            RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap,
+                  capacity_);
+            return false;
         }
-        RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap, capacity_);
-        return false;
+        for (size_t c = 0; c < full_old; c++) new_chunks[c] = chunks_[c];
+        for (size_t c = full_old; c < new_count; c++) new_chunks[c] = nullptr;
+        bool alloc_ok = true;
+        for (size_t c = full_old; c < new_count; c++) {
+            new_chunks[c] = static_cast<uint8_t*>(alloc_mem(chunk_blocks_at(new_cap, c) * kBlock));
+            if (!new_chunks[c]) {
+                alloc_ok = false;
+                break;
+            }
+        }
+        if (!alloc_ok) {
+            for (size_t c = full_old; c < new_count; c++) std::free(new_chunks[c]);
+            std::free(new_chunks);
+            std::free(new_slots);
+            RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap,
+                  capacity_);
+            return false;
+        }
+        if (const size_t partial_old = capacity_ % kChunkBlocks; partial_old != 0) {
+            std::memcpy(new_chunks[full_old], chunks_[full_old], partial_old * kBlock);
+            std::free(chunks_[full_old]);
+        }
+        for (size_t i = 0; i < capacity_; i++) new_slots[i] = slots_[i];
+        for (size_t i = capacity_; i < new_cap; i++) new_slots[i] = Slot{};
+        std::free(chunks_);
+        std::free(slots_);
+        chunks_ = new_chunks;
+        chunk_count_ = new_count;
+        arena_bytes_ = new_cap * kBlock;
+        slots_ = new_slots;
+        capacity_ = new_cap;
+        return true;
+    }
+
+    // Shrinking: repack up to new_cap most-recently-used blocks into right-sized chunks so surplus memory
+    // returns to the heap. If shrinking cannot allocate the smaller repack arena under memory pressure,
+    // free the arena and drop cached blocks instead (which cannot fail) so the cache never stays boosted.
+    size_t new_count = 0;
+    uint8_t** new_chunks = alloc_chunks(new_cap, new_count);
+    auto* new_slots = new_chunks ? static_cast<Slot*>(alloc_mem(new_cap * sizeof(Slot))) : nullptr;
+    if (!new_chunks || !new_slots) {
+        free_chunks(new_chunks, new_count);
+        std::free(new_slots);
+        RWARN("io",
+              "serialized-file block cache shrink %zu -> %zu blocks could not allocate repack arena; dropping "
+              "cached blocks",
+              capacity_, new_cap);
+        drop_arena_locked(new_cap);
+        return true;
     }
     for (size_t i = 0; i < new_cap; i++) new_slots[i] = Slot{};
     try {
@@ -632,7 +723,8 @@ bool BlockCache::resize_locked(size_t blocks) {
         for (int cur = head_; cur >= 0 && kept < new_cap; cur = slots_[size_t(cur)].next) {
             const Slot& old = slots_[size_t(cur)];
             if (!old.used) continue;
-            std::memcpy(new_arena + kept * kBlock, arena_ + size_t(cur) * kBlock, old.len);
+            std::memcpy(new_chunks[kept / kChunkBlocks] + (kept % kChunkBlocks) * kBlock, block_ptr(size_t(cur)),
+                        old.len);
             Slot& dst = new_slots[kept];
             dst.key = old.key;
             dst.len = old.len;
@@ -643,9 +735,10 @@ bool BlockCache::resize_locked(size_t blocks) {
             new_map[dst.key] = int(kept);
             kept++;
         }
-        std::free(arena_);
+        free_chunks(chunks_, chunk_count_);
         std::free(slots_);
-        arena_ = new_arena;
+        chunks_ = new_chunks;
+        chunk_count_ = new_count;
         arena_bytes_ = new_cap * kBlock;
         slots_ = new_slots;
         capacity_ = new_cap;
@@ -656,18 +749,14 @@ bool BlockCache::resize_locked(size_t blocks) {
         tail_ = kept ? int(kept - 1) : -1;
         return true;
     } catch (const std::bad_alloc&) {
-        std::free(new_arena);
+        free_chunks(new_chunks, new_count);
         std::free(new_slots);
-        if (shrinking) {
-            RWARN("io",
-                  "serialized-file block cache shrink %zu -> %zu blocks ran out of memory repacking; dropping cached "
-                  "blocks",
-                  capacity_, new_cap);
-            drop_arena_locked(new_cap);
-            return true;
-        }
-        RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap, capacity_);
-        return false;
+        RWARN("io",
+              "serialized-file block cache shrink %zu -> %zu blocks ran out of memory repacking; dropping cached "
+              "blocks",
+              capacity_, new_cap);
+        drop_arena_locked(new_cap);
+        return true;
     }
 }
 
