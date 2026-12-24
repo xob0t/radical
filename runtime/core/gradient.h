@@ -48,13 +48,11 @@ struct NativeGradient {
 
 intptr_t create_gradient();
 intptr_t create_gradient(const NativeGradient& copy);
-NativeGradient* gradient_from_ptr(intptr_t handle);
 Color evaluate_gradient(intptr_t handle, float t);
 bool copy_gradient(intptr_t handle, NativeGradient& out);
 bool update_gradient(intptr_t handle, const NativeGradient& value);
 bool gradients_equal(intptr_t a, intptr_t b);
 void destroy_gradient(intptr_t handle);
 size_t gradient_live_count_for_test();
-size_t gradient_graveyard_size_for_test();
 
 }  // namespace radical

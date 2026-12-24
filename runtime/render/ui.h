@@ -260,8 +260,6 @@ void prepare_canvases();
 // Draws a single Canvas subtree (used by camera scene sorting for ScreenSpaceCamera/WorldSpace
 // canvases, and by render_overlay_canvases for ScreenSpaceOverlay canvases).
 void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_mask);
-// O(1) check whether any Canvas is currently active.
-bool has_active_canvases();
 // O(1) lock-free check whether any active Canvas may match `culling_mask`.
 bool has_active_canvases_in_mask(uint32_t culling_mask);
 // Collects active ScreenSpaceCamera / WorldSpace canvases (including overrideSorting sub-canvases)

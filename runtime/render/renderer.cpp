@@ -2761,13 +2761,6 @@ void forget_temporary(RenderTexture* rt) {
     g_temporaries.erase(std::remove(g_temporaries.begin(), g_temporaries.end(), rt), g_temporaries.end());
 }
 
-size_t idle_temporary_color_bytes() {
-    size_t total = 0;
-    for (const RenderTexture* rt : g_temporaries)
-        if (rt && !rt->temporary_in_use && rt->created()) total += temp_rt_color_bytes(rt);
-    return total;
-}
-
 void set_temp_rt_budget_for_test(size_t bytes) { g_temp_rt_budget_override = bytes; }
 
 size_t reclaim_idle_temporaries(size_t bytes_needed, uint64_t min_idle_frames) {

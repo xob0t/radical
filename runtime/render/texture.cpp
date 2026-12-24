@@ -188,11 +188,6 @@ void forget_mesh(Mesh* m) {
     forget_mesh_in_sprites(m);
 }
 
-void forget_camera_in_render(Camera* c) {
-    if (!c) return;
-    forget_camera_in_ui(c);
-}
-
 Texture2D* white_texture() {
     Texture2D*& tex = g_white_texture;
     if (!tex) {

@@ -2289,10 +2289,6 @@ void Transform::attach_parent_direct(Transform* new_parent) noexcept {
 }
 
 #ifdef RADICAL_PHYSICS3D
-bool has_physics3d_dirty_transforms() noexcept {
-    return !g_physics3d_dirty_transforms.empty() || g_physics3d_dirty_overflow.load(std::memory_order_acquire);
-}
-
 bool take_physics3d_dirty_transforms(std::vector<Transform*>& out) noexcept {
     out.clear();
     out.swap(g_physics3d_dirty_transforms);
@@ -3080,10 +3076,6 @@ intptr_t create_gradient(const NativeGradient& copy) {
     return NativeHandleTable<NativeGradient>::global().create(copy);
 }
 
-NativeGradient* gradient_from_ptr(intptr_t handle) {
-    return NativeHandleTable<NativeGradient>::global().lookup(handle);
-}
-
 Color evaluate_gradient(intptr_t handle, float t) {
     if (profile::on_main()) {
         if (NativeGradient* g = NativeHandleTable<NativeGradient>::global().lookup(handle)) return g->evaluate(t);
@@ -3112,8 +3104,6 @@ bool gradients_equal(intptr_t a, intptr_t b) {
 void destroy_gradient(intptr_t handle) { NativeHandleTable<NativeGradient>::global().destroy(handle); }
 
 size_t gradient_live_count_for_test() { return NativeHandleTable<NativeGradient>::global().live_count(); }
-
-size_t gradient_graveyard_size_for_test() { return NativeHandleTable<NativeGradient>::global().graveyard_size(); }
 
 float NativeAnimationCurve::evaluate(float time) const {
     mutex.lock_shared();

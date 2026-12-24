@@ -380,13 +380,4 @@ uint32_t crc32(const void* data, size_t len, uint32_t crc) {
     return ~crc;
 }
 
-uint64_t fnv1a64(const void* data, size_t len, uint64_t h) {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 0x100000001b3ull;
-    }
-    return h;
-}
-
 }  // namespace radical::serialize

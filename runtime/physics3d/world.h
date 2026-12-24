@@ -161,7 +161,6 @@ void mark_dirty();
 // Marks runtime Rigidbody state (velocity, force, sleep, MovePosition/MoveRotation) without
 // forcing a full structural collider walk on queries or fixed steps.
 void mark_body_state_dirty(bool dynamic_move = false);
-uint64_t activity_epoch();
 uint64_t rigidbody_activity_epoch();
 uint64_t joint_activity_epoch();
 void sync_transforms();

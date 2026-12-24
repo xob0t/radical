@@ -628,11 +628,6 @@ bool merge_scenes(int32_t source, int32_t destination) {
     return unload_scene_runtime(source);
 }
 
-bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index) {
-    const int32_t h = scene_handle_by_name_or_index(name_or_path, build_index);
-    return h ? unload_scene_runtime(h) : false;
-}
-
 int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t build_index) {
     int32_t h = 0;
     if (build_index >= 0) h = scene_by_build_index(build_index);

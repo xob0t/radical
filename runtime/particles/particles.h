@@ -568,8 +568,6 @@ std::vector<ParticleSystem*> hierarchy(ParticleSystem* ps, bool with_children);
 void reconcile(ParticleSystem* ps);
 // State queries in Awake see the pending start without consuming a seed or changing the active list.
 bool play_on_awake_pending(const ParticleSystem* ps);
-// SetActive / SetParent changed activeInHierarchy for the GameObjects of `tree_ids` (player.cpp).
-void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids);
 // True when at least one ParticleSystem has been created but not yet reconciled.
 bool has_unreconciled();
 

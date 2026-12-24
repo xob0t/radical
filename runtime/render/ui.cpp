@@ -4569,11 +4569,6 @@ void prepare_canvases() {
     notify_pixel_perfect_moved_renderers();
 }
 
-bool has_active_canvases() {
-    ensure_canvas_hooks();
-    return g_active_canvases.count.load(std::memory_order_acquire) != 0;
-}
-
 bool has_active_canvases_in_mask(uint32_t culling_mask) {
     ensure_canvas_hooks();
     return !g_active_canvases.empty_in_mask(culling_mask);

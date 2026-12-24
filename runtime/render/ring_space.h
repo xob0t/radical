@@ -49,7 +49,6 @@ public:
     size_t capacity() const { return cap_; }
     size_t live() const { return live_; }        // bytes from the oldest range still held to the head
     size_t open() const { return open_; }        // of which written since the last end_frame
-    size_t closed_ranges() const { return closed_.size(); }
     uint64_t waits() const { return waits_; }    // fences waited for (not yet done when needed)
 
 private:

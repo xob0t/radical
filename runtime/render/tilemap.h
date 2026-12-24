@@ -317,8 +317,7 @@ void collect_tilemap_items(Camera* cam, const Matrix4& vp_mat, const std::vector
 // Draws one Chunk-mode renderer, or (Individual mode) the given tiles of one renderer, for `cam`.
 void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t tile_count);
 
-void forget_sprite_in_tilemaps(const Sprite* s);
-// The same for several sprites at once (`sorted`: ascending pointers), with one sweep of the tilemaps.
+// Clears references to destroyed sprites (`sorted`: ascending pointers) in one sweep of the tilemaps.
 void forget_sprites_in_tilemaps(const std::vector<const Sprite*>& sorted);
 // Marks tilemaps referencing `s` (static or animated) dirty and drops their renderers' cached chunk
 // geometry and animated snapshots so modified sprite geometry takes effect on the next frame.

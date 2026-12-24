@@ -1,4 +1,4 @@
-"""Build radical-shaders.bin from a final, stationary Unity data directory. See docs/shader-catalog.md."""
+"""Build radical-shaders.bin from a final, stationary Unity data directory."""
 import argparse
 from pathlib import Path
 import re

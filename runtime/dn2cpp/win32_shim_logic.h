@@ -935,7 +935,6 @@ public:
 
     uint64_t generation() const { return generation_; }
     size_t size() const { return entries_.size(); }
-    size_t complete_dir_count() const { return complete_dirs_.size(); }
 
     bool get(const std::string& path, CachedStat& out) const {
         if (path.empty()) return false;

@@ -1087,14 +1087,6 @@ void record_delegate_exception(const char* what) {
     record_exception(what, "exception in a dn2cpp delegate (no details)");
 }
 
-bool static_field(Il2CppClass* klass, const char* field, void* out) {
-    if (!klass) return false;
-    FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(klass, field);
-    if (!f) return false;
-    il2cpp::il2cpp_field_static_get_value(f, out);
-    return true;
-}
-
 bool instance_field(Il2CppObject* obj, const char* field, void* out) {
     if (!obj) return false;
     FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(il2cpp::il2cpp_object_get_class(obj), field);

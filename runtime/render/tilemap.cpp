@@ -2420,11 +2420,6 @@ void invalidate_tilemap_geometry() {
     }
 }
 
-void forget_sprite_in_tilemaps(const Sprite* s) {
-    if (!s) return;
-    forget_sprites_in_tilemaps({s});
-}
-
 void forget_sprites_in_tilemaps(const std::vector<const Sprite*>& sorted) {
     if (sorted.empty()) return;
     auto gone = [&sorted](const Sprite* sp) { return sp && std::binary_search(sorted.begin(), sorted.end(), sp); };

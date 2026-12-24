@@ -78,7 +78,6 @@ public:
         }
 
         uint64_t version() const noexcept { return version_; }
-        void bump_version() noexcept { ++version_; }
 
         bool empty() const noexcept { return vec_.empty(); }
         size_t size() const noexcept { return vec_.size(); }
