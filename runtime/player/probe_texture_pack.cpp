@@ -524,6 +524,7 @@ std::vector<std::vector<uint8_t>> draw_queued(const std::vector<Draw>& draws, in
         cam->orthographic_size = kS / 2.0f;
         cam->target_texture = camera_target(size_t(c));
         cam->clear_flags = 2;
+        cam->background = {0, 0, 0, 0};
         cams.push_back(cam);
     }
     // For no camera in particular, so every camera draws the same queue entries.
