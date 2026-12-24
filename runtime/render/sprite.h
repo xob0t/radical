@@ -219,6 +219,10 @@ public:
 protected:
     Renderer(ClassID id, DeferRegister);
     Rare& ensure_rare();
+
+private:
+    bool references_material(const Material* m) const;
+    void maybe_clear_sole_renderer(Material* prev);
 };
 
 class SpriteRenderer final : public Renderer {

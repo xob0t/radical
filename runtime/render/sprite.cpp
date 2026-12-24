@@ -598,11 +598,38 @@ Material* Renderer::shared_material(size_t index) const {
     return (m && !m->is_destroyed()) ? m : nullptr;
 }
 
+bool Renderer::references_material(const Material* m) const {
+    if (!m) return false;
+    if (has_primary_shared_ && primary_shared_material_ == m) return true;
+    if (rare_) {
+        for (const Material* slot : rare_->extra_shared)
+            if (slot == m) return true;
+        for (const Material* slot : rare_->instanced_materials)
+            if (slot == m) return true;
+    }
+    return false;
+}
+
+void Renderer::maybe_clear_sole_renderer(Material* prev) {
+    if (!prev || prev->is_destroyed()) return;
+    if (!references_material(prev)) prev->clear_sole_renderer(this);
+}
+
 Material* Renderer::get_or_clone_material(size_t index) {
     if (rare_ && index < rare_->instanced_materials.size() && rare_->instanced_materials[index] &&
         !rare_->instanced_materials[index]->is_destroyed())
         return rare_->instanced_materials[index];
+    Material* prev_shared = nullptr;
+    if (index == 0) {
+        if (has_primary_shared_) prev_shared = primary_shared_material_;
+    } else if (rare_ && index - 1 < rare_->extra_shared.size()) {
+        prev_shared = rare_->extra_shared[index - 1];
+    }
+    Material* prev_inst =
+        (rare_ && index < rare_->instanced_materials.size()) ? rare_->instanced_materials[index] : nullptr;
+
     Material* src = shared_material(index);
+    if (!src) src = default_primitive_material();
     if (!src) return nullptr;
     auto* clone = new Material();
     clone->name = src->name + " (Instance)";
@@ -612,10 +639,26 @@ Material* Renderer::get_or_clone_material(size_t index) {
     clone->keywords = src->keywords;
     clone->touch_keywords();
     clone->render_queue = src->render_queue;
+    // Mirror Unity's Renderer::GetAndAssignInstantiatedMaterial: replace the slot in place so
+    // subsequent sharedMaterial / sharedMaterials / Instantiate calls observe the instanced clone.
+    if (index == 0) {
+        primary_shared_material_ = clone;
+        has_primary_shared_ = true;
+    } else {
+        if (!has_primary_shared_) {
+            primary_shared_material_ = nullptr;
+            has_primary_shared_ = true;
+        }
+        auto& extra = ensure_rare().extra_shared;
+        if (extra.size() < index) extra.resize(index, nullptr);
+        extra[index - 1] = clone;
+    }
     auto& inst = ensure_rare().instanced_materials;
     if (inst.size() <= index) inst.resize(index + 1, nullptr);
     inst[index] = clone;
     clone->note_renderer_ref(this);
+    if (prev_shared && prev_shared != clone) maybe_clear_sole_renderer(prev_shared);
+    if (prev_inst && prev_inst != clone && prev_inst != prev_shared) maybe_clear_sole_renderer(prev_inst);
     if (anim_material_bound && index == 0) {
         clone->anim_bound = true;
         note_anim_target_write(this, AnimWriteDomain::Material, false);
@@ -639,6 +682,15 @@ void Renderer::push_shared_material(Material* m) {
 }
 
 void Renderer::set_shared_material(size_t index, Material* m) {
+    Material* prev_shared = nullptr;
+    if (index == 0) {
+        if (has_primary_shared_) prev_shared = primary_shared_material_;
+    } else if (rare_ && index - 1 < rare_->extra_shared.size()) {
+        prev_shared = rare_->extra_shared[index - 1];
+    }
+    Material* prev_inst =
+        (rare_ && index < rare_->instanced_materials.size()) ? rare_->instanced_materials[index] : nullptr;
+
     if (m) m->note_renderer_ref(this);
     if (index == 0) {
         primary_shared_material_ = m;
@@ -658,9 +710,15 @@ void Renderer::set_shared_material(size_t index, Material* m) {
         extra[index - 1] = m;
     }
     if (rare_ && index < rare_->instanced_materials.size()) rare_->instanced_materials[index] = nullptr;
+
+    if (prev_shared && prev_shared != m) maybe_clear_sole_renderer(prev_shared);
+    if (prev_inst && prev_inst != m && prev_inst != prev_shared) maybe_clear_sole_renderer(prev_inst);
 }
 
 void Renderer::set_material(size_t index, Material* m) {
+    Material* prev_inst =
+        (rare_ && index < rare_->instanced_materials.size()) ? rare_->instanced_materials[index] : nullptr;
+
     if (m) m->note_renderer_ref(this);
     auto& inst = ensure_rare().instanced_materials;
     if (inst.size() <= index) inst.resize(index + 1, nullptr);
@@ -684,6 +742,7 @@ void Renderer::set_material(size_t index, Material* m) {
         if (extra.size() < index) extra.resize(index, nullptr);
         if (!extra[index - 1]) extra[index - 1] = m;
     }
+    if (prev_inst && prev_inst != m) maybe_clear_sole_renderer(prev_inst);
 }
 
 void Renderer::set_shared_materials(Material* const* mats, size_t count) {
@@ -705,6 +764,16 @@ void Renderer::set_shared_materials(Material* const* mats, size_t count) {
             }
         }
         if (same) return;
+    }
+    // Detach sole_renderer(this) from every previously held slot before noting incoming slots, so
+    // dropped materials don't retain a dangling back-pointer while retained materials re-attach cleanly.
+    if (has_primary_shared_ && primary_shared_material_ && !primary_shared_material_->is_destroyed())
+        primary_shared_material_->clear_sole_renderer(this);
+    if (rare_) {
+        for (Material* old : rare_->extra_shared)
+            if (old && !old->is_destroyed()) old->clear_sole_renderer(this);
+        for (Material* old : rare_->instanced_materials)
+            if (old && !old->is_destroyed()) old->clear_sole_renderer(this);
     }
     for (size_t i = 0; i < count; ++i)
         if (mats[i]) mats[i]->note_renderer_ref(this);
@@ -6356,6 +6425,7 @@ Component* clone_mesh_filter(const Component* src_c) {
 Component* make_mesh_renderer() {
     auto* mr = new MeshRenderer();
     mr->managed_class = render_classes().mesh_renderer;
+    mr->push_shared_material(nullptr);
     return mr;
 }
 
@@ -6373,6 +6443,7 @@ Component* clone_mesh_renderer(const Component* src_c) {
 Component* make_skinned_mesh_renderer() {
     auto* skin = new SkinnedMeshRenderer();
     skin->managed_class = assets::engine_class(int32_t(ClassID::SkinnedMeshRenderer));
+    skin->push_shared_material(nullptr);
     return skin;
 }
 
