@@ -566,11 +566,10 @@ int32_t dn2cpp_pal_run_process(const char* executable, const char* const* argv, 
 }
 
 // PS Vita has no POSIX mmap; stub MemoryMappedFile platform hooks cleanly.
-Dn2CppMappedFile* dn2cpp_mmap_create_from_file(Dn2CppString*, Dn2CppString*, int32_t, int64_t, int32_t) {
+Dn2CppMappedFile* dn2cpp_mmap_create_from_file(Dn2CppString*, Dn2CppString*, int32_t, int32_t, int64_t) {
     dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on PS Vita.");
 }
-Dn2CppMappedFile* dn2cpp_mmap_create_from_handle(intptr_t, Dn2CppString*, int32_t, int64_t, int32_t, int32_t, int32_t,
-                                                 Dn2CppObject*, int32_t) {
+Dn2CppMappedFile* dn2cpp_mmap_create_from_handle(intptr_t, Dn2CppString*, int32_t, int64_t, int32_t, int64_t, int32_t) {
     dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on PS Vita.");
 }
 void dn2cpp_mmap_file_dispose(Dn2CppMappedFile*) {}
@@ -579,8 +578,6 @@ Dn2CppMappedView dn2cpp_mmap_create_view(Dn2CppMappedFile*, int64_t, int64_t, in
 }
 void dn2cpp_mmap_view_flush(Dn2CppMappedView) {}
 void dn2cpp_mmap_view_dispose(Dn2CppMappedView) {}
-int32_t dn2cpp_mmap_read_into(Dn2CppMappedView, int64_t, void*, int32_t, int32_t) { return 0; }
-void dn2cpp_mmap_write_from(Dn2CppMappedView, int64_t, const void*, int32_t, int32_t) {}
 
 #ifdef __vita__
 // PS Vita has no libdl; dn2cpp_marshal.cpp calls dlopen/dlsym for dynamic NativeLibrary / P/Invoke fallback.

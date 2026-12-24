@@ -15,7 +15,7 @@
    - `dn2cpp_pal_vita.cpp` & `dn2cpp_win32_vita_shim.cpp` (`win32_shim_logic.h`): implements `dn2cpp_pal_*` and Windows `.NET 11` CoreLib file/dir/time/RNG/crypto P/Invokes over `vitasdk` `sceIo*` (atomic replace + `.radical-replace*` recovery).
    - `dn2cpp_vita_gc.c` & `dn2cpp_vita.cmake`: builds `bdwgc 8.2.8` + `runtime/dn2cpp/gc/vita_platform.inc` ([vita-gc.md](vita-gc.md)) and compiles generated C++ with `-g0` (avoiding 32-bit ELF `e_shoff` overflow while keeping engine `-g` and `.symtab`).
    - `runtime/player/bench.{h,cpp}` (`RADICAL_BENCH_ENTRY=Namespace.Class::Method`): runs a static 0-arg managed microbenchmark without scene loading.
-4. **`tools/dn2cpp-radical/dn2cpp-radical.patch`:** Minimal patch over pinned upstream `DN2CPP_BASE` (`6d496ed` in `tools/recovered/vita.py`) adding Vita `memalign`/`dn2cpp_roots` static root section, `dn2cpp_set_diag_sink` array-mismatch diagnostics, Vita `ux0:`/`app0:` Windows-syntax `Path` intrinsics, 32-bit ARM `!__SIZEOF_INT128__` fallbacks, recovered Mono-inlined BCL helpers, mscorlib-facade & `UnityEngine` module forwarding, indexed `Type.GetType` and stack-trace lookup, fast `MANUAL_VDB` dirty-page bitmap scan, `--float-semantics mono`, and non-escaping box elision.
+4. **`tools/dn2cpp-radical/dn2cpp-radical.patch`:** Minimal patch over pinned upstream `DN2CPP_BASE` (`8c1bb5a` in `tools/recovered/vita.py`) adding Vita `memalign`/`dn2cpp_roots` static root section, `dn2cpp_set_diag_sink` array-mismatch diagnostics, Vita `ux0:`/`app0:` Windows-syntax `Path` intrinsics, 32-bit ARM `!__SIZEOF_INT128__` fallbacks, recovered Mono-inlined BCL helpers, mscorlib-facade & `UnityEngine` module forwarding, indexed `Type.GetType` and stack-trace lookup, fast `MANUAL_VDB` dirty-page bitmap scan, `--float-semantics mono`, and non-escaping box elision.
 
 ## Float semantics (`--float-semantics mono`)
 
@@ -27,7 +27,7 @@ Keep `dn2cpp` external in gitignored `work/dn2cpp/`:
 
 ```bash
 git clone https://github.com/takuma-komatsu/dn2cpp work/dn2cpp
-git -C work/dn2cpp checkout 6d496ed
+git -C work/dn2cpp checkout 8c1bb5a
 git -C work/dn2cpp apply ../../tools/dn2cpp-radical/dn2cpp-radical.patch
 ```
 
