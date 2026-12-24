@@ -671,7 +671,6 @@ size_t reclaim_memory(size_t bytes, ReclaimMode mode = ReclaimMode::Oom);
 inline size_t reclaim_memory(size_t bytes, bool proactive) {
     return reclaim_memory(bytes, proactive ? ReclaimMode::SoftProactive : ReclaimMode::Oom);
 }
-ReclaimMode current_reclaim_mode();
 // True while SoftProactive or HardProactive reclaim is active (used by pooled-RT reclaim to
 // preserve recently active per-frame targets while allowing OOM reclaim to drop them immediately).
 bool reclaiming_proactively();

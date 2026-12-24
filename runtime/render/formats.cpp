@@ -152,22 +152,6 @@ bool is_depth_stencil(int32_t gf) { return (gf >= D16_UNorm && gf <= S8_UInt) ||
 
 bool is_compressed(int32_t gf) { return (gf >= 96 && gf <= 140) || (gf >= 145 && gf <= 150); }
 
-int32_t linear_of(int32_t gf) {
-    switch (gf) {
-        case R8_SRGB: return R8_UNorm;
-        case R8G8_SRGB: return R8G8_UNorm;
-        case R8G8B8_SRGB: return R8G8B8_UNorm;
-        case R8G8B8A8_SRGB: return R8G8B8A8_UNorm;
-        case B8G8R8_SRGB: return B8G8R8_UNorm;
-        case B8G8R8A8_SRGB: return B8G8R8A8_UNorm;
-        case RGBA_DXT1_SRGB: return RGBA_DXT1_UNorm;
-        case RGBA_DXT3_SRGB: return RGBA_DXT3_UNorm;
-        case RGBA_DXT5_SRGB: return RGBA_DXT5_UNorm;
-        case RGBA_BC7_SRGB: return RGBA_BC7_UNorm;
-    }
-    return gf;
-}
-
 namespace {
 constexpr int32_t kRender = 0x10, kBlend = 0x20, kReadPixels = 0x200, kLoadStore = 0x400, kMSAA = 0x800 | 0x1000 | 0x2000;
 

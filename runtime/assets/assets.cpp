@@ -764,10 +764,6 @@ bool has_handle(const Object* o) {
     return false;
 }
 
-bool from_scene(const Object* o) {
-    return o && o->from_scene_file;
-}
-
 void forget_object(const Object* o) {
     if (!o) return;
     ser::ObjectHandle h;

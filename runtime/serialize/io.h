@@ -93,7 +93,6 @@ public:
     const uint8_t* data() const { return data_; }
     const uint8_t* cursor() const { return data_ + pos_; }
     bool big_endian() const { return big_; }
-    void set_big_endian(bool big) { big_ = big; }
 
     void seek(size_t pos) {
         if (pos > size_) failed_ = true;

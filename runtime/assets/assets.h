@@ -64,8 +64,6 @@ serialize::ObjectHandle handle_of(const Object* o);
 // Fast check for bool(handle_of(o)): O(1) without locking g_origin_mutex outside an active SceneLoadScope.
 // Main-thread only (reads Object::has_asset_origin alongside sibling main-thread bitfields).
 bool has_handle(const Object* o);
-// True for objects loaded from a scene file (levelN), as opposed to assets.
-bool from_scene(const Object* o);
 // Removes a destroyed object from the asset/scene load cache so reloading its scene makes fresh objects.
 void forget_object(const Object* o);
 // Batch variant of forget_object() for UnloadUnusedAssets: removes all entries in one linear pass over g_loaded.

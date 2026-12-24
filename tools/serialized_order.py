@@ -1,4 +1,4 @@
-"""Build a port's startup order and pack a staged format-22 serialized file. See docs/serialized-order.md."""
+"""Build a port's startup order and pack a staged format-22 serialized file."""
 import argparse
 from bisect import bisect_right
 from dataclasses import dataclass

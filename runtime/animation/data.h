@@ -181,8 +181,6 @@ struct ClipData {
     Object* resolve_pptr(int32_t index) const;
     // Fast main-thread PPtr Object* (and optional instance_id) lookup validated against `flush_epoch` (graveyard_flush_epoch()).
     Object* resolve_pptr_fast(int32_t index, uint64_t flush_epoch, int32_t* out_id = nullptr) const;
-    // Fast main-thread PPtr instance_id lookup validated against `flush_epoch` (graveyard_flush_epoch()).
-    int32_t resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const;
     // The Il2CppClass* of bindings[binding_index]'s MonoScript (cached on first use), or null.
     Il2CppClass* resolve_binding_script(size_t binding_index) const;
     // An object a PPtr of the clip's file names (event object parameters, binding scripts), or null.

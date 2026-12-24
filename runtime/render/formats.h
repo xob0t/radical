@@ -50,7 +50,6 @@ int32_t depth_bits(int32_t gf);
 bool is_srgb(int32_t gf);
 bool is_depth_stencil(int32_t gf);
 bool is_compressed(int32_t gf);
-int32_t linear_of(int32_t gf);  // the UNorm twin of an sRGB format
 // SystemInfo.IsFormatSupported / GetCompatibleFormat. usage: GraphicsFormatUsage flags.
 bool supported(int32_t gf, int32_t usage);
 int32_t compatible(int32_t gf, int32_t usage);

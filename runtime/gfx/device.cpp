@@ -84,8 +84,6 @@ void set_temp_rt_reclaim_handler(ReclaimHandler handler) { g_temp_rt_reclaim = s
 
 void set_cold_texture_reclaim_handler(ReclaimHandler handler) { g_cold_texture_reclaim = std::move(handler); }
 
-ReclaimMode current_reclaim_mode() { return g_reclaiming ? g_reclaim_mode : ReclaimMode::Oom; }
-
 bool reclaiming_proactively() { return g_reclaiming && g_reclaim_mode != ReclaimMode::Oom; }
 
 size_t reclaim_memory(size_t bytes, ReclaimMode mode) {

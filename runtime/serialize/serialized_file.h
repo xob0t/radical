@@ -143,7 +143,6 @@ public:
     bool prefetch_holds(uint64_t offset, uint64_t len) const { return prefetched_.holds(offset, len); }
 
     // Layout for an object: its embedded type tree if the file has one, else the schema's.
-    void set_schema(const Schema* schema) { schema_ = schema; }
     const Schema* schema() const { return schema_; }
     const TypeLayout& layout(const ObjectInfo& obj) const;
     const TypeLayout& layout_for_type(int32_t type_index, int32_t class_id) const;

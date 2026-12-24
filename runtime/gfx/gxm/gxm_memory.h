@@ -108,12 +108,6 @@ public:
         return align_up_size(std::max<size_t>(size, 16), 16) >= block_size_ / 2;
     }
 
-    // Kernel block size that grow_and_alloc() will first request for `size`.
-    size_t grow_bytes_for(size_t size) const {
-        size = align_up_size(std::max<size_t>(size, 16), 16);
-        return size >= block_size_ / 2 ? align_up_size(size, granule_) : block_size_;
-    }
-
     struct GrowProjection {
         size_t grow_bytes = 0;   // block size grow_and_alloc() will obtain (or smallest feasible block)
         size_t kernel_free = 0;  // kernel free bytes available to that block (including smaller empty shared

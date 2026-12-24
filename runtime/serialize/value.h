@@ -56,7 +56,6 @@ void print_value(std::FILE* out, const TypeTree& t, const Value& v, int indent, 
 // Floats print as %.9g (double %.17g), strings quoted with non-printable bytes as \xHH.
 void canonical_lines(const TypeTree& t, const Value& root, std::string& out);
 
-uint64_t fnv1a64(const void* data, size_t len, uint64_t h = 0xcbf29ce484222325ull);
 // CRC-32 (zlib's polynomial), continuing from crc.
 uint32_t crc32(const void* data, size_t len, uint32_t crc = 0);
 

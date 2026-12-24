@@ -2010,10 +2010,6 @@ void mark_body_state_dirty(bool dynamic_move) {
     if (dynamic_move) world.has_pending_dynamic_move = true;
 }
 
-uint64_t activity_epoch() {
-    return g_activity_epoch.load(std::memory_order_relaxed);
-}
-
 uint64_t rigidbody_activity_epoch() {
     return g_rigidbody_activity_epoch.load(std::memory_order_relaxed);
 }

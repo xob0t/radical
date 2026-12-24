@@ -237,8 +237,6 @@ void begin_camera_lighting();
 // bit 2; the ambient colours, bit 8). When it can't, the pass is drawn as an unlit one, exactly as before lights
 // existed, and batches as one.
 bool lighting_matters(uint8_t reads);
-// Drops the textures made on the device (device loss, shutdown).
-void forget_lighting_textures();
 
 // Screen-space scissor result for a ForwardAdd light pass (in device window coordinates, origin top-left).
 enum class LightScissorKind : uint8_t {
@@ -253,7 +251,6 @@ struct LightScissorResult {
 
 // Env toggle for ForwardAdd screen-space light scissor rects (RADICAL_LIGHT_SCISSOR, default on).
 bool light_scissor_enabled();
-void set_light_scissor_for_test(int mode);
 
 // Experimental on GXM (RADICAL_SPRITE_SPOT_SCISSOR=1). The PC's own DXBC has no Cg coverage guarantee.
 bool sprite_spot_scissor_enabled();

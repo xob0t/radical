@@ -2038,19 +2038,6 @@ void reconcile(ParticleSystem* ps) {
 
 bool has_unreconciled() { return g_pending_unreconciled.load(std::memory_order_acquire) != 0; }
 
-void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids) {
-    for (int32_t id : tree_ids) {
-        auto* go = fast_object_cast<GameObject>(find_object(id));
-        if (!go || go->is_destroyed()) continue;
-        // A copy: play() may run nothing managed, but keep the loop independent of the component list.
-        for (size_t i = 0; i < go->components.size(); i++) {
-            Component* c = go->components[i];
-            if (c && !c->is_destroyed() && c->class_id == ClassID::ParticleSystem)
-                reconcile(static_cast<ParticleSystem*>(c));
-        }
-    }
-}
-
 void play(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     if (ps->paused) {

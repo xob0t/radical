@@ -114,7 +114,6 @@ public:
 
     size_t idle_count() const noexcept { return state_ ? state_->idle_count : 0; }
     size_t live_count() const noexcept { return state_ ? state_->live_count : 0; }
-    uint64_t heap_allocs_count() const noexcept { return state_ ? state_->heap_allocs : 0; }
     uint64_t heap_allocations() const noexcept { return state_ ? state_->heap_allocs : 0; }
 
 private:

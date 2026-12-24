@@ -391,8 +391,7 @@ std::string exception_stack_trace(Il2CppException* exc);
 // Logs the fields of a class (name, offset, type), parents first.
 void log_fields(Il2CppClass* klass);
 
-// Static field read helpers for progress probes. Return false when missing.
-bool static_field(Il2CppClass* klass, const char* field, void* out);
+// Field read helper for progress probes. Returns false when missing.
 bool instance_field(Il2CppObject* obj, const char* field, void* out);
 
 }  // namespace radical::managed

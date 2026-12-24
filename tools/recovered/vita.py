@@ -822,13 +822,6 @@ def parse_effective_lto(stdout, build_id, default=None):
     return eff
 
 
-def parse_artifact_hashes(stdout, build_id):
-    """Parses RADICAL_ARTIFACT_SHA256 <build_id> <name> <sha256> lines from the container build's stdout.
-    Returns ({local_name: sha256}, visible_lines)."""
-    hashes, visible, _, _ = parse_build_output(stdout, build_id)
-    return hashes, visible
-
-
 def _remote_build_wrapper(inner_cmd, name, build_id, remote_timeout=SSH_BUILD_REMOTE_TIMEOUT,
                           kill_after=30, cleanup_timeout=SSH_CLEANUP_TIMEOUT):
     """Wraps a remote docker run command with GNU timeout and emits an explicit RADICAL_BUILD_TIMEOUT marker when
@@ -910,10 +903,6 @@ def tar_and_digest(files):
             info.mtime = int(st.st_mtime)
             tar.addfile(info, io.BytesIO(raw))
     return buf.getvalue(), h.hexdigest(), total
-
-
-def tar_of(files):
-    return tar_and_digest(files)[0]
 
 
 def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):

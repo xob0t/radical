@@ -1151,12 +1151,6 @@ Object* ClipData::resolve_pptr_fast(int32_t index, uint64_t flush_epoch, int32_t
     return o;
 }
 
-int32_t ClipData::resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const {
-    int32_t id = 0;
-    resolve_pptr_fast(index, flush_epoch, &id);
-    return id;
-}
-
 Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
     if (binding_index >= bindings.size()) return nullptr;
     {

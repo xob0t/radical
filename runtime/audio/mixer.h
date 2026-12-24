@@ -696,7 +696,6 @@ public:
     void set_mem_low_for_test(bool low) { mem_low_.store(low, std::memory_order_release); }
     void set_mem_open_pending_for_test(bool pending) { mem_open_pending_.store(pending, std::memory_order_release); }
     void set_open_pending_for_test(bool pending) { open_pending_.store(pending, std::memory_order_release); }
-    bool open_pending_for_test() const { return open_pending_.load(std::memory_order_acquire); }
     size_t urgent_load_queue_size_for_test() const {
         std::lock_guard<platform::Mutex> lock(load_mutex_);
         return load_queue_.size();

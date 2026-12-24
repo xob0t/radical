@@ -19,7 +19,6 @@ std::deque<MessageSlot> g_message_slots;
 std::unordered_map<std::string, MessageSlot*> g_messages;
 int g_next_message_order = 0;
 int g_last_frame = -1;
-std::string g_crash;
 std::vector<std::string> g_probes;
 std::vector<std::string> g_probe_lines;
 
@@ -64,8 +63,6 @@ void note_message(const std::string& what, bool ok) { note_message(message_slot(
 
 void note_frame(int frame) { g_last_frame = frame; }
 
-void note_crash(const std::string& text) { g_crash = text; }
-
 void note_probe(const std::string& line) { g_probe_lines.push_back(line); }
 
 void probe(const std::string& when) {
@@ -93,7 +90,6 @@ bool write(const std::string& path) {
     std::fprintf(f, "Frames completed: %d\n", g_last_frame + 1);
     if (player::state.quit_requested)
         std::fprintf(f, "Application.Quit(%d) was called\n%s", player::state.quit_code, player::state.quit_stack.c_str());
-    if (!g_crash.empty()) std::fprintf(f, "NATIVE CRASH:\n%s\n", g_crash.c_str());
 
     if (!g_probe_lines.empty()) {
         std::fprintf(f, "\nTest probes (--probe)\n---------------------\n");

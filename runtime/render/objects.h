@@ -690,10 +690,9 @@ Material* default_primitive_material();
 void forget_primitive_mesh(const Mesh* m);
 void forget_primitive_material(const Material* m);
 
-// Clears references to a destroyed Material/Mesh/Camera across UI and sprite renderers.
+// Clears references to a destroyed Material/Mesh across UI and sprite renderers.
 void forget_material(Material* m);
 void forget_mesh(Mesh* m);
-void forget_camera_in_render(Camera* c);
 
 class Sprite;
 // While a render forget batch is open, retiring Textures, Materials, Meshes, and Sprites only records them; when the

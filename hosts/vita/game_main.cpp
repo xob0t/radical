@@ -1230,7 +1230,7 @@ void fatal(const char* why, const char* detail = nullptr) {
     if (detail) RERROR("native", "%s", detail);
     int n = 0;
     _Unwind_Backtrace(print_frame, &n);
-    // Skip report::note_crash(), report::write() and log_close(): all take locks or allocate (or join a
+    // Skip report::write() and log_close(): both take locks or allocate (or join a
     // thread whose teardown frees memory), which can deadlock when Boehm aborts with the world stopped.
     // log_enter_emergency() already drained the queue and every RERROR above went straight to the file.
 }

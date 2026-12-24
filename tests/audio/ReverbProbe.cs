@@ -1,4 +1,4 @@
-// Offline Unity 2020.3 conformance probe for audio_mixer_test.cpp. See docs/audio-reverb.md.
+// Offline Unity 2020.3 conformance probe for audio_mixer_test.cpp.
 using System;
 using System.Collections;
 using Unity.Collections;

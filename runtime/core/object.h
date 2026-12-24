@@ -367,7 +367,6 @@ void clear_physics_dirty_flags(std::vector<Transform*>& list) noexcept;
 void clear_physics_dirty_transforms() noexcept;
 #ifdef RADICAL_PHYSICS3D
 // Main-thread dirty list of physics3d-watched Transforms modified since the last Physics3D sync.
-bool has_physics3d_dirty_transforms() noexcept;
 bool take_physics3d_dirty_transforms(std::vector<Transform*>& out) noexcept;
 void clear_physics3d_dirty_flags(std::vector<Transform*>& list) noexcept;
 void clear_physics3d_dirty_transforms() noexcept;

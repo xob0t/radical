@@ -556,13 +556,10 @@ LightScissorResult project_clip_polyhedron(const ClipVert* verts, size_t vcount,
     return res;
 }
 
-int g_light_scissor_override = -1;
 int g_sprite_spot_override = -1;
 int g_sprite_onepass_override = -1;
 
 }  // namespace
-
-void set_light_scissor_for_test(int mode) { g_light_scissor_override = mode; }
 
 void set_sprite_spot_scissor_for_test(int mode) { g_sprite_spot_override = mode; }
 
@@ -577,7 +574,6 @@ bool sprite_spot_scissor_enabled() {
 }
 
 bool light_scissor_enabled() {
-    if (g_light_scissor_override >= 0) return g_light_scissor_override != 0;
     static int on = -1;
     if (on < 0) {
         on = env_switch("RADICAL_LIGHT_SCISSOR", true);
@@ -1946,13 +1942,6 @@ ScopedSpriteBoundsCache::ScopedSpriteBoundsCache(const SpriteBoundsCacheContext*
 ScopedSpriteBoundsCache::~ScopedSpriteBoundsCache() { g_sprite_bounds_ctx = saved_; }
 
 }  // namespace detail
-
-void forget_lighting_textures() {
-    g_tex = DeviceTextures{};
-    for (FrameLight& fl : g_frame.lights) fl.add_ready = false;
-    g_frame.frame = -1;
-    g_frame.epoch = 0;
-}
 
 LightScissorResult forward_add_light_scissor(uint32_t light_index, const Matrix4& view, const Matrix4& proj_gpu,
                                              const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
