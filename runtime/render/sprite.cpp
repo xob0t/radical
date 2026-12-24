@@ -603,6 +603,7 @@ Material* Renderer::get_or_clone_material(size_t index) {
         !rare_->instanced_materials[index]->is_destroyed())
         return rare_->instanced_materials[index];
     Material* src = shared_material(index);
+    if (!src) src = default_primitive_material();
     if (!src) return nullptr;
     auto* clone = new Material();
     clone->name = src->name + " (Instance)";
@@ -612,6 +613,20 @@ Material* Renderer::get_or_clone_material(size_t index) {
     clone->keywords = src->keywords;
     clone->touch_keywords();
     clone->render_queue = src->render_queue;
+    // Mirror Unity's Renderer::GetAndAssignInstantiatedMaterial: replace the slot in place so
+    // subsequent sharedMaterial / sharedMaterials / Instantiate calls observe the instanced clone.
+    if (index == 0) {
+        primary_shared_material_ = clone;
+        has_primary_shared_ = true;
+    } else {
+        if (!has_primary_shared_) {
+            primary_shared_material_ = nullptr;
+            has_primary_shared_ = true;
+        }
+        auto& extra = ensure_rare().extra_shared;
+        if (extra.size() < index) extra.resize(index, nullptr);
+        extra[index - 1] = clone;
+    }
     auto& inst = ensure_rare().instanced_materials;
     if (inst.size() <= index) inst.resize(index + 1, nullptr);
     inst[index] = clone;
@@ -6356,6 +6371,7 @@ Component* clone_mesh_filter(const Component* src_c) {
 Component* make_mesh_renderer() {
     auto* mr = new MeshRenderer();
     mr->managed_class = render_classes().mesh_renderer;
+    mr->push_shared_material(nullptr);
     return mr;
 }
 
@@ -6373,6 +6389,7 @@ Component* clone_mesh_renderer(const Component* src_c) {
 Component* make_skinned_mesh_renderer() {
     auto* skin = new SkinnedMeshRenderer();
     skin->managed_class = assets::engine_class(int32_t(ClassID::SkinnedMeshRenderer));
+    skin->push_shared_material(nullptr);
     return skin;
 }
 

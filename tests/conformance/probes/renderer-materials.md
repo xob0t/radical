@@ -1,0 +1,1 @@
+`Renderer.material`, `Renderer.materials`, `Renderer.sharedMaterial`, `Renderer.sharedMaterials`, `GetMaterials`, and `GetSharedMaterials` with empty and null material slots across `MeshRenderer`, `ParticleSystemRenderer`, `SpriteRenderer`, `LineRenderer`, `TrailRenderer`, and `SkinnedMeshRenderer`.
