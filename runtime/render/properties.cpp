@@ -285,7 +285,7 @@ PropValue& PropertySheet::find_or_add(int32_t id) {
     const size_t idx = lower_bound_index(id);
     if (idx < props_.size() && props_[idx].first == id) return props_[idx].second;
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
-    ++layout_version_;
+    bump_layout_version();
     return it->second;
 }
 
@@ -297,7 +297,8 @@ void PropertySheet::set_float(int32_t id, float f) {
             const float cur = v.as_float();
             if (std::memcmp(&cur, &f, sizeof f) == 0) return;
         } else {
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
         }
         v.set_float(f);
         ++version_;
@@ -306,7 +307,7 @@ void PropertySheet::set_float(int32_t id, float f) {
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
     it->second.set_float(f);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
 }
 
 void PropertySheet::set_vector(int32_t id, const float f[4]) {
@@ -318,7 +319,8 @@ void PropertySheet::set_vector(int32_t id, const float f[4]) {
             v.copy_vec4(cur);
             if (std::memcmp(cur, f, sizeof cur) == 0) return;
         } else {
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
         }
         v.set_vector(f);
         ++version_;
@@ -327,7 +329,7 @@ void PropertySheet::set_vector(int32_t id, const float f[4]) {
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
     it->second.set_vector(f);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
 }
 
 void PropertySheet::set_matrix(int32_t id, const float m[16]) {
@@ -339,7 +341,8 @@ void PropertySheet::set_matrix(int32_t id, const float m[16]) {
             v.copy_matrix(cur);
             if (std::memcmp(cur, m, sizeof cur) == 0) return;
         } else {
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
         }
         v.set_matrix(m);
         ++version_;
@@ -348,7 +351,7 @@ void PropertySheet::set_matrix(int32_t id, const float m[16]) {
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
     it->second.set_matrix(m);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
 }
 
 void PropertySheet::set_texture(int32_t id, Texture* t) {
@@ -358,19 +361,21 @@ void PropertySheet::set_texture(int32_t id, Texture* t) {
         if (v.type() == PropValue::Type::Texture) {
             if (v.texture() == t) return;
         } else {
-            ++layout_version_;
+            bump_layout_version();
         }
         float st[4] = {1, 1, 0, 0};
         v.copy_st(st);
         v.set_texture(t, st);
         ++version_;
+        bump_texture_version();
         return;
     }
     const float st[4] = {1, 1, 0, 0};
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
     it->second.set_texture(t, st);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
+    bump_texture_version();
 }
 
 void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
@@ -382,17 +387,19 @@ void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
             v.copy_st(cur);
             if (std::memcmp(cur, st, sizeof cur) == 0) return;
         } else {
-            ++layout_version_;
+            bump_layout_version();
         }
         Texture* t = v.texture();
         v.set_texture(t, st);
         ++version_;
+        bump_texture_version();
         return;
     }
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
     it->second.set_texture(nullptr, st);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
+    bump_texture_version();
 }
 
 void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
@@ -417,7 +424,8 @@ void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
                 if (all_zero) return;
             }
         } else if (v.type() != PropValue::Type::Array) {
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
         }
         v.set_array(values, floats);
         ++version_;
@@ -426,7 +434,7 @@ void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
     auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
     it->second.set_array(values, floats);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
 }
 
 void PropertySheet::set_value(int32_t id, const PropValue& value) {
@@ -434,14 +442,20 @@ void PropertySheet::set_value(int32_t id, const PropValue& value) {
     if (idx < props_.size() && props_[idx].first == id) {
         PropValue& v = props_[idx].second;
         if (v.bit_equals(value)) return;
-        if (v.type() != value.type()) ++layout_version_;
+        if (v.type() != value.type()) {
+            bump_layout_version();
+            bump_texture_version();
+        } else if (value.type() == PropValue::Type::Texture) {
+            bump_texture_version();
+        }
         v = value;
         ++version_;
         return;
     }
     props_.emplace(props_.begin() + ptrdiff_t(idx), id, value);
     ++version_;
-    ++layout_version_;
+    bump_layout_version();
+    if (value.type() == PropValue::Type::Texture) bump_texture_version();
 }
 
 bool PropertySheet::erase(int32_t id) {
@@ -449,7 +463,8 @@ bool PropertySheet::erase(int32_t id) {
     if (idx < props_.size() && props_[idx].first == id) {
         props_.erase(props_.begin() + ptrdiff_t(idx));
         ++version_;
-        ++layout_version_;
+        bump_layout_version();
+        bump_texture_version();
         return true;
     }
     return false;
@@ -463,7 +478,10 @@ void PropertySheet::forget_texture(const Texture* t) {
             changed = true;
         }
     }
-    if (changed) ++version_;
+    if (changed) {
+        ++version_;
+        bump_texture_version();
+    }
 }
 
 void PropertySheet::forget_textures(const std::vector<const Texture*>& sorted) {
@@ -479,7 +497,10 @@ void PropertySheet::forget_textures(const std::vector<const Texture*>& sorted) {
             changed = true;
         }
     }
-    if (changed) ++version_;
+    if (changed) {
+        ++version_;
+        bump_texture_version();
+    }
 }
 
 PropertySheet& global_properties() {

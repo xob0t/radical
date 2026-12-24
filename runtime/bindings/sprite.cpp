@@ -1040,11 +1040,12 @@ RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_rootBone_Injected(System.Int
 RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_bones_Injected(System.IntPtr)", Il2CppArray*,
               skinned_get_bones, (intptr_t self)) {
     auto* skin = object_cast<SkinnedMeshRenderer>(self);
-    size_t n = skin ? skin->bone_ids.size() : 0;
+    const auto* bids = skin ? &skin->bone_ids : nullptr;
+    size_t n = bids ? bids->size() : 0;
     auto* arr = il2cpp::il2cpp_array_new(managed::classes.transform, n);
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
     for (size_t i = 0; i < n; ++i) {
-        auto* bone = fast_object_cast<Transform>(find_object(skin->bone_ids[i]));
+        auto* bone = fast_object_cast<Transform>(find_object((*bids)[i]));
         managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(bone));
     }
     return arr;

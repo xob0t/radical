@@ -4123,7 +4123,7 @@ void for_each_native_ref(Object* o, F&& f) {
             renderer_refs(skin);
             by_id(skin->mesh_id);
             by_id(skin->root_bone_id);
-            for (int32_t id : skin->bone_ids) by_id(id);
+            for (int32_t id : static_cast<const render::SkinnedMeshRenderer*>(skin)->bone_ids) by_id(id);
             break;
         }
         case ClassID::ParticleSystemRenderer: {

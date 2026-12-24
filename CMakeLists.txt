@@ -867,6 +867,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_coalesce_opt SOURCES tests/render/mesh_coalesce_opt_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(render_hotpath SOURCES tests/render/render_hotpath_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(negative_scale_winding SOURCES tests/render/negative_scale_winding_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(frame_blit_batch SOURCES tests/render/frame_blit_batch_test.cpp RUNTIME BUILD_DIR)
   # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.

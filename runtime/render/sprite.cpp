@@ -3269,11 +3269,7 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     const uint64_t mesh_rev = mesh->revision();
     g_skinned_vb_cache.sync_context(dev, cur_frame);
 
-    uint64_t bhash = 14695981039346656037ull;
-    for (int32_t bid : skin->bone_ids) {
-        bhash ^= uint64_t(uint32_t(bid));
-        bhash *= 1099511628211ull;
-    }
+    const uint64_t bhash = skin->bone_ids_hash();
 
     auto& c = skin->skin_cache_;
     if (c.dev != dev) {

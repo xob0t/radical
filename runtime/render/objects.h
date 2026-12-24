@@ -575,6 +575,12 @@ public:
     struct MultiPassCacheDeleter {
         void operator()(MultiPassCache*) const;
     };
+    // Cached lightmapped Forward variants and draw plans (pass_binding.cpp, lazily allocated only for
+    // materials drawn on meshes with a baked lightmap).
+    struct ForwardLightmapCache;
+    struct ForwardLightmapCacheDeleter {
+        void operator()(ForwardLightmapCache*) const;
+    };
     // Whether a ForwardBase pass drawn through the per-pass loops (DrawMesh items, meshes) reads light inputs, as
     // renderer.cpp's classify_lit_pass found it for these keywords.
     struct LitClass {
@@ -591,6 +597,7 @@ public:
         std::unique_ptr<LitPasses, LitPassesDeleter> lit;
         std::unique_ptr<LegacyPrepassCache, LegacyPrepassCacheDeleter> legacy_prepass;
         std::unique_ptr<MultiPassCache, MultiPassCacheDeleter> multi_pass;
+        std::unique_ptr<ForwardLightmapCache, ForwardLightmapCacheDeleter> forward_lightmap;
         LitClass lit_class[2];
         uint8_t lit_class_next = 0;
         // Cached eligibility for opaque static-batch grouping & index-run coalescing (pass_binding.cpp).
