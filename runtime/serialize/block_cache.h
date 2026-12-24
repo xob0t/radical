@@ -109,13 +109,18 @@ public:
     size_t try_release_for_oom() noexcept;
     static size_t try_release_shared_for_oom() noexcept;
     // Optional probe returning available C heap headroom bytes (on platforms with a kernel reserve
-    // such as Vita, after deducting the platform's soft reserve and including reusable pool space;
-    // boosts preserve kBoostHeadroomBytes on top of this headroom). Null means unprobed.
+    // such as Vita, soft-allocator headroom that preserves the hard emergency floor and includes
+    // reusable pool space; boosts preserve kBoostHeadroomBytes on top of this headroom). Null means unprobed.
     using FreeHeapProbe = size_t (*)();
     static void set_free_heap_probe(FreeHeapProbe fn);
-    // Test hook: overrides std::malloc inside BlockCache (returned pointers must be freeable with std::free).
-    // Null restores std::malloc.
+    // Optional soft-capped allocator for speculative boost growth (returned pointers must be freeable
+    // with std::free). Platforms with a kernel reserve wire a soft-reserve-capped allocator here so
+    // boost growth reuses idle heap pools without ever dipping into the emergency reserve. Null falls
+    // back to std::malloc. Test hook set_alloc_for_tests() takes precedence over this.
     using AllocFn = void* (*)(size_t);
+    static void set_soft_alloc(AllocFn fn);
+    // Test hook: overrides std::malloc (and soft_alloc) inside BlockCache (returned pointers must be
+    // freeable with std::free). Null restores normal allocation.
     static void set_alloc_for_tests(AllocFn fn);
     // RAII temporary capacity boost for bulk loads (e.g. scene loads) after start-up; refcounted so overlapping
     // boosts across threads do not shrink the cache until the last boost exits.
@@ -173,7 +178,7 @@ private:
     size_t grow_peak_bytes_locked(size_t target) const noexcept;
     bool ensure_arena_locked();
     void drop_arena_locked(size_t new_cap) noexcept;
-    bool resize_locked(size_t blocks);
+    bool resize_locked(size_t blocks, bool soft = false);
     void begin_boost(size_t min_blocks);
     void end_boost();
     void begin_boost_locked(size_t min_blocks, size_t free_bytes);
@@ -211,6 +216,7 @@ private:
     bool frame_boosted_ = false;
     bool frame_boost_tried_ = false;
     bool frame_boost_activity_ = false;
+    bool frame_boost_cap_warned_ = false;
     size_t frame_misses_ = 0;
     size_t quiet_frames_ = 0;
     Stats stats_;

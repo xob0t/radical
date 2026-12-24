@@ -142,6 +142,8 @@ using namespace radical;
 
 extern "C" size_t radical_win32_recover_replace_tree(const char* root) __attribute__((weak));
 extern "C" {
+void* radical_vita_alloc_soft(size_t bytes);
+size_t radical_vita_heap_soft_headroom();
 void radical_vita_heap_set_reserves(size_t soft_bytes, size_t hard_bytes);
 size_t radical_vita_heap_soft_reserve();
 size_t radical_vita_heap_hard_reserve();
@@ -345,9 +347,9 @@ int remove_contents(const std::string& dir, unsigned& files, unsigned& dirs) {
     return 0;
 }
 
-size_t vita_free_heap_bytes() {
-    return size_t(platform::c_heap_free_bytes());
-}
+size_t vita_soft_heap_headroom() { return radical_vita_heap_soft_headroom(); }
+
+void* vita_soft_alloc(size_t bytes) { return radical_vita_alloc_soft(bytes); }
 
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
 void log_memory(const char* when) {
@@ -1616,7 +1618,8 @@ int run_game() {
     RLOG("host", "Application.platform %s (%d), the game pack's choice", g_config.platform.c_str(),
          player::state.platform);
     serialize::BlockCache::set_initial_blocks(serialize::BlockCache::kVitaStartupBlocks);
-    serialize::BlockCache::set_free_heap_probe(vita_free_heap_bytes);
+    serialize::BlockCache::set_free_heap_probe(vita_soft_heap_headroom);
+    serialize::BlockCache::set_soft_alloc(vita_soft_alloc);
     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
     {
         std::string pre_dir = g_config.shader_cache;

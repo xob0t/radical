@@ -29,6 +29,9 @@ class Heap {
         size_t bytes;
         int uid;
         tlsf_t pool;
+        // Smallest default-aligned adjusted request that failed in this pool since the last free();
+        // lets oldest-first try_pools() skip full pools without touching TLSF metadata.
+        size_t min_failed;
     };
     // Avoid pinning the holes left by short-lived buffers with small, long-lived objects.
     static constexpr size_t buffer_threshold = 16 * 1024;
@@ -48,16 +51,16 @@ class Heap {
         return free > reserve ? free - reserve : 0;
     }
 
-    Region* acquire(size_t bytes, Region*& list, size_t reserve) {
+    Region* acquire(size_t bytes, Region*& slot, size_t reserve) {
         if (bytes > room_above(reserve)) return nullptr;
         int uid;
         void* base = Backend::acquire(bytes, uid);
         if (!base) return nullptr;
-        list = new (base) Region{list, bytes, uid, nullptr};
+        slot = new (base) Region{slot, bytes, uid, nullptr, SIZE_MAX};
         const size_t total = committed() + bytes;
         taken.store(total, std::memory_order_relaxed);
         if (total > high_water()) peak.store(total, std::memory_order_relaxed);
-        return list;
+        return slot;
     }
 
     void release(Region*& link) {
@@ -83,25 +86,29 @@ class Heap {
         return r->pool ? tlsf_block_size(ptr) : r->bytes - (uintptr_t(ptr) - uintptr_t(r));
     }
 
-    void* try_pool(Region* r, size_t bytes, size_t alignment) {
+    static size_t adjust_pool_bytes(size_t bytes, size_t overhead) {
         // Keep following blocks naturally aligned too, avoiding a leading split on every other malloc.
-        const size_t overhead = tlsf_alloc_overhead();
-        bytes = round_up(bytes + overhead, alignof(std::max_align_t)) - overhead;
-        void* ptr = tlsf_memalign(r->pool, alignment, bytes);
+        return round_up(bytes + overhead, alignof(std::max_align_t)) - overhead;
+    }
+
+    void* try_pool_adjusted(Region* r, size_t adj, size_t alignment, size_t overhead) {
+        void* ptr = tlsf_memalign(r->pool, alignment, adj);
         if (ptr) used.store(live() + tlsf_block_size(ptr) + overhead, std::memory_order_relaxed);
         return ptr;
     }
 
-    void* try_pools(Region*& pools, size_t bytes, size_t alignment) {
-        for (Region** link = &pools; *link; link = &(*link)->next) {
-            Region* r = *link;
-            if (void* ptr = try_pool(r, bytes, alignment)) {
-                // Keep the active pool first for the common allocate/free pair.
-                *link = r->next;
-                r->next = pools;
-                pools = r;
-                return ptr;
-            }
+    // Scan pools oldest-first without moving the matched pool to the front so long-lived
+    // allocations pack into already-pinned older pools and temporary spike pools at the tail can
+    // drain to zero and return to the kernel. Full pools are skipped via min_failed without
+    // touching TLSF metadata; min_failed is only tightened on default-aligned misses and reset on free().
+    void* try_pools(Region* pools, size_t bytes, size_t alignment) {
+        if (!pools) return nullptr;
+        const size_t overhead = tlsf_alloc_overhead();
+        const size_t adj = adjust_pool_bytes(bytes, overhead);
+        for (Region* r = pools; r; r = r->next) {
+            if (adj >= r->min_failed) continue;
+            if (void* ptr = try_pool_adjusted(r, adj, alignment, overhead)) return ptr;
+            if (alignment == alignof(std::max_align_t) && adj < r->min_failed) r->min_failed = adj;
         }
         return nullptr;
     }
@@ -114,13 +121,20 @@ class Heap {
             target = minimum > emergency_pool_bytes ? minimum : emergency_pool_bytes;
             if (target > pool_bytes) target = pool_bytes;
         }
-        Region* r = acquire(target, pools, reserve);
-        if (!r && minimum < target) r = acquire(minimum, pools, reserve);
+        // Append new pools at the tail (FIFO / oldest-first) so transient spike pools stay behind
+        // older pinned pools and release back to the kernel once the spike ends.
+        Region** tail = &pools;
+        while (*tail) tail = &(*tail)->next;
+        Region* r = acquire(target, *tail, reserve);
+        if (!r && minimum < target) r = acquire(minimum, *tail, reserve);
         if (!r) return nullptr;
         r->pool = tlsf_create_with_pool(r + 1, r->bytes - sizeof(Region));
-        if (r->pool)
-            if (void* ptr = try_pool(r, bytes, alignment)) return ptr;
-        release(pools);
+        if (r->pool) {
+            const size_t overhead = tlsf_alloc_overhead();
+            const size_t adj = adjust_pool_bytes(bytes, overhead);
+            if (void* ptr = try_pool_adjusted(r, adj, alignment, overhead)) return ptr;
+        }
+        release(*tail);
         return nullptr;
     }
 
@@ -130,6 +144,50 @@ class Heap {
         if (!r) return nullptr;
         used.store(live() + r->bytes, std::memory_order_relaxed);
         return reinterpret_cast<void*>(round_up(uintptr_t(r + 1), alignment));
+    }
+
+    void* allocate_impl(size_t bytes, size_t alignment, bool allow_emergency) {
+        if (!alignment || (alignment & (alignment - 1))) return nullptr;
+        if (alignment < alignof(std::max_align_t)) alignment = alignof(std::max_align_t);
+        if (!bytes) bytes = 1;
+        // More than the entire physical RAM. Also bounds all padding and TLSF bin arithmetic on ARM.
+        if (bytes > 512 * MiB || alignment > 512 * MiB) return nullptr;
+
+        const bool pool_eligible = bytes < pool_bytes && alignment <= page;
+        const bool pool_growable = bytes < pool_bytes / 2 && alignment <= page;
+        Region*& primary = bytes < buffer_threshold ? small : buffers;
+        Region*& secondary = bytes < buffer_threshold ? buffers : small;
+
+        // 1. Reuse existing pools in the matching size class first — including requests in
+        //    [pool_bytes / 2, pool_bytes) so large buffers don't bypass idle TLSF pool space.
+        if (pool_eligible) {
+            if (void* ptr = try_pools(primary, bytes, alignment)) return ptr;
+        }
+
+        const size_t soft = soft_reserve();
+        const size_t hard = hard_reserve();
+
+        // 2. Normal kernel growth preserving soft_reserve.
+        if (pool_growable) {
+            if (void* ptr = acquire_pool_and_alloc(primary, bytes, alignment, soft, true)) return ptr;
+        }
+        if (void* ptr = acquire_large(bytes, alignment, soft)) return ptr;
+
+        // 3. Before dipping below soft_reserve, reuse idle space in the other pool class.
+        if (pool_eligible) {
+            if (void* ptr = try_pools(secondary, bytes, alignment)) return ptr;
+        }
+
+        // 4. Emergency kernel fallback down to hard_reserve so mandatory allocations don't OOM
+        //    while tens of MiB of kernel user RAM remain free. Soft-capped callers stop before
+        //    here so they can never consume a single byte below soft_reserve.
+        if (allow_emergency && hard < soft) {
+            if (pool_growable) {
+                if (void* ptr = acquire_pool_and_alloc(primary, bytes, alignment, hard, false)) return ptr;
+            }
+            if (void* ptr = acquire_large(bytes, alignment, hard)) return ptr;
+        }
+        return nullptr;
     }
 
 public:
@@ -177,48 +235,34 @@ public:
         return room < budget_room ? room : budget_room;
     }
 
+    // Headroom for optional callers whose allocations go through allocate_soft(): because
+    // allocate_soft() never dips below soft_reserve, these callers can still safely reuse idle
+    // TLSF pool space when kernel free RAM is at or below soft_reserve, backing off only once
+    // live() reaches budget or kernel free RAM hits hard_reserve.
+    size_t soft_headroom(size_t budget) const {
+        const size_t current = live();
+        if (current >= budget) return 0;
+        const size_t free = Backend::available();
+        const size_t soft = soft_reserve();
+        const size_t raw_hard = hard_reserve_.load(std::memory_order_relaxed);
+        const size_t hard = raw_hard < soft ? raw_hard : soft;
+        if (free <= hard) return 0;
+        const size_t budget_room = budget - current;
+        const size_t growth = free > soft ? free - soft : 0;
+        const size_t reusable = reusable_pool_bytes();
+        const size_t room = growth > SIZE_MAX - reusable ? SIZE_MAX : growth + reusable;
+        return room < budget_room ? room : budget_room;
+    }
+
     // Caller serializes all operations below with newlib's malloc lock.
     void* allocate(size_t bytes, size_t alignment = alignof(std::max_align_t)) {
-        if (!alignment || (alignment & (alignment - 1))) return nullptr;
-        if (alignment < alignof(std::max_align_t)) alignment = alignof(std::max_align_t);
-        if (!bytes) bytes = 1;
-        // More than the entire physical RAM. Also bounds all padding and TLSF bin arithmetic on ARM.
-        if (bytes > 512 * MiB || alignment > 512 * MiB) return nullptr;
+        return allocate_impl(bytes, alignment, /*allow_emergency=*/true);
+    }
 
-        const bool pool_eligible = bytes < pool_bytes && alignment <= page;
-        const bool pool_growable = bytes < pool_bytes / 2 && alignment <= page;
-        Region*& primary = bytes < buffer_threshold ? small : buffers;
-        Region*& secondary = bytes < buffer_threshold ? buffers : small;
-
-        // 1. Reuse existing pools in the matching size class first — including requests in
-        //    [pool_bytes / 2, pool_bytes) so large buffers don't bypass idle TLSF pool space.
-        if (pool_eligible) {
-            if (void* ptr = try_pools(primary, bytes, alignment)) return ptr;
-        }
-
-        const size_t soft = soft_reserve();
-        const size_t hard = hard_reserve();
-
-        // 2. Normal kernel growth preserving soft_reserve.
-        if (pool_growable) {
-            if (void* ptr = acquire_pool_and_alloc(primary, bytes, alignment, soft, true)) return ptr;
-        }
-        if (void* ptr = acquire_large(bytes, alignment, soft)) return ptr;
-
-        // 3. Before dipping below soft_reserve, reuse idle space in the other pool class.
-        if (pool_eligible) {
-            if (void* ptr = try_pools(secondary, bytes, alignment)) return ptr;
-        }
-
-        // 4. Emergency kernel fallback down to hard_reserve so mandatory allocations don't OOM
-        //    while tens of MiB of kernel user RAM remain free.
-        if (hard < soft) {
-            if (pool_growable) {
-                if (void* ptr = acquire_pool_and_alloc(primary, bytes, alignment, hard, false)) return ptr;
-            }
-            if (void* ptr = acquire_large(bytes, alignment, hard)) return ptr;
-        }
-        return nullptr;
+    // Soft-reserve-capped allocation: reuses already-committed TLSF pools and grows only above
+    // soft_reserve, never touching the emergency reserve below soft_reserve. Freed with free().
+    void* allocate_soft(size_t bytes, size_t alignment = alignof(std::max_align_t)) {
+        return allocate_impl(bytes, alignment, /*allow_emergency=*/false);
     }
 
     void* calloc(size_t n, size_t bytes) {
@@ -241,6 +285,7 @@ public:
             used.store(live() - tlsf_block_size(ptr) - tlsf_alloc_overhead(), std::memory_order_relaxed);
             tlsf_free(r->pool, ptr);
             if (!tlsf_used_size(r->pool)) release(*link);
+            else r->min_failed = SIZE_MAX;
         } else {
             used.store(live() - r->bytes, std::memory_order_relaxed);
             release(*link);

@@ -640,7 +640,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   endif()
   radical_add_test(serialize_read_cache
     SOURCES tests/serialize/read_cache_test.cpp
-    LIBS radical_serialize)
+    LIBS radical_serialize radical_tlsf
+    INCLUDES hosts/vita)
   # The loader's descriptor pool (runtime/serialize/fd_pool.h, pooled_fs.h).
   radical_add_test(fd_pool
     SOURCES tests/serialize/fd_pool_test.cpp

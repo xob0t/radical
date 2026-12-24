@@ -10,12 +10,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "heap.h"
 #include "serialize/block_cache.h"
 #include "serialize/io.h"
 #include "serialize/serialized_file.h"
@@ -1067,6 +1069,267 @@ void chunked_arena_and_smooth_clustering() {
     BlockCache::set_free_heap_probe(nullptr);
 }
 
+struct SimKernel {
+    static inline size_t remaining = 320 * radical::vita::MiB;
+    static inline int next_id = 1;
+    struct Block {
+        void* base;
+        size_t bytes;
+    };
+    static inline std::map<int, Block> blocks;
+
+    static size_t available() { return remaining; }
+    static void* acquire(size_t size, int& uid) {
+        if (remaining < radical::vita::emergency_reserve || size > remaining - radical::vita::emergency_reserve)
+            return nullptr;
+        void* p = ::operator new(size, std::align_val_t(4096));
+        remaining -= size;
+        uid = next_id++;
+        blocks.emplace(uid, Block{p, size});
+        return p;
+    }
+    static void release(int uid, void* base) {
+        auto block = blocks.at(uid);
+        ::operator delete(base, std::align_val_t(4096));
+        remaining += block.bytes;
+        blocks.erase(uid);
+    }
+};
+
+// End-to-end BlockCache + Vita Heap<FakeKernel> integration:
+// - PlagueRootLevel #8 state (47 MiB kernel free < 48 MiB soft_reserve, ~89 MiB idle TLSF pools):
+//   soft_headroom + allocate_soft boosts cleanly to 2048 blocks (8 MiB, 32 KiB clusters) with 0 kernel allocs.
+// - Fragmented TLSF pools at 47 MiB kernel free: allocate_soft fails cleanly with 0 kernel emergency drain.
+// - Mid-grow soft_alloc rollback & tier halving (2048 -> 1024), strict separation of soft_alloc vs base/shrink
+//   alloc_mem, set_alloc_for_tests precedence, and cold/OOM-dropped arena soft boost.
+void soft_alloc_and_vita_plague_restart() {
+    using namespace radical::vita;
+
+    static Heap<SimKernel>* g_sim_heap = nullptr;
+    static std::vector<void*>* g_sim_ptrs = nullptr;
+    auto sim_probe = []() -> size_t { return g_sim_heap->soft_headroom(192 * MiB); };
+    // PC std::free cannot free directly into Heap<SimKernel>, so mirror each Heap::allocate_soft
+    // decision with a std::malloc block for BlockCache while exercising real TLSF pool placement.
+    auto sim_soft_alloc = [](size_t n) -> void* {
+        void* hp = g_sim_heap->allocate_soft(n);
+        if (!hp) return nullptr;
+        g_sim_ptrs->push_back(hp);
+        return std::malloc(n);
+    };
+
+    const size_t kFileBlocks = 256;
+    std::vector<uint8_t> raw(kFileBlocks * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 59 + 13) & 0xFF);
+    std::mutex io;
+    uint8_t buf[64];
+
+    // 1. Exact PlagueRootLevel #8 state: ~188 MiB committed, ~98 MiB live, ~90 MiB idle TLSF pools,
+    //    kernel_free = 47 MiB (< 48 MiB soft_reserve).
+    {
+        SimKernel::remaining = 320 * MiB;
+        Heap<SimKernel> heap;
+        std::vector<void*> pins;
+        std::vector<void*> temps;
+        for (int i = 0; i < 47; ++i) {
+            pins.push_back(heap.allocate(1024 * 1024));
+            pins.push_back(heap.allocate(1024 * 1024));
+            temps.push_back(heap.allocate(1700 * 1024));
+        }
+        for (void* t : temps) heap.free(t);
+        SimKernel::remaining = 47 * MiB;
+        const size_t blocks_before = SimKernel::blocks.size();
+
+        expect(heap.headroom(192 * MiB) == 0 && heap.soft_headroom(192 * MiB) >= 60 * MiB,
+               "PlagueRootLevel #8 state: headroom() is 0 while soft_headroom() exposes >= 60 MiB reusable TLSF");
+
+        std::vector<void*> sim_allocs;
+        g_sim_heap = &heap;
+        g_sim_ptrs = &sim_allocs;
+        BlockCache::set_free_heap_probe(sim_probe);
+        BlockCache::set_soft_alloc(sim_soft_alloc);
+
+        size_t reads = 0;
+        CountingFile file(raw, &reads);
+        BlockCache cache(BlockCache::kPostStartupBlocks);  // 256 blocks (1 MiB)
+        BlockCache::ReadAhead ra;
+        expect(cache.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io), "seed PlagueRootLevel cache");
+        {
+            BlockCache::ScopedBoost sb(cache, BlockCache::kSceneLoadBlocks);
+            expect(cache.stats().capacity == BlockCache::kSceneLoadBlocks,
+                   "PlagueRootLevel #8: BlockCache boosts cleanly to 2048 blocks (8 MiB) at 47 MiB kernel free");
+            expect(BlockCache::band_cluster_blocks(cache.stats().capacity) == 8,
+                   "PlagueRootLevel #8: boosted cache uses 32 KiB (8-block) clusters");
+            expect(SimKernel::blocks.size() == blocks_before && SimKernel::remaining == 47 * MiB,
+                   "PlagueRootLevel #8: boost allocated 0 kernel bytes (100% reused idle TLSF pools)");
+
+            // Verify dense-band random reads cluster cleanly at 32 KiB.
+            size_t band_reads = 0;
+            CountingFile band_file(raw, &band_reads);
+            BlockCache::ReadAhead bra;
+            bool band_ok = true;
+            for (size_t step = 0; step < kFileBlocks; step++) {
+                const size_t blk = (step * 73) % kFileBlocks;
+                const uint64_t off = uint64_t(blk) * BlockCache::kBlock + 128;
+                band_ok = band_ok && cache.read(2, band_file, raw.size(), off, buf, sizeof buf, bra, io) &&
+                          std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+            }
+            expect(band_ok && band_reads <= 40,
+                   "PlagueRootLevel #8: dense-band reads complete in <= 40 clustered reads (no 8 KiB stall)");
+        }
+        expect(cache.stats().capacity == BlockCache::kPostStartupBlocks,
+               "PlagueRootLevel #8: ScopedBoost restores 256-block baseline on exit");
+
+        BlockCache::set_soft_alloc(nullptr);
+        BlockCache::set_free_heap_probe(nullptr);
+        g_sim_heap = nullptr;
+        g_sim_ptrs = nullptr;
+        for (void* p : sim_allocs) heap.free(p);
+        for (void* p : pins) heap.free(p);
+        expect(SimKernel::blocks.empty(), "PlagueRootLevel #8: all fake kernel blocks released cleanly");
+    }
+
+    // 2. Fragmented TLSF pools at 47 MiB kernel free: no pool has 1 MiB contiguous space.
+    //    allocate_soft fails cleanly with 0 kernel emergency drain and existing 256 blocks stay intact.
+    {
+        SimKernel::remaining = 320 * MiB;
+        Heap<SimKernel> heap;
+        std::vector<void*> pins;
+        for (int i = 0; i < 40; ++i) {
+            pins.push_back(heap.allocate(1600 * 1024));
+            pins.push_back(heap.allocate(1600 * 1024));
+        }
+        SimKernel::remaining = 47 * MiB;
+        const size_t blocks_before = SimKernel::blocks.size();
+
+        std::vector<void*> sim_allocs;
+        g_sim_heap = &heap;
+        g_sim_ptrs = &sim_allocs;
+        BlockCache::set_free_heap_probe(sim_probe);
+        BlockCache::set_soft_alloc(sim_soft_alloc);
+
+        size_t reads = 0;
+        CountingFile file(raw, &reads);
+        BlockCache cache(BlockCache::kPostStartupBlocks);
+        BlockCache::ReadAhead ra;
+        for (size_t b = 0; b < kFileBlocks; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 32;
+            expect(cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io), "seed fragmented cache");
+        }
+        {
+            BlockCache::ScopedBoost sb(cache, BlockCache::kSceneLoadBlocks);
+            expect(cache.stats().capacity == BlockCache::kPostStartupBlocks,
+                   "fragmented 47 MiB pools: boost backs off to 256 blocks instead of dipping below soft_reserve");
+            expect(SimKernel::blocks.size() == blocks_before && SimKernel::remaining == 47 * MiB,
+                   "fragmented 47 MiB pools: 0 emergency kernel allocations");
+        }
+        const size_t reads_before = reads;
+        bool intact = true;
+        for (size_t b = 0; b < kFileBlocks; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 32;
+            intact = intact && cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                     std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+        }
+        expect(intact && reads == reads_before,
+               "fragmented 47 MiB pools: all 256 cached blocks stay intact after backed-off boost");
+
+        BlockCache::set_soft_alloc(nullptr);
+        BlockCache::set_free_heap_probe(nullptr);
+        g_sim_heap = nullptr;
+        g_sim_ptrs = nullptr;
+        for (void* p : sim_allocs) heap.free(p);
+        for (void* p : pins) heap.free(p);
+        expect(SimKernel::blocks.empty(), "fragmented pools: all fake kernel blocks released cleanly");
+    }
+
+    // 3. Mid-grow soft_alloc failure rollback + tier halving (2048 fails on 4th 1 MiB chunk ->
+    //    rolls back 3 chunks and halves cleanly to 1024), strict soft_alloc vs alloc_mem separation,
+    //    set_alloc_for_tests precedence, and cold/OOM-dropped arena soft boost.
+    {
+        static size_t soft_calls = 0;
+        static size_t soft_chunk_calls = 0;
+        static size_t fail_chunk_at = 0;
+        static size_t test_alloc_calls = 0;
+        auto scripted_soft = [](size_t n) -> void* {
+            soft_calls++;
+            if (n == BlockCache::kChunkBytes) {
+                soft_chunk_calls++;
+                if (fail_chunk_at && soft_chunk_calls == fail_chunk_at) return nullptr;
+            }
+            return std::malloc(n);
+        };
+        auto counting_test_alloc = [](size_t n) -> void* {
+            test_alloc_calls++;
+            return std::malloc(n);
+        };
+
+        size_t reads = 0;
+        CountingFile file(raw, &reads);
+        soft_calls = 0;
+        soft_chunk_calls = 0;
+        fail_chunk_at = 0;
+        BlockCache::set_soft_alloc(scripted_soft);
+
+        // Base ensure_arena_locked and explicit set_capacity do NOT use soft_alloc.
+        BlockCache cache(BlockCache::kPostStartupBlocks);
+        BlockCache::ReadAhead ra;
+        for (size_t b = 0; b < kFileBlocks; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 16;
+            expect(cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io), "seed soft separation cache");
+        }
+        expect(soft_calls == 0, "base arena init does not call soft_alloc");
+
+        // Fail the 4th 1 MiB chunk of 2048 -> rolls back chunks 1..3 cleanly and halves to 1024 (3 chunks).
+        fail_chunk_at = 4;
+        {
+            BlockCache::ScopedBoost sb(cache, BlockCache::kSceneLoadBlocks);
+            expect(cache.stats().capacity == 1024 && cache.arena_bytes() == 1024 * BlockCache::kBlock,
+                   "mid-grow soft_alloc failure on 2048 rolls back and halves cleanly to 1024 blocks");
+            expect(soft_calls > 0, "boost growth used soft_alloc");
+            soft_calls = 0;
+        }
+        expect(cache.stats().capacity == BlockCache::kPostStartupBlocks && soft_calls == 0,
+               "boost shrink restores baseline using alloc_mem (not soft_alloc)");
+        const size_t r0 = reads;
+        bool intact = true;
+        for (size_t b = 0; b < kFileBlocks; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 16;
+            intact = intact && cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                     std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+        }
+        expect(intact && reads == r0, "cached blocks stay intact across soft_alloc rollback, halve, and shrink");
+
+        // set_alloc_for_tests takes precedence over set_soft_alloc.
+        soft_calls = 0;
+        test_alloc_calls = 0;
+        fail_chunk_at = 0;
+        BlockCache::set_alloc_for_tests(counting_test_alloc);
+        {
+            BlockCache::ScopedBoost sb(cache, 512);
+            expect(cache.stats().capacity == 512 && test_alloc_calls > 0 && soft_calls == 0,
+                   "set_alloc_for_tests takes precedence over set_soft_alloc");
+        }
+        BlockCache::set_alloc_for_tests(nullptr);
+
+        // Cold/OOM-dropped arena (chunks_ == nullptr): soft boost honors soft_alloc immediately rather
+        // than setting capacity_ = 2048 and later allocating 8 MiB via plain alloc_mem.
+        cache.try_release_for_oom();
+        cache.end_frame();
+        expect(cache.arena_bytes() == 0, "OOM release dropped arena");
+        auto fail_soft = [](size_t) -> void* { return nullptr; };
+        BlockCache::set_soft_alloc(fail_soft);
+        {
+            BlockCache::ScopedBoost sb(cache, BlockCache::kSceneLoadBlocks);
+            expect(cache.stats().capacity == BlockCache::kPostStartupBlocks && cache.arena_bytes() == 0,
+                   "soft boost on cold/OOM-dropped arena refuses growth when soft_alloc fails");
+        }
+        expect(cache.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io) &&
+                   cache.arena_bytes() == BlockCache::kPostStartupBlocks * BlockCache::kBlock,
+               "subsequent read after failed cold soft boost allocates only baseline 256 blocks");
+
+        BlockCache::set_soft_alloc(nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1082,6 +1345,7 @@ int main() {
     sequential_scan();
     prefetch_read_ahead();
     chunked_arena_and_smooth_clustering();
+    soft_alloc_and_vita_plague_restart();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

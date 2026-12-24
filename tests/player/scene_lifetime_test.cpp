@@ -636,14 +636,17 @@ int main() {
             nullptr);
         expect(old_tex != nullptr && find_object(old_tex_id) == old_tex, "LevelA holds old_tex");
 
-        // Transition to a DIFFERENT scene (LevelA -> LevelB): old_tex must be unloaded BEFORE LevelB populates.
+        // Transition to a DIFFERENT scene (LevelA -> LevelB): old_tex must be unloaded AND old scene
+        // objects flushed from the graveyard BEFORE LevelB populates.
         bool old_gone_before_fill = false;
         bool ddol_kept_before_fill = false;
+        size_t diff_reload_graveyard_during_fill = 999;
         int32_t level_b_shared_id = 0;
         int32_t level_b_stale_id = 0;
         player::load_scene_for_test(
             "LevelB", 0,
             [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                diff_reload_graveyard_during_fill = graveyard_size();
                 old_gone_before_fill = (find_object(old_tex_id) == nullptr);
                 ddol_kept_before_fill = (find_object(ddol_tex_id) == ddol_tex);
                 auto* s_tex = new render::Texture2D();
@@ -665,16 +668,22 @@ int main() {
             nullptr);
         expect(old_gone_before_fill,
                "LoadScene(Single) to a different scene unloads old-scene assets before loading the new scene");
+        expect(diff_reload_graveyard_during_fill == 0,
+               "LoadScene(Single) to a different scene flushes old-scene graveyard before fill(loaded)");
         expect(ddol_kept_before_fill && find_object(ddol_tex_id) == ddol_tex,
                "LoadScene(Single) pre-load unload preserves DontDestroyOnLoad assets");
 
-        // Reload the SAME scene (LevelB -> LevelB): shared assets stay alive during populate so they aren't evicted
-        // and re-read; assets not re-referenced by the reload are still unloaded post-load.
+        // Reload the SAME scene (LevelB -> LevelB): old-scene retired objects MUST be flushed from
+        // the graveyard BEFORE fill(loaded) allocates the new scene (preventing a 2x C-heap spike),
+        // while shared persistent assets stay alive during populate and unreferenced assets still
+        // unload post-load.
         bool shared_alive_during_reload = false;
         bool stale_alive_during_reload = false;
+        size_t same_reload_graveyard_during_fill = 999;
         player::load_scene_for_test(
             "LevelB", 0,
             [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                same_reload_graveyard_during_fill = graveyard_size();
                 shared_alive_during_reload = (find_object(level_b_shared_id) != nullptr);
                 stale_alive_during_reload = (find_object(level_b_stale_id) != nullptr);
                 auto* go = new GameObject();
@@ -685,12 +694,37 @@ int main() {
                 gos.push_back(go);
             },
             nullptr);
+        expect(same_reload_graveyard_during_fill == 0,
+               "LoadScene(Single) same-scene reload flushes old-scene graveyard before fill(loaded)");
         expect(shared_alive_during_reload && stale_alive_during_reload,
                "LoadScene(Single) same-scene reload keeps assets alive during populate");
         expect(find_object(level_b_shared_id) != nullptr,
                "LoadScene(Single) same-scene reload preserves re-bound shared asset");
         expect(find_object(level_b_stale_id) == nullptr,
                "LoadScene(Single) same-scene reload still unloads unreferenced assets post-load");
+
+        // Nested inside a managed dispatch (dispatch_depth > 0), LoadScene(Single) must NOT flush
+        // the graveyard early during fill(loaded); safe-point flush frees the retired objects afterward.
+        size_t nested_reload_graveyard_during_fill = 0;
+        {
+            managed::DispatchScope dispatch;
+            player::load_scene_for_test(
+                "LevelB", 0,
+                [&](std::vector<GameObject*>& gos, std::vector<Object*>&) {
+                    nested_reload_graveyard_during_fill = graveyard_size();
+                    auto* go = new GameObject();
+                    go->add_component(new Transform());
+                    auto* l1 = new render::Light();
+                    l1->cookie_id = level_b_shared_id;
+                    go->add_component(l1);
+                    gos.push_back(go);
+                },
+                nullptr);
+        }
+        expect(nested_reload_graveyard_during_fill > 0 && graveyard_size() > 0,
+               "LoadScene(Single) inside DispatchScope defers graveyard flush until safe point");
+        flush_graveyard();
+        expect(graveyard_size() == 0, "safe-point flush_graveyard reclaims deferred nested-reload objects");
 
         player::unload_scene_runtime(player::active_scene_handle());
         player::destroy_immediate(ddol_go);

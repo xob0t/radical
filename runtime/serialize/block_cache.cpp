@@ -17,11 +17,31 @@ namespace {
 std::atomic<size_t> g_initial_blocks{0};
 std::atomic<BlockCache*> g_shared_cache{nullptr};
 std::atomic<BlockCache::FreeHeapProbe> g_free_heap_probe{nullptr};
+std::atomic<BlockCache::AllocFn> g_soft_alloc{nullptr};
 std::atomic<BlockCache::AllocFn> g_alloc_for_tests{nullptr};
 
 void* alloc_mem(size_t n) {
     if (BlockCache::AllocFn fn = g_alloc_for_tests.load(std::memory_order_acquire)) return fn(n);
     return std::malloc(n);
+}
+
+void* alloc_boost_mem(size_t n) {
+    if (BlockCache::AllocFn fn = g_alloc_for_tests.load(std::memory_order_acquire)) return fn(n);
+    if (BlockCache::AllocFn fn = g_soft_alloc.load(std::memory_order_acquire)) return fn(n);
+    return std::malloc(n);
+}
+
+void log_boost_capped(size_t actual_blocks, size_t wanted_blocks, size_t free_bytes) {
+    if (free_bytes == SIZE_MAX) {
+        RWARN("io", "serialized-file block cache boost capped at %zu/%zu blocks (%.2f/%.2f MiB)", actual_blocks,
+              wanted_blocks, double(actual_blocks * BlockCache::kBlock) / 1048576.0,
+              double(wanted_blocks * BlockCache::kBlock) / 1048576.0);
+    } else {
+        RWARN("io",
+              "serialized-file block cache boost capped at %zu/%zu blocks (%.2f/%.2f MiB; free headroom %.2f MiB)",
+              actual_blocks, wanted_blocks, double(actual_blocks * BlockCache::kBlock) / 1048576.0,
+              double(wanted_blocks * BlockCache::kBlock) / 1048576.0, double(free_bytes) / 1048576.0);
+    }
 }
 
 size_t chunks_for_blocks(size_t cap) noexcept {
@@ -39,17 +59,17 @@ void free_chunks(uint8_t** chunks, size_t count) noexcept {
     std::free(chunks);
 }
 
-uint8_t** alloc_chunks(size_t cap, size_t& out_count) {
+uint8_t** alloc_chunks(size_t cap, size_t& out_count, BlockCache::AllocFn alloc = alloc_mem) {
     out_count = chunks_for_blocks(cap);
     if (!out_count) return nullptr;
-    auto** chunks = static_cast<uint8_t**>(alloc_mem(out_count * sizeof(uint8_t*)));
+    auto** chunks = static_cast<uint8_t**>(alloc(out_count * sizeof(uint8_t*)));
     if (!chunks) {
         out_count = 0;
         return nullptr;
     }
     for (size_t c = 0; c < out_count; c++) chunks[c] = nullptr;
     for (size_t c = 0; c < out_count; c++) {
-        chunks[c] = static_cast<uint8_t*>(alloc_mem(chunk_blocks_at(cap, c) * BlockCache::kBlock));
+        chunks[c] = static_cast<uint8_t*>(alloc(chunk_blocks_at(cap, c) * BlockCache::kBlock));
         if (!chunks[c]) {
             free_chunks(chunks, out_count);
             out_count = 0;
@@ -74,6 +94,10 @@ void BlockCache::set_initial_blocks(size_t blocks) {
 
 void BlockCache::set_free_heap_probe(FreeHeapProbe fn) {
     g_free_heap_probe.store(fn, std::memory_order_release);
+}
+
+void BlockCache::set_soft_alloc(AllocFn fn) {
+    g_soft_alloc.store(fn, std::memory_order_release);
 }
 
 void BlockCache::set_alloc_for_tests(AllocFn fn) {
@@ -164,13 +188,13 @@ void BlockCache::begin_boost_locked(size_t min_blocks, size_t free_bytes) {
     if (boost_depth_ == 0) boost_restore_blocks_ = capacity_;
     boost_depth_++;
     if (capacity_ >= min_blocks) return;
-    // Try the requested boost; if heap headroom is below kBoostHeadroomBytes or malloc fails, halve down.
+    // Try the requested boost; if heap headroom is below kBoostHeadroomBytes or soft_alloc fails, halve down.
     for (size_t target = min_blocks; target > capacity_; target /= 2) {
         const size_t needed = grow_peak_bytes_locked(target);
         if (free_bytes != SIZE_MAX) {
             if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
         }
-        if (resize_locked(target)) return;
+        if (resize_locked(target, /*soft=*/true)) return;
     }
 }
 
@@ -184,8 +208,15 @@ void BlockCache::begin_boost(size_t min_blocks) {
     // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
     const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
     const size_t free_bytes = probe ? probe() : SIZE_MAX;
-    std::lock_guard<platform::Mutex> lk(m_);
-    begin_boost_locked(min_blocks, free_bytes);
+    size_t final_cap = 0;
+    bool capped = false;
+    {
+        std::lock_guard<platform::Mutex> lk(m_);
+        begin_boost_locked(min_blocks, free_bytes);
+        final_cap = capacity_;
+        capped = final_cap < min_blocks;
+    }
+    if (capped) log_boost_capped(final_cap, min_blocks, free_bytes);
 }
 
 void BlockCache::end_boost() {
@@ -202,42 +233,61 @@ void BlockCache::boost_for_frame(size_t min_blocks) {
         frame_boost_tried_fast_.store(true, std::memory_order_release);
         if (frame_boosted_) {
             frame_boost_activity_ = true;
-            if (capacity_ >= min_blocks) return;
+            if (capacity_ >= min_blocks) {
+                frame_boost_cap_warned_ = false;
+                return;
+            }
         } else if (capacity_ >= min_blocks) {
+            frame_boost_cap_warned_ = false;
             return;
         }
     }
     // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
     const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
     const size_t free_bytes = probe ? probe() : SIZE_MAX;
-    std::lock_guard<platform::Mutex> lk(m_);
-    if (capacity_ >= min_blocks) return;
-    if (frame_boosted_) {
-        // Already holding a frame boost at a smaller size (e.g. halved earlier); try growing in place.
-        for (size_t target = min_blocks; target > capacity_; target /= 2) {
-            const size_t needed = grow_peak_bytes_locked(target);
-            if (free_bytes != SIZE_MAX) {
-                if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
+    size_t capped_cap = 0;
+    bool warn_capped = false;
+    {
+        std::lock_guard<platform::Mutex> lk(m_);
+        if (capacity_ >= min_blocks) {
+            frame_boost_cap_warned_ = false;
+            return;
+        }
+        if (frame_boosted_) {
+            // Already holding a frame boost at a smaller size (e.g. halved earlier); try growing in place.
+            for (size_t target = min_blocks; target > capacity_; target /= 2) {
+                const size_t needed = grow_peak_bytes_locked(target);
+                if (free_bytes != SIZE_MAX) {
+                    if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
+                }
+                if (resize_locked(target, /*soft=*/true)) {
+                    frame_boost_activity_ = true;
+                    quiet_frames_ = 0;
+                    break;
+                }
             }
-            if (resize_locked(target)) {
+        } else {
+            const size_t before_cap = capacity_;
+            begin_boost_locked(min_blocks, free_bytes);
+            if (capacity_ > before_cap) {
+                frame_boosted_ = true;
+                frame_boosted_fast_.store(true, std::memory_order_release);
                 frame_boost_activity_ = true;
                 quiet_frames_ = 0;
-                return;
+                stats_.frame_boosts++;
+            } else {
+                end_boost_locked();
             }
         }
-        return;
+        if (capacity_ >= min_blocks) {
+            frame_boost_cap_warned_ = false;
+        } else if (!frame_boost_cap_warned_) {
+            frame_boost_cap_warned_ = true;
+            warn_capped = true;
+            capped_cap = capacity_;
+        }
     }
-    const size_t before_cap = capacity_;
-    begin_boost_locked(min_blocks, free_bytes);
-    if (capacity_ > before_cap) {
-        frame_boosted_ = true;
-        frame_boosted_fast_.store(true, std::memory_order_release);
-        frame_boost_activity_ = true;
-        quiet_frames_ = 0;
-        stats_.frame_boosts++;
-    } else {
-        end_boost_locked();
-    }
+    if (warn_capped) log_boost_capped(capped_cap, min_blocks, free_bytes);
 }
 
 void BlockCache::end_frame() {
@@ -639,36 +689,58 @@ void BlockCache::drop_arena_locked(size_t new_cap) noexcept {
     tail_ = -1;
 }
 
-bool BlockCache::resize_locked(size_t blocks) {
+bool BlockCache::resize_locked(size_t blocks, bool soft) {
     const size_t new_cap = blocks ? blocks : 1;
     clear_scratch_pool_locked();
     if (new_cap == capacity_) return true;
     if (new_cap > SIZE_MAX / kBlock || new_cap > SIZE_MAX / sizeof(Slot)) return false;
+    const bool shrinking = new_cap < capacity_;
+    const AllocFn alloc = (!shrinking && soft) ? alloc_boost_mem : alloc_mem;
     if (!chunks_) {
+        if (!soft || shrinking) {
+            capacity_ = new_cap;
+            return true;
+        }
+        // Soft boost on a cold/dropped arena allocates eagerly via alloc_boost_mem so soft_reserve
+        // limits are honored immediately (halving down if fragmented) rather than deferring to
+        // ensure_arena_locked()'s plain alloc_mem.
+        size_t new_count = 0;
+        uint8_t** new_chunks = alloc_chunks(new_cap, new_count, alloc);
+        auto* new_slots = new_chunks ? static_cast<Slot*>(alloc(new_cap * sizeof(Slot))) : nullptr;
+        if (!new_chunks || !new_slots) {
+            free_chunks(new_chunks, new_count);
+            std::free(new_slots);
+            return false;
+        }
+        for (size_t i = 0; i < new_cap; i++) new_slots[i] = Slot{};
+        chunks_ = new_chunks;
+        chunk_count_ = new_count;
+        arena_bytes_ = new_cap * kBlock;
+        slots_ = new_slots;
         capacity_ = new_cap;
         return true;
     }
-    const bool shrinking = new_cap < capacity_;
     if (!shrinking) {
         // Growing: preserve all existing full chunks in place and only allocate the additional chunks
-        // (plus a replacement if the old tail chunk was partial). Allocates solely via alloc_mem
+        // (plus a replacement if the old tail chunk was partial). Allocates solely via `alloc`
         // (never operator new / Vita new_handler) and rolls back cleanly on partial OOM.
         const size_t full_old = capacity_ / kChunkBlocks;
         const size_t new_count = chunks_for_blocks(new_cap);
-        auto** new_chunks = static_cast<uint8_t**>(alloc_mem(new_count * sizeof(uint8_t*)));
-        auto* new_slots = new_chunks ? static_cast<Slot*>(alloc_mem(new_cap * sizeof(Slot))) : nullptr;
+        auto** new_chunks = static_cast<uint8_t**>(alloc(new_count * sizeof(uint8_t*)));
+        auto* new_slots = new_chunks ? static_cast<Slot*>(alloc(new_cap * sizeof(Slot))) : nullptr;
         if (!new_chunks || !new_slots) {
             std::free(new_chunks);
             std::free(new_slots);
-            RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap,
-                  capacity_);
+            if (!soft)
+                RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap,
+                      capacity_);
             return false;
         }
         for (size_t c = 0; c < full_old; c++) new_chunks[c] = chunks_[c];
         for (size_t c = full_old; c < new_count; c++) new_chunks[c] = nullptr;
         bool alloc_ok = true;
         for (size_t c = full_old; c < new_count; c++) {
-            new_chunks[c] = static_cast<uint8_t*>(alloc_mem(chunk_blocks_at(new_cap, c) * kBlock));
+            new_chunks[c] = static_cast<uint8_t*>(alloc(chunk_blocks_at(new_cap, c) * kBlock));
             if (!new_chunks[c]) {
                 alloc_ok = false;
                 break;
@@ -678,8 +750,9 @@ bool BlockCache::resize_locked(size_t blocks) {
             for (size_t c = full_old; c < new_count; c++) std::free(new_chunks[c]);
             std::free(new_chunks);
             std::free(new_slots);
-            RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap,
-                  capacity_);
+            if (!soft)
+                RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap,
+                      capacity_);
             return false;
         }
         if (const size_t partial_old = capacity_ % kChunkBlocks; partial_old != 0) {

@@ -684,6 +684,12 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         for (int32_t h : to_unload) unload_scene_runtime(h);
         render::reset_lightmaps();
         unloaded_single_scenes = !to_unload.empty();
+        // Free retired old-scene objects before allocating the new scene so same-scene reloads
+        // (which defer unload_unused_assets until after fill) don't hold a 2x C-heap spike of
+        // old+new scene objects across fill(loaded).
+        if (unloaded_single_scenes && g_scene_op_depth == 1 && managed::dispatch_depth() == 0) {
+            flush_graveyard_and_prune_ticks();
+        }
         // When transitioning to a different scene, reclaim unreferenced assets from the old scene(s)
         // before loading the new scene's meshes and textures to avoid a 2x peak memory spike.
         // Same-scene reloads keep the post-load path so identical level assets stay cached.
