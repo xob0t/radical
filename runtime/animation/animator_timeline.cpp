@@ -425,6 +425,14 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                             root_pos = rotate(inv0, {root_pos.x - ri.p0.x, root_pos.y - ri.p0.y, root_pos.z - ri.p0.z});
                         if (ri.rot_bi >= 0) root_rot = inv0 * root_rot;
                     }
+                    // When the bound Animator applies root motion, Unity evaluates the clip's keyed root position in
+                    // the root Transform's local space (scaled by local_scale) before AnimationOffsetPlayable applies
+                    // the clip/track offset_rot and offset_pos; unkeyed rest_p and offset_pos stay unscaled.
+                    if (!legacy && a->class_id == ClassID::Animator &&
+                        static_cast<const Animator*>(a)->apply_root_motion && ri.pos_bi >= 0) {
+                        const Vector3 ls = root->local_scale;
+                        root_pos = {root_pos.x * ls.x, root_pos.y * ls.y, root_pos.z * ls.z};
+                    }
                     const Vector3 r = rotate(smp.offset_rot, root_pos);
                     root_pos = {smp.offset_pos.x + r.x, smp.offset_pos.y + r.y, smp.offset_pos.z + r.z};
                     root_rot = smp.offset_rot * root_rot;
