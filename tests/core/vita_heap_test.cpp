@@ -105,10 +105,11 @@ void large_reuses_existing_tlsf_pool() {
 
     // Simulate the exact Vita crash state: 45 MiB free kernel RAM (below 48 MiB soft user_reserve)
     // while existing TLSF pools hold plenty of free space, and a 2.39 MiB (2,510,440 B) mesh buffer
-    // is requested. It must reuse the existing TLSF pool with ZERO new kernel blocks.
+    // is requested. It must reuse the existing TLSF pool with ZERO new kernel blocks, and headroom()
+    // exposes the already-committed reusable pool space instead of dropping to 0.
     const size_t saved_remaining = FakeKernel::remaining;
     FakeKernel::remaining = 45 * MiB;
-    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == h.reusable_pool_bytes() && h.reusable_pool_bytes() > 2 * MiB);
     constexpr size_t kMeshBytes = 2510440;
     auto* mesh = static_cast<unsigned char*>(h.allocate(kMeshBytes));
     check(mesh && h.usable(mesh) >= kMeshBytes);
@@ -131,7 +132,7 @@ void emergency_reserve_and_oom_recovery() {
     void* small_pin = h.allocate(64);
     check(small_pin && FakeKernel::blocks.size() == 1);
     FakeKernel::remaining = 45 * MiB;
-    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == h.reusable_pool_bytes() && h.reusable_pool_bytes() > 2 * MiB);
     constexpr size_t kMeshBytes = 2510440;
     void* borrowed = h.allocate(kMeshBytes);
     check(borrowed && h.usable(borrowed) >= kMeshBytes);
@@ -306,25 +307,185 @@ void headroom_reusable_pools_and_late_vita_state() {
     }
     check(FakeKernel::blocks.size() == blocks_before && FakeKernel::remaining == 74 * MiB);
     for (void* c : chunks) h.free(c);
+    chunks.clear();
 
-    // When kernel free drops to or below soft_reserve (45 MiB < 48 MiB), headroom() MUST return 0
-    // even when ~50 MiB is idle across committed TLSF pools, so optional caches back off and evict
-    // instead of risking fragmented or non-poolable fallbacks into the emergency reserve.
-    FakeKernel::remaining = 45 * MiB;
-    check(h.growth_room() == 0 && h.reusable_pool_bytes() >= 36 * MiB && h.headroom(192 * MiB) == 0);
+    // When kernel free drops below soft_reserve (e.g. 44 MiB < 48 MiB after a transient spike)
+    // while still above hard_reserve (12 MiB), headroom() must NOT cliff to 0: it exposes
+    // reusable_pool_bytes() capped by emergency_growth_room() (free - hard_reserve) so ClipAudio
+    // decode-once and BlockCache's 8 MiB scene-load boost keep reusing committed TLSF pools.
+    FakeKernel::remaining = 44 * MiB;
+    const size_t emerg_44 = 44 * MiB - emergency_reserve;  // 32 MiB
+    check(h.growth_room() == 0 && h.reusable_pool_bytes() >= 36 * MiB);
+    check(h.headroom(192 * MiB) == emerg_44);
+    check(h.headroom(live_late + 5 * MiB) == 5 * MiB);
+    check(h.headroom(live_late) == 0);
+    // 8 x 1 MiB BlockCache chunks still fit directly in existing TLSF pools at 44 MiB free.
+    for (int i = 0; i < 8; ++i) {
+        void* c = h.allocate(1 * MiB);
+        check(c && h.usable(c) >= 1 * MiB);
+        chunks.push_back(c);
+    }
+    check(FakeKernel::blocks.size() == blocks_before && FakeKernel::remaining == 44 * MiB);
+    for (void* c : chunks) h.free(c);
+    chunks.clear();
+
+    // At soft_reserve (48 MiB -> growth == 0, emerg == 36 MiB), reusable space is capped by 36 MiB.
     FakeKernel::remaining = user_reserve;
-    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
-    // Just above soft_reserve (49 MiB -> 1 MiB growth_room), reusable pool space is active again.
+    const size_t emerg_soft = user_reserve - emergency_reserve;
+    const size_t expected_soft = h.reusable_pool_bytes() < emerg_soft ? h.reusable_pool_bytes() : emerg_soft;
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == expected_soft);
+
+    // Just above soft_reserve (49 MiB -> 1 MiB growth_room), full growth + reusable is reported.
     FakeKernel::remaining = user_reserve + 1 * MiB;
     check(h.growth_room() == 1 * MiB && h.headroom(192 * MiB) == 1 * MiB + h.reusable_pool_bytes());
     check(h.headroom(live_late + 8 * MiB) == 8 * MiB);
 
-    // At or below hard_reserve (12 MiB), headroom() also reports 0.
+    // As kernel free approaches hard_reserve, headroom() tapers smoothly to 0 so optional caches
+    // back off well before the hard OOM floor.
+    FakeKernel::remaining = emergency_reserve + 4 * MiB;
+    check(h.headroom(192 * MiB) == 4 * MiB);
+    FakeKernel::remaining = emergency_reserve + 1 * MiB;
+    check(h.headroom(192 * MiB) == 1 * MiB);
+
+    // At or below hard_reserve (12 MiB), headroom() MUST report 0 even with ~50 MiB idle in pools.
     FakeKernel::remaining = emergency_reserve;
     check(h.headroom(192 * MiB) == 0);
+    FakeKernel::remaining = emergency_reserve - 4 * MiB;
+    check(h.headroom(192 * MiB) == 0);
 
+    // Free all pins: with 0 committed pools (reusable == 0) below soft_reserve, headroom() is 0.
     for (void* p : pins) h.free(p);
     check(h.committed() == 0 && h.live() == 0 && FakeKernel::blocks.empty());
+    FakeKernel::remaining = 44 * MiB;
+    check(h.reusable_pool_bytes() == 0 && h.headroom(192 * MiB) == 0);
+    FakeKernel::remaining = saved_remaining;
+}
+
+void oldest_first_pool_packing_releases_transient_spikes() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. Small pool class: baseline fills 2 pools with some freed holes, then a 24 MiB transient
+    //    spike allocates 6 tail pools. Persistent objects allocated after holes open in the base
+    //    pools must pack into the oldest pools instead of pinning the transient tail pools.
+    std::vector<void*> base_keep;
+    std::vector<void*> base_holes;
+    for (int i = 0; i < 1800; ++i) {
+        void* p = h.allocate(4096);
+        check(p);
+        if (i % 6 == 0) {
+            base_holes.push_back(p);
+        } else {
+            base_keep.push_back(p);
+        }
+    }
+    const size_t base_blocks = FakeKernel::blocks.size();
+    check(base_blocks == 2 && h.committed() == 8 * MiB);
+
+    // Transient spike (+24 MiB of 4 KiB objects) spills into 6 new tail pools.
+    std::vector<void*> spike;
+    for (int i = 0; i < 6144; ++i) {
+        void* p = h.allocate(4096);
+        check(p);
+        spike.push_back(p);
+    }
+    check(FakeKernel::blocks.size() >= base_blocks + 6);
+
+    // Free holes in the oldest baseline pools, then allocate persistent small objects: with
+    // oldest-first scanning they must land in the baseline pools, NOT in the transient tail pools.
+    for (void* p : base_holes) h.free(p);
+    base_holes.clear();
+    for (int i = 0; i < 200; ++i) {
+        void* p = h.allocate(512);
+        check(p);
+        base_keep.push_back(p);
+    }
+
+    // Free the entire transient spike: every transient tail pool must hit 0 live bytes and unmap!
+    for (void* p : spike) h.free(p);
+    spike.clear();
+    check(FakeKernel::blocks.size() == base_blocks && h.committed() == base_blocks * 4 * MiB);
+    for (void* p : base_keep) h.free(p);
+    base_keep.clear();
+    check(FakeKernel::blocks.empty() && h.committed() == 0 && h.live() == 0);
+
+    // 2. Buffers pool class: same transient spike release invariant.
+    std::vector<void*> buf_keep;
+    std::vector<void*> buf_holes;
+    for (int i = 0; i < 110; ++i) {
+        void* p = h.allocate(64 * 1024);
+        check(p);
+        if (i % 5 == 0) {
+            buf_holes.push_back(p);
+        } else {
+            buf_keep.push_back(p);
+        }
+    }
+    const size_t buf_base_blocks = FakeKernel::blocks.size();
+    check(buf_base_blocks == 2 && h.committed() == 8 * MiB);
+
+    std::vector<void*> buf_spike;
+    for (int i = 0; i < 192; ++i) {
+        void* p = h.allocate(128 * 1024);
+        check(p);
+        buf_spike.push_back(p);
+    }
+    check(FakeKernel::blocks.size() >= buf_base_blocks + 6);
+
+    for (void* p : buf_holes) h.free(p);
+    buf_holes.clear();
+    for (int i = 0; i < 15; ++i) {
+        void* p = h.allocate(32 * 1024);
+        check(p);
+        buf_keep.push_back(p);
+    }
+
+    for (void* p : buf_spike) h.free(p);
+    buf_spike.clear();
+    check(FakeKernel::blocks.size() == buf_base_blocks && h.committed() == buf_base_blocks * 4 * MiB);
+    for (void* p : buf_keep) h.free(p);
+    buf_keep.clear();
+    check(FakeKernel::blocks.empty() && h.committed() == 0 && h.live() == 0);
+
+    // 3. fail_floor correctness: failing a larger or over-aligned request must never block
+    //    smaller or default-aligned allocations, and freeing a block must reset fail_floor.
+    std::vector<void*> fill;
+    while (FakeKernel::blocks.size() <= 1) {
+        void* p = h.allocate(4096);
+        check(p);
+        if (FakeKernel::blocks.size() > 1) {
+            // Spilled to pool 2: pool 1 recorded fail_floor <= 4096. Free the spill so pool 2 unmaps.
+            h.free(p);
+            break;
+        }
+        fill.push_back(p);
+    }
+    check(FakeKernel::blocks.size() == 1);
+    // Over-aligned failure on pool 1 (e.g. 4096 alignment) must not poison default-aligned small allocs.
+    void* aligned_spill = h.allocate(128, 4096);
+    check(aligned_spill);
+    h.free(aligned_spill);
+    check(FakeKernel::blocks.size() == 1);
+    // Free one 4096-byte block in pool 1: fail_floor must reset so a fresh 4096-byte alloc reuses pool 1.
+    h.free(fill.back());
+    fill.pop_back();
+    void* reused = h.allocate(4096);
+    check(reused && FakeKernel::blocks.size() == 1);
+    fill.push_back(reused);
+    // Emergency 1 MiB tail pool below soft_reserve must also unmap once its spike ends without
+    // being pinned by allocations that fit in an older pool after a hole opens.
+    FakeKernel::remaining = 45 * MiB;
+    void* emerg_obj = h.allocate(4096);
+    check(emerg_obj && FakeKernel::blocks.size() == 2);
+    h.free(fill.back());
+    fill.pop_back();
+    void* packed_into_old = h.allocate(2048);
+    check(packed_into_old && FakeKernel::blocks.size() == 2);
+    h.free(emerg_obj);
+    check(FakeKernel::blocks.size() == 1 && FakeKernel::remaining == 45 * MiB);
+    h.free(packed_into_old);
+    for (void* p : fill) h.free(p);
+    check(FakeKernel::blocks.empty() && h.committed() == 0 && h.live() == 0);
     FakeKernel::remaining = saved_remaining;
 }
 
@@ -333,6 +494,7 @@ int main() {
     large_reuses_existing_tlsf_pool();
     emergency_reserve_and_oom_recovery();
     headroom_reusable_pools_and_late_vita_state();
+    oldest_first_pool_packing_releases_transient_spikes();
     semantics();
     churn();
 }

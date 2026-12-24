@@ -29,6 +29,7 @@ class Heap {
         size_t bytes;
         int uid;
         tlsf_t pool;
+        size_t fail_floor;
     };
     // Avoid pinning the holes left by short-lived buffers with small, long-lived objects.
     static constexpr size_t buffer_threshold = 16 * 1024;
@@ -48,16 +49,16 @@ class Heap {
         return free > reserve ? free - reserve : 0;
     }
 
-    Region* acquire(size_t bytes, Region*& list, size_t reserve) {
+    Region* acquire(size_t bytes, Region*& link, size_t reserve) {
         if (bytes > room_above(reserve)) return nullptr;
         int uid;
         void* base = Backend::acquire(bytes, uid);
         if (!base) return nullptr;
-        list = new (base) Region{list, bytes, uid, nullptr};
+        link = new (base) Region{link, bytes, uid, nullptr, SIZE_MAX};
         const size_t total = committed() + bytes;
         taken.store(total, std::memory_order_relaxed);
         if (total > high_water()) peak.store(total, std::memory_order_relaxed);
-        return list;
+        return link;
     }
 
     void release(Region*& link) {
@@ -87,21 +88,23 @@ class Heap {
         // Keep following blocks naturally aligned too, avoiding a leading split on every other malloc.
         const size_t overhead = tlsf_alloc_overhead();
         bytes = round_up(bytes + overhead, alignof(std::max_align_t)) - overhead;
+        if (bytes >= r->fail_floor) return nullptr;
         void* ptr = tlsf_memalign(r->pool, alignment, bytes);
-        if (ptr) used.store(live() + tlsf_block_size(ptr) + overhead, std::memory_order_relaxed);
-        return ptr;
+        if (ptr) {
+            used.store(live() + tlsf_block_size(ptr) + overhead, std::memory_order_relaxed);
+            return ptr;
+        }
+        // Any request >= bytes (with alignment >= max_align_t) will also fail until a free() in r.
+        if (alignment == alignof(std::max_align_t) && bytes < r->fail_floor) r->fail_floor = bytes;
+        return nullptr;
     }
 
-    void* try_pools(Region*& pools, size_t bytes, size_t alignment) {
-        for (Region** link = &pools; *link; link = &(*link)->next) {
-            Region* r = *link;
-            if (void* ptr = try_pool(r, bytes, alignment)) {
-                // Keep the active pool first for the common allocate/free pair.
-                *link = r->next;
-                r->next = pools;
-                pools = r;
-                return ptr;
-            }
+    // Scan oldest-first without moving pools to the front: long-lived allocations pack densely
+    // into lower/older pools, while transient spikes spill into newer tail pools that can empty
+    // to tlsf_used_size == 0 and release back to the kernel once the spike ends.
+    void* try_pools(Region* pools, size_t bytes, size_t alignment) {
+        for (Region* r = pools; r; r = r->next) {
+            if (void* ptr = try_pool(r, bytes, alignment)) return ptr;
         }
         return nullptr;
     }
@@ -114,13 +117,15 @@ class Heap {
             target = minimum > emergency_pool_bytes ? minimum : emergency_pool_bytes;
             if (target > pool_bytes) target = pool_bytes;
         }
-        Region* r = acquire(target, pools, reserve);
-        if (!r && minimum < target) r = acquire(minimum, pools, reserve);
+        Region** tail = &pools;
+        while (*tail) tail = &(*tail)->next;
+        Region* r = acquire(target, *tail, reserve);
+        if (!r && minimum < target) r = acquire(minimum, *tail, reserve);
         if (!r) return nullptr;
         r->pool = tlsf_create_with_pool(r + 1, r->bytes - sizeof(Region));
         if (r->pool)
             if (void* ptr = try_pool(r, bytes, alignment)) return ptr;
-        release(pools);
+        release(*tail);
         return nullptr;
     }
 
@@ -163,17 +168,30 @@ public:
     }
 
     // Optional work spends a budget of live bytes and can reuse idle TLSF pool space in addition
-    // to kernel growth above soft_reserve. Once kernel free RAM drops to or below soft_reserve
-    // (growth_room() == 0), report 0 so optional caches back off and evict rather than risking
-    // non-poolable or fragmented allocations falling through into the emergency reserve.
+    // to kernel growth above soft_reserve. When kernel free RAM drops to or below soft_reserve
+    // (growth == 0) while still above hard_reserve, expose already-committed reusable TLSF pool
+    // space capped by emergency kernel headroom (free - hard_reserve): this avoids a cliff to 0
+    // after transient spikes while tapering smoothly to 0 at hard_reserve so fragmented or
+    // non-poolable spills can never exhaust the hard OOM floor, and returns 0 when no reusable
+    // pool space exists or kernel free is at or below hard_reserve.
     size_t headroom(size_t budget) const {
         const size_t current = live();
         if (current >= budget) return 0;
-        const size_t growth = growth_room();
-        if (growth == 0) return 0;
-        const size_t budget_room = budget - current;
+        const size_t soft = soft_reserve();
+        const size_t raw_hard = hard_reserve_.load(std::memory_order_relaxed);
+        const size_t hard = raw_hard < soft ? raw_hard : soft;
+        const size_t free = Backend::available();
+        const size_t emerg = free > hard ? free - hard : 0;
+        if (emerg == 0) return 0;
+        const size_t growth = free > soft ? free - soft : 0;
         const size_t reusable = reusable_pool_bytes();
-        const size_t room = growth > SIZE_MAX - reusable ? SIZE_MAX : growth + reusable;
+        size_t room;
+        if (growth > 0) {
+            room = growth > SIZE_MAX - reusable ? SIZE_MAX : growth + reusable;
+        } else {
+            room = reusable < emerg ? reusable : emerg;
+        }
+        const size_t budget_room = budget - current;
         return room < budget_room ? room : budget_room;
     }
 
@@ -240,7 +258,11 @@ public:
         if (r->pool) {
             used.store(live() - tlsf_block_size(ptr) - tlsf_alloc_overhead(), std::memory_order_relaxed);
             tlsf_free(r->pool, ptr);
-            if (!tlsf_used_size(r->pool)) release(*link);
+            if (!tlsf_used_size(r->pool)) {
+                release(*link);
+            } else {
+                r->fail_floor = SIZE_MAX;
+            }
         } else {
             used.store(live() - r->bytes, std::memory_order_relaxed);
             release(*link);
