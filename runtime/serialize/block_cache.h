@@ -24,6 +24,11 @@ namespace radical::serialize {
 class BlockCache {
 public:
     static constexpr size_t kBlock = 4096;
+    // Chunked block arena (1 MiB per chunk = 256 x 4 KiB blocks) so boosted arenas fit inside
+    // pooled heap slabs (e.g. Vita's 4 MiB TLSF pools) instead of demanding a contiguous 8-16 MiB
+    // kernel block when tens of MiB of reusable pool space sit idle.
+    static constexpr size_t kChunkBlocks = 256;
+    static constexpr size_t kChunkBytes = kChunkBlocks * kBlock;
     // Start-up budget so large prefab loads stay resident without thrashing, then shrunk to 1 MiB at frame 0 end
     // (configurable via RADICAL_IO_CACHE_BLOCKS / RADICAL_IO_CACHE_POST_STARTUP_BLOCKS or set_initial_blocks()).
     // Vita wires kVitaStartupBlocks (12 MiB: 1,368 vs 995 frame-0 reads on Rubinite, saving 4 MiB startup peak).
@@ -33,9 +38,22 @@ public:
     static constexpr size_t kPostStartupBlocks = 256;
     static constexpr size_t kFrameMissBurstThreshold = 8;  // post-startup misses in one frame before auto-boosting
     static constexpr size_t kFrameBoostQuietFrames = 4;    // consecutive quiet frames before shrinking a frame boost
-    static constexpr size_t kBoostHeadroomBytes = 24 * 1024 * 1024;  // minimum free C heap kept when boosting
+    // Minimum headroom kept when boosting, on top of any platform-level kernel reserve already
+    // deducted by FreeHeapProbe (such as Vita's 48 MiB soft_reserve).
+    static constexpr size_t kBoostHeadroomBytes = 4 * 1024 * 1024;
     static constexpr uint32_t kMaxRun = 64;         // read-ahead: at most 64 blocks (256 KiB) per read
     static constexpr size_t kReadAheadStreams = 6;  // concurrent sequential/band streams tracked per file
+
+    // Aligned multi-block cluster size for non-sequential misses inside an active dense band.
+    // Scales smoothly down with capacity so halved or post-startup caches degrade gracefully
+    // instead of cliffing straight to 4 KiB single-block reads.
+    static constexpr size_t band_cluster_blocks(size_t capacity) {
+        if (capacity >= 3072) return 16;  // 64 KiB clusters for >= 12 MiB cache
+        if (capacity >= 1024) return 8;   // 32 KiB clusters for >= 4 MiB cache
+        if (capacity >= 512) return 4;    // 16 KiB clusters for >= 2 MiB cache
+        if (capacity >= 64) return 2;     // 8 KiB clusters for >= 256 KiB cache (e.g. 1 MiB post-startup)
+        return 1;                         // tiny caches stay single-block to avoid self-eviction
+    }
 
     // One file's read-ahead state; the cache's lock guards it.
     struct ReadAhead {
@@ -90,8 +108,9 @@ public:
     // held or the cache lock is contended).
     size_t try_release_for_oom() noexcept;
     static size_t try_release_shared_for_oom() noexcept;
-    // Optional probe returning free C heap bytes (used by ScopedBoost to skip/halve boosts when heap headroom
-    // is below kBoostHeadroomBytes). Null means unprobed (always allowed to try).
+    // Optional probe returning available C heap headroom bytes (on platforms with a kernel reserve
+    // such as Vita, after deducting the platform's soft reserve and including reusable pool space;
+    // boosts preserve kBoostHeadroomBytes on top of this headroom). Null means unprobed.
     using FreeHeapProbe = size_t (*)();
     static void set_free_heap_probe(FreeHeapProbe fn);
     // Test hook: overrides std::malloc inside BlockCache (returned pointers must be freeable with std::free).
@@ -148,6 +167,10 @@ private:
 
     void unlink(int i);
     void push_front(int i);
+    uint8_t* block_ptr(size_t i) const noexcept {
+        return chunks_[i / kChunkBlocks] + (i % kChunkBlocks) * kBlock;
+    }
+    size_t grow_peak_bytes_locked(size_t target) const noexcept;
     bool ensure_arena_locked();
     void drop_arena_locked(size_t new_cap) noexcept;
     bool resize_locked(size_t blocks);
@@ -166,8 +189,10 @@ private:
 
     size_t capacity_;
     mutable platform::Mutex m_;
-    // Allocated via std::malloc/std::free so a failed resize never invokes operator new / the Vita new_handler.
-    uint8_t* arena_ = nullptr;
+    // Allocated via std::malloc/std::free in <= kChunkBytes (1 MiB) chunks so a failed resize
+    // never invokes operator new / the Vita new_handler and boosted arenas reuse pooled heap slabs.
+    uint8_t** chunks_ = nullptr;
+    size_t chunk_count_ = 0;
     size_t arena_bytes_ = 0;
     Slot* slots_ = nullptr;
     std::unordered_map<Key, int, KeyHash> map_;

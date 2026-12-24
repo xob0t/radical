@@ -823,6 +823,245 @@ void prefetch_read_ahead() {
            "a cancelled generation's reads are dropped at publication");
 }
 
+// Chunked <= 1 MiB arena allocations, cross-chunk reads, partial-OOM rollback without leaks,
+// smooth band_cluster_blocks scaling without a 4 KiB cliff, and realistic late-session Vita boosts.
+void chunked_arena_and_smooth_clustering() {
+    // 1. Every single arena allocation stays <= kChunkBytes (1 MiB) so boosted caches reuse
+    //    pooled heap slabs (e.g. Vita's 4 MiB TLSF pools) instead of demanding contiguous 8-12 MiB.
+    static size_t max_alloc = 0;
+    auto track_max_alloc = [](size_t n) -> void* {
+        if (n > max_alloc) max_alloc = n;
+        return std::malloc(n);
+    };
+    const size_t kFileBlocks = 640;
+    std::vector<uint8_t> raw(kFileBlocks * BlockCache::kBlock);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = uint8_t((i * 41 + 9) & 0xFF);
+    size_t reads = 0;
+    CountingFile file(raw, &reads);
+    std::mutex io;
+    uint8_t buf[128];
+
+    max_alloc = 0;
+    BlockCache::set_alloc_for_tests(track_max_alloc);
+    {
+        BlockCache startup(BlockCache::kVitaStartupBlocks);  // 3072 blocks = 12 MiB
+        BlockCache::ReadAhead ra;
+        expect(startup.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io), "startup 12 MiB chunked read ok");
+        expect(startup.arena_bytes() == BlockCache::kVitaStartupBlocks * BlockCache::kBlock,
+               "startup 12 MiB cache accounts exact arena bytes across chunks");
+        expect(max_alloc > 0 && max_alloc <= BlockCache::kChunkBytes,
+               "12 MiB startup cache makes no single allocation larger than kChunkBytes (1 MiB)");
+    }
+    max_alloc = 0;
+    {
+        BlockCache cache(BlockCache::kPostStartupBlocks);  // 256 blocks = 1 MiB
+        BlockCache::ReadAhead ra;
+        // Fill all 256 blocks of chunk 0 (cap total at 256 blocks so sequential read-ahead does not
+        // prefetch past block 255 and evict early blocks before the grow).
+        const uint64_t seed_total = 256 * BlockCache::kBlock;
+        for (size_t b = 0; b < 256; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 32;
+            expect(cache.read(1, file, seed_total, off, buf, sizeof buf, ra, io) &&
+                       std::memcmp(buf, raw.data() + off, sizeof buf) == 0,
+                   "chunk 0 fill read matches");
+        }
+        // Grow across chunk boundaries: 256 -> 2048 blocks (8 MiB), preserving chunk 0 in place.
+        expect(cache.set_capacity(BlockCache::kSceneLoadBlocks), "chunked grow 256 -> 2048 succeeds");
+        expect(cache.arena_bytes() == BlockCache::kSceneLoadBlocks * BlockCache::kBlock,
+               "grown chunked arena reports 8 MiB");
+        expect(max_alloc <= BlockCache::kChunkBytes,
+               "growing 256 -> 2048 makes no single allocation larger than 1 MiB");
+
+        // All 256 blocks from chunk 0 still hit with 0 file reads and exact bytes.
+        const size_t reads_before_hit = reads;
+        bool chunk0_ok = true;
+        for (size_t b = 0; b < 256; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 32;
+            chunk0_ok = chunk0_ok && cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                        std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+        }
+        expect(chunk0_ok && reads == reads_before_hit,
+               "chunked grow preserves all cached blocks in existing chunks without re-reading");
+
+        // Read spanning across chunk 0 -> chunk 1 boundary (blocks 255 and 256) and into chunk 2 (block 512).
+        for (size_t b = 256; b < kFileBlocks; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 16;
+            expect(cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                       std::memcmp(buf, raw.data() + off, sizeof buf) == 0,
+                   "reads into chunks 1..2 match");
+        }
+        std::vector<uint8_t> cross(BlockCache::kBlock * 2);
+        const uint64_t cross_off = 255 * BlockCache::kBlock + 2048;
+        const size_t reads_before_cross = reads;
+        expect(cache.read(1, file, raw.size(), cross_off, cross.data(), cross.size(), ra, io) &&
+                   std::memcmp(cross.data(), raw.data() + cross_off, cross.size()) == 0 &&
+                   reads == reads_before_cross,
+               "read spanning chunk 0/1 boundary hits cache with exact bytes");
+
+        // Shrink 2048 -> 256 and verify MRU blocks (from chunk 1/2) survive intact.
+        expect(cache.set_capacity(BlockCache::kPostStartupBlocks), "chunked shrink 2048 -> 256 succeeds");
+        expect(cache.arena_bytes() == BlockCache::kPostStartupBlocks * BlockCache::kBlock &&
+                   cache.stats().blocks == BlockCache::kPostStartupBlocks,
+               "shrunk chunked cache keeps 256 MRU blocks and 1 MiB arena");
+        const size_t reads_after_shrink = reads;
+        expect(cache.read(1, file, raw.size(), cross_off, cross.data(), cross.size(), ra, io) &&
+                   std::memcmp(cross.data(), raw.data() + cross_off, cross.size()) == 0 &&
+                   reads == reads_after_shrink,
+               "most-recently-used cross-chunk blocks remain cached after chunked shrink");
+    }
+    BlockCache::set_alloc_for_tests(nullptr);
+
+    // 2. Partial-OOM rollback during chunked grow (both aligned 256->2048 and partial-tail 300->1024):
+    //    must return false, free any newly allocated chunks, and leave existing cached data intact.
+    static int fail_after_n = 0;
+    auto fail_on_nth = [](size_t n) -> void* {
+        if (fail_after_n <= 0) return nullptr;
+        fail_after_n--;
+        return std::malloc(n);
+    };
+    {
+        BlockCache cache(256);
+        BlockCache::ReadAhead ra;
+        const uint64_t seed256 = 256 * BlockCache::kBlock;
+        for (size_t b = 0; b < 256; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 64;
+            expect(cache.read(1, file, seed256, off, buf, sizeof buf, ra, io), "seed 256 blocks");
+        }
+        // Allow new_chunks array, new_slots, and 2 new chunks, then fail on the 3rd new chunk (5th alloc).
+        fail_after_n = 4;
+        BlockCache::set_alloc_for_tests(fail_on_nth);
+        expect(!cache.set_capacity(BlockCache::kSceneLoadBlocks),
+               "partial-OOM during chunked grow 256 -> 2048 returns false");
+        BlockCache::set_alloc_for_tests(nullptr);
+        expect(cache.stats().capacity == 256 && cache.arena_bytes() == 256 * BlockCache::kBlock &&
+                   cache.stats().blocks == 256,
+               "partial-OOM rollback leaves 256-block capacity and arena untouched");
+        const size_t r0 = reads;
+        bool intact = true;
+        for (size_t b = 0; b < 256; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 64;
+            intact = intact && cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                     std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+        }
+        expect(intact && reads == r0, "all 256 cached blocks still hit with exact bytes after partial-OOM rollback");
+        expect(cache.set_capacity(BlockCache::kSceneLoadBlocks),
+               "subsequent chunked grow succeeds cleanly after partial-OOM rollback");
+    }
+    {
+        // Partial-tail grow 300 -> 1024: fail on chunk 2 AFTER replacement chunk 1 was allocated.
+        BlockCache cache(300);
+        BlockCache::ReadAhead ra;
+        const uint64_t seed300 = 300 * BlockCache::kBlock;
+        for (size_t b = 0; b < 300; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 8;
+            expect(cache.read(1, file, seed300, off, buf, sizeof buf, ra, io), "seed 300 blocks");
+        }
+        fail_after_n = 3;  // new_chunks (1), new_slots (2), replacement chunk 1 (3), fail chunk 2 (4)
+        BlockCache::set_alloc_for_tests(fail_on_nth);
+        expect(!cache.set_capacity(1024), "partial-OOM during partial-tail grow 300 -> 1024 returns false");
+        BlockCache::set_alloc_for_tests(nullptr);
+        expect(cache.stats().capacity == 300 && cache.arena_bytes() == 300 * BlockCache::kBlock &&
+                   cache.stats().blocks == 300,
+               "partial-tail OOM rollback preserves 300-block arena");
+        const size_t r0 = reads;
+        bool intact = true;
+        for (size_t b = 0; b < 300; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 8;
+            intact = intact && cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                     std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+        }
+        expect(intact && reads == r0,
+               "all 300 cached blocks (including partial chunk 1) stay intact after partial-tail OOM rollback");
+        // Now succeed and verify partial chunk 1 data copied into full chunk 1.
+        expect(cache.set_capacity(1024) && cache.arena_bytes() == 1024 * BlockCache::kBlock,
+               "partial-tail grow 300 -> 1024 succeeds once memory is available");
+        intact = true;
+        for (size_t b = 0; b < 300; b++) {
+            const uint64_t off = b * BlockCache::kBlock + 8;
+            intact = intact && cache.read(1, file, raw.size(), off, buf, sizeof buf, ra, io) &&
+                     std::memcmp(buf, raw.data() + off, sizeof buf) == 0;
+        }
+        expect(intact && reads == r0, "partial-tail grow preserves all 300 cached blocks without re-reading");
+    }
+
+    // 3. Smooth band_cluster_blocks scaling (no 32 KiB -> 4 KiB cliff below 2048 blocks).
+    expect(BlockCache::band_cluster_blocks(1) == 1 && BlockCache::band_cluster_blocks(16) == 1 &&
+               BlockCache::band_cluster_blocks(63) == 1,
+           "tiny caches (< 64 blocks) use 1-block clusters");
+    expect(BlockCache::band_cluster_blocks(64) == 2 && BlockCache::band_cluster_blocks(256) == 2 &&
+               BlockCache::band_cluster_blocks(511) == 2,
+           "256-block (1 MiB) cache uses 2-block (8 KiB) clusters");
+    expect(BlockCache::band_cluster_blocks(512) == 4 && BlockCache::band_cluster_blocks(1023) == 4,
+           "512-block (2 MiB) cache uses 4-block (16 KiB) clusters");
+    expect(BlockCache::band_cluster_blocks(1024) == 8 && BlockCache::band_cluster_blocks(2048) == 8 &&
+               BlockCache::band_cluster_blocks(3071) == 8,
+           "1024- and 2048-block (4-8 MiB) caches use 8-block (32 KiB) clusters");
+    expect(BlockCache::band_cluster_blocks(3072) == 16 && BlockCache::band_cluster_blocks(4096) == 16,
+           "3072+ block (>= 12 MiB) caches use 16-block (64 KiB) clusters");
+
+    // End-to-end dense-band read counts across 256 random-order blocks at every tier.
+    auto measure_band_reads = [&](size_t cap) -> size_t {
+        const size_t kBandBlocks = 256;
+        size_t r = 0;
+        CountingFile band_file(std::vector<uint8_t>(raw.begin(), raw.begin() + kBandBlocks * BlockCache::kBlock), &r);
+        BlockCache bc(cap);
+        BlockCache::ReadAhead ra;
+        bool ok = true;
+        uint8_t tmp[64];
+        for (size_t step = 0; step < kBandBlocks; step++) {
+            const size_t blk = (step * 73) % kBandBlocks;
+            const uint64_t off = uint64_t(blk) * BlockCache::kBlock + 128;
+            ok = ok && bc.read(1, band_file, kBandBlocks * BlockCache::kBlock, off, tmp, sizeof tmp, ra, io) &&
+                 std::memcmp(tmp, raw.data() + off, sizeof tmp) == 0;
+        }
+        expect(ok, "dense band reads return exact bytes across all cluster tiers");
+        return r;
+    };
+    expect(measure_band_reads(3072) <= 24, "3072-block cache clusters 256 random blocks to <= 24 reads (64 KiB)");
+    expect(measure_band_reads(2048) <= 40, "2048-block cache clusters 256 random blocks to <= 40 reads (32 KiB)");
+    expect(measure_band_reads(1024) <= 40, "1024-block cache still clusters to <= 40 reads (32 KiB, no 4 KiB cliff)");
+    expect(measure_band_reads(512) <= 72, "512-block cache clusters to <= 72 reads (16 KiB)");
+    expect(measure_band_reads(256) <= 140, "256-block post-startup cache clusters to <= 140 reads (8 KiB)");
+
+    // 4. Realistic late-session Vita headroom (151 MiB committed / 100 MiB live / 74 MiB kernel free):
+    //    headroom = 26 MiB kernel growth + 38.25 MiB reusable TLSF = 64.25 MiB (and even under tighter
+    //    20 MiB headroom, boost_for_frame & ScopedBoost reach full 2048 blocks without double-counting).
+    static size_t vita_probe_bytes = 0;
+    auto vita_probe = []() -> size_t { return vita_probe_bytes; };
+    BlockCache::set_free_heap_probe(vita_probe);
+    {
+        BlockCache cache(BlockCache::kPostStartupBlocks);
+        BlockCache::ReadAhead ra;
+        expect(cache.read(1, file, raw.size(), 0, buf, sizeof buf, ra, io), "seed late-Vita cache");
+        // Realistic late-session Vita headroom: 26 MiB growth + 38.25 MiB reusable = 64.25 MiB.
+        vita_probe_bytes = (26u << 20) + ((51u << 20) / 4) * 3;
+        {
+            BlockCache::ScopedBoost sb(cache, BlockCache::kSceneLoadBlocks);
+            expect(cache.stats().capacity == BlockCache::kSceneLoadBlocks,
+                   "ScopedBoost reaches full 2048 blocks under late-session Vita headroom");
+        }
+        expect(cache.stats().capacity == BlockCache::kPostStartupBlocks, "ScopedBoost restores 256 blocks");
+
+        // Even at tight 12 MiB headroom (e.g. 0 growth + 12 MiB reusable TLSF), incremental grow of 7.06 MiB
+        // plus 4 MiB kBoostHeadroomBytes fits cleanly to full 2048 blocks!
+        vita_probe_bytes = 12u << 20;
+        cache.boost_for_frame(BlockCache::kSceneLoadBlocks);
+        expect(cache.stats().capacity == BlockCache::kSceneLoadBlocks,
+               "boost_for_frame reaches full 2048 blocks with 12 MiB headroom (4 MiB reserve + 7.06 MiB delta)");
+        for (size_t i = 0; i <= BlockCache::kFrameBoostQuietFrames; i++) cache.end_frame();
+        expect(cache.stats().capacity == BlockCache::kPostStartupBlocks, "frame boost restores after quiet frames");
+
+        // Tighter 9 MiB headroom halves cleanly to 1024 blocks (4 MiB, 32 KiB clusters) instead of starving.
+        vita_probe_bytes = 9u << 20;
+        {
+            BlockCache::ScopedBoost sb(cache, BlockCache::kSceneLoadBlocks);
+            expect(cache.stats().capacity == 1024,
+                   "9 MiB headroom halves cleanly to 1024 blocks (4 MiB, 32 KiB clusters)");
+        }
+    }
+    BlockCache::set_free_heap_probe(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -837,6 +1076,7 @@ int main() {
     frame_boost_and_miss_burst();
     sequential_scan();
     prefetch_read_ahead();
+    chunked_arena_and_smooth_clustering();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

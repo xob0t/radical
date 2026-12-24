@@ -347,7 +347,7 @@ constexpr uint64_t kGap = 16 * 1024;        // read through gaps up to this betw
 constexpr uint64_t kMaxRun = 128 * 1024;    // each read at most this (a load waiting behind one waits at most that)
 constexpr uint64_t kWindow = 512 * 1024;    // items read per step, between budget checks
 constexpr double kLoadHead = 0.1;          // a load's own first 100 ms are left to it
-constexpr int64_t kHeapReserve = int64_t(32) << 20;  // free C heap the reads leave (BlockCache keeps 24 MiB)
+constexpr int64_t kHeapReserve = int64_t(12) << 20;  // headroom kept above platform reserve (BlockCache keeps 4 MiB + 8 MiB boost)
 
 struct Worker {
     platform::Mutex m;
@@ -634,7 +634,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         g_preloading = true;
         std::vector<Object*> textures;
         size_t loaded = 0, ready = 0, missing = 0, held_back = 0, over_time = 0;
-        constexpr int64_t kKeepFree = int64_t(32) << 20;
+        constexpr int64_t kKeepFree = int64_t(12) << 20;  // headroom kept above platform reserve (BlockCache keeps 4 MiB + 8 MiB boost)
         // The audio banks the routes first opened on a game frame: each first open reads the bank's chunk headers
         // and its FSB5 header table (a few small reads, two of them cold seeks; 7-37 ms each on the Vita). Opened
         // first: a bank the game opened already costs nothing. Their sounds' data is left to the clips.
