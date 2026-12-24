@@ -1265,6 +1265,58 @@ void test_skin_bone_world_stamp() {
            "world stamp: tcache epoch reset invalidates stamp");
 }
 
+void test_bone_ids_hash_cache() {
+    auto ref_fnv = [](std::initializer_list<int32_t> vals) {
+        uint64_t h = 14695981039346656037ull;
+        for (int32_t id : vals) {
+            h ^= uint64_t(uint32_t(id));
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+
+    SkinnedMeshRenderer skin;
+    expect(!skin.bone_ids.hash_cached_for_test(), "bone_ids hash: starts uncached");
+    expect_eq(skin.bone_ids_hash(), ref_fnv({}), "bone_ids hash: empty FNV-1a matches");
+    expect(skin.bone_ids.hash_cached_for_test(), "bone_ids hash: cached after query");
+
+    // Initializer list assignment invalidates and recomputes cleanly.
+    skin.bone_ids = {11, 22, 33};
+    expect(!skin.bone_ids.hash_cached_for_test(), "bone_ids hash: invalidated by assignment");
+    const uint64_t h123 = skin.bone_ids_hash();
+    expect_eq(h123, ref_fnv({11, 22, 33}), "bone_ids hash: 3-bone FNV-1a matches");
+    expect(skin.bone_ids.hash_cached_for_test(), "bone_ids hash: cached after 3-bone query");
+
+    // Const reads preserve cached hash.
+    const SkinnedMeshRenderer& cskin = skin;
+    int32_t sum = 0;
+    for (int32_t id : cskin.bone_ids) sum += id;
+    expect_eq(sum, 66, "bone_ids hash: const range-for reads values");
+    expect_eq(cskin.bone_ids[1], 22, "bone_ids hash: const operator[] reads element");
+    expect(skin.bone_ids.hash_cached_for_test(), "bone_ids hash: const reads keep cache hot");
+    expect_eq(skin.bone_ids_hash(), h123, "bone_ids hash: repeated query returns cached value");
+
+    // Non-const operator[] mutation invalidates cleanly.
+    skin.bone_ids[1] = 99;
+    expect(!skin.bone_ids.hash_cached_for_test(), "bone_ids hash: operator[] invalidates");
+    expect_eq(skin.bone_ids_hash(), ref_fnv({11, 99, 33}), "bone_ids hash: updated after operator[]");
+
+    // push_back invalidates cleanly.
+    skin.bone_ids.push_back(44);
+    expect(!skin.bone_ids.hash_cached_for_test(), "bone_ids hash: push_back invalidates");
+    expect_eq(skin.bone_ids_hash(), ref_fnv({11, 99, 33, 44}), "bone_ids hash: updated after push_back");
+
+    // Non-const range-for (Instantiate/clone remap pattern) invalidates cleanly.
+    for (int32_t& id : skin.bone_ids) id += 1;
+    expect(!skin.bone_ids.hash_cached_for_test(), "bone_ids hash: non-const range-for invalidates");
+    expect_eq(skin.bone_ids_hash(), ref_fnv({12, 100, 34, 45}), "bone_ids hash: updated after remap loop");
+
+    // clear invalidates cleanly.
+    skin.bone_ids.clear();
+    expect(!skin.bone_ids.hash_cached_for_test(), "bone_ids hash: clear invalidates");
+    expect_eq(skin.bone_ids_hash(), ref_fnv({}), "bone_ids hash: empty after clear");
+}
+
 }  // namespace
 
 int main() {
@@ -1272,6 +1324,7 @@ int main() {
     test_skinning_math_parity();
     test_packed_skin_stream_parity();
     test_skin_bone_world_stamp();
+    test_bone_ids_hash_cache();
     test_pose_cache_and_persistent_vb();
     test_pose_epsilon_tolerance();
     test_bake_skinned_mesh();

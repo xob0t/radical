@@ -1156,6 +1156,329 @@ inline void neon_store_packed_tan(OutVertex& dst, float32x4_t t, float tw) {
     }
 }
 
+template <int N, bool HasTangents>
+inline void neon_eval_v3_ortho(const PackedSkin3* vk, const Vector4* tk, const float* m0, const float* m1,
+                               const float* m2, float32x4_t pv[N], float32x4_t nv[N], float32x4_t tv[N]) {
+    (void)tk;
+    (void)tv;
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 12);
+        const float32x4_t c1 = vld1q_f32(m1 + 12);
+        const float32x4_t c2 = vld1q_f32(m2 + 12);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+            float32x4_t c = vmulq_lane_f32(c0, w01, 0);
+            c = vmlaq_lane_f32(c, c1, w01, 1);
+            pv[k] = vmlaq_lane_f32(c, c2, w2d, 0);
+        }
+    }
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 0);
+        const float32x4_t c1 = vld1q_f32(m1 + 0);
+        const float32x4_t c2 = vld1q_f32(m2 + 0);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+            float32x4_t col = vmulq_lane_f32(c0, w01, 0);
+            col = vmlaq_lane_f32(col, c1, w01, 1);
+            col = vmlaq_lane_f32(col, c2, w2d, 0);
+            const float32x2_t v01 = vld1_f32(&vk[k].px);
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            pv[k] = vmlaq_lane_f32(pv[k], col, v01, 0);
+            nv[k] = vmulq_lane_f32(col, v23, 1);
+            if constexpr (HasTangents) {
+                const float32x2_t t01 = vld1_f32(&tk[k].x);
+                tv[k] = vmulq_lane_f32(col, t01, 0);
+            }
+        }
+    }
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 4);
+        const float32x4_t c1 = vld1q_f32(m1 + 4);
+        const float32x4_t c2 = vld1q_f32(m2 + 4);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+            float32x4_t col = vmulq_lane_f32(c0, w01, 0);
+            col = vmlaq_lane_f32(col, c1, w01, 1);
+            col = vmlaq_lane_f32(col, c2, w2d, 0);
+            const float32x2_t v01 = vld1_f32(&vk[k].px);
+            const float32x2_t v45 = vld1_f32(&vk[k].ny);
+            pv[k] = vmlaq_lane_f32(pv[k], col, v01, 1);
+            nv[k] = vmlaq_lane_f32(nv[k], col, v45, 0);
+            if constexpr (HasTangents) {
+                const float32x2_t t01 = vld1_f32(&tk[k].x);
+                tv[k] = vmlaq_lane_f32(tv[k], col, t01, 1);
+            }
+        }
+    }
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 8);
+        const float32x4_t c1 = vld1q_f32(m1 + 8);
+        const float32x4_t c2 = vld1q_f32(m2 + 8);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+            float32x4_t col = vmulq_lane_f32(c0, w01, 0);
+            col = vmlaq_lane_f32(col, c1, w01, 1);
+            col = vmlaq_lane_f32(col, c2, w2d, 0);
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            const float32x2_t v45 = vld1_f32(&vk[k].ny);
+            pv[k] = vmlaq_lane_f32(pv[k], col, v23, 0);
+            nv[k] = vmlaq_lane_f32(nv[k], col, v45, 1);
+            if constexpr (HasTangents) {
+                const float32x2_t t23 = vld1_f32(&tk[k].z);
+                tv[k] = vmlaq_lane_f32(tv[k], col, t23, 0);
+            }
+        }
+    }
+}
+
+template <int N, bool HasTangents>
+inline void neon_eval_v3_general(const PackedSkin3* vk, const Vector4* tk, const float* m0, const float* m1,
+                                 const float* m2, const float* nm0, const float* nm1, const float* nm2,
+                                 float32x4_t pv[N], float32x4_t nv[N], float32x4_t tv[N]) {
+    (void)tk;
+    (void)tv;
+    auto accum_pos = [&](const float* m, int bone_slot) {
+        const float32x4_t c0 = vld1q_f32(m + 0);
+        const float32x4_t c1 = vld1q_f32(m + 4);
+        const float32x4_t c2 = vld1q_f32(m + 8);
+        const float32x4_t c3 = vld1q_f32(m + 12);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t v01 = vld1_f32(&vk[k].px);
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            const float32x4_t tp =
+                vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(c3, c0, v01, 0), c1, v01, 1), c2, v23, 0);
+            if (bone_slot == 0) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                pv[k] = vmulq_lane_f32(tp, w01, 0);
+            } else if (bone_slot == 1) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                pv[k] = vmlaq_lane_f32(pv[k], tp, w01, 1);
+            } else {
+                const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+                pv[k] = vmlaq_lane_f32(pv[k], tp, w2d, 0);
+            }
+            if constexpr (HasTangents) {
+                const float32x2_t t01 = vld1_f32(&tk[k].x);
+                const float32x2_t t23 = vld1_f32(&tk[k].z);
+                const float32x4_t tt = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(c0, t01, 0), c1, t01, 1), c2, t23, 0);
+                if (bone_slot == 0) {
+                    const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                    tv[k] = vmulq_lane_f32(tt, w01, 0);
+                } else if (bone_slot == 1) {
+                    const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                    tv[k] = vmlaq_lane_f32(tv[k], tt, w01, 1);
+                } else {
+                    const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+                    tv[k] = vmlaq_lane_f32(tv[k], tt, w2d, 0);
+                }
+            }
+        }
+    };
+    accum_pos(m0, 0);
+    accum_pos(m1, 1);
+    accum_pos(m2, 2);
+
+    auto accum_nrm = [&](const float* nm, int bone_slot) {
+        const float32x4_t c0 = vld1q_f32(nm + 0);
+        const float32x4_t c1 = vld1q_f32(nm + 4);
+        const float32x4_t c2 = vld1q_f32(nm + 8);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            const float32x2_t v45 = vld1_f32(&vk[k].ny);
+            const float32x4_t tn = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(c0, v23, 1), c1, v45, 0), c2, v45, 1);
+            if (bone_slot == 0) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                nv[k] = vmulq_lane_f32(tn, w01, 0);
+            } else if (bone_slot == 1) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                nv[k] = vmlaq_lane_f32(nv[k], tn, w01, 1);
+            } else {
+                const float32x2_t w2d = vld1_dup_f32(&vk[k].w2);
+                nv[k] = vmlaq_lane_f32(nv[k], tn, w2d, 0);
+            }
+        }
+    };
+    accum_nrm(nm0, 0);
+    accum_nrm(nm1, 1);
+    accum_nrm(nm2, 2);
+}
+
+template <int N, bool HasTangents>
+inline void neon_eval_v4_ortho(const PackedSkin4* vk, const Vector4* tk, const float* m0, const float* m1,
+                               const float* m2, const float* m3, float32x4_t pv[N], float32x4_t nv[N],
+                               float32x4_t tv[N]) {
+    (void)tk;
+    (void)tv;
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 12);
+        const float32x4_t c1 = vld1q_f32(m1 + 12);
+        const float32x4_t c2 = vld1q_f32(m2 + 12);
+        const float32x4_t c3 = vld1q_f32(m3 + 12);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w23 = vld1_f32(&vk[k].w2);
+            float32x4_t c = vmulq_lane_f32(c0, w01, 0);
+            c = vmlaq_lane_f32(c, c1, w01, 1);
+            c = vmlaq_lane_f32(c, c2, w23, 0);
+            pv[k] = vmlaq_lane_f32(c, c3, w23, 1);
+        }
+    }
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 0);
+        const float32x4_t c1 = vld1q_f32(m1 + 0);
+        const float32x4_t c2 = vld1q_f32(m2 + 0);
+        const float32x4_t c3 = vld1q_f32(m3 + 0);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w23 = vld1_f32(&vk[k].w2);
+            float32x4_t col = vmulq_lane_f32(c0, w01, 0);
+            col = vmlaq_lane_f32(col, c1, w01, 1);
+            col = vmlaq_lane_f32(col, c2, w23, 0);
+            col = vmlaq_lane_f32(col, c3, w23, 1);
+            const float32x2_t v01 = vld1_f32(&vk[k].px);
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            pv[k] = vmlaq_lane_f32(pv[k], col, v01, 0);
+            nv[k] = vmulq_lane_f32(col, v23, 1);
+            if constexpr (HasTangents) {
+                const float32x2_t t01 = vld1_f32(&tk[k].x);
+                tv[k] = vmulq_lane_f32(col, t01, 0);
+            }
+        }
+    }
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 4);
+        const float32x4_t c1 = vld1q_f32(m1 + 4);
+        const float32x4_t c2 = vld1q_f32(m2 + 4);
+        const float32x4_t c3 = vld1q_f32(m3 + 4);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w23 = vld1_f32(&vk[k].w2);
+            float32x4_t col = vmulq_lane_f32(c0, w01, 0);
+            col = vmlaq_lane_f32(col, c1, w01, 1);
+            col = vmlaq_lane_f32(col, c2, w23, 0);
+            col = vmlaq_lane_f32(col, c3, w23, 1);
+            const float32x2_t v01 = vld1_f32(&vk[k].px);
+            const float32x2_t v45 = vld1_f32(&vk[k].ny);
+            pv[k] = vmlaq_lane_f32(pv[k], col, v01, 1);
+            nv[k] = vmlaq_lane_f32(nv[k], col, v45, 0);
+            if constexpr (HasTangents) {
+                const float32x2_t t01 = vld1_f32(&tk[k].x);
+                tv[k] = vmlaq_lane_f32(tv[k], col, t01, 1);
+            }
+        }
+    }
+    {
+        const float32x4_t c0 = vld1q_f32(m0 + 8);
+        const float32x4_t c1 = vld1q_f32(m1 + 8);
+        const float32x4_t c2 = vld1q_f32(m2 + 8);
+        const float32x4_t c3 = vld1q_f32(m3 + 8);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t w01 = vld1_f32(&vk[k].w0);
+            const float32x2_t w23 = vld1_f32(&vk[k].w2);
+            float32x4_t col = vmulq_lane_f32(c0, w01, 0);
+            col = vmlaq_lane_f32(col, c1, w01, 1);
+            col = vmlaq_lane_f32(col, c2, w23, 0);
+            col = vmlaq_lane_f32(col, c3, w23, 1);
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            const float32x2_t v45 = vld1_f32(&vk[k].ny);
+            pv[k] = vmlaq_lane_f32(pv[k], col, v23, 0);
+            nv[k] = vmlaq_lane_f32(nv[k], col, v45, 1);
+            if constexpr (HasTangents) {
+                const float32x2_t t23 = vld1_f32(&tk[k].z);
+                tv[k] = vmlaq_lane_f32(tv[k], col, t23, 0);
+            }
+        }
+    }
+}
+
+template <int N, bool HasTangents>
+inline void neon_eval_v4_general(const PackedSkin4* vk, const Vector4* tk, const float* m0, const float* m1,
+                                 const float* m2, const float* m3, const float* nm0, const float* nm1,
+                                 const float* nm2, const float* nm3, float32x4_t pv[N], float32x4_t nv[N],
+                                 float32x4_t tv[N]) {
+    (void)tk;
+    (void)tv;
+    auto accum_pos = [&](const float* m, int bone_slot) {
+        const float32x4_t c0 = vld1q_f32(m + 0);
+        const float32x4_t c1 = vld1q_f32(m + 4);
+        const float32x4_t c2 = vld1q_f32(m + 8);
+        const float32x4_t c3 = vld1q_f32(m + 12);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t v01 = vld1_f32(&vk[k].px);
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            const float32x4_t tp =
+                vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(c3, c0, v01, 0), c1, v01, 1), c2, v23, 0);
+            if (bone_slot == 0) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                pv[k] = vmulq_lane_f32(tp, w01, 0);
+            } else if (bone_slot == 1) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                pv[k] = vmlaq_lane_f32(pv[k], tp, w01, 1);
+            } else if (bone_slot == 2) {
+                const float32x2_t w23 = vld1_f32(&vk[k].w2);
+                pv[k] = vmlaq_lane_f32(pv[k], tp, w23, 0);
+            } else {
+                const float32x2_t w23 = vld1_f32(&vk[k].w2);
+                pv[k] = vmlaq_lane_f32(pv[k], tp, w23, 1);
+            }
+            if constexpr (HasTangents) {
+                const float32x2_t t01 = vld1_f32(&tk[k].x);
+                const float32x2_t t23 = vld1_f32(&tk[k].z);
+                const float32x4_t tt = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(c0, t01, 0), c1, t01, 1), c2, t23, 0);
+                if (bone_slot == 0) {
+                    const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                    tv[k] = vmulq_lane_f32(tt, w01, 0);
+                } else if (bone_slot == 1) {
+                    const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                    tv[k] = vmlaq_lane_f32(tv[k], tt, w01, 1);
+                } else if (bone_slot == 2) {
+                    const float32x2_t w23 = vld1_f32(&vk[k].w2);
+                    tv[k] = vmlaq_lane_f32(tv[k], tt, w23, 0);
+                } else {
+                    const float32x2_t w23 = vld1_f32(&vk[k].w2);
+                    tv[k] = vmlaq_lane_f32(tv[k], tt, w23, 1);
+                }
+            }
+        }
+    };
+    accum_pos(m0, 0);
+    accum_pos(m1, 1);
+    accum_pos(m2, 2);
+    accum_pos(m3, 3);
+
+    auto accum_nrm = [&](const float* nm, int bone_slot) {
+        const float32x4_t c0 = vld1q_f32(nm + 0);
+        const float32x4_t c1 = vld1q_f32(nm + 4);
+        const float32x4_t c2 = vld1q_f32(nm + 8);
+        for (int k = 0; k < N; ++k) {
+            const float32x2_t v23 = vld1_f32(&vk[k].pz);
+            const float32x2_t v45 = vld1_f32(&vk[k].ny);
+            const float32x4_t tn = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(c0, v23, 1), c1, v45, 0), c2, v45, 1);
+            if (bone_slot == 0) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                nv[k] = vmulq_lane_f32(tn, w01, 0);
+            } else if (bone_slot == 1) {
+                const float32x2_t w01 = vld1_f32(&vk[k].w0);
+                nv[k] = vmlaq_lane_f32(nv[k], tn, w01, 1);
+            } else if (bone_slot == 2) {
+                const float32x2_t w23 = vld1_f32(&vk[k].w2);
+                nv[k] = vmlaq_lane_f32(nv[k], tn, w23, 0);
+            } else {
+                const float32x2_t w23 = vld1_f32(&vk[k].w2);
+                nv[k] = vmlaq_lane_f32(nv[k], tn, w23, 1);
+            }
+        }
+    };
+    accum_nrm(nm0, 0);
+    accum_nrm(nm1, 1);
+    accum_nrm(nm2, 2);
+    accum_nrm(nm3, 3);
+}
+
 template <typename OutVertex, bool AllUniformOrtho, bool HasTangents>
 void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, const Matrix4* pose_m,
                       const Matrix4* norm_m, OutVertex* out_v) {
@@ -1504,195 +1827,213 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
         }
     }
 
-    // 3-bone vertices: branchless, pre-normalized weights, 4-wide batch normalizer.
+    // 3-bone vertices (sorted by (b0, b1, b2)): process contiguous bone-triple runs, hoisting
+    // bone matrix loads across 4-vertex (2-vertex with tangents) chunks with bit-equivalent ops.
     if (!ps.v3.empty()) {
         const PackedSkin3* v3 = ps.v3.data();
         const Vector4* t3 = HasTangents ? ps.t3.data() : nullptr;
         const size_t n3 = ps.v3.size();
-        auto eval3 = [&](size_t idx, float32x4_t& out_p, float32x4_t& out_n, float32x4_t& out_t) {
-            const PackedSkin3& v = v3[idx];
-            const float* m0 = ap[v.b0].m;
-            const float* m1 = ap[v.b1].m;
-            const float* m2 = ap[v.b2].m;
-            const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
-            const float32x2_t w01 = vld1_f32(&v.w0);
-            const float32x2_t w2d = vld1_dup_f32(&v.w2);
-            float32x2_t t01{}, t23{};
-            if constexpr (HasTangents) {
-                t01 = vld1_f32(&t3[idx].x);
-                t23 = vld1_f32(&t3[idx].z);
-            }
-            if constexpr (AllUniformOrtho) {
-                auto blend_col = [&](int off) {
-                    float32x4_t c = vmulq_lane_f32(vld1q_f32(m0 + off), w01, 0);
-                    c = vmlaq_lane_f32(c, vld1q_f32(m1 + off), w01, 1);
-                    return vmlaq_lane_f32(c, vld1q_f32(m2 + off), w2d, 0);
-                };
-                float32x4_t p = blend_col(12);
-                float32x4_t col = blend_col(0);
-                p = vmlaq_lane_f32(p, col, v01, 0);
-                float32x4_t n = vmulq_lane_f32(col, v23, 1);
-                float32x4_t t{};
-                if constexpr (HasTangents) t = vmulq_lane_f32(col, t01, 0);
-                col = blend_col(4);
-                p = vmlaq_lane_f32(p, col, v01, 1);
-                n = vmlaq_lane_f32(n, col, v45, 0);
-                if constexpr (HasTangents) t = vmlaq_lane_f32(t, col, t01, 1);
-                col = blend_col(8);
-                out_p = vmlaq_lane_f32(p, col, v23, 0);
-                out_n = vmlaq_lane_f32(n, col, v45, 1);
-                if constexpr (HasTangents) out_t = vmlaq_lane_f32(t, col, t23, 0);
+        size_t r = 0;
+        while (r < n3) {
+            const uint16_t b0 = v3[r].b0, b1 = v3[r].b1, b2 = v3[r].b2;
+            size_t end = r + 1;
+            while (end < n3 && v3[end].b0 == b0 && v3[end].b1 == b1 && v3[end].b2 == b2) ++end;
+            const float* m0 = ap[b0].m;
+            const float* m1 = ap[b1].m;
+            const float* m2 = ap[b2].m;
+            const float* nm0 = AllUniformOrtho ? nullptr : norm_m[b0].m;
+            const float* nm1 = AllUniformOrtho ? nullptr : norm_m[b1].m;
+            const float* nm2 = AllUniformOrtho ? nullptr : norm_m[b2].m;
+            (void)nm0;
+            (void)nm1;
+            (void)nm2;
+            size_t i = r;
+            if constexpr (!HasTangents) {
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t pv[4], nv[4], tv[4];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v3_ortho<4, false>(v3 + i, nullptr, m0, m1, m2, pv, nv, tv);
+                    } else {
+                        neon_eval_v3_general<4, false>(v3 + i, nullptr, m0, m1, m2, nm0, nm1, nm2, pv, nv, tv);
+                    }
+                    uint32_t dsts[4];
+                    for (int k = 0; k < 4; ++k) {
+                        dsts[k] = v3[i + size_t(k)].dst;
+                        neon_store_packed_pos<OutVertex, false>(out_v[dsts[k]], pv[k]);
+                    }
+                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+                }
             } else {
-                const float* nm0 = norm_m[v.b0].m;
-                const float* nm1 = norm_m[v.b1].m;
-                const float* nm2 = norm_m[v.b2].m;
-                auto tp = [&](const float* m) {
-                    return vmlaq_lane_f32(
-                        vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), v01, 0), vld1q_f32(m + 4),
-                                       v01, 1),
-                        vld1q_f32(m + 8), v23, 0);
-                };
-                auto tn = [&](const float* m) {
-                    return vmlaq_lane_f32(
-                        vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(m + 0), v23, 1), vld1q_f32(m + 4), v45, 0),
-                        vld1q_f32(m + 8), v45, 1);
-                };
-                out_p = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tp(m0), w01, 0), tp(m1), w01, 1), tp(m2), w2d, 0);
-                out_n =
-                    vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tn(nm0), w01, 0), tn(nm1), w01, 1), tn(nm2), w2d, 0);
-                if constexpr (HasTangents) {
-                    auto tt = [&](const float* m) {
-                        return vmlaq_lane_f32(
-                            vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(m + 0), t01, 0), vld1q_f32(m + 4), t01, 1),
-                            vld1q_f32(m + 8), t23, 0);
-                    };
-                    out_t =
-                        vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tt(m0), w01, 0), tt(m1), w01, 1), tt(m2), w2d, 0);
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t pv0[2], nv0[2], tv0[2];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v3_ortho<2, true>(v3 + i, t3 + i, m0, m1, m2, pv0, nv0, tv0);
+                    } else {
+                        neon_eval_v3_general<2, true>(v3 + i, t3 + i, m0, m1, m2, nm0, nm1, nm2, pv0, nv0, tv0);
+                    }
+                    const uint32_t d0 = v3[i + 0].dst, d1 = v3[i + 1].dst;
+                    neon_store_packed_pos<OutVertex, true>(out_v[d0], pv0[0]);
+                    neon_store_packed_pos<OutVertex, true>(out_v[d1], pv0[1]);
+                    float32x4_t pv1[2], nv1[2], tv1[2];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v3_ortho<2, true>(v3 + i + 2, t3 + i + 2, m0, m1, m2, pv1, nv1, tv1);
+                    } else {
+                        neon_eval_v3_general<2, true>(v3 + i + 2, t3 + i + 2, m0, m1, m2, nm0, nm1, nm2, pv1, nv1, tv1);
+                    }
+                    const uint32_t d2 = v3[i + 2].dst, d3 = v3[i + 3].dst;
+                    neon_store_packed_pos<OutVertex, true>(out_v[d2], pv1[0]);
+                    neon_store_packed_pos<OutVertex, true>(out_v[d3], pv1[1]);
+                    neon_unit3_x4(nv0[0], nv0[1], nv1[0], nv1[1]);
+                    neon_store_packed_nrm(out_v[d0], nv0[0]);
+                    neon_store_packed_nrm(out_v[d1], nv0[1]);
+                    neon_store_packed_nrm(out_v[d2], nv1[0]);
+                    neon_store_packed_nrm(out_v[d3], nv1[1]);
+                    neon_unit3_x4(tv0[0], tv0[1], tv1[0], tv1[1]);
+                    neon_store_packed_tan(out_v[d0], tv0[0], t3[i + 0].w);
+                    neon_store_packed_tan(out_v[d1], tv0[1], t3[i + 1].w);
+                    neon_store_packed_tan(out_v[d2], tv1[0], t3[i + 2].w);
+                    neon_store_packed_tan(out_v[d3], tv1[1], t3[i + 3].w);
                 }
             }
-        };
-        size_t i = 0;
-        for (; i + 3 < n3; i += 4) {
-            float32x4_t nv[4], tv[4];
-            uint32_t dsts[4];
-            for (int k = 0; k < 4; ++k) {
-                float32x4_t p;
-                const size_t idx = i + size_t(k);
-                dsts[k] = v3[idx].dst;
-                eval3(idx, p, nv[k], tv[k]);
-                neon_store_packed_pos<OutVertex, HasTangents>(out_v[dsts[k]], p);
+            if (i + 1 < end) {
+                float32x4_t pv[2], nv[2], tv[2];
+                if constexpr (AllUniformOrtho) {
+                    neon_eval_v3_ortho<2, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, pv, nv, tv);
+                } else {
+                    neon_eval_v3_general<2, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, nm0, nm1,
+                                                         nm2, pv, nv, tv);
+                }
+                for (int k = 0; k < 2; ++k) {
+                    const uint32_t dst = v3[i + size_t(k)].dst;
+                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[k], neon_unit3_z0(nv[k]));
+                    if constexpr (HasTangents) {
+                        neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[k]), t3[i + size_t(k)].w);
+                    }
+                }
+                i += 2;
             }
-            neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-            for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-            if constexpr (HasTangents) {
-                neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
-                for (int k = 0; k < 4; ++k) neon_store_packed_tan(out_v[dsts[k]], tv[k], t3[i + size_t(k)].w);
+            if (i < end) {
+                float32x4_t pv[1], nv[1], tv[1];
+                if constexpr (AllUniformOrtho) {
+                    neon_eval_v3_ortho<1, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, pv, nv, tv);
+                } else {
+                    neon_eval_v3_general<1, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, nm0, nm1,
+                                                         nm2, pv, nv, tv);
+                }
+                const uint32_t dst = v3[i].dst;
+                neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[0], neon_unit3_z0(nv[0]));
+                if constexpr (HasTangents) neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[0]), t3[i].w);
             }
-        }
-        for (; i < n3; ++i) {
-            float32x4_t p, n, t{};
-            eval3(i, p, n, t);
-            neon_store_packed_pn<OutVertex, HasTangents>(out_v[v3[i].dst], p, neon_unit3_z0(n));
-            if constexpr (HasTangents) neon_store_packed_tan(out_v[v3[i].dst], neon_unit3_z0(t), t3[i].w);
+            r = end;
         }
     }
 
-    // 4-bone vertices: branchless, pre-normalized weights, 4-wide batch normalizer.
+    // 4-bone vertices (sorted by (b0, b1, b2, b3)): process contiguous bone-quad runs, hoisting
+    // bone matrix loads across 4-vertex (2-vertex with tangents) chunks with bit-equivalent ops.
     if (!ps.v4.empty()) {
         const PackedSkin4* v4 = ps.v4.data();
         const Vector4* t4 = HasTangents ? ps.t4.data() : nullptr;
         const size_t n4 = ps.v4.size();
-        auto eval4 = [&](size_t idx, float32x4_t& out_p, float32x4_t& out_n, float32x4_t& out_t) {
-            const PackedSkin4& v = v4[idx];
-            const float* m0 = ap[v.b0].m;
-            const float* m1 = ap[v.b1].m;
-            const float* m2 = ap[v.b2].m;
-            const float* m3 = ap[v.b3].m;
-            const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
-            const float32x2_t w01 = vld1_f32(&v.w0), w23 = vld1_f32(&v.w2);
-            float32x2_t t01{}, t23{};
-            if constexpr (HasTangents) {
-                t01 = vld1_f32(&t4[idx].x);
-                t23 = vld1_f32(&t4[idx].z);
-            }
-            if constexpr (AllUniformOrtho) {
-                auto blend_col = [&](int off) {
-                    float32x4_t c = vmulq_lane_f32(vld1q_f32(m0 + off), w01, 0);
-                    c = vmlaq_lane_f32(c, vld1q_f32(m1 + off), w01, 1);
-                    c = vmlaq_lane_f32(c, vld1q_f32(m2 + off), w23, 0);
-                    return vmlaq_lane_f32(c, vld1q_f32(m3 + off), w23, 1);
-                };
-                float32x4_t p = blend_col(12);
-                float32x4_t col = blend_col(0);
-                p = vmlaq_lane_f32(p, col, v01, 0);
-                float32x4_t n = vmulq_lane_f32(col, v23, 1);
-                float32x4_t t{};
-                if constexpr (HasTangents) t = vmulq_lane_f32(col, t01, 0);
-                col = blend_col(4);
-                p = vmlaq_lane_f32(p, col, v01, 1);
-                n = vmlaq_lane_f32(n, col, v45, 0);
-                if constexpr (HasTangents) t = vmlaq_lane_f32(t, col, t01, 1);
-                col = blend_col(8);
-                out_p = vmlaq_lane_f32(p, col, v23, 0);
-                out_n = vmlaq_lane_f32(n, col, v45, 1);
-                if constexpr (HasTangents) out_t = vmlaq_lane_f32(t, col, t23, 0);
+        size_t r = 0;
+        while (r < n4) {
+            const uint16_t b0 = v4[r].b0, b1 = v4[r].b1, b2 = v4[r].b2, b3 = v4[r].b3;
+            size_t end = r + 1;
+            while (end < n4 && v4[end].b0 == b0 && v4[end].b1 == b1 && v4[end].b2 == b2 && v4[end].b3 == b3) ++end;
+            const float* m0 = ap[b0].m;
+            const float* m1 = ap[b1].m;
+            const float* m2 = ap[b2].m;
+            const float* m3 = ap[b3].m;
+            const float* nm0 = AllUniformOrtho ? nullptr : norm_m[b0].m;
+            const float* nm1 = AllUniformOrtho ? nullptr : norm_m[b1].m;
+            const float* nm2 = AllUniformOrtho ? nullptr : norm_m[b2].m;
+            const float* nm3 = AllUniformOrtho ? nullptr : norm_m[b3].m;
+            (void)nm0;
+            (void)nm1;
+            (void)nm2;
+            (void)nm3;
+            size_t i = r;
+            if constexpr (!HasTangents) {
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t pv[4], nv[4], tv[4];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v4_ortho<4, false>(v4 + i, nullptr, m0, m1, m2, m3, pv, nv, tv);
+                    } else {
+                        neon_eval_v4_general<4, false>(v4 + i, nullptr, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv, nv, tv);
+                    }
+                    uint32_t dsts[4];
+                    for (int k = 0; k < 4; ++k) {
+                        dsts[k] = v4[i + size_t(k)].dst;
+                        neon_store_packed_pos<OutVertex, false>(out_v[dsts[k]], pv[k]);
+                    }
+                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+                }
             } else {
-                const float* nm0 = norm_m[v.b0].m;
-                const float* nm1 = norm_m[v.b1].m;
-                const float* nm2 = norm_m[v.b2].m;
-                const float* nm3 = norm_m[v.b3].m;
-                auto tp = [&](const float* m) {
-                    return vmlaq_lane_f32(
-                        vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), v01, 0), vld1q_f32(m + 4),
-                                       v01, 1),
-                        vld1q_f32(m + 8), v23, 0);
-                };
-                auto tn = [&](const float* m) {
-                    return vmlaq_lane_f32(
-                        vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(m + 0), v23, 1), vld1q_f32(m + 4), v45, 0),
-                        vld1q_f32(m + 8), v45, 1);
-                };
-                out_p = vmlaq_lane_f32(
-                    vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tp(m0), w01, 0), tp(m1), w01, 1), tp(m2), w23, 0),
-                    tp(m3), w23, 1);
-                out_n = vmlaq_lane_f32(
-                    vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tn(nm0), w01, 0), tn(nm1), w01, 1), tn(nm2), w23, 0),
-                    tn(nm3), w23, 1);
-                if constexpr (HasTangents) {
-                    auto tt = [&](const float* m) {
-                        return vmlaq_lane_f32(
-                            vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(m + 0), t01, 0), vld1q_f32(m + 4), t01, 1),
-                            vld1q_f32(m + 8), t23, 0);
-                    };
-                    out_t = vmlaq_lane_f32(
-                        vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tt(m0), w01, 0), tt(m1), w01, 1), tt(m2), w23, 0),
-                        tt(m3), w23, 1);
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t pv0[2], nv0[2], tv0[2];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v4_ortho<2, true>(v4 + i, t4 + i, m0, m1, m2, m3, pv0, nv0, tv0);
+                    } else {
+                        neon_eval_v4_general<2, true>(v4 + i, t4 + i, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv0, nv0, tv0);
+                    }
+                    const uint32_t d0 = v4[i + 0].dst, d1 = v4[i + 1].dst;
+                    neon_store_packed_pos<OutVertex, true>(out_v[d0], pv0[0]);
+                    neon_store_packed_pos<OutVertex, true>(out_v[d1], pv0[1]);
+                    float32x4_t pv1[2], nv1[2], tv1[2];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v4_ortho<2, true>(v4 + i + 2, t4 + i + 2, m0, m1, m2, m3, pv1, nv1, tv1);
+                    } else {
+                        neon_eval_v4_general<2, true>(v4 + i + 2, t4 + i + 2, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv1,
+                                                      nv1, tv1);
+                    }
+                    const uint32_t d2 = v4[i + 2].dst, d3 = v4[i + 3].dst;
+                    neon_store_packed_pos<OutVertex, true>(out_v[d2], pv1[0]);
+                    neon_store_packed_pos<OutVertex, true>(out_v[d3], pv1[1]);
+                    neon_unit3_x4(nv0[0], nv0[1], nv1[0], nv1[1]);
+                    neon_store_packed_nrm(out_v[d0], nv0[0]);
+                    neon_store_packed_nrm(out_v[d1], nv0[1]);
+                    neon_store_packed_nrm(out_v[d2], nv1[0]);
+                    neon_store_packed_nrm(out_v[d3], nv1[1]);
+                    neon_unit3_x4(tv0[0], tv0[1], tv1[0], tv1[1]);
+                    neon_store_packed_tan(out_v[d0], tv0[0], t4[i + 0].w);
+                    neon_store_packed_tan(out_v[d1], tv0[1], t4[i + 1].w);
+                    neon_store_packed_tan(out_v[d2], tv1[0], t4[i + 2].w);
+                    neon_store_packed_tan(out_v[d3], tv1[1], t4[i + 3].w);
                 }
             }
-        };
-        size_t i = 0;
-        for (; i + 3 < n4; i += 4) {
-            float32x4_t nv[4], tv[4];
-            uint32_t dsts[4];
-            for (int k = 0; k < 4; ++k) {
-                float32x4_t p;
-                const size_t idx = i + size_t(k);
-                dsts[k] = v4[idx].dst;
-                eval4(idx, p, nv[k], tv[k]);
-                neon_store_packed_pos<OutVertex, HasTangents>(out_v[dsts[k]], p);
+            if (i + 1 < end) {
+                float32x4_t pv[2], nv[2], tv[2];
+                if constexpr (AllUniformOrtho) {
+                    neon_eval_v4_ortho<2, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, pv, nv,
+                                                       tv);
+                } else {
+                    neon_eval_v4_general<2, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, nm0,
+                                                         nm1, nm2, nm3, pv, nv, tv);
+                }
+                for (int k = 0; k < 2; ++k) {
+                    const uint32_t dst = v4[i + size_t(k)].dst;
+                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[k], neon_unit3_z0(nv[k]));
+                    if constexpr (HasTangents) {
+                        neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[k]), t4[i + size_t(k)].w);
+                    }
+                }
+                i += 2;
             }
-            neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-            for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-            if constexpr (HasTangents) {
-                neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
-                for (int k = 0; k < 4; ++k) neon_store_packed_tan(out_v[dsts[k]], tv[k], t4[i + size_t(k)].w);
+            if (i < end) {
+                float32x4_t pv[1], nv[1], tv[1];
+                if constexpr (AllUniformOrtho) {
+                    neon_eval_v4_ortho<1, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, pv, nv,
+                                                       tv);
+                } else {
+                    neon_eval_v4_general<1, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, nm0,
+                                                         nm1, nm2, nm3, pv, nv, tv);
+                }
+                const uint32_t dst = v4[i].dst;
+                neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[0], neon_unit3_z0(nv[0]));
+                if constexpr (HasTangents) neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[0]), t4[i].w);
             }
-        }
-        for (; i < n4; ++i) {
-            float32x4_t p, n, t{};
-            eval4(i, p, n, t);
-            neon_store_packed_pn<OutVertex, HasTangents>(out_v[v4[i].dst], p, neon_unit3_z0(n));
-            if constexpr (HasTangents) neon_store_packed_tan(out_v[v4[i].dst], neon_unit3_z0(t), t4[i].w);
+            r = end;
         }
     }
 }
@@ -2513,15 +2854,6 @@ BoneResolveCache& bone_resolve_cache() {
     return *c;
 }
 
-uint64_t hash_bone_ids(const std::vector<int32_t>& ids) {
-    uint64_t h = 14695981039346656037ull;
-    for (int32_t id : ids) {
-        h ^= uint64_t(uint32_t(id));
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 }  // namespace
 
 float skin_pose_epsilon() {
@@ -2559,7 +2891,7 @@ bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& ski
     if (count == 0 || stamp.bone_world_vers.size() != count) return false;
     const uint64_t g_epoch = graveyard_flush_epoch();
     if (stamp.graveyard_epoch != g_epoch) return false;
-    if (bone_hash == 0) bone_hash = hash_bone_ids(skin.bone_ids);
+    if (bone_hash == 0) bone_hash = skin.bone_ids_hash();
     CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
     if (cached.graveyard_epoch != g_epoch || cached.bone_count != skin.bone_ids.size() ||
         cached.bone_hash != bone_hash || cached.ptrs.size() < count)
@@ -2600,7 +2932,7 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
     if (!positions || !indices || !count || !mesh.vertex_count() || !mesh.has_cpu_data()) return false;
 
     const uint64_t g_epoch = graveyard_flush_epoch();
-    const uint64_t bhash = precomputed_bone_hash ? precomputed_bone_hash : hash_bone_ids(skin.bone_ids);
+    const uint64_t bhash = precomputed_bone_hash ? precomputed_bone_hash : skin.bone_ids_hash();
     CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
     const bool cache_ok = (cached.graveyard_epoch == g_epoch && cached.bone_count == skin.bone_ids.size() &&
                            cached.bone_hash == bhash && cached.ptrs.size() >= count);

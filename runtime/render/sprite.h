@@ -365,14 +365,98 @@ public:
 // Store instance IDs so a destroyed bone leaves a null slot without shifting vertex bone indices.
 class SkinnedMeshRenderer final : public Renderer {
 public:
+    // Vector of bone instance IDs with a lazily cached FNV-1a hash invalidated automatically on
+    // any mutating access, avoiding per-draw O(bones) re-hashing on pose-cache hits.
+    class BoneIdList {
+    public:
+        using value_type = int32_t;
+        using iterator = std::vector<int32_t>::iterator;
+        using const_iterator = std::vector<int32_t>::const_iterator;
+
+        BoneIdList() = default;
+        BoneIdList(std::initializer_list<int32_t> init) : ids_(init) {}
+        BoneIdList& operator=(std::initializer_list<int32_t> init) {
+            ids_ = init;
+            hash_valid_ = false;
+            return *this;
+        }
+        BoneIdList& operator=(const std::vector<int32_t>& v) {
+            ids_ = v;
+            hash_valid_ = false;
+            return *this;
+        }
+
+        size_t size() const noexcept { return ids_.size(); }
+        bool empty() const noexcept { return ids_.empty(); }
+        size_t capacity() const noexcept { return ids_.capacity(); }
+        const int32_t* data() const noexcept { return ids_.data(); }
+        int32_t* data() noexcept {
+            hash_valid_ = false;
+            return ids_.data();
+        }
+        const int32_t& operator[](size_t i) const noexcept { return ids_[i]; }
+        int32_t& operator[](size_t i) noexcept {
+            hash_valid_ = false;
+            return ids_[i];
+        }
+        const_iterator begin() const noexcept { return ids_.begin(); }
+        const_iterator end() const noexcept { return ids_.end(); }
+        const_iterator cbegin() const noexcept { return ids_.cbegin(); }
+        const_iterator cend() const noexcept { return ids_.cend(); }
+        iterator begin() noexcept {
+            hash_valid_ = false;
+            return ids_.begin();
+        }
+        iterator end() noexcept {
+            hash_valid_ = false;
+            return ids_.end();
+        }
+        void clear() noexcept {
+            ids_.clear();
+            hash_valid_ = false;
+        }
+        void reserve(size_t n) { ids_.reserve(n); }
+        void resize(size_t n, int32_t val = 0) {
+            ids_.resize(n, val);
+            hash_valid_ = false;
+        }
+        void push_back(int32_t id) {
+            ids_.push_back(id);
+            hash_valid_ = false;
+        }
+        void invalidate_hash() const noexcept { hash_valid_ = false; }
+        bool hash_cached_for_test() const noexcept { return hash_valid_; }
+        operator const std::vector<int32_t>&() const noexcept { return ids_; }
+
+        uint64_t hash() const noexcept {
+            if (!hash_valid_) {
+                uint64_t h = 14695981039346656037ull;
+                for (int32_t id : ids_) {
+                    h ^= uint64_t(uint32_t(id));
+                    h *= 1099511628211ull;
+                }
+                cached_hash_ = h;
+                hash_valid_ = true;
+            }
+            return cached_hash_;
+        }
+
+    private:
+        std::vector<int32_t> ids_;
+        mutable uint64_t cached_hash_ = 0;
+        mutable bool hash_valid_ = false;
+    };
+
     SkinnedMeshRenderer() : Renderer(ClassID::SkinnedMeshRenderer, DeferRegister{}) { register_object(); }
     ~SkinnedMeshRenderer() override;
     void on_retire() override;
 
     int32_t mesh_id = 0;
     int32_t root_bone_id = 0;
-    std::vector<int32_t> bone_ids;
+    BoneIdList bone_ids;
     bool update_when_offscreen = false;
+
+    uint64_t bone_ids_hash() const noexcept { return bone_ids.hash(); }
 
     Mesh* active_mesh() const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;

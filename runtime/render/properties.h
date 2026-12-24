@@ -94,26 +94,32 @@ static_assert(sizeof(PropValue) <= 32, "PropValue must stay compact");
 class PropertySheet {
 public:
     PropertySheet() = default;
-    PropertySheet(const PropertySheet& o) : props_(o.props_), version_(1), layout_version_(1) {}
+    PropertySheet(const PropertySheet& o)
+        : props_(o.props_), version_(1), layout_version_(1), texture_version_(1) {}
     PropertySheet& operator=(const PropertySheet& o) {
         if (this != &o) {
             props_ = o.props_;
             ++version_;
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
         }
         return *this;
     }
-    PropertySheet(PropertySheet&& o) noexcept : props_(std::move(o.props_)), version_(1), layout_version_(1) {
+    PropertySheet(PropertySheet&& o) noexcept
+        : props_(std::move(o.props_)), version_(1), layout_version_(1), texture_version_(1) {
         ++o.version_;
-        ++o.layout_version_;
+        o.bump_layout_version();
+        o.bump_texture_version();
     }
     PropertySheet& operator=(PropertySheet&& o) noexcept {
         if (this != &o) {
             props_ = std::move(o.props_);
             ++version_;
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
             ++o.version_;
-            ++o.layout_version_;
+            o.bump_layout_version();
+            o.bump_texture_version();
         }
         return *this;
     }
@@ -138,7 +144,8 @@ public:
         if (!props_.empty()) {
             props_.clear();
             ++version_;
-            ++layout_version_;
+            bump_layout_version();
+            bump_texture_version();
         }
     }
     void shrink_to_fit() { props_.shrink_to_fit(); }
@@ -148,7 +155,11 @@ public:
     uint64_t version() const { return version_; }
     // Monotonic counter bumped only when entry keys or value types change (insert/erase/clear/
     // reassign/type switch). In-place value updates leave indices into all() and value types stable.
-    uint64_t layout_version() const { return layout_version_; }
+    uint64_t layout_version() const { return uint64_t(layout_version_); }
+    // Monotonic counter bumped only when texture entries, texture _ST values, or existing slot types
+    // change (set_texture/set_texture_st/forget_texture/erase/clear/reassign/type switch). Pure
+    // scalar/vector/matrix/array writes leave texture caches hot across frames.
+    uint64_t texture_version() const { return uint64_t(texture_version_); }
     // Drops references to a texture being destroyed.
     void forget_texture(const Texture* t);
     // Drops references to any texture in `sorted` (ascending pointers).
@@ -171,10 +182,17 @@ private:
         }
         return lo;
     }
+    void bump_layout_version() noexcept {
+        if (++layout_version_ == 0u) ++layout_version_;
+    }
+    void bump_texture_version() noexcept {
+        if (++texture_version_ == 0u) ++texture_version_;
+    }
     PropValue& find_or_add(int32_t id);
     std::vector<std::pair<int32_t, PropValue>> props_;  // sorted by property id: O(log N) lookup, compact layout
     uint64_t version_ = 1;
-    uint64_t layout_version_ = 1;
+    uint32_t layout_version_ = 1;
+    uint32_t texture_version_ = 1;
 };
 
 PropertySheet& global_properties();
