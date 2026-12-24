@@ -18,6 +18,7 @@
 
 namespace radical::render {
 MaterialPropertyBlock* property_block(intptr_t p);
+intptr_t property_block_m_ptr(Il2CppObject* self);
 }
 
 using namespace radical;
@@ -640,6 +641,31 @@ RADICAL_ICALL("UnityEngine.Renderer::HasPropertyBlock_Injected(System.IntPtr)", 
     auto* r = object_cast<Renderer>(self);
     return r && r->has_property_block;
 }
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock(UnityEngine.MaterialPropertyBlock)", void,
+              renderer_set_property_block_direct, (Il2CppObject* self, Il2CppObject* mpb)) {
+    renderer_set_property_block(managed::cached_ptr(self), property_block_m_ptr(mpb));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock(UnityEngine.MaterialPropertyBlock)", void,
+              renderer_get_property_block_direct, (Il2CppObject* self, Il2CppObject* mpb)) {
+    renderer_get_property_block(managed::cached_ptr(self), property_block_m_ptr(mpb));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex(UnityEngine.MaterialPropertyBlock,System.Int32)",
+              void, renderer_set_property_block_idx_direct,
+              (Il2CppObject* self, Il2CppObject* mpb, int32_t mat_index)) {
+    renderer_set_property_block_idx(managed::cached_ptr(self), property_block_m_ptr(mpb), mat_index);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex(UnityEngine.MaterialPropertyBlock,System.Int32)",
+              void, renderer_get_property_block_idx_direct,
+              (Il2CppObject* self, Il2CppObject* mpb, int32_t mat_index)) {
+    renderer_get_property_block_idx(managed::cached_ptr(self), property_block_m_ptr(mpb), mat_index);
+}
+
+RADICAL_DIRECT_CALL0("UnityEngine.Renderer::HasPropertyBlock()", bool, renderer_has_property_block_direct,
+                     renderer_has_property_block)
 
 RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerID_Injected(System.IntPtr)", int32_t, renderer_get_sorting_layer_id,
               (intptr_t self)) {

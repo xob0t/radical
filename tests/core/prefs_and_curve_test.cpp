@@ -29,6 +29,7 @@
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -750,9 +751,142 @@ void test_material_property_block() {
         set_float(b_new, kAlpha, 9.5f);
         expect(b_new != b_fin && get_float(b_fin, kAlpha) == 0.0f && get_float(b_new, kAlpha) == 9.5f,
                "stale MaterialPropertyBlock handle never aliases reused slot after reclamation");
-        destroy(b_new);
-        flush_graveyard();
+    destroy(b_new);
+    flush_graveyard();
     }
+}
+
+void test_direct_material_property_block() {
+    auto create = test_icall<intptr_t (*)()>("UnityEngine.MaterialPropertyBlock::CreateImpl()");
+    auto destroy = test_icall<void (*)(intptr_t)>("UnityEngine.MaterialPropertyBlock::DestroyImpl(System.IntPtr)");
+    auto clear = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.MaterialPropertyBlock::Clear(System.Boolean)");
+    auto is_empty = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.MaterialPropertyBlock::get_isEmpty()");
+    auto set_float = test_icall<void (*)(Il2CppObject*, int32_t, float)>(
+        "UnityEngine.MaterialPropertyBlock::SetFloatImpl(System.Int32,System.Single)");
+    auto get_float = test_icall<float (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.MaterialPropertyBlock::GetFloatImpl(System.Int32)");
+    auto set_vec = test_icall<void (*)(Il2CppObject*, int32_t, const Vector4*)>(
+        "UnityEngine.MaterialPropertyBlock::SetVectorImpl_Injected(System.Int32,UnityEngine.Vector4&)");
+    auto get_vec = test_icall<void (*)(Il2CppObject*, int32_t, Vector4*)>(
+        "UnityEngine.MaterialPropertyBlock::GetVectorImpl_Injected(System.Int32,UnityEngine.Vector4&)");
+    auto set_color = test_icall<void (*)(Il2CppObject*, int32_t, const Color*)>(
+        "UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)");
+    auto get_color = test_icall<void (*)(Il2CppObject*, int32_t, Color*)>(
+        "UnityEngine.MaterialPropertyBlock::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)");
+    auto set_mat = test_icall<void (*)(Il2CppObject*, int32_t, const render::Matrix4*)>(
+        "UnityEngine.MaterialPropertyBlock::SetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)");
+    auto get_mat = test_icall<void (*)(Il2CppObject*, int32_t, render::Matrix4*)>(
+        "UnityEngine.MaterialPropertyBlock::GetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)");
+    auto set_tex = test_icall<void (*)(Il2CppObject*, int32_t, Il2CppObject*)>(
+        "UnityEngine.MaterialPropertyBlock::SetTextureImpl(System.Int32,UnityEngine.Texture)");
+    auto set_vec_arr = test_icall<void (*)(Il2CppObject*, int32_t, Il2CppArray*, int32_t)>(
+        "UnityEngine.MaterialPropertyBlock::SetVectorArrayImpl(System.Int32,UnityEngine.Vector4[],System.Int32)");
+    auto r_set = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Renderer::Internal_SetPropertyBlock(UnityEngine.MaterialPropertyBlock)");
+    auto r_get = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Renderer::Internal_GetPropertyBlock(UnityEngine.MaterialPropertyBlock)");
+    auto r_set_idx = test_icall<void (*)(Il2CppObject*, Il2CppObject*, int32_t)>(
+        "UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex(UnityEngine.MaterialPropertyBlock,System.Int32)");
+    auto r_get_idx = test_icall<void (*)(Il2CppObject*, Il2CppObject*, int32_t)>(
+        "UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex(UnityEngine.MaterialPropertyBlock,System.Int32)");
+    auto r_has = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Renderer::HasPropertyBlock()");
+    if (!create || !destroy || !clear || !is_empty || !set_float || !get_float || !set_vec || !get_vec || !set_color ||
+        !get_color || !set_mat || !get_mat || !set_tex || !set_vec_arr || !r_set || !r_get || !r_set_idx ||
+        !r_get_idx || !r_has)
+        return;
+
+    struct MpbWrapper {
+        intptr_t ptr;
+    } w1{}, w2{};
+    auto* mpb1 = reinterpret_cast<Il2CppObject*>(&w1);
+    auto* mpb2 = reinterpret_cast<Il2CppObject*>(&w2);
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* obj) { return reinterpret_cast<Il2CppClass*>(obj); };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* cls, const char* name) {
+        return std::strcmp(name, "m_Ptr") == 0 ? reinterpret_cast<FieldInfo*>(cls) : nullptr;
+    };
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* obj, FieldInfo*, void* out) {
+        *static_cast<intptr_t*>(out) = reinterpret_cast<MpbWrapper*>(obj)->ptr;
+    };
+    using Vec4List = std::vector<Vector4>;
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return uint32_t(reinterpret_cast<Vec4List*>(a)->size()); };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<Vec4List*>(a)->data(); };
+
+    const int32_t kSwap = render::property_id("_ColorSwap");
+    const int32_t kFlag = render::property_id("_ColorSwapFlag");
+    const int32_t kTint = render::property_id("_DirectTint");
+    const int32_t kVec = render::property_id("_DirectVec");
+    const int32_t kMat = render::property_id("_DirectMat");
+    const int32_t kTex = render::property_id("_DirectTex");
+    const int32_t kArr = render::property_id("_DirectArr");
+
+    expect(is_empty(nullptr) && is_empty(mpb1), "null or zero-m_Ptr direct MPB reports empty");
+
+    w1.ptr = create();
+    w2.ptr = create();
+    set_float(mpb1, kSwap, 0.35f);
+    set_float(mpb1, kFlag, 1.0f);
+    Color c{0.1f, 0.2f, 0.3f, 0.4f};
+    set_color(mpb1, kTint, &c);
+    Vector4 v{1.0f, 2.0f, 3.0f, 4.0f};
+    set_vec(mpb1, kVec, &v);
+    render::Matrix4 m = render::Matrix4::identity();
+    m.m[12] = 7.0f;
+    set_mat(mpb1, kMat, &m);
+    auto* tex = new render::Texture2D();
+    struct ObjWrapper {
+        intptr_t cached_ptr;
+    } tex_w{reinterpret_cast<intptr_t>(tex)};
+    set_tex(mpb1, kTex, reinterpret_cast<Il2CppObject*>(&tex_w));
+    Vec4List arr{{1, 2, 3, 4}, {5, 6, 7, 8}};
+    set_vec_arr(mpb1, kArr, reinterpret_cast<Il2CppArray*>(&arr), 2);
+
+    expect(!is_empty(mpb1), "direct SetFloat/Vector/Color/Matrix/Texture marks MPB non-empty");
+    expect_near(get_float(mpb1, kSwap), 0.35f, 1e-6f, "direct GetFloat round-trips");
+    Color got_c{};
+    get_color(mpb1, kTint, &got_c);
+    expect(std::fabs(got_c.r - 0.1f) < 1e-6f && std::fabs(got_c.a - 0.4f) < 1e-6f, "direct GetColor round-trips");
+    Vector4 got_v{};
+    get_vec(mpb1, kVec, &got_v);
+    expect(std::fabs(got_v.x - 1.0f) < 1e-6f && std::fabs(got_v.w - 4.0f) < 1e-6f, "direct GetVector round-trips");
+    render::Matrix4 got_m{};
+    get_mat(mpb1, kMat, &got_m);
+    expect_near(got_m.m[12], 7.0f, 1e-6f, "direct GetMatrix round-trips");
+    auto* native_b1 = render::property_block(w1.ptr);
+    expect(native_b1 && native_b1->props.find(kTex) && native_b1->props.find(kTex)->texture() == tex,
+           "direct SetTexture binds native Texture*");
+    expect(native_b1 && native_b1->props.find(kArr) && native_b1->props.find(kArr)->array_size() == 8 &&
+               std::fabs(native_b1->props.find(kArr)->array_data()[7] - 8.0f) < 1e-6f,
+           "direct SetVectorArray stores 2x4 floats");
+
+    // Renderer direct PropertyBlock icalls: Set, Has, Get, indexed Set/Get, and Set(null) clear.
+    auto* mr = new render::MeshRenderer();
+    ObjWrapper mr_w{reinterpret_cast<intptr_t>(mr)};
+    auto* mr_obj = reinterpret_cast<Il2CppObject*>(&mr_w);
+    expect(!r_has(mr_obj), "Renderer starts without PropertyBlock");
+    r_set(mr_obj, mpb1);
+    expect(r_has(mr_obj) && mr->property_block_if_any() != nullptr, "direct Internal_SetPropertyBlock binds sheet");
+    r_get(mr_obj, mpb2);
+    expect_near(get_float(mpb2, kSwap), 0.35f, 1e-6f, "direct Internal_GetPropertyBlock copies floats");
+    expect_near(get_float(mpb2, kFlag), 1.0f, 1e-6f, "direct Internal_GetPropertyBlock copies _ColorSwapFlag");
+
+    r_set(mr_obj, nullptr);
+    expect(!r_has(mr_obj) && mr->property_block_if_any() == nullptr,
+           "direct Internal_SetPropertyBlock(null) clears PropertyBlock");
+
+    clear(mpb1, false);
+    expect(is_empty(mpb1), "direct Clear empties MaterialPropertyBlock");
+    set_float(mpb1, kSwap, 0.8f);
+    r_set_idx(mr_obj, mpb1, 0);
+    clear(mpb2, false);
+    r_get_idx(mr_obj, mpb2, 0);
+    expect(r_has(mr_obj) && std::fabs(get_float(mpb2, kSwap) - 0.8f) < 1e-6f,
+           "direct indexed Set/GetPropertyBlockMaterialIndex round-trip");
+
+    destroy(w1.ptr);
+    destroy(w2.ptr);
+    player::destroy_immediate(mr);
+    player::destroy_immediate(tex);
+    flush_graveyard();
 }
 
 // ---- Test 4: TextGeneratorHandle finalizer-thread deferred lifetime ----
@@ -852,6 +986,7 @@ int main() {
     test_player_prefs();
     test_animation_curve();
     test_material_property_block();
+    test_direct_material_property_block();
     test_text_generator_lifetime();
     test_direct_animation_curve();
     return radical::test::summary("prefs_and_curve");

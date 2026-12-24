@@ -581,9 +581,129 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::get_isEmpty_Injected(System.In
     return !b || b->props.empty();
 }
 
+// Unity 2020 passes the managed MaterialPropertyBlock wrapper directly (plain System.Object storing
+// its native handle in m_Ptr, like RectOffset and AnimationCurve).
+static intptr_t mpb_m_ptr(Il2CppObject* self) {
+    intptr_t ptr = 0;
+    managed::instance_field(self, "m_Ptr", &ptr);
+    return ptr;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::Clear(System.Boolean)", void, mpb_clear_direct,
+              (Il2CppObject* self, bool keep_memory)) {
+    mpb_clear(mpb_m_ptr(self), keep_memory);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::get_isEmpty()", bool, mpb_is_empty_direct, (Il2CppObject* self)) {
+    return mpb_is_empty(mpb_m_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetFloatImpl(System.Int32,System.Single)", void, mpb_set_float_direct,
+              (Il2CppObject* self, int32_t name, float v)) {
+    mpb_set_float(mpb_m_ptr(self), name, v);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetFloatImpl(System.Int32)", float, mpb_get_float_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_get_float(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetIntImpl(System.Int32,System.Int32)", void, mpb_set_int_direct,
+              (Il2CppObject* self, int32_t name, int32_t v)) {
+    mpb_set_int(mpb_m_ptr(self), name, v);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetIntImpl(System.Int32)", int32_t, mpb_get_int_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_get_int(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
+              mpb_set_color_direct, (Il2CppObject* self, int32_t name, const Color* c)) {
+    mpb_set_color(mpb_m_ptr(self), name, c);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
+              mpb_get_color_direct, (Il2CppObject* self, int32_t name, Color* ret)) {
+    mpb_get_color(mpb_m_ptr(self), name, ret);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorImpl_Injected(System.Int32,UnityEngine.Vector4&)", void,
+              mpb_set_vector_direct, (Il2CppObject* self, int32_t name, const Vector4* v)) {
+    mpb_set_vector(mpb_m_ptr(self), name, v);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetVectorImpl_Injected(System.Int32,UnityEngine.Vector4&)", void,
+              mpb_get_vector_direct, (Il2CppObject* self, int32_t name, Vector4* ret)) {
+    mpb_get_vector(mpb_m_ptr(self), name, ret);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)", void,
+              mpb_set_matrix_direct, (Il2CppObject* self, int32_t name, const Matrix4* m)) {
+    mpb_set_matrix(mpb_m_ptr(self), name, m);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)", void,
+              mpb_get_matrix_direct, (Il2CppObject* self, int32_t name, Matrix4* ret)) {
+    mpb_get_matrix(mpb_m_ptr(self), name, ret);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetTextureImpl(System.Int32,UnityEngine.Texture)", void,
+              mpb_set_texture_direct, (Il2CppObject* self, int32_t name, Il2CppObject* tex)) {
+    mpb_set_texture(mpb_m_ptr(self), name, managed::cached_ptr(tex));
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetTextureImpl(System.Int32)", Il2CppObject*,
+              mpb_get_texture_direct, (Il2CppObject* self, int32_t name)) {
+    MaterialPropertyBlock* b = block(mpb_m_ptr(self));
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return managed::wrapper_of(v ? v->texture() : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorArrayImpl(System.Int32,UnityEngine.Vector4[],System.Int32)",
+              void, mpb_set_vector_array_direct,
+              (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
+    if (!values) return;
+    ManagedSpanWrapper span{il2cpp::il2cpp_array_data_ptr(values), int32_t(il2cpp::il2cpp_array_length(values))};
+    mpb_set_vector_array(mpb_m_ptr(self), name, &span, count);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasPropertyImpl(System.Int32)", bool, mpb_has_property_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_has_property(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasFloatImpl(System.Int32)", bool, mpb_has_float_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_has_float(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasIntImpl(System.Int32)", bool, mpb_has_int_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_has_int(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasTextureImpl(System.Int32)", bool, mpb_has_texture_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_has_texture(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasVectorImpl(System.Int32)", bool, mpb_has_vector_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_has_vector(mpb_m_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasMatrixImpl(System.Int32)", bool, mpb_has_matrix_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return mpb_has_matrix(mpb_m_ptr(self), name);
+}
+
 namespace radical::render {
 // For the renderer's DrawMesh binding: the block behind a managed m_Ptr, or null.
 MaterialPropertyBlock* property_block(intptr_t p) { return block(p); }
+
+// For Unity 2020 direct icalls (Renderer.Internal_SetPropertyBlock, etc.) taking a managed wrapper.
+intptr_t property_block_m_ptr(Il2CppObject* self) { return mpb_m_ptr(self); }
 
 void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx) {
     mpb_table().for_each_live([&](MaterialPropertyBlock* b) {
