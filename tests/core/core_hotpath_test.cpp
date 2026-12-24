@@ -1033,6 +1033,86 @@ int main() {
         }
     }
 
+    // Material::sole_renderer() cleanup across get_or_clone_material, set_shared_material, set_material,
+    // and set_shared_materials — including duplicate slots ([M, M]) and freeing the Renderer before the
+    // replaced Material retires (preventing a dangling sole_renderer() dereference).
+    {
+        auto* mr = new render::MeshRenderer();
+        auto* dup = new render::Material();
+        dup->name = "DupMat";
+        mr->set_shared_materials({dup, dup});
+        expect(dup->sole_renderer() == mr, "set_shared_materials attaches sole_renderer");
+
+        render::Material* c0 = mr->get_or_clone_material(0);
+        expect(c0 && c0 != dup && c0->sole_renderer() == mr && dup->sole_renderer() == mr,
+               "get_or_clone_material(0) preserves sole_renderer when another slot still holds dup");
+        render::Material* c1 = mr->get_or_clone_material(1);
+        expect(c1 && c1 != dup && c1->sole_renderer() == mr && dup->sole_renderer() == nullptr,
+               "get_or_clone_material(1) clears sole_renderer once no slot holds dup");
+
+        // set_shared_material clears both replaced shared slot and replaced cached instanced material,
+        // while preserving sole_renderer if another slot still holds the material.
+        auto* repl = new render::Material();
+        mr->set_shared_material(0, repl);
+        expect(repl->sole_renderer() == mr && c0->sole_renderer() == nullptr,
+               "set_shared_material clears sole_renderer on overwritten instanced slot");
+        mr->set_shared_materials({dup, dup});
+        expect(dup->sole_renderer() == mr && repl->sole_renderer() == nullptr && c1->sole_renderer() == nullptr,
+               "set_shared_materials clears sole_renderer on dropped shared and instanced slots");
+        mr->set_shared_material(0, repl);
+        expect(dup->sole_renderer() == mr, "set_shared_material preserves sole_renderer when slot 1 still holds dup");
+        mr->set_shared_material(1, repl);
+        expect(dup->sole_renderer() == nullptr && repl->sole_renderer() == mr,
+               "set_shared_material clears sole_renderer once last duplicate slot is replaced");
+
+        // set_material clears overwritten instanced slot while preserving retained slots.
+        auto* inst_a = new render::Material();
+        auto* inst_b = new render::Material();
+        mr->set_material(0, inst_a);
+        expect(inst_a->sole_renderer() == mr, "set_material attaches sole_renderer");
+        mr->set_material(0, inst_b);
+        expect(inst_a->sole_renderer() == nullptr && inst_b->sole_renderer() == mr,
+               "set_material clears sole_renderer on overwritten instanced slot");
+
+        // set_shared_materials preserves sole_renderer on retained materials and clears dropped ones.
+        auto* keep = new render::Material();
+        auto* drop = new render::Material();
+        mr->set_shared_materials({keep, drop});
+        expect(keep->sole_renderer() == mr && drop->sole_renderer() == mr &&
+                   repl->sole_renderer() == nullptr && inst_b->sole_renderer() == nullptr,
+               "set_shared_materials attaches new slots and clears old shared/instanced slots");
+        mr->set_shared_materials({keep, repl});
+        expect(keep->sole_renderer() == mr && repl->sole_renderer() == mr && drop->sole_renderer() == nullptr,
+               "set_shared_materials keeps sole_renderer on retained slot and clears dropped slot");
+
+        // End-to-end UAF regression: clone replaces sole_renderer's material, Renderer is retired and
+        // deleted via flush_graveyard(), then the original material is retired with no dangling access.
+        auto* victim_mr = new render::MeshRenderer();
+        auto* orig = new render::Material();
+        orig->name = "OrigMat";
+        victim_mr->push_shared_material(orig);
+        expect(orig->sole_renderer() == victim_mr, "push_shared_material attaches sole_renderer");
+        render::Material* inst = victim_mr->get_or_clone_material(0);
+        expect(inst && inst != orig && inst->sole_renderer() == victim_mr && orig->sole_renderer() == nullptr,
+               "get_or_clone_material clears sole_renderer on replaced primary material");
+        retire_object(victim_mr);
+        flush_graveyard();  // frees victim_mr native memory
+        expect(inst->sole_renderer() == nullptr && orig->sole_renderer() == nullptr,
+               "retiring Renderer leaves no dangling sole_renderer on either clone or original");
+        retire_object(orig);
+        retire_object(inst);
+        retire_object(mr);
+        retire_object(dup);
+        retire_object(c0);
+        retire_object(c1);
+        retire_object(repl);
+        retire_object(inst_a);
+        retire_object(inst_b);
+        retire_object(keep);
+        retire_object(drop);
+        flush_graveyard();
+    }
+
     for (void* p : g_alloc_fixed) std::free(p);
     std::printf("core_hotpath: %s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
