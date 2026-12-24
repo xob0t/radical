@@ -49,14 +49,20 @@ int main() {
     }
     auto* cam = new Camera();
     const auto self = reinterpret_cast<intptr_t>(cam);
+    expect(!cam->orthographic, "a new camera defaults to perspective, as Unity's does");
 
     set_near(self, 0.1f);
     set_far(self, 5000.0f);
     expect(near_eq(get_near(self), 0.1f) && near_eq(get_far(self), 5000.0f), "near and far clip planes: set and read back");
+    // A perspective projection's depth row: z' = -(far + near) / (far - near) z - 2 * far * near / (far - near).
+    render::Matrix4 pp = render::camera_projection(cam);
+    expect(near_eq(pp.at(2, 2), -5000.1f / 4999.9f) && near_eq(pp.at(2, 3), -2.0f * 5000.0f * 0.1f / 4999.9f),
+           "the perspective projection uses the new clip planes");
     // An orthographic projection's depth row: z' = -2 / (far - near) z - (far + near) / (far - near).
+    cam->orthographic = true;
     render::Matrix4 p = render::camera_projection(cam);
     expect(near_eq(p.at(2, 2), -2.0f / 4999.9f) && near_eq(p.at(2, 3), -5000.1f / 4999.9f),
-           "the projection uses the new clip planes");
+           "the orthographic projection uses the new clip planes");
 
     const Vector2 shift{0.25f, -0.5f};
     set_shift(self, &shift);

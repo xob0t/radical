@@ -1,0 +1,8 @@
+BEGIN camera-defaults default
+defaults ortho=0 fov=f:42700000 orthoSize=f:40A00000 near=f:3E99999A far=f:447A0000 depth=f:00000000 clearFlags=1 cullingMask=-1 allowHDR=1 renderingPath=-1 physical=0 dtm=0 targetNull=1
+bg rgb=f:3E44C4C5,f:3E9A9A9B,f:3EF2F2F3 a=f:00000000
+rect xy=f:00000000,f:00000000 wh=f:3F800000,f:3F800000
+lensShift=f:00000000,f:00000000
+pNear=287,187 z=f:40000000
+pFar=243,143 z=f:40800000
+END

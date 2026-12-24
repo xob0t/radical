@@ -24,12 +24,12 @@ public:
     float depth = 0;
     float field_of_view = 60.0f;
     float orthographic_size = 5;
-    bool orthographic = true;
+    bool orthographic = false;
     float near_clip = 0.3f;
     float far_clip = 1000;
     int32_t clear_flags = 1;
     uint32_t culling_mask = 0xffffffffu;
-    Color background{0, 0, 0, 0};
+    Color background{49.0f / 255.0f, 77.0f / 255.0f, 121.0f / 255.0f, 0.0f};
     Rect rect{0, 0, 1, 1};
     Object* target_texture = nullptr;
     float aspect = 0;  // Camera.aspect a script set; 0 = implicit (the pixel rect's), as after ResetAspect
