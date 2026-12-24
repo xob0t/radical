@@ -23,11 +23,15 @@ struct FakeKernel {
     static inline size_t remaining = 320 * MiB;
     static inline size_t max_block = SIZE_MAX;
     static inline size_t min_reserve = emergency_reserve;
+    static inline size_t available_calls = 0;
     static inline int next_id = 1;
     struct Block { void* base; size_t bytes; };
     static inline std::map<int, Block> blocks;
 
-    static size_t available() { return remaining; }
+    static size_t available() {
+        ++available_calls;
+        return remaining;
+    }
     static void* acquire(size_t size, int& uid) {
         check(!(size % 4096) && remaining >= min_reserve && size <= remaining - min_reserve);
         if (size > max_block) return nullptr;
@@ -549,6 +553,82 @@ void oldest_first_pool_packing_and_tail_rollback() {
     FakeKernel::remaining = saved_remaining;
 }
 
+void min_failed_skip_and_single_available_read() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. Monotonicity: after a 1 MiB request fails in Pool 0 (latching min_failed ~1 MiB) and
+    //    spills to Pool 1, a smaller 256 KiB request still packs into Pool 0 instead of Pool 1.
+    void* p0_a = h.allocate(1600 * 1024);
+    void* p0_b = h.allocate(1600 * 1024);
+    check(p0_a && p0_b && FakeKernel::blocks.size() == 1);
+    void* p1_big = h.allocate(1 * MiB);  // fails in Pool 0 (latches min_failed), allocates Pool 1
+    check(p1_big && FakeKernel::blocks.size() == 2);
+    void* p0_small = h.allocate(256 * 1024);  // smaller than min_failed: must still fit in Pool 0
+    check(p0_small && FakeKernel::blocks.size() == 2);
+    h.free(p1_big);  // Pool 1 must release immediately, proving p0_small landed in Pool 0
+    check(FakeKernel::blocks.size() == 1 && h.committed() == 4 * MiB);
+
+    // 2. Freeing in Pool 0 resets min_failed so a previously failed 1 MiB request now re-packs
+    //    into Pool 0 rather than spilling to a new pool.
+    void* p1_spill = h.allocate(1 * MiB);  // latches Pool 0 min_failed again
+    check(p1_spill && FakeKernel::blocks.size() == 2);
+    h.free(p0_b);  // resets Pool 0 min_failed and opens > 1.5 MiB in Pool 0
+    void* p0_repacked = h.allocate(1 * MiB);  // must pack into Pool 0 (oldest), not Pool 1
+    check(p0_repacked && FakeKernel::blocks.size() == 2);
+    h.free(p1_spill);  // Pool 1 must release immediately, proving p0_repacked landed in Pool 0
+    check(FakeKernel::blocks.size() == 1 && h.committed() == 4 * MiB);
+    h.free(p0_repacked);
+    h.free(p0_small);
+    h.free(p0_a);
+    check(FakeKernel::blocks.empty());
+
+    // 3. Over-aligned failure must NOT poison default-aligned allocations of the same size.
+    //    Fill Pool 0 with 68 KiB blocks until one spills to Pool 1, free the spilled block and
+    //    free one interior 68 KiB block in Pool 0: Pool 0 now has a ~68 KiB hole that cannot fit
+    //    a 4096-byte aligned 64 KiB request (needs > 68 KiB for alignment+gap), but CAN fit a
+    //    default-aligned 64 KiB request.
+    std::vector<void*> slabs;
+    while (FakeKernel::blocks.size() < 2) {
+        void* s = h.allocate(68 * 1024);
+        check(s);
+        slabs.push_back(s);
+    }
+    h.free(slabs.back());  // drop Pool 1
+    slabs.pop_back();
+    check(FakeKernel::blocks.size() == 1 && slabs.size() >= 10);
+    h.free(slabs[slabs.size() / 2]);  // open one 64 KiB hole in Pool 0
+    slabs[slabs.size() / 2] = nullptr;
+
+    void* over_aligned = h.allocate(64 * 1024, 4096);  // fails in Pool 0, spills to Pool 1
+    check(over_aligned && uintptr_t(over_aligned) % 4096 == 0 && FakeKernel::blocks.size() == 2);
+    void* default_aligned = h.allocate(64 * 1024);  // must NOT be skipped; fits Pool 0's 64 KiB hole
+    check(default_aligned && FakeKernel::blocks.size() == 2);
+    h.free(over_aligned);  // Pool 1 must release immediately, proving default_aligned landed in Pool 0
+    check(FakeKernel::blocks.size() == 1 && h.committed() == 4 * MiB);
+    h.free(default_aligned);
+    for (void* s : slabs) h.free(s);
+    check(FakeKernel::blocks.empty());
+
+    // 4. soft_headroom() reads Backend::available() at most once (0 times when live >= budget).
+    void* pin = h.allocate(1 * MiB);
+    check(pin && FakeKernel::blocks.size() == 1);
+    for (size_t rem : {47 * MiB, user_reserve, user_reserve + 1 * MiB, emergency_reserve}) {
+        FakeKernel::remaining = rem;
+        FakeKernel::available_calls = 0;
+        const size_t sh = h.soft_headroom(192 * MiB);
+        check(FakeKernel::available_calls == 1);
+        check((rem <= emergency_reserve) ? (sh == 0) : (sh > 0));
+    }
+    FakeKernel::remaining = 47 * MiB;
+    FakeKernel::available_calls = 0;
+    check(h.soft_headroom(h.live()) == 0 && FakeKernel::available_calls == 0);
+    h.free(pin);
+    check(FakeKernel::blocks.empty());
+
+    FakeKernel::remaining = saved_remaining;
+}
+
 int main() {
     growth();
     large_reuses_existing_tlsf_pool();
@@ -556,6 +636,7 @@ int main() {
     headroom_reusable_pools_and_late_vita_state();
     soft_alloc_and_soft_headroom();
     oldest_first_pool_packing_and_tail_rollback();
+    min_failed_skip_and_single_available_read();
     semantics();
     churn();
 }
