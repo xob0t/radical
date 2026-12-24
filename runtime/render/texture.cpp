@@ -640,43 +640,232 @@ bool Texture2D::is_readable() {
     return readable;
 }
 
-bool Texture2D::read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out) {
+namespace {
+
+inline uint8_t float_to_u8(float f) { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); }
+
+inline Color read_rgba32f_color(const uint8_t* p) {
+    float c[4];
+    std::memcpy(c, p, sizeof c);
+    return {c[0], c[1], c[2], c[3]};
+}
+
+// Bytes per pixel for directly-readable uncompressed CPU formats, or 0 for block/other formats.
+inline size_t uncompressed_read_bpp(gfx::Format f) {
+    switch (f) {
+        case gfx::Format::RGBA8:
+        case gfx::Format::BGRA8: return 4;
+        case gfx::Format::R8:
+        case gfx::Format::A8: return 1;
+        case gfx::Format::RG8: return 2;
+        case gfx::Format::RGBA16F: return 8;
+        case gfx::Format::RGBA32F: return 16;
+        default: return 0;
+    }
+}
+
+inline void read_uncompressed_rgba8_row(gfx::Format f, const uint8_t* src, int w, uint8_t* dst) {
+    switch (f) {
+        case gfx::Format::RGBA8:
+            std::memcpy(dst, src, size_t(w) * 4);
+            return;
+        case gfx::Format::BGRA8:
+            for (int col = 0; col < w; ++col, src += 4, dst += 4) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+            return;
+        case gfx::Format::R8:
+            for (int col = 0; col < w; ++col, ++src, dst += 4) {
+                dst[0] = src[0];
+                dst[1] = 0;
+                dst[2] = 0;
+                dst[3] = 255;
+            }
+            return;
+        case gfx::Format::A8:
+            for (int col = 0; col < w; ++col, ++src, dst += 4) {
+                dst[0] = 0;
+                dst[1] = 0;
+                dst[2] = 0;
+                dst[3] = src[0];
+            }
+            return;
+        case gfx::Format::RG8:
+            for (int col = 0; col < w; ++col, src += 2, dst += 4) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = 0;
+                dst[3] = 255;
+            }
+            return;
+        case gfx::Format::RGBA16F:
+            for (int col = 0; col < w; ++col, src += 8, dst += 4) {
+                const Color c = read_half_color(src);
+                dst[0] = float_to_u8(c.r);
+                dst[1] = float_to_u8(c.g);
+                dst[2] = float_to_u8(c.b);
+                dst[3] = float_to_u8(c.a);
+            }
+            return;
+        case gfx::Format::RGBA32F:
+            for (int col = 0; col < w; ++col, src += 16, dst += 4) {
+                const Color c = read_rgba32f_color(src);
+                dst[0] = float_to_u8(c.r);
+                dst[1] = float_to_u8(c.g);
+                dst[2] = float_to_u8(c.b);
+                dst[3] = float_to_u8(c.a);
+            }
+            return;
+        default:
+            return;
+    }
+}
+
+inline void read_uncompressed_color_row(gfx::Format f, const uint8_t* src, int w, Color* dst) {
+    switch (f) {
+        case gfx::Format::RGBA8:
+            for (int col = 0; col < w; ++col, src += 4)
+                dst[col] = {src[0] / 255.0f, src[1] / 255.0f, src[2] / 255.0f, src[3] / 255.0f};
+            return;
+        case gfx::Format::BGRA8:
+            for (int col = 0; col < w; ++col, src += 4)
+                dst[col] = {src[2] / 255.0f, src[1] / 255.0f, src[0] / 255.0f, src[3] / 255.0f};
+            return;
+        case gfx::Format::R8:
+            for (int col = 0; col < w; ++col, ++src)
+                dst[col] = {src[0] / 255.0f, 0.0f, 0.0f, 1.0f};
+            return;
+        case gfx::Format::A8:
+            for (int col = 0; col < w; ++col, ++src)
+                dst[col] = {0.0f, 0.0f, 0.0f, src[0] / 255.0f};
+            return;
+        case gfx::Format::RG8:
+            for (int col = 0; col < w; ++col, src += 2)
+                dst[col] = {src[0] / 255.0f, src[1] / 255.0f, 0.0f, 1.0f};
+            return;
+        case gfx::Format::RGBA16F:
+            for (int col = 0; col < w; ++col, src += 8) dst[col] = read_half_color(src);
+            return;
+        case gfx::Format::RGBA32F:
+            for (int col = 0; col < w; ++col, src += 16) dst[col] = read_rgba32f_color(src);
+            return;
+        default:
+            return;
+    }
+}
+
+}  // namespace
+
+bool Texture2D::can_read_uncompressed_mip0(int x, int y, int w, int h) {
     if (source && !source_loaded) load_source();
-    if (!readable || stored_width > 0 || pixels_level != 0 || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > width ||
-        y + h > height)
+    if (!readable || stored_width > 0 || pixels_level != 0 || w <= 0 || h <= 0 || x < 0 || y < 0 || x > width - w ||
+        y > height - h)
+        return false;
+    const size_t bpp = uncompressed_read_bpp(pixel_format);
+    if (!bpp) return false;
+    const size_t level0 = size_t(width) * size_t(height);
+    return pixels.size() >= level0 * bpp;
+}
+
+bool Texture2D::read_rgba8_into(int x, int y, int w, int h, uint8_t* out) {
+    if (!out) return false;
+    if (source && !source_loaded) load_source();
+    if (!readable || stored_width > 0 || pixels_level != 0 || w <= 0 || h <= 0 || x < 0 || y < 0 || x > width - w ||
+        y > height - h)
         return false;
     const size_t level0 = size_t(width) * size_t(height);
-    const uint8_t* src = nullptr;
-    std::vector<uint8_t> decoded;
-    if (pixel_format == gfx::Format::RGBA8 && pixels.size() >= level0 * 4) {
-        src = pixels.data();
-    } else if (pixel_format == gfx::Format::RGBA16F && pixels.size() >= level0 * 8) {
-        out.resize(size_t(w) * h * 4);
-        auto u8 = [](float f) { return uint8_t(std::min(1.f, std::max(0.f, f)) * 255.f + 0.5f); };
+    const size_t bpp = uncompressed_read_bpp(pixel_format);
+    if (bpp > 0) {
+        if (pixels.size() < level0 * bpp) return false;
+        if (pixel_format == gfx::Format::RGBA8 && x == 0 && w == width) {
+            std::memcpy(out, pixels.data() + size_t(y) * size_t(width) * 4, size_t(w) * size_t(h) * 4);
+            return true;
+        }
         for (int row = 0; row < h; ++row) {
-            const auto* p = pixels.data() + (size_t(y + row) * width + x) * 8;
-            auto* dst = out.data() + size_t(row) * w * 4;
-            for (int col = 0; col < w; ++col, p += 8, dst += 4) {
-                const Color c = read_half_color(p);
-                dst[0] = u8(c.r);
-                dst[1] = u8(c.g);
-                dst[2] = u8(c.b);
-                dst[3] = u8(c.a);
-            }
+            const uint8_t* src = pixels.data() + (size_t(y + row) * size_t(width) + size_t(x)) * bpp;
+            read_uncompressed_rgba8_row(pixel_format, src, w, out + size_t(row) * size_t(w) * 4);
         }
         return true;
-    } else if (bc::decodable(pixel_format) &&
-               bc::decode(pixel_format, width, height, pixels.data(), pixels.size(), decoded) &&
-               decoded.size() >= level0 * 4) {
-        src = decoded.data();  // only the first mip's blocks are read
-    } else {
-        return false;
     }
-    out.resize(size_t(w) * size_t(h) * 4);
-    for (int row = 0; row < h; row++)
-        std::memcpy(&out[size_t(row) * size_t(w) * 4], src + (size_t(y + row) * size_t(width) + size_t(x)) * 4,
-                    size_t(w) * 4);
+    std::vector<uint8_t> decoded;
+    if (bc::decodable(pixel_format) &&
+        bc::decode(pixel_format, width, height, pixels.data(), pixels.size(), decoded) &&
+        decoded.size() >= level0 * 4) {
+        if (x == 0 && w == width) {
+            std::memcpy(out, decoded.data() + size_t(y) * size_t(width) * 4, size_t(w) * size_t(h) * 4);
+        } else {
+            for (int row = 0; row < h; ++row)
+                std::memcpy(out + size_t(row) * size_t(w) * 4,
+                            decoded.data() + (size_t(y + row) * size_t(width) + size_t(x)) * 4, size_t(w) * 4);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Texture2D::read_colors_into(int x, int y, int w, int h, Color* out) {
+    if (!out) return false;
+    if (can_read_uncompressed_mip0(x, y, w, h)) {
+        const size_t bpp = uncompressed_read_bpp(pixel_format);
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* src = pixels.data() + (size_t(y + row) * size_t(width) + size_t(x)) * bpp;
+            read_uncompressed_color_row(pixel_format, src, w, out + size_t(row) * size_t(w));
+        }
+        return true;
+    }
+    std::vector<uint8_t> rgba;
+    if (!read_rgba8(x, y, w, h, rgba)) return false;
+    const size_t count = size_t(w) * size_t(h);
+    for (size_t i = 0; i < count; ++i)
+        out[i] = {rgba[4 * i] / 255.0f, rgba[4 * i + 1] / 255.0f, rgba[4 * i + 2] / 255.0f, rgba[4 * i + 3] / 255.0f};
     return true;
+}
+
+bool Texture2D::read_pixel_color(int x, int y, Color& out) {
+    if (source && !source_loaded) load_source();
+    if (!readable || stored_width > 0 || pixels_level != 0 || x < 0 || y < 0 || x >= width || y >= height)
+        return false;
+    const size_t level0 = size_t(width) * size_t(height);
+    const size_t bpp = uncompressed_read_bpp(pixel_format);
+    if (bpp > 0) {
+        if (pixels.size() < level0 * bpp) return false;
+        const uint8_t* src = pixels.data() + (size_t(y) * size_t(width) + size_t(x)) * bpp;
+        read_uncompressed_color_row(pixel_format, src, 1, &out);
+        return true;
+    }
+    uint8_t px[4];
+    if (!read_rgba8_into(x, y, 1, 1, px)) return false;
+    out = {px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f, px[3] / 255.0f};
+    return true;
+}
+
+bool Texture2D::read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out) {
+    if (can_read_uncompressed_mip0(x, y, w, h)) {
+        out.resize(size_t(w) * size_t(h) * 4);
+        return read_rgba8_into(x, y, w, h, out.data());
+    }
+    if (!readable || stored_width > 0 || pixels_level != 0 || w <= 0 || h <= 0 || x < 0 || y < 0 || x > width - w ||
+        y > height - h)
+        return false;
+    const size_t level0 = size_t(width) * size_t(height);
+    std::vector<uint8_t> decoded;
+    if (bc::decodable(pixel_format) &&
+        bc::decode(pixel_format, width, height, pixels.data(), pixels.size(), decoded) &&
+        decoded.size() >= level0 * 4) {
+        out.resize(size_t(w) * size_t(h) * 4);
+        if (x == 0 && w == width) {
+            std::memcpy(out.data(), decoded.data() + size_t(y) * size_t(width) * 4, size_t(w) * size_t(h) * 4);
+        } else {
+            for (int row = 0; row < h; ++row)
+                std::memcpy(&out[size_t(row) * size_t(w) * 4],
+                            decoded.data() + (size_t(y + row) * size_t(width) + size_t(x)) * 4, size_t(w) * 4);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool Texture2D::cpu_rgba8() {

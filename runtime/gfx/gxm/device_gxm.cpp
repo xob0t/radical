@@ -264,7 +264,8 @@ public:
     // into, copied into or uploaded to it since), so a clear to the same colour changes nothing.
     bool clear_known = false;
     float clear_rgba[4] = {};
-    uint64_t last_use = 0;  // the scene number of the last draw that read or wrote it
+    uint64_t last_use = 0;    // the scene number of the last draw that read or wrote it
+    uint64_t last_write = 0;  // the scene number of the last scene that rendered into it
     bool ever_used = false;
 };
 
@@ -956,6 +957,7 @@ private:
                                         uint8_t& out_stream_count);
     SceGxmFragmentProgram* fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b);
     bool make_internal_programs();
+    bool probe_vita3k_readback_sync();
     std::unique_ptr<GxmProgram> internal_program(Stage stage, const char* source);
 
     bool gxm_up_ = false;
@@ -1021,6 +1023,9 @@ private:
     // colour clear of a target that already holds that colour, with nothing drawn into it since, is skipped. With no
     // draw, a pass that only clears makes no scene at all.
     bool lazy_clears_ = false;
+    // Whether rendered surfaces require Vita3K's touch + empty-scenes + delay readback sync
+    // (auto-probed at init; override via RADICAL_GXM_READBACK_SYNC). Off on real PS Vita hardware.
+    bool vita3k_readback_sync_ = false;
     // RADICAL_GXM_SKIP_DRAWS=<part>[,<part>...]: diagnostic. Draws whose fragment program's name (`<shader>#<pass>`)
     // contains a part aren't submitted, so a GPU profile can tell what those draws cost. Wrong pictures, by design.
     std::vector<std::string> skip_draws_;
@@ -1634,6 +1639,15 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
         if (clear_failed) clear_failed(this);
         return false;
     }
+    if (const char* rs = std::getenv("RADICAL_GXM_READBACK_SYNC"); rs && *rs) {
+        vita3k_readback_sync_ = env_switch_value(rs, true);
+        RLOG("gxm", "surface readback sync: %s (RADICAL_GXM_READBACK_SYNC=%s)",
+             vita3k_readback_sync_ ? "on (Vita3K workaround)" : "off (direct CDRAM)", rs);
+    } else {
+        vita3k_readback_sync_ = probe_vita3k_readback_sync();
+        RLOG("gxm", "surface readback sync: %s (auto-probed)",
+             vita3k_readback_sync_ ? "on (Vita3K workaround)" : "off (direct CDRAM)");
+    }
     if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && *gp) {
         if (std::strcmp(gp, "1") == 0) {
             gpu_profile_enabled_ = true;
@@ -1874,6 +1888,71 @@ bool GxmDevice::make_internal_programs() {
         return false;
     }
     return true;
+}
+
+// Detects whether rendered CDRAM surfaces become visible to CPU reads directly after finish()
+// (real PS Vita hardware: SGX543 writes uncached CDRAM directly) or require Vita3K's touch +
+// empty-scenes + delay workaround (host-side surface cache with async copyback).
+bool GxmDevice::probe_vita3k_readback_sync() {
+    profile::Excluded excl;
+    const double saved_gpu_wait = g_gpu_wait;
+    const double saved_frame_gpu_wait = g_frame_gpu_wait;
+    const size_t saved_scenes = scenes_;
+    const size_t saved_clear_only = clear_only_scenes_;
+    const bool had_target = targets_.find({32, 32}) != targets_.end();
+
+    TextureDesc td;
+    td.width = 32;
+    td.height = 32;
+    td.format = Format::RGBA8;
+    td.render_target = true;
+    td.fast_memory_only = true;
+    td.no_reclaim = true;
+    auto base_rt = create_texture(td, nullptr, 0);
+    auto* rt = static_cast<GxmTexture*>(base_rt.get());
+    bool direct_visible = false;
+    if (rt && rt->mem.ptr) {
+        auto probe_clear = [&](const float rgba[4], uint32_t expected) -> bool {
+            bind(rt, nullptr);
+            viewport_ = {0, 0, 32, 32};
+            begin_scene(/*readback_sync=*/true);
+            if (!in_scene_) return false;
+            const bool drew = scene_quad(clear_fp_color_, false, false, rgba);
+            if (!finish() || !drew) return false;
+            const uint32_t px = *reinterpret_cast<const volatile uint32_t*>(rt->mem.ptr);
+            return px == expected;
+        };
+        // Two distinct non-zero clears: the first tests initial visibility without a prior page
+        // touch; the second catches an emulator that faults in the first read once and leaves
+        // subsequent renders stale without empty sync scenes.
+        const float kMagenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};  // ABGR8: 0xFFFF00FF
+        const float kGreen[4]   = {0.0f, 1.0f, 0.0f, 1.0f};  // ABGR8: 0xFF00FF00
+        direct_visible = probe_clear(kMagenta, 0xFFFF00FFu) && probe_clear(kGreen, 0xFF00FF00u);
+    }
+    bind(nullptr, nullptr);
+    viewport_ = {0, 0, kDisplayWidth, kDisplayHeight};
+    // g_device is still null during init(), so ~GxmTexture() won't retire rt->mem on its own.
+    if (rt) {
+        forget(rt);
+        if (rt->mem) {
+            retire(rt->mem, rt->last_use);
+            rt->mem = Allocation();
+        }
+    }
+    base_rt.reset();
+    if (!had_target && !lost_) {
+        auto it = targets_.find({32, 32});
+        if (it != targets_.end()) {
+            if (it->second) sceGxmDestroyRenderTarget(it->second);
+            targets_.erase(it);
+        }
+    }
+    // Restore counters so init's 32x32 probe is invisible to frame and probe statistics.
+    scenes_ = saved_scenes;
+    clear_only_scenes_ = saved_clear_only;
+    g_gpu_wait = saved_gpu_wait;
+    g_frame_gpu_wait = saved_frame_gpu_wait;
+    return !direct_visible;
 }
 
 // --- programs going away -----------------------------------------------------------------------
@@ -2441,6 +2520,7 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
                 retire(t->mem, t->last_use);
                 t->mem = fresh;
                 t->last_use = 0;
+                t->last_write = 0;
                 renamed_frame_bytes_ += fresh.size;
                 if (counters().texture_renames++ == 0)
                     RLOG("gxm", "texture upload while draws in flight read it (%dx%d): fresh memory, no wait", w, h);
@@ -3542,8 +3622,8 @@ void GxmDevice::begin_scene(bool readback_sync) {
     }
     scene_draws_ = scene_clears_ = 0;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
-    if (scene_color_) scene_color_->last_use = scene_number_;
-    if (scene_depth_) scene_depth_->last_use = scene_number_;
+    if (scene_color_) scene_color_->last_use = scene_color_->last_write = scene_number_;
+    if (scene_depth_) scene_depth_->last_use = scene_depth_->last_write = scene_number_;
     reset_scene_state_cache();
     apply_viewport();
 }
@@ -3903,8 +3983,8 @@ bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool wri
     if (track_alpha_ && fp == clear_fp_color_ && alpha_target && !scissor_on_ && rgba)
         opaque_.clear(viewport_, target_w_, target_h_, d, rgba[3]);
     scene_clears_++;
-    if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
-    if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
+    if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_color_->last_write = scene_number_;
+    if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_depth_->last_write = scene_number_;
     if (scene_prof_active_) {
         scene_prof_clears_++;
         if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
@@ -4718,10 +4798,12 @@ void GxmDevice::draw(const DrawCall& c) {
     opaque_.draw(blend);  // draw_blend includes the program override and the draw's write mask.
     if (color_) {
         if (color_->last_use != scene_number_) color_->last_use = scene_number_;
+        if (color_->last_write != scene_number_) color_->last_write = scene_number_;
         if (!color_->ever_used) color_->ever_used = true;
     }
     if (depth_) {
         if (depth_->last_use != scene_number_) depth_->last_use = scene_number_;
+        if (depth_->last_write != scene_number_) depth_->last_write = scene_number_;
         if (!depth_->ever_used) depth_->ever_used = true;
     }
     draws_++;
@@ -4918,35 +5000,58 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     // what the CPU uploaded, read as it is, with no scene run on anything.
     const bool gpu_written = !t || t->is_color_target;
     if (gpu_written) {
-        if (!finish()) return false;  // everything drawn so far
-        // Vita3K keeps rendered surfaces in host memory and copies one back to guest memory only
-        // after the guest touched it and a scene on it ended. So: touch it, run an empty scene
-        // on that target (its colour loads and stores unchanged), finish. A console's GPU writes
-        // the memory itself, so there this costs one tile load and store of the surface.
-        const size_t bytes = t ? t->mem.size : stride * size_t(th);
-        for (size_t o = 0; o < bytes; o += 4096) (void)static_cast<const volatile uint8_t*>(base)[o];
-        GxmTexture *c = color_, *d = depth_;
-        Viewport vp = viewport_;
-        const int saved_back = back_;
-        const bool saved_drawn = back_drawn_;
-        // The screen between a present and the next draw is the presented buffer: its sync
-        // scenes run without the display's sync object and don't count as drawing the frame.
-        const bool presented = !t && !back_drawn_;
-        if (presented) back_ = front_;
-        bind(t, nullptr);
-        // Vita3K's copy is asynchronous and lands after a later scene on the surface ends:
-        // two empty scenes with a short pause after each.
-        bool ok = true;
-        for (int i = 0; i < kReadbackScenes && ok; i++) {
-            begin_scene(presented);
-            ok = in_scene_ && finish();
-            sceKernelDelayThread(20000);
+        if (vita3k_readback_sync_) {
+            if (!finish()) return false;  // everything drawn so far
+            // Vita3K keeps rendered surfaces in host memory and copies one back to guest memory only
+            // after the guest touched it and a scene on it ended. So: touch it, run an empty scene
+            // on that target (its colour loads and stores unchanged), finish.
+            const size_t bytes = t ? t->mem.size : stride * size_t(th);
+            for (size_t o = 0; o < bytes; o += 4096) (void)static_cast<const volatile uint8_t*>(base)[o];
+            GxmTexture *c = color_, *d = depth_;
+            Viewport vp = viewport_;
+            const int saved_back = back_;
+            const bool saved_drawn = back_drawn_;
+            // The screen between a present and the next draw is the presented buffer: its sync
+            // scenes run without the display's sync object and don't count as drawing the frame.
+            const bool presented = !t && !back_drawn_;
+            if (presented) back_ = front_;
+            bind(t, nullptr);
+            // Vita3K's copy is asynchronous and lands after a later scene on the surface ends:
+            // two empty scenes with a short pause after each.
+            bool ok = true;
+            for (int i = 0; i < kReadbackScenes && ok; i++) {
+                begin_scene(presented);
+                ok = in_scene_ && finish();
+                sceKernelDelayThread(20000);
+            }
+            back_ = saved_back;
+            back_drawn_ = saved_drawn;
+            bind(c, d);
+            viewport_ = vp;
+            if (!ok) return false;
+        } else if (!t) {
+            // Backbuffer readback on real PS Vita hardware: finish everything drawn so far.
+            // CDRAM (SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW) is uncached, so the completed
+            // display buffer is immediately visible to the CPU after finish()'s acquire fence.
+            if (!finish()) return false;
+        } else {
+            // RenderTexture readback on real PS Vita hardware (uncached CDRAM/LPDDR):
+            // - If this target is currently open in an active scene, finish() to flush & wait.
+            // - If a prior ended scene rendered to it and hasn't finished yet, wait for its write
+            //   fence (without splitting an unrelated open scene when possible; fallback to finish()).
+            // - If its last_write fence is already done (e.g. a double-buffered ping-pong RT rendered
+            //   on the previous frame), skip finish() completely for zero-stall readback.
+            const bool active_target = in_scene_ && scene_color_ == t;
+            if (active_target) {
+                if (!finish()) return false;
+            } else if (t->last_write && !fence_done(t->last_write)) {
+                if (!in_scene_) {
+                    if (!finish()) return false;
+                } else if (!wait_fence(t->last_write)) {
+                    if (!finish()) return false;
+                }
+            }
         }
-        back_ = saved_back;
-        back_drawn_ = saved_drawn;
-        bind(c, d);
-        viewport_ = vp;
-        if (!ok) return false;
     }
     rgba.resize(size_t(width) * size_t(height) * 4);
     const size_t bpp = r8 ? 1 : 4;

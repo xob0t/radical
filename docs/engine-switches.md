@@ -34,6 +34,7 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | `RADICAL_TEXTURE_SUBST_REUSE_HEADER` | on open | Default **off**. `1` reuses validated non-readable texture headers for bound packs (`radical-textures.required`). | `runtime/render/texture_subst.cpp` |
 | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 checks (default **off** for bound packs, **on** for unbound packs). | `runtime/render/texture_subst.cpp` |
 | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader warm-up, temporary RT preallocation, and Vita lazy shader layout. | `runtime/render/shader.cpp` |
+| `RADICAL_GXM_READBACK_SYNC` | device init | Default **auto** (probed at `GxmDevice::init` via two 32×32 CDRAM clears: **off** on real PS Vita hardware, **on** on Vita3K). Overrides whether `GxmDevice::read_pixels` runs Vita3K's page-touch + empty-scene + 40 ms delay workaround (`0`/`off` forces direct CDRAM readback; `1`/`on` forces Vita3K sync). | `runtime/gfx/gxm/device_gxm.cpp` |
 
 On Vita, `RADICAL_SHADER_CACHE=<path|none>` overrides the precompiled GXP cache path (`hosts/vita/game_main.cpp`, not a boolean switch).
 
