@@ -154,9 +154,19 @@ public:
     // True if it had to make a new one (its texels zero).
     bool cpu_rgba8();
     // The w x h texels at (x, y) of mip 0 as RGBA8, rows bottom first (GetPixels): a readable texture's CPU copy (its
-    // asset's data read first if it hasn't been), RGBA8, RGBA16F or a block format bc_decode takes. False for a texture that
-    // isn't readable, holds substituted texels, a format it can't read, or a region outside the texture.
+    // asset's data read first if it hasn't been), RGBA8/BGRA8/R8/A8/RG8/RGBA16F/RGBA32F or a block format bc_decode
+    // takes. False for a texture that isn't readable, holds substituted texels, a format it can't read, or a region
+    // outside the texture.
     bool read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out);
+    // True when mip 0 of this readable texture is held in a directly-readable uncompressed CPU format covering
+    // [x, x+w) x [y, y+h) (loading a lazy serialized source if needed).
+    bool can_read_uncompressed_mip0(int x, int y, int w, int h);
+    // Zero-allocation read of w x h texels at (x, y) of mip 0 directly into caller-provided buffers (w * h * 4 bytes
+    // for RGBA8, w * h Colors for read_colors_into, or a single Color for read_pixel_color). Uncompressed formats
+    // (RGBA8, BGRA8, R8, A8, RG8, RGBA16F, RGBA32F) perform zero heap allocations; block-compressed formats decode.
+    bool read_rgba8_into(int x, int y, int w, int h, uint8_t* out);
+    bool read_colors_into(int x, int y, int w, int h, Color* out);
+    bool read_pixel_color(int x, int y, Color& out);
     // isReadable. An asset a substitution pack lists as approved readable is loaded first, so the answer is the one the
     // texture keeps: not readable once its stored texels are in, readable if the pack refused them.
     bool is_readable();

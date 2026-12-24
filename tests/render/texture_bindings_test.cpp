@@ -1,14 +1,32 @@
 // Exercise both texture binding ABIs with synthetic managed wrappers, arrays and descriptor metadata.
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <vector>
 
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+
+namespace {
+std::atomic<bool> g_count_allocs{false};
+std::atomic<uint64_t> g_alloc_count{0};
+}  // namespace
+
+void* operator new(size_t n) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    void* p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 using namespace radical;
@@ -20,6 +38,27 @@ int failures = 0;
 void check(bool ok, const char* what) {
     if (!ok) std::printf("FAIL: %s\n", what), ++failures;
 }
+
+bool nearf(float a, float b, float eps = 1e-5f) { return std::fabs(a - b) <= eps; }
+bool near_color(Color a, Color b, float eps = 1e-5f) {
+    return nearf(a.r, b.r, eps) && nearf(a.g, b.g, eps) && nearf(a.b, b.b, eps) && nearf(a.a, b.a, eps);
+}
+
+struct ScopedZeroAllocCheck {
+    const char* what;
+    ScopedZeroAllocCheck(const char* w) : what(w) {
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_count_allocs.store(true, std::memory_order_relaxed);
+    }
+    ~ScopedZeroAllocCheck() {
+        g_count_allocs.store(false, std::memory_order_relaxed);
+        const uint64_t n = g_alloc_count.load(std::memory_order_relaxed);
+        if (n != 0) {
+            std::printf("FAIL: %s (expected 0 heap allocs, got %llu)\n", what, (unsigned long long)n);
+            ++failures;
+        }
+    }
+};
 
 template <class F>
 F icall(const char* name) {
@@ -39,6 +78,12 @@ struct Colors {
     uint32_t length;
     Color values[2];
 };
+struct SyntheticArray {
+    uint32_t length = 0;
+    uint8_t* data = nullptr;
+};
+std::vector<uint8_t> array_backing(160u * 48u * sizeof(Color));
+SyntheticArray array_result{};
 intptr_t temporary_wrapper;
 Il2CppObject* handle_target;
 
@@ -49,13 +94,14 @@ void install_runtime() {
     il2cpp_object_get_class = [](Il2CppObject*) { return managed::classes.object; };
     il2cpp_object_new = [](const Il2CppClass*) { return reinterpret_cast<Il2CppObject*>(&temporary_wrapper); };
     il2cpp_array_new = [](Il2CppClass*, uintptr_t n) -> Il2CppArray* {
-        static Colors result;
-        if (n > 2) std::abort();
-        result.length = uint32_t(n);
-        return reinterpret_cast<Il2CppArray*>(&result);
+        const size_t need = size_t(n) * sizeof(Color);
+        if (need > array_backing.size()) array_backing.resize(need);
+        array_result.length = uint32_t(n);
+        array_result.data = array_backing.data();
+        return reinterpret_cast<Il2CppArray*>(&array_result);
     };
-    il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<Colors*>(a)->length; };
-    il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<Colors*>(a)->values; };
+    il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<SyntheticArray*>(a)->length; };
+    il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<SyntheticArray*>(a)->data; };
     il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
     il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) {
         static const Il2CppAssembly* assembly = nullptr;
@@ -199,7 +245,8 @@ void pixels() {
     icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Texture::set_filterMode(UnityEngine.FilterMode)")(obj, 0);
     check(tex && tex->wrap_u == 1 && tex->wrap_v == 1 && tex->filter == 0, "sampling state reaches the texture");
     Colors colors{2, {{1, 0, 0, 1}, {0, 0.5f, 1, 1}}};
-    set(obj, 1, 1, 2, 1, reinterpret_cast<Il2CppArray*>(&colors), 0, 0);
+    SyntheticArray colors_arr{2, reinterpret_cast<uint8_t*>(colors.values)};
+    set(obj, 1, 1, 2, 1, reinterpret_cast<Il2CppArray*>(&colors_arr), 0, 0);
     apply(obj, false, false);
     const uint8_t expected[] = {255, 0, 0, 255, 0, 128, 255, 255};
     check(readable(obj) && tex->pixels.size() == 24 && !std::memcmp(tex->pixels.data() + 16, expected, sizeof expected),
@@ -213,7 +260,8 @@ void pixels() {
     tex = object_cast<Texture2D>(ptr);
     constexpr float step = 1.0f / 1024;
     Colors data{2, {{step, 3 * step, -0.125f, 1.25f}, {2, -1, 0, 0.5f}}};
-    set(obj, 1, 0, 1, 2, reinterpret_cast<Il2CppArray*>(&data), 0, 0);
+    SyntheticArray data_arr{2, reinterpret_cast<uint8_t*>(data.values)};
+    set(obj, 1, 0, 1, 2, reinterpret_cast<Il2CppArray*>(&data_arr), 0, 0);
     apply(obj, false, false);
     const uint16_t first[] = {0x1400, 0x1a00, 0xb000, 0x3d00};
     const uint16_t last[] = {0x4000, 0xbc00, 0, 0x3800};
@@ -237,13 +285,258 @@ void pixels() {
     check(pixel.g == c.g && pixel.a == c.a, "direct Color access");
     auto region = icall<Il2CppArray* (*)(Il2CppObject*, int, int, int, int, int)>(
         "UnityEngine.Texture2D::GetPixels(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)");
-    auto* column = reinterpret_cast<Colors*>(region(obj, 1, 0, 1, 2, 0));
-    check(column && column->length == 2 && column->values[0].b == c.b && column->values[1].r == c.r,
+    auto* column = reinterpret_cast<SyntheticArray*>(region(obj, 1, 0, 1, 2, 0));
+    auto* col_vals = column ? reinterpret_cast<const Color*>(column->data) : nullptr;
+    check(column && column->length == 2 && col_vals[0].b == c.b && col_vals[1].r == c.r,
           "direct column read uses the texture row stride");
     std::vector<uint8_t> bytes;
     check(tex->read_rgba8(1, 0, 1, 1, bytes) && bytes == std::vector<uint8_t>({0, 1, 0, 255}) &&
               tex->pixel_format == gfx::Format::RGBA16F, "byte conversion does not discard original data");
     delete tex;
+}
+
+void pixel_fast_paths() {
+    auto get_pixel = icall<void (*)(intptr_t, int32_t, int32_t, int32_t, int32_t, Color*)>(
+        "UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+    auto get_pixel_direct = icall<void (*)(Il2CppObject*, int32_t, int32_t, int32_t, Color*)>(
+        "UnityEngine.Texture2D::GetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+    auto get_bilinear = icall<void (*)(intptr_t, int32_t, int32_t, float, float, Color*)>(
+        "UnityEngine.Texture2D::GetPixelBilinearImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Single,System.Single,UnityEngine.Color&)");
+    auto get_bilinear_direct = icall<void (*)(Il2CppObject*, int32_t, float, float, Color*)>(
+        "UnityEngine.Texture2D::GetPixelBilinearImpl_Injected(System.Int32,System.Single,System.Single,UnityEngine.Color&)");
+    auto get_pixels = icall<Il2CppArray* (*)(intptr_t, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Texture2D::GetPixels_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)");
+    auto get_pixels32 = icall<Il2CppArray* (*)(intptr_t, int32_t)>(
+        "UnityEngine.Texture2D::GetPixels32_Injected(System.IntPtr,System.Int32)");
+    auto get_pixels32_direct = icall<Il2CppArray* (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Texture2D::GetPixels32(System.Int32)");
+    auto read_pixels = icall<void (*)(intptr_t, const Rect*, int32_t, int32_t, bool)>(
+        "UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)");
+    auto set_active = icall<void (*)(intptr_t)>("UnityEngine.RenderTexture::SetActive_Injected(System.IntPtr)");
+    auto clear = icall<void (*)(bool, bool, const Color*, float)>(
+        "UnityEngine.GL::GLClear_Injected(System.Boolean,System.Boolean,UnityEngine.Color&,System.Single)");
+
+    // 1. NPOT 160x48 RGBA8: verify exact pixels, OOB clamping, GetPixels/GetPixels32, and zero C-heap allocs.
+    {
+        constexpr int W = 160, H = 48;
+        Texture2D tex;
+        tex.name = "npot160x48";
+        tex.reinitialize(W, H, false, 0);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint8_t* p = tex.pixels.data() + (size_t(y) * W + x) * 4;
+                p[0] = uint8_t((x * 3 + y) & 255);
+                p[1] = uint8_t((y * 5 + 17) & 255);
+                p[2] = uint8_t(((x ^ y) * 7) & 255);
+                p[3] = uint8_t(255 - ((x + y) & 127));
+            }
+        }
+        intptr_t ptr = reinterpret_cast<intptr_t>(&tex);
+        auto* obj = reinterpret_cast<Il2CppObject*>(&ptr);
+        // Warm up static Il2CppClass* lookups before zero-alloc checks.
+        (void)get_pixels(ptr, 0, 0, 1, 1, 0);
+        (void)get_pixels32(ptr, 0);
+
+        {
+            ScopedZeroAllocCheck no_alloc("GetPixel x 7680 on NPOT 160x48 RGBA8");
+            bool all_match = true;
+            for (int y = 0; y < H && all_match; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    Color c{};
+                    get_pixel(ptr, 0, 0, x, y, &c);
+                    const uint8_t* p = tex.pixels.data() + (size_t(y) * W + x) * 4;
+                    if (!near_color(c, {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f})) {
+                        all_match = false;
+                        break;
+                    }
+                }
+            }
+            check(all_match, "GetPixel matches all 7680 pixels of NPOT 160x48 RGBA8");
+        }
+        // OOB coordinate clamping on both axes (injected and direct).
+        {
+            ScopedZeroAllocCheck no_alloc("GetPixel OOB clamping");
+            Color c_neg{}, c_zero{}, c_hi{}, c_max{}, c_dir{};
+            get_pixel(ptr, 0, 0, -10, -3, &c_neg);
+            get_pixel(ptr, 0, 0, 0, 0, &c_zero);
+            get_pixel(ptr, 0, 0, W + 5, H + 9, &c_hi);
+            get_pixel(ptr, 0, 0, W - 1, H - 1, &c_max);
+            get_pixel_direct(obj, 0, W + 100, -1, &c_dir);
+            Color c_corner{};
+            get_pixel(ptr, 0, 0, W - 1, 0, &c_corner);
+            check(near_color(c_neg, c_zero) && near_color(c_hi, c_max) && near_color(c_dir, c_corner),
+                  "GetPixel clamps negative and oversized coordinates");
+        }
+        // Bulk GetPixels32 and GetPixels with zero C-heap allocs.
+        {
+            ScopedZeroAllocCheck no_alloc("GetPixels32 on NPOT 160x48 RGBA8");
+            auto* arr = reinterpret_cast<SyntheticArray*>(get_pixels32(ptr, 0));
+            check(arr && arr->length == uint32_t(W * H) &&
+                      std::memcmp(arr->data, tex.pixels.data(), size_t(W) * H * 4) == 0,
+                  "GetPixels32 copies NPOT 160x48 RGBA8 bit-exact with zero heap allocs");
+            auto* arr_d = reinterpret_cast<SyntheticArray*>(get_pixels32_direct(obj, 0));
+            check(arr_d && arr_d->length == uint32_t(W * H) &&
+                      std::memcmp(arr_d->data, tex.pixels.data(), size_t(W) * H * 4) == 0,
+                  "GetPixels32 direct copies NPOT 160x48 RGBA8 bit-exact");
+        }
+        {
+            ScopedZeroAllocCheck no_alloc("GetPixels sub-rect on NPOT 160x48 RGBA8");
+            auto* arr = reinterpret_cast<SyntheticArray*>(get_pixels(ptr, 13, 7, 11, 5, 0));
+            bool ok = arr && arr->length == 55;
+            if (ok) {
+                const auto* got = reinterpret_cast<const Color*>(arr->data);
+                for (int r = 0; r < 5 && ok; ++r) {
+                    for (int col = 0; col < 11; ++col) {
+                        const uint8_t* p = tex.pixels.data() + (size_t(7 + r) * W + (13 + col)) * 4;
+                        if (!near_color(got[r * 11 + col],
+                                        {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f})) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            check(ok, "GetPixels sub-rect matches exact colors with zero heap allocs");
+        }
+        // Non-zero mip rejected cleanly.
+        {
+            Color c{1, 1, 1, 1};
+            get_pixel(ptr, 0, 1, 0, 0, &c);
+            check(near_color(c, {0, 0, 0, 0}), "GetPixel non-zero mip returns zero color");
+            check(get_pixels(ptr, 0, 0, 1, 1, 1) == nullptr, "GetPixels non-zero mip returns null");
+            check(get_pixels32(ptr, 1) == nullptr, "GetPixels32 non-zero mip returns null");
+            c = {1, 1, 1, 1};
+            get_bilinear(ptr, 0, 1, 0.5f, 0.5f, &c);
+            check(near_color(c, {0, 0, 0, 0}), "GetPixelBilinear non-zero mip returns zero color");
+        }
+    }
+
+    // 2. Uncompressed CPU formats: RGB24 (decoded -> RGBA8), ARGB32 (decoded -> RGBA8), BGRA32 (BGRA8),
+    //    R8, Alpha8 (A8), RG16 (RG8), RGBAFloat (RGBA32F).
+    {
+        auto test_decoded = [&](int32_t tf, const std::vector<uint8_t>& raw, Color expect0, Color expect1,
+                                const char* label) {
+            Texture2D tex;
+            tex.width = 2;
+            tex.height = 1;
+            tex.texture_format = tf;
+            tex.readable = true;
+            tex.source_loaded = true;
+            check(fmt::decode(tf, 2, 1, 1, raw.data(), raw.size(), tex.pixel_format, tex.pixels), label);
+            intptr_t ptr = reinterpret_cast<intptr_t>(&tex);
+            ScopedZeroAllocCheck no_alloc(label);
+            Color c0{}, c1{};
+            get_pixel(ptr, 0, 0, 0, 0, &c0);
+            get_pixel(ptr, 0, 0, 1, 0, &c1);
+            check(near_color(c0, expect0, 1e-4f) && near_color(c1, expect1, 1e-4f), label);
+            auto* arr = reinterpret_cast<SyntheticArray*>(get_pixels(ptr, 0, 0, 2, 1, 0));
+            const auto* got = arr ? reinterpret_cast<const Color*>(arr->data) : nullptr;
+            check(arr && arr->length == 2 && near_color(got[0], expect0, 1e-4f) && near_color(got[1], expect1, 1e-4f),
+                  label);
+            auto* arr32 = reinterpret_cast<SyntheticArray*>(get_pixels32(ptr, 0));
+            auto u8 = [](float f) { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+            const uint8_t want32[8] = {u8(expect0.r), u8(expect0.g), u8(expect0.b), u8(expect0.a),
+                                       u8(expect1.r), u8(expect1.g), u8(expect1.b), u8(expect1.a)};
+            check(arr32 && arr32->length == 2 && std::memcmp(arr32->data, want32, 8) == 0, label);
+        };
+        test_decoded(fmt::tex::RGB24, {10, 20, 30, 200, 100, 50},
+                     {10 / 255.0f, 20 / 255.0f, 30 / 255.0f, 1.0f},
+                     {200 / 255.0f, 100 / 255.0f, 50 / 255.0f, 1.0f}, "RGB24 GetPixel/GetPixels/GetPixels32");
+        test_decoded(fmt::tex::ARGB32, {64, 10, 20, 30, 192, 200, 100, 50},
+                     {10 / 255.0f, 20 / 255.0f, 30 / 255.0f, 64 / 255.0f},
+                     {200 / 255.0f, 100 / 255.0f, 50 / 255.0f, 192 / 255.0f}, "ARGB32 GetPixel/GetPixels/GetPixels32");
+        test_decoded(fmt::tex::BGRA32, {30, 20, 10, 64, 50, 100, 200, 192},
+                     {10 / 255.0f, 20 / 255.0f, 30 / 255.0f, 64 / 255.0f},
+                     {200 / 255.0f, 100 / 255.0f, 50 / 255.0f, 192 / 255.0f}, "BGRA32 GetPixel/GetPixels/GetPixels32");
+        test_decoded(fmt::tex::R8, {51, 204}, {51 / 255.0f, 0.0f, 0.0f, 1.0f}, {204 / 255.0f, 0.0f, 0.0f, 1.0f},
+                     "R8 GetPixel/GetPixels/GetPixels32");
+        test_decoded(fmt::tex::Alpha8, {85, 170}, {0.0f, 0.0f, 0.0f, 85 / 255.0f}, {0.0f, 0.0f, 0.0f, 170 / 255.0f},
+                     "Alpha8 GetPixel/GetPixels/GetPixels32");
+        test_decoded(fmt::tex::RG16, {12, 34, 56, 78}, {12 / 255.0f, 34 / 255.0f, 0.0f, 1.0f},
+                     {56 / 255.0f, 78 / 255.0f, 0.0f, 1.0f}, "RG16 GetPixel/GetPixels/GetPixels32");
+        std::vector<uint8_t> f32(32);
+        const float fp[8] = {0.25f, 0.5f, 0.75f, 1.0f, 1.5f, -0.25f, 0.0f, 0.5f};
+        std::memcpy(f32.data(), fp, sizeof fp);
+        test_decoded(fmt::tex::RGBAFloat, f32, {0.25f, 0.5f, 0.75f, 1.0f}, {1.5f, -0.25f, 0.0f, 0.5f},
+                     "RGBAFloat GetPixel/GetPixels/GetPixels32");
+    }
+
+    // 3. GetPixelBilinear: texel centers, 50/50 blend, Clamp vs Repeat wrap modes, zero heap allocs.
+    {
+        Texture2D tex;
+        tex.reinitialize(2, 2, false, 0);
+        // (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=white
+        const uint8_t px[16] = {
+            255, 0, 0, 255,   0, 255, 0, 255,
+            0, 0, 255, 255,   255, 255, 255, 255,
+        };
+        std::memcpy(tex.pixels.data(), px, sizeof px);
+        intptr_t ptr = reinterpret_cast<intptr_t>(&tex);
+        auto* obj = reinterpret_cast<Il2CppObject*>(&ptr);
+        {
+            ScopedZeroAllocCheck no_alloc("GetPixelBilinear RGBA8");
+            Color c{};
+            tex.wrap_u = tex.wrap_v = 1;  // Clamp
+            get_bilinear(ptr, 0, 0, 0.25f, 0.25f, &c);
+            check(near_color(c, {1, 0, 0, 1}), "GetPixelBilinear texel center (0,0)");
+            get_bilinear(ptr, 0, 0, 0.75f, 0.25f, &c);
+            check(near_color(c, {0, 1, 0, 1}), "GetPixelBilinear texel center (1,0)");
+            get_bilinear(ptr, 0, 0, 0.5f, 0.5f, &c);
+            check(near_color(c, {0.5f, 0.5f, 0.5f, 1.0f}), "GetPixelBilinear 2x2 center average");
+            get_bilinear(ptr, 0, 0, 0.0f, 0.0f, &c);
+            check(near_color(c, {1, 0, 0, 1}), "GetPixelBilinear Clamp at (0,0)");
+            tex.wrap_u = tex.wrap_v = 0;  // Repeat
+            get_bilinear_direct(obj, 0, 0.0f, 0.25f, &c);
+            check(near_color(c, {0.5f, 0.5f, 0.0f, 1.0f}), "GetPixelBilinear Repeat wraps x across seam");
+        }
+    }
+
+    // 4. ReadPixels -> GetPixel / GetPixels32 / GetPixels equivalence on an NPOT 160x48 RenderTexture.
+    {
+        constexpr int W = 160, H = 48;
+        RenderTexture rt;
+        rt.width = W;
+        rt.height = H;
+        rt.color_format = fmt::R8G8B8A8_UNorm;
+        rt.depth_format = fmt::None;
+        check(rt.create(), "create 160x48 RenderTexture for ReadPixels");
+        set_active(reinterpret_cast<intptr_t>(&rt));
+        const Color fill{120 / 255.0f, 60 / 255.0f, 200 / 255.0f, 1.0f};
+        clear(false, true, &fill, 1.0f);
+
+        Texture2D dst;
+        dst.reinitialize(W, H, false, 0);
+        const intptr_t dptr = reinterpret_cast<intptr_t>(&dst);
+        const Rect src_rect{0, 0, float(W), float(H)};
+        read_pixels(dptr, &src_rect, 0, 0, false);
+        set_active(0);
+
+        auto* arr32 = reinterpret_cast<SyntheticArray*>(get_pixels32(dptr, 0));
+        check(arr32 && arr32->length == uint32_t(W * H), "ReadPixels -> GetPixels32 returns 160x48 pixels");
+        std::vector<uint8_t> copy32(arr32->data, arr32->data + size_t(W) * H * 4);
+        auto* arr_c = reinterpret_cast<SyntheticArray*>(get_pixels(dptr, 0, 0, W, H, 0));
+        check(arr_c && arr_c->length == uint32_t(W * H), "ReadPixels -> GetPixels returns 160x48 pixels");
+        const auto* got_c = reinterpret_cast<const Color*>(arr_c->data);
+        bool equiv = true;
+        {
+            ScopedZeroAllocCheck no_alloc("ReadPixels -> GetPixel x 7680 equivalence");
+            for (int y = 0; y < H && equiv; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const size_t i = size_t(y) * W + x;
+                    Color gp{};
+                    get_pixel(dptr, 0, 0, x, y, &gp);
+                    const uint8_t* p32 = copy32.data() + i * 4;
+                    const Color from32{p32[0] / 255.0f, p32[1] / 255.0f, p32[2] / 255.0f, p32[3] / 255.0f};
+                    if (!near_color(gp, from32) || !near_color(gp, got_c[i]) ||
+                        !near_color(gp, fill, 1.5f / 255.0f)) {
+                        equiv = false;
+                        break;
+                    }
+                }
+            }
+        }
+        check(equiv, "ReadPixels -> GetPixel, GetPixels32, and GetPixels agree on 160x48 RT");
+    }
 }
 
 void targets() {
@@ -431,6 +724,7 @@ int main(int argc, char**) {
     anisotropy();
     sampling_state_generation();
     pixels();
+    pixel_fast_paths();
     targets();
     render_buffers();
     return failures ? 1 : 0;

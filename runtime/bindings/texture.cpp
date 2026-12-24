@@ -291,16 +291,41 @@ bool read_for_script(Texture2D* t, int x, int y, int w, int h, int mip, const ch
     return false;
 }
 
-// GetPixel(s) returns Color. Going through the Color32 path loses signed and
-// HDR channels, and rounds sub-texel offsets in data textures.
-const uint8_t* half_region(Texture2D* t, int x, int y, int w, int h, int mip) {
-    if (t->texture_format != fmt::tex::RGBAHalf || mip != 0) return nullptr;
-    if (!t->is_readable()) throw_not_readable(t);
-    t->load_source();
-    if (t->pixel_format != gfx::Format::RGBA16F || t->stored_width || t->pixels_level ||
-        x < 0 || y < 0 || w <= 0 || h <= 0 || w > t->width - x || h > t->height - y ||
-        t->pixels.size() < size_t(t->width) * t->height * 8) return nullptr;
-    return t->pixels.data() + (size_t(y) * t->width + x) * 8;
+int wrap_texel_coord(int i, int n, int wrap_mode) {
+    if (n <= 1) return 0;
+    switch (wrap_mode) {
+        case 1:  // Clamp
+            return std::clamp(i, 0, n - 1);
+        case 2: {  // Mirror
+            const int period = 2 * n;
+            int m = i % period;
+            if (m < 0) m += period;
+            return m < n ? m : (period - 1 - m);
+        }
+        case 3:  // MirrorOnce
+            return std::clamp(i < 0 ? -i - 1 : i, 0, n - 1);
+        default: {  // 0: Repeat
+            int m = i % n;
+            return m < 0 ? m + n : m;
+        }
+    }
+}
+
+float wrap_uv_range(float u, int wrap_mode) {
+    if (!std::isfinite(u)) return 0.0f;
+    switch (wrap_mode) {
+        case 1: return std::clamp(u, 0.0f, 1.0f);  // Clamp
+        case 2: {  // Mirror (period 2)
+            float m = std::fmod(u, 2.0f);
+            return m < 0.0f ? m + 2.0f : m;
+        }
+        case 3: return std::clamp(u, -1.0f, 1.0f);  // MirrorOnce
+        default: return u - std::floor(u);          // 0: Repeat
+    }
+}
+
+Color lerp_color(const Color& a, const Color& b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t};
 }
 
 struct Color32 {
@@ -313,20 +338,21 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixels_Injected(System.IntPtr,System.In
               Il2CppArray*, texture2d_get_pixels,
               (intptr_t self, int32_t x, int32_t y, int32_t w, int32_t h, int32_t mip)) {
     auto* t = object_cast<Texture2D>(self);
-    std::vector<uint8_t> rgba;
     if (!t) return nullptr;
-    const auto* half = half_region(t, x, y, w, h, mip);
-    if (!half && !read_for_script(t, x, y, w, h, mip, "GetPixels", rgba)) return nullptr;
+    if (!t->is_readable()) throw_not_readable(t);
     static Il2CppClass* color = managed::find_class("UnityEngine", "Color");
-    if (!color) return nullptr;
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(color, size_t(w) * h);
-    auto* out = static_cast<Color*>(managed::array_data(arr));
-    if (half) {
-        for (int row = 0; row < h; ++row)
-            for (int col = 0; col < w; ++col)
-                *out++ = read_half_color(half + (size_t(row) * t->width + col) * 8);
+    if (mip == 0 && t->can_read_uncompressed_mip0(x, y, w, h)) {
+        if (!color) return nullptr;
+        Il2CppArray* arr = il2cpp::il2cpp_array_new(color, size_t(w) * size_t(h));
+        if (!arr) return nullptr;
+        t->read_colors_into(x, y, w, h, static_cast<Color*>(managed::array_data(arr)));
         return arr;
     }
+    std::vector<uint8_t> rgba;
+    if (!read_for_script(t, x, y, w, h, mip, "GetPixels", rgba)) return nullptr;
+    if (!color) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(color, size_t(w) * size_t(h));
+    auto* out = static_cast<Color*>(managed::array_data(arr));
     for (size_t i = 0; i < rgba.size() / 4; i++)
         out[i] = {rgba[4 * i] / 255.0f, rgba[4 * i + 1] / 255.0f, rgba[4 * i + 2] / 255.0f, rgba[4 * i + 3] / 255.0f};
     return arr;
@@ -335,9 +361,18 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixels_Injected(System.IntPtr,System.In
 RADICAL_ICALL("UnityEngine.Texture2D::GetPixels32_Injected(System.IntPtr,System.Int32)", Il2CppArray*,
               texture2d_get_pixels32, (intptr_t self, int32_t mip)) {
     auto* t = object_cast<Texture2D>(self);
-    std::vector<uint8_t> rgba;
-    if (!t || !read_for_script(t, 0, 0, t->width, t->height, mip, "GetPixels32", rgba)) return nullptr;
+    if (!t) return nullptr;
+    if (!t->is_readable()) throw_not_readable(t);
     static Il2CppClass* color32 = managed::find_class("UnityEngine", "Color32");
+    if (mip == 0 && t->can_read_uncompressed_mip0(0, 0, t->width, t->height)) {
+        if (!color32) return nullptr;
+        Il2CppArray* arr = il2cpp::il2cpp_array_new(color32, size_t(t->width) * size_t(t->height));
+        if (!arr) return nullptr;
+        t->read_rgba8_into(0, 0, t->width, t->height, static_cast<uint8_t*>(managed::array_data(arr)));
+        return arr;
+    }
+    std::vector<uint8_t> rgba;
+    if (!read_for_script(t, 0, 0, t->width, t->height, mip, "GetPixels32", rgba)) return nullptr;
     if (!color32) return nullptr;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(color32, rgba.size() / 4);
     std::memcpy(managed::array_data(arr), rgba.data(), rgba.size());
@@ -346,20 +381,69 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixels32_Injected(System.IntPtr,System.
 
 RADICAL_ICALL("UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
               void, texture2d_get_pixel, (intptr_t self, int32_t image, int32_t mip, int32_t x, int32_t y, Color* c)) {
+    (void)image;
     auto* t = object_cast<Texture2D>(self);
     if (!c) return;
     *c = {0, 0, 0, 0};
     if (!t || t->width <= 0 || t->height <= 0) return;
     // Out-of-range coordinates clamp (the default wrap mode's answer).
-    std::vector<uint8_t> rgba;
     x = std::clamp(x, 0, t->width - 1);
     y = std::clamp(y, 0, t->height - 1);
-    if (const auto* half = half_region(t, x, y, 1, 1, mip)) {
-        *c = read_half_color(half);
+    // Hot fast path: already-loaded readable RGBA8 mip 0 (zero C-heap allocations).
+    if (mip == 0 && t->readable && (!t->source || t->source_loaded) && t->stored_width == 0 && t->pixels_level == 0 &&
+        t->pixel_format == gfx::Format::RGBA8) {
+        const size_t level0 = size_t(t->width) * size_t(t->height);
+        if (t->pixels.size() >= level0 * 4) {
+            const uint8_t* p = t->pixels.data() + (size_t(y) * size_t(t->width) + size_t(x)) * 4;
+            *c = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f};
+            return;
+        }
+    }
+    if (!t->is_readable()) throw_not_readable(t);
+    if (mip == 0 && t->read_pixel_color(x, y, *c)) return;
+    RWARN("texture", "GetPixel: '%s' mip %d (%d,%d 1x1) of format %d isn't read", t->name.c_str(), mip, x, y,
+          int(t->pixel_format));
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixelBilinearImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Single,System.Single,UnityEngine.Color&)",
+              void, texture2d_get_pixel_bilinear,
+              (intptr_t self, int32_t image, int32_t mip, float u, float v, Color* c)) {
+    (void)image;
+    auto* t = object_cast<Texture2D>(self);
+    if (!c) return;
+    *c = {0, 0, 0, 0};
+    if (!t || t->width <= 0 || t->height <= 0) return;
+    if (!t->is_readable()) throw_not_readable(t);
+    u = wrap_uv_range(u, t->wrap_u);
+    v = wrap_uv_range(v, t->wrap_v);
+    const int w = t->width, h = t->height;
+    const float fx = u * float(w) - 0.5f;
+    const float fy = v * float(h) - 0.5f;
+    const float f0x = std::floor(fx);
+    const float f0y = std::floor(fy);
+    const int x0 = int(f0x), y0 = int(f0y);
+    const float tx = fx - f0x, ty = fy - f0y;
+    const int ix0 = wrap_texel_coord(x0, w, t->wrap_u);
+    const int ix1 = wrap_texel_coord(x0 + 1, w, t->wrap_u);
+    const int iy0 = wrap_texel_coord(y0, h, t->wrap_v);
+    const int iy1 = wrap_texel_coord(y0 + 1, h, t->wrap_v);
+    if (mip == 0 && t->can_read_uncompressed_mip0(0, 0, w, h)) {
+        Color c00{}, c10{}, c01{}, c11{};
+        t->read_pixel_color(ix0, iy0, c00);
+        t->read_pixel_color(ix1, iy0, c10);
+        t->read_pixel_color(ix0, iy1, c01);
+        t->read_pixel_color(ix1, iy1, c11);
+        *c = lerp_color(lerp_color(c00, c10, tx), lerp_color(c01, c11, tx), ty);
         return;
     }
-    if (!read_for_script(t, x, y, 1, 1, mip, "GetPixel", rgba)) return;
-    *c = {rgba[0] / 255.0f, rgba[1] / 255.0f, rgba[2] / 255.0f, rgba[3] / 255.0f};
+    std::vector<uint8_t> rgba;
+    if (!read_for_script(t, 0, 0, w, h, mip, "GetPixelBilinear", rgba)) return;
+    auto sample = [&](int sx, int sy) -> Color {
+        const uint8_t* p = rgba.data() + (size_t(sy) * size_t(w) + size_t(sx)) * 4;
+        return {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f};
+    };
+    *c = lerp_color(lerp_color(sample(ix0, iy0), sample(ix1, iy0), tx),
+                    lerp_color(sample(ix0, iy1), sample(ix1, iy1), tx), ty);
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::GetRawTextureData_Injected(System.IntPtr)", Il2CppArray*,
@@ -503,6 +587,11 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.Int32,System.
 RADICAL_ICALL("UnityEngine.Texture2D::GetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
               void, texture2d_get_pixel_direct, (Il2CppObject* self, int mip, int x, int y, Color* c)) {
     texture2d_get_pixel(managed::cached_ptr(self), 0, mip, x, y, c);
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixelBilinearImpl_Injected(System.Int32,System.Single,System.Single,UnityEngine.Color&)",
+              void, texture2d_get_pixel_bilinear_direct, (Il2CppObject* self, int mip, float u, float v, Color* c)) {
+    texture2d_get_pixel_bilinear(managed::cached_ptr(self), 0, mip, u, v, c);
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::GetPixels(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)",
