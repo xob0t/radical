@@ -828,6 +828,11 @@ void prefetch_read_ahead() {
 void chunked_arena_and_smooth_clustering() {
     // 1. Every single arena allocation stays <= kChunkBytes (1 MiB) so boosted caches reuse
     //    pooled heap slabs (e.g. Vita's 4 MiB TLSF pools) instead of demanding contiguous 8-12 MiB.
+    {
+        BlockCache uninit(16);
+        expect(!uninit.set_capacity(SIZE_MAX) && uninit.stats().capacity == 16,
+               "set_capacity(SIZE_MAX) rejects overflow before lazy arena init");
+    }
     static size_t max_alloc = 0;
     auto track_max_alloc = [](size_t n) -> void* {
         if (n > max_alloc) max_alloc = n;

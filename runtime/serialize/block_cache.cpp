@@ -154,7 +154,10 @@ size_t BlockCache::grow_peak_bytes_locked(size_t target) const noexcept {
         const size_t full_old = capacity_ / kChunkBlocks;
         arena_delta = (target - full_old * kChunkBlocks) * kBlock;
     }
-    return arena_delta + target * sizeof(Slot);
+    const size_t table_bytes = chunks_for_blocks(target) * sizeof(uint8_t*);
+    const size_t slots_bytes = target * sizeof(Slot);
+    if (arena_delta > SIZE_MAX - slots_bytes || arena_delta + slots_bytes > SIZE_MAX - table_bytes) return SIZE_MAX;
+    return arena_delta + slots_bytes + table_bytes;
 }
 
 void BlockCache::begin_boost_locked(size_t min_blocks, size_t free_bytes) {
@@ -640,11 +643,11 @@ bool BlockCache::resize_locked(size_t blocks) {
     const size_t new_cap = blocks ? blocks : 1;
     clear_scratch_pool_locked();
     if (new_cap == capacity_) return true;
+    if (new_cap > SIZE_MAX / kBlock || new_cap > SIZE_MAX / sizeof(Slot)) return false;
     if (!chunks_) {
         capacity_ = new_cap;
         return true;
     }
-    if (new_cap > SIZE_MAX / kBlock || new_cap > SIZE_MAX / sizeof(Slot)) return false;
     const bool shrinking = new_cap < capacity_;
     if (!shrinking) {
         // Growing: preserve all existing full chunks in place and only allocate the additional chunks

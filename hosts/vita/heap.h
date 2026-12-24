@@ -163,14 +163,15 @@ public:
     }
 
     // Optional work spends a budget of live bytes and can reuse idle TLSF pool space in addition
-    // to kernel growth above soft_reserve. When kernel free RAM drops to or below hard_reserve,
-    // report 0 so optional caches back off immediately before OOM.
+    // to kernel growth above soft_reserve. Once kernel free RAM drops to or below soft_reserve
+    // (growth_room() == 0), report 0 so optional caches back off and evict rather than risking
+    // non-poolable or fragmented allocations falling through into the emergency reserve.
     size_t headroom(size_t budget) const {
         const size_t current = live();
         if (current >= budget) return 0;
-        if (emergency_growth_room() == 0) return 0;
-        const size_t budget_room = budget - current;
         const size_t growth = growth_room();
+        if (growth == 0) return 0;
+        const size_t budget_room = budget - current;
         const size_t reusable = reusable_pool_bytes();
         const size_t room = growth > SIZE_MAX - reusable ? SIZE_MAX : growth + reusable;
         return room < budget_room ? room : budget_room;

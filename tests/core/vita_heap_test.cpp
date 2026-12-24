@@ -108,8 +108,7 @@ void large_reuses_existing_tlsf_pool() {
     // is requested. It must reuse the existing TLSF pool with ZERO new kernel blocks.
     const size_t saved_remaining = FakeKernel::remaining;
     FakeKernel::remaining = 45 * MiB;
-    check(h.growth_room() == 0 && h.reusable_pool_bytes() > 2 * MiB &&
-          h.headroom(192 * MiB) == h.reusable_pool_bytes());
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
     constexpr size_t kMeshBytes = 2510440;
     auto* mesh = static_cast<unsigned char*>(h.allocate(kMeshBytes));
     check(mesh && h.usable(mesh) >= kMeshBytes);
@@ -132,8 +131,7 @@ void emergency_reserve_and_oom_recovery() {
     void* small_pin = h.allocate(64);
     check(small_pin && FakeKernel::blocks.size() == 1);
     FakeKernel::remaining = 45 * MiB;
-    check(h.growth_room() == 0 && h.reusable_pool_bytes() > 2 * MiB &&
-          h.headroom(192 * MiB) == h.reusable_pool_bytes());
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
     constexpr size_t kMeshBytes = 2510440;
     void* borrowed = h.allocate(kMeshBytes);
     check(borrowed && h.usable(borrowed) >= kMeshBytes);
@@ -309,13 +307,19 @@ void headroom_reusable_pools_and_late_vita_state() {
     check(FakeKernel::blocks.size() == blocks_before && FakeKernel::remaining == 74 * MiB);
     for (void* c : chunks) h.free(c);
 
-    // When kernel free drops below soft_reserve (45 MiB < 48 MiB) but stays above hard_reserve,
-    // growth_room() is 0 while headroom() still reports conservative reusable pool space.
+    // When kernel free drops to or below soft_reserve (45 MiB < 48 MiB), headroom() MUST return 0
+    // even when ~50 MiB is idle across committed TLSF pools, so optional caches back off and evict
+    // instead of risking fragmented or non-poolable fallbacks into the emergency reserve.
     FakeKernel::remaining = 45 * MiB;
-    check(h.growth_room() == 0 && h.headroom(192 * MiB) == h.reusable_pool_bytes());
+    check(h.growth_room() == 0 && h.reusable_pool_bytes() >= 36 * MiB && h.headroom(192 * MiB) == 0);
+    FakeKernel::remaining = user_reserve;
+    check(h.growth_room() == 0 && h.headroom(192 * MiB) == 0);
+    // Just above soft_reserve (49 MiB -> 1 MiB growth_room), reusable pool space is active again.
+    FakeKernel::remaining = user_reserve + 1 * MiB;
+    check(h.growth_room() == 1 * MiB && h.headroom(192 * MiB) == 1 * MiB + h.reusable_pool_bytes());
     check(h.headroom(live_late + 8 * MiB) == 8 * MiB);
 
-    // At or below hard_reserve (12 MiB), headroom() reports 0 even with idle TLSF pool space.
+    // At or below hard_reserve (12 MiB), headroom() also reports 0.
     FakeKernel::remaining = emergency_reserve;
     check(h.headroom(192 * MiB) == 0);
 
