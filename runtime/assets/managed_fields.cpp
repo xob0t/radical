@@ -923,9 +923,11 @@ private:
                 managed::store_ref(holder, slot, obj);
                 if (text) *text = sub.full_name + "{...}";
                 if (!read_fields(sub, reinterpret_cast<uint8_t*>(obj), obj, depth + 1)) return false;
-                if (sub.after_deserialize)
-                    managed::invoke(sub.after_deserialize, obj, nullptr,
-                                    (label_.format() + "." + format_path() + ".OnAfterDeserialize").c_str());
+                if (sub.after_deserialize) {
+                    std::string what = label_.format() + "." + format_path() + ".OnAfterDeserialize";
+                    if (!defer_after_deserialize(file_, obj, sub.after_deserialize, what))
+                        managed::invoke(sub.after_deserialize, obj, nullptr, what.c_str());
+                }
                 return true;
             }
             case Kind::RectOffset: {
@@ -1221,7 +1223,8 @@ FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const
     }
     if (plan.after_deserialize) {
         std::string what = label.format() + ".OnAfterDeserialize";
-        managed::invoke(plan.after_deserialize, obj, nullptr, what.c_str());
+        if (!defer_after_deserialize(file, obj, plan.after_deserialize, what))
+            managed::invoke(plan.after_deserialize, obj, nullptr, what.c_str());
     }
     return res;
 }

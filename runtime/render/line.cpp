@@ -285,7 +285,7 @@ void apply_common_renderer(Renderer* r, ser::ObjectHandle h, const D& d) {
         r->push_shared_material(fast_object_cast<Material>(assets::load(h.file, mp)));
     // Setting game_object here would make GameObject::add_component skip the renderer;
     // loading the GameObject lets it attach its components in m_Component order (assets/scene.cpp).
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
 }
 
 Object* load_line_renderer(ser::ObjectHandle h) {

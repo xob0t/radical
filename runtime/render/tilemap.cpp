@@ -2551,7 +2551,7 @@ Object* load_grid(ser::ObjectHandle h) {
     g->cell_layout = d.layout;
     g->cell_swizzle = d.swizzle;
     assets::adopt(h, g);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return g;
 }
 
@@ -2752,7 +2752,7 @@ Object* load_tilemap(ser::ObjectHandle h) {
         }
         t->anim = it->second;
     }
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return tm;
 }
 
@@ -2816,7 +2816,7 @@ Object* load_tilemap_renderer(ser::ObjectHandle h) {
     r->sort_order = d.sort_order;
     r->mode = d.mode;
     r->detect_chunk_culling_bounds = d.detect;
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return r;
 }
 

@@ -58,6 +58,59 @@ const ser::FieldTable kBehaviourTable = {"Behaviour", kBehaviourFields, 2};
 // that file and run a single O(n) pass over the scene's roots once all transforms are wired.
 ser::SerializedFile* g_loading_scene_file = nullptr;
 
+struct PendingTransformLink {
+    Transform* tf = nullptr;
+    u::PPtr father;
+    std::vector<u::PPtr> children;
+};
+struct PendingGameObjectComps {
+    uint32_t order_idx = 0;
+    GameObject* go = nullptr;
+    std::vector<u::PPtr> components;
+};
+struct PendingSceneCallback {
+    uint32_t order_idx = 0;
+    Il2CppObject* obj = nullptr;
+    Il2CppGCHandle gc_handle = nullptr;  // roots obj across Pass 1 managed allocations & earlier callbacks
+    const MethodInfo* method = nullptr;
+    std::string what;
+    report::MessageSlot* report_slot = nullptr;
+};
+struct SceneDeferState {
+    uint32_t current_order_idx = 0;
+    std::vector<PendingTransformLink> transforms;
+    std::vector<PendingGameObjectComps> game_objects;
+    std::vector<PendingSceneCallback> callbacks;
+
+    void push_callback(uint32_t order_idx, Il2CppObject* obj, const MethodInfo* method, std::string what,
+                       report::MessageSlot* report_slot) {
+        Il2CppGCHandle handle = nullptr;
+        if (obj && il2cpp::il2cpp_gchandle_new) handle = il2cpp::il2cpp_gchandle_new(obj, false);
+        callbacks.push_back({order_idx, obj, handle, method, std::move(what), report_slot});
+    }
+    void release_callback_handles() {
+        if (il2cpp::il2cpp_gchandle_free) {
+            for (PendingSceneCallback& cb : callbacks) {
+                if (cb.gc_handle) {
+                    il2cpp::il2cpp_gchandle_free(cb.gc_handle);
+                    cb.gc_handle = nullptr;
+                }
+            }
+        }
+    }
+    ~SceneDeferState() { release_callback_handles(); }
+};
+SceneDeferState* g_scene_defer = nullptr;
+
+uint32_t scene_object_order_idx(ser::ObjectHandle h) {
+    if (h.file && h.info) {
+        const auto& objs = h.file->objects();
+        if (!objs.empty() && h.info >= objs.data() && h.info < objs.data() + objs.size())
+            return uint32_t(h.info - objs.data());
+    }
+    return g_scene_defer ? g_scene_defer->current_order_idx : 0u;
+}
+
 // While loading a prefab hierarchy outside g_loading_scene_file (e.g. from resources.assets), defer
 // active_in_hierarchy refreshes across the recursive load and run one O(n) pass from the batch's roots
 // when the outermost load finishes, avoiding O(n * depth) subtree re-walks.
@@ -107,7 +160,7 @@ struct HierarchyLoadScope {
 
 // A component's GameObject attaches it (in m_Component order); loading it is enough.
 void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
-    if (!game_object.null()) load(h.file, game_object);
+    attach_game_object(h, game_object);
 }
 
 Object* load_game_object(ser::ObjectHandle h) {
@@ -123,6 +176,10 @@ Object* load_game_object(ser::ObjectHandle h) {
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
+    if (g_scene_defer && h.file == g_loading_scene_file) {
+        g_scene_defer->game_objects.push_back({scene_object_order_idx(h), go, std::move(d.components)});
+        return go;
+    }
     if (defer_prefab) g_deferred_active_gos.push_back(go);
     if (!d.components.empty()) go->components.reserve(d.components.size());
     for (const u::PPtr& p : d.components) {
@@ -151,6 +208,11 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_rotation = {d.local_rotation.x, d.local_rotation.y, d.local_rotation.z, d.local_rotation.w};
     t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
+    if (g_scene_defer && h.file == g_loading_scene_file) {
+        g_scene_defer->transforms.push_back({t, d.father, std::move(d.children)});
+        attach(h, d.game_object);
+        return t;
+    }
     t->attach_parent_direct(fast_object_cast<Transform>(load(h.file, d.father)));
     if (t->parent) {
         bump_transform_reparent_generation();
@@ -182,6 +244,11 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->size_delta = {d.size_delta.x, d.size_delta.y};
     t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
+    if (g_scene_defer && h.file == g_loading_scene_file) {
+        g_scene_defer->transforms.push_back({t, d.father, std::move(d.children)});
+        attach(h, d.game_object);
+        return t;
+    }
     t->attach_parent_direct(fast_object_cast<Transform>(load(h.file, d.father)));
     if (t->parent) {
         bump_transform_reparent_generation();
@@ -452,6 +519,19 @@ void discover_postprocess_shaders(ser::SerializedFile* file, const std::string& 
 }
 
 Object* load_mono_behaviour(ser::ObjectHandle h) {
+    // Stamp this MonoBehaviour's own f->objects() index for any nested OnAfterDeserialize callbacks
+    // queued inside read_managed_fields(), even when loaded via a 1-hop same-file PPtr during Pass 1.
+    const bool set_order = g_scene_defer && h.file == g_loading_scene_file;
+    const uint32_t prev_order_idx = set_order ? g_scene_defer->current_order_idx : 0u;
+    if (set_order) g_scene_defer->current_order_idx = scene_object_order_idx(h);
+    struct OrderIdxGuard {
+        bool active;
+        uint32_t prev;
+        ~OrderIdxGuard() {
+            if (active && g_scene_defer) g_scene_defer->current_order_idx = prev;
+        }
+    } order_guard{set_order, prev_order_idx};
+
     u::MonoBehaviour d;
     if (!db().load(h, d)) return nullptr;
     auto* script = fast_object_cast<MonoScript>(load(h.file, d.script));
@@ -511,11 +591,16 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     }
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
-        // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
-        icalls::PhaseScope phase_guard(meta.on_enable_what);
-        report::note_message_begin(meta.on_enable_slot);
-        bool ok = managed::invoke(meta.on_enable, obj, nullptr, meta.on_enable_what.c_str());
-        report::note_message(meta.on_enable_slot, ok);
+        if (g_scene_defer && h.file == g_loading_scene_file) {
+            g_scene_defer->push_callback(scene_object_order_idx(h), obj, meta.on_enable, meta.on_enable_what,
+                                         meta.on_enable_slot);
+        } else {
+            // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
+            icalls::PhaseScope phase_guard(meta.on_enable_what);
+            report::note_message_begin(meta.on_enable_slot);
+            bool ok = managed::invoke(meta.on_enable, obj, nullptr, meta.on_enable_what.c_str());
+            report::note_message(meta.on_enable_slot, ok);
+        }
     }
     attach(h, d.game_object);
     return mb;
@@ -532,6 +617,19 @@ const bool g_registered = (register_factory(ClassID::GameObject, load_game_objec
                            register_factory(ClassID::MonoBehaviour, load_mono_behaviour), true);
 
 }  // namespace
+
+void attach_game_object(ser::ObjectHandle h, const u::PPtr& game_object) {
+    if (game_object.null()) return;
+    if (g_scene_defer && h.file == g_loading_scene_file && game_object.file_id == 0) return;
+    load(h.file, game_object);
+}
+
+bool defer_after_deserialize(const ser::SerializedFile* file, Il2CppObject* obj, const MethodInfo* method,
+                             std::string what) {
+    if (!g_scene_defer || file != g_loading_scene_file || !obj || !method) return false;
+    g_scene_defer->push_callback(g_scene_defer->current_order_idx, obj, method, std::move(what), nullptr);
+    return true;
+}
 
 void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
     for (GameObject* go : game_objects) {
@@ -583,24 +681,103 @@ bool load_scene(int index, LoadedScene& out) {
         ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
         ser::Bundle::ScopedBoost bundle_cache_boost = ser::Bundle::ScopedBoost::for_scene_load();
         SceneLoadScope load_scope(f);
-        {
-            ser::SerializedFile* prev_file = g_loading_scene_file;
-            g_loading_scene_file = f;
-            struct SceneFileGuard {
-                ser::SerializedFile* prev;
-                ~SceneFileGuard() { g_loading_scene_file = prev; }
-            } file_guard{prev_file};
-            for (const ser::ObjectInfo& o : f->objects()) {
-#ifdef RADICAL_NAVMESH
-                if (f->object_class_id(o) == navigation::kNavMeshSettings)
-                    out.navmesh = navigation::load_settings({f, &o});
-#endif
-                Object* obj = load(ser::ObjectHandle{f, &o});
-                if (auto* go = fast_object_cast<GameObject>(obj)) out.game_objects.push_back(go);
+        SceneDeferState defer;
+        ser::SerializedFile* prev_file = g_loading_scene_file;
+        SceneDeferState* prev_defer = g_scene_defer;
+        g_loading_scene_file = f;
+        g_scene_defer = &defer;
+        struct SceneFileGuard {
+            ser::SerializedFile* prev_f;
+            SceneDeferState* prev_d;
+            ~SceneFileGuard() {
+                g_loading_scene_file = prev_f;
+                g_scene_defer = prev_d;
             }
+        } file_guard{prev_file, prev_defer};
+
+        // Read scene objects in ascending file byte_start order (f->objects() is in path_id order),
+        // with same-file hierarchy & attach links deferred, so large compressed scenes stream
+        // sequentially through BlockCache/Bundle instead of thrashing on recursive DFS jumps.
+        const auto& objs = f->objects();
+        std::vector<uint32_t> order(objs.size());
+        for (uint32_t i = 0; i < uint32_t(objs.size()); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const uint64_t oa = f->object_offset(objs[a]);
+            const uint64_t ob = f->object_offset(objs[b]);
+            return oa != ob ? oa < ob : a < b;
+        });
+        for (uint32_t idx : order) {
+            defer.current_order_idx = idx;
+            const ser::ObjectInfo& o = objs[idx];
+#ifdef RADICAL_NAVMESH
+            if (f->object_class_id(o) == navigation::kNavMeshSettings)
+                out.navmesh = navigation::load_settings({f, &o});
+#endif
+            load(ser::ObjectHandle{f, &o});
+        }
+
+        // Disable deferral before Pass 1b (keep file_guard active across Pass 1b so any recursive
+        // same-file load_scene() cannot leak into an outer scene's defer state).
+        g_loading_scene_file = nullptr;
+        g_scene_defer = nullptr;
+
+        // Wire deferred Transform parent/child links first so GameObject::add_component hooks
+        // see the complete ancestor hierarchy, then attach components in exact f->objects() and m_Component order.
+        for (PendingTransformLink& pt : defer.transforms) {
+            pt.tf->attach_parent_direct(fast_object_cast<Transform>(load(f, pt.father)));
+            if (pt.tf->parent) {
+                bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+                bump_physics3d_reparent_generation();
+#endif
+            }
+            if (!pt.children.empty()) pt.tf->children.reserve(pt.children.size());
+            for (const u::PPtr& p : pt.children)
+                if (auto* c = fast_object_cast<Transform>(load(f, p))) pt.tf->children.push_back(c);
+        }
+        std::stable_sort(defer.game_objects.begin(), defer.game_objects.end(),
+                         [](const PendingGameObjectComps& a, const PendingGameObjectComps& b) {
+                             return a.order_idx < b.order_idx;
+                         });
+        for (PendingGameObjectComps& pg : defer.game_objects) {
+            if (!pg.components.empty()) pg.go->components.reserve(pg.components.size());
+            for (const u::PPtr& p : pg.components) {
+                Object* o = load(f, p);
+                auto* c = fast_object_cast<Component>(o);
+                if (!c || !o->is_component()) {
+                    RWARN("scene", "GameObject '%s': component (%d, %lld) is not a component", pg.go->name.c_str(),
+                          p.file_id, (long long)p.path_id);
+                    continue;
+                }
+                pg.go->add_component(c, false);
+            }
+            if (pg.go->components.empty() || !fast_object_cast<Transform>(pg.go->components[0]))
+                RWARN("scene", "GameObject '%s': first component is not a Transform", pg.go->name.c_str());
+        }
+        // Preserve exact f->objects() order for out.game_objects (Scene.GetRootGameObjects parity).
+        for (const ser::ObjectInfo& o : f->objects()) {
+            if (f->object_class_id(o) != int32_t(ClassID::GameObject)) continue;
+            if (auto* go = fast_object_cast<GameObject>(find_loaded(f, 0, o.path_id)))
+                out.game_objects.push_back(go);
         }
         // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
         refresh_loaded_scene_active(out.game_objects);
+        // Run deferred OnAfterDeserialize / ScriptableObject.OnEnable callbacks in f->objects() order now that
+        // the scene hierarchy and components are wired.
+        std::stable_sort(defer.callbacks.begin(), defer.callbacks.end(),
+                         [](const PendingSceneCallback& a, const PendingSceneCallback& b) {
+                             return a.order_idx < b.order_idx;
+                         });
+        for (const PendingSceneCallback& cb : defer.callbacks) {
+            if (cb.report_slot) {
+                icalls::PhaseScope phase_guard(cb.what);
+                report::note_message_begin(cb.report_slot);
+                bool ok = managed::invoke(cb.method, cb.obj, nullptr, cb.what.c_str());
+                report::note_message(cb.report_slot, ok);
+            } else {
+                managed::invoke(cb.method, cb.obj, nullptr, cb.what.c_str());
+            }
+        }
         // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
         // (a Placeholder) only gets its game_object when that GameObject loads.
         std::unordered_set<Object*> seen_standalone;

@@ -752,6 +752,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
   # Resources.UnloadUnusedAssets() and LoadSceneMode.Single automatic asset unloading, reload, and GC weak probing.
   radical_add_test(unload_unused_assets SOURCES tests/assets/unload_unused_assets_test.cpp RUNTIME BUILD_DIR)
+  # Two-phase sequential scene loading (byte_start read order with deferred hierarchy/component wiring).
+  radical_add_test(sequential_scene_load SOURCES tests/assets/sequential_scene_load_test.cpp RUNTIME BUILD_DIR)
   # Coroutines (WaitForSeconds/FixedUpdate/EndOfFrame, StopCoroutine) and Invoke scheduling/teardown.
   radical_add_test(coroutines SOURCES tests/player/coroutines_test.cpp RUNTIME BUILD_DIR)
   # Active-started tick dispatch lists (FixedUpdate/Update/LateUpdate): re-enable order, out-of-order sort, destroy prune, mid-dispatch mutation.

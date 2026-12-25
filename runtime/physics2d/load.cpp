@@ -21,7 +21,7 @@ namespace u = serialize::unity;
 #define TABLE(T, name, fields) const ser::FieldTable T = {name, fields, sizeof(fields) / sizeof(fields[0])}
 
 void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
-    if (!game_object.null()) assets::load(h.file, game_object);
+    assets::attach_game_object(h, game_object);
 }
 
 int32_t load_id(ser::ObjectHandle h, const u::PPtr& p) {

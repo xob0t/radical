@@ -113,7 +113,7 @@ Object* load_box(ser::ObjectHandle h) {
     c->material_id = physics3d::load_material_id(h.file, d.material);
 #endif
     assets::adopt(h, c);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return c;
 }
 

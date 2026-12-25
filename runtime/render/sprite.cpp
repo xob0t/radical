@@ -6063,7 +6063,7 @@ void apply_renderer_data(Renderer* r, ser::ObjectHandle h, const D& d) {
     }
     // Setting game_object here would make GameObject::add_component skip the renderer;
     // loading the GameObject lets it attach its components in m_Component order (assets/scene.cpp).
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
 }
 
 struct SpriteRendererData {
@@ -6368,7 +6368,7 @@ Object* load_mesh_filter(ser::ObjectHandle h) {
 
     mf->shared_mesh = fast_object_cast<Mesh>(assets::load(h.file, d.mesh));
     // Attached by its GameObject (see apply_renderer_data).
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return mf;
 }
 

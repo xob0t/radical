@@ -61,7 +61,7 @@ Object* load_body(ser::ObjectHandle h) {
     rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = data.interpolation;
     assets::adopt(h, rb);
-    if (!data.game_object.null()) assets::load(h.file, data.game_object);
+    assets::attach_game_object(h, data.game_object);
     return rb;
 }
 
@@ -98,7 +98,7 @@ Object* load_force(ser::ObjectHandle h) {
     c->enabled = data.enabled;
     c->values = data.values;
     assets::adopt(h, c);
-    if (!data.game_object.null()) assets::load(h.file, data.game_object);
+    assets::attach_game_object(h, data.game_object);
     return c;
 }
 

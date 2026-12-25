@@ -1023,7 +1023,7 @@ Object* load_system(ser::ObjectHandle h) {
     const u::PPtr go_ptr = d->game_object;
     apply_config(h, *d, ps->edit());
     d.reset();
-    if (!go_ptr.null()) assets::load(h.file, go_ptr);
+    assets::attach_game_object(h, go_ptr);
     return ps;
 }
 
@@ -1044,7 +1044,7 @@ Object* load_renderer(ser::ObjectHandle h) {
     for (const u::PPtr& mp : d.materials) {
         pr->push_shared_material(fast_object_cast<render::Material>(assets::load(h.file, mp)));
     }
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     pr->render_mode = d.render_mode;
     pr->sort_mode = d.sort_mode;
     pr->render_alignment = d.render_alignment;
