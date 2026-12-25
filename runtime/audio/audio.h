@@ -42,6 +42,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "audio/mixer.h"
 #include "core/object.h"
@@ -236,6 +237,9 @@ void release_fsb5_clip(AudioClip* clip);
 // clips and unread deferred clips retain their own SharedFile references until loaded or destroyed;
 // non-streaming clips drop their deferred opener and release the bank handle once loaded). Main thread.
 void clear_fsb5_bank_cache();
+// Sets or clears (when empty) the optional FSB5 XOR+bit-reverse decryption key. Never logs or prints
+// the key. Invalidates the cached FSB5 bank table whenever the key changes. Main thread.
+void set_fsb5_key(std::string_view key);
 
 // While a clip forget batch is open, clip_gone() only records retiring AudioClips; when the last batch closes,
 // sources, prime queues, and background loads are swept once for all of them.

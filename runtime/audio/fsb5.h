@@ -8,12 +8,61 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace radical::audio {
 
-class Bytes;
+class Bytes {
+public:
+    virtual ~Bytes() = default;
+    virtual uint64_t size() const = 0;
+    // Reads exactly len bytes at offset (relative to the range). False past the end or on error.
+    virtual bool read(uint64_t offset, void* dst, size_t len) = 0;
+    // True when reads never touch a file, so the mixer thread may decode from it.
+    virtual bool in_memory() const = 0;
+    // Memory ranges: the bytes themselves, else null.
+    virtual const uint8_t* data() const { return nullptr; }
+    // The `len` bytes at `offset` if they are in memory (all of a memory range, or a file range's read-ahead),
+    // else null.
+    virtual const uint8_t* view(uint64_t offset, size_t len) const {
+        const uint8_t* d = data();
+        return d && offset <= size() && len <= size() - offset ? d + offset : nullptr;
+    }
+    // Bytes from the start held in memory (view() shows any range inside them): all of a memory range, a file
+    // range's read-ahead, else 0.
+    virtual uint64_t memory_prefix() const { return data() ? size() : 0; }
+};
+
+// Optional FSB5 XOR+bit-reverse decrypting Bytes decorator: wraps `[base_offset, base_offset + size)` of an
+// underlying Bytes source and decrypts reads in-place using `dst[j] = kBitRev[dst[j]] ^ key[(key_offset + offset + j) % key_len]`,
+// supporting O(1) random-access seeking for streaming codecs without extra disk or memory copies.
+class Fsb5DecryptBytes final : public Bytes {
+public:
+    Fsb5DecryptBytes(std::shared_ptr<Bytes> base, uint64_t base_offset, uint64_t size,
+                     std::shared_ptr<const std::vector<uint8_t>> key, uint64_t key_offset = 0);
+    Fsb5DecryptBytes(std::shared_ptr<Bytes> base, uint64_t base_offset, uint64_t size, std::string_view key,
+                     uint64_t key_offset = 0);
+
+    uint64_t size() const override { return size_; }
+    bool read(uint64_t offset, void* dst, size_t len) override;
+    bool in_memory() const override { return false; }
+
+private:
+    std::shared_ptr<Bytes> base_;
+    uint64_t base_offset_ = 0;
+    uint64_t size_ = 0;
+    std::shared_ptr<const std::vector<uint8_t>> key_;
+    uint64_t key_offset_ = 0;
+};
+
+// Sets or clears (when empty) the optional global FSB5 decryption key. Thread-safe; never logs the key.
+// Returns true if the stored key bytes changed.
+bool set_fsb5_decrypt_key(std::string_view key);
+std::shared_ptr<const std::vector<uint8_t>> fsb5_decrypt_key();
+uint64_t fsb5_decrypt_key_generation();
 
 enum class Codec : uint32_t {
     None = 0,
@@ -97,19 +146,24 @@ bool parse_fsb5_all(const uint8_t* data, size_t size, uint64_t bank_size, Fsb5Ba
 // Byte range of an FSB5 bank inside a file (either a raw .fsb at offset 0, or a RIFF "FEV "
 // container's top-level "SND " chunk).
 struct Fsb5Location {
-    uint64_t offset = 0;  // byte offset of the "FSB5" header inside the file
-    uint64_t size = 0;    // bounded byte size of the FSB5 bank within the container/file
+    uint64_t offset = 0;     // byte offset of the "FSB5" header inside the file
+    uint64_t size = 0;       // bounded byte size of the FSB5 bank within the container/file
+    bool encrypted = false;  // true when the FSB5 bank is XOR+bitrev encrypted
 };
 
 // Locates an FSB5 bank inside a raw .fsb file ("FSB5" at offset 0) or a RIFF "FEV " container
-// ("SND " chunk, checking align_up(SND+8, 32) and SND+8). Reads only small chunk headers via
-// bounded random-access I/O, never loading the whole file.
+// ("SND " chunk, checking align_up(SND+8, 32) and SND+8). Checks plaintext "FSB5" first; if not
+// plaintext and a decryption key is configured (or passed explicitly), checks the decrypted magic.
+// Reads only small chunk headers via bounded random-access I/O, never loading the whole file.
 bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error);
+bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string_view key, std::string* error);
 
 // Reads only the container chunk headers and the FSB5 header + sample-header table from `file`
 // (never the audio payload) and parses all subsounds into `out`. Each sound's `data_offset` is
 // relative to the FSB5 bank start (add `loc_out->offset` for the offset within `file`).
 bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string* error, Fsb5Location* loc_out = nullptr);
+bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string_view key, std::string* error,
+                     Fsb5Location* loc_out = nullptr);
 
 // Sandboxes and resolves a bank path (relative or absolute) against the allowed game data roots
 // (`streaming_assets_dir` and `data_dir`). Rejects empty paths, control characters, "..", UNC

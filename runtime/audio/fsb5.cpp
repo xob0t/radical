@@ -1,16 +1,68 @@
 #include "audio/fsb5.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <new>
 
 #include "audio/decoder.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
 namespace {
+
+constexpr std::array<uint8_t, 256> make_bit_rev_table() {
+    std::array<uint8_t, 256> t{};
+    for (int i = 0; i < 256; i++) {
+        uint8_t b = uint8_t(i);
+        uint8_t r = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            r = uint8_t((r << 1) | (b & 1u));
+            b >>= 1;
+        }
+        t[size_t(i)] = r;
+    }
+    return t;
+}
+
+constexpr std::array<uint8_t, 256> kBitRev = make_bit_rev_table();
+
+void decrypt_in_place(uint8_t* dst, size_t len, uint64_t key_offset, uint64_t offset, const uint8_t* key,
+                      size_t key_len) {
+    if (!dst || len == 0 || !key || key_len == 0) return;
+    const uint64_t kl = uint64_t(key_len);
+    const uint64_t a = key_offset % kl;
+    const uint64_t b = offset % kl;
+    size_t ki = size_t(a >= kl - b ? a - (kl - b) : a + b);
+    for (size_t j = 0; j < len; j++) {
+        dst[j] = kBitRev[dst[j]] ^ key[ki];
+        if (++ki == key_len) ki = 0;
+    }
+}
+
+bool matches_encrypted_fsb5_magic(const uint8_t magic[4], std::string_view key) {
+    if (key.empty()) return false;
+    uint8_t dec[4];
+    std::memcpy(dec, magic, 4);
+    decrypt_in_place(dec, 4, 0, 0, reinterpret_cast<const uint8_t*>(key.data()), key.size());
+    return std::memcmp(dec, "FSB5", 4) == 0;
+}
+
+struct Fsb5KeyStore {
+    platform::Mutex mutex;
+    std::shared_ptr<const std::vector<uint8_t>> key;
+    std::atomic<uint64_t> generation{0};
+};
+
+Fsb5KeyStore& key_store() {
+    static Fsb5KeyStore* s = new Fsb5KeyStore();
+    return *s;
+}
 
 uint32_t le32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 uint64_t le64(const uint8_t* p) { return uint64_t(le32(p)) | uint64_t(le32(p + 4)) << 32; }
@@ -364,7 +416,72 @@ bool parse_fsb5_all(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Bank&
     return true;
 }
 
+Fsb5DecryptBytes::Fsb5DecryptBytes(std::shared_ptr<Bytes> base, uint64_t base_offset, uint64_t size,
+                                   std::shared_ptr<const std::vector<uint8_t>> key, uint64_t key_offset)
+    : base_(std::move(base)),
+      base_offset_(base_offset),
+      size_(size),
+      key_(std::move(key)),
+      key_offset_(key_offset) {}
+
+Fsb5DecryptBytes::Fsb5DecryptBytes(std::shared_ptr<Bytes> base, uint64_t base_offset, uint64_t size,
+                                   std::string_view key, uint64_t key_offset)
+    : base_(std::move(base)),
+      base_offset_(base_offset),
+      size_(size),
+      key_(key.empty() ? nullptr
+                       : std::make_shared<const std::vector<uint8_t>>(
+                             reinterpret_cast<const uint8_t*>(key.data()),
+                             reinterpret_cast<const uint8_t*>(key.data()) + key.size())),
+      key_offset_(key_offset) {}
+
+bool Fsb5DecryptBytes::read(uint64_t offset, void* dst, size_t len) {
+    if (offset > size_ || len > size_ - offset) return false;
+    if (len == 0) return true;
+    if (!base_ || !dst) return false;
+    if (base_offset_ > UINT64_MAX - offset) return false;
+    if (!base_->read(base_offset_ + offset, dst, len)) return false;
+    if (key_ && !key_->empty()) {
+        decrypt_in_place(static_cast<uint8_t*>(dst), len, key_offset_, offset, key_->data(), key_->size());
+    }
+    return true;
+}
+
+bool set_fsb5_decrypt_key(std::string_view key) {
+    Fsb5KeyStore& ks = key_store();
+    std::shared_ptr<const std::vector<uint8_t>> next;
+    if (!key.empty()) {
+        next = std::make_shared<const std::vector<uint8_t>>(
+            reinterpret_cast<const uint8_t*>(key.data()),
+            reinterpret_cast<const uint8_t*>(key.data()) + key.size());
+    }
+    std::lock_guard<platform::Mutex> lock(ks.mutex);
+    const bool same = (!ks.key && !next) || (ks.key && next && *ks.key == *next);
+    if (same) return false;
+    ks.key = std::move(next);
+    ks.generation.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+std::shared_ptr<const std::vector<uint8_t>> fsb5_decrypt_key() {
+    Fsb5KeyStore& ks = key_store();
+    std::lock_guard<platform::Mutex> lock(ks.mutex);
+    return ks.key;
+}
+
+uint64_t fsb5_decrypt_key_generation() {
+    return key_store().generation.load(std::memory_order_acquire);
+}
+
 bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error) {
+    const std::shared_ptr<const std::vector<uint8_t>> key = fsb5_decrypt_key();
+    const std::string_view key_view =
+        (key && !key->empty()) ? std::string_view(reinterpret_cast<const char*>(key->data()), key->size())
+                               : std::string_view{};
+    return locate_fsb5(file, out, key_view, error);
+}
+
+bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string_view key, std::string* error) {
     out = Fsb5Location();
     const uint64_t file_size = file.size();
     if (file_size < 12) return fail(error, "audio bank file too small");
@@ -373,10 +490,20 @@ bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error) {
     if (std::memcmp(hdr, "FSB5", 4) == 0) {
         out.offset = 0;
         out.size = file_size;
+        out.encrypted = false;
         return true;
     }
-    if (std::memcmp(hdr, "RIFF", 4) != 0) return fail(error, "not an FSB5 or RIFF FEV bank");
-    if (std::memcmp(hdr + 8, "FEV ", 4) != 0) return fail(error, "RIFF container is not an FEV bank");
+    const bool is_riff = std::memcmp(hdr, "RIFF", 4) == 0;
+    const bool is_fev = is_riff && std::memcmp(hdr + 8, "FEV ", 4) == 0;
+    if (!is_fev) {
+        if (matches_encrypted_fsb5_magic(hdr, key)) {
+            out.offset = 0;
+            out.size = file_size;
+            out.encrypted = true;
+            return true;
+        }
+        return fail(error, is_riff ? "RIFF container is not an FEV bank" : "not an FSB5 or RIFF FEV bank");
+    }
     const uint32_t riff_size = le32(hdr + 4);
     if (riff_size < 4) return fail(error, "short RIFF FEV container");
     const uint64_t riff_end = std::min<uint64_t>(file_size, uint64_t(8) + uint64_t(riff_size));
@@ -395,20 +522,38 @@ bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error) {
             // FMOD Studio aligns the embedded FSB5 bank inside "SND " to a 32-byte file boundary
             // (align_up(SND+8, 32)); also accept an unpadded FSB5 directly at SND+8.
             const uint64_t aligned = (data_pos + 31u) & ~uint64_t(31u);
-            auto has_fsb5 = [&](uint64_t at) {
+            auto check_magic = [&](uint64_t at, bool encrypted) {
                 if (at < data_pos || at > chunk_end || chunk_end - at < 4) return false;
                 uint8_t magic[4];
-                return file.read(at, magic, 4) && std::memcmp(magic, "FSB5", 4) == 0;
+                if (!file.read(at, magic, 4)) return false;
+                return encrypted ? matches_encrypted_fsb5_magic(magic, key) : (std::memcmp(magic, "FSB5", 4) == 0);
             };
-            if (has_fsb5(aligned)) {
+            // Always check plaintext first (zero overhead for unencrypted banks).
+            if (check_magic(aligned, false)) {
                 out.offset = aligned;
                 out.size = chunk_end - aligned;
+                out.encrypted = false;
                 return true;
             }
-            if (aligned != data_pos && has_fsb5(data_pos)) {
+            if (aligned != data_pos && check_magic(data_pos, false)) {
                 out.offset = data_pos;
                 out.size = chunk_end - data_pos;
+                out.encrypted = false;
                 return true;
+            }
+            if (!key.empty()) {
+                if (check_magic(aligned, true)) {
+                    out.offset = aligned;
+                    out.size = chunk_end - aligned;
+                    out.encrypted = true;
+                    return true;
+                }
+                if (aligned != data_pos && check_magic(data_pos, true)) {
+                    out.offset = data_pos;
+                    out.size = chunk_end - data_pos;
+                    out.encrypted = true;
+                    return true;
+                }
             }
             return fail(error, "RIFF SND chunk does not contain an FSB5 bank");
         }
@@ -420,14 +565,32 @@ bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error) {
 }
 
 bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string* error, Fsb5Location* loc_out) {
+    const std::shared_ptr<const std::vector<uint8_t>> key = fsb5_decrypt_key();
+    const std::string_view key_view =
+        (key && !key->empty()) ? std::string_view(reinterpret_cast<const char*>(key->data()), key->size())
+                               : std::string_view{};
+    return parse_fsb5_bank(file, out, key_view, error, loc_out);
+}
+
+bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string_view key, std::string* error, Fsb5Location* loc_out) {
     out = Fsb5Bank();
     if (loc_out) *loc_out = Fsb5Location();
     Fsb5Location loc;
-    if (!locate_fsb5(file, loc, error)) return false;
+    if (!locate_fsb5(file, loc, key, error)) return false;
     if (loc.size < kFsb5MinHeader) return fail(error, "short FSB5 header");
 
+    // Non-owning shared_ptr stays strictly within this call when wrapping encrypted FSB5 headers.
+    std::unique_ptr<Fsb5DecryptBytes> decrypt_view;
+    if (loc.encrypted) {
+        std::shared_ptr<Bytes> non_owning(&file, [](Bytes*) {});
+        decrypt_view = std::make_unique<Fsb5DecryptBytes>(std::move(non_owning), loc.offset, loc.size, key, 0);
+    }
+    auto read_bank = [&](uint64_t rel_offset, uint8_t* dst, size_t len) -> bool {
+        return decrypt_view ? decrypt_view->read(rel_offset, dst, len) : file.read(loc.offset + rel_offset, dst, len);
+    };
+
     std::vector<uint8_t> head(kFsb5MinHeader);
-    if (!file.read(loc.offset, head.data(), head.size())) return fail(error, "cannot read FSB5 header");
+    if (!read_bank(0, head.data(), head.size())) return fail(error, "cannot read FSB5 header");
 
     size_t need = 0;
     if (!parse_fsb5_all(head.data(), head.size(), loc.size, out, error, &need)) {
@@ -438,7 +601,7 @@ bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string* error, Fsb5Locatio
         } catch (const std::bad_alloc&) {
             return fail(error, "out of memory reading FSB5 sample headers");
         }
-        if (!file.read(loc.offset + have, head.data() + have, need - have))
+        if (!read_bank(have, head.data() + have, need - have))
             return fail(error, "cannot read FSB5 sample headers");
         if (!parse_fsb5_all(head.data(), head.size(), loc.size, out, error)) return false;
     }

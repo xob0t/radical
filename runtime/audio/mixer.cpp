@@ -1202,6 +1202,71 @@ struct Mixer::BusEffectState {
     }
 };
 
+struct Mixer::BusTap {
+    static constexpr uint32_t kFftSize = kBusTapFrames;
+    // Double-sized ring (1024 floats = 4 KiB) ensures a 512-frame reader snapshot never overlaps
+    // a single mixer block write (at most 512 frames), making lock-free reads torn-free.
+    static constexpr uint32_t kRingSize = kFftSize * 2;
+    static constexpr uint32_t kRingMask = kRingSize - 1;
+    static_assert((kFftSize & (kFftSize - 1)) == 0, "kFftSize must be a power of two");
+    static_assert((kRingSize & (kRingSize - 1)) == 0, "kRingSize must be a power of two");
+    static_assert(std::atomic<uint32_t>::is_always_lock_free, "BusTap requires lock-free 32-bit atomics");
+
+    std::atomic<bool> enabled{false};
+    std::atomic<uint32_t> write_pos{0};
+    uint32_t silent_frames = kFftSize;  // mixer-thread-only: skips redundant zero-fills while bus stays quiet
+    std::atomic<uint32_t> samples[kRingSize]{};
+
+    static inline uint32_t float_to_bits(float v) noexcept {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    }
+
+    static inline float bits_to_float(uint32_t bits) noexcept {
+        float v = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
+
+    // Mixer thread only: zero locks, zero heap allocations.
+    void write_audio(const float* stereo, int n, float from_gain, float to_gain, bool fresh_enable) noexcept {
+        if (n <= 0) return;
+        const int start = n > int(kFftSize) ? (n - int(kFftSize)) : 0;
+        const int count = n - start;
+        uint32_t w = write_pos.load(std::memory_order_relaxed);
+        if (fresh_enable && count < int(kFftSize)) {
+            const uint32_t pad = kFftSize - uint32_t(count);
+            for (uint32_t i = 0; i < pad; i++) samples[(w + i) & kRingMask].store(0u, std::memory_order_relaxed);
+            w += pad;
+        }
+        const bool flat = (from_gain == to_gain);
+        for (int i = start; i < n; i++) {
+            const float g =
+                flat ? to_gain
+                     : (i < kRampFrames ? from_gain + (to_gain - from_gain) * (float(i + 1) / float(kRampFrames))
+                                        : to_gain);
+            const float mono = 0.5f * (stereo[2 * i] + stereo[2 * i + 1]) * g;
+            samples[w & kRingMask].store(float_to_bits(std::isfinite(mono) ? mono : 0.0f), std::memory_order_relaxed);
+            w++;
+        }
+        silent_frames = 0;
+        write_pos.store(w, std::memory_order_release);
+    }
+
+    // Mixer thread only: flushes stale samples with silence when a tapped bus goes quiet.
+    void write_silence(int n, bool fresh_enable) noexcept {
+        if (n <= 0) return;
+        if (fresh_enable) silent_frames = 0;
+        if (silent_frames >= kFftSize) return;
+        const uint32_t count = fresh_enable ? kFftSize : std::min<uint32_t>(uint32_t(n), kFftSize - silent_frames);
+        const uint32_t w = write_pos.load(std::memory_order_relaxed);
+        for (uint32_t i = 0; i < count; i++) samples[(w + i) & kRingMask].store(0u, std::memory_order_relaxed);
+        silent_frames += count;
+        write_pos.store(w + count, std::memory_order_release);
+    }
+};
+
 struct Mixer::Bus {
     bool configured = false;
     int parent = 0;
@@ -1211,6 +1276,8 @@ struct Mixer::Bus {
     bool gains_set = false;
     bool preserve_effect_state = false;
     float* buf = nullptr;  // stereo float[block * 2], allocated on main thread, freed in ~Mixer
+    std::atomic<BusTap*> tap{nullptr};  // lazily published from Mixer::bus_taps_[id] on set_bus_tap(id, true)
+    bool tap_was_enabled = false;       // mixer-thread-only transition tracker
     int effect_count = 0;
     BusEffectState effects[kMaxBusEffects];
     // Sends (set_bus_send): after the effects, the bus's signal times the gain into the target bus.
@@ -2643,6 +2710,122 @@ void Mixer::set_source_bus(Source& s, int bus_id, float input_scale) {
     push(std::move(c));
 }
 
+namespace {
+
+const float* fft_window_table(int window_type) {
+    constexpr int kN = Mixer::kBusTapFrames;
+    static const struct WindowTables {
+        float w[6][kN];
+        WindowTables() {
+            constexpr double kTwoPi = 6.28318530717958647692;
+            const double inv_nm1 = 1.0 / double(kN - 1);
+            for (int i = 0; i < kN; i++) {
+                const double t = double(i) * inv_nm1;
+                const double p = kTwoPi * t;
+                w[0][i] = 1.0f;
+                w[1][i] = float(1.0 - std::fabs(2.0 * t - 1.0));
+                w[2][i] = float(0.54 - 0.46 * std::cos(p));
+                w[3][i] = float(0.5 * (1.0 - std::cos(p)));
+                w[4][i] = float(0.42 - 0.5 * std::cos(p) + 0.08 * std::cos(2.0 * p));
+                w[5][i] = float(0.35875 - 0.48829 * std::cos(p) + 0.14128 * std::cos(2.0 * p) -
+                                0.01168 * std::cos(3.0 * p));
+            }
+        }
+    } kTables;
+    return (window_type >= 0 && window_type <= 5) ? kTables.w[window_type] : kTables.w[0];
+}
+
+void radix2_fft(float* re, float* im, int n) {
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    constexpr double kTwoPi = 6.28318530717958647692;
+    for (int len = 2; len <= n; len <<= 1) {
+        const int half = len >> 1;
+        const double ang = -kTwoPi / double(len);
+        const double wlen_r = std::cos(ang);
+        const double wlen_i = std::sin(ang);
+        for (int i = 0; i < n; i += len) {
+            double wr = 1.0;
+            double wi = 0.0;
+            for (int j = 0; j < half; j++) {
+                const int u = i + j;
+                const int v = u + half;
+                const float tr = float(double(re[v]) * wr - double(im[v]) * wi);
+                const float ti = float(double(re[v]) * wi + double(im[v]) * wr);
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+                const double next_wr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = next_wr;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void Mixer::set_bus_tap(int bus_id, bool enabled) {
+    if (bus_id <= 0 || bus_id >= kMaxBuses) return;
+    if (enabled) {
+        if (!bus_taps_[bus_id]) {
+            auto tap = std::make_unique<BusTap>();
+            tap->enabled.store(true, std::memory_order_release);
+            BusTap* raw = tap.get();
+            bus_taps_[bus_id] = std::move(tap);
+            buses_[bus_id].tap.store(raw, std::memory_order_release);
+        } else {
+            bus_taps_[bus_id]->enabled.store(true, std::memory_order_release);
+        }
+    } else if (bus_taps_[bus_id]) {
+        bus_taps_[bus_id]->enabled.store(false, std::memory_order_release);
+    }
+}
+
+int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int window_type) const {
+    if (bus_id <= 0 || bus_id >= kMaxBuses || !out_magnitudes || out_len <= 0) return 0;
+    const BusTap* tap = buses_[bus_id].tap.load(std::memory_order_acquire);
+    if (!tap || !tap->enabled.load(std::memory_order_acquire)) return 0;
+
+    float re[BusTap::kFftSize];
+    float im[BusTap::kFftSize];
+    for (int attempt = 0; attempt < 3; attempt++) {
+        const uint32_t w1 = tap->write_pos.load(std::memory_order_acquire);
+        const uint32_t base = w1 - BusTap::kFftSize;
+        for (uint32_t i = 0; i < BusTap::kFftSize; i++) {
+            re[i] = BusTap::bits_to_float(tap->samples[(base + i) & BusTap::kRingMask].load(std::memory_order_relaxed));
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t w2 = tap->write_pos.load(std::memory_order_acquire);
+        if (uint32_t(w2 - w1) <= (BusTap::kRingSize - BusTap::kFftSize)) break;
+    }
+
+    const float* win = fft_window_table(window_type);
+    for (int i = 0; i < kBusTapFrames; i++) {
+        re[i] *= win[i];
+        im[i] = 0.0f;
+    }
+    radix2_fft(re, im, kBusTapFrames);
+
+    const int written = std::min(out_len, kBusSpectrumBins);
+    constexpr float kInvN = 1.0f / float(kBusTapFrames);
+    for (int i = 0; i < written; i++) {
+        out_magnitudes[i] = std::sqrt(re[i] * re[i] + im[i] * im[i]) * kInvN;
+    }
+    if (out_len > kBusSpectrumBins) {
+        std::memset(out_magnitudes + kBusSpectrumBins, 0, size_t(out_len - kBusSpectrumBins) * sizeof(float));
+    }
+    return written;
+}
+
 // --- Mixer thread ---------------------------------------------------------------------------------
 
 void Mixer::retire_to_dead(Voice* v) {
@@ -3761,6 +3944,15 @@ void Mixer::process_buses(float* out, int n) {
                     }
                 }
             }
+            if (BusTap* tap = b.tap.load(std::memory_order_acquire)) {
+                if (tap->enabled.load(std::memory_order_acquire)) {
+                    const bool fresh = !b.tap_was_enabled;
+                    b.tap_was_enabled = true;
+                    tap->write_silence(n, fresh);
+                } else {
+                    b.tap_was_enabled = false;
+                }
+            }
             continue;
         }
 
@@ -3821,6 +4013,19 @@ void Mixer::process_buses(float* out, int n) {
                 }
             }
             mix_stereo_ramped(dst, b.buf, n, b.post_gain, b.target_post_gain);
+        }
+        if (BusTap* tap = b.tap.load(std::memory_order_acquire)) {
+            if (tap->enabled.load(std::memory_order_acquire)) {
+                const bool fresh = !b.tap_was_enabled;
+                b.tap_was_enabled = true;
+                if (b.post_gain == 0.0f && b.target_post_gain == 0.0f) {
+                    tap->write_silence(n, fresh);
+                } else {
+                    tap->write_audio(b.buf, n, b.post_gain, b.target_post_gain, fresh);
+                }
+            } else {
+                b.tap_was_enabled = false;
+            }
         }
         b.post_gain = b.target_post_gain;
     }

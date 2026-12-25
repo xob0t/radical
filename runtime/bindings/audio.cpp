@@ -821,6 +821,17 @@ RADICAL_ICALL("Radical.Audio::ClearFsb5BankCache()", void, radical_audio_clear_f
     audio::clear_fsb5_bank_cache();
 }
 
+// static extern void Radical.Audio.SetFsb5Key(string key)
+// Sets or clears (when null/empty) the optional FSB5 XOR+bit-reverse decryption key. Never logs the key.
+RADICAL_ICALL("Radical.Audio::SetFsb5Key(System.String)", void, radical_audio_set_fsb5_key, (Il2CppString* key)) {
+    audio::MainCall timed;
+    if (!key) {
+        audio::set_fsb5_key({});
+        return;
+    }
+    audio::set_fsb5_key(managed::to_utf8(key));
+}
+
 // Generic audio bus routing & dynamics icalls (busId 1..kMaxBuses-1; 0 = direct to master).
 RADICAL_ICALL("Radical.Audio::SetBus(System.Int32,System.Int32,System.Single,System.Single)", void,
               radical_audio_set_bus, (int32_t bus_id, int32_t parent_bus_id, float gain, float post_gain)) {
@@ -922,6 +933,26 @@ RADICAL_ICALL("Radical.Audio::SetSourceBus(UnityEngine.AudioSource,System.Int32,
     if (s) {
         if (audio::Mixer* m = audio::mixer()) m->set_source_bus(s->source, bus_id, input_scale);
     }
+}
+
+RADICAL_ICALL("Radical.Audio::SetBusTap(System.Int32,System.Boolean)", void, radical_audio_set_bus_tap,
+              (int32_t bus_id, bool enabled)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_bus_tap(bus_id, enabled);
+}
+
+RADICAL_ICALL("Radical.Audio::GetBusSpectrum(System.Int32,System.Single[],System.Int32)", int32_t,
+              radical_audio_get_bus_spectrum, (int32_t bus_id, Il2CppArray* out_magnitudes, int32_t window_type)) {
+    audio::MainCall timed;
+    if (!out_magnitudes || !il2cpp::il2cpp_array_length) return 0;
+    audio::Mixer* m = audio::mixer();
+    if (!m) return 0;
+    const uint32_t len = il2cpp::il2cpp_array_length(out_magnitudes);
+    if (len == 0) return 0;
+    auto* data = static_cast<float*>(managed::array_data(out_magnitudes));
+    if (!data) return 0;
+    const int out_len = len > uint32_t(INT32_MAX) ? INT32_MAX : int(len);
+    return int32_t(m->get_bus_spectrum(bus_id, data, out_len, window_type));
 }
 
 }  // namespace radical
