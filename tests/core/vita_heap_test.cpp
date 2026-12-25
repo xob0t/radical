@@ -24,6 +24,7 @@ struct FakeKernel {
     static inline size_t max_block = SIZE_MAX;
     static inline size_t min_reserve = emergency_reserve;
     static inline size_t available_calls = 0;
+    static inline size_t release_calls = 0;
     static inline int next_id = 1;
     struct Block { void* base; size_t bytes; };
     static inline std::map<int, Block> blocks;
@@ -42,6 +43,7 @@ struct FakeKernel {
         return p;
     }
     static void release(int uid, void* base) {
+        ++release_calls;
         auto block = blocks.at(uid);
         check(block.base == base);
         ::operator delete(base, std::align_val_t(4096));
@@ -51,6 +53,8 @@ struct FakeKernel {
 };
 
 using NativeHeap = Heap<FakeKernel>;
+static_assert(std::is_trivially_destructible<NativeHeap>::value);
+NativeHeap static_heap_check{};
 
 void growth() {
     NativeHeap h;
@@ -629,7 +633,250 @@ void min_failed_skip_and_single_available_read() {
     FakeKernel::remaining = saved_remaining;
 }
 
+void region_index_and_overflow_fallback() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // Exceed index_capacity with a mix of small pools, buffers pools, and over-aligned large blocks
+    // so both the sorted flat index and the linked-list overflow fallback are exercised together.
+    struct Entry {
+        unsigned char* ptr;
+        size_t size;
+        unsigned char tag;
+    };
+    std::vector<Entry> entries;
+
+    // 1. Create a few small and buffers pools first.
+    for (int i = 0; i < 4; ++i) {
+        auto* s = static_cast<unsigned char*>(h.allocate(128));
+        auto* b = static_cast<unsigned char*>(h.allocate(1800 * 1024));  // ~2 per 4 MiB buffers pool
+        check(s && b);
+        const auto tag_s = static_cast<unsigned char>(0x10 + i);
+        const auto tag_b = static_cast<unsigned char>(0x40 + i);
+        s[0] = s[127] = tag_s;
+        b[0] = b[1800 * 1024 - 1] = tag_b;
+        entries.push_back({s, 128, tag_s});
+        entries.push_back({b, 1800 * 1024, tag_b});
+    }
+    const size_t pool_blocks = FakeKernel::blocks.size();
+    check(pool_blocks >= 3 && h.indexed_regions() == pool_blocks && h.overflow_regions() == 0);
+
+    // 2. Allocate enough 8 KiB-aligned large regions to saturate the flat index and push 64 regions
+    //    into the overflow linked-list fallback (each block is 16 KiB -> ~5 MiB total).
+    constexpr size_t kOverflow = 64;
+    const size_t large_to_alloc = NativeHeap::index_capacity - pool_blocks + kOverflow;
+    for (size_t i = 0; i < large_to_alloc; ++i) {
+        auto* p = static_cast<unsigned char*>(h.allocate(4096, 8192));
+        check(p && uintptr_t(p) % 8192 == 0);
+        const auto tag = static_cast<unsigned char>(0x80 + (i & 0x7f));
+        p[0] = p[4095] = tag;
+        entries.push_back({p, 4096, tag});
+    }
+    check(h.indexed_regions() == NativeHeap::index_capacity);
+    check(h.overflow_regions() == kOverflow);
+    check(FakeKernel::blocks.size() == NativeHeap::index_capacity + kOverflow);
+
+    // Verify owner lookup (usable) and payload integrity across every indexed and overflowed region.
+    for (const auto& e : entries) {
+        check(h.usable(e.ptr) >= e.size);
+        check(e.ptr[0] == e.tag && e.ptr[e.size - 1] == e.tag);
+    }
+
+    // 3. Free half of the indexed large regions, leaving overflowed regions still live, then allocate
+    //    new regions into the vacated index slots and resize both indexed and overflowed entries.
+    size_t freed_indexed = 0;
+    for (size_t i = 8; i < 8 + (NativeHeap::index_capacity - pool_blocks); i += 2) {
+        h.free(entries[i].ptr);
+        entries[i].ptr = nullptr;
+        ++freed_indexed;
+    }
+    check(h.indexed_regions() == NativeHeap::index_capacity - freed_indexed);
+    check(h.overflow_regions() == kOverflow);
+
+    // Refill 16 index slots while overflowed regions remain in fallback.
+    for (size_t i = 0; i < 16; ++i) {
+        auto* p = static_cast<unsigned char*>(h.allocate(4096, 8192));
+        check(p && uintptr_t(p) % 8192 == 0);
+        const auto tag = static_cast<unsigned char>(0x20 + i);
+        p[0] = p[4095] = tag;
+        entries.push_back({p, 4096, tag});
+    }
+    check(h.indexed_regions() == NativeHeap::index_capacity - freed_indexed + 16);
+    check(h.overflow_regions() == kOverflow);
+
+    // Resize one overflowed entry into a smaller pooled allocation (frees its overflowed large block).
+    const size_t overflow_idx = 8 + (NativeHeap::index_capacity - pool_blocks) + 5;
+    check(entries[overflow_idx].ptr != nullptr);
+    const unsigned char overflow_tag = entries[overflow_idx].tag;
+    auto* moved = static_cast<unsigned char*>(h.resize(entries[overflow_idx].ptr, 256));
+    check(moved && moved[0] == overflow_tag && h.usable(moved) >= 256);
+    moved[255] = overflow_tag;
+    entries[overflow_idx] = {moved, 256, overflow_tag};
+    check(h.overflow_regions() == kOverflow - 1);
+
+    // Verify all remaining entries (indexed + overflowed + pools) and free in reverse order.
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (!it->ptr) continue;
+        check(h.usable(it->ptr) >= it->size);
+        check(it->ptr[0] == it->tag && it->ptr[it->size - 1] == it->tag);
+        h.free(it->ptr);
+    }
+    check(h.indexed_regions() == 0 && h.overflow_regions() == 0);
+    check(h.committed() == 0 && h.live() == 0 && FakeKernel::blocks.empty());
+    FakeKernel::remaining = saved_remaining;
+}
+
+void detached_release_outside_lock() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. free_detached(nullptr) is a no-op with zero backend release calls.
+    FakeKernel::release_calls = 0;
+    auto rel = h.free_detached(nullptr);
+    check(!rel && FakeKernel::release_calls == 0);
+
+    // 2. Pooled allocation: freeing while another allocation pins the pool returns empty ReleasedBlock;
+    //    freeing the final allocation detaches the pool WITHOUT calling Backend::release().
+    void* a = h.allocate(128);
+    void* b = h.allocate(128);
+    check(a && b && FakeKernel::blocks.size() == 1);
+    const int pool_uid = FakeKernel::blocks.begin()->first;
+    void* const pool_base = FakeKernel::blocks.begin()->second.base;
+
+    FakeKernel::release_calls = 0;
+    rel = h.free_detached(a);
+    check(!rel && FakeKernel::release_calls == 0 && FakeKernel::blocks.size() == 1);
+    check(h.committed() == 4 * MiB && h.live() > 0 && h.indexed_regions() == 1);
+
+    rel = h.free_detached(b);
+    check(bool(rel) && rel.uid == pool_uid && rel.base == pool_base);
+    check(FakeKernel::release_calls == 0);  // Backend::release must NOT run inside free_detached!
+    check(FakeKernel::blocks.size() == 1);  // Kernel still owns the block until caller releases it.
+    check(h.committed() == 0 && h.live() == 0 && h.indexed_regions() == 0);
+    FakeKernel::release(rel.uid, rel.base);
+    check(FakeKernel::release_calls == 1 && FakeKernel::blocks.empty());
+
+    // 3. Large (non-pooled) allocation: free_detached returns exact uid/base without releasing.
+    void* big = h.allocate(5 * MiB);
+    check(big && FakeKernel::blocks.size() == 1);
+    const int big_uid = FakeKernel::blocks.begin()->first;
+    void* const big_base = FakeKernel::blocks.begin()->second.base;
+
+    FakeKernel::release_calls = 0;
+    rel = h.free_detached(big);
+    check(bool(rel) && rel.uid == big_uid && rel.base == big_base);
+    check(FakeKernel::release_calls == 0 && FakeKernel::blocks.size() == 1);
+    check(h.committed() == 0 && h.live() == 0);
+    FakeKernel::release(rel.uid, rel.base);
+    check(FakeKernel::release_calls == 1 && FakeKernel::blocks.empty());
+
+    // 4. resize_detached:
+    //    - growing sole pooled alloc into a large block detaches the empty 4 MiB pool;
+    //    - in-place keep returns empty ReleasedBlock;
+    //    - shrinking large block into a pool detaches the large block;
+    //    - resize to 0 detaches the pool and returns nullptr.
+    auto* p = static_cast<unsigned char*>(h.allocate(256));
+    check(p && FakeKernel::blocks.size() == 1);
+    std::memset(p, 0xcd, 256);
+    const int first_pool_uid = FakeKernel::blocks.begin()->first;
+    void* const first_pool_base = FakeKernel::blocks.begin()->second.base;
+
+    FakeKernel::release_calls = 0;
+    NativeHeap::ReleasedBlock resize_rel;
+    auto* grown = static_cast<unsigned char*>(h.resize_detached(p, 5 * MiB, resize_rel));
+    check(grown && grown[0] == 0xcd && grown[255] == 0xcd);
+    check(bool(resize_rel) && resize_rel.uid == first_pool_uid && resize_rel.base == first_pool_base);
+    check(FakeKernel::release_calls == 0 && FakeKernel::blocks.size() == 2);
+    FakeKernel::release(resize_rel.uid, resize_rel.base);
+    check(FakeKernel::release_calls == 1 && FakeKernel::blocks.size() == 1);
+
+    const int grown_uid = FakeKernel::blocks.begin()->first;
+    void* const grown_base = FakeKernel::blocks.begin()->second.base;
+    // In-place keep (within (old/2, old]).
+    void* same = h.resize_detached(grown, 4 * MiB, resize_rel);
+    check(same == grown && !resize_rel && FakeKernel::release_calls == 1);
+
+    // Shrink large block into a small pool: detaches large block without calling Backend::release.
+    auto* shrunk = static_cast<unsigned char*>(h.resize_detached(grown, 64, resize_rel));
+    check(shrunk && shrunk[0] == 0xcd && shrunk[63] == 0xcd);
+    check(bool(resize_rel) && resize_rel.uid == grown_uid && resize_rel.base == grown_base);
+    check(FakeKernel::release_calls == 1 && FakeKernel::blocks.size() == 2);
+    FakeKernel::release(resize_rel.uid, resize_rel.base);
+    check(FakeKernel::release_calls == 2 && FakeKernel::blocks.size() == 1);
+
+    // Resize to 0 detaches the remaining pool without calling Backend::release.
+    const int shrunk_pool_uid = FakeKernel::blocks.begin()->first;
+    void* const shrunk_pool_base = FakeKernel::blocks.begin()->second.base;
+    void* zeroed = h.resize_detached(shrunk, 0, resize_rel);
+    check(!zeroed && bool(resize_rel) && resize_rel.uid == shrunk_pool_uid && resize_rel.base == shrunk_pool_base);
+    check(FakeKernel::release_calls == 2 && FakeKernel::blocks.size() == 1);
+    FakeKernel::release(resize_rel.uid, resize_rel.base);
+    check(FakeKernel::release_calls == 3 && FakeKernel::blocks.empty());
+    check(h.committed() == 0 && h.live() == 0 && h.indexed_regions() == 0);
+
+    FakeKernel::remaining = saved_remaining;
+}
+
+void allocate_single_available_syscall() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. First allocation queries Backend::available() once; subsequent pool hits query it 0 times.
+    FakeKernel::available_calls = 0;
+    void* p0 = h.allocate(64 * 1024);
+    check(p0 && FakeKernel::available_calls == 1);
+    FakeKernel::available_calls = 0;
+    void* p1 = h.allocate(64 * 1024);
+    check(p1 && FakeKernel::available_calls == 0);
+    h.free(p0);
+    h.free(p1);
+    check(FakeKernel::blocks.empty());
+
+    // 2. Emergency fallback path (remaining = 45 MiB < 48 MiB soft_reserve): pool growth at soft
+    //    misses, large at soft misses, secondary misses, then emergency pool at hard succeeds —
+    //    all using ONE Backend::available() call instead of 4+.
+    FakeKernel::remaining = 45 * MiB;
+    FakeKernel::available_calls = 0;
+    void* emerg = h.allocate(1 * MiB);
+    check(emerg && FakeKernel::available_calls == 1);
+    h.free(emerg);
+    check(FakeKernel::blocks.empty());
+
+    // 3. Soft-capped allocation failing below soft_reserve (soft target + soft min + soft large):
+    //    queries Backend::available() only ONCE.
+    FakeKernel::remaining = 47 * MiB;
+    FakeKernel::available_calls = 0;
+    check(!h.allocate_soft(1 * MiB));
+    check(FakeKernel::available_calls == 1);
+
+    // 4. Mandatory allocation failing all the way to OOM at hard_reserve (soft target + soft min +
+    //    soft large + hard target + hard min + hard large): queries Backend::available() only ONCE.
+    FakeKernel::remaining = emergency_reserve;
+    FakeKernel::available_calls = 0;
+    check(!h.allocate(1 * MiB));
+    check(FakeKernel::available_calls == 1);
+
+    // 5. Fragmented kernel partition (max_block forces target->minimum fallback, and complete failure):
+    //    each allocate() still queries Backend::available() only ONCE.
+    FakeKernel::remaining = saved_remaining;
+    FakeKernel::max_block = 1500 * 1024;
+    FakeKernel::available_calls = 0;
+    void* min_fallback = h.allocate(1 * MiB);
+    check(min_fallback && FakeKernel::available_calls == 1);
+    h.free(min_fallback);
+
+    FakeKernel::max_block = 32 * 1024;
+    FakeKernel::available_calls = 0;
+    check(!h.allocate(1 * MiB));
+    check(FakeKernel::available_calls == 1);
+
+    FakeKernel::max_block = SIZE_MAX;
+    FakeKernel::remaining = saved_remaining;
+    check(FakeKernel::blocks.empty());
+}
+
 int main() {
+    check(static_heap_check.committed() == 0 && static_heap_check.indexed_regions() == 0);
     growth();
     large_reuses_existing_tlsf_pool();
     emergency_reserve_and_oom_recovery();
@@ -637,6 +884,9 @@ int main() {
     soft_alloc_and_soft_headroom();
     oldest_first_pool_packing_and_tail_rollback();
     min_failed_skip_and_single_available_read();
+    region_index_and_overflow_fallback();
+    detached_release_outside_lock();
+    allocate_single_available_syscall();
     semantics();
     churn();
 }
