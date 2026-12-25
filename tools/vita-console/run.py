@@ -790,9 +790,14 @@ def _verify_app0_data(c, meta, data_rel, tree=None, texture_subst="", texture_pa
     the VPK-side checks run. Returns (data digest, texture subst SHA-256, texture pack SHA-256)."""
     app_dir = f"ux0:app/{meta.title_id}"
     prefix = data_rel.lower() + "/"
-    if prefix + "globalgamemanagers" not in meta.entries:
-        raise device.Failed(f"{meta.path}: no game data in the VPK at app0:/{data_rel} (no globalgamemanagers)")
-    hash_keys = {"radical-game.txt", prefix + "globalgamemanagers"}
+    data_marker = None
+    for cand in ("globalgamemanagers", "data.unity3d"):
+        if prefix + cand in meta.entries:
+            data_marker = prefix + cand
+            break
+    if data_marker is None:
+        raise device.Failed(f"{meta.path}: no game data in the VPK at app0:/{data_rel} (no globalgamemanagers or data.unity3d)")
+    hash_keys = {"radical-game.txt", data_marker}
 
     # Effective texture substitution pack
     req_raw = vpk_read(meta, prefix + "radical-textures.required")
@@ -1005,7 +1010,7 @@ def _verify_staged_data(c, data_dir, texture_subst="", texture_pack="", texture_
       (against texture_pack_sha256 when set)."""
     if not valid_data_path(data_dir):
         raise device.Failed(f"{c.host}: data folder {data_dir!r} is not inside ux0:radical-data")
-    if c.size(f"{data_dir}/globalgamemanagers") is None:
+    if c.size(f"{data_dir}/globalgamemanagers") is None and c.size(f"{data_dir}/data.unity3d") is None:
         raise device.Failed(f"{c.host}: no game data at {data_dir} (stage it with the game port's tool)")
 
     stage_rec = device.text_or_none(c, f"{data_dir}/.radical-stage")
@@ -1082,7 +1087,8 @@ def _verify_staged_data(c, data_dir, texture_subst="", texture_pack="", texture_
         hash_keys = []
         for low in sorted(want_keys):
             _, want_sz, _ = manifest_files[low]
-            if (low in ("globalgamemanagers", "radical-textures.required", "radical-textures/manifest.bin")
+            if (low in ("globalgamemanagers", "data.unity3d", "radical-textures.required",
+                        "radical-textures/manifest.bin")
                     or want_sz <= STAGE_HASH_SMALL_BYTES):
                 hash_keys.append(low)
         rel_list = [live_files[low][0] for low in hash_keys]
@@ -1568,12 +1574,13 @@ def _validate_game_prereqs(c, meta, env_list, input_path=None):
             sys.exit(f"{meta.path}: {name} app0:/{rel} is not in the VPK")
     if not bench_mode:
         if data_rel is not None:
-            if f"{data_rel}/globalgamemanagers".lower() not in meta.entries:
+            if (f"{data_rel}/globalgamemanagers".lower() not in meta.entries
+                    and f"{data_rel}/data.unity3d".lower() not in meta.entries):
                 sys.exit(f"{meta.path}: the data folder is {data_dir}, but the VPK has no "
-                         f"{data_rel}/globalgamemanagers")
+                         f"{data_rel}/globalgamemanagers or data.unity3d")
         elif not valid_data_path(data_dir):
             sys.exit(f"effective data folder {data_dir!r} is not a folder inside ux0:radical-data or app0:")
-        elif c.size(f"{data_dir}/globalgamemanagers") is None:
+        elif c.size(f"{data_dir}/globalgamemanagers") is None and c.size(f"{data_dir}/data.unity3d") is None:
             sys.exit(f"no game data at {data_dir} on {c.host}: stage it with the game port's tool")
     if input_path and not Path(input_path).is_file():
         sys.exit(f"no input script: {input_path}")

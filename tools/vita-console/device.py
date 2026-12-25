@@ -675,33 +675,64 @@ class Console:
         except (OSError, Failed):
             pass
 
+    def _install_via_ftp(self, vpk, size):
+        """Uploads a VPK over FTP to ux0:data/radical-console/ and installs it from storage.
+        Needed when vitacompanion's streamed 'install -' hits out-of-memory on large VPKs."""
+        self.mkdirs(AGENT_DIR)
+        remote = f"{AGENT_DIR}/install-{secrets.token_hex(4)}.vpk"
+        t0 = time.monotonic()
+        print(f"install: uploading {size / 2**20:.1f} MiB via FTP to {remote}", flush=True)
+        try:
+            self.put(vpk, remote, blocksize=1 << 20)
+            wait = install_answer_seconds(size)
+            print(f"install: uploaded in {time.monotonic() - t0:.1f} s; promoting {remote}", flush=True)
+            reply = self.cmd(f"install {remote}", timeout=wait)
+        finally:
+            try:
+                self.remove(remote)
+            except Exception as exc:
+                print(f"install: warning: failed to remove staged {remote}: {exc}", flush=True)
+        if not reply.startswith("Installed"):
+            raise Failed(f"installing {vpk} (via {remote}): {reply or 'no answer'}")
+        return reply
+
     def install(self, vpk):
         """Streams the VPK to vitacompanion's installer ("install - <size>", then the bytes; the console unpacks it
-        as it arrives and promotes it after the last byte). A big VPK (one carrying its game data) prints its
-        progress, and the wait for the answer grows with its size."""
+        as it arrives and promotes it after the last byte). Falls back to FTP staging when vitacompanion reports
+        out-of-memory on a large VPK."""
         self.check_lock()
         size = os.path.getsize(vpk)
         with socket.create_connection((self.host, 1338), timeout=30) as s, open(vpk, "rb") as f:
             s.sendall(f"install - {size}\n".encode())
             s.settimeout(300)  # the console stops reading while it writes out a large file
             sent, shown, t0 = 0, 0, time.monotonic()
-            while chunk := f.read(1 << 20):
-                s.sendall(chunk)
-                sent += len(chunk)
-                if size >= INSTALL_PROGRESS_BYTES and (sent - shown >= INSTALL_PROGRESS_BYTES or sent == size):
-                    shown = sent
-                    secs = max(time.monotonic() - t0, 0.001)
-                    print(f"install: sent {sent >> 20} of {size >> 20} MiB ({sent / 2**20 / secs:.1f} MiB/s)",
-                          flush=True)
+            send_err = None
+            try:
+                while chunk := f.read(1 << 20):
+                    s.sendall(chunk)
+                    sent += len(chunk)
+                    if size >= INSTALL_PROGRESS_BYTES and (sent - shown >= INSTALL_PROGRESS_BYTES or sent == size):
+                        shown = sent
+                        secs = max(time.monotonic() - t0, 0.001)
+                        print(f"install: sent {sent >> 20} of {size >> 20} MiB ({sent / 2**20 / secs:.1f} MiB/s)",
+                              flush=True)
+            except OSError as exc:
+                send_err = exc
             wait = install_answer_seconds(size)
-            if size >= INSTALL_PROGRESS_BYTES:
+            if size >= INSTALL_PROGRESS_BYTES and sent == size:
                 print(f"install: all sent in {time.monotonic() - t0:.0f} s; waiting up to {wait} s for the console "
                       "to finish", flush=True)
             s.settimeout(wait)
             reply = b""
-            while not reply.endswith(b"\n") and (chunk := s.recv(4096)):
-                reply += chunk
+            try:
+                while not reply.endswith(b"\n") and (chunk := s.recv(4096)):
+                    reply += chunk
+            except OSError:
+                if not reply and send_err is not None:
+                    raise Failed(f"installing {vpk}: connection dropped after {sent} of {size} bytes ({send_err})")
         reply = reply.decode(errors="replace").strip()
+        if "out of memory" in reply.lower():
+            return self._install_via_ftp(vpk, size)
         if not reply.startswith("Installed"):
             raise Failed(f"installing {vpk}: {reply or 'no answer'}")
         return reply

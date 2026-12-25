@@ -26,11 +26,23 @@ void* _aligned_malloc(uintptr_t size, uintptr_t alignment);
 void _aligned_free(void* ptr);
 int32_t CopyFileExW(void* existing_file, void* new_file, intptr_t progress_routine, intptr_t data, void* cancel,
                     int32_t copy_flags);
+int32_t SetFileAttributesW(void* file_name, int32_t file_attributes);
 int32_t GetComputerNameW(void* buffer, void* size);
 intptr_t LoadLibraryExW(void* file_name, intptr_t file, int32_t flags);
 uint8_t GetUserNameExW(int32_t name_format, void* name_buffer, void* size);
 uint32_t ConvertInterfaceLuidToIndex(void* interface_luid, void* interface_index);
 uint32_t ConvertInterfaceNameToLuidW(void* interface_name, void* interface_luid);
+uint32_t BCryptOpenAlgorithmProvider(void* algorithm, void* alg_id, void* impl, int32_t flags);
+uint32_t BCryptCloseAlgorithmProvider(intptr_t algorithm, int32_t flags);
+uint32_t BCryptGetProperty(intptr_t obj, void* prop, void* output, int32_t output_len, void* result_len,
+                           int32_t flags);
+uint32_t BCryptCreateHash(intptr_t algorithm, void* hash_handle, intptr_t hash_object, int32_t hash_object_len,
+                          void* secret, int32_t secret_len, int32_t flags);
+uint32_t BCryptHashData(intptr_t hash_handle, void* input, int32_t input_len, int32_t flags);
+uint32_t BCryptFinishHash(intptr_t hash_handle, void* output, int32_t output_len, int32_t flags);
+uint32_t BCryptDestroyHash(intptr_t hash_handle);
+uint32_t BCryptHash(uintptr_t algorithm, void* secret, int32_t secret_len, void* input, int32_t input_len,
+                    void* output, int32_t output_len);
 }  // namespace radical_vita_shim_host_test
 
 namespace shim = radical_vita_shim_host_test;
@@ -305,9 +317,17 @@ void test_aligned_and_system_shims() {
     shim::_aligned_free(p);
     shim::_aligned_free(nullptr);
 
-    // CopyFileExW path validation on host
+    // CopyFileExW & SetFileAttributesW path validation on host
     expect_eq(shim::CopyFileExW(nullptr, nullptr, 0, 0, nullptr, 0), 0, "CopyFileExW null");
     expect_eq(shim::GetLastError(), kErrPathNotFound, "CopyFileExW null err");
+    expect_eq(shim::SetFileAttributesW(nullptr, 0), 0, "SetFileAttributesW null");
+    expect_eq(shim::GetLastError(), kErrInvalidParam, "SetFileAttributesW null err");
+    const uint16_t empty_wstr[] = {0};
+    expect_eq(shim::SetFileAttributesW(const_cast<uint16_t*>(empty_wstr), 0), 0, "SetFileAttributesW empty");
+    expect_eq(shim::GetLastError(), kErrPathNotFound, "SetFileAttributesW empty err");
+    const uint16_t sample_path[] = {'u', 'x', '0', ':', 's', 'a', 'v', 'e', '.', 'd', 'a', 't', 0};
+    expect_eq(shim::SetFileAttributesW(const_cast<uint16_t*>(sample_path), 0x80), 0, "SetFileAttributesW valid host");
+    expect_eq(shim::GetLastError(), kErrNotSupported, "SetFileAttributesW valid host err");
 
     // GetComputerNameW
     expect_eq(shim::GetComputerNameW(nullptr, nullptr), 0, "GetComputerNameW null size");
@@ -348,6 +368,182 @@ void test_aligned_and_system_shims() {
     expect_eq(luid, 0u, "ConvertInterfaceNameToLuidW zeroed");
 }
 
+std::string to_hex(const uint8_t* data, size_t n) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(n * 2, '0');
+    for (size_t i = 0; i < n; ++i) {
+        out[2 * i] = kHex[data[i] >> 4];
+        out[2 * i + 1] = kHex[data[i] & 0xF];
+    }
+    return out;
+}
+
+void test_bcrypt_hashing() {
+    constexpr uint32_t kStatusSuccess = 0;
+    constexpr uint32_t kStatusInvalidHandle = 0xC0000008u;
+    constexpr uint32_t kStatusInvalidParam = 0xC000000Du;
+    constexpr uint32_t kStatusBufferTooSmall = 0xC0000023u;
+    constexpr uint32_t kStatusNotSupported = 0xC00000BBu;
+    constexpr int32_t kReusable = 0x20;
+    const uint16_t kSha256[] = {'S', 'H', 'A', '2', '5', '6', 0};
+    const uint16_t kSha1[] = {'S', 'H', 'A', '1', 0};
+    const uint16_t kMd5[] = {'M', 'D', '5', 0};
+    const uint16_t kUnknown[] = {'S', 'H', 'A', '9', '9', '9', 0};
+    const uint16_t kPropDigestLen[] = {'H', 'a', 's', 'h', 'D', 'i', 'g', 'e', 's', 't', 'L', 'e', 'n', 'g', 't', 'h', 0};
+
+    // Unknown algorithm rejected.
+    intptr_t bad_alg = 123;
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&bad_alg, const_cast<uint16_t*>(kUnknown), nullptr, 0),
+              kStatusNotSupported, "BCrypt unknown alg");
+    expect_eq(bad_alg, 0, "BCrypt unknown alg zeroed");
+
+    // SHA-256("abc") via provider + streaming hash + reusable hash.
+    intptr_t alg = 0;
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&alg, const_cast<uint16_t*>(kSha256), nullptr, kReusable),
+              kStatusSuccess, "BCrypt open SHA256");
+    uint32_t dlen = 0;
+    int32_t res_len = 0;
+    expect_eq(shim::BCryptGetProperty(alg, const_cast<uint16_t*>(kPropDigestLen), &dlen, 4, &res_len, 0),
+              kStatusSuccess, "BCrypt HashDigestLength");
+    expect_eq(dlen, 32u, "SHA256 digest len");
+    expect_eq(res_len, 4, "SHA256 prop result len");
+
+    intptr_t h = 0;
+    expect_eq(shim::BCryptCreateHash(alg, &h, 0, 0, nullptr, 0, kReusable), kStatusSuccess, "BCrypt create SHA256");
+    expect_eq(shim::BCryptHashData(h, const_cast<char*>("ab"), 2, 0), kStatusSuccess, "SHA256 part 1");
+    expect_eq(shim::BCryptHashData(h, const_cast<char*>("c"), 1, 0), kStatusSuccess, "SHA256 part 2");
+    uint8_t digest[32]{};
+    expect_eq(shim::BCryptFinishHash(h, digest, 32, 0), kStatusSuccess, "SHA256 finish");
+    expect_str(to_hex(digest, 32), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "SHA256('abc')");
+
+    // Reusable hash computes SHA256("") cleanly on second cycle.
+    expect_eq(shim::BCryptFinishHash(h, digest, 32, 0), kStatusSuccess, "SHA256 reusable empty");
+    expect_str(to_hex(digest, 32), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+               "SHA256('') reusable");
+    expect_eq(shim::BCryptDestroyHash(h), kStatusSuccess, "BCryptDestroyHash");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "BCryptCloseAlgorithmProvider");
+
+    // MD5("abc") and SHA1("abc") via pseudo-handles + BCryptHash one-shot.
+    uint8_t md5_out[16]{};
+    expect_eq(shim::BCryptHash(0x21u, nullptr, 0, const_cast<char*>("abc"), 3, md5_out, 16), kStatusSuccess,
+              "BCryptHash MD5");
+    expect_str(to_hex(md5_out, 16), "900150983cd24fb0d6963f7d28e17f72", "MD5('abc')");
+
+    uint8_t sha1_out[20]{};
+    expect_eq(shim::BCryptHash(0x31u, nullptr, 0, const_cast<char*>("abc"), 3, sha1_out, 20), kStatusSuccess,
+              "BCryptHash SHA1");
+    expect_str(to_hex(sha1_out, 20), "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA1('abc')");
+
+    // HMAC-SHA256 RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    // Windows SDK bcrypt.h pseudo-handles: 0x91 (HMAC-MD5), 0xA1 (HMAC-SHA1), 0xB1 (HMAC-SHA256).
+    uint8_t hmac_out[32]{};
+    expect_eq(shim::BCryptHash(0x000000B1u, const_cast<char*>("Jefe"), 4,
+                               const_cast<char*>("what do ya want for nothing?"), 28, hmac_out, 32),
+              kStatusSuccess, "BCryptHash HMAC-SHA256");
+    expect_str(to_hex(hmac_out, 32), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+               "HMAC-SHA256 RFC 4231 #2");
+
+    // HMAC-MD5 (0x91) & HMAC-SHA1 (0xA1) RFC 2202 Test Case 2.
+    uint8_t hmac_md5[16]{};
+    expect_eq(shim::BCryptHash(0x00000091u, const_cast<char*>("Jefe"), 4,
+                               const_cast<char*>("what do ya want for nothing?"), 28, hmac_md5, 16),
+              kStatusSuccess, "BCryptHash HMAC-MD5");
+    expect_str(to_hex(hmac_md5, 16), "750c783e6ab0b503eaa86e310a5db738", "HMAC-MD5 RFC 2202 #2");
+
+    uint8_t hmac_sha1[20]{};
+    expect_eq(shim::BCryptHash(0x000000A1u, const_cast<char*>("Jefe"), 4,
+                               const_cast<char*>("what do ya want for nothing?"), 28, hmac_sha1, 20),
+              kStatusSuccess, "BCryptHash HMAC-SHA1");
+    expect_str(to_hex(hmac_sha1, 20), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "HMAC-SHA1 RFC 2202 #2");
+
+    // HMAC-SHA256 with >64-byte key (RFC 4231 Test Case 6: 131 bytes of 0xaa) and empty key.
+    {
+        std::vector<uint8_t> long_key(131, 0xAA);
+        const char* msg = "Test Using Larger Than Block-Size Key - Hash Key First";
+        expect_eq(shim::BCryptHash(0x000000B1u, long_key.data(), static_cast<int32_t>(long_key.size()),
+                                   const_cast<char*>(msg), static_cast<int32_t>(std::strlen(msg)), hmac_out, 32),
+                  kStatusSuccess, "HMAC-SHA256 RFC 4231 #6 (>64B key)");
+        expect_str(to_hex(hmac_out, 32), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+                   "HMAC-SHA256 >64B key digest");
+
+        expect_eq(shim::BCryptHash(0x000000B1u, nullptr, 0, const_cast<char*>(""), 0, hmac_out, 32), kStatusSuccess,
+                  "HMAC-SHA256 empty key");
+        expect_str(to_hex(hmac_out, 32), "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad",
+                   "HMAC-SHA256('', '')");
+    }
+
+    // Block-boundary inputs (55, 56, 63, 64, 128 bytes of 'a') for SHA-256, SHA-1, and MD5.
+    {
+        struct BoundaryVec {
+            size_t len;
+            const char* sha256;
+            const char* sha1;
+            const char* md5;
+        };
+        const BoundaryVec vecs[] = {
+            {55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+             "c1c8bbdc22796e28c0e15163d20899b65621d65a", "ef1772b6dff9a122358552954ad0df65"},
+            {56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+             "c2db330f6083854c99d4b5bfb6e8f29f201be699", "3b0c8ac703f828b04c6c197006d17218"},
+            {63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+             "03f09f5b158a7a8cdad920bddc29b81c18a551f5", "b06521f39153d618550606be297466d5"},
+            {64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+             "0098ba824b5c16427bd7a1122a5a442a25ec644d", "014842d480b571495a4a0363793f7367"},
+            {128, "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e",
+             "ad5b3fdbcb526778c2839d2f151ea753995e26a0", "e510683b3f5ffe4093d021808bc6ff70"},
+        };
+        for (const auto& v : vecs) {
+            std::string msg(v.len, 'a');
+            expect_eq(shim::BCryptHash(0x41u, nullptr, 0, msg.data(), static_cast<int32_t>(v.len), digest, 32),
+                      kStatusSuccess, "SHA256 boundary " + std::to_string(v.len));
+            expect_str(to_hex(digest, 32), v.sha256, "SHA256(" + std::to_string(v.len) + "x'a')");
+            expect_eq(shim::BCryptHash(0x31u, nullptr, 0, msg.data(), static_cast<int32_t>(v.len), sha1_out, 20),
+                      kStatusSuccess, "SHA1 boundary " + std::to_string(v.len));
+            expect_str(to_hex(sha1_out, 20), v.sha1, "SHA1(" + std::to_string(v.len) + "x'a')");
+            expect_eq(shim::BCryptHash(0x21u, nullptr, 0, msg.data(), static_cast<int32_t>(v.len), md5_out, 16),
+                      kStatusSuccess, "MD5 boundary " + std::to_string(v.len));
+            expect_str(to_hex(md5_out, 16), v.md5, "MD5(" + std::to_string(v.len) + "x'a')");
+        }
+    }
+
+    // Error handling: STATUS_BUFFER_TOO_SMALL, null secret with len>0, non-reusable post-finish rejection,
+    // invalid handle & double-close rejection.
+    {
+        uint8_t tiny[8]{};
+        expect_eq(shim::BCryptHash(0x41u, nullptr, 0, const_cast<char*>("abc"), 3, tiny, 8), kStatusBufferTooSmall,
+                  "BCryptHash buffer too small");
+        expect_eq(shim::BCryptHash(0x000000B1u, nullptr, 4, const_cast<char*>("abc"), 3, digest, 32),
+                  kStatusInvalidParam, "BCryptHash null secret with len > 0");
+        expect_eq(shim::BCryptCreateHash(0x000000B1u, &h, 0, 0, nullptr, 4, 0), kStatusInvalidParam,
+                  "BCryptCreateHash null secret with len > 0");
+
+        intptr_t nr_h = 0;
+        expect_eq(shim::BCryptCreateHash(0x41u, &nr_h, 0, 0, nullptr, 0, 0), kStatusSuccess,
+                  "BCryptCreateHash non-reusable");
+        expect_eq(shim::BCryptFinishHash(nr_h, tiny, 8, 0), kStatusBufferTooSmall,
+                  "BCryptFinishHash buffer too small");
+        expect_eq(shim::BCryptFinishHash(nr_h, digest, 32, 0), kStatusSuccess, "BCryptFinishHash non-reusable");
+        expect_eq(shim::BCryptHashData(nr_h, const_cast<char*>("x"), 1, 0), kStatusInvalidHandle,
+                  "BCryptHashData rejected after non-reusable finish");
+        expect_eq(shim::BCryptFinishHash(nr_h, digest, 32, 0), kStatusInvalidHandle,
+                  "BCryptFinishHash rejected after non-reusable finish");
+        expect_eq(shim::BCryptDestroyHash(nr_h), kStatusSuccess, "BCryptDestroyHash valid");
+        expect_eq(shim::BCryptDestroyHash(nr_h), kStatusInvalidHandle, "BCryptDestroyHash double-destroy");
+        expect_eq(shim::BCryptDestroyHash(0x123456), kStatusInvalidHandle, "BCryptDestroyHash invalid handle");
+    }
+
+    // Provider-opened MD5 & SHA1 sanity check + double-close returns STATUS_INVALID_HANDLE.
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&alg, const_cast<uint16_t*>(kMd5), nullptr, 0), kStatusSuccess,
+              "open MD5");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "close MD5");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusInvalidHandle, "double-close MD5");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(0x123456, 0), kStatusInvalidHandle, "close invalid alg");
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&alg, const_cast<uint16_t*>(kSha1), nullptr, 0), kStatusSuccess,
+              "open SHA1");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "close SHA1");
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +552,7 @@ int main() {
     test_expand_environment_strings();
     test_dynamic_time_zone_info();
     test_aligned_and_system_shims();
+    test_bcrypt_hashing();
     if (failed) {
         std::fprintf(stderr, "%d win32_vita_shim test(s) failed\n", failed);
         return 1;
