@@ -228,6 +228,56 @@ void test_cache_pack_roundtrip() {
                "unwrapping a slice from RGXP cache pack succeeds");
     }
     expect(!parse_cache_pack_index(pack.data(), 10, pack.size(), index, why), "truncated RGXP header rejected");
+
+    // Streaming header + index-only slice tests (for packs > 1 MiB where only the prefix is read into RAM).
+    size_t index_bytes = 0;
+    expect(parse_cache_pack_header(pack.data(), 12, pack.size(), index_bytes, why) && index_bytes == 12 + 2 * 16,
+           "parse_cache_pack_header computes index prefix size from 12-byte header");
+    const size_t valid_index_bytes = index_bytes;
+    std::vector<CachePackEntry> stream_index;
+    expect(parse_cache_pack_index(pack.data(), valid_index_bytes, pack.size(), stream_index, why) &&
+               stream_index.size() == 2 && find_in_cache_pack(stream_index, k1) != nullptr &&
+               find_in_cache_pack(stream_index, k2) != nullptr,
+           "parse_cache_pack_index accepts index-only prefix with full total_file_size");
+
+    // Empty pack (count == 0) is accepted cleanly.
+    const std::vector<uint8_t> empty_pack = encode_cache_pack({});
+    expect(parse_cache_pack_header(empty_pack.data(), empty_pack.size(), empty_pack.size(), index_bytes, why) &&
+               index_bytes == 12 &&
+               parse_cache_pack_index(empty_pack.data(), empty_pack.size(), empty_pack.size(), stream_index, why) &&
+               stream_index.empty(),
+           "empty RGXP pack (count == 0) parses cleanly");
+
+    // Header validation rejects bad magic, bad version, oversized count (> 65536), and truncated total_file_size.
+    auto bad = pack;
+    bad[0] = 'X';
+    expect(!parse_cache_pack_header(bad.data(), 12, bad.size(), index_bytes, why), "bad RGXP magic rejected");
+    bad = pack;
+    bad[4] = 99;
+    expect(!parse_cache_pack_header(bad.data(), 12, bad.size(), index_bytes, why), "bad RGXP version rejected");
+    bad = pack;
+    bad[8] = 1; bad[9] = 0; bad[10] = 1; bad[11] = 0;  // 65537 > kMaxPackEntries
+    expect(!parse_cache_pack_header(bad.data(), 12, 10ull * 1024 * 1024, index_bytes, why),
+           "RGXP count > 65536 rejected");
+    expect(!parse_cache_pack_header(pack.data(), 12, valid_index_bytes - 1, index_bytes, why),
+           "RGXP index extending past total_file_size rejected");
+
+    // Corrupt index entries (duplicate/unsorted keys, offset < index_end, offset + size overflow) reject and clear out.
+    bad = pack;
+    std::memcpy(bad.data() + 12 + 16, bad.data() + 12, 8);  // duplicate key on entry 1
+    expect(!parse_cache_pack_index(bad.data(), valid_index_bytes, bad.size(), stream_index, why) && stream_index.empty(),
+           "duplicate RGXP key rejected and clears output index");
+
+    bad = pack;
+    bad[12 + 8] = 0; bad[12 + 9] = 0; bad[12 + 10] = 0; bad[12 + 11] = 0;  // offset 0 < index_end
+    expect(!parse_cache_pack_index(bad.data(), valid_index_bytes, bad.size(), stream_index, why) && stream_index.empty(),
+           "RGXP entry overlapping header/index rejected and clears output index");
+
+    bad = pack;
+    bad[12 + 8] = 0xf0; bad[12 + 9] = 0xff; bad[12 + 10] = 0xff; bad[12 + 11] = 0xff;  // offset = 0xfffffff0
+    bad[12 + 12] = 0x20; bad[12 + 13] = 0; bad[12 + 14] = 0; bad[12 + 15] = 0;         // size = 0x20 -> wraps uint32
+    expect(!parse_cache_pack_index(bad.data(), valid_index_bytes, bad.size(), stream_index, why) && stream_index.empty(),
+           "RGXP uint32 offset+size wraparound rejected cleanly");
 }
 
 void test_optional_sprite_pack(uint64_t key) {
