@@ -50,6 +50,21 @@ elseif(VITA)
   # threads, Linux affinity syscalls, priority inheritance or GNU FP trap controls.
   px_adapt("" pxshared/include/foundation/PxPreprocessor.h
     "#elif defined(__linux__)" "#elif defined(__arm__) || defined(__linux__)")
+  # Enable ARM NEON SIMD (COMPILE_VECTOR_INTRINSICS=1): Vita maps __arm__ to PX_LINUX,
+  # whereas upstream PsVecMath.h only enables NEON for PX_ANDROID/PX_IOS/PX_UWP/PX_SWITCH.
+  set(foundation physx/source/foundation/include)
+  file(COPY "${physx_sdk_SOURCE_DIR}/${foundation}/" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/${foundation}"
+       PATTERN "PsVecMath.h" EXCLUDE PATTERN "PsUnixNeonInlineAoS.h" EXCLUDE)
+  px_adapt("" ${foundation}/PsVecMath.h
+    "#elif PX_ANDROID && PX_NEON" "#elif (PX_ANDROID || PX_LINUX) && PX_NEON")
+  # Avoid out-of-range lane immediates (e.g. V4SplatElement<2> passing index=2 into a 2-lane
+  # vdupq_lane_*) in dead branches under ARMv7 GCC.
+  px_adapt("" ${foundation}/unix/neon/PsUnixNeonInlineAoS.h
+    "\tif(index < 2)\n\t{\n\t\treturn vdupq_lane_u32(vget_low_u32(a), index);\n\t}"
+    "\tif(index == 0)\n\t{\n\t\treturn vdupq_lane_u32(vget_low_u32(a), 0);\n\t}\n\telse if(index == 1)\n\t{\n\t\treturn vdupq_lane_u32(vget_low_u32(a), 1);\n\t}"
+    "\tif(index < 2)\n\t{\n\t\treturn vdupq_lane_f32(vget_low_f32(a), index);\n\t}"
+    "\tif(index == 0)\n\t{\n\t\treturn vdupq_lane_f32(vget_low_f32(a), 0);\n\t}\n\telse if(index == 1)\n\t{\n\t\treturn vdupq_lane_f32(vget_low_f32(a), 1);\n\t}")
+  include_directories(BEFORE "${CMAKE_CURRENT_BINARY_DIR}/${foundation}")
   set(unix physx/source/foundation/src/unix)
   px_adapt(PhysXFoundation ${unix}/PsUnixFPU.cpp
     "fedisableexcept(FE_ALL_EXCEPT);" ""
