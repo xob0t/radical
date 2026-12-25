@@ -114,6 +114,63 @@ namespace RadicalConformance
             Conf.Add("after", Conf.P(ezAfter));
             Conf.End();
 
+            // 4b. EnsureQuaternionContinuity with 4 unevenly-spaced keys (t = 0, 0.2, 0.7, 1.0) and a flip on key 2
+            var qUneven = new AnimationClip { legacy = true, wrapMode = WrapMode.Once };
+            Quaternion u0 = Quaternion.Euler(0f, 0f, 0f);
+            Quaternion u1 = Quaternion.Euler(0f, 0f, 30f);
+            Quaternion u2 = Quaternion.Euler(0f, 0f, 120f);
+            u2 = new Quaternion(-u2.x, -u2.y, -u2.z, -u2.w); // negated hemisphere
+            Quaternion u3 = Quaternion.Euler(0f, 0f, 150f);
+            float[] ut = { 0f, 0.2f, 0.7f, 1.0f };
+            Quaternion[] uq = { u0, u1, u2, u3 };
+            string[] qProps = { "localRotation.x", "localRotation.y", "localRotation.z", "localRotation.w" };
+            for (int c = 0; c < 4; c++)
+            {
+                var kfs = new Keyframe[4];
+                for (int i = 0; i < 4; i++)
+                    kfs[i] = new Keyframe(ut[i], uq[i][c], 0f, 0f);
+                qUneven.SetCurve("", typeof(Transform), qProps[c], new AnimationCurve(kfs));
+            }
+            qUneven.EnsureQuaternionContinuity();
+            qUneven.SampleAnimation(gameObject, 0.1f);
+            float u10 = transform.localEulerAngles.z;
+            qUneven.SampleAnimation(gameObject, 0.45f);
+            float u45 = transform.localEulerAngles.z;
+            qUneven.SampleAnimation(gameObject, 0.85f);
+            float u85 = transform.localEulerAngles.z;
+            Conf.Begin("quatUneven");
+            Conf.Add("z10", Conf.P(u10));
+            Conf.Add("z45", Conf.P(u45));
+            Conf.Add("z85", Conf.P(u85));
+            Conf.End();
+
+            // 4c. EnsureQuaternionContinuity when NO hemisphere flip occurs (does it still recompute tangents?)
+            var qNoFlip = new AnimationClip { legacy = true, wrapMode = WrapMode.Once };
+            Quaternion nf0 = Quaternion.Euler(0f, 0f, 0f);
+            Quaternion nf1 = Quaternion.Euler(0f, 0f, 30f);
+            Quaternion nf2 = Quaternion.Euler(0f, 0f, 120f);
+            float[] nft = { 0f, 0.2f, 1.0f };
+            Quaternion[] nfq = { nf0, nf1, nf2 };
+            for (int c = 0; c < 4; c++)
+            {
+                var kfs = new Keyframe[3];
+                for (int i = 0; i < 3; i++)
+                    kfs[i] = new Keyframe(nft[i], nfq[i][c], 0f, 0f);
+                qNoFlip.SetCurve("", typeof(Transform), qProps[c], new AnimationCurve(kfs));
+            }
+            qNoFlip.SampleAnimation(gameObject, 0.1f);
+            float nfBefore = transform.localEulerAngles.z;
+            qNoFlip.EnsureQuaternionContinuity();
+            qNoFlip.SampleAnimation(gameObject, 0.1f);
+            float nfAfter10 = transform.localEulerAngles.z;
+            qNoFlip.SampleAnimation(gameObject, 0.6f);
+            float nfAfter60 = transform.localEulerAngles.z;
+            Conf.Begin("quatNoFlip");
+            Conf.Add("b10", Conf.P(nfBefore));
+            Conf.Add("a10", Conf.P(nfAfter10));
+            Conf.Add("a60", Conf.P(nfAfter60));
+            Conf.End();
+
             // 5. Overwrite and remove curve with null
             var ovClip = new AnimationClip { legacy = true };
             ovClip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 10f));
@@ -199,6 +256,17 @@ namespace RadicalConformance
 
             evClip.events = new AnimationEvent[0];
             Conf.Line("clearEvents n=" + evClip.events.Length + " empty=" + Conf.B(evClip.empty));
+
+            // 9. Non-legacy clip: AddEvent, ClearCurves, EnsureQuaternionContinuity
+            var nonLeg = new AnimationClip { legacy = false };
+            nonLeg.AddEvent(new AnimationEvent { time = 0.2f, functionName = "SampleEv", intParameter = 42 });
+            nonLeg.ClearCurves();
+            nonLeg.EnsureQuaternionContinuity();
+            Conf.Begin("nonLegacy");
+            Conf.Add("evN", nonLeg.events.Length);
+            Conf.Add("len", Conf.F(nonLeg.length));
+            Conf.Add("empty", Conf.B(nonLeg.empty));
+            Conf.End();
 
             Finish();
         }

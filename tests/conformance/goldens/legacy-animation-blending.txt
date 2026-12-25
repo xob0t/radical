@@ -47,6 +47,7 @@ bl p=12 f=0 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:0
 bl p=12 f=1 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:20000
 bl p=12 f=2 sa=0:p:0 q=1:1:p:10000:f:00000000 clips=11 x=p:100000
 bl p=12 f=3 sa=0:p:0 q=1:1:p:10000:f:3E000000 clips=11 x=p:120000
+blqev p=12 f=4 st=ShortB - Queued Clone
 bl p=12 f=4 sa=0:p:0 q=1:1:p:10000:f:3E800000 clips=11 x=p:140000
 bl p=12 f=5 sa=0:p:0 q=0:0:0:0 clips=11 x=p:140000
 bl p=12 f=6 sa=0:p:0 q=0:0:0:0 clips=11 x=p:140000
@@ -55,6 +56,7 @@ cfq name=ShortB - Queued Clone en=0 clips=11
 bl p=13 f=0 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:0
 bl p=13 f=1 sa=1:p:10000 q=1:1:p:0:f:00000000 clips=11 x=p:20000
 bl p=13 f=2 sa=1:p:0 q=1:1:p:10000:f:3E000000 clips=11 x=p:120000
+blqev p=13 f=3 st=ShortB - Queued Clone
 bl p=13 f=3 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
 bl p=13 f=4 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
 bl p=13 f=5 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000

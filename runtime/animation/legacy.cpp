@@ -4,6 +4,7 @@
 #include "animation/legacy.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -60,8 +61,13 @@ FieldInfo* tracked_pointer() {
     return field;
 }
 
-void sync_legacy_subtree(GameObject* go, int depth) {
-    if (!go || go->destroying || go->persistent_asset || depth > 64) return;
+std::atomic<uint64_t> g_clip_data_version{1};
+uint64_t next_clip_data_version() { return g_clip_data_version.fetch_add(1, std::memory_order_relaxed); }
+
+void on_legacy_game_object_activity_changed(GameObject* go) {
+    if (!go || go->destroying || go->persistent_asset ||
+        !go->has_activity_observer(GameObject::kObserverLegacyAnimation))
+        return;
     const bool active = go->active_in_hierarchy();
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::Animation || c->destroying || c->persistent_asset) continue;
@@ -74,13 +80,7 @@ void sync_legacy_subtree(GameObject* go, int depth) {
             if (a->play_automatically) a->play(a->default_state(), 0);
         }
     }
-    if (Transform* tr = go->transform()) {
-        for (Transform* ch : tr->children)
-            if (ch && ch->game_object) sync_legacy_subtree(ch->game_object, depth + 1);
-    }
 }
-
-void on_legacy_game_object_activity_changed(GameObject* go) { sync_legacy_subtree(go, 0); }
 
 void ensure_legacy_hooks() {
     static const bool installed = []() {
@@ -90,17 +90,10 @@ void ensure_legacy_hooks() {
     (void)installed;
 }
 
-void ensure_legacy_observed(Animation* a) {
-    if (a && a->game_object) a->game_object->mark_ui_observed();
-}
-
 const bool registered =
     (player::register_component_maker(
          "UnityEngine.Animation", []() -> Component* { return new Animation(); }, nullptr,
-         [](Component* c) {
-             ensure_legacy_hooks();
-             if (c && c->class_id == ClassID::Animation) ensure_legacy_observed(static_cast<Animation*>(c));
-         }),
+         [](Component*) { ensure_legacy_hooks(); }),
      true);
 
 float ping_pong(float t) {
@@ -314,6 +307,7 @@ void rebuild_clip_data(AnimationClip* clip) {
     clip->length = d->stop;
     d->ensure_meta();
     clip->data = std::move(d);
+    clip->data_version = next_clip_data_version();
 }
 
 // Parse Transform property name (SetCurve). Returns true if it is a Transform vector/quat property.
@@ -476,22 +470,23 @@ void apply_legacy_pose(Component* owner, GameObject* root_go, const std::shared_
         rt.paths_full = true;
         rt.clip_slots.clear();
         rt.fast_clip_maps.clear();
+        tl->legacy_clip_versions.clear();
     }
 
-    // Track ClipData* per clip instance_id using rt.fast_clip_maps[clip_id].data so runtime SetCurve/ClearCurves
-    // immediately rebinds slots when ClipData is rebuilt.
+    // Track monotonic data_version per clip instance_id so runtime SetCurve/ClearCurves immediately rebind
+    // slots without any raw ClipData* ABA hazard.
     auto resolve_clip_slots = [&](const AnimationClip* clip) -> const std::vector<int32_t>& {
         const anim::ClipData* cur_data = clip->data.get();
-        auto& fcm = rt.fast_clip_maps[clip->instance_id];
         auto cs = rt.clip_slots.find(clip->instance_id);
-        if (cs == rt.clip_slots.end() || fcm.data != cur_data) {
+        auto vit = tl->legacy_clip_versions.find(clip->instance_id);
+        if (cs == rt.clip_slots.end() || vit == tl->legacy_clip_versions.end() || vit->second != clip->data_version) {
             std::vector<int32_t> per;
             per.reserve(cur_data->bindings.size());
             // bind_one needs a Component* whose game_object is root_go.
             Component* bind_owner = owner ? owner : static_cast<Component*>(root);
             for (size_t bi = 0; bi < cur_data->bindings.size(); ++bi)
                 per.push_back(anim::bind_one(bind_owner, rt, *cur_data, bi, cur_data->bindings[bi], 0));
-            fcm.data = cur_data;
+            tl->legacy_clip_versions.insert_or_assign(clip->instance_id, clip->data_version);
             cs = rt.clip_slots.insert_or_assign(clip->instance_id, std::move(per)).first;
         }
         return cs->second;
@@ -757,6 +752,7 @@ void apply_legacy_pose(Component* owner, GameObject* root_go, const std::shared_
 
 bool AnimationClip::set_curve(const std::string& path, int32_t type_id, Il2CppClass* script_class,
                               const std::string& prop, const NativeAnimationCurve* curve) {
+    if (!legacy) return false;
     ensure_runtime_curves(this);
     auto& rc = *runtime_curves;
 
@@ -826,19 +822,20 @@ bool AnimationClip::set_curve(const std::string& path, int32_t type_id, Il2CppCl
 }
 
 void AnimationClip::clear_curves() {
+    if (!legacy) return;
     ensure_runtime_curves(this);
     runtime_curves->curves.clear();
     rebuild_clip_data(this);
 }
 
 void AnimationClip::ensure_quaternion_continuity() {
-    if (!runtime_curves) return;
+    if (!legacy || !runtime_curves) return;
     bool changed = false;
     for (auto& curve : runtime_curves->curves) {
         if (curve.type_id != 4 || curve.attribute != anim::kTransformRotation || curve.channels != 4) continue;
-        if (curve.keys.size() < 2) continue;
-        bool flipped_any = false;
-        for (size_t i = 1; i < curve.keys.size(); ++i) {
+        const size_t n = curve.keys.size();
+        if (n < 2) continue;
+        for (size_t i = 1; i < n; ++i) {
             const float* prev = curve.keys[i - 1].v;
             float* cur = curve.keys[i].v;
             const float dot = prev[0] * cur[0] + prev[1] * cur[1] + prev[2] * cur[2] + prev[3] * cur[3];
@@ -848,34 +845,31 @@ void AnimationClip::ensure_quaternion_continuity() {
                     curve.keys[i].in[k] = -curve.keys[i].in[k];
                     curve.keys[i].out[k] = -curve.keys[i].out[k];
                 }
-                flipped_any = true;
             }
         }
-        if (flipped_any) {
-            // Recompute smooth/linear tangents across the quaternion curve after hemisphere alignment.
-            const size_t n = curve.keys.size();
-            for (size_t i = 0; i < n; ++i) {
-                for (int k = 0; k < 4; ++k) {
-                    float slope = 0.0f;
-                    if (n == 2) {
-                        const float dt = curve.keys[1].time - curve.keys[0].time;
-                        slope = dt > 0.0f ? (curve.keys[1].v[k] - curve.keys[0].v[k]) / dt : 0.0f;
-                    } else if (i == 0) {
-                        const float dt = curve.keys[1].time - curve.keys[0].time;
-                        slope = dt > 0.0f ? (curve.keys[1].v[k] - curve.keys[0].v[k]) / dt : 0.0f;
-                    } else if (i + 1 == n) {
-                        const float dt = curve.keys[i].time - curve.keys[i - 1].time;
-                        slope = dt > 0.0f ? (curve.keys[i].v[k] - curve.keys[i - 1].v[k]) / dt : 0.0f;
-                    } else {
-                        const float dt = curve.keys[i + 1].time - curve.keys[i - 1].time;
-                        slope = dt > 0.0f ? (curve.keys[i + 1].v[k] - curve.keys[i - 1].v[k]) / dt : 0.0f;
-                    }
-                    curve.keys[i].in[k] = slope;
-                    curve.keys[i].out[k] = slope;
+        // Unity always recomputes quaternion curve tangents in EnsureQuaternionContinuity (even when no flip occurs),
+        // using endpoint secants and the unweighted average of adjacent one-sided secants at interior keys.
+        for (size_t i = 0; i < n; ++i) {
+            for (int k = 0; k < 4; ++k) {
+                float slope = 0.0f;
+                if (i == 0) {
+                    const float dt = curve.keys[1].time - curve.keys[0].time;
+                    slope = dt > 0.0f ? (curve.keys[1].v[k] - curve.keys[0].v[k]) / dt : 0.0f;
+                } else if (i + 1 == n) {
+                    const float dt = curve.keys[i].time - curve.keys[i - 1].time;
+                    slope = dt > 0.0f ? (curve.keys[i].v[k] - curve.keys[i - 1].v[k]) / dt : 0.0f;
+                } else {
+                    const float dt0 = curve.keys[i].time - curve.keys[i - 1].time;
+                    const float dt1 = curve.keys[i + 1].time - curve.keys[i].time;
+                    const float s0 = dt0 > 0.0f ? (curve.keys[i].v[k] - curve.keys[i - 1].v[k]) / dt0 : 0.0f;
+                    const float s1 = dt1 > 0.0f ? (curve.keys[i + 1].v[k] - curve.keys[i].v[k]) / dt1 : 0.0f;
+                    slope = 0.5f * (s0 + s1);
                 }
+                curve.keys[i].in[k] = slope;
+                curve.keys[i].out[k] = slope;
             }
-            changed = true;
         }
+        changed = true;
     }
     if (changed) rebuild_clip_data(this);
 }
@@ -925,6 +919,7 @@ void AnimationClip::add_event(anim::Event ev) {
         rebuild_clip_data(this);
     } else {
         data = clone_clip_data_with_events(*data, runtime_curves->events);
+        data_version = next_clip_data_version();
     }
 }
 
@@ -937,6 +932,7 @@ void AnimationClip::set_events(std::vector<anim::Event> events) {
         rebuild_clip_data(this);
     } else {
         data = clone_clip_data_with_events(*data, runtime_curves->events);
+        data_version = next_clip_data_version();
     }
 }
 
@@ -1024,6 +1020,19 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
 
     // Fallback for serialized clips without runtime_curves: resample into dense ClipData.
     if (data && !data->bindings.empty()) {
+        const int64_t max_frame =
+            (length > 0.0f && fps > 0.0f) ? int64_t(std::ceil(double(length) * double(fps))) : 0;
+        const int64_t ff = std::clamp<int64_t>(int64_t(first_frame), 0, max_frame);
+        const int64_t lf = std::clamp<int64_t>(int64_t(last_frame), ff, max_frame);
+        const uint32_t curves = data->curve_count();
+        constexpr int64_t kMaxDenseSamples = 1 << 20;
+        const int64_t max_frames = curves > 0 ? std::max<int64_t>(1, kMaxDenseSamples / int64_t(curves)) : 1;
+        const int64_t raw_frames = (lf - ff) + 1 + (add_loop_frame ? 1 : 0);
+        const int32_t frames = int32_t(std::clamp<int64_t>(raw_frames, 1, max_frames));
+        const float clamped_t0 = float(double(ff) / double(fps));
+        const float clamped_t1 = float(double(lf) / double(fps));
+        const float clamped_dur = std::max(0.0f, clamped_t1 - clamped_t0);
+
         auto d = std::make_shared<anim::ClipData>();
         d->bindings = data->bindings;
         d->pptrs = data->pptrs;
@@ -1032,29 +1041,30 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
         d->pptr_resolved.assign(d->pptrs.size(), 0);
         d->binding_scripts = data->binding_scripts;
         d->binding_script_resolved = data->binding_script_resolved;
-        const int32_t frames = (last_frame - first_frame) + 1 + (add_loop_frame ? 1 : 0);
-        const uint32_t curves = data->curve_count();
         d->dense_count = curves;
         d->dense_frames = frames;
         d->dense_rate = fps;
         d->dense_begin = 0.0f;
         d->dense.resize(size_t(frames) * curves);
         for (int32_t f = 0; f < frames; ++f) {
-            const float sample_t = (add_loop_frame && f == frames - 1) ? t0 : (t0 + float(f) / fps);
+            const float sample_t =
+                (add_loop_frame && f == frames - 1) ? clamped_t0 : (clamped_t0 + float(double(f) / double(fps)));
             data->sample(sample_t, d->dense.data() + size_t(f) * curves);
         }
         for (const auto& ev : data->events) {
-            if (ev.time >= t0 - 1e-6f && ev.time <= t1 + 1e-6f) {
+            if (ev.time >= clamped_t0 - 1e-6f && ev.time <= clamped_t1 + 1e-6f) {
                 anim::Event e = ev;
-                e.time = std::clamp(ev.time - t0, 0.0f, dur);
+                e.time = std::clamp(ev.time - clamped_t0, 0.0f, clamped_dur);
                 d->events.push_back(std::move(e));
             }
         }
         d->start = 0.0f;
-        d->stop = dur + (add_loop_frame ? loop_dt : 0.0f);
+        d->stop = clamped_dur + (add_loop_frame ? loop_dt : 0.0f);
+        d->normalize_streamed_sentinels();
         d->ensure_meta();
         c->length = d->stop;
         c->data = std::move(d);
+        c->data_version = next_clip_data_version();
     } else {
         c->length = dur + (add_loop_frame ? loop_dt : 0.0f);
     }
@@ -1156,7 +1166,6 @@ void Animation::add_clip(AnimationClip* clip) {
 
 void Animation::add_clip(AnimationClip* clip, const std::string& new_name, int32_t first_frame, int32_t last_frame,
                          bool add_loop_frame) {
-    ensure_legacy_observed(this);
     if (!clip) return;
     const bool has_range = (first_frame != INT32_MIN || last_frame != INT32_MAX) && last_frame >= first_frame;
     AnimationClip* target_clip = clip;
@@ -1244,7 +1253,6 @@ void Animation::stop_all() {
 }
 
 bool Animation::play(AnimationState* target, int32_t mode) {
-    ensure_legacy_observed(this);
     if (!target) return false;
     started = true;
     for (auto it = states.begin(); it != states.end();) {
@@ -1439,10 +1447,6 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
             if (use_global_clock) {
                 if (s->has_global_time) {
                     s_dt = global_now - s->last_global_time;
-                    if (s_dt == 0.0 && dt > 0.0f && global_now == 0.0 && s->last_global_time == 0.0) {
-                        // Headless unit test calling update_legacy(dt) without advancing player::state.time.
-                        s_dt = s->entering ? 0.0 : double(dt);
-                    }
                 } else {
                     s_dt = s->entering ? 0.0 : double(dt);
                 }
@@ -1540,54 +1544,65 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
         }
 
         // Check queued animations (PlayQueued / CrossFadeQueued with CompleteOthers):
-        // Trigger when all blocking states on the matching layer(s) have remaining time <= queued_fade_length.
+        // Trigger at most one queued state per layer per tick when all blocking states on matching layer(s)
+        // have remaining time <= queued_fade_length.
         bool triggered_queued = false;
-        for (size_t i = 0; i < states.size(); ++i) {
-            AnimationState* q = states[i].get();
-            if (!q->queued) continue;
-            bool blocked = false;
-            for (size_t j = 0; j < states.size(); ++j) {
-                if (i == j) continue;
-                AnimationState* other = states[j].get();
-                if (!other->enabled) continue;
-                if (q->queued_play_mode != kStopAll && other->layer != q->layer) continue;
-                AnimationClip* oc = other->clip();
-                const float olen = oc ? oc->length : 0.0f;
-                const int owrap = other->wrap_mode ? other->wrap_mode : (oc && oc->wrap_mode ? oc->wrap_mode : 1);
-                if (owrap == kLoop || owrap == kPingPong || owrap == kClampForever) {
-                    blocked = true;
-                    break;
+        std::vector<int32_t> started_layers;
+        for (;;) {
+            AnimationState* to_start = nullptr;
+            for (size_t i = 0; i < states.size(); ++i) {
+                AnimationState* q = states[i].get();
+                if (!q->queued) continue;
+                if (std::find(started_layers.begin(), started_layers.end(), q->layer) != started_layers.end())
+                    continue;
+                bool blocked = false;
+                for (size_t j = 0; j < states.size(); ++j) {
+                    if (i == j) continue;
+                    AnimationState* other = states[j].get();
+                    if (!other->enabled) continue;
+                    if (q->queued_play_mode != kStopAll && other->layer != q->layer) continue;
+                    AnimationClip* oc = other->clip();
+                    const float olen = oc ? oc->length : 0.0f;
+                    const int owrap = other->wrap_mode ? other->wrap_mode : (oc && oc->wrap_mode ? oc->wrap_mode : 1);
+                    if (owrap == kLoop || owrap == kPingPong || owrap == kClampForever) {
+                        blocked = true;
+                        break;
+                    }
+                    const double rem = (other->speed > 0.0f)
+                                           ? (double(olen) - other->time) / double(other->speed)
+                                           : (other->speed < 0.0f ? other->time / double(-other->speed) : 1e9);
+                    if (rem > double(q->queued_fade_length) + 1e-6) {
+                        blocked = true;
+                        break;
+                    }
                 }
-                const double rem = (other->speed > 0.0f)
-                                       ? (double(olen) - other->time) / double(other->speed)
-                                       : (other->speed < 0.0f ? other->time / double(-other->speed) : 1e9);
-                if (rem > double(q->queued_fade_length) + 1e-6) {
-                    blocked = true;
+                if (!blocked) {
+                    to_start = q;
                     break;
                 }
             }
-            if (!blocked) {
-                q->queued = false;
-                const float fl = q->queued_fade_length;
-                const int32_t pm = q->queued_play_mode;
-                if (fl > 0.0f) {
-                    q->cross_faded_queued = true;
-                    cross_fade(q, fl, pm);
-                    if (use_global_clock) {
-                        q->last_global_time = global_now;
-                        q->has_global_time = true;
-                    }
-                } else {
-                    play(q, pm);
-                    if (use_global_clock) {
-                        q->last_global_time = global_now;
-                        q->has_global_time = true;
-                    }
-                    // Rebuild sample list if a PlayQueued immediately replaced the completed clip on this frame.
-                    triggered_queued = true;
+            if (!to_start) break;
+            to_start->queued = false;
+            const float fl = to_start->queued_fade_length;
+            const int32_t pm = to_start->queued_play_mode;
+            started_layers.push_back(to_start->layer);
+            if (fl > 0.0f) {
+                to_start->cross_faded_queued = true;
+                cross_fade(to_start, fl, pm);
+                if (use_global_clock) {
+                    to_start->last_global_time = global_now;
+                    to_start->has_global_time = true;
                 }
-                break;  // Trigger at most one queued state per layer per tick
+            } else {
+                play(to_start, pm);
+                if (use_global_clock) {
+                    to_start->last_global_time = global_now;
+                    to_start->has_global_time = true;
+                }
+                // Rebuild sample list if a PlayQueued immediately replaced the completed clip on this frame.
+                triggered_queued = true;
             }
+            if (pm == kStopAll) break;
         }
 
         if (triggered_queued) {
@@ -1612,8 +1627,10 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
             if (!pose) pose = std::make_shared<anim::TimelineRuntime>();
             apply_legacy_pose(this, game_object, pose, samples);
         }
-        if (find_object(id) == this) cleanup_auto();
+        // Dispatch events before cleaning up finished queued clones so AnimationEvent.animationState
+        // resolves to the clone's own AnimationState on its completion frame (matching Unity).
         if (!events.empty()) anim::dispatch_events(events, id);
+        if (find_object(id) == this) cleanup_auto();
         return;
     }
 
@@ -1649,7 +1666,6 @@ static void update_legacy_pass(float delta_time, bool physics_pass) {
         if (!a || a->is_destroyed() || a->destroying || a->persistent_asset) continue;
         auto* go = a->game_object;
         if (!go || go->destroying || go->persistent_asset) continue;
-        ensure_legacy_observed(a);
         if (!go->active_in_hierarchy()) {
             if (a->started) {
                 a->stop_all();

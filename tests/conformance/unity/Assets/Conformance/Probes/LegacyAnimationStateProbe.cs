@@ -483,6 +483,12 @@ namespace RadicalConformance
         int blPhaseFrame;
         AnimationState blQueued1, blQueued2;
 
+        void BlQueuedEv(AnimationEvent e)
+        {
+            Conf.Line("blqev p=" + blPhase + " f=" + blPhaseFrame +
+                      " st=" + (e.animationState != null ? e.animationState.name : "null"));
+        }
+
         void StartBlPhase(int phase)
         {
             blPhase = phase;
@@ -620,7 +626,9 @@ namespace RadicalConformance
                 blAnim.AddClip(MakePosXClip("Add1", 2f, 10f, 0.5f, WrapMode.Loop), "Add1");
                 blAnim.AddClip(MakePosXClip("Add2", 1f, 5f, 0.5f, WrapMode.Loop), "Add2");
                 blAnim.AddClip(MakePosXClip("ShortA", 0f, 4f, 0.25f, WrapMode.Once), "ShortA");
-                blAnim.AddClip(MakePosXClip("ShortB", 10f, 14f, 0.25f, WrapMode.Once), "ShortB");
+                var shortB = MakePosXClip("ShortB", 10f, 14f, 0.25f, WrapMode.Once);
+                shortB.AddEvent(new AnimationEvent { time = 0.25f, functionName = "BlQueuedEv" });
+                blAnim.AddClip(shortB, "ShortB");
                 blAnim.AddClip(MakePosXClip("MedB", 10f, 18f, 0.5f, WrapMode.Once), "MedB");
                 blAnim.AddClip(MakePosXClip("SyncShort", 0f, 4f, 0.5f, WrapMode.Loop), "SyncShort");
                 blAnim.AddClip(MakePosXClip("SyncLong", 0f, 8f, 1.0f, WrapMode.Loop), "SyncLong");

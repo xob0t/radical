@@ -5932,9 +5932,15 @@ int main() {
         g_log_target = owner;
         g_event_log.clear();
         const float dt = 1.0f / 480;
-        for (int i = 0; i < 240; ++i) anim::update_legacy(dt);
+        const double saved_time = player::state.time;
+        for (int i = 0; i < 240; ++i) {
+            if (i > 0) player::state.time += dt;
+            anim::update_legacy(dt);
+        }
         expect(s->enabled && g_event_log.empty(), "legacy autoplay samples entry before advancing");
+        player::state.time += dt;
         anim::update_legacy(dt);
+        player::state.time = saved_time;
         expect(g_event_log == std::vector<std::string>{"middle"} && near(child->transform()->local_position.x, 4),
                "legacy slow scaled clock reaches midpoint exactly and samples child");
         auto* clone = fast_object_cast<Animation>(player::instantiate(legacy));
@@ -7652,6 +7658,175 @@ int main() {
         anim48->remove_clip(clipB);
         expect(anim48->state("ClipB") == nullptr, "legacy Animation: RemoveClip(clip) removes matching state");
 
+        // B1: Legacy Animation uses dedicated kObserverLegacyAnimation without setting kObserverUi
+        //     or bumping ui_structure_generation() on SetActive / reparent / destroy.
+        {
+            GameObject* parent3d = make_go("legacy-3d-parent", nullptr);
+            GameObject* actor3d = make_go("legacy-3d-actor", nullptr);
+            auto* a3d = new Animation();
+            a3d->play_automatically = true;
+            actor3d->add_component(a3d);
+            a3d->add_clip(clipA, "ClipA");
+            a3d->default_clip_id = clipA->instance_id;
+
+            expect(actor3d->has_activity_observer(GameObject::kObserverLegacyAnimation) &&
+                       !actor3d->has_activity_observer(GameObject::kObserverUi),
+                   "legacy Animation: sets kObserverLegacyAnimation without kObserverUi");
+
+            const uint64_t ui_gen_before = ui_structure_generation();
+            a3d->play(a3d->state("ClipA"), 0);
+            expect(a3d->state("ClipA")->enabled, "legacy Animation: 3D actor plays before deactivation");
+            actor3d->set_active_self(false);
+            expect(!a3d->state("ClipA")->enabled,
+                   "legacy Animation: SetActive(false) stops states immediately via kObserverLegacyAnimation");
+            actor3d->set_active_self(true);
+            expect(a3d->state("ClipA")->enabled,
+                   "legacy Animation: SetActive(true) triggers playAutomatically via kObserverLegacyAnimation");
+            actor3d->transform()->set_parent(parent3d->transform(), false);
+            player::destroy_immediate(actor3d);
+            player::destroy_immediate(parent3d);
+            expect(ui_structure_generation() == ui_gen_before,
+                   "legacy Animation: SetActive / reparent / destroy of 3D legacy actor does not bump ui_structure_generation");
+        }
+
+        // B2: Repeated SetCurve mutations bump data_version and rebind cleanly (immune to ClipData* ABA reuse),
+        //     and non-legacy clips reject SetCurve / ClearCurves / EnsureQuaternionContinuity without mutating ClipData.
+        {
+            auto* mut_clip = new AnimationClip();
+            mut_clip->name = "Mut";
+            mut_clip->legacy = true;
+            mut_clip->wrap_mode = 2;
+            auto cx = make_linear_curve(0.0f, 3.0f, 1.0f, 3.0f);
+            auto cy = make_linear_curve(0.0f, 7.0f, 1.0f, 7.0f);
+            auto csx = make_linear_curve(0.0f, 4.0f, 1.0f, 4.0f);
+            mut_clip->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", cx.get());
+            const uint64_t v1 = mut_clip->data_version;
+
+            GameObject* mut_go = make_go("legacy-mut", nullptr);
+            auto* mut_anim = new Animation();
+            mut_anim->play_automatically = false;
+            mut_go->add_component(mut_anim);
+            mut_anim->add_clip(mut_clip, "Mut");
+            mut_anim->play(mut_anim->state("Mut"), 0);
+            mut_anim->evaluate(0.0f);
+            expect(near(mut_go->transform()->local_position.x, 3.0f),
+                   "legacy Animation: initial runtime SetCurve binds and writes localPosition.x");
+
+            // Replace curves repeatedly so freed ClipData memory may be recycled at the same address.
+            mut_clip->clear_curves();
+            mut_clip->set_curve("", int32_t(ClassID::Transform), nullptr, "localScale.x", csx.get());
+            const uint64_t v2 = mut_clip->data_version;
+            mut_anim->evaluate(0.1f);
+            expect(v2 > v1 && near(mut_go->transform()->local_scale.x, 4.0f),
+                   "legacy Animation: SetCurve after ClearCurves bumps data_version and rebinds localScale.x");
+
+            mut_clip->clear_curves();
+            mut_clip->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.y", cy.get());
+            const uint64_t v3 = mut_clip->data_version;
+            mut_anim->evaluate(0.1f);
+            expect(v3 > v2 && near(mut_go->transform()->local_position.y, 7.0f),
+                   "legacy Animation: repeated SetCurve rebinds cleanly without ClipData* ABA hazard");
+
+            // Non-legacy clip immutability guard.
+            auto* nonleg = new AnimationClip();
+            nonleg->legacy = false;
+            auto orig_data = std::make_shared<anim::ClipData>();
+            orig_data->start = 0.0f;
+            orig_data->stop = 1.0f;
+            orig_data->ensure_meta();
+            nonleg->data = orig_data;
+            const uint64_t nl_ver = nonleg->data_version;
+            expect(!nonleg->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", cx.get()),
+                   "AnimationClip: SetCurve rejects non-legacy clip");
+            nonleg->clear_curves();
+            nonleg->ensure_quaternion_continuity();
+            expect(nonleg->data == orig_data && nonleg->data_version == nl_ver,
+                   "AnimationClip: non-legacy clip ClipData remains immutable across SetCurve/ClearCurves/EnsureQuaternionContinuity");
+
+            player::destroy_immediate(mut_go);
+            retire_object(nonleg);
+            retire_object(mut_clip);
+        }
+
+        // Non-blocking #2: clone_clip fallback on loaded/dense clip clamps extreme frame ranges safely.
+        {
+            auto d_loaded = std::make_shared<anim::ClipData>();
+            anim::Binding b{};
+            b.path = 0;
+            b.type_id = 4;
+            b.custom_type = anim::kCustomTransform;
+            b.attribute = anim::kTransformPosition;
+            b.curves = 3;
+            b.first_curve = 0;
+            d_loaded->bindings.push_back(b);
+            d_loaded->binding_scripts.push_back(nullptr);
+            d_loaded->binding_script_resolved.push_back(0);
+            d_loaded->constants = {5.0f, 6.0f, 7.0f};
+            d_loaded->start = 0.0f;
+            d_loaded->stop = 0.5f;
+            d_loaded->ensure_meta();
+            auto* loaded_clip = new AnimationClip();
+            loaded_clip->legacy = true;
+            loaded_clip->sample_rate = 10.0f;
+            loaded_clip->length = 0.5f;
+            loaded_clip->data = d_loaded;
+
+            AnimationClip* clamped = loaded_clip->clone_clip("Clamped", INT32_MIN, 1000000, false);
+            expect(clamped && clamped->data && clamped->data->dense_frames == 6 && near(clamped->length, 0.5f),
+                   "AnimationClip::clone_clip: clamps extreme [INT32_MIN, 1000000] range safely without overflow/OOM");
+            retire_object(clamped);
+            retire_object(loaded_clip);
+        }
+
+        // Non-blocking #4: PlayQueued triggers independently per layer on the same tick.
+        {
+            GameObject* ql_go = make_go("legacy-ql", nullptr);
+            auto* ql_anim = new Animation();
+            ql_anim->play_automatically = false;
+            ql_go->add_component(ql_anim);
+
+            auto make_const_clip = [&](const char* nm, const char* prop, float val, float len) {
+                auto* cl = new AnimationClip();
+                cl->name = nm;
+                cl->legacy = true;
+                cl->wrap_mode = 1;  // Once
+                auto cv = make_linear_curve(0.0f, val, len, val);
+                cl->set_curve("", int32_t(ClassID::Transform), nullptr, prop, cv.get());
+                return cl;
+            };
+            AnimationClip* l0a = make_const_clip("L0A", "localPosition.x", 1.0f, 0.25f);
+            AnimationClip* l0b = make_const_clip("L0B", "localPosition.x", 2.0f, 0.25f);
+            AnimationClip* l1a = make_const_clip("L1A", "localScale.x", 3.0f, 0.25f);
+            AnimationClip* l1b = make_const_clip("L1B", "localScale.x", 4.0f, 0.25f);
+            ql_anim->add_clip(l0a, "L0A");
+            ql_anim->add_clip(l0b, "L0B");
+            ql_anim->add_clip(l1a, "L1A");
+            ql_anim->add_clip(l1b, "L1B");
+            ql_anim->state("L0A")->layer = 0;
+            ql_anim->state("L0B")->layer = 0;
+            ql_anim->state("L1A")->layer = 1;
+            ql_anim->state("L1B")->layer = 1;
+
+            ql_anim->play(ql_anim->state("L0A"), 0);
+            ql_anim->play(ql_anim->state("L1A"), 0);
+            AnimationState* q0 = ql_anim->play_queued("L0B", 0, 0);
+            AnimationState* q1 = ql_anim->play_queued("L1B", 0, 0);
+            ql_anim->evaluate(0.125f);  // entry (t=0)
+            ql_anim->evaluate(0.125f);  // t=0.125
+            ql_anim->evaluate(0.125f);  // t=0.25 (at end)
+            ql_anim->evaluate(0.125f);  // t=0.375 -> both L0A and L1A finish, BOTH q0 and q1 start!
+            expect(q0 && q0->enabled && q1 && q1->enabled &&
+                       near(ql_go->transform()->local_position.x, 2.0f) &&
+                       near(ql_go->transform()->local_scale.x, 4.0f),
+                   "legacy Animation: PlayQueued triggers independently on both layer 0 and layer 1 in the same tick");
+
+            player::destroy_immediate(ql_go);
+            retire_object(l1b);
+            retire_object(l1a);
+            retire_object(l0b);
+            retire_object(l0a);
+        }
+
         player::destroy_immediate(go48);
         retire_object(clip10);
         retire_object(mixClip);
@@ -8255,6 +8430,45 @@ int main() {
     delete body;
     delete root;
     flush_graveyard();
+
+    // Non-blocking #6: AnimationClip Event::object_instance_id keeps referenced persistent asset alive across
+    //                  UnloadUnusedAssets(). Run after outer test fixtures are freed so no raw pointers remain.
+    {
+        GameObject* ev_go = make_go("legacy-ev-reach", nullptr);
+        auto* ev_anim = new Animation();
+        ev_anim->play_automatically = false;
+        ev_go->add_component(ev_anim);
+
+        auto* kept_asset = new AnimationClip();
+        kept_asset->persistent_asset = true;
+        kept_asset->name = "EvKeptAsset";
+        const int32_t kept_id = kept_asset->instance_id;
+
+        auto* unused_asset = new AnimationClip();
+        unused_asset->persistent_asset = true;
+        unused_asset->name = "EvUnusedAsset";
+        const int32_t unused_id = unused_asset->instance_id;
+
+        auto* holder_clip = new AnimationClip();
+        holder_clip->legacy = true;
+        holder_clip->name = "EvHolder";
+        anim::Event ev{};
+        ev.time = 0.1f;
+        ev.function = "OnEv";
+        ev.object_instance_id = kept_id;
+        holder_clip->add_event(ev);
+        ev_anim->add_clip(holder_clip, "EvHolder");
+
+        player::unload_unused_assets();
+        expect(find_object(kept_id) != nullptr && !kept_asset->is_destroyed() &&
+                   find_object(unused_id) == nullptr,
+               "AnimationClip: Event::object_instance_id keeps referenced persistent asset alive across UnloadUnusedAssets");
+
+        player::destroy_immediate(ev_go);
+        retire_object(holder_clip);
+        retire_object(kept_asset);
+        flush_graveyard();
+    }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;

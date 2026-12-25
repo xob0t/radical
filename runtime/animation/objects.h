@@ -44,6 +44,8 @@ public:
     Vector3 local_bounds_extents{0, 0, 0};
     // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
     std::shared_ptr<const anim::ClipData> data;
+    // Monotonic version bumped whenever `data` is replaced at runtime (prevents raw ClipData* ABA reuse in caches).
+    uint64_t data_version = 0;
     // Runtime-authored curves (AnimationClip.SetCurve / ClearCurves / EnsureQuaternionContinuity).
     std::shared_ptr<anim::RuntimeClipCurves> runtime_curves;
 

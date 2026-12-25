@@ -836,9 +836,9 @@ anim::Event event_from_managed(Il2CppObject* obj) {
     if (!obj) return e;
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(obj);
     if (k && std::strcmp(il2cpp::il2cpp_class_get_name(k), "AnimationEventBlittable") == 0) {
-        const auto* b = reinterpret_cast<const AnimationEventBlittable*>(
-            reinterpret_cast<const uint8_t*>(obj) + managed::object_header_size());
-        return event_from_blittable(*b);
+        AnimationEventBlittable b{};
+        std::memcpy(&b, reinterpret_cast<const uint8_t*>(obj) + managed::object_header_size(), sizeof(b));
+        return event_from_blittable(b);
     }
     managed::instance_field(obj, "m_Time", &e.time);
     Il2CppString* fn = nullptr;
@@ -1012,7 +1012,7 @@ RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_legacy(System.Boolean)", anim
 RADICAL_ICALL("UnityEngine.AnimationClip::get_empty_Injected(System.IntPtr)", bool, animation_clip_get_empty,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return !c || !c->data || (c->data->bindings.empty() && c->data->events.empty());
+    return !c || !c->data || (c->data->bindings.empty() && (!c->legacy || c->data->events.empty()));
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_empty()", bool, animation_clip_get_empty_direct,
                    animation_clip_get_empty)
