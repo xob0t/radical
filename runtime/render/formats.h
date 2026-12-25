@@ -89,9 +89,12 @@ using DataReader = std::function<bool(uint64_t offset, void* dst, size_t len)>;
 bool decode_mip_stream(int32_t texture_format, int width, int height, uint64_t base_offset,
                        const DataReader& read_data, std::vector<uint8_t>& out);
 
-// Halves an RGBA8/BGRA8 image `steps` times via 2x2 box filtering (clamping odd edges).
-// Returns false without modifying `width`/`height` if `pixels` does not match `width * height * 4`.
-bool box_downsample_rgba8(std::vector<uint8_t>& pixels, int& width, int& height, int steps);
+// Downsamples an interleaved 8-bit UNorm image (channels in {1, 2, 4}: A8/R8, RG8, RGBA8/BGRA8)
+// in-place by 2^steps per axis via single-pass box filtering, folding trailing odd pixels into the
+// last output texel. Preserves `pixels` capacity when shrinking. Returns false without modifying
+// `width`/`height` if dimensions <= 0, channels not in {1, 2, 4}, steps < 0, or `pixels.size()`
+// does not equal `width * height * channels`.
+bool box_downsample_unorm(std::vector<uint8_t>& pixels, int& width, int& height, int channels, int steps);
 // Reads and decodes up to `mips` sequential mip levels (or a crunched chain) from `available_bytes` starting at
 // `base_offset`, without holding a separate full raw buffer for sequential formats.
 bool decode_stream(int32_t texture_format, int width, int height, int mips, uint64_t base_offset,

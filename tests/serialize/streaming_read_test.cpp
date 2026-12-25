@@ -362,6 +362,7 @@ std::vector<uint8_t> make_pattern(size_t n, uint32_t seed) {
 class MockTexture final : public gfx::Texture {
 public:
     std::vector<std::vector<uint8_t>> mips;
+    std::vector<std::vector<std::vector<uint8_t>>> cube_faces;  // [face][mip]
 };
 
 class MockDevice final : public gfx::Device {
@@ -370,10 +371,29 @@ public:
     bool clamp_mips_to_1 = false;
     bool support_bc7 = true;
     int max_side = 16384;
+    int max_cube_side = 16384;
     int create_calls = 0;
     int update_calls = 0;
 
     int max_texture_side() const override { return max_side; }
+    int max_cubemap_side(gfx::Format) const override { return max_cube_side; }
+    std::unique_ptr<gfx::Texture> create_cubemap(const gfx::TextureDesc& desc, const gfx::Device::CubeReader& read) override {
+        create_calls++;
+        if (fail_create) return nullptr;
+        auto t = std::make_unique<MockTexture>();
+        t->desc = desc;
+        const int mips = std::max(1, desc.mips);
+        t->cube_faces.resize(6);
+        std::vector<uint8_t> pixels;
+        for (int face = 0; face < 6; ++face) {
+            t->cube_faces[size_t(face)].resize(size_t(mips));
+            for (int mip = 0; mip < mips; ++mip) {
+                if (!read(face, mip, pixels)) return nullptr;
+                t->cube_faces[size_t(face)][size_t(mip)] = pixels;
+            }
+        }
+        return t;
+    }
     bool texture_supported(const gfx::TextureDesc& d) const override {
         if (d.format == gfx::Format::BC7 && !support_bc7) return false;
         return true;
@@ -773,6 +793,50 @@ int main(int argc, char** argv) {
                        {15, 28,
                         make_texture2d_payload("FailMip1RGB24", W, H, fmt::tex::RGB24, MIPS, false, {},
                                                "fail_mip1.resS", 0, uint32_t(rgb24_raw.size()))},
+                       // Single-mip 8x8 RGBA32 cubemap (6 faces, each constant color per face)
+                       {20, 89, [&] {
+                            std::vector<uint8_t> raw;
+                            for (int f = 0; f < 6; ++f)
+                                for (int i = 0; i < 8 * 8; ++i) {
+                                    raw.push_back(uint8_t(f * 30 + 10));
+                                    raw.push_back(uint8_t(f * 20 + 20));
+                                    raw.push_back(uint8_t(f * 10 + 30));
+                                    raw.push_back(255);
+                                }
+                            return make_texture2d_payload("CubeRGBA1Mip", 8, 8, fmt::tex::RGBA32, 1, false, raw, "", 0,
+                                                          0, 6);
+                        }()},
+                       // Single-mip 8x8 Alpha8 cubemap (6 faces)
+                       {21, 89, [&] {
+                            std::vector<uint8_t> raw;
+                            for (int f = 0; f < 6; ++f)
+                                raw.insert(raw.end(), 8 * 8, uint8_t(40 + f * 30));
+                            return make_texture2d_payload("CubeA81Mip", 8, 8, fmt::tex::Alpha8, 1, false, raw, "", 0, 0,
+                                                          6);
+                        }()},
+                       // Partial mip chain: 8x8 with 2 mips (8x8 + 4x4) shrunk to max_cube_side=2 -> uses mip 1 (4x4) + 1x CPU shrink
+                       {22, 89, [&] {
+                            std::vector<uint8_t> raw;
+                            for (int f = 0; f < 6; ++f) {
+                                // mip 0 (8x8): sentinel 10
+                                for (int i = 0; i < 8 * 8; ++i) {
+                                    raw.push_back(10); raw.push_back(10); raw.push_back(10); raw.push_back(255);
+                                }
+                                // mip 1 (4x4): face-distinct value 100 + f*20 (proves mip 1 was sampled, not mip 0)
+                                for (int i = 0; i < 4 * 4; ++i) {
+                                    raw.push_back(uint8_t(100 + f * 20)); raw.push_back(50); raw.push_back(25); raw.push_back(255);
+                                }
+                            }
+                            return make_texture2d_payload("CubePartialMips", 8, 8, fmt::tex::RGBA32, 2, false, raw, "",
+                                                          0, 0, 6);
+                        }()},
+                       // Single-mip 8x8 DXT1 cubemap exceeding max_texture_side=4 (cannot CPU box-downsample block format -> must clear source & not spin)
+                       {23, 89, [&] {
+                            const size_t face_sz = fmt::mip_size(fmt::tex::DXT1, 8, 8);
+                            std::vector<uint8_t> raw(face_sz * 6, 0);
+                            return make_texture2d_payload("CubeDXT1TooBig", 8, 8, fmt::tex::DXT1, 1, false, raw, "", 0,
+                                                          0, 6);
+                        }()},
                    }));
 
         expect(assets::open(data_dir.string(), schema_dir.string()), "assets::open succeeds for streaming upload test");
@@ -948,6 +1012,55 @@ int main(int argc, char** argv) {
                 }
                 expect(ok, "retried mip 1 upload matches reference bytes across all mips");
             }
+        }
+
+        // 5g. Cubemap::gpu() CPU box-downsampling for single-mip & partial-mip UNorm cubemaps,
+        //     plus non-spinning failure when an unsupported format exceeds max_texture_side.
+        {
+            dev.clamp_mips_to_1 = false;
+            dev.max_side = 16384;
+            dev.max_cube_side = 2;
+
+            // Single-mip 8x8 RGBA32 -> 2x2 RGBA8 (2 shrink steps)
+            auto* c_rgba = dynamic_cast<render::Cubemap*>(assets::load(assets::db().find(sf, 20)));
+            auto* mt_rgba = static_cast<MockTexture*>(c_rgba ? c_rgba->gpu() : nullptr);
+            bool rgba_ok = mt_rgba && mt_rgba->desc.width == 2 && mt_rgba->desc.height == 2 && mt_rgba->desc.mips == 1 &&
+                           mt_rgba->cube_faces.size() == 6;
+            for (int f = 0; rgba_ok && f < 6; ++f) {
+                const auto& px = mt_rgba->cube_faces[size_t(f)][0];
+                if (px.size() != 2 * 2 * 4 || px[0] != uint8_t(f * 30 + 10) || px[1] != uint8_t(f * 20 + 20) ||
+                    px[2] != uint8_t(f * 10 + 30) || px[3] != 255)
+                    rgba_ok = false;
+            }
+            expect(rgba_ok, "Cubemap::gpu(): single-mip 8x8 RGBA32 box-downsamples to 2x2 across all 6 faces");
+
+            // Single-mip 8x8 Alpha8 -> 2x2 A8 (1 channel)
+            auto* c_a8 = dynamic_cast<render::Cubemap*>(assets::load(assets::db().find(sf, 21)));
+            auto* mt_a8 = static_cast<MockTexture*>(c_a8 ? c_a8->gpu() : nullptr);
+            bool a8_ok = mt_a8 && mt_a8->desc.width == 2 && mt_a8->desc.height == 2 && mt_a8->desc.mips == 1 &&
+                         mt_a8->desc.format == gfx::Format::A8;
+            for (int f = 0; a8_ok && f < 6; ++f) {
+                const auto& px = mt_a8->cube_faces[size_t(f)][0];
+                if (px.size() != 4 || px[0] != uint8_t(40 + f * 30)) a8_ok = false;
+            }
+            expect(a8_ok, "Cubemap::gpu(): single-mip 8x8 Alpha8 cookie box-downsamples to 2x2 A8");
+
+            // Partial mip chain (8x8 + 4x4) with max_cube_side=2: skips to mip 1 (4x4), then 1x CPU shrink -> 2x2
+            auto* c_part = dynamic_cast<render::Cubemap*>(assets::load(assets::db().find(sf, 22)));
+            auto* mt_part = static_cast<MockTexture*>(c_part ? c_part->gpu() : nullptr);
+            bool part_ok = mt_part && mt_part->desc.width == 2 && mt_part->desc.height == 2 && mt_part->desc.mips == 1;
+            for (int f = 0; part_ok && f < 6; ++f) {
+                const auto& px = mt_part->cube_faces[size_t(f)][0];
+                if (px.size() != 16 || px[0] != uint8_t(100 + f * 20) || px[1] != 50 || px[2] != 25) part_ok = false;
+            }
+            expect(part_ok, "Cubemap::gpu(): partial mip chain skips to smallest stored mip then box-downsamples");
+
+            // Block-compressed single-mip 8x8 exceeding max_texture_side=4: fails permanently (clears source) instead of spinning
+            dev.max_side = 4;
+            dev.max_cube_side = 4;
+            auto* c_big = dynamic_cast<render::Cubemap*>(assets::load(assets::db().find(sf, 23)));
+            expect(c_big && c_big->gpu() == nullptr && !c_big->source,
+                   "Cubemap::gpu(): oversized non-UNorm cubemap clears source and does not spin per draw");
         }
 
         render::set_device_for_test(nullptr);

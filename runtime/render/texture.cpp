@@ -1302,20 +1302,30 @@ gfx::Texture* Cubemap::gpu() {
         source = {};
         return nullptr;
     }
-    const int max_side = std::max(1, dev->max_cubemap_side(d.format));
+    const int max_side = std::max(1, std::min(dev->max_cubemap_side(d.format), dev->max_texture_side()));
     int start_mip = 0;
     while (start_mip + 1 < mip_count && (width >> start_mip) > max_side) ++start_mip;
     d.width = d.height = std::max(1, width >> start_mip);
     d.mips = std::max(1, mip_count - start_mip);
-    // Single-mip uncompressed cubemaps (e.g. skyboxes and light cookies with mip_count == 1)
-    // cannot drop existing mips to fit max_side; box-downsample each face on CPU instead.
+    // When the smallest stored mip still exceeds max_side (single-mip skyboxes/cookies or partial
+    // mip chains with d.mips == 1), CPU box-downsample uncompressed 8-bit UNorm faces in-place.
     int cpu_shrink = 0;
-    if (d.mips == 1 && d.width > max_side &&
-        (d.format == gfx::Format::RGBA8 || d.format == gfx::Format::BGRA8)) {
-        while ((d.width >> cpu_shrink) > max_side && (d.width >> (cpu_shrink + 1)) >= 1) ++cpu_shrink;
-        d.width = d.height = std::max(1, d.width >> cpu_shrink);
+    int cpu_channels = 0;
+    if (d.mips == 1 && d.width > max_side) {
+        if (d.format == gfx::Format::RGBA8 || d.format == gfx::Format::BGRA8) cpu_channels = 4;
+        else if (d.format == gfx::Format::RG8) cpu_channels = 2;
+        else if (d.format == gfx::Format::A8 || d.format == gfx::Format::R8) cpu_channels = 1;
+        if (cpu_channels > 0) {
+            cpu_shrink = fmt::fit_level(d.width, d.width, max_side);
+            d.width = d.height = std::max(1, d.width >> cpu_shrink);
+        }
     }
-    if (d.width > dev->max_texture_side()) return nullptr;
+    if (d.width > dev->max_texture_side()) {
+        RERROR("texture", "%s: Cubemap %dx%d (format %d) exceeds device max texture side %d", name.c_str(),
+               d.width, d.height, int(d.format), dev->max_texture_side());
+        source = {};
+        return nullptr;
+    }
     const fmt::DataReader read = [&](uint64_t off, void* dst, size_t len) {
         return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
                         : db.read_blob_range(source.file, t.image_data, off, dst, len);
@@ -1326,7 +1336,7 @@ gfx::Texture* Cubemap::gpu() {
         int cur_h = cur_w;
         const uint64_t offset = face * face_bytes + fmt::mip_offset(t.texture_format, width, height, src_mip);
         if (!fmt::decode_mip_stream(t.texture_format, cur_w, cur_h, offset, read, pixels)) return false;
-        if (cpu_shrink > 0 && !fmt::box_downsample_rgba8(pixels, cur_w, cur_h, cpu_shrink)) return false;
+        if (cpu_shrink > 0 && !fmt::box_downsample_unorm(pixels, cur_w, cur_h, cpu_channels, cpu_shrink)) return false;
         return true;
     });
     if (!tex) upload_failed_frame = player::state.frame_count;
