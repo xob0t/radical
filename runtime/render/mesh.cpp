@@ -480,11 +480,14 @@ bool Mesh::try_build_packed_ib() {
     gfx::Device* dev = device();
     if (!dev || submesh_count_ <= 1 || ever_mutated_ || !extra_) return false;
     auto& pib = extra_->packed_ib;
-    if (pib.attempted && pib.dev == dev && pib.rev == revision_) return pib.page != 0xffff;
+    if (pib.attempted && pib.dev == dev && pib.rev == index_revision_) return pib.page != 0xffff;
+    if (auto_dropped_ && !has_cpu_data() && extra_->source) {
+        if (!reload_from_source()) return false;
+    }
     release_packed_ib();
     pib.attempted = true;
     pib.dev = dev;
-    pib.rev = revision_;
+    pib.rev = index_revision_;
 
     bool fmt_set = false;
     gfx::AttribFormat fmt = gfx::AttribFormat::UInt16;
@@ -664,7 +667,7 @@ void Mesh::freeze_submesh_bounds() {
 void Mesh::set_submesh_bounds(int i, const Vector3& c, const Vector3& e) {
     if (i < 0 || i >= submesh_count_) return;
     auto& sb = extra().submesh_bounds;
-    if (sb.size() != size_t(submesh_count_)) sb.assign(size_t(submesh_count_), Bounds{{0, 0, 0}, {0, 0, 0}});
+    if (sb.size() != size_t(submesh_count_)) sb.resize(size_t(submesh_count_), Bounds{{0, 0, 0}, {0, 0, 0}});
     sb[size_t(i)] = {c, e};
 }
 
@@ -672,7 +675,7 @@ void Mesh::submesh_bounds(int i, Vector3& c, Vector3& e) const {
     c = e = {0, 0, 0};
     const SubMesh* s = sub(i);
     if (!s) return;
-    if (extra_ && !extra_->submesh_bounds.empty()) {
+    if (extra_ && size_t(i) < extra_->submesh_bounds.size()) {
         c = extra_->submesh_bounds[size_t(i)].center;
         e = extra_->submesh_bounds[size_t(i)].extents;
         return;
@@ -874,7 +877,11 @@ bool Mesh::ensure_cpu_data() const {
     if (!source_loaded_) ensure_loaded();
     if (has_cpu_data()) return true;
     if (!auto_dropped_ || ever_mutated_ || !extra_ || !extra_->source) return false;
-    return const_cast<Mesh*>(this)->reload_from_source() && has_cpu_data();
+    if (!const_cast<Mesh*>(this)->reload_from_source() || !has_cpu_data()) return false;
+    // A CPU consumer (collider, particles, UI, BakeMesh) needed CPU data after auto-drop; keep CPU blobs
+    // resident rather than thrashing reload -> GPU upload -> auto-drop on every subsequent frame.
+    suppress_auto_drop_ = true;
+    return true;
 }
 
 bool Mesh::positions_collapsed() const {
@@ -918,10 +925,15 @@ bool Mesh::read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<u
 }
 
 void Mesh::set_submesh_count(int n) {
+    if (!readable) {
+        RWARN("mesh", "'%s': subMeshCount not set: the mesh isn't readable", name.c_str());
+        return;
+    }
     n = std::clamp(n, 0, 0xffff);
     if (n == submesh_count_) return;
     ensure_loaded();
     release_packed_ib();
+    ++index_revision_;
     changed();
     for (int i = n; i < submesh_count_; i++) unref(sub(i)->indices);
     if (n == 0) sub0_ = SubMesh();
@@ -980,6 +992,7 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
     }
     if (cur) ever_mutated_ = true;
     release_packed_ib();
+    ++index_revision_;
     if (can_reuse_uninterned_blob(cur) && bytes <= cur->capacity) {
         cur->kind = kind;
         cur->format = fmt;
@@ -1062,6 +1075,9 @@ bool Mesh::static_batch_bounds(int first, int count, Vector3& c, Vector3& e) {
         ensure_loaded();
         // All members share the combined mesh. Cache its indexed bounds once, as for UploadMeshData.
         freeze_submesh_bounds();
+    // Cache positions_collapsed() before releasing CPU position data so subsequent draw submission still
+    // skips collapsed meshes (e.g. gather_packed_submesh_runs() -> geometry() -> submit_mesh_draw_runs()).
+    (void)positions_collapsed();
     }
     if (count == 1) {
         const SubMesh* s = sub(first);
@@ -1085,7 +1101,7 @@ bool Mesh::range_bounds(int first, int count, Vector3& c_out, Vector3& e_out) co
         const bool has_idx = s->indices ? (s->indices->count() > 0) : (!source_loaded_ && s->index_count > 0);
         if (!has_idx) continue;
         Vector3 c, e;
-        if (have_cached_bounds) {
+        if (have_cached_bounds && size_t(i) < extra_->submesh_bounds.size()) {
             const Bounds& b = extra_->submesh_bounds[size_t(i)];
             c = b.center;
             e = b.extents;
@@ -1235,8 +1251,10 @@ void Mesh::clear(bool keep_layout) {
         sub0_ = SubMesh();
     }
     submesh_count_ = 1;
+    ++index_revision_;
     source_loaded_ = true;
     auto_dropped_ = false;
+    suppress_auto_drop_ = false;
     if (extra_) {
         extra_->source = {};
         extra_->submesh_bounds.clear();
@@ -1249,7 +1267,7 @@ void Mesh::clear(bool keep_layout) {
 bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {
     const gfx::Device* dev = device();
     const bool using_packed_ib = preserve_packed_ib && extra_ && extra_->packed_ib.page != 0xffff &&
-                                 extra_->packed_ib.dev == dev && extra_->packed_ib.rev == revision_;
+                                 extra_->packed_ib.dev == dev && extra_->packed_ib.rev == index_revision_;
     if (!using_packed_ib) {
         if (reuse_uploaded) {
             // Preserve GPU index offsets if a caller (e.g. multi-submesh fallback run) already queried
@@ -1314,6 +1332,9 @@ bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {
         return false;
     }
     freeze_submesh_bounds();
+    // Cache positions_collapsed() before releasing CPU position data so subsequent draw submission still
+    // skips collapsed meshes (e.g. gather_packed_submesh_runs() -> geometry() -> submit_mesh_draw_runs()).
+    (void)positions_collapsed();
     for (int ch = 0; ch < kChannels; ch++) {
         if (all[ch] && ch_transferred[ch]) all[ch]->flags &= ~MeshBlob::kUploaded;
         unref(all[ch]);
@@ -1499,7 +1520,7 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
 
     // Automatic post-upload CPU drop for non-readable, unmutated, non-skinned meshes above the
     // CPU dynamic-batching vertex threshold (256), while preserving extra_->source and packed_ib.
-    const bool auto_drop = !skinned && !readable && !ever_mutated_ && vertex_count_ > 256 &&
+    const bool auto_drop = !skinned && !readable && !ever_mutated_ && !suppress_auto_drop_ && vertex_count_ > 256 &&
                            (!extra_ || extra_->bind_poses.empty()) && !has_channel(13) &&
                            !texture_pack::active() && has_cpu_data();
     if (auto_drop) {
@@ -1775,6 +1796,7 @@ bool Mesh::reload_from_source() {
     const serialize::ObjectRef src = source();
     auto reset_empty_header = [&]() {
         if (!was_unloaded) return;
+        const bool had_header_state = (vertex_count_ != 0 || channel_mask_ != 0 || submesh_count_ != 1);
         channels_[0] = channels_[1] = channels_[2] = nullptr;
         channel_mask_ = 0;
         vertex_count_ = 0;
@@ -1784,6 +1806,10 @@ bool Mesh::reload_from_source() {
             extra_->channels.clear();
             extra_->submeshes.clear();
             extra_->submesh_bounds.clear();
+        }
+        if (had_header_state) {
+            ++index_revision_;
+            changed();
         }
     };
     source_loaded_ = true;
@@ -1810,6 +1836,7 @@ bool Mesh::reload_from_source() {
     // Preserve logical identity, revision, watch flags, readability, bounds, and any user edits
     // to name/bounds/dynamic made before the blobs were materialized.
     const uint64_t saved_rev = revision_;
+    const uint32_t saved_index_rev = index_revision_;
     const uint64_t saved_collapsed_rev = collapsed_revision_;
     const bool saved_collapsed = collapsed_;
     const bool saved_readable = readable;
@@ -1817,25 +1844,41 @@ bool Mesh::reload_from_source() {
     const bool saved_phys_watched = physics3d_watched_;
     const bool saved_cull_watched = cull_watched_;
     const bool saved_cull_dynamic = cull_dynamic_;
+    const bool saved_auto_dropped = auto_dropped_;
     const Vector3 saved_center = center;
     const Vector3 saved_extents = extents;
     std::vector<Bounds> saved_submesh_bounds;
     if (extra_ && !extra_->submesh_bounds.empty()) saved_submesh_bounds = extra_->submesh_bounds;
 
-    // Release any existing (e.g. GPU-only kNoCpuData) blobs and caches before decoding fresh CPU blobs.
-    release_packed_ib();
-    if (extra_) extra_->geo_cache = {};
+    // Back up existing GPU-only blobs, packed_ib, and geo_cache on late reloads so a decode failure
+    // leaves working GPU geometry completely intact.
+    MeshBlob* old_ch[kChannels] = {};
+    SubMesh old_sub0{};
+    std::vector<SubMesh> old_extra_subs;
+    std::vector<Matrix4> old_bind_poses;
+    std::vector<BoneBounds> old_bone_bounds;
+    uint64_t old_bone_bounds_rev = 0;
+    Extra::PackedIB old_packed_ib{};
+    Extra::GeoCache old_geo_cache{};
+    const int32_t old_vertex_count = vertex_count_;
+    const uint16_t old_channel_mask = channel_mask_;
+    const uint16_t old_submesh_count = submesh_count_;
     if (!was_unloaded) {
-        MeshBlob* old_ch[kChannels];
         gather(old_ch);
-        for (MeshBlob* b : old_ch) unref(b);
-        for (int i = 0; i < submesh_count_; ++i) {
-            if (SubMesh* sm = sub(i)) {
-                unref(sm->indices);
-                sm->indices = nullptr;
-                sm->index_count = 0;
-            }
+        old_sub0 = sub0_;
+        if (extra_) {
+            old_extra_subs = std::move(extra_->submeshes);
+            old_bind_poses = std::move(extra_->bind_poses);
+            old_bone_bounds = std::move(extra_->bone_bounds);
+            old_bone_bounds_rev = extra_->bone_bounds_revision;
+            old_packed_ib = std::move(extra_->packed_ib);
+            extra_->packed_ib = {};
+            old_geo_cache = extra_->geo_cache;
+            extra_->geo_cache = {};
         }
+    } else {
+        release_packed_ib();
+        if (extra_) extra_->geo_cache = {};
     }
     channels_[0] = channels_[1] = channels_[2] = nullptr;
     channel_mask_ = 0;
@@ -1863,10 +1906,85 @@ bool Mesh::reload_from_source() {
     const bool ok = decode_serialized_mesh(s, this, &why);
     if (!ok) {
         RWARN("mesh", "mesh asset '%s' loaded without geometry: %s", name.c_str(), why.c_str());
+        // Clean up any partial blobs created during the failed decode.
+        release_packed_ib();
+        MeshBlob* partial_ch[kChannels];
+        gather(partial_ch);
+        for (MeshBlob* b : partial_ch) unref(b);
+        for (int i = 0; i < submesh_count_; ++i) {
+            if (SubMesh* sm = sub(i)) {
+                unref(sm->indices);
+                sm->indices = nullptr;
+            }
+        }
+        channels_[0] = channels_[1] = channels_[2] = nullptr;
+        channel_mask_ = 0;
+        vertex_count_ = 0;
+        sub0_ = SubMesh();
+        submesh_count_ = 1;
+        if (extra_) {
+            extra_->channels.clear();
+            extra_->submeshes.clear();
+            extra_->submesh_bounds.clear();
+            extra_->bind_poses.clear();
+            extra_->bone_bounds.clear();
+            extra_->bone_bounds_revision = 0;
+            extra_->geo_cache = {};
+        }
+        readable = saved_readable;
+        ever_mutated_ = saved_ever_mutated;
+        physics3d_watched_ = saved_phys_watched;
+        cull_watched_ = saved_cull_watched;
+        cull_dynamic_ = saved_cull_dynamic;
+        center = saved_center;
+        extents = saved_extents;
+        extra().source = src;
+        if (!was_unloaded) {
+            // Restore the previous live GPU-only state verbatim.
+            vertex_count_ = old_vertex_count;
+            channel_mask_ = old_channel_mask;
+            scatter(old_ch);
+            sub0_ = old_sub0;
+            submesh_count_ = old_submesh_count;
+            auto_dropped_ = saved_auto_dropped;
+            revision_ = saved_rev;
+            index_revision_ = saved_index_rev;
+            collapsed_revision_ = saved_collapsed_rev;
+            collapsed_ = saved_collapsed;
+            extra_->submeshes = std::move(old_extra_subs);
+            extra_->submesh_bounds = std::move(saved_submesh_bounds);
+            extra_->bind_poses = std::move(old_bind_poses);
+            extra_->bone_bounds = std::move(old_bone_bounds);
+            extra_->bone_bounds_revision = old_bone_bounds_rev;
+            extra_->packed_ib = std::move(old_packed_ib);
+            extra_->geo_cache = old_geo_cache;
+        } else {
+            // Initial demand-load failed after publishing non-empty header counts: bump revision.
+            auto_dropped_ = false;
+            collapsed_revision_ = 0;
+            collapsed_ = false;
+            index_revision_ = saved_index_rev + 1;
+            revision_ = next_revision(physics3d_watched_, cull_watched_);
+        }
+        return false;
+    }
+
+    // Decode succeeded: release backed-up GPU-only blobs and old packed_ib.
+    if (!was_unloaded) {
+        if (old_packed_ib.page != 0xffff) {
+            geometry::Span sp;
+            sp.page = old_packed_ib.page;
+            sp.offset = old_packed_ib.offset;
+            geometry::release(gfx::BufferKind::Index, sp, old_packed_ib.bytes);
+        }
+        for (MeshBlob* b : old_ch) unref(b);
+        unref(old_sub0.indices);
+        for (SubMesh& sm : old_extra_subs) unref(sm.indices);
     }
 
     // Restore preserved metadata, revision, and source reference.
     revision_ = saved_rev;
+    index_revision_ = saved_index_rev + (was_unloaded ? 0u : 1u);
     collapsed_revision_ = saved_collapsed_rev;
     collapsed_ = saved_collapsed;
     readable = saved_readable;
@@ -1885,7 +2003,7 @@ bool Mesh::reload_from_source() {
         if (!extra_->bone_bounds.empty()) extra_->bone_bounds_revision = saved_rev;
         extra_->rigid_single_bone_rev = 0;
     }
-    return ok;
+    return true;
 }
 
 struct MeshLoader {

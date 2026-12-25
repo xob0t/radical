@@ -4341,6 +4341,7 @@ void CanvasRenderer::set_mesh(Mesh* m) {
 
     d.source_mesh = live;
     d.mesh_data.source_mesh_rev = rev32;
+    live->ensure_cpu_data();
     if (live->vertex_count() <= 0 || live->submesh_count() <= 0) {
         mesh_all_alpha_zero = false;
         mesh_all_collapsed = false;

@@ -722,6 +722,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # Unity 2020's direct managed arguments and return values for shader, material and blit calls.
   radical_add_test(shader_bindings SOURCES tests/render/shader_bindings_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_bindings SOURCES tests/render/mesh_bindings_test.cpp RUNTIME BUILD_DIR)
+  # Serialized demand-load Mesh lifecycle, packed IB bounds survival, rigid bone, CanvasRenderer/BakeMesh reload.
+  radical_add_test(mesh_demand_load SOURCES tests/render/mesh_demand_load_test.cpp RUNTIME BUILD_DIR)
   # SkinnedMeshRenderer CPU skinning: any-bone rigid detection, pose cache + persistent VB, SIMD/scalar parity.
   radical_add_test(skinning SOURCES tests/render/skinning_test.cpp RUNTIME)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.

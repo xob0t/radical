@@ -442,7 +442,7 @@ private:
             uint16_t page = 0xffff;
             size_t bytes = 0;
             const gfx::Device* dev = nullptr;
-            uint64_t rev = 0;
+            uint32_t rev = 0;
             bool index32 = false;
             bool attempted = false;
             std::vector<uint32_t> first_index;
@@ -488,6 +488,7 @@ private:
     int32_t vertex_count_ = 0;
     static uint64_t next_revision(bool physics3d = false, bool bump_cull = false);
     uint64_t revision_ = next_revision(false, false);
+    uint32_t index_revision_ = 1;  // bumped only when submeshes/indices change (not on bounds-only changed())
     mutable uint64_t collapsed_revision_ = 0;  // revision positions_collapsed() last looked at (0: never)
     mutable bool collapsed_ = false;
     uint16_t channel_mask_ = 0;
@@ -496,8 +497,9 @@ private:
     bool physics3d_watched_ = false;
     mutable bool cull_watched_ = false;
     bool cull_dynamic_ = false;
-    mutable bool source_loaded_ = true;  // false for demand-loaded serialized meshes until blobs are read
-    mutable bool auto_dropped_ = false;  // true after geometry() drops CPU blobs of a !readable asset mesh
+    mutable bool source_loaded_ = true;        // false for demand-loaded serialized meshes until blobs are read
+    mutable bool auto_dropped_ = false;        // true after geometry() drops CPU blobs of a !readable asset mesh
+    mutable bool suppress_auto_drop_ = false;  // true after late ensure_cpu_data() reload to avoid reload/drop thrashing
 };
 
 class Shader final : public Object {
