@@ -233,6 +233,9 @@ int main() {
             bool blob_u32 = false;
             bool has_player_subprograms = true;
             bool inline_params = false;
+            bool omit_keyword_space = false;
+            bool large_seg0 = false;
+            bool both_subprog_lists = false;
         };
         auto build_nested_shader_tree = [](const TreeOpts& opts) {
             ser::TypeTree t;
@@ -276,6 +279,14 @@ int main() {
                     n(lvl + 8, "int", "size", 4);
                     n(lvl + 8, "UInt16", "data", 2);
                     n(lvl + 6, "SInt8", "m_GpuProgramType", 1, ser::kAlignFlag);
+                    if (opts.both_subprog_lists) {
+                        n(lvl + 1, "vector", "m_SubPrograms");
+                        n(lvl + 2, "Array", "Array");
+                        n(lvl + 3, "int", "size", 4);
+                        n(lvl + 3, "SerializedSubProgram", "data");
+                        n(lvl + 4, "UInt32", "m_BlobIndex", 4);
+                        n(lvl + 4, "SInt8", "m_GpuProgramType", 1, ser::kAlignFlag);
+                    }
                 }
             };
             n(0, "Shader", "Base");
@@ -316,17 +327,19 @@ int main() {
             stage(8, "progVertex");
             stage(8, "progFragment");
             n(5, "int", "m_LOD", 4);
-            n(2, "vector", "m_KeywordNames");
-            n(3, "Array", "Array");
-            n(4, "int", "size", 4);
-            n(4, "string", "data");
-            n(5, "Array", "Array", -1, ser::kAlignFlag);
-            n(6, "int", "size", 4);
-            n(6, "char", "data", 1);
-            n(2, "vector", "m_KeywordFlags");
-            n(3, "Array", "Array", -1, ser::kAlignFlag);
-            n(4, "int", "size", 4);
-            n(4, opts.kw_flags_int32 ? "SInt32" : "UInt8", "data", opts.kw_flags_int32 ? 4 : 1);
+            if (!opts.omit_keyword_space) {
+                n(2, "vector", "m_KeywordNames");
+                n(3, "Array", "Array");
+                n(4, "int", "size", 4);
+                n(4, "string", "data");
+                n(5, "Array", "Array", -1, ser::kAlignFlag);
+                n(6, "int", "size", 4);
+                n(6, "char", "data", 1);
+                n(2, "vector", "m_KeywordFlags");
+                n(3, "Array", "Array", -1, ser::kAlignFlag);
+                n(4, "int", "size", 4);
+                n(4, opts.kw_flags_int32 ? "SInt32" : "UInt8", "data", opts.kw_flags_int32 ? 4 : 1);
+            }
             vec_u32(1, "platforms");
             vec_vec_u32(1, "offsets");
             vec_vec_u32(1, "compressedLengths");
@@ -386,6 +399,10 @@ int main() {
                 seg0.insert(seg0.end(), out.begin(), out.end());
                 out.clear();
             }
+            if (opts.large_seg0) {
+                // Append 64 KiB of trailing payload to exercise prefix-only entry-table decompression.
+                seg0.resize(seg0.size() + 65536, 0xA5);
+            }
             std::vector<uint8_t> lz4_buf(size_t(LZ4_compressBound(int(seg0.size()))));
             int clen = LZ4_compress_default(reinterpret_cast<const char*>(seg0.data()),
                                             reinterpret_cast<char*>(lz4_buf.data()), int(seg0.size()), int(lz4_buf.size()));
@@ -405,13 +422,23 @@ int main() {
                     out.push_back(uint8_t(type)); align4();
                 }
             } else if (opts.has_player_subprograms) {
-                // progVertex: 1 tier, 1 subprogram (blob_index=0, keywords=[0], DX11VertexSM40=15)
-                put32(1); put32(1); put32(0); put32(1); put16(0); align4(); out.push_back(15); align4();
-                // progFragment: 1 tier, 1 subprogram (blob_index=0, keywords=[1], DX11PixelSM40=17)
-                put32(1); put32(1); put32(0); put32(1); put16(1); align4(); out.push_back(17); align4();
+                if (opts.both_subprog_lists) {
+                    // Empty m_PlayerSubPrograms + non-empty legacy m_SubPrograms: must stay Unity 2021+ (not 2020).
+                    put32(0);                               // progVertex m_PlayerSubPrograms = []
+                    put32(1); put32(0); out.push_back(15); align4();  // progVertex m_SubPrograms = [1]
+                    put32(0);                               // progFragment m_PlayerSubPrograms = []
+                    put32(1); put32(0); out.push_back(17); align4();  // progFragment m_SubPrograms = [1]
+                } else {
+                    // progVertex: 1 tier, 1 subprogram (blob_index=0, keywords=[0], DX11VertexSM40=15)
+                    put32(1); put32(1); put32(0); put32(1); put16(0); align4(); out.push_back(15); align4();
+                    // progFragment: 1 tier, 1 subprogram (blob_index=0, keywords=[1], DX11PixelSM40=17)
+                    put32(1); put32(1); put32(0); put32(1); put16(1); align4(); out.push_back(17); align4();
+                }
             }
             put32(200);                   // m_LOD
-            if (opts.inline_params) {
+            if (opts.omit_keyword_space) {
+                // Real Unity 2020 schema has no m_KeywordNames / m_KeywordFlags fields.
+            } else if (opts.inline_params) {
                 put32(0); put32(0);  // no shader-wide keywords
             } else {
                 put32(2); put_str("KW_GLOBAL"); put_str("KW_LOCAL");
@@ -494,19 +521,47 @@ int main() {
         {
             TreeOpts opts;
             opts.inline_params = true;
+            opts.omit_keyword_space = true;
+            opts.large_seg0 = true;
             ser::TypeTree tree = build_nested_shader_tree(opts);
             auto bytes = serialize_shader(opts);
+            expect(shader_uses_field_table(tree),
+                   "2020 shader (m_SubPrograms) uses compiled FieldTable + compact LazyTable");
             auto shader = load_shader_bytes(tree, bytes.data(), bytes.size());
-            expect(shader && shader->active() && shader->keyword_names == std::vector<std::string>({"GLOBAL", "LOCAL"}) &&
+            expect(shader && !shader->has_keyword_space && shader->active() &&
+                       shader->keyword_names == std::vector<std::string>({"GLOBAL", "LOCAL"}) &&
                        shader->keyword_flags == std::vector<uint8_t>({0, 1}),
-                   "2020 shader uses pass-local names for both stages and preserves keyword scope");
+                   "2020 shader without m_KeywordNames preserves has_keyword_space=false and keyword scope");
             if (shader && shader->active()) {
                 auto& ps = shader->active()->passes[0].ps;
+                expect(ps.variants.empty() && !ps.empty(),
+                       "2020 shader stays in compact LazyTable without eager variant allocation");
                 auto* v = select_exact_variant(*shader, ps, {"LOCAL", "GLOBAL"});
                 expect(v && v->textures.size() == 1 && v->textures[0].name == "_Texture" &&
                            v->textures[0].slot == 3 && v->textures[0].sampler_slot == 2,
-                       "2020 shader reads inline bindings after the aligned program and channel map");
+                       "2020 shader reads inline bindings after the aligned program and channel map (large seg0 prefix)");
+                expect(select_variant(*shader, ps, {"GLOBAL", "LOCAL"}) == v,
+                       "2020 shader select_variant returns the same stable materialized variant");
+                const std::vector<uint16_t> want_kws = v ? v->keywords : std::vector<uint16_t>{};
+                expand_lazy_variants(*shader, ps);
+                const ProgramVariant* ev = select_variant(*shader, ps, {"GLOBAL", "LOCAL"});
+                expect(ps.variants.size() == 1 && ps.variants[0].keywords == want_kws && ev &&
+                           ev->textures.size() == 1 && ev->textures[0].name == "_Texture" &&
+                           ev->textures[0].slot == 3,
+                       "2020 shader expand_lazy_variants preserves inline param decoding");
             }
+        }
+        // 5d2. Unity 2021.2+ schema with both m_PlayerSubPrograms (empty) and m_SubPrograms must NOT be misclassified as 2020.
+        {
+            TreeOpts opts;
+            opts.both_subprog_lists = true;
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            auto bytes = serialize_shader(opts);
+            auto shader = load_shader_bytes(tree, bytes.data(), bytes.size());
+            expect(shader && shader->has_keyword_space && shader->subshaders.size() == 1 &&
+                       shader->subshaders[0].passes.size() == 1 &&
+                       shader->subshaders[0].passes[0].vs.empty() && shader->subshaders[0].passes[0].ps.empty(),
+                   "2021+ shader with empty m_PlayerSubPrograms + non-empty m_SubPrograms is not misclassified as 2020");
         }
         // 5e. Lazy descriptor loading (Vita path): accepts layout, avoids eager variant vector population,
         // selects identical variants as eager path, and expands identically for probes.
