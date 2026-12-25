@@ -2832,6 +2832,8 @@ void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents
 }
 
 int32_t Mesh::rigid_single_bone_index() const {
+    if (vertex_count_ <= 0) return -1;
+    ensure_loaded();
     if (!extra_ || extra_->bind_poses.empty() || vertex_count_ <= 0) return -1;
     if (extra_->rigid_single_bone_rev == revision_) return extra_->rigid_single_bone_idx;
     extra_->rigid_single_bone_rev = revision_;
@@ -3104,7 +3106,7 @@ bool skin_vertices(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matr
 bool bake_skinned_mesh(const SkinnedMeshRenderer& skin, Mesh& dst, bool use_scale) {
     if (dst.is_destroyed() || !dst.readable) return false;
     Mesh* src = fast_object_cast<Mesh>(find_object(skin.mesh_id));
-    if (!src || src->is_destroyed() || src->vertex_count() <= 0 || !src->has_cpu_data()) return false;
+    if (!src || src->is_destroyed() || !src->ensure_cpu_data() || src->vertex_count() <= 0) return false;
 
     const int nv = src->vertex_count();
     const bool has_normals = src->has_channel(1);

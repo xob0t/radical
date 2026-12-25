@@ -346,14 +346,22 @@ public:
     // GetIndices, as given to set_indices (quads stay quads); false if not readable.
     bool get_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
     // For the engine's own CPU users (the batcher, texture pack copies): the data whatever `readable` says, while the
-    // CPU copies exist. Non-readable serialized meshes and CPU-skinned meshes retain them.
+    // CPU copies exist (or can be materialized from a demand-loaded serialized source).
     bool has_cpu_data() const;
+    // Ensures CPU vertex/index blobs are resident: materializes a demand-loaded mesh or reloads an
+    // automatically post-upload-dropped non-readable asset mesh (preserving revision). False if CPU
+    // data was explicitly dropped or cannot be reloaded.
+    bool ensure_cpu_data() const;
+    // Materializes a demand-loaded serialized mesh's vertex/index/skinning blobs on first use.
+    void ensure_loaded() const;
+    bool is_source_loaded() const { return source_loaded_; }
     bool read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const;
     bool read_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
     const MeshBlob* indices(int submesh) const;  // null for an empty submesh
     int topology(int submesh) const;
     int32_t base_vertex(int submesh) const;
     void submesh_bounds(int submesh, Vector3& center, Vector3& extents) const;
+    void set_submesh_bounds(int submesh, const Vector3& center, const Vector3& extents);
     bool static_batch_bounds(int first, int count, Vector3& center, Vector3& extents);
     // True when every vertex has the same position (TextMeshPro's main mesh when all its glyphs come from fallback
     // fonts, an emptied text): its triangles cover no pixel. False with no vertices or no CPU copy of the positions.
@@ -406,9 +414,11 @@ public:
     void set_source(serialize::ObjectRef r);
 
 private:
+    friend struct MeshLoader;
     struct SubMesh {
         MeshBlob* indices = nullptr;
         int32_t base_vertex = 0;
+        uint32_t index_count = 0;
         uint8_t topology = 0;
     };
     struct Bounds {
@@ -432,7 +442,7 @@ private:
             uint16_t page = 0xffff;
             size_t bytes = 0;
             const gfx::Device* dev = nullptr;
-            uint64_t rev = 0;
+            uint32_t rev = 0;
             bool index32 = false;
             bool attempted = false;
             std::vector<uint32_t> first_index;
@@ -469,7 +479,8 @@ private:
                                uint32_t& index_count);
     void freeze_submesh_bounds();  // stores them before the data they follow from changes
     bool range_bounds(int first, int count, Vector3& center, Vector3& extents) const;
-    bool drop_cpu_data();  // false (and nothing changed) if a device copy couldn't be made
+    bool drop_cpu_data(bool preserve_packed_ib = false, bool reuse_uploaded = false);  // false (and nothing changed) if a device copy couldn't be made
+    bool reload_from_source();
 
     MeshBlob* channels_[3] = {};  // the first three present channels, in channel order
     Extra* extra_ = nullptr;
@@ -477,6 +488,7 @@ private:
     int32_t vertex_count_ = 0;
     static uint64_t next_revision(bool physics3d = false, bool bump_cull = false);
     uint64_t revision_ = next_revision(false, false);
+    uint32_t index_revision_ = 1;  // bumped only when submeshes/indices change (not on bounds-only changed())
     mutable uint64_t collapsed_revision_ = 0;  // revision positions_collapsed() last looked at (0: never)
     mutable bool collapsed_ = false;
     uint16_t channel_mask_ = 0;
@@ -485,6 +497,9 @@ private:
     bool physics3d_watched_ = false;
     mutable bool cull_watched_ = false;
     bool cull_dynamic_ = false;
+    mutable bool source_loaded_ = true;        // false for demand-loaded serialized meshes until blobs are read
+    mutable bool auto_dropped_ = false;        // true after geometry() drops CPU blobs of a !readable asset mesh
+    mutable bool suppress_auto_drop_ = false;  // true after late ensure_cpu_data() reload to avoid reload/drop thrashing
 };
 
 class Shader final : public Object {
