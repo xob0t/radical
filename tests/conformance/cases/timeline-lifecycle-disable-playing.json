@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-lifecycle",
+  "case": "disable-playing",
+  "fps": 50
+}

@@ -32,6 +32,7 @@ public:
     double root_speed = 1.0;
     bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
     bool started_initial = false;
+    bool resume_on_enable = false;  // paused by director.enabled = false while playing; resumes on enabled = true
     bool tracks_parsed = false;
     bool bindings_stale_on_stop = false;
     // Monotonic binding-mutation generation: bumped whenever surgical track rebinding modifies
