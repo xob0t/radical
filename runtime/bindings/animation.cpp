@@ -966,14 +966,17 @@ RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_length()", float, animation_c
 RADICAL_ICALL("UnityEngine.AnimationClip::get_startTime_Injected(System.IntPtr)", float, animation_clip_get_start_time,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && c->data ? c->data->start : 0.0f;
+    if (!c) return 0.0f;
+    return c->data ? c->data->start : c->start_time;
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_startTime()", float, animation_clip_get_start_time_direct,
                    animation_clip_get_start_time)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_stopTime_Injected(System.IntPtr)", float, animation_clip_get_stop_time,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && c->data ? c->data->stop : (c ? c->length : 0.0f);
+    if (!c) return 0.0f;
+    if (c->data) return c->data->stop;
+    return c->source ? c->stop_time : c->length;
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_stopTime()", float, animation_clip_get_stop_time_direct,
                    animation_clip_get_stop_time)
@@ -1012,21 +1015,27 @@ RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_legacy(System.Boolean)", anim
 RADICAL_ICALL("UnityEngine.AnimationClip::get_empty_Injected(System.IntPtr)", bool, animation_clip_get_empty,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return !c || !c->data || (c->data->bindings.empty() && (!c->legacy || c->data->events.empty()));
+    if (!c) return true;
+    const auto& d = c->ensure_bindings();
+    return !d || (d->bindings.empty() && (!c->legacy || d->events.empty()));
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_empty()", bool, animation_clip_get_empty_direct,
                    animation_clip_get_empty)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasGenericRootTransform_Injected(System.IntPtr)", bool,
               animation_clip_has_generic_root, (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && !c->legacy && c->data && c->data->has_root_curve;
+    if (!c || c->legacy) return false;
+    const auto& d = c->ensure_bindings();
+    return d && d->has_root_curve;
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasGenericRootTransform()", bool,
                    animation_clip_has_generic_root_direct, animation_clip_has_generic_root)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasRootCurves_Injected(System.IntPtr)", bool, animation_clip_has_root_curves,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && !c->legacy && c->data && c->data->has_root_curve;
+    if (!c || c->legacy) return false;
+    const auto& d = c->ensure_bindings();
+    return d && d->has_root_curve;
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasRootCurves()", bool, animation_clip_has_root_curves_direct,
                    animation_clip_has_root_curves)
@@ -1039,7 +1048,9 @@ RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasMotionCurves()", bool, ani
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasRootMotion_Injected(System.IntPtr)", bool, animation_clip_has_root_motion,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && !c->legacy && c->data && c->data->has_root_curve;
+    if (!c || c->legacy) return false;
+    const auto& d = c->ensure_bindings();
+    return d && d->has_root_curve;
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasRootMotion()", bool, animation_clip_has_root_motion_direct,
                    animation_clip_has_root_motion)
@@ -1107,8 +1118,10 @@ RADICAL_ICALL("UnityEngine.AnimationClip::GetEventsInternal_Injected(System.IntP
     if (out_values) *out_values = 0;
     if (out_size) *out_size = 0;
     AnimationClip* c = clip(self);
-    if (!c || !c->data || c->data->events.empty() || !out_values || !out_size) return;
-    const auto& evs = c->data->events;
+    if (!c || !out_values || !out_size) return;
+    const auto& d = c->ensure_bindings();
+    if (!d || d->events.empty()) return;
+    const auto& evs = d->events;
     auto* buf = new AnimationEventBlittable[evs.size()]();
     for (size_t i = 0; i < evs.size(); ++i) {
         const anim::Event& e = evs[i];
@@ -1123,7 +1136,7 @@ RADICAL_ICALL("UnityEngine.AnimationClip::GetEventsInternal_Injected(System.IntP
         }
         Object* obj = nullptr;
         if (e.object_instance_id != 0) obj = find_object(e.object_instance_id);
-        else obj = c->data->resolve(e.object_file_id, e.object_path_id);
+        else obj = d->resolve(e.object_file_id, e.object_path_id);
         if (obj && !obj->destroying) {
             if (Il2CppObject* w = managed::wrapper_of(obj))
                 buf[i].object_param = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(w, false));

@@ -4191,6 +4191,8 @@ void for_each_native_ref(Object* o, F&& f) {
         }
         case ClassID::AnimationClip: {
             auto* clip = static_cast<AnimationClip*>(o);
+            if (!clip->data && clip->source && (clip->has_pptr_curves || clip->has_events))
+                clip->ensure_bindings();
             if (clip->data) {
                 const anim::ClipData& d = *clip->data;
                 std::lock_guard<platform::Mutex> lock(d.resolve_mutex);

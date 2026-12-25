@@ -221,6 +221,66 @@ using Curves = std::vector<LegacyCurve>;
 const ser::ArrayOps kCurves = {&kCurveTable, ser::vec_resize<Curves>, ser::vec_at<Curves>};
 const ser::ArrayOps kScalarCurves = {&kScalarCurveTable, ser::vec_resize<Curves>, ser::vec_at<Curves>};
 
+struct ClipHeaderRaw {
+    std::string name;
+    bool legacy = false;
+    int32_t wrap_mode = 0;
+    float sample_rate = 60.0f;
+    float start_time = 0.0f, stop_time = 0.0f;
+    bool loop_time = false;
+    ser::BlobRef pptrs_span;
+    ser::BlobRef events_span;
+};
+const ser::Field kClipHeaderFields[] = {
+    {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ClipHeaderRaw, name)},
+    {"m_Legacy", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipHeaderRaw, legacy), nullptr, nullptr, true},
+    {"m_WrapMode", ser::FieldKind::I32, RADICAL_SER_OFF(ClipHeaderRaw, wrap_mode), nullptr, nullptr, true},
+    {"m_SampleRate", ser::FieldKind::F32, RADICAL_SER_OFF(ClipHeaderRaw, sample_rate), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipHeaderRaw, start_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipHeaderRaw, stop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipHeaderRaw, loop_time), nullptr, nullptr, true},
+    {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipHeaderRaw, pptrs_span), nullptr,
+     nullptr, true},
+    {"m_Events", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipHeaderRaw, events_span), nullptr, nullptr, true},
+};
+const ser::FieldTable kClipHeaderTable = {"AnimationClip.Header", kClipHeaderFields,
+                                          uint32_t(std::size(kClipHeaderFields))};
+
+struct ClipBindingsRaw {
+    float start_time = 0.0f, stop_time = 0.0f;
+    bool loop_time = false, loop_blend = false;
+    uint32_t streamed_curves = 0;
+    uint32_t discrete_curves = 0;
+    int32_t dense_frames = 0;
+    uint32_t dense_curves = 0;
+    float dense_rate = 0.0f, dense_begin = 0.0f;
+    ser::BlobRef constants_span;
+    std::vector<BindingData> bindings;
+    std::vector<u::PPtr> pptrs;
+    std::vector<EventData> events;
+};
+struct ClipCurvesRaw {
+    std::vector<CurveEndpoints> endpoints;
+    std::vector<uint32_t> streamed;
+    std::vector<float> dense;
+    std::vector<float> constants;
+};
+struct ClipNonLegacyRaw {
+    float start_time = 0.0f, stop_time = 0.0f;
+    bool loop_time = false, loop_blend = false;
+    std::vector<CurveEndpoints> endpoints;
+    std::vector<uint32_t> streamed;
+    uint32_t streamed_curves = 0;
+    uint32_t discrete_curves = 0;
+    int32_t dense_frames = 0;
+    uint32_t dense_curves = 0;
+    float dense_rate = 0.0f, dense_begin = 0.0f;
+    std::vector<float> dense;
+    std::vector<float> constants;
+    std::vector<BindingData> bindings;
+    std::vector<u::PPtr> pptrs;
+    std::vector<EventData> events;
+};
 struct ClipRaw {
     Curves position, rotation, scale, euler, floats;
     int32_t wrap_mode = 0;
@@ -243,6 +303,84 @@ struct ClipRaw {
     std::vector<EventData> events;
 };
 #define CLIP "m_MuscleClip.m_Clip.data."
+const ser::Field kClipBindingsFields[] = {
+    {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipBindingsRaw, start_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipBindingsRaw, stop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, loop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlend", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, loop_blend), nullptr, nullptr, true},
+    {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipBindingsRaw, streamed_curves), nullptr,
+     nullptr, true},
+    {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipBindingsRaw, discrete_curves),
+     nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_FrameCount", ser::FieldKind::I32, RADICAL_SER_OFF(ClipBindingsRaw, dense_frames), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_CurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipBindingsRaw, dense_curves), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_SampleRate", ser::FieldKind::F32, RADICAL_SER_OFF(ClipBindingsRaw, dense_rate), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_BeginTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipBindingsRaw, dense_begin), nullptr, nullptr,
+     true},
+    {CLIP "m_ConstantClip.data", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipBindingsRaw, constants_span), nullptr, nullptr,
+     true},
+    {"m_ClipBindingConstant.genericBindings", ser::FieldKind::Array, RADICAL_SER_OFF(ClipBindingsRaw, bindings), nullptr,
+     &kBindingVec, true},
+    {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::Array, RADICAL_SER_OFF(ClipBindingsRaw, pptrs), nullptr,
+     &kPPtrVec, true},
+    {"m_Events", ser::FieldKind::Array, RADICAL_SER_OFF(ClipBindingsRaw, events), nullptr, &kEventVec, true},
+};
+const ser::FieldTable kClipBindingsTable = {"AnimationClip.Bindings", kClipBindingsFields,
+                                            uint32_t(std::size(kClipBindingsFields))};
+
+const ser::Field kClipCurvesFields[] = {
+    {"m_MuscleClip.m_ValueArrayDelta", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, endpoints), nullptr,
+     &kEndpointVec, true},
+    {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, streamed), nullptr, &kU32Vec, true},
+    {CLIP "m_DenseClip.m_SampleArray", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, dense), nullptr, &kF32Vec, true},
+    {CLIP "m_ConstantClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, constants), nullptr, &kF32Vec, true},
+};
+const ser::FieldTable kClipCurvesTable = {"AnimationClip.Curves", kClipCurvesFields,
+                                          uint32_t(std::size(kClipCurvesFields))};
+
+const ser::Field kClipCurvesNoLoopFields[] = {
+    {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, streamed), nullptr, &kU32Vec, true},
+    {CLIP "m_DenseClip.m_SampleArray", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, dense), nullptr, &kF32Vec, true},
+    {CLIP "m_ConstantClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipCurvesRaw, constants), nullptr, &kF32Vec, true},
+};
+const ser::FieldTable kClipCurvesNoLoopTable = {"AnimationClip.CurvesNoLoop", kClipCurvesNoLoopFields,
+                                                uint32_t(std::size(kClipCurvesNoLoopFields))};
+
+const ser::Field kClipNonLegacyFields[] = {
+    {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipNonLegacyRaw, start_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipNonLegacyRaw, stop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, loop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlend", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, loop_blend), nullptr, nullptr, true},
+    {"m_MuscleClip.m_ValueArrayDelta", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, endpoints), nullptr,
+     &kEndpointVec, true},
+    {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, streamed), nullptr, &kU32Vec, true},
+    {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipNonLegacyRaw, streamed_curves), nullptr,
+     nullptr, true},
+    {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipNonLegacyRaw, discrete_curves),
+     nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_FrameCount", ser::FieldKind::I32, RADICAL_SER_OFF(ClipNonLegacyRaw, dense_frames), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_CurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipNonLegacyRaw, dense_curves), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_SampleRate", ser::FieldKind::F32, RADICAL_SER_OFF(ClipNonLegacyRaw, dense_rate), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_BeginTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipNonLegacyRaw, dense_begin), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_SampleArray", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, dense), nullptr, &kF32Vec,
+     true},
+    {CLIP "m_ConstantClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, constants), nullptr, &kF32Vec, true},
+    {"m_ClipBindingConstant.genericBindings", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, bindings), nullptr,
+     &kBindingVec, true},
+    {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, pptrs), nullptr,
+     &kPPtrVec, true},
+    {"m_Events", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, events), nullptr, &kEventVec, true},
+};
+const ser::FieldTable kClipNonLegacyTable = {"AnimationClip.NonLegacy", kClipNonLegacyFields,
+                                             uint32_t(std::size(kClipNonLegacyFields))};
+
 const ser::Field kClipFields[] = {
     {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ClipRaw, name)},
     {"m_Legacy", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, legacy), nullptr, nullptr, true},
@@ -277,6 +415,23 @@ const ser::Field kClipFields[] = {
 #undef CLIP
 const ser::FieldTable kClipTable = {"AnimationClip", kClipFields, sizeof kClipFields / sizeof kClipFields[0]};
 
+// Ensures a SerializedFile's object table is loaded for a deferred AnimationClip lookup
+// (e.g. a clip embedded in a level* scene file whose table was released after load_scene()).
+struct ScopedObjectTable {
+    ser::AssetDatabase& db;
+    ser::SerializedFile* file = nullptr;
+    bool release_on_exit = false;
+
+    ScopedObjectTable(ser::AssetDatabase& d, ser::SerializedFile* f) : db(d), file(f) {
+        if (file && file->object_table_released() && file->ensure_object_table()) release_on_exit = true;
+    }
+    ~ScopedObjectTable() {
+        if (release_on_exit) db.release_object_table(file);
+    }
+};
+
+platform::Mutex g_clip_load_mutex;
+
 uint8_t curves_of(const BindingData& b) {
     if (b.type_id == 4 && b.custom_type != kCustomRectTransform) {
         if (b.attribute == kTransformPosition || b.attribute == kTransformScale || b.attribute == kTransformEuler)
@@ -293,7 +448,7 @@ float as_float(uint32_t bits) {
 }
 
 // Streamed frames -> per-curve segment lists. False (and a log line) on data that doesn't parse.
-bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& d, const std::string& name) {
+bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& d, const char* name) {
     std::vector<std::vector<Segment>> per(curves);
     size_t p = 0;
     while (p + 2 <= w.size()) {
@@ -301,7 +456,7 @@ bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& 
         const int32_t keys = int32_t(w[p + 1]);
         p += 2;
         if (keys < 0 || p + size_t(keys) * 5 > w.size()) {
-            RWARN("anim", "clip %s: streamed data cut short at word %zu", name.c_str(), p);
+            RWARN("anim", "clip %s: streamed data cut short at word %zu", name, p);
             return false;
         }
         for (int32_t k = 0; k < keys; k++, p += 5) {
@@ -313,6 +468,7 @@ bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& 
     d.seg_begin.resize(curves + 1);
     size_t total = 0;
     for (auto& v : per) total += v.size();
+    d.segs.clear();
     d.segs.reserve(total);
     for (uint32_t c = 0; c < curves; c++) {
         d.seg_begin[c] = uint32_t(d.segs.size());
@@ -322,6 +478,125 @@ bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& 
     d.streamed_count = curves;
     d.normalize_streamed_sentinels();
     return true;
+}
+
+void prenormalize_const_quats(ClipData& d) {
+    if (d.constants.empty()) return;
+    // Pre-normalize constant rotation quaternions once at load time with the exact
+    // same 1/sqrt formula used by normalize_quat_inline so runtime sampling can skip
+    // per-frame sqrt+div bit-identically.
+    const uint32_t const_base = d.streamed_count + d.dense_count;
+    const uint32_t total = const_base + uint32_t(d.constants.size());
+    float* cdata = d.constants.data();
+    for (const Binding& b : d.bindings) {
+        if (!b.is_pptr && b.type_id == 4 && b.attribute == kTransformRotation && b.curves == 4 &&
+            b.first_curve >= const_base && b.first_curve + 4u <= total) {
+            const uint32_t ci = b.first_curve - const_base;
+            const float x = cdata[ci], y = cdata[ci + 1], z = cdata[ci + 2], w = cdata[ci + 3];
+            const float n = std::sqrt(x * x + y * y + z * z + w * w);
+            if (n > 1e-8f) {
+                cdata[ci] = x / n;
+                cdata[ci + 1] = y / n;
+                cdata[ci + 2] = z / n;
+                cdata[ci + 3] = w / n;
+            }
+        }
+    }
+}
+
+bool populate_clip_bindings_and_events(ClipData& d, ser::SerializedFile* file, const std::vector<BindingData>& raw_bindings,
+                                       const std::vector<u::PPtr>& raw_pptrs, std::vector<EventData>& raw_events,
+                                       uint32_t expected_const_count, const char* name) {
+    uint32_t next = 0;
+    d.bindings.reserve(raw_bindings.size());
+    for (const BindingData& b : raw_bindings) {
+        Binding x;
+        x.path = b.path;
+        x.attribute = b.attribute;
+        x.type_id = b.type_id;
+        x.custom_type = b.custom_type;
+        x.is_pptr = b.is_pptr != 0;
+        x.is_int = b.is_int != 0;
+        x.curves = curves_of(b);
+        x.first_curve = next;
+        x.script_file_id = b.script.file_id;
+        x.script_path_id = b.script.path_id;
+        next += x.curves;
+        if (x.type_id == 4 && x.path == 0 && x.attribute == kTransformPosition && x.custom_type != kCustomRectTransform) {
+            d.has_root_curve = true;
+            d.root_binding = int32_t(d.bindings.size());
+        }
+        d.bindings.push_back(x);
+    }
+    const uint32_t total_curves = d.streamed_count + d.dense_count + expected_const_count;
+    bool ok = true;
+    if (next != total_curves) {
+        RWARN("anim", "clip %s: bindings take %u curves, the clip has %u (streamed %u, dense %u, constant %u); not played",
+              name, next, total_curves, d.streamed_count, d.dense_count, expected_const_count);
+        ok = false;
+    }
+    d.file = file;
+    d.pptrs.reserve(raw_pptrs.size());
+    for (const u::PPtr& p : raw_pptrs) d.pptrs.push_back({p.file_id, p.path_id});
+    d.pptr_ids.assign(d.pptrs.size(), 0);
+    d.pptr_resolved.assign(d.pptrs.size(), 0);
+    d.binding_scripts.assign(d.bindings.size(), nullptr);
+    d.binding_script_resolved.assign(d.bindings.size(), 0);
+    d.events.reserve(raw_events.size());
+    for (EventData& e : raw_events) {
+        Event ev;
+        ev.time = e.time;
+        ev.function = std::move(e.function);
+        ev.string_param = std::move(e.data);
+        ev.object_file_id = e.object.file_id;
+        ev.object_path_id = e.object.path_id;
+        ev.float_param = e.float_param;
+        ev.int_param = e.int_param;
+        ev.message_options = e.message_options;
+        d.events.push_back(std::move(ev));
+    }
+    std::stable_sort(d.events.begin(), d.events.end(), [](const Event& a, const Event& b) { return a.time < b.time; });
+    if (!ok) {
+        d.bindings.clear();
+        d.has_root_curve = false;
+        d.root_binding = -1;
+    }
+    return ok;
+}
+
+void populate_clip_curves(ClipData& d, std::vector<uint32_t>& raw_streamed, std::vector<float>& raw_dense,
+                          std::vector<float>& raw_constants, const std::vector<CurveEndpoints>& raw_endpoints,
+                          const char* name, bool can_clear_bindings) {
+    bool ok = decode_streamed(raw_streamed, d.streamed_count, d, name);
+    if (!ok) {
+        d.segs.clear();
+        d.seg_begin.assign(size_t(d.streamed_count) + 1, 0);
+    }
+    d.dense = std::move(raw_dense);
+    if (d.dense_frames < 0 || d.dense.size() < size_t(d.dense_frames) * d.dense_count) {
+        RWARN("anim", "clip %s: dense data has %zu samples for %d frames of %u curves", name,
+              d.dense.size(), d.dense_frames, d.dense_count);
+        d.dense_frames = d.dense_count ? int32_t(d.dense.size() / d.dense_count) : 0;
+    }
+    d.constants = std::move(raw_constants);
+    // Keep constants sized to cover all bound constant indices even if a corrupt clip failed streamed decode.
+    if (!d.bindings.empty()) {
+        const uint32_t total_bound = d.bindings.back().first_curve + d.bindings.back().curves;
+        const uint32_t const_base = d.streamed_count + d.dense_count;
+        if (total_bound > const_base && d.constants.size() < size_t(total_bound - const_base)) {
+            if (can_clear_bindings) ok = false;
+            else d.constants.resize(size_t(total_bound - const_base), 0.0f);
+        }
+    }
+    if (ok && d.loop_blend) d.prepare_loop_pose(raw_endpoints);
+    if (!ok && can_clear_bindings) {
+        d.bindings.clear();
+        d.has_root_curve = false;
+        d.root_binding = -1;
+    } else if (ok) {
+        prenormalize_const_quats(d);
+    }
+    d.ensure_meta();
 }
 
 void convert_legacy(ClipRaw& r, ClipData& d) {
@@ -372,10 +647,29 @@ void convert_legacy(ClipRaw& r, ClipData& d) {
 }
 
 Object* load_animation_clip(ser::ObjectHandle h) {
+    ClipHeaderRaw hdr;
+    if (!assets::db().load_into(h, kClipHeaderTable, &hdr)) return nullptr;
+    if (!hdr.legacy) {
+        // Tier 1 header-only load: bindings/events (Tier 2a) and curve arrays (Tier 2b) load on demand.
+        auto* c = new AnimationClip();
+        c->name = std::move(hdr.name);
+        c->legacy = false;
+        c->wrap_mode = hdr.wrap_mode;
+        c->sample_rate = hdr.sample_rate > 0.0f ? hdr.sample_rate : 60.0f;
+        c->start_time = hdr.start_time;
+        c->stop_time = hdr.stop_time;
+        c->length = std::max(0.0f, hdr.stop_time - hdr.start_time);
+        c->loop_time = hdr.loop_time;
+        c->has_pptr_curves = hdr.pptrs_span.size > 4;
+        c->has_events = hdr.events_span.size > 4;
+        c->source = ser::ObjectRef::from(h);
+        return c;
+    }
+
     ClipRaw r;
     if (!assets::db().load_into(h, kClipTable, &r)) return nullptr;
     auto* c = new AnimationClip();
-    c->name = r.name;
+    c->name = std::move(r.name);
     c->legacy = r.legacy;
     c->wrap_mode = r.wrap_mode;
     c->sample_rate = r.sample_rate > 0.0f ? r.sample_rate : 60.0f;
@@ -386,16 +680,17 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     d->start = r.start_time;
     d->stop = r.stop_time;
     d->loop_time = r.loop_time;
+    d->loop_blend = r.loop_blend;
     d->streamed_count = r.streamed_curves + r.discrete_curves;
     d->continuous_streamed_count = r.streamed_curves;
-    bool ok = decode_streamed(r.streamed, d->streamed_count, *d, r.name);
+    bool ok = decode_streamed(r.streamed, d->streamed_count, *d, c->name.c_str());
     d->dense_count = r.dense_curves;
     d->dense_frames = r.dense_frames;
     d->dense_rate = r.dense_rate;
     d->dense_begin = r.dense_begin;
     d->dense = std::move(r.dense);
     if (d->dense_frames < 0 || d->dense.size() < size_t(d->dense_frames) * d->dense_count) {
-        RWARN("anim", "clip %s: dense data has %zu samples for %d frames of %u curves", r.name.c_str(),
+        RWARN("anim", "clip %s: dense data has %zu samples for %d frames of %u curves", c->name.c_str(),
               d->dense.size(), d->dense_frames, d->dense_count);
         d->dense_frames = d->dense_count ? int32_t(d->dense.size() / d->dense_count) : 0;
     }
@@ -407,83 +702,123 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         c->loop_time = d->loop_time = r.wrap_mode == 2;
     }
 
-    uint32_t next = 0;
-    d->bindings.reserve(r.bindings.size());
-    for (const BindingData& b : r.bindings) {
-        Binding x;
-        x.path = b.path;
-        x.attribute = b.attribute;
-        x.type_id = b.type_id;
-        x.custom_type = b.custom_type;
-        x.is_pptr = b.is_pptr != 0;
-        x.is_int = b.is_int != 0;
-        x.curves = curves_of(b);
-        x.first_curve = next;
-        x.script_file_id = b.script.file_id;
-        x.script_path_id = b.script.path_id;
-        next += x.curves;
-        if (x.type_id == 4 && x.path == 0 && x.attribute == kTransformPosition && x.custom_type != kCustomRectTransform) {
-            d->has_root_curve = true;
-            d->root_binding = int32_t(d->bindings.size());
-        }
-        d->bindings.push_back(x);
-    }
-    if (next != d->curve_count()) {
-        RWARN("anim", "clip %s: bindings take %u curves, the clip has %u (streamed %u, dense %u, constant %zu); not played",
-              r.name.c_str(), next, d->curve_count(), d->streamed_count, d->dense_count, d->constants.size());
+    if (!populate_clip_bindings_and_events(*d, h.file, r.bindings, r.pptrs, r.events,
+                                           uint32_t(d->constants.size()), c->name.c_str())) {
         ok = false;
     }
     if (ok && !r.legacy && r.loop_blend) d->prepare_loop_pose(r.endpoints);
-    d->file = h.file;
-    d->pptrs.reserve(r.pptrs.size());
-    for (const u::PPtr& p : r.pptrs) d->pptrs.push_back({p.file_id, p.path_id});
-    d->pptr_ids.assign(d->pptrs.size(), 0);
-    d->pptr_resolved.assign(d->pptrs.size(), 0);
-    d->binding_scripts.assign(d->bindings.size(), nullptr);
-    d->binding_script_resolved.assign(d->bindings.size(), 0);
-    d->events.reserve(r.events.size());
-    for (EventData& e : r.events) {
-        Event ev;
-        ev.time = e.time;
-        ev.function = std::move(e.function);
-        ev.string_param = std::move(e.data);
-        ev.object_file_id = e.object.file_id;
-        ev.object_path_id = e.object.path_id;
-        ev.float_param = e.float_param;
-        ev.int_param = e.int_param;
-        ev.message_options = e.message_options;
-        d->events.push_back(std::move(ev));
-    }
-    std::stable_sort(d->events.begin(), d->events.end(), [](const Event& a, const Event& b) { return a.time < b.time; });
     if (!ok) {
         d->bindings.clear();
         d->has_root_curve = false;
         d->root_binding = -1;
-    } else if (!d->constants.empty()) {
-        // Pre-normalize constant rotation quaternions once at load time with the exact
-        // same 1/sqrt formula used by normalize_quat_inline so runtime sampling can skip
-        // per-frame sqrt+div bit-identically.
-        const uint32_t const_base = d->streamed_count + d->dense_count;
-        const uint32_t total = const_base + uint32_t(d->constants.size());
-        float* cdata = d->constants.data();
-        for (const Binding& b : d->bindings) {
-            if (!b.is_pptr && b.type_id == 4 && b.attribute == kTransformRotation && b.curves == 4 &&
-                b.first_curve >= const_base && b.first_curve + 4u <= total) {
-                const uint32_t ci = b.first_curve - const_base;
-                const float x = cdata[ci], y = cdata[ci + 1], z = cdata[ci + 2], w = cdata[ci + 3];
-                const float n = std::sqrt(x * x + y * y + z * z + w * w);
-                if (n > 1e-8f) {
-                    cdata[ci] = x / n;
-                    cdata[ci + 1] = y / n;
-                    cdata[ci + 2] = z / n;
-                    cdata[ci + 3] = w / n;
-                }
-            }
-        }
+    } else {
+        prenormalize_const_quats(*d);
     }
+    c->start_time = d->start;
+    c->stop_time = d->stop;
+    c->has_pptr_curves = !d->pptrs.empty();
+    c->has_events = !d->events.empty();
+    d->curves_loaded.store(true, std::memory_order_relaxed);
     d->ensure_meta();
     c->data = std::move(d);
     return c;
+}
+
+std::shared_ptr<ClipData> decode_clip_bindings_from_source(const ser::ObjectRef& source, const char* name,
+                                                           bool& out_curves_ready) {
+    out_curves_ready = true;
+    if (!source || !assets::is_open()) return nullptr;
+    ser::AssetDatabase& db = assets::db();
+    ScopedObjectTable table_scope(db, source.file);
+    const ser::ObjectHandle h = db.find(source.file, source.path_id);
+    if (!h) return nullptr;
+    ClipBindingsRaw r;
+    if (!db.load_into(h, kClipBindingsTable, &r)) return nullptr;
+
+    auto d = std::make_shared<ClipData>();
+    d->start = r.start_time;
+    d->stop = r.stop_time;
+    d->loop_time = r.loop_time;
+    d->loop_blend = r.loop_blend;
+    d->streamed_count = r.streamed_curves + r.discrete_curves;
+    d->continuous_streamed_count = r.streamed_curves;
+    d->dense_count = r.dense_curves;
+    d->dense_frames = r.dense_frames;
+    d->dense_rate = r.dense_rate;
+    d->dense_begin = r.dense_begin;
+    const uint32_t expected_const_count = r.constants_span.size >= 4 ? (r.constants_span.size - 4) / 4 : 0;
+    populate_clip_bindings_and_events(*d, h.file, r.bindings, r.pptrs, r.events, expected_const_count, name);
+    const bool ready = d->bindings.empty();
+    d->curves_loaded.store(ready, std::memory_order_relaxed);
+    out_curves_ready = ready;
+    return d;
+}
+
+std::shared_ptr<ClipData> decode_clip_full_from_source(const ser::ObjectRef& source, const char* name) {
+    if (!source || !assets::is_open()) return nullptr;
+    ser::AssetDatabase& db = assets::db();
+    ScopedObjectTable table_scope(db, source.file);
+    const ser::ObjectHandle h = db.find(source.file, source.path_id);
+    if (!h) return nullptr;
+    ClipNonLegacyRaw r;
+    if (!db.load_into(h, kClipNonLegacyTable, &r)) return nullptr;
+
+    auto d = std::make_shared<ClipData>();
+    d->start = r.start_time;
+    d->stop = r.stop_time;
+    d->loop_time = r.loop_time;
+    d->loop_blend = r.loop_blend;
+    d->streamed_count = r.streamed_curves + r.discrete_curves;
+    d->continuous_streamed_count = r.streamed_curves;
+    d->dense_count = r.dense_curves;
+    d->dense_frames = r.dense_frames;
+    d->dense_rate = r.dense_rate;
+    d->dense_begin = r.dense_begin;
+    const bool bindings_ok = populate_clip_bindings_and_events(
+        *d, h.file, r.bindings, r.pptrs, r.events, uint32_t(r.constants.size()), name);
+    if (bindings_ok && !d->bindings.empty()) {
+        populate_clip_curves(*d, r.streamed, r.dense, r.constants, r.endpoints, name, /*can_clear_bindings=*/true);
+    } else {
+        d->ensure_meta();
+    }
+    d->curves_loaded.store(true, std::memory_order_relaxed);
+    return d;
+}
+
+void decode_clip_curves_into(ClipData& d, const ser::ObjectRef& source, const char* name) {
+    auto zero_fill_curves = [&]() {
+        d.segs.clear();
+        d.seg_begin.assign(size_t(d.streamed_count) + 1, 0);
+        d.dense.clear();
+        d.dense_frames = 0;
+        d.constants.clear();
+        if (!d.bindings.empty()) {
+            const uint32_t total_bound = d.bindings.back().first_curve + d.bindings.back().curves;
+            const uint32_t const_base = d.streamed_count + d.dense_count;
+            if (total_bound > const_base) d.constants.assign(size_t(total_bound - const_base), 0.0f);
+        }
+        d.ensure_meta();
+        d.curves_loaded.store(true, std::memory_order_release);
+    };
+    if (!source || !assets::is_open()) {
+        zero_fill_curves();
+        return;
+    }
+    ser::AssetDatabase& db = assets::db();
+    ScopedObjectTable table_scope(db, source.file);
+    const ser::ObjectHandle h = db.find(source.file, source.path_id);
+    if (!h) {
+        zero_fill_curves();
+        return;
+    }
+    ClipCurvesRaw r;
+    const ser::FieldTable& table = d.loop_blend ? kClipCurvesTable : kClipCurvesNoLoopTable;
+    if (!db.load_into(h, table, &r)) {
+        zero_fill_curves();
+        return;
+    }
+    populate_clip_curves(d, r.streamed, r.dense, r.constants, r.endpoints, name, /*can_clear_bindings=*/false);
+    d.curves_loaded.store(true, std::memory_order_release);
 }
 
 // ---- AnimatorController ----
@@ -1785,3 +2120,35 @@ void ClipData::sample_subset(float t, float* out, const CurveSubset& subset, Str
 }
 
 }  // namespace radical::anim
+
+namespace radical {
+
+const std::shared_ptr<const anim::ClipData>& AnimationClip::load_bindings_slow() const {
+    std::lock_guard<platform::Mutex> lock(anim::g_clip_load_mutex);
+    if (!source || destroyed || destroying || bindings_loaded_.load(std::memory_order_acquire)) return data;
+    bool curves_ready = true;
+    auto d = anim::decode_clip_bindings_from_source(source, name.c_str(), curves_ready);
+    if (d) data = std::move(d);
+    if (curves_ready) curves_loaded_.store(true, std::memory_order_release);
+    bindings_loaded_.store(true, std::memory_order_release);
+    return data;
+}
+
+const std::shared_ptr<const anim::ClipData>& AnimationClip::load_curves_slow() const {
+    std::lock_guard<platform::Mutex> lock(anim::g_clip_load_mutex);
+    if (!source || destroyed || destroying || curves_loaded_.load(std::memory_order_acquire)) return data;
+    if (!bindings_loaded_.load(std::memory_order_acquire)) {
+        auto d = anim::decode_clip_full_from_source(source, name.c_str());
+        if (d) data = std::move(d);
+        bindings_loaded_.store(true, std::memory_order_release);
+        curves_loaded_.store(true, std::memory_order_release);
+        return data;
+    }
+    if (data && !data->bindings.empty() && !data->curves_loaded.load(std::memory_order_acquire)) {
+        anim::decode_clip_curves_into(*const_cast<anim::ClipData*>(data.get()), source, name.c_str());
+    }
+    curves_loaded_.store(true, std::memory_order_release);
+    return data;
+}
+
+}  // namespace radical

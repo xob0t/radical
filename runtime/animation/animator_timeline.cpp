@@ -58,8 +58,10 @@ bool clip_has_root_transform(const AnimatorRuntime& rt, int32_t clip_id) {
     if (auto rit = rt.root_clips.find(clip_id); rit != rt.root_clips.end())
         return rit->second.pos_bi >= 0 || rit->second.rot_bi >= 0;
     auto* clip = fast_object_cast<AnimationClip>(find_object(clip_id));
-    if (!clip || clip->destroying || !clip->data) return false;
-    for (const Binding& b : clip->data->bindings) {
+    if (!clip || clip->destroying) return false;
+    const auto& cd = clip->ensure_bindings();
+    if (!cd) return false;
+    for (const Binding& b : cd->bindings) {
         if (b.type_id == 4 && b.path == 0 && !b.is_pptr &&
             (b.attribute == kTransformPosition || b.attribute == kTransformRotation || b.attribute == kTransformEuler))
             return true;
@@ -121,11 +123,14 @@ std::vector<uint8_t> compute_keep_slots(Animator* a, const TimelineRuntime* tl, 
             // Surviving clip hasn't been sampled yet: resolve its bindings with the exact canonical
             // slot identity used by bind_one(), without creating new slots or conflating components.
             auto* clip = fast_object_cast<AnimationClip>(find_object(cid));
-            if (clip && !clip->destroying && clip->data) {
-                const ClipData& d = *clip->data;
-                for (size_t bi = 0; bi < d.bindings.size(); bi++) {
-                    const int32_t si = find_bound_slot(a, rt, d, bi, d.bindings[bi], 0);
-                    if (si >= 0 && size_t(si) < nslots) keep_slot[size_t(si)] = 1;
+            if (clip && !clip->destroying) {
+                const auto& cd = clip->ensure_bindings();
+                if (cd) {
+                    const ClipData& d = *cd;
+                    for (size_t bi = 0; bi < d.bindings.size(); bi++) {
+                        const int32_t si = find_bound_slot(a, rt, d, bi, d.bindings[bi], 0);
+                        if (si >= 0 && size_t(si) < nslots) keep_slot[size_t(si)] = 1;
+                    }
                 }
             }
         }
@@ -314,14 +319,16 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                 auto* clip = (clip_obj && clip_obj->class_id == ClassID::AnimationClip)
                                  ? static_cast<AnimationClip*>(clip_obj)
                                  : nullptr;
-                if (!clip || clip->destroying || !clip->data || smp.weight <= 0.0f) continue;
+                if (!clip || clip->destroying || smp.weight <= 0.0f) continue;
+                const auto& cd = clip->ensure_curves();
+                if (!cd) continue;
                 auto cs = rt.clip_slots.find(clip->instance_id);
                 if (cs == rt.clip_slots.end()) {
                     if (!bind_new_slots) continue;
                     std::vector<int32_t> per;
-                    per.reserve(clip->data->bindings.size());
-                    for (size_t bi = 0; bi < clip->data->bindings.size(); bi++)
-                        per.push_back(bind_one(a, rt, *clip->data, bi, clip->data->bindings[bi], 0));
+                    per.reserve(cd->bindings.size());
+                    for (size_t bi = 0; bi < cd->bindings.size(); bi++)
+                        per.push_back(bind_one(a, rt, *cd, bi, cd->bindings[bi], 0));
                     static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);
                     if (trace) {
                         size_t bound = 0;
@@ -331,7 +338,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                     }
                     cs = rt.clip_slots.emplace(clip->instance_id, std::move(per)).first;
                 }
-                const ClipData& d = *clip->data;
+                const ClipData& d = *cd;
                 if (d.bindings.empty()) continue;
                 values.resize(d.curve_count());
                 d.sample(smp.time, values.data());

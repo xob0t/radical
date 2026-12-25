@@ -908,6 +908,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   endif()
   # The Animator's state machines, clip evaluation, events and root motion, headless (no managed runtime).
   radical_add_test(animator SOURCES tests/animation/animator_test.cpp RUNTIME BUILD_DIR)
+  # Serialized demand-load of AnimationClip (Tier 1 header -> Tier 2a bindings -> Tier 2b curves) and GC reachability.
+  radical_add_test(clip_demand_load SOURCES tests/animation/clip_demand_load_test.cpp RUNTIME BUILD_DIR)
   # Crunch decoder against untrusted input. MinGW ships no libasan/libubsan, so UBSan runs in trap mode and
   # _GLIBCXX_ASSERTIONS bounds-checks std::vector/std::array; any out-of-range access or bad shift aborts the test.
   radical_add_test(crunch_fuzz
