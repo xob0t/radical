@@ -1,13 +1,16 @@
 // The engine components' float properties an Animator can drive, by their serialized names (the bindings'
 // attributes are CRC-32s of these). Transforms, GameObject.m_IsActive, m_Enabled, sprites, materials and script
 // fields are bound in animator_binding.cpp; other modules register theirs with anim::register_float_property.
+#include <algorithm>
 #include <string>
 
 #include "animation/animation.h"
+#include "player/player.h"
 #include "render/camera.h"
 #include "render/line.h"
 #include "render/objects.h"
 #include "render/sprite.h"
+#include "render/tilemap.h"
 #include "render/ui.h"
 
 namespace radical::anim {
@@ -18,12 +21,19 @@ using render::CanvasGroup;
 using render::Renderer;
 using render::SpriteMask;
 using render::SpriteRenderer;
+using render::Tilemap;
 
 #define SR(c) static_cast<SpriteRenderer*>(c)
 #define R(c) static_cast<Renderer*>(c)
 #define CG(c) static_cast<CanvasGroup*>(c)
 #define RT(c) static_cast<RectTransform*>(c)
 #define CAM(c) static_cast<Camera*>(c)
+#define TM(c) static_cast<Tilemap*>(c)
+
+void notify_canvas_group(CanvasGroup* cg) {
+    if (cg->enabled && cg->game_object && !cg->persistent_asset)
+        player::send_hierarchy_message(cg->game_object, "OnCanvasGroupChanged");
+}
 // A size or anchor write: OnRectTransformDimensionsChange follows after the animation pass (render/ui.h).
 #define RESIZE(c, stmt)                       \
     do {                                      \
@@ -112,11 +122,56 @@ const bool g_registered = [] {
     PROP_RPROP(25, "m_MaskInteraction", float(R(c)->mask_interaction), R(c)->mask_interaction = int32_t(v + 0.5f));
     // SpriteMask (331).
     FIELD(331, "m_MaskAlphaCutoff", SpriteMask, alpha_cutoff);
-    // CanvasGroup (225).
-    FIELD(225, "m_Alpha", CanvasGroup, alpha);
-    PROP_RPROP(225, "m_Interactable", CG(c)->interactable ? 1.0f : 0.0f, CG(c)->interactable = float_to_bool(v));
-    PROP_RPROP(225, "m_BlocksRaycasts", CG(c)->blocks_raycasts ? 1.0f : 0.0f, CG(c)->blocks_raycasts = float_to_bool(v));
-    PROP_RPROP(225, "m_IgnoreParentGroups", CG(c)->ignore_parent_groups ? 1.0f : 0.0f, CG(c)->ignore_parent_groups = float_to_bool(v));
+    // Tilemap (1839735485).
+    PROP_RPROP(int32_t(ClassID::Tilemap), "m_Color.r", TM(c)->color.r,
+               if (TM(c)->color.r != v) { TM(c)->color.r = v; TM(c)->touch_all(); });
+    PROP_RPROP(int32_t(ClassID::Tilemap), "m_Color.g", TM(c)->color.g,
+               if (TM(c)->color.g != v) { TM(c)->color.g = v; TM(c)->touch_all(); });
+    PROP_RPROP(int32_t(ClassID::Tilemap), "m_Color.b", TM(c)->color.b,
+               if (TM(c)->color.b != v) { TM(c)->color.b = v; TM(c)->touch_all(); });
+    PROP_RPROP(int32_t(ClassID::Tilemap), "m_Color.a", TM(c)->color.a,
+               if (TM(c)->color.a != v) { TM(c)->color.a = v; TM(c)->touch_all(); });
+    // CanvasGroup (225): non-pure setters clamp alpha to [0, 1] and notify OnCanvasGroupChanged when changed.
+    register_float_property(
+        225, "m_Alpha", [](Component* c) -> float { return CG(c)->alpha; },
+        [](Component* c, float v) {
+            auto* cg = CG(c);
+            const float clamped = std::clamp(v, 0.0f, 1.0f);
+            if (cg->alpha == clamped) return;
+            cg->alpha = clamped;
+            notify_canvas_group(cg);
+        },
+        false);
+    register_float_property(
+        225, "m_Interactable", [](Component* c) -> float { return CG(c)->interactable ? 1.0f : 0.0f; },
+        [](Component* c, float v) {
+            auto* cg = CG(c);
+            const bool on = float_to_bool(v);
+            if (cg->interactable == on) return;
+            cg->interactable = on;
+            notify_canvas_group(cg);
+        },
+        false);
+    register_float_property(
+        225, "m_BlocksRaycasts", [](Component* c) -> float { return CG(c)->blocks_raycasts ? 1.0f : 0.0f; },
+        [](Component* c, float v) {
+            auto* cg = CG(c);
+            const bool on = float_to_bool(v);
+            if (cg->blocks_raycasts == on) return;
+            cg->blocks_raycasts = on;
+            notify_canvas_group(cg);
+        },
+        false);
+    register_float_property(
+        225, "m_IgnoreParentGroups", [](Component* c) -> float { return CG(c)->ignore_parent_groups ? 1.0f : 0.0f; },
+        [](Component* c, float v) {
+            auto* cg = CG(c);
+            const bool on = float_to_bool(v);
+            if (cg->ignore_parent_groups == on) return;
+            cg->ignore_parent_groups = on;
+            notify_canvas_group(cg);
+        },
+        false);
     // RectTransform (224).
     PROP(224, "m_AnchoredPosition.x", RT(c)->anchored_position.x,
          if (RT(c)->anchored_position.x != v) { RT(c)->anchored_position.x = v; RT(c)->mark_transform_changed(); });
@@ -138,6 +193,22 @@ const bool g_registered = [] {
          if (RT(c)->pivot.x != v) { RT(c)->pivot.x = v; RT(c)->mark_transform_changed(); });
     PROP(224, "m_Pivot.y", RT(c)->pivot.y,
          if (RT(c)->pivot.y != v) { RT(c)->pivot.y = v; RT(c)->mark_transform_changed(); });
+    PROP(224, "m_LocalPosition.x", RT(c)->effective_local_position().x, {
+        RectTransform* rt = RT(c);
+        Vector3 p = rt->effective_local_position();
+        if (p.x != v || rt->local_position.x != v) {
+            p.x = v;
+            rt->set_local_position(p);
+        }
+    });
+    PROP(224, "m_LocalPosition.y", RT(c)->effective_local_position().y, {
+        RectTransform* rt = RT(c);
+        Vector3 p = rt->effective_local_position();
+        if (p.y != v || rt->local_position.y != v) {
+            p.y = v;
+            rt->set_local_position(p);
+        }
+    });
     PROP(224, "m_LocalPosition.z", RT(c)->local_position.z,
          if (RT(c)->local_position.z != v) { RT(c)->local_position.z = v; RT(c)->mark_transform_changed(); });
     // LineRenderer (120) and TrailRenderer (96): their LineParameters (m_Parameters) and the trail's own fields.

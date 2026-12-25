@@ -758,15 +758,51 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     out.frustum_valid = ok;
 }
 
+bool canvas_renderer_visible(const render::CanvasRenderer* cr, const std::vector<CullingCam>& cams) {
+    if (!cr || cr->cull || !cr->game_object || !player::active_in_hierarchy(cr->game_object)) return false;
+    const render::Canvas* canvas = nullptr;
+    for (Transform* t = cr->game_object->transform(); t; t = t->parent) {
+        if (!t->game_object) continue;
+        for (Component* c : t->game_object->components) {
+            if (c && c->class_id == ClassID::Canvas && !c->destroyed && !c->destroying) {
+                canvas = static_cast<const render::Canvas*>(c);
+                break;
+            }
+        }
+        if (canvas) break;
+    }
+    if (canvas) {
+        if (!canvas->enabled) return false;
+        const int32_t mode = canvas->effective_render_mode();
+        if (mode == 0) return true;  // ScreenSpaceOverlay: always rendered regardless of cameras
+        if (mode == 1) {             // ScreenSpaceCamera
+            Camera* cam = canvas->effective_world_camera();
+            if (!cam) return true;   // Unity falls back to overlay when worldCamera is null
+            return !cam->destroyed && !cam->destroying && cam->enabled && cam->game_object &&
+                   player::active_in_hierarchy(cam->game_object);
+        }
+    }
+    const uint32_t layer_bit = 1u << (cr->game_object->layer & 31);
+    for (const CullingCam& cc : cams)
+        if (cc.culling_mask & layer_bit) return true;
+    return false;
+}
+
 bool renderer_visible(Object* o, const std::vector<CullingCam>& cams) {
+    if (o->class_id == ClassID::CanvasRenderer)
+        return canvas_renderer_visible(static_cast<const render::CanvasRenderer*>(o), cams);
+    if (cams.empty()) return false;
     auto* r = static_cast<render::Renderer*>(o);
     if (!r->enabled || !r->game_object || !player::active_in_hierarchy(r->game_object)) return false;
     Vector3 c, e;
     r->compute_world_bounds(c, e);
     const bool has_extents = (e.x > 0.0f || e.y > 0.0f || e.z > 0.0f);
+    if (!has_extents && o->class_id == ClassID::ParticleSystemRenderer) {
+        if (Transform* tr = r->game_object->transform()) c = tr->position();
+    }
     const bool zero_bounds_uncullable =
         !has_extents && o->class_id != ClassID::SpriteRenderer && o->class_id != ClassID::MeshRenderer &&
-        o->class_id != ClassID::SkinnedMeshRenderer;
+        o->class_id != ClassID::SkinnedMeshRenderer && o->class_id != ClassID::ParticleSystemRenderer;
     const uint32_t layer_bit = 1u << (r->game_object->layer & 31);
     for (const CullingCam& cc : cams) {
         if (!(cc.culling_mask & layer_bit)) continue;
@@ -845,7 +881,6 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
         }
         active_cams = &local_active;
     }
-    if (active_cams->empty()) return false;
     if (flush_epoch != 0 && rt.renderer_ptrs_epoch != flush_epoch) {
         rt.renderer_ptrs.assign(rends.size(), nullptr);
         for (size_t i = 0; i < rends.size(); i++) {
@@ -865,6 +900,9 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                 rt.renderer_ptrs[i] = o;
                 if (!o) return false;
             }
+            if (o->class_id == ClassID::CanvasRenderer)
+                return canvas_renderer_visible(static_cast<const render::CanvasRenderer*>(o), *active_cams);
+            if (active_cams->empty()) return false;
             auto* r = static_cast<render::Renderer*>(o);
             if (!r->enabled || !r->game_object || !r->game_object->active_in_hierarchy()) return false;
             return renderer_visible(o, *active_cams);
@@ -1146,10 +1184,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
     rt->prebound_only = false;
 
-    bool write = true;
+    bool cull_visual = false;
     if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
         if (a->culling_mode == 2) return false;  // CullCompletely: nothing moves
-        write = false;                           // CullUpdateTransforms: the state machines run, nothing is written
+        cull_visual = true;  // CullUpdateTransforms: skip Transform & visible-only renderer writes
     }
 
     const size_t nlayers = rt->data->layers.size();
@@ -1164,10 +1202,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Every layer has seen this step's triggers: those a transition took are reset now.
     flush_triggers(*rt);
 
-    // CullUpdateTransforms fast path: when off-screen with no root motion and no hold-tracking
-    // (all layer-0 states WriteDefaults), nothing written to scene slots is observable, so skip
-    // all curve sampling and layer blending while still collecting and dispatching AnimationEvents.
-    if (!write && !rt->root_motion && !rt->data->needs_hold_tracking) {
+    // CullUpdateTransforms fast path: when off-screen with no non-culled slots (parameters,
+    // Active/Enabled, Collider2D, scripts, etc.), no root motion, and no hold-tracking (all
+    // layer-0 states WriteDefaults), skip curve sampling and layer blending while still
+    // collecting and dispatching AnimationEvents.
+    if (cull_visual && !rt->has_unculled_slots && !rt->root_motion && !rt->data->needs_hold_tracking) {
         std::vector<PendingEvent>& events = scope.scratch->events;
         events.clear();
         if (a->fire_events) {
@@ -1570,7 +1609,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     if (!used_single_fast_path) {
         auto& mp = rt->multi_pose;
-        if (mp.valid && mp.end_stamp == rt->stamp && mp.out_stamp != 0 &&
+        const bool allow_multi_snap_hit = !(track_hold && has_active_upper_layer && mp.base_wd < 1.0f);
+        if (allow_multi_snap_hit && mp.valid && mp.end_stamp == rt->stamp && mp.out_stamp != 0 &&
             mp.param_version == rt->param_version && mp.asset_epoch == asset_epoch &&
             mp.controller == ctrl_ptr && mp.base_controller == (ctrl_ptr ? ctrl_ptr->base_controller : nullptr) &&
             mp.override_version == cur_ov_ver && mp.plan == rt->compiled_plan.get() &&
@@ -2632,31 +2672,35 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
 
     if (!used_single_fast_path && !skip_multi_eval) {
         auto& mp = rt->multi_pose;
-        mp.valid = true;
-        mp.out_stamp = out_stamp;
-        mp.end_stamp = rt->stamp;
-        mp.base_wd = base_wd;
-        mp.pptr_kind = multi_pptr_kind;
-        if (multi_pptr_kind == AnimatorRuntime::kSinglePptrSprite) {
-            mp.pptr_epoch = sprite_retire_epoch();
-        } else if (multi_pptr_kind == AnimatorRuntime::kSinglePptrAny) {
-            mp.pptr_epoch = object_retire_epoch();
+        if (track_hold && has_active_upper_layer && base_wd < 1.0f) {
+            mp.valid = false;
         } else {
-            mp.pptr_epoch = 0;
+            mp.valid = true;
+            mp.out_stamp = out_stamp;
+            mp.end_stamp = rt->stamp;
+            mp.base_wd = base_wd;
+            mp.pptr_kind = multi_pptr_kind;
+            if (multi_pptr_kind == AnimatorRuntime::kSinglePptrSprite) {
+                mp.pptr_epoch = sprite_retire_epoch();
+            } else if (multi_pptr_kind == AnimatorRuntime::kSinglePptrAny) {
+                mp.pptr_epoch = object_retire_epoch();
+            } else {
+                mp.pptr_epoch = 0;
+            }
+            mp.param_version = rt->param_version;
+            mp.asset_epoch = asset_epoch;
+            mp.override_version = cur_ov_ver;
+            mp.controller = ctrl_ptr;
+            mp.base_controller = ctrl_ptr ? ctrl_ptr->base_controller : nullptr;
+            mp.plan = rt->compiled_plan.get();
+            const size_t nm = rt->machines.size();
+            mp.machines.resize(nm);
+            for (size_t mi = 0; mi < nm; ++mi) {
+                const MachineRuntime& m = rt->machines[mi];
+                mp.machines[mi] = {m.cur.state, m.next.state, m.cur.time, m.next.time, m.progress, m.in_transition};
+            }
+            mp.layer_weights.assign(rt->layer_weights.begin(), rt->layer_weights.end());
         }
-        mp.param_version = rt->param_version;
-        mp.asset_epoch = asset_epoch;
-        mp.override_version = cur_ov_ver;
-        mp.controller = ctrl_ptr;
-        mp.base_controller = ctrl_ptr ? ctrl_ptr->base_controller : nullptr;
-        mp.plan = rt->compiled_plan.get();
-        const size_t nm = rt->machines.size();
-        mp.machines.resize(nm);
-        for (size_t mi = 0; mi < nm; ++mi) {
-            const MachineRuntime& m = rt->machines[mi];
-            mp.machines[mi] = {m.cur.state, m.next.state, m.cur.time, m.next.time, m.progress, m.in_transition};
-        }
-        mp.layer_weights.assign(rt->layer_weights.begin(), rt->layer_weights.end());
     }
 
     // Root motion.
@@ -2682,7 +2726,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         }
         return anim_depth;
     };
-    if (write) {
+    if (!cull_visual || rt->has_unculled_slots) {
         std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
         applied_scripts.clear();
         Object* last_wrap_obj = nullptr;
@@ -2718,7 +2762,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             skip_on && rt->written_valid && rt->skippable_domain_mask != 0 &&
             rt->written_retire_epoch == cur_retire_ep && clean_domains == rt->skippable_domain_mask;
         const bool whole_skip =
-            same_pose && all_skippable_clean && !rt->has_script_non_skippable &&
+            !cull_visual && same_pose && all_skippable_clean && !rt->has_script_non_skippable &&
             rt->written_out_stamp == out_stamp && rt->written_base_wd == base_wd;
 
         if (whole_skip) {
@@ -2792,6 +2836,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             for (size_t si = 0; si < nslots; si++) {
                 Slot& s = slot_data[si];
                 if (s.kind == Kind::Root) continue;
+                if (cull_visual && s.culled_offscreen) {
+                    s.wrote_valid = false;
+                    s.last_write_was_def = false;
+                    continue;
+                }
                 const bool animated = s.out_stamp == out_stamp;
                 if (!animated && base_wd <= 0.0f) {
                     if (s.wrote_valid && s.write_domain < kAnimWriteDomainCount &&
@@ -3016,7 +3065,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             }
             g_skip_stats.slot_skipped += local_skipped;
             g_skip_stats.slot_written += local_written;
-            if (skip_on && !write_ran_scripts && !saw_shared_transform && !saw_material_ref_change) {
+            if (skip_on && !cull_visual && !write_ran_scripts && !saw_shared_transform && !saw_material_ref_change) {
                 const uint64_t end_retire_ep = anim_retire_epoch();
                 if (end_retire_ep == cur_retire_ep) {
                     uint16_t mask = rt->skippable_domain_mask;
@@ -3053,6 +3102,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 }
             }
         }
+    } else if (cull_visual) {
+        rt->written_valid = false;
     }
 
     // OnAnimatorMove, or the motion applied to the Transform.
@@ -3841,9 +3892,13 @@ void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed
     float nt = 0;
     if (std::isfinite(time)) {
         nt = time;
-        if (fixed_time)
-            if (const State* st = state_at(*sm, s))
-                nt = time / state_length_cached(a, *rt, l, 0, s, *st, rt->data->layers[size_t(l)].motion_set);
+        if (fixed_time) {
+            if (const State* st = state_at(*sm, s)) {
+                const float len = state_length_cached(a, *rt, l, 0, s, *st, rt->data->layers[size_t(l)].motion_set);
+                const float rate = std::fabs(st->speed * state_speed_multiplier(*rt, *st));
+                nt = rate > 0.0f ? (time * rate / len) : 0.0f;
+            }
+        }
     }
     m->in_transition = false;
     m->next = Playing{};
@@ -3867,8 +3922,13 @@ void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, 
     begin_script_state(a, rt, m);
     const uint32_t ms = rt->data->layers[size_t(l)].motion_set;
     float nt = std::isfinite(offset) ? offset : 0.0f;
-    if (fixed_time && nt != 0)
-        if (const State* st = state_at(*sm, s)) nt /= state_length_cached(a, *rt, l, 1, s, *st, ms);
+    if (fixed_time && nt != 0) {
+        if (const State* st = state_at(*sm, s)) {
+            const float len = state_length_cached(a, *rt, l, 1, s, *st, ms);
+            const float rate = std::fabs(st->speed * state_speed_multiplier(*rt, *st));
+            nt = rate > 0.0f ? (nt * rate / len) : 0.0f;
+        }
+    }
     const float prog = std::isfinite(transition_time) ? std::clamp(transition_time, 0.0f, 1.0f) : 0.0f;
     if (!(duration > 0.0f) || prog >= 1.0f || m->cur.state < 0) {
         m->cur = make_script_entry(s, nt);
