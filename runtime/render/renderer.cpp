@@ -1159,7 +1159,9 @@ bool camera_has_opaque_shadow_casters(Camera* cam, const std::vector<Item>& item
     const uint32_t mask = cam->culling_mask;
     if (mask == 0) return false;
     auto check_renderer = [&](const Renderer* mr) -> bool {
-        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || mr->shadow_casting_mode == 3)
+        if (!mr || mr->is_destroyed() || mr->destroying || !mr->enabled || mr->force_rendering_off ||
+            mr->shadow_casting_mode == 3 || !mr->game_object || mr->game_object->is_destroyed() ||
+            mr->game_object->destroying || !mr->game_object->active_in_hierarchy())
             return false;
         const size_t n = mr->material_count();
         for (size_t i = 0; i < n; i++) {
@@ -1302,11 +1304,13 @@ public:
         const Material* first_caster = nullptr;
         const bool has_casters = camera_has_opaque_shadow_casters(cam, items, &first_caster);
         Texture* chosen = nullptr;
+        bool attempted_depth_pass = false;
         if (has_casters && camera_depth_opaques_enabled()) {
             gfx::Device* dev = device();
             bool shared = false;
             RenderTexture* owned = nullptr;
             if (RenderTexture* rt = acquire_camera_depth_rt(dev, width, height, shared, owned)) {
+                attempted_depth_pass = true;
                 if (detail::render_camera_depth(cam, items, rt->depth.get())) {
                     chosen = rt;
                     if (shared) {
@@ -1321,14 +1325,15 @@ public:
                              rt->width, rt->height);
                     }
                 } else if (owned) {
-                    delete owned;
+                    owned->release();
+                    retire_object(owned);
                 }
             }
         }
         if (!chosen) {
             chosen = camera_depth_far_texture();
             if (!chosen) return;
-            if (has_casters) warn_opaque_shadow_casters(cam, first_caster);
+            if (has_casters && !attempted_depth_pass) warn_opaque_shadow_casters(cam, first_caster);
         }
         id_ = property_id("_CameraDepthTexture");
         if (const PropValue* existing = global_properties().find(id_)) {
@@ -1367,7 +1372,8 @@ public:
         if (own_rt_) {
             RenderTexture* tmp = own_rt_;
             own_rt_ = nullptr;
-            delete tmp;
+            tmp->release();
+            retire_object(tmp);
         }
         bound_ = nullptr;
         bound_destroyed_ = false;

@@ -3552,7 +3552,9 @@ void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world,
 
 void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
                                       uint32_t world_idx) {
-    if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
+    if (!mr || mr->is_destroyed() || mr->destroying || !mr->enabled || mr->force_rendering_off || !mr->game_object ||
+        mr->game_object->is_destroyed() || mr->game_object->destroying || !mr->game_object->active_in_hierarchy())
+        return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
     const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
     Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
@@ -3587,7 +3589,9 @@ void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, 
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        submit_camera_depth_draw(mesh, first + s, *draw_world, nullptr, mat, mpb, stream);
+        const PropertySheet* sub_mpb = mr->property_block_for_material(s);
+        const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
+        submit_camera_depth_draw(mesh, first + s, *draw_world, nullptr, mat, eff_mpb, stream);
     }
 }
 

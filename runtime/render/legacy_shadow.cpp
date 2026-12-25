@@ -950,6 +950,8 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     if (bound_cutout) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
 }
 
+static uint32_t g_camera_depth_draws = 0;
+
 void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_t cull, const ShadowCutout& cutout,
                             const float* precomputed_det3) {
     const float det3 = precomputed_det3 ? *precomputed_det3 : compute_det3(world);
@@ -997,6 +999,7 @@ void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_
     geometry.state.offset_factor = 0.0f;
     geometry.state.offset_units = 0.0f;
     resources.dev->draw(geometry);
+    ++g_camera_depth_draws;
     if (bound_cutout) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
 }
 
@@ -1016,13 +1019,16 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
     const float empty[4] = {};
     dev->clear(false, empty, true, 0.0f, false, 0);
 
+    const uint32_t draws_before = g_camera_depth_draws;
     const uint32_t mask = cam->culling_mask;
     if (mask != 0) {
         if (g_cull_visible_list && g_cull_visible_cam == cam) {
             for (const Drawable& d : *g_cull_visible_list) {
                 if (d.kind != Drawable::MeshR) continue;
                 const auto* r = static_cast<const Renderer*>(d.obj);
-                if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->shadow_casting_mode == 3)
+                if (!r || r->is_destroyed() || r->destroying || !r->enabled || r->force_rendering_off ||
+                    r->shadow_casting_mode == 3 || !r->game_object || r->game_object->is_destroyed() ||
+                    r->game_object->destroying || !r->game_object->active_in_hierarchy())
                     continue;
                 if (r->material_count() == 1 && d.transparent) continue;
                 const Matrix4 world = g_cull_visible_tcache
@@ -1048,7 +1054,7 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
         submit_camera_depth_draw(q.mesh, q.submesh, q.matrix, nullptr, q.material, q.has_props ? &q.props : nullptr,
                                  nullptr);
     }
-    return true;
+    return g_camera_depth_draws > draws_before;
 }
 
 }  // namespace radical::render::detail

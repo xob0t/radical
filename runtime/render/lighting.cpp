@@ -1779,6 +1779,20 @@ void fill_ambient(LightBlock& b, const FrameLights& f, const SHPoly& sh) {
     std::memcpy(b.lightmodel_ambient, f.lightmodel, sizeof b.lightmodel_ambient);
 }
 
+inline void set_occlusion_mask_selector(LightBlock& b, const Light* light) {
+    if (light && light->baking.mask_channel >= 0 && light->baking.mask_channel < 4) {
+        b.occlusion_mask_selector[0] = light->baking.mask_channel == 0 ? 1.0f : 0.0f;
+        b.occlusion_mask_selector[1] = light->baking.mask_channel == 1 ? 1.0f : 0.0f;
+        b.occlusion_mask_selector[2] = light->baking.mask_channel == 2 ? 1.0f : 0.0f;
+        b.occlusion_mask_selector[3] = light->baking.mask_channel == 3 ? 1.0f : 0.0f;
+    } else {
+        b.occlusion_mask_selector[0] = 1.0f;
+        b.occlusion_mask_selector[1] = 0.0f;
+        b.occlusion_mask_selector[2] = 0.0f;
+        b.occlusion_mask_selector[3] = 0.0f;
+    }
+}
+
 const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
     if (fl.add_ready) return fl.add;
     LightBlock& b = fl.add;
@@ -1822,17 +1836,7 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
     b.light_color[1] = fl.color[1];
     b.light_color[2] = fl.color[2];
     b.light_color[3] = 1.0f;
-    if (fl.light && fl.light->baking.mask_channel >= 0 && fl.light->baking.mask_channel < 4) {
-        b.occlusion_mask_selector[0] = fl.light->baking.mask_channel == 0 ? 1.0f : 0.0f;
-        b.occlusion_mask_selector[1] = fl.light->baking.mask_channel == 1 ? 1.0f : 0.0f;
-        b.occlusion_mask_selector[2] = fl.light->baking.mask_channel == 2 ? 1.0f : 0.0f;
-        b.occlusion_mask_selector[3] = fl.light->baking.mask_channel == 3 ? 1.0f : 0.0f;
-    } else {
-        b.occlusion_mask_selector[0] = 1.0f;
-        b.occlusion_mask_selector[1] = 0.0f;
-        b.occlusion_mask_selector[2] = 0.0f;
-        b.occlusion_mask_selector[3] = 0.0f;
-    }
+    set_occlusion_mask_selector(b, fl.light);
     fill_ambient(b, f, f.ambient);
     b.version = next_block_version();
     fl.add_ready = true;
@@ -1871,6 +1875,7 @@ inline uint64_t hash_base_block(const LightBlock& b) {
                      sizeof(b.pos_x) + sizeof(b.pos_y) + sizeof(b.pos_z) + sizeof(b.atten4) +
                          sizeof(b.vertex_colors[0]) * 4);
     h = hash_bytes64(h, b.sh, sizeof(b.sh));
+    h = hash_bytes64(h, b.occlusion_mask_selector, sizeof(b.occlusion_mask_selector));
     return h;
 }
 
@@ -1879,7 +1884,8 @@ inline bool base_blocks_equal(const LightBlock& a, const LightBlock& b) {
            std::memcmp(a.pos_x, b.pos_x,
                        sizeof(a.pos_x) + sizeof(a.pos_y) + sizeof(a.pos_z) + sizeof(a.atten4) +
                            sizeof(a.vertex_colors[0]) * 4) == 0 &&
-           std::memcmp(a.sh, b.sh, sizeof(a.sh)) == 0;
+           std::memcmp(a.sh, b.sh, sizeof(a.sh)) == 0 &&
+           std::memcmp(a.occlusion_mask_selector, b.occlusion_mask_selector, sizeof(a.occlusion_mask_selector)) == 0;
 }
 
 const LightBlock* intern_base(const LightBlock& b, uint64_t epoch) {
@@ -2539,6 +2545,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                 base.light_pos[3] = 0.0f;
                 std::memcpy(base.light_color, m.color, sizeof m.color);
                 base.light_color[3] = 1.0f;
+                set_occlusion_mask_selector(base, m.light);
             }
             out.base = intern_base(base, f.epoch);
             f.plain_base = out.base;

@@ -1144,7 +1144,10 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
     const bool use_fast = cull_cache_enabled();
     depth_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
     for (const Renderer* r : meshes) {
-        if (!r || !r->enabled || r->force_rendering_off || r->is_destroyed() || r->shadow_casting_mode == 3) continue;
+        if (!r || !r->enabled || r->force_rendering_off || r->is_destroyed() || r->destroying ||
+            r->shadow_casting_mode == 3 || !r->game_object || r->game_object->is_destroyed() ||
+            r->game_object->destroying || !r->game_object->active_in_hierarchy())
+            continue;
         bool has_caster = false;
         const size_t nmat = r->material_count();
         for (size_t i = 0; i < nmat; ++i) {
@@ -1156,7 +1159,7 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
         if (!has_caster) continue;
         Vector3 c{0, 0, 0}, e{0, 0, 0};
         r->compute_world_bounds(c, e);
-        if (!frustum.intersects_aabb(c, e)) continue;
+        if ((e.x != 0.0f || e.y != 0.0f || e.z != 0.0f) && !frustum.intersects_aabb(c, e)) continue;
         Transform* t = r->render_transform();
         const Matrix4 world = t ? depth_tcache.mesh_world_at(depth_tcache.resolve_idx(t)) : Matrix4::identity();
         out.push_back({r, world});
