@@ -27,11 +27,6 @@ std::vector<const MethodInfo*> g_method_infos;  // per icall
 // Per icall, bumped by any thread that calls it: its call count. Atomic, so it neither tears (a 64-bit counter on
 // 32-bit ARM) nor loses counts. Made in bind_all before any thunk is registered.
 std::unique_ptr<std::atomic<uint64_t>[]> g_calls;
-// Published with release semantics in bind_all() right before thunks are registered via
-// il2cpp_add_internal_call, and acquired on stub/counting thunk entry so even a worker spawned
-// during an early module initializer (before bind_all) has a happens-before edge to g_icalls,
-// g_targets, g_method_infos, and g_calls when calling through a relaxed icall cache slot.
-std::atomic<bool> g_tables_published{false};
 // The first-call records (Icall's first_* fields) and order counter are shared by the managed threads,
 // under g_first. Only the thread whose count went from 0 writes a record, once. The stack walk and the
 // log line are outside the lock.
@@ -398,7 +393,6 @@ bool bind_all() {
     g_calls.reset(new std::atomic<uint64_t>[g_icalls.size()]);
     for (size_t i = 0; i < g_icalls.size(); i++) g_calls[i].store(0, std::memory_order_relaxed);
     g_counting_implemented = want_counting_implemented();
-    g_tables_published.store(true, std::memory_order_release);
     RLOG("icalls", "implemented icalls: %s",
          g_counting_implemented ? "counting thunks" : "direct (set RADICAL_ICALL_COUNT=1 to count)");
     for (size_t index = 0; index < g_icalls.size(); index++) {
@@ -445,7 +439,9 @@ bool dump_names(const char* path) {
 const std::vector<Icall>& all() { return g_icalls; }
 bool counting_implemented() { return g_counting_implemented; }
 void* implementation(size_t index) {
-    (void)g_tables_published.load(std::memory_order_acquire);
+    // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+    // (C++17 [atomics.fences]/2) so early workers see g_targets published by bind_all().
+    std::atomic_thread_fence(std::memory_order_acquire);
     return index < g_targets.size() ? g_targets[index] : nullptr;
 }
 std::vector<const MethodInfo*> methods() { return g_method_infos; }
@@ -468,7 +464,9 @@ std::vector<Icall> called_in_order() {
 
 
 extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address) {
-    (void)radical::icalls::detail::g_tables_published.load(std::memory_order_acquire);
+    // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+    // (C++17 [atomics.fences]/2) so early workers see g_icalls/g_calls published by bind_all().
+    std::atomic_thread_fence(std::memory_order_acquire);
     const radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
     radical::icalls::count_call(index, return_address);
     radical::icalls::trace_stub(index);
@@ -489,7 +487,9 @@ extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t r
 }
 
 extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, const void* regs) {
-    (void)radical::icalls::detail::g_tables_published.load(std::memory_order_acquire);
+    // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+    // (C++17 [atomics.fences]/2) so early workers see g_icalls/g_calls published by bind_all().
+    std::atomic_thread_fence(std::memory_order_acquire);
     radical::icalls::count_call(index, return_address);
     radical::icalls::trace_call(index, regs);
 }

@@ -36,10 +36,12 @@
 
 // Fast-path load ordering for shared per-icall cache slots (`_rad_icall_<id>`):
 // - On PS Vita / ARM, all icall targets are static immutable `.text` addresses (direct C++
-//   implementations or static `stubs_arm.S` thunks whose C++ entry points acquire
-//   `icalls::detail::g_tables_published` in `icalls.cpp`). A relaxed load eliminates `dmb ish`
-//   on every icall site while remaining race-free even if a module initializer spawns a worker
-//   before `icalls::bind_all()`.
+//   implementations, `Timed<F>::call`, or static `stubs_arm.S` thunks). Every entry point that
+//   reads `bind_all()`-initialized state (`radical_stub_called`, `radical_icall_entered`,
+//   `implementation`, `Timed<F>::call`) executes `std::atomic_thread_fence(memory_order_acquire)`,
+//   which synchronizes-with `dn2cpp_radical_resolve_icall_slot`'s release store via the relaxed
+//   slot load (C++17 [atomics.fences]/2). Thus normal implemented icalls pay zero `dmb ish` while
+//   remaining race-free even for early module-initializer workers started before `icalls::bind_all()`.
 // - On x86/x86-64 (and other targets with dynamically emitted JIT thunks), `memory_order_acquire`
 //   compiles to a plain MOV with zero barrier cost and orders JIT thunk code/table publication.
 #if defined(__vita__) || defined(__arm__)
@@ -189,11 +191,12 @@ extern "C" void* dn2cpp_radical_resolve_icall(const char* name);
 // - Concurrent fast-path loads and slow-path release stores access the same `std::atomic<void*>`
 //   slot, so slot reads/writes are race-free atomic operations.
 // - On Vita/ARM, there are no dynamically generated JIT thunks: implemented icalls bind directly
-//   to immutable `.text` functions, and stub/counting thunks live in immutable `.text` tables
-//   (`stubs_arm.S`) whose C++ handlers (`radical_stub_called`, `radical_icall_entered`,
-//   `implementation`) acquire `icalls::detail::g_tables_published` (release-stored in `bind_all`
-//   before any thunk is registered). Thus even a worker spawned in a module initializer before
-//   `bind_all()` has a happens-before edge to all backing tables without a per-icall `dmb ish`.
+//   to immutable `.text` functions, and every wrapper/thunk reading `bind_all()`-initialized state
+//   (`Timed<F>::call`, `radical_stub_called`, `radical_icall_entered`, `implementation`) executes
+//   `std::atomic_thread_fence(std::memory_order_acquire)` on entry. By C++17 [atomics.fences]/2,
+//   `slot->store(p, release)` synchronizes-with that acquire fence across the relaxed slot load,
+//   which transitively orders `il2cpp_add_internal_call` and all `bind_all()` backing-table writes
+//   even for an early module-initializer worker, with zero `dmb ish` on normal implemented icalls.
 extern "C" RADICAL_DN2CPP_COLD_NOINLINE void* dn2cpp_radical_resolve_icall_slot(
     std::atomic<void*>* slot, const char* name);
 

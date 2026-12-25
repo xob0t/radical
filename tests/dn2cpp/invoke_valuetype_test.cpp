@@ -996,13 +996,12 @@ int main() {
 
         // Early worker spawned BEFORE icall registration / backing-table publication (simulates a
         // managed module-initializer worker started during il2cpp_init() before icalls::bind_all()).
-        // Another thread populates the shared slot first; the early worker loads the slot with
-        // relaxed semantics (matching Vita/ARM) and invokes the thunk, whose handler acquires the
-        // backing-table publication flag (mirroring icalls.cpp's g_tables_published).
+        // Another thread populates the shared slot first (release store); the early worker loads
+        // the slot with relaxed semantics (matching Vita/ARM) and invokes the thunk, whose handler
+        // executes an acquire fence (C++17 [atomics.fences]/2, matching icalls.cpp and Timed::call).
         static uint32_t early_backing_payload = 0;
-        static std::atomic<bool> early_published{false};
         auto early_thunk = +[]() -> uint32_t {
-            (void)early_published.load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
             return early_backing_payload;
         };
         const char* kEarlyName = "UnityEngine.TestSlot::EarlyWorker()";
@@ -1019,7 +1018,6 @@ int main() {
         });
         while (!worker_started.load(std::memory_order_acquire)) {}
         early_backing_payload = 0xC0FFEE42u;
-        early_published.store(true, std::memory_order_release);
         il2cpp_add_internal_call(kEarlyName, reinterpret_cast<Il2CppMethodPointer>(early_thunk));
         // A different thread populates the shared slot so the early worker takes the relaxed fast path.
         std::thread populator([&]() {
@@ -1028,7 +1026,7 @@ int main() {
         populator.join();
         early_worker.join();
         expect(worker_saw.load(std::memory_order_acquire) == 0xC0FFEE42u,
-               "early worker spawned before bind_all observes published backing state via relaxed slot + thunk acquire");
+               "early worker spawned before bind_all observes published backing state via relaxed slot + acquire fence");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
