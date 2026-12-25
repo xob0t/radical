@@ -516,8 +516,9 @@ int main() {
         {11, 43, make_mesh_payload({"SceneEmbedded", 300, 2, false, false, -1})},
         {12, 43, make_mesh_payload({"RigidSkinned", 300, 1, false, false, 2})},
         {13, 43, make_mesh_payload({"CollapsedMesh", 300, 1, false, true, -1})},
-        {14, 43, make_mesh_payload({"UiAndBakeMesh", 300, 1, false, false, -1})},
+        {14, 43, make_mesh_payload({"UiMesh", 300, 1, false, false, -1})},
         {15, 43, make_mesh_payload({"ExplicitDrop", 300, 1, true, false, -1})},
+        {16, 43, make_mesh_payload({"BakeOnlyMesh", 300, 1, false, false, -1})},
     };
     write_bytes(data_dir / "level0", build_serialized_file(level0_objs));
 
@@ -627,17 +628,18 @@ int main() {
                    !cr->data()->mesh_data.channels.empty(),
                "5: CanvasRenderer::set_mesh() reloads auto-dropped serialized mesh");
 
-        // Also test bake_skinned_mesh() on a fresh auto-dropped !readable mesh via SkinnedMeshRenderer unskinned path.
-        Mesh* m2 = load_mesh(11);  // already reloaded in test 2? use a fresh auto-dropped one: re-verify bake path
+        // Also test bake_skinned_mesh() on a dedicated auto-dropped !readable mesh via SkinnedMeshRenderer unskinned path.
+        Mesh* m_bake = load_mesh(16);
+        expect(m_bake && m_bake->geometry(0, dc, attribs) && !m_bake->has_cpu_data(),
+               "5: BakeOnlyMesh drawn and auto-dropped before bake_skinned_mesh()");
         auto* smr_go = new GameObject();
         smr_go->add_component(new Transform());
         auto* smr = new SkinnedMeshRenderer();
-        smr->mesh_id = m->instance_id;
+        smr->mesh_id = m_bake->instance_id;
         smr_go->add_component(smr);
         Mesh baked;
-        expect(bake_skinned_mesh(*smr, baked, false) && baked.vertex_count() == 300,
-               "5: bake_skinned_mesh() succeeds on serialized !readable mesh");
-        (void)m2;
+        expect(bake_skinned_mesh(*smr, baked, false) && m_bake->has_cpu_data() && baked.vertex_count() == 300,
+               "5: bake_skinned_mesh() reloads auto-dropped serialized !readable mesh");
         retire_object(smr_go);
         retire_object(go);
     }

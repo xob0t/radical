@@ -886,12 +886,14 @@ bool Mesh::ensure_cpu_data() const {
 
 bool Mesh::positions_collapsed() const {
     if (collapsed_revision_ == revision_) return collapsed_;
+    ensure_loaded();
+    if (collapsed_revision_ == revision_) return collapsed_;
     collapsed_revision_ = revision_;
     collapsed_ = false;
     if (vertex_count_ <= 0 || !has_channel(0)) return false;
-    ensure_loaded();
     static thread_local std::vector<uint8_t> pos;
-    if (!read_channel(0, gfx::AttribFormat::Float32, 3, pos) || pos.size() < size_t(vertex_count_) * 12) return false;
+    if (!read_channel(0, gfx::AttribFormat::Float32, 3, pos) || pos.size() < size_t(vertex_count_) * 12 || pos.size() < 12)
+        return false;
     float first[3];
     std::memcpy(first, pos.data(), 12);
     if (!std::isfinite(first[0]) || !std::isfinite(first[1]) || !std::isfinite(first[2])) return false;
@@ -1075,9 +1077,6 @@ bool Mesh::static_batch_bounds(int first, int count, Vector3& c, Vector3& e) {
         ensure_loaded();
         // All members share the combined mesh. Cache its indexed bounds once, as for UploadMeshData.
         freeze_submesh_bounds();
-    // Cache positions_collapsed() before releasing CPU position data so subsequent draw submission still
-    // skips collapsed meshes (e.g. gather_packed_submesh_runs() -> geometry() -> submit_mesh_draw_runs()).
-    (void)positions_collapsed();
     }
     if (count == 1) {
         const SubMesh* s = sub(first);
