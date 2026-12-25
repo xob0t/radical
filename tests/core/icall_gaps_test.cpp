@@ -676,14 +676,28 @@ void test_json_utility(MockHeap& heap) {
         expect(from_json_inj(&ds.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
                "excessive JSON nesting depth rejected cleanly");
 
-        // Empty / whitespace JSON: no-op on overwrite, null on new object.
+        // Empty JSON: no-op on overwrite, null on new object. Whitespace-only JSON is rejected (Unity throws ArgumentException).
+        Utf16Span empty_sp("");
+        expect(from_json_inj(&empty_sp.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
+               "empty JSON is a no-op for FromJsonOverwrite");
+        expect(from_json_inj(&empty_sp.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
+               "empty JSON returns null for FromJson");
         Utf16Span ws("   \t\n ");
-        expect(from_json_inj(&ws.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
-               "whitespace JSON is a no-op for FromJsonOverwrite");
+        expect(from_json_inj(&ws.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
+               "whitespace-only JSON rejected for FromJsonOverwrite");
         expect(from_json_inj(&ws.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
-               "whitespace JSON returns null for FromJson");
+               "whitespace-only JSON rejected for FromJson");
+        expect_eq(d->i32, 42, "whitespace-only JSON left objectToOverwrite untouched");
 
-        // Numeric overflow / out-of-range / underflow boundary cases (zero UB).
+        // Double parse overflow (1e400) is rejected before mutating objectToOverwrite (Unity throws ArgumentException).
+        d->f64 = 2.5;
+        Utf16Span d_ovf(R"({"i32":999,"f64":1e400})");
+        expect(from_json_inj(&d_ovf.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == nullptr,
+               "double overflow (1e400) rejected cleanly");
+        expect_eq(d->i32, 42, "double overflow left objectToOverwrite untouched");
+        expect(std::fabs(d->f64 - 2.5) < 1e-12, "double overflow left f64 untouched");
+
+        // Numeric overflow / out-of-range / underflow boundary cases (zero UB, matching Unity 6000.3 JSONRead).
         d->i8 = 7;
         d->u8 = 8;
         d->i32 = 42;
@@ -693,17 +707,16 @@ void test_json_utility(MockHeap& heap) {
         d->f32 = 1.5f;
         d->f64 = 2.5;
         Utf16Span oob(
-            R"({"i8":999,"u8":-5,"i32":1e100,"u32":-1,"i64":99999999999999999999999999,"u64":1e100,"f32":1e100,"f64":1e400})");
+            R"({"i8":999,"u8":-5,"i32":1e100,"u32":-1,"i64":99999999999999999999999999,"u64":1e100,"f32":1e100})");
         expect(from_json_inj(&oob.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
                "numeric overflow JSON succeeds cleanly without UB");
-        expect_eq(int(d->i8), 7, "out-of-range i8 (999) leaves prior value intact");
-        expect_eq(int(d->u8), 8, "negative u8 (-5) leaves prior value intact");
-        expect_eq(d->i32, 42, "out-of-range i32 (1e100) leaves prior value intact");
-        expect(d->u32 == 43u, "negative u32 (-1) leaves prior value intact");
-        expect(d->i64 == 44, "ERANGE i64 leaves prior value intact");
-        expect(d->u64 == 45u, "out-of-range u64 (1e100) leaves prior value intact");
-        expect_near(d->f32, 1.5f, 1e-6f, "float overflow (1e100) leaves prior value intact");
-        expect(std::fabs(d->f64 - 2.5) < 1e-12, "double overflow (1e400) leaves prior value intact");
+        expect_eq(int(d->i8), int(int8_t(999)), "i8 (999) narrows via 32-bit cast matching Unity");
+        expect_eq(int(d->u8), 251, "negative u8 (-5) wraps to 251 matching Unity");
+        expect_eq(d->i32, 0, "out-of-range i32 (1e100) resets to 0 matching Unity");
+        expect(d->u32 == 0xFFFFFFFFu, "negative u32 (-1) casts to 0xFFFFFFFF");
+        expect(d->i64 == 0, "ERANGE i64 resets to 0 matching Unity");
+        expect(d->u64 == 0u, "out-of-range u64 (1e100) resets to 0 matching Unity");
+        expect(std::isinf(d->f32) && d->f32 > 0.0f, "float overflow (1e100) becomes +Infinity matching Unity");
 
         // Exact 64-bit integer limits and double underflow -> 0.0.
         Utf16Span limits_json(
@@ -715,7 +728,7 @@ void test_json_utility(MockHeap& heap) {
         expect(d->u64 == std::numeric_limits<uint64_t>::max(), "exact UINT64_MAX parsed");
         expect(d->f64 == 0.0, "1e-400 underflows cleanly to 0.0");
 
-        // +/-FLT_MAX ToJson -> FromJson round-trip must succeed losslessly while 1e39 overflows cleanly.
+        // +/-FLT_MAX ToJson -> FromJson round-trip must succeed losslessly while 1e39 becomes +Infinity.
         const float fmax = std::numeric_limits<float>::max();
         for (float extreme : {fmax, -fmax}) {
             src->f32 = extreme;
@@ -733,7 +746,68 @@ void test_json_utility(MockHeap& heap) {
         d->f32 = 1.25f;
         expect(from_json_inj(&f39.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
                "1e39 float overflow handled cleanly");
-        expect_near(d->f32, 1.25f, 1e-6f, "1e39 leaves prior float value intact");
+        expect(std::isinf(d->f32) && d->f32 > 0.0f, "1e39 casts to +Infinity matching Unity");
+
+        // NaN / Infinity / -Infinity round-trip & duplicate-key first-wins matching Unity RapidJSON.
+        src->f32 = std::numeric_limits<float>::quiet_NaN();
+        src->f64 = -std::numeric_limits<double>::infinity();
+        {
+            ManagedSpanWrapper nf_out{};
+            to_json_inj(src_obj, false, &nf_out);
+            const std::string nf_json = consume_out_string(nf_out);
+            expect(nf_json.find("\"f32\":NaN") != std::string::npos, "ToJson emits NaN for float.NaN");
+            expect(nf_json.find("\"f64\":-Infinity") != std::string::npos, "ToJson emits -Infinity for -double.Inf");
+            Utf16Span nf_sp(nf_json);
+            d->f32 = 0.0f;
+            d->f64 = 0.0;
+            expect(from_json_inj(&nf_sp.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
+                   "FromJson parses NaN and -Infinity");
+            expect(std::isnan(d->f32), "float.NaN round-trips");
+            expect(std::isinf(d->f64) && d->f64 < 0.0, "-double.Infinity round-trips");
+        }
+        {
+            Utf16Span dup_sp(R"({"i32":10,"i32":20})");
+            expect(from_json_inj(&dup_sp.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get())) == dst_obj,
+                   "duplicate key JSON parses");
+            expect_eq(d->i32, 10, "duplicate key first occurrence wins matching Unity");
+        }
+        // Verify managed::raise("System", "ArgumentException", ...) is called when exception hooks are installed.
+        {
+            struct MockExc {
+                std::string ns;
+                std::string name;
+                std::string msg;
+            };
+            static MockExc last_exc;
+            auto prev_from = il2cpp::il2cpp_exception_from_name_msg;
+            auto prev_raise = il2cpp::il2cpp_raise_exception;
+            il2cpp::il2cpp_exception_from_name_msg = [](const Il2CppImage*, const char* ns, const char* name,
+                                                        const char* msg) -> Il2CppException* {
+                last_exc = {ns ? ns : "", name ? name : "", msg ? msg : ""};
+                return reinterpret_cast<Il2CppException*>(&last_exc);
+            };
+            il2cpp::il2cpp_raise_exception = [](Il2CppException* ex) { throw reinterpret_cast<const MockExc*>(ex); };
+            bool caught_parse = false;
+            try {
+                Utf16Span bad_sp("{bad");
+                from_json_inj(&bad_sp.span, dst_obj, reinterpret_cast<Il2CppReflectionType*>(cls_rich.get()));
+            } catch (const MockExc*) {
+                caught_parse = true;
+            }
+            expect(caught_parse && last_exc.ns == "System" && last_exc.name == "ArgumentException",
+                   "malformed JSON raises System.ArgumentException");
+            bool caught_arr = false;
+            try {
+                Utf16Span obj_sp("{}");
+                from_json_inj(&obj_sp.span, nullptr, reinterpret_cast<Il2CppReflectionType*>(cls_i32_arr.get()));
+            } catch (const MockExc*) {
+                caught_arr = true;
+            }
+            expect(caught_arr && last_exc.ns == "System" && last_exc.name == "ArgumentException",
+                   "FromJson with array target type raises System.ArgumentException");
+            il2cpp::il2cpp_exception_from_name_msg = prev_from;
+            il2cpp::il2cpp_raise_exception = prev_raise;
+        }
     }
 
     // ISerializationCallbackReceiver callbacks execute on ToJson and FromJson / FromJsonOverwrite.
