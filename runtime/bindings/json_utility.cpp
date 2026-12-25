@@ -336,13 +336,12 @@ bool parse_double_lexeme(std::string_view raw, double& out) {
     char* end = nullptr;
     double v = std::strtod(tmp.c_str(), &end);
     if (!end || end == tmp.c_str() || *end != '\0') return false;
-    if (errno == ERANGE) {
-        // Subnormal underflow (e.g. 5e-324, 1e-400) -> 0.0 (matching Unity's RapidJSON reader).
-        if (std::fabs(v) < std::numeric_limits<double>::min()) {
-            out = std::signbit(v) ? -0.0 : 0.0;
-            return true;
-        }
-        if (!std::isfinite(v)) return false;
+    if (!std::isfinite(v)) return false;
+    // Subnormal underflow (e.g. 5e-324, 1e-400) -> 0.0 (matching Unity's RapidJSON reader).
+    // Check magnitude directly instead of relying on errno == ERANGE (newlib on Vita may not set it).
+    if (v != 0.0 && std::fabs(v) < std::numeric_limits<double>::min()) {
+        out = std::signbit(v) ? -0.0 : 0.0;
+        return true;
     }
     out = v;
     return true;
@@ -387,8 +386,20 @@ struct JsonValue {
     bool to_float(float& out) const {
         double d = 0.0;
         const bool ok = to_double(d);
-        out = ok ? float(d) : 0.0f;
-        return ok;
+        if (!ok) {
+            out = 0.0f;
+            return false;
+        }
+        if (std::isnan(d)) {
+            out = std::numeric_limits<float>::quiet_NaN();
+        } else if (d > double(std::numeric_limits<float>::max())) {
+            out = std::numeric_limits<float>::infinity();
+        } else if (d < -double(std::numeric_limits<float>::max())) {
+            out = -std::numeric_limits<float>::infinity();
+        } else {
+            out = static_cast<float>(d);
+        }
+        return true;
     }
 
     bool to_bool(bool& out) const {
@@ -1267,7 +1278,9 @@ Il2CppObject* construct_instance(Il2CppClass* klass) {
     if (!il2cpp::il2cpp_class_is_valuetype(klass) && il2cpp::il2cpp_class_get_method_from_name &&
         il2cpp::il2cpp_runtime_invoke) {
         if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0)) {
-            if (!il2cpp::radical_method_invokable || il2cpp::radical_method_invokable(ctor)) {
+            const bool own_ctor =
+                !il2cpp::il2cpp_method_get_class || il2cpp::il2cpp_method_get_class(ctor) == klass;
+            if (own_ctor && (!il2cpp::radical_method_invokable || il2cpp::radical_method_invokable(ctor))) {
                 managed::invoke(ctor, obj, nullptr, "JsonUtility..ctor");
             }
         }
@@ -1788,7 +1801,8 @@ void write_value(JsonWriter& w, const Il2CppType* type, Il2CppClass* klass, cons
             const int32_t vsz = il2cpp::il2cpp_class_value_size(klass, &align);
             Il2CppObject* boxed = il2cpp::il2cpp_object_new(klass);
             if (boxed && vsz > 0) {
-                std::memcpy(reinterpret_cast<uint8_t*>(boxed) + jref().object_header, slot, size_t(vsz));
+                copy_struct_with_barriers(boxed, reinterpret_cast<uint8_t*>(boxed) + jref().object_header, slot,
+                                          klass, size_t(vsz));
                 invoke_callback(boxed, klass, "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize",
                                 "OnBeforeSerialize");
                 write_object_fields(w, klass, reinterpret_cast<const uint8_t*>(boxed), depth + 1, direct_ancestors);
@@ -2361,7 +2375,8 @@ void read_value(const JsonValue& jv, const Il2CppType* type, Il2CppClass* klass,
             const int32_t vsz = il2cpp::il2cpp_class_value_size(klass, &align);
             Il2CppObject* boxed = il2cpp::il2cpp_object_new(klass);
             if (boxed && vsz > 0) {
-                std::memcpy(reinterpret_cast<uint8_t*>(boxed) + jref().object_header, slot, size_t(vsz));
+                copy_struct_with_barriers(boxed, reinterpret_cast<uint8_t*>(boxed) + jref().object_header, slot,
+                                          klass, size_t(vsz));
                 invoke_callback(boxed, klass, "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize",
                                 "OnAfterDeserialize");
                 copy_struct_with_barriers(holder, slot,
