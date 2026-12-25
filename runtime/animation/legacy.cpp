@@ -883,6 +883,7 @@ std::shared_ptr<anim::ClipData> clone_clip_data_with_events(const anim::ClipData
     d->start = src.start;
     d->stop = src.stop;
     d->loop_time = src.loop_time;
+    d->loop_blend = src.loop_blend;
     d->streamed_count = src.streamed_count;
     d->continuous_streamed_count = src.continuous_streamed_count;
     d->streamed_branchless = src.streamed_branchless;
@@ -918,6 +919,7 @@ void AnimationClip::add_event(anim::Event ev) {
     runtime_curves->events.push_back(std::move(ev));
     std::stable_sort(runtime_curves->events.begin(), runtime_curves->events.end(),
                      [](const anim::Event& a, const anim::Event& b) { return a.time < b.time; });
+    has_events = !runtime_curves->events.empty();
     const auto& cur = ensure_curves();
     if (!runtime_curves->curves.empty() || !cur || cur->bindings.empty()) {
         rebuild_clip_data(this);
@@ -933,6 +935,7 @@ void AnimationClip::set_events(std::vector<anim::Event> events) {
     std::stable_sort(events.begin(), events.end(),
                      [](const anim::Event& a, const anim::Event& b) { return a.time < b.time; });
     runtime_curves->events = std::move(events);
+    has_events = !runtime_curves->events.empty();
     const auto& cur = ensure_curves();
     if (!runtime_curves->curves.empty() || !cur || cur->bindings.empty()) {
         rebuild_clip_data(this);
@@ -960,6 +963,10 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
     const bool has_range = (first_frame != INT32_MIN || last_frame != INT32_MAX) && last_frame >= first_frame;
     if (!has_range) {
         c->length = length;
+        c->start_time = start_time;
+        c->stop_time = stop_time;
+        c->has_pptr_curves = has_pptr_curves;
+        c->has_events = has_events;
         c->data = src_data;
         if (runtime_curves) c->runtime_curves = std::make_shared<anim::RuntimeClipCurves>(*runtime_curves);
         return c;
@@ -1071,6 +1078,10 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
         d->normalize_streamed_sentinels();
         d->ensure_meta();
         c->length = d->stop;
+        c->start_time = d->start;
+        c->stop_time = d->stop;
+        c->has_pptr_curves = !d->pptrs.empty();
+        c->has_events = !d->events.empty();
         c->data = std::move(d);
         c->data_version = next_clip_data_version();
     } else {

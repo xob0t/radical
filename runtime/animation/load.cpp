@@ -229,6 +229,7 @@ struct ClipHeaderRaw {
     float start_time = 0.0f, stop_time = 0.0f;
     bool loop_time = false;
     ser::BlobRef pptrs_span;
+    ser::BlobRef events_span;
 };
 const ser::Field kClipHeaderFields[] = {
     {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ClipHeaderRaw, name)},
@@ -240,6 +241,7 @@ const ser::Field kClipHeaderFields[] = {
     {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipHeaderRaw, loop_time), nullptr, nullptr, true},
     {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipHeaderRaw, pptrs_span), nullptr,
      nullptr, true},
+    {"m_Events", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipHeaderRaw, events_span), nullptr, nullptr, true},
 };
 const ser::FieldTable kClipHeaderTable = {"AnimationClip.Header", kClipHeaderFields,
                                           uint32_t(std::size(kClipHeaderFields))};
@@ -659,6 +661,7 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         c->length = std::max(0.0f, hdr.stop_time - hdr.start_time);
         c->loop_time = hdr.loop_time;
         c->has_pptr_curves = hdr.pptrs_span.size > 4;
+        c->has_events = hdr.events_span.size > 4;
         c->source = ser::ObjectRef::from(h);
         return c;
     }
@@ -714,6 +717,7 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     c->start_time = d->start;
     c->stop_time = d->stop;
     c->has_pptr_curves = !d->pptrs.empty();
+    c->has_events = !d->events.empty();
     d->curves_loaded.store(true, std::memory_order_relaxed);
     d->ensure_meta();
     c->data = std::move(d);

@@ -1727,6 +1727,7 @@ void end_animation_forget_batch() {
 
 void AnimationClip::on_retire() {
     detach_animation_clip(this);
+    source = {};
     data.reset();
 }
 

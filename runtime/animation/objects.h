@@ -45,6 +45,7 @@ public:
     bool loop_time = false;
     bool runtime_created = false;
     bool has_pptr_curves = false;
+    bool has_events = false;
     Vector3 local_bounds_center{0, 0, 0};
     Vector3 local_bounds_extents{0, 0, 0};
     // Serialized asset origin for demand-loaded clips (empty for legacy, runtime, or mutated clips).
