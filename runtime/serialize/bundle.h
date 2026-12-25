@@ -10,23 +10,55 @@
 // directory (i64 offset, i64 size, u32 flags, path) of members inside the concatenated
 // uncompressed block stream.
 //
-// open_entry() returns an IFile over one member that decompresses blocks on demand (one block
-// cached), so SerializedFile reads its metadata and objects without inflating the whole bundle.
+// open_entry() returns an IFile over one member that decompresses blocks on demand through a
+// thread-safe, byte-bounded LRU block cache, so SerializedFile reads its metadata and objects
+// without inflating the whole bundle.
 // Status: uncompressed and LZ4/LZ4HC blocks are implemented; LZMA blocks return an error (needs a
-// decoder such as the public-domain LZMA SDK). Not yet exercised on a real game bundle.
+// decoder such as the public-domain LZMA SDK).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "core/heap_bytes.h"
+#include "core/mutex.h"
 #include "serialize/io.h"
 
 namespace radical::serialize {
 
-class Bundle {
+class Bundle : public std::enable_shared_from_this<Bundle> {
 public:
+#ifdef __vita__
+    static constexpr size_t kDefaultCacheBytes = 2u << 20;    // 2 MiB steady-state
+    static constexpr size_t kSceneLoadCacheBytes = 12u << 20; // 12 MiB during scene loads (96 x 128 KiB blocks)
+#else
+    static constexpr size_t kDefaultCacheBytes = 4u << 20;    // 4 MiB steady-state
+    static constexpr size_t kSceneLoadCacheBytes = 16u << 20; // 16 MiB during scene loads
+#endif
+
+    // RAII boost for open Bundles during scene loads; restores each bundle's steady budget on exit.
+    struct ScopedBoost {
+        ScopedBoost() = default;
+        explicit ScopedBoost(size_t budget_bytes);
+        ScopedBoost(ScopedBoost&& o) noexcept;
+        ScopedBoost& operator=(ScopedBoost&& o) noexcept;
+        ~ScopedBoost();
+        ScopedBoost(const ScopedBoost&) = delete;
+        ScopedBoost& operator=(const ScopedBoost&) = delete;
+        static ScopedBoost for_scene_load();
+    private:
+        bool active_ = false;
+    };
+
+    // Non-blocking emergency OOM eviction across all open bundles (try_lock only, never allocates).
+    static size_t try_release_all_for_oom();
+
     struct Block {
         uint32_t uncompressed_size;
         uint32_t compressed_size;
@@ -41,7 +73,7 @@ public:
         std::string path;
     };
 
-    static std::unique_ptr<Bundle> open(std::shared_ptr<IFile> file, std::string* error = nullptr);
+    static std::shared_ptr<Bundle> open(std::shared_ptr<IFile> file, std::string* error = nullptr);
     static bool is_bundle(IFile& file);
 
     const std::string& engine_version() const { return engine_version_; }
@@ -50,21 +82,48 @@ public:
     const std::vector<Block>& blocks() const { return blocks_; }
     const std::vector<Entry>& entries() const { return entries_; }
 
-    // An IFile over a member. The bundle must outlive it.
+    // Finds a member by normalized ('\' -> '/', case-insensitive) exact path, falling back to its basename.
+    const Entry* find_entry(const std::string& name) const;
+    // An IFile over a member. Holds a shared_ptr to the bundle and supports concurrent reads.
     std::unique_ptr<IFile> open_entry(const Entry& e);
-    // Reads len bytes of the uncompressed block stream at offset.
+    // Reads len bytes of the uncompressed block stream at offset (thread-safe).
     bool read_stream(uint64_t offset, void* dst, size_t len);
 
+    // Adjusts the decompressed-block LRU cache byte budget (at least 1 block is still kept if larger than the cap).
+    void set_cache_budget(size_t max_bytes);
+    size_t cache_budget() const;
+    size_t cache_bytes() const;
+    size_t cached_blocks() const;
+    HeapBytes memory_bytes() const;
+
 private:
-    bool load_block(size_t index);
+    Bundle();
+public:
+    ~Bundle();
+private:
+
+    struct CacheSlot {
+        size_t index = 0;
+        std::vector<uint8_t> data;
+    };
+
+    const std::vector<uint8_t>* load_block_locked(size_t index);
 
     std::shared_ptr<IFile> file_;
     std::string engine_version_, revision_;
     uint32_t format_ = 0;
+    uint64_t stream_size_ = 0;
     std::vector<Block> blocks_;
     std::vector<Entry> entries_;
-    size_t cached_block_ = SIZE_MAX;
-    std::vector<uint8_t> cache_;
+    std::unordered_map<std::string, size_t> entry_by_path_;
+    std::unordered_map<std::string, size_t> entry_by_base_;
+
+    mutable platform::Mutex mutex_;
+    std::vector<uint8_t> packed_;
+    std::list<CacheSlot> cache_lru_;
+    std::unordered_map<size_t, std::list<CacheSlot>::iterator> cache_map_;
+    size_t cache_bytes_ = 0;
+    size_t cache_budget_ = kDefaultCacheBytes;
 };
 
 // Raw LZ4 block decompression. Returns the number of bytes written, or -1 on malformed input.

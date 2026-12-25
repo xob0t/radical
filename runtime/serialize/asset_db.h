@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "serialize/bundle.h"
 #include "serialize/classes.h"
 #include "serialize/io.h"
 #include "serialize/object_handle.h"
@@ -32,6 +33,8 @@ public:
     // A file by its name relative to the data folder ("level0", "Resources/unity default
     // resources"), opened on first use. nullptr if it doesn't exist or doesn't parse.
     SerializedFile* file(const std::string& name);
+    // Whether a member exists in the overlay dir, loose in data_dir, or in data.unity3d.
+    bool has_file(const std::string& name);
     // Opens globalgamemanagers, every level the BuildSettings lists, and all of their externals.
     // Returns the number of files open.
     size_t discover();
@@ -103,6 +106,9 @@ public:
     // m_Name of an object, if its class has one at the top level.
     std::string object_name(ObjectHandle h);
 
+    // Opens a fresh IFile handle for a stream path (.resS/.resource), resolving through external_name
+    // and falling back to data.unity3d when present.
+    std::unique_ptr<IFile> open_stream(const std::string& path);
     // Reads streamed bytes (.resS/.resource). The path is resolved like an external.
     bool read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out);
     // Reads bytes inside a serialized file (e.g. Texture2D image data).
@@ -127,6 +133,7 @@ public:
         HeapBytes file_index;
         HeapBytes file_types;
         HeapBytes file_read_caches;
+        HeapBytes data_bundle;
         HeapBytes schemas;
         HeapBytes programs;
         HeapBytes cached_structs;
@@ -215,12 +222,18 @@ private:
     static std::vector<uint8_t>* remainder_of(T*) { return nullptr; }
     static std::vector<uint8_t>* remainder_of(unity::MonoBehaviour* m) { return &m->raw; }
 
+    Bundle* ensure_data_bundle();
+    std::unique_ptr<IFile> open_member(const std::string& name, bool check_overlay, bool try_loose_basename,
+                                       bool* from_overlay = nullptr);
     IFile* stream_file(const std::string& path);
 
     IFileSystem& fs_;
     std::string data_dir_;
     std::string overlay_dir_;
     SchemaSet schemas_;
+    // Declared before files_ and streams_ so any EntryFile backed by data.unity3d is destroyed first.
+    std::shared_ptr<Bundle> data_bundle_;
+    bool data_bundle_probed_ = false;
     std::unordered_map<std::string, std::unique_ptr<SerializedFile>> files_;  // by lower-case name
     std::unordered_map<std::string, bool> missing_;
     std::vector<SerializedFile*> order_;

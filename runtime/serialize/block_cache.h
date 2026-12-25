@@ -24,10 +24,15 @@ namespace radical::serialize {
 class BlockCache {
 public:
     static constexpr size_t kBlock = 4096;
-    // Chunked block arena (1 MiB per chunk = 256 x 4 KiB blocks) so boosted arenas fit inside
-    // pooled heap slabs (e.g. Vita's 4 MiB TLSF pools) instead of demanding a contiguous 8-16 MiB
-    // kernel block when tens of MiB of reusable pool space sit idle.
+    // Chunked block arena so boosted arenas stay manageable without demanding a contiguous 8-16 MiB
+    // allocation. On Vita, 2 MiB chunks (512 x 4 KiB blocks) hit Heap::RegionKind::Large so startup
+    // and scene-load boosts return 100% of their memory to the kernel immediately on shrink instead
+    // of getting pinned inside 4 MiB shared TLSF Buffers pools.
+#ifdef __vita__
+    static constexpr size_t kChunkBlocks = 512;
+#else
     static constexpr size_t kChunkBlocks = 256;
+#endif
     static constexpr size_t kChunkBytes = kChunkBlocks * kBlock;
     // Start-up budget so large prefab loads stay resident without thrashing, then shrunk to 1 MiB at frame 0 end
     // (configurable via RADICAL_IO_CACHE_BLOCKS / RADICAL_IO_CACHE_POST_STARTUP_BLOCKS or set_initial_blocks()).

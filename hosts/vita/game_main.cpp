@@ -136,6 +136,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/block_cache.h"
+#include "serialize/bundle.h"
 #include "serialize/prefetch.h"
 
 using namespace radical;
@@ -1305,6 +1306,12 @@ void on_new_failed() {
     // 3. Serialized prefetch read-ahead buffers (try_lock, std::free only).
     if (const size_t freed = serialize::prefetch::try_clear_everywhere_for_oom(); freed > 0) {
         RLOG_NOWAIT("native", "operator new low on C heap: dropped serialized prefetch buffers (%u KiB) and retrying",
+                    unsigned(freed >> 10));
+        return;
+    }
+    // 4. UnityFS bundle decompressed block LRU caches (try_lock, std::free only).
+    if (const size_t freed = serialize::Bundle::try_release_all_for_oom(); freed > 0) {
+        RLOG_NOWAIT("native", "operator new low on C heap: dropped UnityFS bundle block cache (%u KiB) and retrying",
                     unsigned(freed >> 10));
         return;
     }

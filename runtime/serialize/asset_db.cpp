@@ -25,26 +25,74 @@ AssetDatabase::~AssetDatabase() {
 }
 
 std::string AssetDatabase::external_name(const std::string& path) {
-    std::string lower = to_lower(path);
+    std::string norm = path;
+    for (char& c : norm)
+        if (c == '\\') c = '/';
+    std::string lower = to_lower(norm);
     // The editor's built-in resources live in Library/ at build time and ship in Resources/.
-    if (starts_with(lower, "library/")) return "Resources/" + path.substr(8);
-    if (starts_with(lower, "resources/")) return "Resources/" + path.substr(10);
+    if (starts_with(lower, "library/")) return "Resources/" + norm.substr(8);
+    if (starts_with(lower, "resources/")) return "Resources/" + norm.substr(10);
     // Bundle members ("archive:/CAB-.../CAB-...") have no folder layout; use the member name.
-    if (starts_with(lower, "archive:/")) return base_name(path);
-    return path;
+    if (starts_with(lower, "archive:/")) return base_name(norm);
+    return norm;
+}
+
+Bundle* AssetDatabase::ensure_data_bundle() {
+    if (data_bundle_probed_) return data_bundle_.get();
+    data_bundle_probed_ = true;
+    std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, "data.unity3d"));
+    if (!f || !Bundle::is_bundle(*f)) return nullptr;
+    std::string error;
+    data_bundle_ = Bundle::open(std::shared_ptr<IFile>(std::move(f)), &error);
+    if (!data_bundle_) {
+        RWARN("serialize", "data.unity3d: %s", error.c_str());
+        return nullptr;
+    }
+    RLOG("serialize", "mounted data.unity3d (%zu entries, %zu blocks)", data_bundle_->entries().size(),
+         data_bundle_->blocks().size());
+    return data_bundle_.get();
+}
+
+std::unique_ptr<IFile> AssetDatabase::open_member(const std::string& name, bool check_overlay, bool try_loose_basename,
+                                                  bool* from_overlay) {
+    if (from_overlay) *from_overlay = false;
+    if (check_overlay && !overlay_dir_.empty()) {
+        if (std::unique_ptr<IFile> f = fs_.open(join_path(overlay_dir_, name))) {
+            if (from_overlay) *from_overlay = true;
+            return f;
+        }
+    }
+    if (std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, name))) return f;
+    if (try_loose_basename) {
+        const std::string base = base_name(name);
+        if (base != name) {
+            if (std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, base))) return f;
+        }
+    }
+    if (Bundle* b = ensure_data_bundle()) {
+        if (const Bundle::Entry* e = b->find_entry(name)) return b->open_entry(*e);
+    }
+    return nullptr;
+}
+
+bool AssetDatabase::has_file(const std::string& name) {
+    std::string key = to_lower(name);
+    for (char& c : key)
+        if (c == '\\') c = '/';
+    if (files_.count(key)) return true;
+    return open_member(name, true, false) != nullptr;
 }
 
 SerializedFile* AssetDatabase::file(const std::string& name) {
     std::string key = to_lower(name);
+    for (char& c : key)
+        if (c == '\\') c = '/';
     auto it = files_.find(key);
     if (it != files_.end()) return it->second.get();
     if (missing_.count(key)) return nullptr;
-    std::unique_ptr<IFile> f;
-    if (!overlay_dir_.empty()) {
-        f = fs_.open(join_path(overlay_dir_, name));
-        if (f) RLOG("serialize", "%s: from the overlay %s", name.c_str(), overlay_dir_.c_str());
-    }
-    if (!f) f = fs_.open(join_path(data_dir_, name));
+    bool from_overlay = false;
+    std::unique_ptr<IFile> f = open_member(name, true, false, &from_overlay);
+    if (from_overlay) RLOG("serialize", "%s: from the overlay %s", name.c_str(), overlay_dir_.c_str());
     if (!f) {
         missing_[key] = true;
         return nullptr;
@@ -273,13 +321,16 @@ std::string AssetDatabase::object_name(ObjectHandle h) {
     return name;
 }
 
+std::unique_ptr<IFile> AssetDatabase::open_stream(const std::string& path) {
+    return open_member(external_name(path), false, true);
+}
+
 IFile* AssetDatabase::stream_file(const std::string& path) {
     std::string name = external_name(path);
     std::string key = to_lower(name);
     auto it = streams_.find(key);
     if (it != streams_.end()) return it->second.get();
-    std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, name));
-    if (!f && name != base_name(name)) f = fs_.open(join_path(data_dir_, base_name(name)));
+    std::unique_ptr<IFile> f = open_member(name, false, true);
     if (!f) RWARN("serialize", "stream file %s not found", path.c_str());
     IFile* raw = f.get();
     streams_[key] = std::move(f);
@@ -380,6 +431,7 @@ AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
         m.total_indexed_objects += fm.object_count;
     }
     SerializedFile::shared_read_cache_memory(m.file_read_caches, m.read_cache_files);
+    if (data_bundle_) m.data_bundle = data_bundle_->memory_bytes();
     m.schemas = schemas_.memory_bytes();
 
     // std::map node: color + 3 pointers + key/value pair.
