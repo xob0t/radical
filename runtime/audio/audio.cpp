@@ -336,9 +336,14 @@ OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings
         if (log_warnings) RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
         kind = "null";
     }
-    if (am.disable_audio) {
+    const bool explicit_audio = !env("RADICAL_AUDIO").empty();
+    const bool ignore_disable = env("RADICAL_AUDIO_IGNORE_DISABLE") == "1" || explicit_audio;
+    if (am.disable_audio && !ignore_disable) {
         if (log_warnings) RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
         kind = "null";
+    } else if (am.disable_audio && log_warnings) {
+        RLOG("audio", "AudioManager.m_DisableAudio is set, overridden by %s: output %s",
+             explicit_audio ? "RADICAL_AUDIO" : "RADICAL_AUDIO_IGNORE_DISABLE=1", kind.c_str());
     }
     const std::string clock = env("RADICAL_AUDIO_CLOCK");
     const bool deterministic = player::timing::deterministic();
