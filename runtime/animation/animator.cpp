@@ -66,6 +66,7 @@ EventObserver g_event_observer = nullptr;
 int g_skip_unchanged_override = -1;  // -1: read env, 0: off, 1: on
 float g_write_eps_override = -1.0f;  // <0: read env/default, >=0: explicit eps
 SkipWriteStats g_skip_stats{};
+CullingCacheStats g_culling_stats{};
 
 bool skip_unchanged_enabled() {
     if (g_skip_unchanged_override >= 0) return g_skip_unchanged_override != 0;
@@ -688,13 +689,27 @@ struct CullingCam {
     uint64_t transform_ver = 0;
     uint32_t culling_mask = 0;
     bool orthographic = false;
+    bool use_physical_properties = false;
     bool frustum_valid = false;
+    bool target_tex_alive = false;
+    Object* target_texture = nullptr;
+    int32_t target_tex_w = 0;
+    int32_t target_tex_h = 0;
+    float orthographic_size = 0.0f;
+    float field_of_view = 0.0f;
+    float near_clip = 0.0f;
+    float far_clip = 0.0f;
+    float aspect = 0.0f;
+    Rect rect{0, 0, 1, 1};
+    Vector2 lens_shift{0, 0};
     float cp_x = 0.0f, cp_y = 0.0f, hw = 0.0f, hh = 0.0f;
     CullingPlane planes[6] = {};
 };
 
 struct CullingCache {
     bool valid = false;
+    bool needs_verify = true;
+    bool has_unattached = false;
     uint64_t cam_gen = ~uint64_t(0);
     uint64_t flush_epoch = 0;
     int screen_w = 0;
@@ -710,10 +725,63 @@ uint64_t cam_chain_transform_version(const Transform* t) {
     return v;
 }
 
+inline bool culling_cam_active(const Camera* cam) {
+    return cam && !cam->destroyed && !cam->destroying && cam->enabled && cam->game_object &&
+           player::active_in_hierarchy(cam->game_object);
+}
+
+inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam) {
+    if (cc.culling_mask != cam->culling_mask || cc.orthographic != cam->orthographic) return false;
+    Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
+    if (cc.transform != ct) return false;
+    if (ct && cam_chain_transform_version(ct) != cc.transform_ver) return false;
+    if (cc.rect.x != cam->rect.x || cc.rect.y != cam->rect.y || cc.rect.width != cam->rect.width ||
+        cc.rect.height != cam->rect.height)
+        return false;
+    if (cc.orthographic) {
+        return cc.orthographic_size == cam->orthographic_size;
+    }
+    if (cc.target_texture != cam->target_texture) return false;
+    if (cam->target_texture) {
+        const bool alive = !cam->target_texture->is_destroyed();
+        if (alive != cc.target_tex_alive) return false;
+        if (alive) {
+            if (auto* rt = fast_object_cast<render::RenderTexture>(cam->target_texture)) {
+                if (rt->width != cc.target_tex_w || rt->height != cc.target_tex_h) return false;
+            }
+        }
+    }
+    if (cc.field_of_view != cam->field_of_view || cc.near_clip != cam->near_clip || cc.far_clip != cam->far_clip ||
+        cc.aspect != cam->aspect || cc.use_physical_properties != cam->use_physical_properties)
+        return false;
+    if (cc.use_physical_properties && (cc.lens_shift.x != cam->lens_shift.x || cc.lens_shift.y != cam->lens_shift.y))
+        return false;
+    return true;
+}
+
 void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
+    g_culling_stats.frustum_rebuilds++;
     out.cam = cam;
     out.culling_mask = cam->culling_mask;
     out.orthographic = cam->orthographic;
+    out.use_physical_properties = cam->use_physical_properties;
+    out.orthographic_size = cam->orthographic_size;
+    out.field_of_view = cam->field_of_view;
+    out.near_clip = cam->near_clip;
+    out.far_clip = cam->far_clip;
+    out.aspect = cam->aspect;
+    out.rect = cam->rect;
+    out.lens_shift = cam->lens_shift;
+    out.target_texture = cam->target_texture;
+    out.target_tex_alive = cam->target_texture && !cam->target_texture->is_destroyed();
+    out.target_tex_w = 0;
+    out.target_tex_h = 0;
+    if (out.target_tex_alive) {
+        if (auto* rt = fast_object_cast<render::RenderTexture>(cam->target_texture)) {
+            out.target_tex_w = rt->width;
+            out.target_tex_h = rt->height;
+        }
+    }
     out.frustum_valid = false;
     Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
     out.transform = ct;
@@ -730,7 +798,7 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
         out.frustum_valid = true;
         return;
     }
-    const bool has_rt = cam->target_texture && !cam->target_texture->is_destroyed();
+    const bool has_rt = out.target_tex_alive;
     if (!has_rt && (sw <= 0.0f || sh <= 0.0f)) return;
     const render::Matrix4 vp = render::camera_projection(cam) * render::camera_world_to_camera(cam);
     const float r0[4] = {vp.at(0, 0), vp.at(0, 1), vp.at(0, 2), vp.at(0, 3)};
@@ -841,9 +909,24 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
         const uint64_t gen = class_generation(ClassID::Camera);
         const bool rebuild_list = !cache->valid || cache->cam_gen != gen ||
                                   (flush_epoch != 0 && cache->flush_epoch != flush_epoch) ||
-                                  cache->screen_w != sw_i || cache->screen_h != sh_i;
+                                  cache->screen_w != sw_i || cache->screen_h != sh_i ||
+                                  (cache->needs_verify && cache->has_unattached);
         if (rebuild_list) {
-            cache->cams = player::cameras();
+            g_culling_stats.list_rebuilds++;
+            std::vector<Camera*> all_cams = objects_of_class<Camera>(ClassID::Camera);
+            bool has_unattached = false;
+            cache->cams.clear();
+            cache->cams.reserve(all_cams.size());
+            for (Camera* cam : all_cams) {
+                if (!cam || cam->persistent_asset) continue;
+                if (!cam->game_object) {
+                    has_unattached = true;
+                    continue;
+                }
+                if (cam->game_object->persistent_asset) continue;
+                cache->cams.push_back(cam);
+            }
+            cache->has_unattached = has_unattached;
             cache->cam_gen = gen;
             cache->flush_epoch = flush_epoch;
             cache->screen_w = sw_i;
@@ -851,19 +934,47 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             cache->active_cams.clear();
             cache->active_cams.reserve(cache->cams.size());
             for (Camera* cam : cache->cams) {
-                if (!cam || cam->destroyed || cam->destroying || !cam->enabled || !cam->game_object ||
-                    !player::active_in_hierarchy(cam->game_object))
-                    continue;
+                if (!culling_cam_active(cam)) continue;
                 CullingCam cc;
                 build_culling_cam(cam, sw, sh, cc);
                 cache->active_cams.push_back(cc);
             }
             cache->valid = true;
+            cache->needs_verify = false;
         } else {
-            // Recompute frustum only if a camera's Transform moved mid-pass (e.g. an earlier Animator animated it).
-            for (CullingCam& cc : cache->active_cams) {
-                if (cc.transform && cam_chain_transform_version(cc.transform) != cc.transform_ver) {
-                    build_culling_cam(cc.cam, sw, sh, cc);
+            g_culling_stats.cache_hits++;
+            if (cache->needs_verify) {
+                // Verify whether the active camera subset changed after scripts or frame boundaries without
+                // re-querying player::cameras() or re-extracting frustums for unchanged cameras.
+                size_t active_idx = 0;
+                bool active_set_same = true;
+                for (Camera* cam : cache->cams) {
+                    if (!culling_cam_active(cam)) continue;
+                    if (active_idx >= cache->active_cams.size() || cache->active_cams[active_idx].cam != cam) {
+                        active_set_same = false;
+                        break;
+                    }
+                    ++active_idx;
+                }
+                if (!active_set_same || active_idx != cache->active_cams.size()) {
+                    cache->active_cams.clear();
+                    cache->active_cams.reserve(cache->cams.size());
+                    for (Camera* cam : cache->cams) {
+                        if (!culling_cam_active(cam)) continue;
+                        CullingCam cc;
+                        build_culling_cam(cam, sw, sh, cc);
+                        cache->active_cams.push_back(cc);
+                    }
+                } else {
+                    for (CullingCam& cc : cache->active_cams) {
+                        if (!culling_cam_matches(cc, cc.cam)) build_culling_cam(cc.cam, sw, sh, cc);
+                    }
+                }
+                cache->needs_verify = false;
+            } else {
+                // Recompute frustum only if an active camera's Transform or projection settings changed mid-pass.
+                for (CullingCam& cc : cache->active_cams) {
+                    if (!culling_cam_matches(cc, cc.cam)) build_culling_cam(cc.cam, sw, sh, cc);
                 }
             }
         }
@@ -2833,6 +2944,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             bool saw_material_ref_change = false;
             size_t local_skipped = 0;
             size_t local_written = 0;
+            Transform* pending_dirty_tr = nullptr;
+            auto flush_pending_tr = [&]() {
+                if (pending_dirty_tr) {
+                    pending_dirty_tr->mark_transform_changed_from_animator();
+                    pending_dirty_tr = nullptr;
+                }
+            };
             for (size_t si = 0; si < nslots; si++) {
                 Slot& s = slot_data[si];
                 if (s.kind == Kind::Root) continue;
@@ -2921,6 +3039,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         s.wrote_is_def = true;
                     }
                 } else {
+                    if (pending_dirty_tr && (s.kind > Kind::Scale || o != pending_dirty_tr)) flush_pending_tr();
                     SlotBlend& sb = blend_data[si];
                     rest_value(s, sb, base_wd, v_buf, &obj, o, flush_epoch);
                     v = v_buf;
@@ -2932,8 +3051,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 const Kind kind = s.kind;
                 // Hot inline path for Transform TRS slots (dominant in skeletal 3D animation):
                 // avoids cross-TU write_slot() call, resolved_pre_obj(), and script-callback checks.
+                // Adjacent P/R/S slots for the same bone (grouped at bind time) coalesce into a single
+                // mark_transform_changed_from_animator() call per dirty bone per frame.
                 if (kind <= Kind::Scale && o->class_id == ClassID::Transform) {
                     auto* tr = static_cast<Transform*>(o);
+                    if (pending_dirty_tr && pending_dirty_tr != tr) flush_pending_tr();
                     bool wrote_tr = false;
                     if (kind == Kind::Rotation) {
                         const float cur[4] = {tr->local_rotation.x, tr->local_rotation.y, tr->local_rotation.z,
@@ -2942,7 +3064,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                                   : (cur[0] == v[0] && cur[1] == v[1] && cur[2] == v[2] && cur[3] == v[3]);
                         if (!same) {
                             tr->local_rotation = {v[0], v[1], v[2], v[3]};
-                            tr->mark_transform_changed_from_animator();
+                            pending_dirty_tr = tr;
                             wrote_tr = true;
                         }
                     } else if (kind == Kind::Position) {
@@ -2951,7 +3073,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                                   : (cur[0] == v[0] && cur[1] == v[1] && cur[2] == v[2]);
                         if (!same) {
                             tr->local_position = {v[0], v[1], v[2]};
-                            tr->mark_transform_changed_from_animator();
+                            pending_dirty_tr = tr;
                             wrote_tr = true;
                         }
                     } else {
@@ -2960,7 +3082,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                                   : (cur[0] == v[0] && cur[1] == v[1] && cur[2] == v[2]);
                         if (!same) {
                             tr->local_scale = {v[0], v[1], v[2]};
-                            tr->mark_transform_changed_from_animator();
+                            pending_dirty_tr = tr;
                             wrote_tr = true;
                         }
                     }
@@ -2993,6 +3115,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                     continue;
                 }
+                flush_pending_tr();
                 local_written++;
                 const Property* prop = s.prop;
                 const int32_t target = s.target;
@@ -3063,6 +3186,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                 }
             }
+            flush_pending_tr();
             g_skip_stats.slot_skipped += local_skipped;
             g_skip_stats.slot_written += local_written;
             if (skip_on && !cull_visual && !write_ran_scripts && !saw_shared_transform && !saw_material_ref_change) {
@@ -3497,7 +3621,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     std::shared_ptr<const std::vector<Animator*>> anims = snapshot_active_animators(snap_insert_ver);
     if (anims->empty()) return;
     static CullingCache s_culling;
-    s_culling.valid = false;
+    s_culling.needs_verify = true;
     uint64_t flush_epoch = graveyard_flush_epoch();
     uint64_t asset_epoch = anim_asset_retire_epoch();
     size_t idx = 0;
@@ -3518,7 +3642,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         if ((which == 1) != fixed) continue;
         if (!animator_runs(a)) {
             note_inactive(a);
-            s_culling.valid = false;
+            s_culling.needs_verify = true;
             flush_epoch = graveyard_flush_epoch();
             asset_epoch = anim_asset_retire_epoch();
             g_active_animators.sync(a);
@@ -3531,7 +3655,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                     const bool unscaled = a->update_mode == 2;
                     if (evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &s_culling, true,
                                  flush_epoch, asset_epoch)) {
-                        s_culling.valid = false;
+                        s_culling.needs_verify = true;
                         flush_epoch = graveyard_flush_epoch();
                         asset_epoch = anim_asset_retire_epoch();
                     }
@@ -4391,6 +4515,10 @@ void set_write_eps_for_test(float eps) { g_write_eps_override = eps; }
 SkipWriteStats skip_write_stats() { return g_skip_stats; }
 
 void reset_skip_write_stats() { g_skip_stats = {}; }
+
+CullingCacheStats culling_cache_stats() { return g_culling_stats; }
+
+void reset_culling_cache_stats() { g_culling_stats = {}; }
 
 void log_skip_write_summary() {
     const uint64_t total_slots = g_skip_stats.whole_skipped_slots + g_skip_stats.slot_skipped + g_skip_stats.slot_written;
