@@ -268,16 +268,28 @@ struct ShaderBlob {
         if (compressed.empty()) return false;
         const size_t seg0_len = compressed[0].decompressed_len;
         if (seg0_len < 4) return false;
-        // Prefix-decompress only the header and entry table (4 + count * 12 bytes) instead of the whole
-        // segment 0, which can exceed 12-20 MiB on large shaders (Standard/UBER/Triplanar).
-        std::vector<uint8_t> hdr;
-        if (!decompress_segment_prefix(0, 4, hdr) || hdr.size() < 4) return false;
-        Reader hr{hdr.data(), hdr.size()};
+        // Read compressed segment 0 once, then prefix-decompress only the header and entry table
+        // (4 + count * 12 bytes) instead of the whole segment 0, which can exceed 12-20 MiB on large shaders.
+        std::vector<uint8_t> comp_tmp;
+        const uint8_t* src = nullptr;
+        size_t src_len = 0;
+        if (!read_compressed_seg(0, comp_tmp, src, src_len)) return false;
+        uint8_t hdr[4];
+        const long hdr_got = (seg0_len == 4)
+                                 ? serialize::lz4_decompress(src, src_len, hdr, 4)
+                                 : serialize::lz4_decompress_partial(src, src_len, hdr, 4);
+        if (hdr_got != 4) return false;
+        Reader hr{hdr, 4};
         const int32_t count = hr.i32();
-        if (!hr.ok || count < 0 || uint64_t(count) > (uint64_t(seg0_len) - 4) / 12) return false;
+        constexpr int32_t kMaxEntries = 1 << 20;
+        if (!hr.ok || count < 0 || count > kMaxEntries || uint64_t(count) > (uint64_t(seg0_len) - 4) / 12) return false;
         const size_t table_bytes = 4 + size_t(count) * 12;
-        std::vector<uint8_t> tbl;
-        if (!decompress_segment_prefix(0, table_bytes, tbl) || tbl.size() < table_bytes) return false;
+        std::vector<uint8_t> tbl(table_bytes);
+        const long tbl_got = (table_bytes == seg0_len)
+                                 ? serialize::lz4_decompress(src, src_len, tbl.data(), table_bytes)
+                                 : serialize::lz4_decompress_partial(src, src_len, tbl.data(), table_bytes);
+        std::vector<uint8_t>().swap(comp_tmp);
+        if (tbl_got != long(table_bytes)) return false;
         Reader r{tbl.data() + 4, tbl.size() - 4};
         entries.reserve(size_t(count));
         for (int32_t i = 0; i < count && r.ok; i++) {
@@ -316,21 +328,21 @@ struct ShaderBlob {
         if (e.offset < 0 || e.length < 0) return false;
         const size_t need_end = std::max(min_prefix, size_t(e.offset) + size_t(e.length));
         if (need_end > compressed[s].decompressed_len) return false;
+        constexpr size_t kFullSegmentThreshold = 512 * 1024;
+        const size_t cache_target =
+            (!partial || compressed[s].decompressed_len <= kFullSegmentThreshold)
+                ? size_t(compressed[s].decompressed_len)
+                : need_end;
 #ifdef __vita__
-        // Avoid retaining multi-MiB decompressed prefixes across warmup variants on Vita.
-        const bool allow_cache = keep_cache && need_end <= 2 * 1024 * 1024;
+        // Avoid retaining multi-MiB decompressed prefixes/segments across warmup variants on Vita.
+        const bool allow_cache = keep_cache && cache_target <= 2 * 1024 * 1024;
 #else
         const bool allow_cache = keep_cache;
 #endif
         if (cached_seg == seg_out && cached_data.size() >= need_end) {
             buf_out = &cached_data;
         } else if (allow_cache) {
-            constexpr size_t kFullSegmentThreshold = 512 * 1024;
-            const size_t target =
-                (!partial || compressed[s].decompressed_len <= kFullSegmentThreshold)
-                    ? size_t(compressed[s].decompressed_len)
-                    : need_end;
-            if (!decompress_segment_prefix(s, target, cached_data)) {
+            if (!decompress_segment_prefix(s, cache_target, cached_data)) {
                 release_cache();
                 return false;
             }
@@ -1751,14 +1763,40 @@ bool is_nested_vector_node(const TypeTree& tree, uint32_t node) {
     return elem != ser::kNoNode && tree.nodes[elem].is_vector;
 }
 
+bool is_int_vector_node(const TypeTree& tree, uint32_t node) {
+    if (node == ser::kNoNode || !tree.nodes[node].is_vector) return false;
+    const uint32_t elem = tree.vector_element(node);
+    if (elem == ser::kNoNode) return false;
+    const ser::Prim p = tree.nodes[elem].prim;
+    return p == ser::Prim::UInt16 || p == ser::Prim::SInt16 || p == ser::Prim::UInt32 || p == ser::Prim::SInt32;
+}
+
 bool is_u2020_subprograms_node(const TypeTree& tree, uint32_t stage_node) {
     if (stage_node == ser::kNoNode) return false;
+    if (is_nested_vector_node(tree, tree.find_child(stage_node, "m_PlayerSubPrograms"))) return false;
     const uint32_t sp = tree.find_child(stage_node, "m_SubPrograms");
     if (sp == ser::kNoNode || !tree.nodes[sp].is_vector) return false;
     const uint32_t elem = tree.vector_element(sp);
     if (elem == ser::kNoNode) return false;
-    return tree.find_child(elem, "m_GlobalKeywordIndices") != ser::kNoNode &&
-           tree.find_child(elem, "m_LocalKeywordIndices") != ser::kNoNode;
+    return is_int_vector_node(tree, tree.find_child(elem, "m_GlobalKeywordIndices")) &&
+           is_int_vector_node(tree, tree.find_child(elem, "m_LocalKeywordIndices"));
+}
+
+bool tree_uses_u2020_subprograms(const TypeTree& tree) {
+    const uint32_t pf = tree.find_child(0, "m_ParsedForm");
+    if (pf == ser::kNoNode) return false;
+    const uint32_t subs = tree.find_child(pf, "m_SubShaders");
+    if (subs == ser::kNoNode || !tree.nodes[subs].is_vector) return false;
+    const uint32_t sub_elem = tree.vector_element(subs);
+    if (sub_elem == ser::kNoNode) return false;
+    const uint32_t passes = tree.find_child(sub_elem, "m_Passes");
+    if (passes == ser::kNoNode || !tree.nodes[passes].is_vector) return false;
+    const uint32_t pass_elem = tree.vector_element(passes);
+    if (pass_elem == ser::kNoNode) return false;
+    const uint32_t pv = tree.find_child(pass_elem, "progVertex");
+    const uint32_t pp = tree.find_child(pass_elem, "progFragment");
+    return (pv != ser::kNoNode && is_u2020_subprograms_node(tree, pv)) ||
+           (pp != ser::kNoNode && is_u2020_subprograms_node(tree, pp));
 }
 
 // True when the tree matches the compiled FieldTable layout: nested platform segment arrays,
@@ -2171,6 +2209,8 @@ void log_loaded_shader_variants(const ShaderData& data) {
         for (const ShaderPass& p : s.passes) {
             passes++;
             variants += p.vs.variants.size() + p.ps.variants.size();
+            if (p.vs.variants.empty() && p.vs.lazy) variants += p.vs.lazy->compact_entries.size();
+            if (p.ps.variants.empty() && p.ps.lazy) variants += p.ps.lazy->compact_entries.size();
         }
     RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s) (lazy), queue %d%s",
          data.name.c_str(), data.subshaders.size(), passes, variants, data.render_queue,
@@ -2362,6 +2402,8 @@ void read_stage_raw_2020_lazy(const StageRaw& prog, gfx::Stage stage, const std:
             } else {
                 if (data.keyword_names.size() > UINT16_MAX) continue;
                 id = uint16_t(data.keyword_names.size());
+                if (data.keyword_flags.size() < data.keyword_names.size())
+                    data.keyword_flags.resize(data.keyword_names.size(), 0);
                 data.keyword_names.push_back(it->second);
                 data.keyword_flags.push_back(local ? 1 : 0);
                 kw_index.emplace(it->second, id);
@@ -2372,13 +2414,13 @@ void read_stage_raw_2020_lazy(const StageRaw& prog, gfx::Stage stage, const std:
     tbl->compact_entries.reserve(prog.subprograms.size());
     for (const SubProg2020Raw& sp : prog.subprograms) {
         if (!is_d3d11_type(sp.gpu_program_type, stage)) continue;
+        if (sp.blob_index < 0) continue;
         kw.clear();
         kw.reserve(sp.global_keywords.size() + sp.local_keywords.size());
         add_kws(sp.global_keywords, false);
         add_kws(sp.local_keywords, true);
         std::sort(kw.begin(), kw.end());
         if (!seen_keywords.insert(kw).second) continue;
-        if (sp.blob_index < 0) continue;
         StageProgram::LazyTable::CompactEntry ce;
         ce.blob_index = sp.blob_index;
         ce.kw_offset = uint32_t(tbl->compact_kws.size());
@@ -2404,8 +2446,8 @@ void read_stage_raw_2020_lazy(const StageRaw& prog, gfx::Stage stage, const std:
 void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                     const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
                     const char* what, ShaderData& data, std::unordered_map<std::string, uint16_t>& kw_index,
-                    bool pass_straight_alpha, bool is_prepass_final, StageProgram& out) {
-    if (prog.player_subprograms.empty() && !prog.subprograms.empty()) {
+                    bool is_u2020, bool pass_straight_alpha, bool is_prepass_final, StageProgram& out) {
+    if (is_u2020) {
         read_stage_raw_2020_lazy(prog, stage, blob, names, shader, pass, data, kw_index, pass_straight_alpha,
                                  is_prepass_final, out);
         return;
@@ -2452,14 +2494,8 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
 }
 
 std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_src, ShaderRaw& raw,
-                                                  bool has_keyword_space, ser::SerializedFile* file = nullptr) {
-    bool is_u2020 = false;
-    for (const auto& ss : raw.subshaders)
-        for (const auto& p : ss.passes)
-            if (!p.prog_vertex.subprograms.empty() || !p.prog_fragment.subprograms.empty()) {
-                is_u2020 = true;
-                break;
-            }
+                                                  bool has_keyword_space, bool is_u2020,
+                                                  ser::SerializedFile* file = nullptr) {
     std::unordered_map<std::string, uint16_t> kw_index;
     auto data = build_shader_from_raw_impl(
         raw, has_keyword_space, "D3D11 blob does not decompress",
@@ -2481,9 +2517,9 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_sr
             }
             std::string what = d.name + " pass " + std::to_string(pi);
             read_stage_raw(p.prog_vertex, gfx::Stage::Vertex, blob, names, d.name, pi, what.c_str(), d, kw_index,
-                           straight, prepass_final, pass.vs);
+                           is_u2020, straight, prepass_final, pass.vs);
             read_stage_raw(p.prog_fragment, gfx::Stage::Fragment, blob, names, d.name, pi, what.c_str(), d, kw_index,
-                           straight, prepass_final, pass.ps);
+                           is_u2020, straight, prepass_final, pass.ps);
         });
     log_loaded_shader_variants(*data);
     return data;
@@ -2547,7 +2583,8 @@ std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, c
             ShaderRaw raw;
             if (prog->run(r, &raw, 0)) {
                 MemBlobCtx ctx{data, size};
-                return build_shader_from_raw(mem_blob_source(ctx), raw, tree_has_keyword_space(tree));
+                return build_shader_from_raw(mem_blob_source(ctx), raw, tree_has_keyword_space(tree),
+                                             tree_uses_u2020_subprograms(tree));
             }
         }
     }
@@ -2596,7 +2633,8 @@ std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, seria
     if (tree && can_use_shader_field_table(*tree)) {
         ShaderRaw raw;
         if (db.load_into(h, kShaderTable, &raw)) {
-            return build_shader_from_raw(file_blob_source(h.file), raw, tree_has_keyword_space(*tree), h.file);
+            return build_shader_from_raw(file_blob_source(h.file), raw, tree_has_keyword_space(*tree),
+                                         tree_uses_u2020_subprograms(*tree), h.file);
         }
         RWARN("shader", "%s path id %lld: FieldTable load failed; falling back to Value walker",
               h.file->name().c_str(), (long long)h.info->path_id);
