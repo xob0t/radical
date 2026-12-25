@@ -18,6 +18,7 @@
 
 #include <gc.h>
 
+#define DN2CPP_GC_NO_INLINE_WRITE_BARRIER 1
 #include "dn2cpp.h"
 
 // Declarations added by tools/dn2cpp-radical/dn2cpp-radical.patch (repeated identically so this test compiles against

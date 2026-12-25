@@ -36,7 +36,7 @@ typedef struct RadicalFenceCore {
     unsigned asked;                  /* written only by the caller */
     SceUID go;
     SceUID thread;
-    int cpu;                         /* sceKernelGetCpuId() of the helper, once it ran (diagnostics) */
+    volatile int cpu;                /* sceKernelGetCpuId() of the helper, once it ran */
     char pad[12];                    /* one 32-byte cache line each */
 } RadicalFenceCore;
 
@@ -143,12 +143,14 @@ static int radical_fence_cores(SceUInt timeout_us)
     if (r < 0)
         return r;
     /* Each helper bumped its counter before it signalled; the semaphore isn't what orders it, so wait for the store
-     * itself to be seen (no time in practice). */
+     * itself to be seen (no time in practice — avoid calling sceKernelGetProcessTimeWide when already visible). */
     for (c = 0; c < RADICAL_FENCE_CORES; c++) {
-        SceUInt64 t0 = sceKernelGetProcessTimeWide();
-        while (radical_fence[c].seen != radical_fence[c].asked)
-            if (sceKernelGetProcessTimeWide() - t0 > timeout_us)
-                return (int)0x80028005;  /* SCE_KERNEL_ERROR_WAIT_TIMEOUT */
+        if (radical_fence[c].seen != radical_fence[c].asked) {
+            SceUInt64 t0 = sceKernelGetProcessTimeWide();
+            while (radical_fence[c].seen != radical_fence[c].asked)
+                if (sceKernelGetProcessTimeWide() - t0 > timeout_us)
+                    return (int)0x80028005;  /* SCE_KERNEL_ERROR_WAIT_TIMEOUT */
+        }
     }
     __asm__ volatile("dmb ish" ::: "memory");
     return 0;
