@@ -76,7 +76,6 @@
 // Managed code runs on its own pthread with a 4 MiB stack: the kernel's main thread stack is small and fixed, and
 // every thread must come from the sceKernelCreateThread wrap (runtime/dn2cpp/gc/vita_platform.inc), the program's
 // only one, so the collector can stop it.
-#include <malloc.h>
 #include <pthread.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
@@ -98,6 +97,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <malloc.h>
 #include <cstring>
 #include <algorithm>
 #include <exception>

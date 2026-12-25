@@ -134,42 +134,134 @@ if(RADICAL_VITA_PREBUILT_GAME_CODE)
 else()
   radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
 endif()
-set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
-set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
-set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
-add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp hosts/vita/heap.cpp)
-# Embed the launch screen mask in the executable. No game resources or extra VPK entries are needed.
-set(_boot_mask "${CMAKE_CURRENT_LIST_DIR}/shader_boot.png")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_boot_mask}")
-file(READ "${_boot_mask}" _mask HEX)
-string(REGEX REPLACE "(..)" "0x\\1," _mask "${_mask}")
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shader_boot.inc" CONTENT "${_mask}")
-target_include_directories(radical_vita_game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
-if(RADICAL_VITA_TEST_CONTROLS)
-  target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
+if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
+  if(NOT EXISTS "${RADICAL_VITA_PREBUILT_ENGINE_SDK}/sdk_manifest.cmake")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK=${RADICAL_VITA_PREBUILT_ENGINE_SDK} has no sdk_manifest.cmake")
+  endif()
+  include("${RADICAL_VITA_PREBUILT_ENGINE_SDK}/sdk_manifest.cmake")
+  set(_SDK_DIR "${RADICAL_VITA_PREBUILT_ENGINE_SDK}")
+  if(NOT RADICAL_SDK_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK compiler mismatch: SDK=${RADICAL_SDK_COMPILER_ID}, current=${CMAKE_CXX_COMPILER_ID}")
+  endif()
+  # Verify SDK ABI fingerprint against current dn2cpp/Radical headers and flags.
+  radical_dn2cpp_game_code_abi_fingerprint(_CURRENT_SDK_ABI_FP)
+  if(RADICAL_SDK_ABI_FINGERPRINT AND NOT RADICAL_SDK_ABI_FINGERPRINT STREQUAL _CURRENT_SDK_ABI_FP)
+    message(WARNING
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK ABI fingerprint differs from current game-code flags "
+      "(SDK=${RADICAL_SDK_ABI_FINGERPRINT}, game=${_CURRENT_SDK_ABI_FP}); continuing because only game-code opt flags may differ")
+  endif()
+  set(_TLSF_LICENSE_SRC "${_SDK_DIR}/tlsf-license.txt")
+  if(NOT EXISTS "${_TLSF_LICENSE_SRC}")
+    message(FATAL_ERROR "RADICAL_VITA_PREBUILT_ENGINE_SDK is missing tlsf-license.txt")
+  endif()
+  set(_SDK_EXTRA_ARCHIVES)
+  foreach(_arch IN LISTS RADICAL_SDK_ARCHIVE_NAMES)
+    if(_arch STREQUAL "libradical_runtime.a" OR _arch STREQUAL "libradical_vita_host.a"
+       OR _arch STREQUAL "libdn2cpp_vita_runtime.a" OR _arch STREQUAL "libdn2cpp_vita_gc.a")
+      continue()
+    endif()
+    list(APPEND _SDK_EXTRA_ARCHIVES "${_SDK_DIR}/${_arch}")
+  endforeach()
+  set(_AOT_LIBS
+    radical_game_code
+    "${_SDK_DIR}/libdn2cpp_vita_runtime.a"
+    "${_SDK_DIR}/libdn2cpp_vita_gc.a"
+  )
+  set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS} ${RADICAL_SDK_KERNEL_WRAPS})
+  set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
+  # Use prebuilt libradical_vita_host.a when heap budget and test-control settings match;
+  # otherwise compile only the 3 tiny host sources against the prebuilt engine archives.
+  if(RADICAL_VITA_TEST_CONTROLS)
+    set(_CUR_TEST_CONTROLS_NORM "ON")
+  else()
+    set(_CUR_TEST_CONTROLS_NORM "OFF")
+  endif()
+  if(RADICAL_SDK_HEAP_MB STREQUAL "${RADICAL_VITA_HEAP_MB}" AND
+     RADICAL_SDK_TEST_CONTROLS STREQUAL "${_CUR_TEST_CONTROLS_NORM}" AND
+     EXISTS "${_SDK_DIR}/libradical_vita_host.a")
+    # CMake requires at least one source file in add_executable; use an empty stub TU.
+    set(_SDK_LINK_STUB "${CMAKE_CURRENT_BINARY_DIR}/sdk_link_stub.c")
+    if(NOT EXISTS "${_SDK_LINK_STUB}")
+      file(WRITE "${_SDK_LINK_STUB}" "/* Empty TU for prebuilt engine SDK link. */\n")
+    endif()
+    add_executable(radical_vita_game "${_SDK_LINK_STUB}")
+    set(_HOST_SDK_LIB -Wl,--whole-archive "${_SDK_DIR}/libradical_vita_host.a" -Wl,--no-whole-archive)
+    message(STATUS "Radical Vita engine SDK: linking prebuilt SDK from ${_SDK_DIR} (zero engine/host C++ compiles)")
+  else()
+    add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp hosts/vita/heap.cpp)
+    set(_boot_mask "${CMAKE_CURRENT_LIST_DIR}/shader_boot.png")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_boot_mask}")
+    file(READ "${_boot_mask}" _mask HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," _mask "${_mask}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shader_boot.inc" CONTENT "${_mask}")
+    target_include_directories(radical_vita_game PRIVATE runtime "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
+    if(RADICAL_VITA_TEST_CONTROLS)
+      target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
+    endif()
+    target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    set(_HOST_SDK_LIB)
+    message(STATUS "Radical Vita engine SDK: linking prebuilt SDK from ${_SDK_DIR} (rebuilding host TUs for heap=${RADICAL_VITA_HEAP_MB} MiB)")
+  endif()
+  target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
+    -Wl,--wrap=_ZSt20__throw_system_errori
+    -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
+  if(RADICAL_VITA_LTO AND RADICAL_VITA_LTO_FLAG)
+    target_compile_options(radical_vita_game PRIVATE -fno-lto)
+    target_link_options(radical_vita_game PRIVATE ${RADICAL_VITA_LTO_FLAG})
+  endif()
+  target_link_libraries(radical_vita_game PRIVATE
+    ${_HOST_SDK_LIB}
+    -Wl,--whole-archive "${_SDK_DIR}/libradical_runtime.a" -Wl,--no-whole-archive
+    -Wl,--start-group ${_SDK_EXTRA_ARCHIVES} ${_AOT_LIBS} -Wl,--end-group
+    SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub SceShaccCg_stub SceSysmodule_stub
+    SceAppUtil_stub SceAppMgr_stub ScePower_stub SceCommonDialog_stub SceNpTrophy_stub_weak SceNpManager_stub_weak
+    SceKernelDmacMgr_stub
+    stdc++ m
+    -Wl,--whole-archive pthread -Wl,--no-whole-archive
+    ${_AOT_SYSTEM_LIBS}
+  )
+else()
+  set(_TLSF_LICENSE_SRC "${tlsf_SOURCE_DIR}/tlsf.h")
+  set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
+  set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
+  set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
+  add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp hosts/vita/heap.cpp)
+  # Embed the launch screen mask in the executable. No game resources or extra VPK entries are needed.
+  set(_boot_mask "${CMAKE_CURRENT_LIST_DIR}/shader_boot.png")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_boot_mask}")
+  file(READ "${_boot_mask}" _mask HEX)
+  string(REGEX REPLACE "(..)" "0x\\1," _mask "${_mask}")
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shader_boot.inc" CONTENT "${_mask}")
+  target_include_directories(radical_vita_game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
+  if(RADICAL_VITA_TEST_CONTROLS)
+    target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
+  endif()
+  target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
+    -Wl,--wrap=_ZSt20__throw_system_errori
+    -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
+  if(RADICAL_VITA_LTO AND RADICAL_VITA_LTO_FLAG)
+    # Keep game_main.cpp (--wrap=abort) out of LTO. CMake already passes CMAKE_CXX_FLAGS_<CONFIG>
+    # to the link command, so engine LTO uses the build type's exact flags without mixing in
+    # dn2cpp's -O2/-fwrapv/-fno-strict-aliasing flags.
+    target_compile_options(radical_vita_game PRIVATE -fno-lto)
+    target_link_options(radical_vita_game PRIVATE ${RADICAL_VITA_LTO_FLAG})
+  endif()
+  target_link_libraries(radical_vita_game PRIVATE
+    radical_runtime radical_tlsf
+    -Wl,--start-group ${_AOT_LIBS} -Wl,--end-group
+    SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub SceShaccCg_stub SceSysmodule_stub
+    SceAppUtil_stub SceAppMgr_stub ScePower_stub SceCommonDialog_stub SceNpTrophy_stub_weak SceNpManager_stub_weak
+    stdc++ m
+    # The whole of pthread: libstdc++'s std::thread checks for its weak symbols at run time.
+    -Wl,--whole-archive pthread -Wl,--no-whole-archive
+    ${_AOT_SYSTEM_LIBS}
+  )
 endif()
-target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
-  -Wl,--wrap=_ZSt20__throw_system_errori
-  -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
-if(RADICAL_VITA_LTO)
-  # Keep game_main.cpp (--wrap=abort) out of LTO. CMake already passes CMAKE_CXX_FLAGS_<CONFIG>
-  # to the link command, so engine LTO uses the build type's exact flags without mixing in
-  # dn2cpp's -O2/-fwrapv/-fno-strict-aliasing flags.
-  target_compile_options(radical_vita_game PRIVATE -fno-lto)
-  target_link_options(radical_vita_game PRIVATE -flto=auto)
-endif()
-target_link_libraries(radical_vita_game PRIVATE
-  radical_runtime radical_tlsf
-  -Wl,--start-group ${_AOT_LIBS} -Wl,--end-group
-  SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub SceShaccCg_stub SceSysmodule_stub
-  SceAppUtil_stub SceAppMgr_stub ScePower_stub SceCommonDialog_stub SceNpTrophy_stub_weak SceNpManager_stub_weak
-  stdc++ m
-  # The whole of pthread: libstdc++'s std::thread checks for its weak symbols at run time.
-  -Wl,--whole-archive pthread -Wl,--no-whole-archive
-  ${_AOT_SYSTEM_LIBS}
-)
 
 # Safe, not UNSAFE: on a console the kernel refuses SCE_KERNEL_THREAD_ATTR_VM to an UNSAFE eboot (0x8002000E), and the
 # GC stops threads with the ForVM calls, which need it (measured on the console, 2026-11-30). A safe eboot still loads
@@ -218,8 +310,8 @@ add_custom_command(
   VERBATIM
 )
 
-set(_VPK_PACK_ARGS -a "${tlsf_SOURCE_DIR}/tlsf.h=tlsf-license.txt" -a "${_G}/radical-game.txt=radical-game.txt")
-set(_VPK_RESOURCES "${tlsf_SOURCE_DIR}/tlsf.h" "${_G}/radical-game.txt")
+set(_VPK_PACK_ARGS -a "${_TLSF_LICENSE_SRC}=tlsf-license.txt" -a "${_G}/radical-game.txt=radical-game.txt")
+set(_VPK_RESOURCES "${_TLSF_LICENSE_SRC}" "${_G}/radical-game.txt")
 
 # Pack a minimal valid default LiveArea into every game VPK so PS Vita's ScePromoterUtil
 # registers the title with LiveArea enabled on first install (tbl_appinfo[1363286379] without

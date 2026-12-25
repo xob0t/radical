@@ -15,7 +15,8 @@
 
 set(DN2CPP_ROOT "" CACHE PATH "dn2cpp repository root (runtime/core, third_party/bdwgc-upstream and third_party/zlib)")
 set(VITA_GC_DIR "" CACHE PATH "Radical's PS Vita GC platform layer (default: runtime/dn2cpp/gc)")
-set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "optimization flags for dn2cpp runtime and generated code")
+set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "optimization flags for dn2cpp runtime and hot generated code")
+set(RADICAL_DN2CPP_COLD_OPT "" CACHE STRING "optional optimization flags for cold generated TUs (generated_data_*, generated.cpp, generated_radmeta_*, generated_radinv_*)")
 set(RADICAL_MIN_THREAD_STACK_KB "64" CACHE STRING "smallest thread stack allowed by sceKernelCreateThread wrap, in KiB")
 
 if(NOT DN2CPP_ROOT)
@@ -56,11 +57,15 @@ set(RADICAL_DN2CPP_INCLUDES
 separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
 set(RADICAL_DN2CPP_COMMON_FLAGS
   ${_DN_OPT_LIST} -ffunction-sections -fdata-sections
-  -fno-strict-aliasing -fno-strict-overflow -fwrapv -ffp-contract=off
+  -fno-strict-aliasing -fwrapv -ffp-contract=off
   -fno-math-errno -fno-trapping-math -fexceptions
 )
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  list(APPEND RADICAL_DN2CPP_COMMON_FLAGS -fno-strict-overflow)
+endif()
 set(RADICAL_DN2CPP_FLAGS ${RADICAL_DN2CPP_COMMON_FLAGS} -g)
 
+if(NOT RADICAL_VITA_PREBUILT_ENGINE_SDK)
 # ---- Upstream MIT bdwgc 8.2.8 + Radical's PS Vita stop-the-world & memblock arena ----
 add_library(dn2cpp_vita_gc STATIC "${_RAD_DN}/dn2cpp_vita_gc.c")
 target_include_directories(dn2cpp_vita_gc PRIVATE
@@ -105,12 +110,13 @@ target_compile_definitions(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_DEFINES})
 target_compile_definitions(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_GC_MODE_DEFINES} DN2CPP_USE_ZLIB=1)
 target_compile_options(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_FLAGS} -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function)
 if(RADICAL_VITA_LTO)
-  # Keep the dn2cpp runtime out of LTO so GCC whole-program ipa.cc analysis cannot drop stores to
+  # Keep the dn2cpp runtime out of LTO so whole-program LTO analysis cannot drop stores to
   # write-only DN2CPP_GC_STATIC_ROOT globals that only Boehm GC scans via dn2cpp_roots, and so
   # dn2cpp's -O2/-fwrapv/-fno-strict-aliasing flags stay separate from the engine's LTO link.
   target_compile_options(dn2cpp_vita_runtime PRIVATE -fno-lto)
 endif()
 set_target_properties(dn2cpp_vita_runtime PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
+endif()
 
 # Effective compile options for generated game code (shared with the ABI fingerprint below).
 set(RADICAL_DN2CPP_GAME_CODE_OPTIONS
@@ -152,6 +158,7 @@ function(radical_dn2cpp_game_code_abi_fingerprint out_var)
     "dir_opts=${_dir_opts}\n"
     "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
     "game_code_options=${RADICAL_DN2CPP_GAME_CODE_OPTIONS}\n"
+    "game_code_cold_opt=${RADICAL_DN2CPP_COLD_OPT}\n"
     "vita_lto=${_vita_lto_norm}\n"
     "cxx_standard=17\n"
     "cxx_extensions=ON\n"
@@ -199,7 +206,50 @@ function(radical_dn2cpp_generated target dir)
   if(NOT _gen_srcs)
     message(FATAL_ERROR "no dn2cpp output (generated*.cpp) in ${dir}")
   endif()
-  add_library(${target} STATIC ${_gen_srcs})
+  set(_hot_srcs)
+  set(_cold_srcs)
+  if(RADICAL_DN2CPP_COLD_OPT)
+    foreach(_src IN LISTS _gen_srcs)
+      get_filename_component(_base "${_src}" NAME)
+      if(_base MATCHES "^(generated\\.cpp|generated_data_.*\\.cpp|generated_radmeta_.*\\.cpp|generated_radinv_.*\\.cpp|generated_platform_isa\\.cpp)$")
+        list(APPEND _cold_srcs "${_src}")
+      else()
+        list(APPEND _hot_srcs "${_src}")
+      endif()
+    endforeach()
+  else()
+    set(_hot_srcs ${_gen_srcs})
+  endif()
+
+  # Under Clang, a PCH compiled with -O2 can be reused by -O1 TUs (both define __OPTIMIZE__=1
+  # and neither defines __OPTIMIZE_SIZE__), but -Os/-Oz/-O0 change predefined macros and need
+  # their own PCH on a companion OBJECT library so cold TUs still benefit from generated.h.pch.
+  set(_split_cold_pch FALSE)
+  if(_cold_srcs)
+    separate_arguments(_cold_opt_list UNIX_COMMAND "${RADICAL_DN2CPP_COLD_OPT}")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
+       (RADICAL_DN2CPP_COLD_OPT MATCHES "(^| )-O[s0z]( |$)" OR RADICAL_DN2CPP_OPT MATCHES "(^| )-O[s0z]( |$)"))
+      set(_split_cold_pch TRUE)
+    endif()
+  endif()
+
+  if(_split_cold_pch)
+    set(_cold_target "${target}_cold")
+    add_library(${_cold_target} OBJECT ${_cold_srcs})
+    target_include_directories(${_cold_target} PRIVATE ${RADICAL_DN2CPP_INCLUDES} "${dir}")
+    target_compile_definitions(${_cold_target} PRIVATE ${RADICAL_DN2CPP_DEFINES})
+    target_compile_options(${_cold_target} PRIVATE ${RADICAL_DN2CPP_GAME_CODE_OPTIONS} ${_cold_opt_list})
+    set_target_properties(${_cold_target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
+    if(EXISTS "${dir}/generated.h")
+      target_precompile_headers(${_cold_target} PRIVATE "${dir}/generated.h")
+    endif()
+    add_library(${target} STATIC ${_hot_srcs} $<TARGET_OBJECTS:${_cold_target}>)
+  else()
+    add_library(${target} STATIC ${_gen_srcs})
+    if(_cold_srcs)
+      set_source_files_properties(${_cold_srcs} PROPERTIES COMPILE_OPTIONS "${_cold_opt_list}")
+    endif()
+  endif()
   target_include_directories(${target} PRIVATE ${RADICAL_DN2CPP_INCLUDES} "${dir}")
   target_compile_definitions(${target} PRIVATE ${RADICAL_DN2CPP_DEFINES})
   # Generated C++ is compiled without DWARF (-g0): on full-sized games (500+ TUs / 60k+ types),
@@ -209,6 +259,11 @@ function(radical_dn2cpp_generated target dir)
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
   if(EXISTS "${dir}/generated.h")
     target_precompile_headers(${target} PRIVATE "${dir}/generated.h")
+  endif()
+  if(_cold_srcs)
+    list(LENGTH _hot_srcs _n_hot)
+    list(LENGTH _cold_srcs _n_cold)
+    message(STATUS "dn2cpp tiered opt (${target}): ${_n_hot} hot TUs at '${RADICAL_DN2CPP_OPT}', ${_n_cold} cold TUs at '${RADICAL_DN2CPP_COLD_OPT}' (separate cold PCH=${_split_cold_pch})")
   endif()
   # Write a sidecar ABI fingerprint stamp beside the built archive so RADICAL_VITA_PREBUILT_GAME_CODE
   # can reject stale archives across ABI header, compiler, or flag changes.
