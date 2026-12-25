@@ -1400,18 +1400,25 @@ void unity2020_direct_sweep() {
             !sp_uvs)
             return;
 
+        auto* c_go = player::create_game_object("DirectCanvasRoot");
         auto* c = new render::Canvas();
+        c_go->add_component(c);
+        auto* sub_go = player::create_game_object("DirectCanvasSub");
+        player::set_parent(sub_go->transform(), c_go->transform(), false);
+        auto* sub_c = new render::Canvas();
+        sub_go->add_component(sub_c);
         auto* cam = new Camera();
         c->world_camera = cam;
         c->render_order = 3;
         auto* cw = wrap(c);
+        auto* sub_cw = wrap(sub_c);
         auto* camw = wrap(cam, camera_type);
         c_set_ppu(cw, 200.0f);
-        c_set_os(cw, true);
+        c_set_os(sub_cw, true);
         c_set_sl(cw, 42);
         c_set_so(cw, 7);
         expect(c_get_cam(cw) == camw && c_get_root(cw) == cw && c_get_ro(cw) == 3 && c_get_ppu(cw) == 200.0f &&
-                   c->override_sorting && c_get_sl(cw) == 42 && c_get_so(cw) == 7,
+                   sub_c->override_sorting && c_get_sl(cw) == 42 && c_get_so(cw) == 7,
                "Canvas direct getters/setters and wrapper identity");
         (void)c_etc1();
 

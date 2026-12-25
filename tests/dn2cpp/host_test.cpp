@@ -783,6 +783,236 @@ int main(int argc, char** argv) {
         CHECK(finalized >= made / 2, "finalizers ran after the slices, with no allocation to dispatch them");
     }
 
+    // 15. Direct unboxed bool0 / obj0 hooks (coroutines MoveNext / get_Current), zero System.Boolean boxing,
+    //     exception propagation, boxed struct enumerator fallback, compiler-generated yield iterator, and lazy .cctor.
+    {
+        CHECK(il2cpp::radical_method_direct_void0 != nullptr && il2cpp::radical_invoke_direct_void0 != nullptr,
+              "direct_void0 hooks exported");
+        CHECK(il2cpp::radical_method_direct_bool0 != nullptr && il2cpp::radical_invoke_direct_bool0 != nullptr,
+              "direct_bool0 hooks exported");
+        CHECK(il2cpp::radical_method_direct_obj0 != nullptr && il2cpp::radical_invoke_direct_obj0 != nullptr,
+              "direct_obj0 hooks exported");
+
+        auto str_ascii = [](Il2CppObject* obj) {
+            std::string out;
+            if (!obj) return out;
+            auto* st = reinterpret_cast<Il2CppString*>(obj);
+            const Il2CppChar* c = il2cpp::il2cpp_string_chars(st);
+            for (int32_t k = 0, n = il2cpp::il2cpp_string_length(st); k < n; ++k) out.push_back(char(c[k] & 0x7F));
+            return out;
+        };
+
+        // Cross-kind isolation: void0 must not match bool0/obj0, bool0 must not match void0/obj0, obj0 must not match void0/bool0.
+        Il2CppClass* dprobe_cls = find_class_any("RadicalBridgeTest", "DirectCoroutineProbe");
+        CHECK(dprobe_cls != nullptr, "found DirectCoroutineProbe");
+        const MethodInfo* dp_move = il2cpp::il2cpp_class_get_method_from_name(dprobe_cls, "MoveNext", 0);
+        const MethodInfo* dp_curr = il2cpp::il2cpp_class_get_method_from_name(dprobe_cls, "get_Current", 0);
+        CHECK(dp_move != nullptr && dp_curr != nullptr, "found DirectCoroutineProbe.MoveNext and get_Current");
+
+        void* dp_move_fn = il2cpp::radical_method_direct_bool0(dp_move);
+        void* dp_curr_fn = il2cpp::radical_method_direct_obj0(dp_curr);
+        CHECK(dp_move_fn != nullptr, "DirectCoroutineProbe.MoveNext resolves via radical_method_direct_bool0");
+        CHECK(dp_curr_fn != nullptr, "DirectCoroutineProbe.get_Current resolves via radical_method_direct_obj0");
+        CHECK(il2cpp::radical_method_direct_void0(dp_move) == nullptr &&
+                  il2cpp::radical_method_direct_obj0(dp_move) == nullptr,
+              "bool0 method does not match direct_void0 or direct_obj0");
+        CHECK(il2cpp::radical_method_direct_void0(dp_curr) == nullptr &&
+                  il2cpp::radical_method_direct_bool0(dp_curr) == nullptr,
+              "obj0 method does not match direct_void0 or direct_bool0");
+        CHECK(il2cpp::radical_method_direct_bool0(awake_m) == nullptr &&
+                  il2cpp::radical_method_direct_obj0(awake_m) == nullptr,
+              "void0 method does not match direct_bool0 or direct_obj0");
+
+        const MethodInfo* make_dp = il2cpp::il2cpp_class_get_method_from_name(game_cls, "MakeDirectEnumerator", 3);
+        CHECK(make_dp != nullptr, "found MakeDirectEnumerator");
+
+        // 15a. Stepping DirectCoroutineProbe via direct_bool0 / direct_obj0 (alternating string and null yields)
+        //      plus parity via il2cpp_runtime_invoke.
+        {
+            int32_t lim = 3, thr_step = 0;
+            uint8_t thr_cur = 0;
+            void* margs[3] = {&lim, &thr_step, &thr_cur};
+            exc = nullptr;
+            Il2CppObject* en = il2cpp::il2cpp_runtime_invoke(make_dp, nullptr, margs, &exc);
+            CHECK(exc == nullptr && en != nullptr, "MakeDirectEnumerator(3, 0, false)");
+
+            bool moved = false;
+            Il2CppObject* cur = nullptr;
+            exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved);
+            CHECK(exc == nullptr && moved, "direct step 1 MoveNext == true");
+            exc = il2cpp::radical_invoke_direct_obj0(dp_curr_fn, en, &cur);
+            CHECK(exc == nullptr && cur != nullptr && str_ascii(cur) == "step-tag", "direct step 1 Current == step-tag");
+
+            // Step 2 via il2cpp_runtime_invoke to verify direct_kind=2/3 also work through il2cpp_runtime_invoke.
+            Il2CppObject* boxed_b = il2cpp::il2cpp_runtime_invoke(dp_move, en, nullptr, &exc);
+            CHECK(exc == nullptr && boxed_b != nullptr &&
+                      *static_cast<uint8_t*>(il2cpp::il2cpp_object_unbox(boxed_b)) == 1,
+                  "il2cpp_runtime_invoke on direct_bool0 returns boxed true");
+            cur = il2cpp::il2cpp_runtime_invoke(dp_curr, en, nullptr, &exc);
+            CHECK(exc == nullptr && cur == nullptr, "il2cpp_runtime_invoke on direct_obj0 returns null on even step");
+
+            exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved);
+            CHECK(exc == nullptr && moved, "direct step 3 MoveNext == true");
+            exc = il2cpp::radical_invoke_direct_obj0(dp_curr_fn, en, &cur);
+            CHECK(exc == nullptr && str_ascii(cur) == "step-tag", "direct step 3 Current == step-tag");
+
+            exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved);
+            CHECK(exc == nullptr && !moved, "direct step 4 MoveNext == false");
+        }
+
+        // 15b. Exception propagation out of direct_bool0 (MoveNext) and direct_obj0 (get_Current).
+        {
+            int32_t lim = 5, thr_step = 2;
+            uint8_t thr_cur = 0;
+            void* margs[3] = {&lim, &thr_step, &thr_cur};
+            exc = nullptr;
+            Il2CppObject* en = il2cpp::il2cpp_runtime_invoke(make_dp, nullptr, margs, &exc);
+            CHECK(exc == nullptr && en != nullptr, "MakeDirectEnumerator throwing MoveNext");
+            bool moved = false;
+            exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved);
+            CHECK(exc == nullptr && moved, "step 1 before throw succeeds");
+            moved = true;
+            exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved);
+            char ebuf[256] = {0};
+            if (exc) il2cpp::il2cpp_format_exception(exc, ebuf, sizeof ebuf);
+            CHECK(exc != nullptr && !moved && std::strstr(ebuf, "movenext-boom") != nullptr,
+                  "radical_invoke_direct_bool0 catches exception and zeroes out_result");
+
+            lim = 5;
+            thr_step = 0;
+            thr_cur = 1;
+            Il2CppObject* en2 = il2cpp::il2cpp_runtime_invoke(make_dp, nullptr, margs, &exc);
+            CHECK(exc == nullptr && en2 != nullptr, "MakeDirectEnumerator throwing Current");
+            exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en2, &moved);
+            CHECK(exc == nullptr && moved, "MoveNext succeeds before throwing Current");
+            Il2CppObject* cur = en2;
+            exc = il2cpp::radical_invoke_direct_obj0(dp_curr_fn, en2, &cur);
+            std::memset(ebuf, 0, sizeof ebuf);
+            if (exc) il2cpp::il2cpp_format_exception(exc, ebuf, sizeof ebuf);
+            CHECK(exc != nullptr && cur == nullptr && std::strstr(ebuf, "current-boom") != nullptr,
+                  "radical_invoke_direct_obj0 catches exception and nulls out_result");
+        }
+
+        // 15c. Zero System.Boolean boxing proof: 4000 direct MoveNext + get_Current calls allocate 0 heap bytes.
+        {
+            int32_t lim = 4001, thr_step = 0;
+            uint8_t thr_cur = 0;
+            void* margs[3] = {&lim, &thr_step, &thr_cur};
+            exc = nullptr;
+            Il2CppObject* en = il2cpp::il2cpp_runtime_invoke(make_dp, nullptr, margs, &exc);
+            CHECK(exc == nullptr && en != nullptr, "MakeDirectEnumerator(4001)");
+            bool moved = false;
+            Il2CppObject* cur = nullptr;
+            // Warm up 1 step and settle the heap.
+            CHECK(il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved) == nullptr && moved, "warmup MoveNext");
+            CHECK(il2cpp::radical_invoke_direct_obj0(dp_curr_fn, en, &cur) == nullptr, "warmup Current");
+            il2cpp::il2cpp_gc_collect(0);
+            const int64_t used_before = il2cpp::il2cpp_gc_get_used_size();
+            for (int i = 0; i < 4000; ++i) {
+                exc = il2cpp::radical_invoke_direct_bool0(dp_move_fn, en, &moved);
+                CHECK(exc == nullptr && moved, "zero-alloc direct MoveNext");
+                exc = il2cpp::radical_invoke_direct_obj0(dp_curr_fn, en, &cur);
+                CHECK(exc == nullptr, "zero-alloc direct Current");
+            }
+            const int64_t used_after = il2cpp::il2cpp_gc_get_used_size();
+            CHECK(used_after == used_before,
+                  "4000 direct MoveNext + get_Current calls allocate 0 GC bytes (no System.Boolean boxing)");
+            std::printf("Direct bool0/obj0 zero-boxing check OK (4000 steps, heap delta=%lld bytes)\n",
+                        static_cast<long long>(used_after - used_before));
+        }
+
+        // 15d. Compiler-generated C# yield iterator uses direct_bool0 + direct_obj0.
+        {
+            const MethodInfo* make_y = il2cpp::il2cpp_class_get_method_from_name(game_cls, "MakeYieldCoroutine", 0);
+            CHECK(make_y != nullptr, "found MakeYieldCoroutine");
+            exc = nullptr;
+            Il2CppObject* y_en = il2cpp::il2cpp_runtime_invoke(make_y, nullptr, nullptr, &exc);
+            CHECK(exc == nullptr && y_en != nullptr, "MakeYieldCoroutine returned iterator");
+            Il2CppClass* yk = il2cpp::il2cpp_object_get_class(y_en);
+            const MethodInfo* ym = il2cpp::il2cpp_class_get_method_from_name(yk, "MoveNext", 0);
+            if (!ym) ym = il2cpp::il2cpp_class_get_method_from_name(yk, "System.Collections.IEnumerator.MoveNext", 0);
+            const MethodInfo* yc = il2cpp::il2cpp_class_get_method_from_name(yk, "System.Collections.IEnumerator.get_Current", 0);
+            if (!yc) yc = il2cpp::il2cpp_class_get_method_from_name(yk, "get_Current", 0);
+            CHECK(ym != nullptr && yc != nullptr, "found compiler iterator MoveNext and get_Current");
+            void* ym_fn = il2cpp::radical_method_direct_bool0(ym);
+            void* yc_fn = il2cpp::radical_method_direct_obj0(yc);
+            CHECK(ym_fn != nullptr && yc_fn != nullptr, "compiler iterator uses direct_bool0 and direct_obj0");
+            bool moved = false;
+            Il2CppObject* cur = nullptr;
+            CHECK(il2cpp::radical_invoke_direct_bool0(ym_fn, y_en, &moved) == nullptr && moved, "yield step 1");
+            CHECK(il2cpp::radical_invoke_direct_obj0(yc_fn, y_en, &cur) == nullptr && cur == nullptr, "yield step 1 == null");
+            CHECK(il2cpp::radical_invoke_direct_bool0(ym_fn, y_en, &moved) == nullptr && moved, "yield step 2");
+            CHECK(il2cpp::radical_invoke_direct_obj0(yc_fn, y_en, &cur) == nullptr && str_ascii(cur) == "yield-second",
+                  "yield step 2 == yield-second");
+            CHECK(il2cpp::radical_invoke_direct_bool0(ym_fn, y_en, &moved) == nullptr && !moved, "yield step 3 done");
+        }
+
+        // 15e. Boxed value-type (struct) enumerator: direct hooks return null and il2cpp_runtime_invoke mutates in place.
+        {
+            const MethodInfo* make_s = il2cpp::il2cpp_class_get_method_from_name(game_cls, "MakeBoxedStructEnumerator", 0);
+            CHECK(make_s != nullptr, "found MakeBoxedStructEnumerator");
+            exc = nullptr;
+            Il2CppObject* s_en = il2cpp::il2cpp_runtime_invoke(make_s, nullptr, nullptr, &exc);
+            CHECK(exc == nullptr && s_en != nullptr, "MakeBoxedStructEnumerator returned boxed struct");
+            Il2CppClass* sk = il2cpp::il2cpp_object_get_class(s_en);
+            CHECK(sk != nullptr && il2cpp::il2cpp_class_is_valuetype(sk), "StructEnumeratorProbe is a value type");
+            const MethodInfo* sm = il2cpp::il2cpp_class_get_method_from_name(sk, "MoveNext", 0);
+            const MethodInfo* sc = il2cpp::il2cpp_class_get_method_from_name(sk, "get_Current", 0);
+            CHECK(sm != nullptr && sc != nullptr, "found StructEnumeratorProbe.MoveNext and get_Current");
+            CHECK(il2cpp::radical_method_direct_bool0(sm) == nullptr &&
+                      il2cpp::radical_method_direct_obj0(sc) == nullptr,
+                  "value-type enumerator declines direct_bool0 / direct_obj0");
+            Il2CppObject* b1 = il2cpp::il2cpp_runtime_invoke(sm, s_en, nullptr, &exc);
+            CHECK(exc == nullptr && b1 != nullptr && *static_cast<uint8_t*>(il2cpp::il2cpp_object_unbox(b1)) == 1,
+                  "boxed struct step 1 == true");
+            Il2CppObject* c1 = il2cpp::il2cpp_runtime_invoke(sc, s_en, nullptr, &exc);
+            CHECK(exc == nullptr && str_ascii(c1) == "s1", "boxed struct step 1 Current == s1");
+            Il2CppObject* b2 = il2cpp::il2cpp_runtime_invoke(sm, s_en, nullptr, &exc);
+            CHECK(exc == nullptr && b2 != nullptr && *static_cast<uint8_t*>(il2cpp::il2cpp_object_unbox(b2)) == 1,
+                  "boxed struct step 2 == true (in-place mutation preserved)");
+            Il2CppObject* c2 = il2cpp::il2cpp_runtime_invoke(sc, s_en, nullptr, &exc);
+            CHECK(exc == nullptr && str_ascii(c2) == "s2", "boxed struct step 2 Current == s2");
+            Il2CppObject* b3 = il2cpp::il2cpp_runtime_invoke(sm, s_en, nullptr, &exc);
+            CHECK(exc == nullptr && b3 != nullptr && *static_cast<uint8_t*>(il2cpp::il2cpp_object_unbox(b3)) == 0,
+                  "boxed struct step 3 == false");
+        }
+
+        // 15f. Lazy .cctor promotion on CctorEnumeratorProbe: null before .cctor, promoted after first invoke.
+        {
+            Il2CppClass* ck = find_class_any("RadicalBridgeTest", "CctorEnumeratorProbe");
+            CHECK(ck != nullptr, "found CctorEnumeratorProbe");
+            const MethodInfo* cm = il2cpp::il2cpp_class_get_method_from_name(ck, "MoveNext", 0);
+            const MethodInfo* cc = il2cpp::il2cpp_class_get_method_from_name(ck, "get_Current", 0);
+            FieldInfo* init_f = il2cpp::il2cpp_class_get_field_from_name(ck, "InitCount");
+            CHECK(cm != nullptr && cc != nullptr && init_f != nullptr, "found CctorEnumeratorProbe members");
+            CHECK(il2cpp::radical_method_direct_bool0(cm) == nullptr &&
+                      il2cpp::radical_method_direct_obj0(cc) == nullptr,
+                  "direct_bool0/obj0 stay null while CctorEnumeratorProbe .cctor has not run");
+            Il2CppObject* c_en = il2cpp::il2cpp_object_new(ck);
+            CHECK(c_en != nullptr, "allocated CctorEnumeratorProbe");
+            exc = nullptr;
+            Il2CppObject* b1 = il2cpp::il2cpp_runtime_invoke(cm, c_en, nullptr, &exc);
+            CHECK(exc == nullptr && b1 != nullptr && *static_cast<uint8_t*>(il2cpp::il2cpp_object_unbox(b1)) == 1,
+                  "first MoveNext via il2cpp_runtime_invoke runs .cctor");
+            int32_t init_cnt = 0;
+            il2cpp::il2cpp_field_static_get_value(init_f, &init_cnt);
+            CHECK(init_cnt == 1, "CctorEnumeratorProbe .cctor ran exactly once");
+            void* cm_fn = il2cpp::radical_method_direct_bool0(cm);
+            void* cc_fn = il2cpp::radical_method_direct_obj0(cc);
+            CHECK(cm_fn != nullptr && cc_fn != nullptr, "CctorEnumeratorProbe promoted to direct_bool0/obj0 after .cctor");
+            Il2CppObject* cur = nullptr;
+            CHECK(il2cpp::radical_invoke_direct_obj0(cc_fn, c_en, &cur) == nullptr && str_ascii(cur) == "cctor-first",
+                  "promoted direct Current == cctor-first");
+            bool moved = false;
+            CHECK(il2cpp::radical_invoke_direct_bool0(cm_fn, c_en, &moved) == nullptr && moved, "promoted step 2");
+            CHECK(il2cpp::radical_invoke_direct_bool0(cm_fn, c_en, &moved) == nullptr && moved, "promoted step 3");
+            CHECK(il2cpp::radical_invoke_direct_bool0(cm_fn, c_en, &moved) == nullptr && !moved, "promoted step 4 done");
+            il2cpp::il2cpp_field_static_get_value(init_f, &init_cnt);
+            CHECK(init_cnt == 1, "CctorEnumeratorProbe .cctor still ran only once");
+        }
+        std::printf("Direct bool0/obj0 + struct fallback + cctor promotion checks OK\n");
+    }
+
     std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
     return 0;
 }

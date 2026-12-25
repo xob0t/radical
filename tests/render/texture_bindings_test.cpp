@@ -353,19 +353,24 @@ void pixel_fast_paths() {
             }
             check(all_match, "GetPixel matches all 7680 pixels of NPOT 160x48 RGBA8");
         }
-        // OOB coordinate clamping on both axes (injected and direct).
+        // OOB coordinate wrapping under Repeat (default) and clamping under Clamp (injected and direct).
         {
-            ScopedZeroAllocCheck no_alloc("GetPixel OOB clamping");
-            Color c_neg{}, c_zero{}, c_hi{}, c_max{}, c_dir{};
-            get_pixel(ptr, 0, 0, -10, -3, &c_neg);
+            ScopedZeroAllocCheck no_alloc("GetPixel OOB Repeat wrapping and Clamp clamping");
+            Color c_neg{}, c_wrap_max{}, c_hi{}, c_zero{}, c_dir{}, c_corner{};
+            get_pixel(ptr, 0, 0, -1, -1, &c_neg);
+            get_pixel(ptr, 0, 0, W - 1, H - 1, &c_wrap_max);
+            get_pixel(ptr, 0, 0, W, H, &c_hi);
             get_pixel(ptr, 0, 0, 0, 0, &c_zero);
+            check(near_color(c_neg, c_wrap_max) && near_color(c_hi, c_zero),
+                  "GetPixel wraps negative and oversized coordinates under Repeat");
+            tex.wrap_u = tex.wrap_v = 1;  // Clamp
+            get_pixel(ptr, 0, 0, -10, -3, &c_neg);
             get_pixel(ptr, 0, 0, W + 5, H + 9, &c_hi);
-            get_pixel(ptr, 0, 0, W - 1, H - 1, &c_max);
             get_pixel_direct(obj, 0, W + 100, -1, &c_dir);
-            Color c_corner{};
             get_pixel(ptr, 0, 0, W - 1, 0, &c_corner);
-            check(near_color(c_neg, c_zero) && near_color(c_hi, c_max) && near_color(c_dir, c_corner),
-                  "GetPixel clamps negative and oversized coordinates");
+            check(near_color(c_neg, c_zero) && near_color(c_hi, c_wrap_max) && near_color(c_dir, c_corner),
+                  "GetPixel clamps negative and oversized coordinates under Clamp");
+            tex.wrap_u = tex.wrap_v = 0;
         }
         // Bulk GetPixels32 and GetPixels with zero C-heap allocs.
         {
@@ -448,9 +453,9 @@ void pixel_fast_paths() {
         test_decoded(fmt::tex::BGRA32, {30, 20, 10, 64, 50, 100, 200, 192},
                      {10 / 255.0f, 20 / 255.0f, 30 / 255.0f, 64 / 255.0f},
                      {200 / 255.0f, 100 / 255.0f, 50 / 255.0f, 192 / 255.0f}, "BGRA32 GetPixel/GetPixels/GetPixels32");
-        test_decoded(fmt::tex::R8, {51, 204}, {51 / 255.0f, 0.0f, 0.0f, 1.0f}, {204 / 255.0f, 0.0f, 0.0f, 1.0f},
+        test_decoded(fmt::tex::R8, {51, 204}, {51 / 255.0f, 1.0f, 1.0f, 1.0f}, {204 / 255.0f, 1.0f, 1.0f, 1.0f},
                      "R8 GetPixel/GetPixels/GetPixels32");
-        test_decoded(fmt::tex::Alpha8, {85, 170}, {0.0f, 0.0f, 0.0f, 85 / 255.0f}, {0.0f, 0.0f, 0.0f, 170 / 255.0f},
+        test_decoded(fmt::tex::Alpha8, {85, 170}, {1.0f, 1.0f, 1.0f, 85 / 255.0f}, {1.0f, 1.0f, 1.0f, 170 / 255.0f},
                      "Alpha8 GetPixel/GetPixels/GetPixels32");
         test_decoded(fmt::tex::RG16, {12, 34, 56, 78}, {12 / 255.0f, 34 / 255.0f, 0.0f, 1.0f},
                      {56 / 255.0f, 78 / 255.0f, 0.0f, 1.0f}, "RG16 GetPixel/GetPixels/GetPixels32");
@@ -461,7 +466,7 @@ void pixel_fast_paths() {
                      "RGBAFloat GetPixel/GetPixels/GetPixels32");
     }
 
-    // 3. GetPixelBilinear: texel centers, 50/50 blend, Clamp vs Repeat wrap modes, zero heap allocs.
+    // 3. GetPixelBilinear: Unity's (u*w, v*h) sampling, 50/50 blend, Clamp vs Repeat wrap modes, zero heap allocs.
     {
         Texture2D tex;
         tex.reinitialize(2, 2, false, 0);
@@ -477,18 +482,42 @@ void pixel_fast_paths() {
             ScopedZeroAllocCheck no_alloc("GetPixelBilinear RGBA8");
             Color c{};
             tex.wrap_u = tex.wrap_v = 1;  // Clamp
-            get_bilinear(ptr, 0, 0, 0.25f, 0.25f, &c);
-            check(near_color(c, {1, 0, 0, 1}), "GetPixelBilinear texel center (0,0)");
-            get_bilinear(ptr, 0, 0, 0.75f, 0.25f, &c);
-            check(near_color(c, {0, 1, 0, 1}), "GetPixelBilinear texel center (1,0)");
-            get_bilinear(ptr, 0, 0, 0.5f, 0.5f, &c);
-            check(near_color(c, {0.5f, 0.5f, 0.5f, 1.0f}), "GetPixelBilinear 2x2 center average");
             get_bilinear(ptr, 0, 0, 0.0f, 0.0f, &c);
-            check(near_color(c, {1, 0, 0, 1}), "GetPixelBilinear Clamp at (0,0)");
+            check(near_color(c, {1, 0, 0, 1}), "GetPixelBilinear texel (0,0)");
+            get_bilinear(ptr, 0, 0, 0.5f, 0.0f, &c);
+            check(near_color(c, {0, 1, 0, 1}), "GetPixelBilinear texel (1,0)");
+            get_bilinear(ptr, 0, 0, 0.25f, 0.25f, &c);
+            check(near_color(c, {0.5f, 0.5f, 0.5f, 1.0f}), "GetPixelBilinear 2x2 center average");
+            get_bilinear(ptr, 0, 0, 1.0f, 1.0f, &c);
+            check(near_color(c, {1, 1, 1, 1}), "GetPixelBilinear Clamp at (1,1)");
             tex.wrap_u = tex.wrap_v = 0;  // Repeat
-            get_bilinear_direct(obj, 0, 0.0f, 0.25f, &c);
+            get_bilinear_direct(obj, 0, 0.75f, 0.0f, &c);
             check(near_color(c, {0.5f, 0.5f, 0.0f, 1.0f}), "GetPixelBilinear Repeat wraps x across seam");
         }
+    }
+
+    // 3b. Per-axis wrapModeU/V/W icalls and OOB SetPixel wrapping/clamping.
+    {
+        auto set_wu = icall<void (*)(intptr_t, int32_t)>("UnityEngine.Texture::set_wrapModeU_Injected(System.IntPtr,UnityEngine.TextureWrapMode)");
+        auto get_wu = icall<int32_t (*)(intptr_t)>("UnityEngine.Texture::get_wrapModeU_Injected(System.IntPtr)");
+        auto set_wv = icall<void (*)(intptr_t, int32_t)>("UnityEngine.Texture::set_wrapModeV_Injected(System.IntPtr,UnityEngine.TextureWrapMode)");
+        auto get_wv = icall<int32_t (*)(intptr_t)>("UnityEngine.Texture::get_wrapModeV_Injected(System.IntPtr)");
+        auto set_ww = icall<void (*)(intptr_t, int32_t)>("UnityEngine.Texture::set_wrapModeW_Injected(System.IntPtr,UnityEngine.TextureWrapMode)");
+        auto get_ww = icall<int32_t (*)(intptr_t)>("UnityEngine.Texture::get_wrapModeW_Injected(System.IntPtr)");
+        auto set_px = icall<void (*)(intptr_t, int32_t, int32_t, int32_t, int32_t, const Color*)>(
+            "UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+        Texture2D tex;
+        tex.reinitialize(4, 2, false, 0);
+        intptr_t ptr = reinterpret_cast<intptr_t>(&tex);
+        set_wu(ptr, 0);
+        set_wv(ptr, 1);
+        set_ww(ptr, 2);
+        check(get_wu(ptr) == 0 && get_wv(ptr) == 1 && get_ww(ptr) == 2, "wrapModeU/V/W round trip independently");
+        const Color red{1, 0, 0, 1};
+        set_px(ptr, 0, 0, -1, -5, &red);  // u wraps to 3, v clamps to 0
+        Color got{};
+        get_pixel(ptr, 0, 0, 3, 0, &got);
+        check(near_color(got, red), "SetPixel wraps Repeat U and clamps Clamp V");
     }
 
     // 4. ReadPixels -> GetPixel / GetPixels32 / GetPixels equivalence on an NPOT 160x48 RenderTexture.

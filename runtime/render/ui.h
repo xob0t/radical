@@ -27,7 +27,7 @@ public:
     bool receives_events = true;
     bool override_sorting = false;
     bool override_pixel_perfect = false;
-    float normalized_sorting_grid_size = 0.0f;
+    float normalized_sorting_grid_size = 0.1f;
     bool vertex_color_always_gamma_space = false;
     int32_t additional_shader_channels = 0;
     int32_t update_rect_transform_for_standalone = 0;
@@ -95,30 +95,37 @@ public:
     bool driven_cam_ortho = false;
     bool driven_valid = false;
 
-    // Cached root_canvas() for nested canvases, invalidated on reparent, Canvas class change, or graveyard flush.
+    // Cached root_canvas() for nested canvases, invalidated on reparent, Canvas class change, enable toggle, or graveyard flush.
     mutable Canvas* cached_root_ = nullptr;
     mutable uint64_t cached_root_reparent_gen_ = 0;
     mutable uint64_t cached_root_canvas_gen_ = 0;
     mutable uint64_t cached_root_gy_epoch_ = 0;
+    mutable uint64_t cached_root_enable_gen_ = 0;
 
     // Lazily allocated cache of built UI batches & GPU buffers for unchanged canvas subtrees.
     mutable std::unique_ptr<CanvasDrawCache> draw_cache;
 
     Camera* live_world_camera() const;
+    // Plain structural ancestor check ignoring activity/enabled state: used to gate RectTransform layout driving
+    // so an inactive nested canvas (whose managed isRootCanvas is true) never overwrites its own RectTransform.
+    bool has_ancestor_canvas() const;
     Canvas* root_canvas() const;
     bool is_root_canvas() const {
-        if (game_object && !game_object->is_destroyed()) {
-            Transform* t = game_object->transform();
-            if (!t || !t->parent) return true;
-        }
+        if (!enabled || !game_object || game_object->is_destroyed() || !game_object->active_in_hierarchy()) return true;
+        Transform* t = game_object->transform();
+        if (!t || !t->parent) return true;
         return root_canvas() == this;
     }
     Rect pixel_rect() const;
     Vector2 rendering_display_size() const;
     // What Canvas.renderMode and Canvas.worldCamera return: a nested canvas answers with its root canvas's (its own
     // serialized values are ignored while it is nested), so a GraphicRaycaster on a nested canvas raycasts through
-    // the root's camera.
-    int32_t effective_render_mode() const { return root_canvas()->render_mode; }
+    // the root's camera. In Unity, ScreenSpaceCamera with a null worldCamera reports ScreenSpaceOverlay (0).
+    int32_t effective_render_mode() const {
+        const Canvas* root = root_canvas();
+        if (root->render_mode == 1 && !root->live_world_camera()) return 0;
+        return root->render_mode;
+    }
     bool effective_pixel_perfect() const {
         if (override_pixel_perfect) return pixel_perfect;
         Canvas* root = root_canvas();
@@ -292,6 +299,9 @@ bool rect_contains_screen_point(const RectTransform* rt, const Vector2& screen_p
 // OnChildRectTransformDimensionsChange (uGUI's LayoutGroup lays its children out again on it). TextMeshPro measures
 // its text again on the first.
 void rect_transform_resized(RectTransform* rt, const Rect& before);
+// Sends OnRectTransformDimensionsChange directly to `go`'s behaviours (including disabled behaviours and inactive
+// GameObjects), matching Unity's Canvas.scaleFactor self notification.
+void notify_go_dimensions_change(GameObject* go);
 // An Animator is about to write a RectTransform's size or anchors: its rect from before the pass's first write is
 // kept, and flush_animated_rect_transforms() (after the animation passes) notifies as above, once per RectTransform.
 void rect_transform_animated(RectTransform* rt);

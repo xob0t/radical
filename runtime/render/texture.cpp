@@ -267,13 +267,25 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
     const bool half = texture_format == fmt::tex::RGBAHalf;
-    pixel_format = half ? gfx::Format::RGBA16F : gfx::Format::RGBA8;
-    const size_t stride = half ? 8 : 4;
-    uint8_t pixel[8];
-    if (half) expand_half_colors(pixel, reinterpret_cast<const uint8_t*>(&fill), 1);
-    else std::memcpy(pixel, &fill, 4);
-    pixels.resize(size_t(width) * height * stride);
-    for (size_t i = 0; i < pixels.size(); i += stride) std::memcpy(&pixels[i], pixel, stride);
+    const bool a8 = texture_format == fmt::tex::Alpha8;
+    const bool r8 = texture_format == fmt::tex::R8;
+    const bool rgb24 = texture_format == fmt::tex::RGB24;
+    if (half) {
+        pixel_format = gfx::Format::RGBA16F;
+        uint8_t pixel[8];
+        expand_half_colors(pixel, reinterpret_cast<const uint8_t*>(&fill), 1);
+        pixels.resize(size_t(width) * height * 8);
+        for (size_t i = 0; i < pixels.size(); i += 8) std::memcpy(&pixels[i], pixel, 8);
+    } else if (a8 || r8) {
+        pixel_format = a8 ? gfx::Format::A8 : gfx::Format::R8;
+        const uint8_t v = uint8_t(a8 ? ((fill >> 24) & 0xffu) : (fill & 0xffu));
+        pixels.assign(size_t(width) * height, v);
+    } else {
+        pixel_format = gfx::Format::RGBA8;
+        const uint32_t packed = rgb24 ? (fill | 0xff000000u) : fill;
+        pixels.resize(size_t(width) * height * 4);
+        for (size_t i = 0; i < pixels.size(); i += 4) std::memcpy(&pixels[i], &packed, 4);
+    }
     pixels_have_mips = false;
     pixels_level = 0;
     tex.reset();
@@ -680,16 +692,16 @@ inline void read_uncompressed_rgba8_row(gfx::Format f, const uint8_t* src, int w
         case gfx::Format::R8:
             for (int col = 0; col < w; ++col, ++src, dst += 4) {
                 dst[0] = src[0];
-                dst[1] = 0;
-                dst[2] = 0;
+                dst[1] = 255;
+                dst[2] = 255;
                 dst[3] = 255;
             }
             return;
         case gfx::Format::A8:
             for (int col = 0; col < w; ++col, ++src, dst += 4) {
-                dst[0] = 0;
-                dst[1] = 0;
-                dst[2] = 0;
+                dst[0] = 255;
+                dst[1] = 255;
+                dst[2] = 255;
                 dst[3] = src[0];
             }
             return;
@@ -724,27 +736,32 @@ inline void read_uncompressed_rgba8_row(gfx::Format f, const uint8_t* src, int w
     }
 }
 
-inline void read_uncompressed_color_row(gfx::Format f, const uint8_t* src, int w, Color* dst) {
+template <bool Div255>
+inline void read_uncompressed_color_row_impl(gfx::Format f, const uint8_t* src, int w, Color* dst) {
+    auto cvt = [](uint8_t b) -> float {
+        if constexpr (Div255) return float(b) / 255.0f;
+        else return float(b) * (1.0f / 255.0f);
+    };
     switch (f) {
         case gfx::Format::RGBA8:
             for (int col = 0; col < w; ++col, src += 4)
-                dst[col] = {src[0] / 255.0f, src[1] / 255.0f, src[2] / 255.0f, src[3] / 255.0f};
+                dst[col] = {cvt(src[0]), cvt(src[1]), cvt(src[2]), cvt(src[3])};
             return;
         case gfx::Format::BGRA8:
             for (int col = 0; col < w; ++col, src += 4)
-                dst[col] = {src[2] / 255.0f, src[1] / 255.0f, src[0] / 255.0f, src[3] / 255.0f};
+                dst[col] = {cvt(src[2]), cvt(src[1]), cvt(src[0]), cvt(src[3])};
             return;
         case gfx::Format::R8:
             for (int col = 0; col < w; ++col, ++src)
-                dst[col] = {src[0] / 255.0f, 0.0f, 0.0f, 1.0f};
+                dst[col] = {cvt(src[0]), 1.0f, 1.0f, 1.0f};
             return;
         case gfx::Format::A8:
             for (int col = 0; col < w; ++col, ++src)
-                dst[col] = {0.0f, 0.0f, 0.0f, src[0] / 255.0f};
+                dst[col] = {1.0f, 1.0f, 1.0f, cvt(src[0])};
             return;
         case gfx::Format::RG8:
             for (int col = 0; col < w; ++col, src += 2)
-                dst[col] = {src[0] / 255.0f, src[1] / 255.0f, 0.0f, 1.0f};
+                dst[col] = {cvt(src[0]), cvt(src[1]), 0.0f, 1.0f};
             return;
         case gfx::Format::RGBA16F:
             for (int col = 0; col < w; ++col, src += 8) dst[col] = read_half_color(src);
@@ -755,6 +772,14 @@ inline void read_uncompressed_color_row(gfx::Format f, const uint8_t* src, int w
         default:
             return;
     }
+}
+
+inline void read_uncompressed_color_row(gfx::Format f, const uint8_t* src, int w, Color* dst) {
+    read_uncompressed_color_row_impl<false>(f, src, w, dst);
+}
+
+inline void read_uncompressed_pixel_color(gfx::Format f, const uint8_t* src, Color& dst) {
+    read_uncompressed_color_row_impl<true>(f, src, 1, &dst);
 }
 
 }  // namespace
@@ -833,7 +858,7 @@ bool Texture2D::read_pixel_color(int x, int y, Color& out) {
     if (bpp > 0) {
         if (pixels.size() < level0 * bpp) return false;
         const uint8_t* src = pixels.data() + (size_t(y) * size_t(width) + size_t(x)) * bpp;
-        read_uncompressed_color_row(pixel_format, src, 1, &out);
+        read_uncompressed_pixel_color(pixel_format, src, out);
         return true;
     }
     uint8_t px[4];
@@ -1069,7 +1094,8 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool
             return tex.get();
         }
     }
-    // Mips the data doesn't carry are generated, for uncompressed formats; a CPU decode or paletted format has mip 0 only.
+    // Mips the data doesn't carry are generated, for uncompressed renderable formats; a CPU decode, A8 (non-RT on
+    // D3D11), or paletted format has mip 0 only unless prebuilt mips are uploaded.
 #ifdef __vita__
     // sceGxm does not generate runtime mip chains (generate_mips is a no-op): allocate mip 0 only when the
     // pixels do not already carry a mip chain, avoiding +33% dead CDRAM and preserving update_texture() renaming.
@@ -1078,8 +1104,8 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool
     constexpr bool can_generate_mips = true;
 #endif
     const int levels = upload_mips ? held
-                     : can_generate_mips && !was_decoded && !gfx::is_block(upload_format) &&
-                               !gfx::is_paletted(upload_format)
+                     : can_generate_mips && !was_decoded && upload_format != gfx::Format::A8 &&
+                               !gfx::is_block(upload_format) && !gfx::is_paletted(upload_format)
                            ? mip_count
                            : 1;
     d.mips = std::max(1, levels);
@@ -1510,6 +1536,7 @@ void set_texture_header(Texture* tex, serialize::unity::Texture2D& t) {
     tex->mip_bias = t.mip_bias;
     tex->wrap_u = t.wrap_u;
     tex->wrap_v = t.wrap_v;
+    tex->wrap_w = t.wrap_w;
 }
 
 Object* load_texture2d(serialize::ObjectHandle h) {
@@ -1545,7 +1572,7 @@ struct RenderTextureData {
     int32_t color_format = fmt::R8G8B8A8_UNorm;
     int32_t depth_format = fmt::None;
     bool use_mipmap = false;
-    int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1;
+    int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1, wrap_w = 1;
     float mip_bias = 0;
 };
 const serialize::Field kRenderTextureFields[] = {
@@ -1560,6 +1587,7 @@ const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_MipBias", F32, mip_bias),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapU|m_TextureSettings.m_WrapMode", I32, wrap_u),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapV|m_TextureSettings.m_WrapMode", I32, wrap_v),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapW|m_TextureSettings.m_WrapMode", I32, wrap_w),
 };
 const serialize::FieldTable kRenderTextureTable = {
     "RenderTexture", kRenderTextureFields,
@@ -1580,6 +1608,7 @@ Object* load_render_texture(serialize::ObjectHandle h) {
     rt->mip_bias = d.mip_bias;
     rt->wrap_u = d.wrap_u;
     rt->wrap_v = d.wrap_v;
+    rt->wrap_w = d.wrap_w;
     rt->managed_class = render_classes().render_texture;
     return rt;
 }

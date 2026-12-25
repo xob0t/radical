@@ -35,20 +35,21 @@ def sha(b: bytes) -> str:
 
 
 # A RadicalMethodDesc row: { name, &return type, param types, invoker, param_count, flags, iflags, is_instance,
-# direct_void0 } (runtime/dn2cpp/dn2cpp_radical.h).
+# direct_kind } (runtime/dn2cpp/dn2cpp_radical.h).
 _METHOD_ROW = re.compile(r'\{ "(?:[^"\\]|\\.)*", &\w+, \w+, (nullptr|reinterpret_cast<void\*>\(&(\w+)\)), '
-                         r'\d+u, \d+u, \d+u, ([01])u, ([01])u \}')
+                         r'\d+u, \d+u, \d+u, ([01])u, ([0-3])u \}')
 
 
 def row_invoker(line):
-    """What a RadicalMethodDesc row's invoker points at: a `_rad_inv_` thunk, or, for a zero-arg void instance method
-    on a reference type (direct_void0), the method's own body. None when the line is no such row or has no invoker."""
+    """What a RadicalMethodDesc row's invoker points at: a `_rad_inv_` thunk, or, for a zero-arg void/bool/obj
+    instance method on a reference type (direct_kind 1..3), the method's own body. None when the line is no such
+    row or has no invoker."""
     m = _METHOD_ROW.search(line)
     if not m or m.group(1) == "nullptr":
         return None
-    sym, direct = m.group(2), m.group(4) == "1"
+    sym, direct = m.group(2), m.group(4) != "0"
     if direct == sym.startswith("_rad_inv_"):
-        raise AssertionError(f"direct_void0 {int(direct)} with invoker {sym}: {line.strip()}")
+        raise AssertionError(f"direct_kind {m.group(4)} with invoker {sym}: {line.strip()}")
     return sym
 
 

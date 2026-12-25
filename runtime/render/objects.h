@@ -41,7 +41,7 @@ public:
     int mip_count = 1;
     int32_t graphics_format = 8;  // GraphicsFormat
     int filter = 1;               // FilterMode: 0 Point, 1 Bilinear, 2 Trilinear
-    int wrap_u = 0, wrap_v = 0;   // TextureWrapMode
+    int wrap_u = 0, wrap_v = 0, wrap_w = 0;  // TextureWrapMode
     int aniso = 1;
     float mip_bias = 0;
     // The device texture to sample, made or updated on demand. Null if there is none.
@@ -211,7 +211,7 @@ struct RenderTextureDescriptor {
 class RenderTexture final : public Texture {
 public:
     RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) {
-        wrap_u = wrap_v = 1;  // Clamp. Texture2D starts at Repeat.
+        wrap_u = wrap_v = wrap_w = 1;  // Clamp. Texture2D starts at Repeat.
         register_object();
     }
     ~RenderTexture() override;

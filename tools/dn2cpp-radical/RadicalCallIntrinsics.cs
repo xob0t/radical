@@ -1,6 +1,8 @@
 // RadicalCallIntrinsics: lowers non-CoreLib MethodImplAttributes.InternalCall
 // declarations (UnityEngine.*, Radical.QuadBatch, etc.) directly to shared
-// per-icall cached slots resolved via dn2cpp_radical_resolve_icall_slot().
+// per-icall cached slots resolved via dn2cpp_radical_resolve_icall_slot(),
+// and lowers bit-exact UnityEngine.Mathf primitives directly to single-precision
+// C++ / <cmath> expressions (avoiding double promotion and out-of-line calls).
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -148,12 +150,258 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
         }
     }
 
+    // Bit-exact UnityEngine.Mathf intrinsics:
+    //
+    // Unity's UnityEngine.CoreModule implements Mathf.Sqrt/Floor/Ceil/Round/*ToInt as
+    // `(float)System.Math.X((double)f)` (double-precision conversion + libm + narrowing),
+    // and leaves Mathf.Clamp/Clamp01/Lerp/InverseLerp (and Sign in older Unity) as
+    // out-of-line cross-TU calls.
+    //
+    // Only methods that are mathematically AND empirically bit-identical to Unity's IL
+    // across all 2^32 float32 inputs (including NaN, -0.0f, +/-Inf, subnormals, ties-to-even,
+    // and Unity's exact NaN/min>max branch semantics) are lowered here.
+    // Transcendentals (Sin/Cos/Tan/Asin/Acos/Atan/Atan2/Pow/Exp/Log/Log10) are intentionally
+    // NOT lowered to float libm because single-precision libm differs by 1 ULP from
+    // `(float)double_op((double)x)` and would break PC/Vita route determinism.
+    private static bool IsPrimitive(TypeDesc t, PrimitiveTypeCode code)
+        => t.Kind == TypeKind.Primitive && t.Primitive == code;
+
+    private static Action<MethodCompiler>? TryResolveUnityMathf(MethodInfo callee)
+    {
+        if (!callee.IsStatic
+            || callee.DeclaringClass.FullName != "UnityEngine.Mathf"
+            || callee.Signature.GenericParameterCount != 0
+            || (callee.ImplAttributes & MethodImplAttributes.InternalCall) != 0
+            || callee.Rva == 0)
+            return null;
+
+        var sig = callee.Signature;
+        var ps = sig.ParameterTypes;
+        var ret = sig.ReturnType;
+
+        // 1-arg float -> float
+        if (ps.Length == 1 && IsPrimitive(ps[0], PrimitiveTypeCode.Single) && IsPrimitive(ret, PrimitiveTypeCode.Single))
+        {
+            switch (callee.Name)
+            {
+                case "Sqrt":
+                    return mc => EmitMathfUnaryFloat(mc, "std::sqrt");
+                case "Floor":
+                    return mc => EmitMathfUnaryFloat(mc, "std::floor");
+                case "Ceil":
+                    return mc => EmitMathfUnaryFloat(mc, "std::ceil");
+                case "Round":
+                    return mc => EmitMathfUnaryFloat(mc, "std::nearbyint");
+                case "Abs":
+                    return mc => EmitMathfUnaryFloat(mc, "std::fabs");
+                case "Clamp01":
+                    return EmitMathfClamp01;
+                case "Sign":
+                    return EmitMathfSign;
+                default:
+                    return null;
+            }
+        }
+
+        // 1-arg float -> int32
+        if (ps.Length == 1 && IsPrimitive(ps[0], PrimitiveTypeCode.Single) && IsPrimitive(ret, PrimitiveTypeCode.Int32))
+        {
+            return callee.Name switch
+            {
+                "FloorToInt" => mc => EmitMathfRoundToInt(mc, "std::floor"),
+                "CeilToInt" => mc => EmitMathfRoundToInt(mc, "std::ceil"),
+                "RoundToInt" => mc => EmitMathfRoundToInt(mc, "std::nearbyint"),
+                _ => null,
+            };
+        }
+
+        // 1-arg int32 -> int32
+        if (ps.Length == 1 && IsPrimitive(ps[0], PrimitiveTypeCode.Int32) && IsPrimitive(ret, PrimitiveTypeCode.Int32))
+        {
+            if (callee.Name == "Abs")
+                return mc =>
+                {
+                    var a = mc.Pop();
+                    mc.Push(StackKind.I4, "int32_t", $"dn2cpp_math_abs_int(static_cast<int32_t>({a.Expr}))");
+                };
+            return null;
+        }
+
+        // 2-arg float -> float (Unity IL: a < b ? a : b and a > b ? a : b, NOT System.Math.Min/Max)
+        if (ps.Length == 2
+            && IsPrimitive(ps[0], PrimitiveTypeCode.Single)
+            && IsPrimitive(ps[1], PrimitiveTypeCode.Single)
+            && IsPrimitive(ret, PrimitiveTypeCode.Single))
+        {
+            return callee.Name switch
+            {
+                "Min" => mc => EmitMathfMinMax(mc, isFloat: true, isMax: false),
+                "Max" => mc => EmitMathfMinMax(mc, isFloat: true, isMax: true),
+                _ => null,
+            };
+        }
+
+        // 2-arg int32 -> int32
+        if (ps.Length == 2
+            && IsPrimitive(ps[0], PrimitiveTypeCode.Int32)
+            && IsPrimitive(ps[1], PrimitiveTypeCode.Int32)
+            && IsPrimitive(ret, PrimitiveTypeCode.Int32))
+        {
+            return callee.Name switch
+            {
+                "Min" => mc => EmitMathfMinMax(mc, isFloat: false, isMax: false),
+                "Max" => mc => EmitMathfMinMax(mc, isFloat: false, isMax: true),
+                _ => null,
+            };
+        }
+
+        // 3-arg float -> float
+        if (ps.Length == 3
+            && IsPrimitive(ps[0], PrimitiveTypeCode.Single)
+            && IsPrimitive(ps[1], PrimitiveTypeCode.Single)
+            && IsPrimitive(ps[2], PrimitiveTypeCode.Single)
+            && IsPrimitive(ret, PrimitiveTypeCode.Single))
+        {
+            return callee.Name switch
+            {
+                "Clamp" => mc => EmitMathfClamp(mc, isFloat: true),
+                "Lerp" => mc => EmitMathfLerp(mc, clamped: true),
+                "LerpUnclamped" => mc => EmitMathfLerp(mc, clamped: false),
+                "InverseLerp" => EmitMathfInverseLerp,
+                _ => null,
+            };
+        }
+
+        // 3-arg int32 -> int32
+        if (ps.Length == 3
+            && IsPrimitive(ps[0], PrimitiveTypeCode.Int32)
+            && IsPrimitive(ps[1], PrimitiveTypeCode.Int32)
+            && IsPrimitive(ps[2], PrimitiveTypeCode.Int32)
+            && IsPrimitive(ret, PrimitiveTypeCode.Int32))
+        {
+            if (callee.Name == "Clamp")
+                return mc => EmitMathfClamp(mc, isFloat: false);
+            return null;
+        }
+
+        return null;
+    }
+
+    private static void EmitMathfUnaryFloat(MethodCompiler mc, string cppFunc)
+    {
+        var a = mc.Pop();
+        mc.Push(StackKind.R8, "float", $"{cppFunc}(static_cast<float>({a.Expr}))");
+    }
+
+    private static void EmitMathfRoundToInt(MethodCompiler mc, string cppFunc)
+    {
+        var a = mc.Pop();
+        mc.Push(StackKind.I4, "int32_t",
+            $"dn2cpp_convert_to_integer_native<int32_t>({cppFunc}(static_cast<float>({a.Expr})))");
+    }
+
+    private static void EmitMathfClamp01(MethodCompiler mc)
+    {
+        var a = mc.Pop();
+        string v = mc.NewTemp("float");
+        mc.Emit($"{v} = static_cast<float>({a.Expr});");
+        mc.Push(StackKind.R8, "float", $"(({v} < 0.0f) ? 0.0f : (({v} > 1.0f) ? 1.0f : {v}))");
+    }
+
+    private static void EmitMathfSign(MethodCompiler mc)
+    {
+        var a = mc.Pop();
+        string v = mc.NewTemp("float");
+        mc.Emit($"{v} = static_cast<float>({a.Expr});");
+        // Matches Unity's `f >= 0f ? 1f : -1f` (including +0/-0 -> 1f and NaN -> -1f).
+        mc.Push(StackKind.R8, "float", $"(({v} >= 0.0f) ? 1.0f : -1.0f)");
+    }
+
+    private static void EmitMathfMinMax(MethodCompiler mc, bool isFloat, bool isMax)
+    {
+        var b = mc.Pop();
+        var a = mc.Pop();
+        string ct = isFloat ? "float" : "int32_t";
+        StackKind kind = isFloat ? StackKind.R8 : StackKind.I4;
+        string va = mc.NewTemp(ct);
+        string vb = mc.NewTemp(ct);
+        mc.Emit($"{va} = static_cast<{ct}>({a.Expr});");
+        mc.Emit($"{vb} = static_cast<{ct}>({b.Expr});");
+        string op = isMax ? ">" : "<";
+        mc.Push(kind, ct, $"(({va} {op} {vb}) ? {va} : {vb})");
+    }
+
+    private static void EmitMathfClamp(MethodCompiler mc, bool isFloat)
+    {
+        var hi = mc.Pop();
+        var lo = mc.Pop();
+        var val = mc.Pop();
+        string ct = isFloat ? "float" : "int32_t";
+        StackKind kind = isFloat ? StackKind.R8 : StackKind.I4;
+        string vv = mc.NewTemp(ct);
+        string vlo = mc.NewTemp(ct);
+        string vhi = mc.NewTemp(ct);
+        mc.Emit($"{vv} = static_cast<{ct}>({val.Expr});");
+        mc.Emit($"{vlo} = static_cast<{ct}>({lo.Expr});");
+        mc.Emit($"{vhi} = static_cast<{ct}>({hi.Expr});");
+        // Matches Unity's `if (v < lo) v = lo; else if (v > hi) v = hi; return v;`
+        // (never throws when lo > hi; passes NaN through unchanged).
+        mc.Push(kind, ct, $"(({vv} < {vlo}) ? {vlo} : (({vv} > {vhi}) ? {vhi} : {vv}))");
+    }
+
+    private static void EmitMathfLerp(MethodCompiler mc, bool clamped)
+    {
+        var t = mc.Pop();
+        var b = mc.Pop();
+        var a = mc.Pop();
+        string va = mc.NewTemp("float");
+        string vb = mc.NewTemp("float");
+        string vt = mc.NewTemp("float");
+        mc.Emit($"{va} = static_cast<float>({a.Expr});");
+        mc.Emit($"{vb} = static_cast<float>({b.Expr});");
+        mc.Emit($"{vt} = static_cast<float>({t.Expr});");
+        if (clamped)
+            mc.Emit($"{vt} = (({vt} < 0.0f) ? 0.0f : (({vt} > 1.0f) ? 1.0f : {vt}));");
+        if (mc.Comp.MonoFloatSemantics)
+        {
+            mc.Push(StackKind.R8, "float",
+                $"static_cast<float>(static_cast<double>({va}) + ((static_cast<double>({vb}) - static_cast<double>({va})) * static_cast<double>({vt})))");
+        }
+        else
+        {
+            mc.Push(StackKind.R8, "float", $"({va} + (({vb} - {va}) * {vt}))");
+        }
+    }
+
+    private static void EmitMathfInverseLerp(MethodCompiler mc)
+    {
+        var val = mc.Pop();
+        var b = mc.Pop();
+        var a = mc.Pop();
+        string va = mc.NewTemp("float");
+        string vb = mc.NewTemp("float");
+        string vv = mc.NewTemp("float");
+        string vr = mc.NewTemp("float");
+        string vq = mc.NewTemp("float");
+        mc.Emit($"{va} = static_cast<float>({a.Expr});");
+        mc.Emit($"{vb} = static_cast<float>({b.Expr});");
+        mc.Emit($"{vv} = static_cast<float>({val.Expr});");
+        mc.Emit($"{vr} = 0.0f;");
+        string qExpr = mc.Comp.MonoFloatSemantics
+            ? $"static_cast<float>((static_cast<double>({vv}) - static_cast<double>({va})) / (static_cast<double>({vb}) - static_cast<double>({va})))"
+            : $"(({vv} - {va}) / ({vb} - {va}))";
+        mc.Emit($"if ({va} != {vb}) {{ {vq} = {qExpr}; {vr} = (({vq} < 0.0f) ? 0.0f : (({vq} > 1.0f) ? 1.0f : {vq})); }}");
+        mc.Push(StackKind.R8, "float", vr);
+    }
+
     // Selecting a lowering emits nothing: dn2cpp also asks it for the methods a delegate, an address or reflection
     // binds, and replays the lowering as that method's own body.
     public Action<MethodCompiler>? ResolveCall(MethodInfo callee, bool isCallvirt)
     {
         if (IsBinaryFormatterSerialize(callee) || IsBinaryFormatterDeserialize(callee))
             return mc => EmitBinaryFormatterCall(mc, callee, isCallvirt);
+        if (TryResolveUnityMathf(callee) is { } mathf)
+            return mathf;
         if (!IsRadicalInternalCall(callee.DeclaringClass, callee))
             return null;
         return mc => EmitIcall(mc, callee);

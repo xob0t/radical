@@ -1,0 +1,8 @@
+BEGIN canvas-group-utility inactive-group-msg
+gap_alpha
+cg_msg P
+cg_msg I
+gap_disable
+cg_msg P
+cg_msg I
+END

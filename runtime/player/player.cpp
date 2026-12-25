@@ -4031,6 +4031,10 @@ void for_each_native_ref(Object* o, F&& f) {
             if (r->has_property_block) {
                 for (const auto& [id, v] : r->rare_->property_block.all())
                     if (render::Texture* t = v.texture()) f(t);
+                for (const auto& slot : r->rare_->material_property_blocks) {
+                    for (const auto& [id, v] : slot.props.all())
+                        if (render::Texture* t = v.texture()) f(t);
+                }
             }
         }
     };

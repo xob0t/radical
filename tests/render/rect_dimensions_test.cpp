@@ -5,7 +5,8 @@
 //   whose size changed with it (a fixed-size child gets nothing, nor does anything below it);
 // - with the parent's sendChildDimensionsChange on, its behaviours get OnChildRectTransformDimensionsChange after each
 //   child's own message;
-// - nothing goes out when the size didn't change; a behaviour before Awake gets it, a disabled one doesn't;
+// - nothing goes out when the size didn't change; behaviours before Awake, disabled behaviours, and RectTransforms on
+//   inactive GameObjects all still get it (matching Unity's childdims-inactive conformance probe);
 // - Animator writes are kept and flushed once per RectTransform;
 // - reparenting a stretched RectTransform under a parent of another size sends it;
 // - a root canvas's scaleFactor change reaches its subtree.
@@ -101,9 +102,24 @@ int main() {
         stretched.mb->enabled = false;
         resize(root.rt, {320, 100});
         expect(got(root.mb), "a behaviour before Awake gets it, as in Unity");
-        expect(!got(stretched.mb) && got(under_stretched.mb), "a disabled behaviour doesn't; its subtree still does");
+        expect(got(stretched.mb) && got(under_stretched.mb),
+               "a disabled behaviour and its subtree both get it, as in Unity");
         root.mb->did_awake = true;
         stretched.mb->enabled = true;
+
+        // Inactive child GameObject and disabled parent behaviour with sendChildDimensionsChange (childdims-inactive).
+        g_got.clear();
+        g_child.clear();
+        root.rt->send_child_dimensions_change = true;
+        root.mb->enabled = false;
+        fixed.go->set_active_self(false);
+        resize(fixed.rt, {65, 50});
+        expect(g_got.size() == 3 && g_got[0] == under_fixed.mb->instance_id && g_got[1] == fixed.mb->instance_id &&
+                   g_got[2] == -root.mb->instance_id,
+               "an inactive child's resize notifies its stretched child, itself, and its disabled parent (childdims-inactive)");
+        root.mb->enabled = true;
+        root.rt->send_child_dimensions_change = false;
+        fixed.go->set_active_self(true);
     }
 
     // 1b. OnChildRectTransformDimensionsChange: a parent with sendChildDimensionsChange on hears of its direct
@@ -179,7 +195,8 @@ int main() {
         expect(g_got.empty(), "a fixed-size one keeps its size: nothing");
     }
 
-    // 4. A root canvas's scaleFactor change reaches its subtree.
+    // 4. A root canvas's scaleFactor change notifies resized children (including disabled & inactive) bottom-up
+    //    and skips fixed-size children, matching Unity's RectTransform resize rules.
     {
         auto* go = new GameObject();
         auto* rt = new RectTransform();
@@ -189,11 +206,17 @@ int main() {
         auto* mb = new MonoBehaviour();
         go->add_component(mb);
         Node inside = node(rt, lo, hi, {0, 0});
+        Node inside_dis = node(rt, lo, hi, {0, 0});
+        inside_dis.mb->enabled = false;
+        Node inside_inact = node(rt, lo, hi, {0, 0});
+        inside_inact.go->set_active_self(false);
+        Node fixed_ch = node(rt, mid, mid, {40, 40});
         canvas->update_rect_transform(true);
         g_got.clear();
         canvas->scale_factor = 2.0f;
         canvas->update_rect_transform(true);
-        expect(got(mb) && got(inside.mb), "a scaleFactor change notifies the canvas's subtree");
+        expect(got(mb) && got(inside.mb) && got(inside_dis.mb) && got(inside_inact.mb) && !got(fixed_ch.mb),
+               "a scaleFactor change notifies stretched children (including disabled/inactive) and skips fixed ones");
     }
 
     render::set_dimensions_change_observer_for_test(nullptr);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -126,6 +127,15 @@ namespace UnityEngine
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern int NativeMissing(int value);
+    }
+
+    public struct Mathf
+    {
+        public static float Sqrt(float f) { return (float)Math.Sqrt((double)f); }
+        public static float Clamp(float value, float min, float max) { if (value < min) value = min; else if (value > max) value = max; return value; }
+        public static float Clamp01(float value) { if (value < 0f) return 0f; if (value > 1f) return 1f; return value; }
+        public static float Lerp(float a, float b, float t) { return a + (b - a) * Clamp01(t); }
+        public static int FloorToInt(float f) { return (int)Math.Floor((double)f); }
     }
 
     // Engine icalls on nested types: Radical registers them as Ns.Outer/Inner::Method(params), with
@@ -398,6 +408,95 @@ namespace RadicalBridgeTest
         public void Add(ref int delta) { Total += delta; delta++; }
     }
 
+    // Class enumerator exercising direct_bool0 (MoveNext) and direct_obj0 (get_Current),
+    // zero-allocation hot stepping, and exception propagation out of both direct hooks.
+    public sealed class DirectCoroutineProbe : IEnumerator
+    {
+        private readonly int _limit;
+        private readonly int _throwOnStep;
+        private readonly bool _throwCurrent;
+        private readonly string _tag;
+        private int _step;
+        private object _current;
+
+        public DirectCoroutineProbe(int limit, int throwOnStep, bool throwCurrent, string tag)
+        {
+            _limit = limit;
+            _throwOnStep = throwOnStep;
+            _throwCurrent = throwCurrent;
+            _tag = tag;
+        }
+
+        public bool MoveNext()
+        {
+            _step++;
+            if (_throwOnStep > 0 && _step == _throwOnStep)
+                throw new InvalidOperationException("movenext-boom");
+            if (_step > _limit)
+            {
+                _current = null;
+                return false;
+            }
+            _current = (_step & 1) == 1 ? (object)_tag : null;
+            return true;
+        }
+
+        public object Current
+        {
+            get
+            {
+                if (_throwCurrent)
+                    throw new InvalidOperationException("current-boom");
+                return _current;
+            }
+        }
+
+        public void Reset() { _step = 0; _current = null; }
+        public int Steps { get { return _step; } }
+    }
+
+    // Class enumerator with a static constructor (.cctor) to verify lazy promotion from
+    // il2cpp_runtime_invoke to direct_bool0 / direct_obj0 only after .cctor finishes.
+    public sealed class CctorEnumeratorProbe : IEnumerator
+    {
+        public static int InitCount;
+        private int _step;
+
+        static CctorEnumeratorProbe()
+        {
+            InitCount++;
+        }
+
+        public bool MoveNext()
+        {
+            _step++;
+            return _step <= 3;
+        }
+
+        public object Current { get { return _step == 1 ? "cctor-first" : null; } }
+        public void Reset() { _step = 0; }
+    }
+
+    // Boxed value-type enumerator: direct_bool0 / direct_obj0 must decline value types so
+    // il2cpp_runtime_invoke handles boxed-this unboxing and mutates the boxed struct in place.
+    public struct StructEnumeratorProbe : IEnumerator
+    {
+        private int _step;
+        private string _cur;
+
+        public bool MoveNext()
+        {
+            _step++;
+            if (_step == 1) { _cur = "s1"; return true; }
+            if (_step == 2) { _cur = "s2"; return true; }
+            _cur = null;
+            return false;
+        }
+
+        public object Current { get { return _cur; } }
+        public void Reset() { _step = 0; _cur = null; }
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
         public static int FinalizedCount;
@@ -636,6 +735,29 @@ namespace RadicalBridgeTest
         // A value type's instance method through il2cpp_runtime_invoke (Counter below).
         public static int CounterProbe() { var c = new Counter(); int d = 1; c.Add(ref d); return c.Total; }
 
+        // Coroutine / enumerator probes for direct_bool0, direct_obj0, compiler iterators,
+        // boxed struct enumerators, and lazy .cctor promotion.
+        public static IEnumerator MakeDirectEnumerator(int limit, int throwOnStep, bool throwCurrent)
+        {
+            return new DirectCoroutineProbe(limit, throwOnStep, throwCurrent, "step-tag");
+        }
+
+        public static IEnumerator MakeYieldCoroutine()
+        {
+            yield return null;
+            yield return "yield-second";
+        }
+
+        public static IEnumerator MakeBoxedStructEnumerator()
+        {
+            return new StructEnumeratorProbe();
+        }
+
+        public static IEnumerator TouchCctorEnumerator()
+        {
+            return new CctorEnumeratorProbe();
+        }
+
         // A parameter the typed invokers can't take (CultureInfo maps to a const intrinsic payload): its method-table
         // row has no invoker, so il2cpp_runtime_invoke must raise, not return null.
         public static int NoInvoker(CultureInfo culture)
@@ -797,6 +919,15 @@ namespace RadicalBridgeTest
         public void ThrowBoom()
         {
             throw new InvalidOperationException("boom-from-managed");
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static float MathfBridgeProbe(float x, float a, float b, float t)
+        {
+            float s = UnityEngine.Mathf.Sqrt(x);
+            float c = UnityEngine.Mathf.Clamp(s, a, b);
+            float l = UnityEngine.Mathf.Lerp(a, b, t);
+            return c + l + (float)UnityEngine.Mathf.FloorToInt(c);
         }
 
         public int VerifyBinaryFormatter(string filePath)

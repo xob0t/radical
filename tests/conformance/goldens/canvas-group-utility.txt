@@ -1,0 +1,134 @@
+BEGIN canvas-group-utility default
+canvas_default isRoot=1 rootName=FreshCanvas mode=2 cam=null sf=f:3F800000 rppu=f:42C80000 pp=0 opp=0 os=0 so=0 slid=0 sln=Default cslv=0 td=0 pd=f:42C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 prScreen=1 rdsScreen=0 rds=f:42C80000,f:42C80000
+os_lifecycle root=0 afterNest=0 nested=1 afterUnnest=1
+so_range max=32767 over=-25536 under=25536 neg=-5
+sf_range sf25=f:40200000 sf0=f:38D1B717 sfNeg=f:38D1B717
+canvas_misc_set asc=25 g001=f:3C23D70A g25=f:3E800000 g0=f:3DCCCCCD gNeg=f:3DCCCCCD g2=f:3F800000
+c_ov1 isRoot=1 rootName=Ov1 mode=0 cam=null sf=f:3F800000 rppu=f:42C80000 pp=0 opp=0 os=0 so=0 slid=0 sln=Default cslv=0 td=0 pd=f:42C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 prScreen=1 rdsScreen=1
+c_ov2 isRoot=1 rootName=Ov2 mode=0 cam=null sf=f:40000000 rppu=f:42C80000 pp=0 opp=0 os=0 so=5 slid=0 sln=Default cslv=0 td=0 pd=f:42C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 prScreen=1 rdsScreen=1
+c_camPersp isRoot=1 rootName=CamPersp mode=1 cam=PerspCam sf=f:3F800000 rppu=f:42C80000 pp=0 opp=0 os=0 so=1 slid=0 sln=Default cslv=0 td=0 pd=f:41300000 asc=0 nsgs=f:3DCCCCCD vcg=0 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00000,f:43340000
+c_camOrtho isRoot=1 rootName=CamOrtho mode=1 cam=OrthoCam sf=f:40000000 rppu=f:42C80000 pp=0 opp=0 os=0 so=2 slid=0 sln=Default cslv=0 td=0 pd=f:41300000 asc=0 nsgs=f:3DCCCCCD vcg=0 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00000,f:43340000
+c_camNull isRoot=1 rootName=CamNull mode=0 cam=null sf=f:3F800000 rppu=f:42C80000 pp=0 opp=0 os=0 so=0 slid=0 sln=Default cslv=0 td=0 pd=f:42C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 prScreen=1 rdsScreen=1
+c_world isRoot=1 rootName=WorldCanvas mode=2 cam=PerspCam sf=f:3F800000 rppu=f:42C80000 pp=0 opp=0 os=0 so=0 slid=0 sln=Default cslv=0 td=0 pd=f:42C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 prScreen=1 rdsScreen=0 rds=f:43480000,f:42C80000
+c_worldNested isRoot=0 rootName=WorldCanvas mode=2 cam=PerspCam sf=f:3F800000 rppu=f:42C80000 pp=0 opp=0 os=0 so=0 slid=0 sln=Default cslv=0 td=0 pd=f:42C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 prScreen=1 rdsScreen=0 rds=f:42A00000,f:42200000
+c_camSubScreen prMatch=1 rdsMatch=1
+camnull_toggle before=0 after=1 clear=0
+crt_ov_Ov1 rectMatch=1 posMatch=1 scale=f:3F800000,f:3F800000,f:3F800000
+crt_ov_Ov2 rectMatch=1 posMatch=1 scale=f:40000000,f:40000000,f:40000000
+crt_ov_CamNull rectMatch=1 posMatch=1 scale=f:3F800000,f:3F800000,f:3F800000
+crt_CamPersp rect=f:C3200000,f:C2B40000,f:43A00000,f:43340000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3D908466,f:3D908466,f:3D908466
+crt_CamOrtho rect=f:C2A00000,f:C2340000,f:43200000,f:42B40000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3DE38E39,f:3DE38E39,f:3DE38E39
+crt_WorldCanvas rect=f:C2C80000,f:C2480000,f:43480000,f:42C80000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3CA3D70A,f:3CA3D70A,f:3CA3D70A
+c_nestRoot isRoot=1 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:42480000 pp=1 opp=0 os=0 so=10 slid=0 sln=Default cslv=0 td=0 pd=f:41C80000 asc=1 nsgs=f:3DCCCCCD vcg=1 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00001,f:43340000
+c_nestMid isRoot=0 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:42480000 pp=1 opp=0 os=0 so=10 slid=0 sln=Default cslv=0 td=0 pd=f:41C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00001,f:43340000
+c_nestLeaf isRoot=0 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:42480000 pp=1 opp=0 os=0 so=10 slid=0 sln=Default cslv=0 td=0 pd=f:41C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00001,f:43340000
+c_nestOvSort isRoot=0 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:42480000 pp=0 opp=1 os=1 so=40 slid=0 sln=Default cslv=0 td=0 pd=f:41C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00001,f:43340000
+nest_setter_fwd r_mode=0 r_cam=OrthoCam r_sf=f:3F800000 r_rppu=f:42960000 r_pd=f:41200000 r_td=0 c_mode=0 c_sf=f:3F800000 c_rppu=f:42960000 c_pd=f:41200000 c_td=0
+nest_root_disabled mid_isRoot=0 mid_root=NestRoot leaf_isRoot=0 leaf_root=NestRoot
+nest_mid_disabled mid_isRoot=1 mid_root=NestMid leaf_isRoot=0 leaf_root=NestMid
+nest_root_inactive mid_isRoot=1 mid_root=NestMid leaf_isRoot=1 leaf_root=NestLeaf
+nest_mid_inactive mid_isRoot=1 mid_root=NestMid leaf_isRoot=1 leaf_root=NestLeaf
+inact_nest_os_before isRoot=1 os=0 so=7
+inact_nest_os_after isRoot=0 os=0 so=10
+target_display_modes camC_td=0 camCh_td=0 ovC_td=2 ovCh_td=2
+dims_resize_begin
+dims_msg En
+dims_msg Dis
+dims_msg Inact
+dims_msg Root
+dims_msg Root
+dims_resize_end
+render_order_rel b_lt_c=1 c_lt_a=1 ov1_lt_ov2=1
+cg_default a=f:3F800000 int=1 blk=1 ign=0 en=1 ray=1
+cg_clamp neg=f:00000000 over=f:3F800000 half=f:3F000000
+cg_inh_basic p=f:3F000000 c=f:3E4CCCCD g=f:3E4CCCCD
+cg_inh_ignore p=f:3F000000 c=f:3ECCCCCD g=f:3ECCCCCD
+cg_inh_c_disabled p=f:3F000000 c=f:3F000000 g=f:3F000000 ray_c_dis=1
+cg_ray_off ray=0
+cg_step alpha_same
+cg_step alpha_change
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step alpha_overshoot1
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step alpha_overshoot2
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step interactable
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step blocks
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step ignore
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step disable
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+cg_step while_disabled
+cg_step enable
+cg_msg P
+cg_msg C
+cg_msg G
+cg_msg D
+ov1_in hit=1 hitPad=1 okL=1 lp=f:00000000,f:00000000 okW=1 wp=f:41200000,f:C0A00000,f:00000000
+ov1_pad_cut hit=1 hitPad=0 okL=1 lp=f:C2340000,f:00000000 okW=1 wp=f:C20C0000,f:C0A00000,f:00000000
+ov1_out hit=0 hitPad=0 okL=1 lp=f:C2F00000,f:C20C0000 okW=1 wp=f:C2DC0000,f:C2200000,f:00000000
+ov1_edge_min hit=1 hitPad=1 okL=1 lp=f:C2480000,f:C1F00000 okW=1 wp=f:C2200000,f:C20C0000,f:00000000
+ov1_edge_max hit=1 hitPad=1 okL=1 lp=f:42480000,f:41F00000 okW=1 wp=f:42700000,f:41C80000,f:00000000
+ov1_zneg hit=1 hitPad=1 okL=0 okW=0
+ov1_zpos hit=1 hitPad=1 okL=1 lp=f:00000000,f:00000000 okW=1 wp=f:00000000,f:00000000,f:43480000
+ov1_rotz_in hit=1 hitPad=1 okL=1 lp=f:41E24630,f:C0E24635 okW=1 wp=f:41C80000,f:41700000,f:00000000
+ov1_rotz_out hit=0 hitPad=0 okL=1 lp=f:41E2462F,f:C1E24631 okW=1 wp=f:42200000,f:00000000,f:00000000
+ov1_roty45_in hit=1 hitPad=1 okL=1 lp=f:41E24630,f:41200000 okW=1 wp=f:41A00000,f:41200000,f:C1A00000
+ov1_roty45_out hit=0 hitPad=0 okL=1 lp=f:427E8EF8,f:41200000 okW=1 wp=f:42340000,f:41200000,f:C2340003
+ov1_negscale hit=1 hitPad=1 okL=1 lp=f:C1700000,f:40A00000 okW=1 wp=f:41700000,f:40A00000,f:00000000
+ov1_zerox hit=1 hitPad=1 okL=1 lp=f:00000000,f:00000000 okW=1 wp=f:00000000,f:00000000,f:00000000
+ov1_zeroz hit=1 hitPad=1 okL=1 lp=f:00000000,f:00000000 okW=1 wp=f:00000000,f:00000000,f:00000000
+ov1_negsize hit=1 hitPad=1 okL=1 lp=f:00000000,f:00000000 okW=1 wp=f:00000000,f:00000000,f:00000000
+ov2_in hit=1 hitPad=1 okL=1 lp=f:00000000,f:00000000 okW=1 wp=f:41A00000,f:C1200000,f:00000000
+ov2_pad_cut hit=1 hitPad=0 okL=1 lp=f:C1A00000,f:00000000 okW=1 wp=f:C1A00000,f:C1200000,f:00000000
+ov2_out hit=0 hitPad=0 okL=1 lp=f:C1F00000,f:00000000 okW=1 wp=f:C2200000,f:C1200000,f:00000000
+persp_in hit=1 hitPad=1 okL=1 lp=f:411FFFD8,f:C11FFFE8 okW=1 wp=f:40077C14,f:BFB4A572,f:3F800001
+persp_pad_cut hit=1 hitPad=0 okL=1 lp=f:C233FFF8,f:C11FFFEA okW=1 wp=f:BFE1CECE,f:BFB4A573,f:3F800002
+persp_out hit=0 hitPad=0 okL=1 lp=f:C31FFFF6,f:C26FFFEC okW=1 wp=f:C11E10C4,f:C09E10C4,f:3F800001
+persp_backface hit=1 hitPad=1 okL=1 lp=f:C11FFFF4,f:C11FFFF4 okW=1 wp=f:3F34A572,f:BF34A572,f:3F7FFFF9
+ortho_in hit=1 hitPad=1 okL=1 lp=f:40A00002,f:C09FFFFE okW=1 wp=f:3FD55556,f:BF8E38E3,f:3F800000
+ortho_out hit=0 hitPad=0 okL=1 lp=f:C2A00000,f:C1F00000 okW=1 wp=f:C0F8E38F,f:C078E38E,f:3F800000
+world_in hit=1 hitPad=1 okL=1 lp=f:419D2125,f:C12359B4 okW=1 wp=f:3F036E36,f:BE9BBE88,f:3F341E5D
+world_out hit=0 hitPad=0 okL=1 lp=f:C3EC941E,f:C375B0EE okW=1 wp=f:C1005A98,f:C0A0713C,f:40B435D7
+world_behind hit=0 hitPad=0 okL=0 okW=0
+w2sp ov1=f:41200000,f:C0A00000 persp=f:43340000,f:42A00000 ortho=f:43340000,f:42A00000 world=f:43227A20,f:42B123C6
+flip0_k0_r0_p amin=f:3F19999A,f:3E4CCCCD amax=f:3F666666,f:3F333333 piv=f:3F400000,f:3F4CCCCD ap=f:C1700000,f:C1200000 sd=f:43480000,f:42C80000
+flip0_k0_r0_c amin=f:3E4CCCCD,f:3DCCCCCD amax=f:3F000000,f:3F19999A piv=f:3E99999A,f:3F333333 ap=f:41000000,f:C0C00000 sd=f:42200000,f:41A00000
+flipBoth_k0_r0_p amin=f:3E4CCCCD,f:3F19999A amax=f:3F333333,f:3F666666 piv=f:3F4CCCCD,f:3F400000 ap=f:C1200000,f:C1700000 sd=f:42C80000,f:43480000
+flipBoth_k0_r0_c amin=f:3E4CCCCD,f:3DCCCCCD amax=f:3F000000,f:3F19999A piv=f:3E99999A,f:3F333333 ap=f:41000000,f:C0C00000 sd=f:42200000,f:41A00000
+flip0_k0_r1_p amin=f:3F19999A,f:3E4CCCCD amax=f:3F666666,f:3F333333 piv=f:3F400000,f:3F4CCCCD ap=f:C1700000,f:C1200000 sd=f:43480000,f:42C80000
+flip0_k0_r1_c amin=f:3F000000,f:3DCCCCCD amax=f:3F4CCCCD,f:3F19999A piv=f:3F333333,f:3F333333 ap=f:C1000000,f:C0C00000 sd=f:42200000,f:41A00000
+flipBoth_k0_r1_p amin=f:3E4CCCCD,f:3F19999A amax=f:3F333333,f:3F666666 piv=f:3F4CCCCD,f:3F400000 ap=f:C1200000,f:C1700000 sd=f:42C80000,f:43480000
+flipBoth_k0_r1_c amin=f:3DCCCCCD,f:3F000000 amax=f:3F19999A,f:3F4CCCCD piv=f:3F333333,f:3F333333 ap=f:C0C00000,f:C1000000 sd=f:41A00000,f:42200000
+flip0_k1_r0_p amin=f:3DCCCCCD,f:3E4CCCCD amax=f:3ECCCCCD,f:3F333333 piv=f:3F400000,f:3F4CCCCD ap=f:41700000,f:C1200000 sd=f:43480000,f:42C80000
+flip0_k1_r0_c amin=f:3E4CCCCD,f:3DCCCCCD amax=f:3F000000,f:3F19999A piv=f:3E99999A,f:3F333333 ap=f:41000000,f:C0C00000 sd=f:42200000,f:41A00000
+flipBoth_k1_r0_p amin=f:3DCCCCCD,f:3E4CCCCD amax=f:3ECCCCCD,f:3F333333 piv=f:3F4CCCCD,f:3F400000 ap=f:41700000,f:C1200000 sd=f:42C80000,f:43480000
+flipBoth_k1_r0_c amin=f:3E4CCCCD,f:3DCCCCCD amax=f:3F000000,f:3F19999A piv=f:3E99999A,f:3F333333 ap=f:41000000,f:C0C00000 sd=f:42200000,f:41A00000
+flip0_k1_r1_p amin=f:3DCCCCCD,f:3E4CCCCD amax=f:3ECCCCCD,f:3F333333 piv=f:3F400000,f:3F4CCCCD ap=f:41700000,f:C1200000 sd=f:43480000,f:42C80000
+flip0_k1_r1_c amin=f:3F000000,f:3DCCCCCD amax=f:3F4CCCCD,f:3F19999A piv=f:3F333333,f:3F333333 ap=f:C1000000,f:C0C00000 sd=f:42200000,f:41A00000
+flipBoth_k1_r1_p amin=f:3DCCCCCD,f:3E4CCCCD amax=f:3ECCCCCD,f:3F333333 piv=f:3F4CCCCD,f:3F400000 ap=f:41700000,f:C1200000 sd=f:42C80000,f:43480000
+flipBoth_k1_r1_c amin=f:3DCCCCCD,f:3F000000 amax=f:3F19999A,f:3F4CCCCD piv=f:3F333333,f:3F333333 ap=f:C0C00000,f:C1000000 sd=f:41A00000,f:42200000
+END
