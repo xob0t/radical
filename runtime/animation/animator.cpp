@@ -709,6 +709,7 @@ struct CullingCam {
 struct CullingCache {
     bool valid = false;
     bool needs_verify = true;
+    bool has_unattached = false;
     uint64_t cam_gen = ~uint64_t(0);
     uint64_t flush_epoch = 0;
     int screen_w = 0;
@@ -908,10 +909,24 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
         const uint64_t gen = class_generation(ClassID::Camera);
         const bool rebuild_list = !cache->valid || cache->cam_gen != gen ||
                                   (flush_epoch != 0 && cache->flush_epoch != flush_epoch) ||
-                                  cache->screen_w != sw_i || cache->screen_h != sh_i;
+                                  cache->screen_w != sw_i || cache->screen_h != sh_i ||
+                                  (cache->needs_verify && cache->has_unattached);
         if (rebuild_list) {
             g_culling_stats.list_rebuilds++;
-            cache->cams = player::cameras();
+            std::vector<Camera*> all_cams = objects_of_class<Camera>(ClassID::Camera);
+            bool has_unattached = false;
+            cache->cams.clear();
+            cache->cams.reserve(all_cams.size());
+            for (Camera* cam : all_cams) {
+                if (!cam || cam->persistent_asset) continue;
+                if (!cam->game_object) {
+                    has_unattached = true;
+                    continue;
+                }
+                if (cam->game_object->persistent_asset) continue;
+                cache->cams.push_back(cam);
+            }
+            cache->has_unattached = has_unattached;
             cache->cam_gen = gen;
             cache->flush_epoch = flush_epoch;
             cache->screen_w = sw_i;

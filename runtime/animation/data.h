@@ -102,7 +102,8 @@ struct ClipData {
     // Per-clip chunked streamed-curve segment cursor & SoA active-segment cache: curves are partitioned into
     // fixed chunks of kChunkSize with independent [valid_lo, valid_hi) intervals so a keyframe crossing on
     // one bone only re-searches its own chunk instead of all 100-300 curves, and chunk hits evaluate directly
-    // from contiguous SoA coefficients without per-curve segment gathers or sentinel branches.
+    // from chunk-interleaved contiguous SoA coefficients ([chunk][5][len] + disc_d tail) in a single flat
+    // buffer without per-curve segment gathers, sentinel branches, or multi-vector L1D set aliasing.
     struct StreamedCursor {
         static constexpr uint32_t kChunkSize = 16;
         struct ChunkRange {
@@ -111,12 +112,9 @@ struct ClipData {
         };
         std::vector<uint16_t> offsets;
         std::vector<ChunkRange> chunks;  // continuous chunks, followed by discrete chunks
-        std::vector<float> seg_t;
-        std::vector<float> seg_a;
-        std::vector<float> seg_b;
-        std::vector<float> seg_c;
-        std::vector<float> seg_d;
-        std::vector<float> disc_d;
+        // Flat coefficient store: 5 * cont_count chunk-interleaved floats ([t, a, b, c, d] per chunk),
+        // followed by disc_count discrete values.
+        std::vector<float> coeffs;
         const ClipData* clip = nullptr;
         const CurveSubset* subset = nullptr;
         uint32_t cont_count = 0;
