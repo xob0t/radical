@@ -21,6 +21,7 @@
 #include "assets/settings.h"
 #include "core/object.h"
 #include "gfx/device.h"
+#include "player/player.h"
 #include "render/camera.h"
 #include "render/formats.h"
 #include "render/lighting.h"
@@ -974,6 +975,121 @@ void test_lightmapped_forward_pass_draw_plan(SpyDevice& spy) {
     settings.active_color_space = saved_cs;
 }
 
+void test_mpb_cb_version_cache_and_sintime(SpyDevice& spy) {
+    const int32_t p_col = property_id("_Color");
+    const int32_t p_sin = property_id("_SinTime");
+    const int32_t p_cos = property_id("_CosTime");
+
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    sh.data->subshaders.resize(1);
+    auto vs = std::make_shared<SlotProg>();
+    vs->stage = gfx::Stage::Vertex;
+    auto ps = std::make_shared<SlotProg>();
+    ps->stage = gfx::Stage::Fragment;
+
+    auto& pass = sh.data->subshaders[0].passes.emplace_back();
+    pass.state.cull.value = 0.0f;
+    pass.vs.variants.emplace_back().program = vs;
+    auto& pv = pass.ps.variants.emplace_back();
+    pv.program = ps;
+    pv.cbs.push_back({-1,
+                      "",
+                      0,
+                      48,
+                      {{p_col, "_Color", 0, 0, 4},
+                       {p_sin, "_SinTime", 16, 0, 4},
+                       {p_cos, "_CosTime", 32, 0, 4}}});
+
+    Material mat;
+    mat.shader = &sh;
+    const float base_col[4] = {0.2f, 0.3f, 0.4f, 1.0f};
+    mat.props.set_vector(p_col, base_col);
+    Mesh mesh;
+    init_mesh(mesh);
+
+    const double saved_time = player::state.time;
+    const double saved_load = player::state.level_load_time;
+    player::state.level_load_time = 0.0;
+    player::state.time = 2.5;
+
+    // 1. Base draw establishes base PS CB version and evaluates _SinTime / _CosTime.
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+    expect_eq(spy.draws.size(), size_t(1), "mpb cb cache: base draw ran");
+    const uint64_t base_ver = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    expect(base_ver != 0, "mpb cb cache: base CB has non-zero version");
+    {
+        const auto& cb = spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0});
+        const float t = 2.5f;
+        expect(std::fabs(read_f32(cb, 16) - std::sin(t / 8.0f)) < 1e-6f &&
+                   std::fabs(read_f32(cb, 28) - std::sin(t)) < 1e-6f &&
+                   std::fabs(read_f32(cb, 32) - std::cos(t / 8.0f)) < 1e-6f &&
+                   std::fabs(read_f32(cb, 44) - std::cos(t)) < 1e-6f,
+               "sintime/costime: cached values match std::sin / std::cos at t=2.5");
+    }
+
+    // 2. MPB overriding _Color to the exact same value as material reuses base_ver directly!
+    PropertySheet mpb_same;
+    mpb_same.set_vector(p_col, base_col);
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_same);
+    expect_eq(spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0}), base_ver,
+              "mpb cb cache: no-op override matching material value reuses base CB version");
+
+    // 3. Alternating MPB A -> B -> A reuses cached non-zero CB versions on repeat!
+    PropertySheet mpb_a, mpb_b;
+    const float col_a[4] = {0.9f, 0.1f, 0.2f, 1.0f};
+    const float col_b[4] = {0.1f, 0.8f, 0.7f, 1.0f};
+    mpb_a.set_vector(p_col, col_a);
+    mpb_b.set_vector(p_col, col_b);
+
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_a);
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_b);
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_a);
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_b);
+    expect_eq(spy.draws.size(), size_t(4), "mpb cb cache: 4 alternating draws emitted");
+    const uint64_t ver_a0 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    const uint64_t ver_b0 = spy.draws[1].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    const uint64_t ver_a1 = spy.draws[2].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    const uint64_t ver_b1 = spy.draws[3].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    expect(ver_a0 != 0 && ver_b0 != 0 && ver_a0 != ver_b0 && ver_a0 != base_ver,
+           "mpb cb cache: distinct MPBs receive distinct non-zero CB versions");
+    expect(ver_a1 == ver_a0 && ver_b1 == ver_b0,
+           "mpb cb cache: A -> B -> A -> B hits cached versions without re-versioning");
+
+    // 4. Reusing the exact same PropertySheet address with a new value gets a fresh version & updated bytes!
+    const float col_c[4] = {0.4f, 0.5f, 0.6f, 0.7f};
+    mpb_a.set_vector(p_col, col_c);
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_a);
+    const uint64_t ver_c = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    expect(ver_c != 0 && ver_c != ver_a0 &&
+               std::fabs(read_f32(spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0}), 0) - 0.4f) < 1e-6f,
+           "mpb cb cache: mutated PropertySheet at same address receives fresh version and new bytes");
+
+    // 5. Advancing shader_time() updates _SinTime / _CosTime immediately and invalidates cached MPB bytes.
+    player::state.time = 6.0;
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_b);
+    const uint64_t ver_b_t6 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    expect(ver_b_t6 != 0 && ver_b_t6 != ver_b0, "mpb cb cache: time change produces fresh version for MPB draw");
+    {
+        const auto& cb = spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0});
+        const float t = 6.0f;
+        expect(std::fabs(read_f32(cb, 16) - std::sin(t / 8.0f)) < 1e-6f &&
+                   std::fabs(read_f32(cb, 28) - std::sin(t)) < 1e-6f &&
+                   std::fabs(read_f32(cb, 32) - std::cos(t / 8.0f)) < 1e-6f &&
+                   std::fabs(read_f32(cb, 44) - std::cos(t)) < 1e-6f,
+               "sintime/costime: advancing time immediately updates cached _SinTime / _CosTime");
+    }
+
+    player::state.time = saved_time;
+    player::state.level_load_time = saved_load;
+}
+
 }  // namespace
 
 int main() {
@@ -984,6 +1100,7 @@ int main() {
     test_mpb_pass_draw_plan_parity(spy);
     test_clone_draw_plan_remaps_tex_version(spy);
     test_lightmapped_forward_pass_draw_plan(spy);
+    test_mpb_cb_version_cache_and_sintime(spy);
 
     set_device_for_test(nullptr);
     return radical::test::summary("render_hotpath");

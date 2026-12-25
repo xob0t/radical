@@ -62,6 +62,8 @@ public:
     std::vector<uint8_t> last_vs_cb;
     std::vector<uint8_t> last_vb_bytes;
     std::vector<std::vector<uint8_t>> all_vb_bytes;
+    uint32_t last_stride = 0;
+    gfx::AttribFormat last_color_format = gfx::AttribFormat::Float32;
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
         auto t = std::make_unique<DummyTex>();
@@ -125,6 +127,14 @@ public:
     void draw(const gfx::DrawCall& call) override {
         draw_calls++;
         total_indices += call.index_count;
+        last_stride = call.stream_count > 0 ? call.streams[0].stride : 0;
+        last_color_format = gfx::AttribFormat::Float32;
+        for (int i = 0; i < call.attrib_count; ++i) {
+            if (call.attribs[i].semantic == gfx::Semantic::Color) {
+                last_color_format = call.attribs[i].format;
+                break;
+            }
+        }
         if (call.stream_count > 0 && call.streams[0].buffer) {
             auto* vb = static_cast<DummyBuf*>(call.streams[0].buffer);
             const size_t off = call.streams[0].offset;
@@ -982,6 +992,103 @@ void test_screenspace_camera_mvp_invariance_and_sparse_xforms(FastPathTrackingDe
     flush_graveyard();
 }
 
+void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
+    Material* mat = make_mat_with_matrix(dev, "glstate_matrix_mvp", false);
+
+    // Quad mesh with UNorm8x4 color and UV0 (pos=12B, col=4B, uv0=8B -> 24B UNorm8 vs 36B Float32).
+    auto make_uv_quad = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        auto* m = new Mesh();
+        const float pos[12] = {0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 10, 0};
+        const uint8_t col[16] = {r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a};
+        const float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+        const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+        m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4, false);
+        m->set_channel(3, gfx::AttribFormat::UNorm8, 4, col, 4, false);
+        m->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4, false);
+        m->set_indices(0, 0, idx, 6, false, 0);
+        return m;
+    };
+    Mesh* quad_u8 = make_uv_quad(128, 64, 32, 200);
+
+    auto* cv_go = new GameObject();
+    auto* cv_rt = new RectTransform();
+    cv_go->add_component(cv_rt, false);
+    auto* cv = new Canvas();
+    cv->render_mode = 0;
+    cv_go->add_component(cv, false);
+
+    UiNode n0 = make_ui_node(cv_rt, "U8Item0", quad_u8, mat);
+    UiNode n1 = make_ui_node(cv_rt, "U8Item1", quad_u8, mat);
+
+    auto draw_ov = [&]() {
+        dev.draw_calls = 0;
+        dev.total_indices = 0;
+        dev.last_vb_bytes.clear();
+        set_render_matrices(Matrix4::identity(), Matrix4::ortho(-100, 100, -100, 100, -100, 100), Matrix4::identity());
+        draw_canvas_tree(cv, true, 0xffffffffu);
+    };
+
+    // 1. All-unit-tint UNorm8x4 merged batch uses compact 24-byte stride (pos 12 + UNorm8x4 4 + uv0 8).
+    draw_ov();
+    expect(dev.draw_calls == 1 && dev.total_indices == 12, "UNorm8 UI batch merges 2 widgets into 1 draw");
+    expect(dev.last_stride == 24 && dev.last_color_format == gfx::AttribFormat::UNorm8,
+           "UNorm8 UI batch uses 24-byte stride and AttribFormat::UNorm8");
+    expect(dev.last_vb_bytes.size() >= 24 && dev.last_vb_bytes[12] == 128 && dev.last_vb_bytes[13] == 64 &&
+               dev.last_vb_bytes[14] == 32 && dev.last_vb_bytes[15] == 200,
+           "UNorm8 UI batch copies exact RGBA8 color bytes at offset 12");
+
+    // 2. Mutating item 1's CanvasRenderer.color to non-unit tint cleanly invalidates UNorm8 layout and
+    //    upgrades the mixed batch in-place to 36-byte Float32x4 WITHOUT splitting the batch (still 1 draw!).
+    n1.cr->color = {1.0f, 1.0f, 1.0f, 0.5f};
+    draw_ov();
+    expect(dev.draw_calls == 1 && dev.total_indices == 12,
+           "mixed untinted + tinted UI batch stays merged in 1 draw (no extra draw calls)");
+    expect(dev.last_stride == 36 && dev.last_color_format == gfx::AttribFormat::Float32,
+           "mixed untinted + tinted UI batch upgrades to 36-byte Float32x4 color");
+    expect(std::fabs(read_f32(dev.last_vb_bytes, 12) - 128.0f / 255.0f) < 1e-6f &&
+               std::fabs(read_f32(dev.last_vb_bytes, 24) - 200.0f / 255.0f) < 1e-6f,
+           "upgraded item 0 preserves bit-exact c/255.0f Float32 color");
+
+    // 3. Restoring unit tint returns to 24-byte UNorm8x4 on rebuild, and switching mesh color channel to
+    //    Float32x4 cleanly invalidates and falls back to 36-byte Float32x4.
+    n1.cr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+    cv->structure_gen++;
+    draw_ov();
+    expect(dev.last_stride == 24 && dev.last_color_format == gfx::AttribFormat::UNorm8,
+           "restoring unit tint returns to 24-byte UNorm8x4");
+
+    auto* quad_f32 = new Mesh();
+    const float pos[12] = {0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 10, 0};
+    const float fcol[16] = {1.5f, 0.25f, 0.5f, 1.0f, 1.5f, 0.25f, 0.5f, 1.0f,
+                            1.5f, 0.25f, 0.5f, 1.0f, 1.5f, 0.25f, 0.5f, 1.0f};
+    const float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+    const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+    quad_f32->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4, false);
+    quad_f32->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(fcol), 4, false);
+    quad_f32->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4, false);
+    quad_f32->set_indices(0, 0, idx, 6, false, 0);
+    n0.cr->set_mesh(quad_f32);
+    draw_ov();
+    expect(dev.draw_calls == 1 && dev.last_stride == 36 && dev.last_color_format == gfx::AttribFormat::Float32,
+           "HDR Float32x4 mesh color invalidates UNorm8 layout and upgrades batch cleanly");
+    expect(std::fabs(read_f32(dev.last_vb_bytes, 12) - 1.5f) < 1e-6f,
+           "HDR Float32x4 vertex color value (> 1.0) preserved without clamping");
+
+    retire_object(n0.go);
+    retire_object(n0.rt);
+    retire_object(n0.cr);
+    retire_object(n1.go);
+    retire_object(n1.rt);
+    retire_object(n1.cr);
+    retire_object(cv_go);
+    retire_object(cv_rt);
+    retire_object(cv);
+    retire_object(mat);
+    retire_object(quad_u8);
+    retire_object(quad_f32);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
@@ -992,6 +1099,7 @@ int main() {
     test_rect_transform_noop_setters();
     test_prepare_canvases_skip_and_invalidation(dev);
     test_screenspace_camera_mvp_invariance_and_sparse_xforms(dev);
+    test_ui_unorm8_vertex_color_packing(dev);
 
     set_canvas_cache_for_test(-1);
     set_device_for_test(nullptr);

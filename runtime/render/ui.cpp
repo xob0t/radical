@@ -803,11 +803,12 @@ struct CanvasExtraLayout {
 };
 
 struct CanvasInterleavedLayout {
-    uint32_t vertex_stride = 28;  // pos (12) + color (16) + extras (each 4-byte aligned)
+    uint32_t vertex_stride = 28;  // pos (12) + color (4 UNorm8 or 16 Float32) + extras (each 4-byte aligned)
     int attrib_count = 2;
     gfx::VertexAttrib attribs[Mesh::kChannels]{};
     int extra_count = 0;
     uint16_t vs_channel_mask = 0xffffu;
+    bool color_unorm8 = false;
     CanvasExtraLayout extras[Mesh::kChannels]{};
 };
 
@@ -1249,15 +1250,30 @@ bool canvas_cache_watches_transform(const Canvas* cv, const Transform* t) noexce
     return dc.watches_transform(t);
 }
 
+// True when the item's vertex color can be packed directly as 4-byte UNorm8x4 with 100% bit-exact
+// GPU unpacking (c/255.0f == float(c) * (1.0f/255.0f)): unit CanvasRenderer tint, unit inherited
+// alpha, and either a UNorm8x4 color channel or no color channel (constant opaque white).
+inline bool canvas_item_allows_unorm8_color(const CanvasMesh& mesh, const Color& tint, float eff_a) {
+    if (tint.r != 1.0f || tint.g != 1.0f || tint.b != 1.0f || eff_a != 1.0f) return false;
+    const CanvasMesh::Channel* col_ch = mesh.find_channel(3);
+    if (!col_ch || col_ch->dim < 3 || col_ch->data.empty()) return true;
+    const int32_t vc = mesh.vertex_count;
+    return col_ch->format == gfx::AttribFormat::UNorm8 && col_ch->dim == 4 &&
+           size_t(vc) * 4u <= col_ch->data.size();
+}
+
 CanvasInterleavedLayout build_canvas_layout(const CanvasMesh::Channel* const* ex_chs, const uint32_t* ex_strides,
-                                            int ex_n, uint16_t vs_channel_mask = 0xffffu) {
+                                            int ex_n, uint16_t vs_channel_mask = 0xffffu,
+                                            bool color_unorm8 = false) {
     CanvasInterleavedLayout lay;
     lay.attribs[0] = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
-    lay.attribs[1] = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 12};
+    lay.attribs[1] = {gfx::Semantic::Color, 0,
+                      color_unorm8 ? gfx::AttribFormat::UNorm8 : gfx::AttribFormat::Float32, 4, 0, 12};
     lay.attrib_count = 2;
     lay.extra_count = ex_n;
     lay.vs_channel_mask = vs_channel_mask;
-    uint32_t off = 28;
+    lay.color_unorm8 = color_unorm8;
+    uint32_t off = color_unorm8 ? 16u : 28u;
     for (int i = 0; i < ex_n; ++i) {
         const CanvasMesh::Channel* c = ex_chs[i];
         uint8_t idx = 0;
@@ -1269,6 +1285,17 @@ CanvasInterleavedLayout build_canvas_layout(const CanvasMesh::Channel* const* ex
     }
     lay.vertex_stride = off;
     return lay;
+}
+
+void upgrade_canvas_layout_to_float32(CanvasInterleavedLayout& lay) {
+    if (!lay.color_unorm8) return;
+    lay.color_unorm8 = false;
+    lay.attribs[1].format = gfx::AttribFormat::Float32;
+    for (int i = 0; i < lay.extra_count; ++i) {
+        lay.extras[i].offset += 12u;
+        lay.attribs[2 + i].offset = uint16_t(lay.extras[i].offset);
+    }
+    lay.vertex_stride += 12u;
 }
 
 inline int gather_canvas_extra_channels(const CanvasMesh& mesh, uint16_t vs_channel_mask,
@@ -1308,7 +1335,74 @@ void pack_canvas_interleaved(const CanvasMesh& mesh, const CanvasMesh::Channel* 
     const float m8 = to_canvas.m[8], m9 = to_canvas.m[9], m10 = to_canvas.m[10];
     const float m12 = to_canvas.m[12], m13 = to_canvas.m[13], m14 = to_canvas.m[14];
 
-    // Fast specialized 1-pass packer for the dominant UI layout: pos(f32x3) + color(UNorm8x4) + single 8-byte UV0.
+    // Fast specialized 1-pass packer for compact 24-byte UNorm8x4 UI layout:
+    // pos(f32x3) + color(UNorm8x4, bit-exact copy) + single 8-byte UV0.
+    if (lay.color_unorm8) {
+        if (unorm8_col && lay.extra_count == 1 && lay.extras[0].raw_stride == 8 && lay.extras[0].gpu_stride == 8 &&
+            vstride == 24) {
+            const uint8_t* csrc = col_ch->data.data();
+            const uint8_t* usrc = ex_chs[0]->data.data();
+            uint8_t* out = dst_base;
+            for (int32_t i = 0; i < vc; ++i, psrc += pos_elem, csrc += 4, usrc += 8, out += 24) {
+                const auto* fp = reinterpret_cast<const float*>(psrc);
+                auto* fo = reinterpret_cast<float*>(out);
+                const float px = fp[0], py = fp[1], pz = has_z ? fp[2] : 0.0f;
+                if (identity) {
+                    fo[0] = px;
+                    fo[1] = py;
+                    fo[2] = pz;
+                } else {
+                    fo[0] = m0 * px + m4 * py + m8 * pz + m12;
+                    fo[1] = m1 * px + m5 * py + m9 * pz + m13;
+                    fo[2] = m2 * px + m6 * py + m10 * pz + m14;
+                }
+                std::memcpy(out + 12, csrc, 4);
+                std::memcpy(out + 16, usrc, 8);
+            }
+            return;
+        }
+        static constexpr uint8_t kWhiteU8[4] = {255u, 255u, 255u, 255u};
+        const uint8_t* csrc_u8 = unorm8_col ? col_ch->data.data() : nullptr;
+        uint8_t* out = dst_base;
+        for (int32_t i = 0; i < vc; ++i, psrc += pos_elem, out += vstride) {
+            const auto* fp = reinterpret_cast<const float*>(psrc);
+            auto* fo = reinterpret_cast<float*>(out);
+            const float px = fp[0], py = fp[1], pz = has_z ? fp[2] : 0.0f;
+            if (identity) {
+                fo[0] = px;
+                fo[1] = py;
+                fo[2] = pz;
+            } else {
+                fo[0] = m0 * px + m4 * py + m8 * pz + m12;
+                fo[1] = m1 * px + m5 * py + m9 * pz + m13;
+                fo[2] = m2 * px + m6 * py + m10 * pz + m14;
+            }
+            if (csrc_u8) {
+                std::memcpy(out + 12, csrc_u8, 4);
+                csrc_u8 += 4;
+            } else {
+                std::memcpy(out + 12, kWhiteU8, 4);
+            }
+        }
+        for (int e = 0; e < lay.extra_count; ++e) {
+            const CanvasExtraLayout& el = lay.extras[e];
+            const uint8_t* src = ex_chs[e]->data.data();
+            uint8_t* dst = dst_base + el.offset;
+            const uint32_t raw = el.raw_stride;
+            const uint32_t pad = el.gpu_stride - raw;
+            if (pad == 0) {
+                for (int32_t i = 0; i < vc; ++i, src += raw, dst += vstride) std::memcpy(dst, src, raw);
+            } else {
+                for (int32_t i = 0; i < vc; ++i, src += raw, dst += vstride) {
+                    std::memcpy(dst, src, raw);
+                    std::memset(dst + raw, 0, pad);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast specialized 1-pass packer for the dominant Float32-color UI layout: pos(f32x3) + color(UNorm8x4->f32x4) + UV0.
     if (unorm8_col && lay.extra_count == 1 && lay.extras[0].raw_stride == 8 && lay.extras[0].gpu_stride == 8 &&
         vstride == 36) {
         const float sr = tint.r * (1.0f / 255.0f);
@@ -1529,6 +1623,30 @@ void append_cr_to_interleaved_buffers(const CanvasInterleavedLayout& layout, std
     } else {
         const uint16_t bv = uint16_t(base_v);
         for (size_t i = 0; i < ic; i++) idst[i] = uint16_t(isrc[i] + bv);
+    }
+}
+
+void upgrade_canvas_batch_to_float32_color(CanvasBatch& batch) {
+    if (!batch.layout.color_unorm8) return;
+    const uint32_t old_stride = batch.layout.vertex_stride;
+    upgrade_canvas_layout_to_float32(batch.layout);
+    const uint32_t new_stride = batch.layout.vertex_stride;
+    if (batch.pending.cr != nullptr || batch.verts.empty() || batch.vertex_count == 0) return;
+    const uint32_t n = batch.vertex_count;
+    const uint32_t extra_bytes = old_stride - 16u;
+    batch.verts.resize(size_t(n) * new_stride);
+    // Widen backward in place so source and destination ranges never overwrite unread vertices.
+    constexpr float kInv255 = 1.0f / 255.0f;
+    for (uint32_t i = n; i-- > 0;) {
+        const uint8_t* src = batch.verts.data() + size_t(i) * old_stride;
+        uint8_t* dst = batch.verts.data() + size_t(i) * new_stride;
+        uint8_t col_u8[4];
+        std::memcpy(col_u8, src + 12, 4);
+        if (extra_bytes > 0) std::memmove(dst + 28, src + 16, extra_bytes);
+        if (dst != src) std::memmove(dst, src, 12);
+        const float col_f[4] = {float(col_u8[0]) * kInv255, float(col_u8[1]) * kInv255, float(col_u8[2]) * kInv255,
+                                float(col_u8[3]) * kInv255};
+        std::memcpy(dst + 12, col_f, 16);
     }
 }
 
@@ -1809,6 +1927,15 @@ bool pack_merged_batch_items(const CanvasDrawCache::CachedDraw& cmd, std::vector
 
 bool layout_matches_canvas_mesh(const CanvasMesh& mesh, const CanvasInterleavedLayout& lay) {
     const int32_t vc = mesh.vertex_count;
+    if (lay.color_unorm8) {
+        const CanvasMesh::Channel* col_ch = mesh.find_channel(3);
+        if (col_ch && col_ch->dim >= 3 && !col_ch->data.empty()) {
+            if (col_ch->format != gfx::AttribFormat::UNorm8 || col_ch->dim != 4 ||
+                size_t(vc) * 4u > col_ch->data.size()) {
+                return false;
+            }
+        }
+    }
     int ex_n = 0;
     for (const CanvasMesh::Channel& c : mesh.channels) {
         if (c.ch == 0 || c.ch == 3 || c.data.empty()) continue;
@@ -1838,8 +1965,7 @@ bool draws_share_batch_state(const CanvasDrawCache::CachedDraw& a, const CanvasD
 }
 
 bool draws_have_same_layout(const CanvasInterleavedLayout& a, const CanvasInterleavedLayout& b) {
-    if (a.vertex_stride != b.vertex_stride || a.vs_channel_mask != b.vs_channel_mask || a.extra_count != b.extra_count)
-        return false;
+    if (a.vs_channel_mask != b.vs_channel_mask || a.extra_count != b.extra_count) return false;
     for (int i = 0; i < a.extra_count; ++i) {
         if (a.extras[i].ch != b.extras[i].ch || a.extras[i].format != b.extras[i].format ||
             a.extras[i].dim != b.extras[i].dim) {
@@ -1927,6 +2053,9 @@ bool compute_cached_draw_aabb_and_vc(const CanvasDrawCache::CachedDraw& cmd, Box
 
 void append_draw_to_merged(CanvasDrawCache::CachedDraw& dst, CanvasDrawCache::CachedDraw&& src) {
     using Kind = CanvasDrawCache::CachedDraw::Kind;
+    if (dst.layout.color_unorm8 && !src.layout.color_unorm8) {
+        upgrade_canvas_layout_to_float32(dst.layout);
+    }
     if (dst.kind == Kind::SingleSubmesh) {
         dst.merged_items.clear();
         dst.merged_items.push_back({dst.single_cr, dst.single_to_canvas, dst.single_eff_a});
@@ -2562,15 +2691,27 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
             pack_color_bits(cr->color, wr.color_bits);
             if (wr.single_draw_idx >= 0) {
                 auto& cmd = cache.draws[size_t(wr.single_draw_idx)];
+                if (cmd.layout.color_unorm8 &&
+                    (cr->color.r != 1.0f || cr->color.g != 1.0f || cr->color.b != 1.0f || eff_a != 1.0f)) {
+                    return false;
+                }
                 cmd.single_eff_a = eff_a;
                 cmd.single_gpu_synced = false;
                 if (wr.pop_draw_idx >= 0) {
                     auto& pop_cmd = cache.draws[size_t(wr.pop_draw_idx)];
+                    if (pop_cmd.layout.color_unorm8 &&
+                        (cr->color.r != 1.0f || cr->color.g != 1.0f || cr->color.b != 1.0f || eff_a != 1.0f)) {
+                        return false;
+                    }
                     pop_cmd.single_eff_a = eff_a;
                     pop_cmd.single_gpu_synced = false;
                 }
             } else {
                 auto& cmd = cache.draws[size_t(wr.merged_draw_idx)];
+                if (cmd.layout.color_unorm8 &&
+                    (cr->color.r != 1.0f || cr->color.g != 1.0f || cr->color.b != 1.0f || eff_a != 1.0f)) {
+                    return false;
+                }
                 cmd.merged_items[size_t(wr.merged_item_idx)].eff_a = eff_a;
                 cmd.merged_dirty = true;
             }
@@ -3187,6 +3328,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
                     }
                 }
             }
+            const bool want_unorm8 = canvas_item_allows_unorm8_color(d->mesh_data, cr->color, eff_a);
             if (!same) {
                 if (batch->vertex_count > 0) flush_canvas_batch(*batch, canvas_to_world, cache, any_upload_failed);
                 batch->mat = mat;
@@ -3196,11 +3338,14 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
                 batch->clip_rect = d->clip_rect;
                 batch->clip_softness = d->clipping_softness;
                 batch->is_alpha8 = is_alpha8;
-                batch->layout = build_canvas_layout(ex_chs, ex_strides, ex_n, vs_mask);
+                batch->layout = build_canvas_layout(ex_chs, ex_strides, ex_n, vs_mask, want_unorm8);
                 batch->pending = {cr, to_canvas, eff_a};
                 batch->vertex_count = uint32_t(vc);
                 batch->item_count = 1;
                 return true;
+            }
+            if (batch->layout.color_unorm8 && !want_unorm8) {
+                upgrade_canvas_batch_to_float32_color(*batch);
             }
 
             // Transitioning from 1 pending item to a merged 2+ item batch: materialize the 1st item first.
@@ -3239,7 +3384,8 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
         uint32_t ex_strides[Mesh::kChannels]{};
         const int ex_n = gather_canvas_extra_channels(d->mesh_data, vs_mask, ex_chs, ex_strides, Mesh::kChannels - 2);
-        const CanvasInterleavedLayout lay = build_canvas_layout(ex_chs, ex_strides, ex_n, vs_mask);
+        const CanvasInterleavedLayout lay = build_canvas_layout(
+            ex_chs, ex_strides, ex_n, vs_mask, canvas_item_allows_unorm8_color(d->mesh_data, cr->color, eff_a));
         Texture* eff_tex = bound_main;
         if (!eff_tex) {
             if (const PropValue* pv = mat->props.find(up.main_tex))
@@ -3287,7 +3433,8 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     const CanvasMesh::Channel* ex_chs[Mesh::kChannels]{};
     uint32_t ex_strides[Mesh::kChannels]{};
     const int ex_n = gather_canvas_extra_channels(d->mesh_data, 0xffffu, ex_chs, ex_strides, Mesh::kChannels - 2);
-    const CanvasInterleavedLayout lay = build_canvas_layout(ex_chs, ex_strides, ex_n, 0xffffu);
+    const CanvasInterleavedLayout lay = build_canvas_layout(
+        ex_chs, ex_strides, ex_n, 0xffffu, canvas_item_allows_unorm8_color(d->mesh_data, cr->color, eff_a));
 
     static std::vector<uint8_t> single_vb;
     single_vb.resize(size_t(vc) * lay.vertex_stride);
