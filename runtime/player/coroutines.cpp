@@ -1,6 +1,8 @@
 // Coroutines (StartCoroutine, the yield instructions, the per-phase ticks) and Invoke, moved verbatim out of
 // player.cpp. The player loop calls tick_coroutines / tick_invokes at the points of the frame Unity runs them.
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -26,9 +28,32 @@ namespace {
 
 // --- Coroutines & Invoke -----------------------------------------------------------------
 
+// An enumerator class's MoveNext and Current, found by name once per class (a coroutine steps its enumerator every
+// frame, and every FixedUpdate step while it waits for one: the name walks and labels were most of a step's cost).
+// Each is found the first time it's needed, so a class's lookups happen at the same moments as without the cache.
+// Pointer-stable in g_enumerator_methods so CoroutineFrame and CoroutineState can cache EnumeratorMethods* directly.
+struct EnumeratorMethods {
+    Il2CppClass* klass = nullptr;
+    bool move_next_found = false, current_found = false;
+    const MethodInfo* move_next = nullptr;
+    const MethodInfo* current = nullptr;
+    void* move_next_direct = nullptr;
+    void* current_direct = nullptr;
+    std::string move_next_what, current_what;  // the labels an exception is reported under
+};
+std::unordered_map<Il2CppClass*, EnumeratorMethods> g_enumerator_methods;
+
+EnumeratorMethods* enumerator_methods_for(Il2CppClass* k) {
+    if (!k) return nullptr;
+    auto [it, inserted] = g_enumerator_methods.emplace(k, EnumeratorMethods{});
+    if (inserted) it->second.klass = k;
+    return &it->second;
+}
+
 struct CoroutineFrame {
     Il2CppObject* enumerator = nullptr;
     void* gc_handle = nullptr;
+    EnumeratorMethods* methods = nullptr;
 };
 
 struct CoroutineState {
@@ -38,6 +63,7 @@ struct CoroutineState {
     std::vector<CoroutineFrame> stack;
     Il2CppObject* yielded = nullptr;
     void* yielded_handle = nullptr;
+    EnumeratorMethods* yielded_methods = nullptr;
     WaitKind wait_kind = WaitKind::NextFrame;
     double resume_at = 0.0;
     double due_time = 0.0;
@@ -64,6 +90,7 @@ std::deque<std::vector<CoroTickEntry>> g_coro_snapshots;  // one scratch list pe
 // Finalizers on IL2CPP's GC thread only enqueue released coroutine ids here; drained on the player thread.
 platform::Mutex g_coro_release_mutex;
 std::vector<intptr_t> g_released_coro_ids;
+std::atomic<bool> g_has_released_coros{false};
 
 CoroutineState* find_coroutine(intptr_t id) {
     auto it = g_coroutines_by_id.find(id);
@@ -71,14 +98,11 @@ CoroutineState* find_coroutine(intptr_t id) {
 }
 
 void drain_released_coroutines() {
-    std::vector<intptr_t> released;
-    {
-        std::lock_guard<platform::Mutex> lock(g_coro_release_mutex);
-        if (g_released_coro_ids.empty()) return;
-        released.swap(g_released_coro_ids);
-    }
+    if (!g_has_released_coros.load(std::memory_order_relaxed)) return;
+    std::lock_guard<platform::Mutex> lock(g_coro_release_mutex);
     // Completed coroutines are already freed on the player thread without relying on finalizers.
-    (void)released;
+    g_released_coro_ids.clear();
+    g_has_released_coros.store(false, std::memory_order_relaxed);
 }
 
 // Coroutines finished since the last prune: none, and there is nothing to prune (only finish_coroutine marks one done,
@@ -109,14 +133,16 @@ void free_coroutine_handles(CoroutineState* c) {
         c->yielded_handle = nullptr;
     }
     c->yielded = nullptr;
+    c->yielded_methods = nullptr;
 }
 
-void set_coroutine_yielded(CoroutineState* c, Il2CppObject* obj) {
+void set_coroutine_yielded(CoroutineState* c, Il2CppObject* obj, EnumeratorMethods* em = nullptr) {
     if (c->yielded_handle) {
         il2cpp::il2cpp_gchandle_free(c->yielded_handle);
         c->yielded_handle = nullptr;
     }
     c->yielded = obj;
+    c->yielded_methods = obj ? em : nullptr;
     if (obj) c->yielded_handle = il2cpp::il2cpp_gchandle_new(obj, false);
 }
 
@@ -127,51 +153,93 @@ const MethodInfo* find_method_hier(Il2CppClass* klass, const char* name, uint32_
     return nullptr;
 }
 
-// An enumerator class's MoveNext and Current, found by name once per class (a coroutine steps its enumerator every
-// frame, and every FixedUpdate step while it waits for one: the name walks and labels were most of a step's cost).
-// Each is found the first time it's needed, so a class's lookups happen at the same moments as without the cache.
-struct EnumeratorMethods {
-    bool move_next_found = false, current_found = false;
-    const MethodInfo* move_next = nullptr;
-    const MethodInfo* current = nullptr;
-    std::string move_next_what, current_what;  // the labels an exception is reported under
-};
-std::unordered_map<Il2CppClass*, EnumeratorMethods> g_enumerator_methods;
-
-bool call_enumerator_move_next(Il2CppObject* en) {
+// Caller must hold managed::DispatchScope on the player thread.
+bool call_enumerator_move_next(Il2CppObject* en, EnumeratorMethods* em = nullptr) {
     if (!en) return false;
-    Il2CppClass* k = il2cpp::il2cpp_object_get_class(en);
-    EnumeratorMethods& e = g_enumerator_methods[k];
-    if (!e.move_next_found) {
-        e.move_next_found = true;
-        e.move_next = find_method_hier(k, "MoveNext", 0);
-        if (!e.move_next) e.move_next = find_method_hier(k, "System.Collections.IEnumerator.MoveNext", 0);
-        if (e.move_next) e.move_next_what = managed::class_full_name(k) + ".MoveNext";
+    if (!em) em = enumerator_methods_for(il2cpp::il2cpp_object_get_class(en));
+    if (!em) return false;
+    if (!em->move_next_found) {
+        em->move_next_found = true;
+        em->move_next = find_method_hier(em->klass, "MoveNext", 0);
+        if (!em->move_next) em->move_next = find_method_hier(em->klass, "System.Collections.IEnumerator.MoveNext", 0);
+        if (em->move_next) {
+            em->move_next_what = managed::class_full_name(em->klass) + ".MoveNext";
+            if (il2cpp::radical_method_direct_bool0)
+                em->move_next_direct = il2cpp::radical_method_direct_bool0(em->move_next);
+        }
     }
-    const MethodInfo* m = e.move_next;
+    const MethodInfo* m = em->move_next;
     if (!m) return false;
+    if (em->move_next_direct && il2cpp::radical_invoke_direct_bool0) [[likely]] {
+        bool moved = false;
+        Il2CppException* exc = il2cpp::radical_invoke_direct_bool0(em->move_next_direct, en, &moved);
+        if (!exc) [[likely]] return moved;
+        managed::log_invoke_exception(m, exc, em->move_next_what.c_str());
+        return false;
+    }
     Il2CppObject* res = nullptr;
-    if (!managed::invoke(m, en, nullptr, e.move_next_what.c_str(), &res)) return false;
+    if (!managed::invoke(m, en, nullptr, em->move_next_what.c_str(), &res)) return false;
+    if (il2cpp::radical_method_direct_bool0 && !em->move_next_direct)
+        em->move_next_direct = il2cpp::radical_method_direct_bool0(m);
     if (!res) return false;
     return *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(res) + managed::object_header_size()) != 0;
 }
 
-Il2CppObject* call_enumerator_current(Il2CppObject* en) {
+// Caller must hold managed::DispatchScope on the player thread.
+Il2CppObject* call_enumerator_current(Il2CppObject* en, EnumeratorMethods* em = nullptr) {
     if (!en) return nullptr;
-    Il2CppClass* k = il2cpp::il2cpp_object_get_class(en);
-    EnumeratorMethods& e = g_enumerator_methods[k];
-    if (!e.current_found) {
-        e.current_found = true;
-        e.current = find_method_hier(k, "System.Collections.IEnumerator.get_Current", 0);
-        if (!e.current) e.current = find_method_hier(k, "get_Current", 0);
-        if (!e.current) e.current = find_method_hier(k, "System.Collections.Generic.IEnumerator<System.Object>.get_Current", 0);
-        if (e.current) e.current_what = managed::class_full_name(k) + ".get_Current";
+    if (!em) em = enumerator_methods_for(il2cpp::il2cpp_object_get_class(en));
+    if (!em) return nullptr;
+    if (!em->current_found) {
+        em->current_found = true;
+        em->current = find_method_hier(em->klass, "System.Collections.IEnumerator.get_Current", 0);
+        if (!em->current) em->current = find_method_hier(em->klass, "get_Current", 0);
+        if (!em->current)
+            em->current = find_method_hier(em->klass, "System.Collections.Generic.IEnumerator<System.Object>.get_Current", 0);
+        if (em->current) {
+            em->current_what = managed::class_full_name(em->klass) + ".get_Current";
+            if (il2cpp::radical_method_direct_obj0)
+                em->current_direct = il2cpp::radical_method_direct_obj0(em->current);
+        }
     }
-    const MethodInfo* m = e.current;
+    const MethodInfo* m = em->current;
     if (!m) return nullptr;
+    if (em->current_direct && il2cpp::radical_invoke_direct_obj0) [[likely]] {
+        Il2CppObject* res = nullptr;
+        Il2CppException* exc = il2cpp::radical_invoke_direct_obj0(em->current_direct, en, &res);
+        if (!exc) [[likely]] return res;
+        managed::log_invoke_exception(m, exc, em->current_what.c_str());
+        return nullptr;
+    }
     Il2CppObject* res = nullptr;
-    managed::invoke(m, en, nullptr, e.current_what.c_str(), &res);
+    if (managed::invoke(m, en, nullptr, em->current_what.c_str(), &res)) {
+        if (il2cpp::radical_method_direct_obj0 && !em->current_direct)
+            em->current_direct = il2cpp::radical_method_direct_obj0(m);
+    }
     return res;
+}
+
+struct AsyncOpClassInfo {
+    bool ptr_valid = false;
+    size_t ptr_offset = 0;
+    bool get_is_done_found = false;
+    const MethodInfo* get_is_done = nullptr;
+    void* get_is_done_direct = nullptr;
+};
+std::unordered_map<Il2CppClass*, AsyncOpClassInfo> g_async_op_classes;
+
+AsyncOpClassInfo& async_op_class_info(Il2CppClass* k) {
+    auto [it, inserted] = g_async_op_classes.emplace(k, AsyncOpClassInfo{});
+    if (inserted) {
+        if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
+            const size_t off = il2cpp::il2cpp_field_get_offset(f);
+            if (off != static_cast<size_t>(-1)) {
+                it->second.ptr_valid = true;
+                it->second.ptr_offset = off;
+            }
+        }
+    }
+    return it->second;
 }
 
 }  // namespace
@@ -179,17 +247,36 @@ Il2CppObject* call_enumerator_current(Il2CppObject* en) {
 bool async_op_wrapper_is_done(Il2CppObject* op_obj) {
     if (!op_obj) return true;
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(op_obj);
+    if (!k) return true;
+    AsyncOpClassInfo& info = async_op_class_info(k);
     // AsyncOperation.isDone is an icall over the native operation m_Ptr names (no AOT build can invoke an icall by
     // reflection): ask that operation directly. Managed get_isDone only for a wrapper without one.
-    if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
+    if (info.ptr_valid) {
         intptr_t ptr = 0;
-        il2cpp::il2cpp_field_get_value(op_obj, f, &ptr);
+        std::memcpy(&ptr, reinterpret_cast<const uint8_t*>(op_obj) + info.ptr_offset, sizeof ptr);
         if (ptr) return async_op_is_done(ptr);
     }
-    const MethodInfo* m = find_method_hier(k, "get_isDone", 0);
+    if (!info.get_is_done_found) {
+        info.get_is_done_found = true;
+        info.get_is_done = find_method_hier(k, "get_isDone", 0);
+        if (info.get_is_done && il2cpp::radical_method_direct_bool0)
+            info.get_is_done_direct = il2cpp::radical_method_direct_bool0(info.get_is_done);
+    }
+    const MethodInfo* m = info.get_is_done;
     if (!m) return true;
+    if (info.get_is_done_direct && il2cpp::radical_invoke_direct_bool0) [[likely]] {
+        managed::DispatchScope dispatch_scope;
+        bool done = true;
+        Il2CppException* exc = il2cpp::radical_invoke_direct_bool0(info.get_is_done_direct, op_obj, &done);
+        if (!exc) [[likely]] return done;
+        managed::log_invoke_exception(m, exc, "AsyncOperation.get_isDone");
+        return true;
+    }
     Il2CppObject* res = nullptr;
-    if (!managed::invoke(m, op_obj, nullptr, "AsyncOperation.get_isDone", &res) || !res) return true;
+    if (!managed::invoke(m, op_obj, nullptr, "AsyncOperation.get_isDone", &res)) return true;
+    if (il2cpp::radical_method_direct_bool0 && !info.get_is_done_direct)
+        info.get_is_done_direct = il2cpp::radical_method_direct_bool0(m);
+    if (!res) return true;
     return *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(res) + managed::object_header_size()) != 0;
 }
 
@@ -198,6 +285,8 @@ namespace {
 struct CoroutineClasses {
     bool ready = false;
     Il2CppClass* coroutine = nullptr;
+    bool coroutine_ptr_valid = false;
+    size_t coroutine_ptr_offset = 0;
     Il2CppClass* wait_for_seconds = nullptr;
     Il2CppClass* wait_for_fixed = nullptr;
     Il2CppClass* wait_for_eof = nullptr;
@@ -211,6 +300,15 @@ void init_coro_classes() {
     if (g_coro_cls.ready) return;
     g_coro_cls.ready = true;
     g_coro_cls.coroutine = managed::find_class("UnityEngine", "Coroutine");
+    if (g_coro_cls.coroutine) {
+        if (FieldInfo* f = find_field_hier(g_coro_cls.coroutine, "m_Ptr")) {
+            const size_t off = il2cpp::il2cpp_field_get_offset(f);
+            if (off != static_cast<size_t>(-1)) {
+                g_coro_cls.coroutine_ptr_valid = true;
+                g_coro_cls.coroutine_ptr_offset = off;
+            }
+        }
+    }
     g_coro_cls.wait_for_seconds = managed::find_class("UnityEngine", "WaitForSeconds");
     g_coro_cls.wait_for_fixed = managed::find_class("UnityEngine", "WaitForFixedUpdate");
     g_coro_cls.wait_for_eof = managed::find_class("UnityEngine", "WaitForEndOfFrame");
@@ -236,29 +334,60 @@ void finish_coroutine(CoroutineState* c) {
     free_coroutine_handles(c);
 }
 
-// What a yielded object's class asks a coroutine to wait for: the first of step_coroutine's tests it passes. A class's
-// answer never changes, so it is worked out once per class (the subclass tests and the MoveNext name lookups each yield
-// used to repeat).
+// What a yielded object's class asks a coroutine to wait for, plus its cached field offset (WaitForSeconds.m_Seconds or
+// Coroutine.m_Ptr) or cached EnumeratorMethods* (CustomYieldInstruction / nested IEnumerator). A class's answer never
+// changes, so it is resolved once per class instead of repeating subclass checks and field/method name walks on every yield.
 enum class YieldKind : uint8_t { Seconds, Fixed, EndOfFrame, AsyncOp, Coroutine, Custom, Enumerator, Other };
-std::unordered_map<Il2CppClass*, YieldKind> g_yield_kinds;
+struct YieldClassInfo {
+    YieldKind kind = YieldKind::Other;
+    bool field_valid = false;
+    size_t field_offset = 0;
+    EnumeratorMethods* enum_methods = nullptr;
+};
+std::unordered_map<Il2CppClass*, YieldClassInfo> g_yield_classes;
 
-YieldKind yield_kind(Il2CppClass* ck) {
-    auto it = g_yield_kinds.find(ck);
-    if (it != g_yield_kinds.end()) return it->second;
-    YieldKind k = YieldKind::Other;
-    if (g_coro_cls.wait_for_seconds && managed::is_subclass(ck, g_coro_cls.wait_for_seconds)) k = YieldKind::Seconds;
-    else if (g_coro_cls.wait_for_fixed && managed::is_subclass(ck, g_coro_cls.wait_for_fixed)) k = YieldKind::Fixed;
-    else if (g_coro_cls.wait_for_eof && managed::is_subclass(ck, g_coro_cls.wait_for_eof)) k = YieldKind::EndOfFrame;
-    else if (g_coro_cls.async_operation && managed::is_subclass(ck, g_coro_cls.async_operation)) k = YieldKind::AsyncOp;
-    else if (g_coro_cls.coroutine && managed::is_subclass(ck, g_coro_cls.coroutine)) k = YieldKind::Coroutine;
-    else if (g_coro_cls.custom_yield && managed::is_subclass(ck, g_coro_cls.custom_yield)) k = YieldKind::Custom;
-    else if (is_enumerator_class(ck)) k = YieldKind::Enumerator;
-    g_yield_kinds.emplace(ck, k);
-    return k;
+const YieldClassInfo& yield_class_info(Il2CppClass* ck) {
+    auto it = g_yield_classes.find(ck);
+    if (it != g_yield_classes.end()) return it->second;
+    YieldClassInfo info;
+    if (g_coro_cls.wait_for_seconds && managed::is_subclass(ck, g_coro_cls.wait_for_seconds)) {
+        info.kind = YieldKind::Seconds;
+        if (FieldInfo* f = find_field_hier(ck, "m_Seconds")) {
+            const size_t off = il2cpp::il2cpp_field_get_offset(f);
+            if (off != static_cast<size_t>(-1)) {
+                info.field_valid = true;
+                info.field_offset = off;
+            }
+        }
+    } else if (g_coro_cls.wait_for_fixed && managed::is_subclass(ck, g_coro_cls.wait_for_fixed)) {
+        info.kind = YieldKind::Fixed;
+    } else if (g_coro_cls.wait_for_eof && managed::is_subclass(ck, g_coro_cls.wait_for_eof)) {
+        info.kind = YieldKind::EndOfFrame;
+    } else if (g_coro_cls.async_operation && managed::is_subclass(ck, g_coro_cls.async_operation)) {
+        info.kind = YieldKind::AsyncOp;
+    } else if (g_coro_cls.coroutine && managed::is_subclass(ck, g_coro_cls.coroutine)) {
+        info.kind = YieldKind::Coroutine;
+        if (FieldInfo* f = find_field_hier(ck, "m_Ptr")) {
+            const size_t off = il2cpp::il2cpp_field_get_offset(f);
+            if (off != static_cast<size_t>(-1)) {
+                info.field_valid = true;
+                info.field_offset = off;
+            }
+        }
+    } else if (g_coro_cls.custom_yield && managed::is_subclass(ck, g_coro_cls.custom_yield)) {
+        info.kind = YieldKind::Custom;
+        info.enum_methods = enumerator_methods_for(ck);
+    } else if (is_enumerator_class(ck)) {
+        info.kind = YieldKind::Enumerator;
+        info.enum_methods = enumerator_methods_for(ck);
+    }
+    return g_yield_classes.emplace(ck, info).first->second;
 }
 
+// Caller must hold managed::DispatchScope on the player thread.
 void step_coroutine(intptr_t coro_id);
 
+// Caller must hold managed::DispatchScope on the player thread.
 void resume_coroutine_waiters(intptr_t finished_id) {
     std::vector<std::pair<intptr_t, uint64_t>> waiters;
     for (intptr_t id : g_coroutine_order) {
@@ -281,6 +410,7 @@ void resume_coroutine_waiters(intptr_t finished_id) {
     }
 }
 
+// Caller must hold managed::DispatchScope on the player thread.
 void step_coroutine(intptr_t coro_id) {
     init_coro_classes();
     for (int depth = 0; depth < 64; depth++) {
@@ -297,8 +427,10 @@ void step_coroutine(intptr_t coro_id) {
             resume_coroutine_waiters(coro_id);
             return;
         }
-        Il2CppObject* top = c->stack.back().enumerator;
-        bool moved = call_enumerator_move_next(top);
+        const CoroutineFrame& top_frame = c->stack.back();
+        Il2CppObject* top = top_frame.enumerator;
+        EnumeratorMethods* em = top_frame.methods;
+        bool moved = call_enumerator_move_next(top, em);
         c = find_coroutine(coro_id);
         if (!c || c->done) return;
         if (!moved) {
@@ -311,7 +443,7 @@ void step_coroutine(intptr_t coro_id) {
             }
             continue;
         }
-        Il2CppObject* cur = call_enumerator_current(top);
+        Il2CppObject* cur = call_enumerator_current(top, em);
         c = find_coroutine(coro_id);
         if (!c || c->done) return;
         set_coroutine_yielded(c, nullptr);
@@ -324,12 +456,12 @@ void step_coroutine(intptr_t coro_id) {
             return;
         }
         Il2CppClass* ck = il2cpp::il2cpp_object_get_class(cur);
-        const YieldKind yk = yield_kind(ck);
+        const YieldClassInfo& yi = yield_class_info(ck);
+        const YieldKind yk = yi.kind;
         if (yk == YieldKind::Seconds) {
             float secs = 0.0f;
-            if (FieldInfo* f = find_field_hier(ck, "m_Seconds"))
-                std::memcpy(&secs, reinterpret_cast<const uint8_t*>(cur) + il2cpp::il2cpp_field_get_offset(f),
-                            sizeof secs);
+            if (yi.field_valid)
+                std::memcpy(&secs, reinterpret_cast<const uint8_t*>(cur) + yi.field_offset, sizeof secs);
             c->wait_kind = WaitKind::Time;
             c->resume_at = state.time + double(secs);
             c->due_time = c->resume_at;
@@ -359,9 +491,8 @@ void step_coroutine(intptr_t coro_id) {
         }
         if (yk == YieldKind::Coroutine) {
             intptr_t child_id = 0;
-            if (FieldInfo* f = find_field_hier(ck, "m_Ptr"))
-                std::memcpy(&child_id, reinterpret_cast<const uint8_t*>(cur) + il2cpp::il2cpp_field_get_offset(f),
-                            sizeof child_id);
+            if (yi.field_valid)
+                std::memcpy(&child_id, reinterpret_cast<const uint8_t*>(cur) + yi.field_offset, sizeof child_id);
             CoroutineState* child = find_coroutine(child_id);
             if (!child || child->done) {
                 c->wait_kind = WaitKind::NextFrame;
@@ -378,7 +509,7 @@ void step_coroutine(intptr_t coro_id) {
             return;
         }
         if (yk == YieldKind::Custom) {
-            set_coroutine_yielded(c, cur);
+            set_coroutine_yielded(c, cur, yi.enum_methods);
             c->wait_kind = WaitKind::CustomYield;
             c->due_time = 0.0;
             c->resume_frame = g_coro_frame + 1;
@@ -386,7 +517,7 @@ void step_coroutine(intptr_t coro_id) {
             return;
         }
         if (yk == YieldKind::Enumerator) {
-            c->stack.push_back({cur, il2cpp::il2cpp_gchandle_new(cur, false)});
+            c->stack.push_back({cur, il2cpp::il2cpp_gchandle_new(cur, false), yi.enum_methods});
             continue;
         }
         c->wait_kind = WaitKind::NextFrame;
@@ -431,7 +562,15 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
     if (!sorted) {
         std::stable_sort(snap.begin(), snap.end(), entry_less);
     }
-    std::string phase_name;  // where + " Coroutine", made for the first coroutine resumed
+
+    // One DispatchScope for the whole tick pass (matches player.cpp's send_all_impl) and a hoisted
+    // phase string restored only if a callback actually mutated the phase generation.
+    managed::DispatchScope dispatch_scope;
+    char phase_buf[96];
+    size_t phase_len = 0;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
+
     for (const auto& entry : snap) {
         const intptr_t id = entry.id;
         CoroutineState* c = find_coroutine(id);
@@ -465,7 +604,7 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
                     break;
                 }
                 case WaitKind::CustomYield:
-                    ready = !c->yielded || !call_enumerator_move_next(c->yielded);
+                    ready = !c->yielded || !call_enumerator_move_next(c->yielded, c->yielded_methods);
                     break;
                 case WaitKind::FixedUpdate:
                 case WaitKind::EndOfFrame:
@@ -475,8 +614,14 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
         }
         c = find_coroutine(id);
         if (ready && c && !c->done) {
-            if (phase_name.empty()) phase_name = where + " Coroutine";
-            icalls::set_phase(phase_name);
+            if (!phase_set || icalls::phase_generation() != phase_gen) [[unlikely]] {
+                if (!phase_set) {
+                    const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s Coroutine", where.c_str());
+                    phase_len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
+                    phase_set = true;
+                }
+                phase_gen = icalls::set_phase(phase_buf, phase_len);
+            }
             step_coroutine(id);
         }
     }
@@ -493,6 +638,11 @@ void resume_coroutines_waiting_on(Il2CppObject* op_obj, const std::string& where
     }
     if (waiting.empty()) return;
     icalls::PhaseScope guard;
+    managed::DispatchScope dispatch_scope;
+    char phase_buf[96];
+    size_t phase_len = 0;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
     for (intptr_t id : waiting) {
         CoroutineState* c = find_coroutine(id);
         if (!c || c->done || c->wait_kind != WaitKind::AsyncOp || c->yielded != op_obj) continue;
@@ -502,7 +652,14 @@ void resume_coroutines_waiting_on(Il2CppObject* op_obj, const std::string& where
             finish_coroutine(c);
             continue;
         }
-        icalls::set_phase(where + " Coroutine");
+        if (!phase_set || icalls::phase_generation() != phase_gen) [[unlikely]] {
+            if (!phase_set) {
+                const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s Coroutine", where.c_str());
+                phase_len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
+                phase_set = true;
+            }
+            phase_gen = icalls::set_phase(phase_buf, phase_len);
+        }
         step_coroutine(id);
     }
     prune_finished_coroutines();
@@ -515,44 +672,86 @@ struct PendingInvoke {
     std::string method_name;
     double next_time = 0.0;
     double repeat_rate = 0.0;
+    Il2CppClass* cached_class = nullptr;
+    const MethodInfo* cached_method = nullptr;
     bool cancelled = false;
 };
 std::vector<PendingInvoke> g_invokes;
 std::vector<std::vector<PendingInvoke>*> g_active_invoke_batches;
+int g_invoke_tick_depth = 0;
+std::deque<std::vector<PendingInvoke>> g_invoke_ready_pool;  // one scratch list per tick depth, pointer-stable for
+                                                             // g_active_invoke_batches across re-entrant ticks
 
 }  // namespace
 
 void tick_invokes(const std::string& where) {
     if (g_invokes.empty()) return;
-    std::vector<PendingInvoke> ready;
-    std::vector<PendingInvoke> keep;
-    for (PendingInvoke& pi : g_invokes) {
+    struct InvokeTickGuard {
+        std::vector<PendingInvoke>* ready = nullptr;
+        bool batch_pushed = false;
+        InvokeTickGuard() { g_invoke_tick_depth++; }
+        ~InvokeTickGuard() {
+            if (batch_pushed) g_active_invoke_batches.pop_back();
+            if (ready) ready->clear();
+            g_invoke_tick_depth--;
+        }
+    } guard;
+    while (g_invoke_ready_pool.size() < size_t(g_invoke_tick_depth)) g_invoke_ready_pool.emplace_back();
+    std::vector<PendingInvoke>& ready = g_invoke_ready_pool[size_t(g_invoke_tick_depth - 1)];
+    ready.clear();
+    guard.ready = &ready;
+
+    // In-place compaction avoids allocating a `keep` vector and copying PendingInvoke strings when nothing fires.
+    size_t write = 0;
+    for (size_t i = 0; i < g_invokes.size(); ++i) {
+        PendingInvoke& pi = g_invokes[i];
         MonoBehaviour* owner = live_mono_behaviour(pi.owner_id);
         if (!owner || owner->destroying) continue;
         if (pi.next_time <= state.time + 1e-9) {
-            ready.push_back(pi);
             if (pi.repeat_rate > 0.0) {
+                ready.push_back(pi);
                 pi.next_time += pi.repeat_rate;
-                keep.push_back(pi);
+                if (write != i) g_invokes[write] = std::move(pi);
+                ++write;
+            } else {
+                ready.push_back(std::move(pi));
             }
         } else {
-            keep.push_back(pi);
+            if (write != i) g_invokes[write] = std::move(pi);
+            ++write;
         }
     }
-    g_invokes.swap(keep);
-    struct BatchGuard {
-        BatchGuard(std::vector<PendingInvoke>* b) { g_active_invoke_batches.push_back(b); }
-        ~BatchGuard() { g_active_invoke_batches.pop_back(); }
-    } batch_guard(&ready);
+    g_invokes.resize(write);
+    if (ready.empty()) return;
+
+    g_active_invoke_batches.push_back(&ready);
+    guard.batch_pushed = true;
+
+    managed::DispatchScope dispatch_scope;
+    char phase_buf[96];
+    size_t phase_len = 0;
+    bool phase_set = false;
+    uint64_t phase_gen = 0;
+
     for (PendingInvoke& pi : ready) {
         if (pi.cancelled) continue;
         MonoBehaviour* owner = live_mono_behaviour(pi.owner_id);
         if (!owner || owner->destroying) continue;
         pi.cancelled = true;
         Il2CppClass* k = owner->managed_class.load(std::memory_order_acquire);
-        const MethodInfo* m = k ? find_method_hier(k, pi.method_name.c_str(), 0) : nullptr;
+        const MethodInfo* m = nullptr;
+        if (k) {
+            m = (k == pi.cached_class) ? pi.cached_method : find_method_hier(k, pi.method_name.c_str(), 0);
+        }
         if (m) {
-            icalls::set_phase(where + " Invoke");
+            if (!phase_set || icalls::phase_generation() != phase_gen) [[unlikely]] {
+                if (!phase_set) {
+                    const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s Invoke", where.c_str());
+                    phase_len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
+                    phase_set = true;
+                }
+                phase_gen = icalls::set_phase(phase_buf, phase_len);
+            }
             send(owner, m, pi.method_name.c_str());
         }
     }
@@ -571,13 +770,17 @@ Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, co
     c->id = coro_id;
     c->owner_id = owner->instance_id;
     c->method_name = method_name;
-    c->stack.push_back({enumerator, il2cpp::il2cpp_gchandle_new(enumerator, false)});
+    EnumeratorMethods* em = enumerator_methods_for(il2cpp::il2cpp_object_get_class(enumerator));
+    c->stack.push_back({enumerator, il2cpp::il2cpp_gchandle_new(enumerator, false), em});
     g_coroutines_by_id[coro_id] = std::move(c);
     g_coroutine_order.push_back(coro_id);
     owner->has_coroutines = true;
 
     // Unity runs the first MoveNext synchronously inside StartCoroutine.
-    step_coroutine(coro_id);
+    {
+        managed::DispatchScope dispatch_scope;
+        step_coroutine(coro_id);
+    }
     // A coroutine that finished in that first step (no yield, or stopped or thrown) gets no Coroutine: Unity's
     // StartCoroutine returns null then. Games test for it (`if (c == null) c = StartCoroutine(...)` restarts work only
     // once the last run is over), so a handle here would stop such a restart for good.
@@ -589,11 +792,9 @@ Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, co
     Il2CppObject* coro_obj = nullptr;
     if (g_coro_cls.coroutine) {
         coro_obj = il2cpp::il2cpp_object_new(g_coro_cls.coroutine);
-        if (coro_obj) {
-            if (FieldInfo* f = find_field_hier(g_coro_cls.coroutine, "m_Ptr")) {
-                std::memcpy(reinterpret_cast<uint8_t*>(coro_obj) + il2cpp::il2cpp_field_get_offset(f), &coro_id,
-                            sizeof coro_id);
-            }
+        if (coro_obj && g_coro_cls.coroutine_ptr_valid) {
+            std::memcpy(reinterpret_cast<uint8_t*>(coro_obj) + g_coro_cls.coroutine_ptr_offset, &coro_id,
+                        sizeof coro_id);
         }
     }
     return coro_obj;
@@ -709,12 +910,15 @@ void release_coroutine_ptr(intptr_t coroutine_id) {
     if (!coroutine_id) return;
     std::lock_guard<platform::Mutex> lock(g_coro_release_mutex);
     g_released_coro_ids.push_back(coroutine_id);
+    g_has_released_coros.store(true, std::memory_order_release);
 }
 
 void invoke_delayed(MonoBehaviour* owner, const std::string& method_name, float delay, float repeat_rate) {
     if (!owner || owner->destroying || method_name.empty()) return;
+    Il2CppClass* k = owner->managed_class.load(std::memory_order_acquire);
+    const MethodInfo* m = k ? find_method_hier(k, method_name.c_str(), 0) : nullptr;
     g_invokes.push_back({owner->instance_id, method_name, state.time + (delay > 0.0f ? double(delay) : 0.0),
-                         repeat_rate > 0.0f ? double(repeat_rate) : 0.0, false});
+                         repeat_rate > 0.0f ? double(repeat_rate) : 0.0, k, m, false});
 }
 
 void cancel_invoke(MonoBehaviour* owner, const std::string& method_name) {

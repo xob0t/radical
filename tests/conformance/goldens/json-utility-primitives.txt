@@ -1,0 +1,41 @@
+BEGIN json-utility primitives
+prim.json {"bFalse":false,"bTrue":true,"i8":-42,"u8":250,"i16":-12345,"u16":60000,"i32":-987654321,"u32":3000000000,"i64":-9007199254740993,"u64":18014398509481985,"f32":3.25,"f64":2.718281828459045,"chAscii":65,"chZero":0,"chUni":12354,"sNull":"","sEmpty":"","sEsc":"a\\"b\\\\c/d\\be\\ff\\ng\\rh\\ti","sCtrl":"","sUni":"\u00E9\u3042\uD83D\uDE00","eInt":-7,"eFlags":5,"eByte":250,"eSByte":-100,"eShort":-12345,"eUShort":60000,"eUInt":3000000000}
+prim.rt1 bf=0 bt=1 i8=-42 u8=250 i16=-12345 u16=60000 i32=-987654321 u32=3000000000 i64=-9007199254740993 u64=18014398509481985 f32=f:40500000 f64=d:4005BF0A8B145769
+prim.rt2 chA=65 ch0=0 chU=12354 sNullEqEmpty=1 sEmptyEqEmpty=1 sEscMatch=1 sCtrlHex= sUniHex=00E9,3042,D83D,DE00
+prim.enums int=-7 flags=5 byte=250 sbyte=-100 short=-12345 ushort=60000 uint=3000000000
+prim.i64lim min=-9223372036854775808 umax=18446744073709551615
+float.zero OK {"v":0.0} -> f:00000000
+float.negZero OK {"v":0.0} -> f:00000000
+float.one OK {"v":1.0} -> f:3F800000
+float.negOne OK {"v":-1.0} -> f:BF800000
+float.half OK {"v":0.5} -> f:3F000000
+float.tenth OK {"v":0.10000000149011612} -> f:3DCCCCCD
+float.1.25 OK {"v":1.25} -> f:3FA00000
+float.123456.789 OK {"v":123456.7890625} -> f:47F12065
+float.1e-5 OK {"v":0.000009999999747378752} -> f:3727C5AC
+float.1e20 OK {"v":100000002004087730000.0} -> f:60AD78EC
+float.max OK {"v":3.4028234663852887e38} -> f:7F7FFFFF
+float.min OK {"v":-3.4028234663852887e38} -> f:FF7FFFFF
+float.eps OK {"v":1.401298464324817e-45} -> f:00000001
+float.nan OK {"v":NaN} -> f:7FC00000
+float.posInf OK {"v":Infinity} -> f:7F800000
+float.negInf OK {"v":-Infinity} -> f:FF800000
+double.zero OK {"v":0.0} -> d:0000000000000000
+double.negZero OK {"v":0.0} -> d:0000000000000000
+double.one OK {"v":1.0} -> d:3FF0000000000000
+double.tenth OK {"v":0.1} -> d:3FB999999999999A
+double.pi OK {"v":3.141592653589793} -> d:400921FB54442D18
+double.1e-100 OK {"v":1e-100} -> d:2B2BFF2EE48E0530
+double.1e100 OK {"v":1e100} -> d:54B249AD2594C37D
+double.max OK {"v":1.7976931348623157e308} -> d:7FEFFFFFFFFFFFFF
+double.min OK {"v":-1.7976931348623157e308} -> d:FFEFFFFFFFFFFFFF
+double.eps OK {"v":5e-324} -> d:0000000000000000
+double.nan OK {"v":NaN} -> d:7FF8000000000000
+double.posInf OK {"v":Infinity} -> d:7FF0000000000000
+double.negInf OK {"v":-Infinity} -> d:FFF0000000000000
+char.num65 OK 65
+char.strA OK 0
+char.strEmpty OK 0
+char.strXYZ OK 0
+char.null OK 0
+END

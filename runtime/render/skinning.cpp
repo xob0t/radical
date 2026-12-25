@@ -2612,10 +2612,13 @@ void BoneBounds::bounds(Vector3& center, Vector3& extents) const {
     extents = unity_math::scale(unity_math::sub(hi, lo), 0.5f);
 }
 
+static uint64_t g_bone_bounds_epoch = 1;
+
 void Mesh::set_bone_bounds(const std::vector<BoneBounds>& bounds) {
     if (bounds.size() != bind_poses().size()) return;
     extra().bone_bounds = bounds;
     extra().bone_bounds_revision = revision();
+    ++g_bone_bounds_epoch;
 }
 
 const std::vector<BoneBounds>& Mesh::bone_bounds() const {
@@ -2647,29 +2650,152 @@ const std::vector<BoneBounds>& Mesh::bone_bounds() const {
 
 namespace {
 
+struct CachedPoseBounds {
+    bool valid = false;
+    bool has_bounds = false;
+    const Mesh* mesh = nullptr;
+    uint64_t mesh_rev = 0;
+    uint64_t bone_bounds_epoch = 0;
+    uint64_t graveyard_epoch = 0;
+    uint64_t tf_class_gen = 0;
+    uint64_t rt_class_gen = 0;
+    size_t bone_count = 0;
+    uint64_t bone_hash = 0;
+    const Transform* root = nullptr;
+    uint64_t tgen = 0;
+    uint64_t ui_tgen = 0;
+    Vector3 center{};
+    Vector3 extents{};
+};
+
+struct CachedBonePtrs {
+    uint64_t graveyard_epoch = 0;
+    size_t bone_count = 0;
+    uint64_t bone_hash = 0;
+    std::vector<Transform*> ptrs;
+    CachedPoseBounds world_bounds;
+    CachedPoseBounds local_bounds;
+};
+
+struct BoneResolveCache {
+    std::unordered_map<const SkinnedMeshRenderer*, CachedBonePtrs> entries;
+    const SkinnedMeshRenderer* last_skin = nullptr;
+    CachedBonePtrs* last_entry = nullptr;
+
+    void erase(const SkinnedMeshRenderer* skin) {
+        if (last_skin == skin) {
+            last_skin = nullptr;
+            last_entry = nullptr;
+        }
+        entries.erase(skin);
+    }
+
+    CachedBonePtrs& lookup(const SkinnedMeshRenderer* skin) {
+        if (last_skin == skin && last_entry) return *last_entry;
+        auto& e = entries[skin];
+        last_skin = skin;
+        last_entry = &e;
+        return e;
+    }
+};
+
+BoneResolveCache& bone_resolve_cache() {
+    static BoneResolveCache* c = new BoneResolveCache();  // outlives static teardown
+    return *c;
+}
+
+inline void ensure_bone_ptrs(CachedBonePtrs& cached, const SkinnedMeshRenderer& skin, size_t need_count,
+                             uint64_t bhash, uint64_t g_epoch) {
+    if (cached.graveyard_epoch == g_epoch && cached.bone_count == skin.bone_ids.size() &&
+        cached.bone_hash == bhash && cached.ptrs.size() >= need_count) {
+        return;
+    }
+    cached.graveyard_epoch = g_epoch;
+    cached.bone_count = skin.bone_ids.size();
+    cached.bone_hash = bhash;
+    cached.ptrs.resize(skin.bone_ids.size(), nullptr);
+    for (size_t i = 0; i < skin.bone_ids.size(); ++i) {
+        cached.ptrs[i] = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
+    }
+}
+
+inline Transform* resolve_bone_at(CachedBonePtrs& cached, const SkinnedMeshRenderer& skin, size_t i) {
+    const int32_t want_id = skin.bone_ids[i];
+    if (want_id == 0) return nullptr;
+    Transform* t = cached.ptrs[i];
+    if (!t || t->is_destroyed() || t->instance_id != want_id) {
+        t = fast_object_cast<Transform>(find_object(want_id));
+        cached.ptrs[i] = t;
+    }
+    return (t && !t->is_destroyed()) ? t : nullptr;
+}
+
 // Union in the requested space. Rotating an already merged local box would inflate it.
 bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, Vector3& extents) {
     const Mesh* mesh = skin.active_mesh();
     if (!mesh || skin.bone_ids.empty()) return false;
+
+    const uint64_t mesh_rev = mesh->revision();
+    const uint64_t g_epoch = graveyard_flush_epoch();
+    const uint64_t tf_class_gen = class_generation(ClassID::Transform);
+    const uint64_t rt_class_gen = class_generation(ClassID::RectTransform);
+    const uint64_t bhash = skin.bone_ids_hash();
+    const uint64_t tgen = transform_change_generation();
+    const uint64_t ui_tgen = ui_transform_change_generation();
+    const Transform* root = local ? skin.render_transform() : nullptr;
+
+    CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
+    CachedPoseBounds& pb = local ? cached.local_bounds : cached.world_bounds;
+    if (pb.valid && pb.mesh == mesh && pb.mesh_rev == mesh_rev && pb.bone_bounds_epoch == g_bone_bounds_epoch &&
+        pb.graveyard_epoch == g_epoch && pb.tf_class_gen == tf_class_gen && pb.rt_class_gen == rt_class_gen &&
+        pb.bone_count == skin.bone_ids.size() && pb.bone_hash == bhash && pb.root == root && pb.tgen == tgen &&
+        pb.ui_tgen == ui_tgen) {
+        if (!pb.has_bounds) return false;
+        center = pb.center;
+        extents = pb.extents;
+        return true;
+    }
+
     const auto& boxes = mesh->bone_bounds();
-    const Matrix4 inverse = local ? transform_world_to_local(skin.render_transform()) : Matrix4::identity();
+    const size_t count = std::min(boxes.size(), skin.bone_ids.size());
+    ensure_bone_ptrs(cached, skin, count, bhash, g_epoch);
+
+    const Matrix4 inverse = local ? transform_world_to_local(root) : Matrix4::identity();
     BoneBounds result;
     bool any_bone = false;
-    for (size_t i = 0; i < std::min(boxes.size(), skin.bone_ids.size()); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         if (boxes[i].empty()) continue;
-        auto* bone = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
+        Transform* bone = resolve_bone_at(cached, skin, i);
         // Unity uses identity for a null slot but falls back to authored bounds without a rig.
-        if (bone && bone->is_destroyed()) bone = nullptr;
         any_bone |= bone != nullptr;
-        const Matrix4 world = transform_local_to_world(bone);
+        const Matrix4 world = bone ? transform_local_to_world(bone) : Matrix4::identity();
         Vector3 c, e, tc, te;
         boxes[i].bounds(c, e);
-        detail::transform_aabb(local ? inverse * world : world, c, e, tc, te);
+        detail::transform_aabb(local ? inverse.mul_affine(world) : world, c, e, tc, te);
         result.include(unity_math::sub(tc, te));
         result.include(unity_math::add(tc, te));
     }
-    if (!any_bone || result.empty()) return false;
+
+    pb.valid = true;
+    pb.mesh = mesh;
+    pb.mesh_rev = mesh_rev;
+    pb.bone_bounds_epoch = g_bone_bounds_epoch;
+    pb.graveyard_epoch = g_epoch;
+    pb.tf_class_gen = tf_class_gen;
+    pb.rt_class_gen = rt_class_gen;
+    pb.bone_count = skin.bone_ids.size();
+    pb.bone_hash = bhash;
+    pb.root = root;
+    pb.tgen = tgen;
+    pb.ui_tgen = ui_tgen;
+    if (!any_bone || result.empty()) {
+        pb.has_bounds = false;
+        return false;
+    }
     result.bounds(center, extents);
+    pb.has_bounds = true;
+    pb.center = center;
+    pb.extents = extents;
     return true;
 }
 
@@ -2772,8 +2898,12 @@ bool try_rigid_single_bone_world(const Mesh& mesh, const SkinnedMeshRenderer& sk
         out_world = world;
         return true;
     }
-    auto* bone = fast_object_cast<Transform>(find_object(skin.bone_ids[size_t(bone_idx)]));
-    if (!bone || bone->is_destroyed()) {
+    const uint64_t g_epoch = graveyard_flush_epoch();
+    const uint64_t bhash = skin.bone_ids_hash();
+    CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
+    ensure_bone_ptrs(cached, skin, size_t(bone_idx) + 1, bhash, g_epoch);
+    Transform* bone = resolve_bone_at(cached, skin, size_t(bone_idx));
+    if (!bone) {
         out_world = world;
         return true;
     }
@@ -2818,40 +2948,6 @@ Matrix4 invert_affine_or_general(const Matrix4& a) {
         }
     }
     return a.inverse();
-}
-
-struct CachedBonePtrs {
-    uint64_t graveyard_epoch = 0;
-    size_t bone_count = 0;
-    uint64_t bone_hash = 0;
-    std::vector<Transform*> ptrs;
-};
-
-struct BoneResolveCache {
-    std::unordered_map<const SkinnedMeshRenderer*, CachedBonePtrs> entries;
-    const SkinnedMeshRenderer* last_skin = nullptr;
-    CachedBonePtrs* last_entry = nullptr;
-
-    void erase(const SkinnedMeshRenderer* skin) {
-        if (last_skin == skin) {
-            last_skin = nullptr;
-            last_entry = nullptr;
-        }
-        entries.erase(skin);
-    }
-
-    CachedBonePtrs& lookup(const SkinnedMeshRenderer* skin) {
-        if (last_skin == skin && last_entry) return *last_entry;
-        auto& e = entries[skin];
-        last_skin = skin;
-        last_entry = &e;
-        return e;
-    }
-};
-
-BoneResolveCache& bone_resolve_cache() {
-    static BoneResolveCache* c = new BoneResolveCache();  // outlives static teardown
-    return *c;
 }
 
 }  // namespace
@@ -2934,17 +3030,7 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
     const uint64_t g_epoch = graveyard_flush_epoch();
     const uint64_t bhash = precomputed_bone_hash ? precomputed_bone_hash : skin.bone_ids_hash();
     CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
-    const bool cache_ok = (cached.graveyard_epoch == g_epoch && cached.bone_count == skin.bone_ids.size() &&
-                           cached.bone_hash == bhash && cached.ptrs.size() >= count);
-    if (!cache_ok) {
-        cached.graveyard_epoch = g_epoch;
-        cached.bone_count = skin.bone_ids.size();
-        cached.bone_hash = bhash;
-        cached.ptrs.resize(skin.bone_ids.size(), nullptr);
-        for (size_t i = 0; i < skin.bone_ids.size(); ++i) {
-            cached.ptrs[i] = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
-        }
-    }
+    ensure_bone_ptrs(cached, skin, count, bhash, g_epoch);
 
     const bool record_stamp = (out_stamp != nullptr && tcache != nullptr && root_world_ver != 0u);
     if (record_stamp) {

@@ -15,6 +15,7 @@
 
 #include <gc.h>
 
+#define DN2CPP_GC_NO_INLINE_WRITE_BARRIER 1
 #include "dn2cpp.h"
 
 DN2CPP_RT_EXPORT void dn2cpp_set_diag_sink(void (*sink)(int32_t level, const char* line));
@@ -121,6 +122,7 @@ int64_t dn2cpp_gchandle_to_intptr(Dn2CppGCHandle) { return 0; }
 void dn2cpp_exc_inflight_push(Dn2CppObject*) {}
 void dn2cpp_exc_stamp_trace(Dn2CppObject*) {}
 [[noreturn]] void dn2cpp_throw_null_reference() { std::abort(); }
+[[noreturn]] void dn2cpp_throw_missing_method(const char*) { std::abort(); }
 [[noreturn]] void dn2cpp_throw_entry_point_not_found(const char*) { std::abort(); }
 extern "C" void dn2cpp_radical_bootstrap_generated() {}
 extern "C" void* __real__Z31dn2cpp_native_library_load_namePKciii(const char*, int32_t, int32_t, int32_t) {

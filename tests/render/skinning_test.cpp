@@ -1317,6 +1317,75 @@ void test_bone_ids_hash_cache() {
     expect_eq(skin.bone_ids_hash(), ref_fnv({}), "bone_ids hash: empty after clear");
 }
 
+void test_pose_bounds_cache_and_invalidation() {
+    std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::identity()};
+    Mesh mesh;
+    init_basic_mesh(mesh, 4, true, false, binds);
+    mesh.set_bone_bounds({{{-1, -1, -1}, {1, 1, 1}}, {{-1, -1, -1}, {1, 1, 1}}});
+
+    Transform root_a, root_b;
+    root_a.set_local_position({0, 0, 0});
+    root_b.set_local_position({50, 0, 0});
+
+    auto* b0 = new Transform();
+    auto* b1 = new Transform();
+    b0->set_local_position({0, 0, 0});
+    b1->set_local_position({10, 0, 0});
+
+    SkinnedMeshRenderer skin;
+    skin.mesh_id = mesh.instance_id;
+    skin.root_bone_id = root_a.instance_id;
+    skin.bone_ids = {b0->instance_id, b1->instance_id};
+    skin.update_when_offscreen = true;
+
+    Vector3 wc, we, lc, le;
+    // Initial world & local bounds (union of [-1,1] and [9,11] -> center (5,0,0), extents (6,1,1)).
+    skin.compute_world_bounds(wc, we);
+    expect(near_v3(wc, {5, 0, 0}, 1e-4f) && near_v3(we, {6, 1, 1}, 1e-4f),
+           "pose_bounds cache: initial world bounds");
+    skin.compute_local_bounds(lc, le);
+    expect(near_v3(lc, {5, 0, 0}, 1e-4f) && near_v3(le, {6, 1, 1}, 1e-4f),
+           "pose_bounds cache: initial local bounds");
+
+    // Repeated calls with unchanged state hit cache and return identical bounds.
+    Vector3 wc2, we2, lc2, le2;
+    skin.compute_world_bounds(wc2, we2);
+    skin.compute_local_bounds(lc2, le2);
+    expect(near_v3(wc2, wc, 0.0f) && near_v3(we2, we, 0.0f), "pose_bounds cache: repeat world bounds hit");
+    expect(near_v3(lc2, lc, 0.0f) && near_v3(le2, le, 0.0f), "pose_bounds cache: repeat local bounds hit");
+
+    // Moving a bone invalidates both world and local cached bounds.
+    b1->set_local_position({20, 0, 0});
+    skin.compute_world_bounds(wc, we);
+    expect(near_v3(wc, {10, 0, 0}, 1e-4f) && near_v3(we, {11, 1, 1}, 1e-4f),
+           "pose_bounds cache: bone move invalidates world bounds");
+    skin.compute_local_bounds(lc, le);
+    expect(near_v3(lc, {10, 0, 0}, 1e-4f) && near_v3(le, {11, 1, 1}, 1e-4f),
+           "pose_bounds cache: bone move invalidates local bounds");
+
+    // Swapping root_bone_id invalidates local bounds (shifted by -50 in root_b local space).
+    skin.root_bone_id = root_b.instance_id;
+    skin.compute_local_bounds(lc, le);
+    expect(near_v3(lc, {-40, 0, 0}, 1e-4f) && near_v3(le, {11, 1, 1}, 1e-4f),
+           "pose_bounds cache: root_bone_id swap invalidates local bounds");
+
+    // Mesh::set_bone_bounds() invalidates cached pose bounds even without bumping mesh revision.
+    mesh.set_bone_bounds({{{-2, -2, -2}, {2, 2, 2}}, {{-2, -2, -2}, {2, 2, 2}}});
+    skin.compute_world_bounds(wc, we);
+    expect(near_v3(wc, {10, 0, 0}, 1e-4f) && near_v3(we, {12, 2, 2}, 1e-4f),
+           "pose_bounds cache: set_bone_bounds invalidates cached bounds");
+
+    // Retiring a bone invalidates cached bounds immediately (even before flush_graveyard()).
+    retire_object(b1);
+    skin.compute_world_bounds(wc, we);
+    // Destroyed b1 slot falls back to identity [-2, 2], unioned with b0 at origin [-2, 2].
+    expect(near_v3(wc, {0, 0, 0}, 1e-4f) && near_v3(we, {2, 2, 2}, 1e-4f),
+           "pose_bounds cache: retiring bone invalidates cached bounds before graveyard flush");
+
+    retire_object(b0);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
@@ -1325,6 +1394,7 @@ int main() {
     test_packed_skin_stream_parity();
     test_skin_bone_world_stamp();
     test_bone_ids_hash_cache();
+    test_pose_bounds_cache_and_invalidation();
     test_pose_cache_and_persistent_vb();
     test_pose_epsilon_tolerance();
     test_bake_skinned_mesh();

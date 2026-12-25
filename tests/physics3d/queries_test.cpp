@@ -1058,6 +1058,211 @@ void capsule_cast_icalls() {
     physics3d::shutdown();
 }
 
+void triangle_mesh_cache_reuse_transforms_and_invalidation() {
+    using namespace physics3d;
+    auto* mesh = new render::Mesh();
+    // Asymmetric ramp + deck: ramp (0,0,0)-(0,0,2)-(2,2,0) + deck (2,2,0)-(2,2,2)-(4,2,0).
+    Vector3 vertices[] = {{0, 0, 0}, {0, 0, 2}, {2, 2, 0}, {2, 2, 2}, {4, 2, 0}, {4, 2, 2}};
+    auto upload = [&] {
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(vertices), 6, true);
+    };
+    upload();
+    const uint32_t indices[] = {0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4};
+    mesh->set_indices(0, 0, indices, 12, true, 0);
+
+    auto make_mc = [&](const char* name, Vector3 pos, Vector3 scale, Quaternion rot = {0, 0, 0, 1},
+                       Transform* parent = nullptr) {
+        auto* go = player::create_game_object(name);
+        go->layer = 8;
+        auto* t = go->transform();
+        if (parent) t->set_parent(parent, false);
+        t->set_local_position(pos);
+        t->set_local_rotation(rot);
+        t->local_scale = scale;
+        t->mark_transform_changed();
+        auto* mc = new MeshCollider();
+        mc->mesh_id = mesh->instance_id;
+        go->add_component(mc);
+        return mc;
+    };
+
+    constexpr float h = 0.70710678f;
+    auto* neg_parent = player::create_game_object("NegParent")->transform();
+    neg_parent->set_position({80, 0, 0});
+    neg_parent->local_scale = {-1, 1, 1};
+    neg_parent->mark_transform_changed();
+
+    // Six orthogonal static MeshCollider instances sharing one Mesh with varied scales, rotations,
+    // reflections, and negative parent scale.
+    auto* c_unit = make_mc("Unit", {0, 0, 0}, {1, 1, 1});
+    auto* c_scaled = make_mc("Scaled", {20, 0, 0}, {2, 1.5f, 3});
+    auto* c_rot = make_mc("Rotated", {40, 0, 0}, {1, 1, 2}, {0, h, 0, h});
+    auto* c_neg_x = make_mc("NegX", {60, 0, 0}, {-2, 1, 1});
+    auto* c_neg_parent = make_mc("NegParentChild", {0, 0, 0}, {1, 1, 1}, {0, h, 0, h}, neg_parent);
+    auto* c_neg_y = make_mc("NegY", {100, 0, 0}, {1, -1, 1});
+
+    sync_transforms();
+    const auto* scene = query_scene();
+    expect(scene && scene->triangle_mesh_cook_count_for_test() == 1,
+           "six orthogonal MeshCollider instances reuse one cooked PxTriangleMesh");
+
+    constexpr uint32_t mask = 1u << 8;
+    auto cast_down = [&](float x, float z) {
+        return query_scene()->raycast({x, 10, z}, {0, -1, 0}, 20, mask);
+    };
+    auto cast_up = [&](float x, float z) {
+        return query_scene()->raycast({x, -10, z}, {0, 1, 0}, 20, mask);
+    };
+
+    // Verify hits & normals across all 6 cached instances.
+    auto hit = cast_down(1, 1);
+    expect(hit && hit->collider == c_unit->creation && std::abs(hit->point.y - 1.0f) < 0.01f &&
+               hit->normal.x < -0.6f && hit->normal.y > 0.6f,
+           "cached unit ramp hits with expected height and normal");
+    hit = cast_down(26, 3);
+    expect(hit && hit->collider == c_scaled->creation && std::abs(hit->point.y - 3.0f) < 0.01f &&
+               hit->normal.y > 0.99f,
+           "cached non-uniformly scaled deck hits at scaled height");
+    // Rotated +90 deg around Y maps local +X -> -Z and local +Z -> +X; deck local x in [2,4], z in [0,2]*2 -> world x in [40,44], z in [-4,-2].
+    hit = cast_down(42, -3);
+    expect(hit && hit->collider == c_rot->creation && std::abs(hit->point.y - 2.0f) < 0.01f,
+           "cached rotated+scaled deck hits at rotated position");
+    // Mirrored (-2, 1, 1) at x=60: ramp spans [56, 60] with normal (+X, +Y), deck spans [52, 56] at y=2.
+    hit = cast_down(58, 1);
+    expect(hit && hit->collider == c_neg_x->creation && std::abs(hit->point.y - 1.0f) < 0.01f &&
+               hit->normal.x > 0.4f && hit->normal.y > 0.8f,
+           "cached mirrored ramp flips normal X and preserves front face");
+    expect(!cast_up(58, 1), "cached mirrored ramp keeps back-face culling");
+    hit = cast_down(54, 1);
+    expect(hit && hit->collider == c_neg_x->creation && std::abs(hit->point.y - 2.0f) < 0.01f &&
+               hit->normal.y > 0.99f,
+           "cached mirrored deck hits at y=2");
+    // Sweeps and overlaps against the negatively scaled cached MeshCollider.
+    auto sw = query_scene()->sweep(Sphere{0.25f}, {{58, 6, 1}}, {0, -1, 0}, 10, mask);
+    expect(sw && sw->collider == c_neg_x->creation && sw->normal.x > 0.4f && sw->normal.y > 0.8f,
+           "sphere sweep hits mirrored cached MeshCollider with flipped normal");
+    sw = query_scene()->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{54, 6, 1}}, {0, -1, 0}, 10, mask);
+    expect(sw && sw->collider == c_neg_x->creation && std::abs(sw->distance - 3.5f) < 0.02f && sw->normal.y > 0.99f,
+           "box sweep hits mirrored cached MeshCollider deck");
+    expect(query_scene()->overlap(Sphere{0.4f}, {{54, 2.2f, 1}}, mask).size() == 1 &&
+               query_scene()->overlap(Sphere{0.4f}, {{54, 3.0f, 1}}, mask).empty(),
+           "sphere overlap matches mirrored cached MeshCollider");
+    expect(query_scene()->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{58, 1.0f, 1}}, mask).size() == 1 &&
+               query_scene()->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{58, 3.5f, 1}}, mask).empty(),
+           "box overlap matches mirrored cached MeshCollider ramp");
+    // Negative parent (-1, 1, 1) at x=80 + child rotated +90 deg around Y:
+    // local +X -> child -Z -> parent -Z; local +Z -> child +X -> parent -X -> deck at x in [78, 80], z in [-4, -2].
+    hit = cast_down(79, -3);
+    expect(hit && hit->collider == c_neg_parent->creation && std::abs(hit->point.y - 2.0f) < 0.01f &&
+               hit->normal.y > 0.99f,
+           "cached child under negative-scale parent hits with preserved front face");
+    // NegY (1, -1, 1) at x=100 flips deck to y=-2 facing -Y.
+    expect(!cast_down(103, 1), "Y-inverted deck culls downward rays");
+    hit = cast_up(103, 1);
+    expect(hit && hit->collider == c_neg_y->creation && std::abs(hit->point.y - (-2.0f)) < 0.01f &&
+               hit->normal.y < -0.99f,
+           "Y-inverted deck hits upward rays with -Y normal");
+
+    // Dynamic Rigidbody sphere lands cleanly on the mirrored cached mesh deck (x=54, y=2).
+    auto* ball_go = player::create_game_object("MirroredBall");
+    ball_go->layer = 8;
+    ball_go->transform()->set_position({54, 4, 1});
+    auto* sc = new SphereCollider();
+    sc->shape.radius = 0.25f;
+    ball_go->add_component(sc);
+    auto* rb = new Rigidbody();
+    ball_go->add_component(rb);
+    for (int i = 0; i < 80; ++i) fixed_update(1.0f / 60.0f);
+    expect(std::abs(ball_go->transform()->position().y - 2.25f) < 0.04f,
+           "dynamic sphere collides and settles on mirrored cached triangle mesh");
+    retire_object(ball_go);
+
+    // Rescaling an existing orthogonal collider reuses the cached cooked mesh without re-cooking.
+    c_unit->game_object->transform()->local_scale = {-1, 1, 2};
+    c_unit->game_object->transform()->mark_transform_changed();
+    sync_transforms();
+    expect(query_scene()->triangle_mesh_cook_count_for_test() == 1,
+           "rescaling an orthogonal MeshCollider reuses cached PxTriangleMesh");
+    hit = cast_down(-3, 2);
+    expect(hit && hit->collider == c_unit->creation && std::abs(hit->point.y - 2.0f) < 0.01f,
+           "rescaled MeshCollider hits at updated coordinates");
+
+    // Sheared transform (non-uniform parent + 45-degree rotated child) falls back to per-instance bake.
+    auto* shear_parent = player::create_game_object("ShearParent")->transform();
+    shear_parent->set_position({140, 0, 0});
+    shear_parent->local_scale = {2, 1, 1};
+    shear_parent->mark_transform_changed();
+    auto* c_sheared = make_mc("Sheared", {0, 0, 0}, {1, 1, 1}, {0, 0.38268343f, 0, 0.92387953f}, shear_parent);
+    sync_transforms();
+    expect(query_scene()->triangle_mesh_cook_count_for_test() == 2,
+           "sheared MeshCollider falls back to per-instance triangle mesh bake");
+    // Deck center local (3, 2, 1): rotated 45 deg about Y -> x = (3+1)/sqrt(2), z = (1-3)/sqrt(2),
+    // then parent scale (2,1,1) + pos (140,0,0) -> x = 140 + 4*sqrt(2) = 145.6569, z = -sqrt(2) = -1.4142.
+    hit = cast_down(145.6569f, -1.4142f);
+    expect(hit && hit->collider == c_sheared->creation && std::abs(hit->point.y - 2.0f) < 0.01f &&
+               hit->normal.y > 0.99f,
+           "sheared MeshCollider hits at exact sheared coordinates");
+
+    // Mutating the Mesh invalidates the cached revision: re-cooks ONCE for all 6 orthogonal instances
+    // plus 1 for the sheared instance (+2 total, not +7).
+    for (auto& v : vertices) v.y += 2.0f;
+    upload();
+    sync_transforms();
+    expect(query_scene()->triangle_mesh_cook_count_for_test() == 4,
+           "mesh mutation cooks once for all orthogonal instances plus sheared fallback");
+    hit = cast_down(54, 1);
+    expect(hit && hit->collider == c_neg_x->creation && std::abs(hit->point.y - 4.0f) < 0.01f,
+           "cached mirrored instance sees mutated mesh height");
+    hit = cast_down(145.6569f, -1.4142f);
+    expect(hit && hit->collider == c_sheared->creation && std::abs(hit->point.y - 4.0f) < 0.01f,
+           "sheared instance sees mutated mesh height");
+
+    // Retiring all users prunes the cached PxTriangleMesh entry so a fresh instance cooks again
+    // (proving unused cooked meshes do not leak across scene unloads).
+    for (auto* mc : {c_unit, c_scaled, c_rot, c_neg_x, c_neg_parent, c_neg_y, c_sheared})
+        retire_object(mc->game_object);
+    retire_object(neg_parent->game_object);
+    retire_object(shear_parent->game_object);
+    // Keep one dummy static box so the scene itself stays alive across the prune.
+    auto* anchor = box(200, 8);
+    sync_transforms();
+    const uint64_t cooks_after_prune = query_scene()->triangle_mesh_cook_count_for_test();
+    auto* c_reborn = make_mc("Reborn", {0, 0, 0}, {1, 1, 1});
+    sync_transforms();
+    expect(query_scene()->triangle_mesh_cook_count_for_test() == cooks_after_prune + 1,
+           "pruned unused PxTriangleMesh entry is released and re-cooked on later reuse");
+    hit = cast_down(3, 1);
+    expect(hit && hit->collider == c_reborn->creation && std::abs(hit->point.y - 4.0f) < 0.01f,
+           "reborn MeshCollider collides accurately after cache prune");
+
+    // Incremental mesh_id = 0 clears the static actor and prunes the unused cached PxTriangleMesh
+    // without requiring a full sync_transforms(), so re-assigning the mesh cooks once again.
+    const bool prev_auto_sync = settings().auto_sync_transforms;
+    settings().auto_sync_transforms = true;
+    const uint64_t full_syncs_before_inc = sync_stats_for_test().full_syncs;
+    const uint64_t cooks_before_inc_clear = query_scene()->triangle_mesh_cook_count_for_test();
+    c_reborn->mesh_id = 0;
+    note_state_changed(c_reborn);
+    expect(!cast_down(3, 1), "incremental mesh_id = 0 removes static actor");
+    c_reborn->mesh_id = mesh->instance_id;
+    note_state_changed(c_reborn);
+    hit = cast_down(3, 1);
+    expect(hit && hit->collider == c_reborn->creation &&
+               sync_stats_for_test().full_syncs == full_syncs_before_inc &&
+               query_scene()->triangle_mesh_cook_count_for_test() == cooks_before_inc_clear + 1,
+           "incremental mesh_id = 0 prunes unused PxTriangleMesh and re-assigning cooks cleanly");
+    settings().auto_sync_transforms = prev_auto_sync;
+
+    // Retiring the Mesh while the MeshCollider remains active removes the actor and prunes the cache.
+    retire_object(mesh);
+    sync_transforms();
+    expect(!cast_down(3, 1), "retiring Mesh while MeshCollider stays active removes actor cleanly");
+
+    retire_object(c_reborn->game_object);
+    retire_object(anchor);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1069,6 +1274,7 @@ int main() {
     pruner_rebuild_and_shear_fast_path();
     layer_filtered_dirty_sync();
     capsule_cast_icalls();
+    triangle_mesh_cache_reuse_transforms_and_invalidation();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }

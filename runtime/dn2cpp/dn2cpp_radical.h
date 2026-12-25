@@ -17,6 +17,39 @@
 #define RADICAL_DN2CPP_EXPORT
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RADICAL_DN2CPP_COLD_NOINLINE __attribute__((noinline, cold))
+#define RADICAL_DN2CPP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RADICAL_DN2CPP_COLD_NOINLINE
+#define RADICAL_DN2CPP_UNLIKELY(x) (x)
+#endif
+
+// Explicit hidden visibility for generated per-icall cache slots (`_rad_icall_<id>`) on ELF targets
+// so declarations inside `#pragma GCC visibility push(hidden)` (generated.h inline bodies), split
+// body TUs, and metadata TU definitions match without visibility warnings or GOT indirection.
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && (defined(__GNUC__) || defined(__clang__))
+#define RADICAL_DN2CPP_ICALL_SLOT_VIS __attribute__((visibility("hidden")))
+#else
+#define RADICAL_DN2CPP_ICALL_SLOT_VIS
+#endif
+
+// Fast-path load ordering for shared per-icall cache slots (`_rad_icall_<id>`):
+// - On PS Vita / ARM, all icall targets are static immutable `.text` addresses (direct C++
+//   implementations, `Timed<F>::call`, or static `stubs_arm.S` thunks). Every entry point that
+//   reads `bind_all()`-initialized state (`radical_stub_called`, `radical_icall_entered`,
+//   `implementation`, `Timed<F>::call`) executes `std::atomic_thread_fence(memory_order_acquire)`,
+//   which synchronizes-with `dn2cpp_radical_resolve_icall_slot`'s release store via the relaxed
+//   slot load (C++17 [atomics.fences]/2). Thus normal implemented icalls pay zero `dmb ish` while
+//   remaining race-free even for early module-initializer workers started before `icalls::bind_all()`.
+// - On x86/x86-64 (and other targets with dynamically emitted JIT thunks), `memory_order_acquire`
+//   compiles to a plain MOV with zero barrier cost and orders JIT thunk code/table publication.
+#if defined(__vita__) || defined(__arm__)
+#define RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER std::memory_order_relaxed
+#else
+#define RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER std::memory_order_acquire
+#endif
+
 // Forward declarations matching runtime/scripting/il2cpp_api.h.
 struct Il2CppDomain;
 struct Il2CppAssembly;
@@ -77,16 +110,21 @@ struct RadicalFieldDesc {
     uint16_t custom_attr_count;
 };
 
+constexpr uint8_t kRadicalDirectNone = 0u;   // dn2cpp invoker thunk
+constexpr uint8_t kRadicalDirectVoid0 = 1u;  // direct void(*)(Dn2CppObject*) ref-type 0-arg instance body
+constexpr uint8_t kRadicalDirectBool0 = 2u;  // direct int32_t(*)(Dn2CppObject*) ref-type 0-arg bool instance body
+constexpr uint8_t kRadicalDirectObj0 = 3u;   // direct Dn2CppObject*(*)(Dn2CppObject*) ref-type 0-arg ref-return instance body
+
 struct RadicalMethodDesc {
     const char* name;
     const RadicalTypeDesc* return_type;
     const RadicalTypeDesc* const* param_types;
-    void* invoker;               // dn2cpp invoker thunk, or direct void(*)(Dn2CppObject*) when direct_void0 != 0
+    void* invoker;               // dn2cpp invoker thunk (direct_kind == 0), or direct body pointer (direct_kind != 0)
     uint16_t param_count;
     uint16_t flags;              // ECMA-335 MethodAttributes
     uint16_t iflags;             // ECMA-335 MethodImplAttributes
     uint8_t is_instance;
-    uint8_t direct_void0;        // 1 if invoker points directly to a void(Dn2CppObject*) reference-type instance body
+    uint8_t direct_kind;         // kRadicalDirect* (0=thunk, 1=void0, 2=bool0, 3=obj0)
 };
 
 struct RadicalClassDesc {
@@ -148,6 +186,24 @@ extern "C" const RadicalModuleRegistration* dn2cpp_radical_get_module_reg();
 
 // Called by generated RadicalCallIntrinsics sites for UnityEngine.* / game InternalCalls.
 extern "C" void* dn2cpp_radical_resolve_icall(const char* name);
+
+// Cold out-of-line slow path for shared per-icall cache slots emitted by RadicalCallIntrinsics.
+// Fast path at every callsite loads `*slot` with RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER
+// (`memory_order_relaxed` on Vita/ARM, eliminating ARMv7 DMB ISH and inline resolve/throw code;
+// `memory_order_acquire` on x86-64/other) and calls this helper only when `*slot == nullptr`.
+//
+// Memory-ordering soundness (C++17 + ARMv7 Cortex-A9):
+// - Concurrent fast-path loads and slow-path release stores access the same `std::atomic<void*>`
+//   slot, so slot reads/writes are race-free atomic operations.
+// - On Vita/ARM, there are no dynamically generated JIT thunks: implemented icalls bind directly
+//   to immutable `.text` functions, and every wrapper/thunk reading `bind_all()`-initialized state
+//   (`Timed<F>::call`, `radical_stub_called`, `radical_icall_entered`, `implementation`) executes
+//   `std::atomic_thread_fence(std::memory_order_acquire)` on entry. By C++17 [atomics.fences]/2,
+//   `slot->store(p, release)` synchronizes-with that acquire fence across the relaxed slot load,
+//   which transitively orders `il2cpp_add_internal_call` and all `bind_all()` backing-table writes
+//   even for an early module-initializer worker, with zero `dmb ish` on normal implemented icalls.
+extern "C" RADICAL_DN2CPP_COLD_NOINLINE void* dn2cpp_radical_resolve_icall_slot(
+    std::atomic<void*>* slot, const char* name);
 
 // Clean-room MS-NRBF BinaryFormatter entry points (runtime/dn2cpp/dn2cpp_nrbf.cpp).
 extern "C" void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph);

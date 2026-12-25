@@ -98,6 +98,10 @@ void test_mem_arena() {
     void* p2 = radical_arena_alloc(&arena, 8000, FakeBlockAlloc::alloc, &ba, &rounded);
     expect(p2 == static_cast<char*>(p1) + 4096 && rounded == 8192, "second small alloc carves contiguously");
     expect(ba.requests.size() == 1, "second small alloc does not allocate a new chunk");
+    // NULL out_bytes (used by platform_get_mem once redundant memset is removed) works cleanly.
+    void* p3 = radical_arena_alloc(&arena, 4096, FakeBlockAlloc::alloc, &ba, nullptr);
+    expect(p3 == static_cast<char*>(p2) + 8192 && ba.requests.size() == 1,
+           "alloc with NULL out_bytes carves contiguously");
 
     // Large request (>= 4 MiB) gets its own block without discarding the current chunk's tail.
     void* big = radical_arena_alloc(&arena, RADICAL_ARENA_CHUNK + 1, FakeBlockAlloc::alloc, &ba, &rounded);
@@ -105,7 +109,7 @@ void test_mem_arena() {
     expect(ba.requests.size() == 2 && ba.requests[1] == RADICAL_ARENA_CHUNK + 4096, "large alloc requested exact size");
 
     // Consume most of the 4 MiB chunk so only 16 KiB remains, then simulate 4 MiB OOM while 64 KiB still fits.
-    void* fill = radical_arena_alloc(&arena, RADICAL_ARENA_CHUNK - 4096 - 8192 - 16384, FakeBlockAlloc::alloc, &ba,
+    void* fill = radical_arena_alloc(&arena, RADICAL_ARENA_CHUNK - 4096 - 8192 - 4096 - 16384, FakeBlockAlloc::alloc, &ba,
                                      &rounded);
     expect(fill != nullptr && ba.requests.size() == 2, "tail still usable after large alloc");
     ba.max_block = 128 * 1024;

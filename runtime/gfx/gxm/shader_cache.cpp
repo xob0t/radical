@@ -58,24 +58,23 @@ uniform float4 lightSource;
 uniform float4 lightColor;
 uniform float4 lightCone;
 
-float4 mulMat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v) {
-    return c0 * v.x + c1 * v.y + c2 * v.z + c3 * v.w;
+float4 mulPos(float4 c0, float4 c1, float4 c2, float4 c3, float3 v) {
+    return c0 * v.x + c1 * v.y + c2 * v.z + c3;
 }
 
 half4 main(float2 uv : TEXCOORD0) : COLOR {
-    float2 pixel = uv * viewport.zw;
-    if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
-    float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
+    float2 flipUv = float2(uv.x, passMeta.z > 0.5 ? 1.0 - uv.y : uv.y);
+    float2 targetUv = (floor(flipUv * viewport.zw + viewport.xy) + 0.5) * invTargetAndPoint.xy;
     half4 ns = (half4)tex2D(normals, targetUv);
     half4 sum = half4(half(0.0), half(0.0), half(0.0), half(0.0));
     if (dot(ns.rgb, ns.rgb) > half(0.0)) {
         half3 nraw = ns.xyz * half(2.0) - half(1.0);
-        half3 n = nraw * rsqrt(max(dot(nraw, nraw), half(1e-6)));
-        float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        half3 n = nraw * rsqrt(max(dot(nraw, nraw), half(1e-4)));
+        float2 ndc = flipUv * float2(2.0, -2.0) + float2(-1.0, 1.0);
         bool haveDepth = passMeta.w > 0.5;
         float z = haveDepth ? f1tex2D(depths, targetUv) : 1.0;
-        float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
-        float3 world = h.xyz / h.w;
+        float4 h = mulPos(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float3(ndc, z));
+        float3 world = h.xyz * (1.0 / h.w);
         float3 viewVec = eye.xyz - world;
         half3 view = (half3)(viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12)));
 
@@ -91,7 +90,7 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                 if (d2 >= 1.0) {
                     active = false;
                 } else {
-                    atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
+                    atten = saturate((1.0 - d2) * 2.7777778) / (1.0 + 25.0 * d2);
                     if (lightCone.w > 0.0) {
                         float axial = dot(-l, lightCone.xyz);
                         if (axial <= 0.0) {
@@ -101,7 +100,7 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                             if (radius >= 1.0) {
                                 active = false;
                             } else {
-                                float t = saturate((1.025 - radius) / 0.4);
+                                float t = saturate((1.025 - radius) * 2.5);
                                 atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
                             }
                         }
@@ -114,7 +113,7 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
             half3 lh = (half3)l;
             half nl = saturate(dot(n, lh));
             half3 hv = view + lh;
-            float nh = saturate(float(dot(n, hv * rsqrt(max(dot(hv, hv), half(1e-6))))));
+            float nh = saturate(float(dot(n, hv * rsqrt(max(dot(hv, hv), half(1e-4))))));
             float spec = nh > 0.0 ? pow(nh, max(1e-4, float(ns.a) * 128.0)) : 0.0;
             half3 color = (half3)lightColor.rgb;
             half att = (half)atten;
@@ -153,33 +152,33 @@ uniform float4 lightSource;
 uniform float4 lightColor;
 uniform float4 lightCone;
 
-float4 mulMat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v) {
-    return c0 * v.x + c1 * v.y + c2 * v.z + c3 * v.w;
-}
-
-float blocked(sampler2D map, float2 texel, float2 invSize, float z) {
-    return f1tex2D(map, (floor(texel) + 0.5) * invSize) > z ? 1.0 : 0.0;
+float4 mulPos(float4 c0, float4 c1, float4 c2, float4 c3, float3 v) {
+    return c0 * v.x + c1 * v.y + c2 * v.z + c3;
 }
 
 float shadowCoverage(sampler2D map, float4 clip, float4 bias, float2 invSize, float tiled, float2 tileOff) {
     float cov = 0.0;
     if (clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w) {
-        float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+        float invW = 1.0 / clip.w;
+        float2 uv = clip.xy * invW * float2(0.5, -0.5) + 0.5;
         if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x < 1.0 && uv.y < 1.0) {
-            float z = clip.z / clip.w;
+            float z = clip.z * invW;
             float2 texel = uv * bias.z;
             if (tiled > 0.5) {
                 texel = clamp(texel, float2(0.5, 0.5), float2(bias.z - 0.5, bias.z - 0.5)) + tileOff * bias.z;
             }
             if (bias.w == 0.0) {
-                cov = blocked(map, texel, invSize, z);
+                cov = f1tex2D(map, (floor(texel) + 0.5) * invSize) > z ? 1.0 : 0.0;
             } else {
                 texel -= 0.5;
                 float2 p = floor(texel);
                 float2 f = frac(texel);
-                cov = lerp(lerp(blocked(map, p, invSize, z), blocked(map, p + float2(1.0, 0.0), invSize, z), f.x),
-                           lerp(blocked(map, p + float2(0.0, 1.0), invSize, z), blocked(map, p + float2(1.0, 1.0), invSize, z), f.x),
-                           f.y);
+                float2 uv0 = (p + 0.5) * invSize;
+                float c00 = f1tex2D(map, uv0) > z ? 1.0 : 0.0;
+                float c10 = f1tex2D(map, uv0 + float2(invSize.x, 0.0)) > z ? 1.0 : 0.0;
+                float c01 = f1tex2D(map, uv0 + float2(0.0, invSize.y)) > z ? 1.0 : 0.0;
+                float c11 = f1tex2D(map, uv0 + invSize) > z ? 1.0 : 0.0;
+                cov = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
             }
         }
     }
@@ -206,22 +205,24 @@ float pointShadowCoverage(sampler2D map, float3 world, float3 lightPos, float4 p
         float biased = max(1e-5, local.z - params.z) * 0.97;
         float z = params.x / biased + params.y;
         if (z >= 0.0 && z <= 1.0) {
-            float2 uv = local.xy / local.z * 0.5 + 0.5;
+            float2 uv = local.xy * (0.5 / local.z) + 0.5;
             float fsize = shadowMeta.z;
             float2 origin = float2(face, slot) * fsize;
             float2 maxT = float2(fsize - 1.0, fsize - 1.0);
             if (params.w == 0.0) {
                 float2 t = clamp(floor(uv * fsize), float2(0.0, 0.0), maxT);
-                cov = blocked(map, origin + t, invSize, z);
+                cov = f1tex2D(map, (origin + t + 0.5) * invSize) > z ? 1.0 : 0.0;
             } else {
                 float2 texel = clamp(uv * fsize, float2(0.5, 0.5), float2(fsize - 0.5, fsize - 0.5)) - 0.5;
                 float2 p = floor(texel);
                 float2 f = frac(texel);
-                float2 p0 = origin + p;
-                float2 p1 = origin + min(p + 1.0, maxT);
-                cov = lerp(lerp(blocked(map, p0, invSize, z), blocked(map, float2(p1.x, p0.y), invSize, z), f.x),
-                           lerp(blocked(map, float2(p0.x, p1.y), invSize, z), blocked(map, p1, invSize, z), f.x),
-                           f.y);
+                float2 uv0 = (origin + p + 0.5) * invSize;
+                float2 uv1 = (origin + min(p + 1.0, maxT) + 0.5) * invSize;
+                float c00 = f1tex2D(map, uv0) > z ? 1.0 : 0.0;
+                float c10 = f1tex2D(map, float2(uv1.x, uv0.y)) > z ? 1.0 : 0.0;
+                float c01 = f1tex2D(map, float2(uv0.x, uv1.y)) > z ? 1.0 : 0.0;
+                float c11 = f1tex2D(map, uv1) > z ? 1.0 : 0.0;
+                cov = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
             }
         }
     }
@@ -229,21 +230,22 @@ float pointShadowCoverage(sampler2D map, float3 world, float3 lightPos, float4 p
 }
 
 half4 main(float2 uv : TEXCOORD0) : COLOR {
-    float2 pixel = uv * viewport.zw;
-    if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
-    float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
+    float2 flipUv = float2(uv.x, passMeta.z > 0.5 ? 1.0 - uv.y : uv.y);
+    float2 targetUv = (floor(flipUv * viewport.zw + viewport.xy) + 0.5) * invTargetAndPoint.xy;
     half4 ns = (half4)tex2D(normals, targetUv);
     half4 sum = half4(half(0.0), half(0.0), half(0.0), half(0.0));
     if (dot(ns.rgb, ns.rgb) > half(0.0)) {
         half3 nraw = ns.xyz * half(2.0) - half(1.0);
-        half3 n = nraw * rsqrt(max(dot(nraw, nraw), half(1e-6)));
-        float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        half3 n = nraw * rsqrt(max(dot(nraw, nraw), half(1e-4)));
+        float2 ndc = flipUv * float2(2.0, -2.0) + float2(-1.0, 1.0);
         bool haveDepth = passMeta.w > 0.5;
         float z = haveDepth ? f1tex2D(depths, targetUv) : 1.0;
-        float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
-        float3 world = h.xyz / h.w;
+        float4 h = mulPos(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float3(ndc, z));
+        float3 world = h.xyz * (1.0 / h.w);
         float3 viewVec = eye.xyz - world;
-        half3 view = (half3)(viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12)));
+        float viewDist2 = max(dot(viewVec, viewVec), 1e-12);
+        float invViewDist = rsqrt(viewDist2);
+        half3 view = (half3)(viewVec * invViewDist);
 
         float3 l = lightSource.xyz;
         float atten = 1.0;
@@ -257,7 +259,7 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                 if (d2 >= 1.0) {
                     active = false;
                 } else {
-                    atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
+                    atten = saturate((1.0 - d2) * 2.7777778) / (1.0 + 25.0 * d2);
                     if (lightCone.w > 0.0) {
                         float axial = dot(-l, lightCone.xyz);
                         if (axial <= 0.0) {
@@ -267,7 +269,7 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                             if (radius >= 1.0) {
                                 active = false;
                             } else {
-                                float t = saturate((1.025 - radius) / 0.4);
+                                float t = saturate((1.025 - radius) * 2.5);
                                 atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
                             }
                         }
@@ -280,9 +282,8 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
             half3 lh = (half3)l;
             half nl = saturate(dot(n, lh));
             if (haveDepth && lightColor.w > 0.0) {
-                float fade = saturate(10.0 - distance(eye.xyz, world) * eye.w);
+                float fade = saturate(10.0 - (viewDist2 * invViewDist) * eye.w);
                 float cov = 0.0;
-                float4 receiver = float4(world, 1.0);
                 if (lightSource.w == 0.0) {
                     float4 sclip = float4(0.0, 0.0, 0.0, 0.0);
                     float4 sbias = cascadeBias[0];
@@ -297,28 +298,28 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                         float3 dc = world - cascadeSplit[0].xyz;
                         float vc = stable ? dot(dc, dc) : dot(cascadeSplit[0].xyz, world);
                         if (vc < cascadeSplit[0].w) {
-                            sclip = mulMat4(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], receiver);
+                            sclip = mulPos(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], world);
                             sbias = cascadeBias[0];
                             tileOff = float2(0.0, 0.0);
                         } else {
                             dc = world - cascadeSplit[1].xyz;
                             vc = stable ? dot(dc, dc) : dot(cascadeSplit[1].xyz, world);
                             if (vc < cascadeSplit[1].w) {
-                                sclip = mulMat4(cascadeW2C[4], cascadeW2C[5], cascadeW2C[6], cascadeW2C[7], receiver);
+                                sclip = mulPos(cascadeW2C[4], cascadeW2C[5], cascadeW2C[6], cascadeW2C[7], world);
                                 sbias = cascadeBias[1];
                                 tileOff = float2(1.0, 0.0);
                             } else if (shadowMeta.x > 2.5) {
                                 dc = world - cascadeSplit[2].xyz;
                                 vc = stable ? dot(dc, dc) : dot(cascadeSplit[2].xyz, world);
                                 if (vc < cascadeSplit[2].w) {
-                                    sclip = mulMat4(cascadeW2C[8], cascadeW2C[9], cascadeW2C[10], cascadeW2C[11], receiver);
+                                    sclip = mulPos(cascadeW2C[8], cascadeW2C[9], cascadeW2C[10], cascadeW2C[11], world);
                                     sbias = cascadeBias[2];
                                     tileOff = float2(0.0, 1.0);
                                 } else if (shadowMeta.x > 3.5) {
                                     dc = world - cascadeSplit[3].xyz;
                                     vc = stable ? dot(dc, dc) : dot(cascadeSplit[3].xyz, world);
                                     if (vc < cascadeSplit[3].w) {
-                                        sclip = mulMat4(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], receiver);
+                                        sclip = mulPos(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], world);
                                         sbias = cascadeBias[3];
                                         tileOff = float2(1.0, 1.0);
                                     } else {
@@ -332,13 +333,13 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                             }
                         }
                     } else {
-                        sclip = mulMat4(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], receiver);
+                        sclip = mulPos(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], world);
                     }
                     if (fade > 0.0) {
                         cov = shadowCoverage(shadowMap, sclip, sbias, invMapSizes.xy, tiled, tileOff);
                     }
                 } else if (lightCone.w > 0.0) {
-                    float4 sclip = mulMat4(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], receiver);
+                    float4 sclip = mulPos(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], world);
                     cov = shadowCoverage(spotMap, sclip, spotBias, invMapSizes.zw, 0.0, float2(0.0, 0.0));
                 } else {
                     float slot = clamp(floor(lightCone.x + 0.5), 0.0, 7.0);
@@ -348,7 +349,7 @@ half4 main(float2 uv : TEXCOORD0) : COLOR {
                 atten *= 1.0 - lightColor.w * fade * cov;
             }
             half3 hv = view + lh;
-            float nh = saturate(float(dot(n, hv * rsqrt(max(dot(hv, hv), half(1e-6))))));
+            float nh = saturate(float(dot(n, hv * rsqrt(max(dot(hv, hv), half(1e-4))))));
             float spec = nh > 0.0 ? pow(nh, max(1e-4, float(ns.a) * 128.0)) : 0.0;
             half3 color = (half3)lightColor.rgb;
             half att = (half)atten;
@@ -368,27 +369,33 @@ uniform float4 lightFwd;
 uniform float4 shadowBias;
 
 float4 casterPos(float3 position, float3 normal) {
-    float3 wPos = (objectToWorld[0] * position.x + objectToWorld[1] * position.y +
-                   objectToWorld[2] * position.z + objectToWorld[3]).xyz;
-    if (shadowBias.z != 0.0) {
-        float3 wNormal = float3(dot(normal, worldToObject[0].xyz),
-                                dot(normal, worldToObject[1].xyz),
-                                dot(normal, worldToObject[2].xyz));
-        float n2 = dot(wNormal, wNormal);
-        if (n2 > 1e-12) {
-            wNormal *= rsqrt(n2);
-            float3 toLight = lightPos.xyz - wPos * lightPos.w;
-            float l2 = dot(toLight, toLight);
-            if (l2 > 1e-12) {
-                float shadowCos = dot(wNormal, toLight * rsqrt(l2));
-                float shadowSine = sqrt(saturate(1.0 - shadowCos * shadowCos));
-                float scale = lightPos.w > 0.0 ? max(dot(wPos - lightPos.xyz, lightFwd.xyz), 0.0) : 1.0;
-                wPos -= wNormal * (shadowBias.z * scale * shadowSine);
+    float4 clipPos;
+    if (shadowBias.w > 0.5) {
+        clipPos = worldToClip[0] * position.x + worldToClip[1] * position.y +
+                  worldToClip[2] * position.z + worldToClip[3];
+    } else {
+        float3 wPos = (objectToWorld[0] * position.x + objectToWorld[1] * position.y +
+                       objectToWorld[2] * position.z + objectToWorld[3]).xyz;
+        if (shadowBias.z != 0.0) {
+            float3 wNormal = float3(dot(normal, worldToObject[0].xyz),
+                                    dot(normal, worldToObject[1].xyz),
+                                    dot(normal, worldToObject[2].xyz));
+            float n2 = dot(wNormal, wNormal);
+            if (n2 > 1e-12) {
+                wNormal *= rsqrt(n2);
+                float3 toLight = lightPos.xyz - wPos * lightPos.w;
+                float l2 = dot(toLight, toLight);
+                if (l2 > 1e-12) {
+                    float shadowCos = dot(wNormal, toLight * rsqrt(l2));
+                    float shadowSine = sqrt(saturate(1.0 - shadowCos * shadowCos));
+                    float scale = lightPos.w > 0.0 ? max(dot(wPos - lightPos.xyz, lightFwd.xyz), 0.0) : 1.0;
+                    wPos -= wNormal * (shadowBias.z * scale * shadowSine);
+                }
             }
         }
+        clipPos = worldToClip[0] * wPos.x + worldToClip[1] * wPos.y +
+                  worldToClip[2] * wPos.z + worldToClip[3];
     }
-    float4 clipPos = worldToClip[0] * wPos.x + worldToClip[1] * wPos.y +
-                     worldToClip[2] * wPos.z + worldToClip[3];
     if (shadowBias.x < 0.0 && clipPos.w > 0.0)
         clipPos.z += max(-1.0, shadowBias.x / clipPos.w);
     float clamped = min(clipPos.z, clipPos.w);
@@ -404,15 +411,16 @@ void main(float3 position : POSITION, float3 normal : NORMAL, out float4 o_pos :
 )";
 
 const char* const kLegacyShadowDepthFragmentCg = R"(
-float4 main() : COLOR {
-    return float4(0.0, 0.0, 0.0, 0.0);
+half4 main() : COLOR {
+    return half4(half(0.0), half(0.0), half(0.0), half(0.0));
 }
 )";
 
 const char* const kLegacyShadowCutoutVertexCg = RADICAL_GXM_SHADOW_CASTER_COMMON R"(
+uniform float4 cutoutSt;
 void main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord : TEXCOORD0,
           out float4 o_pos : POSITION, out float2 o_uv : TEXCOORD0) {
-    o_uv = texcoord;
+    o_uv = texcoord * cutoutSt.xy + cutoutSt.zw;
     o_pos = casterPos(position, normal);
 }
 )";
@@ -420,11 +428,10 @@ void main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord : 
 
 const char* const kLegacyShadowCutoutFragmentCg = R"(
 uniform sampler2D mainTex;
-uniform float4 st;
 uniform float4 cutoutParams;
-float4 main(float2 uv : TEXCOORD0) : COLOR {
-    clip(tex2D(mainTex, uv * st.xy + st.zw).a * cutoutParams.x - cutoutParams.y);
-    return float4(0.0, 0.0, 0.0, 0.0);
+half4 main(float2 uv : TEXCOORD0) : COLOR {
+    clip((half)tex2D(mainTex, uv).a * (half)cutoutParams.x - (half)cutoutParams.y);
+    return half4(half(0.0), half(0.0), half(0.0), half(0.0));
 }
 )";
 

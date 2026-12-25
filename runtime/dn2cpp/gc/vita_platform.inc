@@ -896,13 +896,11 @@ static void radical_init_phycont_budget(void)
 
 void *platform_get_mem(size_t bytes)
 {
-    size_t rounded = 0;
-    void *p;
+    /* radical_arena is a pure bump allocator carving only from freshly allocated
+     * sceKernelAllocMemBlock mappings (never recycled or unmapped), and SceSysmem
+     * guarantees newly allocated user memblocks are zero-filled; skip a redundant memset. */
     radical_init_phycont_budget();
-    p = radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, &rounded);
-    if (p)
-        memset(p, 0, rounded);
-    return p;
+    return radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, NULL);
 }
 
 /* Statistics for the host's report. */

@@ -427,6 +427,22 @@ struct Particle {
     bool fresh;                 // not yet updated: its birth sub-emitters start from age 0
 };
 
+// ParticleSystem.EmitParams overrides for emit(ps, params, count).
+struct EmitParams {
+    Particle particle{};
+    bool position_set = false;
+    bool velocity_set = false;
+    bool axis_of_rotation_set = false;
+    bool rotation_set = false;
+    bool angular_velocity_set = false;
+    bool start_size_set = false;
+    bool start_color_set = false;
+    bool random_seed_set = false;
+    bool start_lifetime_set = false;
+    bool mesh_index_set = false;
+    bool apply_shape_to_position = false;
+};
+
 // A death sub-emitter running at a fixed point: the sub-system's emission schedule (rate, bursts, duration) played
 // from where a parent particle died, in the sub-system's own steps.
 struct SubInstance {
@@ -466,10 +482,12 @@ public:
     SystemConfig& edit();
 
     // Playback (ParticleSystem.isPlaying / isEmitting / isPaused / isStopped).
-    bool playing = false;   // playing or paused: time runs (unless paused) and particles move
-    bool emitting = false;  // the emitter is still in its cycle (playing, not stopped)
+    bool playing = false;       // playing or paused: time runs (unless paused) and particles move
+    bool emitting = false;      // the emitter is still in its cycle (playing, not stopped)
     bool paused = false;
-    float time = 0;         // seconds into the current cycle
+    bool cycle_started = false; // Play() started a cycle from stopped/non-emitting (not solely resumed from pause)
+    bool rng_seeded = false;    // rng has been seeded for the current seed configuration
+    float time = 0;             // seconds into the current cycle
     float total_time = 0;   // seconds since Play
     float delay_left = 0;   // start delay still to wait
     float delay_random = 0;
@@ -477,6 +495,7 @@ public:
     std::vector<int32_t> burst_cycles_done;  // per burst, cycles emitted in this loop
     Rand rng;
     uint32_t emitted_total = 0;  // particles emitted since Play (arc Loop/PingPong modes)
+    uint32_t step_counter = 0;   // simulation steps since Play (per-frame force randomization hash)
     bool sub_emitter = false;    // driven by a parent's sub-emitters module: emits nothing on its own
     uint8_t sub_depth = 0;       // sub-emitter nesting (0: not one): update() steps parents before their sub-systems
     uint32_t seed_identity = 0;  // hierarchy hash, cached on first automatic seed
@@ -490,6 +509,7 @@ public:
     int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
     bool pending = false;        // made but not yet reconciled (in the pending list)
     bool pending_unreconciled = false;  // still counted in g_pending_unreconciled (guarded by g_pending_mutex)
+    bool has_nonzero_av = false; // true if any live particle may hold non-zero animated_velocity
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
     // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
     Vector3 frame_last_pos{0, 0, 0};
@@ -517,6 +537,18 @@ public:
     void release_cached_curve_handle(uint32_t slot) const;
     void release_cached_curve_handles_from(uint32_t min_slot) const;
     void release_all_cached_curve_handles() const;
+
+    // Per-system cache of native Gradient handles returned by MinMaxGradientBlittable getters
+    // (m_RequiresNativeCleanup = false). Same lifetime and COW guarantees as curve_handles.
+    struct GradientHandleEntry {
+        uint32_t slot = 0;
+        intptr_t handle = 0;
+    };
+    mutable std::unique_ptr<std::vector<GradientHandleEntry>> gradient_handles;
+    intptr_t cached_gradient_handle(uint32_t slot, const Gradient& grad) const;
+    void sync_cached_gradient_handle(uint32_t slot, const Gradient& grad) const;
+    void release_cached_gradient_handle(uint32_t slot) const;
+    void release_all_cached_gradient_handles() const;
 
     int32_t particle_count() const { return int32_t(particles.size()); }
 };
@@ -547,6 +579,8 @@ public:
     // transform_change_generation() at store time: a camera callback that moves the emitter between two
     // cameras in one frame must not reuse the first camera's bounds.
     mutable uint64_t bounds_cache_tgen = 0;
+    mutable int32_t bounds_cache_mesh_id = 0;
+    mutable uint64_t bounds_cache_mesh_rev = 0;
     mutable bool bounds_cache_valid = false;
     mutable Vector3 bounds_cache_center{0, 0, 0}, bounds_cache_extents{0, 0, 0};
     // Per-frame multi-camera transient geometry cache hint (render.cpp).
@@ -579,6 +613,14 @@ void clear(ParticleSystem* ps);
 bool is_alive(const ParticleSystem* ps);
 // Emits `count` particles now, as the emission module would (shape, start values).
 void emit(ParticleSystem* ps, int32_t count);
+// ParticleSystem.Emit(EmitParams, int): emits `count` particles with per-field overrides.
+void emit(ParticleSystem* ps, const EmitParams& params, int32_t count);
+// ParticleSystem.Emit(Particle): emits one explicit particle directly.
+void emit_particle(ParticleSystem* ps, const Particle& p);
+// Particle.GetCurrentSize / GetCurrentSize3D / GetCurrentColor evaluated against `ps`'s modules.
+Vector3 current_size_3d(const ParticleSystem* ps, const Particle& p);
+float current_size(const ParticleSystem* ps, const Particle& p);
+uint32_t current_color(const ParticleSystem* ps, const Particle& p);
 // ParticleSystem.Simulate: advance by t seconds (from the start when restart), then pause.
 void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step);
 // ParticleSystem.time setter.

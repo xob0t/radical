@@ -527,12 +527,16 @@ int main() {
         const CgProgram* cd2 = find_cg_program("Legacy Shaders/Transparent/Cutout/Diffuse", 2, {});
         const CgProgram* cd3 = find_cg_program("Legacy Shaders/Transparent/Cutout/Diffuse", 3, {"LIGHTPROBE_SH"});
         expect(ld2 && ld2->fragment.find("normalize(") == std::string::npos &&
-                   ld2->fragment.find("wn * 0.5 + 0.5") != std::string::npos,
-               "Legacy Shaders/Diffuse pass 2 encodes world normal safely");
-        expect(ld3 && ld3->fragment.find("_LightBuffer") != std::string::npos &&
+                   ld2->fragment.find("wn * half(0.5) + half(0.5)") != std::string::npos &&
+                   ld2->fragment.find("half3 world_normal") != std::string::npos,
+               "Legacy Shaders/Diffuse pass 2 encodes world normal safely in half3");
+        expect(ld3 && ld3->vertex.find("out float3 o_screen : TEXCOORD1") != std::string::npos &&
+                   ld3->fragment.find("_LightBuffer") != std::string::npos &&
+                   ld3->fragment.find("tex2Dproj(_LightBuffer, screen)") != std::string::npos &&
                    ld3->fragment.find("UNITY_HDR_ON") != std::string::npos &&
-                   ld3->fragment.find("unity_Lightmap") != std::string::npos,
-               "Legacy Shaders/Diffuse pass 3 decodes _LightBuffer (HDR/LDR) and lightmaps");
+                   ld3->fragment.find("unity_Lightmap") != std::string::npos &&
+                   ld3->fragment.find("half3 ambient") != std::string::npos,
+               "Legacy Shaders/Diffuse pass 3 decodes _LightBuffer via float3 tex2Dproj and half3 math");
         expect(cd0 && cd0->fragment.find("_Cutoff") != std::string::npos &&
                    cd0->fragment.find("normalize(") == std::string::npos,
                "Cutout/Diffuse pass 0 clips _Cutoff without bare normalize()");
@@ -557,8 +561,18 @@ int main() {
                "Sprites/Diffuse pass 1 guards normalize() against zero-length vectors");
         const CgProgram* tmp = find_cg_program("TextMeshPro/Distance Field", 0, {});
         expect(tmp && tmp->vertex.find("defined(HAS_glstate_matrix_mvp) && defined(HAS_unity_ObjectToWorld)") !=
-                          std::string::npos,
-               "TMP SDF keeps perspective slant softening when both glstate_matrix_mvp and unity_ObjectToWorld exist");
+                          std::string::npos &&
+                   tmp->fragment.find("half4 main(half4 color : COLOR0") != std::string::npos &&
+                   tmp->fragment.find("defined(HAS__FaceUVSpeedX) || defined(HAS__FaceUVSpeedY)") !=
+                       std::string::npos &&
+                   tmp->fragment.find("float ppu =") != std::string::npos,
+               "TMP SDF keeps perspective slant softening, float SDF/ppu math, half4 color math, and guarded UV scroll");
+        const CgProgram* unlit_tex = find_cg_program("Unlit/Texture", 0, {});
+        const CgProgram* unlit_col = find_cg_program("Unlit/Color", 0, {});
+        expect(unlit_tex && unlit_tex->fragment.find("half4 main(") != std::string::npos &&
+                   unlit_tex->fragment.find("(half4)tex2D(") != std::string::npos &&
+                   unlit_col && unlit_col->fragment.find("half4 main(") != std::string::npos,
+               "Unlit/Texture and Unlit/Color fragments unpack/output half4");
     }
 
     // Hidden/PostProcessing/Uber restricts allowed_keywords to lightweight Vita variants (VIGNETTE, FINALPASS).
@@ -569,6 +583,11 @@ int main() {
         const CgProgram* uvf = find_cg_program("Hidden/PostProcessing/Uber", 0, {"VIGNETTE", "FINALPASS"});
         expect(u0 && uv == u0 && uf == u0 && uvf == u0,
                "Hidden/PostProcessing/Uber matches passthrough, VIGNETTE, and FINALPASS");
+        expect(u0 && u0->fragment.find("half4 main(") != std::string::npos &&
+                   u0->fragment.find("(half4)tex2D(_MainTex, uv_stereo)") != std::string::npos &&
+                   u0->fragment.find("float aspectScale =") != std::string::npos &&
+                   u0->fragment.find("min(m * half(152.0),") != std::string::npos,
+               "Hidden/PostProcessing/Uber uses half4 color path, hoists aspectScale, and preserves exact black at m=0");
         expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"BLOOM"}),
                "Hidden/PostProcessing/Uber rejects BLOOM");
         expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"VIGNETTE", "BLOOM"}),

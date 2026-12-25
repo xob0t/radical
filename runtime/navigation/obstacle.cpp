@@ -114,7 +114,8 @@ bool Obstacle::step(float dt, CarveBox& box) {
         last = current;
         remaining = 0;
     } else if (!same_shape(last, current) ||
-               unity_math::length(unity_math::sub(last.center, current.center)) > std::max(0.f, settings.move_threshold)) {
+               (!same(last.center, current.center) &&
+                unity_math::length(unity_math::sub(last.center, current.center)) > std::max(0.f, settings.move_threshold))) {
         last = current;
         remaining = settings.only_stationary ? settings.time_to_stationary : 0;
     } else if (remaining > 0) {

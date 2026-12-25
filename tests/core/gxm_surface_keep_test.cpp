@@ -24,6 +24,7 @@ struct SimSurface {
     bool has_stencil = true;
     bool in_scene = false;
     bool scene_stores = false;
+    bool scene_loads = false;
     float on_chip_depth = 0.0f;
     uint8_t on_chip_stencil = 0;
     float stored_depth = 0.0f;
@@ -44,6 +45,7 @@ struct SimSurface {
         on_begin_scene(&keep, m);
         in_scene = true;
         scene_stores = m.stores;
+        scene_loads = m.loads;
         begin_count++;
         if (m.stores) store_count++;
         if (m.loads) {
@@ -72,6 +74,11 @@ struct SimSurface {
         end_scene_keep(&keep, scene_stores);
         in_scene = false;
         scene_stores = false;
+        scene_loads = false;
+    }
+
+    void retain_depth() {
+        if (retain_depth_keep(&keep, in_scene, scene_stores)) end();
     }
 
     void stencil_push(uint8_t ref) {
@@ -101,11 +108,14 @@ struct SimSurface {
         if (do_s && s != 0) {
             if (keep_on_stencil_use(&keep, has_stencil, in_scene)) end();
         }
-        if (!in_scene) {
+        const bool was_in_scene = in_scene;
+        if (!was_in_scene) {
             if (do_d) keep.depth_live = keep.depth_lost = false;
             if (do_s) keep.stencil_live = keep.stencil_lost = false;
         }
         begin();
+        if (do_d && clear_satisfied_by_scene_start(was_in_scene, scene_loads, z == 0.0f)) do_d = false;
+        if (do_s && clear_satisfied_by_scene_start(was_in_scene, scene_loads, s == 0)) do_s = false;
         if (do_d) {
             on_chip_depth = z;
             keep.depth_live = (z != 0.0f);
@@ -414,6 +424,151 @@ void test_lazy_clear_nonzero_drawn() {
     expect(s.pending_quads == 1 && s.on_chip_depth == 0.0f, "a depth test gets the clear first");
 }
 
+// Per-camera retain_depth() preserves depth across PrePassBase -> PrePassFinal splits, but unlatches
+// on discard_depth_stencil() (present() / release_temporary()) so subsequent non-deferred UI/menu
+// scenes or reused pooled RTs run ds=-- with zero ForceStore memory traffic.
+void test_retain_depth_unlatches_on_discard() {
+    SimSurface s;
+    // Frame 1 (3D deferred): retain_depth -> PrePassBase stores depth -> PrePassFinal loads depth -> present discard.
+    s.retain_depth();
+    s.draw_depth(0.75f);
+    expect(s.scene_stores && !s.scene_loads, "PrePassBase stores depth without loading");
+    s.end();
+    s.begin();  // PrePassFinal
+    expect(s.scene_stores && s.scene_loads && s.on_chip_depth == 0.75f,
+           "PrePassFinal loads depth stored by PrePassBase");
+    expect(!s.keep.keep && !s.keep.keep_confirmed,
+           "depth-only PrePassFinal load under retain_depth does not permanently latch keep_confirmed");
+    s.end();
+    s.discard();
+    expect(!s.keep.depth_retained && !s.keep.keep && !s.keep.keep_confirmed,
+           "discard_depth_stencil unlatches retain_depth");
+
+    // Frame 2 (pause menu / 2D UI, no retain_depth): must disable ForceStore & ForceLoad.
+    const int stores_before = s.store_count;
+    const int loads_before = s.load_count;
+    s.clear(true, 0.0f, true, 0);
+    s.draw_depth(0.25f);
+    expect(!s.scene_stores && !s.scene_loads && !s.hw_force_store && !s.hw_force_load,
+           "post-3D UI scene runs ds=-- with ForceStore=DISABLED and ForceLoad=DISABLED");
+    s.end();
+    s.discard();
+    expect(s.store_count == stores_before && s.load_count == loads_before,
+           "post-3D UI scene performs zero ForceStore/ForceLoad operations");
+
+    // Frame 3 (back to 3D deferred): retain_depth re-enables storage cleanly.
+    s.retain_depth();
+    s.draw_depth(0.5f);
+    expect(s.scene_stores && !s.scene_loads, "next 3D frame re-enables ForceStore cleanly");
+    s.end();
+    s.begin();
+    expect(s.scene_loads && s.on_chip_depth == 0.5f, "next 3D frame reloads depth cleanly");
+    s.end();
+    s.discard();
+}
+
+// retain_depth() combined with stencil:
+// - single-scene stencil use inside a depth-retained frame does not split the already-storing scene and
+//   still demotes on discard;
+// - a real stencil split confirms keep_confirmed, which survives discard even as depth_retained clears.
+void test_retain_depth_with_stencil_interaction() {
+    // 1. Single-scene stencil inside a depth-retained frame demotes cleanly on discard.
+    {
+        SimSurface s;
+        s.retain_depth();
+        s.begin();  // already storing because depth_retained is true
+        const int begins_before = s.begin_count;
+        s.stencil_push(2);
+        expect(s.begin_count == begins_before, "stencil push inside already-storing depth_retained scene does not split");
+        s.masked_draw(2);
+        s.end();
+        s.discard();
+        expect(!s.keep.depth_retained && !s.keep.keep && !s.keep.keep_confirmed,
+               "single-scene stencil inside depth_retained frame demotes cleanly on discard");
+    }
+
+    // 2. Real cross-scene stencil split during depth_retained confirms stencil retention across discard.
+    {
+        SimSurface s;
+        s.retain_depth();
+        s.stencil_push(5);
+        s.end();
+        s.masked_draw(5);  // reloads live stencil across split -> confirms keep_confirmed
+        expect(s.keep.keep && s.keep.keep_confirmed, "cross-scene stencil reload confirms keep_confirmed");
+        s.end();
+        s.discard();
+        expect(!s.keep.depth_retained && s.keep.keep && s.keep.keep_confirmed,
+               "discard clears depth_retained while preserving confirmed stencil retention");
+    }
+
+    // 3. retain_depth() called on an already-open empty non-storing scene splits it so the next draw stores.
+    {
+        SimSurface s;
+        s.begin();
+        expect(!s.scene_stores, "initial scene is non-storing");
+        s.retain_depth();
+        expect(!s.in_scene && s.keep.depth_retained, "retain_depth ends empty non-storing open scene");
+        s.draw_depth(0.8f);
+        expect(s.scene_stores, "subsequent draw starts storing scene");
+        s.end();
+        s.discard();
+    }
+}
+
+// Outside-scene background clears (depth=0.0f / stencil=0) skip the fullscreen clear quad when
+// begin_scene starts with ForceLoad=DISABLED, while still drawing the quad whenever in-scene,
+// ForceLoad=ENABLED (e.g. clearing depth=0 while keeping live stencil), or clearing to non-zero.
+void test_outside_scene_background_clear_skips_redundant_quad() {
+    // 1. Shadow map (sample_depth: keep=keep_confirmed=true, no stencil): Frame 2 clear(depth=0) skips clear quad.
+    {
+        SimSurface s;
+        s.has_stencil = false;
+        s.keep.keep = true;
+        s.keep.keep_confirmed = true;
+        s.draw_depth(0.6f);
+        s.end();
+        expect(s.keep.depth_live && s.stored_depth == 0.6f, "frame 1 shadow map stored depth 0.6");
+
+        s.clear(true, 0.0f, false, 0);
+        expect(s.in_scene && !s.scene_loads && s.scene_stores,
+               "frame 2 shadow clear opens storing scene with ForceLoad=DISABLED");
+        expect(s.clear_depth_quads == 0 && s.on_chip_depth == 0.0f,
+               "frame 2 shadow clear skips redundant depth=0 clear quad (hardware initialized tiles to 0)");
+        // Even with 0 shadow casters drawn, ending the scene ForceStores 0.0f into memory.
+        s.end();
+        expect(s.stored_depth == 0.0f, "0-caster shadow map still ForceStores hardware-cleared 0.0f");
+    }
+
+    // 2. Kept surface with BOTH live depth AND live stencil: outside-scene depth-only clear(0) MUST draw
+    //    the depth clear quad because stencil_live forces ForceLoad=ENABLED (loading old depth too!).
+    {
+        SimSurface s;
+        s.keep.keep = true;
+        s.keep.keep_confirmed = true;
+        s.draw_depth(0.9f);
+        s.stencil_push(7);
+        s.end();
+        expect(s.keep.depth_live && s.keep.stencil_live, "both depth and stencil are live");
+
+        s.clear(true, 0.0f, false, 0);
+        expect(s.scene_loads, "kept surface with live stencil starts with ForceLoad=ENABLED");
+        expect(s.clear_depth_quads == 1 && s.on_chip_depth == 0.0f && s.on_chip_stencil == 7,
+               "depth=0 clear quad runs when ForceLoad=ENABLED while preserving loaded stencil");
+        s.end();
+    }
+
+    // 3. Outside-scene non-zero depth clear (z=1.0f) still draws its clear quad.
+    {
+        SimSurface s;
+        s.draw_depth(0.4f);
+        s.end();
+        s.clear(true, 1.0f, false, 0);
+        expect(s.clear_depth_quads == 1 && s.on_chip_depth == 1.0f && s.keep.depth_live,
+               "outside-scene clear to non-zero depth=1.0f still draws clear quad");
+        s.end();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -431,6 +586,9 @@ int main() {
     test_late_split_after_demotion_recovers_via_lost_check();
     test_depth_live_before_first_stencil_then_no_split_demotes();
     test_live_and_nonzero_clears_never_skipped();
+    test_retain_depth_unlatches_on_discard();
+    test_retain_depth_with_stencil_interaction();
+    test_outside_scene_background_clear_skips_redundant_quad();
     if (g_failures > 0) {
         std::fprintf(stderr, "gxm_surface_keep_test: %d failure(s)\n", g_failures);
         return 1;

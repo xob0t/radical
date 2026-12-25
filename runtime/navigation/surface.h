@@ -37,9 +37,10 @@ struct CarvedMesh : QueryMesh {
         Vector2 packed, exact;
         bool start;
     };
-    std::unordered_map<dtPolyRef, std::vector<WallEnd>> wall_ends;
+    std::vector<std::unordered_map<uint16_t, std::vector<WallEnd>>> wall_ends;
     void restore_wall_ends(dtPolyRef ref, float* segments, int count) const;
     std::vector<std::vector<dtPolyRef>> sources;
+    int query_capacity = 0;
     dtPolyRef baked_ref(dtPolyRef ref) const {
         return sources[mesh.decodePolyIdTile(ref)][mesh.decodePolyIdPoly(ref)];
     }
@@ -79,7 +80,7 @@ bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_ty
 const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
                               Boundary* cache, float range);
 std::unique_ptr<Surface> decode(const Bake& bake);
-bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count);
+bool path_clear(const Surface& surface, const float* points, int count);
 std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>& boxes);
 
 }  // namespace radical::navigation

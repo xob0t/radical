@@ -1,0 +1,6 @@
+{
+  "probe": "particle-modules",
+  "case": "orbital",
+  "fps": 50,
+  "ulps": 550
+}
