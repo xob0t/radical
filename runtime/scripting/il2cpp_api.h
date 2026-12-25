@@ -193,11 +193,16 @@ enum Il2CppTypeEnum : int {
     X(void, radical_set_diag_sink, (void (*sink)(int32_t level, const char* line)), false)           \
     /* optional backend hook (dn2cpp): set Boehm GC_rate (returns previous rate; <=0 queries only) */ \
     X(int32_t, radical_gc_set_rate, (int32_t rate), false)                                           \
-    /* optional backend hooks (dn2cpp): direct void(self) entry point for zero-arg reference-type */ \
-    /* instance methods whose .cctor has already completed, plus a minimal try/catch caller for   */ \
-    /* the already-registered main thread (returns any thrown Il2CppException*, else nullptr)      */ \
+    /* optional backend hooks (dn2cpp): direct void(self), bool(self), and obj(self) entry points */ \
+    /* for zero-arg reference-type instance methods whose .cctor has already completed, plus      */ \
+    /* minimal try/catch callers for the already-registered main thread (returning any thrown     */ \
+    /* Il2CppException*, else nullptr; direct bool avoids boxing System.Boolean per MoveNext)     */ \
     X(void*, radical_method_direct_void0, (const MethodInfo* method), false)                         \
-    X(Il2CppException*, radical_invoke_direct_void0, (void* fn, Il2CppObject* self), false)
+    X(Il2CppException*, radical_invoke_direct_void0, (void* fn, Il2CppObject* self), false)          \
+    X(void*, radical_method_direct_bool0, (const MethodInfo* method), false)                         \
+    X(Il2CppException*, radical_invoke_direct_bool0, (void* fn, Il2CppObject* self, bool* out_result), false) \
+    X(void*, radical_method_direct_obj0, (const MethodInfo* method), false)                          \
+    X(Il2CppException*, radical_invoke_direct_obj0, (void* fn, Il2CppObject* self, Il2CppObject** out_result), false)
 
 namespace il2cpp {
 
