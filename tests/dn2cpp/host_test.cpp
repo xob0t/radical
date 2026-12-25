@@ -34,6 +34,9 @@ int32_t nested_scale_icall(int32_t v, int32_t mode) { return v * 10 + mode; }
 
 int32_t virtual_scale_icall(Il2CppObject* self, int32_t v) { return self ? v * 10 : -1; }
 
+int32_t lazy_icall_v1(int32_t v) { return v * 3; }
+int32_t lazy_icall_v2(int32_t v) { return v * 99; }
+
 // managed::class_full_name / type_full_name: Ns.Outer/Inner, through il2cpp_class_get_declaring_type.
 std::string class_full_name(Il2CppClass* klass) {
     std::string name = il2cpp::il2cpp_class_get_name(klass);
@@ -243,6 +246,65 @@ int main(int argc, char** argv) {
         Il2CppObject* result = il2cpp::il2cpp_runtime_invoke(m, nullptr, nullptr, &exc);
         CHECK(!exc && result, "VirtualIcall dispatched through the managed base slot");
         CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(result)) == 77, "managed and native Scale(7) give 7 + 70");
+    }
+
+    // 5a. Shared per-icall slot: multi-callsite deduplication, lazy resolution, and missing-icall exception.
+    {
+        const MethodInfo* add2_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "NativeAddSecondSite", 2);
+        const MethodInfo* lazy_a_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "CallLazyIcallA", 1);
+        const MethodInfo* lazy_b_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "CallLazyIcallB", 1);
+        const MethodInfo* missing_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "CallMissingIcall", 1);
+        CHECK(add2_m && lazy_a_m && lazy_b_m && missing_m, "found shared-icall test methods");
+
+        // Second callsite to NativeAdd works and shares the already-resolved slot.
+        int32_t a2 = 5, b2 = 6;
+        void* add2_args[2] = {&a2, &b2};
+        exc = nullptr;
+        Il2CppObject* add2_box = il2cpp::il2cpp_runtime_invoke(add2_m, nullptr, add2_args, &exc);
+        CHECK(exc == nullptr && add2_box != nullptr, "NativeAddSecondSite succeeded");
+        CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(add2_box)) == 1011, "NativeAddSecondSite(5, 6) == 1011");
+
+        // Unregistered icall throws MissingMethodException naming the icall on every call (never caches null).
+        int32_t mv = 7;
+        void* mv_args[1] = {&mv};
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            exc = nullptr;
+            Il2CppObject* mres = il2cpp::il2cpp_runtime_invoke(missing_m, nullptr, mv_args, &exc);
+            char mbuf[512] = {0};
+            if (exc) il2cpp::il2cpp_format_exception(exc, mbuf, sizeof(mbuf));
+            CHECK(mres == nullptr && exc != nullptr &&
+                      std::strstr(mbuf, "MissingMethodException") != nullptr &&
+                      std::strstr(mbuf, "UnityEngine.Debug::NativeMissing(System.Int32)") != nullptr,
+                  "missing icall throws MissingMethodException naming the icall");
+        }
+
+        // Lazy icall throws before registration (leaving shared slot null), then resolves lazily at
+        // CallLazyIcallA and caches into the shared slot so CallLazyIcallB uses the cached v1 pointer
+        // even after the registry is overwritten with v2.
+        int32_t lv = 5;
+        void* lv_args[1] = {&lv};
+        exc = nullptr;
+        Il2CppObject* pre_res = il2cpp::il2cpp_runtime_invoke(lazy_a_m, nullptr, lv_args, &exc);
+        CHECK(pre_res == nullptr && exc != nullptr, "unregistered lazy icall throws before registration");
+
+        il2cpp::il2cpp_add_internal_call("UnityEngine.Debug::NativeLazy(System.Int32)",
+                                         reinterpret_cast<Il2CppMethodPointer>(&lazy_icall_v1));
+        exc = nullptr;
+        Il2CppObject* la_res = il2cpp::il2cpp_runtime_invoke(lazy_a_m, nullptr, lv_args, &exc);
+        CHECK(exc == nullptr && la_res != nullptr &&
+                  *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(la_res)) == 15,
+              "CallLazyIcallA(5) lazily resolves to lazy_icall_v1 (15)");
+
+        // Overwrite registry entry before CallLazyIcallB ever runs: because both callsites share
+        // the single _rad_icall_<id> slot, B takes the relaxed fast path and calls v1 (15), not v2 (495).
+        il2cpp::il2cpp_add_internal_call("UnityEngine.Debug::NativeLazy(System.Int32)",
+                                         reinterpret_cast<Il2CppMethodPointer>(&lazy_icall_v2));
+        exc = nullptr;
+        Il2CppObject* lb_res = il2cpp::il2cpp_runtime_invoke(lazy_b_m, nullptr, lv_args, &exc);
+        CHECK(exc == nullptr && lb_res != nullptr &&
+                  *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(lb_res)) == 15,
+              "CallLazyIcallB(5) hits shared icall slot populated by CallLazyIcallA (15, not 495)");
+        std::printf("Shared icall slot runtime checks OK\n");
     }
 
     // 5b. By-ref parameters: args[i] points at the caller's storage (IL2CPP's convention) and the writes come back.

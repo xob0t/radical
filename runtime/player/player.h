@@ -194,6 +194,8 @@ void director_clear_generic_binding(PlayableDirector* pd, Object* key);
 void director_rebind_outputs(PlayableDirector* pd);
 // The director is being destroyed: its graph goes with it, running its activation post-playback.
 void director_destroyed(PlayableDirector* pd);
+void director_deactivate(PlayableDirector* pd);
+void director_set_enabled(PlayableDirector* pd, bool enabled);
 
 // A director's PlayableGraph as scripts hold it (UnityEngine.Playables.PlayableGraph, and the same pair for its root
 // PlayableHandle): the director's instance id and the graph's version. Zero while the director has no graph, from

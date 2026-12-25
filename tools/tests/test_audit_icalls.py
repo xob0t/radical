@@ -211,6 +211,39 @@ class ExtractInputsTest(unittest.TestCase):
                 {"occurrences": 1, "files": ["generated_b1.cpp"]},
             )
 
+    def test_extract_cpp_icalls_shared_slot_form(self):
+        with tempfile.TemporaryDirectory() as d:
+            cpp = Path(d) / "cpp"
+            cpp.mkdir()
+            (cpp / "generated.h").write_text(
+                'inline void inl() { extern std::atomic<void*> _rad_icall_0123456789abcdef; '
+                'void* _rad_p = _rad_icall_0123456789abcdef.load(std::memory_order_relaxed); '
+                'if (!_rad_p) _rad_p = dn2cpp_radical_resolve_icall_slot(&_rad_icall_0123456789abcdef, '
+                '"UnityEngine.Light::get_color_Injected(UnityEngine.Color&)"); }\n',
+                encoding="utf-8",
+            )
+            (cpp / "generated_b1.cpp").write_text(
+                'void f() { dn2cpp_radical_resolve_icall_slot(&_rad_icall_aaaaaaaaaaaaaaaa, "UnityEngine.Screen::get_width()"); '
+                'dn2cpp_radical_resolve_icall_slot(&_rad_icall_aaaaaaaaaaaaaaaa, "UnityEngine.Screen::get_width()"); }\n'
+                'void helper(std::atomic<void*>* s, const char* name) { dn2cpp_radical_resolve_icall_slot(s, name); }\n',
+                encoding="utf-8",
+            )
+            refs, nfiles = audit.extract_cpp_icalls(cpp)
+            self.assertEqual(nfiles, 2)
+            self.assertEqual(
+                refs,
+                {
+                    "UnityEngine.Light::get_color_Injected(UnityEngine.Color&)": {
+                        "occurrences": 1,
+                        "files": ["generated.h"],
+                    },
+                    "UnityEngine.Screen::get_width()": {
+                        "occurrences": 2,
+                        "files": ["generated_b1.cpp"],
+                    },
+                },
+            )
+
     def test_extract_cpp_icalls_errors(self):
         with tempfile.TemporaryDirectory() as d:
             missing = Path(d) / "nope"

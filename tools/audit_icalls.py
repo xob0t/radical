@@ -45,7 +45,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-RESOLVE_NEEDLE = b'dn2cpp_radical_resolve_icall("'
+RESOLVE_NEEDLE = b'dn2cpp_radical_resolve_icall'
 SCHEMA_VERSION = 1
 
 # Mirrors CMakeLists.txt:
@@ -110,7 +110,13 @@ def registered_source(icall: str, registered: dict[str, str]) -> str:
 
 
 def _scan_cpp_file(path: Path, base_dir: Path) -> list[tuple[str, str]]:
-    """Fast literal bytes.find scan of a single generated .cpp file."""
+    """Fast literal bytes.find scan of a single generated .cpp/.h file.
+
+    Matches both the shared-slot form:
+      dn2cpp_radical_resolve_icall_slot(&_rad_icall_<id>, "...")
+    and the legacy direct form:
+      dn2cpp_radical_resolve_icall("...")
+    """
     data = path.read_bytes()
     if RESOLVE_NEEDLE not in data:
         return []
@@ -123,7 +129,25 @@ def _scan_cpp_file(path: Path, base_dir: Path) -> list[tuple[str, str]]:
         idx = data.find(RESOLVE_NEEDLE, pos)
         if idx == -1:
             break
-        start = idx + nlen
+        after = idx + nlen
+        if data.startswith(b'("', after):
+            start = after + 2
+        elif data.startswith(b"_slot(", after):
+            stmt_end = data.find(b";", after + 6)
+            comma = data.find(b",", after + 6, stmt_end if stmt_end != -1 else dlen)
+            if comma == -1:
+                pos = after + 6
+                continue
+            q = comma + 1
+            while q < dlen and data[q] in (0x20, 0x09, 0x0D, 0x0A):
+                q += 1
+            if q >= dlen or data[q] != 0x22:  # '"'
+                pos = comma + 1
+                continue
+            start = q + 1
+        else:
+            pos = after
+            continue
         # Find closing quote, skipping escaped quotes if any.
         end = start
         while end < dlen:

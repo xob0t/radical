@@ -509,6 +509,7 @@ public:
     int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
     bool pending = false;        // made but not yet reconciled (in the pending list)
     bool pending_unreconciled = false;  // still counted in g_pending_unreconciled (guarded by g_pending_mutex)
+    bool has_nonzero_av = false; // true if any live particle may hold non-zero animated_velocity
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
     // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
     Vector3 frame_last_pos{0, 0, 0};
@@ -578,6 +579,8 @@ public:
     // transform_change_generation() at store time: a camera callback that moves the emitter between two
     // cameras in one frame must not reuse the first camera's bounds.
     mutable uint64_t bounds_cache_tgen = 0;
+    mutable int32_t bounds_cache_mesh_id = 0;
+    mutable uint64_t bounds_cache_mesh_rev = 0;
     mutable bool bounds_cache_valid = false;
     mutable Vector3 bounds_cache_center{0, 0, 0}, bounds_cache_extents{0, 0, 0};
     // Per-frame multi-camera transient geometry cache hint (render.cpp).

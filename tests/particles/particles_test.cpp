@@ -229,6 +229,33 @@ void test_direct_playback() {
 }  // namespace
 
 int main() {
+    // Pending mutex fast-path (run before other tests create detached/unattached systems):
+    // pre-reconciled systems still drain from g_pending via g_pending_nonempty, steady-state frames skip
+    // locking g_pending_mutex, and systems created afterwards still reconcile and trigger Play On Awake.
+    {
+        GameObject* go1 = make_go("pending_prerec");
+        auto* ps1 = new ParticleSystem();
+        go1->add_component(ps1);
+        ps1->edit().main.play_on_awake = true;
+        reconcile(ps1);  // decrements g_pending_unreconciled to 0 while ps1->pending is still true
+        expect(ps1->pending && !ps1->pending_unreconciled && !has_unreconciled(),
+               "pre-reconciled system has pending=true and unreconciled=0");
+        update(0.016f, 0.016f, 0.05f);  // must still drain g_pending via g_pending_nonempty
+        expect(!ps1->pending && !has_unreconciled(), "update() drains pre-reconciled system from g_pending");
+        update(0.016f, 0.016f, 0.05f);  // steady-state frame takes lock-free g_pending_nonempty==false path
+
+        // Creating a fresh system afterwards must still be discovered and started by update().
+        GameObject* go2 = make_go("pending_after_fast");
+        auto* ps2 = new ParticleSystem();
+        go2->add_component(ps2);
+        ps2->edit().main.play_on_awake = true;
+        expect(has_unreconciled() && !ps2->reconciled, "newly created system after steady-state frame is pending");
+        update(0.016f, 0.016f, 0.05f);
+        expect(ps2->reconciled && ps2->playing && !ps2->pending && !has_unreconciled(),
+               "update() reconciles and starts system created after lock-free steady-state frames");
+        player::set_active(go1, false);
+        player::set_active(go2, false);
+    }
     reset_auto_seed();
 
     // --- Curves and gradients ---------------------------------------------------------------------------------------
@@ -4779,6 +4806,387 @@ int main() {
                                          std::fabs(mz.z - 2.0f * c2.z)});
             }
             expect(max_mesh_err < 1e-5f, "3D mesh rotation across quadrants matches ZXY Euler within 1e-5");
+        }
+
+        // 8. Multi-substep hoisting parity (update() with n > 1 vs n == 1 step-by-step reference):
+        //    verifies bit-exact parity for simple_no_mods, fast_ballistic, orbital/radial moving emitter
+        //    (pu.center per-substep update), Local space, and birth/death sub-emitters.
+        {
+            auto same_f32 = [](float a, float b) {
+                uint32_t ba = 0, bb = 0;
+                std::memcpy(&ba, &a, sizeof(ba));
+                std::memcpy(&bb, &b, sizeof(bb));
+                return ba == bb;
+            };
+            auto same_v3 = [&](const Vector3& a, const Vector3& b) {
+                return same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z);
+            };
+            auto particle_equal_exact = [&](const Particle& a, const Particle& b) {
+                return same_v3(a.position, b.position) && same_v3(a.velocity, b.velocity) &&
+                       same_v3(a.animated_velocity, b.animated_velocity) && same_v3(a.start_size, b.start_size) &&
+                       same_v3(a.rotation, b.rotation) && same_v3(a.angular_velocity, b.angular_velocity) &&
+                       same_f32(a.lifetime, b.lifetime) && same_f32(a.start_lifetime, b.start_lifetime) &&
+                       a.start_color == b.start_color && a.seed == b.seed && a.fresh == b.fresh;
+            };
+            auto particle_arrays_equal_exact = [&](const std::vector<Particle>& a, const std::vector<Particle>& b) {
+                if (a.size() != b.size() || a.empty()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!particle_equal_exact(a[i], b[i])) return false;
+                return true;
+            };
+            auto expect_particles_exact = [&](const ParticleSystem* a, const ParticleSystem* b, const char* msg) {
+                const bool same =
+                    particle_arrays_equal_exact(a->particles, b->particles) &&
+                    same_f32(a->time, b->time) && same_f32(a->total_time, b->total_time) &&
+                    a->rate_accum == b->rate_accum && a->distance_accum == b->distance_accum &&
+                    same_v3(a->last_world_pos, b->last_world_pos) &&
+                    a->rng.x == b->rng.x && a->rng.y == b->rng.y && a->rng.z == b->rng.z && a->rng.w == b->rng.w;
+                expect(same, msg);
+            };
+
+            auto run_pair = [&](const char* label, auto configure, bool move_emitter) {
+                ParticleSystem* ps_multi = make_system("hoist_multi");
+                ParticleSystem* ps_ref = make_system("hoist_ref");
+                auto init_one = [&](ParticleSystem* ps) {
+                    SystemConfig& c = ps->edit();
+                    c.main.auto_random_seed = false;
+                    c.main.random_seed = 0x1234567u;
+                    c.main.play_on_awake = false;
+                    c.main.duration = 2.0f;
+                    c.main.looping = true;
+                    c.main.start_lifetime = MinMaxCurve(1.5f);
+                    c.main.start_speed = MinMaxCurve(2.0f);
+                    c.main.start_size = MinMaxCurve(0.5f);
+                    c.emission.enabled = true;
+                    c.emission.rate_over_time = MinMaxCurve(40.0f);
+                    configure(ps, c);
+                    ps->game_object->transform()->local_position = {0.0f, 0.0f, 0.0f};
+                    reconcile(ps);
+                    play(ps);
+                };
+                init_one(ps_multi);
+                init_one(ps_ref);
+
+                // Establish identical baseline frame_last_pos = origin on both with one n=1 warmup step.
+                update(0.02f, 0.02f, 0.05f);
+
+                // Advance 3 frames with dyadic 4x substeps (dt = 0.08, max_step = 0.02 -> n = 4).
+                // On ps_multi: 1 call of update(0.08, 0.08, 0.02) moving by (+4, -2, +1).
+                // On ps_ref:   4 calls of update(0.02, 0.02, 0.05) moving by (+1, -0.5, +0.25) each.
+                for (int frame = 0; frame < 3; ++frame) {
+                    const Vector3 base = move_emitter ? Vector3{float(frame) * 4.0f, float(frame) * -2.0f, float(frame)}
+                                                      : Vector3{0.0f, 0.0f, 0.0f};
+                    const Vector3 delta = move_emitter ? Vector3{1.0f, -0.5f, 0.25f} : Vector3{0.0f, 0.0f, 0.0f};
+                    // Step ps_multi with n=4 substeps in one frame.
+                    ps_ref->paused = true;
+                    ps_multi->paused = false;
+                    ps_multi->game_object->transform()->local_position = {base.x + delta.x * 4.0f,
+                                                                          base.y + delta.y * 4.0f,
+                                                                          base.z + delta.z * 4.0f};
+                    update(0.08f, 0.08f, 0.02f);
+
+                    // Step ps_ref with 4 separate n=1 frames along the exact same interpolated path.
+                    ps_multi->paused = true;
+                    ps_ref->paused = false;
+                    for (int s = 1; s <= 4; ++s) {
+                        ps_ref->game_object->transform()->local_position = {base.x + delta.x * float(s),
+                                                                            base.y + delta.y * float(s),
+                                                                            base.z + delta.z * float(s)};
+                        update(0.02f, 0.02f, 0.05f);
+                    }
+                }
+                ps_multi->paused = false;
+                ps_ref->paused = false;
+                expect_particles_exact(ps_multi, ps_ref, label);
+                player::set_active(ps_multi->game_object, false);
+                player::set_active(ps_ref->game_object, false);
+            };
+
+            run_pair(
+                "multi-substep hoisting parity: simple_no_mods moving World emitter",
+                [](ParticleSystem*, SystemConfig& c) {
+                    c.main.simulation_space = 1;
+                    c.emission.rate_over_distance = MinMaxCurve(3.0f);
+                    Burst b{};
+                    b.time = 0.05f;
+                    b.count = MinMaxCurve(4.0f);
+                    b.cycles = 2;
+                    b.interval = 0.06f;
+                    c.emission.bursts.push_back(b);
+                },
+                true);
+
+            run_pair(
+                "multi-substep hoisting parity: fast_ballistic with gravity, random X force, and 2D rotation",
+                [](ParticleSystem*, SystemConfig& c) {
+                    c.main.simulation_space = 1;
+                    c.main.gravity_modifier = MinMaxCurve(0.8f);
+                    ForceModule& fm = c.force.ensure();
+                    fm.enabled = true;
+                    fm.x.mode = kTwoConstants;
+                    fm.x.min_scalar = -2.0f;
+                    fm.x.scalar = 3.5f;
+                    RotationModule& rm = c.rotation.ensure();
+                    rm.enabled = true;
+                    rm.z.mode = kTwoConstants;
+                    rm.z.min_scalar = -1.5f;
+                    rm.z.scalar = 2.0f;
+                },
+                true);
+
+            run_pair(
+                "multi-substep hoisting parity: moving World emitter with orbital + radial velocity + offset",
+                [](ParticleSystem*, SystemConfig& c) {
+                    c.main.simulation_space = 1;
+                    VelocityModule& vm = c.velocity.ensure();
+                    vm.enabled = true;
+                    vm.orbital_z = MinMaxCurve(1.75f);
+                    vm.radial = MinMaxCurve(0.6f);
+                    vm.offset_x = MinMaxCurve(0.25f);
+                    vm.offset_y = MinMaxCurve(-0.5f);
+                    LimitVelocityModule& lm = c.limit_velocity.ensure();
+                    lm.enabled = true;
+                    lm.magnitude = MinMaxCurve(4.0f);
+                    lm.dampen = 0.35f;
+                },
+                true);
+
+            run_pair(
+                "multi-substep hoisting parity: moving Local emitter with gravity and inherit velocity",
+                [](ParticleSystem*, SystemConfig& c) {
+                    c.main.simulation_space = 0;
+                    c.main.gravity_modifier = MinMaxCurve(0.5f);
+                    InheritVelocityModule& iv = c.inherit_velocity.ensure();
+                    iv.enabled = true;
+                    iv.curve = MinMaxCurve(0.4f);
+                },
+                true);
+
+            // Sub-emitters (birth + death) across n=4 substeps vs 4x n=1 steps.
+            {
+                auto make_sub_pair = [&](const char* name, ParticleSystem*& parent_out, ParticleSystem*& sub_out) {
+                    parent_out = make_system(name);
+                    sub_out = make_system(name);
+                    SystemConfig& sc = sub_out->edit();
+                    sc.main.auto_random_seed = false;
+                    sc.main.random_seed = 0x7654321u;
+                    sc.main.play_on_awake = false;
+                    sc.main.simulation_space = 1;
+                    sc.main.duration = 0.5f;
+                    sc.main.start_lifetime = MinMaxCurve(0.4f);
+                    sc.main.start_speed = MinMaxCurve(1.0f);
+                    sc.emission.enabled = true;
+                    sc.emission.rate_over_time = MinMaxCurve(25.0f);
+                    Burst sb{};
+                    sb.time = 0.0f;
+                    sb.count = MinMaxCurve(2.0f);
+                    sb.cycles = 1;
+                    sc.emission.bursts.push_back(sb);
+                    reconcile(sub_out);
+
+                    SystemConfig& pc = parent_out->edit();
+                    pc.main.auto_random_seed = false;
+                    pc.main.random_seed = 0x2468135u;
+                    pc.main.play_on_awake = false;
+                    pc.main.simulation_space = 1;
+                    pc.main.duration = 2.0f;
+                    pc.main.start_lifetime = MinMaxCurve(0.1f);
+                    pc.main.start_speed = MinMaxCurve(2.0f);
+                    pc.emission.enabled = true;
+                    pc.emission.rate_over_time = MinMaxCurve(30.0f);
+                    SubEmittersModule& sm = pc.sub_emitters.ensure();
+                    sm.enabled = true;
+                    sm.emitters.push_back({sub_out->instance_id, 0, 1, 1.0f});  // Birth
+                    sm.emitters.push_back({sub_out->instance_id, 2, 1, 1.0f});  // Death
+                    reconcile(parent_out);
+                    play(parent_out);
+                };
+                ParticleSystem *p_multi = nullptr, *s_multi = nullptr;
+                ParticleSystem *p_ref = nullptr, *s_ref = nullptr;
+                make_sub_pair("hoist_sub_m", p_multi, s_multi);
+                make_sub_pair("hoist_sub_r", p_ref, s_ref);
+
+                update(0.02f, 0.02f, 0.05f);  // identical n=1 warmup
+                for (int frame = 0; frame < 3; ++frame) {
+                    p_ref->paused = s_ref->paused = true;
+                    p_multi->paused = s_multi->paused = false;
+                    update(0.08f, 0.08f, 0.02f);
+
+                    p_multi->paused = s_multi->paused = true;
+                    p_ref->paused = s_ref->paused = false;
+                    // Match update()'s parent-before-child ordering with unhoisted step_impl() calls.
+                    for (int k = 0; k < 4; ++k) step(p_ref, 0.02f);
+                    for (int k = 0; k < 4; ++k) step(s_ref, 0.02f);
+                }
+                p_multi->paused = s_multi->paused = p_ref->paused = s_ref->paused = false;
+                expect_particles_exact(p_multi, p_ref, "multi-substep hoisting parity: parent with birth/death sub-emitters");
+                expect(particle_arrays_equal_exact(s_multi->particles, s_ref->particles),
+                       "multi-substep hoisting parity: sub-emitter particles match bit-for-bit");
+                player::set_active(p_multi->game_object, false);
+                player::set_active(s_multi->game_object, false);
+                player::set_active(p_ref->game_object, false);
+                player::set_active(s_ref->game_object, false);
+            }
+        }
+
+        // 9. Skip unused animated_velocity writes when !has_av while clearing stale non-zero values
+        //    after Velocity/Noise disable or external SetParticles (sync_nonempty).
+        {
+            ParticleSystem* ps = make_system("av_skip_test");
+            SystemConfig& c = ps->edit();
+            c.main.play_on_awake = false;
+            c.main.simulation_space = 1;
+            c.main.start_lifetime = MinMaxCurve(5.0f);
+            c.main.start_speed = MinMaxCurve(1.0f);
+            c.emission.enabled = false;
+            reconcile(ps);
+            emit(ps, 4);
+            expect(!ps->has_nonzero_av, "freshly emitted !has_av system has has_nonzero_av == false");
+
+            // Step in simple_no_mods: stays zero and has_nonzero_av stays false.
+            step(ps, 0.02f);
+            bool all_zero = true;
+            for (const Particle& p : ps->particles)
+                if (p.animated_velocity.x != 0.0f || p.animated_velocity.y != 0.0f || p.animated_velocity.z != 0.0f)
+                    all_zero = false;
+            expect(all_zero && !ps->has_nonzero_av, "simple_no_mods keeps animated_velocity zero");
+
+            // Enable VelocityModule linear velocity -> writes non-zero animated_velocity and sets has_nonzero_av.
+            {
+                VelocityModule& vm = ps->edit().velocity.ensure();
+                vm.enabled = true;
+                vm.x = MinMaxCurve(3.0f);
+                vm.y = MinMaxCurve(-2.0f);
+            }
+            step(ps, 0.02f);
+            expect(ps->has_nonzero_av && ps->particles[0].animated_velocity.x == 3.0f &&
+                       ps->particles[0].animated_velocity.y == -2.0f,
+                   "VelocityModule sets non-zero animated_velocity and has_nonzero_av");
+
+            // Disable VelocityModule and enable gravity (fast_ballistic with !has_av): stale av must be cleared once.
+            ps->edit().velocity.ensure().enabled = false;
+            ps->edit().main.gravity_modifier = MinMaxCurve(1.0f);
+            step(ps, 0.02f);
+            all_zero = true;
+            for (const Particle& p : ps->particles)
+                if (p.animated_velocity.x != 0.0f || p.animated_velocity.y != 0.0f || p.animated_velocity.z != 0.0f)
+                    all_zero = false;
+            expect(all_zero && !ps->has_nonzero_av,
+                   "fast_ballistic clears stale animated_velocity once after VelocityModule disabled");
+
+            // Simulate SetParticles injecting non-zero animated_velocity + sync_nonempty, then step simple_no_mods.
+            ps->edit().main.gravity_modifier = MinMaxCurve(0.0f);
+            for (Particle& p : ps->particles) p.animated_velocity = {4.0f, 5.0f, 6.0f};
+            sync_nonempty(ps);
+            expect(ps->has_nonzero_av, "sync_nonempty marks has_nonzero_av conservatively");
+            step(ps, 0.02f);
+            all_zero = true;
+            for (const Particle& p : ps->particles)
+                if (p.animated_velocity.x != 0.0f || p.animated_velocity.y != 0.0f || p.animated_velocity.z != 0.0f)
+                    all_zero = false;
+            expect(all_zero && !ps->has_nonzero_av,
+                   "simple_no_mods clears externally injected animated_velocity and resets has_nonzero_av");
+            player::set_active(ps->game_object, false);
+        }
+
+        // 10. Conservative world bounds and sample points for Mesh particles (render_mode == 4),
+        //     including 3D extents, 3D start size, pivot, Local space scale/rotation, and cache invalidation.
+        {
+            GameObject* go = make_go("mesh_bounds_test");
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            auto* pr = new ParticleSystemRenderer();
+            go->add_component(pr);
+            ps->edit().main.play_on_awake = false;
+            ps->edit().main.simulation_space = 1;  // World
+            pr->render_mode = 4;                   // Mesh
+            pr->mesh_id = 0;
+            pr->min_particle_size = 0.25f;  // Billboard-only: must not disable Mesh bounds!
+
+            Particle p{};
+            p.position = {10.0f, -5.0f, 2.0f};
+            p.start_size = {2.0f, 2.0f, 2.0f};
+            p.rotation = {0.7f, -1.1f, 0.9f};
+            p.lifetime = p.start_lifetime = 2.0f;
+            p.start_color = 0xffffffffu;
+            ps->particles.push_back(p);
+
+            Vector3 bc{}, be{};
+            Vector3 samples[3];
+            int n_samples = 0;
+            expect(!renderer_world_bounds(pr, bc, be), "Mesh renderer_world_bounds returns false without a mesh");
+            expect(!renderer_sample_world_points(pr, samples, n_samples),
+                   "Mesh renderer_sample_world_points returns false without a mesh");
+
+            // Asymmetric 3D mesh: x in [-2, 2], y in [-1, 1], z in [-3, 3].
+            auto* mesh3d = new render::Mesh();
+            const Vector3 mpos[4] = {{-2.0f, -1.0f, -3.0f}, {2.0f, -1.0f, 1.0f}, {0.0f, 1.0f, 3.0f}, {1.0f, 0.5f, -2.0f}};
+            const uint32_t midx[6] = {0, 1, 2, 0, 2, 3};
+            mesh3d->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(mpos), 4, true);
+            mesh3d->set_indices(-1, 0, midx, 6, true, 0);
+            pr->mesh_id = mesh3d->instance_id;
+            pr->render_alignment = 1;  // World
+
+            expect(renderer_sample_world_points(pr, samples, n_samples) && n_samples == 1 &&
+                       samples[0].x == 10.0f && samples[0].y == -5.0f && samples[0].z == 2.0f,
+                   "Mesh renderer_sample_world_points returns particle world position");
+
+            auto verify_bounds_contain_baked = [&](int64_t stamp, const char* msg) {
+                Vector3 c{}, e{};
+                if (!renderer_world_bounds(pr, c, e, stamp)) {
+                    expect(false, msg);
+                    return;
+                }
+                auto* baked = new render::Mesh();
+                if (!bake_mesh(pr, nullptr, 3, baked) || baked->vertex_count() <= 0) {
+                    expect(false, msg);
+                    return;
+                }
+                std::vector<uint8_t> bytes;
+                baked->read_channel(0, gfx::AttribFormat::Float32, 3, bytes);
+                const auto* v = reinterpret_cast<const Vector3*>(bytes.data());
+                const size_t nv = size_t(baked->vertex_count());
+                bool inside = true;
+                for (size_t i = 0; i < nv; ++i) {
+                    if (v[i].x < c.x - e.x - 1e-4f || v[i].x > c.x + e.x + 1e-4f ||
+                        v[i].y < c.y - e.y - 1e-4f || v[i].y > c.y + e.y + 1e-4f ||
+                        v[i].z < c.z - e.z - 1e-4f || v[i].z > c.z + e.z + 1e-4f) {
+                        inside = false;
+                        break;
+                    }
+                }
+                expect(inside, msg);
+            };
+
+            verify_bounds_contain_baked(701, "Mesh renderer_world_bounds contains all rotated 3D mesh vertices (World uniform)");
+
+            // Edit mesh to be 3x larger within the SAME cache_stamp -> revision bump must invalidate cache!
+            const Vector3 mpos_big[4] = {{-6.0f, -3.0f, -9.0f}, {6.0f, -3.0f, 3.0f}, {0.0f, 3.0f, 9.0f}, {3.0f, 1.5f, -6.0f}};
+            mesh3d->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(mpos_big), 4, true);
+            verify_bounds_contain_baked(701, "Mesh renderer_world_bounds invalidates same-frame cache on mesh revision bump");
+
+            // Test non-uniform 3D start size + pivot + Local simulation space with scale and rotation.
+            ps->edit().main.simulation_space = 0;  // Local
+            ps->edit().main.size3d = true;
+            ps->particles[0].start_size = {1.5f, 0.8f, 2.5f};
+            pr->pivot = {0.4f, -0.3f, 0.0f};
+            go->transform()->local_position = {-3.0f, 4.0f, 1.0f};
+            go->transform()->local_scale = {1.2f, 1.8f, 0.9f};
+            go->transform()->local_rotation = {0.258819f, 0.0f, 0.0f, 0.965926f};  // 30 deg X
+            go->transform()->mark_transform_changed();
+            verify_bounds_contain_baked(702, "Mesh renderer_world_bounds contains Local-space 3D-sized pivoted mesh vertices");
+
+            // Switching Mesh -> Billboard within the same cache_stamp must invalidate the Mesh bounds cache
+            // (both renderer_sample_world_points and renderer_world_bounds).
+            Vector3 mb_c{}, mb_e{}, bb_c{}, bb_e{};
+            expect(renderer_world_bounds(pr, mb_c, mb_e, 703), "cache Mesh bounds at stamp 703");
+            pr->render_mode = 0;  // Billboard
+            pr->min_particle_size = 0.0f;
+            expect(renderer_sample_world_points(pr, samples, n_samples, 703) && n_samples == 1,
+                   "switching Mesh to Billboard invalidates renderer_sample_world_points cache check");
+            expect(renderer_world_bounds(pr, bb_c, bb_e, 703) && bb_e.x < mb_e.x,
+                   "switching Mesh to Billboard invalidates same-frame bounds cache");
+            player::set_active(go, false);
         }
     }
 

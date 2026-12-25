@@ -326,6 +326,26 @@ int main() {
                    frag.find("tileOff = float2(0.0, 1.0)") != std::string::npos &&
                    frag.find("tileOff = float2(1.0, 1.0)") != std::string::npos,
                "legacy prepass fragment Cg uses explicit float2 cascade tile offsets (avoids SceShaccCg ternary bug)");
+        // Precomputed 4-tap PCF base UV, no redundant pixel/viewport.zw divide, and no FP16 subnormal 1e-6 guards.
+        expect(frag.find("float2 uv0 = (p + 0.5) * invSize;") != std::string::npos &&
+                   frag.find("pixel / viewport.zw") == std::string::npos &&
+                   unsh_frag.find("pixel / viewport.zw") == std::string::npos &&
+                   frag.find("half(1e-6)") == std::string::npos &&
+                   unsh_frag.find("half(1e-6)") == std::string::npos,
+               "legacy prepass fragments precompute PCF uv0, avoid pixel/viewport.zw divide, and avoid FP16 subnormals");
+        // Shadow caster VS supports MVP-only fast path (shadowBias.w > 0.5), cutout VS applies cutoutSt so
+        // cutout FS is a non-dependent half4 sample, and depth FS returns half4.
+        const std::string& caster_vs = legacy_shadow_caster_vertex_job().source;
+        const std::string& depth_fs = legacy_shadow_depth_fragment_job().source;
+        const std::string& cutout_vs = legacy_shadow_cutout_vertex_job().source;
+        const std::string& cutout_fs = legacy_shadow_cutout_fragment_job().source;
+        expect(caster_vs.find("shadowBias.w > 0.5") != std::string::npos &&
+                   depth_fs.find("half4 main()") != std::string::npos &&
+                   cutout_vs.find("texcoord * cutoutSt.xy + cutoutSt.zw") != std::string::npos &&
+                   cutout_fs.find("uniform float4 st;") == std::string::npos &&
+                   cutout_fs.find("half4 main(") != std::string::npos &&
+                   cutout_fs.find("(half)tex2D(mainTex, uv).a") != std::string::npos,
+               "legacy shadow shaders use MVP-only fast path, VS cutout ST transform, and half4 fragment outputs");
     }
     std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

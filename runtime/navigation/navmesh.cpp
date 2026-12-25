@@ -478,7 +478,7 @@ bool find_route(Surface& s, QueryMesh& active, const Filter& filter, dtPolyRef f
         points_data = heap_points.data();
         n = int(heap_points.size() / 3);
     }
-    if (s.carved && &active == &s && (!complete || !path_clear(s, obstacles, points_data, n))) return false;
+    if (s.carved && &active == &s && (!complete || !path_clear(s, points_data, n))) return false;
     path.status = complete ? Status::Complete : Status::Partial;
     path.corners.reserve(n);
     for (int i = 0; i < n; ++i) path.corners.push_back(s.world(points_data + 3 * i));

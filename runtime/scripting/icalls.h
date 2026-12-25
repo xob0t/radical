@@ -47,6 +47,9 @@ template <auto F> struct Timed;
 template <class R, class... A, R (*F)(A...)> struct Timed<F> {
     static inline profile::Counter* counter = nullptr;
     static R call(A... a) {
+        // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+        // (C++17 [atomics.fences]/2) so an early worker sees `counter` published by bind_all().
+        std::atomic_thread_fence(std::memory_order_acquire);
         profile::Scope s(counter);
         return F(a...);
     }

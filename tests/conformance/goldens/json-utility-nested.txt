@@ -1,0 +1,12 @@
+BEGIN json-utility nested
+nested.to {"populated":{"x":10,"s":"hi"},"nullChild":{"x":1,"s":"init"},"polyChild":{"x":20,"s":"poly"},"subStruct":{"k":3,"tag":"st"},"genBox":{"val":55},"intArr":[1,2,3],"nullArr":[],"emptyArr":[],"strArr":["a","",""],"objArr":[{"x":7,"s":"seven"},{"x":1,"s":"init"}],"intList":[4,5],"nullList":[],"emptyList":[],"strList":["p",""],"structList":[{"k":8,"tag":"sl"}],"objList":[{"x":9,"s":"nine"},{"x":1,"s":"init"}]}
+nested.recNull {"id":1}
+nested.recDeep {"id":0}
+nested.chainNull {"v1":1,"l2":{"v2":2,"l3":{"v3":3}}}
+nested.recList {"id":0,"children":[{"id":1,"children":[{"id":2,"children":[{"id":3,"children":[{"id":4,"children":[{"id":5,"children":[{"id":6,"children":[{"id":7,"children":[{"id":8,"children":[{"id":9,"children":[{"id":10,"children":[{"id":11}]}]}]}]}]}]}]}]}]}]}]}
+nested.emptyObj wi=7 ni=0 si=abc sni=<null> aniNull=1 aniLen=-1 aiLen=2 lniNull=0 lniCnt=0 liCnt=2 cniNull=0 ciX=5
+nested.explicitNulls OK str= arrNull=0 arrLen=0 listNull=0 listCnt=0 childNull=0 childX=5
+nested.ow1 wi=99 ni=60 str=keep arr=7 list=8,9 sameList=1 sameChild=1 cx=22 cs=orig
+nested.owClear arrLen=0 listCnt=0
+nested.noDefaultCtor OK 42,ok
+END

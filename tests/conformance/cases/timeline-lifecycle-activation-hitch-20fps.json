@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-lifecycle",
+  "case": "activation-hitch-20fps",
+  "fps": 20
+}

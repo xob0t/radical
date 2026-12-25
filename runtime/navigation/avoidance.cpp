@@ -27,6 +27,13 @@ struct Pattern {
         const float sector = (2 * kPi) / sectors;
         for (int ring = 0; ring < rings; ++ring) {
             const float radius = float(rings - ring) / rings;
+            if (ring == 2) {
+                // Ring 2 uses the exact same sector angles as ring 0 (radius == 1.0f),
+                // so scaling ring 0's unit offsets is bit-for-bit identical without 7 sincos calls.
+                for (int i = 0; i < sectors; ++i)
+                    offsets[count++] = {radius * offsets[i].x, 0, radius * offsets[i].z};
+                continue;
+            }
             float angle = heading + (ring % 2) * sector * 0.5f;
             for (int i = 0; i < sectors; ++i, angle += sector) {
                 const auto sc = detmath::sincos(angle);
