@@ -774,16 +774,26 @@ void log_memory(const char* when) {
     const double field_res_mib = mib(double(atm.field_results.cost));
     const double objs_mib = mib(double(objects_total.cost));
     const double objs_req_mib = mib(double(objects_total.requested));
+    // On Vita, private_bytes is C heap only (mallinfo().arena) while Boehm GC lives in separate kernel
+    // memory blocks; only include gc_heap in accounted_mib on platforms where private_bytes includes it.
+    const double accounted_gc_mib =
+#ifdef __vita__
+        0.0;
+#else
+        (gc_heap > 0 ? mib(double(gc_heap)) : 0.0);
+#endif
     const double accounted_mib =
-        mib(double(dbm.file_index.cost + dbm.file_types.cost + dbm.file_read_caches.cost + dbm.schemas.cost +
+        mib(double(dbm.file_index.cost + dbm.file_types.cost + dbm.file_read_caches.cost + dbm.data_bundle.cost +
+                   dbm.schemas.cost +
                    dbm.programs.cost + dbm.cached_structs.cost + dbm.cached_raw_blobs.cost + dbm.resource_index.cost +
                    dbm.scratch.cost + atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.field_results.cost +
                    atm.exec_order.cost + ot_total.cost + objects_total.cost + blobs.heap.cost + tables_cost)) +
-        mib(audio_bytes + wrapper_bytes) + (gc_heap > 0 ? mib(double(gc_heap)) : 0.0);
+        mib(audio_bytes + wrapper_bytes) + accounted_gc_mib;
     const double private_mib = pm.private_bytes >= 0 ? mib(double(pm.private_bytes)) : -1.0;
     const double avg_obj = live_objs.empty() ? 0.0 : double(objects_total.cost) / double(live_objs.size());
     RLOG("mem",
          "%s breakdown: asset_index %.2f MiB (%zu objs in %zu files), asset_types %.2f MiB, read_caches %.2f MiB (%zu files), "
+         "bundle %.2f MiB, "
          "schemas %.2f MiB, programs %.2f MiB, resource_idx %.2f MiB, db_scratch %.2f MiB, db_cache_structs %.2f MiB (%zu entries), "
          "db_cache_raw %.2f MiB (%zu blobs), assets_tables %.2f MiB (cache %.2f + origin %.2f + loaded %.2f + exec %.2f), "
          "field_results %.2f MiB (%zu), object_tables %.2f MiB (slots %.2f + live %.2f + classes %.2f + moved %.2f/%zu), "
@@ -791,6 +801,7 @@ void log_memory(const char* when) {
          "wrappers %.2f MiB (%u/%u slots, %u handles), GC %.2f MiB (used %.2f); accounted %.1f MiB vs private %.1f MiB (delta %.1f MiB)",
          when, mib(double(dbm.file_index.cost)), dbm.total_indexed_objects, dbm.total_files,
          mib(double(dbm.file_types.cost)), mib(double(dbm.file_read_caches.cost)), dbm.read_cache_files,
+         mib(double(dbm.data_bundle.cost)),
          mib(double(dbm.schemas.cost)), mib(double(dbm.programs.cost)), mib(double(dbm.resource_index.cost)),
          mib(double(dbm.scratch.cost)), db_cache_structs_mib, dbm.cached_objects, db_cache_raw_mib, dbm.cached_raw_count,
          asset_tables_mib, mib(double(atm.cache.cost)), mib(double(atm.origin.cost)), mib(double(atm.loaded.cost)),

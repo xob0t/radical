@@ -524,7 +524,7 @@ int show_bundle(AssetDatabase& db, StdFileSystem& fs, const std::string& path) {
         return 1;
     }
     std::string error;
-    std::unique_ptr<Bundle> b = Bundle::open(std::shared_ptr<IFile>(std::move(file)), &error);
+    std::shared_ptr<Bundle> b = Bundle::open(std::shared_ptr<IFile>(std::move(file)), &error);
     if (!b) {
         std::fprintf(stderr, "%s: %s\n", path.c_str(), error.c_str());
         return 1;

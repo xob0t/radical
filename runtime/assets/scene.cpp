@@ -29,6 +29,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/block_cache.h"
+#include "serialize/bundle.h"
 #include "core/property_name.h"
 
 namespace radical::assets {
@@ -580,6 +581,7 @@ bool load_scene(int index, LoadedScene& out) {
         // in steady state.
         ser::BlockCache::boost_shared_for_frame();
         ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
+        ser::Bundle::ScopedBoost bundle_cache_boost = ser::Bundle::ScopedBoost::for_scene_load();
         SceneLoadScope load_scope(f);
         {
             ser::SerializedFile* prev_file = g_loading_scene_file;
