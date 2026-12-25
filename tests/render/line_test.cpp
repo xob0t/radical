@@ -4,6 +4,7 @@
 // transform moves minVertexDistance, dropped after `time`, the strip from the head, emitting, autodestruct, the icalls).
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "core/object.h"
 #include "player/player.h"
@@ -144,9 +145,10 @@ int main() {
         auto get_pos = icall<void (*)(intptr_t, int32_t, Vector3*)>(
             "UnityEngine.LineRenderer::GetPosition_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&)");
         auto set_start = icall<void (*)(intptr_t, float)>("UnityEngine.LineRenderer::set_startWidth_Injected(System.IntPtr,System.Single)");
+        auto set_end = icall<void (*)(intptr_t, float)>("UnityEngine.LineRenderer::set_endWidth_Injected(System.IntPtr,System.Single)");
         auto get_start = icall<float (*)(intptr_t)>("UnityEngine.LineRenderer::get_startWidth_Injected(System.IntPtr)");
         auto get_end = icall<float (*)(intptr_t)>("UnityEngine.LineRenderer::get_endWidth_Injected(System.IntPtr)");
-        if (!set_count || !get_count || !set_pos || !get_pos || !set_start || !get_start || !get_end) {
+        if (!set_count || !get_count || !set_pos || !get_pos || !set_start || !set_end || !get_start || !get_end) {
             expect(false, "the LineRenderer icalls are registered");
         } else {
             set_count(self, 3);
@@ -155,8 +157,18 @@ int main() {
             Vector3 got{0, 0, 0};
             get_pos(self, 1, &got);
             expect(get_count(self) == 3 && eq(got.x, 1) && eq(got.z, 3), "positionCount, SetPosition and GetPosition");
+            set_count(self, -5);
+            expect(get_count(self) == 0, "negative positionCount clamps to 0");
+            // Unity: setting startWidth on a 1-key curve updates key 0 in place; endWidth splits into 2 keys.
             set_start(self, 0.4f);
-            expect(eq(get_start(self), 0.4f) && eq(get_end(self), 1.0f), "startWidth sets the start only");
+            expect(eq(get_start(self), 0.4f) && eq(get_end(self), 0.4f) && lr->width_curve.keys.size() == 1,
+                   "startWidth on 1-key curve updates key 0 in place");
+            set_end(self, 1.0f);
+            expect(eq(get_start(self), 0.4f) && eq(get_end(self), 1.0f) && lr->width_curve.keys.size() == 2,
+                   "endWidth splits 1-key curve into 2 keys");
+            set_start(self, 0.25f);
+            expect(eq(get_start(self), 0.25f) && eq(get_end(self), 1.0f),
+                   "startWidth on 2-key curve updates only the start");
         }
     }
 
@@ -334,8 +346,9 @@ int main() {
             Color got_start{}, got_end{};
             get_start_col(reinterpret_cast<intptr_t>(lr), &got_start);
             get_end_col(reinterpret_cast<intptr_t>(lr), &got_end);
-            expect(eq(got_start.r, 1) && eq(got_start.b, 0) && eq(got_start.a, 0.25f) &&
-                       eq(got_end.r, 0) && eq(got_end.b, 1) && eq(got_end.a, 0.75f) &&
+            auto q8 = [](float v) { return float(uint8_t(v * 255.0f + 0.5f)) * (1.0f / 255.0f); };
+            expect(eq(got_start.r, 1) && eq(got_start.b, 0) && eq(got_start.a, q8(0.25f)) &&
+                       eq(got_end.r, 0) && eq(got_end.b, 1) && eq(got_end.a, q8(0.75f)) &&
                        lr->color_gradient.color_count == 2 && lr->color_gradient.alpha_count == 2,
                    "setting endColor on a 1-key gradient splits into 2 keys and keeps startColor");
 
@@ -345,12 +358,51 @@ int main() {
             lr->color_gradient.colors[0] = {0.2f, 0.4f, 0.6f, 1};
             lr->color_gradient.alphas[0] = 0.5f;
             get_end_col(reinterpret_cast<intptr_t>(lr), &got_end);
-            expect(eq(got_end.r, 0.2f) && eq(got_end.g, 0.4f) && eq(got_end.b, 0.6f) && eq(got_end.a, 0.5f),
+            expect(eq(got_end.r, q8(0.2f)) && eq(got_end.g, q8(0.4f)) && eq(got_end.b, q8(0.6f)) && eq(got_end.a, q8(0.5f)),
                    "color_end clamps 0 key count to [1, 8] without underflow");
             set_end_col(reinterpret_cast<intptr_t>(lr), &blue);
             expect(lr->color_gradient.color_count == 2 && lr->color_gradient.alpha_count == 2 &&
                        eq(lr->color_gradient.colors[0].r, 0.2f) && eq(lr->color_gradient.colors[1].b, 1),
                    "set_color_end clamps 0 key count and splits cleanly");
+
+            // D6c: GetColorGradientCopy / SetColorGradient round-trip on LineRenderer & TrailRenderer.
+            auto get_grad = icall<intptr_t (*)(intptr_t)>("UnityEngine.LineRenderer::GetColorGradientCopy_Injected(System.IntPtr)");
+            auto set_grad = icall<void (*)(intptr_t, intptr_t)>("UnityEngine.LineRenderer::SetColorGradient_Injected(System.IntPtr,System.IntPtr)");
+            auto trail_get_grad = icall<intptr_t (*)(intptr_t)>("UnityEngine.TrailRenderer::GetColorGradientCopy_Injected(System.IntPtr)");
+            auto trail_set_grad = icall<void (*)(intptr_t, intptr_t)>("UnityEngine.TrailRenderer::SetColorGradient_Injected(System.IntPtr,System.IntPtr)");
+            expect(get_grad && set_grad && trail_get_grad && trail_set_grad, "colorGradient icalls registered on Line & Trail");
+            if (get_grad && set_grad && trail_get_grad && trail_set_grad) {
+                intptr_t gh = get_grad(reinterpret_cast<intptr_t>(lr));
+                expect(gh != 0, "GetColorGradientCopy returns valid Gradient handle");
+                trail_set_grad(reinterpret_cast<intptr_t>(pooled), gh);
+                expect(pooled->color_gradient.color_count == 2 && eq(pooled->color_gradient.colors[1].b, 1),
+                       "TrailRenderer SetColorGradient copies keys from Gradient handle");
+                intptr_t tgh = trail_get_grad(reinterpret_cast<intptr_t>(pooled));
+                expect(tgh != 0, "TrailRenderer GetColorGradientCopy returns valid Gradient handle");
+            }
+
+            // D6d: NaN color quantization and non-finite width_curve values stay finite when rendering/bounding.
+            const float nan_f = std::numeric_limits<float>::quiet_NaN();
+            const Color nan_col{nan_f, 0.5f, nan_f, nan_f};
+            set_start_col(reinterpret_cast<intptr_t>(lr), &nan_col);
+            Color got_nan{};
+            get_start_col(reinterpret_cast<intptr_t>(lr), &got_nan);
+            expect(std::isfinite(got_nan.r) && got_nan.r == 0.0f && std::isfinite(got_nan.a) && got_nan.a == 0.0f,
+                   "NaN color components quantize cleanly to 0 without UB");
+
+            LineParameters inf_lp;
+            inf_lp.width_multiplier = 0.0f;
+            NativeKeyframe ik{};
+            ik.time = 0.0f;
+            ik.value = std::numeric_limits<float>::infinity();
+            inf_lp.width_curve.set_keys({ik});
+            expect(std::isfinite(inf_lp.max_half_width()) && inf_lp.max_half_width() == 0.0f,
+                   "non-finite width curve key yields finite 0 max_half_width");
+            LineGeometry inf_geom;
+            expect(build_strip({{0, 0, 0}, {2, 0, 0}}, {0.0f, 1.0f}, {0.0f, 2.0f}, false, inf_lp, {0, 0, 1}, inf_geom) &&
+                       !inf_geom.positions.empty() && std::isfinite(inf_geom.positions[0].x) &&
+                       std::isfinite(inf_geom.positions[0].y),
+                   "build_strip treats non-finite width_at as 0 without NaN vertices");
         }
     }
 

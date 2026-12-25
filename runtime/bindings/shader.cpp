@@ -137,7 +137,7 @@ RADICAL_ICALL("UnityEngine.Shader::IsKeywordEnabled(System.String)", bool, shade
 
 RADICAL_ICALL("UnityEngine.Shader::SetGlobalIntImpl(System.Int32,System.Int32)", void, shader_set_global_int,
               (int32_t name, int32_t v)) {
-    global_properties().set_float(name, float(v));
+    global_properties().set_int(name, v);
 }
 
 RADICAL_ICALL("UnityEngine.Shader::SetGlobalFloatImpl(System.Int32,System.Single)", void, shader_set_global_float,
@@ -147,7 +147,7 @@ RADICAL_ICALL("UnityEngine.Shader::SetGlobalFloatImpl(System.Int32,System.Single
 
 RADICAL_ICALL("UnityEngine.Shader::GetGlobalIntImpl(System.Int32)", int32_t, shader_get_global_int, (int32_t name)) {
     const PropValue* v = global_properties().find(name);
-    return v ? int32_t(v->as_float()) : 0;
+    return v ? v->as_int() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Shader::GetGlobalFloatImpl(System.Int32)", float, shader_get_global_float, (int32_t name)) {

@@ -7,6 +7,7 @@
 // and the value d), the first frame at -FLT_MAX and the last at +inf with no keys. Discrete curves (PPtr and int
 // curves) follow the continuous ones in the streamed data (discreteCurveCount, 2022.1+).
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -340,8 +341,7 @@ void convert_legacy(ClipRaw& r, ClipData& d) {
             b.script = curve.script;
             r.bindings.push_back(b);
             for (unsigned k = 0; k < curves_of(b); ++k) {
-                if (keys.front().time > 0)
-                    d.segs.push_back({0, 0, 0, 0, keys.front().value[k]});
+                d.segs.push_back({-FLT_MAX, 0, 0, 0, keys.front().value[k]});
                 for (size_t i = 0; i < keys.size(); ++i) {
                     const LegacyKey& key = keys[i];
                     Segment s{key.time, 0, 0, 0, key.value[k]};

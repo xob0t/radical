@@ -4012,6 +4012,10 @@ void for_each_native_ref(Object* o, F&& f) {
             if (r->has_property_block) {
                 for (const auto& [id, v] : r->rare_->property_block.all())
                     if (render::Texture* t = v.texture()) f(t);
+                for (const auto& slot : r->rare_->material_property_blocks) {
+                    for (const auto& [id, v] : slot.props.all())
+                        if (render::Texture* t = v.texture()) f(t);
+                }
             }
         }
     };
@@ -4198,12 +4202,12 @@ void for_each_native_ref(Object* o, F&& f) {
                             f(loaded);
                     }
                 }
-                if (d.file) {
-                    for (const anim::Event& ev : d.events) {
-                        if (ev.object_path_id != 0) {
-                            if (Object* loaded = assets::find_loaded(d.file, ev.object_file_id, ev.object_path_id))
-                                f(loaded);
-                        }
+                for (const anim::Event& ev : d.events) {
+                    if (ev.object_instance_id != 0) {
+                        by_id(ev.object_instance_id);
+                    } else if (d.file && ev.object_path_id != 0) {
+                        if (Object* loaded = assets::find_loaded(d.file, ev.object_file_id, ev.object_path_id))
+                            f(loaded);
                     }
                 }
             }

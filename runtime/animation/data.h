@@ -80,6 +80,7 @@ struct Event {
     std::string string_param;
     int32_t object_file_id = 0;
     int64_t object_path_id = 0;
+    int32_t object_instance_id = 0;  // runtime AnimationClip.AddEvent / set_events
     float float_param = 0;
     int32_t int_param = 0;
     int32_t message_options = 0;  // SendMessageOptions: 0 RequireReceiver, 1 DontRequireReceiver

@@ -89,7 +89,14 @@ void Material::apply_shader_defaults() {
         if (props.find(p.prop)) continue;
         switch (p.type) {
             case 0: case 1: props.set_vector(p.prop, p.def); break;   // Color, Vector
-            case 2: case 3: case 5: props.set_float(p.prop, p.def[0]); break;  // Float, Range, Int
+            case 2: case 3: props.set_float(p.prop, p.def[0]); break;  // Float, Range
+            case 5: {
+                // Unity serializes Integer (m_Type == 5) default values as a bitcast int32 inside m_DefValue[0].
+                int32_t iv = 0;
+                std::memcpy(&iv, &p.def[0], sizeof iv);
+                props.set_int(p.prop, iv);
+                break;
+            }
             case 4: {
                 const float st[4] = {1, 1, 0, 0};
                 props.set_texture_st(p.prop, st);
@@ -117,10 +124,14 @@ int32_t Material::compute_crc() const {
         const PropValue::Type t = p.second.type();
         mix(&t, sizeof t);
         switch (t) {
-            case PropValue::Type::Float:
-            case PropValue::Type::Int: {
+            case PropValue::Type::Float: {
                 const float f = p.second.as_float();
                 mix(&f, sizeof f);
+                break;
+            }
+            case PropValue::Type::Int: {
+                const int32_t iv = p.second.as_int();
+                mix(&iv, sizeof iv);
                 break;
             }
             case PropValue::Type::Vector: {
@@ -266,7 +277,7 @@ Object* load_material(serialize::ObjectHandle h) {
         mat->props.set_texture(id, fast_object_cast<Texture>(assets::load(h.file, t.value.texture)));
     }
     for (const auto& f : m.floats) mat->props.set_float(property_id(f.name), f.value);
-    for (const auto& f : m.ints) mat->props.set_float(property_id(f.name), float(f.value));
+    for (const auto& f : m.ints) mat->props.set_int(property_id(f.name), f.value);
     for (const auto& c : m.colors) {
         const float v[4] = {c.value.r, c.value.g, c.value.b, c.value.a};
         mat->props.set_vector(property_id(c.name), v);

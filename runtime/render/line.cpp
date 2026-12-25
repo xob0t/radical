@@ -421,13 +421,14 @@ float LineParameters::width_at(float t) const {
 
 float LineParameters::max_half_width() const {
     float m = 0;
-    for (const NativeKeyframe& k : width_curve.keys) m = std::max(m, std::fabs(k.value));
+    for (const NativeKeyframe& k : width_curve.keys)
+        if (std::isfinite(k.value)) m = std::max(m, std::fabs(k.value));
     // Cover cubic Hermite overshoot between keys: f(u) = c0 + u*(c1 + u*(c2 + u*c3)) on [0, 1].
     for (const particles::Curve::Seg& s : width_curve.segs) {
         auto check = [&](float u) {
             if (u > 0.0f && u < 1.0f) {
                 const float v = s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
-                m = std::max(m, std::fabs(v));
+                if (std::isfinite(v)) m = std::max(m, std::fabs(v));
             }
         };
         const float a = 3.0f * s.c3, b = 2.0f * s.c2, c = s.c1;
@@ -442,7 +443,8 @@ float LineParameters::max_half_width() const {
             check(-c / b);
         }
     }
-    return std::fabs(width_multiplier) * m * 0.5f;
+    const float hw = std::fabs(width_multiplier) * m * 0.5f;
+    return std::isfinite(hw) ? hw : 0.0f;
 }
 
 bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, const std::vector<float>& dist, bool loop,
@@ -472,7 +474,8 @@ bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, c
         if (length(side) == 0) side = seg_side;
         const float cosang = seg_side.x * side.x + seg_side.y * side.y + seg_side.z * side.z;
         const float miter = 1.0f / std::max(cosang, 0.25f);
-        const float half = p.width_at(t[i]) * 0.5f * miter;
+        const float w = p.width_at(t[i]);
+        const float half = std::isfinite(w) ? (w * 0.5f * miter) : 0.0f;
         float u;
         switch (p.texture_mode) {
             case 1: u = dist[i] * p.texture_scale.x; break;                // Tile: world units
@@ -499,15 +502,66 @@ bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, c
 
 bool LineRenderer::looped() const { return loop && positions.size() >= 3; }
 
+float LineRenderer::bounds_half_width() const {
+    if (bounds_dirty_ || cached_bounds_pad_ < 0.0f || cached_bounds_count_ != positions.size() ||
+        cached_bounds_world_ != use_world_space) {
+        cached_bounds_pad_ = max_half_width();
+        cached_bounds_count_ = positions.size();
+        cached_bounds_world_ = use_world_space;
+        bounds_dirty_ = false;
+    }
+    return cached_bounds_pad_;
+}
+
 void LineRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     if (get_custom_bounds(center, extents)) return;
+    const float pad = bounds_half_width();
     if (positions.empty()) {
-        center = extents = {0, 0, 0};
+        Transform* t = game_object ? game_object->transform() : nullptr;
+        center = t ? t->position() : Vector3{0, 0, 0};
+        extents = {0, 0, 0};
         return;
     }
-    local_bounds_of(
-        this, [&](const auto& f) { for (const Vector3& p : positions) f(p); }, use_world_space, max_half_width(), center,
-        extents);
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const Vector3& p : positions) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    const Vector3 pc{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    const Vector3 pe{(hi.x - lo.x) * 0.5f + pad, (hi.y - lo.y) * 0.5f + pad, (hi.z - lo.z) * 0.5f + pad};
+    if (!use_world_space) {
+        center = pc;
+        extents = pe;
+        return;
+    }
+    Transform* t = game_object ? game_object->transform() : nullptr;
+    if (!t) {
+        center = pc;
+        extents = pe;
+        return;
+    }
+    const Matrix4 inv = transform_local_to_world(t).inverse_affine();
+    center = inv.point(pc);
+    extents = {
+        std::fabs(inv.at(0, 0)) * pe.x + std::fabs(inv.at(0, 1)) * pe.y + std::fabs(inv.at(0, 2)) * pe.z,
+        std::fabs(inv.at(1, 0)) * pe.x + std::fabs(inv.at(1, 1)) * pe.y + std::fabs(inv.at(1, 2)) * pe.z,
+        std::fabs(inv.at(2, 0)) * pe.x + std::fabs(inv.at(2, 1)) * pe.y + std::fabs(inv.at(2, 2)) * pe.z,
+    };
+}
+
+void LineRenderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
+    if (get_custom_bounds(center, extents) || !use_world_space || positions.empty()) {
+        Renderer::compute_world_bounds(center, extents);
+        return;
+    }
+    const float pad = bounds_half_width();
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const Vector3& p : positions) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    extents = {(hi.x - lo.x) * 0.5f + pad, (hi.y - lo.y) * 0.5f + pad, (hi.z - lo.z) * 0.5f + pad};
 }
 
 Vector3 line_world_center(const LineRenderer* r) {

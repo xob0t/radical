@@ -1178,6 +1178,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
                 if (now_live) {
                     const ClipData* cd = raw->data.get();
                     if (raw->instance_id != sig.instance_id || cd != sig.data ||
+                        raw->data_version != sig.data_version ||
                         (cd && cd->bindings.size() != sig.binding_count)) {
                         match = false;
                         break;
@@ -1222,7 +1223,9 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
         AnimationClip* raw = apply_overrides(base_raw);
         const bool live = raw && object_from_ptr(reinterpret_cast<intptr_t>(raw)) != nullptr;
         const ClipData* cd = live ? raw->data.get() : nullptr;
-        plan->clip_sigs.push_back({base_raw, raw, live, live ? raw->instance_id : 0, cd, cd ? cd->bindings.size() : 0});
+        plan->clip_sigs.push_back(
+            {base_raw, raw, live, live ? raw->instance_id : 0, cd, live ? raw->data_version : 0,
+             cd ? cd->bindings.size() : 0});
         if (!live) continue;
         plan->resolved_clips[ci] = raw;
         if (!cd) continue;

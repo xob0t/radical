@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "render/formats.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -142,6 +143,99 @@ int main() {
     Obj copy = wrapper();
     icall<void (*)(Obj, Obj)>("UnityEngine.Material::CreateWithMaterial(UnityEngine.Material,UnityEngine.Material)")(copy, m);
     expect(get_shader(copy) == s && get_tex(copy, t) == src && get_float(copy, g) == 2.5f, "copy constructor keeps values");
+
+    // True 32-bit Integer precision, _ST sync, and CopyPropertiesFromMaterial (renderQueue + shader-declared props).
+    {
+        auto set_int = icall<void (*)(intptr_t, int32_t, int32_t)>(
+            "UnityEngine.Material::SetIntImpl_Injected(System.IntPtr,System.Int32,System.Int32)");
+        auto get_int = icall<int32_t (*)(intptr_t, int32_t)>(
+            "UnityEngine.Material::GetIntImpl_Injected(System.IntPtr,System.Int32)");
+        auto set_st_scl = icall<void (*)(intptr_t, int32_t, const Vector2*)>(
+            "UnityEngine.Material::SetTextureScaleImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector2&)");
+        auto get_st = icall<void (*)(intptr_t, int32_t, Vector4*)>(
+            "UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector4&)");
+        auto set_vec = icall<void (*)(intptr_t, int32_t, const Color*)>(
+            "UnityEngine.Material::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)");
+        auto set_q = icall<void (*)(intptr_t, int32_t)>("UnityEngine.Material::set_renderQueue_Injected(System.IntPtr,System.Int32)");
+        auto get_q = icall<int32_t (*)(intptr_t)>("UnityEngine.Material::get_renderQueue_Injected(System.IntPtr)");
+        auto copy_props = icall<void (*)(intptr_t, intptr_t)>(
+            "UnityEngine.Material::CopyPropertiesFromMaterial_Injected(System.IntPtr,System.IntPtr)");
+        const intptr_t mp = managed::cached_ptr(m);
+        const int32_t big_id = property_id("_BigInt");
+        set_int(mp, big_id, 16777217);
+        expect(get_int(mp, big_id) == 16777217, "Material SetInt/GetInt preserves exact 32-bit int > 2^24");
+        const Vector2 scl{2.0f, 3.0f};
+        set_st_scl(mp, t, &scl);
+        Color st_vec{};
+        read_native(mp, property_id("_Tex_ST"), &st_vec);
+        expect(st_vec.r == 2.0f && st_vec.g == 3.0f && st_vec.b == 0.0f && st_vec.a == 0.0f,
+               "GetVector(_Tex_ST) reads TextureScaleAndOffset");
+        const Color new_st{4.0f, 5.0f, 0.5f, -0.25f};
+        set_vec(mp, property_id("_Tex_ST"), &new_st);
+        Vector4 got_st{};
+        get_st(mp, t, &got_st);
+        expect(got_st.x == 4.0f && got_st.y == 5.0f && got_st.z == 0.5f && got_st.w == -0.25f,
+               "SetVector(_Tex_ST) updates TextureScaleAndOffset");
+        set_q(mp, 2600);
+        copy_props(managed::cached_ptr(copy), mp);
+        expect(get_q(managed::cached_ptr(copy)) == 2600, "CopyPropertiesFromMaterial copies renderQueue");
+
+        // MaterialPropertyBlock HasFloat vs HasInt separation and exact 32-bit Integer storage.
+        auto mpb_new = icall<intptr_t (*)()>("UnityEngine.MaterialPropertyBlock::CreateImpl()");
+        auto mpb_del = icall<void (*)(intptr_t)>("UnityEngine.MaterialPropertyBlock::DestroyImpl(System.IntPtr)");
+        auto mpb_set_f = icall<void (*)(intptr_t, int32_t, float)>(
+            "UnityEngine.MaterialPropertyBlock::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)");
+        auto mpb_set_i = icall<void (*)(intptr_t, int32_t, int32_t)>(
+            "UnityEngine.MaterialPropertyBlock::SetIntImpl_Injected(System.IntPtr,System.Int32,System.Int32)");
+        auto mpb_get_i = icall<int32_t (*)(intptr_t, int32_t)>(
+            "UnityEngine.MaterialPropertyBlock::GetIntImpl_Injected(System.IntPtr,System.Int32)");
+        auto mpb_has_f = icall<bool (*)(intptr_t, int32_t)>(
+            "UnityEngine.MaterialPropertyBlock::HasFloatImpl_Injected(System.IntPtr,System.Int32)");
+        auto mpb_has_i = icall<bool (*)(intptr_t, int32_t)>(
+            "UnityEngine.MaterialPropertyBlock::HasIntImpl_Injected(System.IntPtr,System.Int32)");
+        intptr_t b = mpb_new();
+        mpb_set_f(b, g, 1.5f);
+        mpb_set_i(b, big_id, 16777219);
+        expect(mpb_has_f(b, g) && !mpb_has_i(b, g) && !mpb_has_f(b, big_id) && mpb_has_i(b, big_id) &&
+                   mpb_get_i(b, big_id) == 16777219,
+               "MPB distinguishes Float vs exact 32-bit Int properties");
+        mpb_del(b);
+
+        // Global Shader integer precision (SetGlobalIntImpl / GetGlobalIntImpl).
+        auto set_glob_i = icall<void (*)(int32_t, int32_t)>("UnityEngine.Shader::SetGlobalIntImpl(System.Int32,System.Int32)");
+        auto get_glob_i = icall<int32_t (*)(int32_t)>("UnityEngine.Shader::GetGlobalIntImpl(System.Int32)");
+        const int32_t glob_big = property_id("_GlobalBigInt");
+        set_glob_i(glob_big, 16777217);
+        expect(get_glob_i(glob_big) == 16777217, "Shader SetGlobalInt/GetGlobalInt preserves exact 32-bit int > 2^24");
+        set_glob_i(glob_big, -123456789);
+        expect(get_glob_i(glob_big) == -123456789, "Shader SetGlobalInt/GetGlobalInt preserves negative 32-bit int");
+
+        // Unity 2020 shaders (has_keyword_space == false) accept arbitrary enabled keywords;
+        // Unity 2021.2+ shaders (has_keyword_space == true) filter IsKeywordEnabled to shader keyword_names.
+        auto en_kw = icall<void (*)(intptr_t, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Material::EnableKeyword_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+        auto is_kw = icall<bool (*)(intptr_t, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+        auto kw_mat_native = new Material();
+        auto kw_sh = new Shader();
+        kw_sh->data = std::make_shared<ShaderData>();
+        kw_sh->data->ok = true;
+        kw_sh->data->keyword_names = {"KW_DECL"};
+        kw_sh->data->has_keyword_space = false;  // Unity 2020 shader
+        kw_mat_native->shader = kw_sh;
+        const intptr_t kw_mp = reinterpret_cast<intptr_t>(kw_mat_native);
+        const uint16_t kw_custom[] = {'K', 'W', '_', 'A', 'R', 'B'};
+        managed::ManagedSpanWrapper kw_span{const_cast<uint16_t*>(kw_custom), 6};
+        en_kw(kw_mp, &kw_span);
+        expect(is_kw(kw_mp, &kw_span), "Unity 2020 shader (no keyword space) reports arbitrary enabled keyword true");
+        kw_sh->data->has_keyword_space = true;  // Unity 2021.2+ / 6000 shader
+        expect(!is_kw(kw_mp, &kw_span), "Unity 2021.2+ shader filters IsKeywordEnabled to declared keyword_names");
+
+        // A8_UNorm is sample-only (not renderable on D3D11).
+        expect(fmt::supported(fmt::A8_UNorm, 0) && !fmt::supported(fmt::A8_UNorm, 0x10),
+               "A8_UNorm supports sampling but not Render usage");
+    }
+
     icall<void (*)(Obj, Obj)>("UnityEngine.Material::set_shader(UnityEngine.Shader)")(copy, nullptr);
     expect(!get_shader(copy) && get_shader(m) == s, "a copy has independent shader state");
 

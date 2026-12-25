@@ -1,0 +1,23 @@
+BEGIN animation-clip-runtime default
+defaults len=f:3F800000 fps=f:42700000 wrap=0 leg=0 empty=1 rootT=0 rootC=0 motC=0 evN=0
+props fps=f:41F00000 wrap=2 leg=1
+afterPosX len=f:3F000000 empty=0 rootT=0 rootC=0
+samplePartialPos x=p:30000 y=p:0 z=p:0
+sampleMulti0 sx=p:15000 sy=p:20000 sz=p:40000 cz=p:225000 gAct=1 af=p:125000
+sampleMulti1 sx=p:20000 cz=p:450000 gAct=0 af=p:150000
+quatCont before=p:2250000 after=p:450000
+quatUneven z10=p:149708 z45=p:764086 z85=p:1359730
+quatNoFlip b10=p:150000 a10=p:156846 a60=p:760403
+overwriteNull len=f:3F800000 x=p:40000 afterLen=f:3F800000 afterEmpty=1
+addEvents n=2 t0=f:3DCCCCCD s0=a f0=f:3FA00000 i0=1 o0=1 t1=f:3ECCCCCD s1=b o1=1
+setEvents n=2 t0=f:3D4CCCCD s0=x i0=7 t1=f:3E99999A s1=y
+sampleWrap wm=1 xm=p:0 x0=p:20000 xp=p:40000
+sampleWrap wm=2 xm=p:30000 x0=p:20000 xp=p:10000
+sampleWrap wm=4 xm=p:10000 x0=p:20000 xp=p:30000
+sampleWrap wm=8 xm=p:0 x0=p:20000 xp=p:40000
+sampleEvCalls 0
+sampleInact x=p:40000
+clearCurves len=f:3E99999A empty=0 evN=2
+clearEvents n=0 empty=1
+nonLegacy evN=1 len=f:3E4CCCCD empty=1
+END

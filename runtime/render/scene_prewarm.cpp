@@ -444,6 +444,9 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             const size_t mc = r->material_count();
             for (size_t i = 0; i < mc; i++) enqueue(r->active_material(i));
             if (const PropertySheet* pb = r->property_block_if_any()) enqueue_sheet(*pb);
+            if (r->has_property_block && r->rare_) {
+                for (const auto& slot : r->rare_->material_property_blocks) enqueue_sheet(slot.props);
+            }
 
             if (o->class_id == ClassID::SpriteRenderer) {
                 enqueue(static_cast<SpriteRenderer*>(o)->sprite);

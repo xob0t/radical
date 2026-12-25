@@ -1,0 +1,12 @@
+BEGIN legacy-animation-state clips
+defaults auto=1 wrap=0 phys=0 umode=0 cull=0 playing=0 clipNull=1 count=0
+add2 count=3 getSame=1 getA=0 getA2=0 getMiss=1 idxMiss=1 clipNull=1 len=f:3F800000 wrap=1 iter=ClipA:ClipA,alpha:alpha,alpha2:alpha2
+overwrite count=3 getA=alpha len=f:3F000000 wrap=2
+subclip len=f:3F000000 x0=p:20000 x1=p:60000 loopLen=f:3F200000 lx0=p:20000 lxMid=p:60000 lxEnd=p:20000
+setclip name=ClipC count=5 hasC=0
+clearclip isNull=1 count=5 hasC=0
+rename stName=renamed oldNull=1 newSame=1
+removeAlpha stNull=1 lookupNull=1 count=4
+removeName stNull=0 lookupNull=0 count=4
+removeClip before=6 after=5 sameNull=1 bCopyNull=0 defNull=0
+END

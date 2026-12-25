@@ -2145,6 +2145,7 @@ std::shared_ptr<ShaderData> build_shader_from_raw_impl(RawT& raw, const char* bl
     data->build_property_index();
     data->keyword_names = std::move(raw.keyword_names);
     data->keyword_flags = std::move(raw.keyword_flags);
+    data->has_keyword_space = true;
 
     int platform_index = -1;
     for (size_t i = 0; i < raw.platforms.size(); i++)
@@ -2486,6 +2487,7 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
     }
     data->build_property_index();
     V kws = pf["m_KeywordNames"];
+    data->has_keyword_space = bool(kws);
     for (size_t i = 0; i < kws.size(); i++) data->keyword_names.push_back(kws.at(i).s());
     V kwflags = pf["m_KeywordFlags"];
     if (kwflags.v && kwflags.v->kind == Value::Kind::Bytes) {
