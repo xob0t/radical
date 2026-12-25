@@ -692,7 +692,7 @@ void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, Tr
 // Active sprite cull-bounds cache during draw_scene_list(): lets object_lights() reuse
 // SpriteRenderer::cull_cache.(wc, we) validated by cull_sprites() without recomputing transforms.
 struct SpriteBoundsCacheContext {
-    const TransformWorldCache* tcache = nullptr;
+    TransformWorldCache* tcache = nullptr;
     uint64_t tgen = 0;
     uint64_t ui_tgen = 0;
 };

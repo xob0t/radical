@@ -873,6 +873,19 @@ void test_cull_cache_object_lights_reuse() {
         expect(sprite_bounds_cache_hits_for_test() == h0,
                "CullCache invalidation: parent transform change in after_cull bypasses stale cache");
     }
+    // 3a2. Unrelated transform (e.g. camera snapping in OnPreRender) moves in after_cull -> unmoved sprite still hits!
+    {
+        render_camera_scene_components(cam);  // prime cache
+        const uint64_t h0 = sprite_bounds_cache_hits_for_test();
+        const std::function<bool()> snap_cam = [&]() {
+            cam_tr->local_position.x += 0.01f;
+            cam_tr->mark_transform_changed();
+            return true;
+        };
+        render_camera_scene_components(cam, -1, &snap_cam);
+        expect(sprite_bounds_cache_hits_for_test() > h0,
+               "CullCache revalidate: unrelated camera transform move in after_cull preserves hits for unmoved sprites");
+    }
     // 3b. flip_x toggled in after_cull -> must NOT hit stale cache!
     {
         render_camera_scene_components(cam);  // prime cache

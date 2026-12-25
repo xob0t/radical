@@ -60,8 +60,12 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
         t = go->transform();
         if (!t || cc.transform != t || cc.transform_creation != t->creation) return false;
     }
-    const uint32_t slot = ctx->tcache->lookup_slot(t);
+    uint32_t slot = ctx->tcache->lookup_slot(t);
     if (slot == detail::TransformWorldCache::kInvalid) return false;
+    if (ctx->tcache->hot[slot].checked_stamp != ctx->tcache->pass_stamp) {
+        slot = ctx->tcache->resolve_idx(t);
+        if (slot == detail::TransformWorldCache::kInvalid) return false;
+    }
     const auto& he = ctx->tcache->hot[slot];
     if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
     if (cc.sprite != sp) return false;
@@ -91,8 +95,12 @@ bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vecto
     if (!cc.tf_is_null) {
         const Transform* t = cc.render_tf;
         if (!t || cc.graveyard_epoch != graveyard_flush_epoch() || cc.tf_creation != t->creation) return false;
-        const uint32_t slot = ctx->tcache->lookup_slot(t);
+        uint32_t slot = ctx->tcache->lookup_slot(t);
         if (slot == detail::TransformWorldCache::kInvalid) return false;
+        if (ctx->tcache->hot[slot].checked_stamp != ctx->tcache->pass_stamp) {
+            slot = ctx->tcache->resolve_idx(t);
+            if (slot == detail::TransformWorldCache::kInvalid) return false;
+        }
         const auto& he = ctx->tcache->hot[slot];
         if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
     }

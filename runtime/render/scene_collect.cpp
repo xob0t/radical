@@ -1389,7 +1389,15 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
     }
 
-    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
+    uint64_t draw_tgen = cull_tgen;
+    if (use_fast && use_shared && transform_change_generation() != cull_tgen) {
+        // OnPreRender hooks (e.g. pixel-perfect camera snapping) often move only the camera
+        // transform. Advance tcache's pass stamp so drawn renderers can validate their
+        // world_ver on demand without invalidating ol_cache for every lit mesh.
+        tcache.begin_pass(true, tcache.last_frame_stamp);
+        draw_tgen = transform_change_generation();
+    }
+    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, draw_tgen, cull_ui_tgen};
     detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared,
                     need_prepass_ptr ? *need_prepass_ptr : true);
