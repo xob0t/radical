@@ -8,7 +8,7 @@ using UnityEngine.SceneManagement;
 using UnityEngine.Timeline;
 
 // Minimal pure-C# stubs of UnityEngine / Unity.Timeline / FMODUnity / Radical.Fmod so we can compile and run
-// the real recovered/compat/TimelineFmod.cs without a Unity player.
+// the real tools/fmod/compat/TimelineFmod.cs without a Unity player.
 
 namespace Radical
 {
@@ -502,9 +502,9 @@ namespace Radical.Fmod
             return dir;
         }
 
-        // Matches real FMODUnity: WaitForDialogueSystem / WaitForInput sets root.SetSpeed(0) while state stays Playing.
-        // Active clips MUST keep playing (e.g. Memory08_int_Glitch_DiaHoldLoop) and clips at the held timestamp
-        // (e.g. Memory07-2_int_Shout_Name) MUST start!
+        // Matches real FMODUnity: WaitForDialogue / WaitForInput sets root.SetSpeed(0) while state stays Playing.
+        // Active clips MUST keep playing (e.g. Story08_Glitch_HoldLoop) and clips at the held timestamp
+        // (e.g. Story07_Shout_Cue) MUST start!
         static void TestRootSpeedZeroParityWithFmodUnity()
         {
             TimelineClip c1, c2;
@@ -518,7 +518,7 @@ namespace Radical.Fmod
             Assert(inst1.Started && !inst1.Paused && !inst1.Stopped && !inst1.Released, "inst1 playing");
             Assert(inst1.TimelinePosMs == 2000, "inst1 started at 2000ms");
 
-            // WaitForDialogueSystem holds timeline via SetSpeed(0) at t=10.0 (start of clip2).
+            // WaitForDialogue holds timeline via SetSpeed(0) at t=10.0 (start of clip2).
             Time.frameCount++;
             AudioSettings.dspTime += 0.016;
             dir.time = 10.0;
@@ -719,13 +719,13 @@ namespace Radical.Fmod
             TimelineFmod.Update();
             Assert(shortInst.Stopped && shortInst.Released, "crossed short clip stops cleanly after its authored duration");
 
-            // Deliberate SkipCheck jump from t=0.42 to t=5.0 on a normal 16ms frame MUST NOT trigger pFar [2.0, 2.15)!
+            // Deliberate SkipGate jump from t=0.42 to t=5.0 on a normal 16ms frame MUST NOT trigger pFar [2.0, 2.15)!
             Time.frameCount = 5;
             Time.deltaTime = 0.016f;
             Time.unscaledDeltaTime = 0.016f;
             dir.time = 5.0;
             TimelineFmod.Update();
-            Assert(RuntimeManager.Created.Count == 1, "deliberate SkipCheck jump must NOT trigger skipped-over short clips");
+            Assert(RuntimeManager.Created.Count == 1, "deliberate SkipGate jump must NOT trigger skipped-over short clips");
         }
 
         static void TestNormalEntryDoesNotChopAttackTransient()
@@ -780,7 +780,7 @@ namespace Radical.Fmod
                 "large hitch into long clip seeks to 350ms, got " + RuntimeManager.Created[2].TimelinePosMs);
         }
 
-        static void TestLongClipHitchResyncPreservesChangeCutSceneSpeed()
+        static void TestLongClipHitchResyncPreservesSetCutscenePlaybackRate()
         {
             // Part A: Unintended maximumDeltaTime clamp hitch on a long clip -> soft-resyncs!
             ResetWorld();
@@ -814,7 +814,7 @@ namespace Radical.Fmod
             Assert(inst.SeekCount == 1 && inst.TimelinePosMs == 100,
                 "unintended dt-clamp hitch on long clip must soft-resync to 100ms, got " + inst.TimelinePosMs);
 
-            // Part B: Intentional ChangeCutSceneSpeed (rootSpeed = 0.5) must NEVER resync, even after returning to 1.0!
+            // Part B: Intentional SetCutscenePlaybackRate (rootSpeed = 0.5) must NEVER resync, even after returning to 1.0!
             ResetWorld();
             RuntimeManager.EventLengthsMs["event:/CutsceneMusic"] = 15000;
             dir = new PlayableDirector { gameObject = go, playableAsset = asset, state = PlayState.Playing, time = 0.0, rootSpeed = 1.0 };
@@ -836,7 +836,7 @@ namespace Radical.Fmod
             dir.time = 0.05;
             slowInst.TimelinePosMs = 400;
             TimelineFmod.Update();
-            Assert(slowInst.SeekCount == 0, "ChangeCutSceneSpeed slow-mo must NEVER resync");
+            Assert(slowInst.SeekCount == 0, "SetCutscenePlaybackRate slow-mo must NEVER resync");
 
             // Return to rootSpeed = 1.0: still must NOT snap away the intentional offset!
             Time.frameCount = 3;
@@ -847,7 +847,7 @@ namespace Radical.Fmod
             dir.time = 0.15;
             slowInst.TimelinePosMs = 800;
             TimelineFmod.Update();
-            Assert(slowInst.SeekCount == 0, "after ChangeCutSceneSpeed returns to 1.0, must NOT snap intentional offset");
+            Assert(slowInst.SeekCount == 0, "after SetCutscenePlaybackRate returns to 1.0, must NOT snap intentional offset");
 
             // Part C: Short looping event (2000ms) inside a 15s clip at t=5.0 must NEVER seek past event length
             // on entry OR on drift resync!
@@ -1057,7 +1057,7 @@ namespace Radical.Fmod
             SceneManager.FireLoaded(5);
             TimelineFmod.Update();
 
-            // Dynamically instantiate a prefab director on frame 2 (e.g. GoToTutorialCutscene) with BOTH an FMODEventTrack
+            // Dynamically instantiate a prefab director on frame 2 (e.g. EnterIntroCutscene) with BOTH an FMODEventTrack
             // and an ActivationTrack-bound StudioEventEmitter!
             Time.frameCount = 2;
             var fmodTrack = new FMODEventTrack();
@@ -1089,7 +1089,7 @@ namespace Radical.Fmod
             prefabDir.Bindings[actTrack] = emitterGo;
             prefabGo.Components.Add(prefabDir);
 
-            // Hooked CutSceneController.StartCutScene -> PrepareCutScene preloads BOTH events immediately!
+            // Hooked CutsceneDriver.StartCutscene -> PrepareCutScene preloads BOTH events immediately!
             TimelineFmod.PrepareCutScene(prefabDir);
             Assert(Radical.Fmod.FmodNative.PreloadedEvents.Contains("event:/PrefabTrackSfx"),
                 "PrepareCutScene must preload FMODEventTrack clips");
@@ -1109,7 +1109,7 @@ namespace Radical.Fmod
             TimelineFmod.Install();
 
             // 1. AnimationTrack bound to an Animator whose inactive child holds a StudioEventEmitter
-            //    (matches Sound_Guardian_CutScenes in ExecutionCutScene2 & 43+ Rubinite directors).
+            //    (matches cutscene directors with an active FMODEventTrack).
             var animTrackAnimator = new AnimationTrack();
             var soundRoot = new GameObject { scene = new Scene { handle = 25 } };
             var animator = new Animator { gameObject = soundRoot };
@@ -1118,7 +1118,7 @@ namespace Radical.Fmod
             inactiveChild.Components.Add(new StudioEventEmitter
             {
                 gameObject = inactiveChild,
-                EventReference = new EventReference { Path = "event:/Execution_Cut" },
+                EventReference = new EventReference { Path = "event:/Cutscene_ActionA" },
             });
             soundRoot.Children.Add(inactiveChild);
 
@@ -1129,7 +1129,7 @@ namespace Radical.Fmod
             inactiveChild2.Components.Add(new StudioEventEmitter
             {
                 gameObject = inactiveChild2,
-                EventReference = new EventReference { Path = "event:/Execution_FallDown" },
+                EventReference = new EventReference { Path = "event:/Cutscene_ActionB" },
             });
             directGo.Children.Add(inactiveChild2);
 
@@ -1178,11 +1178,11 @@ namespace Radical.Fmod
             Assert(Radical.Fmod.FmodNative.PreloadedEvents.Count == 2,
                 "scene load must preload both unmuted AnimationTrack emitters and skip muted tracks, got " +
                 Radical.Fmod.FmodNative.PreloadedEvents.Count);
-            Assert(Radical.Fmod.FmodNative.PreloadedEvents[0] == "event:/Execution_Cut" &&
+            Assert(Radical.Fmod.FmodNative.PreloadedEvents[0] == "event:/Cutscene_ActionA" &&
                 Radical.Fmod.FmodNative.PreloadedScenes[0] == 25 &&
                 Radical.Fmod.FmodNative.PreloadBudgets[0] == true,
                 "Animator-bound AnimationTrack preloaded at scene load with respectBudget=true");
-            Assert(Radical.Fmod.FmodNative.PreloadedEvents[1] == "event:/Execution_FallDown" &&
+            Assert(Radical.Fmod.FmodNative.PreloadedEvents[1] == "event:/Cutscene_ActionB" &&
                 Radical.Fmod.FmodNative.PreloadedScenes[1] == 25 &&
                 Radical.Fmod.FmodNative.PreloadBudgets[1] == true,
                 "GameObject-bound AnimationTrack preloaded at scene load with respectBudget=true");
@@ -1205,10 +1205,10 @@ namespace Radical.Fmod
             Assert(Radical.Fmod.FmodNative.PreloadedEvents.Count == 2,
                 "PrepareCutScene must preload both AnimationTrack emitters with respectBudget=false, got " +
                 Radical.Fmod.FmodNative.PreloadedEvents.Count);
-            Assert(Radical.Fmod.FmodNative.PreloadedEvents[0] == "event:/Execution_Cut" &&
+            Assert(Radical.Fmod.FmodNative.PreloadedEvents[0] == "event:/Cutscene_ActionA" &&
                 Radical.Fmod.FmodNative.PreloadBudgets[0] == false,
                 "Animator-bound AnimationTrack preloaded at cutscene start with respectBudget=false");
-            Assert(Radical.Fmod.FmodNative.PreloadedEvents[1] == "event:/Execution_FallDown" &&
+            Assert(Radical.Fmod.FmodNative.PreloadedEvents[1] == "event:/Cutscene_ActionB" &&
                 Radical.Fmod.FmodNative.PreloadBudgets[1] == false,
                 "GameObject-bound AnimationTrack preloaded at cutscene start with respectBudget=false");
 
@@ -1281,7 +1281,7 @@ namespace Radical.Fmod
             ResetWorld();
             FmodConfig.IgnoreSceneName = delegate(string name) { return name == "SceneTransition"; };
             Time.frameCount = 10;
-            SceneManager.FireLoaded(50, "NamelessChurch");
+            SceneManager.FireLoaded(50, "SceneA");
             int findsBefore = UnityEngine.Object.FindCalls;
 
             // Loading and unloading the empty 0-GO SceneTransition holding scene must NOT trigger
@@ -1301,7 +1301,7 @@ namespace Radical.Fmod
                 "SceneTransition sceneUnloaded must not mark directors dirty for Update");
 
             // A real destination scene still triggers an immediate Rescan().
-            SceneManager.FireLoaded(52, "BeastLevel");
+            SceneManager.FireLoaded(52, "SceneB");
             Assert(UnityEngine.Object.FindCalls == findsBefore + 1,
                 "Real sceneLoaded must still rescan PlayableDirectors");
         }
@@ -1315,7 +1315,7 @@ namespace Radical.Fmod
                 TestHoldPassDeferralAlignsStartZeroWithFirstVisualFrame();
                 TestSlowFrameDoesNotSkipShortClipAndHoldsDuration();
                 TestNormalEntryDoesNotChopAttackTransient();
-                TestLongClipHitchResyncPreservesChangeCutSceneSpeed();
+                TestLongClipHitchResyncPreservesSetCutscenePlaybackRate();
                 TestHeldCrossedClipUnpausesOnDirectorResume();
                 TestSameFrameStopAndRestartCreatesFreshInstance();
                 TestLoopWrapTriggersCrossedTailAndHeadClips();

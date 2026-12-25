@@ -972,7 +972,7 @@ public static class FmodRedirect
         TypeDefinition cbDef = eventCallbackType.Resolve();
         if (cbDef == null) return false;
         MethodDefinition invokeDef = cbDef.Methods.FirstOrDefault(x => x.Name == "Invoke" && x.Parameters.Count == 3);
-        if (invokeDef == null) return false;
+        if (invokeDef == null || invokeDef.Parameters[1].ParameterType.FullName != "System.IntPtr") return false;
 
         TypeReference objType = mod.TypeSystem.Object;
         var objCtor = new MethodReference(".ctor", mod.TypeSystem.Void, objType) { HasThis = true };
@@ -1091,7 +1091,7 @@ public static class FmodRedirect
         int stubbed = 0;
         foreach (TypeDefinition type in AllTypes(module.Types))
         {
-            if (type.Namespace != "FMOD" && type.Namespace != "FMOD.Studio") continue;
+            if (!type.FullName.StartsWith("FMOD.", StringComparison.Ordinal)) continue;
             foreach (MethodDefinition method in type.Methods)
             {
                 if (method.HasPInvokeInfo || method.IsConstructor || !HasRewindMarker(method)) continue;

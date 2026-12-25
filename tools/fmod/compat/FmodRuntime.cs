@@ -770,7 +770,7 @@ namespace Radical.Fmod
                 if (!dynamicBusPoolExhaustedLogged)
                 {
                     dynamicBusPoolExhaustedLogged = true;
-                    Debug.LogWarning("[FmodRuntime] dynamic bus pool exhausted; falling back to shared mixer bus");
+                    Debug.LogWarning(Tag + " dynamic bus pool exhausted; falling back to shared mixer bus");
                 }
                 return 0;
             }

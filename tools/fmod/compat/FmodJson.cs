@@ -1254,17 +1254,35 @@ namespace Radical.Fmod
                 SkipWs();
                 start = pos;
                 hasFracOrExp = false;
-                if (pos < s.Length && (s[pos] == '-' || s[pos] == '+')) pos++;
-                while (pos < s.Length)
+                if (pos < s.Length && s[pos] == '-') pos++;
+                int intStart = pos;
+                if (pos < s.Length && s[pos] == '0')
                 {
-                    char c = s[pos];
-                    if (c >= '0' && c <= '9') { pos++; continue; }
-                    if (c == '.' || c == 'e' || c == 'E') { hasFracOrExp = true; pos++; continue; }
-                    if ((c == '+' || c == '-') && pos > start && (s[pos - 1] == 'e' || s[pos - 1] == 'E')) { hasFracOrExp = true; pos++; continue; }
-                    break;
+                    pos++;
+                }
+                else
+                {
+                    while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                }
+                if (pos == intStart) throw new FormatException("Expected number at " + start);
+                if (pos < s.Length && s[pos] == '.')
+                {
+                    hasFracOrExp = true;
+                    pos++;
+                    int fracStart = pos;
+                    while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                    if (pos == fracStart) throw new FormatException("Expected fractional digit at " + pos);
+                }
+                if (pos < s.Length && (s[pos] == 'e' || s[pos] == 'E'))
+                {
+                    hasFracOrExp = true;
+                    pos++;
+                    if (pos < s.Length && (s[pos] == '+' || s[pos] == '-')) pos++;
+                    int expStart = pos;
+                    while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+                    if (pos == expStart) throw new FormatException("Expected exponent digit at " + pos);
                 }
                 end = pos;
-                if (end == start) throw new FormatException("Expected number at " + start);
             }
 
             public int ReadInt()
@@ -1277,28 +1295,20 @@ namespace Radical.Fmod
                     int i = start;
                     bool neg = false;
                     if (s[i] == '-') { neg = true; i++; }
-                    else if (s[i] == '+') { i++; }
                     if (i < end && end - i <= 10)
                     {
                         long acc = 0;
-                        bool ok = true;
-                        for (; i < end; i++)
-                        {
-                            char c = s[i];
-                            if (c < '0' || c > '9') { ok = false; break; }
-                            acc = acc * 10 + (c - '0');
-                        }
-                        if (ok)
-                        {
-                            if (neg) acc = -acc;
-                            if (acc >= int.MinValue && acc <= int.MaxValue) return (int)acc;
-                        }
+                        for (; i < end; i++) acc = acc * 10 + (s[i] - '0');
+                        if (neg) acc = -acc;
+                        if (acc >= int.MinValue && acc <= int.MaxValue) return (int)acc;
                     }
+                    throw new FormatException("Integer out of range at " + start);
                 }
                 string tok = s.Substring(start, end - start);
-                int iv;
-                if (int.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) return iv;
-                double dv = double.Parse(tok, NumberStyles.Float, CultureInfo.InvariantCulture);
+                double dv;
+                if (!double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out dv) ||
+                    double.IsNaN(dv) || double.IsInfinity(dv) || dv < int.MinValue || dv > int.MaxValue)
+                    throw new FormatException("Integer out of range at " + start);
                 return (int)dv;
             }
 
@@ -1316,18 +1326,19 @@ namespace Radical.Fmod
                 int i = start;
                 bool neg = false;
                 if (s[i] == '-') { neg = true; i++; }
-                else if (s[i] == '+') { i++; }
-                // Fast zero-alloc parser for normal decimal floats (up to 15 significant digits, no exponent overflow).
+                // Fast zero-alloc parser for normal decimal floats (up to 15 significant digits, no exponent).
                 ulong mant = 0;
                 int digits = 0;
                 int fracDigits = 0;
                 bool seenDot = false;
+                bool hasAnyDigit = false;
                 bool fastOk = i < end;
                 while (i < end)
                 {
                     char c = s[i];
                     if (c >= '0' && c <= '9')
                     {
+                        hasAnyDigit = true;
                         if (digits < 15)
                         {
                             mant = mant * 10u + (uint)(c - '0');
@@ -1352,12 +1363,15 @@ namespace Radical.Fmod
                         break;
                     }
                 }
-                if (fastOk && fracDigits < Pow10.Length)
+                if (fastOk && hasAnyDigit && fracDigits < Pow10.Length)
                 {
                     double v = fracDigits == 0 ? (double)mant : (double)mant / Pow10[fracDigits];
                     return (float)(neg ? -v : v);
                 }
-                return float.Parse(s.Substring(start, end - start), NumberStyles.Float, CultureInfo.InvariantCulture);
+                float parsed;
+                if (!float.TryParse(s.Substring(start, end - start), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                    throw new FormatException("Invalid or out-of-range float at " + start);
+                return parsed;
             }
 
             public string ReadKey()
@@ -1458,8 +1472,11 @@ namespace Radical.Fmod
                 throw new FormatException("Unterminated string");
             }
 
-            public void SkipValue()
+            const int MaxSkipDepth = 64;
+
+            public void SkipValue(int depth = 0)
             {
+                if (depth > MaxSkipDepth) throw new FormatException("JSON nesting exceeds max depth");
                 char c = Peek();
                 if (c == '{')
                 {
@@ -1471,7 +1488,7 @@ namespace Radical.Fmod
                         first = false;
                         ReadString();
                         Expect(':');
-                        SkipValue();
+                        SkipValue(depth + 1);
                     }
                 }
                 else if (c == '[')
@@ -1482,7 +1499,7 @@ namespace Radical.Fmod
                     {
                         if (!first) Expect(',');
                         first = false;
-                        SkipValue();
+                        SkipValue(depth + 1);
                     }
                 }
                 else if (c == '"') ReadString();

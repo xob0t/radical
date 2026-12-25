@@ -35,7 +35,7 @@ namespace Radical.Fmod
         public static float PcDefaultMakeupGain = 1f;
         public static float VitaDefaultMakeupGain = 1f;
 
-        // Optional game-specific environment variable prefix (e.g. "RUBINITE_FMOD_" or "SIGNALIS_FMOD_"),
+        // Optional game-specific environment variable prefix (e.g. "MYGAME_FMOD_"),
         // checked before "RADICAL_GAME_FMOD_".
         public static string EnvPrefix;
 
@@ -131,7 +131,7 @@ namespace Radical.Fmod
             if (isMusic) return FmodBusCategory.Music;
             bool isEnv = ((parentCategory & FmodBusCategory.Environment) != 0) ||
                          IsBusPath(path, "bus:/Ambience") ||
-                         IsBusPath(path, "bus:/SFX/SFX_Environment");
+                         IsBusPath(path, "bus:/Environment");
             if (isEnv) return FmodBusCategory.Environment;
             bool isUi = ((parentCategory & FmodBusCategory.PlayerFeedback) != 0) ||
                         IsBusPath(path, "bus:/UI");

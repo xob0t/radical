@@ -836,13 +836,16 @@ def export_events(
     key = fb.resolve_fsb5_key(fsb5_key=fsb5_key, fsb5_key_env=fsb5_key_env, unity_data_dir=unity_data_dir)
     project = fb.Project.from_folder(Path(banks_dir), fsb5_key=key)
     if verify_maps and project.maps:
-        for name, expected_map in (("pitch", fb.PITCH_MAP), ("volume", fb.VOLUME_MAP)):
-            if not any(
+        expected_maps = (fb.PITCH_MAP, fb.VOLUME_MAP)
+        if not any(
+            any(
                 len(m) == len(expected_map)
                 and all(abs(a - c) + abs(b - d) < 1e-3 for (a, b), (c, d) in zip(m, expected_map, strict=True))
-                for m in project.maps.values()
-            ):
-                raise ValueError(f"No {name} map matching fmod_bank.{name.upper()}_MAP in banks")
+                for expected_map in expected_maps
+            )
+            for m in project.maps.values()
+        ):
+            raise ValueError("No pitch/volume map matching fmod_bank.PITCH_MAP or VOLUME_MAP in banks")
 
     builder = Builder(project, stream_min=stream_min)
     data = builder.build()

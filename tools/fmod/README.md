@@ -15,7 +15,7 @@ FMOD Studio stays **completely out of `runtime/`** (the C++ engine). Radical's e
 | `compat/FmodRuntime.cs` | Managed voice pool, zero-transcode FSB5 clip lifecycle, mixer bus/reverb/dynamics routing, on-demand dynamic bus allocation for bus spectrum taps, and optional FSB5 key forwarding. |
 | `compat/FmodInstance.cs` | Event/timeline/transition/automation/snapshot/virtual-voice/revival state machine plus `EVENT_CALLBACK` (`TIMELINE_MARKER` / `TIMELINE_BEAT`) firing across `(prevPos, curPos]`. |
 | `compat/FmodNative.cs` | FMOD Studio 2.01 & 2.03 native entry points (`FMOD_Studio_*`), managed wrapper targets (`M_*` for IL2CPP/Rewind mode), and Core FFT DSP (`FMOD5_*`) backed by `Radical.Audio.SetBusTap` + `GetBusSpectrum`. |
-| `compat/TimelineFmod.cs` | Optional Unity Timeline `FMODEventPlayable` / `FMODEventTrack` driver. |
+| `compat/TimelineFmod.cs` | Optional Unity Timeline `FMODEventPlayable` / `FMODEventTrack` driver (targets FMOD 2.02+ `EventReference`). |
 | `passes/FmodRedirect.cs` | Self-contained C# 5 Mono.Cecil pass supporting both Mono `fmodstudio` P/Invoke redirection (`FmodRedirect.Run`) and IL2CPP/Rewind active C# wrapper rewriting (`FmodRedirectWrappers.Run`). |
 | `tests/` | Unit tests for `0x87`/`0x92` banks, encrypted FSB5, `fmod_rules.py`, and pure-C# 5 runtime harnesses (`ResumeFade.cs`, `VoiceRevive.cs`, `TimelineFmodPause.cs`, `Fmod201Features.cs`). |
 
@@ -25,14 +25,14 @@ FMOD Studio stays **completely out of `runtime/`** (the C++ engine). Radical's e
 
 ```sh
 # Plaintext banks (e.g. FMOD Studio 2.03 / FMT 0x92)
-python -I tools/fmod/fmod_rules.py <StreamingAssets> --out <out>/events.json
+python -I tools/fmod/fmod_rules.py --banks <StreamingAssets> --out <out>/events.json
 
 # Encrypted FSB5 banks (e.g. FMOD Studio 2.01 / FMT 0x87):
 # Read FMODStudioSettings.EncryptionKey in-memory from <Game>_Data (never printed or written):
-python -I tools/fmod/fmod_rules.py <StreamingAssets> --unity-data-dir <Game_Data> --out <out>/events.json
+python -I tools/fmod/fmod_rules.py --banks <StreamingAssets> --unity-data-dir <Game_Data> --out <out>/events.json
 
 # Or pass the key via an environment variable:
-python -I tools/fmod/fmod_rules.py <StreamingAssets> --fsb5-key-env MY_FMOD_KEY --out <out>/events.json
+python -I tools/fmod/fmod_rules.py --banks <StreamingAssets> --fsb5-key-env MY_FMOD_KEY --out <out>/events.json
 ```
 
 ### Python API (per-port wrapper)

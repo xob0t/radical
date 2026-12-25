@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Reflection;
 
@@ -215,9 +215,9 @@ namespace Radical.Fmod
                 FmodBusCategory cat = FmodConfig.DefaultClassifyBus(path, parent);
                 if ((cat & (FmodBusCategory.Music | FmodBusCategory.Environment)) != 0) return cat;
                 if ((parent & FmodBusCategory.PlayerFeedback) != 0 ||
-                    FmodConfig.IsBusPath(path, "bus:/SFX/SFX_ExceptUI/GamePlay/Player") ||
-                    FmodConfig.IsBusPath(path, "bus:/SFX/SFX_ExceptUI/GamePlay/SkillHit") ||
-                    FmodConfig.IsBusPath(path, "bus:/SFX/SFX_UIOnly"))
+                    FmodConfig.IsBusPath(path, "bus:/SFX/Gameplay/Player") ||
+                    FmodConfig.IsBusPath(path, "bus:/SFX/Gameplay/SkillHit") ||
+                    FmodConfig.IsBusPath(path, "bus:/SFX/UI"))
                     return FmodBusCategory.PlayerFeedback;
                 return cat;
             };
@@ -701,7 +701,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/ET_Attack_Kernal_StartUp"",""snapshot"":-1,""length"":240000,""volume"":0,""attack"":0.2,
+                    {""path"":""event:/BossA_Attack_StartUp"",""snapshot"":-1,""length"":240000,""volume"":0,""attack"":0.2,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":240000,""async"":false,""volume"":0}]},
                     {""path"":""event:/LoudInterrupt"",""snapshot"":-1,""length"":2880,""volume"":6,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":2880,""async"":false,""volume"":0}]}
@@ -785,7 +785,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":3,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/CampfireHatFlyMulti"",""snapshot"":-1,""length"":240000,""volume"":0,
+                    {""path"":""event:/CampfirePropMulti"",""snapshot"":-1,""length"":240000,""volume"":0,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":240000,""async"":false,""volume"":0}]},
                     {""path"":""event:/LoudShort"",""snapshot"":-1,""length"":21600,""volume"":12,
                      ""placements"":[{""instrument"":4,""start"":0,""length"":21600,""async"":false,""volume"":0}]}
@@ -834,7 +834,7 @@ namespace Radical.Fmod
                 "revival resumed at elapsed offset (" + expectedSample + "), got " + revived.Source.timeSamples);
         }
 
-        // Scenario 9 (Blocking #4): Pausing & resuming an async one-shot (Arm_Grow-style) BOTH before deferred playback
+        // Scenario 9 (Blocking #4): Pausing & resuming an async one-shot (Limb_Grow-style) BOTH before deferred playback
         // (pendingStart) AND mid-playback resumes audibly at the paused position and finishes cleanly without replaying finished ones.
         static void TestAsyncOneShotPauseAndResume()
         {
@@ -851,7 +851,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":2,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/Arm_Grow"",""snapshot"":-1,""length"":96000,""volume"":0,
+                    {""path"":""event:/Limb_Grow"",""snapshot"":-1,""length"":96000,""volume"":0,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""volume"":0}]},
                     {""path"":""event:/LongTimelineShortAsync"",""snapshot"":-1,""length"":240000,""volume"":0,
                      ""placements"":[{""instrument"":3,""start"":0,""length"":240000,""async"":true,""volume"":0}]},
@@ -995,7 +995,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/Memory04_Scene01"",""snapshot"":-1,""length"":480000,""volume"":-6,
+                    {""path"":""event:/Story04_Scene01"",""snapshot"":-1,""length"":480000,""volume"":-6,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":480000,""async"":false,""volume"":0}]},
                     {""path"":""event:/ShortLoudBlocker"",""snapshot"":-1,""length"":31200,""volume"":3,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":31200,""async"":false,""volume"":0}]}
@@ -1009,7 +1009,7 @@ namespace Radical.Fmod
             SetupPool(1, data, clips);
 
             FmodInstance track = StartEvent(0, 0.0);
-            Assert(VoicesOf(track).Count == 1, "Memory04_Scene01 started");
+            Assert(VoicesOf(track).Count == 1, "Story04_Scene01 started");
 
             // Steal at t=9.0s with 0.65s blocker (ends at 9.65s, leaving 350 ms before 10.0s).
             UnityEngine.AudioSettings.dspTime = 9.0;
@@ -1053,7 +1053,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/2D/Music/MemoryScene"",""snapshot"":-1,""length"":5316924,""volume"":-8,
+                    {""path"":""event:/2D/Music/StoryScene"",""snapshot"":-1,""length"":5316924,""volume"":-8,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":5316924,""async"":false,""volume"":0}],
                      ""transitions"":[{""start"":5157504,""end"":5157504,""destination"":0,""fadeOut"":144000,""fadeIn"":144000,""chance"":100}]}
                 ]
@@ -1143,7 +1143,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/2D/Music/MemoryScene"",""snapshot"":-1,""length"":5316924,""volume"":-8,
+                    {""path"":""event:/2D/Music/StoryScene"",""snapshot"":-1,""length"":5316924,""volume"":-8,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":5316924,""async"":false,""volume"":0}],
                      ""transitions"":[{""start"":5157504,""end"":5157504,""destination"":0,""fadeOut"":144000,""fadeIn"":144000,""chance"":100}]},
                     {""path"":""event:/LoudStream"",""snapshot"":-1,""length"":480000,""volume"":3,
@@ -1185,7 +1185,7 @@ namespace Radical.Fmod
         }
 
         // Scenario 12 (Re-review Blocking #2): Seeking while paused clears saved async voices and restarts planning
-        // with unpaused seek semantics so async one-shots (Arm_Grow) trigger cleanly on resume.
+        // with unpaused seek semantics so async one-shots (Limb_Grow) trigger cleanly on resume.
         static void TestSeekWhilePausedTriggersAsyncOneShotOnResume()
         {
             var data = FmodJson.Deserialize(@"{
@@ -1196,7 +1196,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/Arm_Grow"",""snapshot"":-1,""length"":96000,""volume"":0,
+                    {""path"":""event:/Limb_Grow"",""snapshot"":-1,""length"":96000,""volume"":0,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""volume"":0}]}
                 ]
             }");
@@ -1207,12 +1207,12 @@ namespace Radical.Fmod
             SetupPool(4, data, clips);
 
             FmodInstance arm = StartEvent(0, 0.0);
-            Assert(VoicesOf(arm).Count == 1, "Arm_Grow started at 0.0");
+            Assert(VoicesOf(arm).Count == 1, "Limb_Grow started at 0.0");
 
             // Pause at 250 ms, seek to 0 while paused, then resume at 2.0s.
             UnityEngine.AudioSettings.dspTime = 0.25;
             arm.SetPaused(true);
-            Assert(arm.Update(0.25), "Arm_Grow paused at 0.25");
+            Assert(arm.Update(0.25), "Limb_Grow paused at 0.25");
             Assert(arm.EffectivePaused && VoicesOf(arm).Count == 0, "voice freed on pause");
 
             arm.Seek(0);
@@ -1220,10 +1220,10 @@ namespace Radical.Fmod
 
             arm.SetPaused(false);
             UnityEngine.AudioSettings.dspTime = 2.0;
-            Assert(arm.Update(2.0), "Arm_Grow resumed after paused seek");
-            Assert(VoicesOf(arm).Count == 1, "Arm_Grow MUST trigger async one-shot voice at sample 0 after paused seek!");
+            Assert(arm.Update(2.0), "Limb_Grow resumed after paused seek");
+            Assert(VoicesOf(arm).Count == 1, "Limb_Grow MUST trigger async one-shot voice at sample 0 after paused seek!");
             Assert(VoicesOf(arm)[0].Source.isPlaying && VoicesOf(arm)[0].Source.timeSamples == 0,
-                "Arm_Grow restarted at sample 0, got " + VoicesOf(arm)[0].Source.timeSamples);
+                "Limb_Grow restarted at sample 0, got " + VoicesOf(arm)[0].Source.timeSamples);
         }
 
         static void TestLateTickFlushesNonPendingStartWithoutDoubleDt()
@@ -1496,10 +1496,10 @@ namespace Radical.Fmod
         // and never double-roll a grid point when planPos lands on a grid boundary.
         static void TestEmptyTempoQuantizedTransitionAndGridBoundary()
         {
-            // Event 0: GP_SecondPhase_WindWind (tempos=[], start=7.0s, end=85.0s, dest=0, q=1/5 -> 5 bars = 10.0s grid).
-            // Event 1: GP_Puppet_Item_Fire_Loop_Space (tempos=[], start=0.3s, end=1.9s, dest=0, q=2/3 -> 3 eighths = 0.75s grid -> 0.75s, 1.50s).
-            // Event 2: GP_Puppet_SuicideStartUp (tempos=[], start=7.8s, end=11.2s, dest=12.0s, q=2/1 -> 1 eighth = 0.25s grid -> 8.00, 8.25, 8.50s...).
-            // Event 3: GP_SecondPhase_FireCracking (120 BPM 4/4, start=3.0s, end=4.721s, dest=48, q=2/2 -> 2 eighths = 0.50s grid -> 3.0, 3.5, 4.0, 4.5s).
+            // Event 0: BossB_Phase2_WindWind (tempos=[], start=7.0s, end=85.0s, dest=0, q=1/5 -> 5 bars = 10.0s grid).
+            // Event 1: BossB_Minion_Item_Fire_Loop_Space (tempos=[], start=0.3s, end=1.9s, dest=0, q=2/3 -> 3 eighths = 0.75s grid -> 0.75s, 1.50s).
+            // Event 2: BossB_Minion_SuicideStartUp (tempos=[], start=7.8s, end=11.2s, dest=12.0s, q=2/1 -> 1 eighth = 0.25s grid -> 8.00, 8.25, 8.50s...).
+            // Event 3: BossB_Phase2_FireCracking (120 BPM 4/4, start=3.0s, end=4.721s, dest=48, q=2/2 -> 2 eighths = 0.50s grid -> 3.0, 3.5, 4.0, 4.5s).
             // Event 4: Tempo-marker crossing (tempo at 1.5s = 60 BPM 4/4, q=1/1 -> crosses into 1.5s, next bar at 5.5s).
             // Event 5: Master_LevelBGM_Memory stopping transition (tempo at 748481 = 15.59335s, 77 BPM 4/4, q=1/1, stopping=true -> 18.710s).
             var data = FmodJson.Deserialize(@"{
@@ -1544,7 +1544,7 @@ namespace Radical.Fmod
                 new UnityEngine.AudioClip { samples = 600000, frequency = 48000 },
             };
 
-            // Part A: GP_SecondPhase_WindWind (tempos=[], q=1/5 -> 5 measures = 10.0s grid).
+            // Part A: BossB_Phase2_WindWind (tempos=[], q=1/5 -> 5 measures = 10.0s grid).
             SetupPool(16, data, clips);
             FmodInstance wind = StartEvent(0, 0.0);
             Assert(VoicesOf(wind).Count == 1, "wind started with 1 voice");
@@ -1583,7 +1583,7 @@ namespace Radical.Fmod
             Assert(VoicesOf(boundary).Count == 2 && Math.Abs(VoicesOf(boundary)[1].StartDsp - 20.0) < 0.002,
                 "boundary jumped at next 10s grid point (20.0s), got " + VoicesOf(boundary)[1].StartDsp);
 
-            // Part B: GP_Puppet_Item_Fire_Loop_Space (tempos=[], q=2/3 -> 3 eighths = 0.75s grid: 0.75s and 1.50s).
+            // Part B: BossB_Minion_Item_Fire_Loop_Space (tempos=[], q=2/3 -> 3 eighths = 0.75s grid: 0.75s and 1.50s).
             SetupPool(16, data, clips);
             FmodInstance fireSpace = StartEvent(1, 0.0);
             UnityEngine.Time.frameCount = 1100;
@@ -1611,7 +1611,7 @@ namespace Radical.Fmod
             Assert(VoicesOf(fireSpace2).Count == 2 && Math.Abs(VoicesOf(fireSpace2)[1].StartDsp - 1.50) < 0.002,
                 "fireSpace2 jumped at 1.50s, got " + (VoicesOf(fireSpace2).Count > 1 ? VoicesOf(fireSpace2)[1].StartDsp.ToString() : "none"));
 
-            // Part C: GP_Puppet_SuicideStartUp (tempos=[], q=2/1 -> 1 eighth = 0.25s grid: 8.00, 8.25, 8.50s...).
+            // Part C: BossB_Minion_SuicideStartUp (tempos=[], q=2/1 -> 1 eighth = 0.25s grid: 8.00, 8.25, 8.50s...).
             // Also exercises multiple grid points in one planning window (chance=50% over a 2.0s window = 8 grid points).
             SetupPool(16, data, clips);
             data.events[2].transitions[0].chance = 0f;
@@ -1644,7 +1644,7 @@ namespace Radical.Fmod
             }
             Assert(jumpedCount >= 18, "multi-grid-point window must roll across grid points inside window, jumped=" + jumpedCount + "/20");
 
-            // Part D: GP_SecondPhase_FireCracking (120 BPM 4/4, q=2/2 -> 2 eighths = 0.50s grid: 3.0, 3.5, 4.0, 4.5s).
+            // Part D: BossB_Phase2_FireCracking (120 BPM 4/4, q=2/2 -> 2 eighths = 0.50s grid: 3.0, 3.5, 4.0, 4.5s).
             SetupPool(16, data, clips);
             data.events[3].transitions[0].chance = 0f;
             FmodInstance fireCrack = StartEvent(3, 0.0);
@@ -1712,8 +1712,8 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":480000,""rate"":48000,""channels"":2,""stream"":true},
@@ -1728,7 +1728,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":3,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/Fei_LevelBGM"",""snapshot"":-1,""length"":480000,""bus"":1,""priority"":2,""volume"":-9,""release"":1.0,
+                    {""path"":""event:/StageA_LevelBGM"",""snapshot"":-1,""length"":480000,""bus"":1,""priority"":2,""volume"":-9,""release"":1.0,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":480000,""async"":false,""volume"":0}]},
                     {""path"":""event:/WindAmbience"",""snapshot"":-1,""length"":480000,""bus"":3,""priority"":2,""volume"":3,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":480000,""async"":false,""volume"":0}],
@@ -2050,8 +2050,8 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":4800000,""rate"":48000,""channels"":2,""stream"":true},
@@ -2124,7 +2124,7 @@ namespace Radical.Fmod
                 Assert(VoicesOf(wind).Count == 1, "WindWind lost its quieter stream");
                 Assert(VoicesOf(crack).Count == 1, "FireCracking untouched");
 
-                // Immediately fade out fireSfx (Tier 4 fading for 1.2s, ending at t=2.22s — BEYOND EnvStreamReviveCooldown 0.85s!).
+                // Immediately fade out fireSfx (Tier 4 fading for 1.2s, ending at t=2.22s вЂ” BEYOND EnvStreamReviveCooldown 0.85s!).
                 UnityEngine.Time.frameCount = 51;
                 UnityEngine.AudioSettings.dspTime = 1.02;
                 fireSfx.Stop(false);
@@ -2173,7 +2173,7 @@ namespace Radical.Fmod
                 UnityEngine.Time.frameCount = 150;
                 UnityEngine.AudioSettings.dspTime = 0.0;
                 var tier2Quiet = new FmodInstance();
-                tier2Quiet.Reset(FmodRuntime.Events[3]); // bus:/SFX/SFX_ExceptUI (Tier 2 SFX)
+                tier2Quiet.Reset(FmodRuntime.Events[3]); // bus:/SFX/World (Tier 2 SFX)
                 tier2Quiet.Volume = 0.5f;
                 tier2Quiet.StartAt(0.0, 0);
                 Assert(VoicesOf(tier2Quiet).Count == 1, "tier2Quiet holds sole stream");
@@ -2261,7 +2261,7 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":3561600,""rate"":48000,""channels"":2,""stream"":true},
@@ -2494,7 +2494,7 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":3561600,""rate"":48000,""channels"":2,""stream"":true},
@@ -2645,7 +2645,7 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":3561600,""rate"":48000,""channels"":2,""stream"":true},
@@ -2738,7 +2738,7 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":4800000,""rate"":48000,""channels"":2,""stream"":true},
@@ -2749,7 +2749,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":1,""loopCount"":-1,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/Sound_Beast_BGM_Environment"",""snapshot"":-1,""length"":4800000,""bus"":2,""oneshot"":false,""volume"":0,
+                    {""path"":""event:/Sound_StageB_BGM_Environment"",""snapshot"":-1,""length"":4800000,""bus"":2,""oneshot"":false,""volume"":0,
                      ""placements"":[
                         {""instrument"":0,""start"":0,""length"":4800000,""async"":true,""volume"":0},
                         {""instrument"":1,""start"":0,""length"":4800000,""async"":true,""volume"":0}
@@ -2822,7 +2822,7 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":3561600,""rate"":48000,""channels"":2,""stream"":true},
@@ -3006,7 +3006,7 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":3561600,""rate"":48000,""channels"":2,""stream"":true},
@@ -3298,8 +3298,8 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":1,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":1,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":4800000,""rate"":48000,""channels"":2,""stream"":true},
@@ -3344,14 +3344,14 @@ namespace Radical.Fmod
                      ""placements"":[
                         {""instrument"":5,""start"":0,""length"":14400,""async"":false,""volume"":0}
                      ]},
-                    {""path"":""event:/GP_Ghost_SummonBullet_Buddies_Collect"",""snapshot"":-1,""length"":41904,""bus"":3,""oneshot"":true,""volume"":0,
+                    {""path"":""event:/BossB_Summon_Projectile_Collect"",""snapshot"":-1,""length"":41904,""bus"":3,""oneshot"":true,""volume"":0,
                      ""placements"":[
                         {""instrument"":4,""start"":1920,""length"":33600,""async"":false,""volume"":0},
                         {""instrument"":4,""start"":0,""length"":17760,""async"":false,""volume"":0},
                         {""instrument"":4,""start"":0,""length"":40800,""async"":false,""volume"":1},
                         {""instrument"":4,""start"":2880,""length"":32640,""async"":false,""volume"":0}
                      ]},
-                    {""path"":""event:/GP_Ghost_SummonBullet_Buddies"",""snapshot"":-1,""length"":104286,""bus"":3,""oneshot"":true,""volume"":0,
+                    {""path"":""event:/BossB_Summon_Projectile"",""snapshot"":-1,""length"":104286,""bus"":3,""oneshot"":true,""volume"":0,
                      ""placements"":[
                         {""instrument"":6,""start"":0,""length"":36000,""async"":false,""volume"":0,""automation"":[0]},
                         {""instrument"":6,""start"":3552,""length"":41904,""async"":false,""volume"":0,""automation"":[1]}
@@ -3362,7 +3362,7 @@ namespace Radical.Fmod
                      ]}
                 ]
             }");
-            // Add nested-event instrument[6] -> event 5 (Collect) for GP_Ghost_SummonBullet_Buddies.
+            // Add nested-event instrument[6] -> event 5 (Collect) for BossB_Summon_Projectile.
             var extInsts = new FmodInstrumentData[data.instruments.Length + 1];
             Array.Copy(data.instruments, extInsts, data.instruments.Length);
             extInsts[6] = new FmodInstrumentData { kind = 3, clip = -1, @event = 5, volume = 0f, probability = 100f, children = new int[0], weights = new float[0] };
@@ -3426,7 +3426,7 @@ namespace Radical.Fmod
             }
 
             // Part B: Short (<= 2.0s) non-streaming oneshot that NEVER started playback MUST still play when restored
-            // or unblocked — even once cursor >= p.start (20 ms, 80 ms, 81 ms)!
+            // or unblocked вЂ” even once cursor >= p.start (20 ms, 80 ms, 81 ms)!
             // 1) SummonHammerInHand started bus-muted or Volume=0, restored at 20 ms, 80 ms, AND 81 ms -> plays!
             double[] restoreTimes = { 0.02, 0.08, 0.081 };
             for (int r = 0; r < restoreTimes.Length; r++)
@@ -3499,7 +3499,7 @@ namespace Radical.Fmod
                     "pre-start stolen SummonHammerInHand MUST revive when slot frees at " + freeAt + "s");
             }
 
-            // 3) GP_Ghost_SummonBullet_Buddies (ordinary gameplay, 28 free voices!): parent fade-in starts at 0,
+            // 3) BossB_Summon_Projectile (ordinary gameplay, 28 free voices!): parent fade-in starts at 0,
             //    making each child Collect temporarily virtualized at t=start; once fade-in rises, ALL 4 placements
             //    in BOTH first two Collect children MUST play (matching origin/main)!
             SetupPool(28, data, clips);
@@ -3552,11 +3552,11 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":4,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/SkillHit"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Player"",""parent"":5,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":4,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/SkillHit"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Player"",""parent"":5,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":96000,""rate"":48000,""channels"":1,""stream"":false}
@@ -3778,7 +3778,7 @@ namespace Radical.Fmod
                     "quieter 3D instance 10 ms after louder active instance IS coalesced");
             }
 
-            // Part I: Fully stolen short oneshot shell (GP_Puppet_Attack_Bow_ArrowFallDown, 28-voice Vita pool):
+            // Part I: Fully stolen short oneshot shell (BossB_Minion_Attack_Bow_ArrowFallDown, 28-voice Vita pool):
             // both original voices stolen mid-tail at 5 ms (MidTailStolen=true, voices.Count==0, LiveChildren()==0),
             // 2 slots freed, replacement requested at 10 ms -> replacement MUST NOT be suppressed and must hold
             // 2 audible voices at 40 ms!
@@ -3788,10 +3788,10 @@ namespace Radical.Fmod
                         {""path"":""bus:/"",""parent"":-1,""volume"":0},
                         {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                         {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                        {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0},
-                        {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":3,""volume"":0},
-                        {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":4,""volume"":0},
-                        {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy/Ghost"",""parent"":5,""volume"":0}
+                        {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0},
+                        {""path"":""bus:/SFX/Gameplay"",""parent"":3,""volume"":0},
+                        {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":4,""volume"":0},
+                        {""path"":""bus:/SFX/Gameplay/Enemy/BossA"",""parent"":5,""volume"":0}
                     ],
                     ""clips"":[
                         {""samples"":96000,""rate"":48000,""channels"":1,""stream"":false},
@@ -3802,7 +3802,7 @@ namespace Radical.Fmod
                         {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""probability"":100}
                     ],
                     ""events"":[
-                        {""path"":""event:/2D/SoundEvents/Enemy/GhostPrince/GP_Puppet/Attack/GP_Puppet_Attack_Bow_ArrowFallDown"",
+                        {""path"":""event:/2D/SoundEvents/Enemy/BossB/Minion/Attack/ArrowFall"",
                          ""snapshot"":-1,""length"":31200,""bus"":6,""maxInstances"":5,""cooldown"":0.0001,""oneshot"":true,""volume"":-6,
                          ""placements"":[
                              {""instrument"":0,""start"":0,""length"":16800,""async"":false,""volume"":0},
@@ -3874,13 +3874,13 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":4,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Player"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/SkillHit"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_UIOnly"",""parent"":2,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":4,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Player"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/SkillHit"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/UI"",""parent"":2,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":48000,""rate"":48000,""channels"":1,""stream"":false},
@@ -4133,8 +4133,8 @@ namespace Radical.Fmod
         // (1) Protected Player / SkillHit async resume (Girl_UseHPBottle, SlashHit) keeps all voices at hard budget;
         // (2) Paused or out-of-range siblings do not saturate cooldown floor (audible hit 20 ms later plays) and are
         //     evicted ahead of audible siblings;
-        // (3) Fully stolen heavy event (GP_Puppet_MagicSound) with distant 400 ms future placement allows 80 ms retrigger;
-        // (4) Nested child event (GP_Ghost_SummonBullet_Buddies_Collect) is exempt from heavy-oneshot cap, preserves
+        // (3) Fully stolen heavy event (BossB_Minion_MagicSound) with distant 400 ms future placement allows 80 ms retrigger;
+        // (4) Nested child event (BossB_Summon_Projectile_Collect) is exempt from heavy-oneshot cap, preserves
         //     first-audibility after fade-in under 10 recent opens, and plays all 4 voices once the 100 ms window clears.
         static void TestVitaAudioReviewRegressions()
         {
@@ -4143,11 +4143,11 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":3,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":4,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Player"",""parent"":4,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/SkillHit"",""parent"":4,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":3,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":4,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Player"",""parent"":4,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/SkillHit"",""parent"":4,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":96000,""rate"":48000,""channels"":1,""stream"":false},
@@ -4159,9 +4159,9 @@ namespace Radical.Fmod
                     {""kind"":3,""clip"":-1,""loopCount"":0,""volume"":0,""event"":5,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/2D/SoundEvents/Ruby/Girl_UseHPBottle"",""snapshot"":-1,""length"":153600,""bus"":6,""maxInstances"":0,""cooldown"":0,""oneshot"":false,""volume"":0,
+                    {""path"":""event:/2D/SoundEvents/Player/UsePotion"",""snapshot"":-1,""length"":153600,""bus"":6,""maxInstances"":0,""cooldown"":0,""oneshot"":false,""volume"":0,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":20496,""async"":true,""volume"":0}]},
-                    {""path"":""event:/2D/SoundEvents/Ruby/Attack/SlashHit"",""snapshot"":-1,""length"":48000,""bus"":7,""maxInstances"":2,""cooldown"":0.0001,""oneshot"":true,""volume"":0,
+                    {""path"":""event:/2D/SoundEvents/Player/Attack/SlashHit"",""snapshot"":-1,""length"":48000,""bus"":7,""maxInstances"":2,""cooldown"":0.0001,""oneshot"":true,""volume"":0,
                      ""placements"":[
                         {""instrument"":0,""start"":0,""length"":48000,""async"":true,""volume"":0},
                         {""instrument"":0,""start"":0,""length"":48000,""async"":false,""volume"":0},
@@ -4178,7 +4178,7 @@ namespace Radical.Fmod
                         {""instrument"":0,""start"":0,""length"":45120,""async"":false,""volume"":0},
                         {""instrument"":0,""start"":0,""length"":45120,""async"":false,""volume"":0}
                      ]},
-                    {""path"":""event:/GP_Puppet_MagicSound"",""snapshot"":-1,""length"":103200,""bus"":5,""maxInstances"":3,""cooldown"":0,""oneshot"":true,""volume"":-6,
+                    {""path"":""event:/BossB_Minion_MagicSound"",""snapshot"":-1,""length"":103200,""bus"":5,""maxInstances"":3,""cooldown"":0,""oneshot"":true,""volume"":-6,
                      ""placements"":[
                         {""instrument"":0,""start"":19200,""length"":36000,""async"":false,""volume"":0},
                         {""instrument"":0,""start"":0,""length"":16800,""async"":false,""volume"":0},
@@ -4186,7 +4186,7 @@ namespace Radical.Fmod
                         {""instrument"":0,""start"":64800,""length"":38400,""async"":false,""volume"":0},
                         {""instrument"":0,""start"":64800,""length"":8160,""async"":false,""volume"":0}
                      ]},
-                    {""path"":""event:/GP_Ghost_SummonBullet_Buddies_Collect"",""snapshot"":-1,""length"":41886,""bus"":5,""maxInstances"":10,""cooldown"":0,""oneshot"":true,""volume"":0,
+                    {""path"":""event:/BossB_Summon_Projectile_Collect"",""snapshot"":-1,""length"":41886,""bus"":5,""maxInstances"":10,""cooldown"":0,""oneshot"":true,""volume"":0,
                      ""placements"":[
                         {""instrument"":0,""start"":1920,""length"":33558,""async"":false,""volume"":0},
                         {""instrument"":0,""start"":0,""length"":17627,""async"":false,""volume"":0},
@@ -4314,7 +4314,7 @@ namespace Radical.Fmod
                 }
             }
 
-            // (3) Fully stolen GP_Puppet_MagicSound (with distant 400 ms future placements) MUST allow 80 ms retrigger!
+            // (3) Fully stolen BossB_Minion_MagicSound (with distant 400 ms future placements) MUST allow 80 ms retrigger!
             {
                 SetupPool(28, data, clips);
                 FmodRuntime.BurstCoalesceEnabled = true;
@@ -4324,7 +4324,7 @@ namespace Radical.Fmod
                 var m1 = new FmodInstance(); m1.Reset(FmodRuntime.Events[4]); m1.Start();
                 FmodRuntime.LateTick();
                 Assert(m1.State == FmodInstance.PLAYING && VoicesOf(m1).Count == 1,
-                    "GP_Puppet_MagicSound starts with 1 voice (pl 1 @ 0ms), got " + VoicesOf(m1).Count);
+                    "BossB_Minion_MagicSound starts with 1 voice (pl 1 @ 0ms), got " + VoicesOf(m1).Count);
 
                 // Steal m1's sole active voice at t=0.02s with 28 higher-tier Music blockers.
                 UnityEngine.Time.frameCount = 2;
@@ -4345,11 +4345,11 @@ namespace Radical.Fmod
                 var m2 = new FmodInstance(); m2.Reset(FmodRuntime.Events[4]); m2.Start();
                 FmodRuntime.LateTick();
                 Assert(m2.State == FmodInstance.PLAYING && VoicesOf(m2).Count == 1,
-                    "stolen GP_Puppet_MagicSound with distant 400 ms placement MUST allow 80 ms retrigger, got state=" +
+                    "stolen BossB_Minion_MagicSound with distant 400 ms placement MUST allow 80 ms retrigger, got state=" +
                     m2.State + " voices=" + VoicesOf(m2).Count);
             }
 
-            // (4) Nested child event GP_Ghost_SummonBullet_Buddies_Collect under 10 recent opens:
+            // (4) Nested child event BossB_Summon_Projectile_Collect under 10 recent opens:
             //     - Child #1 starts silent (fade-in) at t=0 and becomes audible at t=0.02 -> gets primary voice immediately!
             //     - Children #2 (30 ms) and #3 (60 ms) MUST NOT stop Child #1 (nested children exempt from heavy cap of 2)!
             //     - Once the 100 ms window clears at t=0.11, Child #1's remaining never-played placements revive -> ALL 4 voices!
@@ -4404,7 +4404,7 @@ namespace Radical.Fmod
                 UnityEngine.AudioSettings.dspTime = 0.11;
                 Assert(child1.Update(0.11), "child1 alive at 0.11");
                 Assert(VoicesOf(child1).Count == 4,
-                    "GP_Ghost_SummonBullet_Buddies_Collect under 10 recent opens MUST play all 4 voices once window clears, got " +
+                    "BossB_Summon_Projectile_Collect under 10 recent opens MUST play all 4 voices once window clears, got " +
                     VoicesOf(child1).Count);
             }
 
@@ -4542,7 +4542,7 @@ namespace Radical.Fmod
 
         // Scenario 33: IsPlayerFeedback (Player / SkillHit / UI / Focus) gets its own higher steal tier
         // (TierPlayerFeedbackActive) and AudioSource.priority = 64 (above Enemy/Talisman SFX priority 112 and
-        // Environment priority 160, below Music 16/32) so Ruby's SlashSwing and FocusItem_start are NEVER stolen
+        // Environment priority 160, below Music 16/32) so PlayerHero's SlashSwing and FocusItem_start are NEVER stolen
         // by loud enemy/arrow/fire/talisman spam!
         static void TestPlayerFeedbackStealTierAndSourcePriority()
         {
@@ -4551,16 +4551,16 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":4,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Player"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/SkillHit"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy/Ghost"",""parent"":8,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Talisman"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_UIOnly"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_UIOnly/SFX_UI_Focus"",""parent"":11,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":4,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Player"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/SkillHit"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy/BossA"",""parent"":8,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Talisman"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/UI"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/UI/Focus"",""parent"":11,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":480000,""rate"":48000,""channels"":2,""stream"":true},
@@ -4571,18 +4571,18 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/2D/Music/Ghost/GP_LevelBGM_2_GhostPart"",""snapshot"":-1,""length"":480000,""bus"":1,""volume"":-9,""release"":1.0,
+                    {""path"":""event:/2D/Music/StageC/BossB_LevelBGM_Part2"",""snapshot"":-1,""length"":480000,""bus"":1,""volume"":-9,""release"":1.0,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":480000,""async"":false,""volume"":0}]},
-                    {""path"":""event:/2D/SoundEvents/Ruby/Attack/SlashSwing"",""snapshot"":-1,""length"":48000,""bus"":6,""oneshot"":true,""volume"":-6,
+                    {""path"":""event:/2D/SoundEvents/Player/Attack/SlashSwing"",""snapshot"":-1,""length"":48000,""bus"":6,""oneshot"":true,""volume"":-6,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":48000,""async"":false,""volume"":0}]},
-                    {""path"":""event:/2D/SoundEvents/Ruby/Focus/FocusItem_start"",""snapshot"":-1,""length"":144000,""bus"":12,""oneshot"":false,""volume"":-6,""release"":0.5,
+                    {""path"":""event:/2D/SoundEvents/Player/Focus/FocusItem_start"",""snapshot"":-1,""length"":144000,""bus"":12,""oneshot"":false,""volume"":-6,""release"":0.5,
                      ""placements"":[
                         {""instrument"":1,""start"":0,""length"":144000,""async"":false,""volume"":0},
                         {""instrument"":1,""start"":0,""length"":144000,""async"":false,""volume"":0}
                      ]},
-                    {""path"":""event:/2D/SoundEvents/Ruby/Attack/SlashHit"",""snapshot"":-1,""length"":48000,""bus"":7,""oneshot"":true,""volume"":-6,
+                    {""path"":""event:/2D/SoundEvents/Player/Attack/SlashHit"",""snapshot"":-1,""length"":48000,""bus"":7,""oneshot"":true,""volume"":-6,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":48000,""async"":false,""volume"":0}]},
-                    {""path"":""event:/2D/SoundEvents/Enemy/GhostPrince/ArrowSpam"",""snapshot"":-1,""length"":96000,""bus"":9,""oneshot"":true,""volume"":9,
+                    {""path"":""event:/2D/SoundEvents/Enemy/BossB/ArrowSpam"",""snapshot"":-1,""length"":96000,""bus"":9,""oneshot"":true,""volume"":9,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":96000,""async"":false,""volume"":0}]},
                     {""path"":""event:/2D/SoundEvents/Talisman/TalismanSpam"",""snapshot"":-1,""length"":96000,""bus"":10,""oneshot"":true,""volume"":9,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":96000,""async"":false,""volume"":0}]},
@@ -4623,7 +4623,7 @@ namespace Radical.Fmod
                 "Environment must be TierEnvActive (prio 160)");
 
             // Saturated 4-voice pool: quiet BGM (-9 dB) + quiet SlashSwing (-6 dB) + quiet FocusItem_start (2v, -6 dB).
-            // Flood with MUCH LOUDER (+9 dB) Enemy arrow spam, Talisman spam, and WindWind: ZERO steals of Ruby SFX!
+            // Flood with MUCH LOUDER (+9 dB) Enemy arrow spam, Talisman spam, and WindWind: ZERO steals of PlayerHero SFX!
             SetupPool(4, data, clips);
             UnityEngine.Time.frameCount = 10;
             bgm = StartEvent(0, 0.0);
@@ -4668,7 +4668,7 @@ namespace Radical.Fmod
         // Scenario 34: Vita platform defaults (MaxVoices=24, MaxStreams=6, MaxEnvStreams=2) vs PC defaults
         // (MaxVoices=32, MaxStreams=12, MaxEnvStreams=0), and Ghost Phase 2 streaming mix:
         // WindWind (5 streams in unsorted gain order) + FireCracking (2 streams + 2 non-stream) +
-        // GP_LevelBGM_2_GhostPart (2-track crossfade) + Fire_Loop_Space (3 overlapping streams):
+        // BossB_LevelBGM_2_BossBPart (2-track crossfade) + Fire_Loop_Space (3 overlapping streams):
         // - Vita caps concurrent Environment streams strictly <= 2 (selecting the 2 loudest with 0 wasted opens),
         // - Zero BGM track losses and zero WindWind steal/revival thrashing across 100 frames,
         // - PC defaults keep all streams unlimited up to MaxStreams=12!
@@ -4679,11 +4679,11 @@ namespace Radical.Fmod
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/Music"",""parent"":0,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":4,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":5,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy/Ghost"",""parent"":6,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":4,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy/BossA"",""parent"":6,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":4800000,""rate"":48000,""channels"":2,""stream"":true},
@@ -4700,12 +4700,12 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":3,""loopCount"":0,""volume"":-1,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/2D/Music/Ghost/GP_LevelBGM_2_GhostPart"",""snapshot"":-1,""length"":4800000,""bus"":1,""volume"":-7.5,
+                    {""path"":""event:/2D/Music/StageC/BossB_LevelBGM_Part2"",""snapshot"":-1,""length"":4800000,""bus"":1,""volume"":-7.5,
                      ""placements"":[
                         {""instrument"":0,""start"":0,""length"":4800000,""async"":false,""volume"":0},
                         {""instrument"":0,""start"":0,""length"":4800000,""async"":false,""volume"":0}
                      ]},
-                    {""path"":""event:/2D/SoundEvents/Ambience/GP_SecondPhase_WindWind"",""snapshot"":-1,""length"":4800000,""bus"":3,""volume"":0,
+                    {""path"":""event:/2D/SoundEvents/Ambience/BossB_Phase2_WindWind"",""snapshot"":-1,""length"":4800000,""bus"":3,""volume"":0,
                      ""placements"":[
                         {""instrument"":1,""start"":0,""length"":4800000,""async"":true,""volume"":-9},
                         {""instrument"":2,""start"":0,""length"":4800000,""async"":false,""volume"":3},
@@ -4713,14 +4713,14 @@ namespace Radical.Fmod
                         {""instrument"":3,""start"":0,""length"":4800000,""async"":false,""volume"":0},
                         {""instrument"":2,""start"":0,""length"":4800000,""async"":false,""volume"":-2}
                      ]},
-                    {""path"":""event:/2D/SoundEvents/Ambience/GP_SecondPhase_FireCracking"",""snapshot"":-1,""length"":242880,""bus"":3,""volume"":0,
+                    {""path"":""event:/2D/SoundEvents/Ambience/BossB_Phase2_FireCracking"",""snapshot"":-1,""length"":242880,""bus"":3,""volume"":0,
                      ""placements"":[
                         {""instrument"":5,""start"":0,""length"":235680,""async"":false,""volume"":-2.5},
                         {""instrument"":4,""start"":0,""length"":235680,""async"":false,""volume"":-12.5},
                         {""instrument"":4,""start"":0,""length"":235680,""async"":false,""volume"":1.5},
                         {""instrument"":5,""start"":0,""length"":242880,""async"":false,""volume"":-1.5}
                      ]},
-                    {""path"":""event:/2D/SoundEvents/Enemy/GhostPrince/GP_Puppet_Item_Fire_Loop_Space"",""snapshot"":-1,""length"":124800,""bus"":7,""maxInstances"":4,""oneshot"":false,""volume"":0,
+                    {""path"":""event:/2D/SoundEvents/Enemy/BossB/BossB_Minion_Item_Fire_Loop_Space"",""snapshot"":-1,""length"":124800,""bus"":7,""maxInstances"":4,""oneshot"":false,""volume"":0,
                      ""placements"":[
                         {""instrument"":4,""start"":0,""length"":124800,""async"":false,""volume"":0},
                         {""instrument"":4,""start"":0,""length"":96000,""async"":false,""volume"":-3},
@@ -4830,7 +4830,7 @@ namespace Radical.Fmod
         }
 
         // Scenario 35: Vita per-instance voice fan-out cap (<= 4 voices per non-Music, non-PlayerFeedback, non-UI
-        // instance) on BodyBroke / Dominated_GhostOut-style multi-placement events, PC parity, Collect/Player exemption,
+        // instance) on BodyBroke / Encounter_PhaseOut-style multi-placement events, PC parity, Collect/Player exemption,
         // and zero hot-path managed allocations across budget/tier predicates.
         static void TestVitaPerInstanceVoiceFanOutCapAndZeroHotPathAlloc()
         {
@@ -4838,10 +4838,10 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":2,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":3,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Player"",""parent"":3,""volume"":0}
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":2,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":3,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Player"",""parent"":3,""volume"":0}
                 ],
                 ""clips"":[
                     {""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
@@ -4909,7 +4909,7 @@ namespace Radical.Fmod
             Assert(VoicesOf(body).Count == 4 && TotalPoolPlays() == 4,
                 "skipped clutter placements MUST NOT revive-churn later");
 
-            // Dominated_GhostOut: starts with 4 voices (-10, 0, 0, +1 dB); at t=0.35s louder +4.5 dB placement (pl[4])
+            // Encounter_PhaseOut: starts with 4 voices (-10, 0, 0, +1 dB); at t=0.35s louder +4.5 dB placement (pl[4])
             // cleanly replaces the quietest -10 dB voice (pl[0]) while staying strictly <= 4 voices!
             SetupPool(24, data, clips);
             FmodRuntime.BurstCoalesceEnabled = true;
@@ -4984,7 +4984,7 @@ namespace Radical.Fmod
 
         // Scenario 36: Regression tests for Vita InstanceVoiceCap() edge cases:
         // (1A) Equal4HardLoop: 4-placement hard loop wrap during lookahead (EndDsp == dsp) does not block incoming or prematurely kill outgoing;
-        // (1B) Shipped GP_SecondPhase_FireCracking & GP_Puppet_Item_Fire_Loop_Space crossfade loops during 0.50s StreamLookahead
+        // (1B) Shipped BossB_Phase2_FireCracking & BossB_Minion_Item_Fire_Loop_Space crossfade loops during 0.50s StreamLookahead
         //      never prematurely kill outgoing voices or permanently degrade voice/envStream counts across wraps;
         // (1C) Sequential4Then4: 4->4 sequential timeline phases play all 4 phase-2 voices seamlessly;
         // (1D) Sheet6: parameter-sheet switch at voices==4 replaces deactivated non-looping tails (and revives cleanly if budget-shed);
@@ -4996,10 +4996,10 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":1,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":3,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":4,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":1,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":3,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":4,""volume"":0}
                 ],
                 ""parameters"":[
                     {""name"":""Mode"",""minimum"":0,""maximum"":2,""defaultValue"":0,""discrete"":true,""global"":false,""distance"":false}
@@ -5028,7 +5028,7 @@ namespace Radical.Fmod
                      ""transitions"":[
                         {""start"":96000,""end"":96000,""destination"":0,""chance"":100,""fadeOut"":0,""fadeIn"":0}
                      ]},
-                    {""path"":""event:/GP_SecondPhase_FireCracking_Shipped"",""snapshot"":-1,""length"":242880,""bus"":2,""oneshot"":false,""volume"":0,
+                    {""path"":""event:/BossB_Phase2_Fire_Loop"",""snapshot"":-1,""length"":242880,""bus"":2,""oneshot"":false,""volume"":0,
                      ""placements"":[
                         {""instrument"":0,""start"":0,""length"":235680,""async"":false,""volume"":-5.5},
                         {""instrument"":0,""start"":115200,""length"":120480,""async"":false,""volume"":-18.5},
@@ -5040,7 +5040,7 @@ namespace Radical.Fmod
                      ""transitions"":[
                         {""start"":230400,""end"":230400,""destination"":0,""chance"":100,""fadeOut"":12000,""fadeIn"":12000}
                      ]},
-                    {""path"":""event:/GP_Puppet_Item_Fire_Loop_Space_Shipped"",""snapshot"":-1,""length"":124800,""bus"":5,""maxInstances"":4,""oneshot"":false,""volume"":0,
+                    {""path"":""event:/BossB_Minion_Fire_Loop_Space"",""snapshot"":-1,""length"":124800,""bus"":5,""maxInstances"":4,""oneshot"":false,""volume"":0,
                      ""placements"":[
                         {""instrument"":0,""start"":0,""length"":124800,""async"":false,""volume"":-1},
                         {""instrument"":1,""start"":0,""length"":96000,""async"":false,""volume"":-3},
@@ -5136,7 +5136,7 @@ namespace Radical.Fmod
                     "Equal4HardLoop MUST stay at 4 playing voices across multiple wraps, got state=" + loop.State + " voices=" + VoicesOf(loop).Count);
             }
 
-            // (1B-1) Shipped GP_SecondPhase_FireCracking crossfade loop across 3 wraps on Vita (MaxEnvStreams=2).
+            // (1B-1) Shipped BossB_Phase2_FireCracking crossfade loop across 3 wraps on Vita (MaxEnvStreams=2).
             {
                 SetupPool(24, data, clips);
                 Field(typeof(FmodRuntime), "isVita").SetValue(null, true);
@@ -5191,7 +5191,7 @@ namespace Radical.Fmod
                 }
             }
 
-            // (1B-2) Shipped GP_Puppet_Item_Fire_Loop_Space crossfade loop across 2 wraps on Vita.
+            // (1B-2) Shipped BossB_Minion_Item_Fire_Loop_Space crossfade loop across 2 wraps on Vita.
             {
                 SetupPool(24, data, clips);
                 Field(typeof(FmodRuntime), "isVita").SetValue(null, true);
@@ -5378,10 +5378,10 @@ namespace Radical.Fmod
                 ""buses"":[
                     {""path"":""bus:/"",""parent"":-1,""volume"":0},
                     {""path"":""bus:/SFX"",""parent"":0,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_Environment"",""parent"":1,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI"",""parent"":1,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay"",""parent"":3,""volume"":0},
-                    {""path"":""bus:/SFX/SFX_ExceptUI/GamePlay/Enemy"",""parent"":4,""volume"":0}
+                    {""path"":""bus:/Environment"",""parent"":1,""volume"":0},
+                    {""path"":""bus:/SFX/World"",""parent"":1,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay"",""parent"":3,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":4,""volume"":0}
                 ],
                 ""parameters"":[
                     {""name"":""Mode"",""minimum"":0,""maximum"":2,""defaultValue"":0,""discrete"":true,""global"":false,""distance"":false}

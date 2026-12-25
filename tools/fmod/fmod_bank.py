@@ -182,6 +182,8 @@ def _lz4_decompress_block(src: bytes | memoryview, uncompressed_size: int) -> by
             break
         off = buf[ip] | (buf[ip + 1] << 8)
         ip += 2
+        if off == 0 or off > op:
+            raise ValueError("Corrupt LZ4 block: invalid match offset")
         match = (token & 15) + 4
         if (token & 15) == 15:
             while True:
@@ -717,7 +719,7 @@ def read_fsb5(data: bytes, start: int, end: int, fsb5_key: bytes | str | None = 
     for off in (aligned, start):
         if off + 4 <= end and data[off : off + 4] == b"FSB5":
             return _parse_fsb5_header(data, off)
-    plain_at = data.find(b"FSB5", start, end)
+    plain_at = data.find(b"FSB5", start, min(end, start + 64))
     if plain_at >= 0:
         return _parse_fsb5_header(data, plain_at)
 
@@ -1172,7 +1174,6 @@ class Project:
         strings_banks = sorted(folder.glob("*.strings.bank"))
         if not strings_banks:
             raise FileNotFoundError(f"No *.strings.bank found in {folder}")
-        strings_bank = next((p for p in strings_banks if p.name.lower() == "master.strings.bank"), strings_banks[0])
         banks = [
             read_bank(p, fsb5_key=fsb5_key)
             for p in sorted(folder.glob("*.bank"))
