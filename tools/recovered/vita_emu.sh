@@ -491,7 +491,7 @@ if [ "$CHECK_DATA" = 1 ]; then
     echo "RADICAL_DATA $DATA_DIR is a link on the Vita host, or is reached through one; name the version folder the run holds" >&2
     exit 77
   fi
-  if { [ "$PROBES" != 1 ] && ! under_stage_root "$DATA_HOST"; } || [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
+  if { [ "$PROBES" != 1 ] && ! under_stage_root "$DATA_HOST"; } || { [ ! -f "$DATA_HOST/globalgamemanagers" ] && [ ! -f "$DATA_HOST/data.unity3d" ]; }; then
     echo "no game data at $DATA_DIR on the Vita host (or it leads outside ux0:radical-data); stage it with the game port'\''s tool" >&2
     exit 77
   fi

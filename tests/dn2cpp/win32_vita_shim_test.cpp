@@ -31,6 +31,17 @@ intptr_t LoadLibraryExW(void* file_name, intptr_t file, int32_t flags);
 uint8_t GetUserNameExW(int32_t name_format, void* name_buffer, void* size);
 uint32_t ConvertInterfaceLuidToIndex(void* interface_luid, void* interface_index);
 uint32_t ConvertInterfaceNameToLuidW(void* interface_name, void* interface_luid);
+uint32_t BCryptOpenAlgorithmProvider(void* algorithm, void* alg_id, void* impl, int32_t flags);
+uint32_t BCryptCloseAlgorithmProvider(intptr_t algorithm, int32_t flags);
+uint32_t BCryptGetProperty(intptr_t obj, void* prop, void* output, int32_t output_len, void* result_len,
+                           int32_t flags);
+uint32_t BCryptCreateHash(intptr_t algorithm, void* hash_handle, intptr_t hash_object, int32_t hash_object_len,
+                          void* secret, int32_t secret_len, int32_t flags);
+uint32_t BCryptHashData(intptr_t hash_handle, void* input, int32_t input_len, int32_t flags);
+uint32_t BCryptFinishHash(intptr_t hash_handle, void* output, int32_t output_len, int32_t flags);
+uint32_t BCryptDestroyHash(intptr_t hash_handle);
+uint32_t BCryptHash(uintptr_t algorithm, void* secret, int32_t secret_len, void* input, int32_t input_len,
+                    void* output, int32_t output_len);
 }  // namespace radical_vita_shim_host_test
 
 namespace shim = radical_vita_shim_host_test;
@@ -348,6 +359,87 @@ void test_aligned_and_system_shims() {
     expect_eq(luid, 0u, "ConvertInterfaceNameToLuidW zeroed");
 }
 
+std::string to_hex(const uint8_t* data, size_t n) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(n * 2, '0');
+    for (size_t i = 0; i < n; ++i) {
+        out[2 * i] = kHex[data[i] >> 4];
+        out[2 * i + 1] = kHex[data[i] & 0xF];
+    }
+    return out;
+}
+
+void test_bcrypt_hashing() {
+    constexpr uint32_t kStatusSuccess = 0;
+    constexpr uint32_t kStatusNotSupported = 0xC00000BBu;
+    constexpr int32_t kReusable = 0x20;
+    const uint16_t kSha256[] = {'S', 'H', 'A', '2', '5', '6', 0};
+    const uint16_t kSha1[] = {'S', 'H', 'A', '1', 0};
+    const uint16_t kMd5[] = {'M', 'D', '5', 0};
+    const uint16_t kUnknown[] = {'S', 'H', 'A', '9', '9', '9', 0};
+    const uint16_t kPropDigestLen[] = {'H', 'a', 's', 'h', 'D', 'i', 'g', 'e', 's', 't', 'L', 'e', 'n', 'g', 't', 'h', 0};
+
+    // Unknown algorithm rejected.
+    intptr_t bad_alg = 123;
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&bad_alg, const_cast<uint16_t*>(kUnknown), nullptr, 0),
+              kStatusNotSupported, "BCrypt unknown alg");
+    expect_eq(bad_alg, 0, "BCrypt unknown alg zeroed");
+
+    // SHA-256("abc") via provider + streaming hash + reusable hash.
+    intptr_t alg = 0;
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&alg, const_cast<uint16_t*>(kSha256), nullptr, kReusable),
+              kStatusSuccess, "BCrypt open SHA256");
+    uint32_t dlen = 0;
+    int32_t res_len = 0;
+    expect_eq(shim::BCryptGetProperty(alg, const_cast<uint16_t*>(kPropDigestLen), &dlen, 4, &res_len, 0),
+              kStatusSuccess, "BCrypt HashDigestLength");
+    expect_eq(dlen, 32u, "SHA256 digest len");
+    expect_eq(res_len, 4, "SHA256 prop result len");
+
+    intptr_t h = 0;
+    expect_eq(shim::BCryptCreateHash(alg, &h, 0, 0, nullptr, 0, kReusable), kStatusSuccess, "BCrypt create SHA256");
+    expect_eq(shim::BCryptHashData(h, const_cast<char*>("ab"), 2, 0), kStatusSuccess, "SHA256 part 1");
+    expect_eq(shim::BCryptHashData(h, const_cast<char*>("c"), 1, 0), kStatusSuccess, "SHA256 part 2");
+    uint8_t digest[32]{};
+    expect_eq(shim::BCryptFinishHash(h, digest, 32, 0), kStatusSuccess, "SHA256 finish");
+    expect_str(to_hex(digest, 32), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "SHA256('abc')");
+
+    // Reusable hash computes SHA256("") cleanly on second cycle.
+    expect_eq(shim::BCryptFinishHash(h, digest, 32, 0), kStatusSuccess, "SHA256 reusable empty");
+    expect_str(to_hex(digest, 32), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+               "SHA256('') reusable");
+    expect_eq(shim::BCryptDestroyHash(h), kStatusSuccess, "BCryptDestroyHash");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "BCryptCloseAlgorithmProvider");
+
+    // MD5("abc") and SHA1("abc") via pseudo-handles + BCryptHash one-shot.
+    uint8_t md5_out[16]{};
+    expect_eq(shim::BCryptHash(0x21u, nullptr, 0, const_cast<char*>("abc"), 3, md5_out, 16), kStatusSuccess,
+              "BCryptHash MD5");
+    expect_str(to_hex(md5_out, 16), "900150983cd24fb0d6963f7d28e17f72", "MD5('abc')");
+
+    uint8_t sha1_out[20]{};
+    expect_eq(shim::BCryptHash(0x31u, nullptr, 0, const_cast<char*>("abc"), 3, sha1_out, 20), kStatusSuccess,
+              "BCryptHash SHA1");
+    expect_str(to_hex(sha1_out, 20), "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA1('abc')");
+
+    // HMAC-SHA256 RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    uint8_t hmac_out[32]{};
+    expect_eq(shim::BCryptHash(0x131u, const_cast<char*>("Jefe"), 4,
+                               const_cast<char*>("what do ya want for nothing?"), 28, hmac_out, 32),
+              kStatusSuccess, "BCryptHash HMAC-SHA256");
+    expect_str(to_hex(hmac_out, 32), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+               "HMAC-SHA256 RFC 4231 #2");
+
+    // Provider-opened MD5 & SHA1 sanity check.
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&alg, const_cast<uint16_t*>(kMd5), nullptr, 0), kStatusSuccess,
+              "open MD5");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "close MD5");
+    expect_eq(shim::BCryptOpenAlgorithmProvider(&alg, const_cast<uint16_t*>(kSha1), nullptr, 0), kStatusSuccess,
+              "open SHA1");
+    expect_eq(shim::BCryptCloseAlgorithmProvider(alg, 0), kStatusSuccess, "close SHA1");
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +448,7 @@ int main() {
     test_expand_environment_strings();
     test_dynamic_time_zone_info();
     test_aligned_and_system_shims();
+    test_bcrypt_hashing();
     if (failed) {
         std::fprintf(stderr, "%d win32_vita_shim test(s) failed\n", failed);
         return 1;

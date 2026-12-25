@@ -19,6 +19,7 @@
 #include <malloc.h>
 #endif
 
+#include "win32_bcrypt_hash.h"
 #include "win32_shim_logic.h"
 #include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
 
@@ -685,6 +686,65 @@ uint32_t finish_iosb(void* io_status_block, uint32_t status, intptr_t informatio
         iosb->information = information;
     }
     return status;
+}
+
+struct BCryptAlgHandle {
+    BCryptHashAlg alg = BCryptHashAlg::None;
+    bool hmac = false;
+    bool reusable = false;
+};
+
+constexpr intptr_t kBCryptAlgHandleBase = 0x7D000000;
+constexpr intptr_t kBCryptHashHandleBase = 0x7C000000;
+constexpr int32_t kBCryptAlgHmacFlag = 0x00000008;
+constexpr int32_t kBCryptHashReusableFlag = 0x00000020;
+
+radical::platform::Mutex g_bcrypt_mu;
+std::unordered_map<intptr_t, BCryptAlgHandle> g_bcrypt_algs;
+std::unordered_map<intptr_t, std::shared_ptr<BCryptHashContext>> g_bcrypt_hashes;
+intptr_t g_next_bcrypt_alg = 1;
+intptr_t g_next_bcrypt_hash = 1;
+
+bool utf16_iequals_ascii(const void* wstr, const char* ascii) {
+    if (!wstr || !ascii) return false;
+    const auto* p = static_cast<const uint16_t*>(wstr);
+    size_t i = 0;
+    while (p[i] != 0 && ascii[i] != 0) {
+        uint16_t a = p[i];
+        uint16_t b = static_cast<uint8_t>(ascii[i]);
+        if (a >= 'a' && a <= 'z') a = uint16_t(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = uint16_t(b - 'a' + 'A');
+        if (a != b) return false;
+        ++i;
+    }
+    return p[i] == 0 && ascii[i] == 0;
+}
+
+bool decode_bcrypt_pseudo_handle(uintptr_t h, BCryptAlgHandle& out) {
+    switch (h) {
+        case 0x00000021u: out = {BCryptHashAlg::Md5, false, false}; return true;     // BCRYPT_MD5_ALG_HANDLE
+        case 0x00000031u: out = {BCryptHashAlg::Sha1, false, false}; return true;    // BCRYPT_SHA1_ALG_HANDLE
+        case 0x00000041u: out = {BCryptHashAlg::Sha256, false, false}; return true;  // BCRYPT_SHA256_ALG_HANDLE
+        case 0x00000111u: out = {BCryptHashAlg::Md5, true, false}; return true;      // BCRYPT_HMAC_MD5_ALG_HANDLE
+        case 0x00000121u: out = {BCryptHashAlg::Sha1, true, false}; return true;     // BCRYPT_HMAC_SHA1_ALG_HANDLE
+        case 0x00000131u: out = {BCryptHashAlg::Sha256, true, false}; return true;   // BCRYPT_HMAC_SHA256_ALG_HANDLE
+        default: return false;
+    }
+}
+
+bool resolve_bcrypt_alg(uintptr_t handle, BCryptAlgHandle& out) {
+    if (decode_bcrypt_pseudo_handle(handle, out)) return true;
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    auto it = g_bcrypt_algs.find(static_cast<intptr_t>(handle));
+    if (it == g_bcrypt_algs.end()) return false;
+    out = it->second;
+    return true;
+}
+
+std::shared_ptr<BCryptHashContext> find_bcrypt_hash(intptr_t handle) {
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    auto it = g_bcrypt_hashes.find(handle);
+    return (it != g_bcrypt_hashes.end()) ? it->second : nullptr;
 }
 
 }  // namespace
@@ -1923,16 +1983,32 @@ int32_t CoCreateGuid(void* guid) {
 }
 
 uint32_t BCryptOpenAlgorithmProvider(void* algorithm, void* alg_id, void* impl, int32_t flags) {
-    (void)alg_id;
     (void)impl;
-    (void)flags;
-    if (algorithm) *static_cast<intptr_t*>(algorithm) = 0;
-    return kStatusNotSupported;
+    if (!algorithm || !alg_id) return kStatusInvalidParam;
+    *static_cast<intptr_t*>(algorithm) = 0;
+    BCryptHashAlg alg = BCryptHashAlg::None;
+    if (utf16_iequals_ascii(alg_id, "MD5")) alg = BCryptHashAlg::Md5;
+    else if (utf16_iequals_ascii(alg_id, "SHA1")) alg = BCryptHashAlg::Sha1;
+    else if (utf16_iequals_ascii(alg_id, "SHA256")) alg = BCryptHashAlg::Sha256;
+    else return kStatusNotSupported;
+
+    BCryptAlgHandle entry{};
+    entry.alg = alg;
+    entry.hmac = (flags & kBCryptAlgHmacFlag) != 0;
+    entry.reusable = (flags & kBCryptHashReusableFlag) != 0;
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    const intptr_t h = kBCryptAlgHandleBase + (g_next_bcrypt_alg++);
+    g_bcrypt_algs[h] = entry;
+    *static_cast<intptr_t*>(algorithm) = h;
+    return kStatusSuccess;
 }
 
 uint32_t BCryptCloseAlgorithmProvider(intptr_t algorithm, int32_t flags) {
-    (void)algorithm;
     (void)flags;
+    BCryptAlgHandle pseudo{};
+    if (decode_bcrypt_pseudo_handle(static_cast<uintptr_t>(algorithm), pseudo)) return kStatusSuccess;
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    g_bcrypt_algs.erase(algorithm);
     return kStatusSuccess;
 }
 
@@ -1996,58 +2072,99 @@ uint32_t BCryptDecrypt(intptr_t key, void* input, int32_t input_len, intptr_t pa
 
 uint32_t BCryptCreateHash(intptr_t algorithm, void* hash_handle, intptr_t hash_object, int32_t hash_object_len,
                           void* secret, int32_t secret_len, int32_t flags) {
-    (void)algorithm;
     (void)hash_object;
     (void)hash_object_len;
-    (void)secret;
-    (void)secret_len;
-    (void)flags;
-    if (hash_handle) *static_cast<intptr_t*>(hash_handle) = 0;
-    return kStatusNotSupported;
+    if (!hash_handle || secret_len < 0) return kStatusInvalidParam;
+    *static_cast<intptr_t*>(hash_handle) = 0;
+    BCryptAlgHandle alg{};
+    if (!resolve_bcrypt_alg(static_cast<uintptr_t>(algorithm), alg)) return kStatusInvalidHandle;
+    const bool is_hmac = alg.hmac || (secret != nullptr && secret_len > 0);
+    const bool is_reusable = alg.reusable || ((flags & kBCryptHashReusableFlag) != 0);
+    auto ctx = std::make_shared<BCryptHashContext>();
+    ctx->init(alg.alg, is_hmac, is_reusable, static_cast<const uint8_t*>(secret), static_cast<size_t>(secret_len));
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    const intptr_t h = kBCryptHashHandleBase + (g_next_bcrypt_hash++);
+    g_bcrypt_hashes[h] = std::move(ctx);
+    *static_cast<intptr_t*>(hash_handle) = h;
+    return kStatusSuccess;
 }
 
 uint32_t BCryptHashData(intptr_t hash_handle, void* input, int32_t input_len, int32_t flags) {
-    (void)hash_handle;
-    (void)input;
-    (void)input_len;
     (void)flags;
-    return kStatusNotSupported;
+    if (input_len < 0 || (input_len > 0 && !input)) return kStatusInvalidParam;
+    auto ctx = find_bcrypt_hash(hash_handle);
+    if (!ctx) return kStatusInvalidHandle;
+    if (ctx->finished) return kStatusInvalidHandle;
+    ctx->update(static_cast<const uint8_t*>(input), static_cast<size_t>(input_len));
+    return kStatusSuccess;
 }
 
 uint32_t BCryptFinishHash(intptr_t hash_handle, void* output, int32_t output_len, int32_t flags) {
-    (void)hash_handle;
-    (void)output;
-    (void)output_len;
     (void)flags;
-    return kStatusNotSupported;
+    if (!output || output_len < 0) return kStatusInvalidParam;
+    auto ctx = find_bcrypt_hash(hash_handle);
+    if (!ctx) return kStatusInvalidHandle;
+    if (ctx->finished) return kStatusInvalidHandle;
+    const uint32_t need = bcrypt_digest_len(ctx->alg);
+    if (static_cast<uint32_t>(output_len) < need) return kStatusBufferTooSmall;
+    ctx->finish(static_cast<uint8_t*>(output));
+    return kStatusSuccess;
 }
 
 uint32_t BCryptGetProperty(intptr_t obj, void* prop, void* output, int32_t output_len, void* result_len,
                            int32_t flags) {
-    (void)obj;
-    (void)prop;
-    (void)output;
-    (void)output_len;
     (void)flags;
-    if (result_len) *static_cast<int32_t*>(result_len) = 0;
-    return kStatusNotSupported;
+    if (!prop || !result_len || output_len < 0) return kStatusInvalidParam;
+    *static_cast<int32_t*>(result_len) = 0;
+
+    BCryptHashAlg alg = BCryptHashAlg::None;
+    BCryptAlgHandle a{};
+    if (resolve_bcrypt_alg(static_cast<uintptr_t>(obj), a)) {
+        alg = a.alg;
+    } else if (auto h = find_bcrypt_hash(obj)) {
+        alg = h->alg;
+    } else {
+        return kStatusInvalidHandle;
+    }
+
+    uint32_t val = 0;
+    if (utf16_iequals_ascii(prop, "HashDigestLength")) {
+        val = bcrypt_digest_len(alg);
+    } else if (utf16_iequals_ascii(prop, "HashBlockLength")) {
+        val = bcrypt_block_len(alg);
+    } else if (utf16_iequals_ascii(prop, "ObjectLength")) {
+        val = static_cast<uint32_t>(sizeof(BCryptHashContext));
+    } else {
+        return kStatusNotSupported;
+    }
+
+    *static_cast<int32_t*>(result_len) = 4;
+    if (!output) return kStatusSuccess;
+    if (output_len < 4) return kStatusBufferTooSmall;
+    std::memcpy(output, &val, 4);
+    return kStatusSuccess;
 }
 
 uint32_t BCryptDestroyHash(intptr_t hash_handle) {
-    (void)hash_handle;
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    g_bcrypt_hashes.erase(hash_handle);
     return kStatusSuccess;
 }
 
 uint32_t BCryptHash(uintptr_t algorithm, void* secret, int32_t secret_len, void* input, int32_t input_len,
                     void* output, int32_t output_len) {
-    (void)algorithm;
-    (void)secret;
-    (void)secret_len;
-    (void)input;
-    (void)input_len;
-    (void)output;
-    (void)output_len;
-    return kStatusNotSupported;
+    if (secret_len < 0 || input_len < 0 || output_len < 0 || !output || (input_len > 0 && !input))
+        return kStatusInvalidParam;
+    BCryptAlgHandle alg{};
+    if (!resolve_bcrypt_alg(algorithm, alg)) return kStatusInvalidHandle;
+    const uint32_t need = bcrypt_digest_len(alg.alg);
+    if (static_cast<uint32_t>(output_len) < need) return kStatusBufferTooSmall;
+    BCryptHashContext ctx{};
+    const bool is_hmac = alg.hmac || (secret != nullptr && secret_len > 0);
+    ctx.init(alg.alg, is_hmac, false, static_cast<const uint8_t*>(secret), static_cast<size_t>(secret_len));
+    if (input_len > 0) ctx.update(static_cast<const uint8_t*>(input), static_cast<size_t>(input_len));
+    ctx.finish(static_cast<uint8_t*>(output));
+    return kStatusSuccess;
 }
 
 void* GetCommandLineW() {
@@ -2348,6 +2465,65 @@ void radical_vita_stat_cache_commit_kind(uint64_t expected_gen, const char* path
 }
 
 #ifdef RADICAL_WIN32_SHIM_HOST_TEST
+struct BCryptAlgHandle {
+    BCryptHashAlg alg = BCryptHashAlg::None;
+    bool hmac = false;
+    bool reusable = false;
+};
+
+constexpr intptr_t kBCryptAlgHandleBase = 0x7D000000;
+constexpr intptr_t kBCryptHashHandleBase = 0x7C000000;
+constexpr int32_t kBCryptAlgHmacFlag = 0x00000008;
+constexpr int32_t kBCryptHashReusableFlag = 0x00000020;
+
+radical::platform::Mutex g_bcrypt_mu;
+std::unordered_map<intptr_t, BCryptAlgHandle> g_bcrypt_algs;
+std::unordered_map<intptr_t, std::shared_ptr<BCryptHashContext>> g_bcrypt_hashes;
+intptr_t g_next_bcrypt_alg = 1;
+intptr_t g_next_bcrypt_hash = 1;
+
+bool utf16_iequals_ascii(const void* wstr, const char* ascii) {
+    if (!wstr || !ascii) return false;
+    const auto* p = static_cast<const uint16_t*>(wstr);
+    size_t i = 0;
+    while (p[i] != 0 && ascii[i] != 0) {
+        uint16_t a = p[i];
+        uint16_t b = static_cast<uint8_t>(ascii[i]);
+        if (a >= 'a' && a <= 'z') a = uint16_t(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = uint16_t(b - 'a' + 'A');
+        if (a != b) return false;
+        ++i;
+    }
+    return p[i] == 0 && ascii[i] == 0;
+}
+
+bool decode_bcrypt_pseudo_handle(uintptr_t h, BCryptAlgHandle& out) {
+    switch (h) {
+        case 0x00000021u: out = {BCryptHashAlg::Md5, false, false}; return true;     // BCRYPT_MD5_ALG_HANDLE
+        case 0x00000031u: out = {BCryptHashAlg::Sha1, false, false}; return true;    // BCRYPT_SHA1_ALG_HANDLE
+        case 0x00000041u: out = {BCryptHashAlg::Sha256, false, false}; return true;  // BCRYPT_SHA256_ALG_HANDLE
+        case 0x00000111u: out = {BCryptHashAlg::Md5, true, false}; return true;      // BCRYPT_HMAC_MD5_ALG_HANDLE
+        case 0x00000121u: out = {BCryptHashAlg::Sha1, true, false}; return true;     // BCRYPT_HMAC_SHA1_ALG_HANDLE
+        case 0x00000131u: out = {BCryptHashAlg::Sha256, true, false}; return true;   // BCRYPT_HMAC_SHA256_ALG_HANDLE
+        default: return false;
+    }
+}
+
+bool resolve_bcrypt_alg(uintptr_t handle, BCryptAlgHandle& out) {
+    if (decode_bcrypt_pseudo_handle(handle, out)) return true;
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    auto it = g_bcrypt_algs.find(static_cast<intptr_t>(handle));
+    if (it == g_bcrypt_algs.end()) return false;
+    out = it->second;
+    return true;
+}
+
+std::shared_ptr<BCryptHashContext> find_bcrypt_hash(intptr_t handle) {
+    std::lock_guard<radical::platform::Mutex> lk(g_bcrypt_mu);
+    auto it = g_bcrypt_hashes.find(handle);
+    return (it != g_bcrypt_hashes.end()) ? it->second : nullptr;
+}
+
 }  // namespace radical_vita_shim_host_test
 #else
 }  // extern "C"
