@@ -1648,19 +1648,6 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
 
 }  // namespace
 
-int pick_message_receiver(const std::vector<MessageLevel>& levels, bool has_value, MessagePick* pick) {
-    *pick = MessagePick::None;
-    for (size_t i = 0; i < levels.size(); i++) {
-        const MessageLevel& l = levels[i];
-        if (!l.parameterless && !l.one_parameter) continue;  // nothing of that name here: look further up
-        if (has_value && l.one_parameter_fits) *pick = MessagePick::WithValue;
-        else if (l.parameterless) *pick = MessagePick::Parameterless;
-        else if (!has_value) *pick = MessagePick::RequiresOne;  // null: no argument, and the method needs one
-        return int(i);  // this level decides, whether it calls anything or not
-    }
-    return -1;
-}
-
 void log_no_receiver(const std::string& name) {
     // Unity's error, every time, on the Debug channel the game's own errors use.
     RERROR("Debug", "SendMessage %s has no receiver!", name.c_str());
@@ -2501,7 +2488,6 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->physics3d_watched = old->physics3d_watched;
             old->clear_physics3d_dirty();
 #endif
-            rt->mark_transform_changed();
             if (Transform* p = old->parent) {
                 auto it = std::find(p->children.begin(), p->children.end(), old);
                 if (it != p->children.end()) *it = rt;
@@ -2517,8 +2503,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
                 if (ch) {
                     ch->parent = rt;
                     ch->mark_world_pose_dirty();
+                    ch->propagate_clean_hint_up();
                 }
             }
+            rt->mark_transform_changed();
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;

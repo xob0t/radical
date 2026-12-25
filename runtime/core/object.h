@@ -471,15 +471,20 @@ public:
         if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
     }
     bool has_changed() const noexcept { return (has_changed_flags_ & kHasChanged) != 0; }
+    void propagate_clean_hint_up() noexcept {
+        if ((has_changed_flags_ & kSubtreeHasCleanChanged) == 0) return;
+        for (Transform* cur = parent; cur && (cur->has_changed_flags_ & kSubtreeHasCleanChanged) == 0;
+             cur = cur->parent) {
+            cur->has_changed_flags_ |= kSubtreeHasCleanChanged;
+        }
+    }
     void set_has_changed(bool v) noexcept {
         if (v) {
             has_changed_flags_ |= kHasChanged;
         } else {
             has_changed_flags_ &= uint8_t(~kHasChanged);
-            for (Transform* cur = this; cur && (cur->has_changed_flags_ & kSubtreeHasCleanChanged) == 0;
-                 cur = cur->parent) {
-                cur->has_changed_flags_ |= kSubtreeHasCleanChanged;
-            }
+            has_changed_flags_ |= kSubtreeHasCleanChanged;
+            propagate_clean_hint_up();
         }
     }
     bool world_pose_dirty() const noexcept { return (world_cache_flags_ & kWorldPoseValid) == 0; }

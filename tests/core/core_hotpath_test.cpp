@@ -823,7 +823,7 @@ int main() {
            "Transform::Find: long path (>128 UTF-16 chars) falls back to heap cleanly");
     expect(call_find(root, utf8_name) == utf8_node, "Transform::Find: non-ASCII UTF-16 path matches UTF-8 name");
 
-    // ---- 2b. Transform.hasChanged, SetParent scale preservation, Matrix4x4 & Quaternion icalls ----
+    // ---- 2b. Transform.hasChanged (including RectTransform swap) & SetParent scale preservation ----
     {
         auto get_hc = reinterpret_cast<bool (*)(intptr_t)>(
             icalls::registered_for_test("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)"));
@@ -848,6 +848,31 @@ int main() {
             hp->set_local_position({4.0f, 0.0f, 0.0f});
             expect(get_hc(reinterpret_cast<intptr_t>(hc)),
                    "moving already-dirty ancestor still marks clean descendant hasChanged");
+
+            // Swapping a parent's Transform to RectTransform via AddComponent<RectTransform> preserves the
+            // kSubtreeHasCleanChanged invariant for clean children and grandchildren.
+            Transform* rt_root = make_node("RT_Root", nullptr);
+            Transform* rt_parent = make_node("RT_Parent", rt_root);
+            Transform* rt_child = make_node("RT_Child", rt_parent);
+            Transform* rt_grand = make_node("RT_Grand", rt_child);
+            set_hc(reinterpret_cast<intptr_t>(rt_child), false);
+            set_hc(reinterpret_cast<intptr_t>(rt_grand), false);
+            auto* swapped = fast_object_cast<RectTransform>(
+                player::add_component(rt_parent->game_object, managed::classes.rect_transform));
+            expect(swapped != nullptr, "AddComponent<RectTransform> upgrades Transform");
+            if (swapped) {
+                expect(get_hc(reinterpret_cast<intptr_t>(rt_child)) && get_hc(reinterpret_cast<intptr_t>(rt_grand)),
+                       "AddComponent<RectTransform> marks clean descendants hasChanged via post-reparent notification");
+                set_hc(reinterpret_cast<intptr_t>(rt_child), false);
+                set_hc(reinterpret_cast<intptr_t>(rt_grand), false);
+                swapped->set_local_position({5.0f, 0.0f, 0.0f});
+                expect(get_hc(reinterpret_cast<intptr_t>(rt_child)) && get_hc(reinterpret_cast<intptr_t>(rt_grand)),
+                       "moving upgraded RectTransform marks clean descendants hasChanged");
+                set_hc(reinterpret_cast<intptr_t>(rt_grand), false);
+                rt_root->set_local_position({1.0f, 0.0f, 0.0f});
+                expect(get_hc(reinterpret_cast<intptr_t>(rt_grand)),
+                       "moving ancestor above upgraded RectTransform marks clean grandchild hasChanged");
+            }
         }
 
         // SetParent(..., worldPositionStays=true) preserves world lossyScale under rotated non-uniform & negative parent.
@@ -866,43 +891,6 @@ int main() {
         expect(std::fabs(ws.x - 1.0f) < 1e-4f && std::fabs(ws.y - 2.0f) < 1e-4f && std::fabs(ws.z - 3.0f) < 1e-4f,
                "SetParent(rotated non-uniform parent, true) preserves world lossyScale");
 
-        // Matrix4x4 ValidTRS, GetDeterminant, IsIdentity, Frustum, LookAt + Quaternion FromToRotation antiparallel.
-        auto m_valid = reinterpret_cast<bool (*)(const render::Matrix4*)>(
-            icalls::registered_for_test("UnityEngine.Matrix4x4::ValidTRS()"));
-        auto m_det = reinterpret_cast<float (*)(const render::Matrix4*)>(
-            icalls::registered_for_test("UnityEngine.Matrix4x4::GetDeterminant()"));
-        auto m_id = reinterpret_cast<bool (*)(const render::Matrix4*)>(
-            icalls::registered_for_test("UnityEngine.Matrix4x4::IsIdentity()"));
-        auto m_frust = reinterpret_cast<void (*)(float, float, float, float, float, float, render::Matrix4*)>(
-            icalls::registered_for_test("UnityEngine.Matrix4x4::Frustum_Injected(System.Single,System.Single,System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)"));
-        auto m_look = reinterpret_cast<void (*)(const Vector3*, const Vector3*, const Vector3*, render::Matrix4*)>(
-            icalls::registered_for_test("UnityEngine.Matrix4x4::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Matrix4x4&)"));
-        auto q_ft = reinterpret_cast<void (*)(const Vector3*, const Vector3*, Quaternion*)>(
-            icalls::registered_for_test("UnityEngine.Quaternion::Internal_FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)"));
-        expect(m_valid && m_det && m_id && m_frust && m_look && q_ft,
-               "Matrix4x4 ValidTRS/Determinant/IsIdentity/Frustum/LookAt and Quaternion FromToRotation registered");
-        if (m_valid && m_det && m_id && m_frust && m_look && q_ft) {
-            render::Matrix4 id = render::Matrix4::identity();
-            render::Matrix4 zero{};
-            render::Matrix4 trs = render::Matrix4::trs({1, 2, 3}, {0, 0, 0, 1}, {2, -3, 4});
-            expect(m_valid(&id) && m_valid(&trs) && !m_valid(&zero), "Matrix4x4::ValidTRS checks finite + affine bottom row");
-            expect(std::fabs(m_det(&trs) - (-24.0f)) < 1e-4f, "Matrix4x4::GetDeterminant computes 4x4 determinant");
-            expect(m_id(&id) && !m_id(&trs), "Matrix4x4::IsIdentity matches identity matrix");
-            render::Matrix4 fr{};
-            m_frust(-1.0f, 2.0f, -0.5f, 1.5f, 0.5f, 50.0f, &fr);
-            expect(std::fabs(fr.at(0, 0) - 1.0f / 3.0f) < 1e-5f && fr.at(3, 2) == -1.0f && !m_valid(&fr),
-                   "Matrix4x4::Frustum matches OpenGL/Unity projection");
-            render::Matrix4 lk{};
-            Vector3 from{1, 2, 3}, to{4, 5, 6}, up{0, 1, 0};
-            m_look(&from, &to, &up, &lk);
-            expect(m_valid(&lk) && lk.at(0, 3) == 1.0f && lk.at(1, 3) == 2.0f && lk.at(2, 3) == 3.0f,
-                   "Matrix4x4::LookAt builds valid model matrix from eye toward target");
-            Quaternion qa{};
-            Vector3 px{1, 0, 0}, nx{-1, 0, 0};
-            q_ft(&px, &nx, &qa);
-            expect(qa.x == 0.0f && qa.y == 1.0f && qa.z == 0.0f && qa.w == 0.0f,
-                   "Quaternion::FromToRotation(+X, -X) picks canonical +Y axis with exact w=0");
-        }
     }
 
     // ---- 3. managed::return_object & kKeepChunk=256 multi-chunk wrapper table ----

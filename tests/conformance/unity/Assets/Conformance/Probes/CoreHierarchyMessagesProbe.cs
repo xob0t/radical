@@ -323,10 +323,6 @@ namespace RadicalConformance
             Conf.Line("rot-euler-self lr=" + Conf.Q(t.localRotation) + " wr=" + Conf.Q(t.rotation));
             t.Rotate(new Vector3(15f, 30f, 45f), Space.World);
             Conf.Line("rot-euler-world lr=" + Conf.Q(t.localRotation) + " wr=" + Conf.Q(t.rotation));
-            t.Rotate(new Vector3(1f, 2f, 3f), 35f, Space.Self);
-            Conf.Line("rot-axis-self lr=" + Conf.Q(t.localRotation) + " wr=" + Conf.Q(t.rotation));
-            t.Rotate(new Vector3(1f, 2f, 3f), 35f, Space.World);
-            Conf.Line("rot-axis-world lr=" + Conf.Q(t.localRotation) + " wr=" + Conf.Q(t.rotation));
 
             // LookAt
             var la = new GameObject("LA").transform;

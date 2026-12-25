@@ -387,6 +387,9 @@ const YieldClassInfo& yield_class_info(Il2CppClass* ck) {
 // Caller must hold managed::DispatchScope on the player thread.
 void step_coroutine(intptr_t coro_id);
 
+// Resumes coroutines waiting via `yield return child` immediately on normal child completion.
+// Children terminated early via StopCoroutine or owner destruction fall back to the next-frame
+// tick_coroutines WaitKind::Coroutine check to wake any waiters.
 // Caller must hold managed::DispatchScope on the player thread.
 void resume_coroutine_waiters(intptr_t finished_id) {
     std::vector<std::pair<intptr_t, uint64_t>> waiters;

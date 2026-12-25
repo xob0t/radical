@@ -67,34 +67,6 @@ int main() {
         expect(icalls::registered_for_test(sig.c_str()) != nullptr, family);
     }
 
-    // The choice of method, by class level (most derived first).
-    using player::MessageLevel;
-    using player::MessagePick;
-    MessagePick pick;
-    auto lv = [](bool none, bool one, bool fits) {
-        MessageLevel l;
-        l.parameterless = none;
-        l.one_parameter = one;
-        l.one_parameter_fits = fits;
-        return l;
-    };
-    expect(player::pick_message_receiver({lv(false, true, true)}, false, &pick) == 0 && pick == MessagePick::RequiresOne,
-           "null means no argument: a one-parameter method isn't called (Unity's 'requires 1' error)");
-    expect(player::pick_message_receiver({lv(true, true, false)}, false, &pick) == 0 && pick == MessagePick::Parameterless,
-           "null: the parameterless overload");
-    expect(player::pick_message_receiver({lv(true, true, true)}, true, &pick) == 0 && pick == MessagePick::WithValue,
-           "a value: the one-parameter method it fits");
-    expect(player::pick_message_receiver({lv(true, true, false)}, true, &pick) == 0 && pick == MessagePick::Parameterless,
-           "a value that fits no parameter: the parameterless method, the value ignored");
-    expect(player::pick_message_receiver({lv(false, false, false), lv(false, true, true)}, true, &pick) == 1 &&
-               pick == MessagePick::WithValue,
-           "a level without the name defers to its base");
-    expect(player::pick_message_receiver({lv(true, false, false), lv(false, true, true)}, true, &pick) == 0 &&
-               pick == MessagePick::Parameterless,
-           "the most derived level with the name decides, even over a base method the value fits");
-    expect(player::pick_message_receiver({lv(false, false, false)}, true, &pick) == -1 && pick == MessagePick::None,
-           "no level has the name: nothing");
-
     auto created = reinterpret_cast<void (*)(intptr_t)>(
         icalls::registered_for_test("UnityEngine.MonoBehaviour::OnCancellationTokenCreated_Injected(System.IntPtr)"));
     expect(created != nullptr, "MonoBehaviour.OnCancellationTokenCreated is registered");
@@ -115,13 +87,18 @@ int main() {
     // - raise_cancellation does not cache a null MethodInfo forever before managed::classes.mono_behaviour is set;
     // - send_destroy re-checks destroyed / on_destroy_sent after raise_cancellation.
     {
+        struct FakeClass;
         struct FakeMethod {
             const char* name;
             Il2CppClass* klass;
+            uint32_t argc = 0;
+            FakeClass* param_cls = nullptr;
+            const char* tag = nullptr;
         };
         struct FakeClass {
             const char* name;
             std::vector<FakeMethod> methods;
+            FakeClass* parent = nullptr;
         };
         struct FakeObject {
             FakeClass* klass;
@@ -130,12 +107,32 @@ int main() {
 
         static FakeClass mb_base_cls{"MonoBehaviour", {{"RaiseCancellation", nullptr}}};
         mb_base_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&mb_base_cls);
-        static FakeClass ping_cls{"PingReceiver", {{"OnPing", nullptr}, {"OnValue", nullptr}}};
-        for (auto& method : ping_cls.methods) method.klass = reinterpret_cast<Il2CppClass*>(&ping_cls);
         static FakeClass value_cls{"Value", {}};
+        static FakeClass wrong_cls{"WrongValue", {}};
+        static FakeClass ping_cls{"PingReceiver",
+                                  {{"OnPing", nullptr, 0, nullptr, nullptr},
+                                   {"OnValue", nullptr, 1, &value_cls, nullptr}}};
+        for (auto& method : ping_cls.methods) method.klass = reinterpret_cast<Il2CppClass*>(&ping_cls);
         static FakeObject payload{&value_cls, nullptr};
+        static FakeObject wrong_payload{&wrong_cls, nullptr};
         static FakeClass destroy_cls{"DestroyScript", {{"OnDestroy", nullptr}}};
         destroy_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&destroy_cls);
+
+        // Single-slot SendMessage resolution classes (base + derived, declaration order).
+        static FakeClass slot_base_cls{
+            "SlotBase",
+            {{"BaseOnly", nullptr, 1, &value_cls, "Base.BaseOnly(V)"},
+             {"Shadowed", nullptr, 1, &value_cls, "Base.Shadowed(V)"}}};
+        for (auto& method : slot_base_cls.methods) method.klass = reinterpret_cast<Il2CppClass*>(&slot_base_cls);
+        static FakeClass slot_derived_cls{
+            "SlotDerived",
+            {{"NoArgFirst", nullptr, 0, nullptr, "D.NoArgFirst()"},
+             {"NoArgFirst", nullptr, 1, &value_cls, "D.NoArgFirst(V)"},
+             {"ArgFirst", nullptr, 1, &value_cls, "D.ArgFirst(V)"},
+             {"ArgFirst", nullptr, 0, nullptr, "D.ArgFirst()"},
+             {"Shadowed", nullptr, 0, nullptr, "D.Shadowed()"}},
+            &slot_base_cls};
+        for (auto& method : slot_derived_cls.methods) method.klass = reinterpret_cast<Il2CppClass*>(&slot_derived_cls);
 
         static std::vector<std::string> g_calls;
         static Transform* g_reparent_on_ping = nullptr;
@@ -147,7 +144,14 @@ int main() {
             return k ? reinterpret_cast<FakeClass*>(k)->name : "";
         };
         il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) -> const char* { return ""; };
-        il2cpp::il2cpp_class_get_parent = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
+            return k ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeClass*>(k)->parent) : nullptr;
+        };
+        il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+            for (auto* c = reinterpret_cast<FakeClass*>(k); c; c = c->parent)
+                if (reinterpret_cast<Il2CppClass*>(c) == base) return true;
+            return false;
+        };
         il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
         il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
             if (!k || !iter) return nullptr;
@@ -158,23 +162,27 @@ int main() {
             return reinterpret_cast<const MethodInfo*>(&fc->methods[idx]);
         };
         il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
-            if (!k || !name || argc != 0) return nullptr;
+            if (!k || !name) return nullptr;
             auto* fc = reinterpret_cast<FakeClass*>(k);
             for (auto& m : fc->methods)
-                if (std::strcmp(m.name, name) == 0) return reinterpret_cast<const MethodInfo*>(&m);
+                if (std::strcmp(m.name, name) == 0 && (argc < 0 || int(m.argc) == argc))
+                    return reinterpret_cast<const MethodInfo*>(&m);
             return nullptr;
         };
         il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* {
             return m ? reinterpret_cast<const FakeMethod*>(m)->name : "";
         };
         il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
-            return reinterpret_cast<const FakeMethod*>(m) == &ping_cls.methods[1] ? 1 : 0;
+            return m ? reinterpret_cast<const FakeMethod*>(m)->argc : 0;
         };
-        il2cpp::il2cpp_method_get_param = [](const MethodInfo*, uint32_t) {
-            return reinterpret_cast<const Il2CppType*>(&value_cls);
+        il2cpp::il2cpp_method_get_param = [](const MethodInfo* m, uint32_t) {
+            auto* fm = reinterpret_cast<const FakeMethod*>(m);
+            return reinterpret_cast<const Il2CppType*>(fm && fm->param_cls ? fm->param_cls : &value_cls);
         };
         il2cpp::il2cpp_type_is_byref = [](const Il2CppType*) { return false; };
-        il2cpp::il2cpp_class_from_type = [](const Il2CppType*) { return reinterpret_cast<Il2CppClass*>(&value_cls); };
+        il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) {
+            return reinterpret_cast<Il2CppClass*>(const_cast<Il2CppType*>(t));
+        };
         il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass*) { return false; };
         il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Il2CppChar*>(s); };
         il2cpp::il2cpp_string_length = [](Il2CppString* s) -> int32_t {
@@ -201,7 +209,9 @@ int main() {
             auto* fm = reinterpret_cast<const FakeMethod*>(m);
             auto* fo = static_cast<FakeObject*>(obj);
             if (!fm || !fo || !fo->native) return nullptr;
-            if (std::strcmp(fm->name, "OnValue") == 0) {
+            if (fm->tag) {
+                g_calls.push_back(fm->tag);
+            } else if (std::strcmp(fm->name, "OnValue") == 0) {
                 expect(args && args[0] == &payload, "direct message preserves the managed payload");
                 g_calls.push_back(fo->native->game_object->name.str());
             } else if (std::strcmp(fm->name, "OnPing") == 0) {
@@ -302,6 +312,37 @@ int main() {
         g_destroy_in_cancel = nullptr;
         expect(g_on_destroy_calls == 0,
                "send_destroy re-checks on_destroy_sent after raise_cancellation and does not send OnDestroy twice");
+
+        // Unity single-slot SendMessage method resolution (first 0- or 1-arg method per class level decides).
+        auto [slot_go, slot_t] = make_node("SlotTarget", &slot_derived_cls);
+        (void)slot_t;
+        g_calls.clear();
+        expect(player::send_message(slot_go, "NoArgFirst", reinterpret_cast<Il2CppObject*>(&payload), 1) &&
+                   g_calls == std::vector<std::string>{"D.NoArgFirst()"},
+               "single-slot: 0-arg declared before 1-arg wins even when a matching value is passed");
+        g_calls.clear();
+        expect(player::send_message(slot_go, "NoArgFirst", nullptr, 1) &&
+                   g_calls == std::vector<std::string>{"D.NoArgFirst()"},
+               "single-slot: 0-arg declared first matches null argument");
+        g_calls.clear();
+        expect(player::send_message(slot_go, "ArgFirst", reinterpret_cast<Il2CppObject*>(&payload), 1) &&
+                   g_calls == std::vector<std::string>{"D.ArgFirst(V)"},
+               "single-slot: 1-arg declared first matches compatible payload");
+        g_calls.clear();
+        expect(!player::send_message(slot_go, "ArgFirst", nullptr, 1) && g_calls.empty(),
+               "single-slot: 1-arg declared first fails with null rather than falling back to a later 0-arg overload");
+        g_calls.clear();
+        expect(!player::send_message(slot_go, "ArgFirst", reinterpret_cast<Il2CppObject*>(&wrong_payload), 1) &&
+                   g_calls.empty(),
+               "single-slot: 1-arg declared first rejects incompatible payload without falling back");
+        g_calls.clear();
+        expect(player::send_message(slot_go, "Shadowed", reinterpret_cast<Il2CppObject*>(&payload), 1) &&
+                   g_calls == std::vector<std::string>{"D.Shadowed()"},
+               "single-slot: derived 0-arg shadows base 1-arg even when a matching value is passed");
+        g_calls.clear();
+        expect(player::send_message(slot_go, "BaseOnly", reinterpret_cast<Il2CppObject*>(&payload), 1) &&
+                   g_calls == std::vector<std::string>{"Base.BaseOnly(V)"},
+               "single-slot: class level without the method name defers to base class");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

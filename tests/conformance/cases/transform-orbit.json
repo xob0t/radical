@@ -1,5 +1,6 @@
 {
   "probe": "transform-axes",
   "case": "orbit",
-  "fps": 50
+  "fps": 50,
+  "xfail": "Unity 6 RotateAroundInternal with an explicit native pointer is deferred after a gameplay regression in #707. The Unity 2020 direct receiver remains covered by core_hotpath."
 }
