@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "core/math.h"
 #include "core/object.h"
@@ -11,10 +13,24 @@ namespace radical {
 
 class Camera final : public Behaviour {
 public:
+    struct CommandBufferRef {
+        int32_t event = 0;
+        intptr_t handle = 0;
+        void* gc_handle = nullptr;
+        Il2CppObject* fallback_obj = nullptr;
+    };
+    static inline void (*retire_command_buffers_hook)(Camera*) = nullptr;
+
     inline Camera();
-    ~Camera() override { begin_destroy(); }
+    ~Camera() override {
+        if (!retired_ && retire_command_buffers_hook && !command_buffers.empty()) retire_command_buffers_hook(this);
+        command_buffers.clear();
+        begin_destroy();
+    }
     void on_retire() override {
         enable_order = 0;
+        if (retire_command_buffers_hook && !command_buffers.empty()) retire_command_buffers_hook(this);
+        command_buffers.clear();
         Behaviour::on_retire();
     }
     // Monotonic sequence stamped when this camera becomes active-and-enabled (or re-inserted via
@@ -43,6 +59,22 @@ public:
     // Depth sets _CameraDepthTexture before the camera draws (render::camera_depth_texture).
     int32_t depth_texture_mode = 0;
     Vector2 lens_shift{0, 0};  // a physical perspective camera's, in sensor sizes
+    bool allow_msaa = true;
+    bool use_occlusion_culling = true;
+    bool use_jittered_proj_for_transparent = true;
+    int32_t camera_type = 1;       // CameraType.Game
+    int32_t event_mask = -1;       // all layers
+    int32_t target_display = 0;
+    int32_t stereo_target_eye = 3; // StereoTargetEyeMask.Both
+    bool has_custom_projection = false;
+    render::Matrix4 custom_projection = render::Matrix4::identity();
+    bool has_custom_world_to_camera = false;
+    render::Matrix4 custom_world_to_camera = render::Matrix4::identity();
+    bool has_non_jittered_projection = false;
+    render::Matrix4 non_jittered_projection = render::Matrix4::identity();
+    Object* replacement_shader = nullptr;
+    std::string replacement_tag;
+    std::vector<CommandBufferRef> command_buffers;
 
     // Main-thread geometry cache for camera_world_to_local / camera_world_to_camera /
     // camera_pixel_rect / camera_aspect / camera_projection / camera_world_to_viewport /

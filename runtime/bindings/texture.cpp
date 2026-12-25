@@ -9,11 +9,16 @@
 #include "core/log.h"
 #include "render/formats.h"
 #include "render/half_color.h"
+#include "render/image.h"
 #include "render/objects.h"
+#include "render/properties.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+
+extern "C" int stbi_write_jpg_to_func(void (*func)(void*, void*, int), void* context, int x, int y, int comp,
+                                      const void* data, int quality);
 
 using namespace radical;
 using namespace radical::render;
@@ -236,6 +241,19 @@ RADICAL_ICALL("UnityEngine.Texture::get_mipmapCount_Injected(System.IntPtr)", in
               (intptr_t self)) {
     Texture* t = object_cast<Texture>(self);
     return t ? std::max(1, t->mip_count) : 1;
+}
+
+RADICAL_ICALL("UnityEngine.Texture::set_mipMapBias(System.Single)", void, texture_set_mip_map_bias_direct,
+              (Il2CppObject* self, float bias)) {
+    if (Texture* t = object_cast<Texture>(managed::cached_ptr(self)); t && t->mip_bias != bias) {
+        t->mip_bias = bias;
+        bump_texture_state_generation();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Texture::GetDimension()", int32_t, texture_get_dimension_direct, (Il2CppObject* self)) {
+    Texture* t = object_cast<Texture>(managed::cached_ptr(self));
+    return t ? t->texture_dimension() : 0;  // TextureDimension.None
 }
 
 RADICAL_DIRECT_CALL0("UnityEngine.Texture::GetDataWidth()", int32_t, texture_width_direct, texture_get_data_width)
@@ -480,12 +498,139 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixelBilinearImpl_Injected(System.IntPt
                     lerp_color(sample(ix0, iy1), sample(ix1, iy1), tx), ty);
 }
 
+namespace {
+
+Il2CppClass* byte_class() {
+    static Il2CppClass* k = managed::find_class("System", "Byte");
+    return k ? k : managed::classes.object;
+}
+
+Il2CppArray* make_byte_array(const uint8_t* data, size_t size) {
+    Il2CppClass* k = byte_class();
+    if (!k) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(k, size);
+    if (!arr) return nullptr;
+    if (size > 0 && data) std::memcpy(managed::array_data(arr), data, size);
+    return arr;
+}
+
+bool read_raw_texture_bytes(Texture2D* t, std::vector<uint8_t>& out) {
+    if (!t || t->width <= 0 || t->height <= 0) return false;
+    t->load_source();
+    const size_t n_pixels = size_t(t->width) * size_t(t->height);
+    if (t->pixels_level == 0 && !t->pixels.empty()) {
+        const size_t mip0 = fmt::mip_size(t->texture_format, t->width, t->height);
+        const bool direct_match =
+            (t->texture_format == fmt::tex::RGBA32 && t->pixel_format == gfx::Format::RGBA8) ||
+            (t->texture_format == fmt::tex::BGRA32 && t->pixel_format == gfx::Format::BGRA8) ||
+            (t->texture_format == fmt::tex::R8 && t->pixel_format == gfx::Format::R8) ||
+            (t->texture_format == fmt::tex::Alpha8 && t->pixel_format == gfx::Format::A8) ||
+            (t->texture_format == fmt::tex::RG16 && t->pixel_format == gfx::Format::RG8) ||
+            (t->texture_format == fmt::tex::RGBAHalf && t->pixel_format == gfx::Format::RGBA16F) ||
+            (t->texture_format == fmt::tex::RGBAFloat && t->pixel_format == gfx::Format::RGBA32F);
+        if (direct_match && mip0 > 0 && t->pixels.size() >= mip0) {
+            out.assign(t->pixels.data(), t->pixels.data() + mip0);
+            return true;
+        }
+    }
+    std::vector<uint8_t> rgba;
+    if (!t->read_rgba8(0, 0, t->width, t->height, rgba)) return false;
+    switch (t->texture_format) {
+        case fmt::tex::RGB24:
+            out.resize(n_pixels * 3);
+            for (size_t i = 0; i < n_pixels; ++i) {
+                out[i * 3 + 0] = rgba[i * 4 + 0];
+                out[i * 3 + 1] = rgba[i * 4 + 1];
+                out[i * 3 + 2] = rgba[i * 4 + 2];
+            }
+            return true;
+        case fmt::tex::ARGB32:
+            out.resize(n_pixels * 4);
+            for (size_t i = 0; i < n_pixels; ++i) {
+                out[i * 4 + 0] = rgba[i * 4 + 3];
+                out[i * 4 + 1] = rgba[i * 4 + 0];
+                out[i * 4 + 2] = rgba[i * 4 + 1];
+                out[i * 4 + 3] = rgba[i * 4 + 2];
+            }
+            return true;
+        case fmt::tex::BGRA32:
+            out.resize(n_pixels * 4);
+            for (size_t i = 0; i < n_pixels; ++i) {
+                out[i * 4 + 0] = rgba[i * 4 + 2];
+                out[i * 4 + 1] = rgba[i * 4 + 1];
+                out[i * 4 + 2] = rgba[i * 4 + 0];
+                out[i * 4 + 3] = rgba[i * 4 + 3];
+            }
+            return true;
+        case fmt::tex::Alpha8:
+            out.resize(n_pixels);
+            for (size_t i = 0; i < n_pixels; ++i) out[i] = rgba[i * 4 + 3];
+            return true;
+        case fmt::tex::R8:
+            out.resize(n_pixels);
+            for (size_t i = 0; i < n_pixels; ++i) out[i] = rgba[i * 4 + 0];
+            return true;
+        default:
+            out = std::move(rgba);
+            return true;
+    }
+}
+
+void append_encoded_bytes(void* ctx, void* data, int size) {
+    if (!ctx || !data || size <= 0) return;
+    auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    out->insert(out->end(), bytes, bytes + size);
+}
+
+bool read_top_down_rgba8(Texture2D* t, std::vector<uint8_t>& flipped) {
+    std::vector<uint8_t> rgba;
+    if (!t->read_rgba8(0, 0, t->width, t->height, rgba)) return false;
+    const size_t row = size_t(t->width) * 4;
+    flipped.resize(rgba.size());
+    for (int y = 0; y < t->height; ++y)
+        std::memcpy(flipped.data() + size_t(y) * row, rgba.data() + size_t(t->height - 1 - y) * row, row);
+    return true;
+}
+
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.Texture2D::GetRawTextureData_Injected(System.IntPtr)", Il2CppArray*,
               texture2d_get_raw_texture_data, (intptr_t self)) {
     auto* t = object_cast<Texture2D>(self);
-    if (t && !t->is_readable()) throw_not_readable(t);
-    if (t) RWARN("texture", "GetRawTextureData: '%s' isn't read (not implemented)", t->name.c_str());
-    return nullptr;
+    if (!t) return nullptr;
+    if (!t->is_readable()) throw_not_readable(t);
+    std::vector<uint8_t> raw;
+    if (!read_raw_texture_bytes(t, raw)) {
+        RWARN("texture", "GetRawTextureData: '%s' of format %d isn't read", t->name.c_str(), int(t->texture_format));
+        return nullptr;
+    }
+    return make_byte_array(raw.data(), raw.size());
+}
+
+RADICAL_DIRECT_CALL0("UnityEngine.Texture2D::GetRawTextureData()", Il2CppArray*, texture2d_get_raw_texture_data_direct,
+                     texture2d_get_raw_texture_data)
+
+RADICAL_ICALL("UnityEngine.Texture2D::LoadRawTextureDataImplArray(System.Byte[])", bool,
+              texture2d_load_raw_texture_data_array_direct, (Il2CppObject* self, Il2CppArray* data)) {
+    auto* t = object_cast<Texture2D>(managed::cached_ptr(self));
+    if (!t || !t->readable || !data || t->width <= 0 || t->height <= 0) return false;
+    const size_t len = il2cpp::il2cpp_array_length(data);
+    const auto* src = static_cast<const uint8_t*>(managed::array_data(data));
+    const size_t need = fmt::mip_size(t->texture_format, t->width, t->height);
+    if (!src || need == 0 || len < need) return false;
+    gfx::Format out_fmt = gfx::Format::RGBA8;
+    std::vector<uint8_t> decoded;
+    if (!fmt::decode(t->texture_format, t->width, t->height, 1, src, len, out_fmt, decoded)) return false;
+    t->revoke_prewarm_eviction();
+    t->clear_stored();
+    t->pixel_format = out_fmt;
+    t->pixels = std::move(decoded);
+    t->pixels_level = 0;
+    t->pixels_have_mips = false;
+    t->dirty = true;
+    bump_texture_state_generation();
+    return true;
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::get_format_Injected(System.IntPtr)", int32_t, texture2d_get_format, (intptr_t self)) {
@@ -835,6 +980,31 @@ RADICAL_ICALL("UnityEngine.ImageConversion::LoadImage(UnityEngine.Texture2D,Syst
     return image_conversion_load_image(managed::cached_ptr(tex), &span, mark_non_readable);
 }
 
+RADICAL_ICALL("UnityEngine.ImageConversion::EncodeToPNG(UnityEngine.Texture2D)", Il2CppArray*,
+              image_conversion_encode_png_direct, (Il2CppObject* tex)) {
+    auto* t = object_cast<Texture2D>(managed::cached_ptr(tex));
+    if (!t || t->width <= 0 || t->height <= 0) return nullptr;
+    if (!t->is_readable()) throw_not_readable(t);
+    std::vector<uint8_t> flipped;
+    if (!read_top_down_rgba8(t, flipped)) return nullptr;
+    std::vector<uint8_t> png;
+    if (!image::encode_png(flipped.data(), t->width, t->height, png)) return nullptr;
+    return make_byte_array(png.data(), png.size());
+}
+
+RADICAL_ICALL("UnityEngine.ImageConversion::EncodeToJPG(UnityEngine.Texture2D,System.Int32)", Il2CppArray*,
+              image_conversion_encode_jpg_direct, (Il2CppObject* tex, int32_t quality)) {
+    auto* t = object_cast<Texture2D>(managed::cached_ptr(tex));
+    if (!t || t->width <= 0 || t->height <= 0) return nullptr;
+    if (!t->is_readable()) throw_not_readable(t);
+    std::vector<uint8_t> flipped;
+    if (!read_top_down_rgba8(t, flipped)) return nullptr;
+    std::vector<uint8_t> jpg;
+    const int q = std::clamp(int(quality), 1, 100);
+    if (!stbi_write_jpg_to_func(append_encoded_bytes, &jpg, t->width, t->height, 4, flipped.data(), q)) return nullptr;
+    return make_byte_array(jpg.data(), jpg.size());
+}
+
 // --- RenderTexture ---------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RenderTexture::Internal_Create(UnityEngine.RenderTexture)", void, render_texture_create_object,
@@ -1063,6 +1233,321 @@ RADICAL_ICALL("UnityEngine.RenderTexture::GetActive()", Il2CppObject*, render_te
 RADICAL_DIRECT_VOID0("UnityEngine.RenderTexture::SetActive(UnityEngine.RenderTexture)",
                      render_texture_set_active_direct, render_texture_set_active)
 
+namespace {
+// UnityEngine.RenderTextureCreationFlags bit masks stored in RenderTexture::creation_flags.
+constexpr uint32_t kRtFlagEnableRandomWrite = 1u << 4;
+constexpr uint32_t kRtFlagDynamicScale = 1u << 10;
+constexpr uint32_t kRtFlagBindMS = 1u << 11;
+}  // namespace
+
+RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_useMipMap(System.Boolean)", render_texture_set_use_mipmap_direct,
+                   render_texture_set_use_mipmap, bool)
+
+RADICAL_ICALL("UnityEngine.RenderTexture::get_useMipMap()", bool, render_texture_get_use_mipmap_direct,
+              (Il2CppObject* self)) {
+    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+    return rt && rt->use_mipmap;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::get_antiAliasing()", int32_t, render_texture_get_aa_direct,
+              (Il2CppObject* self)) {
+    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+    return rt ? rt->msaa : 1;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_antiAliasing(System.Int32)", void, render_texture_set_aa_direct,
+              (Il2CppObject* self, int32_t v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self))) {
+        const int next = std::max(1, int(v));
+        if (rt->msaa != next) {
+            flush_deferred_blit_for(rt);
+            rt->msaa = next;
+        }
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_autoGenerateMips(System.Boolean)", void,
+              render_texture_set_auto_gen_mips_direct, (Il2CppObject* self, bool v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self)); rt && rt->auto_generate_mips != v) {
+        flush_deferred_blit_for(rt);
+        rt->auto_generate_mips = v;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_enableRandomWrite(System.Boolean)", void,
+              render_texture_set_enable_random_write_direct, (Il2CppObject* self, bool v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self))) {
+        if (v) rt->creation_flags |= kRtFlagEnableRandomWrite;
+        else rt->creation_flags &= ~kRtFlagEnableRandomWrite;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::get_volumeDepth()", int32_t, render_texture_get_volume_depth_direct,
+              (Il2CppObject* self)) {
+    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+    return rt ? rt->volume_depth : 1;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_volumeDepth(System.Int32)", void, render_texture_set_volume_depth_direct,
+              (Il2CppObject* self, int32_t v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self))) {
+        const int next = std::max(1, int(v));
+        if (rt->volume_depth != next) {
+            flush_deferred_blit_for(rt);
+            rt->volume_depth = next;
+        }
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::get_useDynamicScale()", bool, render_texture_get_use_dynamic_scale_direct,
+              (Il2CppObject* self)) {
+    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+    return rt && (rt->creation_flags & kRtFlagDynamicScale) != 0;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_useDynamicScale(System.Boolean)", void,
+              render_texture_set_use_dynamic_scale_direct, (Il2CppObject* self, bool v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self))) {
+        if (v) rt->creation_flags |= kRtFlagDynamicScale;
+        else rt->creation_flags &= ~kRtFlagDynamicScale;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_bindTextureMS(System.Boolean)", void,
+              render_texture_set_bind_texture_ms_direct, (Il2CppObject* self, bool v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self))) {
+        if (v) rt->creation_flags |= kRtFlagBindMS;
+        else rt->creation_flags &= ~kRtFlagBindMS;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_memorylessMode(UnityEngine.RenderTextureMemoryless)", void,
+              render_texture_set_memoryless_direct, (Il2CppObject* self, int32_t v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self))) rt->memoryless = v;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::get_dimension()", int32_t, render_texture_get_dimension_direct,
+              (Il2CppObject* self)) {
+    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+    return rt ? rt->dimension : 2;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_dimension(UnityEngine.Rendering.TextureDimension)", void,
+              render_texture_set_dimension_direct, (Il2CppObject* self, int32_t v)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self)); rt && rt->dimension != v) {
+        flush_deferred_blit_for(rt);
+        rt->dimension = v;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::set_stencilFormat(UnityEngine.Experimental.Rendering.GraphicsFormat)", void,
+              render_texture_set_stencil_format_direct, (Il2CppObject* self, int32_t f)) {
+    if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self)); rt && rt->stencil_format != f) {
+        flush_deferred_blit_for(rt);
+        rt->stencil_format = f;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::MarkRestoreExpected()", void, render_texture_mark_restore_expected_direct,
+              (Il2CppObject* self)) {
+    (void)self;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::DiscardContents(System.Boolean,System.Boolean)", void,
+              render_texture_discard_contents_direct, (Il2CppObject* self, bool discard_color, bool discard_depth)) {
+    (void)self;
+    (void)discard_color;
+    (void)discard_depth;
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::SetGlobalShaderProperty(System.String)", void,
+              render_texture_set_global_shader_property_direct, (Il2CppObject* self, Il2CppString* property_name)) {
+    auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
+    if (!rt || !property_name) return;
+    const int32_t id = property_id_utf16(il2cpp::il2cpp_string_chars(property_name),
+                                         il2cpp::il2cpp_string_length(property_name));
+    global_properties().set_texture(id, rt);
+}
+
+// --- Cubemap, Texture3D, Texture2DArray, CubemapArray ---------------------------------------
+
+namespace {
+
+// Script-created Texture3D / Texture2DArray / CubemapArray backed by ClassID::Texture so base
+// Texture icalls (width, height, dimension, filterMode, wrapMode, mipMapBias, Destroy) work uniformly.
+class ScriptTexture final : public Texture {
+public:
+    explicit ScriptTexture(int32_t dim) : Texture(ClassID::Texture, DeferRegister{}), dimension_(dim) {
+        register_object();
+    }
+    ~ScriptTexture() override {
+        begin_destroy();
+        if (!retired_) forget_texture(this);
+    }
+    void on_retire() override {
+        bump_texture_state_generation();
+        forget_texture(this);
+    }
+    gfx::Texture* gpu() override { return nullptr; }
+    int32_t texture_dimension() const override { return dimension_; }
+
+    int32_t dimension_ = 2;
+    int32_t depth_or_slices = 1;
+    bool readable = true;
+};
+
+ScriptTexture* script_texture_cast(Il2CppObject* self) {
+    Object* o = object_from_ptr(managed::cached_ptr(self));
+    return (o && o->class_id == ClassID::Texture) ? static_cast<ScriptTexture*>(o) : nullptr;
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Cubemap::Internal_CreateImpl(UnityEngine.Cubemap,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)",
+              bool, cubemap_create_direct,
+              (Il2CppObject* self, int32_t ext, int32_t mip_count, int32_t format, int32_t flags, intptr_t native_tex)) {
+    (void)flags;
+    (void)native_tex;
+    auto* c = new Cubemap();
+    managed::bind_wrapper(c, self);
+    c->width = ext;
+    c->height = ext;
+    c->graphics_format = format;
+    c->mip_count = std::max(1, int(mip_count));
+    c->readable = true;
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Cubemap::get_isReadable()", bool, cubemap_get_is_readable_direct, (Il2CppObject* self)) {
+    auto* c = object_cast<Cubemap>(managed::cached_ptr(self));
+    return c && c->readable;
+}
+
+RADICAL_ICALL("UnityEngine.Cubemap::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
+              void, cubemap_set_pixel_direct,
+              (Il2CppObject* self, int32_t face, int32_t x, int32_t y, const Color* color)) {
+    (void)self;
+    (void)face;
+    (void)x;
+    (void)y;
+    (void)color;
+}
+
+RADICAL_ICALL("UnityEngine.Cubemap::ApplyImpl(System.Boolean,System.Boolean)", void, cubemap_apply_direct,
+              (Il2CppObject* self, bool update_mipmaps, bool make_no_longer_readable)) {
+    (void)update_mipmaps;
+    if (auto* c = object_cast<Cubemap>(managed::cached_ptr(self)); c && make_no_longer_readable) c->readable = false;
+}
+
+RADICAL_ICALL("UnityEngine.Texture3D::Internal_CreateImpl(UnityEngine.Texture3D,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)",
+              bool, texture3d_create_direct,
+              (Il2CppObject* self, int32_t w, int32_t h, int32_t d, int32_t mip_count, int32_t format, int32_t flags,
+               intptr_t native_tex)) {
+    (void)flags;
+    (void)native_tex;
+    auto* t = new ScriptTexture(3);  // TextureDimension.Tex3D
+    managed::bind_wrapper(t, self);
+    t->width = w;
+    t->height = h;
+    t->depth_or_slices = d;
+    t->mip_count = std::max(1, int(mip_count));
+    t->graphics_format = format;
+    t->readable = true;
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Texture3D::get_isReadable()", bool, texture3d_get_is_readable_direct, (Il2CppObject* self)) {
+    auto* t = script_texture_cast(self);
+    return t && t->readable;
+}
+
+RADICAL_ICALL("UnityEngine.Texture3D::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
+              void, texture3d_set_pixel_direct,
+              (Il2CppObject* self, int32_t mip, int32_t x, int32_t y, int32_t z, const Color* color)) {
+    (void)self;
+    (void)mip;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)color;
+}
+
+RADICAL_ICALL("UnityEngine.Texture3D::SetPixels(UnityEngine.Color[],System.Int32)", void, texture3d_set_pixels_direct,
+              (Il2CppObject* self, Il2CppArray* colors, int32_t miplevel)) {
+    (void)self;
+    (void)colors;
+    (void)miplevel;
+}
+
+RADICAL_ICALL("UnityEngine.Texture3D::ApplyImpl(System.Boolean,System.Boolean)", void, texture3d_apply_direct,
+              (Il2CppObject* self, bool update_mipmaps, bool make_no_longer_readable)) {
+    (void)update_mipmaps;
+    if (auto* t = script_texture_cast(self); t && make_no_longer_readable) t->readable = false;
+}
+
+RADICAL_ICALL("UnityEngine.Texture2DArray::Internal_CreateImpl(UnityEngine.Texture2DArray,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags)",
+              bool, texture2d_array_create_direct,
+              (Il2CppObject* self, int32_t w, int32_t h, int32_t depth, int32_t mip_count, int32_t format,
+               int32_t flags)) {
+    (void)flags;
+    auto* t = new ScriptTexture(5);  // TextureDimension.Tex2DArray
+    managed::bind_wrapper(t, self);
+    t->width = w;
+    t->height = h;
+    t->depth_or_slices = depth;
+    t->mip_count = std::max(1, int(mip_count));
+    t->graphics_format = format;
+    t->readable = true;
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Texture2DArray::get_allSlices()", int32_t, texture2d_array_get_all_slices_direct, ()) {
+    return -1;
+}
+
+RADICAL_ICALL("UnityEngine.Texture2DArray::get_isReadable()", bool, texture2d_array_get_is_readable_direct,
+              (Il2CppObject* self)) {
+    auto* t = script_texture_cast(self);
+    return t && t->readable;
+}
+
+RADICAL_ICALL("UnityEngine.CubemapArray::Internal_CreateImpl(UnityEngine.CubemapArray,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags)",
+              bool, cubemap_array_create_direct,
+              (Il2CppObject* self, int32_t ext, int32_t count, int32_t mip_count, int32_t format, int32_t flags)) {
+    (void)flags;
+    auto* t = new ScriptTexture(6);  // TextureDimension.CubeArray
+    managed::bind_wrapper(t, self);
+    t->width = ext;
+    t->height = ext;
+    t->depth_or_slices = count * 6;
+    t->mip_count = std::max(1, int(mip_count));
+    t->graphics_format = format;
+    t->readable = true;
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.CubemapArray::get_isReadable()", bool, cubemap_array_get_is_readable_direct,
+              (Il2CppObject* self)) {
+    auto* t = script_texture_cast(self);
+    return t && t->readable;
+}
+
+RADICAL_ICALL("UnityEngine.CubemapArray::SetPixels(UnityEngine.Color[],UnityEngine.CubemapFace,System.Int32,System.Int32)",
+              void, cubemap_array_set_pixels_direct,
+              (Il2CppObject* self, Il2CppArray* colors, int32_t face, int32_t array_element, int32_t miplevel)) {
+    (void)self;
+    (void)colors;
+    (void)face;
+    (void)array_element;
+    (void)miplevel;
+}
+
+RADICAL_ICALL("UnityEngine.CubemapArray::ApplyImpl(System.Boolean,System.Boolean)", void, cubemap_array_apply_direct,
+              (Il2CppObject* self, bool update_mipmaps, bool make_no_longer_readable)) {
+    (void)update_mipmaps;
+    if (auto* t = script_texture_cast(self); t && make_no_longer_readable) t->readable = false;
+}
+
 // --- GraphicsFormatUtility, SystemInfo -------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_RenderTextureFormat(UnityEngine.RenderTextureFormat,System.Boolean)",
@@ -1103,6 +1588,11 @@ RADICAL_ICALL("UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsPVRTC
 RADICAL_ICALL("UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsCompressedFormat_Native_TextureFormat(UnityEngine.TextureFormat)",
               bool, gfu_is_compressed_tf, (int32_t tf)) {
     return tf == 10 || tf == 12 || (tf >= 24 && tf <= 53) || (tf >= 64 && tf <= 71);
+}
+
+RADICAL_ICALL("UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsCompressedTextureFormat(UnityEngine.TextureFormat)",
+              bool, gfu_is_compressed_texture_format_direct, (int32_t tf)) {
+    return gfu_is_compressed_tf(tf);
 }
 
 RADICAL_ICALL("UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsCrunchFormat(UnityEngine.TextureFormat)", bool,

@@ -54,6 +54,8 @@ public:
         w = width;
         h = height;
     }
+    // UnityEngine.Rendering.TextureDimension: 2=Tex2D, 3=Tex3D, 4=Cube, 5=Tex2DArray, 6=CubeArray.
+    virtual int32_t texture_dimension() const { return 2; }
 
 protected:
     Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
@@ -195,6 +197,8 @@ public:
     ~Cubemap() override;
     void on_retire() override;
     gfx::Texture* gpu() override;
+    int32_t texture_dimension() const override { return 4; }
+    bool readable = true;
     serialize::ObjectRef source;
 
 private:
@@ -256,6 +260,7 @@ public:
     bool create_on(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
     void release();
     gfx::Texture* gpu() override;
+    int32_t texture_dimension() const override { return dimension; }
 };
 
 // Mesh data as the GPU and the CPU both read it: one vertex channel, or one submesh's indices.
