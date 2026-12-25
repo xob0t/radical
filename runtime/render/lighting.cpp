@@ -1822,6 +1822,17 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
     b.light_color[1] = fl.color[1];
     b.light_color[2] = fl.color[2];
     b.light_color[3] = 1.0f;
+    if (fl.light && fl.light->baking.mask_channel >= 0 && fl.light->baking.mask_channel < 4) {
+        b.occlusion_mask_selector[0] = fl.light->baking.mask_channel == 0 ? 1.0f : 0.0f;
+        b.occlusion_mask_selector[1] = fl.light->baking.mask_channel == 1 ? 1.0f : 0.0f;
+        b.occlusion_mask_selector[2] = fl.light->baking.mask_channel == 2 ? 1.0f : 0.0f;
+        b.occlusion_mask_selector[3] = fl.light->baking.mask_channel == 3 ? 1.0f : 0.0f;
+    } else {
+        b.occlusion_mask_selector[0] = 1.0f;
+        b.occlusion_mask_selector[1] = 0.0f;
+        b.occlusion_mask_selector[2] = 0.0f;
+        b.occlusion_mask_selector[3] = 0.0f;
+    }
     fill_ambient(b, f, f.ambient);
     b.version = next_block_version();
     fl.add_ready = true;

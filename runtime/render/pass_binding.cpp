@@ -65,7 +65,7 @@ namespace {
 // object (render/lighting.h). Outside those passes they are ordinary properties.
 struct LightIds {
     enum Kind : uint8_t {
-        None = 0, LightPos0, LightColor0, WorldToLight, PosX, PosY, PosZ, Atten4, VertexColors,
+        None = 0, LightPos0, LightColor0, WorldToLight, OcclusionMaskSelector, PosX, PosY, PosZ, Atten4, VertexColors,
         SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
     };
     int32_t tex0, tex_b0;
@@ -81,6 +81,7 @@ struct LightIds {
         reg("_LightColor0", LightColor0);
         reg("unity_WorldToLight", WorldToLight);
         reg("_LightMatrix0", WorldToLight);
+        reg("unity_OcclusionMaskSelector", OcclusionMaskSelector);
         reg("unity_4LightPosX0", PosX);
         reg("unity_4LightPosY0", PosY);
         reg("unity_4LightPosZ0", PosZ);
@@ -603,6 +604,11 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
             write_fast_vec(cp, v, buf, size);
             return true;
         }
+        case Builtins::ProbesOcclusion: {
+            const float v[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            write_fast_vec(cp, v, buf, size);
+            return true;
+        }
         default: return false;
     }
 }
@@ -614,6 +620,7 @@ void write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uin
         case LightIds::LightPos0: write_fast_vec(cp, b.light_pos, buf, size); return;
         case LightIds::LightColor0: write_fast_vec(cp, b.light_color, buf, size); return;
         case LightIds::WorldToLight: write_fast_mat(cp, b.world_to_light, buf, size); return;
+        case LightIds::OcclusionMaskSelector: write_fast_vec(cp, b.occlusion_mask_selector, buf, size); return;
         case LightIds::PosX: write_fast_vec(cp, b.pos_x, buf, size); return;
         case LightIds::PosY: write_fast_vec(cp, b.pos_y, buf, size); return;
         case LightIds::PosZ: write_fast_vec(cp, b.pos_z, buf, size); return;
@@ -823,6 +830,9 @@ void for_each_pass_state_value(const PassState& s, F&& fn) {
 gfx::Texture* default_for(const ShaderData* sd, int32_t prop) {
     if (sd)
         if (const ShaderProperty* p = sd->property(prop)) return default_texture(p->default_texture);
+    static const int32_t kShadowMask = property_id("unity_ShadowMask");
+    static const int32_t kProbeVol = property_id("unity_ProbeVolumeSH");
+    if (prop == kShadowMask || prop == kProbeVol) return default_texture("white");
     return default_texture("gray");
 }
 
@@ -2527,6 +2537,9 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     if (bk == Builtins::ColorSpaceDouble) {
                         const float two[4] = {2.0f, 2.0f, 2.0f, 2.0f};
                         write_fast_vec(cp, two, dst, sz);
+                    } else if (bk == Builtins::ProbesOcclusion) {
+                        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                        write_fast_vec(cp, one, dst, sz);
                     } else if (bk == Builtins::ObjectToWorld || bk == Builtins::WorldToObject ||
                                bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV ||
                                bk == Builtins::WorldTransformParams) {
@@ -5382,7 +5395,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             for (const CBParam& cp : cb.params) {
                 write_param(cp, env, props, out.bytes.data(), out.bytes.size());
                 const uint8_t kind = bi.kind_of(cp.prop);
-                if (kind != Builtins::None && kind != Builtins::ColorSpaceDouble) {
+                if (kind != Builtins::None && kind != Builtins::ColorSpaceDouble &&
+                    kind != Builtins::ProbesOcclusion) {
                     if (kind == Builtins::Time || kind == Builtins::SinTime || kind == Builtins::CosTime ||
                         kind == Builtins::DeltaTime) {
                         b.time_params.push_back({cb_idx, &cp, kind});

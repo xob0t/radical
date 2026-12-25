@@ -1596,6 +1596,7 @@ struct RenderTextureData {
     int32_t height = 256;
     int32_t color_format = fmt::R8G8B8A8_UNorm;
     int32_t depth_format = fmt::None;
+    int32_t legacy_depth_format = 0;  // Unity <=2021 RenderTexture.m_DepthFormat (0=None, 1=16-bit, 2=24-bit, 3=32-bit)
     bool use_mipmap = false;
     int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1, wrap_w = 1;
     float mip_bias = 0;
@@ -1606,6 +1607,7 @@ const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Height", I32, height),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_ColorFormat", I32, color_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthStencilFormat", I32, depth_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthFormat", I32, legacy_depth_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_MipMap", Bool, use_mipmap),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_FilterMode", I32, filter),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_Aniso", I32, aniso),
@@ -1621,6 +1623,14 @@ const serialize::FieldTable kRenderTextureTable = {
 Object* load_render_texture(serialize::ObjectHandle h) {
     RenderTextureData d;
     if (!assets::db().load_into(h, kRenderTextureTable, &d)) return nullptr;
+    if (d.depth_format == fmt::None && d.legacy_depth_format > 0) {
+        switch (d.legacy_depth_format) {
+            case 1: d.depth_format = fmt::D16_UNorm; break;
+            case 2: d.depth_format = fmt::D24_UNorm_S8_UInt; break;
+            case 3: d.depth_format = fmt::D32_SFloat_S8_UInt; break;
+            default: d.depth_format = fmt::D24_UNorm_S8_UInt; break;
+        }
+    }
     auto* rt = new RenderTexture();
     rt->name = std::move(d.name);
     rt->width = d.width;

@@ -116,6 +116,7 @@ struct LightBlock {
     float sh[7][4] = {};                                // unity_SHAr, Ag, Ab, Br, Bg, Bb, C
     float ambient_sky[4] = {}, ambient_equator[4] = {}, ambient_ground[4] = {};  // unity_Ambient*
     float lightmodel_ambient[4] = {};                                            // glstate_lightmodel_ambient
+    float occlusion_mask_selector[4] = {1, 0, 0, 0};                             // unity_OcclusionMaskSelector
     mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
     mutable int32_t pending_cookie = 0;
     gfx::Texture* texture0(const gfx::Program* program, int slot) const {
