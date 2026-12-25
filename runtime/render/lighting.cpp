@@ -2172,6 +2172,7 @@ const LightBlock* prepass_lights_view(const std::vector<PrepassLight>*& out_ligh
         block.light_color[1] = best_dir->color[1];
         block.light_color[2] = best_dir->color[2];
         block.light_color[3] = 1.0f;
+        set_occlusion_mask_selector(block, best_dir->light);
         result = intern_base(block, f.epoch);
     } else if (f.epoch != 0 && cache.ambient_epoch == f.epoch && cache.ambient &&
                cache.ambient->version == cache.ambient_ver) {
@@ -2562,6 +2563,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             base.light_pos[3] = 0.0f;
             std::memcpy(base.light_color, m.color, sizeof m.color);
             base.light_color[3] = 1.0f;
+            set_occlusion_mask_selector(base, m.light);
         }
         for (size_t k = 0; k < pass0_n; k++) {
             const FrameLight& v = f.lights[pass0[k].index];

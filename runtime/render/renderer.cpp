@@ -1245,7 +1245,8 @@ RenderTexture* acquire_camera_depth_rt(gfx::Device* dev, int width, int height, 
     if (rt->released || !rt->attachments_ready()) {
         if (!rt->create_on(dev, false, true) || !rt->depth || !rt->depth->desc.sample_depth) {
             if (out_owned) {
-                delete out_owned;
+                out_owned->release();
+                retire_object(out_owned);
                 out_owned = nullptr;
             }
             out_shared = false;

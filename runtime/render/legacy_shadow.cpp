@@ -950,7 +950,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     if (bound_cutout) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
 }
 
-static uint32_t g_camera_depth_draws = 0;
+static uint64_t g_camera_depth_draws = 0;
 
 void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_t cull, const ShadowCutout& cutout,
                             const float* precomputed_det3) {
@@ -1019,7 +1019,7 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
     const float empty[4] = {};
     dev->clear(false, empty, true, 0.0f, false, 0);
 
-    const uint32_t draws_before = g_camera_depth_draws;
+    const uint64_t draws_before = g_camera_depth_draws;
     const uint32_t mask = cam->culling_mask;
     if (mask != 0) {
         if (g_cull_visible_list && g_cull_visible_cam == cam) {
@@ -1054,7 +1054,7 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
         submit_camera_depth_draw(q.mesh, q.submesh, q.matrix, nullptr, q.material, q.has_props ? &q.props : nullptr,
                                  nullptr);
     }
-    return g_camera_depth_draws > draws_before;
+    return g_camera_depth_draws != draws_before;
 }
 
 }  // namespace radical::render::detail
