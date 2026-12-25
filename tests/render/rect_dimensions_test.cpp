@@ -5,7 +5,8 @@
 //   whose size changed with it (a fixed-size child gets nothing, nor does anything below it);
 // - with the parent's sendChildDimensionsChange on, its behaviours get OnChildRectTransformDimensionsChange after each
 //   child's own message;
-// - nothing goes out when the size didn't change; a behaviour before Awake gets it, a disabled one doesn't;
+// - nothing goes out when the size didn't change; behaviours before Awake, disabled behaviours, and RectTransforms on
+//   inactive GameObjects all still get it (matching Unity's childdims-inactive conformance probe);
 // - Animator writes are kept and flushed once per RectTransform;
 // - reparenting a stretched RectTransform under a parent of another size sends it;
 // - a root canvas's scaleFactor change reaches its subtree.
@@ -101,9 +102,24 @@ int main() {
         stretched.mb->enabled = false;
         resize(root.rt, {320, 100});
         expect(got(root.mb), "a behaviour before Awake gets it, as in Unity");
-        expect(!got(stretched.mb) && got(under_stretched.mb), "a disabled behaviour doesn't; its subtree still does");
+        expect(got(stretched.mb) && got(under_stretched.mb),
+               "a disabled behaviour and its subtree both get it, as in Unity");
         root.mb->did_awake = true;
         stretched.mb->enabled = true;
+
+        // Inactive child GameObject and disabled parent behaviour with sendChildDimensionsChange (childdims-inactive).
+        g_got.clear();
+        g_child.clear();
+        root.rt->send_child_dimensions_change = true;
+        root.mb->enabled = false;
+        fixed.go->set_active_self(false);
+        resize(fixed.rt, {65, 50});
+        expect(g_got.size() == 3 && g_got[0] == under_fixed.mb->instance_id && g_got[1] == fixed.mb->instance_id &&
+                   g_got[2] == -root.mb->instance_id,
+               "an inactive child's resize notifies its stretched child, itself, and its disabled parent (childdims-inactive)");
+        root.mb->enabled = true;
+        root.rt->send_child_dimensions_change = false;
+        fixed.go->set_active_self(true);
     }
 
     // 1b. OnChildRectTransformDimensionsChange: a parent with sendChildDimensionsChange on hears of its direct

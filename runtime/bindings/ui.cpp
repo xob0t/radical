@@ -30,9 +30,12 @@ RADICAL_ICALL("UnityEngine.Canvas::get_renderMode_Injected(System.IntPtr)", int3
 
 RADICAL_ICALL("UnityEngine.Canvas::set_renderMode_Injected(System.IntPtr,UnityEngine.RenderMode)", void,
               canvas_set_render_mode, (intptr_t self, int32_t v)) {
-    if (auto* c = object_cast<Canvas>(self); c && c->render_mode != v) {
-        c->render_mode = v;
-        bump_canvas_drive_generation();
+    if (auto* c = object_cast<Canvas>(self)) {
+        Canvas* root = c->root_canvas();
+        if (root->render_mode != v) {
+            root->render_mode = v;
+            bump_canvas_drive_generation();
+        }
     }
 }
 
@@ -67,13 +70,13 @@ RADICAL_ICALL("UnityEngine.Canvas::get_renderingDisplaySize_Injected(System.IntP
 RADICAL_ICALL("UnityEngine.Canvas::get_scaleFactor_Injected(System.IntPtr)", float, canvas_get_scale_factor,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->scale_factor : 1.0f;
+    return c ? c->root_canvas()->scale_factor : 1.0f;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor_Injected(System.IntPtr,System.Single)", void,
               canvas_set_scale_factor, (intptr_t self, float v)) {
     if (auto* c = object_cast<Canvas>(self)) {
-        const float next = v > 1e-5f ? v : 1.0f;
+        const float next = (v > 1e-4f && std::isfinite(v)) ? v : 1e-4f;
         if (c->scale_factor != next) {
             c->scale_factor = next;
             bump_canvas_drive_generation();
@@ -86,12 +89,12 @@ RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor_Injected(System.IntPtr,System
 RADICAL_ICALL("UnityEngine.Canvas::get_referencePixelsPerUnit_Injected(System.IntPtr)", float,
               canvas_get_reference_ppu, (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->reference_pixels_per_unit : 100.0f;
+    return c ? c->root_canvas()->reference_pixels_per_unit : 100.0f;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_referencePixelsPerUnit_Injected(System.IntPtr,System.Single)", void,
               canvas_set_reference_ppu, (intptr_t self, float v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->reference_pixels_per_unit = v;
+    if (auto* c = object_cast<Canvas>(self)) c->root_canvas()->reference_pixels_per_unit = v;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_overridePixelPerfect_Injected(System.IntPtr)", bool,
@@ -137,7 +140,7 @@ RADICAL_ICALL("UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,Syste
 RADICAL_ICALL("UnityEngine.Canvas::get_planeDistance_Injected(System.IntPtr)", float, canvas_get_plane_distance,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->plane_distance : 100.0f;
+    return c ? c->root_canvas()->plane_distance : 100.0f;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_planeDistance_Injected(System.IntPtr,System.Single)", void,
@@ -162,27 +165,39 @@ RADICAL_ICALL("UnityEngine.Canvas::get_overrideSorting_Injected(System.IntPtr)",
 
 RADICAL_ICALL("UnityEngine.Canvas::set_overrideSorting_Injected(System.IntPtr,System.Boolean)", void,
               canvas_set_override_sorting, (intptr_t self, bool v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->override_sorting = v;
+    // Unity ignores overrideSorting writes on a root Canvas (keeps override_sorting unchanged).
+    if (auto* c = object_cast<Canvas>(self); c && (!c->game_object || !c->is_root_canvas())) {
+        if (c->override_sorting != v) {
+            c->override_sorting = v;
+            bump_canvas_drive_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_sortingOrder_Injected(System.IntPtr)", int32_t, canvas_get_sorting_order,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->sorting_order : 0;
+    return c ? c->effective_sorting_order() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_sortingOrder_Injected(System.IntPtr,System.Int32)", void,
               canvas_set_sorting_order, (intptr_t self, int32_t v)) {
-    if (auto* c = object_cast<Canvas>(self); c && c->sorting_order != v) {
-        c->sorting_order = v;
-        bump_canvas_drive_generation();
+    if (auto* c = object_cast<Canvas>(self)) {
+        const int32_t next = static_cast<int16_t>(v);
+        if (c->sorting_order != next) {
+            c->sorting_order = next;
+            bump_canvas_drive_generation();
+        }
     }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_targetDisplay_Injected(System.IntPtr)", int32_t, canvas_get_target_display,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->target_display : 0;
+    if (!c) return 0;
+    const Canvas* root = c->root_canvas();
+    if (root->render_mode == 1 && root->live_world_camera()) return 0;
+    return root->target_display;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_targetDisplay_Injected(System.IntPtr,System.Int32)", void,
@@ -193,7 +208,7 @@ RADICAL_ICALL("UnityEngine.Canvas::set_targetDisplay_Injected(System.IntPtr,Syst
 RADICAL_ICALL("UnityEngine.Canvas::get_sortingLayerID_Injected(System.IntPtr)", int32_t, canvas_get_sorting_layer_id,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->sorting_layer_id : 0;
+    return c ? c->effective_sorting_layer_id() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_sortingLayerID_Injected(System.IntPtr,System.Int32)", void,
@@ -221,7 +236,7 @@ RADICAL_ICALL("UnityEngine.Canvas::set_additionalShaderChannels_Injected(System.
 RADICAL_ICALL("UnityEngine.Canvas::get_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, canvas_get_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     auto* c = object_cast<Canvas>(self);
-    managed::set_out_string(ret, c ? assets::sorting_layer_name(c->sorting_layer_id, "Default") : "Default");
+    managed::set_out_string(ret, c ? assets::sorting_layer_name(c->effective_sorting_layer_id(), "Default") : "Default");
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
@@ -242,9 +257,10 @@ RADICAL_ICALL("UnityEngine.Canvas::get_worldCamera_Injected(System.IntPtr)", int
 RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera_Injected(System.IntPtr,System.IntPtr)", void,
               canvas_set_world_camera, (intptr_t self, intptr_t cam)) {
     if (auto* c = object_cast<Canvas>(self)) {
+        Canvas* root = c->root_canvas();
         Camera* next = object_cast<Camera>(cam);
-        if (c->world_camera != next) {
-            c->world_camera = next;
+        if (root->world_camera != next) {
+            root->world_camera = next;
             bump_canvas_drive_generation();
         }
     }
@@ -264,12 +280,13 @@ RADICAL_ICALL("UnityEngine.Canvas::set_updateRectTransformForStandalone_Injected
 RADICAL_ICALL("UnityEngine.Canvas::get_normalizedSortingGridSize_Injected(System.IntPtr)", float,
               canvas_get_norm_grid_size, (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    return c ? c->normalized_sorting_grid_size : 0.0f;
+    return c ? c->normalized_sorting_grid_size : 0.1f;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_normalizedSortingGridSize_Injected(System.IntPtr,System.Single)", void,
               canvas_set_norm_grid_size, (intptr_t self, float v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->normalized_sorting_grid_size = v;
+    if (auto* c = object_cast<Canvas>(self))
+        c->normalized_sorting_grid_size = (v <= 0.0f || !std::isfinite(v)) ? 0.1f : std::min(v, 1.0f);
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::GetDefaultCanvasMaterial_Injected()", intptr_t, canvas_get_default_material, ()) {

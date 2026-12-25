@@ -1,0 +1,7 @@
+{
+  "probe": "canvas-group-utility",
+  "case": "known-engine-gaps",
+  "fps": 50,
+  "graphics": true,
+  "xfail": "Two out-of-scope engine gaps: (1) player::send_hierarchy_message (runtime/player/player.cpp) skips inactive GameObjects for OnCanvasGroupChanged; (2) get_camera_proj_cache (runtime/render/renderer.cpp) ignores Camera.rect when Camera.targetTexture is set"
+}

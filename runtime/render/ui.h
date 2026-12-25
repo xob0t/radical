@@ -27,7 +27,7 @@ public:
     bool receives_events = true;
     bool override_sorting = false;
     bool override_pixel_perfect = false;
-    float normalized_sorting_grid_size = 0.0f;
+    float normalized_sorting_grid_size = 0.1f;
     bool vertex_color_always_gamma_space = false;
     int32_t additional_shader_channels = 0;
     int32_t update_rect_transform_for_standalone = 0;
@@ -107,18 +107,21 @@ public:
     Camera* live_world_camera() const;
     Canvas* root_canvas() const;
     bool is_root_canvas() const {
-        if (game_object && !game_object->is_destroyed()) {
-            Transform* t = game_object->transform();
-            if (!t || !t->parent) return true;
-        }
+        if (!game_object || game_object->is_destroyed() || !game_object->active_in_hierarchy()) return true;
+        Transform* t = game_object->transform();
+        if (!t || !t->parent) return true;
         return root_canvas() == this;
     }
     Rect pixel_rect() const;
     Vector2 rendering_display_size() const;
     // What Canvas.renderMode and Canvas.worldCamera return: a nested canvas answers with its root canvas's (its own
     // serialized values are ignored while it is nested), so a GraphicRaycaster on a nested canvas raycasts through
-    // the root's camera.
-    int32_t effective_render_mode() const { return root_canvas()->render_mode; }
+    // the root's camera. In Unity, ScreenSpaceCamera with a null worldCamera reports ScreenSpaceOverlay (0).
+    int32_t effective_render_mode() const {
+        const Canvas* root = root_canvas();
+        if (root->render_mode == 1 && !root->live_world_camera()) return 0;
+        return root->render_mode;
+    }
     bool effective_pixel_perfect() const {
         if (override_pixel_perfect) return pixel_perfect;
         Canvas* root = root_canvas();
