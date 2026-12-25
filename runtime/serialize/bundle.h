@@ -57,7 +57,7 @@ public:
     };
 
     // Non-blocking emergency OOM eviction across all open bundles (try_lock only, never allocates).
-    static size_t try_release_all_for_oom();
+    static size_t try_release_all_for_oom() noexcept;
 
     struct Block {
         uint32_t uncompressed_size;
@@ -108,6 +108,8 @@ private:
     };
 
     const std::vector<uint8_t>* load_block_locked(size_t index);
+    void apply_boost_budget(size_t boost_bytes);
+    void restore_steady_budget();
 
     std::shared_ptr<IFile> file_;
     std::string engine_version_, revision_;
@@ -124,6 +126,7 @@ private:
     std::unordered_map<size_t, std::list<CacheSlot>::iterator> cache_map_;
     size_t cache_bytes_ = 0;
     size_t cache_budget_ = kDefaultCacheBytes;
+    size_t steady_budget_ = kDefaultCacheBytes;
 };
 
 // Raw LZ4 block decompression. Returns the number of bytes written, or -1 on malformed input.

@@ -1,6 +1,7 @@
 #include "serialize/bundle.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -10,14 +11,36 @@ namespace radical::serialize {
 
 namespace {
 
-platform::Mutex g_bundles_mu;
-std::vector<Bundle*> g_open_bundles;
-int g_boost_depth = 0;
-size_t g_boost_budget = 0;
+// Immortal heap-allocated registry so Bundle::~Bundle() during static destruction (e.g. AssetDatabase)
+// never touches a destroyed mutex or vector across translation units.
+struct BundleRegistry {
+    platform::Mutex mu;
+    std::vector<Bundle*> open_bundles;
+    int boost_depth = 0;
+    size_t boost_budget = 0;
+};
+
+std::atomic<BundleRegistry*> g_bundle_registry_ptr{nullptr};
+
+BundleRegistry& bundle_registry() {
+    static BundleRegistry* reg = [] {
+        auto* r = new BundleRegistry();
+        g_bundle_registry_ptr.store(r, std::memory_order_release);
+        return r;
+    }();
+    return *reg;
+}
+
+// Tracks the bundle currently locked on this thread so try_release_all_for_oom() avoids UB from
+// recursive std::mutex::try_lock() on PC and can safely evict the calling bundle's own cache during
+// quiescent buffer allocations (packed_.resize / buf.resize).
+thread_local Bundle* t_locked_bundle = nullptr;
+thread_local bool t_locked_bundle_evictable = false;
+thread_local bool t_locked_bundle_resizing_packed = false;
 
 size_t env_bundle_cache_bytes() {
     const char* e = std::getenv("RADICAL_BUNDLE_CACHE_MIB");
-    if (!e || !*e) return 0;
+    if (!e || e[0] < '0' || e[0] > '9') return 0;
     char* end = nullptr;
     unsigned long long mib = std::strtoull(e, &end, 10);
     if (end == e || *end != '\0' || mib == 0) return 0;
@@ -62,9 +85,11 @@ bool decompress(uint32_t method, const uint8_t* src, size_t src_len, uint8_t* ds
         if (dst_len > 0) std::memcpy(dst, src, dst_len);
         return true;
     case 2:
-    case 3:
-        if (lz4_decompress(src, src_len, dst, dst_len) != static_cast<long>(dst_len)) return fail(error, "bad LZ4 block");
+    case 3: {
+        const long got = lz4_decompress(src, src_len, dst, dst_len);
+        if (got < 0 || static_cast<size_t>(got) != dst_len) return fail(error, "bad LZ4 block");
         return true;
+    }
     case 1: return fail(error, "LZMA-compressed bundles are not supported yet");
     default: return fail(error, "unknown bundle compression");
     }
@@ -188,26 +213,43 @@ long lz4_decompress_partial(const uint8_t* src, size_t src_len, uint8_t* dst, si
 
 Bundle::Bundle() {
     const size_t env_bytes = env_bundle_cache_bytes();
-    if (env_bytes > 0) cache_budget_ = env_bytes;
-    std::lock_guard<platform::Mutex> lk(g_bundles_mu);
-    if (g_boost_depth > 0 && g_boost_budget > cache_budget_)
-        cache_budget_ = g_boost_budget;
-    g_open_bundles.push_back(this);
+    if (env_bytes > 0) steady_budget_ = cache_budget_ = env_bytes;
+    BundleRegistry& reg = bundle_registry();
+    std::lock_guard<platform::Mutex> lk(reg.mu);
+    if (reg.boost_depth > 0 && reg.boost_budget > cache_budget_) cache_budget_ = reg.boost_budget;
+    reg.open_bundles.push_back(this);
 }
 
 Bundle::~Bundle() {
-    std::lock_guard<platform::Mutex> lk(g_bundles_mu);
-    auto it = std::find(g_open_bundles.begin(), g_open_bundles.end(), this);
-    if (it != g_open_bundles.end()) g_open_bundles.erase(it);
+    BundleRegistry* reg = g_bundle_registry_ptr.load(std::memory_order_acquire);
+    if (!reg) return;
+    std::lock_guard<platform::Mutex> lk(reg->mu);
+    auto it = std::find(reg->open_bundles.begin(), reg->open_bundles.end(), this);
+    if (it != reg->open_bundles.end()) reg->open_bundles.erase(it);
+}
+
+void Bundle::apply_boost_budget(size_t boost_bytes) {
+    std::lock_guard<platform::Mutex> lock(mutex_);
+    if (boost_bytes > cache_budget_) cache_budget_ = boost_bytes;
+}
+
+void Bundle::restore_steady_budget() {
+    std::lock_guard<platform::Mutex> lock(mutex_);
+    cache_budget_ = steady_budget_;
+    while (cache_lru_.size() > 1 && cache_bytes_ > cache_budget_) {
+        CacheSlot& victim = cache_lru_.back();
+        cache_bytes_ -= victim.data.size();
+        cache_map_.erase(victim.index);
+        cache_lru_.pop_back();
+    }
 }
 
 Bundle::ScopedBoost::ScopedBoost(size_t budget_bytes) : active_(true) {
-    std::lock_guard<platform::Mutex> lk(g_bundles_mu);
-    ++g_boost_depth;
-    if (budget_bytes > g_boost_budget) g_boost_budget = budget_bytes;
-    for (Bundle* b : g_open_bundles) {
-        if (b->cache_budget() < g_boost_budget) b->set_cache_budget(g_boost_budget);
-    }
+    BundleRegistry& reg = bundle_registry();
+    std::lock_guard<platform::Mutex> lk(reg.mu);
+    ++reg.boost_depth;
+    if (budget_bytes > reg.boost_budget) reg.boost_budget = budget_bytes;
+    for (Bundle* b : reg.open_bundles) b->apply_boost_budget(reg.boost_budget);
 }
 
 Bundle::ScopedBoost::ScopedBoost(ScopedBoost&& o) noexcept : active_(o.active_) { o.active_ = false; }
@@ -227,12 +269,13 @@ Bundle::ScopedBoost& Bundle::ScopedBoost::operator=(ScopedBoost&& o) noexcept {
 
 Bundle::ScopedBoost::~ScopedBoost() {
     if (!active_) return;
-    std::lock_guard<platform::Mutex> lk(g_bundles_mu);
-    if (--g_boost_depth <= 0) {
-        g_boost_depth = 0;
-        g_boost_budget = 0;
-        const size_t steady = env_bundle_cache_bytes() ? env_bundle_cache_bytes() : kDefaultCacheBytes;
-        for (Bundle* b : g_open_bundles) b->set_cache_budget(steady);
+    BundleRegistry* reg = g_bundle_registry_ptr.load(std::memory_order_acquire);
+    if (!reg) return;
+    std::lock_guard<platform::Mutex> lk(reg->mu);
+    if (--reg->boost_depth <= 0) {
+        reg->boost_depth = 0;
+        reg->boost_budget = 0;
+        for (Bundle* b : reg->open_bundles) b->restore_steady_budget();
     }
 }
 
@@ -241,18 +284,30 @@ Bundle::ScopedBoost Bundle::ScopedBoost::for_scene_load() {
     return ScopedBoost(env_bytes > kSceneLoadCacheBytes ? env_bytes : kSceneLoadCacheBytes);
 }
 
-size_t Bundle::try_release_all_for_oom() {
-    if (!g_bundles_mu.try_lock()) return 0;
+size_t Bundle::try_release_all_for_oom() noexcept {
+    BundleRegistry* reg = g_bundle_registry_ptr.load(std::memory_order_acquire);
+    if (!reg || !reg->mu.try_lock()) return 0;
     size_t freed = 0;
-    for (Bundle* b : g_open_bundles) {
-        if (!b->mutex_.try_lock()) continue;
+    for (Bundle* b : reg->open_bundles) {
+        const bool self_locked = (b == t_locked_bundle);
+        if (self_locked) {
+            if (!t_locked_bundle_evictable) continue;
+        } else {
+            if (!b->mutex_.try_lock()) continue;
+        }
         freed += b->cache_bytes_;
-        b->cache_map_.clear();
+        decltype(b->cache_map_)().swap(b->cache_map_);
         b->cache_lru_.clear();
         b->cache_bytes_ = 0;
-        b->mutex_.unlock();
+        if (!self_locked || !t_locked_bundle_resizing_packed) {
+            freed += b->packed_.capacity();
+            std::vector<uint8_t>().swap(b->packed_);
+        }
+        // Drop boosted budget back to steady_budget_ so subsequent reads don't immediately re-inflate.
+        if (b->cache_budget_ > b->steady_budget_) b->cache_budget_ = b->steady_budget_;
+        if (!self_locked) b->mutex_.unlock();
     }
-    g_bundles_mu.unlock();
+    reg->mu.unlock();
     return freed;
 }
 
@@ -262,6 +317,7 @@ bool Bundle::is_bundle(IFile& file) {
 }
 
 std::shared_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* error) {
+    if (!file) { fail(error, "null bundle file"); return nullptr; }
     std::shared_ptr<Bundle> b(new Bundle());
     b->file_ = std::move(file);
     IFile& f = *b->file_;
@@ -302,11 +358,16 @@ std::shared_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
     if (!ir.ok() || nblocks < 0 || static_cast<size_t>(nblocks) > ir.remaining() / 10) { fail(error, "bad block count"); return nullptr; }
     b->blocks_.reserve(static_cast<size_t>(nblocks));
     uint64_t file_off = data_at, stream_off = 0;
+    constexpr uint32_t kMaxBlockUncompressed = 64u << 20;
     for (int32_t i = 0; i < nblocks; ++i) {
         Block blk;
         blk.uncompressed_size = ir.u32();
         blk.compressed_size = ir.u32();
         blk.flags = ir.u16();
+        if (blk.uncompressed_size > kMaxBlockUncompressed || blk.compressed_size > f.size()) {
+            fail(error, "block size out of range");
+            return nullptr;
+        }
         blk.file_offset = file_off;
         blk.stream_offset = stream_off;
         file_off += blk.compressed_size;
@@ -353,7 +414,20 @@ const std::vector<uint8_t>* Bundle::load_block_locked(size_t index) {
         return &it->second->data;
     }
     const Block& blk = blocks_[index];
-    packed_.resize(blk.compressed_size);
+    {
+        struct EvictGuard {
+            bool prev_evict, prev_packed;
+            EvictGuard(bool packed) : prev_evict(t_locked_bundle_evictable), prev_packed(t_locked_bundle_resizing_packed) {
+                t_locked_bundle_evictable = true;
+                t_locked_bundle_resizing_packed = packed;
+            }
+            ~EvictGuard() {
+                t_locked_bundle_evictable = prev_evict;
+                t_locked_bundle_resizing_packed = prev_packed;
+            }
+        } eg(true);
+        packed_.resize(blk.compressed_size);
+    }
     if (blk.compressed_size > 0 && !file_->read(blk.file_offset, packed_.data(), packed_.size())) return nullptr;
 
     const size_t need = blk.uncompressed_size;
@@ -368,13 +442,31 @@ const std::vector<uint8_t>* Bundle::load_block_locked(size_t index) {
         }
         cache_lru_.pop_back();
     }
-    buf.resize(need);
+    {
+        struct EvictGuard {
+            bool prev_evict, prev_packed;
+            EvictGuard() : prev_evict(t_locked_bundle_evictable), prev_packed(t_locked_bundle_resizing_packed) {
+                t_locked_bundle_evictable = true;
+                t_locked_bundle_resizing_packed = true;  // packed_ holds compressed bytes we are about to decode
+            }
+            ~EvictGuard() {
+                t_locked_bundle_evictable = prev_evict;
+                t_locked_bundle_resizing_packed = prev_packed;
+            }
+        } eg;
+        buf.resize(need);
+    }
     if (!decompress(blk.flags & kCompressionMask, packed_.data(), packed_.size(), buf.data(), buf.size(), nullptr))
         return nullptr;
 
     cache_lru_.push_front(CacheSlot{index, std::move(buf)});
     auto inserted = cache_lru_.begin();
-    cache_map_[index] = inserted;
+    try {
+        cache_map_.emplace(index, inserted);
+    } catch (...) {
+        cache_lru_.pop_front();
+        throw;
+    }
     cache_bytes_ += inserted->data.size();
     return &inserted->data;
 }
@@ -391,6 +483,11 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
         else hi = mid;
     }
     std::lock_guard<platform::Mutex> lock(mutex_);
+    struct LockOwnerGuard {
+        Bundle* prev;
+        explicit LockOwnerGuard(Bundle* self) : prev(t_locked_bundle) { t_locked_bundle = self; }
+        ~LockOwnerGuard() { t_locked_bundle = prev; }
+    } owner_guard(this);
     for (size_t i = lo; len > 0; ++i) {
         if (i >= blocks_.size()) return false;
         const Block& blk = blocks_[i];
@@ -414,6 +511,7 @@ std::unique_ptr<IFile> Bundle::open_entry(const Entry& e) {
 
 void Bundle::set_cache_budget(size_t max_bytes) {
     std::lock_guard<platform::Mutex> lock(mutex_);
+    steady_budget_ = max_bytes;
     cache_budget_ = max_bytes;
     while (cache_lru_.size() > 1 && cache_bytes_ > cache_budget_) {
         CacheSlot& victim = cache_lru_.back();

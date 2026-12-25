@@ -199,8 +199,8 @@ private:
 
     size_t capacity_;
     mutable platform::Mutex m_;
-    // Allocated via std::malloc/std::free in <= kChunkBytes (1 MiB) chunks so a failed resize
-    // never invokes operator new / the Vita new_handler and boosted arenas reuse pooled heap slabs.
+    // Allocated via std::malloc/std::free in <= kChunkBytes chunks so a failed resize
+    // never invokes operator new / the Vita new_handler and boosted arenas return cleanly on shrink.
     uint8_t** chunks_ = nullptr;
     size_t chunk_count_ = 0;
     size_t arena_bytes_ = 0;

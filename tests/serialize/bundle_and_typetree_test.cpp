@@ -7,6 +7,8 @@
 // - malformed-length and bounds checks across SerializedFile, Bundle, TypeTree, lz4_decompress, Program, and walk.
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -14,6 +16,7 @@
 #include <vector>
 
 #include "lz4.h"
+#include "serialize/asset_db.h"
 #include "serialize/bundle.h"
 #include "serialize/io.h"
 #include "serialize/program.h"
@@ -663,6 +666,180 @@ void test_lz4_unityfs_bundle() {
         const uint8_t trunc_lit[] = {0xF0};
         expect_eq(lz4_decompress(trunc_lit, sizeof(trunc_lit), dst, sizeof(dst)), -1L,
                   "lz4_decompress rejects truncated literal length");
+
+        // Overlapping memcpy match paths: off == 1, 2, 3, off == match, off > match (both full and partial).
+        // 1) off=2, match=9 ("AB" -> "ABABABABABA", 11 bytes)
+        const uint8_t rle2[] = {0x25, 'A', 'B', 0x02, 0x00};
+        uint8_t out2[16] = {};
+        expect_eq(lz4_decompress(rle2, sizeof(rle2), out2, 11), 11L, "lz4_decompress off=2 overlap");
+        expect(std::memcmp(out2, "ABABABABABA", 11) == 0, "lz4_decompress off=2 output matches");
+        expect_eq(lz4_decompress_partial(rle2, sizeof(rle2), out2, 7), 7L, "lz4_decompress_partial off=2 stops at 7");
+        expect(std::memcmp(out2, "ABABABA", 7) == 0, "lz4_decompress_partial off=2 prefix matches");
+
+        // 2) off=3, match=10 ("XYZ" -> "XYZXYZXYZXYZX", 13 bytes)
+        const uint8_t rle3[] = {0x36, 'X', 'Y', 'Z', 0x03, 0x00};
+        uint8_t out3[16] = {};
+        expect_eq(lz4_decompress(rle3, sizeof(rle3), out3, 13), 13L, "lz4_decompress off=3 overlap");
+        expect(std::memcmp(out3, "XYZXYZXYZXYZX", 13) == 0, "lz4_decompress off=3 output matches");
+        expect_eq(lz4_decompress_partial(rle3, sizeof(rle3), out3, 8), 8L, "lz4_decompress_partial off=3 stops at 8");
+        expect(std::memcmp(out3, "XYZXYZXY", 8) == 0, "lz4_decompress_partial off=3 prefix matches");
+
+        // 3) off == match (4) and off > match (6 > 4): "ABCDEF" + match(off=4,len=4:"CDEF") + match(off=6,len=4:"EFCD")
+        const uint8_t non_overlap[] = {0x60, 'A', 'B', 'C', 'D', 'E', 'F', 0x04, 0x00, 0x00, 0x06, 0x00};
+        uint8_t out4[16] = {};
+        expect_eq(lz4_decompress(non_overlap, sizeof(non_overlap), out4, 14), 14L,
+                  "lz4_decompress off==match and off>match");
+        expect(std::memcmp(out4, "ABCDEFCDEFEFCD", 14) == 0, "lz4_decompress off>=match output matches");
+        expect_eq(lz4_decompress_partial(non_overlap, sizeof(non_overlap), out4, 11), 11L,
+                  "lz4_decompress_partial off>=match stops at 11");
+        expect(std::memcmp(out4, "ABCDEFCDEFE", 11) == 0, "lz4_decompress_partial off>=match prefix matches");
+    }
+}
+
+void test_bundle_cache_boost_oom_and_asset_db_mount() {
+    namespace fs = std::filesystem;
+    // Build a multi-block UnityFS bundle with 6 blocks of 256 bytes each and duplicate basenames.
+    std::vector<uint8_t> member_a(600), member_b(600), member_dup(336);
+    for (size_t i = 0; i < member_a.size(); ++i) member_a[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+    for (size_t i = 0; i < member_b.size(); ++i) member_b[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+    for (size_t i = 0; i < member_dup.size(); ++i) member_dup[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFF);
+
+    const std::vector<BundleMemberSpec> members = {
+        {"CAB-aaa/sub/data.bin", 0, member_a},
+        {"CAB-bbb/other/data.bin", 0, member_dup},
+        {"CAB-aaa/stream.resS", 0, member_b},
+    };
+    const std::vector<uint8_t> bbytes = build_unityfs_lz4_bundle(members, 256, true, true);
+
+    std::string err;
+    expect(Bundle::open(nullptr, &err) == nullptr, "Bundle::open rejects null file");
+
+    auto bundle = Bundle::open(std::make_shared<MemoryFile>(bbytes), &err);
+    expect(bundle != nullptr, "Bundle::open succeeds for cache/boost/OOM tests");
+    if (!bundle) return;
+
+    // 1. find_entry() path normalization, exact precedence over duplicate basenames, and basename fallback.
+    {
+        const Bundle::Entry* e_exact1 = bundle->find_entry("\\CAB-AAA\\SUB\\DATA.BIN");
+        const Bundle::Entry* e_exact2 = bundle->find_entry("/cab-bbb/OTHER/data.bin");
+        const Bundle::Entry* e_base = bundle->find_entry("stream.ress");
+        const Bundle::Entry* e_miss = bundle->find_entry("does_not_exist.bin");
+        expect(e_exact1 && e_exact1->size == member_a.size(), "find_entry normalizes leading slashes, backslashes, and case");
+        expect(e_exact2 && e_exact2->size == member_dup.size(), "find_entry exact path beats duplicate basename");
+        expect(e_base && e_base->size == member_b.size(), "find_entry falls back to basename");
+        expect(e_miss == nullptr, "find_entry returns null for missing entry");
+    }
+
+    // 2. LRU eviction, set_cache_budget(), memory_bytes(), and try_release_all_for_oom().
+    {
+        bundle->set_cache_budget(512);  // holds at most 2 x 256-byte blocks
+        expect_eq(bundle->cache_budget(), size_t(512), "set_cache_budget updates budget");
+        std::vector<uint8_t> got(member_a.size());
+        auto ef = bundle->open_entry(*bundle->find_entry("CAB-aaa/sub/data.bin"));
+        expect(ef->read(0, got.data(), got.size()) && got == member_a, "read across blocks with 2-block LRU budget");
+        expect(bundle->cached_blocks() <= 2 && bundle->cache_bytes() <= 512, "LRU cache respects 512-byte budget");
+        expect(bundle->memory_bytes().requested > 0, "memory_bytes reports non-zero bundle footprint");
+
+        const size_t freed = Bundle::try_release_all_for_oom();
+        expect(freed > 0 && bundle->cached_blocks() == 0 && bundle->cache_bytes() == 0,
+               "try_release_all_for_oom evicts all cached blocks and reports freed bytes");
+    }
+
+    // 3. ScopedBoost: nesting, move ctor/assign, newly opened bundles inherit boost, custom steady budget preserved.
+    {
+        bundle->set_cache_budget(768);
+        const size_t boost1 = Bundle::kDefaultCacheBytes + 4096;
+        const size_t boost2 = Bundle::kDefaultCacheBytes + 8192;
+        std::shared_ptr<Bundle> inner_bundle;
+        {
+            Bundle::ScopedBoost b1(boost1);
+            expect_eq(bundle->cache_budget(), boost1, "ScopedBoost raises open bundle budget");
+            Bundle::ScopedBoost b_moved(std::move(b1));
+            Bundle::ScopedBoost b_assigned;
+            b_assigned = std::move(b_moved);
+            {
+                Bundle::ScopedBoost b2(boost2);
+                expect_eq(bundle->cache_budget(), boost2, "nested ScopedBoost raises budget to max");
+                inner_bundle = Bundle::open(std::make_shared<MemoryFile>(bbytes), &err);
+                expect(inner_bundle && inner_bundle->cache_budget() == boost2,
+                       "bundle opened during active ScopedBoost inherits boosted budget");
+            }
+            // Outer boost still active -> budget stays boosted until outermost boost exits.
+            expect_eq(bundle->cache_budget(), boost2, "exiting inner boost keeps outer boost active");
+        }
+        expect_eq(bundle->cache_budget(), size_t(768), "exiting outermost boost restores custom steady budget");
+        expect_eq(inner_bundle->cache_budget(), Bundle::kDefaultCacheBytes,
+                  "exiting outermost boost restores default steady budget for inner bundle");
+    }
+
+    // 4. open_entry() keeps bundle alive after caller drops its shared_ptr<Bundle>.
+    {
+        std::unique_ptr<IFile> orphan_entry;
+        {
+            auto tmp = Bundle::open(std::make_shared<MemoryFile>(bbytes), &err);
+            expect(tmp != nullptr, "temp bundle opened");
+            orphan_entry = tmp->open_entry(*tmp->find_entry("stream.resS"));
+        }
+        std::vector<uint8_t> got(member_b.size());
+        expect(orphan_entry->read(0, got.data(), got.size()) && got == member_b,
+               "EntryFile stays readable after caller drops shared_ptr<Bundle>");
+    }
+
+    // 5. AssetDatabase auto-mount of data.unity3d, loose overlay precedence, stream reads, and corrupt fallback.
+    {
+        const fs::path root = fs::temp_directory_path() / "radical_bundle_assetdb_test";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root);
+
+        auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& d) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+        };
+
+        TypeTree t0 = make_sample_tree(false);
+        TypeTree t1 = make_monobehaviour_tree();
+        std::vector<uint8_t> sf_bytes = build_v22_serialized_file(
+            t0, t1, {{100, 0, encode_sample_object("BundledObj", true, 1, 2, 0, 0, {}, {}, 42)}});
+        std::vector<uint8_t> stream_bytes = {'B', 'U', 'N', 'D', 'L', 'E', 'D', '!'};
+        std::vector<uint8_t> loose_override = {'L', 'O', 'O', 'S', 'E', '!'};
+
+        const std::vector<uint8_t> data_bundle = build_unityfs_lz4_bundle(
+            {
+                {"CAB-game/level0", 4, sf_bytes},
+                {"CAB-game/shared.resS", 0, stream_bytes},
+                {"CAB-game/override.resS", 0, stream_bytes},
+            },
+            256, true, true);
+        write_bin(root / "data.unity3d", data_bundle);
+        write_bin(root / "override.resS", loose_override);
+
+        StdFileSystem sfs;
+        AssetDatabase db(sfs, root.string(), "");
+        expect(db.has_file("level0"), "AssetDatabase::has_file finds member inside data.unity3d");
+        expect(db.has_file("shared.resS"), "AssetDatabase::has_file finds stream inside data.unity3d");
+        SerializedFile* sf = db.file("level0");
+        expect(sf != nullptr && sf->find(100) != nullptr, "AssetDatabase::file opens SerializedFile from data.unity3d");
+
+        uint8_t range[8] = {};
+        unity::StreamRef sr_shared{"shared.resS", 0, stream_bytes.size()};
+        expect(db.read_stream_range(sr_shared, 2, range, 4) && std::memcmp(range, "NDLE", 4) == 0,
+               "AssetDatabase::read_stream_range reads bundled stream slice");
+        // Loose file on disk must take precedence over identically named entry inside data.unity3d.
+        unity::StreamRef sr_override{"override.resS", 0, loose_override.size()};
+        expect(db.read_stream_range(sr_override, 0, range, 5) && std::memcmp(range, "LOOSE", 5) == 0,
+               "AssetDatabase prefers loose file over data.unity3d entry");
+        expect(db.memory_stats().data_bundle.requested > 0, "AssetDatabase::memory_stats accounts for data_bundle");
+
+        // Corrupt data.unity3d falls back cleanly without failing construction or lookups.
+        const fs::path bad_root = root / "corrupt";
+        fs::create_directories(bad_root);
+        write_bin(bad_root / "data.unity3d", {'N', 'O', 'T', 'A', 'B', 'U', 'N', 'D', 'L', 'E'});
+        AssetDatabase bad_db(sfs, bad_root.string(), "");
+        expect(!bad_db.has_file("level0"),
+               "AssetDatabase falls back cleanly when data.unity3d is corrupt");
+
+        fs::remove_all(root, ec);
     }
 }
 
@@ -1020,6 +1197,7 @@ void test_skip_node_aligned_scalar_vectors() {
 int main() {
     test_v22_serialized_file_and_program();
     test_lz4_unityfs_bundle();
+    test_bundle_cache_boost_oom_and_asset_db_mount();
     test_malformed_bounds();
     test_skip_node_aligned_scalar_vectors();
     return summary("bundle_and_typetree");
