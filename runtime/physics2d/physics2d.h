@@ -628,15 +628,14 @@ void set_substep_cache_enabled_for_test(bool enabled);
 void set_event_hash_mode_for_test(int mode);
 // TEST-ONLY: resets cached Collision2D layout and reused Collision2D pool (when unit tests swap fake IL2CPP tables).
 void reset_collision_cache_for_test();
-// TEST-ONLY: counters for pose_sync() walks/full-walks/dirty-visits, sync_joints() calls, and incremental step/sleep caches (tests/physics2d/physics2d_test.cpp).
+// TEST-ONLY: counters for pose_sync(), sync_joints(), write_pose(), step saved bodies, and trigger bucket builds (tests/physics2d/physics2d_test.cpp).
 uint64_t pose_sync_walks_for_test();
 uint64_t pose_sync_full_walks_for_test();
 uint64_t pose_sync_dirty_visits_for_test();
 uint64_t joint_sync_calls_for_test();
-uint64_t step_write_pose_calls_for_test();
+uint64_t write_pose_calls_for_test();
 uint64_t step_saved_bodies_for_test();
-uint64_t static_step_rebuilds_for_test();
-uint64_t static_aabb_bucket_builds_for_test();
+uint64_t trigger_bucket_builds_for_test();
 // TEST-ONLY: number of active IgnoreCollision pairs in g_ignored (tests/physics2d/physics2d_test.cpp).
 size_t ignored_pair_count_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
