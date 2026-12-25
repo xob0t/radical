@@ -63,6 +63,10 @@ public:
     void compute_world_bounds(Vector3& center, Vector3& extents) const override;
 
 private:
+    // Main-thread only: Unity's LineRenderer caches its width half-extent in Renderer.bounds/localBounds and only
+    // refreshes it when positions or useWorldSpace change (verified across Frame 0 -> Frame 1 in Unity 6000.3.23f1
+    // probe mesh-texture-line). Frustum culling (line_world_bounds) reads max_half_width() directly so wide animated
+    // lines are never stale-culled.
     float bounds_half_width() const;
     mutable float cached_bounds_pad_ = -1.0f;
     mutable size_t cached_bounds_count_ = 0;

@@ -421,13 +421,14 @@ float LineParameters::width_at(float t) const {
 
 float LineParameters::max_half_width() const {
     float m = 0;
-    for (const NativeKeyframe& k : width_curve.keys) m = std::max(m, std::fabs(k.value));
+    for (const NativeKeyframe& k : width_curve.keys)
+        if (std::isfinite(k.value)) m = std::max(m, std::fabs(k.value));
     // Cover cubic Hermite overshoot between keys: f(u) = c0 + u*(c1 + u*(c2 + u*c3)) on [0, 1].
     for (const particles::Curve::Seg& s : width_curve.segs) {
         auto check = [&](float u) {
             if (u > 0.0f && u < 1.0f) {
                 const float v = s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
-                m = std::max(m, std::fabs(v));
+                if (std::isfinite(v)) m = std::max(m, std::fabs(v));
             }
         };
         const float a = 3.0f * s.c3, b = 2.0f * s.c2, c = s.c1;
@@ -442,7 +443,8 @@ float LineParameters::max_half_width() const {
             check(-c / b);
         }
     }
-    return std::fabs(width_multiplier) * m * 0.5f;
+    const float hw = std::fabs(width_multiplier) * m * 0.5f;
+    return std::isfinite(hw) ? hw : 0.0f;
 }
 
 bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, const std::vector<float>& dist, bool loop,
@@ -472,7 +474,8 @@ bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, c
         if (length(side) == 0) side = seg_side;
         const float cosang = seg_side.x * side.x + seg_side.y * side.y + seg_side.z * side.z;
         const float miter = 1.0f / std::max(cosang, 0.25f);
-        const float half = p.width_at(t[i]) * 0.5f * miter;
+        const float w = p.width_at(t[i]);
+        const float half = std::isfinite(w) ? (w * 0.5f * miter) : 0.0f;
         float u;
         switch (p.texture_mode) {
             case 1: u = dist[i] * p.texture_scale.x; break;                // Tile: world units

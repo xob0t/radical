@@ -57,11 +57,13 @@ void set_width_end(const Object* obj, LineParameters* r, bool end, float v) {
 }
 
 float quantize_color8(float f) {
+    if (std::isnan(f)) return 0.0f;
     constexpr float kInv255 = 1.0f / 255.0f;
     return float(uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f)) * kInv255;
 }
 
 float quantize_time16(float t) {
+    if (std::isnan(t)) return 0.0f;
     return float(uint16_t(std::lround(std::clamp(t, 0.0f, 1.0f) * 65535.0f))) / 65535.0f;
 }
 

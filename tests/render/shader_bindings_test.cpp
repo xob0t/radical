@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "render/formats.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -199,6 +200,40 @@ int main() {
                    mpb_get_i(b, big_id) == 16777219,
                "MPB distinguishes Float vs exact 32-bit Int properties");
         mpb_del(b);
+
+        // Global Shader integer precision (SetGlobalIntImpl / GetGlobalIntImpl).
+        auto set_glob_i = icall<void (*)(int32_t, int32_t)>("UnityEngine.Shader::SetGlobalIntImpl(System.Int32,System.Int32)");
+        auto get_glob_i = icall<int32_t (*)(int32_t)>("UnityEngine.Shader::GetGlobalIntImpl(System.Int32)");
+        const int32_t glob_big = property_id("_GlobalBigInt");
+        set_glob_i(glob_big, 16777217);
+        expect(get_glob_i(glob_big) == 16777217, "Shader SetGlobalInt/GetGlobalInt preserves exact 32-bit int > 2^24");
+        set_glob_i(glob_big, -123456789);
+        expect(get_glob_i(glob_big) == -123456789, "Shader SetGlobalInt/GetGlobalInt preserves negative 32-bit int");
+
+        // Unity 2020 shaders (has_keyword_space == false) accept arbitrary enabled keywords;
+        // Unity 2021.2+ shaders (has_keyword_space == true) filter IsKeywordEnabled to shader keyword_names.
+        auto en_kw = icall<void (*)(intptr_t, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Material::EnableKeyword_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+        auto is_kw = icall<bool (*)(intptr_t, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)");
+        auto kw_mat_native = new Material();
+        auto kw_sh = new Shader();
+        kw_sh->data = std::make_shared<ShaderData>();
+        kw_sh->data->ok = true;
+        kw_sh->data->keyword_names = {"KW_DECL"};
+        kw_sh->data->has_keyword_space = false;  // Unity 2020 shader
+        kw_mat_native->shader = kw_sh;
+        const intptr_t kw_mp = reinterpret_cast<intptr_t>(kw_mat_native);
+        const uint16_t kw_custom[] = {'K', 'W', '_', 'A', 'R', 'B'};
+        managed::ManagedSpanWrapper kw_span{const_cast<uint16_t*>(kw_custom), 6};
+        en_kw(kw_mp, &kw_span);
+        expect(is_kw(kw_mp, &kw_span), "Unity 2020 shader (no keyword space) reports arbitrary enabled keyword true");
+        kw_sh->data->has_keyword_space = true;  // Unity 2021.2+ / 6000 shader
+        expect(!is_kw(kw_mp, &kw_span), "Unity 2021.2+ shader filters IsKeywordEnabled to declared keyword_names");
+
+        // A8_UNorm is sample-only (not renderable on D3D11).
+        expect(fmt::supported(fmt::A8_UNorm, 0) && !fmt::supported(fmt::A8_UNorm, 0x10),
+               "A8_UNorm supports sampling but not Render usage");
     }
 
     icall<void (*)(Obj, Obj)>("UnityEngine.Material::set_shader(UnityEngine.Shader)")(copy, nullptr);

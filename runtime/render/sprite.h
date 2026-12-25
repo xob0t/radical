@@ -141,7 +141,7 @@ public:
     };
     // Allocate extra materials, property blocks, custom bounds and lightmap state on demand.
     struct MaterialBlockSlot {
-        bool set = false;
+        int32_t index = 0;
         PropertySheet props;
     };
     struct Rare {
@@ -214,15 +214,15 @@ public:
         return (has_property_block && rare_ && rare_->has_global_property_block) ? &rare_->property_block : nullptr;
     }
     const PropertySheet* property_block_for_material(int32_t mat_index) const {
-        if (!has_property_block || !rare_ || mat_index < 0 || size_t(mat_index) >= rare_->material_property_blocks.size())
-            return nullptr;
-        const auto& slot = rare_->material_property_blocks[size_t(mat_index)];
-        return slot.set ? &slot.props : nullptr;
+        if (!has_property_block || !rare_ || mat_index < 0) return nullptr;
+        for (const auto& slot : rare_->material_property_blocks)
+            if (slot.index == mat_index) return &slot.props;
+        return nullptr;
     }
     bool has_nonempty_material_property_blocks() const {
         if (!has_property_block || !rare_) return false;
         for (const auto& slot : rare_->material_property_blocks)
-            if (slot.set && !slot.props.empty()) return true;
+            if (!slot.props.empty()) return true;
         return false;
     }
     PropertySheet& edit_property_block(bool from_animator = false);

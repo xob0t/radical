@@ -281,6 +281,9 @@ struct ShaderData {
     // m_KeywordFlags, one per keyword name: bit 0 set for a local keyword (shader_feature_local, multi_compile_local),
     // which only a material enables; a global keyword of the same name doesn't.
     std::vector<uint8_t> keyword_flags;
+    // True for Unity 2021.2+ shaders carrying a local keyword space (m_ParsedForm.m_KeywordNames); false for Unity
+    // 2020 shaders where keyword_names is synthesized from variant references only.
+    bool has_keyword_space = false;
     std::string fallback;
     int render_queue = 2000;  // from the first subshader's "Queue" tag
     bool ok = false;

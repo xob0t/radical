@@ -881,12 +881,13 @@ PropertySheet& Renderer::edit_property_block(bool from_animator) {
 
 PropertySheet& Renderer::edit_property_block_for_material(int32_t mat_index) {
     Rare& r = ensure_rare();
-    const size_t idx = size_t(std::max<int32_t>(0, mat_index));
-    if (r.material_property_blocks.size() <= idx) r.material_property_blocks.resize(idx + 1);
-    r.material_property_blocks[idx].set = true;
+    const int32_t idx = std::max<int32_t>(0, mat_index);
     has_property_block = true;
     if (anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
-    return r.material_property_blocks[idx].props;
+    for (auto& slot : r.material_property_blocks)
+        if (slot.index == idx) return slot.props;
+    r.material_property_blocks.push_back({idx, {}});
+    return r.material_property_blocks.back().props;
 }
 
 void Renderer::clear_property_block() {
@@ -894,10 +895,7 @@ void Renderer::clear_property_block() {
     if (rare_) {
         rare_->has_global_property_block = false;
         rare_->property_block.clear();
-        bool any = false;
-        for (const auto& slot : rare_->material_property_blocks)
-            if (slot.set) { any = true; break; }
-        has_property_block = any;
+        has_property_block = !rare_->material_property_blocks.empty();
     } else {
         has_property_block = false;
     }
@@ -905,17 +903,17 @@ void Renderer::clear_property_block() {
 }
 
 void Renderer::clear_property_block_for_material(int32_t mat_index) {
-    if (!rare_ || mat_index < 0 || size_t(mat_index) >= rare_->material_property_blocks.size()) return;
-    auto& slot = rare_->material_property_blocks[size_t(mat_index)];
-    const bool had = slot.set;
-    slot.set = false;
-    slot.props.clear();
-    bool any = rare_->has_global_property_block;
-    if (!any) {
-        for (const auto& s : rare_->material_property_blocks)
-            if (s.set) { any = true; break; }
+    if (!rare_ || mat_index < 0) return;
+    auto& vec = rare_->material_property_blocks;
+    bool had = false;
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (it->index == mat_index) {
+            vec.erase(it);
+            had = true;
+            break;
+        }
     }
-    has_property_block = any;
+    has_property_block = rare_->has_global_property_block || !vec.empty();
     if (had && anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
 }
 
@@ -3547,8 +3545,8 @@ void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world,
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
-        submit_mesh_shadow_draw(mesh, first + s, *draw_world, draw_inv, draw_det3, mat,
-                                (sub_mpb && !sub_mpb->empty()) ? sub_mpb : mpb, casting_mode, stream);
+        const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
+        submit_mesh_shadow_draw(mesh, first + s, *draw_world, draw_inv, draw_det3, mat, eff_mpb, casting_mode, stream);
     }
 }
 
@@ -3592,8 +3590,8 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
-        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat,
-                                        (sub_mpb && !sub_mpb->empty()) ? sub_mpb : mpb, nullptr, stream, inv_tcache,
+        const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
+        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat, eff_mpb, nullptr, stream, inv_tcache,
                                         inv_idx);
     }
     // `large_buffer` is local to this draw; flush any pending legacy deferred finals that reference it.
@@ -5129,7 +5127,9 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
         if (!rigid || rigid->batch_count == 0 || rigid->is_destroyed() || !rigid->enabled ||
             rigid->force_rendering_off || !rigid->game_object)
             continue;
-        if (const PropertySheet* mpb = rigid->property_block_if_any(); mpb && !mpb->all().empty()) continue;
+        if ((rigid->property_block_if_any() && !rigid->property_block_if_any()->all().empty()) ||
+            rigid->has_nonempty_material_property_blocks())
+            continue;
         Mesh* mesh = (use_fast && rigid->cull_cache.valid && rigid->cull_cache.mesh)
                          ? const_cast<Mesh*>(rigid->cull_cache.mesh)
                          : rigid->active_mesh();

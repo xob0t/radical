@@ -4,6 +4,7 @@
 // transform moves minVertexDistance, dropped after `time`, the strip from the head, emitting, autodestruct, the icalls).
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "core/object.h"
 #include "player/player.h"
@@ -379,6 +380,29 @@ int main() {
                 intptr_t tgh = trail_get_grad(reinterpret_cast<intptr_t>(pooled));
                 expect(tgh != 0, "TrailRenderer GetColorGradientCopy returns valid Gradient handle");
             }
+
+            // D6d: NaN color quantization and non-finite width_curve values stay finite when rendering/bounding.
+            const float nan_f = std::numeric_limits<float>::quiet_NaN();
+            const Color nan_col{nan_f, 0.5f, nan_f, nan_f};
+            set_start_col(reinterpret_cast<intptr_t>(lr), &nan_col);
+            Color got_nan{};
+            get_start_col(reinterpret_cast<intptr_t>(lr), &got_nan);
+            expect(std::isfinite(got_nan.r) && got_nan.r == 0.0f && std::isfinite(got_nan.a) && got_nan.a == 0.0f,
+                   "NaN color components quantize cleanly to 0 without UB");
+
+            LineParameters inf_lp;
+            inf_lp.width_multiplier = 0.0f;
+            NativeKeyframe ik{};
+            ik.time = 0.0f;
+            ik.value = std::numeric_limits<float>::infinity();
+            inf_lp.width_curve.set_keys({ik});
+            expect(std::isfinite(inf_lp.max_half_width()) && inf_lp.max_half_width() == 0.0f,
+                   "non-finite width curve key yields finite 0 max_half_width");
+            LineGeometry inf_geom;
+            expect(build_strip({{0, 0, 0}, {2, 0, 0}}, {0.0f, 1.0f}, {0.0f, 2.0f}, false, inf_lp, {0, 0, 1}, inf_geom) &&
+                       !inf_geom.positions.empty() && std::isfinite(inf_geom.positions[0].x) &&
+                       std::isfinite(inf_geom.positions[0].y),
+                   "build_strip treats non-finite width_at as 0 without NaN vertices");
         }
     }
 

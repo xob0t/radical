@@ -188,6 +188,7 @@ bool supported(int32_t gf, int32_t usage) {
         if (gf == 3 || gf == 7 || gf == 56 || gf == 58) return !(usage & (kRender | kBlend | kLoadStore | kMSAA));
         return false;
     }
+    if (gf == A8_UNorm) return !(usage & (kRender | kBlend | kLoadStore | kMSAA));
     if (gf > 95 && gf != D16_UNorm_S8_UInt) return false;
     if (gf >= 81 && gf <= 86) return false;  // XR formats
     if (gf == R32G32B32A32_SFloat && !gfx::caps().rgba32f_textures) return false;

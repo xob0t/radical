@@ -252,7 +252,7 @@ RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,Uni
     if (!m) return false;
     std::string k = managed::to_utf8(kw);
     if (std::find(m->keywords.begin(), m->keywords.end(), k) == m->keywords.end()) return false;
-    if (m->shader && m->shader->data && m->shader->data->ok) {
+    if (m->shader && m->shader->data && m->shader->data->ok && m->shader->data->has_keyword_space) {
         const auto& space = m->shader->data->keyword_names;
         return std::find(space.begin(), space.end(), k) != space.end();
     }

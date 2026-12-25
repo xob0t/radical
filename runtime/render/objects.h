@@ -211,7 +211,7 @@ struct RenderTextureDescriptor {
 class RenderTexture final : public Texture {
 public:
     RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) {
-        wrap_u = wrap_v = 1;  // Clamp. Texture2D starts at Repeat.
+        wrap_u = wrap_v = wrap_w = 1;  // Clamp. Texture2D starts at Repeat.
         register_object();
     }
     ~RenderTexture() override;

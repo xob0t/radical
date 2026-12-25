@@ -12,4 +12,5 @@ mpb-values empty=0 f=f:40200000 i=17 ii=16777219 c=f:3E800000,f:3F000000,f:3F400
 mpb-cleared empty=1 hasF=0 f=f:00000000
 renderer-mpb-global initHas=0 initEmpty=1 afterSetHas=1 readVal=f:41300000 afterEmptyHas=1 afterEmptyIsEmpty=1 afterNullHas=0 afterNullIsEmpty=1
 renderer-mpb-indexed hasAfterIdx=1 idx0=f:42CA0000 idx1=f:434A0000 globalEmpty=1 globalVal=f:00000000 hasAfterClear0=1 idx0Cleared=1 idx1Kept=f:434A0000 hasAfterClearBoth=0
+renderer-mpb-precedence idx0Empty=1 idx0Val=f:00000000 globVal=f:41300000 hasAfterNullGlob=1 globEmptyAfterNull=1 idx0AfterNullGlob=f:42CA0000 idx0EmptyAfterNullGlob=0 idx1AfterNullGlob=f:434A0000 hasAfterNullIdx0=1 globAfterNullIdx0=f:41300000 idx0AfterNullIdx0Empty=1
 END

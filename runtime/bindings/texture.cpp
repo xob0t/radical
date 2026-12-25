@@ -542,7 +542,10 @@ size_t prepare_pixels(Texture2D* t) {
 
 void write_color(uint8_t* dst, const Texture2D* t, size_t stride, Color c) {
     if (stride == 8) return write_half_color(dst, c);
-    auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    auto u8 = [](float f) -> uint8_t {
+        if (std::isnan(f)) return 0;
+        return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
     if (stride == 1) {
         dst[0] = (t->pixel_format == gfx::Format::A8) ? u8(c.a) : u8(c.r);
         return;

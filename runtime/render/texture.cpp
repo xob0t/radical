@@ -1094,7 +1094,8 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool
             return tex.get();
         }
     }
-    // Mips the data doesn't carry are generated, for uncompressed formats; a CPU decode or paletted format has mip 0 only.
+    // Mips the data doesn't carry are generated, for uncompressed renderable formats; a CPU decode, A8 (non-RT on
+    // D3D11), or paletted format has mip 0 only unless prebuilt mips are uploaded.
 #ifdef __vita__
     // sceGxm does not generate runtime mip chains (generate_mips is a no-op): allocate mip 0 only when the
     // pixels do not already carry a mip chain, avoiding +33% dead CDRAM and preserving update_texture() renaming.
@@ -1103,8 +1104,8 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool
     constexpr bool can_generate_mips = true;
 #endif
     const int levels = upload_mips ? held
-                     : can_generate_mips && !was_decoded && !gfx::is_block(upload_format) &&
-                               !gfx::is_paletted(upload_format)
+                     : can_generate_mips && !was_decoded && upload_format != gfx::Format::A8 &&
+                               !gfx::is_block(upload_format) && !gfx::is_paletted(upload_format)
                            ? mip_count
                            : 1;
     d.mips = std::max(1, levels);
@@ -1535,6 +1536,7 @@ void set_texture_header(Texture* tex, serialize::unity::Texture2D& t) {
     tex->mip_bias = t.mip_bias;
     tex->wrap_u = t.wrap_u;
     tex->wrap_v = t.wrap_v;
+    tex->wrap_w = t.wrap_w;
 }
 
 Object* load_texture2d(serialize::ObjectHandle h) {
@@ -1570,7 +1572,7 @@ struct RenderTextureData {
     int32_t color_format = fmt::R8G8B8A8_UNorm;
     int32_t depth_format = fmt::None;
     bool use_mipmap = false;
-    int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1;
+    int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1, wrap_w = 1;
     float mip_bias = 0;
 };
 const serialize::Field kRenderTextureFields[] = {
@@ -1585,6 +1587,7 @@ const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_MipBias", F32, mip_bias),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapU|m_TextureSettings.m_WrapMode", I32, wrap_u),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapV|m_TextureSettings.m_WrapMode", I32, wrap_v),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapW|m_TextureSettings.m_WrapMode", I32, wrap_w),
 };
 const serialize::FieldTable kRenderTextureTable = {
     "RenderTexture", kRenderTextureFields,
@@ -1605,6 +1608,7 @@ Object* load_render_texture(serialize::ObjectHandle h) {
     rt->mip_bias = d.mip_bias;
     rt->wrap_u = d.wrap_u;
     rt->wrap_v = d.wrap_v;
+    rt->wrap_w = d.wrap_w;
     rt->managed_class = render_classes().render_texture;
     return rt;
 }

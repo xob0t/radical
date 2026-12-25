@@ -369,6 +369,40 @@ namespace RadicalConformance
             Conf.Add("hasAfterClearBoth", Conf.B(mr.HasPropertyBlock()));
             Conf.End();
 
+            // Interaction between global block and per-material-index blocks (empty index block & null clears).
+            mr.SetPropertyBlock(gBlock);
+            mr.SetPropertyBlock(emptyBlock, 0);
+            Conf.Begin("renderer-mpb-precedence");
+            mr.GetPropertyBlock(read, 0);
+            Conf.Add("idx0Empty", Conf.B(read.isEmpty));
+            Conf.Add("idx0Val", Conf.F(read.GetFloat("_Val")));
+            mr.GetPropertyBlock(read);
+            Conf.Add("globVal", Conf.F(read.GetFloat("_Val")));
+
+            // Set non-empty per-index blocks alongside global, then clear global with null.
+            mr.SetPropertyBlock(b0, 0);
+            mr.SetPropertyBlock(b1, 1);
+            mr.SetPropertyBlock(null);
+            Conf.Add("hasAfterNullGlob", Conf.B(mr.HasPropertyBlock()));
+            mr.GetPropertyBlock(read);
+            Conf.Add("globEmptyAfterNull", Conf.B(read.isEmpty));
+            mr.GetPropertyBlock(read, 0);
+            Conf.Add("idx0AfterNullGlob", Conf.F(read.GetFloat("_Val")));
+            Conf.Add("idx0EmptyAfterNullGlob", Conf.B(read.isEmpty));
+            mr.GetPropertyBlock(read, 1);
+            Conf.Add("idx1AfterNullGlob", Conf.F(read.GetFloat("_Val")));
+
+            // Re-set global + index 0, then clear index 0 with null: global must stay intact.
+            mr.SetPropertyBlock(gBlock);
+            mr.SetPropertyBlock(b0, 0);
+            mr.SetPropertyBlock(null, 0);
+            Conf.Add("hasAfterNullIdx0", Conf.B(mr.HasPropertyBlock()));
+            mr.GetPropertyBlock(read);
+            Conf.Add("globAfterNullIdx0", Conf.F(read.GetFloat("_Val")));
+            mr.GetPropertyBlock(read, 0);
+            Conf.Add("idx0AfterNullIdx0Empty", Conf.B(read.isEmpty));
+            Conf.End();
+
             Destroy(go);
             Destroy(m);
             Destroy(mb);

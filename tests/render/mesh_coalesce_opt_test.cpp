@@ -615,6 +615,41 @@ void test_static_mesh_coalescing_multi_nonid_equiv(SpyDevice& dev) {
         flush_graveyard();
     }
 
+    // --- Subtest D: Per-material-index property blocks exclude static-batched MeshRenderer from coalescing ---
+    {
+        auto [g0, mr0] = make_static_mr(0, 1, 0, {matA});
+        auto [g1, mr1] = make_static_mr(1, 1, 0, {matA});
+
+        mr0->edit_property_block_for_material(0).set_float(property_id("_Wave3TestVal"), 9.0f);
+        dev.reset_counts();
+        render_camera_scene_components(cam, 322);
+        expect_eq(dev.range_calls.size(), size_t(0),
+                  "per_material_mpb: static-batched MeshRenderer with per-material block is excluded from coalescing");
+        expect_eq(dev.draw_calls, 2, "per_material_mpb: excluded renderer draws individually alongside sibling");
+
+        // Sparse storage must safely handle extreme material indices (e.g. INT32_MAX) without huge allocations.
+        constexpr int32_t kHugeIdx = 0x7fffffff;
+        mr0->edit_property_block_for_material(kHugeIdx).set_float(property_id("_Wave3TestVal"), 42.0f);
+        const PropertySheet* huge = mr0->property_block_for_material(kHugeIdx);
+        expect(huge != nullptr && huge->find(property_id("_Wave3TestVal")) != nullptr &&
+                   huge->find(property_id("_Wave3TestVal"))->as_float() == 42.0f,
+               "per_material_mpb: sparse storage handles INT32_MAX material index cleanly");
+        mr0->clear_property_block_for_material(kHugeIdx);
+        expect(mr0->property_block_for_material(kHugeIdx) == nullptr,
+               "per_material_mpb: clearing INT32_MAX material index removes sparse entry");
+
+        // Clearing the per-material block re-enables static coalescing.
+        mr0->clear_property_block_for_material(0);
+        dev.reset_counts();
+        render_camera_scene_components(cam, 323);
+        expect_eq(dev.range_calls.size(), size_t(1),
+                  "per_material_mpb: clearing per-material block restores static coalescing");
+        expect_eq(dev.draw_calls, 0, "per_material_mpb: restored coalesced run emits 0 fallback draws");
+
+        for (Object* o : std::vector<Object*>{mr0, mr1, g0, g1}) retire_object(o);
+        flush_graveyard();
+    }
+
     for (Object* o : std::vector<Object*>{cam, cam_go, mesh, matA, matB, matA_clone, sh}) retire_object(o);
     flush_graveyard();
 }

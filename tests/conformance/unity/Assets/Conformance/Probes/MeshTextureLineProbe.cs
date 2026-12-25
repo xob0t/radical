@@ -8,6 +8,11 @@ namespace RadicalConformance
     [ConformanceProbe("mesh-texture-line")]
     public class MeshTextureLineProbe : Probe
     {
+        GameObject goBNext;
+        LineRenderer lbNext;
+        GameObject goBNext2;
+        LineRenderer lbNext2;
+
         static string C(Color c)
         {
             return Conf.F(c.r) + "," + Conf.F(c.g) + "," + Conf.F(c.b) + "," + Conf.F(c.a);
@@ -652,15 +657,61 @@ namespace RadicalConformance
             Destroy(goW);
             Destroy(goC);
             Destroy(goB);
+
+            // 7. Width-only changes across frames (Frame 0 -> Frame 1) without touching positions.
+            goBNext = new GameObject("LineBNext");
+            lbNext = goBNext.AddComponent<LineRenderer>();
+            lbNext.useWorldSpace = false;
+            lbNext.widthMultiplier = 2f;
+            lbNext.positionCount = 2;
+            lbNext.SetPosition(0, new Vector3(0f, 0f, 0f));
+            lbNext.SetPosition(1, new Vector3(4f, 0f, 0f));
+            Bounds f0Init = lbNext.bounds;
+            lbNext.widthMultiplier = 6f;
+            Bounds f0AfterWm = lbNext.bounds;
+            Bounds f0AfterWmLoc = lbNext.localBounds;
+
+            goBNext2 = new GameObject("LineBNext2");
+            lbNext2 = goBNext2.AddComponent<LineRenderer>();
+            lbNext2.useWorldSpace = false;
+            lbNext2.widthMultiplier = 1f;
+            lbNext2.positionCount = 2;
+            lbNext2.SetPosition(0, new Vector3(0f, 0f, 0f));
+            lbNext2.SetPosition(1, new Vector3(4f, 0f, 0f));
+            Bounds f0SwInit = lbNext2.bounds;
+            lbNext2.startWidth = 6f;
+            Bounds f0AfterSw = lbNext2.bounds;
+
+            Conf.Begin("line-bounds-width-f0");
+            Conf.Add("init", Bnd(f0Init));
+            Conf.Add("afterWm", Bnd(f0AfterWm));
+            Conf.Add("afterWmLoc", Bnd(f0AfterWmLoc));
+            Conf.Add("swInit", Bnd(f0SwInit));
+            Conf.Add("afterSw", Bnd(f0AfterSw));
+            Conf.End();
         }
 
         protected override void Step()
         {
-            if (Frame != 0) return;
-            ProbeMesh();
-            ProbeTexture2D();
-            ProbeLineRenderer();
-            Finish();
+            if (Frame == 0)
+            {
+                ProbeMesh();
+                ProbeTexture2D();
+                ProbeLineRenderer();
+                return;
+            }
+            if (Frame == 1)
+            {
+                Conf.Begin("line-bounds-width-f1");
+                Conf.Add("wm", Bnd(lbNext.bounds));
+                Conf.Add("wmLoc", Bnd(lbNext.localBounds));
+                Conf.Add("sw", Bnd(lbNext2.bounds));
+                Conf.Add("swLoc", Bnd(lbNext2.localBounds));
+                Conf.End();
+                Destroy(goBNext);
+                Destroy(goBNext2);
+                Finish();
+            }
         }
     }
 }
