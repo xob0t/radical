@@ -84,7 +84,7 @@ RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor_Injected(System.IntPtr,System
         }
         // Only a true root canvas (no ancestor Canvas, regardless of activity) drives its own RectTransform.
         if (!c->has_ancestor_canvas()) c->update_rect_transform(true);
-        if (changed && c->game_object) notify_go_dimensions_change(c->game_object);
+        if (changed && !c->is_destroyed() && c->game_object) notify_go_dimensions_change(c->game_object);
     }
 }
 

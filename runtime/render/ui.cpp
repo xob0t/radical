@@ -3902,8 +3902,9 @@ void reset_canvas_enable_order(Canvas* c) {
 
 bool sync_canvas_enable_order(Canvas* c) {
     if (!c) return false;
-    g_canvas_enable_gen.fetch_add(1, std::memory_order_relaxed);
+    const bool was_active = (c->active_slot >= 0);
     const bool active = live_active_canvas(c);
+    if (was_active != active) g_canvas_enable_gen.fetch_add(1, std::memory_order_relaxed);
     g_active_canvases.sync(c, active);
     if (active) {
         if (c->enable_order == 0)
@@ -4580,6 +4581,11 @@ void notify_pixel_perfect_moved_renderers() {
     for (Canvas* c : *active) {
         if (!live_active_canvas(c)) continue;
         Canvas* root = c->root_canvas();
+        if (c != root && !live_active_canvas(root)) {
+            c->pp_watching = false;
+            c->pp_last_sync_transform_gen = 0;
+            continue;
+        }
         const int32_t eff_mode = root ? root->render_mode : c->render_mode;
         const bool eff_pp = c->override_pixel_perfect ? c->pixel_perfect : (root ? root->pixel_perfect : c->pixel_perfect);
         if (eff_mode == 2 || !eff_pp) {
@@ -4776,6 +4782,7 @@ void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out) {
         if (!player::active_in_hierarchy(go)) continue;
         Canvas* root = c->root_canvas();
         if (!root) continue;
+        if (c != root && !live_active_canvas(root)) continue;  // disabled ancestor Canvas hides its subtree
         if (c != root && !c->override_sorting) continue;
         if (root->render_mode == 1) {
             if (root->live_world_camera() != cam) continue;
@@ -4835,6 +4842,12 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
     }
     (void)camera_culling_mask;
     Canvas* root = canvas->root_canvas();
+    if (canvas != root && !live_active_canvas(root)) {
+        if (canvas->draw_cache && canvas->draw_cache->valid && !canvas->draw_cache->building) {
+            canvas->draw_cache->clear();
+        }
+        return;
+    }
     Transform* root_t = root && root->game_object ? root->game_object->transform() : nullptr;
     if (!root_t) return;
 
@@ -5009,6 +5022,7 @@ void fill_sorted_overlay_canvases(std::vector<Canvas*>& overlays) {
             if (!sync_canvas_enable_order(c)) continue;
         }
         Canvas* root = c->root_canvas();
+        if (c != root && !live_active_canvas(root)) continue;  // disabled ancestor Canvas hides its subtree
         if (c != root && !c->override_sorting) continue;
         if (!root_canvas_is_overlay(root)) continue;
         overlays.push_back(c);

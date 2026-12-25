@@ -94,6 +94,32 @@ int main() {
                !deep.canvas->is_root_canvas() && deep.canvas->root_canvas() == nested.canvas,
            "disabled nested Canvas reports itself as rootCanvas and children below stop at it");
     player::set_behaviour_enabled(nested.canvas, true);
+
+    // Regression test (PR #992 B1): an active overrideSorting=true leaf Canvas under a disabled nested
+    // Canvas (serialized with renderMode=0 / worldCamera=null) must NOT be drawn as either a camera canvas
+    // or a spurious overlay canvas while its ancestor Canvas is disabled.
+    {
+        Node b1_root = canvas_node(nullptr, 1, cam);
+        Node b1_mid = canvas_node(b1_root.rt, 0, nullptr);
+        Node b1_leaf = canvas_node(b1_mid.rt, 0, nullptr);
+        b1_leaf.canvas->override_sorting = true;
+        auto has_canvas = [](const std::vector<render::Canvas*>& list, render::Canvas* target) {
+            for (render::Canvas* item : list)
+                if (item == target) return true;
+            return false;
+        };
+        expect(has_canvas(render::canvases_for_camera(cam), b1_leaf.canvas) &&
+                   !has_canvas(render::sorted_overlay_canvases(), b1_leaf.canvas),
+               "active overrideSorting leaf under enabled camera hierarchy is drawn by root camera only");
+        player::set_behaviour_enabled(b1_mid.canvas, false);
+        expect(!has_canvas(render::canvases_for_camera(cam), b1_leaf.canvas) &&
+                   !has_canvas(render::sorted_overlay_canvases(), b1_leaf.canvas),
+               "active overrideSorting leaf under disabled nested Canvas appears in neither camera nor overlay lists");
+        player::set_behaviour_enabled(b1_mid.canvas, true);
+        expect(has_canvas(render::canvases_for_camera(cam), b1_leaf.canvas) &&
+                   !has_canvas(render::sorted_overlay_canvases(), b1_leaf.canvas),
+               "re-enabling nested Canvas restores overrideSorting leaf to camera list");
+    }
     root2.go->set_active_self(false);
     expect(nested.canvas->is_root_canvas() && nested.canvas->root_canvas() == nested.canvas &&
                deep.canvas->is_root_canvas() && deep.canvas->root_canvas() == deep.canvas,
