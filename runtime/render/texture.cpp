@@ -1302,21 +1302,42 @@ gfx::Texture* Cubemap::gpu() {
         source = {};
         return nullptr;
     }
-    const int max_side = std::max(1, dev->max_cubemap_side(d.format));
+    const int max_side = std::max(1, std::min(dev->max_cubemap_side(d.format), dev->max_texture_side()));
     int start_mip = 0;
     while (start_mip + 1 < mip_count && (width >> start_mip) > max_side) ++start_mip;
     d.width = d.height = std::max(1, width >> start_mip);
     d.mips = std::max(1, mip_count - start_mip);
-    if (d.width > dev->max_texture_side()) return nullptr;
+    // When the smallest stored mip still exceeds max_side (single-mip skyboxes/cookies or partial
+    // mip chains with d.mips == 1), CPU box-downsample uncompressed 8-bit UNorm faces in-place.
+    int cpu_shrink = 0;
+    int cpu_channels = 0;
+    if (d.mips == 1 && d.width > max_side) {
+        if (d.format == gfx::Format::RGBA8 || d.format == gfx::Format::BGRA8) cpu_channels = 4;
+        else if (d.format == gfx::Format::RG8) cpu_channels = 2;
+        else if (d.format == gfx::Format::A8 || d.format == gfx::Format::R8) cpu_channels = 1;
+        if (cpu_channels > 0) {
+            cpu_shrink = fmt::fit_level(d.width, d.width, max_side);
+            d.width = d.height = std::max(1, d.width >> cpu_shrink);
+        }
+    }
+    if (d.width > dev->max_texture_side()) {
+        RERROR("texture", "%s: Cubemap %dx%d (format %d) exceeds device max texture side %d", name.c_str(),
+               d.width, d.height, int(d.format), dev->max_texture_side());
+        source = {};
+        return nullptr;
+    }
     const fmt::DataReader read = [&](uint64_t off, void* dst, size_t len) {
         return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
                         : db.read_blob_range(source.file, t.image_data, off, dst, len);
     };
     tex = dev->create_cubemap(d, [&](int face, int mip, std::vector<uint8_t>& pixels) {
         const int src_mip = mip + start_mip;
-        const int side = std::max(1, width >> src_mip);
+        int cur_w = std::max(1, width >> src_mip);
+        int cur_h = cur_w;
         const uint64_t offset = face * face_bytes + fmt::mip_offset(t.texture_format, width, height, src_mip);
-        return fmt::decode_mip_stream(t.texture_format, side, side, offset, read, pixels);
+        if (!fmt::decode_mip_stream(t.texture_format, cur_w, cur_h, offset, read, pixels)) return false;
+        if (cpu_shrink > 0 && !fmt::box_downsample_unorm(pixels, cur_w, cur_h, cpu_channels, cpu_shrink)) return false;
+        return true;
     });
     if (!tex) upload_failed_frame = player::state.frame_count;
     else log_if_spilled("Cubemap", name, dev, tex.get(), false, false);

@@ -1,6 +1,7 @@
 #include "render/formats.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 
 #include "gfx/caps.h"
@@ -516,6 +517,55 @@ bool decode_stream(int32_t tf, int width, int height, int mips, uint64_t base_of
             done += take;
         }
     }
+    return true;
+}
+
+bool box_downsample_unorm(std::vector<uint8_t>& pixels, int& width, int& height, int channels, int steps) {
+    if (width <= 0 || height <= 0 || steps < 0 || (channels != 1 && channels != 2 && channels != 4)) return false;
+    const uint64_t expected = uint64_t(width) * uint64_t(height) * uint64_t(channels);
+    if (pixels.size() != expected) return false;
+    if (steps == 0 || (width == 1 && height == 1)) return true;
+
+    const int eff_steps = std::min(steps, 30);
+    const int out_w = std::max(1, width >> eff_steps);
+    const int out_h = std::max(1, height >> eff_steps);
+    const int step_px = (eff_steps < 30) ? (1 << eff_steps) : INT_MAX;
+    const size_t ch = size_t(channels);
+
+    // Stream one output row at a time into a tiny row accumulator and write directly back into
+    // `pixels` in-place (for every oy >= 0, oy * out_w <= y0 * width, so completed output rows
+    // never overwrite unread input rows, and `pixels.capacity()` is preserved across cubemap faces).
+    std::vector<uint64_t> row_sum(size_t(out_w) * ch);
+    std::vector<uint64_t> row_cnt(static_cast<size_t>(out_w));
+    const uint8_t* src = pixels.data();
+    uint8_t* dst = pixels.data();
+
+    for (int oy = 0; oy < out_h; ++oy) {
+        std::fill(row_sum.begin(), row_sum.end(), 0ull);
+        std::fill(row_cnt.begin(), row_cnt.end(), 0ull);
+        const int y0 = (oy == 0) ? 0 : oy * step_px;
+        const int y1 = (oy == out_h - 1) ? height : std::min(height, (oy + 1) * step_px);
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* srow = src + size_t(y) * size_t(width) * ch;
+            for (int x = 0; x < width; ++x) {
+                const int ox = std::min(x >> eff_steps, out_w - 1);
+                row_cnt[size_t(ox)] += 1ull;
+                uint64_t* acc = row_sum.data() + size_t(ox) * ch;
+                const uint8_t* px = srow + size_t(x) * ch;
+                for (size_t c = 0; c < ch; ++c) acc[c] += px[c];
+            }
+        }
+        uint8_t* drow = dst + size_t(oy) * size_t(out_w) * ch;
+        for (int ox = 0; ox < out_w; ++ox) {
+            const uint64_t cnt = row_cnt[size_t(ox)];
+            const uint64_t* acc = row_sum.data() + size_t(ox) * ch;
+            uint8_t* out = drow + size_t(ox) * ch;
+            for (size_t c = 0; c < ch; ++c) out[c] = uint8_t((acc[c] + (cnt >> 1)) / cnt);
+        }
+    }
+    pixels.resize(size_t(out_w) * size_t(out_h) * ch);
+    width = out_w;
+    height = out_h;
     return true;
 }
 
