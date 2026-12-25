@@ -71,6 +71,7 @@ struct PendingGameObjectComps {
 struct PendingSceneCallback {
     uint32_t order_idx = 0;
     Il2CppObject* obj = nullptr;
+    Il2CppGCHandle gc_handle = nullptr;  // roots obj across Pass 1 managed allocations & earlier callbacks
     const MethodInfo* method = nullptr;
     std::string what;
     report::MessageSlot* report_slot = nullptr;
@@ -80,8 +81,35 @@ struct SceneDeferState {
     std::vector<PendingTransformLink> transforms;
     std::vector<PendingGameObjectComps> game_objects;
     std::vector<PendingSceneCallback> callbacks;
+
+    void push_callback(uint32_t order_idx, Il2CppObject* obj, const MethodInfo* method, std::string what,
+                       report::MessageSlot* report_slot) {
+        Il2CppGCHandle handle = nullptr;
+        if (obj && il2cpp::il2cpp_gchandle_new) handle = il2cpp::il2cpp_gchandle_new(obj, false);
+        callbacks.push_back({order_idx, obj, handle, method, std::move(what), report_slot});
+    }
+    void release_callback_handles() {
+        if (il2cpp::il2cpp_gchandle_free) {
+            for (PendingSceneCallback& cb : callbacks) {
+                if (cb.gc_handle) {
+                    il2cpp::il2cpp_gchandle_free(cb.gc_handle);
+                    cb.gc_handle = nullptr;
+                }
+            }
+        }
+    }
+    ~SceneDeferState() { release_callback_handles(); }
 };
 SceneDeferState* g_scene_defer = nullptr;
+
+uint32_t scene_object_order_idx(ser::ObjectHandle h) {
+    if (h.file && h.info) {
+        const auto& objs = h.file->objects();
+        if (!objs.empty() && h.info >= objs.data() && h.info < objs.data() + objs.size())
+            return uint32_t(h.info - objs.data());
+    }
+    return g_scene_defer ? g_scene_defer->current_order_idx : 0u;
+}
 
 // While loading a prefab hierarchy outside g_loading_scene_file (e.g. from resources.assets), defer
 // active_in_hierarchy refreshes across the recursive load and run one O(n) pass from the batch's roots
@@ -149,7 +177,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
     if (g_scene_defer && h.file == g_loading_scene_file) {
-        g_scene_defer->game_objects.push_back({g_scene_defer->current_order_idx, go, std::move(d.components)});
+        g_scene_defer->game_objects.push_back({scene_object_order_idx(h), go, std::move(d.components)});
         return go;
     }
     if (defer_prefab) g_deferred_active_gos.push_back(go);
@@ -491,6 +519,19 @@ void discover_postprocess_shaders(ser::SerializedFile* file, const std::string& 
 }
 
 Object* load_mono_behaviour(ser::ObjectHandle h) {
+    // Stamp this MonoBehaviour's own f->objects() index for any nested OnAfterDeserialize callbacks
+    // queued inside read_managed_fields(), even when loaded via a 1-hop same-file PPtr during Pass 1.
+    const bool set_order = g_scene_defer && h.file == g_loading_scene_file;
+    const uint32_t prev_order_idx = set_order ? g_scene_defer->current_order_idx : 0u;
+    if (set_order) g_scene_defer->current_order_idx = scene_object_order_idx(h);
+    struct OrderIdxGuard {
+        bool active;
+        uint32_t prev;
+        ~OrderIdxGuard() {
+            if (active && g_scene_defer) g_scene_defer->current_order_idx = prev;
+        }
+    } order_guard{set_order, prev_order_idx};
+
     u::MonoBehaviour d;
     if (!db().load(h, d)) return nullptr;
     auto* script = fast_object_cast<MonoScript>(load(h.file, d.script));
@@ -551,8 +592,8 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
         if (g_scene_defer && h.file == g_loading_scene_file) {
-            g_scene_defer->callbacks.push_back(
-                {g_scene_defer->current_order_idx, obj, meta.on_enable, meta.on_enable_what, meta.on_enable_slot});
+            g_scene_defer->push_callback(scene_object_order_idx(h), obj, meta.on_enable, meta.on_enable_what,
+                                         meta.on_enable_slot);
         } else {
             // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
             icalls::PhaseScope phase_guard(meta.on_enable_what);
@@ -586,7 +627,7 @@ void attach_game_object(ser::ObjectHandle h, const u::PPtr& game_object) {
 bool defer_after_deserialize(const ser::SerializedFile* file, Il2CppObject* obj, const MethodInfo* method,
                              std::string what) {
     if (!g_scene_defer || file != g_loading_scene_file || !obj || !method) return false;
-    g_scene_defer->callbacks.push_back({g_scene_defer->current_order_idx, obj, method, std::move(what), nullptr});
+    g_scene_defer->push_callback(g_scene_defer->current_order_idx, obj, method, std::move(what), nullptr);
     return true;
 }
 
@@ -641,41 +682,45 @@ bool load_scene(int index, LoadedScene& out) {
         ser::Bundle::ScopedBoost bundle_cache_boost = ser::Bundle::ScopedBoost::for_scene_load();
         SceneLoadScope load_scope(f);
         SceneDeferState defer;
-        {
-            ser::SerializedFile* prev_file = g_loading_scene_file;
-            SceneDeferState* prev_defer = g_scene_defer;
-            g_loading_scene_file = f;
-            g_scene_defer = &defer;
-            struct SceneFileGuard {
-                ser::SerializedFile* prev_f;
-                SceneDeferState* prev_d;
-                ~SceneFileGuard() {
-                    g_loading_scene_file = prev_f;
-                    g_scene_defer = prev_d;
-                }
-            } file_guard{prev_file, prev_defer};
-
-            // Read scene objects in ascending file byte_start order (f->objects() is in path_id order),
-            // with same-file hierarchy & attach links deferred, so large compressed scenes stream
-            // sequentially through BlockCache/Bundle instead of thrashing on recursive DFS jumps.
-            const auto& objs = f->objects();
-            std::vector<uint32_t> order(objs.size());
-            for (uint32_t i = 0; i < uint32_t(objs.size()); i++) order[i] = i;
-            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-                const uint64_t oa = f->object_offset(objs[a]);
-                const uint64_t ob = f->object_offset(objs[b]);
-                return oa != ob ? oa < ob : a < b;
-            });
-            for (uint32_t idx : order) {
-                defer.current_order_idx = idx;
-                const ser::ObjectInfo& o = objs[idx];
-#ifdef RADICAL_NAVMESH
-                if (f->object_class_id(o) == navigation::kNavMeshSettings)
-                    out.navmesh = navigation::load_settings({f, &o});
-#endif
-                load(ser::ObjectHandle{f, &o});
+        ser::SerializedFile* prev_file = g_loading_scene_file;
+        SceneDeferState* prev_defer = g_scene_defer;
+        g_loading_scene_file = f;
+        g_scene_defer = &defer;
+        struct SceneFileGuard {
+            ser::SerializedFile* prev_f;
+            SceneDeferState* prev_d;
+            ~SceneFileGuard() {
+                g_loading_scene_file = prev_f;
+                g_scene_defer = prev_d;
             }
+        } file_guard{prev_file, prev_defer};
+
+        // Read scene objects in ascending file byte_start order (f->objects() is in path_id order),
+        // with same-file hierarchy & attach links deferred, so large compressed scenes stream
+        // sequentially through BlockCache/Bundle instead of thrashing on recursive DFS jumps.
+        const auto& objs = f->objects();
+        std::vector<uint32_t> order(objs.size());
+        for (uint32_t i = 0; i < uint32_t(objs.size()); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const uint64_t oa = f->object_offset(objs[a]);
+            const uint64_t ob = f->object_offset(objs[b]);
+            return oa != ob ? oa < ob : a < b;
+        });
+        for (uint32_t idx : order) {
+            defer.current_order_idx = idx;
+            const ser::ObjectInfo& o = objs[idx];
+#ifdef RADICAL_NAVMESH
+            if (f->object_class_id(o) == navigation::kNavMeshSettings)
+                out.navmesh = navigation::load_settings({f, &o});
+#endif
+            load(ser::ObjectHandle{f, &o});
         }
+
+        // Disable deferral before Pass 1b (keep file_guard active across Pass 1b so any recursive
+        // same-file load_scene() cannot leak into an outer scene's defer state).
+        g_loading_scene_file = nullptr;
+        g_scene_defer = nullptr;
+
         // Wire deferred Transform parent/child links first so GameObject::add_component hooks
         // see the complete ancestor hierarchy, then attach components in exact f->objects() and m_Component order.
         for (PendingTransformLink& pt : defer.transforms) {

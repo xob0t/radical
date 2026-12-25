@@ -145,6 +145,27 @@ std::vector<uint8_t> build_schema() {
         {1, "float", "m_Range", 4, 0},
     };
 
+    const std::vector<NodeSpec> pd_nodes = {
+        {0, "PlayableDirector", "Base", -1, 0},
+        {1, "PPtr<GameObject>", "m_GameObject", 12, 0},
+        {2, "int", "m_FileID", 4, 0},
+        {2, "SInt64", "m_PathID", 8, 0},
+        {1, "UInt8", "m_Enabled", 1, kAlign},
+        {1, "PPtr<Object>", "m_PlayableAsset", 12, 0},
+        {2, "int", "m_FileID", 4, 0},
+        {2, "SInt64", "m_PathID", 8, 0},
+        {1, "vector", "m_SceneBindings", -1, 0},
+        {2, "Array", "Array", -1, 0},
+        {3, "int", "size", 4, 0},
+        {3, "GenericBinding", "data", 24, 0},
+        {4, "PPtr<Object>", "key", 12, 0},
+        {5, "int", "m_FileID", 4, 0},
+        {5, "SInt64", "m_PathID", 8, 0},
+        {4, "PPtr<Object>", "value", 12, 0},
+        {5, "int", "m_FileID", 4, 0},
+        {5, "SInt64", "m_PathID", 8, 0},
+    };
+
     std::vector<std::string> strings;
     std::unordered_map<std::string, uint32_t> str_idx;
     auto sid = [&](const std::string& s) -> uint32_t {
@@ -167,6 +188,7 @@ std::vector<uint8_t> build_schema() {
         {4, "Transform", &tf_nodes},
         {108, "Light", &light_nodes},
         {141, "BuildSettings", &bs_nodes},
+        {320, "PlayableDirector", &pd_nodes},
     };
     for (const auto& c : classes) {
         sid(c.name);
@@ -317,6 +339,24 @@ std::vector<uint8_t> make_light(int64_t go_id, float intensity) {
     return p;
 }
 
+std::vector<uint8_t> make_playable_director(int64_t go_id, const std::vector<int64_t>& binding_values) {
+    std::vector<uint8_t> p;
+    push_le32(p, 0u);
+    push_le64(p, uint64_t(go_id));
+    p.push_back(1);
+    align4(p);
+    push_le32(p, 0u);
+    push_le64(p, 0u);
+    push_le32(p, uint32_t(binding_values.size()));
+    for (int64_t vid : binding_values) {
+        push_le32(p, 0u);
+        push_le64(p, 0u);
+        push_le32(p, 0u);
+        push_le64(p, uint64_t(vid));
+    }
+    return p;
+}
+
 void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
     fs::create_directories(p.parent_path());
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
@@ -345,10 +385,12 @@ int main() {
     //   ChildA     (path 20, active=true) -> Transform 101 (father 100)
     //   ChildOff   (path 30, active=false) -> Transform 102 (father 100) -> child [103]
     //   GrandChild (path 40, active=true) -> Transform 103 (father 102) -> must inherit active_in_hierarchy == false
-    // Data section byte_start order is intentionally scrambled (components before transforms before GameObjects,
-    // children before parents) to verify Pass 1 sequential read + Pass 1b deferred wiring.
+    // Data section byte_start order is intentionally scrambled (PlayableDirector first with 1-hop same-file
+    // PPtr binding to GrandChild, then components, transforms, and GameObjects in reverse) to verify both
+    // Pass 1 sequential read + Pass 1b deferred wiring AND that 1-hop same-file PPtr loads preserve each
+    // GameObject's own f->objects() order_idx instead of inheriting the caller's current_order_idx.
     const std::vector<ObjSpec> objs = {
-        {10, 1, make_go("RootActive", {100, 200, 201}, true)},
+        {10, 1, make_go("RootActive", {100, 200, 201, 300}, true)},
         {20, 1, make_go("ChildA", {101}, true)},
         {30, 1, make_go("ChildOff", {102}, false)},
         {40, 1, make_go("GrandChild", {103}, true)},
@@ -358,8 +400,9 @@ int main() {
         {103, 4, make_tf(40, {10, 11, 12}, 102, {})},
         {200, 108, make_light(10, 1.5f)},
         {201, 108, make_light(10, 3.5f)},
+        {300, 320, make_playable_director(10, {40, 10})},
     };
-    const std::vector<size_t> scrambled_data_order = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    const std::vector<size_t> scrambled_data_order = {10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
     write_bytes(data_dir / "level0", build_serialized_file_reordered(objs, scrambled_data_order));
 
     // Also place a prefab hierarchy in sharedassets0.assets to verify non-scene eager loading still works.
@@ -381,8 +424,8 @@ int main() {
         GameObject* child_off = s1.game_objects[2];
         GameObject* grand = s1.game_objects[3];
 
-        expect(root_go->components.size() == 3, "1: RootActive has Transform + 2 Lights");
-        if (root_go->components.size() == 3) {
+        expect(root_go->components.size() == 4, "1: RootActive has Transform + 2 Lights + PlayableDirector");
+        if (root_go->components.size() == 4) {
             auto* l0 = fast_object_cast<render::Light>(root_go->components[1]);
             auto* l1 = fast_object_cast<render::Light>(root_go->components[2]);
             expect(l0 && l1 && l0->intensity == 1.5f && l1->intensity == 3.5f && l0->game_object == root_go &&
@@ -422,7 +465,7 @@ int main() {
     expect(shared0 != nullptr, "3: sharedassets0.assets opened");
     if (shared0) {
         auto* prefab_root = fast_object_cast<GameObject>(assets::load(assets::db().find(shared0, 10)));
-        expect(prefab_root && prefab_root->name == "RootActive" && prefab_root->components.size() == 3 &&
+        expect(prefab_root && prefab_root->name == "RootActive" && prefab_root->components.size() == 4 &&
                    prefab_root->transform() && prefab_root->transform()->children.size() == 2 &&
                    prefab_root->active_in_hierarchy(),
                "3: non-scene prefab hierarchy loads eagerly with full links and active state");
