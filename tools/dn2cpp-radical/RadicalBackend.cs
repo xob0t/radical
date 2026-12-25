@@ -1360,6 +1360,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private static bool IsDirectObjReturn(TypeDesc t)
     {
         if (t.Kind == TypeKind.Pointer || t.Kind == TypeKind.ByRef) return false;
+        if (t.Kind == TypeKind.Class && t.Class is { IsValueType: true }) return false;
         string cpp = CppTypes.Of(t);
         return cpp.EndsWith("*", StringComparison.Ordinal) && !cpp.StartsWith("const ", StringComparison.Ordinal);
     }

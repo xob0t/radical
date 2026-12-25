@@ -89,7 +89,7 @@ CoroutineState* find_coroutine(intptr_t id) {
 }
 
 void drain_released_coroutines() {
-    if (!g_has_released_coros.load(std::memory_order_acquire)) return;
+    if (!g_has_released_coros.load(std::memory_order_relaxed)) return;
     std::lock_guard<platform::Mutex> lock(g_coro_release_mutex);
     // Completed coroutines are already freed on the player thread without relying on finalizers.
     g_released_coro_ids.clear();
