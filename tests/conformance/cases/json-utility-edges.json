@@ -1,0 +1,5 @@
+{
+  "probe": "json-utility",
+  "case": "edges",
+  "fps": 50
+}

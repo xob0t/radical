@@ -1,0 +1,15 @@
+BEGIN json-utility visibility
+vis.nonSerTopClass {"pub":1,"privSer":2,"protSer":6,"internSer":7,"<SerAutoProp>k__BackingField":15}
+vis.nonSerTopClass.rt pub=1 serProp=15 autoProp=14
+vis.nonSerTopStruct.to OK {"a":11,"b":22}
+vis.nonSerTopStruct.from OK a=5 sum=11
+vis.serTopStruct.to OK {"a":11,"b":22}
+vis.serTopStruct.from OK a=5 b=6
+vis.inherit.to {"basePub":10,"basePrivSer":20,"baseProtSer":30,"shadow":100,"privShadow":200,"derivedPub":40,"derivedPrivSer":50,"shadow":101,"privShadow":201}
+vis.inherit.from bp=1 bpriv=2 bprot=3 dp=4 dpriv=5 bShad=99 dShad=99 bPShad=88 dPShad=88
+vis.so.to OK {"soVal":7,"soName":"so"}
+vis.so.ow OK 77,updated
+vis.so.from EXC ArgumentException
+vis.mb.to OK {"mbVal":9,"mbName":"mb"}
+vis.mb.ow OK 88,mb2
+END
