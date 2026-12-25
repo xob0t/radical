@@ -235,9 +235,11 @@ def main():
             print(f"runtime ({mode}): unary_diffs={got.get('unary_diffs')} edge_fail={got.get('edge_fail')} "
                   f"delegates_ok={got.get('delegates_ok')}/20 lerp_bits={got.get('lerp_bits')}")
 
-        # Both modes must agree on SinCos (double-precision transcendental) and nested value.
+        # Both modes must agree on SinCos (double-precision transcendental), and diverge on the Lerp discriminator.
         if results["ieee32"].get("sincos") != results["mono"].get("sincos"):
             failures.append(f"sincos differed between ieee32 and mono: {results['ieee32'].get('sincos')} vs {results['mono'].get('sincos')}")
+        if results["ieee32"].get("lerp_bits") == results["mono"].get("lerp_bits"):
+            failures.append(f"lerp_bits failed to distinguish ieee32 from mono: both {results['ieee32'].get('lerp_bits')!r}")
 
         for f in failures:
             print(f"FAIL: {f}")

@@ -83,12 +83,8 @@ namespace MathfFixture
         public static float MinSubnormal = float.Epsilon;
         public static float NegMinSubnormal = -float.Epsilon;
 
-        // Lerp mono-vs-ieee32 discriminator:
-        // a = 1.0f, b = 1.0f + 2*2^-24 (exact), t = 0.75f:
-        // In float32: b - a = 2*2^-24, (b - a)*0.75f = 1.5*2^-24, a + 1.5*2^-24 rounds to 1.0f + 2^-23 (0x3F800001).
-        // Better: a = 1.0f, b = 1.0f + 2^-23 (1.00000012f), t = 0.5f -> exact 0.5 ULP tie!
-        // With a = 0.016f, b = 0.416f + 0.016f? Let's use a = 1.0f, b = 1.0f + 2^-23, t = 0.3f?
-        // Simplest: a = 0.1f, b = 0.3f, t = 0.3f (non-exact intermediate (b-a) and (b-a)*t differ in bit 24 between float32 and double!).
+        // Lerp mono-vs-ieee32 discriminator: with (0.1f, 100.3f, 0.33333334f), float32 and double
+        // intermediates differ by 1 ULP (0x42060000 in ieee32 vs 0x42060001 in --float-semantics mono).
         public static float MonoA = 0.1f;
         public static float MonoB = 100.3f;
         public static float MonoT = 0.33333334f;
