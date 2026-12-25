@@ -1804,6 +1804,10 @@ class VitaBuild(unittest.TestCase):
             'list(GET RADICAL_DN2CPP_FLAGS 1 _f1)\n'
             'list(GET RADICAL_DN2CPP_FLAGS 2 _f2)\n'
             'message(STATUS "SPLIT_OPT=${_f0}|${_f1}|${_f2}")\n'
+            'string(JOIN " " _common_str ${RADICAL_DN2CPP_COMMON_FLAGS})\n'
+            'string(JOIN " " _gcode_str ${RADICAL_DN2CPP_GAME_CODE_OPTIONS})\n'
+            'message(STATUS "COMMON_FLAGS=${_common_str}")\n'
+            'message(STATUS "GAME_CODE_OPTIONS=${_gcode_str}")\n'
             'message(STATUS "GC_DIR=${VITA_GC_DIR}")\n',
             encoding="utf-8",
         )
@@ -1818,6 +1822,13 @@ class VitaBuild(unittest.TestCase):
         self.assertIn("COMPILE_DEFINITIONS=DN2CPP_USE_ZLIB=1\n", r.stdout)
         self.assertIn(f"INCLUDE_DIRECTORIES={dn.as_posix()}/third_party/zlib\n", r.stdout)
         self.assertIn("SPLIT_OPT=-O2|-fno-inline|-fomit-frame-pointer", r.stdout)
+        for prefix in ("COMMON_FLAGS=", "GAME_CODE_OPTIONS="):
+            line = next(l for l in r.stdout.splitlines() if prefix in l)
+            self.assertIn("-fno-math-errno", line)
+            self.assertIn("-fno-trapping-math", line)
+            self.assertIn("-ffp-contract=off", line)
+            self.assertNotIn("-ffast-math", line)
+            self.assertNotIn("-funsafe-math-optimizations", line)
         # The GC platform layer is runtime/dn2cpp/gc by default.
         self.assertRegex(r.stdout, r"GC_DIR=.*/runtime/dn2cpp/gc\n")
 

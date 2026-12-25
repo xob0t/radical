@@ -56,7 +56,8 @@ set(RADICAL_DN2CPP_INCLUDES
 separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
 set(RADICAL_DN2CPP_COMMON_FLAGS
   ${_DN_OPT_LIST} -ffunction-sections -fdata-sections
-  -fno-strict-aliasing -fno-strict-overflow -fwrapv -ffp-contract=off -fexceptions
+  -fno-strict-aliasing -fno-strict-overflow -fwrapv -ffp-contract=off
+  -fno-math-errno -fno-trapping-math -fexceptions
 )
 set(RADICAL_DN2CPP_FLAGS ${RADICAL_DN2CPP_COMMON_FLAGS} -g)
 

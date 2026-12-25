@@ -197,6 +197,29 @@ if(VITA)
   else()
     set(_VITA_ISA_MODE "arm")
   endif()
+  # Explicit Cortex-A9 tuning and NEON FPU for C/C++ (matches vitasdk GCC's --with-arch=armv7-a
+  # --with-tune=cortex-a9 --with-fpu=neon --with-float=hard defaults without triggering lto1's
+  # -mcpu/-march conflict warning under -flto=auto). Honor explicit -mcpu=/-mtune= or -mfpu= overrides.
+  if(NOT CMAKE_C_FLAGS MATCHES "(^| )-m(cpu|tune)=" AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-m(cpu|tune)=")
+    add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-mtune=cortex-a9>)
+    set(_VITA_TUNE_MODE "cortex-a9")
+  else()
+    set(_VITA_TUNE_MODE "custom")
+  endif()
+  if(NOT CMAKE_C_FLAGS MATCHES "(^| )-mfpu=" AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-mfpu=")
+    add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-mfpu=neon>)
+    set(_VITA_FPU_MODE "neon")
+  else()
+    set(_VITA_FPU_MODE "custom")
+  endif()
+  # IEEE-754-preserving math codegen and dead-section granularity for C/C++:
+  # -fno-math-errno -fno-trapping-math: eliminates vcmp+vmrs+bmi+b sqrtf errno branches on ARMv7
+  # (Vita has no FP trap handlers and no libm errno consumers) while keeping full IEEE-754 rounding,
+  # signed zeros, NaNs, and infinities (never -ffast-math / -funsafe-math-optimizations).
+  # -ffunction-sections -fdata-sections: enables --gc-sections dead stripping across engine libs.
+  foreach(_vita_flag IN ITEMS -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections)
+    add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:${_vita_flag}>)
+  endforeach()
   # Engine-only link-time optimization across Radical's C/C++ engine libraries. Generated game code
   # and the dn2cpp runtime stay out of LTO (-fno-lto in runtime/dn2cpp/dn2cpp_vita.cmake) so GCC
   # whole-program ipa.cc analysis cannot drop stores to write-only DN2CPP_GC_STATIC_ROOT globals
@@ -215,7 +238,7 @@ if(VITA)
       set(RADICAL_VITA_LTO OFF CACHE BOOL "" FORCE)
     endif()
   endif()
-  message(STATUS "Radical Vita codegen: isa=${_VITA_ISA_MODE}, LTO=${RADICAL_VITA_LTO} (engine-only; dn2cpp/generated code uses -fno-lto)")
+  message(STATUS "Radical Vita codegen: isa=${_VITA_ISA_MODE}, tune=${_VITA_TUNE_MODE}, fpu=${_VITA_FPU_MODE}, math=no-errno+no-trapping, LTO=${RADICAL_VITA_LTO} (engine-only; dn2cpp/generated code uses -fno-lto)")
   # A game's code from IL2CPP (hosts/vita/game.cmake) instead of the engine probes: the folder the recovered
   # pipeline's armv7 package stage wrote (tools/recovered/build.py --arch armv7; docs/vita-game.md).
   set(RADICAL_VITA_GAME "" CACHE PATH "a game package (cpp/, il2cpp_data/, game.txt) to build into a VPK")
