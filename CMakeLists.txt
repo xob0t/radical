@@ -663,6 +663,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(gxm_opaque_viewport SOURCES tests/core/gxm_opaque_viewport_test.cpp)
   radical_add_test(gxm_surface_keep SOURCES tests/core/gxm_surface_keep_test.cpp)
   radical_add_test(gxm_uniform_cache SOURCES tests/core/gxm_uniform_cache_test.cpp)
+  radical_add_test(gxm_cross_uniform_tbdr_sort SOURCES tests/render/gxm_cross_uniform_tbdr_sort_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(trophy
     SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp
     LIBS radical_log)

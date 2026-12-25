@@ -331,9 +331,21 @@ public:
     std::vector<CrossUniform> cross_uniforms;
     // Fragment programs: their reflection's constants, which cross uniforms are looked up in.
     std::vector<ProgramLayout::Constant> constants;
-    // The last fragment program the cross uniforms were looked up in, and what each found (-1: nothing).
-    uint64_t cross_ps_serial = 0;
-    std::vector<int> cross_found;
+    // Cached per-(vs, ps) resolved cross-uniform copy plans (allocated only when !cross_uniforms.empty())
+    // so paired draws copy coalesced direct F32/F16 ranges from constants_[1] without per-uniform
+    // sceGxmSetUniformDataF calls and can reuse the bound vertex UB across identical consecutive draws.
+    struct CrossPlan {
+        gxm::CrossUniformLayout layout;
+        std::vector<Uniform> fallback_uniforms;
+    };
+    struct CrossPlanCache {
+        static constexpr int kCap = 8;
+        static_assert((kCap & (kCap - 1)) == 0, "CrossPlanCache::kCap must be a power of two");
+        CrossPlan entries[kCap];
+        uint8_t last = 0;
+        uint8_t next = 0;
+    };
+    std::unique_ptr<CrossPlanCache> cross_plan_cache;
     std::vector<Sampler> samplers;
     bool reads_texture_slot(int slot) const override {
         // draw_bound indexes textures by the mapped source slot, not the GXP texture unit.
@@ -348,22 +360,11 @@ public:
     uint8_t used_slot_count = 0;
     bool ub_use_zero_gaps = false;
     bool ub_direct_uncached_ok = false;
-    // Cached packed default uniform buffers (8-entry ring) for fragment programs whose layout
+    // Cached packed default uniform buffers (32-entry ring) for fragment programs whose layout
     // needs zero-gap fills, F16 conversion, or multi-piece copies so alternating materials with
     // unchanged constant slots copy in one memcpy.
     bool ub_pack_cache_eligible = false;
-    struct UbPackCache {
-        static constexpr int kCap = 8;
-        struct Entry {
-            bool valid = false;
-            uint64_t keys[gxm::BoundUbState::kMaxTrackedSlots]{};
-        };
-        Entry entries[kCap]{};
-        uint8_t last = 0;
-        uint8_t next = 0;
-        std::vector<uint8_t> bytes;  // kCap * default_uniform_bytes
-    };
-    std::unique_ptr<UbPackCache> ub_pack_cache;
+    std::unique_ptr<gxm::UbPackCache> ub_pack_cache;
 
     // Lazy per-program patch caches (allocated only for drawn programs) so multi-shader frames
     // don't thrash a small global cache when switching shaders, layouts, or blend states.
@@ -3096,17 +3097,10 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     if (p->ub_use_zero_gaps) {
         p->zero_gaps = gxm::compute_ub_zero_gaps(p->default_uniform_bytes, p->direct_uniforms, p->direct_f16_uniforms);
     }
-    // (A cross uniform's place is in the zero gaps, so its program always takes the path that clears them.)
+    // (A cross uniform's place is resolved per paired fragment program in CrossPlan; the vertex
+    // program's standalone path clears its gaps and defers direct-uncached checks to CrossPlan.)
     p->ub_direct_uncached_ok = p->ub_use_zero_gaps && p->zero_gaps.empty() && p->direct_f16_uniforms.empty() &&
-                               p->direct_uniforms.size() <= 8 && p->cross_uniforms.empty();
-    if (p->ub_direct_uncached_ok) {
-        for (const gxm::DirectUniform& du : p->direct_uniforms) {
-            if (du.bytes < 16 || (du.dst_off & 3) != 0) {
-                p->ub_direct_uncached_ok = false;
-                break;
-            }
-        }
-    }
+                               p->cross_uniforms.empty() && gxm::direct_uniforms_uncached_ok(p->direct_uniforms);
     for (uint32_t m = p->uniform_slot_mask; m != 0; m &= (m - 1u)) {
         p->used_slots[p->used_slot_count++] = uint8_t(__builtin_ctz(m));
     }
@@ -4418,10 +4412,130 @@ void GxmDevice::draw(const DrawCall& c) {
     // constant slots match what is already bound in this scene; otherwise reserve from GXM's
     // fast default uniform ring and pack via probe-verified direct F32/F16 copies (avoiding
     // per-uniform sceGxmSetUniformDataF calls and redundant whole-buffer clears).
-    auto pack_uniforms = [&](int s, const GxmProgram* p, void* gpu_dst) {
+    auto apply_fallbacks = [&](uint8_t* dst, int stage, const std::vector<GxmProgram::Uniform>& list) {
+        for (const GxmProgram::Uniform& u : list) {
+            if (u.slot < 0 || u.slot >= kSlots) continue;
+            const ConstSlot& slot = constants_[stage][u.slot];
+            const size_t bsz = slot.size();
+            const uint8_t* bdata = slot.data();
+            if (u.elements == 1) {
+                const size_t at = size_t(u.offset);
+                if (at < bsz) {
+                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                    if (floats)
+                        sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
+                }
+                continue;
+            }
+            for (unsigned e = 0; e < u.elements; e++) {
+                const size_t at = size_t(u.offset) + size_t(e) * 16;
+                if (at >= bsz) break;
+                const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                if (floats)
+                    sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats,
+                                          reinterpret_cast<const float*>(bdata + at));
+            }
+        }
+    };
+
+    // Resolves a vertex program's cross-stage uniforms (GxmProgram::CrossUniform) against the
+    // paired fragment program's constants into a cached coalesced direct-copy plan, probing exact
+    // F32/F16 destination offsets once per (vs, ps) pair (keeping sceGxmSetUniformDataF fallback
+    // only for parameters that cannot direct-copy).
+    auto resolve_cross_plan = [&](GxmProgram* v, const GxmProgram* f) -> const GxmProgram::CrossPlan& {
+        if (!v->cross_plan_cache) {
+            v->cross_plan_cache = std::make_unique<GxmProgram::CrossPlanCache>();
+        }
+        auto& cc = *v->cross_plan_cache;
+        if (cc.entries[cc.last].layout.ps_serial == f->serial) {
+            return cc.entries[cc.last];
+        }
+        for (int idx = 0; idx < GxmProgram::CrossPlanCache::kCap; ++idx) {
+            if (idx != int(cc.last) && cc.entries[idx].layout.ps_serial == f->serial) {
+                cc.last = uint8_t(idx);
+                return cc.entries[idx];
+            }
+        }
+        uint8_t slot_idx = cc.next;
+        if (slot_idx == cc.last && cc.entries[slot_idx].layout.ps_serial != 0) {
+            slot_idx = uint8_t((slot_idx + 1u) & (GxmProgram::CrossPlanCache::kCap - 1u));
+        }
+        cc.next = uint8_t((slot_idx + 1u) & (GxmProgram::CrossPlanCache::kCap - 1u));
+        cc.last = slot_idx;
+
+        GxmProgram::CrossPlan& plan = cc.entries[slot_idx];
+        plan.layout = gxm::CrossUniformLayout{};
+        plan.layout.ps_serial = f->serial;
+        plan.fallback_uniforms.clear();
+
+        for (const GxmProgram::CrossUniform& u : v->cross_uniforms) {
+            const ProgramLayout::Constant* found = nullptr;
+            for (const ProgramLayout::Constant& kc : f->constants) {
+                if (kc.name == u.name) found = &kc;
+            }
+            if (!found) {
+                static int warned = 0;
+                if (warned++ < 16)
+                    RWARN("gxm",
+                          "vertex uniform %s is in neither its own nor its fragment program's reflection data: "
+                          "it reads 0",
+                          u.name.c_str());
+                continue;
+            }
+            if (found->slot < 0 || found->slot >= kSlots || found->offset < 0) continue;
+            // As the fallback uniforms: an array of narrower elements is one element per 16-byte register.
+            const bool by_element = u.array > 1 && u.components < 4;
+            const unsigned elements = by_element ? std::min(u.array, unsigned((found->bytes + 15) / 16)) : 1;
+            const unsigned per = by_element ? u.components : std::min(u.components * u.array, unsigned(found->bytes / 4));
+            if (per == 0 || elements == 0) continue;
+            plan.layout.frag_slot_mask |= (1u << uint32_t(found->slot));
+
+            const SceGxmParameterType ptype = sceGxmProgramParameterGetType(u.param);
+            int direct_f32_dst = -1;
+            int direct_f16_dst = -1;
+            if (elements == 1 && per <= 64 && found->offset <= 65535 && per * 4u <= 65535u &&
+                v->default_uniform_bytes > 0) {
+                if (ptype == SCE_GXM_PARAMETER_TYPE_F32) {
+                    direct_f32_dst = gxm::probe_direct_f32_uniform(
+                        v->default_uniform_bytes, per, [&](void* dst, unsigned count, const float* src) {
+                            return sceGxmSetUniformDataF(dst, u.param, 0, count, src) >= 0;
+                        });
+                } else if (ptype == SCE_GXM_PARAMETER_TYPE_F16) {
+                    direct_f16_dst = gxm::probe_direct_f16_uniform(
+                        v->default_uniform_bytes, per, [&](void* dst, unsigned count, const float* src) {
+                            return sceGxmSetUniformDataF(dst, u.param, 0, count, src) >= 0;
+                        });
+                }
+            }
+            if (direct_f32_dst >= 0 && direct_f32_dst <= 65535) {
+                gxm::DirectUniform du;
+                du.dst_off = uint16_t(direct_f32_dst);
+                du.src_off = uint16_t(found->offset);
+                du.bytes = uint16_t(per * 4u);
+                du.slot = uint8_t(found->slot);
+                plan.layout.direct_uniforms.push_back(du);
+            } else if (direct_f16_dst >= 0 && direct_f16_dst <= 65535) {
+                gxm::DirectF16Uniform hu;
+                hu.dst_off = uint16_t(direct_f16_dst);
+                hu.src_off = uint16_t(found->offset);
+                hu.floats = uint16_t(per);
+                hu.slot = uint8_t(found->slot);
+                plan.layout.direct_f16_uniforms.push_back(hu);
+            } else {
+                plan.fallback_uniforms.push_back({u.param, found->slot, found->offset, per, elements});
+            }
+        }
+        plan.layout.finalize(v->default_uniform_bytes, v->direct_uniforms, v->direct_f16_uniforms,
+                             !v->fallback_uniforms.empty() || !plan.fallback_uniforms.empty());
+        return plan;
+    };
+
+    auto pack_uniforms = [&](int s, const GxmProgram* p, void* gpu_dst, bool dst_is_cached,
+                             const GxmProgram::CrossPlan* cross_plan) {
         const size_t ub_bytes = p->default_uniform_bytes;
-        if (p->ub_direct_uncached_ok) {
-            if (p->direct_uniforms.size() == 1) {
+        const bool direct_uncached_ok = cross_plan ? cross_plan->layout.ub_direct_uncached_ok : p->ub_direct_uncached_ok;
+        if (!dst_is_cached && direct_uncached_ok) {
+            if (!cross_plan && p->direct_uniforms.size() == 1) {
                 const gxm::DirectUniform& du = p->direct_uniforms[0];
                 const ConstSlot& cs = constants_[s][du.slot];
                 if (cs.size() >= size_t(du.src_off) + du.bytes) {
@@ -4436,89 +4550,61 @@ void GxmDevice::draw(const DrawCall& c) {
                         break;
                     }
                 }
+                if (all_fit && cross_plan) {
+                    for (const gxm::DirectUniform& du : cross_plan->layout.direct_uniforms) {
+                        if (constants_[1][du.slot].size() < size_t(du.src_off) + du.bytes) {
+                            all_fit = false;
+                            break;
+                        }
+                    }
+                }
                 if (all_fit) {
                     auto* out = static_cast<uint8_t*>(gpu_dst);
                     for (const gxm::DirectUniform& du : p->direct_uniforms) {
                         std::memcpy(out + du.dst_off, constants_[s][du.slot].data() + du.src_off, du.bytes);
+                    }
+                    if (cross_plan) {
+                        for (const gxm::DirectUniform& du : cross_plan->layout.direct_uniforms) {
+                            std::memcpy(out + du.dst_off, constants_[1][du.slot].data() + du.src_off, du.bytes);
+                        }
                     }
                     return;
                 }
             }
         }
         auto fill_buf = [&](uint8_t* dst) {
-            bool full_zero = !p->ub_use_zero_gaps;
+            const bool use_zero_gaps = cross_plan ? cross_plan->layout.ub_use_zero_gaps : p->ub_use_zero_gaps;
+            bool full_zero = !use_zero_gaps;
             if (!full_zero) {
-                for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                    if (constants_[s][du.slot].size() < size_t(du.src_off) + du.bytes) {
-                        full_zero = true;
-                        break;
-                    }
-                }
-                if (!full_zero) {
-                    for (const gxm::DirectF16Uniform& hu : p->direct_f16_uniforms) {
-                        if (constants_[s][hu.slot].size() < size_t(hu.src_off) + size_t(hu.floats) * 4u) {
-                            full_zero = true;
-                            break;
-                        }
-                    }
+                if (!gxm::direct_uniforms_all_fit(p->direct_uniforms, p->direct_f16_uniforms, constants_[s])) {
+                    full_zero = true;
+                } else if (cross_plan && !gxm::direct_uniforms_all_fit(cross_plan->layout.direct_uniforms,
+                                                                       cross_plan->layout.direct_f16_uniforms,
+                                                                       constants_[1])) {
+                    full_zero = true;
                 }
             }
             if (full_zero) {
                 std::memset(dst, 0, ub_bytes);
             } else {
-                for (const gxm::ZeroGap& gap : p->zero_gaps) {
+                const auto& gaps = cross_plan ? cross_plan->layout.zero_gaps : p->zero_gaps;
+                for (const gxm::ZeroGap& gap : gaps) {
                     std::memset(dst + gap.off, 0, gap.bytes);
                 }
             }
-            for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                const ConstSlot& slot = constants_[s][du.slot];
-                const size_t bsz = slot.size();
-                if (du.src_off < bsz) {
-                    const size_t avail = (bsz - du.src_off) & ~size_t(3);
-                    const size_t n = avail < du.bytes ? avail : du.bytes;
-                    if (n) std::memcpy(dst + du.dst_off, slot.data() + du.src_off, n);
-                }
-            }
-            for (const gxm::DirectF16Uniform& hu : p->direct_f16_uniforms) {
-                const ConstSlot& slot = constants_[s][hu.slot];
-                const size_t bsz = slot.size();
-                if (hu.src_off < bsz) {
-                    const unsigned avail_f = unsigned((bsz - hu.src_off) / 4);
-                    const unsigned n = avail_f < hu.floats ? avail_f : hu.floats;
-                    const uint8_t* src_b = slot.data() + hu.src_off;
-                    uint8_t* dst_b = dst + hu.dst_off;
-                    for (unsigned k = 0; k < n; ++k) {
-                        float fv;
-                        std::memcpy(&fv, src_b + size_t(k) * 4, 4);
-                        const uint16_t hv = gxm::f32_to_f16(fv);
-                        std::memcpy(dst_b + size_t(k) * 2, &hv, 2);
-                    }
-                }
-            }
-            for (const GxmProgram::Uniform& u : p->fallback_uniforms) {
-                if (u.slot < 0 || u.slot >= kSlots) continue;
-                const ConstSlot& slot = constants_[s][u.slot];
-                const size_t bsz = slot.size();
-                const uint8_t* bdata = slot.data();
-                if (u.elements == 1) {
-                    const size_t at = size_t(u.offset);
-                    if (at < bsz) {
-                        const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                        if (floats)
-                            sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
-                    }
-                    continue;
-                }
-                for (unsigned e = 0; e < u.elements; e++) {
-                    const size_t at = size_t(u.offset) + size_t(e) * 16;
-                    if (at >= bsz) break;
-                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                    if (floats)
-                        sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats,
-                                              reinterpret_cast<const float*>(bdata + at));
-                }
+            gxm::copy_direct_f32_uniforms(dst, p->direct_uniforms, constants_[s]);
+            gxm::copy_direct_f16_uniforms(dst, p->direct_f16_uniforms, constants_[s]);
+            if (!p->fallback_uniforms.empty()) apply_fallbacks(dst, s, p->fallback_uniforms);
+            if (cross_plan) {
+                gxm::copy_direct_f32_uniforms(dst, cross_plan->layout.direct_uniforms, constants_[1]);
+                gxm::copy_direct_f16_uniforms(dst, cross_plan->layout.direct_f16_uniforms, constants_[1]);
+                if (!cross_plan->fallback_uniforms.empty()) apply_fallbacks(dst, 1, cross_plan->fallback_uniforms);
             }
         };
+        if (dst_is_cached) {
+            fill_buf(static_cast<uint8_t*>(gpu_dst));
+            return;
+        }
         alignas(16) uint8_t stack_buf[2048];
         if (ub_bytes <= sizeof(stack_buf)) {
             fill_buf(stack_buf);
@@ -4528,80 +4614,32 @@ void GxmDevice::draw(const DrawCall& c) {
         }
     };
 
-    // A vertex program's cross uniforms (GxmProgram::CrossUniform), copied after its own: each found by name in the
-    // fragment program's constants (looked up again when the fragment program changes), from the fragment stage's
-    // constant data. One that isn't there stays 0, as in its zero gap.
-    auto pack_cross_uniforms = [&](GxmProgram* v, const GxmProgram* f, void* dst) {
-        if (v->cross_ps_serial != f->serial || v->cross_found.size() != v->cross_uniforms.size()) {
-            v->cross_ps_serial = f->serial;
-            v->cross_found.assign(v->cross_uniforms.size(), -1);
-            for (size_t i = 0; i < v->cross_uniforms.size(); i++) {
-                for (size_t k = 0; k < f->constants.size(); k++)
-                    if (f->constants[k].name == v->cross_uniforms[i].name) v->cross_found[i] = int(k);
-                if (v->cross_found[i] < 0) {
-                    static int warned = 0;
-                    if (warned++ < 16)
-                        RWARN("gxm", "vertex uniform %s is in neither its own nor its fragment program's reflection data: "
-                              "it reads 0", v->cross_uniforms[i].name.c_str());
-                }
-            }
-        }
-        for (size_t i = 0; i < v->cross_uniforms.size(); i++) {
-            if (v->cross_found[i] < 0) continue;
-            const GxmProgram::CrossUniform& u = v->cross_uniforms[i];
-            const ProgramLayout::Constant& c = f->constants[size_t(v->cross_found[i])];
-            if (c.slot < 0 || c.slot >= kSlots || c.offset < 0) continue;
-            const ConstSlot& slot = constants_[1][c.slot];
-            const size_t bsz = slot.size();
-            const uint8_t* bdata = slot.data();
-            // As the fallback uniforms: an array of narrower elements is one element per 16-byte register.
-            const bool by_element = u.array > 1 && u.components < 4;
-            const unsigned elements = by_element ? std::min(u.array, unsigned((c.bytes + 15) / 16)) : 1;
-            const unsigned per = by_element ? u.components : std::min(u.components * u.array, unsigned(c.bytes / 4));
-            for (unsigned e = 0; e < elements; e++) {
-                const size_t at = size_t(c.offset) + size_t(e) * 16;
-                if (at >= bsz) break;
-                const unsigned floats = std::min<unsigned>(per, unsigned((bsz - at) / 4));
-                if (floats)
-                    sceGxmSetUniformDataF(dst, u.param, e * per, floats, reinterpret_cast<const float*>(bdata + at));
-            }
-        }
-    };
-
     for (int s = 0; s < 2; s++) {
         GxmProgram* p = s == 0 ? vs : ps;
         if (!p->default_uniform_bytes) continue;
         const bool cross = s == 0 && !p->cross_uniforms.empty();
-        if (cross) {
-            // Its buffer reads the fragment stage's constants too: packed for every draw, and not left bound as
-            // what the next draw of the program might match.
-            void* ub = nullptr;
-            const int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub);
-            if (prof) gxm_ub_bytes_[s] += p->default_uniform_bytes;
-            if (r < 0 || !ub) {
-                static int errors = 0;
-                if (errors++ < 8) RERROR("gxm", "reserving the vertex uniforms failed: 0x%08x; draw skipped", unsigned(r));
-                return;
-            }
-            pack_uniforms(s, p, ub);
-            pack_cross_uniforms(p, ps, ub);
-            state_cache_.ub[s].clear();
-            ctr.cb_uploads++;
-            if (prof) gxm_ub_pack_++;
-            continue;
-        }
-        const uint8_t nslots = p->used_slot_count;
+        const GxmProgram::CrossPlan* cross_plan = cross ? &resolve_cross_plan(p, ps) : nullptr;
+        const uint64_t aux_serial = cross ? ps->serial : 0u;
+        const uint8_t own_nslots = p->used_slot_count;
+        const uint8_t cross_nslots = cross_plan ? cross_plan->layout.frag_used_slot_count : 0u;
+        const uint8_t total_nslots = uint8_t(own_nslots + cross_nslots);
+
         uint64_t cur_keys[gxm::BoundUbState::kMaxTrackedSlots];
-        if (nslots == 1) {
+        if (!cross && own_nslots == 1) {
             const uint64_t key0 = constants_[s][p->used_slots[0]].cache_key;
             if (state_cache_.ub[s].matches1(p->serial, key0)) {
                 if (prof) gxm_ub_skip_++;
                 continue;
             }
             cur_keys[0] = key0;
-        } else if (nslots <= gxm::BoundUbState::kMaxTrackedSlots) {
-            for (uint8_t i = 0; i < nslots; i++) cur_keys[i] = constants_[s][p->used_slots[i]].cache_key;
-            if (state_cache_.ub[s].matches(p->serial, cur_keys, nslots)) {
+        } else if (total_nslots <= gxm::BoundUbState::kMaxTrackedSlots) {
+            uint8_t k = 0;
+            for (uint8_t i = 0; i < own_nslots; i++) cur_keys[k++] = constants_[s][p->used_slots[i]].cache_key;
+            if (cross_plan) {
+                for (uint8_t i = 0; i < cross_nslots; i++)
+                    cur_keys[k++] = constants_[1][cross_plan->layout.frag_used_slots[i]].cache_key;
+            }
+            if (state_cache_.ub[s].matches(p->serial, cur_keys, total_nslots, aux_serial)) {
                 if (prof) gxm_ub_skip_++;
                 continue;
             }
@@ -4621,49 +4659,22 @@ void GxmDevice::draw(const DrawCall& c) {
         bool packed_from_cache = false;
         if (p->ub_pack_cache_eligible) {
             if (!p->ub_pack_cache) {
-                p->ub_pack_cache = std::make_unique<GxmProgram::UbPackCache>();
-                p->ub_pack_cache->bytes.resize(size_t(GxmProgram::UbPackCache::kCap) * p->default_uniform_bytes);
+                p->ub_pack_cache = std::make_unique<gxm::UbPackCache>();
+                p->ub_pack_cache->init(p->default_uniform_bytes);
             }
             auto& pc = *p->ub_pack_cache;
-            const size_t stride = p->default_uniform_bytes;
-            auto match_entry = [&](const GxmProgram::UbPackCache::Entry& e) -> bool {
-                if (!e.valid) return false;
-                for (uint8_t i = 0; i < nslots; ++i) {
-                    if (e.keys[i] != cur_keys[i]) return false;
-                }
-                return true;
-            };
-            if (match_entry(pc.entries[pc.last])) {
-                std::memcpy(ub, pc.bytes.data() + size_t(pc.last) * stride, stride);
-                packed_from_cache = true;
-            } else {
-                for (uint8_t idx = 0; idx < GxmProgram::UbPackCache::kCap; ++idx) {
-                    if (idx != pc.last && match_entry(pc.entries[idx])) {
-                        pc.last = idx;
-                        std::memcpy(ub, pc.bytes.data() + size_t(idx) * stride, stride);
-                        packed_from_cache = true;
-                        break;
-                    }
-                }
+            const uint8_t* cached = pc.find(cur_keys, own_nslots);
+            if (!cached) {
+                cached = pc.pack_into_slot(cur_keys, own_nslots, [&](uint8_t* dst_cached) {
+                    pack_uniforms(s, p, dst_cached, /*dst_is_cached=*/true, nullptr);
+                });
             }
-            if (!packed_from_cache) {
-                uint8_t slot_idx = pc.next;
-                if (slot_idx == pc.last && pc.entries[slot_idx].valid)
-                    slot_idx = uint8_t((slot_idx + 1u) & (GxmProgram::UbPackCache::kCap - 1u));
-                pc.next = uint8_t((slot_idx + 1u) & (GxmProgram::UbPackCache::kCap - 1u));
-                pc.last = slot_idx;
-                uint8_t* dst_cached = pc.bytes.data() + size_t(slot_idx) * stride;
-                pack_uniforms(s, p, dst_cached);
-                std::memcpy(ub, dst_cached, stride);
-                auto& e = pc.entries[slot_idx];
-                for (uint8_t i = 0; i < nslots; ++i) e.keys[i] = cur_keys[i];
-                e.valid = true;
-                packed_from_cache = true;
-            }
+            std::memcpy(ub, cached, p->default_uniform_bytes);
+            packed_from_cache = true;
         }
-        if (!packed_from_cache) pack_uniforms(s, p, ub);
-        if (nslots == 1) state_cache_.ub[s].set1(p->serial, cur_keys[0]);
-        else state_cache_.ub[s].set(p->serial, cur_keys, nslots);
+        if (!packed_from_cache) pack_uniforms(s, p, ub, /*dst_is_cached=*/false, cross_plan);
+        if (!cross && own_nslots == 1) state_cache_.ub[s].set1(p->serial, cur_keys[0]);
+        else state_cache_.ub[s].set(p->serial, cur_keys, total_nslots, aux_serial);
         ctr.cb_uploads++;
         if (prof) gxm_ub_pack_++;
     }

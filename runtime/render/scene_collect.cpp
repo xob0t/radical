@@ -221,49 +221,6 @@ struct Frustum {
     }
 };
 
-inline uint32_t float_order_key(float f) {
-    if (f == 0.0f) f = 0.0f;  // canonicalize -0.0f == +0.0f so float == matches uint32 ==
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
-    return u ^ mask;
-}
-
-inline float order_key_to_float(uint32_t dk) {
-    const uint32_t mask = (dk & 0x80000000u) ? 0x80000000u : 0xffffffffu;
-    const uint32_t u = dk ^ mask;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline bool pack_primary_sort_key(bool transparent, int32_t sl_order, int32_t sort_order, int32_t queue,
-                                  uint64_t& out) {
-    if (queue < -(1 << 21) || queue >= (1 << 21)) return false;
-    const uint64_t q = uint64_t(int64_t(queue) + (1LL << 21));  // 22 bits
-    if (!transparent) {
-        out = q << 41;  // bit 63 = 0 (opaque < transparent), bits 62..41 = queue ASC
-        return true;
-    }
-    if (sl_order < -32768 || sl_order > 32767 || sort_order < -32768 || sort_order > 32767) return false;
-    const uint64_t sl = uint64_t(int64_t(sl_order) + 32768);    // 16 bits
-    const uint64_t so = uint64_t(int64_t(sort_order) + 32768);  // 16 bits
-    out = (uint64_t(1) << 63) | (sl << 47) | (so << 31) | (q << 9);
-    return true;
-}
-
-struct SortKey {
-    uint64_t key0 = 0;
-    uint64_t key1 = 0;
-    uint32_t idx = 0;
-};
-
-inline bool sort_key_less(const SortKey& a, const SortKey& b) {
-    if (a.key0 != b.key0) return a.key0 < b.key0;
-    if (a.key1 != b.key1) return a.key1 < b.key1;
-    return a.idx < b.idx;
-}
-
 // Produces the sorted permutation `perm` of `items` (0..n-1) without copying `items` on steady-order frames.
 template <class ItemT, class Cmp>
 void sort_incremental(std::vector<ItemT>& items, std::vector<uint32_t>& perm, Cmp&& cmp) {
@@ -316,15 +273,11 @@ void sort_incremental(std::vector<ItemT>& items, std::vector<uint32_t>& perm, Cm
     for (size_t k = 0; k < n; k++) perm[k] = items[k].idx;
 }
 
-struct FullSortItem {
-    uint32_t idx = 0;
-    int32_t sorting_layer_order = 0;
-    int32_t sorting_order = 0;
-    int32_t queue = 3000;
-    float dist = 0.0f;
-    uint32_t tie = 0;
-    bool transparent = true;
-};
+inline uint32_t material_shader_sort_id(const Material* mat) {
+    return (mat && mat->shader && !mat->shader->is_destroyed()) ? mat->shader->creation : 0u;
+}
+
+inline uint32_t material_sort_id(const Material* mat) { return mat ? mat->creation : 0u; }
 
 // One camera's cull: every renderer kind it sees, against its frustum, into `raw_items`, each with its sort keys
 // (packed into `sort_keys` while they fit, else in `full_sort`); then their sort into `list`.
@@ -340,6 +293,7 @@ struct SceneCull {
     bool ortho_z_fwd;
     bool persp_sq_opaque;
     bool persp_sq_transparent;
+    bool tbdr_opaque_sort;
     std::vector<Drawable>& raw_items;
     std::vector<SortKey>& sort_keys;
     std::vector<FullSortItem>& full_sort;
@@ -356,7 +310,8 @@ struct SceneCull {
     int32_t sorting_layer_order_cached(uint32_t id);
     void unpack_keys_to_full();
     void push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
-                       int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie);
+                       int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie,
+                       const Material* mat = nullptr, uint32_t mesh_id = 0);
 
     void cull_sprites();
     void cull_meshes();
@@ -389,43 +344,31 @@ int32_t SceneCull::sorting_layer_order_cached(uint32_t id) {
 void SceneCull::unpack_keys_to_full() {
     full_sort.clear();
     full_sort.reserve(sort_keys.size() + 1);
-    for (const SortKey& sk : sort_keys) {
-        FullSortItem f;
-        f.idx = sk.idx;
-        f.transparent = (sk.key0 >> 63) != 0;
-        if (!f.transparent) {
-            f.queue = int32_t(int64_t((sk.key0 >> 41) & 0x3fffffull) - (1LL << 21));
-        } else {
-            f.sorting_layer_order = int32_t(int64_t((sk.key0 >> 47) & 0xffffull) - 32768);
-            f.sorting_order = int32_t(int64_t((sk.key0 >> 31) & 0xffffull) - 32768);
-            f.queue = int32_t(int64_t((sk.key0 >> 9) & 0x3fffffull) - (1LL << 21));
-        }
-        uint32_t dk = uint32_t(sk.key1 >> 32);
-        if (f.transparent) dk = ~dk;
-        f.dist = order_key_to_float(dk);
-        f.tie = uint32_t(sk.key1);
-        full_sort.push_back(f);
-    }
+    for (const SortKey& sk : sort_keys) full_sort.push_back(unpack_sort_key(sk));
 }
 
 void SceneCull::push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
-                              int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie) {
+                              int32_t sl_order, int32_t sort_order, int32_t queue, float dist, uint32_t tie,
+                              const Material* mat, uint32_t mesh_id) {
     if (kind != Drawable::CanvasC) note_culled_in(static_cast<Renderer*>(obj));
     if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
     const uint32_t idx = uint32_t(raw_items.size());
     raw_items.push_back({kind, transparent, obj, world_idx, sub});
+    const bool use_tbdr = tbdr_opaque_sort && !transparent && queue <= kTbdrOpaqueMaxQueue;
+    const uint32_t shader_id = use_tbdr ? material_shader_sort_id(mat) : 0u;
+    const uint32_t material_id = use_tbdr ? material_sort_id(mat) : 0u;
+    const uint32_t geom_id = use_tbdr ? mesh_id : 0u;
     if (all_keys_packed) {
-        uint64_t k0 = 0;
-        if (pack_primary_sort_key(transparent, sl_order, sort_order, queue, k0)) {
-            const uint32_t dk = float_order_key(dist);
-            const uint64_t k1 = (uint64_t(transparent ? ~dk : dk) << 32) | uint64_t(tie);
-            sort_keys.push_back({k0, k1, idx});
+        SortKey sk;
+        if (make_sort_key(idx, transparent, sl_order, sort_order, queue, shader_id, material_id, geom_id, dist, tie,
+                          tbdr_opaque_sort, sk)) {
+            sort_keys.push_back(sk);
             return;
         }
         all_keys_packed = false;
         unpack_keys_to_full();
     }
-    full_sort.push_back({idx, sl_order, sort_order, queue, dist, tie, transparent});
+    full_sort.push_back({idx, sl_order, sort_order, queue, shader_id, material_id, geom_id, dist, tie, transparent});
 }
 
 void SceneCull::cull_sprites() {
@@ -592,8 +535,9 @@ void SceneCull::cull_sprites() {
                 cc.sl_order = sl_order;
             }
         }
+        const uint32_t sp_id = sp->texture ? sp->texture->creation : sp->creation;
         push_drawable(Drawable::SpriteR, sr, tslot, 0, q > 2500, sl_order, sr->sorting_order, q,
-                      distance_of(wp, q > 2500), sr->creation);
+                      distance_of(wp, q > 2500), sr->creation, mat, sp_id);
     }
 }
 
@@ -629,8 +573,10 @@ void SceneCull::cull_meshes() {
         if ((cull_extents.x > 0 || cull_extents.y > 0 || cull_extents.z > 0) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = mr->active_material_0();
         const int q = mat ? mat->queue() : 2000;
-        push_drawable(Drawable::MeshR, mr, tslot, uint32_t(q), q > 2500, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)),
-                      mr->sorting_order, q, distance_of(wc, q > 2500), mr->creation);
+        const Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
+        push_drawable(Drawable::MeshR, mr, tslot, uint32_t(q), q > 2500,
+                      sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)), mr->sorting_order, q,
+                      distance_of(wc, q > 2500), mr->creation, mat, mesh ? mesh->creation : 0u);
     };
     if (!use_fast) {
         g_cache_meshes.for_each_in_mask(mask, visit_mesh_slow);
@@ -692,7 +638,8 @@ void SceneCull::cull_meshes() {
             GameObject* sgo = skin->game_object;
             if (!sgo) continue;
             Transform* st = skin->render_transform();
-            if (!st || !skin->active_mesh()) continue;
+            Mesh* sm = skin->active_mesh();
+            if (!st || !sm) continue;
             const uint32_t tslot = tcache.resolve_idx(st);
             Vector3 wc, we, cull_extents;
             if (skin->update_when_offscreen) {
@@ -709,7 +656,7 @@ void SceneCull::cull_meshes() {
             const int q = mat ? mat->queue() : 2000;
             push_drawable(Drawable::MeshR, skin, tslot, uint32_t(q), q > 2500,
                           sorting_layer_order_cached(uint32_t(skin->sorting_layer_id)), skin->sorting_order, q,
-                          distance_of(wc, q > 2500), skin->creation);
+                          distance_of(wc, q > 2500), skin->creation, mat, sm->creation);
             continue;
         }
         auto* rigid = static_cast<MeshRenderer*>(mr);
@@ -740,7 +687,8 @@ void SceneCull::cull_meshes() {
                 cc.sl_order = sl_order;
             }
             push_drawable(Drawable::MeshR, rigid, TransformWorldCache::kInvalid, uint32_t(q), q > 2500, sl_order,
-                          rigid->sorting_order, q, distance_of(cc.wc, q > 2500), rigid->creation);
+                          rigid->sorting_order, q, distance_of(cc.wc, q > 2500), rigid->creation, mat,
+                          cc.mesh_creation);
             continue;
         }
         GameObject* go = rigid->game_object;
@@ -888,7 +836,7 @@ void SceneCull::cull_meshes() {
             cc.sl_order = sl_order;
         }
         push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q,
-                      distance_of(wc, q > 2500), rigid->creation);
+                      distance_of(wc, q > 2500), rigid->creation, mat, mesh ? mesh->creation : 0u);
     }
 }
 
@@ -911,7 +859,7 @@ void SceneCull::cull_shapes() {
         const int q = mat ? mat->queue() : 3000;
         push_drawable(Drawable::ShapeR, ss, tslot, 0, q > 2500,
                       sorting_layer_order_cached(uint32_t(ss->sorting_layer_id)), ss->sorting_order, q,
-                      distance_of(wc, q > 2500), ss->creation);
+                      distance_of(wc, q > 2500), ss->creation, mat);
     };
     if (use_fast) {
         g_active_shapes.collect_in_mask(mask, active_buf);
@@ -935,7 +883,7 @@ void SceneCull::cull_lines() {
         const int q = mat ? mat->queue() : 3000;
         const Vector3 wp = line_world_center(lr);
         push_drawable(Drawable::LineR, lr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(lr->sorting_layer_id)),
-                      lr->sorting_order, q, distance_of(wp, q > 2500), lr->creation);
+                      lr->sorting_order, q, distance_of(wp, q > 2500), lr->creation, mat);
     };
     if (use_fast) {
         g_active_lines.collect_in_mask(mask, active_buf);
@@ -965,7 +913,7 @@ void SceneCull::cull_trails() {
                                        }())
                                     : t->position();
         push_drawable(Drawable::TrailR, tr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(tr->sorting_layer_id)),
-                      tr->sorting_order, q, distance_of(wp, q > 2500), tr->creation);
+                      tr->sorting_order, q, distance_of(wp, q > 2500), tr->creation, mat);
     };
     if (use_fast) {
         g_active_trails.collect_in_mask(mask, active_buf);
@@ -1026,7 +974,7 @@ void SceneCull::cull_particles(const std::vector<particles::ParticleSystem*>& no
         // Sorting Fudge: lower values draw the system later (in front) among transparent renderers.
         push_drawable(Drawable::ParticleR, pr, 0, 0, q > 2500,
                       sorting_layer_order_cached(uint32_t(pr->sorting_layer_id)), pr->sorting_order, q,
-                      distance_of(sort_pos, q > 2500) + pr->sorting_fudge, pr->creation);
+                      distance_of(sort_pos, q > 2500) + pr->sorting_fudge, pr->creation, mat);
     }
 }
 
@@ -1057,35 +1005,19 @@ void SceneCull::cull_tilemaps() {
         push_drawable(Drawable::TilemapR, it.renderer, 0, it.tile, it.queue > 2500,
                       sorting_layer_order_cached(uint32_t(it.renderer->sorting_layer_id)),
                       it.renderer->sorting_order, it.queue, distance_of(it.world_pos, it.queue > 2500),
-                      it.renderer->creation);
+                      it.renderer->creation, it.renderer->active_material_0());
     }
 }
 
 void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>& list) {
-    auto cmp_full = [](const FullSortItem& a, const FullSortItem& b) {
-        if (a.transparent != b.transparent) return !a.transparent;
-        if (!a.transparent) {
-            if (a.queue != b.queue) return a.queue < b.queue;
-            if (a.dist != b.dist) return a.dist < b.dist;
-            if (a.tie != b.tie) return a.tie < b.tie;
-            return a.idx < b.idx;
-        }
-        if (a.sorting_layer_order != b.sorting_layer_order) return a.sorting_layer_order < b.sorting_layer_order;
-        if (a.sorting_order != b.sorting_order) return a.sorting_order < b.sorting_order;
-        if (a.queue != b.queue) return a.queue < b.queue;
-        if (a.dist != b.dist) return a.dist > b.dist;
-        if (a.tie != b.tie) return a.tie < b.tie;
-        return a.idx < b.idx;
-    };
-
     const size_t n = raw_items.size();
     std::vector<uint32_t>* perm_ptr = &perm_out;
     if (use_fast && all_keys_packed) {
         sort_incremental(sort_keys, *perm_ptr, sort_key_less);
     } else if (use_fast) {
-        sort_incremental(full_sort, *perm_ptr, cmp_full);
+        sort_incremental(full_sort, *perm_ptr, full_sort_item_less);
     } else {
-        std::sort(full_sort.begin(), full_sort.end(), cmp_full);
+        std::sort(full_sort.begin(), full_sort.end(), full_sort_item_less);
         perm_ptr->resize(n);
         for (size_t k = 0; k < n; k++) (*perm_ptr)[k] = full_sort[k].idx;
     }
@@ -1205,6 +1137,29 @@ bool scan_prefetch_enabled() {
     if (on < 0) {
         on = env_switch("RADICAL_CULL_PREFETCH", true);
         if (!on) RLOG("render", "sprite scan prefetching off (RADICAL_CULL_PREFETCH=0)");
+    }
+    return on != 0;
+}
+
+namespace {
+int g_tbdr_opaque_sort_override = -1;
+constexpr bool kTbdrOpaqueSortDefault =
+#ifdef __vita__
+    true;
+#else
+    false;
+#endif
+}  // namespace
+
+void set_tbdr_opaque_sort_for_test(int mode) { g_tbdr_opaque_sort_override = mode; }
+
+bool tbdr_opaque_sort_enabled() {
+    if (g_tbdr_opaque_sort_override >= 0) return g_tbdr_opaque_sort_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_TBDR_OPAQUE_SORT", kTbdrOpaqueSortDefault) ? 1 : 0;
+        if (on != int(kTbdrOpaqueSortDefault))
+            RLOG("render", "TBDR opaque shader/material sort %s (RADICAL_TBDR_OPAQUE_SORT)", on ? "on" : "off");
     }
     return on != 0;
 }
@@ -1372,6 +1327,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                    ortho_z_fwd,
                    persp_sq_opaque,
                    persp_sq_transparent,
+                   tbdr_opaque_sort_enabled(),
                    raw_items,
                    sort_keys,
                    full_sort,
