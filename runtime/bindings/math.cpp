@@ -105,9 +105,87 @@ RADICAL_ICALL("UnityEngine.Quaternion::Inverse_Injected(UnityEngine.Quaternion&,
     *ret = um::inverse(*q);
 }
 
+namespace {
+
+// Quaternion.FromToRotation matching Unity's antiparallel canonical orthogonal axis and exact w=0.
+Quaternion quaternion_from_to_unity(const Vector3& from, const Vector3& to) {
+    const float lf = um::length(from), lt = um::length(to);
+    if (lf < 1e-6f || lt < 1e-6f) return {0, 0, 0, 1};
+    const Vector3 f = um::scale(from, 1.0f / lf);
+    const Vector3 t = um::scale(to, 1.0f / lt);
+    const float d = um::dot(f, t);
+    if (d <= -1.0f + 1e-6f) {
+        // Project canonical basis vector (e_x unless nearly parallel to f, else e_y) perpendicular to f.
+        const Vector3 basis = std::fabs(f.x) < 0.9f ? Vector3{1.0f, 0.0f, 0.0f} : Vector3{0.0f, 1.0f, 0.0f};
+        const Vector3 ortho = um::sub(basis, um::scale(f, um::dot(basis, f)));
+        const Vector3 axis = um::normalized(ortho, 1e-6f);
+        return {axis.x, axis.y, axis.z, 0.0f};
+    }
+    const Vector3 c = um::cross(f, t);
+    return um::qnormalize({c.x, c.y, c.z, 1.0f + d});
+}
+
+float matrix4_determinant(const float a[16]) {
+    const float i0 = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] +
+                     a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    const float i4 = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] -
+                     a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    const float i8 = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] +
+                     a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    const float i12 = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] -
+                      a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+    return a[0] * i0 + a[1] * i4 + a[2] * i8 + a[3] * i12;
+}
+
+bool matrix4_valid_trs(const Matrix4* m) {
+    if (!m) return false;
+    for (int i = 0; i < 16; i++)
+        if (!std::isfinite(m->m[i])) return false;
+    return m->m[3] == 0.0f && m->m[7] == 0.0f && m->m[11] == 0.0f && m->m[15] == 1.0f;
+}
+
+Matrix4 matrix4_frustum(float l, float r, float b, float t, float n, float f) {
+    Matrix4 o{};
+    o.at(0, 0) = (2.0f * n) / (r - l);
+    o.at(0, 2) = (r + l) / (r - l);
+    o.at(1, 1) = (2.0f * n) / (t - b);
+    o.at(1, 2) = (t + b) / (t - b);
+    o.at(2, 2) = -(f + n) / (f - n);
+    o.at(2, 3) = -(2.0f * f * n) / (f - n);
+    o.at(3, 2) = -1.0f;
+    return o;
+}
+
+Matrix4 matrix4_look_at(const Vector3& from, const Vector3& to, const Vector3& up) {
+    const Vector3 fwd = um::sub(to, from);
+    const float lf = um::length(fwd);
+    if (lf < 1e-6f) {
+        Matrix4 o = Matrix4::identity();
+        o.at(0, 3) = from.x;
+        o.at(1, 3) = from.y;
+        o.at(2, 3) = from.z;
+        return o;
+    }
+    const Vector3 z = um::scale(fwd, 1.0f / lf);
+    Vector3 x = um::cross(up, z);
+    const float lx = um::length(x);
+    if (lx < 1e-6f) return Matrix4::trs(from, um::look_rotation(fwd, up), {1.0f, 1.0f, 1.0f});
+    x = um::scale(x, 1.0f / lx);
+    const Vector3 y = um::cross(z, x);
+    Matrix4 o{};
+    o.at(0, 0) = x.x; o.at(1, 0) = x.y; o.at(2, 0) = x.z;
+    o.at(0, 1) = y.x; o.at(1, 1) = y.y; o.at(2, 1) = y.z;
+    o.at(0, 2) = z.x; o.at(1, 2) = z.y; o.at(2, 2) = z.z;
+    o.at(0, 3) = from.x; o.at(1, 3) = from.y; o.at(2, 3) = from.z;
+    o.at(3, 3) = 1.0f;
+    return o;
+}
+
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.Quaternion::FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
               void, quaternion_from_to_rotation_6000_0, (const Vector3* from, const Vector3* to, Quaternion* ret)) {
-    *ret = um::from_to(*from, *to);
+    *ret = quaternion_from_to_unity(*from, *to);
 }
 
 RADICAL_ICALL("UnityEngine.Quaternion::Slerp_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
@@ -137,7 +215,7 @@ RADICAL_ICALL("UnityEngine.Quaternion::Internal_ToAxisAngleRad_Injected(UnityEng
 
 RADICAL_ICALL("UnityEngine.Quaternion::Internal_FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
               void, quaternion_from_to_rotation, (const Vector3* from, const Vector3* to, Quaternion* ret)) {
-    *ret = um::from_to(*from, *to);
+    *ret = quaternion_from_to_unity(*from, *to);
 }
 
 RADICAL_ICALL("UnityEngine.Quaternion::Internal_Slerp_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
@@ -274,6 +352,48 @@ RADICAL_ICALL("UnityEngine.Matrix4x4::Ortho_Injected(System.Single,System.Single
 RADICAL_ICALL("UnityEngine.Matrix4x4::Perspective_Injected(System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)",
               void, matrix_perspective, (float fov, float aspect, float n, float f, Matrix4* ret)) {
     *ret = Matrix4::perspective(fov, aspect, n, f);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Frustum_Injected(System.Single,System.Single,System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)",
+              void, matrix_frustum, (float l, float r, float b, float t, float n, float f, Matrix4* ret)) {
+    *ret = matrix4_frustum(l, r, b, t, n, f);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Matrix4x4&)",
+              void, matrix_look_at, (const Vector3* from, const Vector3* to, const Vector3* up, Matrix4* ret)) {
+    *ret = matrix4_look_at(*from, *to, *up);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Matrix4x4&)",
+              void, matrix_look_at_6000_0, (const Vector3* from, const Vector3* to, const Vector3* up, Matrix4* ret)) {
+    *ret = matrix4_look_at(*from, *to, *up);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::ValidTRS()", bool, matrix_valid_trs_direct, (const Matrix4* self)) {
+    return matrix4_valid_trs(self);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::ValidTRS_Injected(UnityEngine.Matrix4x4&)", bool, matrix_valid_trs,
+              (const Matrix4* self)) {
+    return matrix4_valid_trs(self);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::GetDeterminant()", float, matrix_get_determinant_direct, (const Matrix4* self)) {
+    return self ? matrix4_determinant(self->m) : 0.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::GetDeterminant_Injected(UnityEngine.Matrix4x4&)", float, matrix_get_determinant,
+              (const Matrix4* self)) {
+    return self ? matrix4_determinant(self->m) : 0.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::IsIdentity()", bool, matrix_is_identity_direct, (const Matrix4* self)) {
+    return self && self->is_identity();
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::IsIdentity_Injected(UnityEngine.Matrix4x4&)", bool, matrix_is_identity,
+              (const Matrix4* self)) {
+    return self && self->is_identity();
 }
 
 RADICAL_ICALL("UnityEngine.Matrix4x4::GetLossyScale_Injected(UnityEngine.Matrix4x4&,UnityEngine.Vector3&)", void,

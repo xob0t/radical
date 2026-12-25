@@ -15,6 +15,7 @@
 #include "animation/objects.h"
 #include "core/animation_curve.h"
 #include "core/cond_var.h"
+#include "core/det_math.h"
 #include "core/gradient.h"
 #include "core/log.h"
 #include "core/native_handle_table.h"
@@ -3099,6 +3100,54 @@ size_t rect_offset_graveyard_size_for_test() {
 
 namespace {
 
+float quantize_gradient_time(float t) {
+    const float c = t > 0.0f ? (t < 1.0f ? t : 1.0f) : 0.0f;
+    const uint16_t u = uint16_t(c * 65535.0f + 0.5f);
+    return float(u) / 65535.0f;
+}
+
+float srgb_to_linear_exact(float c) {
+    if (c <= 0.04045f) return c / 12.92f;
+    return detmath::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+float linear_to_srgb_exact(float c) {
+    if (c <= 0.0f) return 0.0f;
+    if (c >= 1.0f) return 1.0f;
+    if (c <= 0.0031308f) return 12.92f * c;
+    return 1.055f * detmath::pow(c, 1.0f / 2.4f) - 0.055f;
+}
+
+float signed_cbrt(float x) {
+    if (x == 0.0f) return 0.0f;
+    const float a = detmath::pow(std::fabs(x), 1.0f / 3.0f);
+    return x < 0.0f ? -a : a;
+}
+
+void linear_rgb_to_oklab(float r, float g, float b, float& L, float& A, float& B) {
+    const float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
+    const float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
+    const float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
+    const float l_ = signed_cbrt(l);
+    const float m_ = signed_cbrt(m);
+    const float s_ = signed_cbrt(s);
+    L = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
+    A = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
+    B = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
+}
+
+void oklab_to_linear_rgb(float L, float A, float B, float& r, float& g, float& b) {
+    const float l_ = L + 0.3963377774f * A + 0.2158037573f * B;
+    const float m_ = L - 0.1055613458f * A - 0.0638541728f * B;
+    const float s_ = L - 0.0894841775f * A - 1.2914855480f * B;
+    const float l = l_ * l_ * l_;
+    const float m = m_ * m_ * m_;
+    const float s = s_ * s_ * s_;
+    r = +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+    g = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+    b = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+}
+
 void gradient_bracket(const float* times, int n, bool fixed, float t, int& lo, int& hi, float& f) {
     f = 0.0f;
     if (n <= 1 || t <= times[0]) {
@@ -3139,15 +3188,41 @@ NativeGradient::NativeGradient() {
 Color NativeGradient::evaluate(float t) const {
     const float ct = std::clamp(t, 0.0f, 1.0f);
     const bool fixed = (mode == 1);
+    const bool perceptual = (mode == 2);
     int lo = 0, hi = 0;
     float f = 0.0f;
     const int nc = std::clamp<int>(color_count, 1, 8);
     const int na = std::clamp<int>(alpha_count, 1, 8);
     gradient_bracket(color_times, nc, fixed, ct, lo, hi, f);
     Color c;
-    c.r = colors[lo].r + (colors[hi].r - colors[lo].r) * f;
-    c.g = colors[lo].g + (colors[hi].g - colors[lo].g) * f;
-    c.b = colors[lo].b + (colors[hi].b - colors[lo].b) * f;
+    if (perceptual && lo != hi && f > 0.0f && f < 1.0f) {
+        const bool is_linear = (color_space == 1);
+        const float r0 = is_linear ? colors[lo].r : srgb_to_linear_exact(colors[lo].r);
+        const float g0 = is_linear ? colors[lo].g : srgb_to_linear_exact(colors[lo].g);
+        const float b0 = is_linear ? colors[lo].b : srgb_to_linear_exact(colors[lo].b);
+        const float r1 = is_linear ? colors[hi].r : srgb_to_linear_exact(colors[hi].r);
+        const float g1 = is_linear ? colors[hi].g : srgb_to_linear_exact(colors[hi].g);
+        const float b1 = is_linear ? colors[hi].b : srgb_to_linear_exact(colors[hi].b);
+        float L0, A0, B0, L1, A1, B1;
+        linear_rgb_to_oklab(r0, g0, b0, L0, A0, B0);
+        linear_rgb_to_oklab(r1, g1, b1, L1, A1, B1);
+        float r, g, b;
+        oklab_to_linear_rgb(L0 + (L1 - L0) * f, A0 + (A1 - A0) * f, B0 + (B1 - B0) * f, r, g, b);
+        if (is_linear) {
+            c.r = std::clamp(r, 0.0f, 1.0f);
+            c.g = std::clamp(g, 0.0f, 1.0f);
+            c.b = std::clamp(b, 0.0f, 1.0f);
+        } else {
+            // Unity evaluates perceptual sRGB gradients through 8-bit sRGB channels.
+            c.r = std::floor(linear_to_srgb_exact(r) * 255.0f + 0.5f) / 255.0f;
+            c.g = std::floor(linear_to_srgb_exact(g) * 255.0f + 0.5f) / 255.0f;
+            c.b = std::floor(linear_to_srgb_exact(b) * 255.0f + 0.5f) / 255.0f;
+        }
+    } else {
+        c.r = colors[lo].r + (colors[hi].r - colors[lo].r) * f;
+        c.g = colors[lo].g + (colors[hi].g - colors[lo].g) * f;
+        c.b = colors[lo].b + (colors[hi].b - colors[lo].b) * f;
+    }
     gradient_bracket(alpha_times, na, fixed, ct, lo, hi, f);
     c.a = alphas[lo] + (alphas[hi] - alphas[lo]) * f;
     return c;
@@ -3165,10 +3240,18 @@ void NativeGradient::set_color_keys(const GradientColorKey* keys, size_t count) 
     GradientColorKey sorted[8];
     for (size_t i = 0; i < n; i++) {
         sorted[i] = keys[i];
-        sorted[i].time = std::clamp(sorted[i].time, 0.0f, 1.0f);
+        sorted[i].time = quantize_gradient_time(sorted[i].time);
     }
     std::stable_sort(sorted, sorted + n,
                      [](const GradientColorKey& a, const GradientColorKey& b) { return a.time < b.time; });
+    if (n == 1) {
+        // Unity gradients always keep at least 2 keys.
+        colors[0] = colors[1] = {sorted[0].color.r, sorted[0].color.g, sorted[0].color.b, 1.0f};
+        color_times[0] = sorted[0].time;
+        color_times[1] = sorted[0].time;
+        color_count = 2;
+        return;
+    }
     color_count = uint8_t(n);
     for (size_t i = 0; i < n; i++) {
         colors[i] = {sorted[i].color.r, sorted[i].color.g, sorted[i].color.b, 1.0f};
@@ -3188,10 +3271,18 @@ void NativeGradient::set_alpha_keys(const GradientAlphaKey* keys, size_t count) 
     GradientAlphaKey sorted[8];
     for (size_t i = 0; i < n; i++) {
         sorted[i] = keys[i];
-        sorted[i].time = std::clamp(sorted[i].time, 0.0f, 1.0f);
+        sorted[i].time = quantize_gradient_time(sorted[i].time);
     }
     std::stable_sort(sorted, sorted + n,
                      [](const GradientAlphaKey& a, const GradientAlphaKey& b) { return a.time < b.time; });
+    if (n == 1) {
+        // Unity gradients always keep at least 2 keys.
+        alphas[0] = alphas[1] = sorted[0].alpha;
+        alpha_times[0] = sorted[0].time;
+        alpha_times[1] = sorted[0].time;
+        alpha_count = 2;
+        return;
+    }
     alpha_count = uint8_t(n);
     for (size_t i = 0; i < n; i++) {
         alphas[i] = sorted[i].alpha;
@@ -3282,7 +3373,7 @@ float NativeAnimationCurve::evaluate_unlocked(float time) const {
     if (span <= 0.0f) return keys.front().value;
 
     auto wrap_time = [&](float t, int32_t mode) -> float {
-        if (mode == 2) {  // WrapMode.Loop
+        if (mode == 0 || mode == 2) {  // WrapMode.Default (0) behaves as WrapMode.Loop (2)
             float r = std::fmod(t - t0, span);
             if (r < 0.0f) r += span;
             return t0 + r;
@@ -3296,11 +3387,16 @@ float NativeAnimationCurve::evaluate_unlocked(float time) const {
     };
 
     if (time < t0) {
-        if (pre_wrap_mode != 2 && pre_wrap_mode != 4) return keys.front().value;
+        if (pre_wrap_mode != 0 && pre_wrap_mode != 2 && pre_wrap_mode != 4) return keys.front().value;
         time = wrap_time(time, pre_wrap_mode);
-    } else if (time > t1) {
-        if (post_wrap_mode != 2 && post_wrap_mode != 4) return keys.back().value;
-        time = wrap_time(time, post_wrap_mode);
+    } else if (time >= t1) {
+        if (post_wrap_mode == 0 || post_wrap_mode == 2) {
+            time = wrap_time(time, post_wrap_mode);
+        } else if (post_wrap_mode == 4 && time > t1) {
+            time = wrap_time(time, post_wrap_mode);
+        } else {
+            return keys.back().value;
+        }
     }
 
     if (time <= t0) return keys.front().value;
