@@ -106,7 +106,7 @@ Object* load_mesh_collider(ser::ObjectHandle h) {
     c->convex = d.convex;
     c->material_id = load_material_id(h.file, d.material);
     assets::adopt(h, c);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     if (auto* mesh = fast_object_cast<render::Mesh>(assets::load(h.file, d.mesh))) c->mesh_id = mesh->instance_id;
     return c;
 }
@@ -159,7 +159,7 @@ Object* load_collider(ser::ObjectHandle h) {
     c->shape = d.shape;
     c->material_id = load_material_id(h.file, d.material);
     assets::adopt(h, c);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return c;
 }
 
@@ -202,7 +202,7 @@ Object* load_controller(ser::ObjectHandle h) {
     c->enabled = d.enabled;
     c->shape = d.shape;
     assets::adopt(h, c);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return c;
 }
 

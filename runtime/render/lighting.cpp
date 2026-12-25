@@ -2950,7 +2950,7 @@ Object* load_light(ser::ObjectHandle h) {
     assets::adopt(h, l);
     if (!d.cookie.null())
         if (Object* c = assets::load(h.file, d.cookie)) l->cookie_id = c->instance_id;
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return l;
 }
 

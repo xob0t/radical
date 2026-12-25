@@ -44,7 +44,7 @@ Object* load_agent(serialize::ObjectHandle h) {
     a->enabled = data.enabled;
     a->settings = data.settings;
     assets::adopt(h, a);
-    if (!data.game_object.null()) assets::load(h.file, data.game_object);
+    assets::attach_game_object(h, data.game_object);
     return a;
 }
 

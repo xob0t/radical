@@ -42,7 +42,7 @@ Object* load_obstacle(serialize::ObjectHandle h) {
     o->enabled = data.enabled;
     o->settings = data.settings;
     assets::adopt(h, o);
-    if (!data.game_object.null()) assets::load(h.file, data.game_object);
+    assets::attach_game_object(h, data.game_object);
     return o;
 }
 

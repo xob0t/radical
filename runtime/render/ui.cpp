@@ -3768,7 +3768,7 @@ Object* load_canvas(ser::ObjectHandle h) {
     c->target_display = d.target_display;
     assets::adopt(h, c);
     c->world_camera = fast_object_cast<Camera>(assets::load(h.file, d.camera));
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return c;
 }
 
@@ -3802,7 +3802,7 @@ Object* load_canvas_group(ser::ObjectHandle h) {
     cg->blocks_raycasts = d.blocks_raycasts;
     cg->ignore_parent_groups = d.ignore_parent_groups;
     assets::adopt(h, cg);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return cg;
 }
 
@@ -3826,7 +3826,7 @@ Object* load_canvas_renderer(ser::ObjectHandle h) {
     cr->managed_class = render_classes().canvas_renderer;
     cr->cull_transparent_mesh = d.cull_transparent_mesh;
     assets::adopt(h, cr);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return cr;
 }
 

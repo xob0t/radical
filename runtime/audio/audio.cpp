@@ -941,7 +941,7 @@ Object* load_audio_source(ser::ObjectHandle h) {
         Object* g = assets::load(h.file, d.output_group);
         if (g && g->class_id == ClassID::AudioMixerGroup) s->output_group_id = g->instance_id;
     }
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     note_awake(s);  // a scene's source wakes with its scene (a prefab asset's is dropped: it has no live GameObject)
     return s;
 }
@@ -977,7 +977,7 @@ Object* load_zone(ser::ObjectHandle h) {
     z->enabled = d.enabled;
     z->settings = d.settings;
     assets::adopt(h, z);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return z;
 }
 const bool g_zone_factory = (assets::register_factory(ClassID::AudioReverbZone, load_zone), true);
@@ -1019,7 +1019,7 @@ Object* load_source_filter(ser::ObjectHandle h) {
     if (f->class_id == ClassID::AudioHighPassFilter) f->cutoff = d.cutoff;
     else if (!d.keys.empty()) f->cutoff = lowpass_hz(d.keys.front().value);
     assets::adopt(h, f);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     return f;
 }
 const bool g_filter_factories = (assets::register_factory(ClassID::AudioLowPassFilter, load_source_filter),

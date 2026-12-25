@@ -25,6 +25,7 @@ struct PPtr;
 
 struct Il2CppClass;
 struct Il2CppObject;
+struct MethodInfo;
 
 namespace radical::assets {
 
@@ -58,6 +59,15 @@ bool is_open();
 // and its components point at each other): caches `o` for `h` right away, so load(h) returns it
 // instead of recursing. Optional; load() caches the factory's result either way.
 void adopt(serialize::ObjectHandle h, Object* o);
+
+// Loads a component's owning GameObject (which attaches the component in m_Component order).
+// Deferred during load_scene() Pass 1 for same-file PPtrs so the scene file streams sequentially
+// in byte_start order instead of chasing recursive hierarchy jumps across large level files.
+void attach_game_object(serialize::ObjectHandle h, const serialize::unity::PPtr& game_object);
+// If a scene load is deferring link wiring for `file`, queues an OnAfterDeserialize callback to run right
+// after transforms and components are wired and returns true; otherwise returns false.
+bool defer_after_deserialize(const serialize::SerializedFile* file, Il2CppObject* obj, const MethodInfo* method,
+                             std::string what);
 
 // Where a native object came from; an empty handle for objects made at run time. Main-thread only.
 serialize::ObjectHandle handle_of(const Object* o);

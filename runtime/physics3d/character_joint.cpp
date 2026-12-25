@@ -69,7 +69,7 @@ Object* load_joint(ser::ObjectHandle h) {
     if (j->persistent_asset) j->source_order = h.path_id();
     j->settings = d.settings;
     j->auto_anchor = d.auto_anchor;
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    assets::attach_game_object(h, d.game_object);
     auto* body = d.connected.null() ? nullptr : fast_object_cast<Rigidbody>(assets::load(h.file, d.connected));
     j->restore_connection(body, d.connected.null() && d.articulation.null());
     return j;
