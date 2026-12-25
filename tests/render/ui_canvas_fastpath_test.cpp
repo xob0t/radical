@@ -139,7 +139,7 @@ public:
             auto* vb = static_cast<DummyBuf*>(call.streams[0].buffer);
             const size_t off = call.streams[0].offset;
             const size_t avail = off < vb->bytes.size() ? vb->bytes.size() - off : 0;
-            const size_t take = std::min<size_t>(avail, size_t(call.streams[0].stride) * 4u);
+            const size_t take = std::min<size_t>(avail, size_t(call.streams[0].stride) * 16u);
             last_vb_bytes.assign(vb->bytes.data() + off, vb->bytes.data() + off + take);
             all_vb_bytes.push_back(last_vb_bytes);
         }
@@ -1037,21 +1037,60 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
                dev.last_vb_bytes[14] == 32 && dev.last_vb_bytes[15] == 200,
            "UNorm8 UI batch copies exact RGBA8 color bytes at offset 12");
 
-    // 2. Mutating item 1's CanvasRenderer.color to non-unit tint cleanly invalidates UNorm8 layout and
-    //    upgrades the mixed batch in-place to 36-byte Float32x4 WITHOUT splitting the batch (still 1 draw!).
-    n1.cr->color = {1.0f, 1.0f, 1.0f, 0.5f};
+    // 2. 3-widget mixed batch: untinted n0 + untinted n1 materialize batch.verts at 24B UNorm8x4 stride
+    //    (8 vertices), then tinted n2 triggers the backward in-place widening loop in
+    //    upgrade_canvas_batch_to_float32_color() to 36B Float32x4 WITHOUT splitting the batch (still 1 draw!).
+    Mesh* quad_u8_n1 = make_uv_quad(20, 40, 60, 255);
+    Mesh* quad_u8_n2 = make_uv_quad(200, 100, 50, 255);
+    UiNode n2 = make_ui_node(cv_rt, "U8Item2", quad_u8_n2, mat);
+    n0.rt->anchored_position = {1.0f, 2.0f};
+    n0.rt->mark_transform_changed();
+    n1.cr->set_mesh(quad_u8_n1);
+    n1.rt->anchored_position = {30.0f, 40.0f};
+    n1.rt->mark_transform_changed();
+    n2.rt->anchored_position = {70.0f, 80.0f};
+    n2.rt->mark_transform_changed();
+    n2.cr->color = {0.5f, 0.25f, 1.0f, 0.5f};
+    cv->structure_gen++;
     draw_ov();
-    expect(dev.draw_calls == 1 && dev.total_indices == 12,
-           "mixed untinted + tinted UI batch stays merged in 1 draw (no extra draw calls)");
+    expect(dev.draw_calls == 1 && dev.total_indices == 18,
+           "3-widget mixed untinted+untinted+tinted UI batch stays merged in 1 draw (18 indices)");
     expect(dev.last_stride == 36 && dev.last_color_format == gfx::AttribFormat::Float32,
-           "mixed untinted + tinted UI batch upgrades to 36-byte Float32x4 color");
-    expect(std::fabs(read_f32(dev.last_vb_bytes, 12) - 128.0f / 255.0f) < 1e-6f &&
-               std::fabs(read_f32(dev.last_vb_bytes, 24) - 200.0f / 255.0f) < 1e-6f,
-           "upgraded item 0 preserves bit-exact c/255.0f Float32 color");
+           "3-widget mixed UI batch upgrades in-place from 24B UNorm8x4 to 36B Float32x4");
+    expect(dev.last_vb_bytes.size() >= 12u * 36u,
+           "3-widget upgraded VB contains all 12 * 36 = 432 bytes");
+    auto check_vert = [&](size_t vidx, float ex, float ey, float er, float eg, float eb, float ea, float eu, float ev,
+                          const char* msg) {
+        const size_t base = vidx * 36u;
+        expect(std::fabs(read_f32(dev.last_vb_bytes, base + 0) - ex) < 1e-4f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 4) - ey) < 1e-4f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 12) - er) < 1e-5f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 16) - eg) < 1e-5f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 20) - eb) < 1e-5f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 24) - ea) < 1e-5f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 28) - eu) < 1e-5f &&
+                   std::fabs(read_f32(dev.last_vb_bytes, base + 32) - ev) < 1e-5f,
+               msg);
+    };
+    // Widget 0 (verts 0..3): anchored (1,2), color (128,64,32,200)/255, quad (0..10), uv (0..1)
+    check_vert(0, 1.0f, 2.0f, 128.0f / 255.0f, 64.0f / 255.0f, 32.0f / 255.0f, 200.0f / 255.0f, 0.0f, 0.0f,
+               "widened widget 0 v0 preserves pos, color, and uv");
+    check_vert(2, 11.0f, 12.0f, 128.0f / 255.0f, 64.0f / 255.0f, 32.0f / 255.0f, 200.0f / 255.0f, 1.0f, 1.0f,
+               "widened widget 0 v2 preserves pos, color, and uv");
+    // Widget 1 (verts 4..7): anchored (30,40), color (20,40,60,255)/255, quad (0..10), uv (0..1)
+    check_vert(4, 30.0f, 40.0f, 20.0f / 255.0f, 40.0f / 255.0f, 60.0f / 255.0f, 1.0f, 0.0f, 0.0f,
+               "widened widget 1 v0 preserves pos, color, and uv");
+    check_vert(7, 30.0f, 50.0f, 20.0f / 255.0f, 40.0f / 255.0f, 60.0f / 255.0f, 1.0f, 0.0f, 1.0f,
+               "widened widget 1 v3 preserves pos, color, and uv");
+    // Widget 2 (verts 8..11): anchored (70,80), color (200,100,50,255)/255 * (0.5,0.25,1.0,0.5)
+    check_vert(8, 70.0f, 80.0f, (200.0f / 255.0f) * 0.5f, (100.0f / 255.0f) * 0.25f, 50.0f / 255.0f, 0.5f, 0.0f, 0.0f,
+               "appended tinted widget 2 v0 has exact tinted pos, color, and uv");
+    check_vert(10, 80.0f, 90.0f, (200.0f / 255.0f) * 0.5f, (100.0f / 255.0f) * 0.25f, 50.0f / 255.0f, 0.5f, 1.0f, 1.0f,
+               "appended tinted widget 2 v2 has exact tinted pos, color, and uv");
 
     // 3. Restoring unit tint returns to 24-byte UNorm8x4 on rebuild, and switching mesh color channel to
     //    Float32x4 cleanly invalidates and falls back to 36-byte Float32x4.
-    n1.cr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+    n2.cr->color = {1.0f, 1.0f, 1.0f, 1.0f};
     cv->structure_gen++;
     draw_ov();
     expect(dev.last_stride == 24 && dev.last_color_format == gfx::AttribFormat::UNorm8,
@@ -1080,11 +1119,16 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
     retire_object(n1.go);
     retire_object(n1.rt);
     retire_object(n1.cr);
+    retire_object(n2.go);
+    retire_object(n2.rt);
+    retire_object(n2.cr);
     retire_object(cv_go);
     retire_object(cv_rt);
     retire_object(cv);
     retire_object(mat);
     retire_object(quad_u8);
+    retire_object(quad_u8_n1);
+    retire_object(quad_u8_n2);
     retire_object(quad_f32);
     flush_graveyard();
 }

@@ -1998,16 +1998,23 @@ struct Material::PassDrawPlan {
         };
         gfx::Stage stage = gfx::Stage::Vertex;
         int slot = -1;
+        bool has_per_draw_patch = false;
         uint64_t version = 0;
         std::vector<uint8_t> bytes;
         std::unique_ptr<OvrCache> ovr_cache;
 
         StageCB() = default;
-        StageCB(const StageCB& o) : stage(o.stage), slot(o.slot), version(o.version), bytes(o.bytes) {}
+        StageCB(const StageCB& o)
+            : stage(o.stage),
+              slot(o.slot),
+              has_per_draw_patch(o.has_per_draw_patch),
+              version(o.version),
+              bytes(o.bytes) {}
         StageCB& operator=(const StageCB& o) {
             if (this != &o) {
                 stage = o.stage;
                 slot = o.slot;
+                has_per_draw_patch = o.has_per_draw_patch;
                 version = o.version;
                 bytes = o.bytes;
                 ovr_cache.reset();
@@ -2208,8 +2215,15 @@ inline uint64_t hash_cb_bytes(const uint8_t* data, size_t sz) {
 // Binds an MPB/override-patched constant buffer via set_constants_borrowed with a stable content
 // version cached on `cb` (4-entry LRU, exact memcmp-verified so stack-reused PropertySheets can
 // never alias). Lets Vita GxmDevice::ProgramUbCache and D3D11Device skip redundant CB uploads.
+// Per-draw matrix CBs with non-identity world transforms vary every draw, so bypass the 4-entry
+// cache there to avoid hashing/evicting unique world matrices while keeping it for fragment CBs,
+// material-only VS CBs, and world_is_identity batched draws.
 inline void bind_overridden_cb(gfx::Device* dev, Material::PassDrawPlan::StageCB& cb, const uint8_t* patched,
-                               size_t sz) {
+                               size_t sz, bool world_is_identity) {
+    if (cb.has_per_draw_patch && !world_is_identity) {
+        dev->set_constants(cb.stage, cb.slot, patched, sz);
+        return;
+    }
     if (sz == cb.bytes.size() && (sz == 0 || std::memcmp(patched, cb.bytes.data(), sz) == 0)) {
         dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), sz, cb.version);
         return;
@@ -2509,6 +2523,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                                bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV ||
                                bk == Builtins::WorldTransformParams) {
                         lay.per_draw_env_patches.push_back({cb_idx, &cp});
+                        out.has_per_draw_patch = true;
                     } else if (bk == Builtins::Time || bk == Builtins::SinTime || bk == Builtins::CosTime ||
                                bk == Builtins::DeltaTime) {
                         lay.per_time_env_patches.push_back({cb_idx, &cp});
@@ -3288,7 +3303,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
                 if (op.cb_idx != i) continue;
                 apply_param_override_patch(op.derived_kind, *op.cp, *op.ovr->pv, dst, sz);
             }
-            bind_overridden_cb(dev, cb, dst, sz);
+            bind_overridden_cb(dev, cb, dst, sz, plan.last_world_identity);
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
@@ -3617,7 +3632,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                     write_fast_vec(*op.cp, hdr, dst, sz);
                 }
             }
-            bind_overridden_cb(dev, cb, dst, sz);
+            bind_overridden_cb(dev, cb, dst, sz, world_is_identity);
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
@@ -6505,7 +6520,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                 }
                 std::memcpy(dst, cb.bytes.data(), sz);
                 apply_final_cb_patches(i, dst, sz);
-                bind_overridden_cb(dev, cb, dst, sz);
+                bind_overridden_cb(dev, cb, dst, sz, final_plan.last_world_identity);
             }
         }
         for (size_t i = 0; i < n_tex; ++i) {
@@ -7199,7 +7214,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                         if (op.cb_idx != i) continue;
                         apply_param_override_patch(op.derived_kind, *op.cp, *op.ovr->pv, dst, sz);
                     }
-                    bind_overridden_cb(dev, cb, dst, sz);
+                    bind_overridden_cb(dev, cb, dst, sz, plan.last_world_identity);
                 }
                 for (size_t i = tex_lo; i < tex_hi; ++i) {
                     auto& tp = plan.textures[i];

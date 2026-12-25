@@ -1250,8 +1250,8 @@ bool canvas_cache_watches_transform(const Canvas* cv, const Transform* t) noexce
     return dc.watches_transform(t);
 }
 
-// True when the item's vertex color can be packed directly as 4-byte UNorm8x4 with 100% bit-exact
-// GPU unpacking (c/255.0f == float(c) * (1.0f/255.0f)): unit CanvasRenderer tint, unit inherited
+// True when the item's vertex color can be packed directly as 4-byte UNorm8x4 with visually
+// identical native GPU UNorm8 unpacking (c / 255.0f): unit CanvasRenderer tint, unit inherited
 // alpha, and either a UNorm8x4 color channel or no color channel (constant opaque white).
 inline bool canvas_item_allows_unorm8_color(const CanvasMesh& mesh, const Color& tint, float eff_a) {
     if (tint.r != 1.0f || tint.g != 1.0f || tint.b != 1.0f || eff_a != 1.0f) return false;

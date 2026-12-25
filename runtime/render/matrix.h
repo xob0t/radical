@@ -137,14 +137,6 @@ struct Matrix4 {
             vst1q_f32(o.m + 0, vmulq_n_f32(a0, b.m[0]));
             vst1q_f32(o.m + 4, vmulq_n_f32(a1, b.m[5]));
             vst1q_f32(o.m + 8, vmulq_n_f32(a2, b.m[10]));
-            const float32x4_t b3 = vld1q_f32(b.m + 12);
-            const float32x2_t tlo = vget_low_f32(b3);
-            const float32x2_t thi = vget_high_f32(b3);
-            float32x4_t c3 = vmulq_lane_f32(a0, tlo, 0);
-            c3 = vmlaq_lane_f32(c3, a1, tlo, 1);
-            c3 = vmlaq_lane_f32(c3, a2, thi, 0);
-            c3 = vaddq_f32(c3, a3);
-            vst1q_f32(o.m + 12, c3);
         } else {
             for (int c = 0; c < 3; ++c) {
                 const float32x4_t bc = vld1q_f32(b.m + c * 4);
@@ -155,15 +147,15 @@ struct Matrix4 {
                 col = vmlaq_lane_f32(col, a2, bhi, 0);
                 vst1q_f32(o.m + c * 4, col);
             }
-            const float32x4_t b3 = vld1q_f32(b.m + 12);
-            const float32x2_t tlo = vget_low_f32(b3);
-            const float32x2_t thi = vget_high_f32(b3);
-            float32x4_t c3 = vmulq_lane_f32(a0, tlo, 0);
-            c3 = vmlaq_lane_f32(c3, a1, tlo, 1);
-            c3 = vmlaq_lane_f32(c3, a2, thi, 0);
-            c3 = vaddq_f32(c3, a3);
-            vst1q_f32(o.m + 12, c3);
         }
+        const float32x4_t b3 = vld1q_f32(b.m + 12);
+        const float32x2_t tlo = vget_low_f32(b3);
+        const float32x2_t thi = vget_high_f32(b3);
+        float32x4_t c3 = vmulq_lane_f32(a0, tlo, 0);
+        c3 = vmlaq_lane_f32(c3, a1, tlo, 1);
+        c3 = vmlaq_lane_f32(c3, a2, thi, 0);
+        c3 = vaddq_f32(c3, a3);
+        vst1q_f32(o.m + 12, c3);
         if (lhs_affine) {
             o.m[3] = 0.0f;
             o.m[7] = 0.0f;

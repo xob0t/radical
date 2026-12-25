@@ -989,9 +989,12 @@ void test_mpb_cb_version_cache_and_sintime(SpyDevice& spy) {
     auto ps = std::make_shared<SlotProg>();
     ps->stage = gfx::Stage::Fragment;
 
+    const int32_t p_o2w = property_id("unity_ObjectToWorld");
     auto& pass = sh.data->subshaders[0].passes.emplace_back();
     pass.state.cull.value = 0.0f;
-    pass.vs.variants.emplace_back().program = vs;
+    auto& vv = pass.vs.variants.emplace_back();
+    vv.program = vs;
+    vv.cbs.push_back({-1, "", 0, 80, {{p_o2w, "unity_ObjectToWorld", 0, 4, 4}, {p_col, "_Color", 64, 0, 4}}});
     auto& pv = pass.ps.variants.emplace_back();
     pv.program = ps;
     pv.cbs.push_back({-1,
@@ -1084,6 +1087,27 @@ void test_mpb_cb_version_cache_and_sintime(SpyDevice& spy) {
                    std::fabs(read_f32(cb, 32) - std::cos(t / 8.0f)) < 1e-6f &&
                    std::fabs(read_f32(cb, 44) - std::cos(t)) < 1e-6f,
                "sintime/costime: advancing time immediately updates cached _SinTime / _CosTime");
+    }
+
+    // 6. Per-draw VS matrix CB bypasses OvrCache when !world_is_identity (avoids thrash), while
+    //    PS CB still hits OvrCache and world_is_identity batched draws still cache VS CB.
+    {
+        spy.reset_recording();
+        submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_b);
+        submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, &mpb_b);
+        const uint64_t vs_id0 = spy.draws[0].cb_versions.at({int(gfx::Stage::Vertex), 0});
+        const uint64_t vs_id1 = spy.draws[1].cb_versions.at({int(gfx::Stage::Vertex), 0});
+        expect(vs_id0 != 0 && vs_id0 == vs_id1,
+               "mpb cb cache: world_is_identity VS CB caches and reuses non-zero version");
+
+        spy.reset_recording();
+        Matrix4 moved = Matrix4::identity();
+        moved.m[12] = 3.0f;
+        submit_mesh_draw(&mesh, 0, moved, &mat, &mpb_b);
+        expect_eq(spy.draws[0].cb_versions.at({int(gfx::Stage::Vertex), 0}), uint64_t(0),
+                  "mpb cb cache: non-identity per-draw VS matrix CB bypasses OvrCache (version 0)");
+        expect_eq(spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0}), ver_b_t6,
+                  "mpb cb cache: fragment CB still hits OvrCache during non-identity draw");
     }
 
     player::state.time = saved_time;
