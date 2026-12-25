@@ -1,0 +1,5 @@
+{
+  "probe": "particle-modules",
+  "fps": 50,
+  "ulps": 384
+}

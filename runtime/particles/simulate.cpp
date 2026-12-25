@@ -7,7 +7,9 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "assets/settings.h"
 #include "core/det_math.h"
+#include "core/gradient.h"
 #include "core/log.h"
 #include "particles/math.h"
 #include "particles/internal.h"
@@ -107,7 +109,7 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
         f.space_rot_is_identity = true;
         f.space_scale_is_one = true;
         f.local_to_sim_is_identity = (f.emitter_rot_is_identity && scale_one) || is_identity_mat3(emitter_linear);
-    } else if (custom) {  // Custom: the custom Transform's position and rotation
+    } else if (custom) {  // Custom: the custom Transform's position, rotation, and scale
         const Mat3 emitter_linear =
             f.emitter_rot_is_identity ? Mat3::diagonal(f.scale) : (f.emitter_rot * Mat3::diagonal(f.scale));
         f.space_pos = fast_transform_pos(custom);
@@ -121,12 +123,18 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
             f.space_rot_inv = f.space_rot.transposed();
             f.space_rot_is_identity = is_identity_mat3(f.space_rot);
         }
-        f.space_scale = {1, 1, 1};
-        f.inv_space_scale = {1, 1, 1};
-        f.local_to_sim = f.space_rot_is_identity ? emitter_linear : (f.space_rot_inv * emitter_linear);
-        f.world_to_sim = f.space_rot_inv;
+        const Vector3 cscale = fast_transform_lossy_scale(custom);
+        f.space_scale = cscale;
+        f.space_scale_is_one = is_one_vec3(cscale);
+        f.inv_space_scale = f.space_scale_is_one ? Vector3{1, 1, 1} : safe_inv(cscale);
+        const Mat3 custom_inv =
+            (f.space_rot_is_identity && f.space_scale_is_one)
+                ? Mat3()
+                : (f.space_rot_is_identity ? Mat3::diagonal(f.inv_space_scale)
+                                           : Mat3::diagonal(f.inv_space_scale) * f.space_rot_inv);
+        f.local_to_sim = (f.space_rot_is_identity && f.space_scale_is_one) ? emitter_linear : (custom_inv * emitter_linear);
+        f.world_to_sim = custom_inv;
         f.space_is_identity = false;
-        f.space_scale_is_one = true;
         f.local_to_sim_is_identity = is_identity_mat3(f.local_to_sim);
     } else {  // Local (and Custom without its Transform)
         f.space_pos = f.emitter_pos;
@@ -196,8 +204,8 @@ bool make_render_frame(const ParticleSystem* ps, int32_t render_alignment, Frame
             f.space_rot = Mat3::rotation(cq);
             f.space_rot_is_identity = is_identity_mat3(f.space_rot);
         }
-        f.space_scale = {1, 1, 1};
-        f.space_scale_is_one = true;
+        f.space_scale = fast_transform_lossy_scale(custom);
+        f.space_scale_is_one = is_one_vec3(f.space_scale);
         if (render_alignment == 2) {
             const Quaternion q = fast_transform_rot(t);
             f.emitter_rot = is_identity_quat(q) ? Mat3() : Mat3::rotation(q);
@@ -240,7 +248,7 @@ constexpr double kAccumSlack = 1e-4;
 enum Salt : uint32_t {
     kSaltVelX = 1, kSaltVelY, kSaltVelZ, kSaltOrbX, kSaltOrbY, kSaltOrbZ, kSaltRadial, kSaltSpeedMod, kSaltLimit,
     kSaltDrag, kSaltForceX, kSaltForceY, kSaltForceZ, kSaltRotX, kSaltRotY, kSaltRot, kSaltRotSpeed, kSaltNoise,
-    kSaltNoiseStrength, kSaltGravity, kSaltRotSpeedX, kSaltRotSpeedY,
+    kSaltNoiseStrength, kSaltGravity, kSaltRotSpeedX, kSaltRotSpeedY, kSaltLimitX, kSaltLimitY, kSaltLimitZ,
 };
 
 // --- Auto random seeds ----------------------------------------------------------------------------------------------
@@ -654,7 +662,8 @@ void prepare_spawn(const ParticleSystem* ps, const Frame& f, PreparedSpawn& out)
 }
 
 void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, float age, int32_t index, int32_t count,
-           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size);
+           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size,
+           const EmitParams* overrides = nullptr);
 
 // What a sub-emitter passes on from its parent particle.
 struct SubSource {
@@ -809,20 +818,24 @@ Color mul_color(Color a, uint32_t rgba8) {
 // One new particle at normalized system time tn, aged `age` seconds. world_origin: a sub-emitter's spawn point (the
 // shape is placed there instead of at the emitter).
 void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, float age, int32_t index, int32_t count,
-           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size) {
+           const Vector3* world_origin, uint32_t inherit_color, const Vector3* inherit_size,
+           const EmitParams* overrides) {
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
     if (ps->particle_count() >= m.max_particles) return;
     if (!sp.ready) prepare_spawn(ps, f, sp);
     Rand& r = ps->rng;
     Particle p{};
-    p.seed = r.next();
-    const float life = eval_with_rng(m.start_lifetime, tn, r);
+    p.seed = (overrides && overrides->random_seed_set) ? overrides->particle.seed : r.next();
+    const float life =
+        (overrides && overrides->start_lifetime_set) ? overrides->particle.start_lifetime : eval_with_rng(m.start_lifetime, tn, r);
     if (!(life > 0)) return;
     Vector3 spos, sdir;
     sample_shape(ps, sp.shape, r, index, count, spos, sdir);
     const float speed = eval_with_rng(m.start_speed, tn, r);
-    if (m.size3d) {
+    if (overrides && overrides->start_size_set) {
+        p.start_size = overrides->particle.start_size;
+    } else if (m.size3d) {
         p.start_size = {eval_with_rng(m.start_size, tn, r), eval_with_rng(m.start_size_y, tn, r),
                         eval_with_rng(m.start_size_z, tn, r)};
     } else {
@@ -830,15 +843,21 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         p.start_size = {s, s, s};
     }
     if (inherit_size) p.start_size = mul(p.start_size, *inherit_size);
-    if (m.rotation3d) {
-        p.rotation = {eval_with_rng(m.start_rotation_x, tn, r),
-                      eval_with_rng(m.start_rotation_y, tn, r),
-                      eval_with_rng(m.start_rotation, tn, r)};
+    if (overrides && overrides->rotation_set) {
+        p.rotation = overrides->particle.rotation;
     } else {
-        p.rotation = {0.0f, 0.0f, eval_with_rng(m.start_rotation, tn, r)};
+        if (m.rotation3d) {
+            p.rotation = {eval_with_rng(m.start_rotation_x, tn, r),
+                          eval_with_rng(m.start_rotation_y, tn, r),
+                          eval_with_rng(m.start_rotation, tn, r)};
+        } else {
+            p.rotation = {0.0f, 0.0f, eval_with_rng(m.start_rotation, tn, r)};
+        }
+        if (sp.align_to_dir) p.rotation.z += detmath::atan2(sdir.x, sdir.y);
     }
-    if (sp.align_to_dir) p.rotation.z += detmath::atan2(sdir.x, sdir.y);
-    if (sp.start_color_const && inherit_color == 0xffffffffu) {
+    if (overrides && overrides->start_color_set) {
+        p.start_color = overrides->particle.start_color;
+    } else if (sp.start_color_const && inherit_color == 0xffffffffu) {
         r.next();
         p.start_color = sp.start_color_packed;
     } else {
@@ -846,31 +865,57 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         if (inherit_color != 0xffffffffu) col = mul_color(col, inherit_color);
         p.start_color = pack_color(col);
     }
-    p.angular_velocity = {0.0f, 0.0f, 0.0f};
+    p.angular_velocity =
+        (overrides && overrides->angular_velocity_set) ? overrides->particle.angular_velocity : Vector3{0.0f, 0.0f, 0.0f};
     p.start_lifetime = life;
     p.lifetime = life;
     p.fresh = true;
 
     // Position: the shape point (scaled per scaling mode) at the emitter, in world, then into sim space. Outside local
     // space the emitter is where it was at the particle's birth within the step (a moving emitter leaves a trail).
+    const bool in_local_space = (m.simulation_space == 0 || (m.simulation_space == 2 && m.custom_space_id == 0));
     const Vector3 local = sp.has_shape_scale ? mul(spos, f.shape_scale) : spos;
-    Vector3 origin = f.emitter_pos;
-    if (world_origin) {
-        origin = *world_origin;
-    } else if (m.simulation_space != 0 && f.step_dt > 0 && f.emitter_moved) {
-        const float frac = std::clamp(1 - age / f.step_dt, 0.0f, 1.0f);
-        origin = f.prev_emitter_pos + (f.emitter_pos - f.prev_emitter_pos) * frac;
+    Vector3 shape_sim_pos;
+    if (in_local_space && !world_origin) {
+        // Avoid round-tripping through world space in Local simulation space.
+        shape_sim_pos = (m.scaling_mode == 2) ? local : spos;
+    } else {
+        Vector3 origin = f.emitter_pos;
+        if (world_origin) {
+            origin = *world_origin;
+        } else if (m.simulation_space != 0 && f.step_dt > 0 && f.emitter_moved) {
+            const float frac = std::clamp(1 - age / f.step_dt, 0.0f, 1.0f);
+            origin = f.prev_emitter_pos + (f.emitter_pos - f.prev_emitter_pos) * frac;
+        }
+        Vector3 wp = f.emitter_rot_is_identity ? (local + origin) : (f.emitter_rot * local + origin);
+        shape_sim_pos = world_to_sim_point(f, wp);
     }
-    Vector3 wp = f.emitter_rot_is_identity ? (local + origin) : (f.emitter_rot * local + origin);
-    p.position = world_to_sim_point(f, wp);
-    const Vector3 sv = sdir * speed;
-    p.velocity = f.local_to_sim_is_identity ? sv : (f.local_to_sim * sv);
-    if (sp.inherit_vel_on && !world_origin) {
-        const float k = eval_with_rng(c.inherit_velocity.raw()->curve, tn, r);
-        if (!sp.emitter_vel_zero) p.velocity = p.velocity + f.world_to_sim * (ps->emitter_velocity * k);
+    if (overrides && overrides->position_set) {
+        if (overrides->apply_shape_to_position) {
+            if (in_local_space) {
+                p.position = overrides->particle.position + shape_sim_pos;
+            } else {
+                const Vector3 shape_off = f.emitter_rot_is_identity ? local : (f.emitter_rot * local);
+                p.position = overrides->particle.position + f.world_to_sim * shape_off;
+            }
+        } else {
+            p.position = overrides->particle.position;
+        }
+    } else {
+        p.position = shape_sim_pos;
+    }
+    if (overrides && overrides->velocity_set) {
+        p.velocity = overrides->particle.velocity;
+    } else {
+        const Vector3 sv = sdir * speed;
+        p.velocity = f.local_to_sim_is_identity ? sv : (f.local_to_sim * sv);
+        if (sp.inherit_vel_on && !world_origin) {
+            const float k = eval_with_rng(c.inherit_velocity.raw()->curve, tn, r);
+            if (!sp.emitter_vel_zero) p.velocity = p.velocity + f.world_to_sim * (ps->emitter_velocity * k);
+        }
     }
     p.animated_velocity = {0, 0, 0};
-    if (flipped(p, m.flip_rotation)) {
+    if (!(overrides && overrides->rotation_set) && flipped(p, m.flip_rotation)) {
         p.rotation.x = -p.rotation.x;
         p.rotation.y = -p.rotation.y;
         p.rotation.z = -p.rotation.z;
@@ -1001,6 +1046,9 @@ struct PreparedUpdate {
     float lim_mag_val = 0.0f;
     bool lim_drag_const = false;
     float lim_drag_val = 0.0f;
+    bool lim_sep_id = true;
+    Mat3 lim_sim_to_mod;
+    Mat3 lim_mod_to_sim;
 
     bool noise_active = false;
     bool noise_scroll_zero = true;
@@ -1072,7 +1120,18 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
 
     if (pu.vel) {
         const VelocityModule& vel = *pu.vel;
-        pu.vel_to_sim = vel.world_space ? f.world_to_sim : f.local_to_sim;
+        if (vel.world_space) {
+            if (c.main.simulation_space == 1) {
+                pu.vel_to_sim = Mat3::diagonal(f.scale);
+            } else if (c.main.simulation_space == 2 && c.main.custom_space_id != 0) {
+                pu.vel_to_sim = f.world_to_sim * Mat3::diagonal(f.scale);
+            } else {
+                // Local sim space: emitter's scalingMode scale cancels inv_space_scale, leaving pure rotation.
+                pu.vel_to_sim = f.space_rot_inv;
+            }
+        } else {
+            pu.vel_to_sim = f.local_to_sim;
+        }
         pu.vel_to_sim_id = is_identity_mat3(pu.vel_to_sim);
         pu.vel_has_lin = !is_const_zero(vel.x) || !is_const_zero(vel.y) || !is_const_zero(vel.z);
         pu.vel_lin_const =
@@ -1155,6 +1214,17 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
         pu.lim_mag_val = pu.lim_mag_const ? lim.magnitude.scalar : 0.0f;
         pu.lim_drag_const = lim.drag.mode == kConstant;
         pu.lim_drag_val = pu.lim_drag_const ? lim.drag.scalar : 0.0f;
+        if (lim.separate_axes) {
+            if (lim.world_space) {
+                pu.lim_sim_to_mod = f.space_rot;
+                pu.lim_mod_to_sim = f.space_rot_inv;
+            } else {
+                const Mat3 erot_inv = f.emitter_rot_is_identity ? Mat3() : f.emitter_rot.transposed();
+                pu.lim_sim_to_mod = f.space_rot_is_identity ? erot_inv : (erot_inv * f.space_rot);
+                pu.lim_mod_to_sim = f.space_rot_is_identity ? f.emitter_rot : (f.space_rot_inv * f.emitter_rot);
+            }
+            pu.lim_sep_id = is_identity_mat3(pu.lim_sim_to_mod);
+        }
     }
 
     if (pu.noise) {
@@ -1205,9 +1275,11 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
     }
 
     pu.flip_rotation = c.main.flip_rotation;
-    pu.has_av = pu.vel_has_lin || pu.vel_has_rad || (pu.noise != nullptr);
+    pu.has_av = pu.vel_has_lin || pu.vel_has_orb || pu.vel_has_rad || (pu.noise != nullptr);
     pu.need_t = (pu.force && !pu.force_two_const) ||
-                (pu.lim && (pu.lim->magnitude.varies() || pu.lim->drag.varies())) ||
+                (pu.lim && (pu.lim->magnitude.varies() || pu.lim->drag.varies() ||
+                            (pu.lim->separate_axes &&
+                             (pu.lim->x.varies() || pu.lim->y.varies() || pu.lim->z.varies())))) ||
                 (pu.rot && !pu.rot_two_const) ||
                 (pu.vel_has_lin && (pu.vel->x.varies() || pu.vel->y.varies() || pu.vel->z.varies())) ||
                 (pu.vel_has_off &&
@@ -1220,7 +1292,7 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
                                      (pu.noise->separate_axes && pu.noise->strength_y.varies()) ||
                                      pu.noise->position_amount.varies()));
     pu.fast_ballistic = !pu.gravity_random && !pu.gravity_varies &&
-                        (!pu.force || pu.force_const || pu.force_two_const) &&
+                        (!pu.force || (!pu.force->randomize_per_frame && (pu.force_const || pu.force_two_const))) &&
                         (!pu.vel || (!pu.vel_has_orb && !pu.vel_has_rad &&
                                      (!pu.vel_has_lin || pu.vel_lin_const) &&
                                      (!pu.vel_has_spd || pu.vel_spd_const))) &&
@@ -1288,12 +1360,13 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 }
                 p.animated_velocity = const_av;
                 p.position = p.position + p.velocity * step_scale;
-                float ang_z = p.angular_velocity.z;
-                if (r_z_on) ang_z += r_z_rand ? (r_lo_z + r_span_z * rand01(s, kSaltRot)) : r_lo_z;
-                if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || ang_z != 0.0f) {
+                if (r_z_on) {
+                    p.angular_velocity = {0.0f, 0.0f, r_z_rand ? (r_lo_z + r_span_z * rand01(s, kSaltRot)) : r_lo_z};
+                }
+                if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
                     p.rotation.x += p.angular_velocity.x * dt;
                     p.rotation.y += p.angular_velocity.y * dt;
-                    p.rotation.z += ang_z * dt;
+                    p.rotation.z += p.angular_velocity.z * dt;
                 }
                 i++;
             }
@@ -1336,17 +1409,20 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             } else {
                 p.position = p.position + p.velocity * step_scale;
             }
-            Vector3 angular = p.angular_velocity;
             if (rot_const_on) {
-                angular = angular + rot_val;
+                p.angular_velocity = rot_val;
             } else if (rot_rand_on) {
                 const uint32_t s = p.seed;
                 if (rot_sep) {
-                    angular.x += r_rx ? (r_lo.x + r_span.x * rand01(s, kSaltRotX)) : r_lo.x;
-                    angular.y += r_ry ? (r_lo.y + r_span.y * rand01(s, kSaltRotY)) : r_lo.y;
+                    p.angular_velocity.x = r_rx ? (r_lo.x + r_span.x * rand01(s, kSaltRotX)) : r_lo.x;
+                    p.angular_velocity.y = r_ry ? (r_lo.y + r_span.y * rand01(s, kSaltRotY)) : r_lo.y;
+                } else {
+                    p.angular_velocity.x = 0.0f;
+                    p.angular_velocity.y = 0.0f;
                 }
-                angular.z += r_rz ? (r_lo.z + r_span.z * rand01(s, kSaltRot)) : r_lo.z;
+                p.angular_velocity.z = r_rz ? (r_lo.z + r_span.z * rand01(s, kSaltRot)) : r_lo.z;
             }
+            const Vector3 angular = p.angular_velocity;
             if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
                 const float dir = (flip_on && flipped(p, flip_rot)) ? -dt : dt;
                 p.rotation = p.rotation + angular * dir;
@@ -1381,7 +1457,8 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
 
     for (size_t i = 0; i < v.size();) {
         Particle& p = v[i];
-        const float age_before = (n_birth && !p.fresh) ? (p.start_lifetime - p.lifetime) : 0.0f;
+        const float life_before = p.lifetime;
+        const float age_before = (n_birth && !p.fresh) ? (p.start_lifetime - life_before) : 0.0f;
         p.fresh = false;
         p.lifetime -= dt;
         if (!(p.lifetime > 0)) {
@@ -1391,7 +1468,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             continue;
         }
         const Vector3 pos_before = p.position;
-        const float t = need_t ? std::clamp(1 - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+        const float t = need_t ? std::clamp(1.0f - life_before / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
         const uint32_t s = p.seed;
         if (gravity_on) {
             if (pu.gravity_random) {
@@ -1406,9 +1483,13 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 p.velocity = p.velocity + pu.force_const_step;
             } else {
                 const ForceModule& force = *pu.force;
-                const Vector3 fv{force.x.eval(t, force.x.needs_random() ? rand01(s, kSaltForceX) : 0.0f),
-                                 force.y.eval(t, force.y.needs_random() ? rand01(s, kSaltForceY) : 0.0f),
-                                 force.z.eval(t, force.z.needs_random() ? rand01(s, kSaltForceZ) : 0.0f)};
+                auto rforce = [&](const MinMaxCurve& cv, uint32_t salt) {
+                    if (!cv.needs_random()) return 0.0f;
+                    return force.randomize_per_frame ? ps->rng.value() : rand01(s, salt);
+                };
+                const Vector3 fv{force.x.eval(t, rforce(force.x, kSaltForceX)),
+                                 force.y.eval(t, rforce(force.y, kSaltForceY)),
+                                 force.z.eval(t, rforce(force.z, kSaltForceZ))};
                 p.velocity = p.velocity + (pu.force_to_sim_id ? fv : pu.force_to_sim * fv) * dt;
             }
         }
@@ -1432,9 +1513,10 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                     ctr = ctr + Vector3{vel.offset_x.eval(t, 0.5f), vel.offset_y.eval(t, 0.5f),
                                         vel.offset_z.eval(t, 0.5f)};
                 }
+                Vector3 rel_cur = p.position - ctr;
                 if (pu.vel_has_orb) {
+                    Vector3 rel = rel_cur;
                     if (pu.vel_orb_const) {
-                        Vector3 rel = p.position - ctr;
                         if (pu.vel_orb_x != 0) {
                             const float a0 = rel.y, a1 = rel.z;
                             rel.y = a0 * pu.vel_orb_cx - a1 * pu.vel_orb_sx;
@@ -1450,7 +1532,6 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                             rel.x = a0 * pu.vel_orb_cz - a1 * pu.vel_orb_sz;
                             rel.y = a0 * pu.vel_orb_sz + a1 * pu.vel_orb_cz;
                         }
-                        p.position = ctr + rel;
                     } else {
                         const float ox =
                             vel.orbital_x.eval(t, vel.orbital_x.needs_random() ? rand01(s, kSaltOrbX) : 0.0f);
@@ -1459,7 +1540,6 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                         const float oz =
                             vel.orbital_z.eval(t, vel.orbital_z.needs_random() ? rand01(s, kSaltOrbZ) : 0.0f);
                         if (ox != 0 || oy != 0 || oz != 0) {
-                            Vector3 rel = p.position - ctr;
                             auto turn = [&](float a, int axis) {
                                 if (a == 0) return;
                                 const detmath::SinCos sc = detmath::sincos(a * dt);
@@ -1473,18 +1553,19 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                             turn(ox, 0);
                             turn(oy, 1);
                             turn(oz, 2);
-                            p.position = ctr + rel;
                         }
                     }
+                    // Express orbital displacement as animatedVelocity so particle.animatedVelocity matches Unity.
+                    av = av + (rel - rel_cur) * (1.0f / dt);
+                    rel_cur = rel;
                 }
                 if (pu.vel_has_rad) {
                     const float radial =
                         pu.vel_rad_const ? pu.vel_rad_val
                                          : vel.radial.eval(t, vel.radial.needs_random() ? rand01(s, kSaltRadial) : 0.0f);
                     if (radial != 0) {
-                        const Vector3 out = p.position - ctr;
-                        const float len = length(out);
-                        if (len > 1e-6f) av = av + out * (radial / len);
+                        const float len = length(rel_cur);
+                        if (len > 1e-6f) av = av + rel_cur * (radial / len);
                     }
                 }
             }
@@ -1495,24 +1576,51 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         }
         if (pu.lim) {
             const LimitVelocityModule& lim = *pu.lim;
-            const float speed = length(p.velocity);
-            const float limit =
-                pu.lim_mag_const ? pu.lim_mag_val
-                                 : lim.magnitude.eval(t, lim.magnitude.needs_random() ? rand01(s, kSaltLimit) : 0.0f);
             bool clamped = false;
-            if (speed > limit && speed > 0) {
-                const float target = speed - (speed - limit) * pu.limit_dampen;
-                p.velocity = p.velocity * (target / speed);
-                clamped = true;
+            float speed = 0.0f;
+            if (lim.separate_axes) {
+                Vector3 vm = pu.lim_sep_id ? p.velocity : (pu.lim_sim_to_mod * p.velocity);
+                const float lx = lim.x.eval(t, lim.x.needs_random() ? rand01(s, kSaltLimitX) : 0.0f);
+                const float ly = lim.y.eval(t, lim.y.needs_random() ? rand01(s, kSaltLimitY) : 0.0f);
+                const float lz = lim.z.eval(t, lim.z.needs_random() ? rand01(s, kSaltLimitZ) : 0.0f);
+                const float lims[3] = {lx, ly, lz};
+                for (int axis = 0; axis < 3; ++axis) {
+                    float& comp = (&vm.x)[axis];
+                    const float ac = std::fabs(comp);
+                    const float lim_v = std::max(0.0f, lims[axis]);
+                    if (ac > lim_v && ac > 0.0f) {
+                        const float target = ac - (ac - lim_v) * pu.limit_dampen;
+                        comp = comp < 0.0f ? -target : target;
+                        clamped = true;
+                    }
+                }
+                if (clamped) p.velocity = pu.lim_sep_id ? vm : (pu.lim_mod_to_sim * vm);
+            } else {
+                speed = length(p.velocity);
+                const float limit =
+                    pu.lim_mag_const ? pu.lim_mag_val
+                                     : lim.magnitude.eval(t, lim.magnitude.needs_random() ? rand01(s, kSaltLimit) : 0.0f);
+                if (speed > limit && speed > 0) {
+                    const float target = speed - (speed - limit) * pu.limit_dampen;
+                    p.velocity = p.velocity * (target / speed);
+                    clamped = true;
+                }
             }
             const float drag =
                 pu.lim_drag_const ? pu.lim_drag_val
                                   : lim.drag.eval(t, lim.drag.needs_random() ? rand01(s, kSaltDrag) : 0.0f);
-            if (drag > 0) {
-                float k = drag;
-                if (lim.multiply_drag_by_size) k *= std::max(p.start_size.x, p.start_size.y);
-                if (lim.multiply_drag_by_velocity) k *= clamped ? length(p.velocity) : speed;
-                p.velocity = p.velocity * std::max(0.0f, 1 - k * dt);
+            if (drag > 0.0f) {
+                const float sp = (clamped || lim.separate_axes) ? length(p.velocity) : speed;
+                if (sp > 0.0f) {
+                    float drag_accel = drag;
+                    if (lim.multiply_drag_by_size) {
+                        const float r = 0.5f * std::max(p.start_size.x, p.start_size.y);
+                        drag_accel *= kPi * r * r;
+                    }
+                    if (lim.multiply_drag_by_velocity) drag_accel *= sp * sp;
+                    const float new_sp = std::max(0.0f, sp - drag_accel * dt);
+                    p.velocity = p.velocity * (new_sp / sp);
+                }
             }
         }
         if (pu.noise_active) {
@@ -1564,27 +1672,36 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         } else {
             p.position = p.position + p.velocity * step_scale;
         }
-        Vector3 angular = p.angular_velocity;
         if (pu.rot) {
             if (pu.rot_const) {
-                angular = angular + pu.rot_const_vec;
+                p.angular_velocity = pu.rot_const_vec;
             } else {
                 if (pu.rot_sep) {
-                    angular.x += pu.rot->x.eval(t, pu.rot->x.needs_random() ? rand01(s, kSaltRotX) : 0.0f);
-                    angular.y += pu.rot->y.eval(t, pu.rot->y.needs_random() ? rand01(s, kSaltRotY) : 0.0f);
+                    p.angular_velocity.x = pu.rot->x.eval(t, pu.rot->x.needs_random() ? rand01(s, kSaltRotX) : 0.0f);
+                    p.angular_velocity.y = pu.rot->y.eval(t, pu.rot->y.needs_random() ? rand01(s, kSaltRotY) : 0.0f);
+                } else {
+                    p.angular_velocity.x = 0.0f;
+                    p.angular_velocity.y = 0.0f;
                 }
-                angular.z += pu.rot->z.eval(t, pu.rot->z.needs_random() ? rand01(s, kSaltRot) : 0.0f);
+                p.angular_velocity.z = pu.rot->z.eval(t, pu.rot->z.needs_random() ? rand01(s, kSaltRot) : 0.0f);
             }
         }
+        Vector3 angular = p.angular_velocity;
         if (pu.rbs) {
             const RotationBySpeedModule& rbs = *pu.rbs;
             const float speed = has_av ? length(p.velocity + av) : length(p.velocity);
             const float fr = pu.rbs_span > 0 ? std::clamp((speed - rbs.range.x) / pu.rbs_span, 0.0f, 1.0f) : 0;
+            Vector3 rbs_v{0.0f, 0.0f, rbs.z.eval(fr, rbs.z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f)};
             if (rbs.separate_axes) {
-                angular.x += rbs.x.eval(fr, rbs.x.needs_random() ? rand01(s, kSaltRotSpeedX) : 0.0f);
-                angular.y += rbs.y.eval(fr, rbs.y.needs_random() ? rand01(s, kSaltRotSpeedY) : 0.0f);
+                rbs_v.x = rbs.x.eval(fr, rbs.x.needs_random() ? rand01(s, kSaltRotSpeedX) : 0.0f);
+                rbs_v.y = rbs.y.eval(fr, rbs.y.needs_random() ? rand01(s, kSaltRotSpeedY) : 0.0f);
             }
-            angular.z += rbs.z.eval(fr, rbs.z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f);
+            if (pu.rot) {
+                angular = angular + rbs_v;
+            } else {
+                p.angular_velocity = rbs_v;
+                angular = rbs_v;
+            }
         }
         if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
             const float dir = flipped(p, flip_rotation) ? -dt : dt;
@@ -1622,6 +1739,7 @@ void queue_stop_action(ParticleSystem* ps) {
 void check_finished(ParticleSystem* ps) {
     if (!ps->playing || ps->emitting || ps->paused || !ps->particles.empty()) return;
     ps->playing = false;
+    ps->cycle_started = false;
     queue_stop_action(ps);
 }
 
@@ -1654,6 +1772,8 @@ void restart_cycle(ParticleSystem* ps) {
     ps->distance_accum = 0;
     ps->burst_cycles_done.assign(c.emission.bursts.size(), 0);
     ps->rng.seed(c.main.auto_random_seed ? next_auto_seed(ps) : c.main.random_seed);
+    ps->rng_seeded = true;
+    ps->cycle_started = true;
     ps->delay_left = std::max(0.0f, c.main.start_delay.eval(0, ps->rng.value()));
     ps->emitted_total = 0;
     ps->generation++;
@@ -1671,11 +1791,16 @@ void emit_step(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float dt, 
     if (ps->delay_left > 0) {
         const float use = std::min(ps->delay_left, t);
         ps->delay_left -= use;
+        ps->total_time += use;
         t -= use;
         if (t <= 0) return;
     }
-    ps->total_time += t;
     const float dur = std::max(c.main.duration, 1e-4f);
+    if (!c.main.looping && ps->time + t >= dur) {
+        ps->total_time += std::max(0.0f, dur - ps->time);
+    } else {
+        ps->total_time += t;
+    }
     float t0 = ps->time, t1 = ps->time + t;
     const float dist_per_sec = (distance > 0 && t > 0) ? distance / t : 0.0f;
     for (int guard = 0; guard < 64; guard++) {
@@ -1838,12 +1963,14 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
 ParticleSystem::~ParticleSystem() {
     begin_destroy();
     release_all_cached_curve_handles();
+    release_all_cached_gradient_handles();
     unlink_cached_renderer();
     forget(this);
 }
 
 void ParticleSystem::on_retire() {
     release_all_cached_curve_handles();
+    release_all_cached_gradient_handles();
     unlink_cached_renderer();
     forget(this);
     particles.clear();
@@ -1930,6 +2057,70 @@ void ParticleSystem::release_all_cached_curve_handles() const {
     if (!curve_handles) return;
     for (const CurveHandleEntry& e : *curve_handles) destroy_animation_curve(e.handle);
     curve_handles.reset();
+}
+
+namespace {
+
+NativeGradient to_native_gradient(const Gradient& g) {
+    NativeGradient ng;
+    ng.mode = int32_t(g.mode);
+    ng.color_count = std::clamp<uint8_t>(g.color_count, 1, 8);
+    ng.alpha_count = std::clamp<uint8_t>(g.alpha_count, 1, 8);
+    for (int i = 0; i < ng.color_count; ++i) {
+        ng.colors[i] = g.colors[i];
+        ng.color_times[i] = g.color_times[i];
+    }
+    for (int i = 0; i < ng.alpha_count; ++i) {
+        ng.alphas[i] = g.alphas[i];
+        ng.alpha_times[i] = g.alpha_times[i];
+    }
+    return ng;
+}
+
+}  // namespace
+
+intptr_t ParticleSystem::cached_gradient_handle(uint32_t slot, const Gradient& grad) const {
+    const NativeGradient ng = to_native_gradient(grad);
+    if (gradient_handles) {
+        for (GradientHandleEntry& e : *gradient_handles) {
+            if (e.slot != slot) continue;
+            if (update_gradient(e.handle, ng)) return e.handle;
+            e.handle = create_gradient(ng);
+            return e.handle;
+        }
+    } else {
+        gradient_handles = std::make_unique<std::vector<GradientHandleEntry>>();
+    }
+    const intptr_t h = create_gradient(ng);
+    if (h) gradient_handles->push_back(GradientHandleEntry{slot, h});
+    return h;
+}
+
+void ParticleSystem::sync_cached_gradient_handle(uint32_t slot, const Gradient& grad) const {
+    if (!gradient_handles) return;
+    const NativeGradient ng = to_native_gradient(grad);
+    for (auto it = gradient_handles->begin(); it != gradient_handles->end(); ++it) {
+        if (it->slot != slot) continue;
+        if (!update_gradient(it->handle, ng)) gradient_handles->erase(it);
+        return;
+    }
+}
+
+void ParticleSystem::release_cached_gradient_handle(uint32_t slot) const {
+    if (!gradient_handles) return;
+    for (auto it = gradient_handles->begin(); it != gradient_handles->end(); ++it) {
+        if (it->slot == slot) {
+            destroy_gradient(it->handle);
+            gradient_handles->erase(it);
+            return;
+        }
+    }
+}
+
+void ParticleSystem::release_all_cached_gradient_handles() const {
+    if (!gradient_handles) return;
+    for (const GradientHandleEntry& e : *gradient_handles) destroy_gradient(e.handle);
+    gradient_handles.reset();
 }
 
 SystemConfig& ParticleSystem::edit() {
@@ -2023,14 +2214,14 @@ void reconcile(ParticleSystem* ps) {
     if (now) {
         if (ps->cfg().main.play_on_awake) play(ps);
     } else {
-        // Deactivation stops and clears, as Unity's does.
+        // Deactivation stops and clears, preserving time/totalTime until next Play (as Unity does).
         ps->playing = ps->emitting = ps->paused = false;
+        ps->cycle_started = false;
         ps->needs_prewarm = false;
         ps->particles.clear();
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
-        ps->time = 0;
         ps->has_last_pos = false;
         ps->has_frame_last_pos = false;
     }
@@ -2044,15 +2235,30 @@ void play(ParticleSystem* ps) {
         // A pause after the component stopped has no cycle to resume. Play leaves it paused while
         // inactive and starts a fresh cycle once active, including Play On Awake on a pooled object.
         if (!ps->playing && !ps->was_active) return;
+        const bool was_playing = ps->playing;
         ps->paused = false;
-        if (ps->playing) return;
+        ps->playing = true;
+        ps->emitting = true;
+        if (!was_playing) {
+            const float saved_time = ps->time;
+            const float saved_total = ps->total_time;
+            restart_cycle(ps);
+            ps->cycle_started = false;
+            ps->time = saved_time;
+            ps->total_time = saved_total;
+        }
+        return;
     }
     // Replaying a live emitter rewinds the clock and bursts, but keeps the partial
     // emission interval and random stream. Before the first particle or after Clear,
-    // Unity starts a fresh cycle instead. Resuming a pause above does neither.
-    if (ps->playing && ps->emitting && !ps->particles.empty()) {
-        set_time(ps, 0);
-        return;
+    // Unity starts a fresh cycle instead. Resuming a pause above does neither, and a
+    // system started only by Pause -> Play does not rewind on a subsequent Play.
+    if (ps->playing && ps->emitting) {
+        if (!ps->cycle_started) return;
+        if (!ps->particles.empty()) {
+            set_time(ps, 0);
+            return;
+        }
     }
     restart_cycle(ps);
     ps->playing = true;
@@ -2071,16 +2277,19 @@ void stop(ParticleSystem* ps, int32_t behavior) {
         ps->particles.clear();
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
+        ps->sub_instances.clear();
     }
-    if (ps->particles.empty() && ps->playing) {
+    if (ps->particles.empty()) {
+        const bool was_playing = ps->playing;
         ps->playing = false;
-        queue_stop_action(ps);
+        ps->cycle_started = false;
+        if (was_playing) queue_stop_action(ps);
     }
 }
 
 void pause(ParticleSystem* ps) {
     if (!simulated(ps)) return;
-    if (ps->playing || (ps->deactivation_depth && !ps->was_active)) ps->paused = true;
+    ps->paused = true;
 }
 
 void clear(ParticleSystem* ps) {
@@ -2089,6 +2298,10 @@ void clear(ParticleSystem* ps) {
     ++ps->geometry_version;
     set_listed_nonempty(ps, false);
     ps->sub_instances.clear();
+    if (ps->playing && !ps->emitting && !ps->paused) {
+        ps->playing = false;
+        ps->cycle_started = false;
+    }
 }
 
 bool is_alive(const ParticleSystem* ps) {
@@ -2096,17 +2309,133 @@ bool is_alive(const ParticleSystem* ps) {
     return ps->paused || (ps->playing && ps->emitting) || !ps->particles.empty() || play_on_awake_pending(ps);
 }
 
+namespace {
+
+void ensure_rng_seeded(ParticleSystem* ps) {
+    if (ps->rng_seeded) return;
+    const MainModule& m = ps->cfg().main;
+    ps->rng.seed(m.auto_random_seed ? next_auto_seed(ps) : m.random_seed);
+    ps->rng_seeded = true;
+}
+
+void mark_emitted_state(ParticleSystem* ps) {
+    if (!ps->playing) {
+        ps->playing = true;
+        ps->emitting = false;
+        ps->paused = false;
+    } else if (ps->paused) {
+        ps->paused = false;
+        ps->emitting = false;
+    }
+}
+
+}  // namespace
+
 void emit(ParticleSystem* ps, int32_t count) {
     if (!simulated(ps) || count <= 0) return;
     Frame f;
     if (!make_frame(ps, f)) return;
+    ensure_rng_seeded(ps);
     PreparedSpawn sp;
     const float tn = std::clamp(ps->time / std::max(ps->cfg().main.duration, 1e-4f), 0.0f, 1.0f);
     const int32_t max_p = ps->cfg().main.max_particles;
     for (int32_t k = 0; k < count; k++) {
         if (ps->particle_count() >= max_p) break;
-        spawn(ps, f, sp, tn, 0, k, count, nullptr, 0xffffffffu, nullptr);
+        spawn(ps, f, sp, tn, 0, k, count, nullptr, 0xffffffffu, nullptr, nullptr);
     }
+    mark_emitted_state(ps);
+}
+
+void emit(ParticleSystem* ps, const EmitParams& params, int32_t count) {
+    if (!simulated(ps) || count <= 0) return;
+    Frame f;
+    if (!make_frame(ps, f)) return;
+    ensure_rng_seeded(ps);
+    PreparedSpawn sp;
+    const float tn = std::clamp(ps->time / std::max(ps->cfg().main.duration, 1e-4f), 0.0f, 1.0f);
+    const int32_t max_p = ps->cfg().main.max_particles;
+    for (int32_t k = 0; k < count; k++) {
+        if (ps->particle_count() >= max_p) break;
+        spawn(ps, f, sp, tn, 0, k, count, nullptr, 0xffffffffu, nullptr, &params);
+    }
+    mark_emitted_state(ps);
+}
+
+void emit_particle(ParticleSystem* ps, const Particle& p) {
+    if (!simulated(ps) || !(p.lifetime > 0.0f)) return;
+    const int32_t max_p = ps->cfg().main.max_particles;
+    if (ps->particle_count() >= max_p) return;
+    Particle copy = p;
+    if (!(copy.start_lifetime > 0.0f)) copy.start_lifetime = copy.lifetime;
+    copy.fresh = true;
+    grow_pool(ps, max_p);
+    ps->particles.push_back(copy);
+    ++ps->geometry_version;
+    if (ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
+    ps->emitted_total++;
+    mark_emitted_state(ps);
+}
+
+Vector3 current_size_3d(const ParticleSystem* ps, const Particle& p) {
+    if (!ps || ps->is_destroyed()) return p.start_size;
+    const SystemConfig& c = ps->cfg();
+    Vector3 sz = p.start_size;
+    const float t = (p.start_lifetime > 0.0f) ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+    const uint32_t s = p.seed;
+    if (c.size && c.size.raw()->enabled) {
+        const SizeModule& sm = *c.size.raw();
+        const float mx = sm.x.eval(t, sm.x.needs_random() ? rand01(s, 106u) : 0.0f);
+        if (sm.separate_axes) {
+            sz.x *= mx;
+            sz.y *= sm.y.eval(t, sm.y.needs_random() ? rand01(s, 107u) : 0.0f);
+            sz.z *= sm.z.eval(t, sm.z.needs_random() ? rand01(s, 108u) : 0.0f);
+        } else {
+            sz = sz * mx;
+        }
+    }
+    if (c.size_by_speed && c.size_by_speed.raw()->enabled) {
+        const SizeBySpeedModule& sbs = *c.size_by_speed.raw();
+        const float spd = length(p.velocity + p.animated_velocity);
+        const float span = sbs.range.y - sbs.range.x;
+        const float fr = span > 0.0f ? std::clamp((spd - sbs.range.x) / span, 0.0f, 1.0f) : 0.0f;
+        const float mx = sbs.x.eval(fr, sbs.x.needs_random() ? rand01(s, 109u) : 0.0f);
+        if (sbs.separate_axes) {
+            sz.x *= mx;
+            sz.y *= sbs.y.eval(fr, sbs.y.needs_random() ? rand01(s, 110u) : 0.0f);
+            sz.z *= sbs.z.eval(fr, sbs.z.needs_random() ? rand01(s, 111u) : 0.0f);
+        } else {
+            sz = sz * mx;
+        }
+    }
+    return sz;
+}
+
+float current_size(const ParticleSystem* ps, const Particle& p) { return current_size_3d(ps, p).x; }
+
+uint32_t current_color(const ParticleSystem* ps, const Particle& p) {
+    if (!ps || ps->is_destroyed()) return p.start_color;
+    const SystemConfig& c = ps->cfg();
+    const bool has_col = c.color && c.color.raw()->enabled;
+    const bool has_cbs = c.color_by_speed && c.color_by_speed.raw()->enabled;
+    if (!has_col && !has_cbs) return p.start_color;
+    Color col{float(p.start_color & 255u) / 255.0f, float((p.start_color >> 8) & 255u) / 255.0f,
+              float((p.start_color >> 16) & 255u) / 255.0f, float((p.start_color >> 24) & 255u) / 255.0f};
+    const uint32_t s = p.seed;
+    if (has_col) {
+        const float t = (p.start_lifetime > 0.0f) ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+        const ColorModule& cm = *c.color.raw();
+        const Color m = cm.gradient.eval(t, cm.gradient.needs_random() ? rand01(s, 104u) : 0.0f);
+        col = {col.r * m.r, col.g * m.g, col.b * m.b, col.a * m.a};
+    }
+    if (has_cbs) {
+        const ColorBySpeedModule& cbs = *c.color_by_speed.raw();
+        const float spd = length(p.velocity + p.animated_velocity);
+        const float span = cbs.range.y - cbs.range.x;
+        const float fr = span > 0.0f ? std::clamp((spd - cbs.range.x) / span, 0.0f, 1.0f) : 0.0f;
+        const Color m = cbs.gradient.eval(fr, cbs.gradient.needs_random() ? rand01(s, 105u) : 0.0f);
+        col = {col.r * m.r, col.g * m.g, col.b * m.b, col.a * m.a};
+    }
+    return pack_color(col);
 }
 
 void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
@@ -2117,29 +2446,55 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->playing = ps->emitting = ps->paused = false;
+        ps->cycle_started = false;
         ps->needs_prewarm = false;
     }
     if (!ps->playing) {
         restart_cycle(ps);
         ps->playing = true;
         ps->emitting = true;
+    } else if (!ps->cycle_started && !ps->emitting) {
+        // System was made playing solely by Emit() while stopped: Simulate advances its clock.
+        ps->emitting = true;
+        ps->cycle_started = true;
     }
     ps->paused = false;
-    const float step_len = fixed_time_step ? std::max(player::state.fixed_delta_time, 1e-3f) : 1.0f / 30.0f;
-    int guard = 0;
-    while (t > 1e-6f && guard++ < 10000) {
-        const float d = std::min(t, step_len);
-        step(ps, d);
-        t -= d;
+    const float sim_t = t * ps->cfg().main.simulation_speed;
+    if (sim_t > 1e-6f) {
+        if (fixed_time_step) {
+            const float step_len = std::max(player::state.fixed_delta_time, 1e-3f);
+            float rem = sim_t;
+            int guard = 0;
+            while (rem > 1e-6f && guard++ < 10000) {
+                const float d = std::min(rem, step_len);
+                step(ps, d);
+                rem -= d;
+            }
+        } else {
+            const float max_step = std::max(assets::settings().maximum_particle_delta_time, 1e-3f);
+            const int n = std::clamp(int(std::ceil(sim_t / max_step - 1e-5f)), 1, 10000);
+            const float d = sim_t / float(n);
+            for (int i = 0; i < n; i++) step(ps, d);
+        }
     }
-    ps->paused = ps->playing;
+    ps->paused = true;
 }
 
 void set_time(ParticleSystem* ps, float t) {
     if (!ps) return;
     ps->needs_prewarm = false;
     const float dur = std::max(ps->cfg().main.duration, 1e-4f);
-    ps->time = std::clamp(t, 0.0f, dur);
+    if (t < 0.0f) {
+        ps->time = t;
+        ps->total_time = t;
+    } else if (ps->cfg().main.looping) {
+        ps->total_time = t;
+        ps->time = std::fmod(t, dur);
+    } else {
+        const float clamped = std::min(t, dur);
+        ps->time = clamped;
+        ps->total_time = clamped;
+    }
     // Bursts before the new time are done.
     const auto& bursts = ps->cfg().emission.bursts;
     ps->burst_cycles_done.assign(bursts.size(), 0);
