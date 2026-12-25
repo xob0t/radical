@@ -1,0 +1,6 @@
+{
+  "probe": "mesh-texture-line",
+  "fps": 50,
+  "ulps": 2,
+  "graphics": true
+}

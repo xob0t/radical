@@ -353,11 +353,40 @@ RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeFormat_Injected(System.IntPtr
     return b ? int32_t(b->format) : 0;
 }
 
+RADICAL_ICALL("UnityEngine.Mesh::GetIndexStartImpl_Injected(System.IntPtr,System.Int32,System.Int32)", uint32_t,
+              mesh_get_index_start, (intptr_t self, int32_t submesh, int32_t lod)) {
+    (void)lod;
+    auto* m = object_cast<Mesh>(self);
+    if (!m || submesh < 0 || submesh >= m->submesh_count()) return 0u;
+    uint32_t start = 0;
+    for (int32_t s = 0; s < submesh; ++s) {
+        if (const MeshBlob* ib = m->indices(s)) start += ib->count();
+    }
+    return start;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndexStartImpl_Injected(System.IntPtr,System.Int32)", uint32_t,
+              mesh_get_index_start_6000_0, (intptr_t self, int32_t submesh)) {
+    return mesh_get_index_start(self, submesh, 0);
+}
+
 RADICAL_ICALL("UnityEngine.Mesh::GetIndexCountImpl_Injected(System.IntPtr,System.Int32,System.Int32)", uint32_t,
               mesh_get_index_count, (intptr_t self, int32_t submesh, int32_t lod)) {
+    (void)lod;
     auto* m = object_cast<Mesh>(self);
     const MeshBlob* ib = m ? m->indices(submesh) : nullptr;
     return ib ? ib->count() : 0u;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndexCountImpl_Injected(System.IntPtr,System.Int32)", uint32_t,
+              mesh_get_index_count_6000_0, (intptr_t self, int32_t submesh)) {
+    return mesh_get_index_count(self, submesh, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBaseVertexImpl_Injected(System.IntPtr,System.Int32)", uint32_t,
+              mesh_get_base_vertex, (intptr_t self, int32_t submesh)) {
+    auto* m = object_cast<Mesh>(self);
+    return (m && submesh >= 0 && submesh < m->submesh_count()) ? uint32_t(m->base_vertex(submesh)) : 0u;
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::GetTopologyImpl_Injected(System.IntPtr,System.Int32)", int32_t, mesh_get_topology,
@@ -532,9 +561,19 @@ RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetVertexAttributeDimension(UnityEngine.
 RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetVertexAttributeFormat(UnityEngine.Rendering.VertexAttribute)", int32_t,
                      mesh_get_attr_format_direct, mesh_get_attr_format, int32_t)
 
+RADICAL_ICALL("UnityEngine.Mesh::GetIndexStartImpl(System.Int32)", uint32_t, mesh_get_index_start_direct,
+              (Il2CppObject* self, int32_t submesh)) {
+    return mesh_get_index_start(managed::cached_ptr(self), submesh, 0);
+}
+
 RADICAL_ICALL("UnityEngine.Mesh::GetIndexCountImpl(System.Int32)", uint32_t, mesh_get_index_count_direct,
               (Il2CppObject* self, int32_t submesh)) {
     return mesh_get_index_count(managed::cached_ptr(self), submesh, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetBaseVertexImpl(System.Int32)", uint32_t, mesh_get_base_vertex_direct,
+              (Il2CppObject* self, int32_t submesh)) {
+    return mesh_get_base_vertex(managed::cached_ptr(self), submesh);
 }
 
 RADICAL_DIRECT_CALL1("UnityEngine.Mesh::GetTopologyImpl(System.Int32)", int32_t, mesh_get_topology_direct,

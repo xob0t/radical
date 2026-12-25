@@ -1003,8 +1003,7 @@ void Mesh::recalculate_bounds() {
     }
     changed();
     if (extra_) extra_->submesh_bounds.clear();  // they follow from the data again
-    if (!range_bounds(0, submesh_count_, center, extents))
-        bounds_of(channel(0), vertex_count_, nullptr, 0, center, extents);
+    bounds_of(channel(0), vertex_count_, nullptr, 0, center, extents);
 }
 
 bool Mesh::static_batch_bounds(int first, int count, Vector3& c, Vector3& e) {
@@ -1064,54 +1063,46 @@ void Mesh::recalculate_normals() {
     }
     const bool fast_pos = pos && !(pos->flags & MeshBlob::kNoCpuData) && pos->format == gfx::AttribFormat::Float32 && pos->dim == 3;
     const float* pf = fast_pos ? reinterpret_cast<const float*>(pos->data()) : nullptr;
+    auto add_tri = [&](uint32_t a, uint32_t b, uint32_t c) {
+        Vector3 pa, pb, pc;
+        if (fast_pos) {
+            if (a >= uint32_t(vertex_count_) || b >= uint32_t(vertex_count_) || c >= uint32_t(vertex_count_)) return;
+            const float* fa = pf + size_t(a) * 3;
+            const float* fb = pf + size_t(b) * 3;
+            const float* fc = pf + size_t(c) * 3;
+            pa = {fa[0], fa[1], fa[2]};
+            pb = {fb[0], fb[1], fb[2]};
+            pc = {fc[0], fc[1], fc[2]};
+        } else {
+            if (!read_position(pos, vertex_count_, a, pa) || !read_position(pos, vertex_count_, b, pb) ||
+                !read_position(pos, vertex_count_, c, pc))
+                return;
+        }
+        // Unity accumulates unnormalized face cross products (area-weighted) before normalizing per vertex.
+        const Vector3 u{pb.x - pa.x, pb.y - pa.y, pb.z - pa.z}, v{pc.x - pa.x, pc.y - pa.y, pc.z - pa.z};
+        const Vector3 f{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+        for (uint32_t k : {a, b, c}) {
+            n[k * 3] += f.x;
+            n[k * 3 + 1] += f.y;
+            n[k * 3 + 2] += f.z;
+        }
+    };
     for (int si = 0; si < submesh_count_; si++) {
         const SubMesh* s = sub(si);
-        if (s->topology != 0 || !s->indices) continue;
+        if (!s->indices || (s->topology != 0 && s->topology != 2)) continue;
         const size_t ic = s->indices->count();
-        const bool fast_idx = fast_pos && s->indices->format == gfx::AttribFormat::UInt16 && s->base_vertex == 0;
+        const bool fast_idx = s->indices->format == gfx::AttribFormat::UInt16 && s->base_vertex == 0;
         const uint16_t* p16 = fast_idx ? reinterpret_cast<const uint16_t*>(s->indices->data()) : nullptr;
-        for (size_t i = 0; i + 2 < ic; i += 3) {
-            uint32_t a, b, c;
-            Vector3 pa, pb, pc;
-            if (fast_idx) {
-                a = p16[i];
-                b = p16[i + 1];
-                c = p16[i + 2];
-                if (a >= uint32_t(vertex_count_) || b >= uint32_t(vertex_count_) || c >= uint32_t(vertex_count_)) continue;
-                const float* fa = pf + size_t(a) * 3;
-                const float* fb = pf + size_t(b) * 3;
-                const float* fc = pf + size_t(c) * 3;
-                pa = {fa[0], fa[1], fa[2]};
-                pb = {fb[0], fb[1], fb[2]};
-                pc = {fc[0], fc[1], fc[2]};
-            } else {
-                a = index_at(s->indices, i) + uint32_t(s->base_vertex);
-                b = index_at(s->indices, i + 1) + uint32_t(s->base_vertex);
-                c = index_at(s->indices, i + 2) + uint32_t(s->base_vertex);
-                if (!read_position(pos, vertex_count_, a, pa) || !read_position(pos, vertex_count_, b, pb) ||
-                    !read_position(pos, vertex_count_, c, pc))
-                    continue;
-            }
-            Vector3 u{pb.x - pa.x, pb.y - pa.y, pb.z - pa.z}, v{pc.x - pa.x, pc.y - pa.y, pc.z - pa.z};
-            Vector3 f{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
-            float nx, ny, nz;
-            if (f.x == 0.0f && f.y == 0.0f) {
-                if (f.z == 0.0f) continue;
-                nx = 0.0f;
-                ny = 0.0f;
-                nz = f.z > 0.0f ? 1.0f : -1.0f;
-            } else {
-                float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
-                if (len <= 0) continue;
-                float inv = 1.0f / len;
-                nx = f.x * inv;
-                ny = f.y * inv;
-                nz = f.z * inv;
-            }
-            for (uint32_t k : {a, b, c}) {
-                n[k * 3] += nx;
-                n[k * 3 + 1] += ny;
-                n[k * 3 + 2] += nz;
+        auto idx_of = [&](size_t k) -> uint32_t {
+            return fast_idx ? uint32_t(p16[k]) : (index_at(s->indices, k) + uint32_t(s->base_vertex));
+        };
+        if (s->topology == 0) {
+            for (size_t i = 0; i + 2 < ic; i += 3) add_tri(idx_of(i), idx_of(i + 1), idx_of(i + 2));
+        } else {
+            for (size_t i = 0; i + 3 < ic; i += 4) {
+                const uint32_t i0 = idx_of(i), i1 = idx_of(i + 1), i2 = idx_of(i + 2), i3 = idx_of(i + 3);
+                add_tri(i0, i1, i2);
+                add_tri(i0, i2, i3);
             }
         }
     }
@@ -1181,7 +1172,7 @@ void Mesh::clear(bool keep_layout) {
         extra_->bind_poses.clear();
         extra_->bone_bounds.clear();
     }
-    center = extents = {0, 0, 0};
+    // Unity leaves Mesh.bounds untouched across Mesh.Clear(keepVertexLayout).
 }
 
 bool Mesh::drop_cpu_data() {

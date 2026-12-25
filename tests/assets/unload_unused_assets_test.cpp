@@ -602,6 +602,8 @@ int main() {
         sr_mat_tex->persistent_asset = true;
         auto* sr_pb_tex = new render::Texture2D();
         sr_pb_tex->persistent_asset = true;
+        auto* sr_idx_pb_tex = new render::Texture2D();
+        sr_idx_pb_tex->persistent_asset = true;
         auto* sr_mat = new render::Material();
         sr_mat->persistent_asset = true;
         sr_mat->props.set_texture(render::property_id("_MainTex"), sr_mat_tex);
@@ -614,6 +616,7 @@ int main() {
         sr->sprite = sr_sp;
         sr->push_shared_material(sr_mat);
         sr->edit_property_block().set_texture(render::property_id("_OverrideTex"), sr_pb_tex);
+        sr->edit_property_block_for_material(0).set_texture(render::property_id("_SubOverrideTex"), sr_idx_pb_tex);
         root->add_component(sr);
 
         // Animator -> OverrideController -> BaseController -> AnimationClip -> resolved pptr Sprite -> Texture2D
@@ -741,9 +744,9 @@ int main() {
         expect(!settings->skybox(), "destroyed skybox resolves to null after the graveyard is flushed");
         settings->skybox_id = sky_id;
         expect(!sr_tex->is_destroyed() && !sr_alpha->is_destroyed() && !sr_sec->is_destroyed() &&
-                   !sr_mat_tex->is_destroyed() && !sr_pb_tex->is_destroyed() && !sr_mat->is_destroyed() &&
-                   !sr_sp->is_destroyed(),
-               "inactive scene SpriteRenderer keeps its Sprite, Textures, Material and PropertyBlock texture");
+                   !sr_mat_tex->is_destroyed() && !sr_pb_tex->is_destroyed() && !sr_idx_pb_tex->is_destroyed() &&
+                   !sr_mat->is_destroyed() && !sr_sp->is_destroyed(),
+               "inactive scene SpriteRenderer keeps its Sprite, Textures, Material, global and per-material PropertyBlock textures");
         expect(!anim_tex->is_destroyed() && !anim_sp->is_destroyed() && !anim_clip->is_destroyed() &&
                    !base_ctrl->is_destroyed() && !ov_ctrl->is_destroyed(),
                "Animator keeps OverrideController, BaseController, AnimationClip, and resolved PPtr Sprite/Texture");
@@ -764,6 +767,7 @@ int main() {
         render::destroy_property_block_for_test(mpb);
         flagged_tex->hide_flags = 0;
         const int32_t sr_tex_id = sr_tex->instance_id;
+        const int32_t sr_idx_pb_tex_id = sr_idx_pb_tex->instance_id;
         const int32_t anim_tex_id = anim_tex->instance_id;
         const int32_t tm_prefab_tex_id = tm_prefab_tex->instance_id;
         const int32_t standalone_id = scene_standalone->instance_id;
@@ -771,8 +775,8 @@ int main() {
         player::unload_scene_runtime(s_live);
         player::unload_unused_assets("test-after-scene-unload");
         expect(!find_object(sky_id) && !find_object(sky_tex_id), "scene unload releases the skybox and its texture");
-        expect(!find_object(sr_tex_id) && !find_object(anim_tex_id) && !find_object(tm_prefab_tex_id) &&
-                   !find_object(standalone_id),
+        expect(!find_object(sr_tex_id) && !find_object(sr_idx_pb_tex_id) && !find_object(anim_tex_id) &&
+                   !find_object(tm_prefab_tex_id) && !find_object(standalone_id),
                "after unloading the scenes, previously referenced assets are unloaded");
         expect(!kept_shader->is_destroyed() && !kept_script->is_destroyed(),
                "Shader and MonoScript remain alive even after all scenes unload");
