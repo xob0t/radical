@@ -65,8 +65,8 @@ private:
     };
     static_assert(std::is_trivially_copyable<IndexEntry>::value);
 
-    // Lazily queries Backend::available() at most once per allocate_impl() miss across pool
-    // growth, large fallback, and emergency fallback paths.
+    // Lazily caches Backend::available() across consecutive reserve checks within allocate_impl();
+    // invalidated after a Backend::acquire() failure, rollback, or nonempty secondary-pool scan.
     struct AvailCache {
         bool valid = false;
         size_t free_bytes = 0;
@@ -318,8 +318,10 @@ private:
         if (void* ptr = acquire_large(bytes, alignment, soft, avail)) return ptr;
 
         // 3. Before dipping below soft_reserve, reuse idle space in the other pool class.
-        if (pool_eligible) {
+        if (pool_eligible && secondary.head) {
             if (void* ptr = try_pools(secondary.head, bytes, alignment)) return ptr;
+            // Refresh before emergency growth in case concurrent kernel allocations ran during the scan.
+            avail.invalidate();
         }
 
         // 4. Emergency kernel fallback down to hard_reserve so mandatory allocations don't OOM

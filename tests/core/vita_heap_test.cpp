@@ -889,6 +889,31 @@ void allocate_single_available_syscall() {
     FakeKernel::drain_on_fail = 0;
     FakeKernel::remaining = saved_remaining;
     check(FakeKernel::blocks.empty());
+
+    // 7. Nonempty secondary-pool scan invalidates AvailCache before emergency growth so
+    //    concurrent kernel allocations during the scan are observed before dipping below soft_reserve.
+    void* filler = h.allocate(1024);  // creates a 4 MiB small pool
+    check(filler);
+    std::vector<void*> pack;
+    while (void* q = h.allocate(8 * 1024)) {
+        pack.push_back(q);
+        if (h.committed() > 4 * MiB) break;  // stop before spilling to a second small pool
+    }
+    // Free the last allocation if it opened a second small pool; leave 1 nearly full small pool.
+    if (!pack.empty() && h.committed() > 4 * MiB) {
+        h.free(pack.back());
+        pack.pop_back();
+    }
+    check(h.committed() == 4 * MiB);
+    FakeKernel::remaining = 45 * MiB;  // below soft_reserve (48 MiB), above hard_reserve (12 MiB)
+    FakeKernel::available_calls = 0;
+    void* emerg_after_sec = h.allocate(1 * MiB);  // primary=buffers (empty), secondary=small (full)
+    check(emerg_after_sec && FakeKernel::available_calls == 2);
+    h.free(emerg_after_sec);
+    for (void* q : pack) h.free(q);
+    h.free(filler);
+    FakeKernel::remaining = saved_remaining;
+    check(FakeKernel::blocks.empty());
 }
 
 int main() {
