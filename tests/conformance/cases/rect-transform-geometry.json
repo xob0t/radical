@@ -1,0 +1,5 @@
+{
+  "probe": "rect-transform-geometry",
+  "fps": 50,
+  "ulps": 4
+}

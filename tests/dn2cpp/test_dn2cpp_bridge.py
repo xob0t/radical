@@ -214,6 +214,26 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
             sys.exit(f"FAIL: {ti_sym}.{m_name} expected _rad_inv_ thunk for value type: {row}")
     print("direct bool0/obj0 codegen check OK (class enumerator direct, struct enumerator thunk)")
 
+    # 2e. Bit-exact UnityEngine.Mathf intrinsics lower inline in single precision (no Mathf_*_m call).
+    mathf_probe_m = re.search(
+        r"DN2CPP_NOINLINE float GameBehaviour_MathfBridgeProbe_m\d+\([^\n]*\)\n\{(.*?)\n\}",
+        all_gen_text, re.S,
+    )
+    if not mathf_probe_m:
+        sys.exit("FAIL: missing GameBehaviour_MathfBridgeProbe body in generated C++")
+    mathf_probe_body = mathf_probe_m.group(1)
+    if re.search(r"\bMathf_[A-Za-z0-9]+_m\d+\(", mathf_probe_body):
+        sys.exit(f"FAIL: GameBehaviour_MathfBridgeProbe still calls Mathf_* wrapper:\n{mathf_probe_body}")
+    for want_snippet in (
+        "std::sqrt(static_cast<float>(",
+        "dn2cpp_convert_to_integer_native<int32_t>(std::floor(static_cast<float>(",
+    ):
+        if want_snippet not in mathf_probe_body:
+            sys.exit(f"FAIL: GameBehaviour_MathfBridgeProbe missing {want_snippet!r}:\n{mathf_probe_body}")
+    if "(double)" in mathf_probe_body or "static_cast<double>" in mathf_probe_body:
+        sys.exit(f"FAIL: GameBehaviour_MathfBridgeProbe unexpectedly widened to double:\n{mathf_probe_body}")
+    print("Mathf intrinsics: GameBehaviour_MathfBridgeProbe lowered inline in single precision")
+
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")
     # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py

@@ -1,0 +1,6 @@
+{
+  "probe": "canvas-group-utility",
+  "fps": 50,
+  "ulps": 64,
+  "graphics": true
+}
