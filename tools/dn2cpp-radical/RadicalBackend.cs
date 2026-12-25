@@ -129,12 +129,16 @@ internal sealed class RadicalBackend : IEmitBackend
     // build globs with generated*.cpp); null keeps them in generated.cpp. A game has tens of thousands, and
     // in the one data unit they were most of its compile time, which nothing could run in parallel.
     private readonly string? _invokerUnitDir;
-    private const int InvokersPerUnit = 3000;
+    private static readonly int InvokersPerUnit =
+        int.TryParse(Environment.GetEnvironmentVariable("RADICAL_DN2CPP_INVOKERS_PER_UNIT"), out int invPerUnit) && invPerUnit > 0
+            ? invPerUnit : 3000;
     // With units (_invokerUnitDir set), the class, field and method tables go into generated_radmeta_<n>.cpp too:
     // in generated.cpp they were most of its compile time, the one unit that runs alone at the end. A class goes
     // to the unit its name hashes to and its tables are named after it, not after a running count, so a change
     // to one class rewrites its own unit and leaves the others as they were (the build's object cache keeps them).
-    private const int ClassesPerMetadataUnit = 300;
+    private static readonly int ClassesPerMetadataUnit =
+        int.TryParse(Environment.GetEnvironmentVariable("RADICAL_DN2CPP_CLASSES_PER_META_UNIT"), out int clsPerUnit) && clsPerUnit > 0
+            ? clsPerUnit : 300;
 
     // A stable 64-bit id for a key, as 16 hex digits; a bucket in [0, n) for it.
     internal static string StableId(string key)

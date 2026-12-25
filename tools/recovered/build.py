@@ -1119,7 +1119,7 @@ def _stage_recover_mono(p, a, checked, game):
 
 
 def stage_recover(p, a):
-    names = p.pack.names()
+    names = [x.name for x in p.pack.assemblies if not (x.replacement and x.replacement.new_assembly)]
     p.need("game")
     try:
         checked = check_game(p.game, p.pack)
@@ -1266,9 +1266,21 @@ def stage_repair(p, a, reset_gate=True):
         shutil.copy2(f, il)
     report = []
     count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    # Build replacements first so passes on other assemblies can reference pack-added assemblies in p.il.
-    ordered_assemblies = [a_item for a_item in p.pack.assemblies if a_item.name in swap] + \
-                         [a_item for a_item in p.pack.assemblies if a_item.name not in swap]
+    # Build non-replacement assemblies that a replacement references first (e.g. UnityEngine modules
+    # repaired before a pack-added compat assembly compiles against them), then replacements so passes
+    # on other assemblies can reference pack-added assemblies in p.il, then remaining assemblies.
+    repl_refs = {
+        r.lower() for a_item in p.pack.assemblies
+        if a_item.name in swap and a_item.replacement
+        for r in a_item.replacement.references
+    }
+    pre_repl = [a_item for a_item in p.pack.assemblies
+                if a_item.name not in swap and f"{a_item.name}.dll".lower() in repl_refs]
+    pre_repl_names = {a_item.name for a_item in pre_repl}
+    ordered_assemblies = pre_repl + \
+                         [a_item for a_item in p.pack.assemblies if a_item.name in swap] + \
+                         [a_item for a_item in p.pack.assemblies
+                          if a_item.name not in swap and a_item.name not in pre_repl_names]
     produced = {}
     for asm in ordered_assemblies:
         name = asm.name
@@ -1295,6 +1307,7 @@ def stage_repair(p, a, reset_gate=True):
         run(_managed_cmd(exe, "gaps", src / f"{name}.dll", before), out=p.root / f"gaps-{name}-rewind.log")
         run(_managed_cmd(exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate, *p.pack.driver_args(asm)),
             out=p.root / f"repair-{name}.log")
+        produced[name] = il / f"{name}.dll"
         run(_managed_cmd(exe, "gaps", il / f"{name}.dll", after_gaps), out=p.root / f"gaps-{name}.log")
         b, c = count(before), count(after_gaps)
         gated = [l[len("GATED "):] for l in (p.root / f"repair-{name}.log").read_text(encoding="utf-8").splitlines() if l.startswith("GATED ")]
@@ -1338,13 +1351,20 @@ def resolve_replacement_references(p, asm, selected, produced=None):
         dirs = [p.rewind_out / "assemblies"]
     else:
         raise Refused(f"{asm.name}'s replacement needs --unity")
+    # For IL2CPP + dn2cpp without --unity, Rewind's recovered BCL (mscorlib/System/System.Core) is
+    # IL2CPP-stripped and missing compile-time attributes/indexers needed by csc -nostdlib, whereas
+    # dn2cpp resolves BCL via .NET CoreLib --auto-ref. Resolve BCL compile references from csc's own
+    # framework folder first when present.
+    csc_bcl_dir = p.csc.parent if (
+        p.unity is None and p.pack and not p.pack.is_mono and p.dn2cpp_backend and p.csc.parent.is_dir()
+    ) else None
     chosen = {n.lower() for n in selected}
     earlier = {}
     if p.pack:
         for x in p.pack.assemblies:
             if x.name == asm.name:
                 break
-            if x.name.lower() in chosen:
+            if x.name.lower() in chosen or (produced is not None and x.name in produced):
                 earlier[f"{x.name}.dll".lower()] = x.name
     out = []
     for r in asm.replacement.references:
@@ -1363,7 +1383,8 @@ def resolve_replacement_references(p, asm, selected, produced=None):
             out.append(Path(built).resolve())
             continue
         hit = None
-        for d in dirs:
+        search_dirs = ([csc_bcl_dir] + dirs) if (csc_bcl_dir is not None and is_dn2cpp_bcl(Path(r).stem)) else dirs
+        for d in search_dirs:
             f = d / r
             if f.is_file():
                 res = f.resolve()
@@ -1372,7 +1393,7 @@ def resolve_replacement_references(p, asm, selected, produced=None):
                 hit = res
                 break
         if hit is None:
-            raise Refused(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in dirs)}")
+            raise Refused(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in search_dirs)}")
         out.append(hit)
     return out
 
@@ -1392,8 +1413,11 @@ def replacement_reference_record(refs):
 
 
 def repair_outputs(p, selected):
-    """The replacements a finished repair stage built (its il folder), for checking what it recorded."""
-    return {n: p.il / f"{n}.dll" for n in selected}
+    """The assemblies a finished repair stage built (its il folder), for checking what it recorded."""
+    names = set(selected)
+    if p.pack:
+        names.update(a.name for a in p.pack.assemblies)
+    return {n: p.il / f"{n}.dll" for n in names}
 
 
 def build_replacement(p, asm, out, selected, produced):
