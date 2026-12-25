@@ -71,6 +71,11 @@ namespace UnityEngine
 
         public int GetInstanceID() { return instanceId; }
 
+        public static T[] FindObjectsOfType<T>(bool includeInactive) where T : Object
+        {
+            return FindObjectsByType<T>(includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        }
+
         public static T[] FindObjectsByType<T>(FindObjectsInactive inactive, FindObjectsSortMode sort) where T : Object
         {
             FindCalls++;

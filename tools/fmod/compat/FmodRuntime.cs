@@ -1050,7 +1050,9 @@ namespace Radical.Fmod
         static void KeepOneListener()
         {
             if (ownListener == null) return;
-            foreach (AudioListener listener in UnityEngine.Object.FindObjectsByType<AudioListener>(FindObjectsSortMode.None))
+#pragma warning disable 0618
+            foreach (AudioListener listener in UnityEngine.Object.FindObjectsOfType<AudioListener>())
+#pragma warning restore 0618
                 if (listener != ownListener) listener.enabled = false;
         }
 

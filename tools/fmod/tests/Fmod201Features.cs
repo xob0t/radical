@@ -41,6 +41,7 @@ namespace UnityEngine
         public static void DontDestroyOnLoad(Object obj) { }
         public static void Destroy(Object obj) { }
         public static T[] FindObjectsByType<T>(FindObjectsSortMode mode) where T : Object { return new T[0]; }
+        public static T[] FindObjectsOfType<T>() where T : Object { return new T[0]; }
     }
 
     public class Component : Object { public Transform transform; }

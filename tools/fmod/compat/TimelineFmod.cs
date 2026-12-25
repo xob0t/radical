@@ -590,8 +590,9 @@ namespace Radical.Fmod
             dirty = false;
             scannedFrame = frame;
             directors.Clear();
-            PlayableDirector[] found = UnityEngine.Object.FindObjectsByType<PlayableDirector>(
-                FindObjectsInactive.Include, FindObjectsSortMode.None);
+#pragma warning disable 0618
+            PlayableDirector[] found = UnityEngine.Object.FindObjectsOfType<PlayableDirector>(true);
+#pragma warning restore 0618
             for (int i = 0; i < found.Length; i++)
             {
                 PlayableDirector dir = found[i];
