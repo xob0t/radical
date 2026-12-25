@@ -129,6 +129,15 @@ namespace UnityEngine
         public static extern int NativeMissing(int value);
     }
 
+    public struct Mathf
+    {
+        public static float Sqrt(float f) { return (float)Math.Sqrt((double)f); }
+        public static float Clamp(float value, float min, float max) { if (value < min) value = min; else if (value > max) value = max; return value; }
+        public static float Clamp01(float value) { if (value < 0f) return 0f; if (value > 1f) return 1f; return value; }
+        public static float Lerp(float a, float b, float t) { return a + (b - a) * Clamp01(t); }
+        public static int FloorToInt(float f) { return (int)Math.Floor((double)f); }
+    }
+
     // Engine icalls on nested types: Radical registers them as Ns.Outer/Inner::Method(params), with
     // nested parameter types spelled the same way.
     public sealed class ParticleSystem : Component
@@ -910,6 +919,15 @@ namespace RadicalBridgeTest
         public void ThrowBoom()
         {
             throw new InvalidOperationException("boom-from-managed");
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static float MathfBridgeProbe(float x, float a, float b, float t)
+        {
+            float s = UnityEngine.Mathf.Sqrt(x);
+            float c = UnityEngine.Mathf.Clamp(s, a, b);
+            float l = UnityEngine.Mathf.Lerp(a, b, t);
+            return c + l + (float)UnityEngine.Mathf.FloorToInt(c);
         }
 
         public int VerifyBinaryFormatter(string filePath)
