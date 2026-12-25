@@ -1,0 +1,9 @@
+BEGIN json-utility callbacks
+cb.to.log parent.before,child.before:c,child.before:,struct.before:3,child.before:a0,child.before:l0
+cb.to.json {"pVal":1001,"child":{"tag":"c","val":12},"nullChild":{"tag":"","val":10},"st":{"v":103},"arr":[{"tag":"a0","val":14}],"list":[{"tag":"l0","val":15}]}
+cb.from.log child.after:c,child.after:,struct.after:103,child.after:a0,child.after:l0,parent.after
+cb.from.vals p=1002 c=13 st=104 a0=15 l0=16
+cb.ow.log child.after:c,child.after:,struct.after:103,child.after:a0,child.after:l0,parent.after
+cb.explicit.log explicit.before,explicit.after
+cb.explicit.vals json={"v":15} v=17
+END

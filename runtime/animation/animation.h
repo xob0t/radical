@@ -245,6 +245,14 @@ SkipWriteStats skip_write_stats();
 void reset_skip_write_stats();
 void log_skip_write_summary();
 
+struct CullingCacheStats {
+    uint64_t list_rebuilds = 0;     // full player::cameras() list rebuilds
+    uint64_t frustum_rebuilds = 0;  // build_culling_cam() frustum extractions
+    uint64_t cache_hits = 0;        // animator_visible() calls reusing cached camera list
+};
+CullingCacheStats culling_cache_stats();
+void reset_culling_cache_stats();
+
 // TEST-ONLY: sees every animation event as it fires (before it is sent to the scripts), with the receiving
 // GameObject. Runs even when no managed runtime is loaded.
 using EventObserver = void (*)(GameObject* go, const Event& e);

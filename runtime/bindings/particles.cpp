@@ -10,9 +10,12 @@
 //   Gradient pointers (not modelled: colours only);
 // - Particle[] arrays arrive as a BlittableArrayWrapper over the array, written and read in place.
 #include <algorithm>
+#include <climits>
+#include <cstddef>
 #include <cstring>
 
 #include "bindings/direct.h"
+#include "core/gradient.h"
 #include "core/log.h"
 #include "particles/particles.h"
 #include "player/active.h"
@@ -55,6 +58,12 @@ struct MinMaxCurveBlittable {
     intptr_t curve_min, curve_max;
     float constant_min, constant_max;
 };
+static_assert(offsetof(MinMaxCurveBlittable, mode) == 0);
+static_assert(offsetof(MinMaxCurveBlittable, curve_multiplier) == 4);
+static_assert(offsetof(MinMaxCurveBlittable, curve_min) == 8);
+static_assert(offsetof(MinMaxCurveBlittable, curve_max) == 8 + sizeof(intptr_t));
+static_assert(offsetof(MinMaxCurveBlittable, constant_min) == 8 + 2 * sizeof(intptr_t));
+static_assert(offsetof(MinMaxCurveBlittable, constant_max) == 12 + 2 * sizeof(intptr_t));
 
 // UnityEngine.ParticleSystem.MinMaxGradientBlittable.
 struct MinMaxGradientBlittable {
@@ -62,6 +71,11 @@ struct MinMaxGradientBlittable {
     intptr_t gradient_min, gradient_max;
     Color color_min, color_max;
 };
+static_assert(offsetof(MinMaxGradientBlittable, mode) == 0);
+static_assert(offsetof(MinMaxGradientBlittable, gradient_min) == alignof(intptr_t));
+static_assert(offsetof(MinMaxGradientBlittable, gradient_max) == alignof(intptr_t) + sizeof(intptr_t));
+static_assert(offsetof(MinMaxGradientBlittable, color_min) == alignof(intptr_t) + 2 * sizeof(intptr_t));
+static_assert(offsetof(MinMaxGradientBlittable, color_max) == alignof(intptr_t) + 2 * sizeof(intptr_t) + 16);
 
 // UnityEngine.ParticleSystem.Particle.
 struct ManagedParticle {
@@ -76,6 +90,25 @@ struct ManagedParticle {
 };
 static_assert(sizeof(ManagedParticle) == 132, "UnityEngine.ParticleSystem.Particle layout");
 
+// UnityEngine.ParticleSystem.EmitParams.
+struct ManagedEmitParams {
+    ManagedParticle particle;
+    uint8_t position_set;
+    uint8_t velocity_set;
+    uint8_t axis_of_rotation_set;
+    uint8_t rotation_set;
+    uint8_t angular_velocity_set;
+    uint8_t start_size_set;
+    uint8_t start_color_set;
+    uint8_t random_seed_set;
+    uint8_t start_lifetime_set;
+    uint8_t mesh_index_set;
+    uint8_t apply_shape_to_position;
+};
+static_assert(sizeof(ManagedEmitParams) == 144, "UnityEngine.ParticleSystem.EmitParams layout");
+static_assert(offsetof(ManagedEmitParams, position_set) == 132);
+static_assert(offsetof(ManagedEmitParams, apply_shape_to_position) == 142);
+
 // UnityEngine.ParticleSystem.Burst.
 struct ManagedBurst {
     float time;
@@ -84,6 +117,11 @@ struct ManagedBurst {
     float repeat_interval;
     float inv_probability;
 };
+static_assert(offsetof(ManagedBurst, time) == 0);
+static_assert(offsetof(ManagedBurst, count) == alignof(MinMaxCurveBlittable));
+static_assert(offsetof(ManagedBurst, repeat_count) == alignof(MinMaxCurveBlittable) + sizeof(MinMaxCurveBlittable));
+static_assert(offsetof(ManagedBurst, repeat_interval) == offsetof(ManagedBurst, repeat_count) + 4);
+static_assert(offsetof(ManagedBurst, inv_probability) == offsetof(ManagedBurst, repeat_interval) + 4);
 
 // Per-ParticleSystem curve handle cache slots (max at base, min at base + 1).
 enum CurveSlotBase : uint32_t {
@@ -91,12 +129,142 @@ enum CurveSlotBase : uint32_t {
     kSlotStartLifetime = 2,
     kSlotStartSpeed = 4,
     kSlotStartSize = 6,
-    kSlotStartRotation = 8,
-    kSlotGravityModifier = 10,
-    kSlotRateOverTime = 12,
-    kSlotRateOverDistance = 14,
-    kSlotBurstBase = 16,
+    kSlotStartSizeY = 8,
+    kSlotStartSizeZ = 10,
+    kSlotStartRotation = 12,
+    kSlotStartRotationX = 14,
+    kSlotStartRotationY = 16,
+    kSlotGravityModifier = 18,
+    kSlotRateOverTime = 20,
+    kSlotRateOverDistance = 22,
+    kSlotVelX = 24,
+    kSlotVelY = 26,
+    kSlotVelZ = 28,
+    kSlotVelOrbX = 30,
+    kSlotVelOrbY = 32,
+    kSlotVelOrbZ = 34,
+    kSlotVelOffX = 36,
+    kSlotVelOffY = 38,
+    kSlotVelOffZ = 40,
+    kSlotVelRadial = 42,
+    kSlotVelSpeedMod = 44,
+    kSlotLimMag = 46,
+    kSlotLimX = 48,
+    kSlotLimY = 50,
+    kSlotLimZ = 52,
+    kSlotLimDrag = 54,
+    kSlotForceX = 56,
+    kSlotForceY = 58,
+    kSlotForceZ = 60,
+    kSlotInheritCurve = 62,
+    kSlotSizeX = 64,
+    kSlotSizeY = 66,
+    kSlotSizeZ = 68,
+    kSlotSizeSpeedX = 70,
+    kSlotSizeSpeedY = 72,
+    kSlotSizeSpeedZ = 74,
+    kSlotRotX = 76,
+    kSlotRotY = 78,
+    kSlotRotZ = 80,
+    kSlotRotSpeedX = 82,
+    kSlotRotSpeedY = 84,
+    kSlotRotSpeedZ = 86,
+    kSlotBurstBase = 128,
 };
+
+// Per-ParticleSystem gradient handle cache slots (max at base, min at base + 1).
+enum GradientSlotBase : uint32_t {
+    kGradSlotStartColor = 0,
+    kGradSlotColorOverLifetime = 2,
+    kGradSlotColorBySpeed = 4,
+};
+
+void copy_from_native_gradient(const NativeGradient& ng, particles::Gradient& out) {
+    out.mode = uint8_t(std::clamp(ng.mode, 0, 2));
+    out.color_count = std::clamp<uint8_t>(ng.color_count, 1, 8);
+    out.alpha_count = std::clamp<uint8_t>(ng.alpha_count, 1, 8);
+    for (int i = 0; i < out.color_count; ++i) {
+        out.colors[i] = ng.colors[i];
+        out.color_times[i] = ng.color_times[i];
+    }
+    for (int i = 0; i < out.alpha_count; ++i) {
+        out.alphas[i] = ng.alphas[i];
+        out.alpha_times[i] = ng.alpha_times[i];
+    }
+}
+
+void to_blittable_gradient(const ParticleSystem& ps, uint32_t slot_base, const MinMaxGradient& g,
+                           MinMaxGradientBlittable* out) {
+    if (!out) return;
+    out->mode = g.mode;
+    out->color_min = g.min_color;
+    out->color_max = g.max_color;
+    out->gradient_min = g.mode == kTwoGradients ? ps.cached_gradient_handle(slot_base + 1, g.min_gradient()) : 0;
+    out->gradient_max = (g.mode == kGradient || g.mode == kTwoGradients || g.mode == kRandomColor)
+                            ? ps.cached_gradient_handle(slot_base, g.max_gradient())
+                            : 0;
+}
+
+void from_blittable_gradient(ParticleSystem* ps, uint32_t slot_base, const MinMaxGradientBlittable* in,
+                             MinMaxGradient& g) {
+    if (!in) return;
+    const uint8_t mode = uint8_t(in->mode);
+    if (mode == kColor || mode == kTwoColors) {
+        g.mode = mode;
+        g.min_color = in->color_min;
+        g.max_color = in->color_max;
+        g.gradients.reset();
+        if (ps) {
+            ps->release_cached_gradient_handle(slot_base);
+            ps->release_cached_gradient_handle(slot_base + 1);
+        }
+        return;
+    }
+    NativeGradient max_ng, min_ng;
+    const bool has_max = in->gradient_max && copy_gradient(in->gradient_max, max_ng);
+    const bool has_min = (mode == kTwoGradients) && in->gradient_min && copy_gradient(in->gradient_min, min_ng);
+    g.mode = mode;
+    g.min_color = in->color_min;
+    g.max_color = in->color_max;
+    if (has_max) {
+        copy_from_native_gradient(max_ng, g.edit_max_gradient());
+    } else {
+        g.edit_max_gradient() = particles::Gradient{};
+    }
+    if (mode == kTwoGradients) {
+        if (has_min) {
+            copy_from_native_gradient(min_ng, g.edit_min_gradient());
+        } else {
+            g.edit_min_gradient() = particles::Gradient{};
+        }
+        if (ps) {
+            ps->sync_cached_gradient_handle(slot_base, g.max_gradient());
+            ps->sync_cached_gradient_handle(slot_base + 1, g.min_gradient());
+        }
+    } else {
+        if (g.gradients) g.gradients.ensure().min_gradient.reset();
+        if (ps) {
+            ps->sync_cached_gradient_handle(slot_base, g.max_gradient());
+            ps->release_cached_gradient_handle(slot_base + 1);
+        }
+    }
+}
+
+Particle particle_from_managed(const ManagedParticle& m) {
+    Particle p{};
+    p.position = m.position;
+    p.velocity = m.velocity;
+    p.animated_velocity = m.animated_velocity;
+    p.start_size = m.start_size;
+    p.rotation = m.rotation;
+    p.angular_velocity = m.angular_velocity;
+    p.lifetime = m.lifetime;
+    p.start_lifetime = m.start_lifetime > 0.0f ? m.start_lifetime : std::max(m.lifetime, 1e-4f);
+    p.start_color = m.start_color;
+    p.seed = m.random_seed;
+    p.fresh = false;
+    return p;
+}
 
 void to_blittable(const ParticleSystem& ps, uint32_t slot_base, const MinMaxCurve& c, MinMaxCurveBlittable* out) {
     if (!out) return;
@@ -231,6 +399,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::set_randomSeed_Injected(System.IntPtr
         auto& main = ps->edit().main;
         main.random_seed = v;
         main.auto_random_seed = false;
+        if (!ps->playing) ps->rng_seeded = false;
     }
 }
 
@@ -242,7 +411,10 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_useAutoRandomSeed_Injected(System
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::set_useAutoRandomSeed_Injected(System.IntPtr,System.Boolean)", void,
               ps_set_auto_seed, (intptr_t self, bool v)) {
-    if (ParticleSystem* ps = for_write(self)) ps->edit().main.auto_random_seed = v;
+    if (ParticleSystem* ps = for_write(self)) {
+        ps->edit().main.auto_random_seed = v;
+        if (!ps->playing) ps->rng_seeded = false;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_has3DParticleRotations_Injected(System.IntPtr)", bool, ps_has_3d_rot,
@@ -323,6 +495,60 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Emit_Internal_Injected(System.IntPtr,
     if (ps && (!ps->deactivation_depth || player::active_in_hierarchy(ps->game_object))) emit(ps, count);
 }
 
+RADICAL_ICALL("UnityEngine.ParticleSystem::Emit_Injected(System.IntPtr,UnityEngine.ParticleSystem/EmitParams&,System.Int32)",
+              void, ps_emit_params, (intptr_t self, const ManagedEmitParams* ep, int32_t count)) {
+    ParticleSystem* ps = for_write(self);
+    if (!ps || !ep || count <= 0) return;
+    if (ps->deactivation_depth && !player::active_in_hierarchy(ps->game_object)) return;
+    EmitParams params{};
+    params.particle = particle_from_managed(ep->particle);
+    params.particle.start_lifetime = ep->particle.start_lifetime;
+    params.position_set = ep->position_set != 0;
+    params.velocity_set = ep->velocity_set != 0;
+    // axisOfRotation and meshIndex flags are preserved for ABI completeness; Radical's Particle
+    // uses Euler rotation and submesh 0 rather than per-particle axis-angle or mesh index.
+    params.axis_of_rotation_set = ep->axis_of_rotation_set != 0;
+    params.rotation_set = ep->rotation_set != 0;
+    params.angular_velocity_set = ep->angular_velocity_set != 0;
+    params.start_size_set = ep->start_size_set != 0;
+    params.start_color_set = ep->start_color_set != 0;
+    params.random_seed_set = ep->random_seed_set != 0;
+    params.start_lifetime_set = ep->start_lifetime_set != 0;
+    params.mesh_index_set = ep->mesh_index_set != 0;
+    params.apply_shape_to_position = ep->apply_shape_to_position != 0;
+    emit(ps, params, count);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::EmitOld_Internal_Injected(System.IntPtr,UnityEngine.ParticleSystem/Particle&)",
+              void, ps_emit_old, (intptr_t self, const ManagedParticle* mp)) {
+    ParticleSystem* ps = for_write(self);
+    if (!ps || !mp) return;
+    if (ps->deactivation_depth && !player::active_in_hierarchy(ps->game_object)) return;
+    emit_particle(ps, particle_from_managed(*mp));
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticleCurrentSize_Injected(System.IntPtr,UnityEngine.ParticleSystem/Particle&)",
+              float, ps_get_particle_current_size, (intptr_t self, const ManagedParticle* mp)) {
+    ParticleSystem* ps = sys(self);
+    if (!ps || !mp) return 0.0f;
+    return current_size(ps, particle_from_managed(*mp));
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticleCurrentSize3D_Injected(System.IntPtr,UnityEngine.ParticleSystem/Particle&,UnityEngine.Vector3&)",
+              void, ps_get_particle_current_size_3d, (intptr_t self, const ManagedParticle* mp, Vector3* out)) {
+    if (!out) return;
+    ParticleSystem* ps = sys(self);
+    *out = (ps && mp) ? current_size_3d(ps, particle_from_managed(*mp)) : Vector3{0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticleCurrentColor_Injected(System.IntPtr,UnityEngine.ParticleSystem/Particle&,UnityEngine.Color32&)",
+              void, ps_get_particle_current_color, (intptr_t self, const ManagedParticle* mp, void* out)) {
+    if (!out) return;
+    ParticleSystem* ps = sys(self);
+    const uint32_t col = (ps && mp) ? current_color(ps, particle_from_managed(*mp)) : 0u;
+    std::memcpy(out, &col, sizeof(col));
+}
+
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",
               int32_t, ps_get_particles, (intptr_t self, BlittableArrayWrapper* w, int32_t size, int32_t offset)) {
     ParticleSystem* ps = sys(self);
@@ -367,19 +593,9 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
     const auto* in = static_cast<const ManagedParticle*>(w->data);
     for (int32_t i = 0; i < n; i++) {
         const ManagedParticle& m = in[i];
-        Particle p;
-        p.position = m.position;
-        p.velocity = m.velocity;
-        p.animated_velocity = m.animated_velocity;
-        p.start_size = m.start_size;
-        p.rotation = m.rotation;
-        p.angular_velocity = m.angular_velocity;
-        p.lifetime = m.lifetime;
-        p.start_lifetime = m.start_lifetime > 0 ? m.start_lifetime : std::max(m.lifetime, 1e-4f);
-        p.start_color = m.start_color;
-        p.seed = m.random_seed;
-        p.fresh = false;
-        ps->particles.push_back(p);
+        // Unity drops particles with remainingLifetime <= 0 immediately in SetParticles.
+        if (!(m.lifetime > 0.0f)) continue;
+        ps->particles.push_back(particle_from_managed(m));
     }
     particles::sync_nonempty(ps);
 }
@@ -460,10 +676,24 @@ PS_MAIN_GET(startSize3D, bool, v.size3d, false)
 PS_MAIN_SET(startSize3D, "System.Boolean", bool, v.size3d = x)
 PS_MAIN_GET(startSizeMultiplier, float, multiplier(v.start_size), 0.0f)
 PS_MAIN_SET(startSizeMultiplier, "System.Single", float, set_multiplier(v.start_size, x))
+PS_MAIN_GET(startSizeXMultiplier, float, multiplier(v.start_size), 0.0f)
+PS_MAIN_SET(startSizeXMultiplier, "System.Single", float, set_multiplier(v.start_size, x))
+PS_MAIN_GET(startSizeYMultiplier, float, multiplier(v.start_size_y), 0.0f)
+PS_MAIN_SET(startSizeYMultiplier, "System.Single", float, set_multiplier(v.start_size_y, x))
+PS_MAIN_GET(startSizeZMultiplier, float, multiplier(v.start_size_z), 0.0f)
+PS_MAIN_SET(startSizeZMultiplier, "System.Single", float, set_multiplier(v.start_size_z, x))
 PS_MAIN_GET(startRotation3D, bool, v.rotation3d, false)
 PS_MAIN_SET(startRotation3D, "System.Boolean", bool, v.rotation3d = x)
 PS_MAIN_GET(startRotationMultiplier, float, multiplier(v.start_rotation), 0.0f)
 PS_MAIN_SET(startRotationMultiplier, "System.Single", float, set_multiplier(v.start_rotation, x))
+PS_MAIN_GET(startRotationXMultiplier, float, multiplier(v.start_rotation_x), 0.0f)
+PS_MAIN_SET(startRotationXMultiplier, "System.Single", float, set_multiplier(v.start_rotation_x, x))
+PS_MAIN_GET(startRotationYMultiplier, float, multiplier(v.start_rotation_y), 0.0f)
+PS_MAIN_SET(startRotationYMultiplier, "System.Single", float, set_multiplier(v.start_rotation_y, x))
+PS_MAIN_GET(startRotationZMultiplier, float, multiplier(v.start_rotation), 0.0f)
+PS_MAIN_SET(startRotationZMultiplier, "System.Single", float, set_multiplier(v.start_rotation, x))
+PS_MAIN_GET(flipRotation, float, v.flip_rotation, 0.0f)
+PS_MAIN_SET(flipRotation, "System.Single", float, v.flip_rotation = x)
 PS_MAIN_GET(gravityModifierMultiplier, float, multiplier(v.gravity_modifier), 0.0f)
 PS_MAIN_SET(gravityModifierMultiplier, "System.Single", float, set_multiplier(v.gravity_modifier, x))
 PS_MAIN_GET(simulationSpace, int32_t, v.simulation_space, 0)
@@ -478,11 +708,40 @@ PS_MAIN_GET(playOnAwake, bool, v.play_on_awake, false)
 PS_MAIN_SET(playOnAwake, "System.Boolean", bool, v.play_on_awake = x)
 PS_MAIN_GET(maxParticles, int32_t, v.max_particles, 0)
 PS_MAIN_SET(maxParticles, "System.Int32", int32_t, v.max_particles = std::max(0, x))
+PS_MAIN_GET(emitterVelocityMode, int32_t, v.emitter_velocity_mode, 1)
+PS_MAIN_SET(emitterVelocityMode, "UnityEngine.ParticleSystemEmitterVelocityMode", int32_t, v.emitter_velocity_mode = x)
 PS_MAIN_GET(stopAction, int32_t, v.stop_action, 0)
 PS_MAIN_SET(stopAction, "UnityEngine.ParticleSystemStopAction", int32_t, v.stop_action = x)
+PS_MAIN_GET(cullingMode, int32_t, v.culling_mode, 0)
+PS_MAIN_SET(cullingMode, "UnityEngine.ParticleSystemCullingMode", int32_t, v.culling_mode = x)
 
 #undef PS_MAIN_GET
 #undef PS_MAIN_SET
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_customSimulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&)",
+              intptr_t, main_get_custom_space, (ModuleRef * m)) {
+    ParticleSystem* ps = sys(m);
+    return ps ? managed::return_object(find_object(ps->cfg().main.custom_space_id)) : 0;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_customSimulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&,System.IntPtr)",
+              void, main_set_custom_space, (ModuleRef * m, intptr_t t)) {
+    if (ParticleSystem* ps = for_write(m)) {
+        Object* o = object_from_ptr(t);
+        const bool ok = o && !o->is_destroyed() &&
+                        (o->class_id == ClassID::Transform || o->class_id == ClassID::RectTransform);
+        ps->edit().main.custom_space_id = ok ? o->instance_id : 0;
+    }
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_emitterVelocity_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.Vector3&)",
+              void, main_get_emitter_velocity, (ModuleRef * m, Vector3* out)) {
+    if (!out) return;
+    ParticleSystem* ps = sys(m);
+    *out = ps ? ps->cfg().main.custom_emitter_velocity : Vector3{0, 0, 0};
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_emitterVelocity_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.Vector3&)",
+              void, main_set_emitter_velocity, (ModuleRef * m, Vector3* in)) {
+    if (ParticleSystem* ps = for_write(m); ps && in) ps->edit().main.custom_emitter_velocity = *in;
+}
 
 // Unity 2020's static injected accessors take an explicit ref MainModule. Its single managed
 // ParticleSystem field has the same layout as the implicit module receiver above.
@@ -536,7 +795,13 @@ PS_MAIN_CURVE(startDelay, start_delay, kSlotStartDelay)
 PS_MAIN_CURVE(startLifetime, start_lifetime, kSlotStartLifetime)
 PS_MAIN_CURVE(startSpeed, start_speed, kSlotStartSpeed)
 PS_MAIN_CURVE(startSize, start_size, kSlotStartSize)
+PS_MAIN_CURVE(startSizeX, start_size, kSlotStartSize)
+PS_MAIN_CURVE(startSizeY, start_size_y, kSlotStartSizeY)
+PS_MAIN_CURVE(startSizeZ, start_size_z, kSlotStartSizeZ)
 PS_MAIN_CURVE(startRotation, start_rotation, kSlotStartRotation)
+PS_MAIN_CURVE(startRotationX, start_rotation_x, kSlotStartRotationX)
+PS_MAIN_CURVE(startRotationY, start_rotation_y, kSlotStartRotationY)
+PS_MAIN_CURVE(startRotationZ, start_rotation, kSlotStartRotation)
 PS_MAIN_CURVE(gravityModifier, gravity_modifier, kSlotGravityModifier)
 
 #undef PS_MAIN_CURVE
@@ -545,30 +810,14 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_startColorBlittable_In
               void, main_get_start_color, (ModuleRef * m, MinMaxGradientBlittable* out)) {
     if (!out) return;
     std::memset(out, 0, sizeof *out);
-    ParticleSystem* ps = sys(m);
-    if (!ps) return;
-    const MinMaxGradient& g = ps->cfg().main.start_color;
-    // Gradients have no native object here: gradient modes read as their colours' mode.
-    out->mode = g.mode == kTwoColors ? kTwoColors : kColor;
-    out->color_min = g.mode == kColor || g.mode == kTwoColors ? g.min_color : g.max_gradient().eval(0);
-    out->color_max = g.mode == kColor || g.mode == kTwoColors ? g.max_color : g.max_gradient().eval(0);
+    if (ParticleSystem* ps = sys(m))
+        to_blittable_gradient(*ps, kGradSlotStartColor, ps->cfg().main.start_color, out);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_startColorBlittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)",
               void, main_set_start_color, (ModuleRef * m, MinMaxGradientBlittable* in)) {
-    ParticleSystem* ps = for_write(m);
-    if (!ps || !in) return;
-    MinMaxGradient& g = ps->edit().main.start_color;
-    g.gradients.reset();
-    if (in->mode == kColor || in->mode == kTwoColors) {
-        g.mode = uint8_t(in->mode);
-        g.min_color = in->color_min;
-        g.max_color = in->color_max;
-    } else {
-        // A gradient from script: no native Gradient to read; keep its colour.
-        g.mode = kColor;
-        g.max_color = in->color_max;
-    }
+    if (ParticleSystem* ps = for_write(m))
+        from_blittable_gradient(ps, kGradSlotStartColor, in, ps->edit().main.start_color);
 }
 
 // --- EmissionModule -------------------------------------------------------------------------------------------------
@@ -644,7 +893,8 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected(Unit
     const Burst& b = ps->cfg().emission.bursts[size_t(i)];
     out->time = b.time;
     to_blittable(*ps, kSlotBurstBase + uint32_t(i) * 2u, b.count, &out->count);
-    out->repeat_count = b.cycles;
+    // UnityEngine.ParticleSystem.Burst stores m_RepeatCount = cycleCount - 1 (-1: infinite, 0: 1 cycle).
+    out->repeat_count = b.cycles <= 0 ? -1 : (b.cycles - 1);
     out->repeat_interval = b.interval;
     out->inv_probability = 1 - b.probability;
 }
@@ -655,8 +905,8 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::SetBurst_Injected(Unit
     Burst& b = ps->edit().emission.bursts[size_t(i)];
     b.time = in->time;
     from_blittable(ps, kSlotBurstBase + uint32_t(i) * 2u, &in->count, b.count);
-    b.cycles = in->repeat_count;
-    b.interval = in->repeat_interval;
+    b.cycles = in->repeat_count < 0 ? 0 : (in->repeat_count == INT32_MAX ? INT32_MAX : (in->repeat_count + 1));
+    b.interval = std::max(in->repeat_interval, 1e-4f);
     b.probability = 1 - in->inv_probability;
 }
 
@@ -776,15 +1026,154 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_texture_Injected(Unit
         }                                                                                                         \
     }
 
+#define PS_OPT_CURVE(module, member, prop, field, slot_base)                                                        \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::get_" #prop                                              \
+                  "Blittable_Injected(UnityEngine.ParticleSystem/" #module                                          \
+                  "&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",                                            \
+                  void, module##_get_##prop##_curve, (ModuleRef * m, MinMaxCurveBlittable * out)) {                 \
+        if (!out) return;                                                                                           \
+        std::memset(out, 0, sizeof *out);                                                                           \
+        if (ParticleSystem* ps = sys(m)) to_blittable(*ps, slot_base, ps->cfg().member.get().field, out);           \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop                                              \
+                  "Blittable_Injected(UnityEngine.ParticleSystem/" #module                                          \
+                  "&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",                                            \
+                  void, module##_set_##prop##_curve, (ModuleRef * m, MinMaxCurveBlittable * in)) {                  \
+        if (ParticleSystem* ps = for_write(m)) from_blittable(ps, slot_base, in, ps->edit().member.ensure().field); \
+    }
+
+#define PS_OPT_GRADIENT(module, member, prop, field, slot_base)                                                     \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::get_" #prop                                              \
+                  "Blittable_Injected(UnityEngine.ParticleSystem/" #module                                          \
+                  "&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)",                                         \
+                  void, module##_get_##prop##_grad, (ModuleRef * m, MinMaxGradientBlittable * out)) {               \
+        if (!out) return;                                                                                           \
+        std::memset(out, 0, sizeof *out);                                                                           \
+        if (ParticleSystem* ps = sys(m)) to_blittable_gradient(*ps, slot_base, ps->cfg().member.get().field, out);  \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop                                              \
+                  "Blittable_Injected(UnityEngine.ParticleSystem/" #module                                          \
+                  "&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)",                                         \
+                  void, module##_set_##prop##_grad, (ModuleRef * m, MinMaxGradientBlittable * in)) {                \
+        if (ParticleSystem* ps = for_write(m))                                                                      \
+            from_blittable_gradient(ps, slot_base, in, ps->edit().member.ensure().field);                           \
+    }
+
+#define PS_OPT_VEC2(module, member, prop, field)                                                                    \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::get_" #prop                                              \
+                  "_Injected(UnityEngine.ParticleSystem/" #module "&,UnityEngine.Vector2&)",                        \
+                  void, module##_get_##prop, (ModuleRef * m, Vector2 * out)) {                                      \
+        if (!out) return;                                                                                           \
+        ParticleSystem* ps = sys(m);                                                                                \
+        *out = ps ? ps->cfg().member.get().field : Vector2{0, 0};                                                   \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop                                              \
+                  "_Injected(UnityEngine.ParticleSystem/" #module "&,UnityEngine.Vector2&)",                        \
+                  void, module##_set_##prop, (ModuleRef * m, Vector2 * in)) {                                       \
+        if (ParticleSystem* ps = for_write(m); ps && in) ps->edit().member.ensure().field = *in;                    \
+    }
+
+// VelocityOverLifetimeModule.
 PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
                    false)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, space, int32_t, "UnityEngine.ParticleSystemSimulationSpace",
+                   v.world_space ? 1 : 0, v.world_space = (x == 1), 0)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, xMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, yMultiplier, float, "System.Single", multiplier(v.y),
+                   set_multiplier(v.y, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, zMultiplier, float, "System.Single", multiplier(v.z),
+                   set_multiplier(v.z, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, orbitalXMultiplier, float, "System.Single",
+                   multiplier(v.orbital_x), set_multiplier(v.orbital_x, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, orbitalYMultiplier, float, "System.Single",
+                   multiplier(v.orbital_y), set_multiplier(v.orbital_y, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, orbitalZMultiplier, float, "System.Single",
+                   multiplier(v.orbital_z), set_multiplier(v.orbital_z, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, orbitalOffsetXMultiplier, float, "System.Single",
+                   multiplier(v.offset_x), set_multiplier(v.offset_x, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, orbitalOffsetYMultiplier, float, "System.Single",
+                   multiplier(v.offset_y), set_multiplier(v.offset_y, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, orbitalOffsetZMultiplier, float, "System.Single",
+                   multiplier(v.offset_z), set_multiplier(v.offset_z, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, radialMultiplier, float, "System.Single", multiplier(v.radial),
+                   set_multiplier(v.radial, x), 0.0f)
+PS_OPT_MODULE_PROP(VelocityOverLifetimeModule, velocity, speedModifierMultiplier, float, "System.Single",
+                   multiplier(v.speed_modifier), set_multiplier(v.speed_modifier, x), 1.0f)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, x, x, kSlotVelX)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, y, y, kSlotVelY)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, z, z, kSlotVelZ)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, orbitalX, orbital_x, kSlotVelOrbX)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, orbitalY, orbital_y, kSlotVelOrbY)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, orbitalZ, orbital_z, kSlotVelOrbZ)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, orbitalOffsetX, offset_x, kSlotVelOffX)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, orbitalOffsetY, offset_y, kSlotVelOffY)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, orbitalOffsetZ, offset_z, kSlotVelOffZ)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, radial, radial, kSlotVelRadial)
+PS_OPT_CURVE(VelocityOverLifetimeModule, velocity, speedModifier, speed_modifier, kSlotVelSpeedMod)
+
+// LimitVelocityOverLifetimeModule.
 PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, enabled, bool, "System.Boolean", v.enabled,
                    v.enabled = x, false)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, separateAxes, bool, "System.Boolean",
+                   v.separate_axes, v.separate_axes = x, false)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, space, int32_t,
+                   "UnityEngine.ParticleSystemSimulationSpace", v.world_space ? 1 : 0, v.world_space = (x == 1), 0)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, dampen, float, "System.Single", v.dampen,
+                   v.dampen = x, 0.0f)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, limitMultiplier, float, "System.Single",
+                   multiplier(v.magnitude), set_multiplier(v.magnitude, x), 1.0f)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, limitXMultiplier, float, "System.Single",
+                   multiplier(v.x), set_multiplier(v.x, x), 1.0f)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, limitYMultiplier, float, "System.Single",
+                   multiplier(v.y), set_multiplier(v.y, x), 1.0f)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, limitZMultiplier, float, "System.Single",
+                   multiplier(v.z), set_multiplier(v.z, x), 1.0f)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, dragMultiplier, float, "System.Single",
+                   multiplier(v.drag), set_multiplier(v.drag, x), 0.0f)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, multiplyDragByParticleSize, bool, "System.Boolean",
+                   v.multiply_drag_by_size, v.multiply_drag_by_size = x, true)
+PS_OPT_MODULE_PROP(LimitVelocityOverLifetimeModule, limit_velocity, multiplyDragByParticleVelocity, bool,
+                   "System.Boolean", v.multiply_drag_by_velocity, v.multiply_drag_by_velocity = x, true)
+PS_OPT_CURVE(LimitVelocityOverLifetimeModule, limit_velocity, limit, magnitude, kSlotLimMag)
+PS_OPT_CURVE(LimitVelocityOverLifetimeModule, limit_velocity, limitX, x, kSlotLimX)
+PS_OPT_CURVE(LimitVelocityOverLifetimeModule, limit_velocity, limitY, y, kSlotLimY)
+PS_OPT_CURVE(LimitVelocityOverLifetimeModule, limit_velocity, limitZ, z, kSlotLimZ)
+PS_OPT_CURVE(LimitVelocityOverLifetimeModule, limit_velocity, drag, drag, kSlotLimDrag)
+
+// ForceOverLifetimeModule.
 PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, space, int32_t, "UnityEngine.ParticleSystemSimulationSpace",
+                   v.world_space ? 1 : 0, v.world_space = (x == 1), 0)
+PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, randomized, bool, "System.Boolean", v.randomize_per_frame,
+                   v.randomize_per_frame = x, false)
+PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, xMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, yMultiplier, float, "System.Single", multiplier(v.y),
+                   set_multiplier(v.y, x), 0.0f)
+PS_OPT_MODULE_PROP(ForceOverLifetimeModule, force, zMultiplier, float, "System.Single", multiplier(v.z),
+                   set_multiplier(v.z, x), 0.0f)
+PS_OPT_CURVE(ForceOverLifetimeModule, force, x, x, kSlotForceX)
+PS_OPT_CURVE(ForceOverLifetimeModule, force, y, y, kSlotForceY)
+PS_OPT_CURVE(ForceOverLifetimeModule, force, z, z, kSlotForceZ)
+
+// InheritVelocityModule.
 PS_OPT_MODULE_PROP(InheritVelocityModule, inherit_velocity, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
                    false)
+PS_OPT_MODULE_PROP(InheritVelocityModule, inherit_velocity, mode, int32_t,
+                   "UnityEngine.ParticleSystemInheritVelocityMode", v.mode, v.mode = x, 0)
+PS_OPT_MODULE_PROP(InheritVelocityModule, inherit_velocity, curveMultiplier, float, "System.Single",
+                   multiplier(v.curve), set_multiplier(v.curve, x), 0.0f)
+PS_OPT_CURVE(InheritVelocityModule, inherit_velocity, curve, curve, kSlotInheritCurve)
+
+// ColorOverLifetimeModule & ColorBySpeedModule.
 PS_OPT_MODULE_PROP(ColorOverLifetimeModule, color, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_GRADIENT(ColorOverLifetimeModule, color, color, gradient, kGradSlotColorOverLifetime)
 PS_OPT_MODULE_PROP(ColorBySpeedModule, color_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_GRADIENT(ColorBySpeedModule, color_by_speed, color, gradient, kGradSlotColorBySpeed)
+PS_OPT_VEC2(ColorBySpeedModule, color_by_speed, range, range)
+
+// SizeOverLifetimeModule & SizeBySpeedModule.
 PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
 PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, sizeMultiplier, float, "System.Single", multiplier(v.x),
                    set_multiplier(v.x, x), 0.0f)
@@ -796,11 +1185,58 @@ PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, zMultiplier, float, "System.Sin
                    set_multiplier(v.z, x), 0.0f)
 PS_OPT_MODULE_PROP(SizeOverLifetimeModule, size, separateAxes, bool, "System.Boolean", v.separate_axes,
                    v.separate_axes = x, false)
+PS_OPT_CURVE(SizeOverLifetimeModule, size, size, x, kSlotSizeX)
+PS_OPT_CURVE(SizeOverLifetimeModule, size, x, x, kSlotSizeX)
+PS_OPT_CURVE(SizeOverLifetimeModule, size, y, y, kSlotSizeY)
+PS_OPT_CURVE(SizeOverLifetimeModule, size, z, z, kSlotSizeZ)
+
 PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
+PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, sizeMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, xMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, yMultiplier, float, "System.Single", multiplier(v.y),
+                   set_multiplier(v.y, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, zMultiplier, float, "System.Single", multiplier(v.z),
+                   set_multiplier(v.z, x), 0.0f)
+PS_OPT_MODULE_PROP(SizeBySpeedModule, size_by_speed, separateAxes, bool, "System.Boolean", v.separate_axes,
+                   v.separate_axes = x, false)
+PS_OPT_CURVE(SizeBySpeedModule, size_by_speed, size, x, kSlotSizeSpeedX)
+PS_OPT_CURVE(SizeBySpeedModule, size_by_speed, x, x, kSlotSizeSpeedX)
+PS_OPT_CURVE(SizeBySpeedModule, size_by_speed, y, y, kSlotSizeSpeedY)
+PS_OPT_CURVE(SizeBySpeedModule, size_by_speed, z, z, kSlotSizeSpeedZ)
+PS_OPT_VEC2(SizeBySpeedModule, size_by_speed, range, range)
+
+// RotationOverLifetimeModule & RotationBySpeedModule.
 PS_OPT_MODULE_PROP(RotationOverLifetimeModule, rotation, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
                    false)
+PS_OPT_MODULE_PROP(RotationOverLifetimeModule, rotation, separateAxes, bool, "System.Boolean", v.separate_axes,
+                   v.separate_axes = x, false)
+PS_OPT_MODULE_PROP(RotationOverLifetimeModule, rotation, xMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(RotationOverLifetimeModule, rotation, yMultiplier, float, "System.Single", multiplier(v.y),
+                   set_multiplier(v.y, x), 0.0f)
+PS_OPT_MODULE_PROP(RotationOverLifetimeModule, rotation, zMultiplier, float, "System.Single", multiplier(v.z),
+                   set_multiplier(v.z, x), 0.0f)
+PS_OPT_CURVE(RotationOverLifetimeModule, rotation, x, x, kSlotRotX)
+PS_OPT_CURVE(RotationOverLifetimeModule, rotation, y, y, kSlotRotY)
+PS_OPT_CURVE(RotationOverLifetimeModule, rotation, z, z, kSlotRotZ)
+
 PS_OPT_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, enabled, bool, "System.Boolean", v.enabled, v.enabled = x,
                    false)
+PS_OPT_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, separateAxes, bool, "System.Boolean", v.separate_axes,
+                   v.separate_axes = x, false)
+PS_OPT_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, xMultiplier, float, "System.Single", multiplier(v.x),
+                   set_multiplier(v.x, x), 0.0f)
+PS_OPT_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, yMultiplier, float, "System.Single", multiplier(v.y),
+                   set_multiplier(v.y, x), 0.0f)
+PS_OPT_MODULE_PROP(RotationBySpeedModule, rotation_by_speed, zMultiplier, float, "System.Single", multiplier(v.z),
+                   set_multiplier(v.z, x), 0.0f)
+PS_OPT_CURVE(RotationBySpeedModule, rotation_by_speed, x, x, kSlotRotSpeedX)
+PS_OPT_CURVE(RotationBySpeedModule, rotation_by_speed, y, y, kSlotRotSpeedY)
+PS_OPT_CURVE(RotationBySpeedModule, rotation_by_speed, z, z, kSlotRotSpeedZ)
+PS_OPT_VEC2(RotationBySpeedModule, rotation_by_speed, range, range)
+
 PS_OPT_MODULE_PROP(NoiseModule, noise, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
 PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, enabled, bool, "System.Boolean", v.enabled,
                    v.enabled = x, false)
@@ -808,6 +1244,9 @@ PS_OPT_MODULE_PROP(TextureSheetAnimationModule, texture_sheet, mode, int32_t,
                    "UnityEngine.ParticleSystemAnimationMode", v.mode, v.mode = x, 0)
 PS_OPT_MODULE_PROP(SubEmittersModule, sub_emitters, enabled, bool, "System.Boolean", v.enabled, v.enabled = x, false)
 
+#undef PS_OPT_VEC2
+#undef PS_OPT_GRADIENT
+#undef PS_OPT_CURVE
 #undef PS_OPT_MODULE_PROP
 #undef PS_MODULE_PROP
 

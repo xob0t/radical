@@ -1,0 +1,1 @@
+ParticleSystem playback state transitions, withChildren traversal, playOnAwake toggling, Simulate options, Emit and EmitParams overrides, GetParticles/SetParticles mutations, emission rates, bursts, startDelay, looping, and simulationSpeed.

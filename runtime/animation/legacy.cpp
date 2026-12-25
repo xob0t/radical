@@ -299,6 +299,7 @@ void rebuild_clip_data(AnimationClip* clip) {
         }
     }
     d->streamed_count = d->continuous_streamed_count = next_curve;
+    d->normalize_streamed_sentinels();
 
     d->events = rc.events;
     std::stable_sort(d->events.begin(), d->events.end(),
@@ -887,8 +888,10 @@ std::shared_ptr<anim::ClipData> clone_clip_data_with_events(const anim::ClipData
     d->loop_time = src.loop_time;
     d->streamed_count = src.streamed_count;
     d->continuous_streamed_count = src.continuous_streamed_count;
+    d->streamed_branchless = src.streamed_branchless;
     d->seg_begin = src.seg_begin;
     d->segs = src.segs;
+    d->normalize_streamed_sentinels();
     d->dense_count = src.dense_count;
     d->dense_frames = src.dense_frames;
     d->dense_rate = src.dense_rate;

@@ -7,6 +7,10 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #include "core/det_math.h"
 #include "core/math.h"
 
@@ -87,6 +91,25 @@ struct Matrix4 {
     }
 
     Matrix4 operator*(const Matrix4& b) const {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        // Cortex-A9 NEONv1: unfused vmulq/vmlaq matches left-to-right IEEE-754 float32 rounding.
+        const float32x4_t a0 = vld1q_f32(m + 0);
+        const float32x4_t a1 = vld1q_f32(m + 4);
+        const float32x4_t a2 = vld1q_f32(m + 8);
+        const float32x4_t a3 = vld1q_f32(m + 12);
+        Matrix4 o;
+        for (int c = 0; c < 4; ++c) {
+            const float32x4_t bc = vld1q_f32(b.m + c * 4);
+            const float32x2_t blo = vget_low_f32(bc);
+            const float32x2_t bhi = vget_high_f32(bc);
+            float32x4_t col = vmulq_lane_f32(a0, blo, 0);
+            col = vmlaq_lane_f32(col, a1, blo, 1);
+            col = vmlaq_lane_f32(col, a2, bhi, 0);
+            col = vmlaq_lane_f32(col, a3, bhi, 1);
+            vst1q_f32(o.m + c * 4, col);
+        }
+        return o;
+#else
         Matrix4 o{};
         for (int c = 0; c < 4; c++)
             for (int r = 0; r < 4; r++) {
@@ -95,6 +118,7 @@ struct Matrix4 {
                 o.at(r, c) = s;
             }
         return o;
+#endif
     }
     // Fast (*this) * b when b is affine (bottom row [0, 0, 0, 1]), with an axis-aligned
     // (diagonal + translation) sub-path and affine-LHS row-3 elision. Falls back to (*this) * b.
@@ -102,6 +126,44 @@ struct Matrix4 {
         if (b.m[3] != 0.0f || b.m[7] != 0.0f || b.m[11] != 0.0f || b.m[15] != 1.0f) return (*this) * b;
         const float* a = m;
         const bool lhs_affine = (a[3] == 0.0f && a[7] == 0.0f && a[11] == 0.0f && a[15] == 1.0f);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const float32x4_t a0 = vld1q_f32(a + 0);
+        const float32x4_t a1 = vld1q_f32(a + 4);
+        const float32x4_t a2 = vld1q_f32(a + 8);
+        const float32x4_t a3 = vld1q_f32(a + 12);
+        Matrix4 o;
+        if (b.m[1] == 0.0f && b.m[2] == 0.0f && b.m[4] == 0.0f && b.m[6] == 0.0f && b.m[8] == 0.0f &&
+            b.m[9] == 0.0f) {
+            vst1q_f32(o.m + 0, vmulq_n_f32(a0, b.m[0]));
+            vst1q_f32(o.m + 4, vmulq_n_f32(a1, b.m[5]));
+            vst1q_f32(o.m + 8, vmulq_n_f32(a2, b.m[10]));
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                const float32x4_t bc = vld1q_f32(b.m + c * 4);
+                const float32x2_t blo = vget_low_f32(bc);
+                const float32x2_t bhi = vget_high_f32(bc);
+                float32x4_t col = vmulq_lane_f32(a0, blo, 0);
+                col = vmlaq_lane_f32(col, a1, blo, 1);
+                col = vmlaq_lane_f32(col, a2, bhi, 0);
+                vst1q_f32(o.m + c * 4, col);
+            }
+        }
+        const float32x4_t b3 = vld1q_f32(b.m + 12);
+        const float32x2_t tlo = vget_low_f32(b3);
+        const float32x2_t thi = vget_high_f32(b3);
+        float32x4_t c3 = vmulq_lane_f32(a0, tlo, 0);
+        c3 = vmlaq_lane_f32(c3, a1, tlo, 1);
+        c3 = vmlaq_lane_f32(c3, a2, thi, 0);
+        c3 = vaddq_f32(c3, a3);
+        vst1q_f32(o.m + 12, c3);
+        if (lhs_affine) {
+            o.m[3] = 0.0f;
+            o.m[7] = 0.0f;
+            o.m[11] = 0.0f;
+            o.m[15] = 1.0f;
+        }
+        return o;
+#else
         const int rows = lhs_affine ? 3 : 4;
         Matrix4 o{};
         if (b.m[1] == 0.0f && b.m[2] == 0.0f && b.m[4] == 0.0f && b.m[6] == 0.0f && b.m[8] == 0.0f &&
@@ -126,6 +188,7 @@ struct Matrix4 {
         }
         if (lhs_affine) o.m[15] = 1.0f;
         return o;
+#endif
     }
     Vector3 point(const Vector3& p) const {  // affine transform of a point
         return {at(0, 0) * p.x + at(0, 1) * p.y + at(0, 2) * p.z + at(0, 3),

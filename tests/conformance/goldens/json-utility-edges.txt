@@ -1,0 +1,61 @@
+BEGIN json-utility edges
+pretty.empty {}
+pretty.full {\n    "a": 1,\n    "s": "hi",\n    "emptyObj": {},\n    "emptyArr": [],\n    "nums": [\n        10,\n        20\n    ],\n    "objs": [\n        {\n            "x": 2,\n            "s": "two"\n        }\n    ]\n}
+edge.dupExtra i=10 b=6 sHex=0041,3042,D83D,DE00,002F,0008,000C
+from.null OK null
+ow.null OK i=77
+from.empty OK null
+ow.empty OK i=77
+from.emptyObj OK i=5
+ow.emptyObj OK i=77
+from.wsObj OK i=5
+ow.wsObj OK i=77
+ow.badUntouched threw=1 i=77
+coerce.intFromFloatPos OK i=1 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intFromFloatNeg OK i=-1 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intFromSci OK i=100 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intFromBoolTrue OK i=0 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intFromBoolFalse OK i=0 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intFromStr OK i=42 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intFromNull OK i=0 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.intOverflow OK i=0 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.byteOverflow OK i=5 b=44 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.byteNeg OK i=5 b=251 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.boolFrom1 OK i=5 b=6 fl=1 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.boolFrom0 OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.boolFrom2 OK i=5 b=6 fl=1 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.boolFromStr OK i=5 b=6 fl=1 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.boolFromStrFalse OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.boolFromNull OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=init
+coerce.floatFromInt OK i=5 b=6 fl=0 f=f:42280000 d=d:4004000000000000 s=init
+coerce.floatFromBool OK i=5 b=6 fl=0 f=f:00000000 d=d:4004000000000000 s=init
+coerce.floatFromStr OK i=5 b=6 fl=0 f=f:40100000 d=d:4004000000000000 s=init
+coerce.floatFromNull OK i=5 b=6 fl=0 f=f:00000000 d=d:4004000000000000 s=init
+coerce.floatFromNegZero OK i=5 b=6 fl=0 f=f:80000000 d=d:4004000000000000 s=init
+coerce.floatOverflow OK i=5 b=6 fl=0 f=f:7F800000 d=d:4004000000000000 s=init
+coerce.floatUnderflow OK i=5 b=6 fl=0 f=f:00000000 d=d:4004000000000000 s=init
+coerce.doubleFromInt OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4045000000000000 s=init
+coerce.doubleFromStr OK i=5 b=6 fl=0 f=f:3FC00000 d=d:400A000000000000 s=init
+coerce.doubleFromNegZero OK i=5 b=6 fl=0 f=f:3FC00000 d=d:8000000000000000 s=init
+coerce.doubleUnderflow OK i=5 b=6 fl=0 f=f:3FC00000 d=d:0000000000000000 s=init
+coerce.strFromInt OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=123
+coerce.strFromBool OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=true
+coerce.strFromNull OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=
+coerce.strFromObj OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=
+coerce.strFromArr OK i=5 b=6 fl=0 f=f:3FC00000 d=d:4004000000000000 s=
+to.null OK 
+to.int OK {}
+to.str OK {}
+to.arr OK {}
+to.list OK {}
+to.go EXC ArgumentException
+fromType.null EXC ArgumentNullException
+fromType.iface EXC ArgumentException
+fromType.abstract EXC ArgumentException
+fromType.int OK 0
+fromType.str OK 
+fromType.go EXC ArgumentException
+owTarget.null EXC ArgumentNullException
+owTarget.go EXC ArgumentException
+owTarget.struct OK 9,8
+END

@@ -1294,6 +1294,89 @@ void apply_prebound_defs(AnimatorRuntime& rt) {
     rt.prebound_defs.clear();
 }
 
+// Groups plain Transform P/R/S slots by target Transform* within each script-free barrier segment so
+// evaluate()'s hot write loop writes all TRS channels of a bone together and calls
+// mark_transform_changed_from_animator() at most once per dirty bone per frame.
+void group_transform_trs_slots(AnimatorRuntime& rt) {
+    const size_t n = rt.slots.size();
+    if (n < 3) return;
+    auto is_plain_trs = [](const Slot& s) -> bool {
+        return s.kind <= Kind::Scale && s.target_ptr && s.target_ptr->class_id == ClassID::Transform;
+    };
+    auto is_barrier = [](const Slot& s) -> bool {
+        return slot_may_run_scripts(s.kind, s.prop) || s.kind == Kind::RendererEnabled ||
+               s.kind == Kind::ManagedValue || s.kind == Kind::ManagedObject;
+    };
+
+    std::vector<int32_t> next_same(n, -1);
+    std::unordered_map<int32_t, int32_t> last_for_target;
+    bool needs_reorder = false;
+
+    size_t seg_start = 0;
+    while (seg_start < n) {
+        if (is_barrier(rt.slots[seg_start])) {
+            ++seg_start;
+            continue;
+        }
+        size_t seg_end = seg_start;
+        while (seg_end < n && !is_barrier(rt.slots[seg_end])) ++seg_end;
+        if (seg_end - seg_start >= 3) {
+            last_for_target.clear();
+            for (size_t i = seg_start; i < seg_end; ++i) {
+                const Slot& s = rt.slots[i];
+                if (!is_plain_trs(s)) continue;
+                auto [it, inserted] = last_for_target.emplace(s.target, int32_t(i));
+                if (!inserted) {
+                    const int32_t prev = it->second;
+                    next_same[size_t(prev)] = int32_t(i);
+                    if (size_t(prev) + 1u != i) needs_reorder = true;
+                    it->second = int32_t(i);
+                }
+            }
+        }
+        seg_start = seg_end;
+    }
+    if (!needs_reorder) return;
+
+    std::vector<uint8_t> emitted(n, 0);
+    std::vector<int32_t> new_order;
+    new_order.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (emitted[i]) continue;
+        emitted[i] = 1;
+        new_order.push_back(int32_t(i));
+        for (int32_t j = next_same[i]; j >= 0; j = next_same[size_t(j)]) {
+            emitted[size_t(j)] = 1;
+            new_order.push_back(j);
+        }
+    }
+
+    std::vector<Slot> reordered;
+    reordered.reserve(n);
+    std::vector<int32_t> old_to_new(n, -1);
+    for (size_t new_i = 0; new_i < n; ++new_i) {
+        const size_t old_i = size_t(new_order[new_i]);
+        old_to_new[old_i] = int32_t(new_i);
+        reordered.push_back(rt.slots[old_i]);
+    }
+    rt.slots.swap(reordered);
+
+    for (int32_t& idx : rt.compiled_unique_slots) {
+        if (idx >= 0) idx = old_to_new[size_t(idx)];
+    }
+    for (auto& kv : rt.clip_slots) {
+        for (int32_t& idx : kv.second) {
+            if (idx >= 0) idx = old_to_new[size_t(idx)];
+        }
+    }
+    if (!rt.non_skippable_slots.empty()) {
+        for (int32_t& idx : rt.non_skippable_slots) idx = old_to_new[size_t(idx)];
+        std::sort(rt.non_skippable_slots.begin(), rt.non_skippable_slots.end());
+    }
+    rt.slot_keys.clear();
+    rt.slot_keys_built = false;
+}
+
 }  // namespace
 
 void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) {
@@ -1464,6 +1547,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                                                  : -1);
         }
         rt.compiled_plan = plan;
+        group_transform_trs_slots(rt);
 
         if (!plan->has_material_bindings) {
             auto bc = std::make_shared<AnimatorBindCache>();
@@ -1511,6 +1595,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                 per.push_back(bind_one(a, rt, *c->data, bi, c->data->bindings[bi], a->creation));
             rt.clip_slots.emplace(c->instance_id, std::move(per));
         }
+        group_transform_trs_slots(rt);
     }
 
     apply_prebound_defs(rt);

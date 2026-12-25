@@ -1,0 +1,104 @@
+BEGIN particle-lifecycle default
+pb-init playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+pb-play-fresh-already playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+pb-pause-stopped playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+pb-play playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+pb-play-already-empty playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3ECCCCCD total=f:3ECCCCCD count=0
+pb-play-already-live playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3ECCCCCD total=f:3ECCCCCD count=2
+pb-paused playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3E99999A total=f:3E99999A count=2
+pb-resumed playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3E99999A total=f:3E99999A count=2
+pb-stop-emitting-live playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F19999A total=f:3F19999A count=2
+pb-pause-after-stop-emit playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F19999A total=f:3F19999A count=2
+pb-play-after-pause-stop playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F19999A total=f:3F19999A count=2
+pb-play-after-stop-emit playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=2
+pb-stop-emit-then-clear playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+pb-stop-emit-empty playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3F000000 total=f:3F000000 count=0
+pb-stop-clear playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3F000000 total=f:3F000000 count=0
+pb-clear-playing playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+pb-clear-paused playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+pb-stop-nonzero-pause playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+pb-stop-nonzero-pause-play playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+pb-time-stopped playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3EB33333 total=f:3EB33333 count=0
+pb-time-neg playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:BF000000 total=f:BF000000 count=0
+pb-time-over-loop playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:40200000 count=0
+pb-time-over-noloop playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F800000 total=f:3F800000 count=0
+hier-play-false-p playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+hier-play-false-c playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+hier-play-true-c playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+hier-pause-false-p playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+hier-pause-false-c playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+hier-pause-true-c playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+hier-child-emit-p playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+hier-child-emit-c playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=2
+hier-clear-false-c playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=2
+hier-clear-true-c playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+hier-sim-false-p playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3E800000 total=f:3E800000 count=0
+hier-sim-false-c playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+hier-sim-true-c playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3E800000 total=f:3E800000 count=0
+poa-first-active playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+poa-before-disable playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3E800000 total=f:3E800000 count=2
+poa-disabled playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3E800000 total=f:3E800000 count=0
+poa-reenabled playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+sim-zero-restart playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+sim-zero-norestart playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+sim-05 playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+sim-neg playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+sim-cont playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F400002 total=f:3F400002 count=0
+sim-restart-0125 playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3E000000 total=f:3E000000 count=0
+sim-fixed-cmp singleY=f:BE659C2D singleVy=f:BFFB22D1 fixedY=f:BE5CFFE0 fixedVy=f:BFFB22C9 samePos=0
+sim-multi y=f:BE6205BD vy=f:BFFB22D1 time=f:3E4CCCCE
+sim-nl-mid playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3DCCCCCD total=f:3DCCCCCD count=2
+sim-nl-done playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+sim-speed time=f:3F000000 x=f:3F000000
+emit-stopped playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=1
+emit-paused playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=2
+emit-playing playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=3
+emit-zero-neg count=3
+emit-cap count=4
+ep-basic-meta got=1 seed=777
+ep-basic pos=f:3F800000,f:40000000,f:40400000 vel=f:40800000,f:40A00000,f:40C00000 size=f:40200000,f:40200000,f:40200000 rot=f:00000000,f:00000000,f:42340000 ang=f:00000000,f:00000000,f:42B40000 rem=f:405FFFFF life=f:405FFFFF col=10,20,30,40
+ep-basic-step pos=f:40400004,f:408FFFFE,f:40C00003 vel=f:40800000,f:40A00000,f:40C00000 size=f:40200000,f:40200000,f:40200000 rot=f:00000000,f:00000000,f:42B40003 ang=f:00000000,f:00000000,f:42B40000 rem=f:403FFFFF life=f:405FFFFF col=10,20,30,40
+ep-3d pos=f:00000000,f:00000000,f:00000000 vel=f:00000000,f:00000000,f:00000000 size=f:3FC00000,f:40200000,f:40600000 rot=f:41700001,f:41F00001,f:42340000 ang=f:41200000,f:41A00000,f:41F00001 rem=f:40800000 life=f:40800000 col=255,255,255,255
+ep-3d-step pos=f:00000000,f:00000000,f:00000000 vel=f:00000000,f:00000000,f:00000000 size=f:3FC00000,f:40200000,f:40600000 rot=f:41A00005,f:42200005,f:42700004 ang=f:41200000,f:41A00000,f:41F00001 rem=f:40600000 life=f:40800000 col=255,255,255,255
+ep-shape got=3 p0=f:3F800000,f:40000000,f:40400000 p1=f:41300000,f:40000000,f:40400000 p2=f:41200000,f:00000000,f:00000000
+ep-edge zero=0 capped=2
+gs-small n=2 x0=f:3F800000 x1=f:40000000
+gs-offset nOff=2 nPast=1 nZero=0 pastX=f:40A00000
+gs-mut-meta n=1
+gs-mut pos=f:40200002,f:3FFFFFF8,f:4087FFF8 vel=f:3F800000,f:C0000000,f:3F000000 size=f:40000000,f:40400000,f:40800000 rot=f:41400007,f:41C00007,f:420FFFFA ang=f:40800000,f:41000000,f:41400000 rem=f:40B00003 life=f:41200000 col=11,22,33,44
+gs-dead-life before=0 after=0
+gs-neg-zero all=2 zero=0
+burst-rt count=4 t0=f:00000000 c0=1 i0=f:38D1B717 p0=f:3F800000 k0=f:40000000 t1=f:3DCCCCCD c1=3 i1=f:3DCCCCCD p1=f:3F800000 k1=f:40400000 t2=f:3E4CCCCD c2=0 i2=f:3DCCCCCD p2=f:3F800000 k2=f:40800000 t3=f:00000000 c3=1 i3=f:38D1B717 p3=f:00000000 k3=f:40A00000
+burst-single at005=3 at030=3
+burst-multi t005=2 t015=4 t025=6 t035=6
+burst-inf at035=8
+burst-prob0 count=0
+scb-a-after playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+scb-b-after playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=1
+scb-c-cap-after playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+scb-c-zlife-after playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=1
+scb-d-after playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+frame-emit-3 rate=1 distW=2 distL=2
+frame-delay-3 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:3D400000 count=0
+frame-loop-3 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3D400000 total=f:3D400000 count=2
+frame-noloop-3 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3D400000 total=f:3D400000 count=2
+frame-emit-7 rate=2 distW=6 distL=6
+frame-delay-7 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3C199998 total=f:3DE00000 count=3
+frame-loop-7 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3DE00000 total=f:3DE00000 count=0
+frame-noloop-7 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3DE00000 total=f:3DE00000 count=0
+frame-speed fastT=f:3EA00000 fastX=f:3EA00000 slowT=f:3DA00000 slowX=f:3DA00000 zeroT=f:00000000 zeroX=f:00000000
+frame-emit-12 rate=4 distW=10 distL=10
+frame-delay-12 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3DB33333 total=f:3E400000 count=3
+frame-loop-12 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3E400000 total=f:3E400000 count=0
+frame-noloop-12 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3E400000 total=f:3E400000 count=0
+frame-emit-18 rate=7 distW=10 distL=10
+frame-delay-18 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3E39999A total=f:3E900000 count=3
+frame-loop-18 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3DA66666 total=f:3E900000 count=2
+frame-noloop-18 playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3E4CCCCD total=f:3E4CCCCD count=0
+stop-cb-summary a=1 aFrame=0 b=1 bFrame=2 cCap=1 cCapFrame=0 cZlife=1 cZlifeFrame=0 d=0 dFrame=-1
+scb-a-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+scb-b-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3D400000 total=f:3D400000 count=0
+scb-c-cap-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3C800000 total=f:3C800000 count=0
+scb-c-zlife-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3C800000 total=f:3C800000 count=0
+scb-d-end playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+END

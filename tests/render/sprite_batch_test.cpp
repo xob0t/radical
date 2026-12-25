@@ -4672,8 +4672,8 @@ int main() {
                 flush_graveyard();
             }
 
-            // 17c: VS-input channel pruning reduces 8-channel 120B uGUI mesh to 3-attrib 36B stride and
-            // preserves in-place SetMesh updates on cache replay.
+            // 17c: VS-input channel pruning + UNorm8x4 color packing reduces 8-channel 120B uGUI mesh
+            // to 3-attrib 24B stride (pos+unorm8x4 color+uv0) and preserves in-place SetMesh updates on cache replay.
             {
                 auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
                 auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_p1, t1, q_8ch, {0, 0});
@@ -4682,15 +4682,15 @@ int main() {
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 1, "17c: 8-channel uGUI mesh draws");
                 expect_eq(dev.last_attrib_count, 3, "17c: unused Normal/Tangent/UV1..3 pruned to 3 attribs");
-                expect_eq(dev.last_stream0_stride, 36u, "17c: pruned vertex stride is 36 bytes (pos+color+uv0)");
+                expect_eq(dev.last_stream0_stride, 24u, "17c: pruned vertex stride is 24 bytes (pos+unorm8 color+uv0)");
 
-                // Replay + in-place SetMesh update keeps pruned 36B layout cleanly.
+                // Replay + in-place SetMesh update keeps pruned 24B layout cleanly.
                 draw_canvas_tree(canvas, true, ~0u);
                 cr->set_mesh(q_8ch_alt);
                 dev.draw_calls = 0;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 1, "17c: in-place SetMesh on pruned layout succeeds");
-                expect_eq(dev.last_stream0_stride, 36u, "17c: in-place SetMesh preserves 36-byte vertex stride");
+                expect_eq(dev.last_stream0_stride, 24u, "17c: in-place SetMesh preserves 24-byte vertex stride");
 
                 for (Object* o : std::vector<Object*>{cr, g_rt, g_go, canvas, c_rt, c_go}) retire_object(o);
                 flush_graveyard();
@@ -4991,45 +4991,45 @@ int main() {
                 auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_sw, t1, q_dist, {0, 0});
                 (void)g_rt;
 
-                // Frames 1-2: build & promote 36B UV0 layout.
+                // Frames 1-2: build & promote 24B UV0 layout (pos 12B + UNorm8x4 color 4B + uv0 8B).
                 draw_canvas_tree(canvas, true, ~0u);
                 draw_canvas_tree(canvas, true, ~0u);
-                expect_eq(dev.last_stream0_stride, 36u, "17h: initial promoted layout is 36B (pos+color+uv0)");
-                expect_near(read_last_vb_float(28), 0.1f, 1e-4f, "17h: promoted UV0 buffer has u=0.1");
+                expect_eq(dev.last_stream0_stride, 24u, "17h: initial promoted layout is 24B (pos+unorm8 color+uv0)");
+                expect_near(read_last_vb_float(16), 0.1f, 1e-4f, "17h: promoted UV0 buffer has u=0.1");
                 expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: UV0 VB is promoted");
 
-                // Equal-stride switch (36B UV0 -> 36B UV1): must release old VB and pack UV1 (0.7, 0.8).
+                // Equal-stride switch (24B UV0 -> 24B UV1): must release old VB and pack UV1 (0.7, 0.8).
                 mat_sw->shader = sh_uv1;
                 draw_canvas_tree(canvas, true, ~0u);
-                expect_eq(dev.last_stream0_stride, 36u, "17h: equal-stride UV1 switch keeps 36B stride");
-                expect_near(read_last_vb_float(28), 0.7f, 1e-4f, "17h: equal-stride UV1 switch repacks u=0.7");
-                expect_near(read_last_vb_float(32), 0.8f, 1e-4f, "17h: equal-stride UV1 switch repacks v=0.8");
+                expect_eq(dev.last_stream0_stride, 24u, "17h: equal-stride UV1 switch keeps 24B stride");
+                expect_near(read_last_vb_float(16), 0.7f, 1e-4f, "17h: equal-stride UV1 switch repacks u=0.7");
+                expect_near(read_last_vb_float(20), 0.8f, 1e-4f, "17h: equal-stride UV1 switch repacks v=0.8");
                 // Replay promotes UV1 VB; subsequent replay uses promoted UV1 VB with 0 writes.
                 draw_canvas_tree(canvas, true, ~0u);
                 expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: UV1 VB re-promoted");
                 const int w_uv1 = dev.write_buffer_calls;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.write_buffer_calls, w_uv1, "17h: re-promoted UV1 replays with 0 buffer writes");
-                expect_near(read_last_vb_float(28), 0.7f, 1e-4f, "17h: re-promoted UV1 still draws u=0.7");
+                expect_near(read_last_vb_float(16), 0.7f, 1e-4f, "17h: re-promoted UV1 still draws u=0.7");
 
-                // Different-stride switch (36B UV1 -> 48B Normal+UV0): must release 36B VB, never latch
-                // single_gpu_synced against stale 36B buffer, and re-promote at 48B.
+                // Different-stride switch (24B UV1 -> 36B Normal+UV0): must release 24B VB, never latch
+                // single_gpu_synced against stale 24B buffer, and re-promote at 36B.
                 mat_sw->shader = sh_norm_uv0;
                 draw_canvas_tree(canvas, true, ~0u);
-                expect_eq(dev.last_stream0_stride, 48u, "17h: different-stride switch uses 48B stride");
-                expect_near(read_last_vb_float(28), 0.25f, 1e-4f, "17h: 48B switch packs normal.x=0.25");
-                expect_near(read_last_vb_float(40), 0.1f, 1e-4f, "17h: 48B switch packs uv0.u=0.1");
+                expect_eq(dev.last_stream0_stride, 36u, "17h: different-stride switch uses 36B stride");
+                expect_near(read_last_vb_float(16), 0.25f, 1e-4f, "17h: 36B switch packs normal.x=0.25");
+                expect_near(read_last_vb_float(28), 0.1f, 1e-4f, "17h: 36B switch packs uv0.u=0.1");
                 expect(cr->data()->gpu_cache && !cr->data()->gpu_cache->vb.valid(),
-                       "17h: stale 36B promoted VB released on different-stride switch");
+                       "17h: stale 24B promoted VB released on different-stride switch");
 
                 draw_canvas_tree(canvas, true, ~0u);
-                expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: 48B VB promoted on replay 1");
-                expect_eq(cr->data()->gpu_cache->vb_stride, 48u, "17h: promoted GpuCache records 48B stride");
-                const int w_48 = dev.write_buffer_calls;
+                expect(cr->data()->gpu_cache && cr->data()->gpu_cache->vb.valid(), "17h: 36B VB promoted on replay 1");
+                expect_eq(cr->data()->gpu_cache->vb_stride, 36u, "17h: promoted GpuCache records 36B stride");
+                const int w_36 = dev.write_buffer_calls;
                 draw_canvas_tree(canvas, true, ~0u);
-                expect_eq(dev.write_buffer_calls, w_48, "17h: promoted 48B VB replays with 0 buffer writes");
-                expect_near(read_last_vb_float(28), 0.25f, 1e-4f, "17h: promoted 48B replay draws normal.x=0.25");
-                expect_near(read_last_vb_float(40), 0.1f, 1e-4f, "17h: promoted 48B replay draws uv0.u=0.1");
+                expect_eq(dev.write_buffer_calls, w_36, "17h: promoted 36B VB replays with 0 buffer writes");
+                expect_near(read_last_vb_float(16), 0.25f, 1e-4f, "17h: promoted 36B replay draws normal.x=0.25");
+                expect_near(read_last_vb_float(28), 0.1f, 1e-4f, "17h: promoted 36B replay draws uv0.u=0.1");
 
                 for (Object* o : std::vector<Object*>{cr, g_rt, g_go, canvas, c_rt, c_go, q_dist, mat_sw, sh_uv0,
                                                       sh_uv1, sh_norm_uv0})
@@ -5519,6 +5519,154 @@ int main() {
         for (Object* o : std::vector<Object*>{tr, tr_t, tr_go, lr, lr_t, lr_go, ss, ss_t, ss_go, pr, ps, ps_t, ps_go,
                                               sr, sr_t, sr_go, cam, cam_t, cam_go, sp, tex, mat, sh_drawable,
                                               sh_undrawable})
+            retire_object(o);
+        flush_graveyard();
+    }
+
+    // Single flipped draw_mode == 0 sprite static GPU VB/IB reuse (negated world columns + front_ccw).
+    {
+        CountingDevice dev;
+        set_device_for_test(&dev);
+
+        auto make_shader = [&](bool canonical) {
+            auto* sh = new Shader();
+            auto sd = std::make_shared<ShaderData>();
+            sd->name = canonical ? "Test/SpriteCanonFlip" : "Test/SpriteCustomFlip";
+            sd->ok = true;
+            SubShader sub;
+            ShaderPass pass;
+            pass.type = 0;
+            pass.state.cull.value = 2.0f;  // Cull Back
+            ProgramVariant vs, ps;
+            vs.key.shader = sd->name;
+            ps.key.shader = sd->name;
+            vs.canonical_object_transform = canonical;
+            vs.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+            ps.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+            CBLayout vcb;
+            vcb.slot = 0;
+            vcb.size = 64;
+            CBParam o2w;
+            o2w.prop = property_id("unity_ObjectToWorld");
+            o2w.name = "unity_ObjectToWorld";
+            o2w.offset = 0;
+            o2w.rows = 4;
+            o2w.columns = 4;
+            o2w.matrix = true;
+            vcb.params.push_back(o2w);
+            vs.cbs.push_back(std::move(vcb));
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps));
+            sub.passes.push_back(std::move(pass));
+            sd->subshaders.push_back(std::move(sub));
+            sh->data = std::move(sd);
+            return sh;
+        };
+
+        auto* sh_canon = make_shader(true);
+        auto* sh_custom = make_shader(false);
+        auto* mat_canon = new Material();
+        mat_canon->shader = sh_canon;
+        auto* mat_custom = new Material();
+        mat_custom->shader = sh_custom;
+
+        auto* tex = make_1x1_rgba_texture(200);
+        auto* sp = make_quad_sprite(tex);
+
+        auto* cam_go = new GameObject();
+        auto* cam_t = new Transform();
+        cam_t->local_position = {0, 0, -10};
+        cam_go->add_component(cam_t);
+        auto* cam = new Camera();
+        cam->orthographic = true;
+        cam->orthographic_size = 5.0f;
+        cam->culling_mask = 1u << 5;
+        cam_go->add_component(cam);
+
+        auto* sr_go = new GameObject();
+        sr_go->layer = 5;
+        auto* sr_t = new Transform();
+        sr_go->add_component(sr_t);
+        auto* sr = make_sprite_renderer(sr_go, sp, mat_canon);
+        sr->draw_mode = 0;
+        sr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+
+        set_active_target(nullptr);
+        set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+
+        // Warm up static geometry_pool VB/IB on unflipped draw.
+        sr->flip_x = false;
+        sr->flip_y = false;
+        render_camera_scene_components(cam, 100);
+        gfx::Buffer* static_vb = dev.last_stream0_buf;
+        expect(static_vb != nullptr, "flipped sprite: unflipped draw populated static GPU VB");
+
+        // Canonical shader + flip_x: reuses exact static VB, 0 transient writes, negates col 0, flips front_ccw!
+        sr->flip_x = true;
+        sr->flip_y = false;
+        dev.draw_calls = 0;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 101);
+        expect_eq(dev.draw_calls, 1, "flipped sprite (canon flip_x): 1 draw");
+        expect_eq(dev.write_buffer_calls, 0, "flipped sprite (canon flip_x white): 0 transient ring writes");
+        expect(dev.last_stream0_buf == static_vb, "flipped sprite (canon flip_x): binds static geometry_pool VB");
+        expect(dev.last_state.front_ccw, "flipped sprite (canon flip_x): front_ccw flipped to cancel mirrored col 0");
+        {
+            float m[16]{};
+            std::memcpy(m, dev.last_vs_cb0.data(), 64);
+            expect_near(m[0], -1.0f, 1e-6f, "flipped sprite (canon flip_x): col 0 negated");
+            expect_near(m[5], 1.0f, 1e-6f, "flipped sprite (canon flip_x): col 1 untouched");
+        }
+
+        // Canonical shader + flip_x && flip_y: negates col 0 and col 1, det3 > 0 -> front_ccw == false!
+        sr->flip_x = true;
+        sr->flip_y = true;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 102);
+        expect_eq(dev.write_buffer_calls, 0, "flipped sprite (canon flip_x+flip_y white): 0 transient ring writes");
+        expect(dev.last_stream0_buf == static_vb, "flipped sprite (canon flip_x+flip_y): binds static VB");
+        expect(!dev.last_state.front_ccw, "flipped sprite (canon flip_x+flip_y): even flips keep front_ccw=false");
+        {
+            float m[16]{};
+            std::memcpy(m, dev.last_vs_cb0.data(), 64);
+            expect_near(m[0], -1.0f, 1e-6f, "flipped sprite (canon flip_x+flip_y): col 0 negated");
+            expect_near(m[5], -1.0f, 1e-6f, "flipped sprite (canon flip_x+flip_y): col 1 negated");
+        }
+
+        // Canonical shader + flip_x + negative transform scale (-1, 1, 1): double flip cancels -> col0=+1, front_ccw=false!
+        sr_t->local_scale = {-1.0f, 1.0f, 1.0f};
+        sr_t->mark_transform_changed();
+        sr->flip_x = true;
+        sr->flip_y = false;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 103);
+        expect_eq(dev.write_buffer_calls, 0, "flipped sprite (canon flip_x + neg scale): 0 transient ring writes");
+        expect(!dev.last_state.front_ccw, "flipped sprite (canon flip_x + neg scale): double flip keeps front_ccw=false");
+        {
+            float m[16]{};
+            std::memcpy(m, dev.last_vs_cb0.data(), 64);
+            expect_near(m[0], 1.0f, 1e-6f, "flipped sprite (canon flip_x + neg scale): col 0 double-negated to +1");
+        }
+
+        // Non-canonical custom shader + flip_x: falls back to CPU flip (world col 0 stays untouched, transient upload runs).
+        sr_t->local_scale = {1.0f, 1.0f, 1.0f};
+        sr_t->mark_transform_changed();
+        sr->set_shared_material(0, mat_custom);
+        sr->flip_x = true;
+        sr->flip_y = false;
+        dev.write_buffer_calls = 0;
+        render_camera_scene_components(cam, 104);
+        expect(dev.write_buffer_calls >= 2, "flipped sprite (non-canonical): falls back to transient VB+IB upload");
+        expect(!dev.last_state.front_ccw, "flipped sprite (non-canonical): CPU index swap keeps front_ccw=false");
+        {
+            float m[16]{};
+            std::memcpy(m, dev.last_vs_cb0.data(), 64);
+            expect_near(m[0], 1.0f, 1e-6f, "flipped sprite (non-canonical): world col 0 untouched");
+        }
+
+        set_device_for_test(nullptr);
+        for (Object* o : std::vector<Object*>{sr, sr_t, sr_go, cam, cam_t, cam_go, sp, tex, mat_canon, mat_custom,
+                                              sh_canon, sh_custom})
             retire_object(o);
         flush_graveyard();
     }

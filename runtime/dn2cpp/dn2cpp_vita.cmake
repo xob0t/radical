@@ -74,7 +74,10 @@ target_compile_definitions(dn2cpp_vita_gc PRIVATE
   MANUAL_VDB=1
   RADICAL_MIN_THREAD_STACK=${_MIN_STACK}
 )
-target_compile_options(dn2cpp_vita_gc PRIVATE ${RADICAL_DN2CPP_FLAGS} -w)
+# bdwgc's single-TU amalgamation (extra/gc.c) benefits from -O3 inlining and loop unrolling
+# on mark/reclaim/alloc hot paths (as recommended in extra/gc.c); placed after RADICAL_DN2CPP_FLAGS
+# so it overrides the default -O2 while keeping -fno-strict-aliasing and -g intact.
+target_compile_options(dn2cpp_vita_gc PRIVATE ${RADICAL_DN2CPP_FLAGS} -O3 -w)
 if(RADICAL_VITA_LTO)
   # Boehm GC stack scanning and --wrap={sceKernelCreateThread,GC_register_my_thread} stay out of LTO.
   target_compile_options(dn2cpp_vita_gc PRIVATE -fno-lto)

@@ -100,32 +100,45 @@ struct ClipData {
         std::vector<uint32_t> dense_idx;
         std::vector<uint32_t> const_idx;
     };
-    // Per-clip streamed-curve segment cursor & active interval cache: while clip time stays within
-    // [valid_lo, valid_hi), every sampled streamed curve lands on the exact same segment index without
-    // per-curve segment searches or next-segment loads.
+    // Per-clip chunked streamed-curve segment cursor & SoA active-segment cache: curves are partitioned into
+    // fixed chunks of kChunkSize with independent [valid_lo, valid_hi) intervals so a keyframe crossing on
+    // one bone only re-searches its own chunk instead of all 100-300 curves, and chunk hits evaluate directly
+    // from chunk-interleaved contiguous SoA coefficients ([chunk][5][len] + disc_d tail) in a single flat
+    // buffer without per-curve segment gathers, sentinel branches, or multi-vector L1D set aliasing.
     struct StreamedCursor {
+        static constexpr uint32_t kChunkSize = 16;
+        struct ChunkRange {
+            float valid_lo = 1.0f;
+            float valid_hi = -1.0f;
+        };
         std::vector<uint16_t> offsets;
-        std::vector<uint32_t> seg_idx;
+        std::vector<ChunkRange> chunks;  // continuous chunks, followed by discrete chunks
+        // Flat coefficient store: 5 * cont_count chunk-interleaved floats ([t, a, b, c, d] per chunk),
+        // followed by disc_count discrete values.
+        std::vector<float> coeffs;
         const ClipData* clip = nullptr;
         const CurveSubset* subset = nullptr;
-        float valid_lo = 1.0f;
-        float valid_hi = -1.0f;
+        uint32_t cont_count = 0;
+        uint32_t disc_count = 0;
         void reset() {
             clip = nullptr;
             subset = nullptr;
-            valid_lo = 1.0f;
-            valid_hi = -1.0f;
+            cont_count = 0;
+            disc_count = 0;
+            for (ChunkRange& ch : chunks) ch = {1.0f, -1.0f};
         }
     };
 
     float start = 0, stop = 0;  // the muscle clip's time range (seconds)
     bool loop_time = false;
+    bool streamed_branchless = false;  // true when all segments have finite times in (-1e30f, 1e30f]
     // Curve index space: [streamed continuous][streamed discrete][dense][constant], in binding order.
     uint32_t streamed_count = 0;  // continuous + discrete
     uint32_t continuous_streamed_count = 0xffffffffu;  // 0xffffffffu: treat all streamed_count as continuous
     std::vector<uint32_t> seg_begin;  // per streamed curve, into segs; seg_begin[streamed_count] = segs.size()
     std::vector<Segment> segs;
     mutable StreamedCursor seg_cursor;  // fallback per-clip cursor when caller supplies none (main thread)
+    void normalize_streamed_sentinels();
     uint32_t dense_count = 0;
     int32_t dense_frames = 0;
     float dense_rate = 0, dense_begin = 0;
@@ -268,6 +281,8 @@ struct BlendNode {
     std::vector<float> thresholds;   // 1D
     std::vector<Vector2> positions;  // 2D
     std::vector<FreeformChild> freeform;
+    std::vector<float> simple2d_angles;  // precomputed detmath::atan2(pos.y, pos.x) in finalize() for Simple2D
+    int32_t simple2d_center = -2;        // -2 uncomputed, -1 none, >=0 center child index
     std::vector<uint32_t> direct_params;  // Direct: a weight parameter per child
     uint32_t clip_index = 0xffffffffu;    // leaf: index into the controller's clips (m_AnimationClips)
     float duration = 0;

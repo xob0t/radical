@@ -7472,7 +7472,7 @@ int main() {
         retire_object(c_up);
     }
 
-    // 48. Legacy Animation & runtime AnimationClip API (SetCurve, ClearCurves, EnsureQuaternionContinuity,
+    // 52. Legacy Animation & runtime AnimationClip API (SetCurve, ClearCurves, EnsureQuaternionContinuity,
     //     AddEvent/set_events, SampleAnimation, AddClip/sub-clip/RemoveClip, Blend/CrossFade/Queued/SyncLayer,
     //     MixingTransform, layer normalization, reverse loop events, animatePhysics, disable vs deactivate).
     {
@@ -7659,6 +7659,590 @@ int main() {
         retire_object(clipA);
         retire_object(qclip);
         retire_object(rc);
+    }
+
+    // 48. Batched Transform P/R/S dirtying: non-adjacent P/R/S bindings per bone are grouped at bind time
+    //     so mark_transform_changed_from_animator() runs ONCE per dirty bone per frame (with lazy world-cache parity).
+    {
+        auto make_trs_binding = [](const char* path, uint32_t attr, uint8_t curves, uint32_t fc) {
+            anim::Binding b;
+            b.path = path[0] ? h(path) : 0;
+            b.type_id = 4;
+            b.custom_type = anim::kCustomTransform;
+            b.attribute = attr;
+            b.curves = curves;
+            b.first_curve = fc;
+            return b;
+        };
+        auto d48 = std::make_shared<anim::ClipData>();
+        // Unity muscle-clip ordering: all Positions, then all Rotations, then all Scales (non-adjacent per bone).
+        uint32_t fc = 0;
+        const char* bones[3] = {"b0", "b0/b1", "b0/b1/b2"};
+        // Positions (3 curves each = 9)
+        for (int bi = 0; bi < 3; ++bi) {
+            d48->bindings.push_back(make_trs_binding(bones[bi], anim::kTransformPosition, 3, fc));
+            add_streamed_curve(*d48, {{0.0f, float(bi)}, {1.0f, float(bi) + 10.0f}}, true);
+            add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 2.0f}}, true);
+            add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 3.0f}}, true);
+            fc += 3;
+        }
+        // Rotations (4 curves each = 12): bone 1 stays constant identity while bones 0 & 2 rotate.
+        for (int bi = 0; bi < 3; ++bi) {
+            d48->bindings.push_back(make_trs_binding(bones[bi], anim::kTransformRotation, 4, fc));
+            if (bi == 1) {
+                add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+                add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+                add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+                add_streamed_curve(*d48, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);
+            } else {
+                add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+                add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 0.70710678f}}, true);
+                add_streamed_curve(*d48, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+                add_streamed_curve(*d48, {{0.0f, 1.0f}, {1.0f, 0.70710678f}}, true);
+            }
+            fc += 4;
+        }
+        // Scales (3 curves each = 9)
+        for (int bi = 0; bi < 3; ++bi) {
+            d48->bindings.push_back(make_trs_binding(bones[bi], anim::kTransformScale, 3, fc));
+            add_streamed_curve(*d48, {{0.0f, 1.0f}, {1.0f, 2.0f}}, true);
+            add_streamed_curve(*d48, {{0.0f, 1.0f}, {1.0f, 1.5f}}, true);
+            add_streamed_curve(*d48, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);
+            fc += 3;
+        }
+        d48->normalize_streamed_sentinels();
+        auto* c48 = make_clip("SkeletalTRS", 1.0f, true, d48);
+        anim::StateMachine sm48;
+        sm48.states = {state("Run", 0)};
+        auto* ctrl48 = make_ctrl({c48}, {}, {sm48}, {anim::Layer{}});
+        finalize_ctrl(ctrl48);
+
+        auto* root48 = make_go("batched-trs-root", nullptr);
+        auto* gb0 = make_go("b0", root48->transform());
+        auto* gb1 = make_go("b1", gb0->transform());
+        auto* gb2 = make_go("b2", gb1->transform());
+        auto* a48 = new Animator();
+        a48->controller = ctrl48;
+        root48->add_component(a48);
+        a48->ensure_initialized();
+
+        // Frame 1: bind & populate initial pose, then warm world-pose cache on all bones.
+        anim::update_one(a48, 0.1f);
+        (void)gb0->transform()->position();
+        (void)gb1->transform()->position();
+        (void)gb2->transform()->position();
+
+        const uint64_t v0_before = gb0->transform()->transform_version;
+
+        // Frame 2: advance 0.25s so P+R+S all change on b0 & b2, and P+S change (R unchanged) on b1.
+        // Because P/R/S are grouped per bone and dirtying is coalesced, transform_version must advance
+        // by exactly 1 step per bone (3 total global bumps across the 3 bones, not 8).
+        anim::update_one(a48, 0.25f);
+        const uint64_t v0_after = gb0->transform()->transform_version;
+        const uint64_t v1_after = gb1->transform()->transform_version;
+        const uint64_t v2_after = gb2->transform()->transform_version;
+        expect(v0_after > v0_before && v1_after == v0_after + 1 && v2_after == v1_after + 1,
+               "Batched TRS: P/R/S writes coalesce to exactly one mark_transform_changed_from_animator() per dirty bone");
+
+        // Verify local AND lazy-cached world poses are freshly updated (not stale).
+        const Vector3 expected_b0_pos{3.5f, 0.7f, 1.05f};
+        expect(near(gb0->transform()->local_position.x, expected_b0_pos.x) &&
+                   near(gb0->transform()->local_scale.x, 1.35f) &&
+                   near(gb0->transform()->position().x, expected_b0_pos.x) &&
+                   gb0->transform()->local_rotation.y > 0.1f &&
+                   !near(gb2->transform()->position().x, 0.0f),
+               "Batched TRS: local and lazy-cached world transforms reflect all coalesced P/R/S writes");
+
+        // Also verify pooled SetActive(false)/SetActive(true) bind-cache reuse preserves batched grouping.
+        player::set_active(root48, false);
+        player::set_active(root48, true);
+        anim::update_one(a48, 0.1f);
+        const uint64_t pv0 = gb0->transform()->transform_version;
+        anim::update_one(a48, 0.2f);
+        expect(gb0->transform()->transform_version > pv0 &&
+                   gb1->transform()->transform_version == gb0->transform()->transform_version + 1 &&
+                   gb2->transform()->transform_version == gb1->transform()->transform_version + 1,
+               "Batched TRS: AnimatorBindCache reactivation preserves per-bone TRS grouping");
+
+        // Also verify script-barrier preservation (Kind::Active between P and R on same bone) and RectTransform target.
+        {
+            auto d_bar = std::make_shared<anim::ClipData>();
+            uint32_t fc_b = 0;
+            // Position(bar_bone), Active(toggle_child) [script barrier], Rotation(bar_bone),
+            // plus RectTransform Position/Rotation/Scale on rt_child.
+            d_bar->bindings.push_back(make_trs_binding("bar_bone", anim::kTransformPosition, 3, fc_b));
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 4.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            fc_b += 3;
+
+            anim::Binding b_act;
+            b_act.path = h("toggle_child");
+            b_act.type_id = 1;  // GameObject
+            b_act.custom_type = anim::kCustomNone;
+            b_act.attribute = h("m_IsActive");
+            b_act.curves = 1;
+            b_act.first_curve = fc_b;
+            d_bar->bindings.push_back(b_act);
+            add_streamed_curve(*d_bar, {{0.0f, 1.0f}, {0.2f, 0.0f}, {0.5f, 1.0f}}, false);
+            fc_b += 1;
+
+            d_bar->bindings.push_back(make_trs_binding("bar_bone", anim::kTransformRotation, 4, fc_b));
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.70710678f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 1.0f}, {1.0f, 0.70710678f}}, true);
+            fc_b += 4;
+
+            d_bar->bindings.push_back(make_trs_binding("rt_child", anim::kTransformPosition, 3, fc_b));
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 8.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 2.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            fc_b += 3;
+            d_bar->bindings.push_back(make_trs_binding("rt_child", anim::kTransformRotation, 4, fc_b));
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 0.0f}, {1.0f, 0.70710678f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 1.0f}, {1.0f, 0.70710678f}}, true);
+            fc_b += 4;
+            d_bar->bindings.push_back(make_trs_binding("rt_child", anim::kTransformScale, 3, fc_b));
+            add_streamed_curve(*d_bar, {{0.0f, 1.0f}, {1.0f, 3.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);
+            add_streamed_curve(*d_bar, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);
+            fc_b += 3;
+            d_bar->normalize_streamed_sentinels();
+
+            auto* c_bar = make_clip("BarrierAndRT", 1.0f, true, d_bar);
+            anim::StateMachine sm_bar;
+            sm_bar.states = {state("Run", 0)};
+            auto* ctrl_bar = make_ctrl({c_bar}, {}, {sm_bar}, {anim::Layer{}});
+            finalize_ctrl(ctrl_bar);
+
+            auto* root_bar = make_go("batched-trs-barrier", nullptr);
+            auto* g_bb = make_go("bar_bone", root_bar->transform());
+            auto* g_tog = make_go("toggle_child", root_bar->transform());
+            auto* g_rt = new GameObject();
+            g_rt->name = "rt_child";
+            auto* rtr = new RectTransform();
+            g_rt->add_component(rtr);
+            rtr->set_parent(root_bar->transform(), false);
+            auto* a_bar = new Animator();
+            a_bar->controller = ctrl_bar;
+            root_bar->add_component(a_bar);
+            a_bar->ensure_initialized();
+
+            anim::update_one(a_bar, 0.1f);
+            const uint64_t bb_v_before = g_bb->transform()->transform_version;
+            anim::update_one(a_bar, 0.25f);  // t=0.35: bar_bone P changes, Active toggles 1->0, bar_bone R changes
+            // Because Active is a script barrier between P and R, P flushes before Active and R flushes after -> 2 bumps.
+            expect(g_bb->transform()->transform_version >= bb_v_before + 2 && !g_tog->active_self() &&
+                       near(g_bb->transform()->local_position.x, 1.4f) && g_bb->transform()->local_rotation.y > 0.1f &&
+                       near(rtr->local_position.x, 2.8f) && rtr->local_rotation.z > 0.1f && near(rtr->local_scale.x, 1.7f),
+                   "Batched TRS: respects Active script barrier between P and R and handles RectTransform target");
+
+            player::destroy_immediate(root_bar);
+            retire_object(ctrl_bar);
+            retire_object(c_bar);
+        }
+
+        player::destroy_immediate(root48);
+        retire_object(ctrl48);
+        retire_object(c48);
+    }
+
+    // 49. Chunked StreamedCursor + sentinel normalization: bit-exact parity across forward/backward/wrap/subset/non-finite seeks.
+    {
+        auto build_staggered_clip = [](bool normalize) {
+            auto d = std::make_shared<anim::ClipData>();
+            constexpr uint32_t kCont = 67;  // > 4 chunks of 16, non-multiple of 4 & 16
+            constexpr uint32_t kDisc = 19;  // > 1 chunk of 16
+            d->seg_begin.push_back(0);
+            for (uint32_t c = 0; c < kCont; ++c) {
+                if (c == 20) {
+                    // Empty curve (b == e) inside chunk 1: must output 0.0f without caching invalid state.
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    continue;
+                }
+                // Leading Unity -FLT_MAX sentinel
+                d->segs.push_back({-FLT_MAX, 0.0f, 0.0f, 0.0f, float(c) * 0.25f - 3.0f});
+                if (c == 33) {
+                    // Curve with a negative first real keyframe after the -FLT_MAX sentinel.
+                    d->segs.push_back({-0.5f, 0.2f, -0.4f, 1.25f, 2.5f});
+                    d->segs.push_back({0.25f, -0.1f, 0.3f, 0.5f, 4.0f});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    continue;
+                }
+                // Staggered cubic Hermite keys so chunk 0 crosses keys at different times than chunks 1..4.
+                const float phase = float(c / 16u) * 0.17f + float(c % 7u) * 0.013f;
+                const int nkeys = (c == 35) ? 0 : 5;  // curve 35: sentinel-only constant curve
+                for (int k = 0; k < nkeys; ++k) {
+                    const float kt = phase + float(k) * 0.31f;
+                    const float a = ((c % 3u) == 0 ? 0.5f : -0.35f) * float(k + 1);
+                    const float b = 0.25f * float((c + k) % 5u) - 0.5f;
+                    const float cv = 0.75f * float(k) - 0.2f * float(c % 4u);
+                    const float dv = float(c) * 0.1f + float(k) * 1.25f;
+                    d->segs.push_back({kt, a, b, cv, dv});
+                    // Duplicate timestamp on curve 17 to test duplicate-key stability
+                    if (c == 17 && k == 2) {
+                        d->segs.push_back({kt, a * 0.5f, b + 1.0f, cv - 0.5f, dv + 2.0f});
+                    }
+                }
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+            }
+            for (uint32_t j = 0; j < kDisc; ++j) {
+                d->segs.push_back({-FLT_MAX, 0.0f, 0.0f, 0.0f, float(j)});
+                const float base = 0.1f + float(j % 5u) * 0.07f;
+                for (int k = 0; k < 4; ++k) {
+                    d->segs.push_back({base + float(k) * 0.4f, 0.0f, 0.0f, 0.0f, float(j * 10u + uint32_t(k))});
+                }
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+            }
+            d->streamed_count = kCont + kDisc;
+            d->continuous_streamed_count = kCont;
+            d->start = 0.0f;
+            d->stop = 2.0f;
+            // Create 1-curve bindings so build_curve_subset can pick arbitrary subsets.
+            for (uint32_t i = 0; i < d->streamed_count; ++i) {
+                anim::Binding b;
+                b.first_curve = i;
+                b.curves = 1;
+                d->bindings.push_back(b);
+            }
+            if (normalize) d->normalize_streamed_sentinels();
+            return d;
+        };
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool norm = (pass == 1);
+            auto clip = build_staggered_clip(norm);
+            const uint32_t n = clip->streamed_count;
+            std::vector<float> out(n + 3, 0.0f);
+            anim::ClipData::StreamedCursor cursor;
+
+            // Sequence covering: negative t before & after negative keyframe (-0.5), forward small steps
+            // (chunk hits & single-chunk misses), exact duplicate key time, loop wrap back to 0,
+            // backward steps, large jumps, and non-finite t.
+            std::vector<float> times = {-0.75f, -0.5f, -0.25f, 0.0f, 0.01f, 0.02f, 0.05f, 0.15f, 0.20f, 0.35f, 0.50f,
+                                        0.17f + 0.013f * 3.0f + 2.0f * 0.31f,  // exact duplicate key on curve 17
+                                        0.85f, 1.25f, 1.75f, 2.5f,
+                                        0.0f, 0.02f, 1.4f, 0.9f, 0.4f, 0.1f, -0.25f, -0.6f,
+                                        -std::numeric_limits<float>::infinity(),
+                                        std::numeric_limits<float>::infinity(),
+                                        std::numeric_limits<float>::quiet_NaN(),
+                                        0.6f, 0.61f};
+            bool full_exact = true;
+            for (float t : times) {
+                clip->sample_dynamic(t, out.data(), &cursor);
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float ref = clip->sample_curve(i, t);
+                    if (std::isnan(ref)) {
+                        if (!std::isnan(out[i])) full_exact = false;
+                    } else if (out[i] != ref) {
+                        full_exact = false;
+                    }
+                }
+            }
+            expect(full_exact && (!norm || clip->streamed_branchless),
+                   norm ? "Chunked StreamedCursor (normalized): bit-exact parity across forward/backward/wrap/non-finite"
+                        : "Chunked StreamedCursor (raw sentinels): bit-exact parity across forward/backward/wrap/non-finite");
+
+            // Verify per-chunk isolation: when chunk 0 crosses a keyframe, chunk 3's interval remains valid
+            // (chunk 1 has an empty curve so its chunk range intentionally stays uncached).
+            clip->sample_dynamic(0.005f, out.data(), &cursor);
+            const float c3_lo = cursor.chunks[3].valid_lo;
+            const float c3_hi = cursor.chunks[3].valid_hi;
+            // Advance past chunk 0's earliest key (0.013) while staying inside chunk 3's interval (< 0.51).
+            clip->sample_dynamic(0.02f, out.data(), &cursor);
+            expect(cursor.chunks[3].valid_lo == c3_lo && cursor.chunks[3].valid_hi == c3_hi &&
+                       0.02f >= c3_lo && 0.02f < c3_hi && cursor.chunks[1].valid_lo > cursor.chunks[1].valid_hi &&
+                       out[20] == 0.0f,
+                   norm ? "Chunked StreamedCursor (normalized): unrelated chunk stays cached and empty-curve chunk stays uncached"
+                        : "Chunked StreamedCursor (raw sentinels): unrelated chunk stays cached and empty-curve chunk stays uncached");
+
+            // Verify sample_subset_dynamic parity across the same seek sequence (spanning multiple subset chunks).
+            std::vector<uint32_t> sub_bindings;
+            for (uint32_t i = 0; i < n; i += 2) sub_bindings.push_back(i);  // 34 cont + 10 disc = 3+1 chunks
+            anim::ClipData::CurveSubset subset;
+            clip->build_curve_subset(sub_bindings, subset);
+            bool subset_exact = true;
+            for (float t : times) {
+                std::fill(out.begin(), out.end(), -999.0f);
+                clip->sample_subset_dynamic(t, out.data(), subset, &cursor);
+                for (uint32_t ci : subset.streamed_cont) {
+                    const float ref = clip->sample_curve(ci, t);
+                    if (std::isnan(ref) ? !std::isnan(out[ci]) : (out[ci] != ref)) subset_exact = false;
+                }
+                for (uint32_t ci : subset.streamed_disc) {
+                    const float ref = clip->sample_curve(ci, t);
+                    if (std::isnan(ref) ? !std::isnan(out[ci]) : (out[ci] != ref)) subset_exact = false;
+                }
+            }
+            expect(subset_exact,
+                   norm ? "Chunked StreamedCursor subset (normalized): bit-exact parity across seeks"
+                        : "Chunked StreamedCursor subset (raw sentinels): bit-exact parity across seeks");
+        }
+    }
+
+    // 50. CullingCache mid-frame verification: avoids full rebuild on ran_scripts when no camera changes,
+    //     yet immediately detects mid-pass camera move, FOV change, and enable/disable.
+    {
+        auto* cam50_parent = make_go("cull50-cam-parent", nullptr);
+        auto* cam50_go = make_go("cull50-cam", cam50_parent->transform());
+        cam50_go->transform()->set_local_position({0.0f, 0.0f, -10.0f});
+        auto* cam50 = new Camera();
+        cam50->orthographic = false;
+        cam50->field_of_view = 60.0f;
+        cam50->near_clip = 0.1f;
+        cam50->far_clip = 100.0f;
+        cam50->culling_mask = 0xffffffffu;
+        cam50_go->add_component(cam50);
+        const int prev_sw = player::state.screen_width;
+        const int prev_sh = player::state.screen_height;
+        player::state.screen_width = 960;
+        player::state.screen_height = 544;
+
+        // Animator 1: fires an AnimationEvent every frame (ran_scripts == true).
+        auto* c_ev = event_clip("Ev50", 1.0f, true, {{0.05f, "Ping50"}, {0.15f, "Ping50"}, {0.25f, "Ping50"},
+                                                     {0.35f, "Ping50"}, {0.45f, "Ping50"}, {0.55f, "Ping50"},
+                                                     {0.65f, "Ping50"}, {0.75f, "Ping50"}, {0.85f, "Ping50"},
+                                                     {0.95f, "Ping50"}});
+        anim::StateMachine sm_ev;
+        sm_ev.states = {state("Run", 0)};
+        auto* ctrl_ev = make_ctrl({c_ev}, {}, {sm_ev}, {anim::Layer{}});
+        finalize_ctrl(ctrl_ev);
+        auto* a_ev = make_animator("cull50-ev", ctrl_ev);
+
+        // Animators 2 & 3: CullCompletely with visible SpriteRenderers at origin.
+        auto d_mov = std::make_shared<anim::ClipData>();
+        d_mov->bindings = {pos_binding("ch")};
+        add_streamed_curve(*d_mov, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+        add_streamed_curve(*d_mov, {{0.0f, 0.0f}}, false);
+        add_streamed_curve(*d_mov, {{0.0f, 0.0f}}, false);
+        d_mov->normalize_streamed_sentinels();
+        auto* c_mov = make_clip("Mov50", 1.0f, true, d_mov);
+        anim::StateMachine sm_mov;
+        sm_mov.states = {state("Run", 0)};
+        auto* ctrl_mov = make_ctrl({c_mov}, {}, {sm_mov}, {anim::Layer{}});
+        finalize_ctrl(ctrl_mov);
+
+        auto make_culled_anim = [&](const char* name, Transform*& out_ch) {
+            auto* go = make_go(name, nullptr);
+            go->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            auto* ch = make_go("ch", go->transform());
+            out_ch = ch->transform();
+            auto* sr = new render::SpriteRenderer();
+            sr->enabled = true;
+            sr->sprite = sprite0;
+            go->add_component(sr);
+            auto* an = new Animator();
+            an->culling_mode = 2;  // CullCompletely
+            an->controller = ctrl_mov;
+            go->add_component(an);
+            an->ensure_initialized();
+            return an;
+        };
+        Transform* ch2 = nullptr;
+        Transform* ch3 = nullptr;
+        auto* a_c2 = make_culled_anim("cull50-c2", ch2);
+        auto* a_c3 = make_culled_anim("cull50-c3", ch3);
+
+        // Warm up initial list build, then reset stats and run 3 frames where Animator 1 fires events
+        // (ran_scripts == true) while no camera changes.
+        anim::reset_culling_cache_stats();
+        g_events = 0;
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        anim::update(0.1f, 0.1f, 1.0f);
+        const anim::CullingCacheStats st1 = anim::culling_cache_stats();
+        expect(g_events >= 3 && st1.list_rebuilds <= 1 && st1.frustum_rebuilds <= 1 && st1.cache_hits >= 5 &&
+                   ch2->local_position.x > 2.5f && ch3->local_position.x > 2.5f,
+               "CullingCache: ran_scripts with unchanged camera does not rebuild camera list or frustums");
+
+        // Mid-pass camera mutation via event observer: move camera far away -> Animator 2 culled same frame!
+        static Camera* s_cam50 = nullptr;
+        static Transform* s_cam50_parent = nullptr;
+        static int s_cam50_action = 0;
+        s_cam50 = cam50;
+        s_cam50_parent = cam50_parent->transform();
+        s_cam50_action = 1;
+        anim::set_event_observer_for_test([](GameObject*, const anim::Event& e) {
+            on_event(nullptr, e);
+            if (!s_cam50 || e.function != "Ping50") return;
+            if (s_cam50_action == 1) {
+                s_cam50->game_object->transform()->set_local_position({500.0f, 0.0f, -10.0f});
+            } else if (s_cam50_action == 2) {
+                s_cam50->enabled = false;
+            } else if (s_cam50_action == 3) {
+                s_cam50->field_of_view = 1.0f;
+            } else if (s_cam50_action == 4) {
+                s_cam50_parent->set_local_position({500.0f, 0.0f, 0.0f});
+            } else if (s_cam50_action == 5) {
+                player::set_active(s_cam50->game_object, false);
+            }
+        });
+
+        const float ch2_before_move = ch2->local_position.x;
+        const uint64_t list_before = anim::culling_cache_stats().list_rebuilds;
+        const uint64_t frust_before = anim::culling_cache_stats().frustum_rebuilds;
+        anim::update(0.1f, 0.1f, 1.0f);  // Ping50 moves camera to x=500 before a_c2 runs
+        const anim::CullingCacheStats st_move = anim::culling_cache_stats();
+        expect(near(ch2->local_position.x, ch2_before_move) && st_move.list_rebuilds == list_before &&
+                   st_move.frustum_rebuilds == frust_before + 1,
+               "CullingCache: mid-pass camera Transform move rebuilds frustum once and culls same frame");
+
+        // Move camera back, then disable camera mid-pass -> Animator 2 culled same frame without list rebuild!
+        cam50_go->transform()->set_local_position({0.0f, 0.0f, -10.0f});
+        s_cam50_action = 2;
+        const float ch2_before_dis = ch2->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);  // Ping50 disables cam50 before a_c2 runs
+        expect(near(ch2->local_position.x, ch2_before_dis) &&
+                   anim::culling_cache_stats().list_rebuilds == list_before,
+               "CullingCache: mid-pass Camera.enabled=false culls same frame without player::cameras() rebuild");
+
+        // Re-enable camera, place a_c2 off-axis at x=5 so FOV=60 sees it, then narrow FOV to 1 deg mid-pass -> culled!
+        cam50->enabled = true;
+        a_c2->game_object->transform()->set_local_position({4.0f, 0.0f, 0.0f});
+        s_cam50_action = 0;
+        anim::update(0.1f, 0.1f, 1.0f);  // visible at FOV=60
+        const float ch2_after_vis = ch2->local_position.x;
+        s_cam50_action = 3;
+        const uint64_t frust_before_fov = anim::culling_cache_stats().frustum_rebuilds;
+        anim::update(0.1f, 0.1f, 1.0f);  // Ping50 narrows FOV to 1 deg before a_c2 runs
+        expect(ch2_after_vis > ch2_before_dis && near(ch2->local_position.x, ch2_after_vis) &&
+                   anim::culling_cache_stats().frustum_rebuilds == frust_before_fov + 1,
+               "CullingCache: mid-pass Camera.fieldOfView change updates frustum and culls same frame");
+
+        // Restore FOV & position, then move camera PARENT mid-pass -> frustum rebuilds and culls same frame!
+        cam50->field_of_view = 60.0f;
+        a_c2->game_object->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+        s_cam50_action = 0;
+        anim::update(0.1f, 0.1f, 1.0f);
+        const float ch2_before_pmove = ch2->local_position.x;
+        const uint64_t frust_before_pmove = anim::culling_cache_stats().frustum_rebuilds;
+        s_cam50_action = 4;
+        anim::update(0.1f, 0.1f, 1.0f);  // Ping50 moves cam50_parent to x=500 before a_c2 runs
+        expect(near(ch2->local_position.x, ch2_before_pmove) &&
+                   anim::culling_cache_stats().list_rebuilds == list_before &&
+                   anim::culling_cache_stats().frustum_rebuilds == frust_before_pmove + 1,
+               "CullingCache: mid-pass camera parent Transform move rebuilds frustum and culls same frame");
+
+        // Restore parent, then SetActive(false) on camera GameObject mid-pass -> culls same frame without list rebuild!
+        cam50_parent->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+        s_cam50_action = 0;
+        anim::update(0.1f, 0.1f, 1.0f);
+        const float ch2_before_inact = ch2->local_position.x;
+        s_cam50_action = 5;
+        anim::update(0.1f, 0.1f, 1.0f);  // Ping50 deactivates cam50_go before a_c2 runs
+        expect(ch2_before_inact > ch2_before_pmove && near(ch2->local_position.x, ch2_before_inact) &&
+                   anim::culling_cache_stats().list_rebuilds == list_before,
+               "CullingCache: mid-pass camera GameObject SetActive(false) culls same frame without list rebuild");
+
+        // Detached camera edge case: new Camera() not yet attached during frame -> later add_component attaches it.
+        player::set_active(cam50_go, false);
+        auto* detached_cam = new Camera();
+        detached_cam->orthographic = true;
+        detached_cam->orthographic_size = 10.0f;
+        detached_cam->culling_mask = 0xffffffffu;
+        s_cam50_action = 0;
+        const float ch2_before_det = ch2->local_position.x;
+        anim::update(0.1f, 0.1f, 1.0f);  // detached_cam filtered out -> has_unattached=true, a_c2 culled
+        auto* det_go = make_go("cull50-det-cam", nullptr);
+        det_go->add_component(detached_cam);  // attaches without bumping class_generation(Camera)
+        anim::update(0.1f, 0.1f, 1.0f);  // has_unattached forces list rebuild -> a_c2 now visible and advances!
+        expect(ch2->local_position.x > ch2_before_det,
+               "CullingCache: detached Camera attached later is picked up on next verify");
+
+        anim::set_event_observer_for_test(on_event);
+        player::state.screen_width = prev_sw;
+        player::state.screen_height = prev_sh;
+        player::destroy_immediate(det_go);
+        player::destroy_immediate(a_c3->game_object);
+        player::destroy_immediate(a_c2->game_object);
+        player::destroy_immediate(a_ev->game_object);
+        player::destroy_immediate(cam50_parent);
+        retire_object(ctrl_mov);
+        retire_object(c_mov);
+        retire_object(ctrl_ev);
+        retire_object(c_ev);
+    }
+
+    // 51. 2D Simple Directional BlendTree precomputed trig: exact parity with unfinalized evaluation.
+    {
+        auto make_const_clip = [&](const char* name, float val) {
+            auto d = std::make_shared<anim::ClipData>();
+            d->bindings = {pos_binding("")};
+            d->constants = {val, 0.0f, 0.0f};
+            return make_clip(name, 1.0f, true, d);
+        };
+        auto* c_center = make_const_clip("S2D_C", 1.0f);
+        auto* c_e = make_const_clip("S2D_E", 2.0f);
+        auto* c_ne = make_const_clip("S2D_NE", 3.0f);
+        auto* c_n = make_const_clip("S2D_N", 5.0f);
+        auto* c_w = make_const_clip("S2D_W", 7.0f);
+        auto* c_s = make_const_clip("S2D_S", 11.0f);
+
+        auto build_s2d_ctrl = [&](bool do_finalize) {
+            anim::BlendTree bt;
+            anim::BlendNode root;
+            root.type = anim::kBlendSimpleDirectional2D;
+            root.param_x = h("MX");
+            root.param_y = h("MY");
+            root.children = {1, 2, 3, 4, 5, 6};
+            root.positions = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.6f, 0.8f}, {0.0f, 1.0f}, {-1.0f, 0.0f}, {0.0f, -1.0f}};
+            bt.nodes.push_back(root);
+            for (uint32_t i = 0; i < 6; ++i) {
+                anim::BlendNode leaf;
+                leaf.clip_index = i;
+                bt.nodes.push_back(leaf);
+            }
+            anim::State st;
+            st.name_hash = h("Move");
+            st.full_path_hash = h("Base Layer.Move");
+            st.blend_tree_index = {0};
+            st.blend_trees.push_back(bt);
+            anim::StateMachine sm;
+            sm.states = {st};
+            auto* c = make_ctrl({c_center, c_e, c_ne, c_n, c_w, c_s},
+                                {{h("MX"), anim::kParamFloat, 0.0f}, {h("MY"), anim::kParamFloat, 0.0f}}, {sm},
+                                {anim::Layer{}});
+            if (do_finalize) finalize_ctrl(c);
+            return c;
+        };
+
+        auto* ctrl_fin = build_s2d_ctrl(true);
+        auto* ctrl_raw = build_s2d_ctrl(false);
+        const anim::BlendNode& fn = ctrl_fin->data->state_machines[0].states[0].blend_trees[0].nodes[0];
+        expect(fn.simple2d_center == 0 && fn.simple2d_angles.size() == 6,
+               "Simple2D BlendTree: finalize() precomputes center index and child angles");
+
+        auto* a_fin = make_animator("s2d-fin", ctrl_fin);
+        auto* a_raw = make_animator("s2d-raw", ctrl_raw);
+        const std::pair<float, float> probes[] = {{0.0f, 0.0f},   {1.0f, 0.0f},   {0.5f, 0.0f},
+                                                  {0.8f, 0.4f},   {0.3f, 0.9f},   {-0.5f, 0.5f},
+                                                  {-0.7f, -0.7f}, {0.4f, -0.6f},  {2.0f, -1.0f}};
+        bool s2d_exact = true;
+        for (const auto& [mx, my] : probes) {
+            anim::set_float(a_fin, int32_t(h("MX")), mx);
+            anim::set_float(a_fin, int32_t(h("MY")), my);
+            anim::set_float(a_raw, int32_t(h("MX")), mx);
+            anim::set_float(a_raw, int32_t(h("MY")), my);
+            anim::update_one(a_fin, 0.016f);
+            anim::update_one(a_raw, 0.016f);
+            if (a_fin->game_object->transform()->local_position.x != a_raw->game_object->transform()->local_position.x)
+                s2d_exact = false;
+        }
+        expect(s2d_exact, "Simple2D BlendTree: precomputed trig matches unfinalized evaluation bit-for-bit");
+
+        player::destroy_immediate(a_fin->game_object);
+        player::destroy_immediate(a_raw->game_object);
+        retire_object(ctrl_fin);
+        retire_object(ctrl_raw);
+        retire_object(c_center);
+        retire_object(c_e);
+        retire_object(c_ne);
+        retire_object(c_n);
+        retire_object(c_w);
+        retire_object(c_s);
     }
 
     delete move;
