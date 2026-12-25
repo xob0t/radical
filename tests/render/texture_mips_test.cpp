@@ -58,6 +58,40 @@ int main() {
         std::vector<uint8_t> out;
         check(!fmt::decode(fmt::tex::BC7, 8, 8, 1, std::move(data), f, out), "decode(moved BC7): short input fails");
     }
+    // box_downsample_rgba8: 4x4 -> 2x2 -> 1x1 averages 2x2 quads with rounded division.
+    {
+        std::vector<uint8_t> img(4 * 4 * 4, 0);
+        auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            uint8_t* p = img.data() + (size_t(y) * 4u + size_t(x)) * 4u;
+            p[0] = r; p[1] = g; p[2] = b; p[3] = a;
+        };
+        // Top-left 2x2: average of (0, 2, 4, 6) = 3; alpha 255
+        set_px(0, 0, 0, 10, 20, 255);
+        set_px(1, 0, 2, 10, 20, 255);
+        set_px(0, 1, 4, 10, 20, 255);
+        set_px(1, 1, 6, 10, 20, 255);
+        // Remaining pixels: (100, 100, 100, 255)
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x)
+                if (x >= 2 || y >= 2) set_px(x, y, 100, 100, 100, 255);
+        int w = 4, h = 4;
+        const bool ok1 = fmt::box_downsample_rgba8(img, w, h, 1);
+        check(ok1 && w == 2 && h == 2 && img.size() == 16 &&
+                  img[0] == 3 && img[1] == 10 && img[2] == 20 && img[3] == 255 &&
+                  img[4] == 100 && img[8] == 100 && img[12] == 100,
+              "box_downsample_rgba8: 4x4 -> 2x2 averages each 2x2 block");
+        const bool ok2 = fmt::box_downsample_rgba8(img, w, h, 1);
+        // (3 + 100 + 100 + 100 + 2) / 4 = 76
+        check(ok2 && w == 1 && h == 1 && img.size() == 4 && img[0] == 76 && img[3] == 255,
+              "box_downsample_rgba8: 2x2 -> 1x1 averages to single texel");
+    }
+    // box_downsample_rgba8: rejects mismatched buffer size without mutating dimensions.
+    {
+        std::vector<uint8_t> bad(12, 0);
+        int w = 4, h = 4;
+        check(!fmt::box_downsample_rgba8(bad, w, h, 1) && w == 4 && h == 4,
+              "box_downsample_rgba8: mismatched buffer size fails cleanly");
+    }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;

@@ -519,4 +519,37 @@ bool decode_stream(int32_t tf, int width, int height, int mips, uint64_t base_of
     return true;
 }
 
+bool box_downsample_rgba8(std::vector<uint8_t>& pixels, int& width, int& height, int steps) {
+    if (width <= 0 || height <= 0 || steps < 0) return false;
+    const uint64_t expected = uint64_t(width) * uint64_t(height) * 4ull;
+    if (pixels.size() != expected) return false;
+    int cur_w = width, cur_h = height;
+    for (int s = 0; s < steps; ++s) {
+        const int next_w = std::max(1, cur_w >> 1);
+        const int next_h = std::max(1, cur_h >> 1);
+        std::vector<uint8_t> down(size_t(next_w) * size_t(next_h) * 4u);
+        for (int y = 0; y < next_h; ++y) {
+            const int sy0 = y * 2;
+            const int sy1 = std::min(sy0 + 1, cur_h - 1);
+            for (int x = 0; x < next_w; ++x) {
+                const int sx0 = x * 2;
+                const int sx1 = std::min(sx0 + 1, cur_w - 1);
+                const uint8_t* p00 = pixels.data() + (size_t(sy0) * size_t(cur_w) + size_t(sx0)) * 4u;
+                const uint8_t* p10 = pixels.data() + (size_t(sy0) * size_t(cur_w) + size_t(sx1)) * 4u;
+                const uint8_t* p01 = pixels.data() + (size_t(sy1) * size_t(cur_w) + size_t(sx0)) * 4u;
+                const uint8_t* p11 = pixels.data() + (size_t(sy1) * size_t(cur_w) + size_t(sx1)) * 4u;
+                uint8_t* out = down.data() + (size_t(y) * size_t(next_w) + size_t(x)) * 4u;
+                for (int c = 0; c < 4; ++c)
+                    out[c] = uint8_t((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+            }
+        }
+        pixels = std::move(down);
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    width = cur_w;
+    height = cur_h;
+    return true;
+}
+
 }  // namespace radical::render::fmt
