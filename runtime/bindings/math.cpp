@@ -8,8 +8,12 @@
 //
 // Unity 6000.3 renamed most of these to Internal_*; 6000.0 games still call the older names, so both
 // are bound to the same functions.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <string>
+#include <string_view>
 
 #include "bindings/marshal.h"
 #include "core/det_math.h"
@@ -19,6 +23,7 @@
 #include "player/timing.h"
 #include "render/matrix.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
 
 using namespace radical;
 namespace um = radical::unity_math;
@@ -58,6 +63,22 @@ RADICAL_ICALL("UnityEngine.Bounds::Contains_Injected(UnityEngine.Bounds&,UnityEn
 RADICAL_ICALL("UnityEngine.Bounds::Internal_Contains(UnityEngine.Vector3&)", bool,
               bounds_internal_contains, (const bindings::Bounds* self, const Vector3* point)) {
     return bounds_contains(self, point);
+}
+
+RADICAL_ICALL("UnityEngine.Bounds::SqrDistance_Injected(UnityEngine.Bounds&,UnityEngine.Vector3&)", float,
+              bounds_sqr_distance, (const bindings::Bounds* bounds, const Vector3* point)) {
+    if (!bounds || !point) return 0.0f;
+    auto axis_dist = [](float p, float c, float e) {
+        const float lo = c - e;
+        const float hi = c + e;
+        if (p < lo) return lo - p;
+        if (p > hi) return p - hi;
+        return 0.0f;
+    };
+    const float dx = axis_dist(point->x, bounds->center.x, bounds->extents.x);
+    const float dy = axis_dist(point->y, bounds->center.y, bounds->extents.y);
+    const float dz = axis_dist(point->z, bounds->center.z, bounds->extents.z);
+    return dx * dx + dy * dy + dz * dz;
 }
 
 // --- Quaternion -----------------------------------------------------------------------------------
@@ -411,6 +432,193 @@ RADICAL_ICALL("UnityEngine.Matrix4x4::GetRotation_Injected(UnityEngine.Matrix4x4
     Vector3 z{m->at(0, 2), m->at(1, 2), m->at(2, 2)};
     Vector3 y{m->at(0, 1), m->at(1, 1), m->at(2, 1)};
     *ret = um::look_rotation(z, y);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::IsIdentity_Injected(UnityEngine.Matrix4x4&)", bool, matrix_is_identity,
+              (const Matrix4* m)) {
+    if (!m) return false;
+    constexpr float kEps = 1e-5f;
+    for (int i = 0; i < 16; ++i) {
+        const float expected = (i % 5 == 0) ? 1.0f : 0.0f;
+        if (!(std::fabs(m->m[i] - expected) <= kEps)) return false;
+    }
+    return true;
+}
+
+// --- Hash128 --------------------------------------------------------------------------------------
+
+namespace {
+
+struct Hash128 {
+    uint64_t u64_0;
+    uint64_t u64_1;
+};
+static_assert(sizeof(Hash128) == 16, "UnityEngine.Hash128 layout");
+
+struct Color32 {
+    uint8_t r, g, b, a;
+};
+static_assert(sizeof(Color32) == 4, "UnityEngine.Color32 layout");
+
+struct Plane {
+    Vector3 normal;
+    float distance;
+};
+static_assert(sizeof(Plane) == 16, "UnityEngine.Plane layout");
+
+int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool parse_html_color(std::string_view s, Color32& out) {
+    out = {0, 0, 0, 0};
+    if (s.empty()) return false;
+    if (s[0] == '#') {
+        const size_t digits = s.size() - 1;
+        if (digits == 3 || digits == 4) {
+            int d[4] = {0, 0, 0, 15};
+            for (size_t i = 0; i < digits; ++i) {
+                d[i] = hex_nibble(s[1 + i]);
+                if (d[i] < 0) return false;
+            }
+            out = {uint8_t(d[0] * 17), uint8_t(d[1] * 17), uint8_t(d[2] * 17), uint8_t(d[3] * 17)};
+            return true;
+        }
+        if (digits == 6 || digits == 8) {
+            uint8_t c[4] = {0, 0, 0, 255};
+            const size_t channels = digits / 2;
+            for (size_t i = 0; i < channels; ++i) {
+                const int hi = hex_nibble(s[1 + i * 2]);
+                const int lo = hex_nibble(s[2 + i * 2]);
+                if (hi < 0 || lo < 0) return false;
+                c[i] = uint8_t((hi << 4) | lo);
+            }
+            out = {c[0], c[1], c[2], c[3]};
+            return true;
+        }
+        return false;
+    }
+
+    // Unity's named HTML colors (ASCII case-insensitive).
+    if (s.size() > 16) return false;
+    char lower[16];
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(s[i]);
+        lower[i] = (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : char(ch);
+    }
+    const std::string_view name(lower, s.size());
+
+    struct NamedColor {
+        const char* name;
+        Color32 color;
+    };
+    static constexpr NamedColor kNamedColors[] = {
+        {"red",       {255,   0,   0, 255}},
+        {"cyan",      {  0, 255, 255, 255}},
+        {"blue",      {  0,   0, 255, 255}},
+        {"darkblue",  {  0,   0, 160, 255}},
+        {"lightblue", {173, 216, 230, 255}},
+        {"purple",    {128,   0, 128, 255}},
+        {"yellow",    {255, 255,   0, 255}},
+        {"lime",      {  0, 255,   0, 255}},
+        {"fuchsia",   {255,   0, 255, 255}},
+        {"white",     {255, 255, 255, 255}},
+        {"silver",    {192, 192, 192, 255}},
+        {"grey",      {128, 128, 128, 255}},
+        {"gray",      {128, 128, 128, 255}},
+        {"black",     {  0,   0,   0, 255}},
+        {"orange",    {255, 165,   0, 255}},
+        {"brown",     {165,  42,  42, 255}},
+        {"maroon",    {128,   0,   0, 255}},
+        {"green",     {  0, 128,   0, 255}},
+        {"olive",     {128, 128,   0, 255}},
+        {"navy",      {  0,   0, 128, 255}},
+        {"teal",      {  0, 128, 128, 255}},
+        {"aqua",      {  0, 255, 255, 255}},
+        {"magenta",   {255,   0, 255, 255}},
+    };
+    for (const auto& entry : kNamedColors) {
+        if (name == entry.name) {
+            out = entry.color;
+            return true;
+        }
+    }
+    return false;
+}
+
+Plane make_normalized_plane(float a, float b, float c, float d) {
+    const float len = std::sqrt(a * a + b * b + c * c);
+    if (len > 0.0f) {
+        const float inv = 1.0f / len;
+        return {{a * inv, b * inv, c * inv}, d * inv};
+    }
+    return {{0.0f, 0.0f, 0.0f}, 0.0f};
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Hash128::Hash128ToStringImpl_Injected(UnityEngine.Hash128&)", Il2CppString*,
+              hash128_to_string_impl, (const Hash128* hash)) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    uint8_t bytes[16] = {};
+    if (hash) std::memcpy(bytes, hash, sizeof bytes);
+    char out[32];
+    for (int i = 0; i < 16; ++i) {
+        out[i * 2] = kHex[bytes[i] >> 4];
+        out[i * 2 + 1] = kHex[bytes[i] & 0x0f];
+    }
+    return il2cpp::il2cpp_string_new_len(out, 32);
+}
+
+// --- ColorUtility ---------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.ColorUtility::DoTryParseHtmlColor(System.String,UnityEngine.Color32&)", bool,
+              color_utility_try_parse_html, (Il2CppString* html_string, Color32* color)) {
+    Color32 parsed{0, 0, 0, 0};
+    const bool ok = html_string && parse_html_color(managed::to_utf8(html_string), parsed);
+    if (color) *color = parsed;
+    return ok;
+}
+
+// --- GeometryUtility ------------------------------------------------------------------------------
+
+// Gribb-Hartmann frustum plane extraction from world-to-projection matrix (OpenGL clip cube [-w, w]).
+// Plane order matches Unity's GeometryUtility.CalculateFrustumPlanes: Left, Right, Bottom, Top, Near, Far.
+RADICAL_ICALL("UnityEngine.GeometryUtility::Internal_ExtractPlanes_Injected(UnityEngine.Plane[],UnityEngine.Matrix4x4&)",
+              void, geometry_utility_extract_planes, (Il2CppArray* planes, const Matrix4* m)) {
+    if (!planes || !m || il2cpp::il2cpp_array_length(planes) < 6) return;
+    auto* dst = static_cast<Plane*>(managed::array_data(planes));
+    if (!dst) return;
+    const float r0x = m->at(0, 0), r0y = m->at(0, 1), r0z = m->at(0, 2), r0w = m->at(0, 3);
+    const float r1x = m->at(1, 0), r1y = m->at(1, 1), r1z = m->at(1, 2), r1w = m->at(1, 3);
+    const float r2x = m->at(2, 0), r2y = m->at(2, 1), r2z = m->at(2, 2), r2w = m->at(2, 3);
+    const float r3x = m->at(3, 0), r3y = m->at(3, 1), r3z = m->at(3, 2), r3w = m->at(3, 3);
+    dst[0] = make_normalized_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w);  // Left
+    dst[1] = make_normalized_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w);  // Right
+    dst[2] = make_normalized_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w);  // Bottom
+    dst[3] = make_normalized_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w);  // Top
+    dst[4] = make_normalized_plane(r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w);  // Near
+    dst[5] = make_normalized_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);  // Far
+}
+
+RADICAL_ICALL("UnityEngine.GeometryUtility::TestPlanesAABB_Injected(UnityEngine.Plane[],UnityEngine.Bounds&)", bool,
+              geometry_utility_test_planes_aabb, (Il2CppArray* planes, const bindings::Bounds* bounds)) {
+    if (!planes || !bounds) return false;
+    const uint32_t count = il2cpp::il2cpp_array_length(planes);
+    const auto* src = static_cast<const Plane*>(managed::array_data(planes));
+    if (!src) return count == 0;
+    const Vector3& c = bounds->center;
+    const Vector3& e = bounds->extents;
+    for (uint32_t i = 0; i < count; ++i) {
+        const Vector3& n = src[i].normal;
+        const float r = std::fabs(n.x) * e.x + std::fabs(n.y) * e.y + std::fabs(n.z) * e.z;
+        const float s = n.x * c.x + n.y * c.y + n.z * c.z + src[i].distance;
+        if (s + r < 0.0f) return false;
+    }
+    return true;
 }
 
 // --- Mathf ----------------------------------------------------------------------------------------

@@ -71,6 +71,25 @@ RADICAL_ICALL("UnityEngine.Application::get_isEditor()", bool, application_get_i
 
 RADICAL_ICALL("UnityEngine.Application::get_isBatchMode()", bool, application_get_is_batch_mode, ()) { return false; }
 
+namespace {
+bool g_run_in_background_override = false;
+bool g_run_in_background = false;
+int32_t g_shadow_quality = 2;  // ShadowQuality.All
+float g_capture_delta_time = 0.0f;
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Application::get_runInBackground()", bool, application_get_run_in_background, ()) {
+    return g_run_in_background_override ? g_run_in_background : assets::settings().run_in_background;
+}
+
+RADICAL_ICALL("UnityEngine.Application::set_runInBackground(System.Boolean)", void, application_set_run_in_background,
+              (bool value)) {
+    g_run_in_background_override = true;
+    g_run_in_background = value;
+}
+
+RADICAL_ICALL("UnityEngine.Application::HasProLicense()", bool, application_has_pro_license, ()) { return true; }
+
 // The user's language, as Unity's players report it (core/language.h). RADICAL_SYSTEM_LANGUAGE=<SystemLanguage name>
 // overrides the platform value for deterministic test runs.
 RADICAL_ICALL("UnityEngine.Application::get_systemLanguage()", int32_t, application_get_system_language, ()) {
@@ -274,6 +293,15 @@ RADICAL_ICALL("UnityEngine.QualitySettings::get_vSyncCount()", int32_t, quality_
     return state.vsync_count;
 }
 
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadows()", int32_t, quality_get_shadows, ()) {
+    return g_shadow_quality;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadows(UnityEngine.ShadowQuality)", void, quality_set_shadows,
+              (int32_t value)) {
+    g_shadow_quality = std::clamp(value, 0, 2);
+}
+
 // --- Time --------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Time::get_deltaTime()", float, time_get_delta_time, ()) {
@@ -290,6 +318,10 @@ RADICAL_ICALL("UnityEngine.Time::get_unscaledDeltaTime()", float, time_get_unsca
 
 RADICAL_ICALL("UnityEngine.Time::get_fixedDeltaTime()", float, time_get_fixed_delta_time, ()) {
     return state.fixed_delta_time;
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_fixedUnscaledDeltaTime()", float, time_get_fixed_unscaled_delta_time, ()) {
+    return state.in_fixed_update ? state.fixed_step_delta_time : state.fixed_delta_time;
 }
 
 RADICAL_ICALL("UnityEngine.Time::set_fixedDeltaTime(System.Single)", void, time_set_fixed_delta_time, (float value)) {
@@ -334,6 +366,15 @@ RADICAL_ICALL("UnityEngine.Time::set_timeScale(System.Single)", void, time_set_t
 }
 
 RADICAL_ICALL("UnityEngine.Time::get_frameCount()", int32_t, time_get_frame_count, ()) { return state.frame_count; }
+
+RADICAL_ICALL("UnityEngine.Time::get_renderedFrameCount()", int32_t, time_get_rendered_frame_count, ()) {
+    return state.frame_count;
+}
+
+RADICAL_ICALL("UnityEngine.Time::set_captureDeltaTime(System.Single)", void, time_set_capture_delta_time,
+              (float value)) {
+    if (std::isfinite(value)) g_capture_delta_time = std::max(0.0f, value);
+}
 
 RADICAL_ICALL("UnityEngine.Time::get_time()", float, time_get_time, ()) {
     return float(state.in_fixed_update ? state.fixed_time : state.time);
@@ -422,6 +463,35 @@ RADICAL_ICALL("UnityEngine.Application::SetLogCallbackDefined(System.Boolean)", 
     managed::set_log_callback_defined(defined);
 }
 
+RADICAL_ICALL("UnityEngine.Debug::get_isDebugBuild()", bool, debug_get_is_debug_build, ()) { return false; }
+
+RADICAL_ICALL(
+    "UnityEngine.Debug::DrawLine_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Color&,System.Single,System.Boolean)",
+    void, debug_draw_line,
+    (const Vector3* /*start*/, const Vector3* /*end*/, const Color* /*color*/, float /*duration*/,
+     bool /*depth_test*/)) {}
+
+RADICAL_ICALL("UnityEngine.Debug::ExtractStackTraceNoAlloc(System.Byte*,System.Int32,System.String)", int32_t,
+              debug_extract_stack_trace_no_alloc,
+              (uint8_t* buffer, int32_t buffer_max, Il2CppString* /*project_folder*/)) {
+    if (!buffer || buffer_max <= 0 || !il2cpp::il2cpp_current_thread_walk_frame_stack) return 0;
+    StackText st;
+    il2cpp::il2cpp_current_thread_walk_frame_stack(quit_frame, &st);
+    if (st.text.empty()) return 0;
+    const size_t n = std::min(st.text.size(), size_t(buffer_max - 1));
+    std::memcpy(buffer, st.text.data(), n);
+    buffer[n] = '\0';
+    return int32_t(n);
+}
+
+RADICAL_ICALL("UnityEngine.UnityLogWriter::WriteStringToUnityLogImpl(System.String)", void,
+              unity_log_writer_write_string, (Il2CppString* s)) {
+    if (!s) return;
+    std::string text = managed::to_utf8(s);
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    if (!text.empty()) RLOG("Debug", "%s", text.c_str());
+}
+
 // --- SystemInfo: the device and OS (the graphics capabilities are in system_info.cpp) ------
 
 // Radical does not collect device IDs. Both Unity generations define SystemInfo.unsupportedIdentifier.
@@ -441,10 +511,28 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceModel_Injected(UnityEngine.Bindi
     managed::set_out_string(ret, "Radical PC");
 }
 
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceModel()", Il2CppString*, system_info_get_device_model_direct, ()) {
+    return il2cpp::il2cpp_string_new("Radical PC");
+}
+
 RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_device_name, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "Radical");
 }
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceName()", Il2CppString*, system_info_get_device_name_direct, ()) {
+    return il2cpp::il2cpp_string_new("Radical");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetProcessorType()", Il2CppString*, system_info_get_processor_type, ()) {
+    return il2cpp::il2cpp_string_new("Radical CPU");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetProcessorFrequencyMHz()", int32_t, system_info_get_processor_freq_mhz, ()) {
+    return 2400;
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::SupportsAudio()", bool, system_info_supports_audio, ()) { return true; }
 
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystem_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_os, (ManagedSpanWrapper* ret)) {

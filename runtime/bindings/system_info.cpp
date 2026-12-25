@@ -15,6 +15,10 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceName_Injected(UnityEngin
     managed::set_out_string(ret, gfx::caps().device_name);
 }
 
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceName()", Il2CppString*, system_info_get_gpu_name_direct, ()) {
+    return il2cpp::il2cpp_string_new(gfx::caps().device_name);
+}
+
 RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVendor_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_gpu_vendor, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "Radical");

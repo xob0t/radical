@@ -217,6 +217,88 @@ RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp(System.Vo
     return int32_t(std::memcmp(ptr1, ptr2, n));
 }
 
+namespace {
+
+bool is_blittable_class(Il2CppClass* k, int depth);
+
+bool is_blittable_type(const Il2CppType* t, int depth) {
+    if (!t || !il2cpp::il2cpp_type_get_type) return false;
+    switch (il2cpp::il2cpp_type_get_type(t)) {
+        case IL2CPP_TYPE_I1:
+        case IL2CPP_TYPE_U1:
+        case IL2CPP_TYPE_I2:
+        case IL2CPP_TYPE_U2:
+        case IL2CPP_TYPE_I4:
+        case IL2CPP_TYPE_U4:
+        case IL2CPP_TYPE_I8:
+        case IL2CPP_TYPE_U8:
+        case IL2CPP_TYPE_R4:
+        case IL2CPP_TYPE_R8:
+        case IL2CPP_TYPE_I:
+        case IL2CPP_TYPE_U:
+        case IL2CPP_TYPE_PTR:
+        case IL2CPP_TYPE_FNPTR:
+            return true;
+        case IL2CPP_TYPE_VALUETYPE:
+        case IL2CPP_TYPE_GENERICINST:
+            return il2cpp::il2cpp_class_from_type && is_blittable_class(il2cpp::il2cpp_class_from_type(t), depth + 1);
+        default:
+            return false;
+    }
+}
+
+bool is_blittable_class(Il2CppClass* k, int depth) {
+    if (!k || depth > 32) return false;
+    if (il2cpp::il2cpp_class_is_enum && il2cpp::il2cpp_class_is_enum(k)) return true;
+    if (il2cpp::il2cpp_class_get_type && il2cpp::il2cpp_type_get_type) {
+        if (const Il2CppType* t = il2cpp::il2cpp_class_get_type(k)) {
+            const int et = il2cpp::il2cpp_type_get_type(t);
+            if (et != IL2CPP_TYPE_VALUETYPE && et != IL2CPP_TYPE_GENERICINST) return is_blittable_type(t, depth);
+        }
+    }
+    if (!il2cpp::il2cpp_class_is_valuetype || !il2cpp::il2cpp_class_is_valuetype(k)) return false;
+    if (il2cpp::il2cpp_class_is_generic && il2cpp::il2cpp_class_is_generic(k)) return false;
+    if (!il2cpp::il2cpp_class_get_fields || !il2cpp::il2cpp_field_get_flags || !il2cpp::il2cpp_field_get_type)
+        return true;
+    void* iter = nullptr;
+    while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(k, &iter)) {
+        if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
+        if (!is_blittable_type(il2cpp::il2cpp_field_get_type(f), depth + 1)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::IsBlittable(System.Type)", bool,
+              unsafe_utility_is_blittable, (Il2CppReflectionType* type)) {
+    return is_blittable_class(class_of(type), 0);
+}
+
+RADICAL_ICALL("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::SizeOf(System.Type)", int32_t, unsafe_utility_size_of,
+              (Il2CppReflectionType* type)) {
+    Il2CppClass* k = class_of(type);
+    if (!k) return 0;
+    if (il2cpp::il2cpp_class_is_valuetype && il2cpp::il2cpp_class_is_valuetype(k))
+        return il2cpp::il2cpp_class_value_size ? il2cpp::il2cpp_class_value_size(k, nullptr) : 0;
+    return int32_t(sizeof(void*));
+}
+
+// --- Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility -------------------------------
+
+RADICAL_ICALL(
+    "Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::CreateMarker(System.String,System.UInt16,Unity.Profiling.LowLevel.MarkerFlags,System.Int32)",
+    intptr_t, profiler_unsafe_create_marker,
+    (Il2CppString* /*name*/, uint16_t /*category_id*/, int32_t /*flags*/, int32_t /*metadata_count*/)) {
+    return 0;
+}
+
+RADICAL_ICALL("Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::BeginSample(System.IntPtr)", void,
+              profiler_unsafe_begin_sample, (intptr_t /*marker*/)) {}
+
+RADICAL_ICALL("Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::EndSample(System.IntPtr)", void,
+              profiler_unsafe_end_sample, (intptr_t /*marker*/)) {}
+
 // --- Object ------------------------------------------------------------------------------
 
 // Unity 2020 RaycastHit.collider resolves the instance ID directly to a managed wrapper.
@@ -864,6 +946,8 @@ RADICAL_DIRECT_PROP("UnityEngine.GameObject", active, bool, "System.Boolean", ga
                     game_object_set_active_obsolete)
 RADICAL_DIRECT_PROP("UnityEngine.GameObject", isStatic, bool, "System.Boolean", game_object_get_is_static,
                     game_object_set_is_static)
+RADICAL_DIRECT_GET("UnityEngine.GameObject::get_isStaticBatchable()", bool, game_object_get_is_static_batchable_direct,
+                   game_object_get_is_static)
 RADICAL_DIRECT_VOID1("UnityEngine.GameObject::get_scene_Injected(UnityEngine.SceneManagement.Scene&)",
                      game_object_get_scene_direct, game_object_get_scene, int32_t*)
 RADICAL_DIRECT_GET_OBJ("UnityEngine.Component::get_gameObject()", component_game_object_direct, game_object_of)
@@ -891,6 +975,12 @@ RADICAL_ICALL("UnityEngine.GameObject::TryGetComponentInternal(System.Type)", Il
 
 RADICAL_ICALL("UnityEngine.GameObject::GetComponentByName(System.String)", Il2CppObject*,
               game_object_get_component_by_name_direct, (Il2CppObject* self, Il2CppString* type)) {
+    return managed::wrapper_of(player::get_component_by_name(game_object_of(managed::cached_ptr(self)),
+                                                             managed::to_utf8(type)));
+}
+
+RADICAL_ICALL("UnityEngine.Component::GetComponent(System.String)", Il2CppObject*, component_get_component_by_name_direct,
+              (Il2CppObject* self, Il2CppString* type)) {
     return managed::wrapper_of(player::get_component_by_name(game_object_of(managed::cached_ptr(self)),
                                                              managed::to_utf8(type)));
 }
@@ -981,6 +1071,9 @@ RADICAL_ICALL("UnityEngine.MonoBehaviour::get_didStart_Injected(System.IntPtr)",
     auto* mb = object_cast<MonoBehaviour>(self);
     return mb && mb->did_start;
 }
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::set_useGUILayout(System.Boolean)", void, mono_behaviour_set_use_gui_layout,
+              (Il2CppObject* /*self*/, bool /*value*/)) {}
 
 RADICAL_ICALL("UnityEngine.MonoBehaviour::StartCoroutineManaged2_Injected(System.IntPtr,System.Collections.IEnumerator)",
               Il2CppObject*, mono_behaviour_start_coroutine2, (intptr_t self, Il2CppObject* enumerator)) {
@@ -1612,6 +1705,56 @@ RADICAL_ICALL("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)",
     return items;
 }
 
+RADICAL_ICALL("UnityEngine.NoAllocHelpers::Internal_ResizeList(System.Object,System.Int32)", void,
+              no_alloc_internal_resize_list, (Il2CppObject* list, int32_t size)) {
+    if (!list || size < 0) return;
+    const bindings::ListLayout* l = bindings::list_layout(il2cpp::il2cpp_object_get_class(list));
+    if (!l) return;
+    auto* base = reinterpret_cast<uint8_t*>(list);
+    Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(base + l->items);
+    int32_t old_size = 0;
+    std::memcpy(&old_size, base + l->size, sizeof old_size);
+    const size_t cap = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+    const size_t target = size_t(size);
+    const size_t prev = old_size > 0 ? std::min<size_t>(size_t(old_size), cap) : 0;
+    const bool is_ref = l->elem && il2cpp::il2cpp_class_is_valuetype && !il2cpp::il2cpp_class_is_valuetype(l->elem);
+
+    if (target > cap) {
+        if (!l->elem) return;
+        Il2CppArray* fresh = il2cpp::il2cpp_array_new(l->elem, target);
+        if (!fresh) return;
+        if (arr && prev > 0) {
+            void* src_data = managed::array_data(arr);
+            void* dst_data = managed::array_data(fresh);
+            if (src_data && dst_data) {
+                if (is_ref) {
+                    auto* holder = reinterpret_cast<Il2CppObject*>(fresh);
+                    auto* const* src = static_cast<Il2CppObject* const*>(src_data);
+                    auto** dst = static_cast<Il2CppObject**>(dst_data);
+                    for (size_t i = 0; i < prev; ++i) managed::store_ref(holder, &dst[i], src[i]);
+                } else if (l->elem_size > 0) {
+                    std::memcpy(dst_data, src_data, prev * size_t(l->elem_size));
+                }
+            }
+        }
+        managed::store_ref(list, base + l->items, reinterpret_cast<Il2CppObject*>(fresh));
+        arr = fresh;
+    } else if (arr && target < prev) {
+        if (void* data = managed::array_data(arr)) {
+            if (is_ref) {
+                auto* holder = reinterpret_cast<Il2CppObject*>(arr);
+                auto** slots = static_cast<Il2CppObject**>(data);
+                for (size_t i = target; i < prev; ++i) managed::store_ref(holder, &slots[i], nullptr);
+            } else if (l->elem_size > 0) {
+                std::memset(static_cast<uint8_t*>(data) + target * size_t(l->elem_size), 0,
+                            (prev - target) * size_t(l->elem_size));
+            }
+        }
+    }
+    std::memcpy(base + l->size, &size, sizeof size);
+    bindings::detail::bump_list_version(base, l);
+}
+
 // --- RectTransform -------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void,
@@ -1745,11 +1888,18 @@ RADICAL_ICALL("UnityEngine.RectTransform::set_sendChildDimensionsChange_Injected
 
 // --- PlayableDirector ----------------------------------------------------------------------
 
+static Object* director_playable_asset_obj(intptr_t self) {
+    auto* pd = object_cast<PlayableDirector>(self);
+    return pd ? pd->playable_asset() : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Internal_GetPlayableAsset_Injected(System.IntPtr)", intptr_t,
               director_get_playable_asset, (intptr_t self)) {
-    auto* pd = object_cast<PlayableDirector>(self);
-    return managed::return_object(pd ? pd->playable_asset() : nullptr);
+    return managed::return_object(director_playable_asset_obj(self));
 }
+
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Playables.PlayableDirector::Internal_GetPlayableAsset()",
+                       director_get_playable_asset_direct, director_playable_asset_obj)
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetPlayableAsset_Injected(System.IntPtr,System.IntPtr)", void,
               director_set_playable_asset, (intptr_t self, intptr_t asset)) {
@@ -1823,6 +1973,9 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetWrapMode_Injected(Syst
     return pd ? pd->wrap_mode : 2;
 }
 
+RADICAL_DIRECT_CALL0("UnityEngine.Playables.PlayableDirector::GetWrapMode()", int32_t, director_get_wrap_mode_direct,
+                     director_get_wrap_mode)
+
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetWrapMode_Injected(System.IntPtr,UnityEngine.Playables.DirectorWrapMode)",
               void, director_set_wrap_mode, (intptr_t self, int32_t mode)) {
     player::director_set_wrap_mode(object_cast<PlayableDirector>(self), mode);
@@ -1851,14 +2004,23 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetPlayOnAwake_Injected(S
 }
 
 // Bindings hold instance ids, so a destroyed key or value no longer resolves and never dangles.
-RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injected(System.IntPtr,System.IntPtr)",
-              intptr_t, director_get_generic_binding, (intptr_t self, intptr_t key)) {
+static Object* director_generic_binding_obj(intptr_t self, intptr_t key) {
     auto* pd = object_cast<PlayableDirector>(self);
     Object* k = object_from_ptr(key);
-    if (!pd || !k) return 0;
+    if (!pd || !k) return nullptr;
     for (const auto& b : pd->scene_bindings)
-        if (b.key_id == k->instance_id) return managed::return_object(b.value_id ? find_object(b.value_id) : nullptr);
-    return 0;
+        if (b.key_id == k->instance_id) return b.value_id ? find_object(b.value_id) : nullptr;
+    return nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injected(System.IntPtr,System.IntPtr)",
+              intptr_t, director_get_generic_binding, (intptr_t self, intptr_t key)) {
+    return managed::return_object(director_generic_binding_obj(self, key));
+}
+
+RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGenericBinding(UnityEngine.Object)", Il2CppObject*,
+              director_get_generic_binding_direct, (Il2CppObject* self, Il2CppObject* key)) {
+    return managed::wrapper_of(director_generic_binding_obj(managed::cached_ptr(self), managed::cached_ptr(key)));
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Internal_SetGenericBinding_Injected(System.IntPtr,System.IntPtr,System.IntPtr)",
@@ -2459,6 +2621,31 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::get_postWrapMode()", int32_t, anim_cu
 RADICAL_ICALL("UnityEngine.AnimationCurve::set_postWrapMode(UnityEngine.WrapMode)", void,
               anim_curve_set_post_wrap_direct, (Il2CppObject* self, int32_t mode)) {
     anim_curve_set_post_wrap(direct_curve_handle(self), mode);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey(System.Single,System.Single)", int32_t, anim_curve_add_key_tv_direct,
+              (Il2CppObject* self, float time, float value)) {
+    return anim_curve_add_key_tv(direct_curve_handle(self), time, value);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Internal_Injected(UnityEngine.Keyframe&)", int32_t,
+              anim_curve_add_key_kf_direct, (Il2CppObject* self, const NativeKeyframe* key)) {
+    return anim_curve_add_key_kf(direct_curve_handle(self), key);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.Int32,UnityEngine.Keyframe&)", int32_t,
+              anim_curve_move_key_direct, (Il2CppObject* self, int32_t index, const NativeKeyframe* key)) {
+    return anim_curve_move_key(direct_curve_handle(self), index, key);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey(System.Int32)", void, anim_curve_remove_key_direct,
+              (Il2CppObject* self, int32_t index)) {
+    anim_curve_remove_key(direct_curve_handle(self), index);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::SmoothTangents(System.Int32,System.Single)", void,
+              anim_curve_smooth_tangents_direct, (Il2CppObject* self, int32_t index, float weight)) {
+    anim_curve_smooth_tangents(direct_curve_handle(self), index, weight);
 }
 
 // --- Gradient ------------------------------------------------------------------------------

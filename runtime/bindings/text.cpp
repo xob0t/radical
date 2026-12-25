@@ -444,3 +444,8 @@ RADICAL_ICALL("UnityEngine.TextGenerator::GetLinesInternal(System.Object)", void
               (Il2CppObject* self, Il2CppObject* list)) {
     text_generator_get_lines(text_generator_ptr(self), list);
 }
+
+// --- TextMesh --------------------------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.TextMesh::set_text(System.String)", void, text_mesh_set_text_direct,
+              (Il2CppObject* /*self*/, Il2CppString* /*value*/)) {}

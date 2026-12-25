@@ -318,6 +318,11 @@ RADICAL_DIRECT_SET_OBJ("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)"
 RADICAL_DIRECT_GET_OBJ("UnityEngine.Canvas::get_rootCanvas()", canvas_get_root_canvas_direct, canvas_root_canvas)
 RADICAL_DIRECT_GET("UnityEngine.Canvas::get_renderMode()", int32_t, canvas_get_render_mode_direct,
                    canvas_get_render_mode)
+RADICAL_DIRECT_SET("UnityEngine.Canvas::set_renderMode(UnityEngine.RenderMode)", canvas_set_render_mode_direct,
+                   canvas_set_render_mode, int32_t)
+RADICAL_DIRECT_PROP("UnityEngine.Canvas", additionalShaderChannels, int32_t,
+                    "UnityEngine.AdditionalCanvasShaderChannels", canvas_get_additional_channels,
+                    canvas_set_additional_channels)
 RADICAL_DIRECT_GET("UnityEngine.Canvas::get_isRootCanvas()", bool, canvas_get_is_root_direct, canvas_get_is_root)
 RADICAL_DIRECT_GET("UnityEngine.Canvas::get_renderOrder()", int32_t, canvas_get_render_order_direct,
                    canvas_get_render_order)
@@ -1055,3 +1060,14 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::GetInheritedAlpha_Injected(System.Int
     auto* cr = object_cast<CanvasRenderer>(self);
     return cr ? cr->inherited_alpha() : 1.0f;
 }
+
+// --- UISystemProfilerApi -------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.UISystemProfilerApi::AddMarker(System.String,UnityEngine.Object)", void,
+              ui_system_profiler_add_marker, (Il2CppString* /*name*/, Il2CppObject* /*obj*/)) {}
+
+RADICAL_ICALL("UnityEngine.UISystemProfilerApi::BeginSample(UnityEngine.UISystemProfilerApi/SampleType)", void,
+              ui_system_profiler_begin_sample, (int32_t /*type*/)) {}
+
+RADICAL_ICALL("UnityEngine.UISystemProfilerApi::EndSample(UnityEngine.UISystemProfilerApi/SampleType)", void,
+              ui_system_profiler_end_sample, (int32_t /*type*/)) {}
