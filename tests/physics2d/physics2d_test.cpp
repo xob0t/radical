@@ -37,6 +37,7 @@
 #include "player/director.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
 #include "test_assert.h"
 
 using namespace radical;
@@ -5736,6 +5737,250 @@ int main() {
                    "34b: stateless trigger bucket-skip matches full scan event-for-event");
             expect(opt_tree_b == 0 && opt_lin_b == 6,
                    "34b: >128 tree-query fallback skips AABB bucket packing while <=128 linear scan packs buckets");
+        }
+    }
+
+    // 35. Unity 2020 direct/array Physics2D / Rigidbody2D / Collider2D / Box/Circle/PolygonCollider2D icalls.
+    {
+        begin();
+        settings().gravity = {0.0f, -10.0f};
+        auto near_f = [](float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; };
+        auto resolve = [](const char* name) {
+            void* p = icalls::registered_for_test(name);
+            if (!p) std::printf("FAIL: missing icall %s\n", name);
+            return p;
+        };
+        auto box_get_size = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.BoxCollider2D::get_size_Injected(UnityEngine.Vector2&)"));
+        auto box_set_size = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.BoxCollider2D::set_size_Injected(UnityEngine.Vector2&)"));
+        auto circle_get_radius = reinterpret_cast<float (*)(Il2CppObject*)>(
+            resolve("UnityEngine.CircleCollider2D::get_radius()"));
+        auto col_get_bounds = reinterpret_cast<void (*)(Il2CppObject*, Vector3*)>(
+            resolve("UnityEngine.Collider2D::get_bounds_Injected(UnityEngine.Bounds&)"));
+        auto col_get_trigger = reinterpret_cast<bool (*)(Il2CppObject*)>(
+            resolve("UnityEngine.Collider2D::get_isTrigger()"));
+        auto col_set_trigger = reinterpret_cast<void (*)(Il2CppObject*, bool)>(
+            resolve("UnityEngine.Collider2D::set_isTrigger(System.Boolean)"));
+        auto col_get_offset = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.Collider2D::get_offset_Injected(UnityEngine.Vector2&)"));
+        auto col_set_offset = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.Collider2D::set_offset_Injected(UnityEngine.Vector2&)"));
+        auto col_get_mat = reinterpret_cast<Il2CppObject* (*)(Il2CppObject*)>(
+            resolve("UnityEngine.Collider2D::get_sharedMaterial()"));
+        auto col_set_mat = reinterpret_cast<void (*)(Il2CppObject*, Il2CppObject*)>(
+            resolve("UnityEngine.Collider2D::set_sharedMaterial(UnityEngine.PhysicsMaterial2D)"));
+        auto raycast_all = reinterpret_cast<Il2CppArray* (*)(int32_t*, Vector2*, Vector2*, float, ContactFilter*)>(
+            resolve("UnityEngine.Physics2D::RaycastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&)"));
+        auto poly_get_count = reinterpret_cast<int32_t (*)(Il2CppObject*)>(
+            resolve("UnityEngine.PolygonCollider2D::get_pathCount()"));
+        auto poly_get_points = reinterpret_cast<Il2CppArray* (*)(Il2CppObject*)>(
+            resolve("UnityEngine.PolygonCollider2D::get_points()"));
+        auto poly_set_points = reinterpret_cast<void (*)(Il2CppObject*, Il2CppArray*)>(
+            resolve("UnityEngine.PolygonCollider2D::set_points(UnityEngine.Vector2[])"));
+        auto poly_get_path = reinterpret_cast<Il2CppArray* (*)(Il2CppObject*, int32_t)>(
+            resolve("UnityEngine.PolygonCollider2D::GetPath_Internal(System.Int32)"));
+        auto poly_set_path = reinterpret_cast<void (*)(Il2CppObject*, int32_t, Il2CppArray*)>(
+            resolve("UnityEngine.PolygonCollider2D::SetPath_Internal(System.Int32,UnityEngine.Vector2[])"));
+        auto rb_move_pos = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.Rigidbody2D::MovePosition_Injected(UnityEngine.Vector2&)"));
+        auto rb_move_rot = reinterpret_cast<void (*)(Il2CppObject*, float)>(
+            resolve("UnityEngine.Rigidbody2D::MoveRotation_Angle(System.Single)"));
+        auto rb_get_type = reinterpret_cast<int32_t (*)(Il2CppObject*)>(
+            resolve("UnityEngine.Rigidbody2D::get_bodyType()"));
+        auto rb_set_grav = reinterpret_cast<void (*)(Il2CppObject*, float)>(
+            resolve("UnityEngine.Rigidbody2D::set_gravityScale(System.Single)"));
+        auto rb_add_force = reinterpret_cast<void (*)(Il2CppObject*, Vector2*, int32_t)>(
+            resolve("UnityEngine.Rigidbody2D::AddForce_Injected(UnityEngine.Vector2&,UnityEngine.ForceMode2D)"));
+        auto rb_get_vel = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.Rigidbody2D::get_velocity_Injected(UnityEngine.Vector2&)"));
+        auto rb_set_vel = reinterpret_cast<void (*)(Il2CppObject*, Vector2*)>(
+            resolve("UnityEngine.Rigidbody2D::set_velocity_Injected(UnityEngine.Vector2&)"));
+
+        const bool all_found = box_get_size && box_set_size && circle_get_radius && col_get_bounds && col_get_trigger &&
+                               col_set_trigger && col_get_offset && col_set_offset && col_get_mat && col_set_mat &&
+                               raycast_all && poly_get_count && poly_get_points && poly_set_points && poly_get_path &&
+                               poly_set_path && rb_move_pos && rb_move_rot && rb_get_type && rb_set_grav &&
+                               rb_add_force && rb_get_vel && rb_set_vel;
+        expect(all_found, "u2020 physics2d: all 23 direct/array icalls registered");
+        if (all_found) {
+            // Mock managed arrays for Vector2[] and RaycastHit2D[].
+            struct ManagedHit2D {
+                Vector2 centroid, point, normal;
+                float distance, fraction;
+                int32_t collider;
+            };
+            struct Vec2Arr { uint32_t len; Vector2 data[8]; };
+            struct Hit2DArr { uint32_t len; ManagedHit2D data[8]; };
+            static Vec2Arr vec2_out{};
+            static Hit2DArr hit2d_out{};
+            static int vec2_tag, hit2d_tag;
+
+            auto prev_domain = il2cpp::il2cpp_domain_get;
+            auto prev_asms = il2cpp::il2cpp_domain_get_assemblies;
+            auto prev_img = il2cpp::il2cpp_assembly_get_image;
+            auto prev_img_name = il2cpp::il2cpp_image_get_name;
+            auto prev_cls = il2cpp::il2cpp_class_from_name;
+            auto prev_arr_new = il2cpp::il2cpp_array_new;
+            auto prev_arr_len = il2cpp::il2cpp_array_length;
+            auto prev_arr_data = il2cpp::il2cpp_array_data_ptr;
+            auto prev_gc_alloc = il2cpp::il2cpp_gc_alloc_fixed;
+            auto prev_wbarrier = il2cpp::il2cpp_gc_wbarrier_set_field;
+            auto prev_obj_cls = il2cpp::il2cpp_object_get_class;
+
+            il2cpp::il2cpp_gc_alloc_fixed = [](size_t size) { return std::calloc(1, size); };
+            il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** slot, void* value) { *slot = value; };
+            il2cpp::il2cpp_object_get_class = [](Il2CppObject*) -> Il2CppClass* { return nullptr; };
+            il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
+            il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) -> const Il2CppAssembly** {
+                static const Il2CppAssembly* a = nullptr;
+                *n = 1;
+                return &a;
+            };
+            il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* { return nullptr; };
+            il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) { return "Physics2D"; };
+            il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char* name) -> Il2CppClass* {
+                if (!std::strcmp(name, "Vector2")) return reinterpret_cast<Il2CppClass*>(&vec2_tag);
+                if (!std::strcmp(name, "RaycastHit2D")) return reinterpret_cast<Il2CppClass*>(&hit2d_tag);
+                return nullptr;
+            };
+            il2cpp::il2cpp_array_new = [](Il2CppClass* k, uintptr_t n) -> Il2CppArray* {
+                if (k == reinterpret_cast<Il2CppClass*>(&vec2_tag) && n <= 8) {
+                    vec2_out.len = uint32_t(n);
+                    return reinterpret_cast<Il2CppArray*>(&vec2_out);
+                }
+                if (k == reinterpret_cast<Il2CppClass*>(&hit2d_tag) && n <= 8) {
+                    hit2d_out.len = uint32_t(n);
+                    return reinterpret_cast<Il2CppArray*>(&hit2d_out);
+                }
+                return nullptr;
+            };
+            il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t { return *reinterpret_cast<uint32_t*>(a); };
+            il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
+                if (a == reinterpret_cast<Il2CppArray*>(&hit2d_out)) return hit2d_out.data;
+                return reinterpret_cast<Vec2Arr*>(a)->data;
+            };
+
+            // BoxCollider2D + Collider2D direct properties & sharedMaterial.
+            GameObject* box_go = make_go("u2020_box", {4.0f, 0.0f, 0.0f});
+            Collider2D* box_c = add_box(box_go, {2.0f, 2.0f});
+            auto* box_self = reinterpret_cast<Il2CppObject*>(&box_c);
+            Vector2 sz{4.0f, 6.0f}, off{1.0f, -0.5f}, got_sz{}, got_off{};
+            box_set_size(box_self, &sz);
+            box_get_size(box_self, &got_sz);
+            col_set_offset(box_self, &off);
+            col_get_offset(box_self, &got_off);
+            col_set_trigger(box_self, true);
+            expect(near_f(got_sz.x, 4.0f) && near_f(got_sz.y, 6.0f) && near_f(got_off.x, 1.0f) &&
+                       near_f(got_off.y, -0.5f) && col_get_trigger(box_self),
+                   "u2020 physics2d: BoxCollider2D size, Collider2D offset & isTrigger round-trip");
+            col_set_trigger(box_self, false);
+
+            auto* pm = new PhysicsMaterial2D();
+            pm->friction = 0.25f;
+            auto* pm_self = reinterpret_cast<Il2CppObject*>(&pm);
+            managed::bind_wrapper(pm, pm_self);
+            col_set_mat(box_self, pm_self);
+            expect(col_get_mat(box_self) == pm_self && box_c->material_id == pm->instance_id,
+                   "u2020 physics2d: Collider2D sharedMaterial direct getter/setter");
+
+            Vector3 bnds[2]{};
+            col_get_bounds(box_self, bnds);
+            expect(near_f(bnds[0].x, 5.0f) && near_f(bnds[0].y, -0.5f) && near_f(bnds[1].x, 2.0f) &&
+                       near_f(bnds[1].y, 3.0f),
+                   "u2020 physics2d: Collider2D get_bounds_Injected");
+
+            // CircleCollider2D.radius.
+            GameObject* circ_go = make_go("u2020_circ", {10.0f, 0.0f, 0.0f});
+            Collider2D* circ_c = add_circle(circ_go, 1.75f);
+            auto* circ_self = reinterpret_cast<Il2CppObject*>(&circ_c);
+            expect(near_f(circle_get_radius(circ_self), 1.75f), "u2020 physics2d: CircleCollider2D get_radius");
+
+            // Physics2D.RaycastAll_Internal_Injected returning RaycastHit2D[] directly.
+            int32_t scene2d = 0;
+            Vector2 ro{0.0f, 0.0f}, rd{1.0f, 0.0f};
+            ContactFilter cf{};
+            auto* hits_arr = raycast_all(&scene2d, &ro, &rd, 20.0f, &cf);
+            expect(hits_arr == reinterpret_cast<Il2CppArray*>(&hit2d_out) && hit2d_out.len == 2 &&
+                       hit2d_out.data[0].collider == box_c->instance_id &&
+                       hit2d_out.data[1].collider == circ_c->instance_id,
+                   "u2020 physics2d: RaycastAll_Internal_Injected returns RaycastHit2D[] directly");
+            Vector2 miss_o{0.0f, 50.0f};
+            auto* miss_arr = raycast_all(&scene2d, &miss_o, &rd, 5.0f, &cf);
+            expect(miss_arr == reinterpret_cast<Il2CppArray*>(&hit2d_out) && hit2d_out.len == 0,
+                   "u2020 physics2d: RaycastAll miss returns empty RaycastHit2D[]");
+
+            // PolygonCollider2D set_points / get_points / SetPath_Internal / GetPath_Internal / get_pathCount.
+            GameObject* poly_go = make_go("u2020_poly", {0.0f, 20.0f, 0.0f});
+            auto* poly_c = new Collider2D(ClassID::PolygonCollider2D);
+            poly_go->add_component(poly_c);
+            mark_dirty();
+            auto* poly_self = reinterpret_cast<Il2CppObject*>(&poly_c);
+            Vec2Arr tri{3, {{-1.0f, -1.0f}, {1.0f, -1.0f}, {0.0f, 1.0f}}};
+            poly_set_points(poly_self, reinterpret_cast<Il2CppArray*>(&tri));
+            expect(poly_get_count(poly_self) == 1, "u2020 physics2d: PolygonCollider2D pathCount after set_points");
+            auto* got_pts = poly_get_points(poly_self);
+            expect(got_pts == reinterpret_cast<Il2CppArray*>(&vec2_out) && vec2_out.len == 3 &&
+                       near_f(vec2_out.data[2].y, 1.0f),
+                   "u2020 physics2d: PolygonCollider2D get_points returns Vector2[]");
+            Vec2Arr quad{4, {{2.0f, -1.0f}, {4.0f, -1.0f}, {4.0f, 1.0f}, {2.0f, 1.0f}}};
+            poly_set_path(poly_self, 1, reinterpret_cast<Il2CppArray*>(&quad));
+            auto* got_path1 = poly_get_path(poly_self, 1);
+            expect(poly_get_count(poly_self) == 2 && got_path1 == reinterpret_cast<Il2CppArray*>(&vec2_out) &&
+                       vec2_out.len == 4 && near_f(vec2_out.data[1].x, 4.0f),
+                   "u2020 physics2d: PolygonCollider2D SetPath_Internal / GetPath_Internal multi-path round-trip");
+
+            // Rigidbody2D direct velocity, AddForce, gravityScale, bodyType, MovePosition, MoveRotation.
+            GameObject* dyn_go = make_go("u2020_dyn", {0.0f, -20.0f, 0.0f});
+            Rigidbody2D* dyn_rb = add_body(dyn_go, 0);
+            add_box(dyn_go, {1.0f, 1.0f});
+            auto* dyn_self = reinterpret_cast<Il2CppObject*>(&dyn_rb);
+            rb_set_grav(dyn_self, 0.0f);
+            Vector2 v_set{3.0f, -2.0f}, v_got{};
+            rb_set_vel(dyn_self, &v_set);
+            rb_get_vel(dyn_self, &v_got);
+            expect(rb_get_type(dyn_self) == 0 && near_f(dyn_rb->gravity_scale, 0.0f) &&
+                       near_f(v_got.x, 3.0f) && near_f(v_got.y, -2.0f),
+                   "u2020 physics2d: Rigidbody2D bodyType, gravityScale & velocity direct round-trip");
+            steps(1);
+            Vector2 impulse{5.0f, 0.0f};
+            rb_add_force(dyn_self, &impulse, 1);  // ForceMode2D.Impulse
+            steps(1);
+            rb_get_vel(dyn_self, &v_got);
+            expect(v_got.x > 7.5f, "u2020 physics2d: Rigidbody2D AddForce_Injected Impulse accelerates body");
+
+            GameObject* kin_go = make_go("u2020_kin", {0.0f, -30.0f, 0.0f});
+            add_box(kin_go, {1.0f, 1.0f});
+            Rigidbody2D* kin_rb = add_body(kin_go, 1);
+            steps(1);
+            auto* kin_self = reinterpret_cast<Il2CppObject*>(&kin_rb);
+            Vector2 target_p{0.8f, -29.4f};
+            rb_move_pos(kin_self, &target_p);
+            rb_move_rot(kin_self, 30.0f);
+            steps(1);
+            expect(rb_get_type(kin_self) == 1 && near_f(kin_go->transform()->position().x, 0.8f, 1e-3f) &&
+                       near_f(kin_go->transform()->position().y, -29.4f, 1e-3f) &&
+                       near_f(body_pose(kin_rb).angle, 30.0f * (3.14159265f / 180.0f), 1e-3f),
+                   "u2020 physics2d: Rigidbody2D MovePosition_Injected & MoveRotation_Angle");
+
+            il2cpp::il2cpp_domain_get = prev_domain;
+            il2cpp::il2cpp_domain_get_assemblies = prev_asms;
+            il2cpp::il2cpp_assembly_get_image = prev_img;
+            il2cpp::il2cpp_image_get_name = prev_img_name;
+            il2cpp::il2cpp_class_from_name = prev_cls;
+            il2cpp::il2cpp_array_new = prev_arr_new;
+            il2cpp::il2cpp_array_length = prev_arr_len;
+            il2cpp::il2cpp_array_data_ptr = prev_arr_data;
+            il2cpp::il2cpp_gc_alloc_fixed = prev_gc_alloc;
+            il2cpp::il2cpp_gc_wbarrier_set_field = prev_wbarrier;
+            il2cpp::il2cpp_object_get_class = prev_obj_cls;
+
+            destroy(kin_go);
+            destroy(dyn_go);
+            destroy(poly_go);
+            destroy(circ_go);
+            destroy(box_go);
+            retire_object(pm);
         }
     }
 
