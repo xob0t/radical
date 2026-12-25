@@ -129,9 +129,11 @@ int main(void)
     GC_gcollect();  /* the holders are marked, and every dirty bit read */
     incremental_cycle();
 
-    /* Verify inline dirty-page bitmap indexing matches GC_end_stubborn_change: after a fresh GC_read_dirty
-     * the holder's page bit is 0, and GC_end_stubborn_change sets the exact bit read by the inline barrier. */
-    {
+    /* Verify inline dirty-page bitmap indexing matches GC_end_stubborn_change when the lock-free
+     * bitmap pointer (not the `(uintptr_t)1` slow-path sentinel) is published: after a fresh
+     * GC_read_dirty the holder's page bit is 0, and GC_end_stubborn_change sets the exact bit read
+     * by the inline barrier. */
+    if ((uintptr_t)GC_manual_vdb_dirty_pages > (uintptr_t)1) {
         const unsigned word_shift = sizeof(uintptr_t) == 4 ? 5u : 6u;
         const uintptr_t word_mask = sizeof(uintptr_t) * 8u - 1u;
         const uintptr_t idx = ((uintptr_t)g_barriered >> 12) & (uintptr_t)0x3FFFFu;
