@@ -345,18 +345,28 @@ struct Nearest final {
     }
 };
 
+constexpr int kStackCorridorCapacity = 256;
+constexpr int kStackPointsCapacity = kStackCorridorCapacity + 2;
+
+bool pull_path_into(const dtNavMeshQuery& query, const float* start, const float* finish,
+                    const dtPolyRef* corridor, int count, float* points, dtPolyRef* refs,
+                    int max_points, int& out_n) {
+    out_n = 0;
+    const auto status = query.findStraightPath(start, finish, corridor, count, points,
+                                               nullptr, refs, &out_n, max_points);
+    return dtStatusSucceed(status) && !(status & (DT_PARTIAL_RESULT | DT_BUFFER_TOO_SMALL)) && out_n;
+}
+
 bool pull_path(const dtNavMeshQuery& query, const float* start, const float* finish,
-               const std::vector<dtPolyRef>& corridor, std::vector<float>& points,
-               std::vector<dtPolyRef>* refs = nullptr) {
+               const std::vector<dtPolyRef>& corridor, std::vector<float>& points) {
     const int count = int(corridor.size());
-    points.resize(3 * (count + 2));
-    if (refs) refs->resize(count + 2);
+    const int max_points = count + 2;
+    points.resize(3 * max_points);
     int n = 0;
-    const auto status = query.findStraightPath(start, finish, corridor.data(), count, points.data(),
-                                               nullptr, refs ? refs->data() : nullptr, &n, count + 2);
+    const bool ok = pull_path_into(query, start, finish, corridor.data(), count, points.data(),
+                                   nullptr, max_points, n);
     points.resize(3 * n);
-    if (refs) refs->resize(n);
-    return dtStatusSucceed(status) && !(status & (DT_PARTIAL_RESULT | DT_BUFFER_TOO_SMALL)) && n;
+    return ok;
 }
 
 double path_length(const std::vector<float>& points) {
@@ -371,15 +381,16 @@ double path_length(const std::vector<float>& points) {
 // midpoint, even when the funnel then turns at the end of an artificial seam.
 // Try crossing via the other piece. Both links must exist and the sequence
 // of baked polygons (and hence the area choices) must stay the same.
-void repair_portals(const CarvedMesh& carved, const float* start, const float* finish, const std::vector<dtPolyRef>& refs,
+void repair_portals(const CarvedMesh& carved, const float* start, const float* finish,
+                    const dtPolyRef* refs, int ref_count,
                     std::vector<dtPolyRef>& corridor, std::vector<float>& points) {
-    if (refs.size() <= 2) return;
+    if (ref_count <= 2) return;
     std::vector<float> trial;
     double best = path_length(points);
     // Each corner identifies the polygon entered. Walk the original bends
     // backwards so inserting a piece never moves an unvisited portal.
     size_t i = corridor.size() - 1;
-    for (size_t corner = refs.size() - 2; corner > 0; --corner) {
+    for (int corner = ref_count - 2; corner > 0; --corner) {
         const auto b = refs[corner];
         while (i > 0 && corridor[i] != b) --i;
         if (i == 0) break;
@@ -417,28 +428,60 @@ void repair_portals(const CarvedMesh& carved, const float* start, const float* f
 
 bool find_route(Surface& s, QueryMesh& active, const Filter& filter, dtPolyRef first, dtPolyRef goal,
                 const float* start, const float* end, Path& path) {
-    std::vector<dtPolyRef> corridor(active.nodes);
+    if (active.nodes <= 0) return false;
+    dtPolyRef stack_corridor[kStackCorridorCapacity];
+    std::vector<dtPolyRef> heap_corridor;
+    const int stack_cap = std::min(active.nodes, kStackCorridorCapacity);
     int count = 0;
-    const dtStatus result = active.query.findPath(first, goal, start, end, &filter,
-                                                  corridor.data(), &count, active.nodes);
+    dtStatus result = active.query.findPath(first, goal, start, end, &filter,
+                                            stack_corridor, &count, stack_cap);
+    const dtPolyRef* corridor_data = stack_corridor;
+    if (!dtStatusFailed(result) && (result & DT_BUFFER_TOO_SMALL) && active.nodes > stack_cap) {
+        heap_corridor.resize(active.nodes);
+        result = active.query.findPath(first, goal, start, end, &filter,
+                                       heap_corridor.data(), &count, active.nodes);
+        corridor_data = heap_corridor.data();
+    }
     if (dtStatusFailed(result) || !count) return false;
-    const auto last = corridor[count - 1];
+    const auto last = corridor_data[count - 1];
     const bool complete = last == goal;
     float finish[3];
     if (complete) dtVcopy(finish, end);
     else if (dtStatusFailed(active.query.closestPointOnPoly(last, end, finish, nullptr))) return false;
 
-    corridor.resize(count);
-    std::vector<float> points;
-    std::vector<dtPolyRef> refs;
     const bool carved = &active == s.carved.get();
-    if (!pull_path(active.query, start, finish, corridor, points, carved ? &refs : nullptr)) return false;
-    if (carved) repair_portals(*s.carved, start, finish, refs, corridor, points);
-    const int n = int(points.size() / 3);
-    if (s.carved && &active == &s && (!complete || !path_clear(s, obstacles, points.data(), n))) return false;
+    const int max_points = count + 2;
+    float stack_points[3 * kStackPointsCapacity];
+    dtPolyRef stack_refs[kStackPointsCapacity];
+    std::vector<float> heap_points;
+    std::vector<dtPolyRef> heap_refs;
+    float* points_data = stack_points;
+    dtPolyRef* refs_data = carved ? stack_refs : nullptr;
+    if (max_points > kStackPointsCapacity) {
+        heap_points.resize(3 * max_points);
+        points_data = heap_points.data();
+        if (carved) {
+            heap_refs.resize(max_points);
+            refs_data = heap_refs.data();
+        }
+    }
+
+    int n = 0;
+    if (!pull_path_into(active.query, start, finish, corridor_data, count, points_data, refs_data, max_points, n))
+        return false;
+    if (carved && n > 2) {
+        if (heap_corridor.empty()) heap_corridor.assign(corridor_data, corridor_data + count);
+        else heap_corridor.resize(count);
+        if (heap_points.empty()) heap_points.assign(points_data, points_data + 3 * n);
+        else heap_points.resize(3 * n);
+        repair_portals(*s.carved, start, finish, refs_data, n, heap_corridor, heap_points);
+        points_data = heap_points.data();
+        n = int(heap_points.size() / 3);
+    }
+    if (s.carved && &active == &s && (!complete || !path_clear(s, obstacles, points_data, n))) return false;
     path.status = complete ? Status::Complete : Status::Partial;
     path.corners.reserve(n);
-    for (int i = 0; i < n; ++i) path.corners.push_back(s.world(points.data() + 3 * i));
+    for (int i = 0; i < n; ++i) path.corners.push_back(s.world(points_data + 3 * i));
     return true;
 }
 
@@ -530,14 +573,24 @@ bool raycast(Vector3 source, Vector3 target, int area_mask, Hit& hit, int agent_
     for (float v : end)
         if (std::abs(v) > kMaxCoordinate) return false;
 
-    std::vector<dtPolyRef> path(std::max(active.nodes, 16));
+    const int max_path = std::max(active.nodes, 16);
+    dtPolyRef stack_path[kStackCorridorCapacity];
+    std::vector<dtPolyRef> heap_path;
+    const int stack_cap = std::min(max_path, kStackCorridorCapacity);
     float t = 0.0f;
     float normal[3]{0, 0, 0};
     int count = 0;
-    const dtStatus status = active.query.raycast(start.ref, start.position, end, &filter, &t, normal,
-                                                 path.data(), &count, int(path.size()));
+    dtStatus status = active.query.raycast(start.ref, start.position, end, &filter, &t, normal,
+                                           stack_path, &count, stack_cap);
+    const dtPolyRef* path_data = stack_path;
+    if (!dtStatusFailed(status) && (status & DT_BUFFER_TOO_SMALL) && max_path > stack_cap) {
+        heap_path.resize(max_path);
+        status = active.query.raycast(start.ref, start.position, end, &filter, &t, normal,
+                                      heap_path.data(), &count, max_path);
+        path_data = heap_path.data();
+    }
     if (dtStatusFailed(status) || count <= 0) return false;
-    const dtPolyRef last_ref = path[count - 1];
+    const dtPolyRef last_ref = path_data[count - 1];
     const dtMeshTile* tile = nullptr;
     const dtPoly* poly = nullptr;
     if (dtStatusFailed(active.mesh.getTileAndPolyByRef(last_ref, &tile, &poly)) || !tile || !poly) return false;

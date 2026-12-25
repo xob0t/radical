@@ -860,6 +860,89 @@ void raycast_queries() {
     deactivate(1);
 }
 
+void corridor_buffer_paths_and_raycasts() {
+    // 300-tile strip along +X (x = 1..300, z = 0) with a bend at (300, 1) and a disconnected island at (302, 0).
+    // Tile 280 uses area 3 (area-mask barrier), tile 300 uses area 2 (verifies raycast last_ref beyond 256 polys).
+    Bake b = floor_bake();
+    b.tiles.clear();
+    for (int x = 1; x <= 300; ++x) {
+        unsigned portals = (x > 1 ? 16u : 0u) | (x < 300 ? 1u : 0u) | (x == 300 ? 4u : 0u);
+        int area = 0;
+        if (x == 280) area = 3;
+        else if (x == 300) area = 2;
+        b.tiles.push_back(tile(x, 0, portals, area));
+    }
+    b.tiles.push_back(tile(300, 1, 64u, 0));   // connected north of tile 300
+    b.tiles.push_back(tile(302, 0, 0u, 0));    // disconnected island east of tile 300
+    activate(1, decode(b));
+
+    const Vector3 origin{2.5f, 0.f, 1.0f};
+    Path path;
+    Hit hit{};
+
+    // 1. Short corridor on a >256-node mesh (fits in stack corridor buffer).
+    CHECK(calculate_path(origin, {20.5f, 0.f, 1.0f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() == 2);
+    CHECK(std::abs(path.corners.front().x - 2.5f) < 1e-4f && std::abs(path.corners.back().x - 20.5f) < 1e-4f);
+
+    // 2. Exact 256-polygon corridor boundary (tiles 1..256, still fits in stack buffer).
+    CHECK(calculate_path(origin, {513.0f, 0.f, 1.0f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() == 2);
+    CHECK(std::abs(path.corners.back().x - 513.0f) < 1e-4f);
+
+    // 3. Long complete corridor exceeding 256 polygons (300 polys straight, 301 polys with bend).
+    CHECK(calculate_path(origin, {601.0f, 0.f, 1.0f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() == 2);
+    CHECK(std::abs(path.corners.back().x - 601.0f) < 1e-4f);
+
+    CHECK(calculate_path({2.5f, 0.f, 0.5f}, {601.5f, 0.f, 3.5f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() == 3);
+    CHECK(std::abs(path.corners[1].x - 600.0f) < 1e-4f && std::abs(path.corners[1].z - 2.0f) < 1e-4f);
+    CHECK(std::abs(path.corners[2].x - 601.5f) < 1e-4f && std::abs(path.corners[2].z - 3.5f) < 1e-4f);
+
+    // 4. Long partial corridors exceeding 256 polygons must reach the true closest polygon, not poly 256.
+    CHECK(calculate_path(origin, {605.0f, 0.f, 1.0f}, -1, path));
+    CHECK(path.status == Status::Partial && path.corners.size() == 2);
+    CHECK(std::abs(path.corners.back().x - 602.0f) < 1e-4f);
+
+    // Filtered barrier at tile 280 (x in [560, 562], area 3): partial path spans 279 polys (>256) to x=560.
+    CHECK(calculate_path(origin, {601.0f, 0.f, 3.0f}, 1 << 0, path));
+    CHECK(path.status == Status::Partial && path.corners.size() == 2);
+    CHECK(std::abs(path.corners.back().x - 560.0f) < 1e-4f);
+
+    // 5. Long carved corridor (>256 polygons with obstacle forcing repair_portals).
+    const CarveBox obstacle{{541.0f, 0.f, 1.0f}, {0.1f, 0.5f, 0.2f}, identity};
+    set_carve_boxes({obstacle});
+    CHECK(calculate_path(origin, {601.0f, 0.f, 1.0f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() >= 4);
+    avoids(path, obstacle, b.radius);
+    set_carve_boxes({});
+
+    // 6. Short raycast and exact-256-poly raycast (stack buffer).
+    CHECK(!raycast(origin, {20.5f, 0.f, 1.0f}, -1, hit));
+    CHECK(!hit.hit && hit.mask == 1 && std::abs(hit.position.x - 20.5f) < 1e-3f);
+
+    CHECK(!raycast(origin, {513.0f, 0.f, 1.0f}, -1, hit));
+    CHECK(!hit.hit && hit.mask == 1 && std::abs(hit.position.x - 513.0f) < 1e-3f);
+
+    // 7. Long clear raycast exceeding 256 polygons (300 polys): must inspect tile 300 (area 2), not tile 256 (area 0).
+    CHECK(!raycast(origin, {601.0f, 0.f, 1.0f}, -1, hit));
+    CHECK(!hit.hit && hit.mask == (1 << 2) && std::abs(hit.position.x - 601.0f) < 1e-3f &&
+          std::abs(hit.distance - 598.5f) < 1e-3f);
+
+    // 8. Long raycast blocked by area mask at tile 280 (x=560, area 3): must report tile 280's area bit.
+    CHECK(raycast(origin, {601.0f, 0.f, 1.0f}, 1 << 0, hit));
+    CHECK(hit.hit == 1 && hit.mask == (1 << 3) && std::abs(hit.position.x - 560.0f) < 1e-3f &&
+          std::abs(hit.distance - 557.5f) < 1e-3f && hit.normal.x < -0.99f);
+
+    // 9. Long raycast blocked by outer boundary wall past tile 300 (x=602): mask 0, inward normal.
+    CHECK(raycast(origin, {610.0f, 0.f, 1.0f}, -1, hit));
+    CHECK(hit.hit == 1 && hit.mask == 0 && std::abs(hit.position.x - 602.0f) < 1e-3f &&
+          std::abs(hit.distance - 599.5f) < 1e-3f && hit.normal.x < -0.99f);
+
+    deactivate(1);
+}
+
 }  // namespace
 
 int main() {
@@ -869,6 +952,7 @@ int main() {
     queries();
     spatial_sample_position();
     raycast_queries();
+    corridor_buffer_paths_and_raycasts();
     triangulation();
     edge_projection();
     wall_selection();
