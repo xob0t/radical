@@ -1153,6 +1153,175 @@ void multithreaded_scene_simulation() {
     s.reset();
 }
 
+void cooked_triangle_mesh_sharing_and_negative_scale() {
+    auto s = Scene::create({0, -10, 0});
+    CHECK(s && s->triangle_mesh_cook_count_for_test() == 0);
+
+    // Tilted ramp: v0=(0,0,0), v1=(0,0,2), v2=(2,2,0) -> local normal (-1, +1, 0) / sqrt(2),
+    // plus flat deck: v3=(2,2,0), v4=(2,2,2), v5=(4,2,0) -> local normal (0, +1, 0).
+    TriangleMesh ramp;
+    ramp.vertices = {{0, 0, 0}, {0, 0, 2}, {2, 2, 0}, {2, 2, 2}, {4, 2, 0}, {4, 2, 2}};
+    ramp.indices = {0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4};
+
+    auto cooked = s->cook_triangle_mesh(ramp);
+    CHECK(cooked && s->triangle_mesh_cook_count_for_test() == 1);
+
+    // Cooked mesh keeps the SDK alive independently of its original scene.
+    s.reset();
+    s = Scene::create({0, -10, 0});
+    CHECK(s && s->triangle_mesh_cook_count_for_test() == 0);
+
+    // Invalid scales are rejected cleanly.
+    CHECK(!s->add_static_mesh(cooked, {0, 1, 1}, {}, 0, ~0u, 1));
+    CHECK(!s->add_static_mesh(cooked, {1e-7f, 1, 1}, {}, 0, ~0u, 1));
+    CHECK(!s->add_static_mesh(cooked, {2e6f, 1, 1}, {}, 0, ~0u, 1));
+    CHECK(!s->add_static_mesh(cooked, {inf, 1, 1}, {}, 0, ~0u, 1));
+
+    // Attach 5 static instances with different scales (positive, non-uniform, 1/2/3 negative axes)
+    // without any additional cooking.
+    const auto unit_id = s->add_static_mesh(cooked, {1, 1, 1}, {{0, 0, 0}}, 0, ~0u, 10);
+    const auto scaled_id = s->add_static_mesh(cooked, {2, 1.5f, 3}, {{20, 0, 0}}, 0, ~0u, 11);
+    const auto neg_x_id = s->add_static_mesh(cooked, {-2, 1, 1}, {{50, 0, 0}}, 0, ~0u, 12);
+    const auto neg_xy_id = s->add_static_mesh(cooked, {-1, -1, 1}, {{80, 0, 0}}, 0, ~0u, 13);
+    const auto neg_xyz_id = s->add_static_mesh(cooked, {-1, -1, -1}, {{110, 0, 0}}, 0, ~0u, 14);
+    CHECK(unit_id && scaled_id && neg_x_id && neg_xy_id && neg_xyz_id);
+    CHECK(s->triangle_mesh_cook_count_for_test() == 0);
+
+    // 1. Unit scale ramp at x=1 -> y=1, normal=(-0.7071, +0.7071, 0); back face culled.
+    auto hit = s->raycast({1, 5, 1}, {0, -1, 0}, 10);
+    CHECK(hit && hit->body == unit_id && near(hit->point.y, 1.0f) &&
+          near(hit->normal.x, -0.70710678f, 0.01f) && near(hit->normal.y, 0.70710678f, 0.01f));
+    CHECK(!s->raycast({1, -2, 1}, {0, 1, 0}, 10));
+
+    // 2. Non-uniform (2, 1.5, 3) at x=20+2 -> local x=1, y=1.5, z=3 -> deck at x=20+6, z=3 has y=3.
+    hit = s->raycast({26, 8, 3}, {0, -1, 0}, 10);
+    CHECK(hit && hit->body == scaled_id && near(hit->point.y, 3.0f) && near(hit->normal.y, 1.0f));
+    hit = s->raycast({22, 8, 3}, {0, -1, 0}, 10);
+    CHECK(hit && hit->body == scaled_id && near(hit->point.y, 1.5f) && hit->normal.x < -0.5f && hit->normal.y > 0.7f);
+
+    // 3. Mirrored (-2, 1, 1) at x=50: ramp spans x in [46, 50], normal flips X to (+X, +Y).
+    //    Local normal (-1, 1, 0) transformed by diag(-0.5, 1, 1)^T = (+0.5, 1, 0) normalized -> (+0.4472, +0.8944, 0).
+    hit = s->raycast({48, 5, 1}, {0, -1, 0}, 10);
+    CHECK(hit && hit->body == neg_x_id && near(hit->point.y, 1.0f) &&
+          near(hit->normal.x, 0.4472136f, 0.01f) && near(hit->normal.y, 0.8944272f, 0.01f));
+    CHECK(!s->raycast({48, -2, 1}, {0, 1, 0}, 10));  // back face still culled after mirror
+    // Mirrored flat deck at x=44 has y=2, normal=+Y.
+    hit = s->raycast({44, 5, 1}, {0, -1, 0}, 10);
+    CHECK(hit && hit->body == neg_x_id && near(hit->point.y, 2.0f) && near(hit->normal.y, 1.0f));
+
+    // 4. Double-negative (-1, -1, 1) at x=80 (det > 0): deck at x=77, y=-2 faces DOWN (-Y).
+    CHECK(!s->raycast({77, 2, 1}, {0, -1, 0}, 10));  // top is back face
+    hit = s->raycast({77, -6, 1}, {0, 1, 0}, 10);
+    CHECK(hit && hit->body == neg_xy_id && near(hit->point.y, -2.0f) && near(hit->normal.y, -1.0f));
+
+    // 5. Triple-negative (-1, -1, -1) at x=110 (det < 0): deck at x=107, z=-1, y=-2 faces DOWN (-Y).
+    CHECK(!s->raycast({107, 2, -1}, {0, -1, 0}, 10));
+    hit = s->raycast({107, -6, -1}, {0, 1, 0}, 10);
+    CHECK(hit && hit->body == neg_xyz_id && near(hit->point.y, -2.0f) && near(hit->normal.y, -1.0f));
+
+    // 6. Sweeps (sphere/capsule/box) and overlaps (sphere/box) against mirrored cached mesh (neg_x_id).
+    auto sw = s->sweep(Sphere{0.25f}, {{48, 5, 1}}, {0, -1, 0}, 10);
+    CHECK(sw && sw->body == neg_x_id && sw->collider == 12 && sw->normal.x > 0.4f && sw->normal.y > 0.8f);
+    sw = s->sweep(Capsule{0.25f, 0.5f}, {{44, 5, 1}}, {0, -1, 0}, 10);
+    CHECK(sw && sw->body == neg_x_id && near(sw->distance, 2.25f, 0.02f) && near(sw->normal.y, 1.0f));
+    sw = s->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{44, 5, 1}}, {0, -1, 0}, 10);
+    CHECK(sw && sw->body == neg_x_id && near(sw->distance, 2.5f, 0.02f) && near(sw->normal.y, 1.0f));
+    CHECK(s->overlap(Sphere{0.4f}, {{44, 2.2f, 1}}) == std::vector<BodyId>{neg_x_id});
+    CHECK(s->overlap(Sphere{0.4f}, {{44, 3.0f, 1}}).empty());
+    CHECK(s->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{48, 1.0f, 1}}) == std::vector<BodyId>{neg_x_id});
+    CHECK(s->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{48, 3.5f, 1}}).empty());
+
+    // 7. Dynamic sphere + CharacterController collide with mirrored deck (neg_x_id at x=44, y=2).
+    const auto ball = s->add({Sphere{0.25f}, {{44, 3.5f, 1}}, Motion::Dynamic, 1, 0, ~0u, 20});
+    CHECK(ball);
+    for (int i = 0; i < 90; ++i) CHECK(s->step(dt));
+    CHECK(near(s->pose(ball)->position.y, 2.25f, 0.03f));
+
+    CapsuleController cc{{45, 4, 1}};
+    const auto cid = s->add_controller(cc);
+    CHECK(cid != no_controller && s->move_controller(cid, {0, -5, 0}, dt)->grounded());
+    CHECK(near(s->controller_position(cid)->y, 3.05f, 0.02f));
+}
+
+void worker_pool_vita_affinity_and_inline_bypass() {
+    // Vita worker affinity puts worker 0 on Core 2 (keeping Core 1 isolated for Realtime audio)
+    // and only spills an explicitly requested second worker onto Core 1.
+    CHECK(WorkerPool::vita_worker_affinity(0) == WorkerPool::kVitaCpuMaskUser2);
+    CHECK(WorkerPool::vita_worker_affinity(1) == WorkerPool::kVitaCpuMaskUser1);
+    // Vita worker priority matches NativeThread::Priority::Low (current + 8, clamped to [64, 191]).
+    CHECK(WorkerPool::vita_worker_priority(160) == 168);
+    CHECK(WorkerPool::vita_worker_priority(188) == 191);
+    CHECK(WorkerPool::vita_worker_priority(64) == 72);
+    CHECK(WorkerPool::vita_worker_priority(0) == WorkerPool::kVitaDefaultPriority);
+
+    // Light scenes (<4 non-kinematic dynamic bodies) bypass mutex/condvar worker submission
+    // and run inline even when background workers exist, then transition seamlessly to parallel
+    // execution once >=4 dynamic bodies are present (including via set_motion kinematic toggles),
+    // and back to inline when bodies are removed or turned kinematic.
+    for (int workers : {1, 2}) {
+        auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, workers);
+        CHECK(s && s->worker_count() == uint32_t(workers));
+        CHECK(s->add({Box{{30, 0.5f, 30}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 1}));
+
+        // Kinematic bodies alone plus 3 dynamic bodies stay on the inline fast path.
+        for (int k = 0; k < 6; ++k) {
+            CHECK(s->add({unit, {{float(k) * 3.f - 7.5f, 10, 0}}, Motion::Kinematic, 1, 0, ~0u, uint32_t(10 + k)}));
+        }
+        std::vector<BodyId> dyn;
+        for (int i = 0; i < 3; ++i) {
+            auto id = s->add({Sphere{0.4f}, {{float(i) * 2.f, 3.f, 0}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
+            CHECK(id);
+            dyn.push_back(id);
+        }
+        for (int step = 0; step < 5; ++step) CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 5 && s->parallel_step_count_for_test() == 0);
+        for (BodyId id : dyn) CHECK(s->pose(id)->position.y < 3.0f);
+
+        // Toggling a kinematic body to dynamic via set_motion() crosses the threshold (3 -> 4).
+        Dynamics toggle_d;
+        toggle_d.kinematic = true;
+        const BodyId toggle_id = s->add_moving({{-4.f, 3.f, 0}}, toggle_d, {{Sphere{0.4f}, {}, 0, ~0u, 40}});
+        CHECK(toggle_id);
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 6 && s->parallel_step_count_for_test() == 0);
+        toggle_d.kinematic = false;
+        CHECK(s->set_motion(toggle_id, toggle_d));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 6 && s->parallel_step_count_for_test() == 1);
+        // Toggling back to kinematic drops non_kinematic_dynamic_count from 4 -> 3 (inline again).
+        toggle_d.kinematic = true;
+        CHECK(s->set_motion(toggle_id, toggle_d));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 1);
+        CHECK(s->remove(toggle_id));
+
+        // Adding dynamic bodies across two separated islands exercises multi-island parallel solving
+        // (including workers == 1 where Dispatcher::getWorkerCount() reports 2 participating threads).
+        for (int i = 3; i < 12; ++i) {
+            const float x = (i < 8) ? float(i - 3) * 1.1f : (12.f + float(i - 8) * 1.1f);
+            const float y = 2.0f + float(i % 2) * 0.9f;
+            auto id = s->add({Sphere{0.4f}, {{x, y, 3.f}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
+            CHECK(id);
+            dyn.push_back(id);
+        }
+        bool saw_contact = false;
+        for (int step = 0; step < 60; ++step) {
+            CHECK(s->step(dt));
+            for (const auto& r : s->take_contacts()) saw_contact |= !r.contacts.empty();
+        }
+        CHECK(saw_contact);
+        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 61);
+        for (BodyId id : dyn) CHECK(near(s->pose(id)->position.y, 0.4f, 0.05f));
+
+        // Removing back below 4 dynamic bodies returns cleanly to inline bypass.
+        for (size_t i = 2; i < dyn.size(); ++i) CHECK(s->remove(dyn[i]));
+        CHECK(s->set_velocity(dyn[0], {0, 4, 0}));
+        for (int step = 0; step < 4; ++step) CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 11 && s->parallel_step_count_for_test() == 61);
+        CHECK(s->pose(dyn[0])->position.y > 0.5f);
+    }
+}
+
 void pruner_rebuild_throttle_and_accuracy() {
     auto s = Scene::create({0, 0, 0});
     CHECK(s);
@@ -1255,6 +1424,8 @@ int main() {
     trigger_listen_and_fast_overlap();
     worker_pool_fanout_and_nested();
     multithreaded_scene_simulation();
+    cooked_triangle_mesh_sharing_and_negative_scale();
+    worker_pool_vita_affinity_and_inline_bypass();
     pruner_rebuild_throttle_and_accuracy();
     std::puts("Physics3D scene tests passed");
 }

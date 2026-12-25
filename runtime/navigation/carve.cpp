@@ -45,6 +45,19 @@ struct Cutter {
     const Plane* end() const { return planes.data() + count; }
 };
 
+// Precomputed unit normals for the circumscribed regular octagon used by Unity
+// to carve capsule obstacles: (cos((2*k + 1) * pi/8), sin((2*k + 1) * pi/8)).
+constexpr std::array<std::pair<double, double>, 8> kOctagonNormals = {{
+    {0.92387953251128675613, 0.38268343236508977173},
+    {0.38268343236508977173, 0.92387953251128675613},
+    {-0.38268343236508977173, 0.92387953251128675613},
+    {-0.92387953251128675613, 0.38268343236508977173},
+    {-0.92387953251128675613, -0.38268343236508977173},
+    {-0.38268343236508977173, -0.92387953251128675613},
+    {0.38268343236508977173, -0.92387953251128675613},
+    {0.92387953251128675613, -0.38268343236508977173},
+}};
+
 Cutter local_box(const Surface& s, const CarveBox& box) {
     const auto c = s.local(box.center);
     const auto q = s.rotation;
@@ -56,8 +69,7 @@ Cutter local_box(const Surface& s, const CarveBox& box) {
         // Unity carves capsules as a circumscribed regular octagon in XZ with inscribed radius r + agentRadius.
         const double r = double(box.half_extents.x) + s.radius;
         for (int k = 0; k < 8; ++k) {
-            const double angle = (2 * k + 1) * (kPi / 8.0);
-            const double lx = std::cos(angle), lz = std::sin(angle);
+            const double lx = kOctagonNormals[k].first, lz = kOctagonNormals[k].second;
             const double nx = lx * x - lz * z, nz = lx * z + lz * x;
             cutter.planes[k] = {nx, 0, nz, c.x * nx + c.z * nz + r};
         }
@@ -796,7 +808,17 @@ struct CarveCache {
         std::vector<Cutter> cutters;
         std::vector<Piece> pieces;
     };
+    // Precomputed local-space cutters for the active obstacle set (reused by path_clear()).
+    std::vector<Cutter> cutters;
+    // Per-baked-polygon carve cache indexed by tile_entry_base[tile] + poly.
     std::vector<Entry> entries;
+    std::vector<size_t> tile_entry_base;
+    std::vector<uint8_t> tile_was_cut;
+    std::vector<uint8_t> tile_changed;
+    std::vector<int> tile_poly_count;
+    // Symmetric baked tile neighbor adjacency (computed once per Surface).
+    std::vector<std::vector<int>> tile_neighbors;
+    bool initialized = false;
 };
 
 namespace {
@@ -901,7 +923,10 @@ void connect(const Polygon& p, const Tile& target, int source, dtPolyRef self, s
                     if (limit == 0 || limit == 255) return;
                     float v[3], from[]{float(a.x), 0, float(a.z)}, to[]{float(b.x), 0, float(b.z)};
                     dtVlerp(v, from, to, limit / 255.f);
-                    result.wall_ends[self].push_back({{v[0], v[2]}, {float(vertex.x), float(vertex.z)}, start});
+                    const unsigned tile_idx = result.mesh.decodePolyIdTile(self);
+                    const uint16_t poly_idx = uint16_t(result.mesh.decodePolyIdPoly(self));
+                    result.wall_ends[tile_idx][poly_idx].push_back(
+                        {{v[0], v[2]}, {float(vertex.x), float(vertex.z)}, start});
                 };
                 remember(first, d, false);
                 remember(last, c, true);
@@ -948,41 +973,172 @@ std::vector<dtLink> portals(const dtNavMesh& mesh, const Tile& tile, const std::
     return links;
 }
 
+struct BVItem {
+    unsigned short bmin[3];
+    unsigned short bmax[3];
+    int i;
+};
+
+void calc_bv_extents(const BVItem* items, int imin, int imax, unsigned short bmin[3], unsigned short bmax[3]) {
+    for (int k = 0; k < 3; ++k) {
+        bmin[k] = items[imin].bmin[k];
+        bmax[k] = items[imin].bmax[k];
+    }
+    for (int i = imin + 1; i < imax; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            if (items[i].bmin[k] < bmin[k]) bmin[k] = items[i].bmin[k];
+            if (items[i].bmax[k] > bmax[k]) bmax[k] = items[i].bmax[k];
+        }
+    }
+}
+
+void subdivide_bv(BVItem* items, int imin, int imax, int& cur_node, dtBVNode* nodes) {
+    const int inum = imax - imin;
+    const int icur = cur_node;
+    dtBVNode& node = nodes[cur_node++];
+    if (inum == 1) {
+        for (int k = 0; k < 3; ++k) {
+            node.bmin[k] = items[imin].bmin[k];
+            node.bmax[k] = items[imin].bmax[k];
+        }
+        node.i = items[imin].i;
+        return;
+    }
+    calc_bv_extents(items, imin, imax, node.bmin, node.bmax);
+    int axis = 0;
+    unsigned short max_span = node.bmax[0] - node.bmin[0];
+    if (node.bmax[1] - node.bmin[1] > max_span) {
+        axis = 1;
+        max_span = node.bmax[1] - node.bmin[1];
+    }
+    if (node.bmax[2] - node.bmin[2] > max_span) axis = 2;
+
+    const int isplit = imin + inum / 2;
+    std::nth_element(items + imin, items + isplit, items + imax, [axis](const BVItem& a, const BVItem& b) {
+        if (a.bmin[axis] != b.bmin[axis]) return a.bmin[axis] < b.bmin[axis];
+        return a.i < b.i;
+    });
+    subdivide_bv(items, imin, isplit, cur_node, nodes);
+    subdivide_bv(items, isplit, imax, cur_node, nodes);
+    node.i = -(cur_node - icur);
+}
+
+// Build a quantized Detour dtBVNode tree for a carved tile using conservative
+// floor/ceil bounds over both polygon hull vertices and any extra detail vertices.
+int build_bv_tree(const dtMeshHeader& h, const float* verts, const dtPoly* polys,
+                  const dtPolyDetail* details, const float* extra, dtBVNode* nodes) {
+    if (h.polyCount <= 0) return 0;
+    std::vector<BVItem> items(h.polyCount);
+    const float qfac = h.bvQuantFactor;
+    for (int i = 0; i < h.polyCount; ++i) {
+        const dtPoly& poly = polys[i];
+        float pmin[3], pmax[3];
+        const float* v0 = verts + 3 * poly.verts[0];
+        dtVcopy(pmin, v0);
+        dtVcopy(pmax, v0);
+        for (int j = 1; j < poly.vertCount; ++j) {
+            const float* v = verts + 3 * poly.verts[j];
+            dtVmin(pmin, v);
+            dtVmax(pmax, v);
+        }
+        const dtPolyDetail& d = details[i];
+        for (int j = 0; j < d.vertCount; ++j) {
+            const float* v = extra + 3 * (d.vertBase + j);
+            dtVmin(pmin, v);
+            dtVmax(pmax, v);
+        }
+        BVItem& it = items[i];
+        it.i = i;
+        for (int k = 0; k < 3; ++k) {
+            const float pmin_c = dtClamp(pmin[k], h.bmin[k], h.bmax[k]);
+            const float pmax_c = dtClamp(pmax[k], h.bmin[k], h.bmax[k]);
+            const float lo = std::clamp(std::floor((pmin_c - h.bmin[k]) * qfac), 0.0f, 65535.0f);
+            const float hi = std::clamp(std::ceil((pmax_c - h.bmin[k]) * qfac), 0.0f, 65535.0f);
+            it.bmin[k] = static_cast<unsigned short>(lo);
+            it.bmax[k] = static_cast<unsigned short>(hi);
+        }
+    }
+    int cur_node = 0;
+    subdivide_bv(items.data(), 0, h.polyCount, cur_node, nodes);
+    return cur_node;
+}
+
+const dtMeshTile* tile_at(const dtNavMesh& mesh, int i) { return mesh.getTile(i); }
+dtMeshTile* mutable_tile_at(dtNavMesh& mesh, int i) {
+    return const_cast<dtMeshTile*>(static_cast<const dtNavMesh&>(mesh).getTile(i));
+}
+
+void finalize_tile_neis(dtMeshTile& active) {
+    for (int i = 0; i < active.header->polyCount; ++i) {
+        auto& poly = active.polys[i];
+        std::fill_n(poly.neis, DT_VERTS_PER_POLYGON, 0);
+        for (unsigned j = poly.firstLink; j != DT_NULL_LINK; j = active.links[j].next) {
+            auto& link = active.links[j];
+            // Use DT_EXT_LINK | 0xff so Detour's connectExtLinks ignores our explicit
+            // links when an adjacent tile is later added incrementally, while wall/portal
+            // queries (which test `neis[edge] & DT_EXT_LINK`) still treat the edge as a portal.
+            // Note: tiles.cpp rejects layer != 0 so same-cell multi-layer connectExtLinks
+            // (side == -1) cannot occur on decoded surfaces; zeroed neis on newly added tiles
+            // and linksFreeList = DT_NULL_LINK provide defense-in-depth.
+            poly.neis[link.edge] = DT_EXT_LINK | 0xff;
+            if (link.side == 0xff) link.bmax = 255;
+        }
+    }
+}
+
 // Match the native addTile layout used by tiles.cpp. Retain the bake's shared
 // vertices and detail data for uncut faces and append fans for new convex faces.
 bool add_tile(QueryMesh& result, const Tile& tile, const std::vector<dtLink>& links,
-              const std::vector<unsigned>& heads) {
+              const std::vector<unsigned>& heads, bool has_ext_neighbors) {
     const auto& old = *tile.baked;
     dtMeshHeader h = *old.header;
     h.polyCount = h.detailMeshCount = h.offMeshBase = int(tile.pieces.size());
-    if (tile.changed) h.bvNodeCount = 0;
-    h.maxLinkCount = std::max(1, int(links.size()));
+    const bool rebuild_bv = tile.changed && h.polyCount > 0;
+    if (rebuild_bv) {
+        float max_extent = 0.0f;
+        for (int k = 0; k < 3; ++k) max_extent = std::max(max_extent, h.bmax[k] - h.bmin[k]);
+        if (!std::isfinite(h.bvQuantFactor) || h.bvQuantFactor <= 0.0f ||
+            max_extent * h.bvQuantFactor >= 65534.0f) {
+            h.bvQuantFactor = (max_extent > 0.0f && std::isfinite(max_extent)) ? (65530.0f / max_extent) : 1.0f;
+        }
+        h.bvNodeCount = 2 * h.polyCount - 1;
+    }
+    // Leave modest link slack on tiles that border other tiles so future incremental
+    // neighbor portal splits can update links in-place without reallocating the tile.
+    const int link_slack = has_ext_neighbors ? 16 : 0;
+    h.maxLinkCount = std::max(1, int(links.size()) + link_slack);
     for (const auto& p : tile.pieces) {
         if (p.original) continue;
         h.vertCount += int(p.vertices.size());
         h.detailTriCount += int(p.vertices.size()) - 2;
     }
     if (h.vertCount > UINT16_MAX) return false;
-    const int size = int(sizeof(h) + 12 * h.vertCount + sizeof(dtPoly) * h.polyCount +
-                         sizeof(dtLink) * h.maxLinkCount + sizeof(dtPolyDetail) * h.detailMeshCount +
-                         12 * h.detailVertCount + 4 * h.detailTriCount + sizeof(dtBVNode) * h.bvNodeCount);
+    const int header_size = dtAlign4(int(sizeof(dtMeshHeader)));
+    const int verts_size = dtAlign4(12 * h.vertCount);
+    const int polys_size = dtAlign4(int(sizeof(dtPoly)) * h.polyCount);
+    const int links_size = dtAlign4(int(sizeof(dtLink)) * h.maxLinkCount);
+    const int details_size = dtAlign4(int(sizeof(dtPolyDetail)) * h.detailMeshCount);
+    const int extra_size = dtAlign4(12 * h.detailVertCount);
+    const int tris_size = dtAlign4(4 * h.detailTriCount);
+    const int bv_size = dtAlign4(int(sizeof(dtBVNode)) * h.bvNodeCount);
+    const int size = header_size + verts_size + polys_size + links_size + details_size + extra_size + tris_size + bv_size;
     std::unique_ptr<unsigned char, decltype(&dtFree)> data(
         static_cast<unsigned char*>(dtAlloc(size, DT_ALLOC_PERM)), dtFree);
     if (!data) return false;
     std::memset(data.get(), 0, size);
     auto* out = data.get();
-    *dtGetThenAdvanceBufferPointer<dtMeshHeader>(out, sizeof(h)) = h;
-    auto* verts = dtGetThenAdvanceBufferPointer<float>(out, 12 * h.vertCount);
-    auto* polys = dtGetThenAdvanceBufferPointer<dtPoly>(out, int(sizeof(dtPoly)) * h.polyCount);
-    auto* pool = dtGetThenAdvanceBufferPointer<dtLink>(out, int(sizeof(dtLink)) * h.maxLinkCount);
-    auto* details = dtGetThenAdvanceBufferPointer<dtPolyDetail>(out, int(sizeof(dtPolyDetail)) * h.detailMeshCount);
-    auto* extra = dtGetThenAdvanceBufferPointer<float>(out, 12 * h.detailVertCount);
-    auto* tris = out;
+    *dtGetThenAdvanceBufferPointer<dtMeshHeader>(out, header_size) = h;
+    auto* verts = dtGetThenAdvanceBufferPointer<float>(out, verts_size);
+    auto* polys = dtGetThenAdvanceBufferPointer<dtPoly>(out, polys_size);
+    auto* pool = dtGetThenAdvanceBufferPointer<dtLink>(out, links_size);
+    auto* details = dtGetThenAdvanceBufferPointer<dtPolyDetail>(out, details_size);
+    auto* extra = dtGetThenAdvanceBufferPointer<float>(out, extra_size);
+    auto* tris = dtGetThenAdvanceBufferPointer<uint8_t>(out, tris_size);
+    auto* bv = h.bvNodeCount ? dtGetThenAdvanceBufferPointer<dtBVNode>(out, bv_size) : nullptr;
     int nv = old.header->vertCount, nt = old.header->detailTriCount;
     std::memcpy(verts, old.verts, 12 * nv);
     std::memcpy(extra, old.detailVerts, 12 * h.detailVertCount);
     std::memcpy(tris, old.detailTris, 4 * nt);
-    if (h.bvNodeCount) std::memcpy(tris + 4 * nt, old.bvTree, sizeof(dtBVNode) * h.bvNodeCount);
     for (int i = 0; i < h.polyCount; ++i) {
         const auto& p = tile.pieces[i];
         auto& poly = polys[i];
@@ -1007,21 +1163,47 @@ bool add_tile(QueryMesh& result, const Tile& tile, const std::vector<dtLink>& li
             t[3] = 4 | (j == 2 ? 1 : 0) | (j == poly.vertCount-1 ? 16 : 0);
         }
     }
+    if (rebuild_bv) {
+        build_bv_tree(h, verts, polys, details, extra, bv);
+    } else if (h.bvNodeCount && old.bvTree) {
+        std::memcpy(bv, old.bvTree, sizeof(dtBVNode) * h.bvNodeCount);
+    }
     if (dtStatusFailed(result.mesh.addTile(data.get(), size, DT_TILE_FREE_DATA, tile.base, nullptr))) return false;
     data.release();
-    // addTile initializes the link pool. All tiles in this snapshot have empty
-    // neis arrays, so subsequent addTile calls cannot alter our explicit links.
+    // addTile initializes the link pool. All newly added tiles have empty neis
+    // arrays, so subsequent addTile calls cannot alter our explicit links.
     std::copy(links.begin(), links.end(), pool);
     for (int i = 0; i < h.polyCount; ++i) polys[i].firstLink = heads[i];
-    result.nodes = std::min(65535, result.nodes + h.polyCount);
+    if (dtMeshTile* active = mutable_tile_at(result.mesh, int(result.mesh.decodePolyIdTile(tile.base))))
+        active->linksFreeList = DT_NULL_LINK;
     return true;
+}
+
+bool segment_hits_cutter_xz(const Cutter& cutter, const float* points, int count) {
+    for (int i = 1; i < count; ++i) {
+        const Point a = point(points + 3 * (i - 1)), b = point(points + 3 * i);
+        double lo = 0, hi = 1;
+        for (int j = 0; j < cutter.horizontal; ++j) {
+            const double da = cutter.planes[j].distance(a), db = cutter.planes[j].distance(b);
+            if (da > 0 && db > 0) {
+                hi = -1;
+                break;
+            }
+            if (da > 0) lo = std::max(lo, da / (da - db));
+            if (db > 0) hi = std::min(hi, da / (da - db));
+        }
+        if (lo <= hi) return true;
+    }
+    return false;
 }
 
 }  // namespace
 
 void CarvedMesh::restore_wall_ends(dtPolyRef ref, float* segments, int count) const {
-    const auto it = wall_ends.find(ref);
-    if (it == wall_ends.end()) return;
+    const unsigned tile_idx = mesh.decodePolyIdTile(ref);
+    if (tile_idx >= wall_ends.size() || wall_ends[tile_idx].empty()) return;
+    const auto it = wall_ends[tile_idx].find(uint16_t(mesh.decodePolyIdPoly(ref)));
+    if (it == wall_ends[tile_idx].end()) return;
     // Match only endpoints emitted by Detour after area filtering. A
     // filtered-out neighbour must still close its entire portal.
     for (int i = 0; i < count * 2; ++i) {
@@ -1039,23 +1221,10 @@ void CarvedMesh::restore_wall_ends(dtPolyRef ref, float* segments, int count) co
 // Test the actual funnel segments, not just their containing polygons. Use
 // the full XZ footprint even on slopes, where corner heights do not describe
 // the intervening detail triangles. An uncertain route uses the carved query.
-bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count) {
-    for (const auto& box : boxes) {
-        const auto cutter = local_box(surface, box);
-        for (int i = 1; i < count; ++i) {
-            const Point a = point(points + 3*(i-1)), b = point(points + 3*i);
-            double lo = 0, hi = 1;
-            for (int j = 0; j < cutter.horizontal; ++j) {
-                const double da = cutter.planes[j].distance(a), db = cutter.planes[j].distance(b);
-                if (da > 0 && db > 0) {
-                    hi = -1;
-                    break;
-                }
-                if (da > 0) lo = std::max(lo, da / (da-db));
-                if (db > 0) hi = std::min(hi, da / (da-db));
-            }
-            if (lo <= hi) return false;
-        }
+bool path_clear(const Surface& surface, const float* points, int count) {
+    if (!surface.carve_cache || !surface.carve_cache->initialized) return true;
+    for (const auto& cutter : surface.carve_cache->cutters) {
+        if (segment_hits_cutter_xz(cutter, points, count)) return false;
     }
     return true;
 }
@@ -1066,65 +1235,308 @@ std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>&
         return {};
     }
     std::vector<Cutter> cutters;
+    cutters.reserve(boxes.size());
     for (const auto& b : boxes) cutters.push_back(local_box(surface, b));
     const auto& baked = surface.mesh;
     auto params = *baked.getParams();
-    std::vector<Tile> tiles(params.maxTiles);
-    std::vector<Cutter> nearby;
     if (!surface.carve_cache) surface.carve_cache = std::make_shared<CarveCache>();
-    auto& cache = surface.carve_cache->entries;
+    auto& cache = *surface.carve_cache;
+    cache.cutters = std::move(cutters);
+    if (!cache.initialized) {
+        cache.tile_entry_base.resize(params.maxTiles);
+        size_t total_entries = 0;
+        for (int i = 0; i < params.maxTiles; ++i) {
+            cache.tile_entry_base[i] = total_entries;
+            const dtMeshTile* bt = baked.getTile(i);
+            if (bt && bt->header) total_entries += size_t(bt->header->polyCount);
+        }
+        cache.entries.resize(total_entries);
+        cache.tile_was_cut.assign(params.maxTiles, 0);
+        cache.tile_changed.assign(params.maxTiles, 0);
+        cache.tile_poly_count.resize(params.maxTiles);
+        for (int i = 0; i < params.maxTiles; ++i) {
+            const dtMeshTile* bt = baked.getTile(i);
+            cache.tile_poly_count[i] = (bt && bt->header) ? bt->header->polyCount : 0;
+        }
+        cache.tile_neighbors.assign(params.maxTiles, {});
+        for (int i = 0; i < params.maxTiles; ++i) {
+            const dtMeshTile* bt = baked.getTile(i);
+            if (!bt || !bt->header) continue;
+            for (int j = 0; j < bt->header->polyCount; ++j) {
+                const dtPoly& poly = bt->polys[j];
+                for (unsigned k = poly.firstLink; k != DT_NULL_LINK; k = bt->links[k].next) {
+                    const int target = int(baked.decodePolyIdTile(bt->links[k].ref));
+                    if (target == i) continue;
+                    cache.tile_neighbors[i].push_back(target);
+                    cache.tile_neighbors[target].push_back(i);
+                }
+            }
+        }
+        for (auto& neis : cache.tile_neighbors) {
+            std::sort(neis.begin(), neis.end());
+            neis.erase(std::unique(neis.begin(), neis.end()), neis.end());
+        }
+        cache.initialized = true;
+    }
+
+    std::vector<uint8_t> tile_dirty(params.maxTiles, 0);
+    std::vector<Cutter> nearby;
     std::vector<Cutter> candidates;
-    size_t entry = 0;
     bool recut = false;
     bool changed = false;
+    int max_polys = params.maxPolys;
     for (int i = 0; i < params.maxTiles; ++i) {
-        auto& tile = tiles[i];
-        tile.baked = baked.getTile(i);
+        const dtMeshTile* bt = baked.getTile(i);
+        if (!bt || !bt->header) continue;
         nearby.clear();
-        for (const auto& cutter : cutters)
-            if (overlaps(cutter, *tile.baked->header)) nearby.push_back(cutter);
-        for (int j = 0; j < tile.baked->header->polyCount; ++j) {
-            tile.first.push_back(tile.pieces.size());
+        for (const auto& cutter : cache.cutters)
+            if (overlaps(cutter, *bt->header)) nearby.push_back(cutter);
+        if (nearby.empty() && !cache.tile_was_cut[i]) {
+            cache.tile_changed[i] = 0;
+            cache.tile_poly_count[i] = bt->header->polyCount;
+            max_polys = std::max(max_polys, bt->header->polyCount);
+            continue;
+        }
+        const size_t base = cache.tile_entry_base[i];
+        bool any_cut = false;
+        bool any_changed = false;
+        bool dirty = false;
+        int poly_count = 0;
+        for (int j = 0; j < bt->header->polyCount; ++j) {
             // The bake and visit order are immutable. Reuse only the geometry
             // for an identical ordered set of local cutting planes. A neighbour
             // may still have split or vanished, so rebuild links below.
             candidates.clear();
             for (const auto& c : nearby)
-                if (may_cut(*tile.baked, j, c)) candidates.push_back(c);
-            if (entry == cache.size()) cache.emplace_back();
-            auto& prev = cache[entry++];
+                if (may_cut(*bt, j, c)) candidates.push_back(c);
+            auto& prev = cache.entries[base + size_t(j)];
             if (candidates.empty()) {
-                recut |= !prev.cutters.empty();
-                prev = {};
-                clip_poly(tile, j, candidates);
+                if (!prev.cutters.empty()) {
+                    dirty = true;
+                    prev = {};
+                }
+                poly_count += 1;
             } else if (prev.cutters == candidates) {
-                tile.pieces.insert(tile.pieces.end(), prev.pieces.begin(), prev.pieces.end());
-                tile.changed |= prev.pieces.empty() || !prev.pieces.front().original;
+                any_cut = true;
+                poly_count += int(prev.pieces.size());
+                any_changed |= prev.pieces.empty() || !prev.pieces.front().original;
             } else {
-                recut = true;
-                tile.changed |= clip_poly(tile, j, candidates);
+                dirty = true;
+                any_cut = true;
+                Tile tmp;
+                tmp.baked = bt;
+                any_changed |= clip_poly(tmp, j, candidates);
                 prev.cutters = candidates;
-                prev.pieces.assign(tile.pieces.begin() + tile.first.back(), tile.pieces.end());
+                prev.pieces = std::move(tmp.pieces);
+                poly_count += int(prev.pieces.size());
             }
         }
-        changed |= tile.changed;
-        tile.first.push_back(tile.pieces.size());
-        params.maxPolys = std::max(params.maxPolys, int(tile.pieces.size()));
+        cache.tile_was_cut[i] = any_cut ? 1 : 0;
+        cache.tile_changed[i] = any_changed ? 1 : 0;
+        cache.tile_poly_count[i] = poly_count;
+        tile_dirty[i] = dirty ? 1 : 0;
+        recut |= dirty;
+        changed |= any_changed;
+        max_polys = std::max(max_polys, poly_count);
     }
     if (!changed) return {};
     if (!recut && surface.carved) return std::move(surface.carved);
 
-    // As in decode(), leave ten salt bits in a 32-bit Detour reference. A
-    // failed rebuild must not expose the original walkable floor through boxes.
-    auto result = std::make_unique<CarvedMesh>();
-    if (dtIlog2(dtNextPow2(params.maxTiles)) + dtIlog2(dtNextPow2(params.maxPolys)) > 22 ||
-        dtStatusFailed(result->mesh.init(&params))) {
+    auto populate_tile = [&](int i, Tile& tile, dtTileRef base_ref) {
+        tile.baked = baked.getTile(i);
+        tile.base = base_ref;
+        tile.changed = cache.tile_changed[i] != 0;
+        if (!tile.baked || !tile.baked->header) {
+            tile.first.push_back(0);
+            return;
+        }
+        const size_t entry_base = cache.tile_entry_base[i];
+        tile.pieces.reserve(size_t(cache.tile_poly_count[i]));
+        tile.first.reserve(size_t(tile.baked->header->polyCount) + 1);
+        for (int j = 0; j < tile.baked->header->polyCount; ++j) {
+            tile.first.push_back(tile.pieces.size());
+            const auto& prev = cache.entries[entry_base + size_t(j)];
+            if (prev.cutters.empty()) {
+                const auto& poly = tile.baked->polys[j];
+                Polygon hull;
+                hull.reserve(poly.vertCount);
+                for (int k = 0; k < poly.vertCount; ++k)
+                    hull.push_back(point(tile.baked->verts + 3 * poly.verts[k]));
+                tile.pieces.push_back({std::move(hull), j, true});
+            } else {
+                tile.pieces.insert(tile.pieces.end(), prev.pieces.begin(), prev.pieces.end());
+            }
+        }
+        tile.first.push_back(tile.pieces.size());
+    };
+
+    // Incremental in-place tile update when CarvedMesh already exists and its poly-bit
+    // budget can represent the new per-tile polygon counts.
+    auto* existing = surface.carved.get();
+    const bool can_incremental =
+        existing && existing->mesh.getMaxTiles() == params.maxTiles &&
+        existing->sources.size() == size_t(params.maxTiles) &&
+        existing->wall_ends.size() == size_t(params.maxTiles) &&
+        dtIlog2(dtNextPow2(unsigned(std::max(1, max_polys)))) <=
+            dtIlog2(dtNextPow2(unsigned(std::max(1, existing->mesh.getParams()->maxPolys))));
+
+    if (can_incremental) {
+        std::vector<uint8_t> update_links(params.maxTiles, 0);
+        for (int i = 0; i < params.maxTiles; ++i) {
+            if (!tile_dirty[i]) continue;
+            update_links[i] = 1;
+            for (int nei : cache.tile_neighbors[i]) update_links[nei] = 1;
+        }
+        std::vector<uint8_t> need_pieces(params.maxTiles, 0);
+        for (int i = 0; i < params.maxTiles; ++i) {
+            if (!update_links[i]) continue;
+            need_pieces[i] = 1;
+            for (int nei : cache.tile_neighbors[i]) need_pieces[nei] = 1;
+        }
+
+        std::vector<Tile> tiles(params.maxTiles);
+        for (int i = 0; i < params.maxTiles; ++i) {
+            const dtTileRef base_ref = existing->mesh.encodePolyId(1, i, 0);
+            if (need_pieces[i]) populate_tile(i, tiles[i], base_ref);
+            else tiles[i].base = base_ref;
+        }
+
+        struct PendingTile {
+            int index = 0;
+            bool reallocate = false;
+            std::vector<dtLink> links;
+            std::vector<unsigned> heads;
+        };
+        std::vector<PendingTile> pending;
+        for (int i = 0; i < params.maxTiles; ++i) {
+            if (!update_links[i]) continue;
+            existing->wall_ends[i].clear();
+            PendingTile p;
+            p.index = i;
+            const dtMeshTile* cur = tile_at(existing->mesh, i);
+            const bool currently_present = cur && cur->header != nullptr;
+            const bool want_present = !tiles[i].pieces.empty();
+            if (want_present) p.links = portals(surface.mesh, tiles[i], tiles, p.heads, *existing);
+            if (tile_dirty[i] || currently_present != want_present ||
+                (want_present && int(p.links.size()) > cur->header->maxLinkCount)) {
+                p.reallocate = true;
+            }
+            pending.push_back(std::move(p));
+        }
+
+        // If a non-dirty neighbor tile must be reallocated (because its link count grew
+        // past maxLinkCount), removeTile() will unconnect links on its 2-hop neighbors.
+        // Save those 2-hop neighbors' link tables so we can restore them verbatim after.
+        struct SavedLinks {
+            int tile_index;
+            std::vector<dtLink> links;
+            std::vector<unsigned> first_links;
+        };
+        std::vector<SavedLinks> saved_2hop;
+        std::vector<uint8_t> saved_mark(params.maxTiles, 0);
+        for (const auto& p : pending) {
+            if (!p.reallocate || tile_dirty[p.index]) continue;
+            for (int nei : cache.tile_neighbors[p.index]) {
+                if (update_links[nei] || saved_mark[nei]) continue;
+                const dtMeshTile* nt = tile_at(existing->mesh, nei);
+                if (!nt || !nt->header) continue;
+                saved_mark[nei] = 1;
+                SavedLinks s;
+                s.tile_index = nei;
+                s.links.assign(nt->links, nt->links + nt->header->maxLinkCount);
+                s.first_links.resize(nt->header->polyCount);
+                for (int k = 0; k < nt->header->polyCount; ++k) s.first_links[k] = nt->polys[k].firstLink;
+                saved_2hop.push_back(std::move(s));
+            }
+        }
+
+        for (const auto& p : pending) {
+            if (!p.reallocate) continue;
+            existing->sources[p.index].clear();
+            const dtMeshTile* cur = tile_at(existing->mesh, p.index);
+            if (cur && cur->header) existing->mesh.removeTile(existing->mesh.getTileRef(cur), nullptr, nullptr);
+        }
+
+        for (const auto& p : pending) {
+            const auto& tile = tiles[p.index];
+            if (tile.pieces.empty()) continue;
+            if (p.reallocate) {
+                auto& refs = existing->sources[p.index];
+                const auto base = surface.mesh.getPolyRefBase(tile.baked);
+                refs.reserve(tile.pieces.size());
+                for (const auto& piece : tile.pieces) refs.push_back(base | dtPolyRef(piece.source));
+                const bool has_ext = !cache.tile_neighbors[p.index].empty();
+                if (!add_tile(*existing, tile, p.links, p.heads, has_ext)) {
+                    RWARN("navmesh", "cannot rebuild carved tile");
+                    return std::make_unique<CarvedMesh>();
+                }
+            } else {
+                dtMeshTile* cur = mutable_tile_at(existing->mesh, p.index);
+                std::copy(p.links.begin(), p.links.end(), cur->links);
+                for (int k = 0; k < cur->header->polyCount; ++k) cur->polys[k].firstLink = p.heads[k];
+                cur->linksFreeList = DT_NULL_LINK;
+            }
+        }
+
+        for (const auto& p : pending) {
+            if (tiles[p.index].pieces.empty()) continue;
+            dtMeshTile* active = mutable_tile_at(existing->mesh, p.index);
+            if (active && active->header) finalize_tile_neis(*active);
+        }
+        for (const auto& s : saved_2hop) {
+            dtMeshTile* nt = mutable_tile_at(existing->mesh, s.tile_index);
+            if (!nt || !nt->header) continue;
+            std::copy(s.links.begin(), s.links.end(), nt->links);
+            for (int k = 0; k < nt->header->polyCount; ++k) nt->polys[k].firstLink = s.first_links[k];
+            nt->linksFreeList = DT_NULL_LINK;
+        }
+
+        int total_nodes = 0;
+        for (int i = 0; i < params.maxTiles; ++i)
+            total_nodes = std::min(65535, total_nodes + int(existing->sources[i].size()));
+        if (total_nodes == 0) {
+            existing->nodes = 0;
+        } else {
+            const int needed = std::max(4, total_nodes);
+            existing->nodes = needed;
+            if (needed > existing->query_capacity) {
+                const int alloc_nodes = std::min(65535, std::max(needed * 2, needed + 64));
+                if (dtStatusFailed(existing->query.init(&existing->mesh, alloc_nodes))) {
+                    RWARN("navmesh", "cannot resize carved query");
+                    return std::make_unique<CarvedMesh>();
+                }
+                existing->query_capacity = alloc_nodes;
+            }
+        }
+        return std::move(surface.carved);
+    }
+
+    // Full build: as in decode(), leave at least ten salt bits in a 32-bit Detour
+    // reference. Give maxPolys headroom within the bit budget so later incremental
+    // carves don't force a full rebuild when a tile splits into more polygons.
+    const int tile_bits = int(dtIlog2(dtNextPow2(unsigned(params.maxTiles))));
+    const int max_poly_bits = 22 - tile_bits;
+    if (max_poly_bits < 0 || int(dtIlog2(dtNextPow2(unsigned(std::max(1, max_polys))))) > max_poly_bits) {
         RWARN("navmesh", "cannot allocate carved mesh");
         return std::make_unique<CarvedMesh>();
     }
-    for (int i = 0; i < params.maxTiles; ++i) tiles[i].base = result->mesh.encodePolyId(1, i, 0);
+    const int max_allowed_polys = 1 << max_poly_bits;
+    params.maxPolys = std::min(max_allowed_polys, std::max({max_polys * 2, max_polys + 32, 64}));
+
+    auto result = std::make_unique<CarvedMesh>();
+    if (dtStatusFailed(result->mesh.init(&params))) {
+        RWARN("navmesh", "cannot allocate carved mesh");
+        return std::make_unique<CarvedMesh>();
+    }
+    std::vector<Tile> tiles(params.maxTiles);
+    for (int i = 0; i < params.maxTiles; ++i)
+        populate_tile(i, tiles[i], result->mesh.encodePolyId(1, i, 0));
+
     result->sources.reserve(tiles.size());
-    for (const auto& tile : tiles) {
+    result->wall_ends.resize(tiles.size());
+    int total_nodes = 0;
+    for (int i = 0; i < params.maxTiles; ++i) {
+        const auto& tile = tiles[i];
         auto& refs = result->sources.emplace_back();
         if (tile.pieces.empty()) continue;
         const auto base = surface.mesh.getPolyRefBase(tile.baked);
@@ -1132,34 +1544,30 @@ std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>&
         for (const auto& piece : tile.pieces) refs.push_back(base | dtPolyRef(piece.source));
         std::vector<unsigned> heads;
         const auto links = portals(surface.mesh, tile, tiles, heads, *result);
-        if (!add_tile(*result, tile, links, heads)) {
+        const bool has_ext = !cache.tile_neighbors[i].empty();
+        if (!add_tile(*result, tile, links, heads, has_ext)) {
             RWARN("navmesh", "cannot build carved tile");
             return std::make_unique<CarvedMesh>();
         }
+        total_nodes = std::min(65535, total_nodes + int(tile.pieces.size()));
     }
     // Only restore neighbour flags after every addTile. Doing this sooner
     // would let Detour connect tiles a second time. Wall queries use neis
     // to distinguish solid edges from portals, even with explicit links.
-    for (const auto& tile : tiles) {
-        if (tile.pieces.empty()) continue;
-        const auto* active = result->mesh.getTileByRef(tile.base);
-        for (int i = 0; i < active->header->polyCount; ++i) {
-            auto& poly = active->polys[i];
-            for (unsigned j = poly.firstLink; j != DT_NULL_LINK; j = active->links[j].next) {
-                auto& link = active->links[j];
-                // Use the link spans for split edges and T-junctions. An
-                // original internal link covers the whole edge implicitly.
-                poly.neis[link.edge] = DT_EXT_LINK;
-                if (link.side == 0xff) link.bmax = 255;
-            }
-        }
+    for (int i = 0; i < params.maxTiles; ++i) {
+        if (tiles[i].pieces.empty()) continue;
+        dtMeshTile* active = mutable_tile_at(result->mesh, i);
+        if (active && active->header) finalize_tile_neis(*active);
     }
-    if (result->nodes) {
-        result->nodes = std::max(4, result->nodes);
-        if (dtStatusFailed(result->query.init(&result->mesh, result->nodes))) {
+    if (total_nodes) {
+        const int needed = std::max(4, total_nodes);
+        result->nodes = needed;
+        const int alloc_nodes = std::min(65535, std::max(needed * 2, needed + 64));
+        if (dtStatusFailed(result->query.init(&result->mesh, alloc_nodes))) {
             RWARN("navmesh", "cannot allocate carved query");
             return std::make_unique<CarvedMesh>();
         }
+        result->query_capacity = alloc_nodes;
     }
     return result;
 }

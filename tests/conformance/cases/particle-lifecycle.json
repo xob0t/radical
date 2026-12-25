@@ -1,0 +1,5 @@
+{
+  "probe": "particle-lifecycle",
+  "fps": 64,
+  "ulps": 4
+}

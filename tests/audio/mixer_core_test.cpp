@@ -1663,8 +1663,398 @@ void test_bus_gain_and_silent_voice_ranking() {
     }
 }
 
+void test_1to1_fast_path_parity() {
+    std::printf("1:1 fast path parity with general resampler:\n");
+    constexpr int kRate = 48000;
+
+    // A 3-channel clip with channel 2 == 0 produces identical stereo samples in Voice::pull()
+    // (L + kInvSqrt2 * 0 == L, R + kInvSqrt2 * 0 == R) while bypassing the 1:1 mono/stereo fast
+    // path and running the general scalar resampler loop, giving an exact A/B reference.
+    auto make_pair = [&](int ch, int len, int seed) {
+        std::vector<int16_t> fast_pcm(size_t(len) * size_t(ch));
+        std::vector<int16_t> ref_pcm(size_t(len) * 3);
+        for (int i = 0; i < len; i++) {
+            const int16_t lv = int16_t((((i * 37 + seed * 131) % 24001) - 12000));
+            const int16_t rv = ch == 2 ? int16_t((((i * 53 + seed * 97 + 4000) % 24001) - 12000)) : lv;
+            if (ch == 1) {
+                fast_pcm[size_t(i)] = lv;
+            } else {
+                fast_pcm[size_t(i) * 2] = lv;
+                fast_pcm[size_t(i) * 2 + 1] = rv;
+            }
+            ref_pcm[size_t(i) * 3] = lv;
+            ref_pcm[size_t(i) * 3 + 1] = rv;
+            ref_pcm[size_t(i) * 3 + 2] = 0;
+        }
+        return std::make_pair(ClipAudio::from_pcm16("fast", std::move(fast_pcm), ch, kRate),
+                              ClipAudio::from_pcm16("ref", std::move(ref_pcm), 3, kRate));
+    };
+
+    auto compare_buffers = [](const std::vector<float>& a, const std::vector<float>& b) {
+        if (a.size() != b.size()) return int64_t(-1);
+        int64_t diffs = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i] != b[i]) diffs++;
+        }
+        return diffs;
+    };
+
+    // 1. Mono & stereo, non-looping and looping, across chunk/block/short-length boundaries.
+    const int lengths[] = {1, 2, 3, 4, 5, 255, 256, 257, 513, 1024, 1500};
+    int64_t total_diffs = 0;
+    int playing_mismatches = 0;
+    for (int ch : {1, 2}) {
+        for (bool loop : {false, true}) {
+            for (int len : lengths) {
+                auto [fast_clip, ref_clip] = make_pair(ch, len, len + ch * 17 + (loop ? 7 : 0));
+                Rig fast_rig(kRate), ref_rig(kRate);
+                Source fs, rs;
+                fs.clip = fast_clip;
+                rs.clip = ref_clip;
+                fs.loop = rs.loop = loop;
+                fs.volume = rs.volume = 0.75f;
+                fs.pan = rs.pan = (ch == 1) ? -0.35f : 0.45f;
+                fast_rig.mixer.play(fs);
+                ref_rig.mixer.play(rs);
+                const int64_t render_frames = loop ? 3072 : std::max<int64_t>(2048, ((len + 1023) / 1024 + 1) * 1024);
+                fast_rig.run(render_frames);
+                ref_rig.run(render_frames);
+                total_diffs += compare_buffers(fast_rig.out, ref_rig.out);
+                if (fast_rig.mixer.is_playing(fs) != ref_rig.mixer.is_playing(rs)) playing_mismatches++;
+            }
+        }
+    }
+    check(total_diffs == 0 && playing_mismatches == 0,
+          "1:1 fast path bit-exact across mono/stereo, loop/oneshot, lengths 1..1500 (diffs=%lld, playing_mismatch=%d)",
+          (long long)total_diffs, playing_mismatches);
+
+    // 2. Scheduled mid-block start & scheduled end, multiple pan settings, and multi-voice accumulation.
+    {
+        auto [fast_m, ref_m] = make_pair(1, 2000, 11);
+        auto [fast_s, ref_s] = make_pair(2, 2000, 29);
+        Rig fast_rig(kRate), ref_rig(kRate);
+        Source fm, rm, fs, rs;
+        fm.clip = fast_m;
+        rm.clip = ref_m;
+        fs.clip = fast_s;
+        rs.clip = ref_s;
+        fm.volume = rm.volume = 0.4f;
+        fm.pan = rm.pan = -1.0f;
+        fs.volume = rs.volume = 0.35f;
+        fs.pan = rs.pan = 0.6f;
+        fast_rig.mixer.play(fm, Mixer::When::AtDsp, 137.0 / kRate);
+        ref_rig.mixer.play(rm, Mixer::When::AtDsp, 137.0 / kRate);
+        fast_rig.mixer.set_scheduled_end(fm, 1037.0 / kRate);
+        ref_rig.mixer.set_scheduled_end(rm, 1037.0 / kRate);
+        fast_rig.mixer.play(fs, Mixer::When::AtDsp, 53.0 / kRate);
+        ref_rig.mixer.play(rs, Mixer::When::AtDsp, 53.0 / kRate);
+        fast_rig.mixer.set_scheduled_end(fs, 1891.0 / kRate);
+        ref_rig.mixer.set_scheduled_end(rs, 1891.0 / kRate);
+        fast_rig.run(3072);
+        ref_rig.run(3072);
+        const int64_t diffs = compare_buffers(fast_rig.out, ref_rig.out);
+        check(diffs == 0 && !fast_rig.mixer.is_playing(fm) && !fast_rig.mixer.is_playing(fs),
+              "1:1 fast path scheduled start/end + multi-voice sum bit-exact (diffs=%lld)", (long long)diffs);
+    }
+
+    // 3. Dynamic loop toggle off mid-stream + bus routing (ramped & steady fader/send/parent sum).
+    {
+        auto [fast_clip, ref_clip] = make_pair(2, 700, 43);
+        Rig fast_rig(kRate), ref_rig(kRate);
+        for (Rig* r : {&fast_rig, &ref_rig}) {
+            r->mixer.set_bus(1, 0, 0.8f, 0.9f);   // parent bus (steady gain + post gain != 1)
+            r->mixer.set_bus(2, 1, 0.6f, 1.0f);   // child bus (post gain == 1)
+            r->mixer.set_bus(3, 0, 1.0f, 0.5f);   // send target bus
+            r->mixer.set_bus_send(2, 3, 0.25f);
+        }
+        Source fs, rs;
+        fs.clip = fast_clip;
+        rs.clip = ref_clip;
+        fs.loop = rs.loop = true;
+        fs.volume = rs.volume = 0.5f;
+        fast_rig.mixer.set_source_bus(fs, 2, 1.0f);
+        ref_rig.mixer.set_source_bus(rs, 2, 1.0f);
+        fast_rig.mixer.play(fs);
+        ref_rig.mixer.play(rs);
+        fast_rig.run(1024);
+        ref_rig.run(1024);
+        // Ramp bus gains and send gain while toggling loop off.
+        for (Rig* r : {&fast_rig, &ref_rig}) {
+            r->mixer.set_bus(2, 1, 0.35f, 0.7f);
+            r->mixer.set_bus_send(2, 3, 0.1f);
+        }
+        fast_rig.mixer.set_loop(fs, false);
+        ref_rig.mixer.set_loop(rs, false);
+        fast_rig.run(2048);
+        ref_rig.run(2048);
+        const int64_t diffs = compare_buffers(fast_rig.out, ref_rig.out);
+        check(diffs == 0 && !fast_rig.mixer.is_playing(fs) && !ref_rig.mixer.is_playing(rs),
+              "1:1 fast path loop toggle + bus fader/send/parent sum bit-exact (diffs=%lld)", (long long)diffs);
+    }
+
+    // 4. Mid-stream pitch transitions (1:1 -> 1.05 -> 0.73 -> 1.0): verifies v.cur/v.next handoff
+    //    and that returning to pitch 1.0 with non-zero v.frac stays off the 1:1 fast path.
+    {
+        int64_t diffs = 0;
+        for (int ch : {1, 2}) {
+            auto [fast_clip, ref_clip] = make_pair(ch, 8000, 61 + ch);
+            Rig fast_rig(kRate), ref_rig(kRate);
+            Source fs, rs;
+            fs.clip = fast_clip;
+            rs.clip = ref_clip;
+            fs.loop = rs.loop = true;
+            fs.volume = rs.volume = 0.7f;
+            fs.pan = rs.pan = ch == 1 ? 0.25f : -0.3f;
+            fast_rig.mixer.play(fs);
+            ref_rig.mixer.play(rs);
+            fast_rig.run(1024);
+            ref_rig.run(1024);
+            for (float p : {1.05f, 0.73f, 1.0f}) {
+                fs.pitch = rs.pitch = p;
+                fast_rig.mixer.update_params(fs);
+                ref_rig.mixer.update_params(rs);
+                fast_rig.run(p == 1.0f ? 2048 : 1024);
+                ref_rig.run(p == 1.0f ? 2048 : 1024);
+            }
+            diffs += compare_buffers(fast_rig.out, ref_rig.out);
+        }
+        check(diffs == 0,
+              "1:1 fast path mid-stream pitch transitions (1->1.05->0.73->1) bit-exact (diffs=%lld)",
+              (long long)diffs);
+    }
+
+    // 5. Mid-stream gain ramp and filter toggle (1:1 -> ramped/filtered -> 1:1).
+    {
+        int64_t diffs = 0;
+        for (int ch : {1, 2}) {
+            auto [fast_clip, ref_clip] = make_pair(ch, 8000, 79 + ch);
+            Rig fast_rig(kRate), ref_rig(kRate);
+            Source fs, rs;
+            fs.clip = fast_clip;
+            rs.clip = ref_clip;
+            fs.loop = rs.loop = true;
+            fs.volume = rs.volume = 0.8f;
+            fast_rig.mixer.play(fs);
+            ref_rig.mixer.play(rs);
+            fast_rig.run(1024);
+            ref_rig.run(1024);
+            // Ramp volume down + enable low-pass filter (forces general path).
+            fs.volume = rs.volume = 0.4f;
+            fs.filters.low_hz = rs.filters.low_hz = 2000.0f;
+            fs.filters.low_q = rs.filters.low_q = 1.0f;
+            fast_rig.mixer.update_params(fs);
+            ref_rig.mixer.update_params(rs);
+            fast_rig.run(1024);
+            ref_rig.run(1024);
+            // Disable filter and settle back into 1:1 bulk fast path.
+            fs.filters.low_hz = rs.filters.low_hz = 0.0f;
+            fast_rig.mixer.update_params(fs);
+            ref_rig.mixer.update_params(rs);
+            fast_rig.run(2048);
+            ref_rig.run(2048);
+            // Trigger gain/pan-only ramp block, then return to steady 1:1 fast path.
+            fs.volume = rs.volume = 0.9f;
+            fs.pan = rs.pan = -0.5f;
+            fast_rig.mixer.update_params(fs);
+            ref_rig.mixer.update_params(rs);
+            fast_rig.run(2048);
+            ref_rig.run(2048);
+            diffs += compare_buffers(fast_rig.out, ref_rig.out);
+        }
+        check(diffs == 0,
+              "1:1 fast path mid-stream gain ramp and filter toggle (1:1->ramp/filter->1:1) bit-exact (diffs=%lld)",
+              (long long)diffs);
+    }
+
+    // 6. Boundary loop=false right at length-1 (next_wrapped -> held_valid) and toggling loop=true back before wrap.
+    {
+        int64_t diffs = 0;
+        int play_mismatch = 0;
+        constexpr int kBoundaryLen = 1025;  // after 1024 frames at 1:1, cur_index == 1024 == L - 1, next_wrapped == true
+        for (int ch : {1, 2}) {
+            // (a) Toggle loop=false at L-1 and let the voice end cleanly.
+            {
+                auto [fast_clip, ref_clip] = make_pair(ch, kBoundaryLen, 101 + ch);
+                Rig fast_rig(kRate), ref_rig(kRate);
+                Source fs, rs;
+                fs.clip = fast_clip;
+                rs.clip = ref_clip;
+                fs.loop = rs.loop = true;
+                fast_rig.mixer.play(fs);
+                ref_rig.mixer.play(rs);
+                fast_rig.run(1024);
+                ref_rig.run(1024);
+                fast_rig.mixer.set_loop(fs, false);
+                ref_rig.mixer.set_loop(rs, false);
+                fast_rig.run(1024);
+                ref_rig.run(1024);
+                diffs += compare_buffers(fast_rig.out, ref_rig.out);
+                if (fast_rig.mixer.is_playing(fs) || ref_rig.mixer.is_playing(rs)) play_mismatch++;
+            }
+            // (b) Toggle loop=false at L-1, render 1 frame at pitch=0.5 (populates held_valid without
+            //     wrapping), then toggle loop=true, finish the half-step wrap (frac returns to 0),
+            //     and resume pitch=1.0 on the 1:1 bulk fast path.
+            {
+                auto [fast_clip, ref_clip] = make_pair(ch, kBoundaryLen, 113 + ch);
+                auto cfg = Rig::cfg(kRate, 32, 512);
+                cfg.block = 1;
+                Rig fast_rig(cfg), ref_rig(cfg);
+                Source fs, rs;
+                fs.clip = fast_clip;
+                rs.clip = ref_clip;
+                fs.loop = rs.loop = true;
+                fast_rig.mixer.play(fs);
+                ref_rig.mixer.play(rs);
+                fast_rig.run(1024);
+                ref_rig.run(1024);
+                fast_rig.mixer.set_loop(fs, false);
+                ref_rig.mixer.set_loop(rs, false);
+                fs.pitch = rs.pitch = 0.5f;
+                fast_rig.mixer.update_params(fs);
+                ref_rig.mixer.update_params(rs);
+                fast_rig.run(1);  // cur_index stays L-1, next_wrapped->held_valid, frac becomes 0.5
+                ref_rig.run(1);
+                fast_rig.mixer.set_loop(fs, true);
+                ref_rig.mixer.set_loop(rs, true);
+                fast_rig.run(1);  // consumes held_valid on wrap, cur_index=0, frac returns to 0
+                ref_rig.run(1);
+                fs.pitch = rs.pitch = 1.0f;
+                fast_rig.mixer.update_params(fs);
+                ref_rig.mixer.update_params(rs);
+                fast_rig.run(2048);  // back on 1:1 bulk fast path across another wrap
+                ref_rig.run(2048);
+                diffs += compare_buffers(fast_rig.out, ref_rig.out);
+                if (!fast_rig.mixer.is_playing(fs) || !ref_rig.mixer.is_playing(rs)) play_mismatch++;
+            }
+        }
+        check(diffs == 0 && play_mismatch == 0,
+              "1:1 fast path boundary loop=false at L-1 (held_valid) and restore bit-exact (diffs=%lld, play=%d)",
+              (long long)diffs, play_mismatch);
+    }
+
+    // 7. Vorbis stereo & mono decode parity (verifies single-pass stereo interleave with distinct
+    //    L/R channels and channel order, plus mono channels_ == 1 memcpy path).
+    {
+        auto make_vorbis_sine_bank = [](int channels, int64_t samples) {
+            auto put32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                for (int i = 0; i < 4; i++) v.push_back(uint8_t(x >> (8 * i)));
+            };
+            vorbis_info vi;
+            vorbis_info_init(&vi);
+            vorbis_encode_init_vbr(&vi, channels, 44100, 1.0f);
+            vorbis_comment vc;
+            vorbis_comment_init(&vc);
+            vorbis_dsp_state vd;
+            vorbis_analysis_init(&vd, &vi);
+            vorbis_block vb;
+            vorbis_block_init(&vd, &vb);
+            ogg_packet id, comment, setup;
+            vorbis_analysis_headerout(&vd, &vc, &id, &comment, &setup);
+            const uint32_t crc = crc32(setup.packet, size_t(setup.bytes));
+            std::vector<uint8_t> data;
+            auto drain = [&] {
+                while (vorbis_analysis_blockout(&vd, &vb) == 1) {
+                    vorbis_analysis(&vb, nullptr);
+                    vorbis_bitrate_addblock(&vb);
+                    ogg_packet op;
+                    while (vorbis_bitrate_flushpacket(&vd, &op)) {
+                        data.push_back(uint8_t(op.bytes & 0xff));
+                        data.push_back(uint8_t(op.bytes >> 8));
+                        data.insert(data.end(), op.packet, op.packet + op.bytes);
+                    }
+                }
+            };
+            for (int64_t at = 0; at < samples; at += 1024) {
+                const int n = int(std::min<int64_t>(1024, samples - at));
+                float** buf = vorbis_analysis_buffer(&vd, n);
+                for (int i = 0; i < n; i++) {
+                    const double t = double(at + i) / 44100.0;
+                    buf[0][i] = 0.5f * float(std::sin(2 * kPi * 440.0 * t));
+                    if (channels == 2) buf[1][i] = -0.35f * float(std::sin(2 * kPi * 880.0 * t));
+                }
+                vorbis_analysis_wrote(&vd, n);
+                drain();
+            }
+            vorbis_analysis_wrote(&vd, 0);
+            drain();
+            vorbis_block_clear(&vb);
+            vorbis_dsp_clear(&vd);
+            vorbis_comment_clear(&vc);
+            vorbis_info_clear(&vi);
+            std::vector<uint8_t> sh;
+            const uint64_t ch_bit = channels == 2 ? 1ull : 0ull;
+            const uint64_t packed = 1ull | 8ull << 1 | ch_bit << 5 | uint64_t(samples) << 34;
+            put32(sh, uint32_t(packed));
+            put32(sh, uint32_t(packed >> 32));
+            put32(sh, 0u | 8u << 1 | 11u << 25);
+            put32(sh, crc);
+            put32(sh, 0);
+            std::vector<uint8_t> bank = {'F', 'S', 'B', '5'};
+            put32(bank, 1);
+            put32(bank, 1);
+            put32(bank, uint32_t(sh.size()));
+            put32(bank, 0);
+            put32(bank, uint32_t(data.size()));
+            put32(bank, uint32_t(Codec::Vorbis));
+            bank.resize(0x3c, 0);
+            bank.insert(bank.end(), sh.begin(), sh.end());
+            bank.insert(bank.end(), data.begin(), data.end());
+            return bank;
+        };
+
+        constexpr int64_t kVorbisFrames = 4096;
+        // Stereo: distinct 440 Hz L and inverted 880 Hz R verify exact L/R interleave and order.
+        {
+            auto bank = std::make_shared<MemoryBytes>(make_vorbis_sine_bank(2, kVorbisFrames));
+            std::string err;
+            auto clip = ClipAudio::load("vorbis-stereo-interleave", bank, LoadType::CompressedInMemory, &err);
+            check(clip != nullptr && clip->channels() == 2, "loaded synthetic stereo Vorbis clip");
+            if (clip) {
+                const auto pcm = decode_all(*clip, 0);
+                float max_err_l = 0.0f, max_err_r = 0.0f, max_lr_diff = 0.0f;
+                for (int64_t i = 256; i < kVorbisFrames - 256; i++) {
+                    const double t = double(i) / 44100.0;
+                    const float want_l = 0.5f * float(std::sin(2 * kPi * 440.0 * t));
+                    const float want_r = -0.35f * float(std::sin(2 * kPi * 880.0 * t));
+                    const float got_l = pcm[size_t(i) * 2];
+                    const float got_r = pcm[size_t(i) * 2 + 1];
+                    max_err_l = std::max(max_err_l, std::fabs(got_l - want_l));
+                    max_err_r = std::max(max_err_r, std::fabs(got_r - want_r));
+                    max_lr_diff = std::max(max_lr_diff, std::fabs(got_l - got_r));
+                }
+                check(pcm.size() == size_t(kVorbisFrames) * 2 && max_err_l < 0.02f && max_err_r < 0.02f &&
+                          max_lr_diff > 0.5f,
+                      "stereo Vorbis interleave preserves distinct L/R channels & order (len=%llu errL=%.4f errR=%.4f lrDiff=%.3f)",
+                      (unsigned long long)pcm.size(), double(max_err_l), double(max_err_r), double(max_lr_diff));
+            }
+        }
+        // Mono: exercises VorbisDecoder::read channels_ == 1 memcpy fast path.
+        {
+            auto bank = std::make_shared<MemoryBytes>(make_vorbis_sine_bank(1, kVorbisFrames));
+            std::string err;
+            auto clip = ClipAudio::load("vorbis-mono-memcpy", bank, LoadType::CompressedInMemory, &err);
+            check(clip != nullptr && clip->channels() == 1, "loaded synthetic mono Vorbis clip");
+            if (clip) {
+                const auto pcm = decode_all(*clip, 0);
+                float max_err = 0.0f, peak = 0.0f;
+                for (int64_t i = 256; i < kVorbisFrames - 256; i++) {
+                    const double t = double(i) / 44100.0;
+                    const float want = 0.5f * float(std::sin(2 * kPi * 440.0 * t));
+                    const float got = pcm[size_t(i)];
+                    max_err = std::max(max_err, std::fabs(got - want));
+                    peak = std::max(peak, std::fabs(got));
+                }
+                check(pcm.size() == size_t(kVorbisFrames) && max_err < 0.02f && peak > 0.45f,
+                      "mono Vorbis memcpy path matches encoded sine (len=%llu err=%.4f peak=%.3f)",
+                      (unsigned long long)pcm.size(), double(max_err), double(peak));
+            }
+        }
+    }
+}
+
 int main() {
     test_bus_gain_and_silent_voice_ranking();
+    test_1to1_fast_path_parity();
     test_play_scheduled_intro_loop();
     test_fast_resampling(true);
     test_fast_resampling(false);

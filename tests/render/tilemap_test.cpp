@@ -1434,6 +1434,74 @@ void test_override_geometry_invalidates_tilemap() {
     retire_object(f1);
 }
 
+void test_tilemap_6plane_frustum_and_matrix4() {
+    // 1. Matrix4::operator* and Matrix4::mul_affine parity (affine, projective, axis-aligned, negative scale, NaN).
+    auto ref_mul = [](const Matrix4& a, const Matrix4& b) {
+        Matrix4 o{};
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; ++k) s += a.at(r, k) * b.at(k, c);
+                o.at(r, c) = s;
+            }
+        return o;
+    };
+    const Matrix4 proj = Matrix4::perspective(60.0f, 16.0f / 9.0f, 0.5f, 100.0f);
+    const Matrix4 rot_a = Matrix4::trs({3.5f, -2.25f, 7.0f}, {0.1f, 0.2f, 0.3f, 0.92736185f}, {1.5f, -2.0f, 0.75f});
+    const Matrix4 rot_b = Matrix4::trs({-4.0f, 1.25f, -6.5f}, {-0.3f, 0.4f, -0.1f, 0.8602325f}, {0.5f, 2.0f, -1.25f});
+    const Matrix4 diag_aff = Matrix4::trs({12.0f, -8.0f, 4.0f}, {0, 0, 0, 1}, {2.0f, -3.0f, 0.5f});
+
+    auto check_mat = [&](const Matrix4& got, const Matrix4& want, const char* msg) {
+        bool ok = true;
+        for (int i = 0; i < 16; ++i)
+            if (std::fabs(got.m[i] - want.m[i]) > 1e-5f) ok = false;
+        expect(ok, msg);
+    };
+    check_mat(proj * rot_a, ref_mul(proj, rot_a), "Matrix4::operator* projective * affine matches reference");
+    check_mat(proj.mul_affine(rot_a), ref_mul(proj, rot_a), "Matrix4::mul_affine projective * general affine");
+    check_mat(proj.mul_affine(diag_aff), ref_mul(proj, diag_aff), "Matrix4::mul_affine projective * diagonal affine");
+    check_mat(rot_a.mul_affine(rot_b), ref_mul(rot_a, rot_b), "Matrix4::mul_affine affine * general affine");
+    check_mat(rot_a.mul_affine(diag_aff), ref_mul(rot_a, diag_aff), "Matrix4::mul_affine affine * diagonal affine");
+    check_mat(rot_a.mul_affine(proj), ref_mul(rot_a, proj), "Matrix4::mul_affine falls back for projective RHS");
+
+    // 2. Tilemap 6-plane culling: ortho X/Y/Z near/far, perspective frustum, mirrored world, and NaN safety.
+    Scene s = make_scene();
+    // All 16 chunks span x in [0, 16], y in [0, 16], z = 0.
+    // Ortho view shifted wholly past far plane (z = 0 outside [5, 25] in view space -> z_ndc < -1) culls all chunks.
+    const Matrix4 far_away = Matrix4::ortho(0.0f, 16.0f, 0.0f, 16.0f, 5.0f, 25.0f);
+    expect(tilemap_prepare_view(s.r, far_away, 1, false) == 0,
+           "6-plane culling: ortho near/far planes cull tilemap behind near clip");
+
+    // Perspective camera at (8, 8, -10) looking along +Z (view z = -10 in OpenGL camera space where forward is -Z):
+    // Matrix4::perspective maps z_view in [-far, -near] to [-1, 1].
+    Matrix4 persp_view = Matrix4::identity();
+    persp_view.at(0, 3) = -8.0f;
+    persp_view.at(1, 3) = -8.0f;
+    persp_view.at(2, 3) = -10.0f;  // tilemap at z=0 -> z_view = -10 (in front of eye)
+    const Matrix4 persp_in = Matrix4::perspective(60.0f, 1.0f, 1.0f, 50.0f) * persp_view;
+    expect(tilemap_prepare_view(s.r, persp_in, 2, false) > 0,
+           "6-plane culling: perspective camera sees tilemap in front");
+
+    // Tilemap behind perspective eye (z_view = +10) -> culled cleanly.
+    persp_view.at(2, 3) = 10.0f;
+    const Matrix4 persp_behind = Matrix4::perspective(60.0f, 1.0f, 1.0f, 50.0f) * persp_view;
+    expect(tilemap_prepare_view(s.r, persp_behind, 3, false) == 0,
+           "6-plane culling: perspective camera culls tilemap behind eye");
+
+    // Mirrored negative-scale tilemap world matrix still passes frustum culling accurately.
+    const Matrix4 mirror = Matrix4::scale(-1.0f, 1.0f, 1.0f);
+    expect(tilemap_prepare_view(s.r, Matrix4::ortho(-7.5f, 0.0f, 0.0f, 7.5f, -10.0f, 10.0f) * mirror, 4, false) == 4,
+           "6-plane culling: negative-scale mirrored tilemap culls accurately");
+
+    // Non-finite matrix is conservatively treated as visible (never falsely culls).
+    Matrix4 nan_m = Matrix4::identity();
+    nan_m.at(0, 0) = std::numeric_limits<float>::quiet_NaN();
+    expect(tilemap_prepare_view(s.r, nan_m, 5, false) == 16,
+           "6-plane culling: non-finite local_to_clip conservatively keeps all chunks visible");
+
+    free_scene(s);
+}
+
 }  // namespace
 
 int main() {
@@ -1449,6 +1517,7 @@ int main() {
     test_secondary_texture_batching_and_16_frame_cache();
     test_cell_index_stress();
     test_override_geometry_invalidates_tilemap();
+    test_tilemap_6plane_frustum_and_matrix4();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

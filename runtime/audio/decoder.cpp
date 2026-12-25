@@ -11,6 +11,10 @@
 #include <thread>
 #include <tuple>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #include "audio/vorbis_setup.h"
 #include "audio/worker_log.h"
 #include "core/env_switch.h"
@@ -201,10 +205,25 @@ private:
             case Codec::PCM8:  // FSB PCM8 is signed
                 for (size_t i = 0; i < count; i++) dst[i] = float(int8_t(src[i])) * (1.0f / 128.0f);
                 break;
-            case Codec::PCM16:
-                for (size_t i = 0; i < count; i++)
-                    dst[i] = float(int16_t(uint16_t(src[2 * i]) | uint16_t(src[2 * i + 1]) << 8)) * (1.0f / 32768.0f);
+            case Codec::PCM16: {
+                constexpr float kScale = 1.0f / 32768.0f;
+                size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                const float32x4_t vscale = vdupq_n_f32(kScale);
+                for (; i + 8 <= count; i += 8) {
+                    int16_t tmp[8];
+                    std::memcpy(tmp, src + 2 * i, sizeof(tmp));
+                    const int16x8_t s16 = vld1q_s16(tmp);
+                    const int32x4_t lo32 = vmovl_s16(vget_low_s16(s16));
+                    const int32x4_t hi32 = vmovl_s16(vget_high_s16(s16));
+                    vst1q_f32(dst + i, vmulq_f32(vcvtq_f32_s32(lo32), vscale));
+                    vst1q_f32(dst + i + 4, vmulq_f32(vcvtq_f32_s32(hi32), vscale));
+                }
+#endif
+                for (; i < count; i++)
+                    dst[i] = float(int16_t(uint16_t(src[2 * i]) | uint16_t(src[2 * i + 1]) << 8)) * kScale;
                 break;
+            }
             case Codec::PCMFloat:
                 std::memcpy(dst, src, count * 4);  // little-endian hosts
                 break;
@@ -243,7 +262,18 @@ public:
         frames = std::min(frames, length_ - position_);
         const int16_t* src = samples_ + position_ * channels_;
         const size_t count = size_t(frames) * size_t(channels_);
-        for (size_t i = 0; i < count; i++) out[i] = float(src[i]) * scale_;
+        size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const float32x4_t vscale = vdupq_n_f32(scale_);
+        for (; i + 8 <= count; i += 8) {
+            const int16x8_t s16 = vld1q_s16(src + i);
+            const int32x4_t lo32 = vmovl_s16(vget_low_s16(s16));
+            const int32x4_t hi32 = vmovl_s16(vget_high_s16(s16));
+            vst1q_f32(out + i, vmulq_f32(vcvtq_f32_s32(lo32), vscale));
+            vst1q_f32(out + i + 4, vmulq_f32(vcvtq_f32_s32(hi32), vscale));
+        }
+#endif
+        for (; i < count; i++) out[i] = float(src[i]) * scale_;
         position_ += frames;
         return frames;
     }
@@ -751,23 +781,43 @@ public:
                 }
                 int take = int(std::min<int64_t>({int64_t(n), frames - done, length_ - position_}));
                 float* dst = out + done * channels_;
-                // Map Vorbis I channel order to standard SMPTE/WAVE order (FL, FR, C, LFE, RL, RR, SL, SR)
-                // so multichannel stereo downmixing handles PCM and Vorbis uniformly.
-                static constexpr int kVorbisToSmpte[9][8] = {
-                    {0},                          // 0 (unused)
-                    {0},                          // 1: M
-                    {0, 1},                       // 2: L, R
-                    {0, 2, 1},                    // 3: L, C, R -> L, R, C
-                    {0, 1, 2, 3},                 // 4: FL, FR, RL, RR
-                    {0, 2, 1, 3, 4},              // 5: FL, C, FR, RL, RR -> FL, FR, C, RL, RR
-                    {0, 2, 1, 5, 3, 4},           // 6: FL, C, FR, RL, RR, LFE -> FL, FR, C, LFE, RL, RR
-                    {0, 2, 1, 6, 5, 3, 4},        // 7: FL, C, FR, SL, SR, RC, LFE -> FL, FR, C, LFE, RC, SL, SR
-                    {0, 2, 1, 7, 5, 6, 3, 4},     // 8: FL, C, FR, SL, SR, RL, RR, LFE -> FL, FR, C, LFE, RL, RR, SL, SR
-                };
-                const int* ch_map = (channels_ >= 1 && channels_ <= 8) ? kVorbisToSmpte[channels_] : nullptr;
-                for (int c = 0; c < channels_; c++) {
-                    const float* src = pcm[ch_map ? ch_map[c] : c];
-                    for (int i = 0; i < take; i++) dst[i * channels_ + c] = src[i];
+                if (channels_ == 1) {
+                    std::memcpy(dst, pcm[0], size_t(take) * sizeof(float));
+                } else if (channels_ == 2) {
+                    const float* src0 = pcm[0];
+                    const float* src1 = pcm[1];
+                    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                    for (; i + 4 <= take; i += 4) {
+                        float32x4x2_t v;
+                        v.val[0] = vld1q_f32(src0 + i);
+                        v.val[1] = vld1q_f32(src1 + i);
+                        vst2q_f32(dst + 2 * i, v);
+                    }
+#endif
+                    for (; i < take; i++) {
+                        dst[2 * i] = src0[i];
+                        dst[2 * i + 1] = src1[i];
+                    }
+                } else {
+                    // Map Vorbis I channel order to standard SMPTE/WAVE order (FL, FR, C, LFE, RL, RR, SL, SR)
+                    // so multichannel stereo downmixing handles PCM and Vorbis uniformly.
+                    static constexpr int kVorbisToSmpte[9][8] = {
+                        {0},                          // 0 (unused)
+                        {0},                          // 1: M
+                        {0, 1},                       // 2: L, R
+                        {0, 2, 1},                    // 3: L, C, R -> L, R, C
+                        {0, 1, 2, 3},                 // 4: FL, FR, RL, RR
+                        {0, 2, 1, 3, 4},              // 5: FL, C, FR, RL, RR -> FL, FR, C, RL, RR
+                        {0, 2, 1, 5, 3, 4},           // 6: FL, C, FR, RL, RR, LFE -> FL, FR, C, LFE, RL, RR
+                        {0, 2, 1, 6, 5, 3, 4},        // 7: FL, C, FR, SL, SR, RC, LFE -> FL, FR, C, LFE, RC, SL, SR
+                        {0, 2, 1, 7, 5, 6, 3, 4},     // 8: FL, C, FR, SL, SR, RL, RR, LFE -> FL, FR, C, LFE, RL, RR, SL, SR
+                    };
+                    const int* ch_map = (channels_ >= 1 && channels_ <= 8) ? kVorbisToSmpte[channels_] : nullptr;
+                    for (int c = 0; c < channels_; c++) {
+                        const float* src = pcm[ch_map ? ch_map[c] : c];
+                        for (int i = 0; i < take; i++) dst[i * channels_ + c] = src[i];
+                    }
                 }
                 vorbis_synthesis_read(vd_, take);
                 done += take;

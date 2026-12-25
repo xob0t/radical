@@ -38,26 +38,32 @@ cbuffer Shadow : register(b0) {
     float4x4 worldToClip;
     float4 lightPos;   // directional: (toLight, 0); spot: (position, 1)
     float4 lightFwd;   // light forward axis in world space
-    float4 shadowBias; // x: depthBias (<= 0), y: clampNear, z: normalBias, w: 0
+    float4 shadowBias; // x: depthBias (<= 0), y: clampNear, z: normalBias, w: 1 if worldToClip holds MVP
+    float4 cutoutSt;   // xy: scale, zw: offset (cutout VS only)
 };
 float4 casterPos(float3 position, float3 normal) {
-    float3 wPos = mul(objectToWorld, float4(position, 1)).xyz;
-    if (shadowBias.z != 0) {
-        float3 wNormal = mul(normal, (float3x3)worldToObject);
-        float n2 = dot(wNormal, wNormal);
-        if (n2 > 1e-12) {
-            wNormal *= rsqrt(n2);
-            float3 toLight = lightPos.xyz - wPos * lightPos.w;
-            float l2 = dot(toLight, toLight);
-            if (l2 > 1e-12) {
-                float shadowCos = dot(wNormal, toLight * rsqrt(l2));
-                float shadowSine = sqrt(saturate(1 - shadowCos * shadowCos));
-                float scale = lightPos.w > 0 ? max(dot(wPos - lightPos.xyz, lightFwd.xyz), 0.0) : 1.0;
-                wPos -= wNormal * (shadowBias.z * scale * shadowSine);
+    float4 clipPos;
+    if (shadowBias.w > 0.5) {
+        clipPos = mul(worldToClip, float4(position, 1));
+    } else {
+        float3 wPos = mul(objectToWorld, float4(position, 1)).xyz;
+        if (shadowBias.z != 0) {
+            float3 wNormal = mul(normal, (float3x3)worldToObject);
+            float n2 = dot(wNormal, wNormal);
+            if (n2 > 1e-12) {
+                wNormal *= rsqrt(n2);
+                float3 toLight = lightPos.xyz - wPos * lightPos.w;
+                float l2 = dot(toLight, toLight);
+                if (l2 > 1e-12) {
+                    float shadowCos = dot(wNormal, toLight * rsqrt(l2));
+                    float shadowSine = sqrt(saturate(1 - shadowCos * shadowCos));
+                    float scale = lightPos.w > 0 ? max(dot(wPos - lightPos.xyz, lightFwd.xyz), 0.0) : 1.0;
+                    wPos -= wNormal * (shadowBias.z * scale * shadowSine);
+                }
             }
         }
+        clipPos = mul(worldToClip, float4(wPos, 1));
     }
-    float4 clipPos = mul(worldToClip, float4(wPos, 1));
     if (shadowBias.x < 0 && clipPos.w > 0)
         clipPos.z += max(-1.0, shadowBias.x / clipPos.w);
     float clamped = min(clipPos.z, clipPos.w);
@@ -75,7 +81,7 @@ float4 main(float3 position : POSITION, float3 normal : NORMAL) : SV_Position {
 constexpr char kCutoutVertex[] = RADICAL_SHADOW_CASTER_COMMON R"(
 float4 main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord : TEXCOORD0,
             out float2 uv : TEXCOORD0) : SV_Position {
-    uv = texcoord;
+    uv = texcoord * cutoutSt.xy + cutoutSt.zw;
     return casterPos(position, normal);
 }
 )";
@@ -84,10 +90,10 @@ float4 main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord 
 constexpr char kCutoutFragment[] = R"(
 Texture2D mainTex : register(t0);
 SamplerState mainSampler : register(s0);
-cbuffer Cutout : register(b0) { float4 st; float alpha; float cutoff; };
+cbuffer Cutout : register(b0) { float alpha; float cutoff; float2 pad; };
 // Keep the vertex signature's first register so TEXCOORD0 reads the second.
 void main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
-    clip(mainTex.Sample(mainSampler, uv * st.xy + st.zw).a * alpha - cutoff);
+    clip(mainTex.Sample(mainSampler, uv).a * alpha - cutoff);
 }
 )";
 #endif
@@ -99,6 +105,7 @@ struct CasterConstants {
     Vector4 light_pos;
     Vector4 light_fwd;
     Vector4 shadow_bias;
+    Vector4 cutout_st;
 };
 
 #ifdef __vita__
@@ -113,14 +120,14 @@ gfx::ProgramLayout cg_caster_layout() {
     add("lightPos",      offsetof(CasterConstants, light_pos),       sizeof(CasterConstants::light_pos));
     add("lightFwd",      offsetof(CasterConstants, light_fwd),       sizeof(CasterConstants::light_fwd));
     add("shadowBias",    offsetof(CasterConstants, shadow_bias),     sizeof(CasterConstants::shadow_bias));
+    add("cutoutSt",      offsetof(CasterConstants, cutout_st),       sizeof(CasterConstants::cutout_st));
     return layout;
 }
 
 gfx::ProgramLayout cg_cutout_fragment_layout() {
     gfx::ProgramLayout layout;
     layout.constants = {
-        {"st",           0, 0,  16},
-        {"cutoutParams", 0, 16, 16},
+        {"cutoutParams", 0, 0, 16},
     };
     layout.textures = {
         {"mainTex", 0, 0},
@@ -891,13 +898,15 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     }
     const float normal_bias = has_normal ? resources.bias.y : 0.0f;
     const float det3 = precomputed_det3 ? *precomputed_det3 : compute_det3(world);
+    const bool mvp_only = normal_bias == 0.0f;
     const CasterConstants cb{
-        world,
-        normal_bias != 0.0f ? (world_inv ? *world_inv : affine_normal_inverse(world, det3)) : Matrix4::identity(),
-        resources.world_to_clip,
+        mvp_only ? Matrix4::identity() : world,
+        mvp_only ? Matrix4::identity() : (world_inv ? *world_inv : affine_normal_inverse(world, det3)),
+        mvp_only ? resources.world_to_clip.mul_affine(world) : resources.world_to_clip,
         resources.light_pos,
         resources.light_fwd,
-        {resources.bias.x, resources.perspective ? 0.0f : 1.0f, normal_bias, 0.0f},
+        {resources.bias.x, resources.perspective ? 0.0f : 1.0f, normal_bias, mvp_only ? 1.0f : 0.0f},
+        {cutout.st[0], cutout.st[1], cutout.st[2], cutout.st[3]},
     };
     resources.dev->set_constants(gfx::Stage::Vertex, 0, &cb, sizeof cb);
     geometry.vs = resources.vs.get();
@@ -921,7 +930,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
         geometry.vs = resources.cutout_vs.get();
         geometry.ps = resources.cutout_ps.get();
-        const float params[8] = {cutout.st[0], cutout.st[1], cutout.st[2], cutout.st[3], cutout.alpha, cutout.cutoff};
+        const float params[4] = {cutout.alpha, cutout.cutoff, 0.0f, 0.0f};
         resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
         resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
         resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);

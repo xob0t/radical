@@ -126,6 +126,60 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
         sys.exit(f"FAIL: {after} field store(s) barriered after the store, {before} before (want 0 and some)")
     print(f"barrier order: {before} field stores dirtied before the store, none after")
 
+    # 2c. Shared per-icall cache slots: no per-callsite static _rad_fn or hardcoded
+    #     memory_order_acquire on icall sites; every distinct icallName shares one
+    #     _rad_icall_<16hex> BSS definition across all its callsites and uses
+    #     load(RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER) + dn2cpp_radical_resolve_icall_slot.
+    all_gen_files = [*(gen_dir.glob("generated*.cpp")), *([gen_dir / "generated.h"] if (gen_dir / "generated.h").is_file() else [])]
+    all_gen_text = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in sorted(all_gen_files))
+    if "_rad_fn" in all_gen_text:
+        sys.exit("FAIL: legacy per-callsite _rad_fn icall cache still emitted")
+    if "dn2cpp_radical_resolve_icall(" in all_gen_text:
+        sys.exit("FAIL: legacy inline dn2cpp_radical_resolve_icall(...) call still emitted")
+    slot_call_re = re.compile(
+        r'extern RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void\*> (_rad_icall_[0-9a-f]{16}); '
+        r'void\* _rad_p = \1\.load\(RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER\); '
+        r'if \(RADICAL_DN2CPP_UNLIKELY\(!_rad_p\)\) _rad_p = dn2cpp_radical_resolve_icall_slot\(&\1, "([^"]+)"\);'
+    )
+    slot_def_re = re.compile(r'RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void\*> (_rad_icall_[0-9a-f]{16})\{nullptr\};')
+    calls_by_icall = {}
+    slots_by_icall = {}
+    for m in slot_call_re.finditer(all_gen_text):
+        slot_sym, icall_name = m.group(1), m.group(2)
+        calls_by_icall[icall_name] = calls_by_icall.get(icall_name, 0) + 1
+        prev = slots_by_icall.get(icall_name)
+        if prev is not None and prev != slot_sym:
+            sys.exit(f"FAIL: icall {icall_name} emitted distinct slots {prev} and {slot_sym}")
+        slots_by_icall[icall_name] = slot_sym
+    slot_defs = {}
+    for m in slot_def_re.finditer(all_gen_text):
+        slot_sym = m.group(1)
+        slot_defs[slot_sym] = slot_defs.get(slot_sym, 0) + 1
+    for multi_icall in (
+        "UnityEngine.Debug::NativeAdd(System.Int32,System.Int32)",
+        "UnityEngine.Debug::NativeLazy(System.Int32)",
+        "UnityEngine.Debug::NativeReport(System.String)",
+    ):
+        if calls_by_icall.get(multi_icall, 0) < 2:
+            sys.exit(f"FAIL: expected >= 2 callsites for {multi_icall}, got {calls_by_icall.get(multi_icall, 0)}")
+    if "UnityEngine.Debug::NativeMissing(System.Int32)" not in calls_by_icall:
+        sys.exit("FAIL: expected UnityEngine.Debug::NativeMissing(System.Int32) callsite")
+    for icall_name, slot_sym in slots_by_icall.items():
+        if slot_defs.get(slot_sym, 0) != 1:
+            sys.exit(f"FAIL: expected exactly 1 BSS definition for {slot_sym} ({icall_name}), got {slot_defs.get(slot_sym, 0)}")
+    if set(slot_defs.keys()) != set(slots_by_icall.values()):
+        sys.exit("FAIL: mismatch between emitted _rad_icall_* definitions and referenced callsites")
+    # Also verify tools/audit_icalls.py extracts every emitted icall from the real generated C++ tree.
+    sys.path.insert(0, str(ROOT / "tools"))
+    import audit_icalls  # noqa: E402
+    audited, _ = audit_icalls.extract_cpp_icalls(gen_dir)
+    if set(audited.keys()) != set(calls_by_icall.keys()):
+        sys.exit(f"FAIL: audit_icalls mismatch: got {sorted(audited.keys())}, want {sorted(calls_by_icall.keys())}")
+    for icall_name, count in calls_by_icall.items():
+        if audited[icall_name]["occurrences"] != count:
+            sys.exit(f"FAIL: audit_icalls count for {icall_name}: got {audited[icall_name]['occurrences']}, want {count}")
+    print(f"shared icall slots: {len(slots_by_icall)} unique slots deduplicated across {sum(calls_by_icall.values())} callsites")
+
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")
     # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py

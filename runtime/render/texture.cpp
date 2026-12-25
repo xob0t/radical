@@ -1095,7 +1095,18 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool
         }
     }
     // Mips the data doesn't carry are generated, for uncompressed formats; a CPU decode or paletted format has mip 0 only.
-    const int levels = upload_mips ? held : !was_decoded && !gfx::is_block(upload_format) && !gfx::is_paletted(upload_format) ? mip_count : 1;
+#ifdef __vita__
+    // sceGxm does not generate runtime mip chains (generate_mips is a no-op): allocate mip 0 only when the
+    // pixels do not already carry a mip chain, avoiding +33% dead CDRAM and preserving update_texture() renaming.
+    constexpr bool can_generate_mips = false;
+#else
+    constexpr bool can_generate_mips = true;
+#endif
+    const int levels = upload_mips ? held
+                     : can_generate_mips && !was_decoded && !gfx::is_block(upload_format) &&
+                               !gfx::is_paletted(upload_format)
+                           ? mip_count
+                           : 1;
     d.mips = std::max(1, levels);
     d.fast_memory_only = fast_memory_only;
     d.no_reclaim = no_reclaim;

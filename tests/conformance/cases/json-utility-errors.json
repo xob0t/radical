@@ -1,0 +1,6 @@
+{
+  "probe": "json-utility",
+  "case": "errors",
+  "fps": 50,
+  "xfail": "dn2cpp il2cpp_exception_from_name_msg falls back to System.Exception instead of System.ArgumentException for managed::raise(\"System\", \"ArgumentException\", ...)"
+}

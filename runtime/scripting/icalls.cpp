@@ -438,7 +438,12 @@ bool dump_names(const char* path) {
 
 const std::vector<Icall>& all() { return g_icalls; }
 bool counting_implemented() { return g_counting_implemented; }
-void* implementation(size_t index) { return index < g_targets.size() ? g_targets[index] : nullptr; }
+void* implementation(size_t index) {
+    // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+    // (C++17 [atomics.fences]/2) so early workers see g_targets published by bind_all().
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return index < g_targets.size() ? g_targets[index] : nullptr;
+}
 std::vector<const MethodInfo*> methods() { return g_method_infos; }
 
 std::vector<Icall> called_in_order() {
@@ -459,6 +464,9 @@ std::vector<Icall> called_in_order() {
 
 
 extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address) {
+    // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+    // (C++17 [atomics.fences]/2) so early workers see g_icalls/g_calls published by bind_all().
+    std::atomic_thread_fence(std::memory_order_acquire);
     const radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
     radical::icalls::count_call(index, return_address);
     radical::icalls::trace_stub(index);
@@ -479,6 +487,9 @@ extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t r
 }
 
 extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, const void* regs) {
+    // Pair with dn2cpp_radical_resolve_icall_slot's release store after a relaxed slot load
+    // (C++17 [atomics.fences]/2) so early workers see g_icalls/g_calls published by bind_all().
+    std::atomic_thread_fence(std::memory_order_acquire);
     radical::icalls::count_call(index, return_address);
     radical::icalls::trace_call(index, regs);
 }
