@@ -110,16 +110,21 @@ struct RadicalFieldDesc {
     uint16_t custom_attr_count;
 };
 
+constexpr uint8_t kRadicalDirectNone = 0u;   // dn2cpp invoker thunk
+constexpr uint8_t kRadicalDirectVoid0 = 1u;  // direct void(*)(Dn2CppObject*) ref-type 0-arg instance body
+constexpr uint8_t kRadicalDirectBool0 = 2u;  // direct int32_t(*)(Dn2CppObject*) ref-type 0-arg bool instance body
+constexpr uint8_t kRadicalDirectObj0 = 3u;   // direct Dn2CppObject*(*)(Dn2CppObject*) ref-type 0-arg ref-return instance body
+
 struct RadicalMethodDesc {
     const char* name;
     const RadicalTypeDesc* return_type;
     const RadicalTypeDesc* const* param_types;
-    void* invoker;               // dn2cpp invoker thunk, or direct void(*)(Dn2CppObject*) when direct_void0 != 0
+    void* invoker;               // dn2cpp invoker thunk (direct_kind == 0), or direct body pointer (direct_kind != 0)
     uint16_t param_count;
     uint16_t flags;              // ECMA-335 MethodAttributes
     uint16_t iflags;             // ECMA-335 MethodImplAttributes
     uint8_t is_instance;
-    uint8_t direct_void0;        // 1 if invoker points directly to a void(Dn2CppObject*) reference-type instance body
+    uint8_t direct_kind;         // kRadicalDirect* (0=thunk, 1=void0, 2=bool0, 3=obj0)
 };
 
 struct RadicalClassDesc {

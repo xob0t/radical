@@ -1723,7 +1723,8 @@ void copy_to_caller(void* dst, const void* src, size_t size) {
 }  // namespace
 
 RADICAL_DN2CPP_EXPORT void* radical_method_direct_void0(const MethodInfo* method) {
-    if (!method || !method->desc || !method->desc->invoker || !method->desc->direct_void0) return nullptr;
+    if (!method || !method->desc || !method->desc->invoker || method->desc->direct_kind != kRadicalDirectVoid0)
+        return nullptr;
     if (!class_cctor_is_done(method->klass)) return nullptr;
     return method->desc->invoker;
 }
@@ -1735,6 +1736,51 @@ RADICAL_DN2CPP_EXPORT Il2CppException* radical_invoke_direct_void0(void* fn, Il2
         reinterpret_cast<void (*)(Dn2CppObject*)>(fn)(obj);
         Dn2CppObject* volatile keep_self = obj;
         (void)keep_self;
+        return nullptr;
+    } catch (Dn2CppException& e) {
+        return reinterpret_cast<Il2CppException*>(e.obj);
+    }
+}
+
+RADICAL_DN2CPP_EXPORT void* radical_method_direct_bool0(const MethodInfo* method) {
+    if (!method || !method->desc || !method->desc->invoker || method->desc->direct_kind != kRadicalDirectBool0)
+        return nullptr;
+    if (!class_cctor_is_done(method->klass)) return nullptr;
+    return method->desc->invoker;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppException* radical_invoke_direct_bool0(void* fn, Il2CppObject* self, bool* out_result) {
+    if (out_result) *out_result = false;
+    if (!fn) return nullptr;
+    auto* obj = reinterpret_cast<Dn2CppObject*>(self);
+    try {
+        const int32_t r = reinterpret_cast<int32_t (*)(Dn2CppObject*)>(fn)(obj);
+        Dn2CppObject* volatile keep_self = obj;
+        (void)keep_self;
+        if (out_result) *out_result = (r != 0);
+        return nullptr;
+    } catch (Dn2CppException& e) {
+        return reinterpret_cast<Il2CppException*>(e.obj);
+    }
+}
+
+RADICAL_DN2CPP_EXPORT void* radical_method_direct_obj0(const MethodInfo* method) {
+    if (!method || !method->desc || !method->desc->invoker || method->desc->direct_kind != kRadicalDirectObj0)
+        return nullptr;
+    if (!class_cctor_is_done(method->klass)) return nullptr;
+    return method->desc->invoker;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppException* radical_invoke_direct_obj0(void* fn, Il2CppObject* self,
+                                                                  Il2CppObject** out_result) {
+    if (out_result) *out_result = nullptr;
+    if (!fn) return nullptr;
+    auto* obj = reinterpret_cast<Dn2CppObject*>(self);
+    try {
+        Dn2CppObject* r = reinterpret_cast<Dn2CppObject* (*)(Dn2CppObject*)>(fn)(obj);
+        Dn2CppObject* volatile keep_self = obj;
+        (void)keep_self;
+        if (out_result) *out_result = reinterpret_cast<Il2CppObject*>(r);
         return nullptr;
     } catch (Dn2CppException& e) {
         return reinterpret_cast<Il2CppException*>(e.obj);
@@ -1756,12 +1802,28 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
             return nullptr;
         }
         ensure_class_cctor(method->klass);
-        if (method->desc->direct_void0) {
+        const uint8_t dk = method->desc->direct_kind;
+        if (dk != kRadicalDirectNone) {
             auto* self = reinterpret_cast<Dn2CppObject*>(obj);
-            reinterpret_cast<void (*)(Dn2CppObject*)>(raw_inv)(self);
-            Dn2CppObject* volatile keep_self = self;
-            (void)keep_self;
-            return nullptr;
+            if (dk == kRadicalDirectVoid0) {
+                reinterpret_cast<void (*)(Dn2CppObject*)>(raw_inv)(self);
+                Dn2CppObject* volatile keep_self = self;
+                (void)keep_self;
+                return nullptr;
+            }
+            if (dk == kRadicalDirectBool0) {
+                const int32_t r = reinterpret_cast<int32_t (*)(Dn2CppObject*)>(raw_inv)(self);
+                Dn2CppObject* volatile keep_self = self;
+                (void)keep_self;
+                uint8_t b = r != 0 ? 1u : 0u;
+                return reinterpret_cast<Il2CppObject*>(dn2cpp_box_by_handle(&dn2cpp_bool_type, &b));
+            }
+            if (dk == kRadicalDirectObj0) {
+                Dn2CppObject* res = reinterpret_cast<Dn2CppObject* (*)(Dn2CppObject*)>(raw_inv)(self);
+                Dn2CppObject* volatile keep_self = self;
+                (void)keep_self;
+                return reinterpret_cast<Il2CppObject*>(res);
+            }
         }
         auto inv = reinterpret_cast<Dn2CppInvoker>(raw_inv);
         const uint32_t pc = method->desc->param_count;

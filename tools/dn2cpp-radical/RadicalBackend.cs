@@ -1354,6 +1354,17 @@ internal sealed class RadicalBackend : IEmitBackend
         return o;
     }
 
+    private static bool IsDirectBoolReturn(TypeDesc t)
+        => t.Kind == TypeKind.Primitive && t.Primitive == PrimitiveTypeCode.Boolean;
+
+    private static bool IsDirectObjReturn(TypeDesc t)
+    {
+        if (t.Kind == TypeKind.Pointer || t.Kind == TypeKind.ByRef) return false;
+        if (t.Kind == TypeKind.Class && t.Class is { IsValueType: true }) return false;
+        string cpp = CppTypes.Of(t);
+        return cpp.EndsWith("*", StringComparison.Ordinal) && !cpp.StartsWith("const ", StringComparison.Ordinal);
+    }
+
     private static bool CanEmitTypedInvoker(CppEmitter emitter, MethodInfo m)
     {
         if (m.Rva == 0 || IsOpenGenericMethod(m) || m.Emittable.RgctxParam) return false;
@@ -1811,7 +1822,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     }
 
                     string invPtrExpr = "nullptr";
-                    bool directVoid0 = false;
+                    uint directKind = 0u;
                     // A closed generic over reference types runs its shared owner's body
                     // (UnityEvent<Node, Node> runs UnityEvent<__Canon, __Canon>'s): when the
                     // closed method has none of its own, the row takes the owner's, as long as
@@ -1824,14 +1835,33 @@ internal sealed class RadicalBackend : IEmitBackend
                     {
                         string sym = emitter.RequireDefinedBodySymbol(bodyOf, "radical method table");
                         if (!bodyOf.IsStatic && !bodyOf.DeclaringClass.IsValueType
-                            && bodyOf.Signature.ParameterTypes.Length == 0 && bodyOf.Signature.ReturnType.IsVoid)
+                            && bodyOf.Signature.ParameterTypes.Length == 0)
                         {
-                            // Zero-arg void instance method on a reference type: its C++ body already has
-                            // ABI-compatible signature void(Dn2CppObject*), so store it directly without a thunk.
-                            invPtrExpr = $"reinterpret_cast<void*>(&{sym})";
-                            directVoid0 = true;
+                            string recvCpp = MethodCompiler.ReceiverCppType(bodyOf.DeclaringClass);
+                            bool directRecv = recvCpp.EndsWith("*", StringComparison.Ordinal)
+                                && !recvCpp.StartsWith("const ", StringComparison.Ordinal);
+                            if (directRecv && bodyOf.Signature.ReturnType.IsVoid)
+                            {
+                                // Zero-arg void instance method on a reference type: void(Dn2CppObject*).
+                                invPtrExpr = $"reinterpret_cast<void*>(&{sym})";
+                                directKind = 1u;
+                            }
+                            else if (directRecv && IsDirectBoolReturn(bodyOf.Signature.ReturnType)
+                                && IsDirectBoolReturn(m.Signature.ReturnType))
+                            {
+                                // Zero-arg bool instance method on a reference type: int32_t(Dn2CppObject*).
+                                invPtrExpr = $"reinterpret_cast<void*>(&{sym})";
+                                directKind = 2u;
+                            }
+                            else if (directRecv && IsDirectObjReturn(bodyOf.Signature.ReturnType)
+                                && IsDirectObjReturn(m.Signature.ReturnType))
+                            {
+                                // Zero-arg reference-returning instance method on a reference type: Dn2CppObject*(Dn2CppObject*).
+                                invPtrExpr = $"reinterpret_cast<void*>(&{sym})";
+                                directKind = 3u;
+                            }
                         }
-                        else
+                        if (directKind == 0u)
                         {
                             if (!invokerOf.TryGetValue(sym, out string? invName))
                             {
@@ -1849,7 +1879,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     ushort mIflags = CheckedU16((int)m.ImplAttributes, $"RadicalMethodDesc.iflags ({il2cppName}.{m.Name})");
                     methodRows.Add(
                         $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, &{rtd}, {ptdVar}, {invPtrExpr}, " +
-                        $"{mParamCount}u, {mFlags}u, {mIflags}u, {(!m.IsStatic ? "1u" : "0u")}, {(directVoid0 ? "1u" : "0u")} }}");
+                        $"{mParamCount}u, {mFlags}u, {mIflags}u, {(!m.IsStatic ? "1u" : "0u")}, {directKind}u }}");
                     mLocalIdx++;
                 }
 
@@ -1889,13 +1919,41 @@ internal sealed class RadicalBackend : IEmitBackend
 
                 string cctorExpr = "nullptr";
                 string cctorDoneExpr = "nullptr";
-                var cctorMethod = cls.Methods.FirstOrDefault(x => x.Name == ".cctor");
-                if (cctorMethod is not null && emitter.InitializerGuard(cctorMethod) is { } guard)
+                if (cls.IntrinsicCppName is null && !Compilation.ContainsCanonPlaceholder(cls)
+                    && !Compilation.ContainsGenericVar(cls))
                 {
-                    cctorExpr = $"&{guard}";
-                    // InvalidStaticCctor emits an always-throwing __ensure() with no __done flag.
-                    if (guard.EndsWith("__ensure", StringComparison.Ordinal) && cls.InvalidStaticCctor is null)
-                        cctorDoneExpr = $"&{guard[..^"__ensure".Length]}__done";
+                    // EmitCctorEnsures emits __ensure (and __done except for InvalidStaticCctor) for every compiled
+                    // StaticCctor and every target in CctorEnsureTargets. Use those directly rather than
+                    // InitializerGuard(cctorMethod), because IsInitializerTrigger() is false for .cctor itself.
+                    if (cls.InvalidStaticCctor is { } icc && _compilation is not null
+                        && _compilation.CctorEnsureTargets.Contains(icc))
+                    {
+                        cctorExpr = $"&{icc.CppName}__ensure";
+                    }
+                    else if (cls.StaticCctor is { } cc)
+                    {
+                        bool hasEnsure = _compilation is not null && _compilation.CctorEnsureTargets.Contains(cc);
+                        if (!hasEnsure)
+                        {
+                            try
+                            {
+                                _ = emitter.RequireDefinedBodySymbol(cc, "radical cctor probe");
+                                hasEnsure = true;
+                            }
+                            catch { }
+                        }
+                        if (hasEnsure)
+                        {
+                            cctorExpr = $"&{cc.CppName}__ensure";
+                            cctorDoneExpr = $"&{cc.CppName}__done";
+                        }
+                    }
+                    else if (cls.BodilessStaticCctor is { } bcc && _compilation is not null
+                        && _compilation.CctorEnsureTargets.Contains(bcc))
+                    {
+                        cctorExpr = $"&{bcc.CppName}__ensure";
+                        cctorDoneExpr = $"&{bcc.CppName}__done";
+                    }
                 }
 
                 string instSizeExpr = "static_cast<int32_t>(sizeof(Dn2CppObject))";

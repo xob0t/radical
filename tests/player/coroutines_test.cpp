@@ -29,6 +29,7 @@
 #include "core/object.h"
 #include "test_env.h"
 #include "player/player.h"
+#include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
@@ -112,6 +113,9 @@ struct FakeMethod {
     std::vector<const FakeType*> params;
     std::function<Il2CppObject*(void* self, void** args)> impl;
     const FakeType* ret = nullptr;  // null: void
+    uint8_t direct_kind = 0;        // 0=thunk, 2=bool0, 3=obj0
+    bool cctor_done = true;
+    Il2CppException* throw_on_direct = nullptr;
 };
 struct FakeField {
     const char* name = "";
@@ -123,6 +127,7 @@ struct FakeClass {
     const char* image_name = "Assembly-CSharp.dll";
     FakeClass* parent = nullptr;
     int32_t instance_size = 64;
+    bool is_valuetype = false;
     std::vector<FakeMethod> methods;
     std::vector<FakeField> fields;
 };
@@ -169,9 +174,39 @@ FakeClass g_ue_coroutine;
 FakeClass g_ue_wait_for_seconds;
 FakeClass g_ue_wait_for_fixed;
 FakeClass g_ue_wait_for_eof;
+FakeClass g_ue_custom_yield;
 FakeClass g_script_enumerator;
+FakeClass g_struct_enumerator;
+FakeClass g_lazy_cctor_enumerator;
+FakeClass g_throwing_movenext_enumerator;
+FakeClass g_throwing_current_enumerator;
+FakeClass g_custom_wait_yield;
 FakeClass g_driver_script;
 FakeClass g_worker_script;
+
+int g_fake_coro_exc_move = 0;
+int g_fake_coro_exc_cur = 0;
+
+// Counters for direct bool0/obj0, boxed struct fallback, lazy .cctor, CustomYield, phase hoisting & re-entrancy.
+int g_direct_bool0_calls = 0;
+int g_direct_obj0_calls = 0;
+int g_script_enum_fallback_calls = 0;
+int g_struct_enum_steps = 0;
+int g_struct_enum_direct_calls = 0;
+int g_lazy_fallback_move = 0;
+int g_lazy_direct_move = 0;
+int g_lazy_direct_cur = 0;
+int g_custom_yield_direct_calls = 0;
+bool g_custom_yield_resumed = false;
+int g_throw_move_after = 0;
+int g_throw_cur_steps = 0;
+std::string g_phase_after_hijack;
+std::string g_phase_after_clean;
+int g_reentrant_coro_child_ticks = 0;
+int g_reentrant_invoke_a = 0;
+int g_reentrant_invoke_b = 0;
+int g_reentrant_invoke_c = 0;
+int g_reentrant_invoke_d = 0;
 
 struct FakeBoxedBool {
     uint8_t header[16];
@@ -231,13 +266,17 @@ Il2CppObject* make_wait_for_eof() {
     return out;
 }
 
-Il2CppObject* make_enumerator(std::function<bool(FakeEnumerator&)> fn) {
+Il2CppObject* make_enumerator_of(FakeClass& cls, std::function<bool(FakeEnumerator&)> fn) {
     auto p = std::make_unique<FakeEnumerator>();
     p->move_next = std::move(fn);
-    g_object_class[p.get()] = &g_script_enumerator;
+    g_object_class[p.get()] = &cls;
     Il2CppObject* out = reinterpret_cast<Il2CppObject*>(p.get());
     g_enumerator_pool.push_back(std::move(p));
     return out;
+}
+
+Il2CppObject* make_enumerator(std::function<bool(FakeEnumerator&)> fn) {
+    return make_enumerator_of(g_script_enumerator, std::move(fn));
 }
 
 intptr_t coroutine_handle_ptr(Il2CppObject* coro) {
@@ -654,6 +693,97 @@ void on_scene_loaded(int32_t) {
     g_invoke_off_go = make_go("InvokeInactiveGO", false);
     g_invoke_off_mb = attach_worker(g_invoke_off_go, true);
     player::invoke_delayed(g_invoke_off_mb, "InactiveGOInvoke", 0.04f, 0.0f);
+
+    // 6. Direct bool0/obj0 optimization coverage:
+    // 6a. Boxed value-type (struct) enumerator: must decline direct hooks and advance state across frames via fallback.
+    player::start_coroutine(g_owner_b, make_enumerator_of(g_struct_enumerator, [](FakeEnumerator& e) {
+        g_struct_enum_steps++;
+        if (e.step++ < 2) {
+            e.current = nullptr;
+            return true;
+        }
+        return false;
+    }));
+
+    // 6b. Lazy .cctor enumerator: first step via il2cpp_runtime_invoke (completes .cctor), subsequent steps promoted to direct.
+    player::start_coroutine(g_owner_b, make_enumerator_of(g_lazy_cctor_enumerator, [](FakeEnumerator& e) {
+        if (e.step++ < 3) {
+            e.current = nullptr;
+            return true;
+        }
+        return false;
+    }));
+
+    // 6c. CustomYieldInstruction using direct_bool0 for keepWaiting/MoveNext polling.
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step == 0) {
+            e.current = make_enumerator_of(g_custom_wait_yield, [](FakeEnumerator& cy) {
+                return cy.step++ < 2;  // keepWaiting true twice, false on 3rd poll -> resume
+            });
+            e.step = 1;
+            return true;
+        }
+        g_custom_yield_resumed = true;
+        return false;
+    }));
+
+    // 6d. Direct-path exceptions in MoveNext() and get_Current(): logged and contained without stopping siblings.
+    player::start_coroutine(g_owner_b, make_enumerator_of(g_throwing_movenext_enumerator, [](FakeEnumerator& e) {
+        if (e.step++ == 0) {
+            e.current = nullptr;
+            return true;
+        }
+        g_throw_move_after++;
+        return false;
+    }));
+    player::start_coroutine(g_owner_b, make_enumerator_of(g_throwing_current_enumerator, [](FakeEnumerator& e) {
+        g_throw_cur_steps++;
+        return e.step++ < 1;
+    }));
+
+    // 6e. Hoisted icalls::set_phase with phase_generation() restoration across consecutive ready coroutines.
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step++ == 0) {
+            e.current = nullptr;
+            return true;
+        }
+        icalls::set_phase("coro-hijack-phase");
+        return false;
+    }));
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step++ == 0) {
+            e.current = nullptr;
+            return true;
+        }
+        g_phase_after_hijack = icalls::current_phase();
+        return false;
+    }));
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step++ == 0) {
+            e.current = nullptr;
+            return true;
+        }
+        g_phase_after_clean = icalls::current_phase();
+        return false;
+    }));
+
+    // 6f. Re-entrant StartCoroutine + StopCoroutine inside MoveNext() and re-entrant Invoke + CancelInvoke inside Invoke.
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step++ == 0) {
+            e.current = nullptr;
+            return true;
+        }
+        Il2CppObject* child = player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& c) {
+            g_reentrant_coro_child_ticks++;
+            c.current = nullptr;
+            return true;
+        }));
+        player::stop_coroutine_ptr(g_owner_b, coroutine_handle_ptr(child));
+        return false;
+    }));
+    player::invoke_delayed(g_owner_b, "ReentrantInvokeA", 0.04f, 0.0f);
+    player::invoke_delayed(g_owner_b, "ReentrantInvokeD", 0.04f, 0.0f);
+    player::invoke_delayed(g_owner_b, "ReentrantInvokeC", 0.08f, 0.0f);
 }
 
 void on_driver_fixed_update() {
@@ -785,17 +915,51 @@ void install_fake_runtime() {
     register_class(g_ue_wait_for_fixed, "UnityEngine", "WaitForFixedUpdate", "UnityEngine.CoreModule.dll",
                    &g_sys_object);
     register_class(g_ue_wait_for_eof, "UnityEngine", "WaitForEndOfFrame", "UnityEngine.CoreModule.dll", &g_sys_object);
+    register_class(g_ue_custom_yield, "UnityEngine", "CustomYieldInstruction", "UnityEngine.CoreModule.dll",
+                   &g_sys_ienumerator);
+
+    auto add_enum_methods = [](FakeClass& cls, uint8_t move_dk, uint8_t cur_dk, bool cctor_done,
+                               Il2CppException* move_exc = nullptr, Il2CppException* cur_exc = nullptr) {
+        add_method(cls, "MoveNext", [](void* self, void**) -> Il2CppObject* {
+            auto* en = static_cast<FakeEnumerator*>(self);
+            const bool ok = en && en->move_next ? en->move_next(*en) : false;
+            return reinterpret_cast<Il2CppObject*>(ok ? &g_box_true : &g_box_false);
+        });
+        cls.methods.back().direct_kind = move_dk;
+        cls.methods.back().cctor_done = cctor_done;
+        cls.methods.back().throw_on_direct = move_exc;
+
+        add_method(cls, "get_Current", [](void* self, void**) -> Il2CppObject* {
+            auto* en = static_cast<FakeEnumerator*>(self);
+            return en ? en->current : nullptr;
+        });
+        cls.methods.back().direct_kind = cur_dk;
+        cls.methods.back().cctor_done = cctor_done;
+        cls.methods.back().throw_on_direct = cur_exc;
+    };
 
     register_class(g_script_enumerator, "Game", "ScriptEnumerator", "Assembly-CSharp.dll", &g_sys_ienumerator);
-    add_method(g_script_enumerator, "MoveNext", [](void* self, void**) -> Il2CppObject* {
-        auto* en = static_cast<FakeEnumerator*>(self);
-        const bool ok = en && en->move_next ? en->move_next(*en) : false;
-        return reinterpret_cast<Il2CppObject*>(ok ? &g_box_true : &g_box_false);
-    });
-    add_method(g_script_enumerator, "get_Current", [](void* self, void**) -> Il2CppObject* {
-        auto* en = static_cast<FakeEnumerator*>(self);
-        return en ? en->current : nullptr;
-    });
+    add_enum_methods(g_script_enumerator, 2, 3, true);
+
+    register_class(g_struct_enumerator, "Game", "StructEnumerator", "Assembly-CSharp.dll", &g_sys_ienumerator);
+    g_struct_enumerator.is_valuetype = true;
+    add_enum_methods(g_struct_enumerator, 0, 0, true);
+
+    register_class(g_lazy_cctor_enumerator, "Game", "LazyCctorEnumerator", "Assembly-CSharp.dll", &g_sys_ienumerator);
+    add_enum_methods(g_lazy_cctor_enumerator, 2, 3, false);
+
+    register_class(g_throwing_movenext_enumerator, "Game", "ThrowingMoveNextEnumerator", "Assembly-CSharp.dll",
+                   &g_sys_ienumerator);
+    add_enum_methods(g_throwing_movenext_enumerator, 2, 3, true,
+                     reinterpret_cast<Il2CppException*>(&g_fake_coro_exc_move), nullptr);
+
+    register_class(g_throwing_current_enumerator, "Game", "ThrowingCurrentEnumerator", "Assembly-CSharp.dll",
+                   &g_sys_ienumerator);
+    add_enum_methods(g_throwing_current_enumerator, 2, 3, true, nullptr,
+                     reinterpret_cast<Il2CppException*>(&g_fake_coro_exc_cur));
+
+    register_class(g_custom_wait_yield, "Game", "CustomWaitYield", "Assembly-CSharp.dll", &g_ue_custom_yield);
+    add_enum_methods(g_custom_wait_yield, 2, 3, true);
 
     register_class(g_driver_script, "Game", "DriverScript", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
     add_method(g_driver_script, "FixedUpdate", [](void*, void**) -> Il2CppObject* {
@@ -877,6 +1041,24 @@ void install_fake_runtime() {
         g_invoke_destroyed_go_count++;
         return nullptr;
     });
+    add_method(g_worker_script, "ReentrantInvokeA", [](void*, void**) -> Il2CppObject* {
+        g_reentrant_invoke_a++;
+        player::invoke_delayed(g_owner_b, "ReentrantInvokeB", 0.02f, 0.0f);
+        player::cancel_invoke(g_owner_b, "ReentrantInvokeC");
+        return nullptr;
+    });
+    add_method(g_worker_script, "ReentrantInvokeB", [](void*, void**) -> Il2CppObject* {
+        g_reentrant_invoke_b++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "ReentrantInvokeC", [](void*, void**) -> Il2CppObject* {
+        g_reentrant_invoke_c++;
+        return nullptr;
+    });
+    add_method(g_worker_script, "ReentrantInvokeD", [](void*, void**) -> Il2CppObject* {
+        g_reentrant_invoke_d++;
+        return nullptr;
+    });
 
     il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* {
         static int d = 0;
@@ -906,7 +1088,7 @@ void install_fake_runtime() {
     il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
         return k ? as_il2cpp(as_fake(k)->parent) : nullptr;
     };
-    il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass*) { return false; };
+    il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass* k) { return k && as_fake(k)->is_valuetype; };
     il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
         return t ? as_il2cpp(reinterpret_cast<const FakeType*>(t)->klass) : nullptr;
     };
@@ -1006,11 +1188,62 @@ void install_fake_runtime() {
         const size_t idx = reinterpret_cast<size_t>(h);
         if (idx > 0 && idx <= g_gc_handles.size()) g_gc_handles[idx - 1] = nullptr;
     };
+    il2cpp::il2cpp_format_exception = [](const Il2CppException* ex, char* buf, int sz) {
+        if (!buf || sz <= 0) return;
+        if (ex == reinterpret_cast<const Il2CppException*>(&g_fake_coro_exc_move))
+            std::snprintf(buf, size_t(sz), "System.InvalidOperationException: move_next_direct_boom");
+        else if (ex == reinterpret_cast<const Il2CppException*>(&g_fake_coro_exc_cur))
+            std::snprintf(buf, size_t(sz), "System.InvalidOperationException: get_current_direct_boom");
+        else
+            std::snprintf(buf, size_t(sz), "System.Exception: synthetic");
+    };
+    il2cpp::il2cpp_format_stack_trace = [](const Il2CppException*, char* buf, int sz) {
+        if (buf && sz > 0) buf[0] = '\0';
+    };
     il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args,
                                        Il2CppException** exc) -> Il2CppObject* {
         if (exc) *exc = nullptr;
-        const FakeMethod* fm = as_method(m);
+        auto* fm = const_cast<FakeMethod*>(as_method(m));
+        if (fm) {
+            if (fm->owner == &g_script_enumerator) g_script_enum_fallback_calls++;
+            if (fm->owner == &g_lazy_cctor_enumerator) {
+                if (std::strcmp(fm->name, "MoveNext") == 0) g_lazy_fallback_move++;
+                for (FakeMethod& peer : fm->owner->methods) peer.cctor_done = true;
+            }
+        }
         return (fm && fm->impl) ? fm->impl(obj, args) : nullptr;
+    };
+    il2cpp::radical_method_direct_bool0 = [](const MethodInfo* m) -> void* {
+        const FakeMethod* fm = as_method(m);
+        if (!fm || fm->direct_kind != 2 || !fm->cctor_done) return nullptr;
+        return const_cast<FakeMethod*>(fm);
+    };
+    il2cpp::radical_invoke_direct_bool0 = [](void* fn, Il2CppObject* self, bool* out_result) -> Il2CppException* {
+        if (out_result) *out_result = false;
+        const auto* fm = static_cast<const FakeMethod*>(fn);
+        g_direct_bool0_calls++;
+        if (fm->owner == &g_struct_enumerator) g_struct_enum_direct_calls++;
+        if (fm->owner == &g_lazy_cctor_enumerator) g_lazy_direct_move++;
+        if (fm->owner == &g_custom_wait_yield) g_custom_yield_direct_calls++;
+        if (fm->throw_on_direct) return fm->throw_on_direct;
+        Il2CppObject* r = fm->impl ? fm->impl(self, nullptr) : nullptr;
+        if (out_result) *out_result = (r == reinterpret_cast<Il2CppObject*>(&g_box_true));
+        return nullptr;
+    };
+    il2cpp::radical_method_direct_obj0 = [](const MethodInfo* m) -> void* {
+        const FakeMethod* fm = as_method(m);
+        if (!fm || fm->direct_kind != 3 || !fm->cctor_done) return nullptr;
+        return const_cast<FakeMethod*>(fm);
+    };
+    il2cpp::radical_invoke_direct_obj0 = [](void* fn, Il2CppObject* self, Il2CppObject** out_result) -> Il2CppException* {
+        if (out_result) *out_result = nullptr;
+        const auto* fm = static_cast<const FakeMethod*>(fn);
+        g_direct_obj0_calls++;
+        if (fm->owner == &g_struct_enumerator) g_struct_enum_direct_calls++;
+        if (fm->owner == &g_lazy_cctor_enumerator) g_lazy_direct_cur++;
+        if (fm->throw_on_direct) return fm->throw_on_direct;
+        if (out_result) *out_result = fm->impl ? fm->impl(self, nullptr) : nullptr;
+        return nullptr;
     };
 
     expect(managed::init(), "managed::init succeeds with fake IL2CPP table");
@@ -1183,6 +1416,47 @@ int main() {
         // Deferred Destroy(go): coroutine ticks at frame 1 (before end-of-frame destroy), then stops for frames 2..13!
         expect_eq(g_deferred_go_coro_ticks, 3,
                   "deferred Object.Destroy(GameObject) runs through current frame then stops coroutines");
+    }
+
+    // 8. Direct bool0/obj0 coroutine dispatch, boxed struct fallback, lazy .cctor promotion, CustomYieldInstruction,
+    //    direct-path exception handling, phase hoisting/restoration, and re-entrant coroutine/invoke mutations.
+    {
+        expect(g_direct_bool0_calls > 50 && g_direct_obj0_calls > 50,
+               "direct bool0/obj0 hooks executed coroutine MoveNext and get_Current");
+        expect_eq(g_script_enum_fallback_calls, 0,
+                  "class enumerators bypassed il2cpp_runtime_invoke completely");
+
+        expect_eq(g_struct_enum_steps, 3, "boxed struct enumerator ran all 3 steps via fallback");
+        expect_eq(g_struct_enum_direct_calls, 0, "boxed struct enumerator never called direct hooks");
+
+        expect_eq(g_lazy_fallback_move, 1, "lazy .cctor enumerator ran step 0 through il2cpp_runtime_invoke");
+        expect_eq(g_lazy_direct_move, 3, "lazy .cctor enumerator promoted to direct bool0 for steps 1..3");
+        expect_eq(g_lazy_direct_cur, 3, "lazy .cctor enumerator promoted to direct obj0 for get_Current");
+
+        expect(g_custom_yield_resumed && g_custom_yield_direct_calls == 3,
+               "CustomYieldInstruction polled via direct_bool0 and resumed after keepWaiting became false");
+
+        expect_eq(g_throw_move_after, 0, "direct MoveNext exception terminated coroutine immediately");
+        expect_eq(g_throw_cur_steps, 2, "direct get_Current exception treated as yield return null and continued");
+        bool saw_move_exc = false, saw_cur_exc = false;
+        for (const auto& rec : managed::exceptions()) {
+            if (rec.text.find("move_next_direct_boom") != std::string::npos) saw_move_exc = true;
+            if (rec.text.find("get_current_direct_boom") != std::string::npos) saw_cur_exc = true;
+        }
+        expect(saw_move_exc && saw_cur_exc,
+               "exceptions thrown inside direct MoveNext and get_Current were recorded in managed::exceptions()");
+
+        expect_eq(g_phase_after_hijack, std::string("frame 0 Coroutine"),
+                  "hoisted set_phase restored phase after previous coroutine mutated phase_generation()");
+        expect_eq(g_phase_after_clean, std::string("frame 0 Coroutine"),
+                  "hoisted set_phase preserved phase for subsequent coroutines without mutating phase");
+
+        expect_eq(g_reentrant_coro_child_ticks, 1,
+                  "re-entrant StartCoroutine + StopCoroutine inside MoveNext ran sync step then stopped");
+        expect_eq(g_reentrant_invoke_a, 1, "re-entrant Invoke A fired");
+        expect_eq(g_reentrant_invoke_b, 1, "re-entrant Invoke B scheduled from A fired");
+        expect_eq(g_reentrant_invoke_c, 0, "re-entrant Invoke C cancelled from A did not fire");
+        expect_eq(g_reentrant_invoke_d, 1, "same-frame Invoke D in reused ready batch fired");
     }
 
     return radical::test::summary("coroutines");

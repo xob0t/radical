@@ -180,6 +180,40 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
             sys.exit(f"FAIL: audit_icalls count for {icall_name}: got {audited[icall_name]['occurrences']}, want {count}")
     print(f"shared icall slots: {len(slots_by_icall)} unique slots deduplicated across {sum(calls_by_icall.values())} callsites")
 
+    # 2d. Direct bool0 (direct_kind=2u) and obj0 (direct_kind=3u) on DirectCoroutineProbe without _rad_inv_ thunks,
+    #     and non-direct (direct_kind=0u) on value-type StructEnumeratorProbe.
+    def _method_row(ti_sym, m_name):
+        cm = re.search(r"RadicalClassDesc _rad_cls_([0-9a-f]+(?:_\d+)?) = \{\s*&" + re.escape(ti_sym) + r",", all_gen_text)
+        if not cm:
+            return None
+        tm = re.search(r"static const RadicalMethodDesc _rad_methods_" + re.escape(cm.group(1)) + r"\[\] = \{(.*?)\n\};",
+                       all_gen_text, re.S)
+        if not tm:
+            return None
+        pat = re.compile(r'^\s*\{ "' + re.escape(m_name) + r'",')
+        for ln in tm.group(1).splitlines():
+            if pat.match(ln):
+                return ln.strip()
+        return None
+
+    for ti_sym, m_name, want_kind, want_direct in (
+        ("ti_RadicalBridgeTest_DirectCoroutineProbe", "MoveNext", "2u },", True),
+        ("ti_RadicalBridgeTest_DirectCoroutineProbe", "get_Current", "3u },", True),
+        ("ti_RadicalBridgeTest_StructEnumeratorProbe", "MoveNext", "0u },", False),
+        ("ti_RadicalBridgeTest_StructEnumeratorProbe", "get_Current", "0u },", False),
+    ):
+        row = _method_row(ti_sym, m_name)
+        if not row:
+            sys.exit(f"FAIL: missing method row for {ti_sym}.{m_name}")
+        if not row.endswith(want_kind):
+            sys.exit(f"FAIL: {ti_sym}.{m_name} expected trailing '{want_kind}', got: {row}")
+        has_thunk = "_rad_inv_" in row
+        if want_direct and has_thunk:
+            sys.exit(f"FAIL: {ti_sym}.{m_name} unexpectedly emitted _rad_inv_ thunk: {row}")
+        if not want_direct and not has_thunk:
+            sys.exit(f"FAIL: {ti_sym}.{m_name} expected _rad_inv_ thunk for value type: {row}")
+    print("direct bool0/obj0 codegen check OK (class enumerator direct, struct enumerator thunk)")
+
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")
     # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py
