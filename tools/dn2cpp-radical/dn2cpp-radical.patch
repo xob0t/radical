@@ -21,7 +21,7 @@ index 52d73fe..0434b12 100644
              # No GC_THREADS — the wasm build is single-threaded; upstream's
              # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 29a9792..fb9cd8d 100644
+index 29a9792..1652798 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
 @@ -36,12 +36,13 @@
@@ -57,7 +57,7 @@ index 29a9792..fb9cd8d 100644
  // Default the collector to Apple self-roots mode (default off): disable Boehm's
  // dynamic-library scanning and register only the runtime image's __DATA as
  // static roots. The Godot hosts call this with 1 before managed init — a
-@@ -5041,17 +5050,65 @@ void* dn2cpp_alloc_atomic(size_t size);
+@@ -5041,17 +5050,78 @@ void* dn2cpp_alloc_atomic(size_t size);
  void* dn2cpp_alloc_pinned(size_t size);
  void dn2cpp_free_pinned(void* p);
  
@@ -86,8 +86,9 @@ index 29a9792..fb9cd8d 100644
 +    && !defined(DN2CPP_GC_NO_INLINE_WRITE_BARRIER)
 +#define DN2CPP_GC_HAS_INLINE_WRITE_BARRIER 1
 +// Exported by upstream bdwgc (os_dep.c / misc.c) when MANUAL_VDB incremental mode
-+// is active; NULL when incremental mode is off. Points to GC_dirty_pages (4 KiB
-+// HBLKSIZE, 2^18 PHT entries).
++// is active: NULL when incremental mode is off, `(volatile uintptr_t*)1` when
++// MANUAL_VDB is active without the lock-free 4 KiB / 2^18 bitmap (forces slow path),
++// otherwise points to GC_dirty_pages (4 KiB HBLKSIZE, 2^18 PHT entries).
 +extern "C" volatile uintptr_t* GC_manual_vdb_dirty_pages;
 +#if defined(__GNUC__) || defined(__clang__)
 +[[gnu::noinline, gnu::cold]]
@@ -103,8 +104,20 @@ index 29a9792..fb9cd8d 100644
 +#else
 +    volatile uintptr_t* dp = GC_manual_vdb_dirty_pages;
 +#endif
-+    if (dp == nullptr)
++    const uintptr_t dp_raw = reinterpret_cast<uintptr_t>(dp);
++#if defined(__GNUC__) || defined(__clang__)
++    if (__builtin_expect(dp_raw <= uintptr_t{1}, 0))
++#else
++    if (dp_raw <= uintptr_t{1})
++#endif
++    {
++        if (dp_raw == uintptr_t{1})
++        {
++            dn2cpp_gc_write_barrier_slow(heapAddress);
++            std::atomic_signal_fence(std::memory_order_release);
++        }
 +        return;
++    }
 +    constexpr unsigned kWordShift = sizeof(uintptr_t) == 4 ? 5u : 6u;
 +    constexpr uintptr_t kWordMask = sizeof(uintptr_t) * 8u - 1u;
 +    const uintptr_t idx = (reinterpret_cast<uintptr_t>(heapAddress) >> 12) & uintptr_t{0x3FFFFu};
@@ -127,7 +140,7 @@ index 29a9792..fb9cd8d 100644
  void dn2cpp_gc_write_barrier_if_heap(void* address);
  
  // A threadless Web build with no incremental collector cannot collect or
-@@ -5066,24 +5123,21 @@ void dn2cpp_gc_write_ref_barrier(void* heapAddress, const void* referent);
+@@ -5066,24 +5136,21 @@ void dn2cpp_gc_write_ref_barrier(void* heapAddress, const void* referent);
  template <typename T>
  inline void dn2cpp_gc_store_ref(T** slot, T* value)
  {
@@ -160,7 +173,7 @@ index 29a9792..fb9cd8d 100644
  }
  
  // Reference-bearing bulk moves must use this rather than raw memmove.
-@@ -6504,17 +6558,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
+@@ -6504,17 +6571,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
          dn2cpp_throw_argument_null_param("callBack");
      auto* item = static_cast<Dn2CppThreadPoolValueState<T>*>(
          dn2cpp_alloc(sizeof(Dn2CppThreadPoolValueState<T>)));
@@ -181,7 +194,7 @@ index 29a9792..fb9cd8d 100644
      return dn2cpp_threadpool_queue(del, nullptr);
  }
  // ThreadPool.UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool) — fire-and-forget
-@@ -7633,6 +7687,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -7633,6 +7700,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -197,7 +210,7 @@ index 29a9792..fb9cd8d 100644
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -7641,14 +7704,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -7641,14 +7717,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -218,7 +231,7 @@ index 29a9792..fb9cd8d 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -8058,7 +8127,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -8058,7 +8140,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -295,7 +308,7 @@ index 7c2f299..869500a 100644
          {
              if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index f851703..7410587 100644
+index f851703..c79f5e9 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -309,12 +322,16 @@ index f851703..7410587 100644
  #endif
  #ifdef _WIN32
  // GetLastError() for dn2cpp_pinvoke_capture_last_error. NOMINMAX / WIN32_LEAN_AND_MEAN
-@@ -47,6 +47,71 @@
+@@ -47,6 +47,75 @@
  
  #include "dn2cpp_runtime_internal.h" // cross-TU internals of the split runtime unit
  
 +#include <cstdarg>
 +void dn2cpp_diag_printf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++
++// GC.GetAllocatedBytesForCurrentThread accounting: per-thread cumulative REQUESTED
++// bytes (no granule rounding), pinned blocks included — slightly above real .NET.
++static thread_local uint64_t t_gc_bytes_allocated;
 +
 +#ifdef __vita__
 +#include <psp2/kernel/modulemgr.h>
@@ -381,7 +398,7 @@ index f851703..7410587 100644
  // Boehm GC is vendored under third_party/bdwgc and compiled into the runtime
  // (see gates/_common.sh::_cache_gc_obj). DN2CPP_USE_BOEHM_GC is defined by
  // default; build with DN2CPP_NO_GC=1 to opt out to the calloc fallback.
-@@ -497,6 +562,19 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
+@@ -497,6 +566,19 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
      // by switching a live collector that may already be invoking callbacks.
      if (g_finalizer_manual_drain != 0)
          GC_set_finalize_on_demand(1);
@@ -401,7 +418,7 @@ index f851703..7410587 100644
      GC_INIT();
      // Managed finalizers are unordered, but their object graphs must remain
      // readable until the body runs. Without this post-pass, no-order registration
-@@ -507,6 +585,39 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
+@@ -507,6 +589,39 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
      if (selfRoots)
          dn2cpp_gc_register_host_image_roots();
  #endif
@@ -441,7 +458,17 @@ index f851703..7410587 100644
  #ifdef __EMSCRIPTEN__
      // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
      // (gcconfig.h: DATASTART == DATAEND), so no data-segment global — neither a
-@@ -1009,7 +1120,14 @@ static std::atomic<uint64_t> g_gc_total_bytes_fallback;
+@@ -998,9 +1113,6 @@ void dn2cpp_cctor_run_startup(void (*ensure)(), const char* type, bool propagate
+     }
+ }
+ 
+-// GC.GetAllocatedBytesForCurrentThread accounting: per-thread cumulative REQUESTED
+-// bytes (no granule rounding), pinned blocks included — slightly above real .NET.
+-static thread_local uint64_t t_gc_bytes_allocated;
+ #ifndef DN2CPP_USE_BOEHM_GC
+ // Process total for GC.GetTotalAllocatedBytes when Boehm's own lifetime counter
+ // (GC_get_total_bytes) is not there to answer.
+@@ -1009,7 +1121,14 @@ static std::atomic<uint64_t> g_gc_total_bytes_fallback;
  
  static inline void gc_account_alloc(size_t size)
  {
@@ -456,7 +483,7 @@ index f851703..7410587 100644
  #ifndef DN2CPP_USE_BOEHM_GC
      g_gc_total_bytes_fallback.fetch_add(size, std::memory_order_relaxed);
  #endif
-@@ -1140,6 +1258,15 @@ void* dn2cpp_alloc_atomic(size_t size)
+@@ -1140,6 +1259,15 @@ void* dn2cpp_alloc_atomic(size_t size)
      return p;
  }
  
@@ -472,7 +499,7 @@ index f851703..7410587 100644
  void dn2cpp_gc_write_barrier(void* heapAddress)
  {
  #ifdef DN2CPP_USE_BOEHM_GC
-@@ -1149,6 +1276,7 @@ void dn2cpp_gc_write_barrier(void* heapAddress)
+@@ -1149,6 +1277,7 @@ void dn2cpp_gc_write_barrier(void* heapAddress)
      (void)heapAddress;
  #endif
  }
@@ -480,7 +507,7 @@ index f851703..7410587 100644
  
  #if !defined(DN2CPP_GC_REF_STORE_IS_LEAF)
  void dn2cpp_gc_write_ref_barrier(void* heapAddress, const void* referent)
-@@ -1189,8 +1317,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
+@@ -1189,8 +1318,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
  {
      if (bytes == 0)
          return;
@@ -490,7 +517,7 @@ index f851703..7410587 100644
  }
  
  int dn2cpp_gc_kernel_write_unsafe(const void* p)
-@@ -1355,6 +1483,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1355,6 +1484,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
      // (mixing the two allocator families corrupts the heap on Windows).
  #if defined(_WIN32)
      void* p = _aligned_malloc(rounded, effAlign);
@@ -499,7 +526,7 @@ index f851703..7410587 100644
  #elif defined(__ANDROID__)
      // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
      // from a much lower API and is freed with plain free() just like
-@@ -1567,6 +1697,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
+@@ -1567,6 +1698,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
      }
  }
  
@@ -525,7 +552,7 @@ index f851703..7410587 100644
  void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
  {
      // Fast path: claim a ring slot only when there is room (a CAS claim, not a
-@@ -1584,6 +1733,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1584,6 +1734,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
              // exceeds any fixed capacity, and real .NET's f-reachable queue
              // never drops or blocks.
              dn2cpp_finalizer_spill_push(static_cast<Dn2CppObject*>(obj));
@@ -535,7 +562,7 @@ index f851703..7410587 100644
              return;
          }
          // Release-store publishes obj: it pairs with the finalizer thread's
-@@ -1593,11 +1745,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1593,11 +1746,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
          // drained and cleared.
          if (g_finalizer_head.compare_exchange_weak(h, h + 1, std::memory_order_relaxed))
          {
@@ -552,7 +579,7 @@ index f851703..7410587 100644
              return;
          }
      }
-@@ -2126,7 +2281,30 @@ void dn2cpp_finalizer_thread_main()
+@@ -2126,7 +2282,30 @@ void dn2cpp_finalizer_thread_main()
                  dn2cpp_scrub_stack();
                  ranSinceIdle = false;
              }
@@ -583,7 +610,7 @@ index f851703..7410587 100644
              continue;
          }
          // Clear the slot before running the finalizer: a wrapped producer can
-@@ -2159,6 +2337,10 @@ void dn2cpp_ensure_finalizer_thread()
+@@ -2159,6 +2338,10 @@ void dn2cpp_ensure_finalizer_thread()
      std::call_once(once, [] {
          g_finalizer_ring = static_cast<std::atomic<Dn2CppObject*>*>(
              GC_MALLOC_UNCOLLECTABLE(sizeof(std::atomic<Dn2CppObject*>) * kFinalizerRingCapacity));
@@ -594,7 +621,7 @@ index f851703..7410587 100644
      });
      // Manual-drain mode (Godot): no background thread — the ring is drained
      // on the calling thread via dn2cpp_gc_drain_finalizers(). The GC callback
-@@ -2195,6 +2377,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
+@@ -2195,6 +2378,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
          if (g_finalizer_thread_running.load(std::memory_order_relaxed) == 0)
              return 0;
      }
@@ -604,7 +631,7 @@ index f851703..7410587 100644
      while (g_finalizer_exited.load(std::memory_order_acquire) == 0)
      {
          if (!infinite && std::chrono::steady_clock::now() >= deadline)
-@@ -2400,6 +2585,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
+@@ -2400,6 +2586,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
  }
  #endif
  
@@ -622,7 +649,7 @@ index f851703..7410587 100644
  void dn2cpp_gc_collect()
  {
  #ifdef DN2CPP_USE_BOEHM_GC
-@@ -2604,6 +2800,10 @@ int64_t dn2cpp_gc_get_total_memory(int32_t forceFullCollection)
+@@ -2604,6 +2801,10 @@ int64_t dn2cpp_gc_get_total_memory(int32_t forceFullCollection)
  
  int64_t dn2cpp_gc_allocated_bytes_current_thread()
  {
@@ -633,7 +660,7 @@ index f851703..7410587 100644
      return static_cast<int64_t>(t_gc_bytes_allocated);
  }
  
-@@ -2883,8 +3083,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
+@@ -2883,8 +3084,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
      // The ephemeron read contract: the dependent is handed out only while the
      // target is still alive (a collected/nulled target yields (null, null)).
      Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
@@ -644,7 +671,7 @@ index f851703..7410587 100644
      return target;
  }
  
-@@ -3117,3 +3318,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3117,3 +3319,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
@@ -3846,10 +3873,10 @@ index 50e6cfd..56693d6 100644
  #   ifdef ENABLE_DISCLAIM
        if ((hhdr -> hb_flags & MARK_UNCONDITIONALLY) != 0) {
 diff --git a/third_party/bdwgc-upstream/misc.c b/third_party/bdwgc-upstream/misc.c
-index 91cb193..10124d2 100644
+index 91cb193..635d213 100644
 --- a/third_party/bdwgc-upstream/misc.c
 +++ b/third_party/bdwgc-upstream/misc.c
-@@ -1283,6 +1283,16 @@ GC_API void GC_CALL GC_init(void)
+@@ -1283,6 +1283,23 @@ GC_API void GC_CALL GC_init(void)
  #       else
            if (manual_vdb_allowed) {
                GC_manual_vdb = TRUE;
@@ -3862,11 +3889,18 @@ index 91cb193..10124d2 100644
 +#               else
 +                  GC_manual_vdb_dirty_pages = (volatile GC_word *)GC_dirty_pages;
 +#               endif
++#             else
++#               ifdef AO_HAVE_store_release
++                  AO_store_release((volatile AO_t *)&GC_manual_vdb_dirty_pages,
++                                   (AO_t)1);
++#               else
++                  GC_manual_vdb_dirty_pages = (volatile GC_word *)(GC_word)1;
++#               endif
 +#             endif
                GC_incremental = TRUE;
            } else
  #       endif
-@@ -1424,6 +1434,16 @@ GC_API void GC_CALL GC_enable_incremental(void)
+@@ -1424,6 +1441,23 @@ GC_API void GC_CALL GC_enable_incremental(void)
               && !defined(REDIRECT_MALLOC_IN_HEADER) && !defined(SMALL_CONFIG)
              if (manual_vdb_allowed) {
                GC_manual_vdb = TRUE;
@@ -3878,6 +3912,13 @@ index 91cb193..10124d2 100644
 +                                   (AO_t)(volatile GC_word *)GC_dirty_pages);
 +#               else
 +                  GC_manual_vdb_dirty_pages = (volatile GC_word *)GC_dirty_pages;
++#               endif
++#             else
++#               ifdef AO_HAVE_store_release
++                  AO_store_release((volatile AO_t *)&GC_manual_vdb_dirty_pages,
++                                   (AO_t)1);
++#               else
++                  GC_manual_vdb_dirty_pages = (volatile GC_word *)(GC_word)1;
 +#               endif
 +#             endif
                GC_incremental = TRUE;

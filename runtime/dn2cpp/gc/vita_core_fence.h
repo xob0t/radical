@@ -130,42 +130,21 @@ fail:
 static int radical_fence_cores(SceUInt timeout_us)
 {
     int c, r;
-    int skip = -1;
-    int need = RADICAL_FENCE_CORES;
     SceUInt timeout = timeout_us;
     if (!radical_fence_ready)
         return (int)0x80028001;  /* SCE_KERNEL_ERROR_INVALID_ARGUMENT */
-    /* Fence the collector's own core inline before waiting so we don't force a same-core
-     * high-priority helper preemption + double context switch. Only skip `self_cpu` when
-     * it stays stable across the local `dmb ish` and matches that helper's recorded core id
-     * (so out-of-range ids, migration mid-barrier, or an unstarted helper safely fall back
-     * to fencing all three cores). */
-    {
-        int self_cpu = sceKernelGetCpuId();
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (self_cpu >= 0 && self_cpu < RADICAL_FENCE_CORES
-            && sceKernelGetCpuId() == self_cpu
-            && radical_fence[self_cpu].cpu == self_cpu) {
-            skip = self_cpu;
-            need = RADICAL_FENCE_CORES - 1;
-        }
-    }
     for (c = 0; c < RADICAL_FENCE_CORES; c++) {
-        if (c == skip)
-            continue;
         radical_fence[c].asked++;
         r = sceKernelSignalSema(radical_fence[c].go, 1);
         if (r < 0)
             return r;
     }
-    r = sceKernelWaitSema(radical_fence_done, need, &timeout);
+    r = sceKernelWaitSema(radical_fence_done, RADICAL_FENCE_CORES, &timeout);
     if (r < 0)
         return r;
     /* Each helper bumped its counter before it signalled; the semaphore isn't what orders it, so wait for the store
      * itself to be seen (no time in practice — avoid calling sceKernelGetProcessTimeWide when already visible). */
     for (c = 0; c < RADICAL_FENCE_CORES; c++) {
-        if (c == skip)
-            continue;
         if (radical_fence[c].seen != radical_fence[c].asked) {
             SceUInt64 t0 = sceKernelGetProcessTimeWide();
             while (radical_fence[c].seen != radical_fence[c].asked)
