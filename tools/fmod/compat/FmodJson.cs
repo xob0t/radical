@@ -209,6 +209,83 @@ namespace Radical.Fmod
 
     public static class FmodJson
     {
+        static readonly string[] EmptyString = new string[0];
+        static readonly int[] EmptyInt = new int[0];
+        static readonly float[] EmptyFloat = new float[0];
+        static readonly bool[] EmptyBool = new bool[0];
+        static readonly FmodEventData[] EmptyEvents = new FmodEventData[0];
+        static readonly FmodSnapshotData[] EmptySnapshots = new FmodSnapshotData[0];
+        static readonly FmodBusData[] EmptyBuses = new FmodBusData[0];
+        static readonly FmodVcaData[] EmptyVcas = new FmodVcaData[0];
+        static readonly FmodParameterData[] EmptyParameters = new FmodParameterData[0];
+        static readonly FmodInstrumentData[] EmptyInstruments = new FmodInstrumentData[0];
+        static readonly FmodClipData[] EmptyClips = new FmodClipData[0];
+        static readonly FmodPlacementData[] EmptyPlacements = new FmodPlacementData[0];
+        static readonly FmodMarkerData[] EmptyMarkers = new FmodMarkerData[0];
+        static readonly FmodTransitionData[] EmptyTransitions = new FmodTransitionData[0];
+        static readonly FmodTempoData[] EmptyTempos = new FmodTempoData[0];
+        static readonly FmodAutomationData[] EmptyAutomation = new FmodAutomationData[0];
+        static readonly FmodDynamicsData[] EmptyDynamics = new FmodDynamicsData[0];
+        static readonly FmodTrackDynamicsData[] EmptyTrackDynamics = new FmodTrackDynamicsData[0];
+
+        // Open-addressed table of known JSON field names so ReadKey() returns interned literals with zero allocations.
+        static readonly string[] KeyTable = BuildKeyTable();
+
+        static string[] BuildKeyTable()
+        {
+            string[] keys =
+            {
+                "async", "attack", "automation", "bank", "bankFile", "banks", "bpm", "bus", "buses", "bypass",
+                "ceiling", "chance", "channels", "children", "clip", "clips", "cooldown", "defaultValue",
+                "delayMax", "delayMin", "destination", "discrete", "distance", "dynamics", "end", "event",
+                "events", "fadeIn", "fadeOut", "fader", "global", "guid", "instrument", "instruments", "intensity",
+                "intervalMax", "intervalMin", "is3D", "kind", "labeled", "labels", "length", "linked", "loopCount",
+                "lower", "makeup", "markers", "maxDistance", "maxInstances", "maxVoices", "maximum", "minDistance",
+                "minimum", "name", "oneshot", "order", "parameter", "parameters", "parent", "path", "pitch",
+                "pitchRandom", "placements", "position", "preFader", "priority", "probability", "properties",
+                "property", "quantization", "quantizationCount", "rate", "ratio", "region", "release", "reverbs",
+                "rolloff", "samples", "sends", "sheet", "shuffle", "sidechainBus", "sidechainSender", "snapshot",
+                "snapshots", "spawnCount", "spawnRate", "start", "startOffset", "startOffsetRandom", "step",
+                "stopping", "stream", "subsound", "tempo", "tempos", "threshold", "timeSignatureLower",
+                "timeSignatureUpper", "trackDynamics", "transitions", "trim", "upper", "useSidechain", "values",
+                "vcas", "volume", "volumeRandom", "weights", "x", "y"
+            };
+            var table = new string[512]; // power of two, ~22% load factor
+            for (int i = 0; i < keys.Length; i++)
+            {
+                string k = keys[i];
+                int slot = HashSpan(k, 0, k.Length) & 511;
+                while (table[slot] != null) slot = (slot + 1) & 511;
+                table[slot] = k;
+            }
+            return table;
+        }
+
+        static int HashSpan(string s, int start, int len)
+        {
+            uint h = 2166136261u;
+            int end = start + len;
+            for (int i = start; i < end; i++)
+            {
+                h ^= s[i];
+                h *= 16777619u;
+            }
+            return (int)h;
+        }
+
+        static string LookupKey(string s, int start, int len)
+        {
+            string[] table = KeyTable;
+            int slot = HashSpan(s, start, len) & 511;
+            while (true)
+            {
+                string cand = table[slot];
+                if (cand == null) return s.Substring(start, len);
+                if (cand.Length == len && string.CompareOrdinal(s, start, cand, 0, len) == 0) return cand;
+                slot = (slot + 1) & 511;
+            }
+        }
+
         public static FmodData Deserialize(string json)
         {
             if (string.IsNullOrEmpty(json)) return EmptyData();
@@ -231,82 +308,82 @@ namespace Radical.Fmod
         {
             return new FmodData
             {
-                banks = new string[0],
-                events = new FmodEventData[0],
-                snapshots = new FmodSnapshotData[0],
-                buses = new FmodBusData[0],
-                vcas = new FmodVcaData[0],
-                parameters = new FmodParameterData[0],
-                instruments = new FmodInstrumentData[0],
-                clips = new FmodClipData[0],
+                banks = EmptyString,
+                events = EmptyEvents,
+                snapshots = EmptySnapshots,
+                buses = EmptyBuses,
+                vcas = EmptyVcas,
+                parameters = EmptyParameters,
+                instruments = EmptyInstruments,
+                clips = EmptyClips,
             };
         }
 
         public static FmodData Normalize(FmodData d)
         {
             if (d == null) return EmptyData();
-            if (d.banks == null) d.banks = new string[0];
-            if (d.events == null) d.events = new FmodEventData[0];
-            if (d.snapshots == null) d.snapshots = new FmodSnapshotData[0];
-            if (d.buses == null) d.buses = new FmodBusData[0];
-            if (d.vcas == null) d.vcas = new FmodVcaData[0];
-            if (d.parameters == null) d.parameters = new FmodParameterData[0];
-            if (d.instruments == null) d.instruments = new FmodInstrumentData[0];
-            if (d.clips == null) d.clips = new FmodClipData[0];
+            if (d.banks == null) d.banks = EmptyString;
+            if (d.events == null) d.events = EmptyEvents;
+            if (d.snapshots == null) d.snapshots = EmptySnapshots;
+            if (d.buses == null) d.buses = EmptyBuses;
+            if (d.vcas == null) d.vcas = EmptyVcas;
+            if (d.parameters == null) d.parameters = EmptyParameters;
+            if (d.instruments == null) d.instruments = EmptyInstruments;
+            if (d.clips == null) d.clips = EmptyClips;
 
             for (int i = 0; i < d.events.Length; i++)
             {
                 FmodEventData e = d.events[i] ?? (d.events[i] = new FmodEventData());
                 if (e.path == null) e.path = "";
                 if (e.guid == null) e.guid = new int[4];
-                if (e.banks == null) e.banks = new int[0];
-                if (e.parameters == null) e.parameters = new int[0];
-                if (e.placements == null) e.placements = new FmodPlacementData[0];
+                if (e.banks == null) e.banks = EmptyInt;
+                if (e.parameters == null) e.parameters = EmptyInt;
+                if (e.placements == null) e.placements = EmptyPlacements;
                 for (int j = 0; j < e.placements.Length; j++)
                 {
                     FmodPlacementData pl = e.placements[j] ?? (e.placements[j] = new FmodPlacementData());
-                    if (pl.automation == null) pl.automation = new int[0];
-                    if (pl.parameters == null) pl.parameters = new int[0];
-                    if (pl.minimum == null) pl.minimum = new float[0];
-                    if (pl.maximum == null) pl.maximum = new float[0];
+                    if (pl.automation == null) pl.automation = EmptyInt;
+                    if (pl.parameters == null) pl.parameters = EmptyInt;
+                    if (pl.minimum == null) pl.minimum = EmptyFloat;
+                    if (pl.maximum == null) pl.maximum = EmptyFloat;
                 }
-                if (e.markers == null) e.markers = new FmodMarkerData[0];
+                if (e.markers == null) e.markers = EmptyMarkers;
                 for (int j = 0; j < e.markers.Length; j++)
                 {
                     FmodMarkerData mk = e.markers[j] ?? (e.markers[j] = new FmodMarkerData());
                     if (mk.name == null) mk.name = "";
                 }
-                if (e.transitions == null) e.transitions = new FmodTransitionData[0];
+                if (e.transitions == null) e.transitions = EmptyTransitions;
                 for (int j = 0; j < e.transitions.Length; j++)
                 {
                     FmodTransitionData tr = e.transitions[j] ?? (e.transitions[j] = new FmodTransitionData());
-                    if (tr.parameters == null) tr.parameters = new int[0];
-                    if (tr.minimum == null) tr.minimum = new float[0];
-                    if (tr.maximum == null) tr.maximum = new float[0];
+                    if (tr.parameters == null) tr.parameters = EmptyInt;
+                    if (tr.minimum == null) tr.minimum = EmptyFloat;
+                    if (tr.maximum == null) tr.maximum = EmptyFloat;
                 }
-                if (e.tempos == null) e.tempos = new FmodTempoData[0];
+                if (e.tempos == null) e.tempos = EmptyTempos;
                 for (int j = 0; j < e.tempos.Length; j++)
                 {
                     if (e.tempos[j] == null) e.tempos[j] = new FmodTempoData();
                 }
-                if (e.automation == null) e.automation = new FmodAutomationData[0];
+                if (e.automation == null) e.automation = EmptyAutomation;
                 for (int j = 0; j < e.automation.Length; j++)
                 {
                     FmodAutomationData au = e.automation[j] ?? (e.automation[j] = new FmodAutomationData());
-                    if (au.x == null) au.x = new float[0];
-                    if (au.y == null) au.y = new float[0];
-                    if (au.step == null) au.step = new bool[0];
+                    if (au.x == null) au.x = EmptyFloat;
+                    if (au.y == null) au.y = EmptyFloat;
+                    if (au.step == null) au.step = EmptyBool;
                 }
-                if (e.dynamics == null) e.dynamics = new FmodDynamicsData[0];
+                if (e.dynamics == null) e.dynamics = EmptyDynamics;
                 for (int j = 0; j < e.dynamics.Length; j++)
                     if (e.dynamics[j] == null) e.dynamics[j] = new FmodDynamicsData();
-                if (e.sends == null || e.sends.Length % FmodTrackDynamicsData.SendStride != 0) e.sends = new float[0];
-                if (e.trackDynamics == null) e.trackDynamics = new FmodTrackDynamicsData[0];
+                if (e.sends == null || e.sends.Length % FmodTrackDynamicsData.SendStride != 0) e.sends = EmptyFloat;
+                if (e.trackDynamics == null) e.trackDynamics = EmptyTrackDynamics;
                 for (int j = 0; j < e.trackDynamics.Length; j++)
                 {
                     FmodTrackDynamicsData td = e.trackDynamics[j] ?? (e.trackDynamics[j] = new FmodTrackDynamicsData());
-                    if (td.dynamics == null) td.dynamics = new FmodDynamicsData[0];
-                    if (td.sends == null || td.sends.Length % FmodTrackDynamicsData.SendStride != 0) td.sends = new float[0];
+                    if (td.dynamics == null) td.dynamics = EmptyDynamics;
+                    if (td.sends == null || td.sends.Length % FmodTrackDynamicsData.SendStride != 0) td.sends = EmptyFloat;
                     for (int k = 0; k < td.dynamics.Length; k++)
                         if (td.dynamics[k] == null) td.dynamics[k] = new FmodDynamicsData();
                 }
@@ -314,41 +391,41 @@ namespace Radical.Fmod
             for (int i = 0; i < d.instruments.Length; i++)
             {
                 FmodInstrumentData inst = d.instruments[i] ?? (d.instruments[i] = new FmodInstrumentData());
-                if (inst.children == null) inst.children = new int[0];
-                if (inst.weights == null) inst.weights = new float[0];
+                if (inst.children == null) inst.children = EmptyInt;
+                if (inst.weights == null) inst.weights = EmptyFloat;
             }
             for (int i = 0; i < d.buses.Length; i++)
             {
                 FmodBusData b = d.buses[i] ?? (d.buses[i] = new FmodBusData());
                 if (b.path == null) b.path = "";
                 if (b.guid == null) b.guid = new int[4];
-                if (b.dynamics == null) b.dynamics = new FmodDynamicsData[0];
+                if (b.dynamics == null) b.dynamics = EmptyDynamics;
                 for (int j = 0; j < b.dynamics.Length; j++)
                     if (b.dynamics[j] == null) b.dynamics[j] = new FmodDynamicsData();
-                if (b.reverbs == null || b.reverbs.Length % FmodBusData.ReverbStride != 0) b.reverbs = new float[0];
-                if (b.sends == null || b.sends.Length % FmodBusData.SendStride != 0) b.sends = new float[0];
+                if (b.reverbs == null || b.reverbs.Length % FmodBusData.ReverbStride != 0) b.reverbs = EmptyFloat;
+                if (b.sends == null || b.sends.Length % FmodBusData.SendStride != 0) b.sends = EmptyFloat;
             }
             for (int i = 0; i < d.vcas.Length; i++)
             {
                 FmodVcaData v = d.vcas[i] ?? (d.vcas[i] = new FmodVcaData());
                 if (v.path == null) v.path = "";
                 if (v.guid == null) v.guid = new int[4];
-                if (v.buses == null) v.buses = new int[0];
+                if (v.buses == null) v.buses = EmptyInt;
             }
             for (int i = 0; i < d.parameters.Length; i++)
             {
                 FmodParameterData p = d.parameters[i] ?? (d.parameters[i] = new FmodParameterData());
                 if (p.name == null) p.name = "";
                 if (p.guid == null) p.guid = new int[4];
-                if (p.labels == null) p.labels = new string[0];
+                if (p.labels == null) p.labels = EmptyString;
             }
             for (int i = 0; i < d.snapshots.Length; i++)
             {
                 FmodSnapshotData s = d.snapshots[i] ?? (d.snapshots[i] = new FmodSnapshotData());
                 if (s.path == null) s.path = "";
-                if (s.buses == null) s.buses = new int[0];
-                if (s.properties == null) s.properties = new int[0];
-                if (s.values == null) s.values = new float[0];
+                if (s.buses == null) s.buses = EmptyInt;
+                if (s.properties == null) s.properties = EmptyInt;
+                if (s.values == null) s.values = EmptyFloat;
             }
             for (int i = 0; i < d.clips.Length; i++)
             {
@@ -372,7 +449,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -415,7 +492,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -459,7 +536,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -503,7 +580,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -551,7 +628,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -588,7 +665,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -627,7 +704,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -672,7 +749,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -713,7 +790,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -774,7 +851,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -838,7 +915,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -884,7 +961,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -922,7 +999,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -969,7 +1046,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -1011,7 +1088,7 @@ namespace Radical.Fmod
             {
                 if (!first) r.Expect(',');
                 first = false;
-                string key = r.ReadString();
+                string key = r.ReadKey();
                 r.Expect(':');
                 switch (key)
                 {
@@ -1028,9 +1105,11 @@ namespace Radical.Fmod
 
         static string[] ReadStringArray(ref Reader r)
         {
-            if (r.TryNull()) return new string[0];
-            var list = new List<string>();
+            if (r.TryNull()) return EmptyString;
             r.Expect('[');
+            if (r.TryClose(']')) return EmptyString;
+            List<string> list = r.StrBuf;
+            list.Clear();
             bool first = true;
             while (!r.TryClose(']'))
             {
@@ -1043,9 +1122,11 @@ namespace Radical.Fmod
 
         static int[] ReadIntArray(ref Reader r)
         {
-            if (r.TryNull()) return new int[0];
-            var list = new List<int>();
+            if (r.TryNull()) return EmptyInt;
             r.Expect('[');
+            if (r.TryClose(']')) return EmptyInt;
+            List<int> list = r.IntBuf;
+            list.Clear();
             bool first = true;
             while (!r.TryClose(']'))
             {
@@ -1058,9 +1139,11 @@ namespace Radical.Fmod
 
         static float[] ReadFloatArray(ref Reader r)
         {
-            if (r.TryNull()) return new float[0];
-            var list = new List<float>();
+            if (r.TryNull()) return EmptyFloat;
             r.Expect('[');
+            if (r.TryClose(']')) return EmptyFloat;
+            List<float> list = r.FloatBuf;
+            list.Clear();
             bool first = true;
             while (!r.TryClose(']'))
             {
@@ -1073,9 +1156,11 @@ namespace Radical.Fmod
 
         static bool[] ReadBoolArray(ref Reader r)
         {
-            if (r.TryNull()) return new bool[0];
-            var list = new List<bool>();
+            if (r.TryNull()) return EmptyBool;
             r.Expect('[');
+            if (r.TryClose(']')) return EmptyBool;
+            List<bool> list = r.BoolBuf;
+            list.Clear();
             bool first = true;
             while (!r.TryClose(']'))
             {
@@ -1092,11 +1177,24 @@ namespace Radical.Fmod
         {
             readonly string s;
             int pos;
+            List<int> intBuf;
+            List<float> floatBuf;
+            List<bool> boolBuf;
+            List<string> strBuf;
+
+            public List<int> IntBuf { get { return intBuf ?? (intBuf = new List<int>(16)); } }
+            public List<float> FloatBuf { get { return floatBuf ?? (floatBuf = new List<float>(16)); } }
+            public List<bool> BoolBuf { get { return boolBuf ?? (boolBuf = new List<bool>(16)); } }
+            public List<string> StrBuf { get { return strBuf ?? (strBuf = new List<string>(16)); } }
 
             public Reader(string s)
             {
                 this.s = s ?? "";
                 this.pos = (this.s.Length > 0 && this.s[0] == '\uFEFF') ? 1 : 0;
+                this.intBuf = null;
+                this.floatBuf = null;
+                this.boolBuf = null;
+                this.strBuf = null;
             }
 
             public bool AtEnd { get { return pos >= s.Length; } }
@@ -1151,34 +1249,138 @@ namespace Radical.Fmod
                 throw new FormatException("Expected boolean at " + pos);
             }
 
-            string ReadNumberToken()
+            void ScanNumber(out int start, out int end, out bool hasFracOrExp)
             {
                 SkipWs();
-                int start = pos;
+                start = pos;
+                hasFracOrExp = false;
                 if (pos < s.Length && (s[pos] == '-' || s[pos] == '+')) pos++;
                 while (pos < s.Length)
                 {
                     char c = s[pos];
-                    if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') pos++;
-                    else break;
+                    if (c >= '0' && c <= '9') { pos++; continue; }
+                    if (c == '.' || c == 'e' || c == 'E') { hasFracOrExp = true; pos++; continue; }
+                    if ((c == '+' || c == '-') && pos > start && (s[pos - 1] == 'e' || s[pos - 1] == 'E')) { hasFracOrExp = true; pos++; continue; }
+                    break;
                 }
-                if (pos == start) throw new FormatException("Expected number at " + start);
-                return s.Substring(start, pos - start);
+                end = pos;
+                if (end == start) throw new FormatException("Expected number at " + start);
             }
 
             public int ReadInt()
             {
-                string tok = ReadNumberToken();
+                int start, end;
+                bool hasFrac;
+                ScanNumber(out start, out end, out hasFrac);
+                if (!hasFrac)
+                {
+                    int i = start;
+                    bool neg = false;
+                    if (s[i] == '-') { neg = true; i++; }
+                    else if (s[i] == '+') { i++; }
+                    if (i < end && end - i <= 10)
+                    {
+                        long acc = 0;
+                        bool ok = true;
+                        for (; i < end; i++)
+                        {
+                            char c = s[i];
+                            if (c < '0' || c > '9') { ok = false; break; }
+                            acc = acc * 10 + (c - '0');
+                        }
+                        if (ok)
+                        {
+                            if (neg) acc = -acc;
+                            if (acc >= int.MinValue && acc <= int.MaxValue) return (int)acc;
+                        }
+                    }
+                }
+                string tok = s.Substring(start, end - start);
                 int iv;
                 if (int.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) return iv;
                 double dv = double.Parse(tok, NumberStyles.Float, CultureInfo.InvariantCulture);
                 return (int)dv;
             }
 
+            static readonly double[] Pow10 =
+            {
+                1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+                1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+            };
+
             public float ReadFloat()
             {
-                string tok = ReadNumberToken();
-                return float.Parse(tok, NumberStyles.Float, CultureInfo.InvariantCulture);
+                int start, end;
+                bool hasFrac;
+                ScanNumber(out start, out end, out hasFrac);
+                int i = start;
+                bool neg = false;
+                if (s[i] == '-') { neg = true; i++; }
+                else if (s[i] == '+') { i++; }
+                // Fast zero-alloc parser for normal decimal floats (up to 15 significant digits, no exponent overflow).
+                ulong mant = 0;
+                int digits = 0;
+                int fracDigits = 0;
+                bool seenDot = false;
+                bool fastOk = i < end;
+                while (i < end)
+                {
+                    char c = s[i];
+                    if (c >= '0' && c <= '9')
+                    {
+                        if (digits < 15)
+                        {
+                            mant = mant * 10u + (uint)(c - '0');
+                            if (mant != 0 || digits > 0) digits++;
+                            if (seenDot) fracDigits++;
+                        }
+                        else if (!seenDot)
+                        {
+                            fastOk = false;
+                            break;
+                        }
+                        i++;
+                    }
+                    else if (c == '.' && !seenDot)
+                    {
+                        seenDot = true;
+                        i++;
+                    }
+                    else
+                    {
+                        fastOk = false;
+                        break;
+                    }
+                }
+                if (fastOk && fracDigits < Pow10.Length)
+                {
+                    double v = fracDigits == 0 ? (double)mant : (double)mant / Pow10[fracDigits];
+                    return (float)(neg ? -v : v);
+                }
+                return float.Parse(s.Substring(start, end - start), NumberStyles.Float, CultureInfo.InvariantCulture);
+            }
+
+            public string ReadKey()
+            {
+                Expect('"');
+                int start = pos;
+                while (pos < s.Length)
+                {
+                    char c = s[pos];
+                    if (c == '"')
+                    {
+                        int len = pos - start;
+                        pos++;
+                        return LookupKey(s, start, len);
+                    }
+                    if (c == '\\')
+                    {
+                        pos = start - 1;
+                        return ReadString();
+                    }
+                    pos++;
+                }
+                throw new FormatException("Unterminated string");
             }
 
             public string ReadStringOrNull()
@@ -1286,7 +1488,12 @@ namespace Radical.Fmod
                 else if (c == '"') ReadString();
                 else if (c == 't' || c == 'f') ReadBool();
                 else if (TryNull()) { }
-                else ReadNumberToken();
+                else
+                {
+                    int start, end;
+                    bool hasFrac;
+                    ScanNumber(out start, out end, out hasFrac);
+                }
             }
         }
     }
