@@ -353,6 +353,7 @@ struct StepLog {
 };
 std::vector<StepLog> g_log;
 std::vector<std::string> g_phase_order_frame1;
+std::vector<std::string> g_sched_order;
 
 void record(const std::string& tag) {
     g_log.push_back({player::state.frame_count - 1, player::state.time, player::state.in_fixed_update, tag});
@@ -521,6 +522,36 @@ void on_scene_loaded(int32_t) {
             return true;
         }
         record("nested:outer_after_child");
+        return false;
+    }));
+
+    // 2b. DelayedCallManager ordering: yield return null fires before WaitForSeconds on the same frame,
+    //     and earlier WaitForSeconds target times fire before later target times even when started second.
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step == 0) {
+            e.current = make_wait_for_seconds(0.035f);  // started at t=0.00 -> due 0.035, fires at frame 1 (t=0.04)
+            e.step = 1;
+            return true;
+        }
+        g_sched_order.push_back("w35");
+        return false;
+    }));
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step == 0) {
+            e.current = make_wait_for_seconds(0.030f);  // started second, due 0.030 < 0.035, fires first at frame 1
+            e.step = 1;
+            return true;
+        }
+        g_sched_order.push_back("w30");
+        return false;
+    }));
+    player::start_coroutine(g_owner_b, make_enumerator([](FakeEnumerator& e) {
+        if (e.step < 2) {
+            e.current = nullptr;  // resumes frame 0, then frame 1 before WaitForSeconds
+            e.step++;
+            return true;
+        }
+        g_sched_order.push_back("null_f1");
         return false;
     }));
 
@@ -1342,9 +1373,14 @@ int main() {
         const StepLog* child_done = find_log("nested:child_done");
         const StepLog* outer_after = find_log("nested:outer_after_child");
         if (child_done && outer_after) {
+            expect(outer_after->frame == child_done->frame,
+                   "outer coroutine resumed on the same frame as child coroutine completed");
             expect(outer_after->time >= child_done->time - 1e-6,
                    "outer coroutine resumed only after child coroutine completed");
         }
+        const std::vector<std::string> want_sched = {"null_f1", "w30", "w35"};
+        expect(g_sched_order == want_sched,
+               "coroutine scheduling order: yield return null before WaitForSeconds, then ascending due_time");
     }
 
     // 5. StopCoroutine (handle, enumerator, name, cross-owner isolation) & StopAllCoroutines (sibling isolation)

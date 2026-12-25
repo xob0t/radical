@@ -460,6 +460,8 @@ public:
     void mark_transform_changed_impl(bool notify_animator) noexcept {
         transform_version = bump_transform_change_generation();
         mark_world_pose_dirty();
+        has_changed_flags_ |= kHasChanged;
+        if (__builtin_expect((has_changed_flags_ & kSubtreeHasCleanChanged) != 0, 0)) mark_has_changed_slow();
 #ifdef RADICAL_PHYSICS3D
         if (physics3d_watched) mark_physics3d_dirty();
 #endif
@@ -467,6 +469,23 @@ public:
         if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
         if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
+    }
+    bool has_changed() const noexcept { return (has_changed_flags_ & kHasChanged) != 0; }
+    void propagate_clean_hint_up() noexcept {
+        if ((has_changed_flags_ & kSubtreeHasCleanChanged) == 0) return;
+        for (Transform* cur = parent; cur && (cur->has_changed_flags_ & kSubtreeHasCleanChanged) == 0;
+             cur = cur->parent) {
+            cur->has_changed_flags_ |= kSubtreeHasCleanChanged;
+        }
+    }
+    void set_has_changed(bool v) noexcept {
+        if (v) {
+            has_changed_flags_ |= kHasChanged;
+        } else {
+            has_changed_flags_ &= uint8_t(~kHasChanged);
+            has_changed_flags_ |= kSubtreeHasCleanChanged;
+            propagate_clean_hint_up();
+        }
     }
     bool world_pose_dirty() const noexcept { return (world_cache_flags_ & kWorldPoseValid) == 0; }
     bool world_basis_dirty() const noexcept { return (world_cache_flags_ & kWorldBasisValid) == 0; }
@@ -537,6 +556,12 @@ public:
     static constexpr uint8_t kWorldBasisValid = 1u << 1;
     static constexpr uint8_t kSubtreeHasCache = 1u << 2;
     mutable uint8_t world_cache_flags_ = 0;
+    // Transform.hasChanged state + subtree hint (fits in trailing 1-byte padding before cached_world_pos_).
+    // Invariant: if any node in this subtree has kHasChanged == 0, kSubtreeHasCleanChanged is set on
+    // that node and every ancestor up to the root so mark_transform_changed_impl() skips clean walks in O(1).
+    static constexpr uint8_t kHasChanged = 1u << 0;
+    static constexpr uint8_t kSubtreeHasCleanChanged = 1u << 1;
+    uint8_t has_changed_flags_ = kHasChanged;
     // Hierarchical lazy world-space transform cache: world position & rotation (kWorldPoseValid)
     // and world linear basis columns x, y, z (kWorldBasisValid).
     mutable Vector3 cached_world_pos_{0, 0, 0};
@@ -556,6 +581,7 @@ protected:
 
 private:
     void mark_world_pose_dirty_slow() noexcept;
+    void mark_has_changed_slow() noexcept;
     void ensure_world_pose_slow() const noexcept;
     void ensure_world_basis_slow() const noexcept;
     Vector3 lossy_scale_from_cache() const noexcept;

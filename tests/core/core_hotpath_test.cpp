@@ -799,13 +799,22 @@ int main() {
         return unwrap_handle(find_rel(reinterpret_cast<intptr_t>(base), &span, active_only));
     };
 
+    Transform* dup1 = make_node("Dup", root, false);
+    Transform* dup2 = make_node("Dup", root, true);
+    Transform* only_in_dup2 = make_node("OnlyInSecond", dup2);
+
     expect(call_find(root, "A") == a, "Transform::Find: single segment");
     expect(call_find(root, "A/B/C") == c, "Transform::Find: multi-segment a/b/c");
-    expect(call_find(root, "/A/B") == b, "Transform::Find: leading slash");
+    expect(call_find(root, "/A/B") == nullptr, "Transform::Find: leading slash searches scene roots (not relative)");
+    expect(call_find(a, "/Root/A/B") == b, "Transform::Find: leading slash resolves from scene root");
     expect(call_find(root, "A/B/") == b, "Transform::Find: trailing slash");
-    expect(call_find(root, "/A//B///C/") == c, "Transform::Find: leading, trailing, and repeated slashes");
+    expect(call_find(root, "A//B") == nullptr, "Transform::Find: repeated middle slash returns null");
     expect(call_find(root, "") == root, "Transform::Find: empty path returns self");
-    expect(call_find(root, "///") == root, "Transform::Find: slashes-only path returns self");
+    expect(call_find(root, "/") == nullptr && call_find(root, "///") == nullptr,
+           "Transform::Find: slashes-only path returns null");
+    expect(call_find(root, "Dup") == dup1, "Transform::Find: duplicate sibling returns first match");
+    expect(call_find(root, "Dup/OnlyInSecond") == only_in_dup2,
+           "Transform::Find: backtracks across duplicate siblings to find descendant");
     expect(call_find(root, "Missing") == nullptr, "Transform::Find: missing single segment");
     expect(call_find(root, "A/Missing/C") == nullptr, "Transform::Find: missing middle segment");
     expect(call_find(root, "Hidden", false) == inactive_child, "Transform::Find: finds inactive when is_active_only=false");
@@ -814,7 +823,76 @@ int main() {
            "Transform::Find: long path (>128 UTF-16 chars) falls back to heap cleanly");
     expect(call_find(root, utf8_name) == utf8_node, "Transform::Find: non-ASCII UTF-16 path matches UTF-8 name");
 
-    // ---- 2b. Matrix4x4 & Quaternion icalls ----
+    // ---- 2b. Transform.hasChanged (including RectTransform swap) & SetParent scale preservation ----
+    {
+        auto get_hc = reinterpret_cast<bool (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)"));
+        auto set_hc = reinterpret_cast<void (*)(intptr_t, bool)>(
+            icalls::registered_for_test("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)"));
+        expect(get_hc && set_hc, "Transform.hasChanged icalls registered");
+        if (get_hc && set_hc) {
+            Transform* hp = make_node("HC_P", nullptr);
+            Transform* hc = make_node("HC_C", hp);
+            expect(get_hc(reinterpret_cast<intptr_t>(hp)), "hasChanged starts true");
+            set_hc(reinterpret_cast<intptr_t>(hp), false);
+            set_hc(reinterpret_cast<intptr_t>(hc), false);
+            expect(!get_hc(reinterpret_cast<intptr_t>(hp)) && !get_hc(reinterpret_cast<intptr_t>(hc)),
+                   "hasChanged clears to false");
+            hp->set_local_position(hp->local_position);
+            expect(!get_hc(reinterpret_cast<intptr_t>(hp)), "same-value write keeps hasChanged false");
+            hp->set_local_position({3.0f, 0.0f, 0.0f});
+            expect(get_hc(reinterpret_cast<intptr_t>(hp)) && get_hc(reinterpret_cast<intptr_t>(hc)),
+                   "moving parent sets hasChanged on parent and descendants");
+            // Even when only a leaf child is cleared, moving an already-dirty ancestor marks the leaf changed.
+            set_hc(reinterpret_cast<intptr_t>(hc), false);
+            hp->set_local_position({4.0f, 0.0f, 0.0f});
+            expect(get_hc(reinterpret_cast<intptr_t>(hc)),
+                   "moving already-dirty ancestor still marks clean descendant hasChanged");
+
+            // Swapping a parent's Transform to RectTransform via AddComponent<RectTransform> preserves the
+            // kSubtreeHasCleanChanged invariant for clean children and grandchildren.
+            Transform* rt_root = make_node("RT_Root", nullptr);
+            Transform* rt_parent = make_node("RT_Parent", rt_root);
+            Transform* rt_child = make_node("RT_Child", rt_parent);
+            Transform* rt_grand = make_node("RT_Grand", rt_child);
+            set_hc(reinterpret_cast<intptr_t>(rt_child), false);
+            set_hc(reinterpret_cast<intptr_t>(rt_grand), false);
+            auto* swapped = fast_object_cast<RectTransform>(
+                player::add_component(rt_parent->game_object, managed::classes.rect_transform));
+            expect(swapped != nullptr, "AddComponent<RectTransform> upgrades Transform");
+            if (swapped) {
+                expect(get_hc(reinterpret_cast<intptr_t>(rt_child)) && get_hc(reinterpret_cast<intptr_t>(rt_grand)),
+                       "AddComponent<RectTransform> marks clean descendants hasChanged via post-reparent notification");
+                set_hc(reinterpret_cast<intptr_t>(rt_child), false);
+                set_hc(reinterpret_cast<intptr_t>(rt_grand), false);
+                swapped->set_local_position({5.0f, 0.0f, 0.0f});
+                expect(get_hc(reinterpret_cast<intptr_t>(rt_child)) && get_hc(reinterpret_cast<intptr_t>(rt_grand)),
+                       "moving upgraded RectTransform marks clean descendants hasChanged");
+                set_hc(reinterpret_cast<intptr_t>(rt_grand), false);
+                rt_root->set_local_position({1.0f, 0.0f, 0.0f});
+                expect(get_hc(reinterpret_cast<intptr_t>(rt_grand)),
+                       "moving ancestor above upgraded RectTransform marks clean grandchild hasChanged");
+            }
+        }
+
+        // SetParent(..., worldPositionStays=true) preserves world lossyScale under rotated non-uniform & negative parent.
+        Transform* sp_p = make_node("SP_P", nullptr);
+        sp_p->local_position = {1.0f, 2.0f, 3.0f};
+        sp_p->local_rotation = unity_math::from_euler_rad({15.0f * unity_math::kDeg2Rad, 30.0f * unity_math::kDeg2Rad,
+                                                           45.0f * unity_math::kDeg2Rad});
+        sp_p->local_scale = {2.0f, 3.0f, 4.0f};
+        Transform* sp_c = make_node("SP_C", nullptr);
+        sp_c->local_position = {1.0f, -0.5f, 2.0f};
+        sp_c->local_rotation = unity_math::from_euler_rad({10.0f * unity_math::kDeg2Rad, 45.0f * unity_math::kDeg2Rad,
+                                                           -20.0f * unity_math::kDeg2Rad});
+        sp_c->local_scale = {1.0f, 2.0f, 3.0f};
+        sp_c->set_parent(sp_p, true);
+        const Vector3 ws = sp_c->lossy_scale();
+        expect(std::fabs(ws.x - 1.0f) < 1e-4f && std::fabs(ws.y - 2.0f) < 1e-4f && std::fabs(ws.z - 3.0f) < 1e-4f,
+               "SetParent(rotated non-uniform parent, true) preserves world lossyScale");
+    }
+
+    // ---- 2c. Matrix4x4 & Quaternion icalls ----
     {
         auto m_valid = reinterpret_cast<bool (*)(const render::Matrix4*)>(
             icalls::registered_for_test("UnityEngine.Matrix4x4::ValidTRS()"));

@@ -1325,25 +1325,55 @@ RADICAL_ICALL("UnityEngine.Transform::SetAsLastSibling_Injected(System.IntPtr)",
     transform_set_sibling_index(self, -1);
 }
 
-static Transform* find_relative(Transform* cur, std::string_view path, bool is_active_only) {
-    size_t pos = 0;
-    while (pos < path.size() && cur) {
-        const size_t slash = path.find('/', pos);
-        const std::string_view part = slash == std::string_view::npos ? path.substr(pos) : path.substr(pos, slash - pos);
-        pos = slash == std::string_view::npos ? path.size() : slash + 1;
-        if (part.empty()) continue;
-        Transform* next = nullptr;
-        for (Transform* ch : cur->children) {
-            if (!ch || !ch->game_object) continue;
-            if (is_active_only && !ch->game_object->active_self()) continue;
-            if (ch->game_object->name == part) {
-                next = ch;
-                break;
-            }
-        }
-        cur = next;
+static Transform* find_relative_rec(Transform* cur, std::string_view path, bool is_active_only) {
+    if (!cur) return nullptr;
+    if (path.empty()) return cur;
+    const size_t slash = path.find('/');
+    const std::string_view part = (slash == std::string_view::npos) ? path : path.substr(0, slash);
+    if (part.empty()) return nullptr;  // rejects empty middle segments like "A//B"
+    const std::string_view rest = (slash == std::string_view::npos) ? std::string_view{} : path.substr(slash + 1);
+    for (Transform* ch : cur->children) {
+        if (!ch || !ch->game_object) continue;
+        if (is_active_only && !ch->game_object->active_self()) continue;
+        if (ch->game_object->name != part) continue;
+        if (rest.empty()) return ch;
+        if (Transform* found = find_relative_rec(ch, rest, is_active_only)) return found;
     }
-    return cur;
+    return nullptr;
+}
+
+static Transform* find_relative(Transform* cur, std::string_view path, bool is_active_only) {
+    if (path.empty()) return cur;
+    if (path.front() == '/') {
+        const std::string_view tail = path.substr(1);
+        if (tail.empty()) return nullptr;
+        const size_t slash = tail.find('/');
+        const std::string_view first = (slash == std::string_view::npos) ? tail : tail.substr(0, slash);
+        if (first.empty()) return nullptr;
+        const std::string_view rest =
+            (slash == std::string_view::npos) ? std::string_view{} : tail.substr(slash + 1);
+        // Leading '/' searches scene root Transforms (in creation/scene order), including inactive roots unless
+        // is_active_only is set.
+        ObjectSnapshot gos = objects_of_class_raw(ClassID::GameObject);
+        std::vector<Transform*> roots;
+        for (Object* o : gos) {
+            auto* go = static_cast<GameObject*>(o);
+            if (!go || go->destroyed || go->destroying || go->persistent_asset) continue;
+            if (is_active_only && !go->active_self()) continue;
+            Transform* tr = go->transform();
+            if (!tr || tr->parent != nullptr) continue;
+            if (go->name == first) roots.push_back(tr);
+        }
+        std::sort(roots.begin(), roots.end(), [](const Transform* a, const Transform* b) {
+            return a->game_object->creation < b->game_object->creation;
+        });
+        for (Transform* r : roots) {
+            if (rest.empty()) return r;
+            if (Transform* found = find_relative_rec(r, rest, is_active_only)) return found;
+        }
+        return nullptr;
+    }
+    return find_relative_rec(cur, path, is_active_only);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean)",
@@ -1555,11 +1585,14 @@ RADICAL_DIRECT_VOID2(
     transform_get_local_pos_rot_direct, transform_get_local_pos_rot, Vector3*, Quaternion*)
 
 RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", bool, transform_get_has_changed, (intptr_t self)) {
-    return true;
+    Transform* t = object_cast<Transform>(self);
+    return t && t->has_changed();
 }
 
 RADICAL_ICALL("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)", void, transform_set_has_changed,
-              (intptr_t self, bool v)) {}
+              (intptr_t self, bool v)) {
+    if (Transform* t = object_cast<Transform>(self)) t->set_has_changed(v);
+}
 
 RADICAL_DIRECT_PROP("UnityEngine.Transform", hasChanged, bool, "System.Boolean", transform_get_has_changed,
                     transform_set_has_changed)

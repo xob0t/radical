@@ -1866,6 +1866,52 @@ static Quaternion compose_rotation(const Quaternion& p, const Quaternion& q) {
             (p.w * q.w - p.x * q.x - p.z * q.z - p.y * q.y) + 0.0f};
 }
 
+void Transform::mark_has_changed_slow() noexcept {
+    has_changed_flags_ = kHasChanged;
+    if (children.empty()) return;
+    Transform* small[64];
+    std::vector<Transform*> big;
+    bool using_big = false;
+    size_t sp = 0;
+    auto push = [&](Transform* node) noexcept {
+        if (!using_big && sp < 64) {
+            small[sp++] = node;
+            return;
+        }
+        try {
+            if (!using_big) {
+                big.assign(small, small + sp);
+                using_big = true;
+            }
+            big.push_back(node);
+        } catch (...) {
+            for (Transform* ch : node->children)
+                if (ch && (ch->has_changed_flags_ & kSubtreeHasCleanChanged)) ch->mark_has_changed_slow();
+        }
+    };
+    for (Transform* ch : children) {
+        if (ch && (ch->has_changed_flags_ & kSubtreeHasCleanChanged)) {
+            ch->has_changed_flags_ = kHasChanged;
+            if (!ch->children.empty()) push(ch);
+        }
+    }
+    while (using_big ? !big.empty() : (sp > 0)) {
+        Transform* cur;
+        if (using_big) {
+            cur = big.back();
+            big.pop_back();
+        } else {
+            cur = small[--sp];
+        }
+        for (Transform* ch : cur->children) {
+            if (ch && (ch->has_changed_flags_ & kSubtreeHasCleanChanged)) {
+                ch->has_changed_flags_ = kHasChanged;
+                if (!ch->children.empty()) push(ch);
+            }
+        }
+    }
+}
+
 void Transform::mark_world_pose_dirty_slow() noexcept {
     world_cache_flags_ = 0;
     if (children.empty()) return;
@@ -2213,9 +2259,11 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (new_parent && new_parent->is_child_of(this)) return;  // prevent cycle
     Vector3 world_pos{};
     Quaternion world_rot{0.0f, 0.0f, 0.0f, 1.0f};
-    Vector3 world_x{}, world_y{}, world_z{};
+    Vector3 old_lossy_scale{1.0f, 1.0f, 1.0f};
     if (world_position_stays) {
-        world_pose_and_basis(world_pos, world_rot, world_x, world_y, world_z);
+        world_pos = position();
+        world_rot = rotation();
+        old_lossy_scale = lossy_scale();
     }
     Transform* old_parent = parent;
     const bool ui_touched =
@@ -2247,6 +2295,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
 #endif
         parent->children.push_back(this);
         parent->bump_subtree_structure();
+        propagate_clean_hint_up();
         if (parent->game_object && parent->game_object->scene_handle != 0) {
             const int32_t target_scene = parent->game_object->scene_handle;
             auto propagate = [&](auto&& self, Transform* t) -> void {
@@ -2270,12 +2319,16 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (world_position_stays) {
         set_position(world_pos);
         set_rotation(world_rot);
-        // Extract local scale along the new local axes from parent^-1 * childWorldRotScale, matching Unity.
-        const Quaternion inv_local_rot = quat_inverse(local_rotation);
-        const Vector3 lx = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_x) : world_x);
-        const Vector3 ly = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_y) : world_y);
-        const Vector3 lz = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_z) : world_z);
-        local_scale = {lx.x, ly.y, lz.z};
+        if (parent) {
+            // Preserve Unity's world lossyScale: divide old lossyScale by the unit-local-scale lossyScale
+            // under the new parent (diag(R_world^-1 * M_parent * R_local)), matching Unity's SetParent.
+            local_scale = {1.0f, 1.0f, 1.0f};
+            mark_world_pose_dirty();
+            const Vector3 unit_lossy = lossy_scale();
+            local_scale = divide_scale(old_lossy_scale, unit_lossy);
+        } else {
+            local_scale = old_lossy_scale;
+        }
     }
     mark_transform_changed();
     if (game_object) game_object->refresh_active_in_hierarchy(false);
@@ -2443,8 +2496,10 @@ void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
 void Transform::attach_parent_direct(Transform* new_parent) noexcept {
     parent = new_parent;
     mark_world_pose_dirty();
-    if (new_parent && physics_subtree_count > 0)
-        new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
+    if (new_parent) {
+        if (physics_subtree_count > 0) new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
+        propagate_clean_hint_up();
+    }
 #ifdef RADICAL_PHYSICS3D
     if (new_parent && physics3d_watched) new_parent->watch_physics3d();
 #endif
