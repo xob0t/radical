@@ -1069,7 +1069,7 @@ int main() {
                               "active non-overriding nested Canvas contributes child to parent batch (4 draws)");
                 }
                 check_invalidates("nested Canvas enabled=false invalidates canvas cache",
-                                  [&] { sub_canvas->enabled = false; });
+                                  [&] { player::set_behaviour_enabled(sub_canvas, false); });
                 {
                     const uint64_t bd = render_counters().batched_draws;
                     draw_canvas_tree(canvas, false, ~0u);
@@ -1077,7 +1077,7 @@ int main() {
                               "disabled nested Canvas excludes its subtree (3 draws)");
                 }
                 check_invalidates("nested Canvas enabled=true invalidates canvas cache",
-                                  [&] { sub_canvas->enabled = true; });
+                                  [&] { player::set_behaviour_enabled(sub_canvas, true); });
                 {
                     const uint64_t bd = render_counters().batched_draws;
                     draw_canvas_tree(canvas, false, ~0u);

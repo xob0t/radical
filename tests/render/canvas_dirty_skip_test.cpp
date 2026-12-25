@@ -301,7 +301,7 @@ int run_synthetic_benchmark() {
     p3_cleanup.push_back(schild.cr);
 
     draw_canvas_tree(pcv, true, 0xffffffffu);
-    scv->enabled = false;
+    player::set_behaviour_enabled(scv, false);
     draw_canvas_tree(pcv, true, 0xffffffffu);  // rebuild with sub_cv disabled
 
     reset_canvas_cache_stats_for_test();
@@ -1078,7 +1078,7 @@ int main(int argc, char** argv) {
                "nested enabled Canvas subtree nodes start watched");
 
         // Disable nested Canvas component (GameObject stays active_in_hierarchy!) and rebuild parent.
-        dnc_sub_cv->enabled = false;
+        player::set_behaviour_enabled(dnc_sub_cv, false);
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(dnc_parent_cv, true);
         st = canvas_cache_stats_for_test();
@@ -1108,7 +1108,7 @@ int main(int argc, char** argv) {
                "repeated motion under disabled nested Canvas keeps parent on O(1) skip");
 
         // Re-enable nested Canvas component: parent rebuilds with accumulated position (+44) and restores watches.
-        dnc_sub_cv->enabled = true;
+        player::set_behaviour_enabled(dnc_sub_cv, true);
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(dnc_parent_cv, true);
         st = canvas_cache_stats_for_test();
@@ -1128,10 +1128,10 @@ int main(int argc, char** argv) {
                "child motion after re-enabling nested Canvas updates vertices on cache replay");
 
         // Same-frame nested Canvas disable -> child motion -> re-enable (no rebuild in between) must still wake parent.
-        dnc_sub_cv->enabled = false;
+        player::set_behaviour_enabled(dnc_sub_cv, false);
         dnc_child.rt->anchored_position.x += 13.0f;
         dnc_child.rt->mark_transform_changed();
-        dnc_sub_cv->enabled = true;
+        player::set_behaviour_enabled(dnc_sub_cv, true);
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(dnc_parent_cv, true);
         st = canvas_cache_stats_for_test();
@@ -1159,7 +1159,7 @@ int main(int argc, char** argv) {
         expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(dnc_vx4 - (dnc_vx0 + 70.0f)) < 1e-2f,
                "moving child inside overrideSorting nested Canvas still updates nested Canvas");
 
-        dnc_sub_cv->enabled = false;
+        player::set_behaviour_enabled(dnc_sub_cv, false);
         draw_canvas_only(dnc_parent_cv, true);  // clears stale dnc_sub_cv->draw_cache on disabled nested Canvas
         dnc_child.rt->anchored_position.x += 11.0f;
         dnc_child.rt->mark_transform_changed();
@@ -1170,7 +1170,7 @@ int main(int argc, char** argv) {
         st = canvas_cache_stats_for_test();
         expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
                "child motion under disabled overrideSorting nested Canvas keeps parent on O(1) skip");
-        dnc_sub_cv->enabled = true;
+        player::set_behaviour_enabled(dnc_sub_cv, true);
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(dnc_sub_cv, true);
         st = canvas_cache_stats_for_test();

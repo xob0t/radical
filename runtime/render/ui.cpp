@@ -128,41 +128,34 @@ void collect_go_targets(GameObject* go, DimensionMessage message, std::vector<Di
     }
 }
 
-void collect_subtree_mb_ids(GameObject* go, std::vector<DimensionTarget>& out) {
-    if (!go || go->is_destroyed() || !go->active_self()) return;
-    collect_go_targets(go, DimensionMessage::Self, out);
-    Transform* t = go->transform();
-    if (!t) return;
-    for (Transform* ch : t->children) {
-        if (ch && !ch->is_destroyed() && ch->game_object) collect_subtree_mb_ids(ch->game_object, out);
-    }
-}
-
-// A RectTransform whose size changed by (dw, dh), in Unity's order (the conformance probe childdims): first its child
-// RectTransforms whose size changed too (a child's rect is (anchorMax - anchorMin) * the parent's rect + sizeDelta,
-// so it changes by the anchors' span times the parent's change; a fixed-size child hears nothing), each the same way;
-// then its own behaviours' OnRectTransformDimensionsChange; then, when its parent's sendChildDimensionsChange is on,
-// the parent's behaviours' OnChildRectTransformDimensionsChange (uGUI's LayoutGroup lays its children out again).
+// A RectTransform whose size changed by (dw, dh), in Unity's order (the conformance probes childdims and
+// childdims-inactive): first its child RectTransforms whose size changed too (a child's rect is (anchorMax -
+// anchorMin) * the parent's rect + sizeDelta, so it changes by the anchors' span times the parent's change; a
+// fixed-size child hears nothing), each the same way; then its own behaviours' OnRectTransformDimensionsChange; then,
+// when its parent's sendChildDimensionsChange is on, the parent's behaviours' OnChildRectTransformDimensionsChange
+// (uGUI's LayoutGroup lays its children out again). Unity delivers both messages to disabled behaviours and to
+// RectTransforms on inactive GameObjects as well.
 void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, std::vector<DimensionTarget>& out) {
     constexpr float eps = 1e-4f;
     if (!rt || rt->is_destroyed() || (std::fabs(dw) <= eps && std::fabs(dh) <= eps)) return;
     GameObject* go = rt->game_object;
-    if (!go || go->is_destroyed() || !go->active_self()) return;
+    if (!go || go->is_destroyed() || go->persistent_asset) return;
     for (Transform* ch : rt->children) {
         if (!ch || ch->class_id != ClassID::RectTransform) continue;
         auto* crt = static_cast<RectTransform*>(ch);
         collect_resized_mb_ids(crt, (crt->anchor_max.x - crt->anchor_min.x) * dw,
                                (crt->anchor_max.y - crt->anchor_min.y) * dh, out);
     }
-    collect_go_targets(go, DimensionMessage::Self, out);
+    collect_go_targets(go, DimensionMessage::Self, out, /*include_disabled=*/true);
     Transform* parent = rt->parent;
     if (parent && !parent->is_destroyed() && parent->class_id == ClassID::RectTransform &&
         static_cast<RectTransform*>(parent)->send_child_dimensions_change && parent->game_object &&
-        !parent->game_object->is_destroyed())
-        collect_go_targets(parent->game_object, DimensionMessage::Child, out);
+        !parent->game_object->is_destroyed() && !parent->game_object->persistent_asset)
+        collect_go_targets(parent->game_object, DimensionMessage::Child, out, /*include_disabled=*/true);
 }
 
-void send_dimensions_change(const std::vector<DimensionTarget>& targets, bool include_disabled = false) {
+void send_dimensions_change(const std::vector<DimensionTarget>& targets, bool include_disabled = false,
+                            bool include_inactive = false) {
     if (targets.empty()) return;
     std::string prev_phase = icalls::current_phase();
     for (const DimensionTarget& t : targets) {
@@ -170,7 +163,7 @@ void send_dimensions_change(const std::vector<DimensionTarget>& targets, bool in
         if (!o || o->is_destroyed() || o->class_id != ClassID::MonoBehaviour) continue;
         auto* mb = static_cast<MonoBehaviour*>(o);
         if ((!include_disabled && !mb->enabled) || !mb->game_object || mb->game_object->is_destroyed() ||
-            !player::active_in_hierarchy(mb->game_object))
+            mb->game_object->persistent_asset || (!include_inactive && !player::active_in_hierarchy(mb->game_object)))
             continue;
         if (g_dimensions_observer) g_dimensions_observer(t.id, t.message);
         Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
@@ -183,13 +176,6 @@ void send_dimensions_change(const std::vector<DimensionTarget>& targets, bool in
         managed::invoke(entry.method, wrapper, nullptr, entry.phase.c_str());
     }
     icalls::set_phase(prev_phase);
-}
-
-void notify_subtree_dimensions_change(GameObject* root) {
-    if (!root || root->is_destroyed() || !player::active_in_hierarchy(root)) return;
-    std::vector<DimensionTarget> targets;
-    collect_subtree_mb_ids(root, targets);
-    send_dimensions_change(targets);
 }
 
 void invoke_canvas_static_event(int slot, const char* method_name, const char* field_name, const char* phase_name) {
@@ -226,6 +212,7 @@ void invoke_canvas_static_event(int slot, const char* method_name, const char* f
 }
 
 std::atomic<uint64_t> g_canvas_enable_seq{0};
+std::atomic<uint64_t> g_canvas_enable_gen{1};
 
 bool live_active_canvas(Canvas* c) {
     return c && !c->is_destroyed() && !c->persistent_asset && c->enabled && c->game_object &&
@@ -3732,7 +3719,7 @@ struct CanvasData {
     bool receives_events = true;
     bool override_sorting = false;
     bool override_pixel_perfect = false;
-    float sorting_bucket_size = 0.0f;
+    float sorting_bucket_size = 0.1f;
     bool vertex_color_gamma = false;
     int32_t additional_channels = 0;
     int32_t update_rt_standalone = 0;
@@ -3843,7 +3830,11 @@ Object* load_canvas_renderer(ser::ObjectHandle h) {
     return cr;
 }
 
-Component* make_canvas() { return new Canvas(); }
+Component* make_canvas() {
+    auto* c = new Canvas();
+    c->render_mode = 2;  // Unity defaults newly added Canvas components to RenderMode.WorldSpace.
+    return c;
+}
 Component* clone_canvas(const Component* src) {
     auto* s = static_cast<const Canvas*>(src);
     auto* d = new Canvas();
@@ -3911,7 +3902,9 @@ void reset_canvas_enable_order(Canvas* c) {
 
 bool sync_canvas_enable_order(Canvas* c) {
     if (!c) return false;
+    const bool was_active = (c->active_slot >= 0);
     const bool active = live_active_canvas(c);
+    if (was_active != active) g_canvas_enable_gen.fetch_add(1, std::memory_order_relaxed);
     g_active_canvases.sync(c, active);
     if (active) {
         if (c->enable_order == 0)
@@ -3926,6 +3919,7 @@ bool sync_canvas_enable_order(Canvas* c) {
 }
 
 void Canvas::on_retire() {
+    g_canvas_enable_gen.fetch_add(1, std::memory_order_relaxed);
     g_active_canvases.remove(this);
     clear_overlay_composite_caches_for_canvas(this);
     draw_cache.reset();
@@ -3957,30 +3951,53 @@ Camera* Canvas::live_world_camera() const {
     return (world_camera && !world_camera->is_destroyed()) ? world_camera : nullptr;
 }
 
+bool Canvas::has_ancestor_canvas() const {
+    if (!game_object || game_object->is_destroyed()) return false;
+    Transform* t = game_object->transform();
+    if (!t || !t->parent) return false;
+    for (Transform* p = t->parent; p && !p->is_destroyed(); p = p->parent) {
+        if (!p->game_object || p->game_object->is_destroyed()) continue;
+        for (Component* c : p->game_object->components) {
+            if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas) return true;
+        }
+    }
+    return false;
+}
+
 Canvas* Canvas::root_canvas() const {
+    if (!enabled || !game_object || game_object->is_destroyed() || !game_object->active_in_hierarchy()) {
+        return const_cast<Canvas*>(this);
+    }
     const Canvas* best = this;
-    Transform* t = game_object ? game_object->transform() : nullptr;
+    Transform* t = game_object->transform();
     if (!t || !t->parent) return const_cast<Canvas*>(best);
     const uint64_t rgen = transform_reparent_generation();
     const uint64_t cgen = class_generation(ClassID::Canvas);
     const uint64_t gy = graveyard_flush_epoch();
+    const uint64_t egen = g_canvas_enable_gen.load(std::memory_order_relaxed);
     if (cached_root_ && cached_root_reparent_gen_ == rgen && cached_root_canvas_gen_ == cgen &&
-        cached_root_gy_epoch_ == gy && !cached_root_->is_destroyed()) {
+        cached_root_gy_epoch_ == gy && cached_root_enable_gen_ == egen && !cached_root_->is_destroyed()) {
         return cached_root_;
     }
     for (Transform* p = t->parent; p && !p->is_destroyed(); p = p->parent) {
         if (!p->game_object || p->game_object->is_destroyed()) continue;
+        bool stop = false;
         for (Component* c : p->game_object->components) {
             if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas) {
                 best = static_cast<const Canvas*>(c);
+                // In Unity, a disabled Canvas detaches from its own parent Canvas (OnDisable), so children
+                // below it stop climbing at that disabled Canvas.
+                if (!best->enabled) stop = true;
                 break;
             }
         }
+        if (stop) break;
     }
     cached_root_ = const_cast<Canvas*>(best);
     cached_root_reparent_gen_ = rgen;
     cached_root_canvas_gen_ = cgen;
     cached_root_gy_epoch_ = gy;
+    cached_root_enable_gen_ = egen;
     return cached_root_;
 }
 
@@ -3995,6 +4012,13 @@ Rect Canvas::pixel_rect() const {
 }
 
 Vector2 Canvas::rendering_display_size() const {
+    if (effective_render_mode() == 2 && game_object && !game_object->is_destroyed()) {
+        Transform* t = game_object->transform();
+        if (t && t->class_id == ClassID::RectTransform) {
+            const Rect r = static_cast<const RectTransform*>(t)->rect();
+            return {r.width, r.height};
+        }
+    }
     Rect r = pixel_rect();
     return {r.width, r.height};
 }
@@ -4013,12 +4037,12 @@ namespace {
 
 void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, const Rect* cached_screen_rect,
                                   bool* out_notified = nullptr, bool* out_rt_moved = nullptr) {
-    if (!c->is_root_canvas() || c->render_mode == 2 || !c->game_object || c->game_object->is_destroyed()) return;
+    if (c->has_ancestor_canvas() || c->render_mode == 2 || !c->game_object || c->game_object->is_destroyed()) return;
     Transform* t = c->game_object->transform();
     auto* rt = (t && t->class_id == ClassID::RectTransform) ? static_cast<RectTransform*>(t) : nullptr;
     if (!rt) return;
 
-    const float sf = c->scale_factor > 1e-5f ? c->scale_factor : 1.0f;
+    const float sf = c->scale_factor > 1e-4f ? c->scale_factor : 1e-4f;
     Camera* cam = (c->render_mode == 1) ? c->live_world_camera() : nullptr;
     Rect pr;
     if (cam) {
@@ -4074,6 +4098,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
     const float w = pr.width / sf;
     const float h = pr.height / sf;
 
+    const Rect before_rect = rt->rect();
     const Vector2 prev_anchor_min = rt->anchor_min;
     const Vector2 prev_anchor_max = rt->anchor_max;
     const Vector2 prev_pivot = rt->pivot;
@@ -4199,7 +4224,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
         const uint64_t c0 = class_generation(ClassID::Canvas);
         const uint64_t m0 = class_generation(ClassID::Camera);
         const uint64_t t0 = texture_state_generation();
-        notify_subtree_dimensions_change(c->game_object);
+        rect_transform_resized(rt, before_rect);
         if (out_notified && (canvas_drive_generation() != g0 || g_active_canvases.current_version() != a0 ||
                              transform_reparent_generation() != r0 || class_generation(ClassID::Canvas) != c0 ||
                              class_generation(ClassID::Camera) != m0 || texture_state_generation() != t0)) {
@@ -4215,11 +4240,20 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
 }
 
 void rect_transform_resized(RectTransform* rt, const Rect& before) {
-    if (!rt || rt->is_destroyed() || !rt->game_object || !player::active_in_hierarchy(rt->game_object)) return;
+    if (!rt || rt->is_destroyed() || !rt->game_object || rt->game_object->is_destroyed() ||
+        rt->game_object->persistent_asset)
+        return;
     const Rect after = rt->rect();
     std::vector<DimensionTarget> targets;
     collect_resized_mb_ids(rt, after.width - before.width, after.height - before.height, targets);
-    send_dimensions_change(targets);
+    send_dimensions_change(targets, /*include_disabled=*/true, /*include_inactive=*/true);
+}
+
+void notify_go_dimensions_change(GameObject* go) {
+    if (!go || go->is_destroyed() || go->persistent_asset) return;
+    std::vector<DimensionTarget> targets;
+    collect_go_targets(go, DimensionMessage::Self, targets, /*include_disabled=*/true);
+    send_dimensions_change(targets, /*include_disabled=*/true, /*include_inactive=*/true);
 }
 
 void set_dimensions_change_observer_for_test(DimensionsChangeObserver observer) { g_dimensions_observer = observer; }
@@ -4547,6 +4581,11 @@ void notify_pixel_perfect_moved_renderers() {
     for (Canvas* c : *active) {
         if (!live_active_canvas(c)) continue;
         Canvas* root = c->root_canvas();
+        if (c != root && !live_active_canvas(root)) {
+            c->pp_watching = false;
+            c->pp_last_sync_transform_gen = 0;
+            continue;
+        }
         const int32_t eff_mode = root ? root->render_mode : c->render_mode;
         const bool eff_pp = c->override_pixel_perfect ? c->pixel_perfect : (root ? root->pixel_perfect : c->pixel_perfect);
         if (eff_mode == 2 || !eff_pp) {
@@ -4627,7 +4666,7 @@ void prepare_canvases() {
             std::vector<Canvas*> driven_extra;
             size_t driven_stack_n = 0;
             for (Canvas* c : *active) {
-                if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
+                if (c->render_mode != 2 && live_active_canvas(c) && !c->has_ancestor_canvas()) {
                     last_root_count++;
                     if (driven_stack_n < 16) driven_stack[driven_stack_n++] = c;
                     else driven_extra.push_back(c);
@@ -4656,7 +4695,7 @@ void prepare_canvases() {
                     return p != nullptr;
                 };
                 auto check_root = [&](Canvas* c) -> bool {
-                    if (!live_active_canvas(c) || !c->is_root_canvas()) return true;
+                    if (!live_active_canvas(c) || c->has_ancestor_canvas()) return true;
                     if (!c->driven_valid) return false;
                     const Transform* rt = c->game_object ? c->game_object->transform() : nullptr;
                     const Camera* cam = (c->render_mode == 1) ? c->live_world_camera() : nullptr;
@@ -4743,6 +4782,7 @@ void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out) {
         if (!player::active_in_hierarchy(go)) continue;
         Canvas* root = c->root_canvas();
         if (!root) continue;
+        if (c != root && !live_active_canvas(root)) continue;  // disabled ancestor Canvas hides its subtree
         if (c != root && !c->override_sorting) continue;
         if (root->render_mode == 1) {
             if (root->live_world_camera() != cam) continue;
@@ -4802,6 +4842,12 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
     }
     (void)camera_culling_mask;
     Canvas* root = canvas->root_canvas();
+    if (canvas != root && !live_active_canvas(root)) {
+        if (canvas->draw_cache && canvas->draw_cache->valid && !canvas->draw_cache->building) {
+            canvas->draw_cache->clear();
+        }
+        return;
+    }
     Transform* root_t = root && root->game_object ? root->game_object->transform() : nullptr;
     if (!root_t) return;
 
@@ -4976,6 +5022,7 @@ void fill_sorted_overlay_canvases(std::vector<Canvas*>& overlays) {
             if (!sync_canvas_enable_order(c)) continue;
         }
         Canvas* root = c->root_canvas();
+        if (c != root && !live_active_canvas(root)) continue;  // disabled ancestor Canvas hides its subtree
         if (c != root && !c->override_sorting) continue;
         if (!root_canvas_is_overlay(root)) continue;
         overlays.push_back(c);
@@ -5253,23 +5300,58 @@ bool rect_contains_screen_point(const RectTransform* rt, const Vector2& sp, cons
     if (cam) {
         camera_screen_point_to_ray(cam, sp.x, sp.y, origin, dir);
     } else {
-        origin = {sp.x, sp.y, -100.0f};
-        dir = {0, 0, 1};
+        origin = {sp.x, sp.y, 0.0f};
+        dir = {0.0f, 0.0f, 1.0f};
     }
-    const Matrix4 to_local = transform_world_to_local(rt);
-    const Vector3 o = to_local.point(origin);
-    const Vector3 tip = to_local.point({origin.x + dir.x, origin.y + dir.y, origin.z + dir.z});
-    const Vector3 d{tip.x - o.x, tip.y - o.y, tip.z - o.z};
-    if (std::fabs(d.z) < 1e-6f) return false;
-    const float t = -o.z / d.z;
-    if (t < 0.0f) return false;
-    const float x = o.x + d.x * t, y = o.y + d.y * t;
+    bool singular = false;
+    int depth = 0;
+    for (const Transform* cur = rt; cur && !cur->is_destroyed() && ++depth <= 4096; cur = cur->parent) {
+        const Vector3& s = cur->local_scale;
+        if (s.x == 0.0f || s.y == 0.0f || s.z == 0.0f || !std::isfinite(s.x) || !std::isfinite(s.y) ||
+            !std::isfinite(s.z)) {
+            singular = true;
+            break;
+        }
+    }
+    float x = 0.0f, y = 0.0f;
+    if (!singular) {
+        const Matrix4 to_local = transform_world_to_local(rt);
+        const Vector3 o = to_local.point(origin);
+        const Vector3 tip = to_local.point({origin.x + dir.x, origin.y + dir.y, origin.z + dir.z});
+        const Vector3 d{tip.x - o.x, tip.y - o.y, tip.z - o.z};
+        if (std::fabs(d.z) < 1e-6f) return false;
+        const float t = -o.z / d.z;
+        if (cam && t < 0.0f) return false;
+        x = o.x + d.x * t;
+        y = o.y + d.y * t;
+    } else {
+        // When an ancestor has a zero scale axis, local-to-world is singular; intersect the world-space plane
+        // (matching Unity's Plane(rt.rotation * forward, rt.position)) and map via inverse_transform_point.
+        const Vector3 p0 = rt->position();
+        const Vector3 n = rotate(rt->rotation(), Vector3{0.0f, 0.0f, 1.0f});
+        const float denom = dir.x * n.x + dir.y * n.y + dir.z * n.z;
+        if (std::fabs(denom) < 1e-6f) return false;
+        const float t = ((p0.x - origin.x) * n.x + (p0.y - origin.y) * n.y + (p0.z - origin.z) * n.z) / denom;
+        if (cam && t < 0.0f) return false;
+        const Vector3 hit_world{origin.x + dir.x * t, origin.y + dir.y * t, origin.z + dir.z * t};
+        const Vector3 local = rt->inverse_transform_point(hit_world);
+        x = local.x;
+        y = local.y;
+    }
     Rect r = rt->rect();
+    if (r.width < 0.0f) {
+        r.x += r.width;
+        r.width = -r.width;
+    }
+    if (r.height < 0.0f) {
+        r.y += r.height;
+        r.height = -r.height;
+    }
     r.x += padding.x;
     r.y += padding.y;
     r.width -= padding.x + padding.z;
     r.height -= padding.y + padding.w;
-    return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+    return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
 }
 
 namespace {

@@ -1,0 +1,3 @@
+BEGIN canvas-group-utility camera-rt-rect
+sub_rt_cam pr=f:42000000,f:42100000,f:43200000,f:42D80000 rds=f:431FFFFF,f:42D80000
+END
