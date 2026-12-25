@@ -685,6 +685,10 @@ void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world, Transfor
 void draw_mesh_renderer_shadow(const Renderer* renderer, const Matrix4& world, const Matrix4* world_inv,
                                const float* precomputed_det3, int casting_mode,
                                const gfx::VertexStream* preskinned = nullptr);
+// Opaque camera-depth pass submission for DepthTextureMode.Depth (shares per-frame skinning cache).
+void draw_mesh_renderer_depth(const Renderer* renderer, const Matrix4& world,
+                              TransformWorldCache* tcache = nullptr,
+                              uint32_t world_idx = TransformWorldCache::kInvalid);
 // Skins `skin` once into a transient vertex stream for reuse across shadow cascades/faces.
 bool skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world, gfx::VertexStream& out_stream,
                              std::unique_ptr<gfx::Buffer>& out_large_buffer, TransformWorldCache* tcache = nullptr,
@@ -699,12 +703,19 @@ struct ShadowMesh {
     bool has_local_bounds;
 };
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out);
+struct CameraDepthMesh {
+    const Renderer* renderer;
+    Matrix4 world;
+};
+bool material_has_opaque_shadow_caster(const Material* material);
+void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>& out);
 
 // Culled visible drawable list for the camera currently inside render_camera_scene_components()'s
 // after_cull callback (null outside it). Lets camera_needs_legacy_prepass_targets() inspect only
 // renderers visible to `g_cull_visible_cam` instead of scanning every renderer in the scene.
 extern const Camera* g_cull_visible_cam;
 extern const std::vector<Drawable>* g_cull_visible_list;
+extern TransformWorldCache* g_cull_visible_tcache;
 
 // Draws `cam`'s sorted scene `list` (sprite.cpp), batching what it can, under the SpriteMasks the camera sees.
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.

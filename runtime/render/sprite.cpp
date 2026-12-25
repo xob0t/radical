@@ -3550,6 +3550,47 @@ void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world,
     }
 }
 
+void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
+                                      uint32_t world_idx) {
+    if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
+    const auto* rigid = fast_object_cast<MeshRenderer>(mr);
+    const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
+    Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
+    if (!mesh || mesh->submesh_count() <= 0) return;
+    const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
+    const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
+    bool any_opaque_caster = false;
+    for (int s = 0; s < count; ++s) {
+        Material* mat = mr->active_material(size_t(s));
+        if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
+        if (material_has_opaque_shadow_caster(mat)) {
+            any_opaque_caster = true;
+            break;
+        }
+    }
+    if (!any_opaque_caster) return;
+    const gfx::VertexStream* stream = nullptr;
+    gfx::VertexStream deformed;
+    std::unique_ptr<gfx::Buffer> large_buffer;
+    Matrix4 effective_world = world;
+    const Matrix4* draw_world = &world;
+    if (skin && !mesh->bind_poses().empty()) {
+        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, tcache)) {
+            draw_world = &effective_world;
+        } else {
+            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache, world_idx)) return;
+            stream = &deformed;
+        }
+    }
+    const PropertySheet* mpb = mr->property_block_if_any();
+    for (int s = 0; s < count; ++s) {
+        Material* mat = mr->active_material(size_t(s));
+        if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
+        if (!mat) continue;
+        submit_camera_depth_draw(mesh, first + s, *draw_world, nullptr, mat, mpb, stream);
+    }
+}
+
 void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
                                 uint32_t world_idx) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;

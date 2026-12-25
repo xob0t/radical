@@ -1479,15 +1479,18 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         created_gformat = fmt::None;
         created_mips = 0;
     }
-    if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
+    if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height ||
+                       depth->desc.format != df || depth->desc.sample_depth != sample_depth)) {
         gfx::TextureDesc d;
         d.width = width;
         d.height = height;
         d.format = df;
         d.render_target = true;
-        d.no_reclaim = no_reclaim;
+        d.sample_depth = sample_depth;
+        d.no_reclaim = no_reclaim || sample_depth;
         buffer_token = 0;
         depth = dev->create_texture(d, nullptr);
+        if (depth && sample_depth) bump_texture_state_generation();
         if (!depth && optional_prewarm) {
             color.reset();
             created_color_format = gfx::Format::Unknown;
@@ -1515,7 +1518,7 @@ bool RenderTexture::attachments_ready() const {
     }
     if (depth_format != fmt::None) {
         if (!depth || depth->desc.width != width || depth->desc.height != height ||
-            depth->desc.format != fmt::to_device(depth_format))
+            depth->desc.format != fmt::to_device(depth_format) || depth->desc.sample_depth != sample_depth)
             return false;
     } else if (depth) {
         return false;
@@ -1539,7 +1542,8 @@ void RenderTexture::release() {
 gfx::Texture* RenderTexture::gpu() {
     if (is_deferred_blit_dst(this)) flush_deferred_blit_for(this);
     if (released || !attachments_ready()) create();
-    return color.get();
+    if (color) return color.get();
+    return (depth && depth->desc.sample_depth) ? depth.get() : nullptr;
 }
 
 // --- factories ---------------------------------------------------------------------------

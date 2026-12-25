@@ -1032,6 +1032,7 @@ namespace detail {
 
 const Camera* g_cull_visible_cam = nullptr;
 const std::vector<Drawable>* g_cull_visible_list = nullptr;
+TransformWorldCache* g_cull_visible_tcache = nullptr;
 
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out) {
     out.clear();
@@ -1131,6 +1132,37 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     }
 }
 
+void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>& out) {
+    out.clear();
+    if (!cam || cam->culling_mask == 0) return;
+    static std::vector<Renderer*> meshes;
+    meshes.clear();
+    g_active_meshes.collect_in_mask(cam->culling_mask, meshes);
+    if (meshes.empty()) return;
+    const Frustum frustum = Frustum::from_vp(camera_projection(cam) * camera_world_to_camera(cam));
+    static TransformWorldCache depth_tcache(false);
+    const bool use_fast = cull_cache_enabled();
+    depth_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
+    for (const Renderer* r : meshes) {
+        if (!r || !r->enabled || r->force_rendering_off || r->is_destroyed() || r->shadow_casting_mode == 3) continue;
+        bool has_caster = false;
+        const size_t nmat = r->material_count();
+        for (size_t i = 0; i < nmat; ++i) {
+            if (material_has_opaque_shadow_caster(r->active_material(i))) {
+                has_caster = true;
+                break;
+            }
+        }
+        if (!has_caster) continue;
+        Vector3 c{0, 0, 0}, e{0, 0, 0};
+        r->compute_world_bounds(c, e);
+        if (!frustum.intersects_aabb(c, e)) continue;
+        Transform* t = r->render_transform();
+        const Matrix4 world = t ? depth_tcache.mesh_world_at(depth_tcache.resolve_idx(t)) : Matrix4::identity();
+        out.push_back({r, world});
+    }
+}
+
 // RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
 bool scan_prefetch_enabled() {
     static int on = -1;
@@ -1173,14 +1205,19 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     struct ScopedVisibleList {
         const Camera* prev_cam;
         const std::vector<Drawable>* prev_list;
-        ScopedVisibleList(const Camera* c, const std::vector<Drawable>* l)
-            : prev_cam(detail::g_cull_visible_cam), prev_list(detail::g_cull_visible_list) {
+        TransformWorldCache* prev_tcache;
+        ScopedVisibleList(const Camera* c, const std::vector<Drawable>* l, TransformWorldCache* tc = nullptr)
+            : prev_cam(detail::g_cull_visible_cam),
+              prev_list(detail::g_cull_visible_list),
+              prev_tcache(detail::g_cull_visible_tcache) {
             detail::g_cull_visible_cam = c;
             detail::g_cull_visible_list = l;
+            detail::g_cull_visible_tcache = tc;
         }
         ~ScopedVisibleList() {
             detail::g_cull_visible_cam = prev_cam;
             detail::g_cull_visible_list = prev_list;
+            detail::g_cull_visible_tcache = prev_tcache;
         }
     };
     struct AfterCull {
@@ -1367,7 +1404,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
         after.done = true;
         if (after_cull) {
-            ScopedVisibleList vis(cam, &list);
+            ScopedVisibleList vis(cam, &list, &tcache);
             if (!(*after_cull)()) return;
         }
         if (cam->is_destroyed()) return;

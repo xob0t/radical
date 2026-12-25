@@ -6730,6 +6730,54 @@ static ShadowCutout shadow_cutout(const SubShader& sub, const Props& props, cons
     return result;
 }
 
+static int16_t shadow_caster_pass_index(const SubShader& sub) {
+    const uint32_t pcount = uint32_t(sub.passes.size());
+    if (sub.shadow_caster_idx != -2 && sub.shadow_caster_pass_count == pcount) return sub.shadow_caster_idx;
+    int16_t found = -1;
+    for (size_t i = 0; i < sub.passes.size(); ++i) {
+        const ShaderPass& pass = sub.passes[i];
+        bool is_sc = false;
+        for (const auto& t : pass.tags) {
+            if (strcasecmp(t.first.c_str(), "LightMode") == 0 && strcasecmp(t.second.c_str(), "ShadowCaster") == 0) {
+                is_sc = true;
+                break;
+            }
+        }
+        if (!is_sc && pass.type == 1 && pass.use_name.size() >= 13) {
+            const char* tail = pass.use_name.c_str() + (pass.use_name.size() - 13);
+            if (strcasecmp(tail, "/SHADOWCASTER") == 0) is_sc = true;
+        }
+        if (is_sc) {
+            found = int16_t(i);
+            break;
+        }
+    }
+    sub.shadow_caster_idx = found;
+    sub.shadow_caster_pass_count = pcount;
+    return found;
+}
+
+static bool shader_has_opaque_fallback(const ShaderData& sd, const SubShader& sub) {
+    if (sd.fallback.empty() || strcasecmp(sd.fallback.c_str(), "Off") == 0 ||
+        strncasecmp(sd.fallback.c_str(), "Transparent/", 12) == 0)
+        return false;
+    for (const ShaderPass& pass : sub.passes) {
+        if (pass.type == 0 && pass_drawn_by_camera(pass) &&
+            (pass.state.zwrite.prop >= 0 || pass.state.zwrite.value != 0.0f))
+            return true;
+    }
+    return false;
+}
+
+bool detail::material_has_opaque_shadow_caster(const Material* m) {
+    if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
+    const ShaderData& sd = *m->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub || m->queue() > 2500) return false;
+    if (shadow_caster_pass_index(*sub) >= 0) return true;
+    return shader_has_opaque_fallback(sd, *sub);
+}
+
 void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& world, const Matrix4* world_inv,
                                      const float* precomputed_det3, Material* material,
                                      const PropertySheet* override_props, int casting_mode,
@@ -6752,6 +6800,44 @@ void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& wor
         cutout = shadow_cutout(*sub, props, material->keywords);
     }
     submit_shadow_caster(world, mc.call, casting_mode, cutout, world_inv, precomputed_det3);
+}
+
+void detail::submit_camera_depth_draw(Mesh* mesh, int submesh, const Matrix4& world, const float* precomputed_det3,
+                                      Material* material, const PropertySheet* override_props,
+                                      const gfx::VertexStream* skinned) {
+    if (!device() || !mesh || mesh->is_destroyed() || !material_has_opaque_shadow_caster(material)) return;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return;
+    if (!skinned && mesh->positions_collapsed()) {
+        const int topo = mesh->topology(submesh);
+        if ((topo == 0 || topo == 2) && !material_may_displace_ui_vertices(material, nullptr)) return;
+    }
+    MeshCall mc;
+    if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned)) return;
+    const Props props{override_props, &material->props, &sd, nullptr};
+    uint8_t cull = 2;  // Back
+    const int16_t sc_idx = shadow_caster_pass_index(*sub);
+    if (sc_idx >= 0 && sub->passes[size_t(sc_idx)].type == 0) {
+        const PassState& st = sub->passes[size_t(sc_idx)].state;
+        if (state_float(st.zwrite, props) == 0.0f) return;
+        const int c = int(state_float(st.cull, props));
+        if (c >= 0 && c <= 2) cull = uint8_t(c);
+    } else {
+        for (const ShaderPass& pass : sub->passes) {
+            if (pass.type == 0 && pass_drawn_by_camera(pass)) {
+                if (state_float(pass.state.zwrite, props) == 0.0f) return;
+                const int c = int(state_float(pass.state.cull, props));
+                if (c >= 0 && c <= 2) cull = uint8_t(c);
+                break;
+            }
+        }
+    }
+    ShadowCutout cutout;
+    if (subshader_is_cutout(*sub) || !material->keywords.empty()) {
+        cutout = shadow_cutout(*sub, props, material->keywords);
+    }
+    submit_depth_only_draw(world, mc.call, cull, cutout, precomputed_det3);
 }
 
 bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call) {
