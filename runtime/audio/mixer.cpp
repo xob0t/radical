@@ -9,6 +9,10 @@
 #include <thread>
 #include <utility>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #include "audio/worker_log.h"
 #include "core/foreground_io.h"
 #include "core/log.h"
@@ -622,6 +626,139 @@ Source::Source() : shared(std::make_shared<SourceShared>()) {}
 namespace {
 constexpr int kChunk = 256;  // frames a voice takes from its stream at a time
 constexpr int kRampFrames = 64;  // volume changes ramp over this many frames
+
+// Vectorized stereo buffer and 1:1 mixing kernels (ARMv7 NEON on PS Vita; auto-vectorizable scalar elsewhere).
+inline void add_buffer(float* __restrict dst, const float* __restrict src, int count) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int i = 0;
+    for (; i + 8 <= count; i += 8) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+        vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(dst + i + 4), vld1q_f32(src + i + 4)));
+    }
+    for (; i + 4 <= count; i += 4) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+    }
+    for (; i < count; i++) dst[i] += src[i];
+#else
+    for (int i = 0; i < count; i++) dst[i] += src[i];
+#endif
+}
+
+inline void scale_buffer(float* __restrict buf, int count, float gain) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int i = 0;
+    for (; i + 8 <= count; i += 8) {
+        vst1q_f32(buf + i, vmulq_n_f32(vld1q_f32(buf + i), gain));
+        vst1q_f32(buf + i + 4, vmulq_n_f32(vld1q_f32(buf + i + 4), gain));
+    }
+    for (; i + 4 <= count; i += 4) {
+        vst1q_f32(buf + i, vmulq_n_f32(vld1q_f32(buf + i), gain));
+    }
+    for (; i < count; i++) buf[i] *= gain;
+#else
+    for (int i = 0; i < count; i++) buf[i] *= gain;
+#endif
+}
+
+inline void mix_scaled_buffer(float* __restrict dst, const float* __restrict src, int count, float gain) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int i = 0;
+    for (; i + 8 <= count; i += 8) {
+        vst1q_f32(dst + i, vmlaq_n_f32(vld1q_f32(dst + i), vld1q_f32(src + i), gain));
+        vst1q_f32(dst + i + 4, vmlaq_n_f32(vld1q_f32(dst + i + 4), vld1q_f32(src + i + 4), gain));
+    }
+    for (; i + 4 <= count; i += 4) {
+        vst1q_f32(dst + i, vmlaq_n_f32(vld1q_f32(dst + i), vld1q_f32(src + i), gain));
+    }
+    for (; i < count; i++) dst[i] += src[i] * gain;
+#else
+    for (int i = 0; i < count; i++) dst[i] += src[i] * gain;
+#endif
+}
+
+inline void scale_stereo_ramped(float* buf, int frames, float from, float to) {
+    if (from == to) {
+        scale_buffer(buf, frames * 2, to);
+        return;
+    }
+    const int ramp_end = std::min(frames, kRampFrames);
+    for (int i = 0; i < ramp_end; i++) {
+        const float g = from + (to - from) * (float(i + 1) / float(kRampFrames));
+        buf[2 * i] *= g;
+        buf[2 * i + 1] *= g;
+    }
+    if (ramp_end < frames) scale_buffer(buf + 2 * ramp_end, (frames - ramp_end) * 2, to);
+}
+
+inline void mix_stereo_ramped(float* dst, const float* src, int frames, float from, float to) {
+    if (from == to) {
+        if (to == 1.0f) add_buffer(dst, src, frames * 2);
+        else mix_scaled_buffer(dst, src, frames * 2, to);
+        return;
+    }
+    const int ramp_end = std::min(frames, kRampFrames);
+    for (int i = 0; i < ramp_end; i++) {
+        const float g = from + (to - from) * (float(i + 1) / float(kRampFrames));
+        dst[2 * i] += src[2 * i] * g;
+        dst[2 * i + 1] += src[2 * i + 1] * g;
+    }
+    if (ramp_end < frames) {
+        if (to == 1.0f) add_buffer(dst + 2 * ramp_end, src + 2 * ramp_end, (frames - ramp_end) * 2);
+        else mix_scaled_buffer(dst + 2 * ramp_end, src + 2 * ramp_end, (frames - ramp_end) * 2, to);
+    }
+}
+
+inline void mix_1to1_stereo(float* __restrict dst, const float* __restrict src, int frames, float gll, float grr) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const float gain_arr[4] = {gll, grr, gll, grr};
+    const float32x4_t vgain = vld1q_f32(gain_arr);
+    int j = 0;
+    for (; j + 4 <= frames; j += 4) {
+        const float32x4_t d0 = vld1q_f32(dst + 2 * j);
+        const float32x4_t d1 = vld1q_f32(dst + 2 * j + 4);
+        const float32x4_t s0 = vld1q_f32(src + 2 * j);
+        const float32x4_t s1 = vld1q_f32(src + 2 * j + 4);
+        vst1q_f32(dst + 2 * j, vmlaq_f32(d0, s0, vgain));
+        vst1q_f32(dst + 2 * j + 4, vmlaq_f32(d1, s1, vgain));
+    }
+    for (; j + 2 <= frames; j += 2) {
+        vst1q_f32(dst + 2 * j, vmlaq_f32(vld1q_f32(dst + 2 * j), vld1q_f32(src + 2 * j), vgain));
+    }
+    for (; j < frames; j++) {
+        dst[2 * j] += src[2 * j] * gll;
+        dst[2 * j + 1] += src[2 * j + 1] * grr;
+    }
+#else
+    for (int j = 0; j < frames; j++) {
+        dst[2 * j] += src[2 * j] * gll;
+        dst[2 * j + 1] += src[2 * j + 1] * grr;
+    }
+#endif
+}
+
+inline void mix_1to1_mono(float* __restrict dst, const float* __restrict src, int frames, float gll, float grr) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int j = 0;
+    for (; j + 4 <= frames; j += 4) {
+        float32x4x2_t vd = vld2q_f32(dst + 2 * j);
+        const float32x4_t vs = vld1q_f32(src + j);
+        vd.val[0] = vmlaq_n_f32(vd.val[0], vs, gll);
+        vd.val[1] = vmlaq_n_f32(vd.val[1], vs, grr);
+        vst2q_f32(dst + 2 * j, vd);
+    }
+    for (; j < frames; j++) {
+        const float s = src[j];
+        dst[2 * j] += s * gll;
+        dst[2 * j + 1] += s * grr;
+    }
+#else
+    for (int j = 0; j < frames; j++) {
+        const float s = src[j];
+        dst[2 * j] += s * gll;
+        dst[2 * j + 1] += s * grr;
+    }
+#endif
+}
 constexpr float kMaxGain = 1024.0f;  // +60 dB: far above any real gain, keeps ramps and sums finite
 constexpr double kMaxPreMasterGain = 1e18;  // keeps intermediate voice mix finite before master_ scales it down
 inline float sanitize_nonneg(float v) { return (std::isfinite(v) && v > 0.0f) ? v : 0.0f; }
@@ -3263,18 +3400,13 @@ void Mixer::mix_block(float* out) {
     if (configured_bus_count_ > 0) process_buses(out, n);
     if (zone_ && (zone_input || zone_->ringing())) {
         zone_->process(zone_buf_.get(), n);
-        for (int j = 0; j < n * 2; ++j) out[j] += zone_buf_[j];
+        add_buffer(out, zone_buf_.get(), n * 2);
     }
 
     // Listener volume, ramped.
     if (master_ != master_target_ || master_ != 1.0f) {
-        const float from = master_, to = master_target_;
-        for (int i = 0; i < n; i++) {
-            const float g = i < kRampFrames ? from + (to - from) * (float(i + 1) / float(kRampFrames)) : to;
-            out[2 * i] *= g;
-            out[2 * i + 1] *= g;
-        }
-        master_ = to;
+        scale_stereo_ramped(out, n, master_, master_target_);
+        master_ = master_target_;
     }
 
     // Output peak limiter: 0 dBFS threshold, instant attack, ~100 ms stereo-linked release.
@@ -3631,13 +3763,8 @@ void Mixer::process_buses(float* out, int n) {
 
         // Pre-DSP bus fader (ramped on change).
         if (b.gain != b.target_gain || b.gain != 1.0f) {
-            const float from = b.gain, to = b.target_gain;
-            for (int i = 0; i < n; i++) {
-                const float g = i < kRampFrames ? from + (to - from) * (float(i + 1) / float(kRampFrames)) : to;
-                b.buf[2 * i] *= g;
-                b.buf[2 * i + 1] *= g;
-            }
-            b.gain = to;
+            scale_stereo_ramped(b.buf, n, b.gain, b.target_gain);
+            b.gain = b.target_gain;
         }
 
         // Bus dynamics chain (post-fader).
@@ -3670,11 +3797,7 @@ void Mixer::process_buses(float* out, int n) {
                     std::memset(tb.buf, 0, size_t(n) * 2 * sizeof(float));
                     bus_has_audio_[t] = true;
                 }
-                for (int k = 0; k < n; k++) {
-                    const float g = k < kRampFrames ? from + (to - from) * (float(k + 1) / float(kRampFrames)) : to;
-                    tb.buf[2 * k] += b.buf[2 * k] * g;
-                    tb.buf[2 * k + 1] += b.buf[2 * k + 1] * g;
-                }
+                mix_stereo_ramped(tb.buf, b.buf, n, from, to);
             }
             b.send_gain[i] = to;
             if (to == 0.0f) {
@@ -3694,16 +3817,7 @@ void Mixer::process_buses(float* out, int n) {
                     bus_has_audio_[b.parent] = true;
                 }
             }
-            const float from = b.post_gain, to = b.target_post_gain;
-            if (from == to && to == 1.0f) {
-                for (int i = 0; i < n * 2; i++) dst[i] += b.buf[i];
-            } else {
-                for (int i = 0; i < n; i++) {
-                    const float g = i < kRampFrames ? from + (to - from) * (float(i + 1) / float(kRampFrames)) : to;
-                    dst[2 * i] += b.buf[2 * i] * g;
-                    dst[2 * i + 1] += b.buf[2 * i + 1] * g;
-                }
-            }
+            mix_stereo_ramped(dst, b.buf, n, b.post_gain, b.target_post_gain);
         }
         b.post_gain = b.target_post_gain;
     }
@@ -4132,27 +4246,87 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
                              (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
     if (!has_filters && !ramp && !crossfeed) {
         const float gll = target.ll, grr = target.rr;
-        for (int i = s; i < e; i++) {
-            if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
-                v.next[1] == 0.0f) {
-                const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
-                v.frac = uint32_t(total_acc);
-                if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
-                break;
-            }
-            const float f = float(v.frac) * (1.0f / 4294967296.0f);
-            const float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
-            const float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
-            dst[2 * i] += l * gll;
-            dst[2 * i + 1] += r * grr;
-            const uint64_t acc = uint64_t(v.frac) + step;
-            v.frac = uint32_t(acc);
-            for (uint64_t k = acc >> 32; k > 0; k--)
+        if (step == (uint64_t(1) << 32) && v.frac == 0 && (v.channels == 1 || v.channels == 2)) {
+            // 1:1 bulk-chunk fast path: consumes contiguous decoded frames directly from Voice::chunk
+            // whenever at least two interior frames remain before the clip end/loop boundary, falling
+            // back to single-frame steps at boundaries or underruns for bit-exact parity.
+            const int ch = v.channels;
+            int i = s;
+            while (i < e) {
+                if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
+                    v.next[1] == 0.0f) {
+                    if (!v.advance_underrun_fast(uint64_t(e - i), loop_now)) finish_voice(v);
+                    break;
+                }
+                const int64_t safe_len = v.length - 2 - v.cur_index;
+                if (!ring_dry && !v.held_valid && safe_len >= 2 && e - i >= 2) {
+                    if (v.chunk_pos == v.chunk_len) {
+                        if (v.missing > 0) v.missing -= int64_t(st.skip(size_t(v.missing)));
+                        v.chunk_len = v.missing > 0 ? 0 : int(st.read(v.chunk, kChunk));
+                        v.chunk_pos = 0;
+                        if (!v.chunk_len && v.mixer_fills && st.fill()) v.chunk_len = int(st.read(v.chunk, kChunk));
+                    }
+                    const int avail = v.chunk_len - v.chunk_pos;
+                    const int k = int(std::min<int64_t>({int64_t(e - i), int64_t(avail), safe_len}));
+                    if (k >= 2) {
+                        dst[2 * i] += v.cur[0] * gll;
+                        dst[2 * i + 1] += v.cur[1] * grr;
+                        dst[2 * (i + 1)] += v.next[0] * gll;
+                        dst[2 * (i + 1) + 1] += v.next[1] * grr;
+                        const int bulk = k - 2;
+                        if (bulk > 0) {
+                            if (ch == 2) mix_1to1_stereo(dst + 2 * (i + 2), v.chunk + v.chunk_pos * 2, bulk, gll, grr);
+                            else mix_1to1_mono(dst + 2 * (i + 2), v.chunk + v.chunk_pos, bulk, gll, grr);
+                        }
+                        const int end_pos = v.chunk_pos + k;
+                        if (ch == 2) {
+                            const float* tail = v.chunk + (end_pos - 2) * 2;
+                            v.cur[0] = tail[0];
+                            v.cur[1] = tail[1];
+                            v.next[0] = tail[2];
+                            v.next[1] = tail[3];
+                        } else {
+                            v.cur[0] = v.cur[1] = v.chunk[end_pos - 2];
+                            v.next[0] = v.next[1] = v.chunk[end_pos - 1];
+                        }
+                        v.chunk_pos = end_pos;
+                        v.cur_index += k;
+                        v.next_wrapped = false;
+                        i += k;
+                        continue;
+                    }
+                }
+                dst[2 * i] += v.cur[0] * gll;
+                dst[2 * i + 1] += v.cur[1] * grr;
+                i++;
                 if (!v.advance(loop_now, ring_dry)) {
                     finish_voice(v);
                     break;
                 }
-            if (v.done) break;
+            }
+        } else {
+            for (int i = s; i < e; i++) {
+                if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
+                    v.next[1] == 0.0f) {
+                    const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
+                    v.frac = uint32_t(total_acc);
+                    if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
+                    break;
+                }
+                const float f = float(v.frac) * (1.0f / 4294967296.0f);
+                const float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
+                const float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
+                dst[2 * i] += l * gll;
+                dst[2 * i + 1] += r * grr;
+                const uint64_t acc = uint64_t(v.frac) + step;
+                v.frac = uint32_t(acc);
+                for (uint64_t k = acc >> 32; k > 0; k--)
+                    if (!v.advance(loop_now, ring_dry)) {
+                        finish_voice(v);
+                        break;
+                    }
+                if (v.done) break;
+            }
         }
     } else {
         const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
