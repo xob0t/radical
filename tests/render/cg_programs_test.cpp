@@ -585,8 +585,9 @@ int main() {
                "Hidden/PostProcessing/Uber matches passthrough, VIGNETTE, and FINALPASS");
         expect(u0 && u0->fragment.find("half4 main(") != std::string::npos &&
                    u0->fragment.find("(half4)tex2D(_MainTex, uv_stereo)") != std::string::npos &&
-                   u0->fragment.find("float aspectScale =") != std::string::npos,
-               "Hidden/PostProcessing/Uber uses half4 color path and hoists aspectScale before mode branch");
+                   u0->fragment.find("float aspectScale =") != std::string::npos &&
+                   u0->fragment.find("min(m * half(152.0),") != std::string::npos,
+               "Hidden/PostProcessing/Uber uses half4 color path, hoists aspectScale, and preserves exact black at m=0");
         expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"BLOOM"}),
                "Hidden/PostProcessing/Uber rejects BLOOM");
         expect(!find_cg_program("Hidden/PostProcessing/Uber", 0, {"VIGNETTE", "BLOOM"}),

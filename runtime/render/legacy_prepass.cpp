@@ -307,6 +307,9 @@ struct Prepass {
     std::vector<gfx::DrawIndexRange> ranges;
     std::vector<FinalDraw> finals;
     std::vector<PrepassLight> lights;
+#ifdef __vita__
+    std::vector<LightScissorResult> light_scissors;
+#endif
     uint64_t lights_ver = 0;
     bool hdr = false;
     gfx::Texture* depth = nullptr;
@@ -591,18 +594,18 @@ void Prepass::draw_screen() {
         const gfx::Viewport buf_vp{0, 0, viewport.width, viewport.height};
         const bool use_scissor = light_scissor_enabled();
         const bool flip = !into_texture;
-        std::vector<LightScissorResult> scissors(lights.size());
+        light_scissors.resize(lights.size());
         size_t first_full = lights.size();
         for (size_t i = 0; i < lights.size(); ++i) {
             if (!snapshot && lights[i].source.w > 0.0f) {
-                scissors[i] = {LightScissorKind::Empty, {}};
+                light_scissors[i] = {LightScissorKind::Empty, {}};
             } else if (!use_scissor) {
-                scissors[i] = {LightScissorKind::Full, {}};
+                light_scissors[i] = {LightScissorKind::Full, {}};
             } else {
-                scissors[i] =
+                light_scissors[i] =
                     prepass_light_scissor(lights[i], cam_view, cam_proj_gpu, flip, buf_vp, viewport.width, viewport.height);
             }
-            if (first_full == lights.size() && scissors[i].kind == LightScissorKind::Full) first_full = i;
+            if (first_full == lights.size() && light_scissors[i].kind == LightScissorKind::Full) first_full = i;
         }
         auto enable_accum_blend = [&]() {
             auto& blend = call.state.blend;
@@ -618,8 +621,8 @@ void Prepass::draw_screen() {
                 else light_shadowed = g_legacy_point_shadows.map != nullptr;
             }
             call.ps = light_shadowed ? ps.get() : ps_unshadowed.get();
-            if (scissors[i].kind == LightScissorKind::Clipped) {
-                dev->set_scissor(scissors[i].rect);
+            if (light_scissors[i].kind == LightScissorKind::Clipped) {
+                dev->set_scissor(light_scissors[i].rect);
                 call.state.scissor = true;
             } else {
                 call.state.scissor = false;
@@ -641,7 +644,7 @@ void Prepass::draw_screen() {
             draw_light(first_full);
             enable_accum_blend();
             for (size_t i = 0; i < lights.size(); ++i) {
-                if (i == first_full || scissors[i].kind == LightScissorKind::Empty) continue;
+                if (i == first_full || light_scissors[i].kind == LightScissorKind::Empty) continue;
                 draw_light(i);
             }
         } else {
@@ -651,7 +654,7 @@ void Prepass::draw_screen() {
             dev->clear(true, clear_rgba, false, 0, false, 0);
             enable_accum_blend();
             for (size_t i = 0; i < lights.size(); ++i) {
-                if (scissors[i].kind == LightScissorKind::Empty) continue;
+                if (light_scissors[i].kind == LightScissorKind::Empty) continue;
                 draw_light(i);
             }
         }

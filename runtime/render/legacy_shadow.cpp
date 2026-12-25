@@ -902,7 +902,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     const CasterConstants cb{
         mvp_only ? Matrix4::identity() : world,
         mvp_only ? Matrix4::identity() : (world_inv ? *world_inv : affine_normal_inverse(world, det3)),
-        mvp_only ? (resources.world_to_clip * world) : resources.world_to_clip,
+        mvp_only ? resources.world_to_clip.mul_affine(world) : resources.world_to_clip,
         resources.light_pos,
         resources.light_fwd,
         {resources.bias.x, resources.perspective ? 0.0f : 1.0f, normal_bias, mvp_only ? 1.0f : 0.0f},

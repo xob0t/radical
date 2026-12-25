@@ -1729,7 +1729,7 @@ half4 main(float2 uv : TEXCOORD0, float2 uv_stereo : TEXCOORD1) : COLOR {
     // linear colour space not done). PPv2 applies vignette in linear space and converts back to sRGB:
     // LinearToSRGB(SRGBToLinear(c) * m) ~= c * m^(1/2.2), avoiding 6 per-pixel sRGB pows.
     half3 m = lerp((half3)_Vignette_Color.rgb, half3(half(1.0), half(1.0), half(1.0)), vfactor);
-    c.rgb *= exp2(log2(max(m, half3(half(1e-4), half(1e-4), half(1e-4)))) * half(0.45454545));
+    c.rgb *= min(m * half(152.0), exp2(log2(max(m, half3(half(1e-4), half(1e-4), half(1e-4)))) * half(0.45454545)));
     c.a = lerp(half(1.0), c.a, vfactor);
 #endif
     return c;

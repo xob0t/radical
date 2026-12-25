@@ -2848,12 +2848,13 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         }
 
         // 4. Exhaustive pixel-containment check across narrow (20 deg, testing spherical far rim z=0.95*R),
-        // wide (150 deg), tilted, near-plane-crossing, and point lights for both flip=false and flip=true.
+        // wide (150 deg), tilted, near-plane-crossing, and point lights for both flip=false and flip=true,
+        // under both an identity camera view and a rotated/translated non-identity camera view.
         {
             const int BW = 64, BH = 64;
             const gfx::Viewport bvp{0, 0, BW, BH};
             const Matrix4 bproj_gl = Matrix4::perspective(60.0f, 1.0f, 0.5f, 50.0f);
-            const PrepassLight cases[] = {
+            const PrepassLight local_cases[] = {
                 make_point({-1.5f, 1.2f, -6.0f}, 2.2f),
                 make_point({2.5f, -0.8f, -1.2f}, 2.0f),             // crosses near plane
                 make_spot({-3.0f, 0.0f, -6.0f}, {1.0f, 0.0f, 0.0f}, 5.0f, 20.0f),   // narrow spot (far rim!)
@@ -2861,57 +2862,78 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 make_spot({0.0f, 0.0f, -5.0f}, {0.3f, 0.2f, -1.0f}, 3.5f, 150.0f),  // wide spot
                 make_spot({0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}, 8.0f, 14.0f),    // narrow behind-camera crossing near
             };
+            const float qx = 0.15f, qy = -0.35f, qz = 0.08f, qw = 0.92f;
+            const float qinv = 1.0f / std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+            const Matrix4 cam_worlds[2] = {
+                Matrix4::identity(),
+                Matrix4::trs({3.0f, -1.5f, 4.0f}, {qx * qinv, qy * qinv, qz * qinv, qw * qinv}, {1, 1, 1}),
+            };
             bool all_contained = true;
             int total_lit_checked = 0;
             int total_clipped = 0;
-            for (bool flip : {false, true}) {
-                const Matrix4 bproj_gpu = gpu_projection(bproj_gl, !flip);
-                const Matrix4 clip_to_world = (bproj_gpu * view).inverse();
-                for (const PrepassLight& l : cases) {
-                    const auto sc = render::detail::prepass_light_scissor(l, view, bproj_gpu, flip, bvp, BW, BH);
-                    if (sc.kind == LightScissorKind::Clipped) ++total_clipped;
-                    for (int py = 0; py < BH; ++py) {
-                        for (int px = 0; px < BW; ++px) {
-                            const float pix_x = float(px) + 0.5f;
-                            const float pix_y = flip ? (float(BH) - (float(py) + 0.5f)) : (float(py) + 0.5f);
-                            const float ndc_x = pix_x / float(BW) * 2.0f - 1.0f;
-                            const float ndc_y = pix_y / float(BH) * -2.0f + 1.0f;
-                            for (float z : {0.98f, 0.75f, 0.4f, 0.15f, 0.05f, 0.01f}) {
-                                const float hx = clip_to_world.at(0, 0) * ndc_x + clip_to_world.at(0, 1) * ndc_y +
-                                                 clip_to_world.at(0, 2) * z + clip_to_world.at(0, 3);
-                                const float hy = clip_to_world.at(1, 0) * ndc_x + clip_to_world.at(1, 1) * ndc_y +
-                                                 clip_to_world.at(1, 2) * z + clip_to_world.at(1, 3);
-                                const float hz = clip_to_world.at(2, 0) * ndc_x + clip_to_world.at(2, 1) * ndc_y +
-                                                 clip_to_world.at(2, 2) * z + clip_to_world.at(2, 3);
-                                const float hw = clip_to_world.at(3, 0) * ndc_x + clip_to_world.at(3, 1) * ndc_y +
-                                                 clip_to_world.at(3, 2) * z + clip_to_world.at(3, 3);
-                                if (!(hw > 1e-6f)) continue;
-                                const float wx = hx / hw, wy = hy / hw, wz = hz / hw;
-                                const float lx = l.source.x - wx, ly = l.source.y - wy, lz = l.source.z - wz;
-                                const float d2 = (lx * lx + ly * ly + lz * lz) * l.source.w;
-                                if (d2 >= 1.0f) continue;
-                                if (l.cone.w > 0.0f) {
-                                    const float axial = -(lx * l.cone.x + ly * l.cone.y + lz * l.cone.z);
-                                    if (axial <= 0.0f) continue;
-                                    const float px_c = lx + axial * l.cone.x;
-                                    const float py_c = ly + axial * l.cone.y;
-                                    const float pz_c = lz + axial * l.cone.z;
-                                    const float radius = std::sqrt(px_c * px_c + py_c * py_c + pz_c * pz_c) * l.cone.w / axial;
-                                    if (radius >= 1.0f) continue;
+            for (const Matrix4& cam_world : cam_worlds) {
+                const Matrix4 cam_view = cam_world.inverse();
+                for (bool flip : {false, true}) {
+                    const Matrix4 bproj_gpu = gpu_projection(bproj_gl, !flip);
+                    const Matrix4 clip_to_world = (bproj_gpu * cam_view).inverse();
+                    for (const PrepassLight& local_l : local_cases) {
+                        PrepassLight l = local_l;
+                        const Vector3 wp = cam_world.point({local_l.source.x, local_l.source.y, local_l.source.z});
+                        l.source.x = wp.x;
+                        l.source.y = wp.y;
+                        l.source.z = wp.z;
+                        if (local_l.cone.w > 0.0f) {
+                            const Vector3 wf = cam_world.vector({local_l.cone.x, local_l.cone.y, local_l.cone.z});
+                            l.cone.x = wf.x;
+                            l.cone.y = wf.y;
+                            l.cone.z = wf.z;
+                        }
+                        const auto sc = render::detail::prepass_light_scissor(l, cam_view, bproj_gpu, flip, bvp, BW, BH);
+                        if (sc.kind == LightScissorKind::Clipped) ++total_clipped;
+                        for (int py = 0; py < BH; ++py) {
+                            for (int px = 0; px < BW; ++px) {
+                                const float pix_x = float(px) + 0.5f;
+                                const float pix_y = flip ? (float(BH) - (float(py) + 0.5f)) : (float(py) + 0.5f);
+                                const float ndc_x = pix_x / float(BW) * 2.0f - 1.0f;
+                                const float ndc_y = pix_y / float(BH) * -2.0f + 1.0f;
+                                for (float z : {0.98f, 0.75f, 0.4f, 0.15f, 0.05f, 0.01f}) {
+                                    const float hx = clip_to_world.at(0, 0) * ndc_x + clip_to_world.at(0, 1) * ndc_y +
+                                                     clip_to_world.at(0, 2) * z + clip_to_world.at(0, 3);
+                                    const float hy = clip_to_world.at(1, 0) * ndc_x + clip_to_world.at(1, 1) * ndc_y +
+                                                     clip_to_world.at(1, 2) * z + clip_to_world.at(1, 3);
+                                    const float hz = clip_to_world.at(2, 0) * ndc_x + clip_to_world.at(2, 1) * ndc_y +
+                                                     clip_to_world.at(2, 2) * z + clip_to_world.at(2, 3);
+                                    const float hw = clip_to_world.at(3, 0) * ndc_x + clip_to_world.at(3, 1) * ndc_y +
+                                                     clip_to_world.at(3, 2) * z + clip_to_world.at(3, 3);
+                                    if (!(hw > 1e-6f)) continue;
+                                    const float wx = hx / hw, wy = hy / hw, wz = hz / hw;
+                                    const float lx = l.source.x - wx, ly = l.source.y - wy, lz = l.source.z - wz;
+                                    const float d2 = (lx * lx + ly * ly + lz * lz) * l.source.w;
+                                    if (d2 >= 1.0f) continue;
+                                    if (l.cone.w > 0.0f) {
+                                        const float axial = -(lx * l.cone.x + ly * l.cone.y + lz * l.cone.z);
+                                        if (axial <= 0.0f) continue;
+                                        const float px_c = lx + axial * l.cone.x;
+                                        const float py_c = ly + axial * l.cone.y;
+                                        const float pz_c = lz + axial * l.cone.z;
+                                        const float radius =
+                                            std::sqrt(px_c * px_c + py_c * py_c + pz_c * pz_c) * l.cone.w / axial;
+                                        if (radius >= 1.0f) continue;
+                                    }
+                                    ++total_lit_checked;
+                                    const bool in_rect =
+                                        sc.kind == LightScissorKind::Full ||
+                                        (sc.kind == LightScissorKind::Clipped && px >= sc.rect.x && py >= sc.rect.y &&
+                                         px < sc.rect.x + sc.rect.width && py < sc.rect.y + sc.rect.height);
+                                    if (!in_rect) all_contained = false;
                                 }
-                                ++total_lit_checked;
-                                const bool in_rect =
-                                    sc.kind == LightScissorKind::Full ||
-                                    (sc.kind == LightScissorKind::Clipped && px >= sc.rect.x && py >= sc.rect.y &&
-                                     px < sc.rect.x + sc.rect.width && py < sc.rect.y + sc.rect.height);
-                                if (!in_rect) all_contained = false;
                             }
                         }
                     }
                 }
             }
-            expect(all_contained && total_lit_checked > 500 && total_clipped >= 8,
-                   "prepass scissor: dense grid containment has zero false negatives across point/spot/flip/near cases");
+            expect(all_contained && total_lit_checked > 1000 && total_clipped >= 16,
+                   "prepass scissor: dense grid containment has zero false negatives across identity & rotated/translated views");
         }
     }
 
