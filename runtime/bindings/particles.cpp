@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "bindings/direct.h"
+#include "bindings/managed_list.h"
 #include "core/gradient.h"
 #include "core/log.h"
 #include "particles/particles.h"
@@ -76,6 +77,38 @@ static_assert(offsetof(MinMaxGradientBlittable, gradient_min) == alignof(intptr_
 static_assert(offsetof(MinMaxGradientBlittable, gradient_max) == alignof(intptr_t) + sizeof(intptr_t));
 static_assert(offsetof(MinMaxGradientBlittable, color_min) == alignof(intptr_t) + 2 * sizeof(intptr_t));
 static_assert(offsetof(MinMaxGradientBlittable, color_max) == alignof(intptr_t) + 2 * sizeof(intptr_t) + 16);
+
+// Unity 2020 UnityEngine.ParticleSystem.MinMaxCurve: holds managed AnimationCurve* references.
+struct ManagedMinMaxCurve {
+    int32_t mode;
+    float curve_multiplier;
+    Il2CppObject* curve_min;
+    Il2CppObject* curve_max;
+    float constant_min;
+    float constant_max;
+};
+static_assert(sizeof(ManagedMinMaxCurve) == (sizeof(void*) == 8 ? 32 : 24),
+              "Unity 2020 ParticleSystem.MinMaxCurve layout");
+
+// Unity 2020 UnityEngine.ParticleSystem.MinMaxGradient: holds managed Gradient* references.
+struct ManagedMinMaxGradient {
+    int32_t mode;
+    Il2CppObject* gradient_min;
+    Il2CppObject* gradient_max;
+    Color color_min;
+    Color color_max;
+};
+static_assert(sizeof(ManagedMinMaxGradient) == (sizeof(void*) == 8 ? 56 : 44),
+              "Unity 2020 ParticleSystem.MinMaxGradient layout");
+
+// UnityEngine.ParticleCollisionEvent layout.
+struct ManagedParticleCollisionEvent {
+    Vector3 intersection;
+    Vector3 normal;
+    Vector3 velocity;
+    int32_t collider_instance_id;
+};
+static_assert(sizeof(ManagedParticleCollisionEvent) == 40, "UnityEngine.ParticleCollisionEvent layout");
 
 // UnityEngine.ParticleSystem.Particle.
 struct ManagedParticle {
@@ -338,6 +371,123 @@ float multiplier(const MinMaxCurve& c) { return c.scalar; }
 void set_multiplier(MinMaxCurve& c, float v) {
     if (c.mode == kTwoConstants && c.scalar != 0) c.min_scalar *= v / c.scalar;
     c.scalar = v;
+}
+
+intptr_t managed_ptr_field(Il2CppObject* obj) {
+    if (!obj) return 0;
+    intptr_t ptr = 0;
+    managed::instance_field(obj, "m_Ptr", &ptr);
+    return ptr;
+}
+
+Il2CppObject* make_managed_animation_curve(const Curve& curve) {
+    Il2CppClass* klass = managed::find_class("UnityEngine", "AnimationCurve");
+    if (!klass) return nullptr;
+    FieldInfo* field = il2cpp::il2cpp_class_get_field_from_name(klass, "m_Ptr");
+    if (!field) return nullptr;
+    Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
+    if (!obj) return nullptr;
+    const intptr_t handle = create_animation_curve(curve.keys.empty() ? nullptr : curve.keys.data(), curve.keys.size());
+    std::memcpy(reinterpret_cast<uint8_t*>(obj) + il2cpp::il2cpp_field_get_offset(field), &handle, sizeof(handle));
+    return obj;
+}
+
+void to_managed_curve(const MinMaxCurve& c, ManagedMinMaxCurve* out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof *out);
+    out->mode = c.mode;
+    out->curve_multiplier = c.scalar;
+    out->constant_min = c.min_scalar;
+    out->constant_max = c.scalar;
+    if (c.mode == kCurve || c.mode == kTwoCurves) out->curve_max = make_managed_animation_curve(c.max_curve());
+    if (c.mode == kTwoCurves) out->curve_min = make_managed_animation_curve(c.min_curve());
+}
+
+void from_managed_curve(ParticleSystem* ps, uint32_t slot_base, const ManagedMinMaxCurve* in, MinMaxCurve& c) {
+    if (!in) return;
+    MinMaxCurveBlittable b{};
+    b.mode = in->mode;
+    b.curve_multiplier = in->curve_multiplier;
+    b.curve_min = managed_ptr_field(in->curve_min);
+    b.curve_max = managed_ptr_field(in->curve_max);
+    b.constant_min = in->constant_min;
+    b.constant_max = in->constant_max;
+    from_blittable(ps, slot_base, &b, c);
+}
+
+void native_to_particle_gradient(const NativeGradient& src, Gradient& dst) {
+    dst.color_count = std::clamp<uint8_t>(src.color_count, 1, 8);
+    dst.alpha_count = std::clamp<uint8_t>(src.alpha_count, 1, 8);
+    dst.mode = uint8_t(src.mode);
+    for (int i = 0; i < 8; ++i) {
+        dst.colors[i] = src.colors[i];
+        dst.color_times[i] = src.color_times[i];
+        dst.alphas[i] = src.alphas[i];
+        dst.alpha_times[i] = src.alpha_times[i];
+    }
+}
+
+NativeGradient particle_to_native_gradient(const Gradient& src) {
+    NativeGradient dst;
+    dst.color_count = std::clamp<uint8_t>(src.color_count, 1, 8);
+    dst.alpha_count = std::clamp<uint8_t>(src.alpha_count, 1, 8);
+    dst.mode = int32_t(src.mode);
+    for (int i = 0; i < 8; ++i) {
+        dst.colors[i] = src.colors[i];
+        dst.color_times[i] = src.color_times[i];
+        dst.alphas[i] = src.alphas[i];
+        dst.alpha_times[i] = src.alpha_times[i];
+    }
+    return dst;
+}
+
+Il2CppObject* make_managed_gradient(const Gradient& grad) {
+    Il2CppClass* klass = managed::find_class("UnityEngine", "Gradient");
+    if (!klass) return nullptr;
+    FieldInfo* field = il2cpp::il2cpp_class_get_field_from_name(klass, "m_Ptr");
+    if (!field) return nullptr;
+    Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
+    if (!obj) return nullptr;
+    const intptr_t handle = create_gradient(particle_to_native_gradient(grad));
+    std::memcpy(reinterpret_cast<uint8_t*>(obj) + il2cpp::il2cpp_field_get_offset(field), &handle, sizeof(handle));
+    return obj;
+}
+
+void to_managed_gradient(const MinMaxGradient& g, ManagedMinMaxGradient* out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof *out);
+    out->mode = g.mode;
+    out->color_min = g.min_color;
+    out->color_max = g.max_color;
+    if (g.mode == kGradient || g.mode == kTwoGradients || g.mode == kRandomColor)
+        out->gradient_max = make_managed_gradient(g.max_gradient());
+    if (g.mode == kTwoGradients) out->gradient_min = make_managed_gradient(g.min_gradient());
+}
+
+void from_managed_gradient(const ManagedMinMaxGradient* in, MinMaxGradient& g) {
+    if (!in) return;
+    const uint8_t mode = uint8_t(in->mode);
+    g.mode = mode;
+    g.min_color = in->color_min;
+    g.max_color = in->color_max;
+    if (mode == kGradient || mode == kTwoGradients || mode == kRandomColor) {
+        NativeGradient ng_max, ng_min;
+        const bool has_max = copy_gradient(managed_ptr_field(in->gradient_max), ng_max);
+        const bool has_min = mode == kTwoGradients && copy_gradient(managed_ptr_field(in->gradient_min), ng_min);
+        if (has_max) {
+            native_to_particle_gradient(ng_max, g.edit_max_gradient());
+        } else {
+            g.edit_max_gradient() = Gradient{};
+        }
+        if (mode == kTwoGradients) {
+            if (has_min) native_to_particle_gradient(ng_min, g.edit_min_gradient());
+            else g.edit_min_gradient() = Gradient{};
+        } else if (g.gradients) {
+            g.gradients.ensure().min_gradient.reset();
+        }
+    } else {
+        g.gradients.reset();
+    }
 }
 
 }  // namespace
@@ -640,6 +790,7 @@ RADICAL_DIRECT_VOID2("UnityEngine.ParticleSystem::Stop(System.Boolean,UnityEngin
 RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Pause(System.Boolean)", ps_pause_direct, ps_pause, bool)
 RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Clear(System.Boolean)", ps_clear_direct, ps_clear, bool)
 RADICAL_DIRECT_CALL1("UnityEngine.ParticleSystem::IsAlive(System.Boolean)", bool, ps_is_alive_direct, ps_is_alive, bool)
+RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Emit_Internal(System.Int32)", ps_emit_direct, ps_emit, int32_t)
 
 // --- MainModule -----------------------------------------------------------------------------------------------------
 
@@ -775,6 +926,43 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_maxParticles_Injected(
     main_set_maxParticles(m, value);
 }
 
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_prewarm_Injected(UnityEngine.ParticleSystem/MainModule&,System.Boolean)",
+              void, main_set_prewarm_injected, (ModuleRef* m, bool value)) {
+    main_set_prewarm(m, value);
+}
+
+#define PS_MAIN_CURVE_2020(prop, field, slot_base)                                                                  \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_" #prop                                              \
+                  "_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxCurve&)",      \
+                  void, main_get_##prop##_2020, (ModuleRef * m, ManagedMinMaxCurve * out)) {                       \
+        if (!out) return;                                                                                           \
+        if (ParticleSystem* ps = sys(m)) to_managed_curve(ps->cfg().main.field, out);                               \
+        else std::memset(out, 0, sizeof *out);                                                                      \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_" #prop                                              \
+                  "_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxCurve&)",      \
+                  void, main_set_##prop##_2020, (ModuleRef * m, ManagedMinMaxCurve * in)) {                        \
+        if (ParticleSystem* ps = for_write(m)) from_managed_curve(ps, slot_base, in, ps->edit().main.field);        \
+    }
+
+PS_MAIN_CURVE_2020(startLifetime, start_lifetime, kSlotStartLifetime)
+PS_MAIN_CURVE_2020(startSpeed, start_speed, kSlotStartSpeed)
+PS_MAIN_CURVE_2020(startSize, start_size, kSlotStartSize)
+
+#undef PS_MAIN_CURVE_2020
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_startColor_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradient&)",
+              void, main_get_start_color_2020, (ModuleRef* m, ManagedMinMaxGradient* out)) {
+    if (!out) return;
+    if (ParticleSystem* ps = sys(m)) to_managed_gradient(ps->cfg().main.start_color, out);
+    else std::memset(out, 0, sizeof *out);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_startColor_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradient&)",
+              void, main_set_start_color_2020, (ModuleRef* m, ManagedMinMaxGradient* in)) {
+    if (ParticleSystem* ps = for_write(m)) from_managed_gradient(in, ps->edit().main.start_color);
+}
+
 #define PS_MAIN_CURVE(prop, field, slot_base)                                                                       \
     RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_" #prop                                              \
                   "Blittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/"         \
@@ -847,6 +1035,29 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverDistanceMu
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverDistanceMultiplier(System.Single)", void,
               emission_set_dist_mul, (ModuleRef * m, float v)) {
     if (ParticleSystem* ps = for_write(m)) set_multiplier(ps->edit().emission.rate_over_distance, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_enabled_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Boolean)",
+              void, emission_set_enabled_injected, (ModuleRef* m, bool v)) {
+    emission_set_enabled(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverTimeMultiplier_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Single)",
+              void, emission_set_rate_mul_injected, (ModuleRef* m, float v)) {
+    emission_set_rate_mul(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverDistanceMultiplier_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Single)",
+              void, emission_set_dist_mul_injected, (ModuleRef* m, float v)) {
+    emission_set_dist_mul(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTime_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurve&)",
+              void, emission_get_rate_2020, (ModuleRef* m, ManagedMinMaxCurve* out)) {
+    if (!out) return;
+    if (ParticleSystem* ps = sys(m)) to_managed_curve(ps->cfg().emission.rate_over_time, out);
+    else std::memset(out, 0, sizeof *out);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverTime_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurve&)",
+              void, emission_set_rate_2020, (ModuleRef* m, ManagedMinMaxCurve* in)) {
+    if (ParticleSystem* ps = for_write(m))
+        from_managed_curve(ps, kSlotRateOverTime, in, ps->edit().emission.rate_over_time);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_get_rate, (ModuleRef * m, MinMaxCurveBlittable* out)) {
@@ -936,6 +1147,7 @@ PS_MODULE_PROP(ShapeModule, shape, radius, float, "System.Single", v.radius.valu
 PS_MODULE_PROP(ShapeModule, shape, radiusThickness, float, "System.Single", v.radius_thickness,
                v.radius_thickness = x, 0.0f)
 PS_MODULE_PROP(ShapeModule, shape, angle, float, "System.Single", v.angle, v.angle = x, 0.0f)
+PS_MODULE_PROP(ShapeModule, shape, length, float, "System.Single", v.length, v.length = x, 0.0f)
 PS_MODULE_PROP(ShapeModule, shape, arc, float, "System.Single", v.arc.value, v.arc.value = x, 0.0f)
 PS_MODULE_PROP(ShapeModule, shape, randomDirectionAmount, float, "System.Single", v.random_direction,
                v.random_direction = x, 0.0f)
@@ -949,6 +1161,32 @@ PS_MODULE_PROP(ShapeModule, shape, radiusSpread, float, "System.Single", v.radiu
 PS_MODULE_PROP(ShapeModule, shape, arcMode, int32_t, "UnityEngine.ParticleSystemShapeMultiModeValue", v.arc.mode,
                v.arc.mode = x, 0)
 PS_MODULE_PROP(ShapeModule, shape, arcSpread, float, "System.Single", v.arc.spread, v.arc.spread = x, 0.0f)
+
+// Unity 2020 static injected ShapeModule setters.
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_shapeType_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.ParticleSystemShapeType)",
+              void, shape_set_shape_type_injected, (ModuleRef* m, int32_t v)) {
+    ShapeModule_set_shapeType(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_radius_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
+              void, shape_set_radius_injected, (ModuleRef* m, float v)) {
+    ShapeModule_set_radius(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_angle_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
+              void, shape_set_angle_injected, (ModuleRef* m, float v)) {
+    ShapeModule_set_angle(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_length_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
+              void, shape_set_length_injected, (ModuleRef* m, float v)) {
+    ShapeModule_set_length(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_arc_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
+              void, shape_set_arc_injected, (ModuleRef* m, float v)) {
+    ShapeModule_set_arc(m, v);
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_randomDirectionAmount_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)",
+              void, shape_set_random_direction_injected, (ModuleRef* m, float v)) {
+    ShapeModule_set_randomDirectionAmount(m, v);
+}
 
 #define PS_SHAPE_VEC(prop, field)                                                                                  \
     RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_" #prop                                            \
@@ -1292,6 +1530,29 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/TrailModule::get_enabled()", bool, tra
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/TrailModule::get_worldSpace()", bool, trail_world, (ModuleRef * m)) {
     return false;
+}
+
+// CollisionModule: particle collisions are not simulated; state is stored per-system config.
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_enabled_Injected(UnityEngine.ParticleSystem/CollisionModule&)",
+              bool, collision_get_enabled_injected, (ModuleRef* m)) {
+    ParticleSystem* ps = sys(m);
+    return ps && ps->cfg().collision_enabled;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::set_enabled_Injected(UnityEngine.ParticleSystem/CollisionModule&,System.Boolean)",
+              void, collision_set_enabled_injected, (ModuleRef* m, bool v)) {
+    if (ParticleSystem* ps = for_write(m)) ps->edit().collision_enabled = v;
+}
+RADICAL_ICALL("UnityEngine.ParticleSystem/CollisionModule::get_sendCollisionMessages_Injected(UnityEngine.ParticleSystem/CollisionModule&)",
+              bool, collision_get_send_messages_injected, (ModuleRef* m)) {
+    ParticleSystem* ps = sys(m);
+    return ps && ps->cfg().collision_send_messages;
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents(UnityEngine.ParticleSystem,UnityEngine.GameObject,System.Collections.Generic.List_UnityEngine_ParticleCollisionEvent)",
+              int32_t, ps_ext_get_collision_events, (Il2CppObject*, Il2CppObject*, Il2CppObject* list)) {
+    if (list)
+        bindings::resize_list<ManagedParticleCollisionEvent>(list, 0, "ParticlePhysicsExtensions.GetCollisionEvents");
+    return 0;
 }
 
 // --- ParticleSystemRenderer -----------------------------------------------------------------------------------------
