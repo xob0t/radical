@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "core/gradient.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/internal.h"
@@ -5186,6 +5187,326 @@ int main() {
             expect(renderer_world_bounds(pr, bb_c, bb_e, 703) && bb_e.x < mb_e.x,
                    "switching Mesh to Billboard invalidates same-frame bounds cache");
             player::set_active(go, false);
+        }
+    }
+
+    // --- Unity conformity regressions (playback, EmitParams, Burst repeat_count, modules, gradient cache) ----------
+    {
+        // Pause on stopped system, Clear after Stop(StopEmitting), Emit while stopped/paused, time/totalTime.
+        ParticleSystem* ps = make_system("unity-playback");
+        pause(ps);
+        expect(ps->paused && is_alive(ps), "Pause on stopped system marks system paused and alive");
+        stop(ps, 0);
+        emit(ps, 2);
+        expect(ps->playing && !ps->emitting && !ps->paused && ps->particle_count() == 2,
+               "Emit on stopped system transitions to playing (not emitting)");
+        clear(ps);
+        expect(!ps->playing && !ps->paused && !is_alive(ps), "Clear while not emitting stops the system");
+        play(ps);
+        set_time(ps, -0.5f);
+        expect(near(ps->time, -0.5f) && near(ps->total_time, -0.5f), "negative time setter preserves value");
+        ps->edit().main.duration = 1.0f;
+        ps->edit().main.looping = true;
+        set_time(ps, 2.5f);
+        expect(near(ps->time, 0.5f) && near(ps->total_time, 2.5f), "looping time setter wraps time and sets totalTime");
+        ps->edit().main.looping = false;
+        set_time(ps, 2.5f);
+        expect(near(ps->time, 1.0f) && near(ps->total_time, 1.0f), "non-looping time setter clamps time and totalTime");
+
+        // EmitParams overrides + applyShapeToPosition.
+        ParticleSystem* ep_ps = make_system("unity-emit-params");
+        ep_ps->edit().shape.enabled = true;
+        ep_ps->edit().shape.type = kBox;
+        ep_ps->edit().shape.scale = {0, 0, 0};
+        ep_ps->edit().shape.position = {10, 0, 0};
+        EmitParams ep{};
+        ep.position_set = true;
+        ep.particle.position = {1, 2, 3};
+        ep.velocity_set = true;
+        ep.particle.velocity = {4, 5, 6};
+        ep.start_lifetime_set = true;
+        ep.particle.start_lifetime = 3.5f;
+        ep.start_size_set = true;
+        ep.particle.start_size = {2, 3, 4};
+        ep.apply_shape_to_position = false;
+        emit(ep_ps, ep, 1);
+        ep.apply_shape_to_position = true;
+        emit(ep_ps, ep, 1);
+        expect(ep_ps->particle_count() == 2 && near(ep_ps->particles[0].position.x, 1.0f) &&
+                   near(ep_ps->particles[1].position.x, 11.0f) && near(ep_ps->particles[0].velocity.z, 6.0f) &&
+                   near(ep_ps->particles[0].start_size.y, 3.0f),
+               "EmitParams applies overrides and applyShapeToPosition");
+
+        // Burst m_RepeatCount off-by-one and repeatInterval clamp via icalls.
+        auto set_burst_count = test::test_icall<void (*)(Il2CppObject**, int32_t)>(
+            "UnityEngine.ParticleSystem/EmissionModule::set_burstCount(System.Int32)");
+        struct CurveWire {
+            int32_t mode;
+            float mult;
+            intptr_t cmin, cmax;
+            float kmin, kmax;
+        };
+        struct BurstWire {
+            float time;
+            CurveWire count;
+            int32_t repeat_count;
+            float repeat_interval;
+            float inv_probability;
+        };
+        static_assert(offsetof(BurstWire, count) == alignof(CurveWire));
+        auto set_burst = test::test_icall<void (*)(Il2CppObject**, int32_t, BurstWire*)>(
+            "UnityEngine.ParticleSystem/EmissionModule::SetBurst_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Int32,UnityEngine.ParticleSystem/Burst&)");
+        auto get_burst = test::test_icall<void (*)(Il2CppObject**, int32_t, BurstWire*)>(
+            "UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Int32,UnityEngine.ParticleSystem/Burst&)");
+        if (set_burst_count && set_burst && get_burst) {
+            ParticleSystem* bps = make_system("unity-burst");
+            intptr_t cached = reinterpret_cast<intptr_t>(bps);
+            auto* self = reinterpret_cast<Il2CppObject*>(&cached);
+            set_burst_count(&self, 2);
+            BurstWire bw{};
+            bw.time = 0.0f;
+            bw.count.mode = kConstant;
+            bw.count.kmax = 3.0f;
+            bw.repeat_count = 0;  // Unity: cycleCount = 1
+            bw.repeat_interval = 0.0f;
+            bw.inv_probability = 0.0f;
+            set_burst(&self, 0, &bw);
+            BurstWire bw_inf = bw;
+            bw_inf.repeat_count = -1;  // Unity: cycleCount = 0 (infinite)
+            bw_inf.repeat_interval = 0.1f;
+            set_burst(&self, 1, &bw_inf);
+            BurstWire out0{}, out1{};
+            get_burst(&self, 0, &out0);
+            get_burst(&self, 1, &out1);
+            expect(bps->cfg().emission.bursts[0].cycles == 1 && bps->cfg().emission.bursts[1].cycles == 0 &&
+                       out0.repeat_count == 0 && out1.repeat_count == -1 && near(out0.repeat_interval, 1e-4f, 1e-6f) &&
+                       near(out0.count.kmax, 3.0f),
+                   "Burst repeat_count maps cycleCount - 1 and clamps repeatInterval >= 1e-4");
+        }
+
+        // Custom simulation space scale + LimitVelocityOverLifetime separateAxes + drag + current_size/color.
+        GameObject* custom_go = make_go("unity-custom", {10, 20, 30});
+        custom_go->transform()->local_scale = {2, 4, 8};
+        ParticleSystem* cps = make_system("unity-custom-ps", {12, 24, 38});
+        cps->edit().main.simulation_space = 2;
+        cps->edit().main.custom_space_id = custom_go->transform()->instance_id;
+        cps->edit().main.start_speed = MinMaxCurve(8.0f);
+        emit(cps, 1);
+        expect(cps->particle_count() == 1 && near(cps->particles[0].position.x, 1.0f) &&
+                   near(cps->particles[0].position.y, 1.0f) && near(cps->particles[0].position.z, 1.0f) &&
+                   near(cps->particles[0].velocity.z, 1.0f),
+               "Custom simulation space divides position and velocity by custom Transform lossyScale");
+
+        ParticleSystem* lps = make_system("unity-limit-drag");
+        auto& lm = lps->edit().limit_velocity.ensure();
+        lm.enabled = true;
+        lm.separate_axes = true;
+        lm.world_space = true;
+        lm.x = MinMaxCurve(2.0f);
+        lm.y = MinMaxCurve(4.0f);
+        lm.z = MinMaxCurve(6.0f);
+        lm.dampen = 1.0f;
+        EmitParams lep{};
+        lep.velocity_set = true;
+        lep.particle.velocity = {10, -10, 10};
+        emit(lps, lep, 1);
+        step(lps, 0.1f);
+        expect(near(lps->particles[0].velocity.x, 2.0f) && near(lps->particles[0].velocity.y, -4.0f) &&
+                   near(lps->particles[0].velocity.z, 6.0f),
+               "LimitVelocityOverLifetime separateAxes clamps each axis");
+
+        // Cached native Gradient handles via ColorOverLifetimeModule clean up cleanly on destroy.
+        auto set_col_grad = test::test_icall<void (*)(Il2CppObject**, void*)>(
+            "UnityEngine.ParticleSystem/ColorOverLifetimeModule::set_colorBlittable_Injected(UnityEngine.ParticleSystem/ColorOverLifetimeModule&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)");
+        auto get_col_grad = test::test_icall<void (*)(Il2CppObject**, void*)>(
+            "UnityEngine.ParticleSystem/ColorOverLifetimeModule::get_colorBlittable_Injected(UnityEngine.ParticleSystem/ColorOverLifetimeModule&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)");
+        if (set_col_grad && get_col_grad) {
+            struct GradWire {
+                int32_t mode;
+                intptr_t gmin, gmax;
+                Color cmin, cmax;
+            };
+            const size_t base_grads = gradient_live_count_for_test();
+            ParticleSystem* gps = make_system("unity-grad-cache");
+            intptr_t cached = reinterpret_cast<intptr_t>(gps);
+            auto* self = reinterpret_cast<Il2CppObject*>(&cached);
+            NativeGradient ng;
+            GradientColorKey ck[2] = {{{1, 0, 0, 1}, 0.0f}, {{0, 0, 1, 1}, 1.0f}};
+            ng.set_color_keys(ck, 2);
+            intptr_t src_h = create_gradient(ng);
+            GradWire in{};
+            in.mode = kGradient;
+            in.gmax = src_h;
+            set_col_grad(&self, &in);
+            destroy_gradient(src_h);
+            GradWire out{};
+            get_col_grad(&self, &out);
+            expect(out.mode == kGradient && out.gmax != 0 &&
+                       near(evaluate_gradient(out.gmax, 0.5f).r, 0.5f, 1e-2f) &&
+                       near(evaluate_gradient(out.gmax, 0.5f).b, 0.5f, 1e-2f),
+                   "ColorOverLifetime MinMaxGradientBlittable round-trips native Gradient handles");
+            retire_object(gps);
+            retire_object(gps->game_object);
+            flush_graveyard();
+            expect(gradient_live_count_for_test() == base_grads,
+                   "destroying ParticleSystem frees all cached native Gradient handles");
+        }
+
+        // Stop at time != 0 -> Pause -> Play preserves time and totalTime.
+        {
+            ParticleSystem* ps_np = make_system("unity-stop-pause-play");
+            ps_np->edit().main.duration = 2.0f;
+            play(ps_np);
+            set_time(ps_np, 0.5f);
+            stop(ps_np, 0);
+            pause(ps_np);
+            expect(ps_np->paused && !ps_np->playing && near(ps_np->time, 0.5f) && near(ps_np->total_time, 0.5f),
+                   "Stop(time=0.5) -> Pause preserves time/totalTime");
+            play(ps_np);
+            expect(ps_np->playing && ps_np->emitting && !ps_np->paused && near(ps_np->time, 0.5f) &&
+                       near(ps_np->total_time, 0.5f),
+                   "Stop(time=0.5) -> Pause -> Play resumes from saved time/totalTime");
+        }
+
+        // Stop-action timing across Clear(), Emit() on stopped, maxParticles==0, startLifetime==0, Pause->Clear().
+        {
+            auto make_disable_ps = [&](const char* name) {
+                ParticleSystem* s = make_system(name);
+                auto& mm = s->edit().main;
+                mm.looping = false;
+                mm.duration = 1.0f;
+                mm.start_lifetime = MinMaxCurve(0.04f);
+                mm.stop_action = 1;  // Disable
+                reconcile(s);
+                return s;
+            };
+            // (a) Stop(StopEmitting) + Clear() queues stopAction.
+            ParticleSystem* sa = make_disable_ps("scb-a");
+            play(sa);
+            emit(sa, 1);
+            stop(sa, 1);
+            clear(sa);
+            expect(!sa->playing && !is_alive(sa) && sa->game_object->active_self(),
+                   "Stop(StopEmitting) + Clear stops immediately and defers stopAction");
+            update(1.0f / 64.0f, 1.0f / 64.0f, 0.05f);
+            expect(!sa->game_object->active_self(), "Stop(StopEmitting) + Clear fires stopAction on next update");
+
+            // (b) Emit(1) on stopped system -> particle dies -> fires stopAction & advances clock.
+            ParticleSystem* sb = make_disable_ps("scb-b");
+            emit(sb, 1);
+            expect(sb->playing && !sb->emitting && is_alive(sb) && sb->particle_count() == 1,
+                   "Emit(1) on stopped system is playing+alive with 1 particle");
+            for (int f = 0; f < 4; ++f) update(1.0f / 64.0f, 1.0f / 64.0f, 0.05f);
+            expect(!sb->playing && !sb->game_object->active_self() && near(sb->time, 3.0f / 64.0f, 1e-4f),
+                   "Emit(1) on stopped system advances clock and fires stopAction when particle dies");
+
+            // (c1) Emit(1) at maxParticles == 0 on stopped system.
+            ParticleSystem* sc1 = make_disable_ps("scb-c1");
+            sc1->edit().main.max_particles = 0;
+            emit(sc1, 1);
+            expect(sc1->playing && !sc1->emitting && is_alive(sc1) && sc1->particle_count() == 0,
+                   "Emit(1) at maxParticles=0 marks system playing+alive with 0 particles");
+            update(1.0f / 64.0f, 1.0f / 64.0f, 0.05f);
+            expect(!sc1->playing && !sc1->game_object->active_self() && near(sc1->time, 1.0f / 64.0f, 1e-4f),
+                   "Emit(1) at maxParticles=0 stops and fires stopAction on next update");
+
+            // (c2) Emit(1) with startLifetime == 0 on stopped system.
+            ParticleSystem* sc2 = make_disable_ps("scb-c2");
+            sc2->edit().main.start_lifetime = MinMaxCurve(0.0f);
+            emit(sc2, 1);
+            expect(sc2->playing && !sc2->emitting && is_alive(sc2) && sc2->particle_count() == 1,
+                   "Emit(1) with startLifetime=0 spawns 1 particle alive until first step");
+            update(1.0f / 64.0f, 1.0f / 64.0f, 0.05f);
+            expect(!sc2->playing && sc2->particle_count() == 0 && !sc2->game_object->active_self() &&
+                       near(sc2->time, 1.0f / 64.0f, 1e-4f),
+                   "Emit(1) with startLifetime=0 dies and fires stopAction on first update");
+
+            // (d) Pause() on stopped system + Clear() does NOT fire stopAction.
+            ParticleSystem* sd = make_disable_ps("scb-d");
+            pause(sd);
+            clear(sd);
+            for (int f = 0; f < 4; ++f) update(1.0f / 64.0f, 1.0f / 64.0f, 0.05f);
+            expect(sd->paused && is_alive(sd) && sd->game_object->active_self(),
+                   "Pause() on stopped system + Clear() stays paused and does not fire stopAction");
+        }
+
+        // Shared DrawSalt: current_size_3d / current_color with TwoCurves & RandomColor match BakeMesh.
+        {
+            ParticleSystem* rps = make_system("unity-draw-salt");
+            rps->edit().main.auto_random_seed = false;
+            rps->edit().main.random_seed = 424242u;
+            rps->edit().main.start_size = MinMaxCurve(2.0f);
+            rps->edit().main.start_lifetime = MinMaxCurve(4.0f);
+            auto& sz = rps->edit().size.ensure();
+            sz.enabled = true;
+            sz.x.mode = kTwoCurves;
+            sz.x.scalar = 1.0f;
+            sz.x.edit_min_curve().set_keys({{0, 0.5f, 0, 0, 0, 0, 0}, {1, 0.5f, 0, 0, 0, 0, 0}});
+            sz.x.edit_max_curve().set_keys({{0, 2.5f, 0, 0, 0, 0, 0}, {1, 2.5f, 0, 0, 0, 0, 0}});
+            auto& col = rps->edit().color.ensure();
+            col.enabled = true;
+            col.gradient.mode = kRandomColor;
+            Gradient& mg = col.gradient.edit_max_gradient();
+            mg.color_count = 2;
+            mg.colors[0] = {1.0f, 0.0f, 0.0f, 1.0f};
+            mg.color_times[0] = 0.0f;
+            mg.colors[1] = {0.0f, 0.0f, 1.0f, 1.0f};
+            mg.color_times[1] = 1.0f;
+            mg.alpha_count = 2;
+            mg.alphas[0] = 1.0f;
+            mg.alpha_times[0] = 0.0f;
+            mg.alphas[1] = 1.0f;
+            mg.alpha_times[1] = 1.0f;
+            auto* rpr = new ParticleSystemRenderer();
+            rps->game_object->add_component(rpr);
+            rpr->render_mode = 0;       // Billboard
+            rpr->render_alignment = 1;  // World basis
+            emit(rps, 1);
+            step(rps, 1.0f);
+            const Particle& p0 = rps->particles[0];
+            const float cur_sz = current_size(rps, p0);
+            const uint32_t cur_col = current_color(rps, p0);
+            auto* baked = new render::Mesh();
+            expect(bake_mesh(rpr, nullptr, 3, baked) && baked->vertex_count() == 4, "BakeMesh quad for DrawSalt check");
+            std::vector<uint8_t> pbytes, cbytes;
+            expect(baked->read_channel(0, gfx::AttribFormat::Float32, 3, pbytes) &&
+                       baked->read_channel(3, gfx::AttribFormat::UNorm8, 4, cbytes),
+                   "read DrawSalt BakeMesh pos and color");
+            const auto* vp = reinterpret_cast<const Vector3*>(pbytes.data());
+            const float baked_w = std::fabs(vp[3].x - vp[0].x);
+            uint32_t baked_col = 0;
+            std::memcpy(&baked_col, cbytes.data(), sizeof(baked_col));
+            expect(near(cur_sz, baked_w, 1e-4f) && cur_col == baked_col,
+                   "current_size and current_color match BakeMesh under TwoCurves + RandomColor");
+        }
+
+        // randomizePerFrame must not perturb the emission RNG stream.
+        {
+            auto make_rpf = [&](const char* name, bool rpf) {
+                ParticleSystem* s = make_system(name);
+                auto& mm = s->edit().main;
+                mm.auto_random_seed = false;
+                mm.random_seed = 7777u;
+                mm.start_speed = MinMaxCurve(0.0f);
+                mm.start_size.mode = kTwoConstants;
+                mm.start_size.min_scalar = 1.0f;
+                mm.start_size.scalar = 5.0f;
+                auto& fm = s->edit().force.ensure();
+                fm.enabled = true;
+                fm.randomize_per_frame = rpf;
+                fm.x.mode = kTwoConstants;
+                fm.x.min_scalar = -2.0f;
+                fm.x.scalar = 2.0f;
+                play(s);
+                emit(s, 1);
+                step(s, 0.1f);
+                step(s, 0.1f);
+                emit(s, 1);
+                return s->particles.back().start_size.x;
+            };
+            const float sz_no_rpf = make_rpf("rpf-off", false);
+            const float sz_with_rpf = make_rpf("rpf-on", true);
+            expect(near(sz_no_rpf, sz_with_rpf, 1e-6f), "randomizePerFrame does not perturb emission RNG stream");
         }
     }
 
