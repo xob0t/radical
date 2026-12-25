@@ -1882,11 +1882,11 @@ void game_object_scene_and_siblings() {
     auto set_sibling = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Transform::SetSiblingIndex(System.Int32)");
     auto set_last_sibling = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Transform::SetAsLastSibling()");
     auto get_pos_rot = test_icall<void (*)(Il2CppObject*, Vector3*, Quaternion*)>(
-        "UnityEngine.Transform::GetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+        "UnityEngine.Transform::GetPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
     auto set_local_pos_rot = test_icall<void (*)(Il2CppObject*, const Vector3*, const Quaternion*)>(
         "UnityEngine.Transform::SetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
     auto get_local_pos_rot = test_icall<void (*)(Il2CppObject*, Vector3*, Quaternion*)>(
-        "UnityEngine.Transform::GetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+        "UnityEngine.Transform::GetLocalPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
     auto force_rect = test_icall<void (*)(Il2CppObject*)>("UnityEngine.RectTransform::ForceUpdateRectTransforms()");
     if (g_failures) return;
 
@@ -1956,9 +1956,9 @@ void game_object_scene_and_siblings() {
     get_local_pos_rot(t1, &out_lp, &out_lr);
     get_pos_rot(t1, &out_wp, &out_wr);
     expect(out_lp.x == 1 && out_lp.y == 2 && out_lp.z == 3 && out_lr.w == 1,
-           "Transform::Set/GetLocalPositionAndRotation_Injected direct round-trips");
+           "Transform::SetLocalPositionAndRotation_Injected/GetLocalPositionAndRotation direct round-trips");
     expect(out_wp.x == 11 && out_wp.y == 2 && out_wp.z == 3 && out_wr.w == 1,
-           "Transform::GetPositionAndRotation_Injected direct returns world pose");
+           "Transform::GetPositionAndRotation direct returns world pose");
 
     auto* rt = new RectTransform();
     force_rect(wrap(rt));

@@ -1545,13 +1545,13 @@ RADICAL_ICALL("UnityEngine.Transform::GetLocalPositionAndRotation_Injected(Syste
 }
 
 RADICAL_DIRECT_VOID2(
-    "UnityEngine.Transform::GetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+    "UnityEngine.Transform::GetPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
     transform_get_pos_rot_direct, transform_get_pos_rot, Vector3*, Quaternion*)
 RADICAL_DIRECT_VOID2(
     "UnityEngine.Transform::SetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
     transform_set_local_pos_rot_direct, transform_set_local_pos_rot, const Vector3*, const Quaternion*)
 RADICAL_DIRECT_VOID2(
-    "UnityEngine.Transform::GetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+    "UnityEngine.Transform::GetLocalPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
     transform_get_local_pos_rot_direct, transform_get_local_pos_rot, Vector3*, Quaternion*)
 
 RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", bool, transform_get_has_changed, (intptr_t self)) {
