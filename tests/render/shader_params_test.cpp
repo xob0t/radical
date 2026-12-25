@@ -496,16 +496,26 @@ int main() {
             opts.inline_params = true;
             ser::TypeTree tree = build_nested_shader_tree(opts);
             auto bytes = serialize_shader(opts);
+            expect(shader_uses_field_table(tree),
+                   "2020 shader (m_SubPrograms) uses compiled FieldTable + compact LazyTable");
             auto shader = load_shader_bytes(tree, bytes.data(), bytes.size());
             expect(shader && shader->active() && shader->keyword_names == std::vector<std::string>({"GLOBAL", "LOCAL"}) &&
                        shader->keyword_flags == std::vector<uint8_t>({0, 1}),
                    "2020 shader uses pass-local names for both stages and preserves keyword scope");
             if (shader && shader->active()) {
                 auto& ps = shader->active()->passes[0].ps;
+                expect(ps.variants.empty() && !ps.empty(),
+                       "2020 shader stays in compact LazyTable without eager variant allocation");
                 auto* v = select_exact_variant(*shader, ps, {"LOCAL", "GLOBAL"});
                 expect(v && v->textures.size() == 1 && v->textures[0].name == "_Texture" &&
                            v->textures[0].slot == 3 && v->textures[0].sampler_slot == 2,
                        "2020 shader reads inline bindings after the aligned program and channel map");
+                expect(select_variant(*shader, ps, {"GLOBAL", "LOCAL"}) == v,
+                       "2020 shader select_variant returns the same stable materialized variant");
+                const std::vector<uint16_t> want_kws = v ? v->keywords : std::vector<uint16_t>{};
+                expand_lazy_variants(*shader, ps);
+                expect(ps.variants.size() == 1 && ps.variants[0].keywords == want_kws,
+                       "2020 shader expand_lazy_variants expands compact entries cleanly");
             }
         }
         // 5e. Lazy descriptor loading (Vita path): accepts layout, avoids eager variant vector population,
