@@ -137,7 +137,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private const int ClassesPerMetadataUnit = 300;
 
     // A stable 64-bit id for a key, as 16 hex digits; a bucket in [0, n) for it.
-    private static string StableId(string key)
+    internal static string StableId(string key)
     {
         byte[] h = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(key));
         return Convert.ToHexString(h, 0, 8).ToLowerInvariant();
@@ -1539,6 +1539,20 @@ internal sealed class RadicalBackend : IEmitBackend
         var metaUnits = new List<StringBuilder>();
         for (int u = 0; u < metaCount; u++) metaUnits.Add(split ? new StringBuilder() : sb);
         foreach (var (name, text) in stubDefs) metaUnits[Bucket(name, metaCount)].AppendLine(text);
+
+        // Emit one shared global BSS slot per distinct Unity/Radical InternalCall name, in
+        // deterministic sorted order and stably bucketed across metadata units.
+        var icallSlotOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string icallName in _callIntrinsics.EmittedIcalls.Keys.OrderBy(k => k, StringComparer.Ordinal))
+        {
+            string slotName = RadicalCallIntrinsics.IcallSlotName(icallName);
+            if (icallSlotOwners.TryGetValue(slotName, out string? prev))
+                throw new InvalidOperationException(
+                    $"Radical icall slot hash collision between '{prev}' and '{icallName}' ({slotName}).");
+            icallSlotOwners[slotName] = icallName;
+            metaUnits[Bucket(icallName, metaCount)].AppendLine(
+                $"RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void*> {slotName}{{nullptr}};");
+        }
 
         var typeDescCache = new Dictionary<string, string>(StringComparer.Ordinal);
         var attrListCache = new Dictionary<string, string>(StringComparer.Ordinal);
