@@ -153,6 +153,7 @@ public:
         std::vector<MaterialBlockSlot> material_property_blocks;
         Vector3 custom_bounds_center{0, 0, 0};
         Vector3 custom_bounds_extents{0, 0, 0};
+        int32_t probe_anchor_id = 0;
     };
 
     int32_t sorting_layer_id = 0;
@@ -176,6 +177,9 @@ public:
     // O(1) slot in sprite.cpp's active-renderer layer buckets (-1 when not listed).
     int32_t active_slot = -1;
     int8_t active_layer = -1;
+    int8_t light_probe_usage = 1;       // LightProbeUsage.BlendProbes
+    int8_t reflection_probe_usage = 1;  // ReflectionProbeUsage.BlendProbes
+    int8_t motion_vector_mode = 1;      // MotionVectorGenerationMode.Object
 
     Lightmap lightmap(bool realtime = false) const {
         if (!rare_) return {};
@@ -345,6 +349,8 @@ public:
     uint16_t first_submesh = 0;
     uint16_t batch_count = 0;
     int32_t batch_root_id = 0;
+    int32_t additional_vertex_streams_id = 0;
+    int32_t enlighten_vertex_stream_id = 0;
 
     // Per-renderer MeshFilter and static/dynamic world AABB cache (sprite.cpp / scene_collect.cpp):
     // hot hit-check + world AABB fields sit first in one 64B cache line so off-screen static-batched
@@ -482,6 +488,7 @@ public:
     int32_t root_bone_id = 0;
     BoneIdList bone_ids;
     bool update_when_offscreen = false;
+    int32_t quality = 0;  // SkinQuality.Auto
 
     uint64_t bone_ids_hash() const noexcept { return bone_ids.hash(); }
 

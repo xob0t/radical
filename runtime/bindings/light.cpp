@@ -1,4 +1,7 @@
-// Light, RenderSettings and QualitySettings.pixelLightCount icalls (render/lighting.h).
+// Light, RenderSettings, Skybox and QualitySettings.pixelLightCount icalls (render/lighting.h).
+#include <unordered_map>
+#include <vector>
+
 #include "bindings/direct.h"
 #include "core/object.h"
 #include "render/lighting.h"
@@ -25,6 +28,82 @@ void set_light(intptr_t self, T Light::*field, V value) {
 }
 
 RenderSettings& rs() { return render::active_render_settings(); }
+
+render::Texture* light_cookie(intptr_t self) {
+    Light* l = light(self);
+    return l ? l->cookie() : nullptr;
+}
+
+// Per-Light attached CommandBuffers keyed by Light::instance_id. Entries hold GC handles when the
+// managed GC handle API is active, and stale entries for destroyed Lights are pruned lazily.
+struct LightCommandBufferEntry {
+    int32_t light_event = 0;
+    int32_t shadow_pass = 0;
+    Il2CppGCHandle gc_handle = nullptr;
+    Il2CppObject* raw_obj = nullptr;
+};
+
+std::unordered_map<int32_t, std::vector<LightCommandBufferEntry>>& light_command_buffers() {
+    static std::unordered_map<int32_t, std::vector<LightCommandBufferEntry>> map;
+    return map;
+}
+
+void release_light_cb_entry(LightCommandBufferEntry& e) {
+    if (e.gc_handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(e.gc_handle);
+    e.gc_handle = nullptr;
+    e.raw_obj = nullptr;
+}
+
+void prune_destroyed_light_cbs() {
+    auto& map = light_command_buffers();
+    for (auto it = map.begin(); it != map.end();) {
+        Object* obj = find_object(it->first);
+        if (!obj || obj->is_destroyed() || obj->class_id != ClassID::Light) {
+            for (auto& e : it->second) release_light_cb_entry(e);
+            it = map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+Il2CppClass* command_buffer_class() {
+    static Il2CppClass* k = managed::find_class("UnityEngine.Rendering", "CommandBuffer");
+    return k;
+}
+
+// Per-Skybox component material override keyed by native Object::instance_id (Skybox components
+// are currently represented as Placeholder objects).
+std::unordered_map<int32_t, int32_t>& skybox_materials() {
+    static std::unordered_map<int32_t, int32_t> map;
+    return map;
+}
+
+void prune_destroyed_skyboxes() {
+    auto& map = skybox_materials();
+    for (auto it = map.begin(); it != map.end();) {
+        Object* obj = find_object(it->first);
+        if (!obj || obj->is_destroyed()) it = map.erase(it);
+        else ++it;
+    }
+}
+
+Light* find_default_sun_light() {
+    ObjectSnapshot lights = objects_of_class_raw(ClassID::Light);
+    Light* best = nullptr;
+    float best_intensity = -1.0f;
+    for (Object* o : lights) {
+        if (!o || o->is_destroyed()) continue;
+        auto* l = static_cast<Light*>(o);
+        if (l->type != Light::Directional || !l->enabled) continue;
+        if (l->game_object && !l->game_object->active_in_hierarchy()) continue;
+        if (!best || l->intensity > best_intensity) {
+            best = l;
+            best_intensity = l->intensity;
+        }
+    }
+    return best;
+}
 
 }  // namespace
 
@@ -267,6 +346,70 @@ RADICAL_DIRECT_VOID1("UnityEngine.Light::get_color_Injected(UnityEngine.Color&)"
                      light_get_color, Color*)
 RADICAL_DIRECT_VOID1("UnityEngine.Light::set_color_Injected(UnityEngine.Color&)", light_set_color_direct,
                      light_set_color, const Color*)
+RADICAL_DIRECT_GET("UnityEngine.Light::get_bounceIntensity()", float, light_get_bounce_intensity_direct,
+                   light_get_bounce_intensity)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Light::get_cookie()", light_get_cookie_direct, light_cookie)
+RADICAL_DIRECT_PROP("UnityEngine.Light", cullingMask, int32_t, "System.Int32", light_get_culling_mask,
+                    light_set_culling_mask)
+
+RADICAL_ICALL("UnityEngine.Light::get_cookieSize()", float, light_get_cookie_size_direct, (Il2CppObject* self)) {
+    Light* l = light(managed::cached_ptr(self));
+    return l ? l->cookie_size : 10.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Light::AddCommandBuffer(UnityEngine.Rendering.LightEvent,UnityEngine.Rendering.CommandBuffer,UnityEngine.Rendering.ShadowMapPass)",
+              void, light_add_command_buffer,
+              (Il2CppObject* self, int32_t evt, Il2CppObject* buffer, int32_t shadow_pass_mask)) {
+    Light* l = light(managed::cached_ptr(self));
+    if (!l || !buffer) return;
+    prune_destroyed_light_cbs();
+    LightCommandBufferEntry entry{};
+    entry.light_event = evt;
+    entry.shadow_pass = shadow_pass_mask;
+    if (il2cpp::il2cpp_gchandle_new) entry.gc_handle = il2cpp::il2cpp_gchandle_new(buffer, false);
+    else entry.raw_obj = buffer;
+    light_command_buffers()[l->instance_id].push_back(entry);
+}
+
+RADICAL_ICALL("UnityEngine.Light::GetCommandBuffers(UnityEngine.Rendering.LightEvent)", Il2CppArray*,
+              light_get_command_buffers, (Il2CppObject* self, int32_t evt)) {
+    Il2CppClass* cls = command_buffer_class();
+    if (!cls) return nullptr;
+    Light* l = light(managed::cached_ptr(self));
+    std::vector<Il2CppObject*> matched;
+    if (l) {
+        auto& map = light_command_buffers();
+        auto it = map.find(l->instance_id);
+        if (it != map.end()) {
+            for (const auto& e : it->second) {
+                if (e.light_event != evt) continue;
+                Il2CppObject* obj = (e.gc_handle && il2cpp::il2cpp_gchandle_get_target)
+                                        ? il2cpp::il2cpp_gchandle_get_target(e.gc_handle)
+                                        : e.raw_obj;
+                if (obj) matched.push_back(obj);
+            }
+        }
+    }
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(cls, matched.size());
+    if (arr && !matched.empty()) {
+        auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+        for (size_t i = 0; i < matched.size(); ++i)
+            managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], matched[i]);
+    }
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Light::RemoveAllCommandBuffers()", void, light_remove_all_command_buffers,
+              (Il2CppObject* self)) {
+    Light* l = light(managed::cached_ptr(self));
+    if (!l) return;
+    auto& map = light_command_buffers();
+    auto it = map.find(l->instance_id);
+    if (it != map.end()) {
+        for (auto& e : it->second) release_light_cb_entry(e);
+        map.erase(it);
+    }
+}
 
 // --- RenderSettings (the active scene's) ---------------------------------------------------------------------------
 
@@ -283,6 +426,10 @@ RADICAL_ICALL("UnityEngine.RenderSettings::get_skybox()", Il2CppObject*, render_
 }
 RADICAL_DIRECT_VOID0("UnityEngine.RenderSettings::set_skybox(UnityEngine.Material)",
                      render_settings_set_skybox_direct, render_settings_set_skybox)
+
+RADICAL_ICALL("UnityEngine.RenderSettings::get_sun()", Il2CppObject*, render_settings_get_sun_direct, ()) {
+    return managed::wrapper_of(find_default_sun_light());
+}
 
 RADICAL_ICALL("UnityEngine.RenderSettings::get_ambientMode()", int32_t, render_settings_get_ambient_mode, ()) {
     return rs().ambient_mode;
@@ -382,6 +529,28 @@ RADICAL_ICALL("UnityEngine.RenderSettings::get_fogEndDistance()", float, render_
 RADICAL_ICALL("UnityEngine.RenderSettings::set_fogEndDistance(System.Single)", void, render_settings_set_fog_end,
               (float v)) {
     rs().fog_end = v;
+}
+
+// --- Skybox --------------------------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Skybox::get_material()", Il2CppObject*, skybox_get_material_direct, (Il2CppObject* self)) {
+    Object* sb = object_from_ptr(managed::cached_ptr(self));
+    if (!sb) return nullptr;
+    auto& map = skybox_materials();
+    auto it = map.find(sb->instance_id);
+    if (it == map.end() || !it->second) return nullptr;
+    auto* mat = fast_object_cast<render::Material>(find_object(it->second));
+    return managed::wrapper_of(mat && !mat->is_destroyed() ? mat : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Skybox::set_material(UnityEngine.Material)", void, skybox_set_material_direct,
+              (Il2CppObject* self, Il2CppObject* value)) {
+    Object* sb = object_from_ptr(managed::cached_ptr(self));
+    if (!sb) return;
+    prune_destroyed_skyboxes();
+    auto* mat = object_cast<render::Material>(managed::cached_ptr(value));
+    if (mat && !mat->is_destroyed()) skybox_materials()[sb->instance_id] = mat->instance_id;
+    else skybox_materials().erase(sb->instance_id);
 }
 
 // --- QualitySettings -----------------------------------------------------------------------------------------------

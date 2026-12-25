@@ -191,6 +191,32 @@ void collect_mesh_indices(const Mesh* m, int32_t submesh, bool apply_base_vertex
     }
 }
 
+// UnityEngine.Rendering.VertexAttributeDescriptor (16-byte layout).
+struct VertexAttributeDescriptor {
+    int32_t attribute;
+    int32_t format;
+    int32_t dimension;
+    int32_t stream;
+};
+static_assert(sizeof(VertexAttributeDescriptor) == 16, "UnityEngine.Rendering.VertexAttributeDescriptor layout");
+
+uint32_t count_mesh_triangles(const Mesh* m, int32_t submesh) {
+    if (!m || !m->readable) return 0u;
+    const int nsub = m->submesh_count();
+    if (nsub <= 0 || submesh < -1 || submesh >= nsub) return 0u;
+    const int first = (submesh == -1) ? 0 : submesh;
+    const int last = (submesh == -1) ? nsub : (submesh + 1);
+    uint32_t tris = 0u;
+    for (int s = first; s < last; ++s) {
+        const MeshBlob* ib = m->indices(s);
+        if (!ib) continue;
+        const int topo = m->topology(s);
+        if (topo == 0) tris += ib->count() / 3u;
+        else if (topo == 2) tris += (ib->count() / 4u) * 2u;
+    }
+    return tris;
+}
+
 Il2CppArray* int32_managed_array(const std::vector<int32_t>& items) {
     static Il2CppClass* i32_cls = managed::find_class("System", "Int32");
     if (!i32_cls) return nullptr;
@@ -591,6 +617,51 @@ RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesImpl(System.Int32,System.Boolean)",
     std::vector<int32_t> out;
     collect_mesh_indices(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, true, out);
     return int32_managed_array(out);
+}
+
+// Returns the number of triangles (not indices): Unity's C# wrapper multiplies by 3 before sizing the destination List.
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesCountImpl(System.Int32)", uint32_t, mesh_get_triangles_count_direct,
+              (Il2CppObject* self, int32_t submesh)) {
+    return count_mesh_triangles(object_cast<Mesh>(managed::cached_ptr(self)), submesh);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTrianglesNonAllocImpl(System.Int32[],System.Int32,System.Boolean)", void,
+              mesh_get_triangles_nonalloc_direct,
+              (Il2CppObject* self, Il2CppArray* values, int32_t submesh, bool apply_base_vertex)) {
+    if (!values) return;
+    std::vector<int32_t> out;
+    collect_mesh_indices(object_cast<Mesh>(managed::cached_ptr(self)), submesh, apply_base_vertex, true, out);
+    const size_t cap = size_t(il2cpp::il2cpp_array_length(values));
+    const size_t n = std::min(cap, out.size());
+    if (n > 0) std::memcpy(managed::array_data(values), out.data(), n * sizeof(int32_t));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeCountImpl()", int32_t, mesh_get_vertex_attribute_count_direct,
+              (Il2CppObject* self)) {
+    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
+    if (!m) return 0;
+    int32_t count = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch)
+        if (m->has_channel(ch)) ++count;
+    return count;
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttribute_Injected(System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor&)",
+              void, mesh_get_vertex_attribute_direct,
+              (Il2CppObject* self, int32_t index, VertexAttributeDescriptor* ret)) {
+    if (!ret) return;
+    *ret = {0, 0, 0, 0};
+    auto* m = object_cast<Mesh>(managed::cached_ptr(self));
+    if (!m || index < 0) return;
+    int32_t seen = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        if (!m->has_channel(ch)) continue;
+        if (seen++ == index) {
+            const MeshBlob* b = m->channel(ch);
+            *ret = {ch, b ? int32_t(b->format) : 0, b ? int32_t(b->dim) : 0, 0};
+            return;
+        }
+    }
 }
 RADICAL_DIRECT_VOID4(
     "UnityEngine.Mesh::GetArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",

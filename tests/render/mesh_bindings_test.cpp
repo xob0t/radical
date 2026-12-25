@@ -8,6 +8,8 @@
 #include "bindings/marshal.h"
 #include "gfx/device.h"
 #include "render/geometry_pool.h"
+#include "render/lighting.h"
+#include "render/line.h"
 #include "render/mesh_decode.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
@@ -26,12 +28,71 @@ struct Array {
     Il2CppArray* managed() { return reinterpret_cast<Il2CppArray*>(this); }
 };
 
+struct FakeClass {
+    size_t elem_size;
+};
+
+struct ManagedLOD {
+    float screen_relative_transition_height;
+    float fade_transition_width;
+    Il2CppArray* renderers;
+};
+
+struct VertexAttributeDescriptor {
+    int32_t attribute;
+    int32_t format;
+    int32_t dimension;
+    int32_t stream;
+};
+
+using Text = std::vector<Il2CppChar>;
+Il2CppString* make_text(Text& v) { return reinterpret_cast<Il2CppString*>(&v); }
+
+FakeClass g_cls_lod{sizeof(ManagedLOD)};
+FakeClass g_cls_renderer{sizeof(void*)};
+FakeClass g_cls_cb{sizeof(void*)};
+FakeClass g_cls_obj{sizeof(intptr_t)};
+Il2CppAssembly* g_fake_asm = reinterpret_cast<Il2CppAssembly*>(1);
+
 void install_fakes() {
     il2cpp::il2cpp_object_get_class = [](Obj) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_object_new = [](Il2CppClass*) -> Obj { return static_cast<Obj>(std::calloc(1, sizeof(intptr_t))); };
     il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
     il2cpp::il2cpp_gc_wbarrier_set_field = [](Obj, void** p, void* v) { *p = v; };
     il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) { return reinterpret_cast<Array*>(a)->data; };
     il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<Array*>(a)->length; };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Text*>(s)->data(); };
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(reinterpret_cast<Text*>(s)->size()); };
+    il2cpp::il2cpp_string_new_len = [](const char* s, uint32_t n) {
+        auto* t = new Text(s, s + n);
+        return make_text(*t);
+    };
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return reinterpret_cast<Il2CppDomain*>(1); };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* size) -> const Il2CppAssembly** {
+        *size = 1;
+        return const_cast<const Il2CppAssembly**>(&g_fake_asm);
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* {
+        return reinterpret_cast<const Il2CppImage*>(1);
+    };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) -> const char* { return "UnityEngine.CoreModule.dll"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+        if (std::strcmp(ns, "UnityEngine") == 0 && std::strcmp(name, "LOD") == 0)
+            return reinterpret_cast<Il2CppClass*>(&g_cls_lod);
+        if (std::strcmp(ns, "UnityEngine") == 0 && std::strcmp(name, "Renderer") == 0)
+            return reinterpret_cast<Il2CppClass*>(&g_cls_renderer);
+        if (std::strcmp(ns, "UnityEngine.Rendering") == 0 && std::strcmp(name, "CommandBuffer") == 0)
+            return reinterpret_cast<Il2CppClass*>(&g_cls_cb);
+        if (std::strcmp(ns, "UnityEngine") == 0 &&
+            (std::strcmp(name, "Sprite") == 0 || std::strcmp(name, "Mesh") == 0))
+            return reinterpret_cast<Il2CppClass*>(&g_cls_obj);
+        return nullptr;
+    };
+    il2cpp::il2cpp_array_new = [](Il2CppClass* cls, uintptr_t len) -> Il2CppArray* {
+        auto* fc = reinterpret_cast<FakeClass*>(cls);
+        auto* a = new Array{len ? std::calloc(len, fc ? fc->elem_size : sizeof(void*)) : nullptr, uint32_t(len)};
+        return a->managed();
+    };
 }
 
 void test_world_bounds() {
@@ -480,6 +541,287 @@ void test_submesh_local_aabb_and_auto_cpu_drop() {
 
     set_device_for_test(nullptr);
 }
+
+void test_mesh_triangles_and_vertex_attributes() {
+    auto tri_count = test_icall<uint32_t (*)(Obj, int32_t)>("UnityEngine.Mesh::GetTrianglesCountImpl(System.Int32)");
+    auto tri_nonalloc = test_icall<void (*)(Obj, Il2CppArray*, int32_t, bool)>(
+        "UnityEngine.Mesh::GetTrianglesNonAllocImpl(System.Int32[],System.Int32,System.Boolean)");
+    auto attr_count = test_icall<int32_t (*)(Obj)>("UnityEngine.Mesh::GetVertexAttributeCountImpl()");
+    auto get_attr = test_icall<void (*)(Obj, int32_t, VertexAttributeDescriptor*)>(
+        "UnityEngine.Mesh::GetVertexAttribute_Injected(System.Int32,UnityEngine.Rendering.VertexAttributeDescriptor&)");
+    if (g_failures) return;
+
+    intptr_t ptr = 0;
+    Obj self = reinterpret_cast<Obj>(&ptr);
+    Mesh mesh;
+    managed::bind_wrapper(&mesh, self);
+
+    const Vector3 pos[4] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    const Vector3 nrm[4] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    const Vector2 uv[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
+    mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 4);
+    mesh.set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4);
+
+    expect(attr_count(self) == 3, "GetVertexAttributeCountImpl counts present channels");
+    VertexAttributeDescriptor d0{}, d1{}, d2{};
+    get_attr(self, 0, &d0);
+    get_attr(self, 1, &d1);
+    get_attr(self, 2, &d2);
+    expect(d0.attribute == 0 && d0.format == 0 && d0.dimension == 3 && d0.stream == 0 &&
+               d1.attribute == 1 && d1.dimension == 3 &&
+               d2.attribute == 4 && d2.format == 0 && d2.dimension == 2,
+           "GetVertexAttribute_Injected returns descriptors in channel order");
+
+    mesh.set_submesh_count(3);
+    const uint32_t tri_idx[6] = {0, 1, 2, 0, 2, 3};
+    const uint32_t quad_idx[4] = {0, 1, 2, 3};
+    const uint32_t line_idx[2] = {0, 1};
+    mesh.set_indices(0, 0, tri_idx, 6, false, 10);
+    mesh.set_indices(1, 2, quad_idx, 4, false, 0);
+    mesh.set_indices(2, 3, line_idx, 2, false, 0);
+    expect(tri_count(self, 0) == 2u && tri_count(self, 1) == 2u && tri_count(self, 2) == 0u &&
+               tri_count(self, -1) == 4u,
+           "GetTrianglesCountImpl returns triangle counts (triangles + quad split, excluding lines)");
+
+    int32_t out_buf[6]{};
+    Array out_arr{out_buf, 6};
+    tri_nonalloc(self, out_arr.managed(), 0, true);
+    expect(out_buf[0] == 10 && out_buf[1] == 11 && out_buf[2] == 12 && out_buf[5] == 13,
+           "GetTrianglesNonAllocImpl applies base vertex");
+    tri_nonalloc(self, out_arr.managed(), 1, false);
+    expect(out_buf[0] == 0 && out_buf[1] == 1 && out_buf[2] == 2 && out_buf[3] == 0 && out_buf[4] == 2 &&
+               out_buf[5] == 3,
+           "GetTrianglesNonAllocImpl triangulates quad submesh");
+}
+
+void test_renderer_sprite_lod_line_light_u2020() {
+    // Renderer + MeshRenderer + SkinnedMeshRenderer + StaticBatchingHelper
+    auto get_l2w = test_icall<void (*)(Obj, Matrix4*)>(
+        "UnityEngine.Renderer::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)");
+    auto get_lp = test_icall<int32_t (*)(Obj)>("UnityEngine.Renderer::get_lightProbeUsage()");
+    auto set_lp = test_icall<void (*)(Obj, int32_t)>("UnityEngine.Renderer::set_lightProbeUsage(UnityEngine.Rendering.LightProbeUsage)");
+    auto get_rp = test_icall<int32_t (*)(Obj)>("UnityEngine.Renderer::get_reflectionProbeUsage()");
+    auto set_rp = test_icall<void (*)(Obj, int32_t)>("UnityEngine.Renderer::set_reflectionProbeUsage(UnityEngine.Rendering.ReflectionProbeUsage)");
+    auto get_mv = test_icall<int32_t (*)(Obj)>("UnityEngine.Renderer::get_motionVectorGenerationMode()");
+    auto set_mv = test_icall<void (*)(Obj, int32_t)>("UnityEngine.Renderer::set_motionVectorGenerationMode(UnityEngine.MotionVectorGenerationMode)");
+    auto get_pa = test_icall<Obj (*)(Obj)>("UnityEngine.Renderer::get_probeAnchor()");
+    auto set_sb = test_icall<void (*)(Obj, int32_t, int32_t)>("UnityEngine.Renderer::SetStaticBatchInfo(System.Int32,System.Int32)");
+    auto get_sbi = test_icall<int32_t (*)(Obj)>("UnityEngine.Renderer::get_staticBatchIndex()");
+    auto set_sbr = test_icall<void (*)(Obj, Obj)>("UnityEngine.Renderer::set_staticBatchRootTransform(UnityEngine.Transform)");
+    auto get_avs = test_icall<Obj (*)(Obj)>("UnityEngine.MeshRenderer::get_additionalVertexStreams()");
+    auto set_avs = test_icall<void (*)(Obj, Obj)>("UnityEngine.MeshRenderer::set_additionalVertexStreams(UnityEngine.Mesh)");
+    auto get_evs = test_icall<Obj (*)(Obj)>("UnityEngine.MeshRenderer::get_enlightenVertexStream()");
+    auto set_evs = test_icall<void (*)(Obj, Obj)>("UnityEngine.MeshRenderer::set_enlightenVertexStream(UnityEngine.Mesh)");
+    auto set_sq = test_icall<void (*)(Obj, int32_t)>("UnityEngine.SkinnedMeshRenderer::set_quality(UnityEngine.SkinQuality)");
+    auto is_batchable = test_icall<bool (*)(Obj)>("UnityEngine.StaticBatchingHelper::IsMeshBatchable(UnityEngine.Mesh)");
+    auto combine_v = test_icall<Obj (*)(Il2CppArray*, Il2CppString*)>(
+        "UnityEngine.StaticBatchingHelper::InternalCombineVertices(UnityEngine.MeshSubsetCombineUtility/MeshInstance[],System.String)");
+    auto sl_id_to_name = test_icall<Il2CppString* (*)(int32_t)>("UnityEngine.SortingLayer::IDToName(System.Int32)");
+    auto sl_name_to_id = test_icall<int32_t (*)(Il2CppString*)>("UnityEngine.SortingLayer::NameToID(System.String)");
+    auto r_get_sln = test_icall<Il2CppString* (*)(Obj)>("UnityEngine.Renderer::get_sortingLayerName()");
+    auto r_set_sln = test_icall<void (*)(Obj, Il2CppString*)>("UnityEngine.Renderer::set_sortingLayerName(System.String)");
+    auto create_sprite = test_icall<Obj (*)(Obj, const Rect*, const Vector2*, float, uint32_t, int32_t, const Vector4*, bool)>(
+        "UnityEngine.Sprite::CreateSprite_Injected(UnityEngine.Texture2D,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean)");
+    auto sr_get_fx = test_icall<bool (*)(Obj)>("UnityEngine.SpriteRenderer::get_flipX()");
+    auto sr_set_fx = test_icall<void (*)(Obj, bool)>("UnityEngine.SpriteRenderer::set_flipX(System.Boolean)");
+    auto sr_get_fy = test_icall<bool (*)(Obj)>("UnityEngine.SpriteRenderer::get_flipY()");
+    auto sr_set_fy = test_icall<void (*)(Obj, bool)>("UnityEngine.SpriteRenderer::set_flipY(System.Boolean)");
+    auto sr_get_sz = test_icall<void (*)(Obj, Vector2*)>("UnityEngine.SpriteRenderer::get_size_Injected(UnityEngine.Vector2&)");
+    auto sr_set_sz = test_icall<void (*)(Obj, const Vector2*)>("UnityEngine.SpriteRenderer::set_size_Injected(UnityEngine.Vector2&)");
+    auto sa_can_bind = test_icall<bool (*)(Obj, Obj)>("UnityEngine.U2D.SpriteAtlas::CanBindTo(UnityEngine.Sprite)");
+    auto lod_get = test_icall<Il2CppArray* (*)(Obj)>("UnityEngine.LODGroup::GetLODs()");
+    auto lod_set = test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.LODGroup::SetLODs(UnityEngine.LOD[])");
+    auto lod_get_acf = test_icall<bool (*)(Obj)>("UnityEngine.LODGroup::get_animateCrossFading()");
+    auto lod_set_acf = test_icall<void (*)(Obj, bool)>("UnityEngine.LODGroup::set_animateCrossFading(System.Boolean)");
+    auto lod_get_fm = test_icall<int32_t (*)(Obj)>("UnityEngine.LODGroup::get_fadeMode()");
+    auto lod_set_fm = test_icall<void (*)(Obj, int32_t)>("UnityEngine.LODGroup::set_fadeMode(UnityEngine.LODFadeMode)");
+    auto lr_set_cnt = test_icall<void (*)(Obj, int32_t)>("UnityEngine.LineRenderer::set_positionCount(System.Int32)");
+    auto lr_set_pos = test_icall<void (*)(Obj, int32_t, const Vector3*)>("UnityEngine.LineRenderer::SetPosition_Injected(System.Int32,UnityEngine.Vector3&)");
+    auto lr_set_pos_arr = test_icall<void (*)(Obj, Il2CppArray*)>("UnityEngine.LineRenderer::SetPositions(UnityEngine.Vector3[])");
+    auto lr_set_sw = test_icall<void (*)(Obj, float)>("UnityEngine.LineRenderer::set_startWidth(System.Single)");
+    auto lr_set_ew = test_icall<void (*)(Obj, float)>("UnityEngine.LineRenderer::set_endWidth(System.Single)");
+    auto tr_set_time = test_icall<void (*)(Obj, float)>("UnityEngine.TrailRenderer::set_time(System.Single)");
+    auto l_get_bi = test_icall<float (*)(Obj)>("UnityEngine.Light::get_bounceIntensity()");
+    auto l_get_cookie = test_icall<Obj (*)(Obj)>("UnityEngine.Light::get_cookie()");
+    auto l_get_cm = test_icall<int32_t (*)(Obj)>("UnityEngine.Light::get_cullingMask()");
+    auto l_set_cm = test_icall<void (*)(Obj, int32_t)>("UnityEngine.Light::set_cullingMask(System.Int32)");
+    auto l_get_cs = test_icall<float (*)(Obj)>("UnityEngine.Light::get_cookieSize()");
+    auto l_add_cb = test_icall<void (*)(Obj, int32_t, Obj, int32_t)>(
+        "UnityEngine.Light::AddCommandBuffer(UnityEngine.Rendering.LightEvent,UnityEngine.Rendering.CommandBuffer,UnityEngine.Rendering.ShadowMapPass)");
+    auto l_get_cb = test_icall<Il2CppArray* (*)(Obj, int32_t)>(
+        "UnityEngine.Light::GetCommandBuffers(UnityEngine.Rendering.LightEvent)");
+    auto l_rm_cb = test_icall<void (*)(Obj)>("UnityEngine.Light::RemoveAllCommandBuffers()");
+    auto rs_get_sun = test_icall<Obj (*)()>("UnityEngine.RenderSettings::get_sun()");
+    auto sb_get_mat = test_icall<Obj (*)(Obj)>("UnityEngine.Skybox::get_material()");
+    auto sb_set_mat = test_icall<void (*)(Obj, Obj)>("UnityEngine.Skybox::set_material(UnityEngine.Material)");
+    if (g_failures) return;
+
+    MeshRenderer mr;
+    intptr_t mr_ptr = 0;
+    Obj mr_obj = reinterpret_cast<Obj>(&mr_ptr);
+    managed::bind_wrapper(&mr, mr_obj);
+
+    Matrix4 l2w{};
+    get_l2w(mr_obj, &l2w);
+    expect(l2w.m[0] == 1.0f && l2w.m[5] == 1.0f && l2w.m[10] == 1.0f && l2w.m[15] == 1.0f,
+           "Renderer.get_localToWorldMatrix_Injected returns identity without transform");
+    set_lp(mr_obj, 2);
+    set_rp(mr_obj, 3);
+    set_mv(mr_obj, 2);
+    expect(get_lp(mr_obj) == 2 && get_rp(mr_obj) == 3 && get_mv(mr_obj) == 2 && !get_pa(mr_obj),
+           "Renderer probe/motionVector properties round-trip");
+
+    Transform root_tf;
+    intptr_t tf_ptr = 0;
+    Obj tf_obj = reinterpret_cast<Obj>(&tf_ptr);
+    managed::bind_wrapper(&root_tf, tf_obj);
+    expect(get_sbi(mr_obj) == 0, "unbatched renderer staticBatchIndex is 0");
+    set_sb(mr_obj, 0, 2);
+    set_sbr(mr_obj, tf_obj);
+    expect(get_sbi(mr_obj) == 1 && mr.batch_count == 2 && mr.batch_root_id == root_tf.instance_id,
+           "SetStaticBatchInfo and set_staticBatchRootTransform update MeshRenderer");
+
+    Mesh stream_a, stream_b;
+    intptr_t sa_ptr = 0, sb_ptr = 0;
+    Obj sa_obj = reinterpret_cast<Obj>(&sa_ptr), sb_obj = reinterpret_cast<Obj>(&sb_ptr);
+    managed::bind_wrapper(&stream_a, sa_obj);
+    managed::bind_wrapper(&stream_b, sb_obj);
+    set_avs(mr_obj, sa_obj);
+    set_evs(mr_obj, sb_obj);
+    expect(get_avs(mr_obj) == sa_obj && get_evs(mr_obj) == sb_obj, "MeshRenderer vertex stream properties round-trip");
+
+    SkinnedMeshRenderer smr;
+    intptr_t smr_ptr = 0;
+    Obj smr_obj = reinterpret_cast<Obj>(&smr_ptr);
+    managed::bind_wrapper(&smr, smr_obj);
+    set_sq(smr_obj, 4);
+    expect(smr.quality == 4, "SkinnedMeshRenderer.set_quality updates native quality");
+
+    expect(!is_batchable(sa_obj), "StaticBatchingHelper.IsMeshBatchable returns false");
+    Text combined_name{'C', 'o', 'm', 'b'};
+    Obj combined_mesh = combine_v(nullptr, make_text(combined_name));
+    expect(combined_mesh != nullptr, "StaticBatchingHelper.InternalCombineVertices returns a valid Mesh wrapper");
+
+    // SortingLayer & Sprite & SpriteRenderer
+    Il2CppString* def_name = sl_id_to_name(0);
+    expect(managed::to_utf8(def_name) == "Default" && sl_name_to_id(def_name) == 0 &&
+               managed::to_utf8(r_get_sln(mr_obj)) == "Default",
+           "SortingLayer IDToName/NameToID and Renderer.sortingLayerName work for Default");
+    r_set_sln(mr_obj, def_name);
+
+    Texture2D tex;
+    tex.width = 64;
+    tex.height = 32;
+    intptr_t tex_ptr = 0;
+    Obj tex_obj = reinterpret_cast<Obj>(&tex_ptr);
+    managed::bind_wrapper(&tex, tex_obj);
+    Rect srect{0, 0, 64, 32};
+    Vector2 spivot{0.5f, 0.5f};
+    Vector4 sborder{1, 2, 3, 4};
+    Obj sp_obj = create_sprite(tex_obj, &srect, &spivot, 32.0f, 0u, 0, &sborder, true);
+    auto* sp = object_cast<Sprite>(managed::cached_ptr(sp_obj));
+    expect(sp && sp->texture == &tex && sp->pixels_per_unit == 32.0f && sp->physics_shapes.size() == 1 &&
+               !sa_can_bind(nullptr, sp_obj),
+           "Unity 2020 Sprite.CreateSprite_Injected creates a valid native Sprite");
+
+    SpriteRenderer sr;
+    intptr_t sr_ptr = 0;
+    Obj sr_obj = reinterpret_cast<Obj>(&sr_ptr);
+    managed::bind_wrapper(&sr, sr_obj);
+    sr_set_fx(sr_obj, true);
+    sr_set_fy(sr_obj, true);
+    Vector2 sr_in{3.5f, 4.5f}, sr_out{};
+    sr_set_sz(sr_obj, &sr_in);
+    sr_get_sz(sr_obj, &sr_out);
+    expect(sr_get_fx(sr_obj) && sr_get_fy(sr_obj) && sr_out.x == 3.5f && sr_out.y == 4.5f,
+           "SpriteRenderer flipX/flipY/size direct icalls round-trip");
+
+    // LODGroup
+    Placeholder lod_native;
+    intptr_t lod_ptr = 0;
+    Obj lod_obj = reinterpret_cast<Obj>(&lod_ptr);
+    managed::bind_wrapper(&lod_native, lod_obj);
+    lod_set_acf(lod_obj, true);
+    lod_set_fm(lod_obj, 1);
+    Obj r_slots[1] = {mr_obj};
+    Array r_arr{r_slots, 1};
+    ManagedLOD lod_in[1] = {{0.25f, 0.1f, r_arr.managed()}};
+    Array lod_in_arr{lod_in, 1};
+    lod_set(lod_obj, lod_in_arr.managed());
+    Il2CppArray* lod_out_arr = lod_get(lod_obj);
+    const auto* lod_out = lod_out_arr ? static_cast<const ManagedLOD*>(managed::array_data(lod_out_arr)) : nullptr;
+    expect(lod_get_acf(lod_obj) && lod_get_fm(lod_obj) == 1 && lod_out_arr &&
+               il2cpp::il2cpp_array_length(lod_out_arr) == 1 && lod_out &&
+               lod_out[0].screen_relative_transition_height == 0.25f && lod_out[0].renderers &&
+               il2cpp::il2cpp_array_length(lod_out[0].renderers) == 1 &&
+               static_cast<Obj*>(managed::array_data(lod_out[0].renderers))[0] == mr_obj,
+           "LODGroup SetLODs/GetLODs and fade properties round-trip");
+
+    // LineRenderer & TrailRenderer direct icalls
+    LineRenderer lr;
+    intptr_t lr_ptr = 0;
+    Obj lr_obj = reinterpret_cast<Obj>(&lr_ptr);
+    managed::bind_wrapper(&lr, lr_obj);
+    lr_set_cnt(lr_obj, 2);
+    Vector3 lp0{1, 2, 3}, lp_arr_data[2] = {{4, 5, 6}, {7, 8, 9}};
+    Array lp_arr{lp_arr_data, 2};
+    lr_set_pos(lr_obj, 0, &lp0);
+    expect(lr.positions.size() == 2 && lr.positions[0].x == 1 && lr.positions[0].z == 3,
+           "LineRenderer direct set_positionCount and SetPosition_Injected update positions");
+    lr_set_pos_arr(lr_obj, lp_arr.managed());
+    lr_set_sw(lr_obj, 0.25f);
+    lr_set_ew(lr_obj, 0.75f);
+    expect(lr.positions[0].x == 4 && lr.positions[1].z == 9 && lr.width_at(0) == 0.25f && lr.width_at(1) == 0.75f,
+           "LineRenderer direct SetPositions and start/end widths update native state");
+
+    TrailRenderer tr;
+    intptr_t tr_ptr = 0;
+    Obj tr_obj = reinterpret_cast<Obj>(&tr_ptr);
+    managed::bind_wrapper(&tr, tr_obj);
+    tr_set_time(tr_obj, 2.5f);
+    expect(tr.time == 2.5f, "TrailRenderer direct set_time updates native time");
+
+    // Light, RenderSettings.sun, and Skybox
+    Light sun;
+    sun.type = Light::Directional;
+    sun.intensity = 2.0f;
+    sun.bounce_intensity = 1.5f;
+    sun.cookie_size = 12.0f;
+    sun.cookie_id = tex.instance_id;
+    intptr_t sun_ptr = 0;
+    Obj sun_obj = reinterpret_cast<Obj>(&sun_ptr);
+    managed::bind_wrapper(&sun, sun_obj);
+    l_set_cm(sun_obj, 0x0f);
+    expect(l_get_bi(sun_obj) == 1.5f && l_get_cookie(sun_obj) == tex_obj && l_get_cm(sun_obj) == 0x0f &&
+               l_get_cs(sun_obj) == 12.0f && rs_get_sun() == sun_obj,
+           "Light direct getters/setters and RenderSettings.get_sun work");
+
+    intptr_t fake_cb_data = 0x1234;
+    Obj fake_cb = reinterpret_cast<Obj>(&fake_cb_data);
+    Il2CppArray* cb_empty = l_get_cb(sun_obj, 3);
+    expect(cb_empty && il2cpp::il2cpp_array_length(cb_empty) == 0, "Light.GetCommandBuffers returns empty array initially");
+    l_add_cb(sun_obj, 3, fake_cb, 0);
+    Il2CppArray* cb_one = l_get_cb(sun_obj, 3);
+    expect(cb_one && il2cpp::il2cpp_array_length(cb_one) == 1 &&
+               static_cast<Obj*>(managed::array_data(cb_one))[0] == fake_cb,
+           "Light.AddCommandBuffer / GetCommandBuffers round-trip");
+    l_rm_cb(sun_obj);
+    Il2CppArray* cb_cleared = l_get_cb(sun_obj, 3);
+    expect(cb_cleared && il2cpp::il2cpp_array_length(cb_cleared) == 0, "Light.RemoveAllCommandBuffers clears buffers");
+
+    Placeholder skybox_native;
+    Material sky_mat;
+    intptr_t sky_ptr = 0, mat_ptr = 0;
+    Obj sky_obj = reinterpret_cast<Obj>(&sky_ptr), mat_obj = reinterpret_cast<Obj>(&mat_ptr);
+    managed::bind_wrapper(&skybox_native, sky_obj);
+    managed::bind_wrapper(&sky_mat, mat_obj);
+    expect(!sb_get_mat(sky_obj), "Skybox.material starts null");
+    sb_set_mat(sky_obj, mat_obj);
+    expect(sb_get_mat(sky_obj) == mat_obj, "Skybox.material round-trips");
+    sb_set_mat(sky_obj, nullptr);
+    expect(!sb_get_mat(sky_obj), "Skybox.material clears to null");
+}
 }  // namespace
 
 int main() {
@@ -494,5 +836,7 @@ int main() {
     test_float16_channel_conversion();
     test_bone_weights_and_bindposes();
     test_submesh_local_aabb_and_auto_cpu_drop();
+    test_mesh_triangles_and_vertex_attributes();
+    test_renderer_sprite_lod_line_light_u2020();
     return summary("mesh_bindings");
 }

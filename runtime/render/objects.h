@@ -521,6 +521,7 @@ public:
     std::vector<std::string> keywords;
     uint64_t keywords_version = 1;
     int render_queue = -1;  // -1: the shader's
+    bool enable_instancing = false;
     void touch_keywords() { ++keywords_version; }
     // Fills properties the material doesn't have yet with the shader's defaults.
     void apply_shader_defaults();
