@@ -1,6 +1,7 @@
 // Pixel tests for players that retain RenderingPath.DeferredLighting. No Unity shaders or data.
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +24,12 @@
 
 using namespace radical;
 using namespace radical::render;
+
+namespace radical::render::detail {
+LightScissorResult prepass_light_scissor(const PrepassLight& light, const Matrix4& cam_view,
+                                         const Matrix4& cam_proj_gpu, bool flip, const gfx::Viewport& buf_vp,
+                                         int buf_w, int buf_h);
+}  // namespace radical::render::detail
 
 namespace {
 
@@ -2764,6 +2771,170 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
         }
         set_device_for_test(nullptr);
+    }
+
+    // Legacy deferred per-light screen-space scissor projection (point + sphere-cap spot lights, flip, near-plane).
+    {
+        const int W = 960, H = 544;
+        const gfx::Viewport vp{0, 0, W, H};
+        const Matrix4 view = Matrix4::identity();
+        const Matrix4 proj_gl = Matrix4::perspective(60.0f, float(W) / float(H), 0.5f, 100.0f);
+        const Matrix4 proj_rt = gpu_projection(proj_gl, true);    // into_texture = true -> flip = false
+        const Matrix4 proj_bb = gpu_projection(proj_gl, false);   // into_texture = false -> flip = true
+
+        auto make_point = [](Vector3 p, float range) {
+            PrepassLight l{};
+            l.source = {p.x, p.y, p.z, range > 0.0f ? 1.0f / (range * range) : 0.0f};
+            l.color = {1, 1, 1, 0};
+            return l;
+        };
+        auto make_spot = [](Vector3 p, Vector3 fwd, float range, float angle_deg) {
+            const float fl = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+            const float half = angle_deg * 0.5f * 3.14159265358979323846f / 180.0f;
+            PrepassLight l{};
+            l.source = {p.x, p.y, p.z, 1.0f / (range * range)};
+            l.color = {1, 1, 1, 0};
+            l.cone = {fwd.x / fl, fwd.y / fl, fwd.z / fl, 1.0f / std::tan(half)};
+            return l;
+        };
+
+        // 1. Directional light -> Full.
+        {
+            PrepassLight dir{};
+            dir.source = {0, 1, 0, 0};
+            const auto sc = render::detail::prepass_light_scissor(dir, view, proj_rt, false, vp, W, H);
+            expect(sc.kind == LightScissorKind::Full, "prepass scissor: directional light is Full");
+        }
+
+        // 2. Point light cases: centered Clipped, offscreen Empty, behind Empty, past-far Empty, eye-inside Full, flip Y.
+        {
+            const auto c = render::detail::prepass_light_scissor(make_point({0, 0, -10}, 1.5f), view, proj_rt, false, vp, W, H);
+            expect(c.kind == LightScissorKind::Clipped && c.rect.width > 50 && c.rect.width < W / 2,
+                   "prepass scissor: centered point light is Clipped");
+            const auto beh = render::detail::prepass_light_scissor(make_point({0, 0, 5}, 2.0f), view, proj_rt, false, vp, W, H);
+            expect(beh.kind == LightScissorKind::Empty, "prepass scissor: point light behind camera is Empty");
+            const auto far_l = render::detail::prepass_light_scissor(make_point({0, 0, -120}, 5.0f), view, proj_rt, false, vp, W, H);
+            expect(far_l.kind == LightScissorKind::Empty, "prepass scissor: point light past far plane is Empty");
+            const auto enc = render::detail::prepass_light_scissor(make_point({0, 0, 0}, 5.0f), view, proj_rt, false, vp, W, H);
+            expect(enc.kind == LightScissorKind::Full, "prepass scissor: point light enclosing camera eye is Full");
+            // Upper-world point (+Y) in backbuffer (flip=true) maps to bottom of light buffer (y >= H/2), matching RT.
+            const auto top_rt = render::detail::prepass_light_scissor(make_point({0, 2.5f, -10}, 1.0f), view, proj_rt, false, vp, W, H);
+            const auto top_bb = render::detail::prepass_light_scissor(make_point({0, 2.5f, -10}, 1.0f), view, proj_bb, true, vp, W, H);
+            expect(top_rt.kind == LightScissorKind::Clipped && top_bb.kind == LightScissorKind::Clipped &&
+                       top_rt.rect.x == top_bb.rect.x && top_rt.rect.y == top_bb.rect.y &&
+                       top_rt.rect.width == top_bb.rect.width && top_rt.rect.height == top_bb.rect.height &&
+                       top_bb.rect.y >= H / 2,
+                   "prepass scissor: flip=true matches into_texture=true light buffer Y orientation");
+        }
+
+        // 3. Spot light edge cases: behind pointing away, behind pointing across near plane, inside cone, NaN guard.
+        {
+            const auto away = render::detail::prepass_light_scissor(
+                make_spot({0, 0, 2}, {0, 0, 1}, 10.0f, 40.0f), view, proj_rt, false, vp, W, H);
+            expect(away.kind == LightScissorKind::Empty, "prepass scissor: spot behind camera pointing away is Empty");
+            const auto cross = render::detail::prepass_light_scissor(
+                make_spot({0, 0, 1}, {0, 0, -1}, 10.0f, 40.0f), view, proj_rt, false, vp, W, H);
+            expect(cross.kind != LightScissorKind::Empty,
+                   "prepass scissor: spot behind camera shining across near plane is never Empty");
+            const auto inside = render::detail::prepass_light_scissor(
+                make_spot({0, 0, 2}, {0, 0, -1}, 20.0f, 90.0f), view, proj_rt, false, vp, W, H);
+            expect(inside.kind == LightScissorKind::Full,
+                   "prepass scissor: wide spot enclosing camera frustum falls back to Full");
+            PrepassLight bad{};
+            bad.source = {0, 0, -5, std::numeric_limits<float>::quiet_NaN()};
+            expect(render::detail::prepass_light_scissor(bad, view, proj_rt, false, vp, W, H).kind ==
+                       LightScissorKind::Full,
+                   "prepass scissor: non-finite light falls back to Full");
+        }
+
+        // 4. Exhaustive pixel-containment check across narrow (20 deg, testing spherical far rim z=0.95*R),
+        // wide (150 deg), tilted, near-plane-crossing, and point lights for both flip=false and flip=true,
+        // under both an identity camera view and a rotated/translated non-identity camera view.
+        {
+            const int BW = 64, BH = 64;
+            const gfx::Viewport bvp{0, 0, BW, BH};
+            const Matrix4 bproj_gl = Matrix4::perspective(60.0f, 1.0f, 0.5f, 50.0f);
+            const PrepassLight local_cases[] = {
+                make_point({-1.5f, 1.2f, -6.0f}, 2.2f),
+                make_point({2.5f, -0.8f, -1.2f}, 2.0f),             // crosses near plane
+                make_spot({-3.0f, 0.0f, -6.0f}, {1.0f, 0.0f, 0.0f}, 5.0f, 20.0f),   // narrow spot (far rim!)
+                make_spot({2.0f, 2.0f, -8.0f}, {-0.6f, -0.8f, 0.0f}, 6.0f, 35.0f),  // tilted spot
+                make_spot({0.0f, 0.0f, -5.0f}, {0.3f, 0.2f, -1.0f}, 3.5f, 150.0f),  // wide spot
+                make_spot({0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}, 8.0f, 14.0f),    // narrow behind-camera crossing near
+            };
+            const float qx = 0.15f, qy = -0.35f, qz = 0.08f, qw = 0.92f;
+            const float qinv = 1.0f / std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+            const Matrix4 cam_worlds[2] = {
+                Matrix4::identity(),
+                Matrix4::trs({3.0f, -1.5f, 4.0f}, {qx * qinv, qy * qinv, qz * qinv, qw * qinv}, {1, 1, 1}),
+            };
+            bool all_contained = true;
+            int total_lit_checked = 0;
+            int total_clipped = 0;
+            for (const Matrix4& cam_world : cam_worlds) {
+                const Matrix4 cam_view = cam_world.inverse();
+                for (bool flip : {false, true}) {
+                    const Matrix4 bproj_gpu = gpu_projection(bproj_gl, !flip);
+                    const Matrix4 clip_to_world = (bproj_gpu * cam_view).inverse();
+                    for (const PrepassLight& local_l : local_cases) {
+                        PrepassLight l = local_l;
+                        const Vector3 wp = cam_world.point({local_l.source.x, local_l.source.y, local_l.source.z});
+                        l.source.x = wp.x;
+                        l.source.y = wp.y;
+                        l.source.z = wp.z;
+                        if (local_l.cone.w > 0.0f) {
+                            const Vector3 wf = cam_world.vector({local_l.cone.x, local_l.cone.y, local_l.cone.z});
+                            l.cone.x = wf.x;
+                            l.cone.y = wf.y;
+                            l.cone.z = wf.z;
+                        }
+                        const auto sc = render::detail::prepass_light_scissor(l, cam_view, bproj_gpu, flip, bvp, BW, BH);
+                        if (sc.kind == LightScissorKind::Clipped) ++total_clipped;
+                        for (int py = 0; py < BH; ++py) {
+                            for (int px = 0; px < BW; ++px) {
+                                const float pix_x = float(px) + 0.5f;
+                                const float pix_y = flip ? (float(BH) - (float(py) + 0.5f)) : (float(py) + 0.5f);
+                                const float ndc_x = pix_x / float(BW) * 2.0f - 1.0f;
+                                const float ndc_y = pix_y / float(BH) * -2.0f + 1.0f;
+                                for (float z : {0.98f, 0.75f, 0.4f, 0.15f, 0.05f, 0.01f}) {
+                                    const float hx = clip_to_world.at(0, 0) * ndc_x + clip_to_world.at(0, 1) * ndc_y +
+                                                     clip_to_world.at(0, 2) * z + clip_to_world.at(0, 3);
+                                    const float hy = clip_to_world.at(1, 0) * ndc_x + clip_to_world.at(1, 1) * ndc_y +
+                                                     clip_to_world.at(1, 2) * z + clip_to_world.at(1, 3);
+                                    const float hz = clip_to_world.at(2, 0) * ndc_x + clip_to_world.at(2, 1) * ndc_y +
+                                                     clip_to_world.at(2, 2) * z + clip_to_world.at(2, 3);
+                                    const float hw = clip_to_world.at(3, 0) * ndc_x + clip_to_world.at(3, 1) * ndc_y +
+                                                     clip_to_world.at(3, 2) * z + clip_to_world.at(3, 3);
+                                    if (!(hw > 1e-6f)) continue;
+                                    const float wx = hx / hw, wy = hy / hw, wz = hz / hw;
+                                    const float lx = l.source.x - wx, ly = l.source.y - wy, lz = l.source.z - wz;
+                                    const float d2 = (lx * lx + ly * ly + lz * lz) * l.source.w;
+                                    if (d2 >= 1.0f) continue;
+                                    if (l.cone.w > 0.0f) {
+                                        const float axial = -(lx * l.cone.x + ly * l.cone.y + lz * l.cone.z);
+                                        if (axial <= 0.0f) continue;
+                                        const float px_c = lx + axial * l.cone.x;
+                                        const float py_c = ly + axial * l.cone.y;
+                                        const float pz_c = lz + axial * l.cone.z;
+                                        const float radius =
+                                            std::sqrt(px_c * px_c + py_c * py_c + pz_c * pz_c) * l.cone.w / axial;
+                                        if (radius >= 1.0f) continue;
+                                    }
+                                    ++total_lit_checked;
+                                    const bool in_rect =
+                                        sc.kind == LightScissorKind::Full ||
+                                        (sc.kind == LightScissorKind::Clipped && px >= sc.rect.x && py >= sc.rect.y &&
+                                         px < sc.rect.x + sc.rect.width && py < sc.rect.y + sc.rect.height);
+                                    if (!in_rect) all_contained = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            expect(all_contained && total_lit_checked > 1000 && total_clipped >= 16,
+                   "prepass scissor: dense grid containment has zero false negatives across identity & rotated/translated views");
+        }
     }
 
     return failures ? 1 : 0;

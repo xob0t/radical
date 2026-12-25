@@ -184,6 +184,9 @@ uint64_t g_pose_sync_walks_for_test = 0;
 uint64_t g_pose_sync_full_walks_for_test = 0;
 uint64_t g_pose_sync_dirty_visits_for_test = 0;
 uint64_t g_joint_sync_calls_for_test = 0;
+uint64_t g_write_pose_calls_for_test = 0;
+uint64_t g_step_saved_bodies_for_test = 0;
+uint64_t g_trigger_bucket_builds_for_test = 0;
 std::vector<Transform*> g_pose_dirty_buf;
 std::vector<Transform*> g_pose_root_buf;
 std::vector<Transform*> g_pose_walk_stack;
@@ -214,10 +217,16 @@ std::vector<FlatAabb> g_layer_all_buf;
 std::vector<FlatAabb> g_layer_ct_buf;
 std::vector<FlatAabb> g_override_all_buf;
 std::vector<FlatAabb> g_override_ct_buf;
+struct DirtyTriggerTodo {
+    int32_t idx;
+    uint32_t compat;
+    bool use_linear;
+};
 std::vector<int32_t> g_step_dirty_indices;
-std::vector<int32_t> g_dirty_trig_todo;
-std::vector<int32_t> g_dirty_solid_todo;
+std::vector<DirtyTriggerTodo> g_dirty_trig_todo;
+std::vector<DirtyTriggerTodo> g_dirty_solid_todo;
 bool g_trigger_used_tree_query = false;
+std::vector<Transform*> g_written_parent_transforms;
 
 constexpr float kTriggerAabbPad = 1e-4f;
 constexpr uint32_t kLinearScanThreshold = 128;
@@ -797,10 +806,12 @@ Affine collider_world_affine(Collider2D* c, const Transform* t, const Transform*
 }
 
 // A body's pose to its Transform, compared with where the Transform actually is (a parent body written before may
-// have moved it). The written pose becomes the synced one.
-void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
+// have moved it). The written pose becomes the synced one. Returns `t` when Transform position or rotation was
+// actually modified (so child bodies know an ancestor moved).
+Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     Transform* t = transform_of(rb);
-    if (!t) return;
+    if (!t) return nullptr;
+    g_write_pose_calls_for_test++;
     // Whether this write may count as the body's own (pose_sync): nothing else changed its Transform chain since
     // pose_sync accounted for it (or since the body's last own write), and a turn of the body keeps where its colliders
     // sit on it (no non-uniform or mirrored scale or tilt above it, no tilt of its own).
@@ -857,9 +868,20 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     const uint64_t after = std::max(before, t->transform_version);
     rb->written_version = own ? after : 0;
     rb->accounted_version = own ? after : 0;
+    rb->pose_written_version = after;
     // Mark only this body's Transform dirty (avoiding a full-world pose scan): handles sub-tolerance pose updates
     // where set_position/set_rotation were skipped, and non-rigid/external-edit writes (`!own`).
     if (synced_changed || !own) t->mark_physics_dirty();
+    return (write_pos || write_rot) ? t : nullptr;
+}
+
+bool ancestor_written(const Transform* t) {
+    if (!t || g_written_parent_transforms.empty()) return false;
+    for (const Transform* p = t->parent; p; p = p->parent) {
+        for (const Transform* w : g_written_parent_transforms)
+            if (w == p) return true;
+    }
+    return false;
 }
 
 bool g_any_interp_displayed = false;
@@ -867,9 +889,10 @@ bool g_any_interp_displayed = false;
 // Writes an interpolated/extrapolated visual pose onto `rb`'s Transform without touching `rb->synced` (which stays
 // at the simulation pose `interp_to`). Tracks `interp_displayed_pose` and `interp_written_version` so
 // `reset_interpolation()` and `sync_body_pose()` can distinguish our visual write from an external script edit.
-void write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
+// Returns `t` when Transform position or rotation was actually modified.
+Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     Transform* t = transform_of(rb);
-    if (!t) return;
+    if (!t) return nullptr;
     uint64_t before = 0;
     bool rigid = t->local_rotation.x == 0.0f && t->local_rotation.y == 0.0f;
     for (const Transform* cur = t; cur; cur = cur->parent) {
@@ -906,6 +929,7 @@ void write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
         rb->has_synced_body_basis = false;
         t->mark_physics_dirty();
     }
+    return (write_pos || write_rot) ? t : nullptr;
 }
 
 // How deep a Transform sits (parents are written before their children's bodies).
@@ -1301,6 +1325,7 @@ void create_body(Rigidbody2D* rb) {
     rb->synced_pose_seq++;
     rb->written_version = 0;
     rb->accounted_version = 0;
+    rb->pose_written_version = 0;
     rb->has_synced_body_basis = false;
     rb->collider_pose_seq++;
     g_pose_full_dirty = true;
@@ -1343,6 +1368,7 @@ void destroy_body(Rigidbody2D* rb) {
     rb->synced_pose_seq++;
     rb->written_version = 0;
     rb->accounted_version = 0;
+    rb->pose_written_version = 0;
     rb->collider_pose_seq++;
     g_pose_full_dirty = true;
 }
@@ -1948,6 +1974,7 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         rb->interp_valid = false;
         rb->interp_displayed = false;
         rb->interp_written_version = 0;
+        rb->pose_written_version = 0;
         rb->body_pose_dirty = false;
     }
     if (cache_on) {
@@ -2279,6 +2306,7 @@ void sync(bool poses, bool for_step) {
             if ((rb->body || body_wanted(rb)) && rb->synced_go_id != go_id) {
                 rb->synced_transform_version = 0;
                 rb->written_version = 0;
+                rb->pose_written_version = 0;
                 rb->has_synced = false;
                 rb->has_synced_joint_basis = false;
                 rb->has_synced_body_basis = false;
@@ -3248,7 +3276,7 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     if (g_step_dirty_count == 0) return;
 
     // Collect dirty colliders that have at least one potentially compatible candidate in the world, along with the
-    // union of normal layers we actually need to bucket for linear AABB scans.
+    // union of normal layers actually needed for linear AABB scans (tree-query fallbacks skip bucket packing).
     g_dirty_trig_todo.clear();
     g_dirty_solid_todo.clear();
     uint32_t needed_all_layers = 0;
@@ -3267,9 +3295,14 @@ void find_trigger_pairs(std::vector<Pair>& out) {
             if (g_override_all_count == 0 && !sc.has_override && compat == (1u << sc.layer) &&
                 g_layer_all_count[sc.layer] <= 1)
                 continue;
-            g_dirty_trig_todo.push_back(si);
-            needed_all_layers |= compat;
-            if (g_override_all_count > 0) need_override_all = true;
+            uint32_t cand_count = g_override_all_count;
+            for (uint32_t m = compat; m; m &= m - 1) cand_count += g_layer_all_count[ctz32(m)];
+            const bool use_linear = cand_count <= kLinearScanThreshold;
+            g_dirty_trig_todo.push_back({si, compat, use_linear});
+            if (use_linear) {
+                needed_all_layers |= compat;
+                if (g_override_all_count > 0) need_override_all = true;
+            }
         } else {
             if (g_step_clean_trigger_count == 0) continue;
             if (!sc.moving && g_step_clean_moving_trigger_count == 0) continue;
@@ -3279,19 +3312,24 @@ void find_trigger_pairs(std::vector<Pair>& out) {
                 sc.has_override ? (g_layer_rev_mask[sc.layer] | sc.include_layers) : g_layer_rev_mask[sc.layer];
             const uint32_t compat = base_mask & target_layers;
             if (compat == 0 && target_ovr == 0) continue;
-            g_dirty_solid_todo.push_back(si);
-            needed_ct_layers |= compat;
-            if (target_ovr > 0) need_override_ct = true;
+            uint32_t cand_count = g_override_ct_count;
+            for (uint32_t m = compat; m; m &= m - 1) cand_count += g_layer_ct_count[ctz32(m)];
+            const bool use_linear = cand_count <= kLinearScanThreshold;
+            g_dirty_solid_todo.push_back({si, compat, use_linear});
+            if (use_linear) {
+                needed_ct_layers |= compat;
+                if (target_ovr > 0) need_override_ct = true;
+            }
         }
     }
 
     if (g_dirty_trig_todo.empty() && g_dirty_solid_todo.empty()) return;
 
     // Ensure tight AABBs are populated for active querying colliders before building buckets / scanning.
-    for (int32_t si : g_dirty_trig_todo) ensure_step_aabb(g_step_cols[size_t(si)]);
-    for (int32_t si : g_dirty_solid_todo) ensure_step_aabb(g_step_cols[size_t(si)]);
+    for (const DirtyTriggerTodo& td : g_dirty_trig_todo) ensure_step_aabb(g_step_cols[size_t(td.idx)]);
+    for (const DirtyTriggerTodo& td : g_dirty_solid_todo) ensure_step_aabb(g_step_cols[size_t(td.idx)]);
 
-    // Build compact flat tight-AABB buckets ONLY for the layers needed this step.
+    // Build compact flat tight-AABB buckets ONLY for layers used by linear scans this step.
     uint32_t all_cursor[32] = {};
     uint32_t ct_cursor[32] = {};
     if (needed_all_layers) {
@@ -3324,6 +3362,7 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     }
     const uint32_t any_needed = needed_all_layers | needed_ct_layers;
     if (any_needed || need_override_all || need_override_ct) {
+        g_trigger_bucket_builds_for_test++;
         for (size_t si = 0; si < g_step_cols.size(); si++) {
             StepCol& sc = g_step_cols[si];
             if (sc.has_override) {
@@ -3349,18 +3388,13 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     }
 
     // 1. Dirty triggers vs compatible colliders.
-    for (int32_t si : g_dirty_trig_todo) {
+    for (const DirtyTriggerTodo& td : g_dirty_trig_todo) {
+        const int32_t si = td.idx;
         const StepCol& sc = g_step_cols[size_t(si)];
-        const uint32_t target_layers = sc.moving ? g_step_normal_layers : g_step_normal_moving_layers;
-        const uint32_t base_mask =
-            sc.has_override ? (g_layer_trig_mask[sc.layer] | sc.include_layers) : g_layer_trig_mask[sc.layer];
-        const uint32_t compat = base_mask & target_layers;
-        uint32_t cand_count = g_override_all_count;
-        for (uint32_t m = compat; m; m &= m - 1) cand_count += g_layer_all_count[ctz32(m)];
         const b2Transform& xf = sc.host->GetTransform();
-        if (cand_count <= kLinearScanThreshold) {
+        if (td.use_linear) {
             const float ax0 = sc.min_x, ay0 = sc.min_y, ax1 = sc.max_x, ay1 = sc.max_y;
-            for (uint32_t m = compat; m; m &= m - 1) {
+            for (uint32_t m = td.compat; m; m &= m - 1) {
                 const uint32_t lay = ctz32(m);
                 const FlatAabb* p = g_layer_all_buf.data() + g_layer_all_start[lay];
                 const FlatAabb* end = p + g_layer_all_count[lay];
@@ -3398,18 +3432,13 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     }
 
     // 2. Dirty solids vs compatible clean triggers.
-    for (int32_t si : g_dirty_solid_todo) {
+    for (const DirtyTriggerTodo& td : g_dirty_solid_todo) {
+        const int32_t si = td.idx;
         const StepCol& sc = g_step_cols[size_t(si)];
-        const uint32_t target_layers = sc.moving ? g_step_clean_trig_layers : g_step_clean_mov_trig_layers;
-        const uint32_t base_mask =
-            sc.has_override ? (g_layer_rev_mask[sc.layer] | sc.include_layers) : g_layer_rev_mask[sc.layer];
-        const uint32_t compat = base_mask & target_layers;
-        uint32_t cand_count = g_override_ct_count;
-        for (uint32_t m = compat; m; m &= m - 1) cand_count += g_layer_ct_count[ctz32(m)];
         const b2Transform& xf = sc.host->GetTransform();
-        if (cand_count <= kLinearScanThreshold) {
+        if (td.use_linear) {
             const float ax0 = sc.min_x, ay0 = sc.min_y, ax1 = sc.max_x, ay1 = sc.max_y;
-            for (uint32_t m = compat; m; m &= m - 1) {
+            for (uint32_t m = td.compat; m; m &= m - 1) {
                 const uint32_t lay = ctz32(m);
                 const FlatAabb* p = g_layer_ct_buf.data() + g_layer_ct_start[lay];
                 const FlatAabb* end = p + g_layer_ct_count[lay];
@@ -4119,8 +4148,10 @@ std::vector<SavedBody> g_saved_bodies;
 
 void step(float dt, uint32_t layers) {
     b2World* w = g_world;
+    const bool cache_on = substep_cache_enabled();
     // Before the step: MovePosition/MoveRotation as velocities (without gravity and damping for that step), frozen
-    // axes, bodies outside the simulated layers held still.
+    // axes, bodies outside the simulated layers held still. Only bodies needing post-step restoration enter
+    // g_saved_bodies (skipping sleeping and unconstrained bodies without pending MovePosition/MoveRotation).
     g_saved_bodies.clear();
     {
         static profile::Counter* p_prep = nullptr;
@@ -4136,10 +4167,24 @@ void step(float dt, uint32_t layers) {
                 rb->move_position = rb->move_rotation = false;
                 continue;
             }
+            const bool held =
+                layers != 0xffffffffu && !((layers >> (rb->game_object ? rb->game_object->layer & 31 : 0)) & 1u);
+            const bool do_move_pos = !held && rb->move_position && dt > 0;
+            const bool do_move_rot = !held && rb->move_rotation && dt > 0;
+            const uint32_t frozen_xy = rb->constraints & 3;
+            if (!held && !do_move_pos && !do_move_rot && frozen_xy == 0) {
+                rb->move_position = rb->move_rotation = false;
+                if (rb->interpolation != 0) {
+                    const b2Vec2 pos = b->GetPosition();
+                    rb->interp_from = {pos.x, pos.y, b->GetAngle()};
+                }
+                if ((rb->constraints & 4) && b->GetAngularVelocity() != 0.0f) b->SetAngularVelocity(0);
+                continue;
+            }
             SavedBody s{rb, b->GetPosition(), b->GetLinearVelocity(), {0, 0}, b->GetAngle(), b->GetAngularVelocity(),
                         0, b->GetGravityScale(), b->GetLinearDamping(), b->GetAngularDamping(), false, false, false};
             rb->interp_from = {s.pos.x, s.pos.y, s.angle};
-            if (layers != 0xffffffffu && !((layers >> (rb->game_object ? rb->game_object->layer & 31 : 0)) & 1u)) {
+            if (held) {
                 // Not simulated this step (Physics2D.simulationLayers): it doesn't move. Moves wait for a step that runs it,
                 // so carry their requests over to the next step's serial.
                 if (rb->move_position) rb->move_position_prep = g_prep_serial + 1;
@@ -4150,14 +4195,14 @@ void step(float dt, uint32_t layers) {
                 g_saved_bodies.push_back(s);
                 continue;
             }
-            if (rb->move_position && dt > 0) {
+            if (do_move_pos) {
                 b->SetLinearVelocity({(rb->move_target.x - s.pos.x) / dt, (rb->move_target.y - s.pos.y) / dt});
                 b->SetGravityScale(0);
                 b->SetLinearDamping(0);
                 s.move_target = {rb->move_target.x, rb->move_target.y};
                 s.restore_vel = true;
             }
-            if (rb->move_rotation && dt > 0) {
+            if (do_move_rot) {
                 b->SetAngularVelocity(wrap_angle(rb->move_angle - s.angle) / dt);
                 b->SetAngularDamping(0);
                 s.move_angle = rb->move_angle;
@@ -4165,15 +4210,16 @@ void step(float dt, uint32_t layers) {
             }
             if (s.restore_vel || s.restore_ang) b->SetUnclampedMove(s.restore_vel, s.restore_ang);
             rb->move_position = rb->move_rotation = false;
-            if (rb->constraints & 3) {
+            if (frozen_xy) {
                 b2Vec2 v = b->GetLinearVelocity();
-                if (rb->constraints & 1) v.x = 0;
-                if (rb->constraints & 2) v.y = 0;
+                if (frozen_xy & 1) v.x = 0;
+                if (frozen_xy & 2) v.y = 0;
                 b->SetLinearVelocity(v);
             }
             if (rb->constraints & 4) b->SetAngularVelocity(0);
             g_saved_bodies.push_back(s);
         }
+        g_step_saved_bodies_for_test += g_saved_bodies.size();
         g_prep_serial++;
     }
     {
@@ -4182,7 +4228,7 @@ void step(float dt, uint32_t layers) {
         w->Step(dt, g_settings.velocity_iterations, g_settings.position_iterations);
     }
     find_joint_breaks(dt);
-    {
+    if (!g_saved_bodies.empty()) {
         static profile::Counter* p_prep = nullptr;
         profile::Scope timed(physics_counter(p_prep, "physics2d: step prep/post"));
         for (const SavedBody& s : g_saved_bodies) {
@@ -4222,7 +4268,8 @@ void step(float dt, uint32_t layers) {
         }
     }
     // Moved bodies write their poses back to their Transforms, parents before children: a child body keeps its own
-    // pose when its parent's body moved it.
+    // pose when its parent's body moved it. Sleeping bodies whose pose and Transform already match rb->synced (with
+    // no moved ancestor body, no pending body_pose_dirty, and no displayed interpolation) skip write_pose().
     {
         static profile::Counter* p_write = nullptr;
         profile::Scope timed(physics_counter(p_write, "physics2d: write_pose"));
@@ -4238,26 +4285,37 @@ void step(float dt, uint32_t layers) {
             g_write_order_live_gen = g_live_gen;
             g_write_order_parent_gen = parent_gen;
         }
-        auto skipped = [](const Rigidbody2D* rb) {
-            const b2Body* b = rb->body;
-            if (!b || !b->IsEnabled()) return true;
-            return b->GetType() == b2_staticBody && !rb->body_pose_dirty;
-        };
-        for (Rigidbody2D* rb : g_live_bodies) {
-            if (skipped(rb)) {
+        g_written_parent_transforms.clear();
+        for (const auto& [depth, rb] : g_write_order) {
+            b2Body* b = rb->body;
+            if (!b || !b->IsEnabled() || (b->GetType() == b2_staticBody && !rb->body_pose_dirty)) {
                 rb->interp_valid = false;
                 rb->interp_displayed = false;
                 rb->interp_written_version = 0;
+                continue;
             }
-        }
-        for (const auto& [depth, rb] : g_write_order) {
-            if (skipped(rb)) continue;
-            b2Body* b = rb->body;
+            const b2Vec2 p = b->GetPosition();
+            const float ang = b->GetAngle();
+            if (cache_on && !b->IsAwake() && !rb->body_pose_dirty && !rb->interp_displayed && rb->has_synced &&
+                p.x == rb->synced.x && p.y == rb->synced.y &&
+                (ang == rb->synced.angle || wrap_angle(ang) == rb->synced.angle) &&
+                (rb->has_synced_body_basis ||
+                 (rb->pose_written_version != 0 && rb->pose_written_version == rb->synced_transform_version)) &&
+                (depth == 0 || g_written_parent_transforms.empty() || !ancestor_written(transform_of(rb)))) {
+                if (b->GetType() != b2_staticBody && rb->interpolation == 2) {
+                    rb->interp_to = {p.x, p.y, ang};
+                    rb->interp_valid = true;
+                } else {
+                    rb->interp_valid = false;
+                }
+                continue;
+            }
             rb->interp_displayed = false;
             rb->interp_written_version = 0;
             rb->body_pose_dirty = false;
-            write_pose(rb, b->GetPosition(), b->GetAngle());
-            rb->interp_to = {b->GetPosition().x, b->GetPosition().y, b->GetAngle()};
+            Transform* written_t = write_pose(rb, p, ang);
+            if (written_t && !written_t->children.empty()) g_written_parent_transforms.push_back(written_t);
+            rb->interp_to = {p.x, p.y, ang};
             rb->interp_valid = b->GetType() != b2_staticBody && rb->interpolation != 0;
         }
         g_any_interp_displayed = false;
@@ -4348,17 +4406,24 @@ void interpolate(double time) {
                              return depth_of(transform_of(a)) < depth_of(transform_of(b));
                          });
     }
+    g_written_parent_transforms.clear();
     for (Rigidbody2D* rb : g_interp_todo) {
         const Pose& a = rb->interp_from;
         const Pose& b = rb->interp_to;
+        Transform* written_t = nullptr;
         if (rb->interpolation == 2) {
             const b2Vec2 v = rb->body->GetLinearVelocity();
             const float w = rb->body->GetAngularVelocity();
-            write_visual_pose(rb, {b.x + v.x * dt_ex, b.y + v.y * dt_ex}, b.angle + w * dt_ex);
+            if (!rb->interp_displayed && v.x == 0.0f && v.y == 0.0f && w == 0.0f &&
+                (g_written_parent_transforms.empty() || !ancestor_written(transform_of(rb)))) {
+                continue;
+            }
+            written_t = write_visual_pose(rb, {b.x + v.x * dt_ex, b.y + v.y * dt_ex}, b.angle + w * dt_ex);
         } else {
-            write_visual_pose(rb, {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t},
-                              a.angle + wrap_angle(b.angle - a.angle) * t);
+            written_t = write_visual_pose(rb, {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t},
+                                          a.angle + wrap_angle(b.angle - a.angle) * t);
         }
+        if (written_t && !written_t->children.empty()) g_written_parent_transforms.push_back(written_t);
     }
 }
 }  // namespace
@@ -4609,6 +4674,7 @@ void set_body_position(Rigidbody2D* rb, Vector2 p) {
         rb->synced_transform_version = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
+        rb->pose_written_version = 0;
         rb->has_synced_body_basis = false;
     }
     rb->body_pose_dirty = true;
@@ -4639,6 +4705,7 @@ void set_body_angle(Rigidbody2D* rb, float radians) {
         rb->synced_transform_version = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
+        rb->pose_written_version = 0;
         rb->has_synced_body_basis = false;
     }
     rb->body_pose_dirty = true;
@@ -4789,7 +4856,10 @@ void set_substep_cache_enabled_for_test(bool enabled) {
     g_last_pose_reparent_gen = 0;
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
-    for (Rigidbody2D* rb : g_bodies) rb->has_synced_body_basis = false;
+    for (Rigidbody2D* rb : g_bodies) {
+        rb->has_synced_body_basis = false;
+        rb->pose_written_version = 0;
+    }
 }
 
 uint64_t pose_sync_walks_for_test() { return g_pose_sync_walks_for_test; }
@@ -4800,6 +4870,12 @@ uint64_t pose_sync_dirty_visits_for_test() { return g_pose_sync_dirty_visits_for
 
 uint64_t joint_sync_calls_for_test() { return g_joint_sync_calls_for_test; }
 
+uint64_t write_pose_calls_for_test() { return g_write_pose_calls_for_test; }
+
+uint64_t step_saved_bodies_for_test() { return g_step_saved_bodies_for_test; }
+
+uint64_t trigger_bucket_builds_for_test() { return g_trigger_bucket_builds_for_test; }
+
 size_t ignored_pair_count_for_test() { return g_ignored.size(); }
 
 void reset_for_test() {
@@ -4807,6 +4883,9 @@ void reset_for_test() {
     g_pose_sync_full_walks_for_test = 0;
     g_pose_sync_dirty_visits_for_test = 0;
     g_joint_sync_calls_for_test = 0;
+    g_write_pose_calls_for_test = 0;
+    g_step_saved_bodies_for_test = 0;
+    g_trigger_bucket_builds_for_test = 0;
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
     g_cum_events_hash = 14695981039346656037ULL;
@@ -4852,6 +4931,7 @@ void reset_for_test() {
     g_override_ct_count = 0;
     g_override_ct_moving_count = 0;
     g_trigger_used_tree_query = false;
+    g_written_parent_transforms.clear();
     g_collider_retire_gen++;
     g_pairs_retire_gen = 0;
     g_deferred_exits.clear();
@@ -4884,6 +4964,7 @@ void reset_for_test() {
         rb->synced_pose_seq = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
+        rb->pose_written_version = 0;
         rb->collider_version = 0;
         rb->collider_version_epoch = 0;
         rb->collider_pose_seq = 0;
@@ -4978,6 +5059,7 @@ HeapBytes step_cache_memory() {
     h.add(vector_heap_bytes(g_deferred_exits));
     h.add(vector_heap_bytes(g_skipped_stays));
     h.add(vector_heap_bytes(g_skipped_contacts));
+    h.add(vector_heap_bytes(g_written_parent_transforms));
     return h;
 }
 

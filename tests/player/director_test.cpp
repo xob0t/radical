@@ -143,7 +143,10 @@ int main() {
             player::flush_director_post_playback();
         }
         else if (how == 1) player::director_rebuild_graph(pd);
-        else player::destroy_immediate(pd);
+        else {
+            player::destroy_immediate(pd);
+            player::flush_director_post_playback();
+        }
         char msg[160];
         std::snprintf(msg, sizeof msg, "%s runs the post-playback: Active on, Inactive off, Revert back, LeaveAsIs on",
                       what[how]);

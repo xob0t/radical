@@ -107,9 +107,12 @@ void blend_weights_simple_2d(const AnimatorRuntime& rt, const BlendNode& n, floa
     }
     const float px = param_float_at(rt, resolve_param_index(*rt.data, n.param_x, n.param_x_index));
     const float py = param_float_at(rt, resolve_param_index(*rt.data, n.param_y, n.param_y_index));
-    int32_t center = -1;
-    for (size_t i = 0; i < k; i++)
-        if (std::fabs(n.positions[i].x) < 1e-5f && std::fabs(n.positions[i].y) < 1e-5f) center = int32_t(i);
+    const bool has_precomputed = (n.simple2d_center != -2 && n.simple2d_angles.size() == k);
+    int32_t center = has_precomputed ? n.simple2d_center : -1;
+    if (!has_precomputed) {
+        for (size_t i = 0; i < k; i++)
+            if (std::fabs(n.positions[i].x) < 1e-5f && std::fabs(n.positions[i].y) < 1e-5f) center = int32_t(i);
+    }
     const float plen = std::sqrt(px * px + py * py);
     if (plen < 1e-5f) {
         if (center >= 0) w[size_t(center)] = 1.0f;
@@ -121,9 +124,10 @@ void blend_weights_simple_2d(const AnimatorRuntime& rt, const BlendNode& n, floa
     // The children just before and just after the input's angle (counter-clockwise).
     int32_t a = -1, b = -1;
     float best_a = FLT_MAX, best_b = FLT_MAX;
+    const float* pre_angles = has_precomputed ? n.simple2d_angles.data() : nullptr;
     for (size_t i = 0; i < k; i++) {
         if (int32_t(i) == center) continue;
-        const float ca = detmath::atan2(n.positions[i].y, n.positions[i].x);
+        const float ca = pre_angles ? pre_angles[i] : detmath::atan2(n.positions[i].y, n.positions[i].x);
         float before = pa - ca;
         while (before < 0) before += 6.2831853f;
         while (before >= 6.2831853f) before -= 6.2831853f;

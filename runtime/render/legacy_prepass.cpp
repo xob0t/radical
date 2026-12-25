@@ -20,6 +20,10 @@ namespace radical::render::detail {
 
 bool g_legacy_prepass_has_finals = false;
 
+LightScissorResult prepass_light_scissor(const PrepassLight& light, const Matrix4& cam_view,
+                                         const Matrix4& cam_proj_gpu, bool flip, const gfx::Viewport& buf_vp,
+                                         int buf_w, int buf_h);
+
 namespace {
 
 #ifndef __vita__
@@ -303,6 +307,9 @@ struct Prepass {
     std::vector<gfx::DrawIndexRange> ranges;
     std::vector<FinalDraw> finals;
     std::vector<PrepassLight> lights;
+#ifdef __vita__
+    std::vector<LightScissorResult> light_scissors;
+#endif
     uint64_t lights_ver = 0;
     bool hdr = false;
     gfx::Texture* depth = nullptr;
@@ -310,6 +317,7 @@ struct Prepass {
     uint64_t cam_gl_ver = 0;
     Matrix4 cam_vp = Matrix4::identity();
     Matrix4 cam_view = Matrix4::identity();
+    Matrix4 cam_proj_gpu = Matrix4::identity();
     Matrix4 cam_view_inv = Matrix4::identity();
     bool into_texture = false;
     // Consecutive binding deduplication across queued finals (reset after resolve()).
@@ -424,6 +432,7 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
     cam_gl_ver = env.gl_ver;
     cam_vp = env.vp;
     cam_view = env.view;
+    cam_proj_gpu = env.proj_gpu;
     cam_view_inv = env.view_inverse();
     into_texture = env.into_texture;
     viewport = vp;
@@ -575,34 +584,81 @@ void Prepass::draw_screen() {
 
     if (copy_normals) {
         call.ps = ps_copy.get();
+        call.state.scissor = false;
         cb.pass_meta.x = -1.0f;
         dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
         dev->draw(call);
         if (!lights.empty()) dev->set_render_target(buffer.get(), nullptr);
     }
-    for (size_t i = 0; i < lights.size(); ++i) {
-        bool light_shadowed = false;
-        if (snapshot && lights[i].color.w > 0.0f) {
-            if (lights[i].source.w == 0.0f) light_shadowed = g_legacy_shadow.map != nullptr;
-            else if (lights[i].cone.w > 0.0f) light_shadowed = g_legacy_spot_shadow.map != nullptr;
-            else light_shadowed = g_legacy_point_shadows.map != nullptr;
+    if (!lights.empty()) {
+        const gfx::Viewport buf_vp{0, 0, viewport.width, viewport.height};
+        const bool use_scissor = light_scissor_enabled();
+        const bool flip = !into_texture;
+        light_scissors.resize(lights.size());
+        size_t first_full = lights.size();
+        for (size_t i = 0; i < lights.size(); ++i) {
+            if (!snapshot && lights[i].source.w > 0.0f) {
+                light_scissors[i] = {LightScissorKind::Empty, {}};
+            } else if (!use_scissor) {
+                light_scissors[i] = {LightScissorKind::Full, {}};
+            } else {
+                light_scissors[i] =
+                    prepass_light_scissor(lights[i], cam_view, cam_proj_gpu, flip, buf_vp, viewport.width, viewport.height);
+            }
+            if (first_full == lights.size() && light_scissors[i].kind == LightScissorKind::Full) first_full = i;
         }
-        call.ps = light_shadowed ? ps.get() : ps_unshadowed.get();
-        cb.pass_meta.x = 1.0f;
-        cb.light_source = lights[i].source;
-        cb.light_color = lights[i].color;
-        cb.light_cone = lights[i].cone;
-        cb.point_shadow = {};
-        if (light_shadowed && lights[i].source.w > 0.0f && lights[i].cone.w <= 0.0f) {
-            const int slot = std::clamp(int(std::floor(lights[i].cone.x + 0.5f)), 0, kMaxPointShadows - 1);
-            if (slot < g_legacy_point_shadows.count) cb.point_shadow = g_legacy_point_shadows.params[slot];
+        auto enable_accum_blend = [&]() {
+            auto& blend = call.state.blend;
+            blend.src = blend.src_alpha = hdr ? 1 : 0;
+            blend.dst = hdr ? 1 : 3;
+            blend.dst_alpha = hdr ? 1 : 5;
+        };
+        auto draw_light = [&](size_t i) {
+            bool light_shadowed = false;
+            if (snapshot && lights[i].color.w > 0.0f) {
+                if (lights[i].source.w == 0.0f) light_shadowed = g_legacy_shadow.map != nullptr;
+                else if (lights[i].cone.w > 0.0f) light_shadowed = g_legacy_spot_shadow.map != nullptr;
+                else light_shadowed = g_legacy_point_shadows.map != nullptr;
+            }
+            call.ps = light_shadowed ? ps.get() : ps_unshadowed.get();
+            if (light_scissors[i].kind == LightScissorKind::Clipped) {
+                dev->set_scissor(light_scissors[i].rect);
+                call.state.scissor = true;
+            } else {
+                call.state.scissor = false;
+            }
+            cb.pass_meta.x = 1.0f;
+            cb.light_source = lights[i].source;
+            cb.light_color = lights[i].color;
+            cb.light_cone = lights[i].cone;
+            cb.point_shadow = {};
+            if (light_shadowed && lights[i].source.w > 0.0f && lights[i].cone.w <= 0.0f) {
+                const int slot = std::clamp(int(std::floor(lights[i].cone.x + 0.5f)), 0, kMaxPointShadows - 1);
+                if (slot < g_legacy_point_shadows.count) cb.point_shadow = g_legacy_point_shadows.params[slot];
+            }
+            dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+            dev->draw(call);
+        };
+        if (first_full < lights.size()) {
+            // First full-viewport light initializes every pixel of `buffer` without a separate clear or blend.
+            draw_light(first_full);
+            enable_accum_blend();
+            for (size_t i = 0; i < lights.size(); ++i) {
+                if (i == first_full || light_scissors[i].kind == LightScissorKind::Empty) continue;
+                draw_light(i);
+            }
+        } else {
+            // All lights are scissored or offscreen: clear `buffer` to the identity value (0 in HDR, exp2(0)=1 in LDR).
+            const float clear_val = hdr ? 0.0f : 1.0f;
+            const float clear_rgba[4] = {clear_val, clear_val, clear_val, clear_val};
+            dev->clear(true, clear_rgba, false, 0, false, 0);
+            enable_accum_blend();
+            for (size_t i = 0; i < lights.size(); ++i) {
+                if (light_scissors[i].kind == LightScissorKind::Empty) continue;
+                draw_light(i);
+            }
         }
-        dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
-        dev->draw(call);
-        auto& blend = call.state.blend;
-        blend.src = blend.src_alpha = hdr ? 1 : 0;
-        blend.dst = hdr ? 1 : 3;
-        blend.dst_alpha = hdr ? 1 : 5;
+        call.state.scissor = false;
     }
 #else
     Constants cb{};
@@ -651,6 +707,164 @@ void Prepass::draw_screen() {
 }
 
 }  // namespace
+
+LightScissorResult prepass_light_scissor(const PrepassLight& light, const Matrix4& cam_view,
+                                         const Matrix4& cam_proj_gpu, bool flip, const gfx::Viewport& buf_vp,
+                                         int buf_w, int buf_h) {
+    if (light.source.w <= 0.0f) return {LightScissorKind::Full, {}};
+    if (!std::isfinite(light.source.x) || !std::isfinite(light.source.y) || !std::isfinite(light.source.z) ||
+        !std::isfinite(light.source.w)) {
+        return {LightScissorKind::Full, {}};
+    }
+    const float range = 1.0f / std::sqrt(light.source.w);
+    if (!std::isfinite(range) || !(range > 0.0f)) return {LightScissorKind::Full, {}};
+
+    const Matrix4 proj_buf = flip ? (Matrix4::scale(1.0f, -1.0f, 1.0f) * cam_proj_gpu) : cam_proj_gpu;
+    const Vector3 pos{light.source.x, light.source.y, light.source.z};
+
+    if (!(light.cone.w > 0.0f)) {
+        return project_point_light_scissor(pos, range, cam_view, proj_buf, buf_vp, buf_w, buf_h);
+    }
+
+    // Legacy deferred spot lights evaluate Euclidean range (|p - apex|^2 < R^2) intersected with
+    // the circular cone (r < z * tan(half_angle)). Build the exact 9-vertex conservative hull of
+    // that sphere-cap-truncated cone (tangent planes to the sphere at z1 = R*cos(h), r1 = R*sin(h)
+    // meet z2 = R at r2 = R*tan(h/2)) and clip against the reversed-Z near plane (w - z >= 0).
+    const float cot = light.cone.w;
+    if (!std::isfinite(cot) || !std::isfinite(light.cone.x) || !std::isfinite(light.cone.y) ||
+        !std::isfinite(light.cone.z)) {
+        return {LightScissorKind::Full, {}};
+    }
+    const float flen2 = light.cone.x * light.cone.x + light.cone.y * light.cone.y + light.cone.z * light.cone.z;
+    if (!(flen2 > 1e-12f)) return {LightScissorKind::Full, {}};
+    const float inv_f = 1.0f / std::sqrt(flen2);
+    const Vector3 fwd{light.cone.x * inv_f, light.cone.y * inv_f, light.cone.z * inv_f};
+    const Vector3 ref = std::fabs(fwd.y) < 0.9f ? Vector3{0.0f, 1.0f, 0.0f} : Vector3{1.0f, 0.0f, 0.0f};
+    Vector3 right{ref.y * fwd.z - ref.z * fwd.y, ref.z * fwd.x - ref.x * fwd.z, ref.x * fwd.y - ref.y * fwd.x};
+    const float rlen2 = right.x * right.x + right.y * right.y + right.z * right.z;
+    if (!(rlen2 > 1e-12f)) return {LightScissorKind::Full, {}};
+    const float inv_r = 1.0f / std::sqrt(rlen2);
+    right = {right.x * inv_r, right.y * inv_r, right.z * inv_r};
+    const Vector3 up{fwd.y * right.z - fwd.z * right.y, fwd.z * right.x - fwd.x * right.z,
+                     fwd.x * right.y - fwd.y * right.x};
+
+    const float tan_h = 1.0f / cot;
+    const float cos_h = 1.0f / std::sqrt(1.0f + tan_h * tan_h);
+    const float sin_h = tan_h * cos_h;
+    const float tan_half_h = sin_h / (1.0f + cos_h);
+    const float r_pad = range * 1.001f;
+    const float z1 = r_pad * cos_h;
+    const float r1 = r_pad * sin_h;
+    const float z2 = r_pad;
+    const float r2 = r_pad * tan_half_h;
+
+    auto pt = [&](float sx, float sy, float sz) -> Vector3 {
+        return {pos.x + right.x * sx + up.x * sy + fwd.x * sz,
+                pos.y + right.y * sx + up.y * sy + fwd.y * sz,
+                pos.z + right.z * sx + up.z * sy + fwd.z * sz};
+    };
+    const Vector3 hull[9] = {
+        pos,
+        pt(-r1, -r1, z1), pt(+r1, -r1, z1), pt(+r1, +r1, z1), pt(-r1, +r1, z1),
+        pt(-r2, -r2, z2), pt(+r2, -r2, z2), pt(+r2, +r2, z2), pt(-r2, +r2, z2),
+    };
+    if (buf_vp.width <= 0 || buf_vp.height <= 0 || buf_w <= 0 || buf_h <= 0) return {LightScissorKind::Full, {}};
+    const int vx0 = std::max(0, buf_vp.x);
+    const int vy0 = std::max(0, buf_vp.y);
+    const int vx1 = std::min(buf_w, buf_vp.x + buf_vp.width);
+    const int vy1 = std::min(buf_h, buf_vp.y + buf_vp.height);
+    if (vx1 <= vx0 || vy1 <= vy0) return {LightScissorKind::Empty, {}};
+
+    const Matrix4 vp_buf = proj_buf * cam_view;
+    struct ClipVert {
+        float x, y, z, w;
+    };
+    ClipVert cv[9];
+    float d_near[9];
+    bool any_in_near = false;
+    for (int i = 0; i < 9; ++i) {
+        const Vector3& p = hull[i];
+        cv[i] = {
+            vp_buf.at(0, 0) * p.x + vp_buf.at(0, 1) * p.y + vp_buf.at(0, 2) * p.z + vp_buf.at(0, 3),
+            vp_buf.at(1, 0) * p.x + vp_buf.at(1, 1) * p.y + vp_buf.at(1, 2) * p.z + vp_buf.at(1, 3),
+            vp_buf.at(2, 0) * p.x + vp_buf.at(2, 1) * p.y + vp_buf.at(2, 2) * p.z + vp_buf.at(2, 3),
+            vp_buf.at(3, 0) * p.x + vp_buf.at(3, 1) * p.y + vp_buf.at(3, 2) * p.z + vp_buf.at(3, 3),
+        };
+        if (!std::isfinite(cv[i].x) || !std::isfinite(cv[i].y) || !std::isfinite(cv[i].z) || !std::isfinite(cv[i].w))
+            return {LightScissorKind::Full, {}};
+        d_near[i] = cv[i].w - cv[i].z;
+        if (d_near[i] >= 0.0f) any_in_near = true;
+    }
+    if (!any_in_near) return {LightScissorKind::Empty, {}};
+
+    static constexpr uint8_t kEdges[16][2] = {
+        {0, 1}, {0, 2}, {0, 3}, {0, 4},
+        {1, 2}, {2, 3}, {3, 4}, {4, 1},
+        {1, 5}, {2, 6}, {3, 7}, {4, 8},
+        {5, 6}, {6, 7}, {7, 8}, {8, 5},
+    };
+    ClipVert clipped[25];
+    size_t n_clipped = 0;
+    for (int i = 0; i < 9; ++i)
+        if (d_near[i] >= 0.0f) clipped[n_clipped++] = cv[i];
+    for (const auto& e : kEdges) {
+        const float da = d_near[e[0]], db = d_near[e[1]];
+        if ((da < 0.0f) != (db < 0.0f)) {
+            const float denom = da - db;
+            if (std::fabs(denom) <= 1e-12f) return {LightScissorKind::Full, {}};
+            const float t = da / denom;
+            const ClipVert& a = cv[e[0]];
+            const ClipVert& b = cv[e[1]];
+            clipped[n_clipped++] = {
+                a.x + (b.x - a.x) * t,
+                a.y + (b.y - a.y) * t,
+                a.z + (b.z - a.z) * t,
+                a.w + (b.w - a.w) * t,
+            };
+        }
+    }
+    if (n_clipped == 0) return {LightScissorKind::Empty, {}};
+
+    bool any_in_far = false;
+    float min_nx = 1e30f, max_nx = -1e30f, min_ny = 1e30f, max_ny = -1e30f;
+    for (size_t i = 0; i < n_clipped; ++i) {
+        const ClipVert& c = clipped[i];
+        if (!(c.w > 1e-4f)) return {LightScissorKind::Full, {}};
+        if (c.z >= 0.0f) any_in_far = true;
+        const float inv_w = 1.0f / c.w;
+        const float nx = c.x * inv_w;
+        const float ny = c.y * inv_w;
+        if (!std::isfinite(nx) || !std::isfinite(ny)) return {LightScissorKind::Full, {}};
+        min_nx = std::min(min_nx, nx);
+        max_nx = std::max(max_nx, nx);
+        min_ny = std::min(min_ny, ny);
+        max_ny = std::max(max_ny, ny);
+    }
+    if (!any_in_far) return {LightScissorKind::Empty, {}};
+
+    constexpr int kScissorPadPx = 2;
+    const float vpx = float(buf_vp.x), vpy = float(buf_vp.y);
+    const float vpw = float(buf_vp.width), vph = float(buf_vp.height);
+    const float wx0 = vpx + (min_nx * 0.5f + 0.5f) * vpw;
+    const float wx1 = vpx + (max_nx * 0.5f + 0.5f) * vpw;
+    const float wy0 = vpy + (0.5f - max_ny * 0.5f) * vph;
+    const float wy1 = vpy + (0.5f - min_ny * 0.5f) * vph;
+    if (!std::isfinite(wx0) || !std::isfinite(wx1) || !std::isfinite(wy0) || !std::isfinite(wy1))
+        return {LightScissorKind::Full, {}};
+
+    const auto clamp_i = [](float v, int lo, int hi) -> int {
+        if (v <= float(lo)) return lo;
+        if (v >= float(hi)) return hi;
+        return int(v);
+    };
+    const int sx0 = clamp_i(std::floor(wx0) - float(kScissorPadPx), vx0, vx1);
+    const int sy0 = clamp_i(std::floor(wy0) - float(kScissorPadPx), vy0, vy1);
+    const int sx1 = clamp_i(std::ceil(wx1) + float(kScissorPadPx), vx0, vx1);
+    const int sy1 = clamp_i(std::ceil(wy1) + float(kScissorPadPx), vy0, vy1);
+    if (sx1 <= sx0 || sy1 <= sy0) return {LightScissorKind::Empty, {}};
+    if (sx0 <= vx0 && sy0 <= vy0 && sx1 >= vx1 && sy1 >= vy1) return {LightScissorKind::Full, {}};
+    return {LightScissorKind::Clipped, {sx0, sy0, sx1 - sx0, sy1 - sy0}};
+}
 
 bool legacy_texture_pending(const gfx::Texture* texture) {
     for (const PreparedPass::Tex& t : batch.textures)

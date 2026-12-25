@@ -845,6 +845,14 @@ RADICAL_DN2CPP_EXPORT void* dn2cpp_radical_resolve_icall(const char* name) {
     return nullptr;
 }
 
+RADICAL_DN2CPP_EXPORT RADICAL_DN2CPP_COLD_NOINLINE void* dn2cpp_radical_resolve_icall_slot(
+    std::atomic<void*>* slot, const char* name) {
+    void* fn = dn2cpp_radical_resolve_icall(name);
+    if (!fn) dn2cpp_throw_missing_method(name ? name : "");
+    if (slot) slot->store(fn, std::memory_order_release);
+    return fn;
+}
+
 // ---------------------------------------------------------------------------
 // Complete RADICAL_IL2CPP_FUNCTIONS C ABI
 // ---------------------------------------------------------------------------

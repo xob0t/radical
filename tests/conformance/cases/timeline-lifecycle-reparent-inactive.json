@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-lifecycle",
+  "case": "reparent-inactive",
+  "fps": 50
+}

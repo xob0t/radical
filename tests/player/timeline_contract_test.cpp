@@ -253,6 +253,7 @@ int main() {
         const int32_t pd_id = pd->instance_id;
         const player::PlayableGraphHandle g = player::director_graph(pd);
         expect(player::unload_scene_runtime(gone), "the director's scene unloads");
+        player::flush_director_post_playback();
         animate();
         expect(playing && !find_object(pd_id) && !player::director_of_graph(g), "the director and its graph are gone");
         expect(!outside->active_self(), "a target in another scene gets its post-playback (Inactive)");
@@ -3077,6 +3078,112 @@ int main() {
             expect(is_finite_vec3(p2) && near(p2.x, 5.0),
                    "truly empty 0-length infinite clip: cleanly skipped without NaN or modifying rest pose");
             player::director_stop(pd2);
+        }
+    }
+
+    // 14. PlayableDirector lifecycle & ActivationTrack hitch step-over parity with Unity 6000.3.
+    {
+        // 14a. SetActive(false) while playing destroys graph, preserves time, defers ActivationTrack post-playback,
+        //      and releases AnimationTrack ownership so a controller-driven Animator resumes.
+        {
+            GameObject* o = make_go("lc-deact-dir");
+            GameObject* rev = make_go("lc-deact-rev", false);
+            Animator* a = actor("lc-deact-actor");
+            a->controller = idle_controller();
+            a->game_object->transform()->set_local_position({10.0f, 0.0f, 0.0f});
+            PlayableDirector* pd = director(2.0, o, rev, 2 /* Revert */, 0.0, 1.0, a, walk);
+            pd->initial_state = 1;
+            player::director_play(pd);
+            player::director_advance(pd, 0.3);
+            animate();
+            const bool playing_ok = pd->graph_active && pd->play_state == 1 && rev->active_self() && near(x_of(a), 0.3);
+
+            player::set_active(o, false);
+            const bool deact_deferred =
+                !pd->graph_active && pd->play_state == 0 && near(pd->time, 0.3) && rev->active_self() &&
+                anim::timeline_director(a) == 0;
+            player::flush_director_post_playback();
+            const bool deact_flushed = !rev->active_self() && near(pd->time, 0.3);
+            expect(playing_ok && deact_deferred && deact_flushed,
+                   "lifecycle SetActive(false): destroys graph, preserves time, defers Revert post-playback, releases Animator");
+
+            // Reactivating a playOnAwake director replays from initial_time (0.0).
+            player::set_active(o, true);
+            expect(pd->graph_active && pd->play_state == 1 && near(pd->time, 0.0),
+                   "lifecycle SetActive(true): playOnAwake director replays from initial_time");
+            player::director_stop(pd);
+            player::flush_director_post_playback();
+        }
+
+        // 14b. director.enabled = false pauses graph without destroying it or running ActivationTrack post-playback,
+        //      releases AnimationTrack ownership, and enabled = true resumes from the paused time.
+        {
+            GameObject* o = make_go("lc-dis-dir");
+            GameObject* rev = make_go("lc-dis-rev", false);
+            Animator* a = actor("lc-dis-actor");
+            PlayableDirector* pd = director(2.0, o, rev, 2 /* Revert */, 0.0, 1.0, a, walk);
+            pd->initial_state = 0;
+            player::director_play(pd);
+            player::director_advance(pd, 0.4);
+            animate();
+            const uint32_t ver_before = pd->graph_version;
+
+            player::set_behaviour_enabled(pd, false);
+            player::flush_director_post_playback();
+            const bool dis_ok = pd->graph_active && pd->graph_version == ver_before && pd->play_state == 0 &&
+                                near(pd->time, 0.4) && rev->active_self() && anim::timeline_director(a) == 0;
+
+            player::set_behaviour_enabled(pd, true);
+            const bool reen_ok =
+                pd->graph_active && pd->graph_version == ver_before && pd->play_state == 1 && near(pd->time, 0.4);
+            expect(dis_ok && reen_ok,
+                   "lifecycle enabled=false/true: pauses graph without post-playback, releases Animator, resumes same graph");
+            player::director_stop(pd);
+            player::flush_director_post_playback();
+        }
+
+        // 14c. Evaluate() on a stopped director with a playableAsset creates a valid paused graph and releases Animator,
+        //      and subsequent Stop()/SetActive(false)/Destroy() flush ActivationTrack Revert post-playback.
+        for (int how = 0; how < 3; how++) {
+            GameObject* o = make_go("lc-eval-dir");
+            GameObject* rev = make_go("lc-eval-rev", false);
+            Animator* a = actor("lc-eval-actor");
+            auto* dummy_asset = new Object(ClassID::Object);
+            PlayableDirector* pd = director(2.0, o, rev, 2 /* Revert */, 0.0, 1.0, a, walk);
+            pd->playable_asset_id = dummy_asset->instance_id;
+            pd->time = 0.5;
+            player::director_evaluate(pd);
+            const bool eval_ok = pd->graph_active && pd->play_state == 0 && rev->active_self() &&
+                                 near(x_of(a), 0.5) && anim::timeline_director(a) == 0;
+            if (how == 0) player::director_stop(pd);
+            else if (how == 1) player::set_active(o, false);
+            else player::destroy_immediate(pd);
+            const bool deferred_ok = rev->active_self();
+            player::flush_director_post_playback();
+            const bool reverted_ok = !rev->active_self();
+            static const char* const labels[3] = {
+                "lifecycle stopped Evaluate() + Stop(): creates valid paused graph, releases Animator, reverts on flush",
+                "lifecycle stopped Evaluate() + SetActive(false): creates valid paused graph, releases Animator, reverts on flush",
+                "lifecycle stopped Evaluate() + Destroy(): creates valid paused graph, releases Animator, reverts on flush",
+            };
+            expect(eval_ok && deferred_ok && reverted_ok, labels[how]);
+        }
+
+        // 14d. ActivationTrack hitch step-over: a short clip [0.21, 0.24) completely between prev (0.20) and cur (0.25)
+        //      is NOT activated (Unity evaluates point-in-time cur >= start && cur < end).
+        {
+            GameObject* o = make_go("lc-hitch-dir");
+            GameObject* t = make_go("lc-hitch-target", false);
+            PlayableDirector* pd = director(1.0, o, t, 2 /* Revert */, 0.21, 0.24, nullptr, nullptr);
+            player::director_play(pd);
+            player::director_advance(pd, 0.20);
+            const bool at_20 = !t->active_self();
+            player::director_advance(pd, 0.05);  // steps directly over [0.21, 0.24) to 0.25
+            const bool at_25 = !t->active_self();
+            expect(at_20 && at_25,
+                   "ActivationTrack hitch step-over [0.21, 0.24) from 0.20 to 0.25: target stays inactive");
+            player::director_stop(pd);
+            player::flush_director_post_playback();
         }
     }
 

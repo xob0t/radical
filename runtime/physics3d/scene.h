@@ -24,6 +24,7 @@ struct Sphere { float radius; };
 struct Capsule { float radius, half_segment; };  // local Y, excluding the round ends
 
 struct ConvexHull;
+struct CookedTriangleMesh;
 struct Convex {
     std::shared_ptr<const ConvexHull> hull;
     Vector3 scale{1, 1, 1};  // positive lengths along the hull's local axes
@@ -217,6 +218,9 @@ public:
     uint64_t pruner_rebuild_count_for_test() const;
     uint64_t dynamic_pose_writes_for_test() const;
     uint64_t moved_dynamic_marks_for_test() const;
+    uint64_t triangle_mesh_cook_count_for_test() const;
+    uint64_t inline_step_count_for_test() const;
+    uint64_t parallel_step_count_for_test() const;
 
     bool empty() const;
     // True when PhysX simulate()+fetchResults() can have any observable effect (at least one
@@ -228,6 +232,14 @@ public:
     BodyId add(const Body& body);  // no_body on invalid input or failure
     // Computes the convex envelope of the point cloud. Hulls can be shared by multiple actors.
     std::shared_ptr<const ConvexHull> cook_convex(const std::vector<Vector3>& points);
+    // Cooks a triangle mesh in local space. Cooked meshes can be shared across static actors.
+    std::shared_ptr<const CookedTriangleMesh> cook_triangle_mesh(const TriangleMesh& mesh);
+    // Attaches a pre-cooked triangle mesh as a static solid with the given local axis scale.
+    // Negative scale components mirror geometry and flip triangle winding automatically in PhysX.
+    BodyId add_static_mesh(const std::shared_ptr<const CookedTriangleMesh>& mesh, Vector3 scale, Pose pose,
+                           unsigned layer, uint32_t collision_mask, uint32_t collider,
+                           const Surface& surface = {}, uint8_t contact_listen = kContactListenAll,
+                           bool trigger_listen = true);
     // Cooks a static solid synchronously. The caller may discard the arrays on return.
     BodyId add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
                            uint32_t collider, const Surface& surface = {},

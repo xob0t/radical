@@ -76,6 +76,11 @@ struct ConvexShape {
     Convex geometry;
 };
 
+struct TriangleMeshShape {
+    uint64_t revision = 0;
+    std::shared_ptr<const CookedTriangleMesh> mesh;  // null when baked per-instance (sheared/extreme scale)
+};
+
 template<class T>
 struct StaticCollider {
     BodyId id = no_body;
@@ -463,9 +468,10 @@ struct World {
     Rigidbodies bodies;
     CharacterJoints joints;
     RemovalBatch removals;
-    std::unordered_map<uint32_t, StaticCollider<uint64_t>> meshes;  // geometry revision
+    std::unordered_map<uint32_t, StaticCollider<TriangleMeshShape>> meshes;  // geometry revision + shared cooked mesh
     std::unordered_map<uint32_t, StaticCollider<ConvexShape>> convexes;
     std::unordered_multimap<uint64_t, HullEntry> hulls;  // shared across instances of one mesh revision
+    std::unordered_map<uint64_t, std::shared_ptr<const CookedTriangleMesh>> tri_meshes;  // shared local-space meshes
     std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
     std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
@@ -1222,13 +1228,18 @@ bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
     return hull_changed;
 }
 
-// Bake the local linear transform (scale/reflection/shear in the collider's rotation frame) once,
-// keeping rigid translation and rotation on the PxRigidStatic actor so moving or rotating static
-// MeshColliders update in-place without re-cooking the triangle mesh.
-bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
-               std::vector<MeshCollider*>* body_attached = nullptr, bool* trigger_out = nullptr) {
+constexpr uint8_t kSyncMeshConvexChanged = 1u << 0;
+constexpr uint8_t kSyncMeshTriChanged = 1u << 1;
+
+// Share a single local-space cooked PxTriangleMesh across orthogonal (unskewed) static instances
+// via PxMeshScale (including negative/mirrored scales, which PhysX flips automatically). Only
+// sheared or out-of-range scales fall back to baking the linear basis per instance. Keeping rigid
+// translation and rotation on the PxRigidStatic actor lets moving or rotating static MeshColliders
+// update in-place without re-cooking or recreating the actor.
+uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
+                  std::vector<MeshCollider*>* body_attached = nullptr, bool* trigger_out = nullptr) {
     auto* t = active_transform(c);
-    if (!t) return false;
+    if (!t) return 0;
     if (!t->physics3d_watched) t->watch_physics3d();
     uint64_t version = 0;
     auto* rb = attached_body_and_version(t, version);
@@ -1237,15 +1248,36 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
         auto& centry = world.convexes[c->creation];
         const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
         auto* mesh = resolve_mesh_fast(c->mesh_id, centry.mesh_id, centry.mesh_ptr, centry.mesh_flush_epoch, flush);
-        if (!mesh) return false;
+        if (!mesh) return 0;
         mesh->watch_physics3d();
-        return sync_convex(c, t, *mesh, rb, version, mark_seen, trigger_out);
+        return sync_convex(c, t, *mesh, rb, version, mark_seen, trigger_out) ? kSyncMeshConvexChanged : 0;
     }
-    if (c->is_trigger || rb) return false;
-    auto& entry = world.meshes[c->creation];
+    if (c->is_trigger || rb) return 0;
     const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
-    auto* mesh = resolve_mesh_fast(c->mesh_id, entry.mesh_id, entry.mesh_ptr, entry.mesh_flush_epoch, flush);
-    if (!mesh) return false;
+    auto existing_it = world.meshes.find(c->creation);
+    render::Mesh* mesh = nullptr;
+    if (existing_it != world.meshes.end()) {
+        auto& e = existing_it->second;
+        mesh = resolve_mesh_fast(c->mesh_id, e.mesh_id, e.mesh_ptr, e.mesh_flush_epoch, flush);
+    } else if (c->mesh_id != 0) {
+        int32_t cid = 0;
+        render::Mesh* cptr = nullptr;
+        uint64_t cflush = 0;
+        mesh = resolve_mesh_fast(c->mesh_id, cid, cptr, cflush, flush);
+    }
+    if (!mesh) {
+        if (!mark_seen && existing_it != world.meshes.end()) {
+            const bool had_tri = existing_it->second.shape.mesh != nullptr;
+            if (existing_it->second.id) world.scene->remove(existing_it->second.id);
+            world.meshes.erase(existing_it);
+            return had_tri ? kSyncMeshTriChanged : 0;
+        }
+        return 0;
+    }
+    auto& entry = existing_it != world.meshes.end() ? existing_it->second : world.meshes[c->creation];
+    entry.mesh_id = c->mesh_id;
+    entry.mesh_ptr = mesh;
+    entry.mesh_flush_epoch = flush;
     mesh->watch_physics3d();
     if (mark_seen) entry.seen = true;
     const unsigned layer = c->game_object->layer;
@@ -1253,8 +1285,8 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     const auto surface = surface_of(c->material_id);
     const uint8_t listen = contact_listen_for(c->game_object);
     const bool trig_listen = trigger_listen_for(c->game_object);
-    if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
-        entry.surface == surface) {
+    if (entry.version == version && entry.shape.revision == mesh->revision() && entry.layer == layer &&
+        entry.mask == mask && entry.surface == surface) {
         if (entry.id && entry.contact_listen != listen) {
             world.scene->set_contact_listen(entry.id, listen);
             entry.contact_listen = listen;
@@ -1263,7 +1295,7 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
             world.scene->set_trigger_listen(entry.id, trig_listen);
             entry.trigger_listen = trig_listen;
         }
-        return false;
+        return 0;
     }
     Vector3 pos, wa, wb, wc;
     Quaternion rot;
@@ -1276,7 +1308,7 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
         const Vector3 d{u.x - v.x, u.y - v.y, u.z - v.z};
         return d.x * d.x + d.y * d.y + d.z * d.z < 1e-10f;
     };
-    if (entry.id && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
+    if (entry.id && entry.shape.revision == mesh->revision() && entry.layer == layer && entry.mask == mask &&
         entry.surface == surface && basis_close(entry.basis_a, a) && basis_close(entry.basis_b, b) &&
         basis_close(entry.basis_c, cv)) {
         entry.version = version;
@@ -1289,17 +1321,18 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
             entry.trigger_listen = trig_listen;
         }
         world.scene->set_static_pose(entry.id, {pos, rot});
-        return false;
+        return 0;
     }
 
     const uint64_t prev_created_step = entry.id ? entry.created_step : world.fixed_step_count;
+    const auto prev_mesh = entry.shape.mesh;
     if (entry.id) world.scene->remove(entry.id);
     const int32_t cached_mesh_id = entry.mesh_id;
     render::Mesh* cached_mesh_ptr = entry.mesh_ptr;
     const uint64_t cached_flush = entry.mesh_flush_epoch;
     entry = {};
     entry.version = version;
-    entry.shape = mesh->revision();
+    entry.shape.revision = mesh->revision();
     entry.layer = layer;
     entry.mask = mask;
     entry.seen = mark_seen;
@@ -1314,10 +1347,58 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     entry.mesh_ptr = cached_mesh_ptr;
     entry.mesh_flush_epoch = cached_flush;
 
-    const auto* positions = mesh->channel(0);
-    if (!positions || !mesh->has_cpu_data() || positions->count() < 3) return false;
     const float det = unity_math::dot(a, unity_math::cross(b, cv));
-    if (!std::isfinite(det) || det == 0) return false;
+    if (!std::isfinite(det) || det == 0) return prev_mesh ? kSyncMeshTriChanged : 0;
+
+    // Orthogonal axis-aligned scale (no shear) within PhysX PxMeshScale limits [1e-6, 1e6] can
+    // share one local-space cooked PxTriangleMesh across all instances of this Mesh revision.
+    const float sx = a.x, sy = b.y, sz = cv.z;
+    const float off_a = a.y * a.y + a.z * a.z;
+    const float off_b = b.x * b.x + b.z * b.z;
+    const float off_c = cv.x * cv.x + cv.y * cv.y;
+    const float ax = std::abs(sx), ay = std::abs(sy), az = std::abs(sz);
+    const bool can_share_cooked =
+        std::isfinite(sx) && std::isfinite(sy) && std::isfinite(sz) &&
+        ax >= 1e-6f && ax <= 1e6f && ay >= 1e-6f && ay <= 1e6f && az >= 1e-6f && az <= 1e6f &&
+        off_a <= 1e-10f * sx * sx && off_b <= 1e-10f * sy * sy && off_c <= 1e-10f * sz * sz;
+
+    if (can_share_cooked) {
+        std::shared_ptr<const CookedTriangleMesh> cooked;
+        if (auto it = world.tri_meshes.find(mesh->revision()); it != world.tri_meshes.end()) {
+            cooked = it->second;
+        } else {
+            const auto* positions = mesh->channel(0);
+            if (!positions || !mesh->has_cpu_data() || positions->count() < 3)
+                return prev_mesh ? kSyncMeshTriChanged : 0;
+            TriangleMesh data;
+            data.vertices.reserve(positions->count());
+            for (uint32_t i = 0; i < positions->count(); ++i) {
+                float p[4];
+                positions->read_floats(i, p);
+                data.vertices.push_back({p[0], p[1], p[2]});
+            }
+            std::vector<uint32_t> indices;
+            for (int s = 0; s < mesh->submesh_count(); ++s) {
+                if (mesh->topology(s) != 0) continue;  // MeshTopology.Triangles
+                if (!mesh->read_indices(s, true, indices) || indices.size() % 3)
+                    return prev_mesh ? kSyncMeshTriChanged : 0;
+                data.indices.insert(data.indices.end(), indices.begin(), indices.end());
+            }
+            if (data.indices.empty()) return prev_mesh ? kSyncMeshTriChanged : 0;
+            cooked = world.scene->cook_triangle_mesh(data);
+            if (cooked) world.tri_meshes.emplace(mesh->revision(), cooked);
+        }
+        if (cooked) {
+            entry.id = world.scene->add_static_mesh(cooked, {sx, sy, sz}, {pos, rot}, layer, mask, c->creation,
+                                                    surface, listen, trig_listen);
+            if (entry.id) entry.shape.mesh = cooked;
+        }
+        return ((prev_mesh && prev_mesh != entry.shape.mesh) || (cooked && !entry.id)) ? kSyncMeshTriChanged : 0;
+    }
+
+    const auto* positions = mesh->channel(0);
+    if (!positions || !mesh->has_cpu_data() || positions->count() < 3)
+        return prev_mesh ? kSyncMeshTriChanged : 0;
     TriangleMesh data;
     data.vertices.reserve(positions->count());
     for (uint32_t i = 0; i < positions->count(); ++i) {
@@ -1330,15 +1411,16 @@ bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0,
     std::vector<uint32_t> indices;
     for (int s = 0; s < mesh->submesh_count(); ++s) {
         if (mesh->topology(s) != 0) continue;  // MeshTopology.Triangles
-        if (!mesh->read_indices(s, true, indices) || indices.size() % 3) return false;
+        if (!mesh->read_indices(s, true, indices) || indices.size() % 3)
+            return prev_mesh ? kSyncMeshTriChanged : 0;
         data.indices.insert(data.indices.end(), indices.begin(), indices.end());
     }
-    if (data.indices.empty()) return false;
+    if (data.indices.empty()) return prev_mesh ? kSyncMeshTriChanged : 0;
     if (det < 0) {
         for (size_t i = 0; i < data.indices.size(); i += 3) std::swap(data.indices[i + 1], data.indices[i + 2]);
     }
     entry.id = world.scene->add_static_mesh(data, {pos, rot}, layer, mask, c->creation, surface, listen, trig_listen);
-    return false;
+    return prev_mesh ? kSyncMeshTriChanged : 0;
 }
 
 template<class C, class T>
@@ -2051,6 +2133,13 @@ static void prune_unused_hulls() {
     }
 }
 
+static void prune_unused_tri_meshes() {
+    for (auto it = world.tri_meshes.begin(); it != world.tri_meshes.end();) {
+        if (it->second.use_count() == 1) it = world.tri_meshes.erase(it);
+        else ++it;
+    }
+}
+
 static void clear_pending_dirty() {
     world.pending_roots.clear();
     world.pending_roots_idx.clear();
@@ -2253,7 +2342,10 @@ static void sync_world(bool simulate, bool force_all = false) {
     world.has_triggers = world.has_triggers_meshes | world.has_triggers_boxes |
                          world.has_triggers_spheres | world.has_triggers_capsules;
     world.bodies.sync(*world.scene, simulate, world.removals);
-    if (run_meshes) prune_unused_hulls();
+    if (run_meshes) {
+        prune_unused_hulls();
+        prune_unused_tri_meshes();
+    }
     world.joints.sync(*world.scene, world.bodies, world.removals);
     world.instance_epoch = cur_instance;
     world.layer_epoch = cur_layer;
@@ -3417,7 +3509,12 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
     sort_unique_static(world.dirty_static_capsules);
     sort_unique(world.dirty_controllers);
     bool convex_rebuilt = false;
-    for (auto* mc : world.dirty_meshes) convex_rebuilt |= sync_mesh(mc, false);
+    bool tri_rebuilt = false;
+    for (auto* mc : world.dirty_meshes) {
+        const uint8_t flags = sync_mesh(mc, false);
+        convex_rebuilt |= (flags & kSyncMeshConvexChanged) != 0;
+        tri_rebuilt |= (flags & kSyncMeshTriChanged) != 0;
+    }
     for (const auto& item : world.dirty_static_boxes)
         sync_collider<BoxCollider, BoxShape>(item.c, BoxShape{item.c->center, item.c->size}, world.boxes, false,
                                              nullptr, nullptr, item.has_pose ? &item.pose : nullptr,
@@ -3495,6 +3592,7 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
                                     world.changed_body_creations.size());
     }
     if (convex_rebuilt) prune_unused_hulls();
+    if (tri_rebuilt) prune_unused_tri_meshes();
     for (auto* ctrl : world.dirty_controllers) {
         if (auto* t = active_transform(ctrl)) sync_controller(ctrl, t, false);
     }
@@ -3580,6 +3678,7 @@ static bool try_sync_structural_incremental() {
     };
 
     bool convex_rebuilt = false;
+    bool tri_rebuilt = false;
     for (const auto& item : items) {
         if (item.class_id == ClassID::Rigidbody) {
             body_tasks.push_back({static_cast<Rigidbody*>(item.ptr), item.instance_id, item.creation, item.flush_epoch});
@@ -3634,26 +3733,30 @@ static bool try_sync_structural_incremental() {
                 auto* mc = obj ? fast_object_cast<MeshCollider>(obj) : nullptr;
                 Transform* t = mc ? active_transform(mc) : nullptr;
                 if (!t) {
-                    world.removals.collect_one(world.meshes, item.creation);
-                    world.removals.collect_one(world.convexes, item.creation);
+                    tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
+                    convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
                     if (mc && mc->game_object)
                         if (Transform* ct = mc->game_object->transform()) push_body_ptr(attached_rigidbody(ct));
                     break;
                 }
                 world.colliders.upsert(mc, cur_flush);
                 if (Rigidbody* rb = attached_rigidbody(t)) {
-                    world.removals.collect_one(world.meshes, item.creation);
-                    world.removals.collect_one(world.convexes, item.creation);
+                    tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
+                    convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
                     push_body_ptr(rb);
                     break;
                 }
                 if (mc->convex) {
-                    world.removals.collect_one(world.meshes, item.creation);
+                    tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
+                    if (!mc->mesh_id) convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
                 } else {
-                    world.removals.collect_one(world.convexes, item.creation);
-                    if (mc->is_trigger) world.removals.collect_one(world.meshes, item.creation);
+                    convex_rebuilt |= world.removals.collect_one(world.convexes, item.creation);
+                    if (mc->is_trigger || !mc->mesh_id)
+                        tri_rebuilt |= world.removals.collect_one(world.meshes, item.creation);
                 }
-                convex_rebuilt |= sync_mesh(mc, false, cur_flush);
+                const uint8_t flags = sync_mesh(mc, false, cur_flush);
+                convex_rebuilt |= (flags & kSyncMeshConvexChanged) != 0;
+                tri_rebuilt |= (flags & kSyncMeshTriChanged) != 0;
                 break;
             }
             default:
@@ -3692,6 +3795,7 @@ static bool try_sync_structural_incremental() {
         }
     }
     if (convex_rebuilt) prune_unused_hulls();
+    if (tri_rebuilt) prune_unused_tri_meshes();
     if (joints_dirty) {
         world.joints.sync(*world.scene, world.bodies, world.removals);
     } else if (body_structural && !world.joints.empty()) {

@@ -1774,24 +1774,49 @@ bool chunk_bounds(const Cache& c, const Cache::Chunk& ch, Vector3& lo, Vector3& 
     return true;
 }
 
-// Whether a local-space box is inside the view (clip space), conservatively.
-bool box_visible(const Matrix4& local_to_clip, const Vector3& lo, const Vector3& hi) {
-    float mn[2] = {1e30f, 1e30f}, mx[2] = {-1e30f, -1e30f};
-    for (int i = 0; i < 8; i++) {
-        const float p[4] = {(i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z, 1.0f};
-        float o[4];
-        for (int r = 0; r < 4; r++)
-            o[r] = local_to_clip.at(r, 0) * p[0] + local_to_clip.at(r, 1) * p[1] + local_to_clip.at(r, 2) * p[2] +
-                   local_to_clip.at(r, 3) * p[3];
-        if (o[3] <= 1e-6f) return true;  // behind a perspective eye: don't guess
-        for (int a = 0; a < 2; a++) {
-            const float v = o[a] / o[3];
-            mn[a] = std::min(mn[a], v);
-            mx[a] = std::max(mx[a], v);
+// Gribb-Hartmann 6-plane frustum extracted once from an OpenGL-style local-to-clip matrix ([-w, w]).
+// Tests local-space AABBs via p-vertex dot products with zero divisions and conservative NaN handling.
+struct TilemapFrustum {
+    struct Plane {
+        float a, b, c, d;
+    };
+    Plane planes[6];
+    bool valid = false;
+
+    static TilemapFrustum from_local_to_clip(const Matrix4& m) {
+        TilemapFrustum f;
+        const float r0[4] = {m.at(0, 0), m.at(0, 1), m.at(0, 2), m.at(0, 3)};
+        const float r1[4] = {m.at(1, 0), m.at(1, 1), m.at(1, 2), m.at(1, 3)};
+        const float r2[4] = {m.at(2, 0), m.at(2, 1), m.at(2, 2), m.at(2, 3)};
+        const float r3[4] = {m.at(3, 0), m.at(3, 1), m.at(3, 2), m.at(3, 3)};
+        // Left, Right, Bottom, Top, Near, Far (X/Y first: 2D tilemaps reject mainly on X/Y).
+        f.planes[0] = {r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]};
+        f.planes[1] = {r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]};
+        f.planes[2] = {r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]};
+        f.planes[3] = {r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]};
+        f.planes[4] = {r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]};
+        f.planes[5] = {r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]};
+        f.valid = true;
+        for (const Plane& p : f.planes) {
+            if (!std::isfinite(p.a) || !std::isfinite(p.b) || !std::isfinite(p.c) || !std::isfinite(p.d)) {
+                f.valid = false;
+                break;
+            }
         }
+        return f;
     }
-    return !(mx[0] < -1.0f || mn[0] > 1.0f || mx[1] < -1.0f || mn[1] > 1.0f);
-}
+
+    bool box_visible(const Vector3& lo, const Vector3& hi) const {
+        if (!valid) return true;
+        for (const Plane& p : planes) {
+            const float px = (p.a >= 0.0f) ? hi.x : lo.x;
+            const float py = (p.b >= 0.0f) ? hi.y : lo.y;
+            const float pz = (p.c >= 0.0f) ? hi.z : lo.z;
+            if (p.a * px + p.b * py + p.c * pz + p.d < 0.0f) return false;
+        }
+        return true;
+    }
+};
 
 // Total GPU + CPU staging byte budget for tilemap chunk prewarm and residency.
 constexpr size_t kPrewarmChunkByteBudget = size_t(16) << 20;
@@ -2092,10 +2117,11 @@ size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, in
         return c.visible.size();
     }
     c.visible.clear();
+    const TilemapFrustum frustum = TilemapFrustum::from_local_to_clip(local_to_clip);
     for (uint32_t i : c.order) {
         Cache::Chunk& ch = c.chunks[i];
         Vector3 lo, hi;
-        if (!chunk_bounds(c, ch, lo, hi) || !box_visible(local_to_clip, lo, hi)) continue;
+        if (!chunk_bounds(c, ch, lo, hi) || !frustum.box_visible(lo, hi)) continue;
         // Only chunks in view are (re)built, and an animated chunk only while it's in view.
         if (build && !prepare_chunk(ch)) continue;
         ch.last_used = frame;

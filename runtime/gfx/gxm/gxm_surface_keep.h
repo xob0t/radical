@@ -10,6 +10,7 @@ namespace radical::gfx::gxm {
 struct SurfaceKeep {
     bool keep = false;             // its scenes store depth and stencil across splits
     bool keep_confirmed = false;   // a cross-scene load or lost test proved this surface needs cross-scene retention
+    bool depth_retained = false;   // explicit retain_depth() request; unlatches on discard_depth_stencil()
     bool stencil_probed = false;   // first stencil use already ran a one-time speculative keep probe
     bool stored_unloaded = false;  // an unconfirmed storing scene ended; demotes if never loaded before discard/clear
     bool depth_live = false;       // its depth may hold values other than the background, 0.0f
@@ -32,8 +33,14 @@ struct SceneKeepModes {
 
 inline SceneKeepModes begin_scene_modes(const SurfaceKeep* k) {
     SceneKeepModes m;
-    if (!k || !k->keep) return m;
+    if (!k) return m;
     const bool live = k->depth_live || k->stencil_live;
+    if (k->depth_retained) {
+        m.stores = true;
+        m.loads = live;
+        return m;
+    }
+    if (!k->keep) return m;
     // If a one-time speculative stencil probe stored a scene whose depth/stencil were never loaded before
     // being cleared, discarded, or dropped, stop ForceStore on subsequent scenes instead of latching forever.
     if (!k->keep_confirmed && k->stored_unloaded && !live) return m;
@@ -43,13 +50,16 @@ inline SceneKeepModes begin_scene_modes(const SurfaceKeep* k) {
 }
 
 // Commits surface-keep state once a scene with `m` actually begins:
-// - a load proves this surface preserves depth/stencil across splits (`keep_confirmed = true`);
+// - a load under `keep` proves this surface preserves depth/stencil across splits (`keep_confirmed = true`);
+//   a depth-only load driven purely by per-pass `depth_retained` never permanently latches `keep_confirmed`;
 // - a non-storing scene after an unconfirmed store completes demotion of the speculative probe.
 inline void on_begin_scene(SurfaceKeep* k, SceneKeepModes m) {
     if (!k) return;
     if (m.loads) {
-        k->keep_confirmed = true;
-        k->stored_unloaded = false;
+        if (k->keep && (!k->depth_retained || k->stencil_live)) {
+            k->keep_confirmed = true;
+            k->stored_unloaded = false;
+        }
     } else if (!m.stores && k->keep && !k->keep_confirmed && k->stored_unloaded) {
         k->keep = false;
         k->stored_unloaded = false;
@@ -60,7 +70,7 @@ inline void on_begin_scene(SurfaceKeep* k, SceneKeepModes m) {
 inline bool end_scene_keep(SurfaceKeep* k, bool scene_stores) {
     if (!k) return false;
     if (scene_stores) {
-        if (!k->keep_confirmed) k->stored_unloaded = true;
+        if (k->keep && !k->keep_confirmed) k->stored_unloaded = true;
         return false;
     }
     if (!k->depth_live && !k->stencil_live) return false;
@@ -71,18 +81,29 @@ inline bool end_scene_keep(SurfaceKeep* k, bool scene_stores) {
     return true;
 }
 
+// Requests depth retention for the current camera/pass without permanently latching `keep_confirmed`:
+// `discard_depth_stencil()` (at present() or release_temporary()) clears `depth_retained` so subsequent
+// non-deferred scenes or reused RTs return to on-chip ds=-- with zero ForceStore memory traffic.
+// Returns true when an already-open empty non-storing scene should end so the next draw starts storing.
+inline bool retain_depth_keep(SurfaceKeep* k, bool in_scene, bool scene_stores) {
+    if (!k) return false;
+    k->depth_retained = true;
+    return in_scene && !scene_stores && !k->depth_live && !k->stencil_live;
+}
+
 // Speculatively retains stencil once on a surface's first stencil write so an immediate mid-frame
 // scene split (target switch, readback, or upload-triggered finish) never loses stencil on the
 // first frame. If no subsequent scene reloads the stored stencil before discard/clear, the probe
 // demotes `keep` back to false (and `stencil_probed` prevents re-latching every frame); any later
 // real split is still caught and confirmed by `check_lost_keep`. Returns true when an already-open
 // non-storing scene should be split before the stencil draw so the stencil scene starts with
-// ForceStore enabled (only when depth isn't already live in that scene).
+// ForceStore enabled (only when depth isn't already live and the scene isn't already storing via
+// `depth_retained`).
 inline bool keep_on_stencil_use(SurfaceKeep* k, bool has_stencil, bool in_scene) {
     if (!k || !has_stencil || k->keep || k->stencil_probed) return false;
     k->keep = true;
     k->stencil_probed = true;
-    return in_scene && !k->depth_live;
+    return in_scene && !k->depth_live && !k->depth_retained;
 }
 
 // Marks depth/stencil contents dead (called only when the renderer knows no later pass reads
@@ -94,6 +115,7 @@ inline bool discard_needs_end_scene(bool active_in_scene) { return active_in_sce
 
 inline void reset_discarded_keep(SurfaceKeep* k) {
     if (!k) return;
+    k->depth_retained = false;
     k->depth_pending = false;
     k->stencil_pending = false;
     k->depth_live = false;
@@ -104,6 +126,13 @@ inline void reset_discarded_keep(SurfaceKeep* k) {
         k->keep = false;
         k->stored_unloaded = false;
     }
+}
+
+// Whether a depth/stencil clear to GXM's hardware background (0.0f / 0) is already satisfied
+// because clear() just opened a fresh scene (`!was_in_scene`) with ForceLoad=DISABLED (`!scene_loads`),
+// so the tile depth/stencil buffers already hold hardware background 0 without drawing a clear quad.
+inline bool clear_satisfied_by_scene_start(bool was_in_scene, bool scene_loads, bool is_background_value) {
+    return !was_in_scene && !scene_loads && is_background_value;
 }
 
 // Returns true if a clear to `z` must execute (false when depth already equals hardware

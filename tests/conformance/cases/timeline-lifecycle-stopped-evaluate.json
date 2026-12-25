@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-lifecycle",
+  "case": "stopped-evaluate",
+  "fps": 50
+}

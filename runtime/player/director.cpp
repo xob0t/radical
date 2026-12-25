@@ -628,11 +628,6 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
                 active = true;
                 break;
             }
-            // Also catch short trigger clips fully traversed during (prev_time, cur_time].
-            if (prev_time >= 0.0 && clip.start > prev_time && clip.start <= cur_time) {
-                active = true;
-                break;
-            }
         }
         set_active(target, active);
         pd = live_director(pd_id);
@@ -648,15 +643,18 @@ struct PendingPostPlayback {
     int32_t director_id = 0;
     uint64_t post_playback_epoch = 0;
     uint64_t seq = 0;
+    bool from_destroy = false;
     PlayableDirector::ActivationTrackState track;
 };
 std::vector<PendingPostPlayback> g_pending_post_playback;
 uint64_t g_post_playback_seq = 0;
 
 void apply_one_post_playback(const PendingPostPlayback& item, bool allow_destroying) {
-    PlayableDirector* pd = live_director(item.director_id);
-    if (!pd || pd->destroyed || (!allow_destroying && pd->destroying)) return;
-    if (pd->play_state != 0 || pd->post_playback_epoch != item.post_playback_epoch) return;
+    if (!item.from_destroy) {
+        PlayableDirector* pd = live_director(item.director_id);
+        if (!pd || pd->destroyed || (!allow_destroying && pd->destroying)) return;
+        if (pd->play_state != 0 || pd->post_playback_epoch != item.post_playback_epoch) return;
+    }
     const auto& tr = item.track;
     GameObject* target = live_game_object(tr.target_id);
     if (!target || target->destroying || g_unloading_scenes.count(target->scene_handle)) return;
@@ -828,7 +826,7 @@ void new_graph(PlayableDirector* pd) {
 // post-playback state (Active, Inactive, Revert; LeaveAsIs does nothing), then its AnimationTracks let go of their
 // Animators (anim::release_timeline). Targets being destroyed or in a scene being unloaded are left alone. False when
 // the director went away during the callbacks.
-bool release_graph(PlayableDirector* pd, bool defer_activation = false) {
+bool release_graph(PlayableDirector* pd, bool defer_activation = false, bool from_destroy = false) {
     const int32_t pd_id = pd->instance_id;
     {
         std::vector<int32_t> animators;
@@ -849,7 +847,7 @@ bool release_graph(PlayableDirector* pd, bool defer_activation = false) {
         for (auto& tr : tracks) {
             if (tr.target_id && tr.post_playback_state != 3) {
                 g_pending_post_playback.push_back(
-                    {pd_id, pd->post_playback_epoch, ++g_post_playback_seq, std::move(tr)});
+                    {pd_id, pd->post_playback_epoch, ++g_post_playback_seq, from_destroy, std::move(tr)});
             }
         }
     } else {
@@ -888,6 +886,7 @@ void director_play(PlayableDirector* pd) {
     }
     pd->play_state = 1;
     pd->started_initial = true;
+    pd->resume_on_enable = false;
     // The next directors' pass holds its start time, as Unity's first update of a played graph: the pass of this frame
     // when it is played before it (Awake, Start, Update), the next frame's when it is played during it (another
     // director's stopped event: tests/conformance timeline-chain) or after it.
@@ -915,6 +914,7 @@ void director_stop(PlayableDirector* pd) {
     const bool was_active = pd->graph_active || pd->play_state != 0;
     pd->play_state = 0;
     pd->graph_active = false;
+    pd->resume_on_enable = false;
     pd->time = 0.0;
     pd->time_dirty = false;
     pd->eval_pending = false;
@@ -938,6 +938,7 @@ void director_stop(PlayableDirector* pd) {
 void director_pause(PlayableDirector* pd) {
     if (!pd || pd->destroying || pd->play_state == 0) return;
     pd->play_state = 0;
+    pd->resume_on_enable = false;
     pd->eval_done = false;
     pd->play_epoch++;
     send_director_event(pd, "SendOnPlayableDirectorPause", "paused");
@@ -949,6 +950,7 @@ void director_resume(PlayableDirector* pd) {
     if (!pd || pd->destroying || pd->play_state == 1 || !pd->graph_active) return;
     ensure_director_parsed(pd);
     pd->play_state = 1;
+    pd->resume_on_enable = false;
     pd->eval_done = false;
     pd->play_epoch++;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
@@ -985,6 +987,17 @@ void director_set_wrap_mode(PlayableDirector* pd, int32_t mode) {
 void director_evaluate(PlayableDirector* pd) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
+    ensure_director_parsed(pd);
+    // Unity's Evaluate() on a stopped director with a playableAsset creates a valid paused graph so
+    // playableGraph.IsValid() is true and later Stop()/SetActive(false)/Destroy() release it cleanly.
+    if (!pd->graph_active && pd->playable_asset()) {
+        if (pd->bindings_stale_on_stop) {
+            director_rebind_outputs(pd);
+            pd = live_director(pd_id);
+            if (!pd || pd->destroying) return;
+        }
+        new_graph(pd);
+    }
     pd->time_dirty = false;
     pd->eval_pending = false;
     pd->play_epoch++;
@@ -993,6 +1006,13 @@ void director_evaluate(PlayableDirector* pd) {
     evaluate_director_interval(pd, -1.0, pd->time, true);
     pd = live_director(pd_id);
     if (!pd || pd->destroying || pd->play_epoch != epoch_before) return;
+    if (pd->play_state == 0) {
+        // The synchronous pose is already written to the scene; release AnimationTrack locks while paused/stopped
+        // so bound external Animators with controllers resume on PreLateUpdate rather than staying frozen.
+        release_animation_tracks(pd);
+        pd = live_director(pd_id);
+        if (!pd || pd->destroying) return;
+    }
     if (pd->play_state == 1 && pd->wrap_mode == 2 && pd->duration > 0.0 && pd->time >= pd->duration) {
         if (pd->has_activation_track || !pd->activation_tracks.empty()) {
             pd->eval_done = true;
@@ -1183,11 +1203,60 @@ void director_destroyed(PlayableDirector* pd) {
     if (!pd->graph_active) return;
     pd->graph_active = false;
     pd->play_state = 0;
+    pd->resume_on_enable = false;
+    pd->time = 0.0;
     pd->time_dirty = false;
     pd->eval_pending = false;
     pd->eval_done = false;
     pd->end_evaluated = false;
-    release_graph(pd);
+    if (!release_graph(pd, /*defer_activation=*/true, /*from_destroy=*/true)) return;
+    pd = live_director(pd_id);
+    if (pd && !pd->destroyed) send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
+}
+
+void director_deactivate(PlayableDirector* pd) {
+    if (!pd || pd->destroying || pd->destroyed) return;
+    const int32_t pd_id = pd->instance_id;
+    const bool was_active = pd->play_state != 0 || pd->graph_active;
+    pd->play_state = 0;
+    pd->graph_active = false;
+    pd->started_initial = false;
+    pd->resume_on_enable = false;
+    pd->time_dirty = false;
+    pd->eval_pending = false;
+    pd->eval_done = false;
+    pd->end_evaluated = false;
+    if (was_active) {
+        pd->play_epoch++;
+        pd->post_playback_epoch++;
+        if (!release_graph(pd, /*defer_activation=*/true)) return;
+        pd = live_director(pd_id);
+    }
+    if (pd && !pd->destroying && pd->bindings_stale_on_stop) director_rebind_outputs(pd);
+}
+
+void director_set_enabled(PlayableDirector* pd, bool enabled) {
+    if (!pd || pd->destroying || pd->destroyed) return;
+    if (!enabled) {
+        if (pd->play_state == 1) {
+            // Unity's director.enabled = false pauses the graph without destroying it or running ActivationTrack
+            // post-playback, while releasing AnimationTrack ownership so bound Animators resume their controller.
+            pd->resume_on_enable = true;
+            pd->play_state = 0;
+            pd->eval_done = false;
+            pd->play_epoch++;
+            release_animation_tracks(pd);
+        }
+        return;
+    }
+    if (!pd->game_object || !active_in_hierarchy(pd->game_object)) return;
+    if (pd->resume_on_enable && pd->graph_active) {
+        pd->resume_on_enable = false;
+        director_resume(pd);
+    } else if (!pd->started_initial && pd->initial_state == 1 && pd->play_state == 0) {
+        pd->started_initial = true;
+        director_play(pd);
+    }
 }
 
 PlayableGraphHandle director_graph(const PlayableDirector* pd) {

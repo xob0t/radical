@@ -120,6 +120,12 @@ namespace UnityEngine
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void NativeReport(string message);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern int NativeLazy(int value);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern int NativeMissing(int value);
     }
 
     // Engine icalls on nested types: Radical registers them as Ns.Outer/Inner::Method(params), with
@@ -585,6 +591,30 @@ namespace RadicalBridgeTest
         public int NestedIcall(int v)
         {
             return UnityEngine.ParticleSystem.MainModule.NestedScale(v, UnityEngine.ParticleSystem.Mode.On);
+        }
+
+        // Second distinct callsite to UnityEngine.Debug.NativeAdd (shares the single BSS slot
+        // with FixedUpdateTick).
+        public static int NativeAddSecondSite(int a, int b)
+        {
+            return UnityEngine.Debug.NativeAdd(a, b);
+        }
+
+        // Two distinct callsites to a lazily registered icall: host_test resolves at A, swaps the
+        // registry entry, and verifies B still invokes A's cached pointer from the shared slot.
+        public static int CallLazyIcallA(int v)
+        {
+            return UnityEngine.Debug.NativeLazy(v);
+        }
+
+        public static int CallLazyIcallB(int v)
+        {
+            return UnityEngine.Debug.NativeLazy(v);
+        }
+
+        public static int CallMissingIcall(int v)
+        {
+            return UnityEngine.Debug.NativeMissing(v);
         }
 
         private static int ScaleThroughBase(UnityEngine.ManagedScale target) { return target.Scale(7); }

@@ -28,6 +28,11 @@ struct ConvexHull {
     Owned<PxConvexMesh> mesh;
 };
 
+struct CookedTriangleMesh {
+    std::shared_ptr<Sdk> sdk;  // the mesh can outlive the scene that cooked it
+    Owned<PxTriangleMesh> mesh;
+};
+
 namespace {
 
 static_assert(PX_PHYSICS_VERSION == 0x04010200, "Physics3D needs the pinned PhysX 4.1.2 headers");
@@ -98,6 +103,7 @@ struct Geometry {
 
 struct Dispatcher final : PxCpuDispatcher {
     WorkerPool pool;
+    bool inline_step = false;
 
     static void run_task(void* ptr) {
         auto* task = static_cast<PxBaseTask*>(ptr);
@@ -110,10 +116,23 @@ struct Dispatcher final : PxCpuDispatcher {
     }
 
     void submitTask(PxBaseTask& task) override {
+        if (inline_step) {
+            task.run();
+            task.release();
+            return;
+        }
         pool.submit(&task, &Dispatcher::run_task);
     }
 
-    uint32_t getWorkerCount() const override { return pool.worker_count(); }
+    // Report total participating threads (background workers + cooperative main thread) during
+    // parallel steps so a 1-worker Vita pool (Core 2 + Core 0) still partitions broadphase,
+    // narrowphase, and solver work across 2 threads. Return 0 during inline steps so PhysX skips
+    // multi-threaded task splitting overhead completely.
+    uint32_t getWorkerCount() const override {
+        if (inline_step) return 0;
+        const uint32_t workers = pool.worker_count();
+        return workers > 0 ? workers + 1 : 0;
+    }
 };
 
 // Completion task chained onto PxScene::simulate() so the main thread can cooperatively
@@ -779,12 +798,20 @@ struct Scene::Impl {
     static constexpr uint32_t kQueryDynamicRebuildThreshold = 48;
     static constexpr uint32_t kStepStaticRebuildThreshold = 16;
     static constexpr uint32_t kStepDynamicRebuildThreshold = 16;
+    // Below this many non-kinematic dynamic bodies, running PhysX tasks inline on the main thread
+    // avoids mutex + kernel condvar wakeups for tiny sequential steps while keeping full worker
+    // parallelism for multi-body / ragdoll / combat scenes. non_kinematic_dynamic_count
+    // intentionally counts sleeping dynamics too so wakeups from impulses/contacts are never missed.
+    static constexpr uint32_t kParallelDynamicThreshold = 4;
     mutable uint32_t unindexed_static_adds = 0;
     mutable uint32_t unindexed_dynamic_adds = 0;
     mutable bool query_committed = false;
     mutable uint64_t pruner_rebuild_count = 0;
     uint64_t dynamic_pose_writes = 0;
     mutable uint64_t moved_dynamic_marks = 0;
+    uint64_t triangle_mesh_cook_count = 0;
+    uint64_t inline_step_count = 0;
+    uint64_t parallel_step_count = 0;
     std::vector<BodyId> step_active_ids;
 
     // Per-layer active query shape counts and bitmasks, split by static vs dynamic pruner.
@@ -1393,11 +1420,14 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, floa
     return result;
 }
 
-uint32_t Scene::worker_count() const { return impl_->dispatcher.getWorkerCount(); }
+uint32_t Scene::worker_count() const { return impl_->dispatcher.pool.worker_count(); }
 const std::vector<BodyId>& Scene::step_active_bodies() const { return impl_->step_active_ids; }
 uint64_t Scene::pruner_rebuild_count_for_test() const { return impl_->pruner_rebuild_count; }
 uint64_t Scene::dynamic_pose_writes_for_test() const { return impl_->dynamic_pose_writes; }
 uint64_t Scene::moved_dynamic_marks_for_test() const { return impl_->moved_dynamic_marks; }
+uint64_t Scene::triangle_mesh_cook_count_for_test() const { return impl_->triangle_mesh_cook_count; }
+uint64_t Scene::inline_step_count_for_test() const { return impl_->inline_step_count; }
+uint64_t Scene::parallel_step_count_for_test() const { return impl_->parallel_step_count; }
 
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
@@ -1453,27 +1483,22 @@ std::shared_ptr<const ConvexHull> Scene::cook_convex(const std::vector<Vector3>&
     return hull;
 }
 
-BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
-                              uint32_t collider, const Surface& surface, uint8_t contact_listen,
-                              bool trigger_listen) {
-    auto& w = *impl_;
-    const auto transform = px(pose);
-    if (!w.next || !transform.isValid() || layer >= 32 || mesh.vertices.size() < 3 ||
-        mesh.vertices.size() > UINT32_MAX || mesh.indices.empty() || mesh.indices.size() % 3 ||
-        mesh.indices.size() > UINT32_MAX) return no_body;
+std::shared_ptr<const CookedTriangleMesh> Scene::cook_triangle_mesh(const TriangleMesh& mesh) {
+    if (mesh.vertices.size() < 3 || mesh.vertices.size() > UINT32_MAX ||
+        mesh.indices.empty() || mesh.indices.size() % 3 || mesh.indices.size() > UINT32_MAX) return {};
     for (auto v : mesh.vertices)
-        if (!px(v).isFinite()) return no_body;
+        if (!px(v).isFinite()) return {};
     // Cooking can clean individual degenerate faces, but reports an internal error if none survive.
     bool has_area = false;
     for (size_t i = 0; i < mesh.indices.size(); i += 3) {
         const auto a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
-        if (a >= mesh.vertices.size() || b >= mesh.vertices.size() || c >= mesh.vertices.size()) return no_body;
+        if (a >= mesh.vertices.size() || b >= mesh.vertices.size() || c >= mesh.vertices.size()) return {};
         const auto origin = px(mesh.vertices[a]);
         const float area2 = (px(mesh.vertices[b]) - origin).cross(px(mesh.vertices[c]) - origin).magnitudeSquared();
-        if (!std::isfinite(area2)) return no_body;
+        if (!std::isfinite(area2)) return {};
         if (area2 > 0) has_area = true;
     }
-    if (!has_area) return no_body;
+    if (!has_area) return {};
 
     PxTriangleMeshDesc desc;
     desc.points.count = PxU32(mesh.vertices.size());
@@ -1483,17 +1508,43 @@ BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned laye
     desc.triangles.stride = 3 * sizeof(uint32_t);
     desc.triangles.data = mesh.indices.data();
 
+    auto sdk = impl_->sdk;
+    auto* cooking = sdk->cooker();
+    if (!cooking) return {};
+    auto cooked = std::make_shared<CookedTriangleMesh>();
+    cooked->sdk = sdk;
+    cooked->mesh.reset(cooking->createTriangleMesh(desc, sdk->physics->getPhysicsInsertionCallback()));
+    if (!cooked->mesh) return {};
+    ++impl_->triangle_mesh_cook_count;
+    return cooked;
+}
+
+BodyId Scene::add_static_mesh(const std::shared_ptr<const CookedTriangleMesh>& cooked, Vector3 scale, Pose pose,
+                              unsigned layer, uint32_t collision_mask, uint32_t collider,
+                              const Surface& surface, uint8_t contact_listen, bool trigger_listen) {
+    auto& w = *impl_;
+    const auto transform = px(pose);
+    if (!w.next || !cooked || !cooked->mesh || !transform.isValid() || layer >= 32) return no_body;
+    const PxTriangleMeshGeometry geom(cooked->mesh.get(), PxMeshScale(px(scale)));
+    if (!geom.isValid()) return no_body;
     auto& physics = *w.sdk->physics;
-    auto* cooking = w.sdk->cooker();
-    if (!cooking) return no_body;
-    Owned<PxTriangleMesh> cooked{cooking->createTriangleMesh(desc, physics.getPhysicsInsertionCallback())};
-    if (!cooked) return no_body;
     // The attached shape retains its own mesh reference until actor removal.
     Owned<PxRigidActor> actor{physics.createRigidStatic(transform)};
-    if (!actor || !w.attach(*actor, PxTriangleMeshGeometry(cooked.get()), PxTransform(PxIdentity),
+    if (!actor || !w.attach(*actor, geom, PxTransform(PxIdentity),
                             layer, collision_mask, collider, false, 0, surface, contact_listen, trigger_listen))
         return no_body;
     return w.insert(std::move(actor));
+}
+
+BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
+                              uint32_t collider, const Surface& surface, uint8_t contact_listen,
+                              bool trigger_listen) {
+    auto& w = *impl_;
+    if (!w.next || !px(pose).isValid() || layer >= 32) return no_body;
+    auto cooked = cook_triangle_mesh(mesh);
+    if (!cooked) return no_body;
+    return add_static_mesh(cooked, {1, 1, 1}, pose, layer, collision_mask, collider,
+                           surface, contact_listen, trigger_listen);
 }
 
 BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, size_t count) {
@@ -2200,16 +2251,23 @@ bool Scene::step(float seconds) {
     impl_->contacts.reports.clear();
     impl_->step_active_ids.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
-    if (impl_->dispatcher.getWorkerCount() > 0) {
+    const bool use_parallel = impl_->dispatcher.pool.worker_count() > 0 &&
+                              impl_->non_kinematic_dynamic_count >= Impl::kParallelDynamicThreshold;
+    if (use_parallel) {
+        ++impl_->parallel_step_count;
         StepWaiter waiter;
         waiter.pool = &impl_->dispatcher.pool;
+        impl_->dispatcher.inline_step = false;
         impl_->dispatcher.pool.begin_step();
         waiter.setContinuation(*impl_->scene->getTaskManager(), nullptr);
         impl_->scene->simulate(seconds, &waiter);
         waiter.removeReference();
         impl_->dispatcher.pool.help_until_step_done();
     } else {
+        ++impl_->inline_step_count;
+        impl_->dispatcher.inline_step = true;
         impl_->scene->simulate(seconds);
+        impl_->dispatcher.inline_step = false;
     }
     PxU32 error = 0;
     const bool ok = impl_->scene->fetchResults(true, &error) && !error;
