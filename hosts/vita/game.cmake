@@ -178,6 +178,7 @@ if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
   else()
     set(_CUR_TEST_CONTROLS_NORM "OFF")
   endif()
+  set(_SDK_USE_PRELOWER FALSE)
   if(RADICAL_SDK_HEAP_MB STREQUAL "${RADICAL_VITA_HEAP_MB}" AND
      RADICAL_SDK_TEST_CONTROLS STREQUAL "${_CUR_TEST_CONTROLS_NORM}" AND
      EXISTS "${_SDK_DIR}/libradical_vita_host.a")
@@ -187,8 +188,14 @@ if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
       file(WRITE "${_SDK_LINK_STUB}" "/* Empty TU for prebuilt engine SDK link. */\n")
     endif()
     add_executable(radical_vita_game "${_SDK_LINK_STUB}")
-    set(_HOST_SDK_LIB -Wl,--whole-archive "${_SDK_DIR}/libradical_vita_host.a" -Wl,--no-whole-archive)
-    message(STATUS "Radical Vita engine SDK: linking prebuilt SDK from ${_SDK_DIR} (zero engine/host C++ compiles)")
+    if(RADICAL_SDK_PRELOWERED_OBJECT AND EXISTS "${_SDK_DIR}/${RADICAL_SDK_PRELOWERED_OBJECT}")
+      set(_SDK_USE_PRELOWER TRUE)
+      set(_HOST_SDK_LIB)
+      message(STATUS "Radical Vita engine SDK: linking pre-lowered native ARMv7 SDK ${_SDK_DIR}/${RADICAL_SDK_PRELOWERED_OBJECT} (non-LTO link)")
+    else()
+      set(_HOST_SDK_LIB -Wl,--whole-archive "${_SDK_DIR}/libradical_vita_host.a" -Wl,--no-whole-archive)
+      message(STATUS "Radical Vita engine SDK: linking prebuilt SDK from ${_SDK_DIR} (zero engine/host C++ compiles)")
+    endif()
   else()
     add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp hosts/vita/heap.cpp)
     set(_boot_mask "${CMAKE_CURRENT_LIST_DIR}/shader_boot.png")
@@ -208,14 +215,23 @@ if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
   target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
     -Wl,--wrap=_ZSt20__throw_system_errori
     -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
-  if(RADICAL_VITA_LTO AND RADICAL_VITA_LTO_FLAG)
+  if(RADICAL_VITA_LTO AND RADICAL_VITA_LTO_FLAG AND NOT _SDK_USE_PRELOWER)
     target_compile_options(radical_vita_game PRIVATE -fno-lto)
     target_link_options(radical_vita_game PRIVATE ${RADICAL_VITA_LTO_FLAG})
   endif()
+  if(_SDK_USE_PRELOWER)
+    set(_ENGINE_SDK_LEADING "${_SDK_DIR}/${RADICAL_SDK_PRELOWERED_OBJECT}")
+    set(_ENGINE_SDK_GROUP_LIBS ${_AOT_LIBS})
+  else()
+    set(_ENGINE_SDK_LEADING
+      ${_HOST_SDK_LIB}
+      -Wl,--whole-archive "${_SDK_DIR}/libradical_runtime.a" -Wl,--no-whole-archive
+    )
+    set(_ENGINE_SDK_GROUP_LIBS ${_SDK_EXTRA_ARCHIVES} ${_AOT_LIBS})
+  endif()
   target_link_libraries(radical_vita_game PRIVATE
-    ${_HOST_SDK_LIB}
-    -Wl,--whole-archive "${_SDK_DIR}/libradical_runtime.a" -Wl,--no-whole-archive
-    -Wl,--start-group ${_SDK_EXTRA_ARCHIVES} ${_AOT_LIBS} -Wl,--end-group
+    ${_ENGINE_SDK_LEADING}
+    -Wl,--start-group ${_ENGINE_SDK_GROUP_LIBS} -Wl,--end-group
     SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub SceShaccCg_stub SceSysmodule_stub
     SceAppUtil_stub SceAppMgr_stub ScePower_stub SceCommonDialog_stub SceNpTrophy_stub_weak SceNpManager_stub_weak
     SceKernelDmacMgr_stub
