@@ -2,6 +2,7 @@
 
 #include "core/unity_math.h"
 #include "navigation/agent.h"
+#include "navigation/obstacle.h"
 #include "navigation/surface.h"
 #include "player/player.h"
 #include "scripting/managed.h"
@@ -528,6 +529,59 @@ void corners() {
     check(a.position.x > start, "acceleration survives sub-ULP first steps");
 }
 
+void parented_transform_sync() {
+    GameObject parent_go, unrelated_go;
+    Transform parent_tr, unrelated_tr;
+    parent_go.add_component(&parent_tr);
+    unrelated_go.add_component(&unrelated_tr);
+    parent_tr.set_position({1, 0, 2});
+
+    Actor child;
+    child.transform.set_parent(&parent_tr, false);
+    child.transform.set_local_position({1, 0.5f, 2});  // world (2, 0.5, 4) -> ramp y=1
+    update_agents(0.02f);
+    check(child.a.on_mesh(), "parented agent binds on ramp");
+    expect_near(child.a.position.x, 2, 1e-5, "parented agent world x");
+    expect_near(child.a.position.y, 1, 1e-5, "parented agent projected y");
+
+    // Moving an unrelated transform must not disturb stationary parented agent sync.
+    unrelated_tr.set_position({99, 0, 0});
+    sync_agents();
+    expect_near(child.a.position.x, 2, 1e-5, "unrelated transform keeps parented agent position");
+
+    // Moving the parent moves the parented agent's world position on sync.
+    parent_tr.set_position({3, 0, 2});
+    sync_agents();
+    expect_near(child.a.position.x, 4, 1e-5, "parent move updates parented agent world x");
+
+    // Parented obstacle updates carve position when parent moves and stays steady when unrelated moves.
+    GameObject obs_go;
+    Transform obs_tr;
+    Obstacle obs;
+    obs_go.add_component(&obs_tr);
+    obs_go.add_component(&obs);
+    obs_tr.set_parent(&parent_tr, false);
+    obs_tr.set_local_position({2, 1.0f, 2});  // world (5, 1, 4)
+    obs.settings.shape = 1;
+    obs.settings.extents = {0.2f, 1.0f, 0.2f};
+    obs.settings.carve = true;
+    obs.settings.only_stationary = false;
+    update_obstacles(0);
+    Hit hit;
+    check(!sample_position({5, 1, 4}, 0.1f, -1, hit), "parented obstacle carves at world position");
+    const auto rev_before = revision();
+    unrelated_tr.set_position({100, 0, 0});
+    update_obstacles(0.02f);
+    check(revision() == rev_before, "unrelated transform leaves parented obstacle revision unchanged");
+    parent_tr.set_position({4, 0, 2});  // obstacle world moves to (6, 1, 4)
+    update_obstacles(0.02f);
+    check(sample_position({5, 1, 4}, 0.1f, -1, hit), "parent move clears old obstacle hole");
+    check(!sample_position({6, 1, 4}, 0.1f, -1, hit), "parent move carves new obstacle hole");
+    obs.enabled = false;
+    update_obstacles(0);
+    set_carve_boxes({});
+}
+
 }  // namespace
 
 int main() {
@@ -545,6 +599,7 @@ int main() {
     arrival();
     corner_distance();
     corners();
+    parented_transform_sync();
     changing_obstacles();
     lifecycle();
     return summary("navmesh_agent");

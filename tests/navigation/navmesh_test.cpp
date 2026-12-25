@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <utility>
 
 #include "navigation/surface.h"
@@ -943,6 +944,313 @@ void corridor_buffer_paths_and_raycasts() {
     deactivate(1);
 }
 
+void validate_tile_bv_tree(const dtMeshTile* t) {
+    CHECK(t && t->header);
+    const dtMeshHeader& h = *t->header;
+    CHECK(h.polyCount > 0);
+    CHECK(h.bvNodeCount == 2 * h.polyCount - 1);
+    CHECK(t->bvTree != nullptr);
+    std::vector<int> seen(h.polyCount, 0);
+    std::function<void(int, int)> check_subtree = [&](int idx, int limit) {
+        CHECK(idx >= 0 && idx < limit);
+        const dtBVNode& n = t->bvTree[idx];
+        for (int k = 0; k < 3; ++k) CHECK(n.bmin[k] <= n.bmax[k]);
+        if (n.i >= 0) {
+            CHECK(n.i < h.polyCount);
+            seen[n.i]++;
+            return;
+        }
+        const int end = idx - n.i;
+        CHECK(end > idx + 1 && end <= limit);
+        for (int c = idx + 1; c < end; ++c) {
+            for (int k = 0; k < 3; ++k) {
+                CHECK(t->bvTree[c].bmin[k] >= n.bmin[k]);
+                CHECK(t->bvTree[c].bmax[k] <= n.bmax[k]);
+            }
+        }
+        const int left = idx + 1;
+        const int left_end = t->bvTree[left].i >= 0 ? left + 1 : left - t->bvTree[left].i;
+        CHECK(left_end > left && left_end < end);
+        check_subtree(left, left_end);
+        check_subtree(left_end, end);
+    };
+    check_subtree(0, h.bvNodeCount);
+    for (int count : seen) CHECK(count == 1);
+}
+
+void carved_bv_tree_and_incremental_updates() {
+    // 5x5 connected grid of 2x2 tiles: x in [2, 12], z in [2, 12] (tile coords 1..5).
+    Bake grid = floor_bake();
+    grid.tiles.clear();
+    for (int tz = 1; tz <= 5; ++tz) {
+        for (int tx = 1; tx <= 5; ++tx) {
+            const unsigned portals = (tx > 1 ? 16u : 0u) | (tx < 5 ? 1u : 0u) |
+                                     (tz > 1 ? 64u : 0u) | (tz < 5 ? 4u : 0u);
+            grid.tiles.push_back(tile(tx, tz, portals, 0, 0.f));
+        }
+    }
+    auto tile_index = [](int tx, int tz) { return (tz - 1) * 5 + (tx - 1); };
+    auto tile_at = [](const dtNavMesh& m, int i) { return m.getTile(i); };
+
+    // 1. BV-tree structural validity on carved tiles (boxes, rotated boxes, capsules)
+    //    and exact query parity vs linear scan (bvNodeCount == 0).
+    std::shared_ptr<Surface> s = decode(grid);
+    CHECK(bool(s));
+    activate(1, s);
+    const std::vector<CarveBox> initial_boxes = {
+        {{5.0f, 0.f, 5.0f}, {0.2f, 0.5f, 0.2f}, identity, 1},
+        {{9.0f, 0.f, 9.0f}, {0.2f, 0.5f, 0.15f}, {0, std::sin(0.35f), 0, std::cos(0.35f)}, 1},
+        {{7.0f, 0.f, 5.0f}, {0.25f, 0.5f, 0.25f}, identity, 0},  // capsule straddling seam
+    };
+    set_carve_boxes(initial_boxes);
+    CHECK(bool(s->carved));
+    for (int i = 0; i < s->carved->mesh.getMaxTiles(); ++i) {
+        const dtMeshTile* t = tile_at(s->carved->mesh, i);
+        if (t && t->header) validate_tile_bv_tree(t);
+    }
+
+    // Record query results with BV trees enabled, then compare against a fresh surface
+    // whose carved tiles have bvNodeCount zeroed out (forcing O(N) linear scan).
+    // Use asymmetric probe positions inside holes so the nearest point on the boundary is unique
+    // (at the exact center of a symmetric square/octagon hole, multiple sides tie at equal distance).
+    const Vector3 probes[] = {
+        {4.92f, 0.f, 5.03f}, {4.3f, 0.f, 5.0f}, {7.08f, 0.f, 5.02f}, {7.6f, 0.f, 5.0f},
+        {9.07f, 0.f, 8.94f}, {8.2f, 0.f, 8.8f}, {3.0f, 0.f, 3.0f}, {11.5f, 0.f, 11.5f},
+        {6.0f, 1.2f, 6.0f}, {9.4f, 0.5f, 9.1f},
+    };
+    // Also check exact symmetric hole centers match distance identically.
+    const Vector3 center_probes[] = {{5.0f, 0.f, 5.0f}, {7.0f, 0.f, 5.0f}, {9.0f, 0.f, 9.0f}};
+    std::vector<Hit> bv_samples, bv_centers, bv_rays;
+    std::vector<Path> bv_paths;
+    for (Vector3 p : probes) {
+        Hit h;
+        sample_position(p, 2.5f, -1, h);
+        bv_samples.push_back(h);
+    }
+    for (Vector3 p : center_probes) {
+        Hit h;
+        sample_position(p, 2.5f, -1, h);
+        bv_centers.push_back(h);
+    }
+    const std::pair<Vector3, Vector3> pairs[] = {
+        {{2.5f, 0.f, 5.0f}, {11.5f, 0.f, 5.0f}},
+        {{2.5f, 0.f, 2.5f}, {11.5f, 0.f, 11.5f}},
+        {{4.2f, 0.f, 4.2f}, {10.5f, 0.f, 10.5f}},
+        {{6.2f, 0.f, 3.0f}, {8.5f, 0.f, 10.5f}},
+    };
+    for (auto [a, b] : pairs) {
+        Hit h;
+        raycast(a, b, -1, h);
+        bv_rays.push_back(h);
+        Path p;
+        calculate_path(a, b, -1, p);
+        CHECK(p.status == Status::Complete);
+        bv_paths.push_back(std::move(p));
+    }
+
+    // Compare against forced linear scan (bvNodeCount = 0 on every tile).
+    std::shared_ptr<Surface> linear = decode(grid);
+    deactivate(1);
+    activate(1, linear);
+    for (int i = 0; i < linear->carved->mesh.getMaxTiles(); ++i) {
+        const dtMeshTile* t = tile_at(linear->carved->mesh, i);
+        if (t && t->header) const_cast<dtMeshHeader*>(t->header)->bvNodeCount = 0;
+    }
+    for (size_t i = 0; i < std::size(probes); ++i) {
+        Hit h;
+        sample_position(probes[i], 2.5f, -1, h);
+        CHECK(h.hit == bv_samples[i].hit && h.mask == bv_samples[i].mask);
+        if (h.hit) {
+            CHECK(std::abs(h.distance - bv_samples[i].distance) < 1e-4f);
+            CHECK(std::abs(h.position.x - bv_samples[i].position.x) < 1e-4f);
+            CHECK(std::abs(h.position.y - bv_samples[i].position.y) < 1e-4f);
+            CHECK(std::abs(h.position.z - bv_samples[i].position.z) < 1e-4f);
+        }
+    }
+    for (size_t i = 0; i < std::size(center_probes); ++i) {
+        Hit h;
+        sample_position(center_probes[i], 2.5f, -1, h);
+        CHECK(h.hit == bv_centers[i].hit && h.mask == bv_centers[i].mask);
+        if (h.hit) CHECK(std::abs(h.distance - bv_centers[i].distance) < 1e-4f);
+    }
+    for (size_t i = 0; i < std::size(pairs); ++i) {
+        Hit h;
+        raycast(pairs[i].first, pairs[i].second, -1, h);
+        CHECK(h.hit == bv_rays[i].hit && h.mask == bv_rays[i].mask);
+        if (h.hit) {
+            CHECK(std::abs(h.distance - bv_rays[i].distance) < 1e-4f);
+            CHECK(std::abs(h.position.x - bv_rays[i].position.x) < 1e-4f);
+            CHECK(std::abs(h.position.z - bv_rays[i].position.z) < 1e-4f);
+        }
+        Path p;
+        calculate_path(pairs[i].first, pairs[i].second, -1, p);
+        CHECK(p.status == bv_paths[i].status && p.corners.size() == bv_paths[i].corners.size());
+        for (size_t k = 0; k < p.corners.size(); ++k) {
+            CHECK(std::abs(p.corners[k].x - bv_paths[i].corners[k].x) < 1e-4f);
+            CHECK(std::abs(p.corners[k].z - bv_paths[i].corners[k].z) < 1e-4f);
+        }
+    }
+    deactivate(1);
+
+    // 2. Incremental in-place updates: CarvedMesh and untouched tile buffers are reused,
+    //    vanishing/reappearing tiles and total wipeout/recovery work, and final state matches
+    //    a fresh full carve identically.
+    set_carve_boxes({});
+    s = decode(grid);
+    activate(1, s);
+    const CarveBox obs_a{{5.0f, 0.f, 5.0f}, {0.2f, 0.5f, 0.2f}, identity, 1};      // tile (2,2)
+    const CarveBox obs_b1{{9.0f, 0.f, 9.0f}, {0.2f, 0.5f, 0.2f}, identity, 1};     // tile (4,4)
+    const CarveBox obs_b2{{9.0f, 0.f, 11.0f}, {0.2f, 0.5f, 0.2f}, identity, 1};    // tile (4,5)
+    set_carve_boxes({obs_a, obs_b1});
+    const CarvedMesh* carved_ptr = s->carved.get();
+    CHECK(carved_ptr != nullptr);
+    const unsigned char* untouched_corner_data = tile_at(s->carved->mesh, tile_index(1, 5))->data;
+    const unsigned char* unchanged_carved_data = tile_at(s->carved->mesh, tile_index(2, 2))->data;
+    const unsigned char* moved_from_data = tile_at(s->carved->mesh, tile_index(4, 4))->data;
+
+    // Move obs_b from tile (4,4) to tile (4,5): incremental update in-place.
+    set_carve_boxes({obs_a, obs_b2});
+    CHECK(s->carved.get() == carved_ptr);
+    CHECK(tile_at(s->carved->mesh, tile_index(1, 5))->data == untouched_corner_data);
+    CHECK(tile_at(s->carved->mesh, tile_index(2, 2))->data == unchanged_carved_data);
+    CHECK(tile_at(s->carved->mesh, tile_index(4, 4))->data != moved_from_data);
+    validate_tile_bv_tree(tile_at(s->carved->mesh, tile_index(4, 4)));
+    validate_tile_bv_tree(tile_at(s->carved->mesh, tile_index(4, 5)));
+
+    // Completely wipe out tile (3,3), then restore it, then wipe out all tiles, then recover.
+    const CarveBox wipe_center{{7.0f, 0.f, 7.0f}, {0.8f, 1.f, 0.8f}, identity, 1};
+    set_carve_boxes({obs_a, obs_b2, wipe_center});
+    CHECK(s->carved.get() == carved_ptr);
+    CHECK(tile_at(s->carved->mesh, tile_index(3, 3))->header == nullptr);
+    Hit hit;
+    CHECK(!sample_position({7.0f, 0.f, 7.0f}, 0.5f, -1, hit));
+
+    const CarveBox wipe_all{{7.0f, 0.f, 7.0f}, {20.f, 2.f, 20.f}, identity, 1};
+    set_carve_boxes({wipe_all});
+    CHECK(s->carved.get() == carved_ptr);
+    CHECK(s->carved->nodes == 0);
+    CHECK(!sample_position({3.0f, 0.f, 3.0f}, 10.f, -1, hit));
+
+    // Recover from total wipeout into a multi-obstacle carved layout, including a row of
+    // obstacles near a tile seam to stress link growth and 2-hop neighbor link preservation.
+    std::vector<CarveBox> final_boxes = {obs_a, obs_b2};
+    // Add 4 small obstacles along tile (3,3)'s east seam x=8 to split multiple portals to tile (4,3).
+    for (int k = 0; k < 4; ++k) {
+        final_boxes.push_back({{7.85f, 0.f, 6.25f + k * 0.45f}, {0.02f, 0.5f, 0.02f}, identity, 1});
+    }
+    // Also add an obstacle above tile (1,1) that doesn't cut any tile vertically (exercises cached path_clear cutters).
+    final_boxes.push_back({{3.0f, 10.f, 3.0f}, {0.2f, 0.5f, 0.2f}, identity, 1});
+    set_carve_boxes(final_boxes);
+    CHECK(s->carved.get() == carved_ptr);
+    CHECK(s->carved->nodes > 0);
+    for (int i = 0; i < s->carved->mesh.getMaxTiles(); ++i) {
+        const dtMeshTile* t = tile_at(s->carved->mesh, i);
+        if (t && t->header) validate_tile_bv_tree(t);
+    }
+
+    // Collect results from the incrementally updated CarvedMesh.
+    const auto inc_tri = calculate_triangulation();
+    std::vector<Hit> inc_samples, inc_rays;
+    std::vector<Path> inc_paths;
+    for (Vector3 p : probes) {
+        Hit h;
+        sample_position(p, 2.5f, -1, h);
+        inc_samples.push_back(h);
+    }
+    for (auto [a, b] : pairs) {
+        Hit h;
+        raycast(a, b, -1, h);
+        inc_rays.push_back(h);
+        Path p;
+        calculate_path(a, b, -1, p);
+        CHECK(p.status == Status::Complete);
+        inc_paths.push_back(std::move(p));
+    }
+
+    // Compare against a fresh full carve from scratch on an identical Surface.
+    deactivate(1);
+    std::shared_ptr<Surface> fresh = decode(grid);
+    activate(1, fresh);  // activates with current global obstacles = final_boxes via full build
+    CHECK(fresh->carved->nodes == s->carved->nodes);
+    const auto fresh_tri = calculate_triangulation();
+    CHECK(inc_tri.vertices.size() == fresh_tri.vertices.size());
+    CHECK(inc_tri.indices.size() == fresh_tri.indices.size());
+    for (int i = 0; i < fresh->carved->mesh.getMaxTiles(); ++i) {
+        const dtMeshTile* ti = tile_at(s->carved->mesh, i);
+        const dtMeshTile* tf = tile_at(fresh->carved->mesh, i);
+        CHECK((ti->header != nullptr) == (tf->header != nullptr));
+        if (ti->header) {
+            CHECK(ti->header->polyCount == tf->header->polyCount);
+            CHECK(ti->header->bvNodeCount == tf->header->bvNodeCount);
+        }
+    }
+    for (size_t i = 0; i < std::size(probes); ++i) {
+        Hit h;
+        sample_position(probes[i], 2.5f, -1, h);
+        CHECK(h.hit == inc_samples[i].hit && h.mask == inc_samples[i].mask);
+        if (h.hit) {
+            CHECK(std::abs(h.distance - inc_samples[i].distance) < 1e-5f);
+            CHECK(std::abs(h.position.x - inc_samples[i].position.x) < 1e-5f);
+            CHECK(std::abs(h.position.z - inc_samples[i].position.z) < 1e-5f);
+        }
+    }
+    for (size_t i = 0; i < std::size(pairs); ++i) {
+        Hit h;
+        raycast(pairs[i].first, pairs[i].second, -1, h);
+        CHECK(h.hit == inc_rays[i].hit && h.mask == inc_rays[i].mask);
+        if (h.hit) {
+            CHECK(std::abs(h.distance - inc_rays[i].distance) < 1e-5f);
+            CHECK(std::abs(h.position.x - inc_rays[i].position.x) < 1e-5f);
+            CHECK(std::abs(h.position.z - inc_rays[i].position.z) < 1e-5f);
+        }
+        Path p;
+        calculate_path(pairs[i].first, pairs[i].second, -1, p);
+        CHECK(p.status == inc_paths[i].status && p.corners.size() == inc_paths[i].corners.size());
+        for (size_t k = 0; k < p.corners.size(); ++k) {
+            CHECK(std::abs(p.corners[k].x - inc_paths[i].corners[k].x) < 1e-5f);
+            CHECK(std::abs(p.corners[k].z - inc_paths[i].corners[k].z) < 1e-5f);
+        }
+    }
+
+    set_carve_boxes({});
+    deactivate(1);
+
+    // 3. Exercise non-dirty neighbor reallocation (exceeding link_slack = 16) and 2-hop link
+    //    preservation: place 18 tiny notches inside tile (2,3) touching seam x=6 without cutting
+    //    tile (3,3), so tile (3,3) (non-dirty neighbor) must be reallocated while its 2-hop
+    //    neighbor tile (4,3) stays untouched. Verify 2-hop paths survive in both directions.
+    {
+        Bake fine = grid;
+        fine.radius = 0.01f;
+        std::shared_ptr<Surface> fs = decode(fine);
+        activate(1, fs);
+        const CarveBox anchor{{3.0f, 0.f, 3.0f}, {0.1f, 0.5f, 0.1f}, identity, 1};
+        set_carve_boxes({anchor});
+        const CarvedMesh* fptr = fs->carved.get();
+        const dtMeshTile* nei_before = tile_at(fs->carved->mesh, tile_index(3, 3));
+        const int max_links_before = nei_before->header->maxLinkCount;
+        const unsigned char* twohop_data_before = tile_at(fs->carved->mesh, tile_index(4, 3))->data;
+        std::vector<CarveBox> many = {anchor};
+        for (int k = 0; k < 18; ++k) {
+            // Each box spans x=[5.88, 6.00] (after +0.01 radius), cutting tile (2,3) into 19+ border
+            // segments along x=6 without entering tile (3,3) (x > 6).
+            many.push_back({{5.94f, 0.f, 6.08f + k * 0.105f}, {0.05f, 0.5f, 0.01f}, identity, 1});
+        }
+        set_carve_boxes(many);
+        CHECK(fs->carved.get() == fptr);
+        // Confirm tile (3,3) actually grew its maxLinkCount (reallocated) while 2-hop tile (4,3) stayed untouched.
+        CHECK(tile_at(fs->carved->mesh, tile_index(3, 3))->header->maxLinkCount > max_links_before);
+        CHECK(tile_at(fs->carved->mesh, tile_index(4, 3))->data == twohop_data_before);
+        Path across;
+        CHECK(calculate_path({4.2f, 0.f, 7.0f}, {11.5f, 0.f, 7.0f}, -1, across));
+        CHECK(across.status == Status::Complete);
+        CHECK(calculate_path({11.5f, 0.f, 7.0f}, {6.5f, 0.f, 7.0f}, -1, across));
+        CHECK(across.status == Status::Complete);
+        set_carve_boxes({});
+        deactivate(1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -962,5 +1270,6 @@ int main() {
     split_portal();
     carving_layers();
     obstacle_lifecycle();
+    carved_bv_tree_and_incremental_updates();
     return 0;
 }
