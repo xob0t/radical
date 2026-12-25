@@ -663,6 +663,7 @@ RADICAL_ICALL("UnityEngine.GameObject::set_layer_Injected(System.IntPtr,System.I
 
 RADICAL_ICALL("UnityEngine.GameObject::get_scene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)", void,
               game_object_get_scene, (intptr_t self, int32_t* ret)) {
+    if (!ret) return;
     GameObject* go = object_cast<GameObject>(self);
     *ret = go ? go->scene_handle : 0;
 }
@@ -853,6 +854,8 @@ RADICAL_DIRECT_CALL1_OBJ("UnityEngine.GameObject::Internal_AddComponentWithType(
                          game_object_add_component_direct, add_component_with_type, Il2CppReflectionType*)
 RADICAL_DIRECT_VOID1("UnityEngine.GameObject::SetActive(System.Boolean)", game_object_set_active_direct,
                      game_object_set_active, bool)
+RADICAL_DIRECT_VOID1("UnityEngine.GameObject::SetActiveRecursively(System.Boolean)",
+                     game_object_set_active_recursively_direct, game_object_set_active_recursively, bool)
 RADICAL_DIRECT_GET("UnityEngine.GameObject::get_activeSelf()", bool, game_object_active_self_direct,
                    game_object_get_active_self)
 RADICAL_DIRECT_GET("UnityEngine.GameObject::get_activeInHierarchy()", bool, game_object_active_hierarchy_direct,
@@ -861,6 +864,8 @@ RADICAL_DIRECT_PROP("UnityEngine.GameObject", active, bool, "System.Boolean", ga
                     game_object_set_active_obsolete)
 RADICAL_DIRECT_PROP("UnityEngine.GameObject", isStatic, bool, "System.Boolean", game_object_get_is_static,
                     game_object_set_is_static)
+RADICAL_DIRECT_VOID1("UnityEngine.GameObject::get_scene_Injected(UnityEngine.SceneManagement.Scene&)",
+                     game_object_get_scene_direct, game_object_get_scene, int32_t*)
 RADICAL_DIRECT_GET_OBJ("UnityEngine.Component::get_gameObject()", component_game_object_direct, game_object_of)
 
 RADICAL_ICALL("UnityEngine.Component::get_transform()", Il2CppObject*, component_transform_direct,
@@ -877,6 +882,17 @@ RADICAL_ICALL("UnityEngine.GameObject::get_transform()", Il2CppObject*, game_obj
 RADICAL_ICALL("UnityEngine.GameObject::GetComponent(System.Type)", Il2CppObject*, game_object_component_direct,
               (Il2CppObject* self, Il2CppReflectionType* type)) {
     return managed::wrapper_of(player::get_component(game_object_of(managed::cached_ptr(self)), class_of(type)));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::TryGetComponentInternal(System.Type)", Il2CppObject*,
+              game_object_try_get_component_direct, (Il2CppObject* self, Il2CppReflectionType* type)) {
+    return managed::wrapper_of(player::get_component(game_object_of(managed::cached_ptr(self)), class_of(type)));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::GetComponentByName(System.String)", Il2CppObject*,
+              game_object_get_component_by_name_direct, (Il2CppObject* self, Il2CppString* type)) {
+    return managed::wrapper_of(player::get_component_by_name(game_object_of(managed::cached_ptr(self)),
+                                                             managed::to_utf8(type)));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::GetComponentInChildren(System.Type,System.Boolean)", Il2CppObject*,
@@ -1354,13 +1370,21 @@ RADICAL_DIRECT_VOID0("UnityEngine.Transform::DetachChildren()", transform_detach
                      transform_detach_children)
 RADICAL_DIRECT_GET("UnityEngine.Transform::get_childCount()", int32_t, transform_child_count_direct,
                    transform_get_child_count)
+RADICAL_DIRECT_GET("UnityEngine.Transform::GetChildCount()", int32_t, transform_get_child_count_fn_direct,
+                   transform_get_child_count_fn)
 RADICAL_DIRECT_CALL1_OBJ("UnityEngine.Transform::GetChild(System.Int32)", transform_get_child_direct, child_at, int32_t)
 RADICAL_ICALL("UnityEngine.Transform::IsChildOf(UnityEngine.Transform)", bool, transform_is_child_of_direct,
               (Il2CppObject* self, Il2CppObject* parent)) {
     return transform_is_child_of(managed::cached_ptr(self), managed::cached_ptr(parent));
 }
+RADICAL_DIRECT_GET("UnityEngine.Transform::GetSiblingIndex()", int32_t, transform_get_sibling_index_direct,
+                   transform_get_sibling_index)
+RADICAL_DIRECT_VOID1("UnityEngine.Transform::SetSiblingIndex(System.Int32)", transform_set_sibling_index_direct,
+                     transform_set_sibling_index, int32_t)
 RADICAL_DIRECT_VOID0("UnityEngine.Transform::SetAsFirstSibling()", transform_set_as_first_sibling_direct,
                      transform_set_as_first_sibling)
+RADICAL_DIRECT_VOID0("UnityEngine.Transform::SetAsLastSibling()", transform_set_as_last_sibling_direct,
+                     transform_set_as_last_sibling)
 RADICAL_DIRECT_VOID1("UnityEngine.Transform::get_position_Injected(UnityEngine.Vector3&)",
                      transform_get_position_direct, transform_get_position, Vector3*)
 RADICAL_DIRECT_VOID1("UnityEngine.Transform::set_position_Injected(UnityEngine.Vector3&)",
@@ -1520,6 +1544,16 @@ RADICAL_ICALL("UnityEngine.Transform::GetLocalPositionAndRotation_Injected(Syste
     if (r) *r = t ? t->local_rotation : Quaternion{0, 0, 0, 1};
 }
 
+RADICAL_DIRECT_VOID2(
+    "UnityEngine.Transform::GetPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+    transform_get_pos_rot_direct, transform_get_pos_rot, Vector3*, Quaternion*)
+RADICAL_DIRECT_VOID2(
+    "UnityEngine.Transform::SetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+    transform_set_local_pos_rot_direct, transform_set_local_pos_rot, const Vector3*, const Quaternion*)
+RADICAL_DIRECT_VOID2(
+    "UnityEngine.Transform::GetLocalPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+    transform_get_local_pos_rot_direct, transform_get_local_pos_rot, Vector3*, Quaternion*)
+
 RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", bool, transform_get_has_changed, (intptr_t self)) {
     return true;
 }
@@ -1660,6 +1694,9 @@ RADICAL_DIRECT_VOID1("UnityEngine.RectTransform::set_pivot_Injected(UnityEngine.
 
 RADICAL_ICALL("UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected(System.IntPtr)", void,
               rect_transform_force_update, (intptr_t self)) {}
+
+RADICAL_DIRECT_VOID0("UnityEngine.RectTransform::ForceUpdateRectTransforms()", rect_transform_force_update_direct,
+                     rect_transform_force_update)
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_sendChildDimensionsChange_Injected(System.IntPtr)", bool,
               rect_transform_get_send_child_dim, (intptr_t self)) {

@@ -1866,6 +1866,110 @@ void primitives_tags_and_mathf() {
     managed::classes.game_object = prev_go_class;
 }
 
+void game_object_scene_and_siblings() {
+    auto get_scene_direct = test_icall<void (*)(Il2CppObject*, int32_t*)>(
+        "UnityEngine.GameObject::get_scene_Injected(UnityEngine.SceneManagement.Scene&)");
+    auto get_scene_u6 = test_icall<void (*)(intptr_t, int32_t*)>(
+        "UnityEngine.GameObject::get_scene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)");
+    auto set_active_rec = test_icall<void (*)(Il2CppObject*, bool)>(
+        "UnityEngine.GameObject::SetActiveRecursively(System.Boolean)");
+    auto try_get_comp = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.GameObject::TryGetComponentInternal(System.Type)");
+    auto get_comp_name = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppString*)>(
+        "UnityEngine.GameObject::GetComponentByName(System.String)");
+    auto get_child_count = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Transform::GetChildCount()");
+    auto get_sibling = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Transform::GetSiblingIndex()");
+    auto set_sibling = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Transform::SetSiblingIndex(System.Int32)");
+    auto set_last_sibling = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Transform::SetAsLastSibling()");
+    auto get_pos_rot = test_icall<void (*)(Il2CppObject*, Vector3*, Quaternion*)>(
+        "UnityEngine.Transform::GetPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    auto set_local_pos_rot = test_icall<void (*)(Il2CppObject*, const Vector3*, const Quaternion*)>(
+        "UnityEngine.Transform::SetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    auto get_local_pos_rot = test_icall<void (*)(Il2CppObject*, Vector3*, Quaternion*)>(
+        "UnityEngine.Transform::GetLocalPositionAndRotation(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    auto force_rect = test_icall<void (*)(Il2CppObject*)>("UnityEngine.RectTransform::ForceUpdateRectTransforms()");
+    if (g_failures) return;
+
+    // Unity 2020 GameObject.scene returns the exact owning scene handle (matching Unity 6).
+    auto* go = player::create_game_object("SceneOwner");
+    go->scene_handle = 73;
+    auto* go_w = wrap(go);
+    int32_t handle = -999;
+    int32_t handle_u6 = -999;
+    get_scene_direct(go_w, &handle);
+    get_scene_u6(managed::cached_ptr(go_w), &handle_u6);
+    expect(handle == 73 && handle_u6 == 73,
+           "GameObject::get_scene_Injected direct returns exact owning scene handle");
+
+    go->scene_handle = -1;  // DontDestroyOnLoad sentinel handle
+    get_scene_direct(go_w, &handle);
+    expect(handle == -1, "GameObject::get_scene_Injected direct returns DontDestroyOnLoad handle");
+
+    int32_t null_handle = 99;
+    get_scene_direct(nullptr, &null_handle);
+    expect(null_handle == 0, "GameObject::get_scene_Injected direct returns 0 for null GameObject");
+    get_scene_direct(go_w, nullptr);  // null out pointer is a safe no-op
+
+    // Sibling GameObject direct bindings: SetActiveRecursively, TryGetComponentInternal, GetComponentByName.
+    auto* cam = new Camera();
+    go->add_component(cam);
+    auto* cam_w = wrap(cam, camera_type);
+    auto* cam_type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
+    expect(try_get_comp(go_w, cam_type) == cam_w, "GameObject::TryGetComponentInternal direct returns wrapper");
+    auto prev_class_name = il2cpp::il2cpp_class_get_name;
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) {
+        return k == klass(camera_type) ? "Camera" : "Object";
+    };
+    expect(get_comp_name(go_w, il2cpp::il2cpp_string_new("Camera")) == cam_w,
+           "GameObject::GetComponentByName direct resolves component by name");
+    il2cpp::il2cpp_class_get_name = prev_class_name;
+    set_active_rec(go_w, false);
+    expect(!go->active_self(), "GameObject::SetActiveRecursively direct deactivates GameObject");
+    set_active_rec(go_w, true);
+    expect(go->active_self(), "GameObject::SetActiveRecursively direct reactivates GameObject");
+
+    // Sibling Transform / RectTransform direct bindings.
+    auto* parent = player::create_game_object("SibParent");
+    auto* c0 = player::create_game_object("Sib0");
+    auto* c1 = player::create_game_object("Sib1");
+    auto* c2 = player::create_game_object("Sib2");
+    player::set_parent(c0->transform(), parent->transform(), false);
+    player::set_parent(c1->transform(), parent->transform(), false);
+    player::set_parent(c2->transform(), parent->transform(), false);
+    auto* pt = wrap(parent->transform());
+    auto* t0 = wrap(c0->transform());
+    auto* t1 = wrap(c1->transform());
+    auto* t2 = wrap(c2->transform());
+    expect(get_child_count(pt) == 3 && get_sibling(t0) == 0 && get_sibling(t2) == 2,
+           "Transform::GetChildCount and GetSiblingIndex direct");
+    set_last_sibling(t0);
+    expect(get_sibling(t0) == 2 && get_sibling(t1) == 0, "Transform::SetAsLastSibling direct moves child to end");
+    set_sibling(t0, 1);
+    expect(get_sibling(t0) == 1 && get_sibling(t2) == 2, "Transform::SetSiblingIndex direct reorders child");
+
+    parent->transform()->set_position({10, 0, 0});
+    Vector3 lp{1, 2, 3};
+    Quaternion lr{0, 0, 0, 1};
+    set_local_pos_rot(t1, &lp, &lr);
+    Vector3 out_lp{}, out_wp{};
+    Quaternion out_lr{}, out_wr{};
+    get_local_pos_rot(t1, &out_lp, &out_lr);
+    get_pos_rot(t1, &out_wp, &out_wr);
+    expect(out_lp.x == 1 && out_lp.y == 2 && out_lp.z == 3 && out_lr.w == 1,
+           "Transform::SetLocalPositionAndRotation_Injected/GetLocalPositionAndRotation direct round-trips");
+    expect(out_wp.x == 11 && out_wp.y == 2 && out_wp.z == 3 && out_wr.w == 1,
+           "Transform::GetPositionAndRotation direct returns world pose");
+
+    auto* rt = new RectTransform();
+    force_rect(wrap(rt));
+
+    player::destroy_immediate(parent);
+    player::destroy_immediate(go);
+    int32_t destroyed_handle = 55;
+    get_scene_direct(go_w, &destroyed_handle);
+    expect(destroyed_handle == 0, "GameObject::get_scene_Injected direct returns 0 for destroyed GameObject");
+}
+
 }  // namespace
 
 int main() {
@@ -1891,5 +1995,6 @@ int main() {
     transform_detach_and_gl();
     unity2020_direct_sweep();
     primitives_tags_and_mathf();
+    game_object_scene_and_siblings();
     return summary("direct bindings");
 }
