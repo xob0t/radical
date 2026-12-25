@@ -7,6 +7,13 @@
 #include <limits>
 #include <type_traits>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define RADICAL_PARTICLES_NEON 1
+#else
+#define RADICAL_PARTICLES_NEON 0
+#endif
+
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "particles/internal.h"
@@ -623,6 +630,13 @@ struct ParticleFrustum {
         bool operator==(const Plane& o) const { return a == o.a && b == o.b && c == o.c && d == o.d; }
     };
     Plane planes[6];
+#if RADICAL_PARTICLES_NEON
+    // SoA layout of the 6 clip planes (planes 4..5 duplicated in 6..7) for 4-wide NEONv1 sphere testing.
+    alignas(16) float pa[8]{};
+    alignas(16) float pb[8]{};
+    alignas(16) float pc[8]{};
+    alignas(16) float pd[8]{};
+#endif
     float min_x = 0, max_x = 0;
     float min_y = 0, max_y = 0;
     float min_z = 0, max_z = 0;
@@ -721,6 +735,20 @@ struct ParticleFrustum {
         f.planes[4] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3], ok);
         f.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3], ok);
         if (!ok) return ParticleFrustum{};
+#if RADICAL_PARTICLES_NEON
+        for (int i = 0; i < 6; ++i) {
+            f.pa[i] = f.planes[i].a;
+            f.pb[i] = f.planes[i].b;
+            f.pc[i] = f.planes[i].c;
+            f.pd[i] = f.planes[i].d;
+        }
+        for (int i = 6; i < 8; ++i) {
+            f.pa[i] = f.planes[5].a;
+            f.pb[i] = f.planes[5].b;
+            f.pc[i] = f.planes[5].c;
+            f.pd[i] = f.planes[5].d;
+        }
+#endif
         f.valid = true;
         return f;
     }
@@ -732,11 +760,30 @@ struct ParticleFrustum {
             return (wp.x + rad >= min_x) && (wp.x - rad <= max_x) && (wp.y + rad >= min_y) &&
                    (wp.y - rad <= max_y) && (wp.z + rad >= min_z) && (wp.z - rad <= max_z);
         }
+#if RADICAL_PARTICLES_NEON
+        const float32x4_t vx = vdupq_n_f32(wp.x);
+        const float32x4_t vy = vdupq_n_f32(wp.y);
+        const float32x4_t vz = vdupq_n_f32(wp.z);
+        const float32x4_t vrad = vdupq_n_f32(rad);
+        const float32x4_t vzero = vdupq_n_f32(0.0f);
+        // Exact left-to-right IEEE-754 float32 rounding (no FMA): (((a*x + b*y) + c*z) + d) + rad < 0.0f
+        float32x4_t d0 = vaddq_f32(vmulq_f32(vld1q_f32(pa + 0), vx), vmulq_f32(vld1q_f32(pb + 0), vy));
+        d0 = vaddq_f32(d0, vmulq_f32(vld1q_f32(pc + 0), vz));
+        d0 = vaddq_f32(vaddq_f32(d0, vld1q_f32(pd + 0)), vrad);
+        float32x4_t d1 = vaddq_f32(vmulq_f32(vld1q_f32(pa + 4), vx), vmulq_f32(vld1q_f32(pb + 4), vy));
+        d1 = vaddq_f32(d1, vmulq_f32(vld1q_f32(pc + 4), vz));
+        d1 = vaddq_f32(vaddq_f32(d1, vld1q_f32(pd + 4)), vrad);
+        const uint32x4_t miss = vorrq_u32(vcltq_f32(d0, vzero), vcltq_f32(d1, vzero));
+        const uint32x2_t m2 = vorr_u32(vget_low_u32(miss), vget_high_u32(miss));
+        const uint32x2_t m1 = vpmax_u32(m2, m2);
+        return vget_lane_u32(m1, 0) == 0u;
+#else
         for (int i = 0; i < 6; ++i) {
             const Plane& p = planes[i];
             if (p.a * wp.x + p.b * wp.y + p.c * wp.z + p.d + rad < 0.0f) return false;
         }
         return true;
+#endif
     }
 
     bool operator==(const ParticleFrustum& o) const {
@@ -977,12 +1024,15 @@ Vector3 renderer_sort_position(const ParticleSystemRenderer* r) {
 
 bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3], int& count, int64_t cache_stamp) {
     count = 0;
-    if (!r || r->render_mode == 4 || r->render_mode == 5 || r->min_particle_size > 0.0f) return false;
+    if (!r || r->render_mode == 5) return false;
+    const bool is_mesh = (r->render_mode == 4);
+    if (!is_mesh && r->min_particle_size > 0.0f) return false;
+    if (is_mesh && r->mesh_id == 0) return false;
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
     // If full bounds are already cached for this frame stamp, let renderer_world_bounds() hit O(1) directly.
     if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size() &&
-        r->bounds_cache_tgen == transform_change_generation())
+        r->bounds_cache_tgen == transform_change_generation() && (!is_mesh || r->bounds_cache_mesh_id == r->mesh_id))
         return false;
     const size_t n = ps->particles.size();
     const size_t idxs[3] = {0, n >> 1, n - 1};
@@ -1005,11 +1055,18 @@ bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3
 }
 
 bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents, int64_t cache_stamp) {
-    if (!r || r->render_mode == 4 || r->render_mode == 5 || r->min_particle_size > 0.0f) return false;
+    if (!r || r->render_mode == 5) return false;
+    const bool is_mesh = (r->render_mode == 4);
+    if (!is_mesh && r->min_particle_size > 0.0f) return false;
     const ParticleSystem* ps = system_of(r);
     if (!ps || ps->particles.empty()) return false;
+    const MeshTemplate* mt = is_mesh ? mesh_template(r) : nullptr;
+    if (is_mesh && !mt) return false;
+    const int32_t cur_mesh_id = is_mesh ? mt->mesh_id : 0;
+    const uint64_t cur_mesh_rev = is_mesh ? mt->revision : 0;
     if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size() &&
-        r->bounds_cache_tgen == transform_change_generation()) {
+        r->bounds_cache_tgen == transform_change_generation() && r->bounds_cache_mesh_id == cur_mesh_id &&
+        (!is_mesh || r->bounds_cache_mesh_rev == cur_mesh_rev)) {
         if (!r->bounds_cache_valid) return false;
         center = r->bounds_cache_center;
         extents = r->bounds_cache_extents;
@@ -1020,6 +1077,8 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
             r->bounds_cache_stamp = cache_stamp;
             r->bounds_cache_count = ps->particles.size();
             r->bounds_cache_tgen = transform_change_generation();
+            r->bounds_cache_mesh_id = cur_mesh_id;
+            r->bounds_cache_mesh_rev = cur_mesh_rev;
             r->bounds_cache_valid = ok;
             if (ok) {
                 r->bounds_cache_center = center;
@@ -1033,11 +1092,12 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
     if (!make_render_frame(ps, 0, f)) return store(false);
     const SizeModule& size_mod = c.size.get();
     const SizeBySpeedModule& size_speed = c.size_by_speed.get();
-    const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y);
+    const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y), scz = std::fabs(f.scale.z);
     const bool stretched = r->render_mode == 1;
 
-    // Worst-case quad reach per unit pre-aspect (sx, sy) across the renderer pivot and any Sprites-mode texture sheet.
-    // Renderer pivot scales by pre-aspect particle size; sprite half-extents and sprite pivot scale by post-aspect size.
+    // Worst-case quad or mesh reach per unit pre-aspect (sx, sy) across the renderer pivot and any Sprites-mode
+    // texture sheet. Renderer pivot scales by pre-aspect particle size; sprite/mesh extents and sprite pivot scale
+    // by post-aspect size.
     float max_ax = 1.0f, max_ay = 1.0f;
     float sprite_piv_x = 0.0f, sprite_piv_y = 0.0f;
     const TextureSheetModule& ts = c.texture_sheet.get();
@@ -1048,13 +1108,18 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         sprite_piv_x = std::max(std::fabs(ts.cache_min_px - 0.5f), std::fabs(ts.cache_max_px - 0.5f));
         sprite_piv_y = std::max(std::fabs(ts.cache_min_py - 0.5f), std::fabs(ts.cache_max_py - 0.5f));
     }
-    const float reach_x = std::fabs(r->pivot.x) + max_ax * (0.5f + sprite_piv_x);
-    const float reach_y = std::fabs(r->pivot.y) + max_ay * (0.5f + sprite_piv_y);
+    const float half_x = is_mesh ? mt->max_abs_x : 0.5f;
+    const float half_y = is_mesh ? mt->max_abs_y : 0.5f;
+    const float reach_x = std::fabs(r->pivot.x) + max_ax * (half_x + sprite_piv_x);
+    const float reach_y = std::fabs(r->pivot.y) + max_ay * (half_y + sprite_piv_y);
+    const float reach_z = (is_mesh && mt->has_z) ? (max_ax * mt->max_abs_z) : 0.0f;
 
     const bool uniform_size = !stretched && !c.main.size3d && (!size_mod.enabled || !size_mod.separate_axes) &&
                               (!size_speed.enabled || !size_speed.separate_axes);
     const float diag_factor =
-        uniform_size ? std::sqrt((scx * reach_x) * (scx * reach_x) + (scy * reach_y) * (scy * reach_y)) * 1.001f
+        uniform_size ? std::sqrt((scx * reach_x) * (scx * reach_x) + (scy * reach_y) * (scy * reach_y) +
+                                 (scx * reach_z) * (scx * reach_z)) *
+                           1.001f
                      : 0.0f;
     const bool need_t = size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()));
     const bool need_speed = size_speed.enabled || stretched;
@@ -1071,6 +1136,48 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         if (f.space_is_identity) {
             const Particle* const data = ps->particles.data();
             const size_t n = ps->particles.size();
+#if RADICAL_PARTICLES_NEON
+            static_assert(sizeof(Vector3) == 12);
+            static_assert(offsetof(Particle, velocity) == offsetof(Particle, position) + 12);
+            {
+                float32x4_t vlo0 = vdupq_n_f32(1e30f), vhi0 = vdupq_n_f32(-1e30f);
+                float32x4_t vlo1 = vlo0, vhi1 = vhi0;
+                size_t i = 0;
+                for (; i + 1 < n; i += 2) {
+                    if (i + 6 < n) __builtin_prefetch(&data[i + 6], 0, 0);
+                    const Particle& p0 = data[i];
+                    const Particle& p1 = data[i + 1];
+                    const float32x4_t wp0 = vld1q_f32(&p0.position.x);
+                    const float32x4_t wp1 = vld1q_f32(&p1.position.x);
+                    const float32x4_t rad0 = vdupq_n_f32(std::fabs(p0.start_size.x) * diag_factor);
+                    const float32x4_t rad1 = vdupq_n_f32(std::fabs(p1.start_size.x) * diag_factor);
+                    vlo0 = vminq_f32(vlo0, vsubq_f32(wp0, rad0));
+                    vhi0 = vmaxq_f32(vhi0, vaddq_f32(wp0, rad0));
+                    vlo1 = vminq_f32(vlo1, vsubq_f32(wp1, rad1));
+                    vhi1 = vmaxq_f32(vhi1, vaddq_f32(wp1, rad1));
+                }
+                float32x4_t vlo = vminq_f32(vlo0, vlo1);
+                float32x4_t vhi = vmaxq_f32(vhi0, vhi1);
+                if (i < n) {
+                    const Particle& p = data[i];
+                    const float32x4_t wp = vld1q_f32(&p.position.x);
+                    const float32x4_t rad = vdupq_n_f32(std::fabs(p.start_size.x) * diag_factor);
+                    vlo = vminq_f32(vlo, vsubq_f32(wp, rad));
+                    vhi = vmaxq_f32(vhi, vaddq_f32(wp, rad));
+                }
+                alignas(16) float lo_arr[4], hi_arr[4];
+                vst1q_f32(lo_arr, vlo);
+                vst1q_f32(hi_arr, vhi);
+                if (std::isfinite(lo_arr[0]) && std::isfinite(lo_arr[1]) && std::isfinite(lo_arr[2]) &&
+                    std::isfinite(hi_arr[0]) && std::isfinite(hi_arr[1]) && std::isfinite(hi_arr[2])) {
+                    lo = {lo_arr[0], lo_arr[1], lo_arr[2]};
+                    hi = {hi_arr[0], hi_arr[1], hi_arr[2]};
+                    center = (lo + hi) * 0.5f;
+                    extents = (hi - lo) * 0.5f;
+                    return store(true);
+                }
+            }
+#endif
             for (size_t i = 0; i < n; ++i) {
                 if (i + 4 < n) __builtin_prefetch(&data[i + 4], 0, 0);
                 const Particle& p = data[i];
@@ -1090,18 +1197,65 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         float max_sx = 0.0f;
         const Particle* const data = ps->particles.data();
         const size_t n = ps->particles.size();
-        for (size_t i = 0; i < n; ++i) {
-            if (i + 4 < n) __builtin_prefetch(&data[i + 4], 0, 0);
-            const Particle& p = data[i];
-            const Vector3& pos = p.position;
-            if (pos.x < lo.x) lo.x = pos.x;
-            if (pos.y < lo.y) lo.y = pos.y;
-            if (pos.z < lo.z) lo.z = pos.z;
-            if (pos.x > hi.x) hi.x = pos.x;
-            if (pos.y > hi.y) hi.y = pos.y;
-            if (pos.z > hi.z) hi.z = pos.z;
-            const float ax = std::fabs(p.start_size.x);
-            if (ax > max_sx) max_sx = ax;
+        bool neon_ok = false;
+#if RADICAL_PARTICLES_NEON
+        {
+            float32x4_t vlo0 = vdupq_n_f32(1e30f), vhi0 = vdupq_n_f32(-1e30f);
+            float32x4_t vlo1 = vlo0, vhi1 = vhi0;
+            float32x2_t vmax_sx = vdup_n_f32(0.0f);
+            size_t i = 0;
+            for (; i + 1 < n; i += 2) {
+                if (i + 6 < n) __builtin_prefetch(&data[i + 6], 0, 0);
+                const Particle& p0 = data[i];
+                const Particle& p1 = data[i + 1];
+                const float32x4_t pos0 = vld1q_f32(&p0.position.x);
+                const float32x4_t pos1 = vld1q_f32(&p1.position.x);
+                vlo0 = vminq_f32(vlo0, pos0);
+                vhi0 = vmaxq_f32(vhi0, pos0);
+                vlo1 = vminq_f32(vlo1, pos1);
+                vhi1 = vmaxq_f32(vhi1, pos1);
+                const float32x2_t sx01 = vset_lane_f32(p1.start_size.x, vdup_n_f32(p0.start_size.x), 1);
+                vmax_sx = vmax_f32(vmax_sx, vabs_f32(sx01));
+            }
+            float32x4_t vlo = vminq_f32(vlo0, vlo1);
+            float32x4_t vhi = vmaxq_f32(vhi0, vhi1);
+            if (i < n) {
+                const Particle& p = data[i];
+                const float32x4_t pos = vld1q_f32(&p.position.x);
+                vlo = vminq_f32(vlo, pos);
+                vhi = vmaxq_f32(vhi, pos);
+                vmax_sx = vmax_f32(vmax_sx, vabs_f32(vdup_n_f32(p.start_size.x)));
+            }
+            alignas(16) float lo_arr[4], hi_arr[4];
+            alignas(8) float sx_arr[2];
+            vst1q_f32(lo_arr, vlo);
+            vst1q_f32(hi_arr, vhi);
+            vst1_f32(sx_arr, vmax_sx);
+            const float msx = std::max(sx_arr[0], sx_arr[1]);
+            if (std::isfinite(lo_arr[0]) && std::isfinite(lo_arr[1]) && std::isfinite(lo_arr[2]) &&
+                std::isfinite(hi_arr[0]) && std::isfinite(hi_arr[1]) && std::isfinite(hi_arr[2]) &&
+                std::isfinite(msx)) {
+                lo = {lo_arr[0], lo_arr[1], lo_arr[2]};
+                hi = {hi_arr[0], hi_arr[1], hi_arr[2]};
+                max_sx = msx;
+                neon_ok = true;
+            }
+        }
+#endif
+        if (!neon_ok) {
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 4 < n) __builtin_prefetch(&data[i + 4], 0, 0);
+                const Particle& p = data[i];
+                const Vector3& pos = p.position;
+                if (pos.x < lo.x) lo.x = pos.x;
+                if (pos.y < lo.y) lo.y = pos.y;
+                if (pos.z < lo.z) lo.z = pos.z;
+                if (pos.x > hi.x) hi.x = pos.x;
+                if (pos.y > hi.y) hi.y = pos.y;
+                if (pos.z > hi.z) hi.z = pos.z;
+                const float ax = std::fabs(p.start_size.x);
+                if (ax > max_sx) max_sx = ax;
+            }
         }
         const Vector3 sc = (lo + hi) * 0.5f;
         const Vector3 se = (hi - lo) * 0.5f;
@@ -1153,7 +1307,7 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
             }
             sx = std::fabs(sx) * scx;
             sy = std::fabs(sy) * scy;
-            float hx, hy;
+            float hx, hy, hz = 0.0f;
             if (stretched) {
                 // Stretched billboard is centred on wp with half-axes (len/2, sy/2).
                 hx = 0.5f * (sx * max_ax * abs_len_scale + speed * abs_vel_scale);
@@ -1161,9 +1315,12 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
             } else {
                 hx = sx * reach_x;
                 hy = sy * reach_y;
+                if (is_mesh && mt->has_z) {
+                    hz = c.main.size3d ? (std::fabs(p.start_size.z) * scz * mt->max_abs_z) : (sx * reach_z);
+                }
             }
             // Conservative Euclidean radius covering any rotation and camera orientation.
-            rad = std::sqrt(hx * hx + hy * hy) * 1.001f;
+            rad = std::sqrt(hx * hx + hy * hy + hz * hz) * 1.001f;
         }
         const Vector3 wp = f.to_world(p.position);
         lo = {std::min(lo.x, wp.x - rad), std::min(lo.y, wp.y - rad), std::min(lo.z, wp.z - rad)};
@@ -1376,6 +1533,50 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
     rr = right * c0.x + up * c0.y + fwd * c0.z;
     uu = right * c1.x + up * c1.y + fwd * c1.z;
     ff = right * c2.x + up * c2.y + fwd * c2.z;
+}
+
+// Emits a 2D Z-rotated XY-plane billboard quad with exact IEEE-754 float32 corner parity (no FMA).
+template <typename VertT, typename ColT>
+inline void emit_xy_rotated_quad(VertT* dst, float cx, float cy, float z, float ca, float sa, float hx, float hy,
+                                 ColT out_col, float u0, float v0, float u1, float v1) {
+#if RADICAL_PARTICLES_NEON
+    alignas(16) const float trig[4] = {ca, sa, -sa, ca};
+    alignas(16) const float halfs[4] = {hx, hx, hy, hy};
+    const float32x4_t axes = vmulq_f32(vld1q_f32(trig), vld1q_f32(halfs));
+    const float32x2_t vax = vget_low_f32(axes);   // (ax_x, ax_y)
+    const float32x2_t vay = vget_high_f32(axes);  // (ay_x, ay_y)
+    alignas(8) const float c_arr[2] = {cx, cy};
+    const float32x2_t vc = vld1_f32(c_arr);
+    const float32x4_t vlr = vcombine_f32(vsub_f32(vc, vax), vadd_f32(vc, vax));  // (l_x, l_y, r_x, r_y)
+    const float32x4_t vay2 = vcombine_f32(vay, vay);
+    const float32x4_t v03 = vsubq_f32(vlr, vay2);  // (v0.x, v0.y, v3.x, v3.y)
+    const float32x4_t v12 = vaddq_f32(vlr, vay2);  // (v1.x, v1.y, v2.x, v2.y)
+    vst1_f32(&dst[0].pos.x, vget_low_f32(v03));
+    dst[0].pos.z = z;
+    dst[0].col = out_col;
+    dst[0].uv = {u0, v0};
+    vst1_f32(&dst[1].pos.x, vget_low_f32(v12));
+    dst[1].pos.z = z;
+    dst[1].col = out_col;
+    dst[1].uv = {u0, v1};
+    vst1_f32(&dst[2].pos.x, vget_high_f32(v12));
+    dst[2].pos.z = z;
+    dst[2].col = out_col;
+    dst[2].uv = {u1, v1};
+    vst1_f32(&dst[3].pos.x, vget_high_f32(v03));
+    dst[3].pos.z = z;
+    dst[3].col = out_col;
+    dst[3].uv = {u1, v0};
+#else
+    const float ax_x = ca * hx, ax_y = sa * hx;
+    const float ay_x = -sa * hy, ay_y = ca * hy;
+    const float l_x = cx - ax_x, l_y = cy - ax_y;
+    const float r_x = cx + ax_x, r_y = cy + ax_y;
+    dst[0] = {{l_x - ay_x, l_y - ay_y, z}, out_col, {u0, v0}};
+    dst[1] = {{l_x + ay_x, l_y + ay_y, z}, out_col, {u0, v1}};
+    dst[2] = {{r_x + ay_x, r_y + ay_y, z}, out_col, {u1, v1}};
+    dst[3] = {{r_x - ay_x, r_y - ay_y, z}, out_col, {u1, v0}};
+#endif
 }
 
 // Appends world-space vertices for a quad or, with `mt`, a mesh per particle. Returns the first sprite of a
@@ -1784,14 +1985,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                     } else {
                         float sa, ca;
                         billboard_sincos(-p.rotation.z, sa, ca, exact_trig);
-                        const float ax_x = ca * hx, ax_y = sa * hx;
-                        const float ay_x = -sa * hy, ay_y = ca * hy;
-                        const float l_x = wp.x - ax_x, l_y = wp.y - ax_y;
-                        const float r_x = wp.x + ax_x, r_y = wp.y + ax_y;
-                        dst[0] = {{l_x - ay_x, l_y - ay_y, z}, out_col, {0.0f, 0.0f}};
-                        dst[1] = {{l_x + ay_x, l_y + ay_y, z}, out_col, {0.0f, 1.0f}};
-                        dst[2] = {{r_x + ay_x, r_y + ay_y, z}, out_col, {1.0f, 1.0f}};
-                        dst[3] = {{r_x - ay_x, r_y - ay_y, z}, out_col, {1.0f, 0.0f}};
+                        emit_xy_rotated_quad(dst, wp.x, wp.y, z, ca, sa, hx, hy, out_col, 0.0f, 0.0f, 1.0f, 1.0f);
                     }
                 } else {
                     Vector3 rr, uu, ff_rot;
@@ -2068,14 +2262,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                     cx -= sa * off_y;
                     cy += ca * off_y;
                 }
-                const float ax_x = ca * hx, ax_y = sa * hx;
-                const float ay_x = -sa * hy, ay_y = ca * hy;
-                const float l_x = cx - ax_x, l_y = cy - ax_y;
-                const float r_x = cx + ax_x, r_y = cy + ax_y;
-                dst[0] = {{l_x - ay_x, l_y - ay_y, z}, out_col, {u0, v0}};
-                dst[1] = {{l_x + ay_x, l_y + ay_y, z}, out_col, {u0, v1}};
-                dst[2] = {{r_x + ay_x, r_y + ay_y, z}, out_col, {u1, v1}};
-                dst[3] = {{r_x - ay_x, r_y - ay_y, z}, out_col, {u1, v0}};
+                emit_xy_rotated_quad(dst, cx, cy, z, ca, sa, hx, hy, out_col, u0, v0, u1, v1);
             }
             dst += 4;
             continue;

@@ -2,10 +2,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define RADICAL_PARTICLES_NEON 1
+#else
+#define RADICAL_PARTICLES_NEON 0
+#endif
 
 #include "core/det_math.h"
 #include "core/log.h"
@@ -19,6 +28,27 @@ namespace radical::particles {
 
 namespace {
 void set_listed_nonempty(ParticleSystem* ps, bool on);
+
+#if RADICAL_PARTICLES_NEON
+static_assert(sizeof(Vector3) == 12);
+static_assert(offsetof(Particle, velocity) == offsetof(Particle, position) + 12);
+static_assert(offsetof(Particle, animated_velocity) == offsetof(Particle, velocity) + 12);
+static_assert(offsetof(Particle, angular_velocity) == offsetof(Particle, rotation) + 12);
+static_assert(offsetof(Particle, lifetime) == offsetof(Particle, angular_velocity) + 12);
+
+// Exact IEEE-754 float32 Vector3 NEONv1 helpers (Cortex-A9 safe: explicit vmulq+vaddq, no FMA,
+// zero NEON->ARM GPR transfers). `neon_load_particle_v3` reads 4 floats starting at `&v.x`, safe for any
+// Particle field followed by >= 4 bytes inside Particle (verified by static_asserts above).
+inline float32x4_t neon_load_particle_v3(const Vector3& v) { return vld1q_f32(&v.x); }
+inline float32x4_t neon_from_v3(const Vector3& v) {
+    alignas(16) const float buf[4] = {v.x, v.y, v.z, 0.0f};
+    return vld1q_f32(buf);
+}
+inline void neon_store_v3(Vector3& dst, float32x4_t v) {
+    vst1_f32(&dst.x, vget_low_f32(v));
+    vst1_lane_f32(&dst.z, vget_high_f32(v), 0);
+}
+#endif
 }  // namespace
 
 // --- The emitter's frame (internal.h) ----------------------------------------------------------------------------
@@ -55,7 +85,8 @@ bool is_identity_mat3(const Mat3& m) {
            m.c2.x == 0.0f && m.c2.y == 0.0f && m.c2.z == 1.0f;
 }
 
-bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_pos_override) {
+bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_pos_override,
+                   bool* out_space_follows_emitter = nullptr) {
     const GameObject* go = ps->game_object;
     const Transform* t = go ? go->transform() : nullptr;
     if (!t) return false;
@@ -107,6 +138,7 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
         f.space_rot_is_identity = true;
         f.space_scale_is_one = true;
         f.local_to_sim_is_identity = (f.emitter_rot_is_identity && scale_one) || is_identity_mat3(emitter_linear);
+        if (out_space_follows_emitter) *out_space_follows_emitter = false;
     } else if (custom) {  // Custom: the custom Transform's position and rotation
         const Mat3 emitter_linear =
             f.emitter_rot_is_identity ? Mat3::diagonal(f.scale) : (f.emitter_rot * Mat3::diagonal(f.scale));
@@ -128,6 +160,7 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
         f.space_is_identity = false;
         f.space_scale_is_one = true;
         f.local_to_sim_is_identity = is_identity_mat3(f.local_to_sim);
+        if (out_space_follows_emitter) *out_space_follows_emitter = false;
     } else {  // Local (and Custom without its Transform)
         f.space_pos = f.emitter_pos;
         f.space_rot = f.emitter_rot;
@@ -143,6 +176,7 @@ bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_po
                                                         : Mat3::diagonal(f.inv_space_scale) * f.space_rot_inv);
         f.space_is_identity = false;
         f.local_to_sim_is_identity = true;
+        if (out_space_follows_emitter) *out_space_follows_emitter = true;
     }
     f.emitter_moved = false;
     return true;
@@ -1261,6 +1295,14 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         const Vector3 f_lo_dt = f_lo * dt;
         const Vector3 f_span_dt = f_span * dt;
         const Vector3 force_m_c0_dt = force_m.c0 * dt;
+        const bool clear_av = !has_av && ps->has_nonzero_av;
+#if RADICAL_PARTICLES_NEON
+        const float32x4_t vgrav_step = neon_from_v3(grav_step);
+        const float32x4_t vforce_step = neon_from_v3(force_step);
+        const float32x4_t vforce_c0_dt = neon_from_v3(force_m_c0_dt);
+        const float32x4_t vconst_av = neon_from_v3(const_av);
+        const float32x4_t vstep_scale = vdupq_n_f32(step_scale);
+#endif
         // Common 2D ballistic snow/weather/sparks path: single-axis kTwoConstants force (X only),
         // optional 2D Z rotation over lifetime, no animated velocity, no flip_rotation.
         if (f_only_x && !has_av && !flip_on && !rot_sep && !rot_const_on) {
@@ -1278,16 +1320,32 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                     v.pop_back();
                     continue;
                 }
-                if (grav_on) p.velocity = p.velocity + grav_step;
                 const uint32_t s = p.seed;
+#if RADICAL_PARTICLES_NEON
+                float32x4_t vvel = neon_load_particle_v3(p.velocity);
+                if (grav_on) vvel = vaddq_f32(vvel, vgrav_step);
+                if (force_id) {
+                    if (grav_on) neon_store_v3(p.velocity, vvel);
+                    p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
+                    vvel = neon_load_particle_v3(p.velocity);
+                } else {
+                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                    vvel = vaddq_f32(vvel, vmulq_f32(vforce_c0_dt, vdupq_n_f32(fx)));
+                    neon_store_v3(p.velocity, vvel);
+                }
+                if (clear_av) p.animated_velocity = {0, 0, 0};
+                neon_store_v3(p.position, vaddq_f32(neon_load_particle_v3(p.position), vmulq_f32(vvel, vstep_scale)));
+#else
+                if (grav_on) p.velocity = p.velocity + grav_step;
                 if (force_id) {
                     p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
                 } else {
                     const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
                     p.velocity = p.velocity + force_m_c0_dt * fx;
                 }
-                p.animated_velocity = const_av;
+                if (clear_av) p.animated_velocity = {0, 0, 0};
                 p.position = p.position + p.velocity * step_scale;
+#endif
                 float ang_z = p.angular_velocity.z;
                 if (r_z_on) ang_z += r_z_rand ? (r_lo_z + r_span_z * rand01(s, kSaltRot)) : r_lo_z;
                 if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || ang_z != 0.0f) {
@@ -1297,6 +1355,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 }
                 i++;
             }
+            if (clear_av) ps->has_nonzero_av = false;
             if (v.empty()) set_listed_nonempty(ps, false);
             return;
         }
@@ -1310,6 +1369,47 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 v.pop_back();
                 continue;
             }
+#if RADICAL_PARTICLES_NEON
+            float32x4_t vvel = neon_load_particle_v3(p.velocity);
+            bool vel_dirty = false;
+            if (grav_on) {
+                vvel = vaddq_f32(vvel, vgrav_step);
+                vel_dirty = true;
+            }
+            if (force_const_on) {
+                vvel = vaddq_f32(vvel, vforce_step);
+                vel_dirty = true;
+            } else if (force_rand_on) {
+                const uint32_t s = p.seed;
+                if (f_only_x) {
+                    if (force_id) {
+                        if (vel_dirty) {
+                            neon_store_v3(p.velocity, vvel);
+                            vel_dirty = false;
+                        }
+                        p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
+                        vvel = neon_load_particle_v3(p.velocity);
+                    } else {
+                        const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                        vvel = vaddq_f32(vvel, vmulq_f32(vforce_c0_dt, vdupq_n_f32(fx)));
+                        vel_dirty = true;
+                    }
+                } else {
+                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                    const float fy = f_ry ? (f_lo.y + f_span.y * rand01(s, kSaltForceY)) : f_lo.y;
+                    const float fz = f_rz ? (f_lo.z + f_span.z * rand01(s, kSaltForceZ)) : f_lo.z;
+                    const Vector3 fv{fx, fy, fz};
+                    const Vector3 dfv = (force_id ? fv : force_m * fv) * dt;
+                    vvel = vaddq_f32(vvel, neon_from_v3(dfv));
+                    vel_dirty = true;
+                }
+            }
+            if (vel_dirty) neon_store_v3(p.velocity, vvel);
+            if (has_av) p.animated_velocity = const_av;
+            else if (clear_av) p.animated_velocity = {0, 0, 0};
+            const float32x4_t move_v = has_av ? vaddq_f32(vvel, vconst_av) : vvel;
+            neon_store_v3(p.position, vaddq_f32(neon_load_particle_v3(p.position), vmulq_f32(move_v, vstep_scale)));
+#else
             if (grav_on) p.velocity = p.velocity + grav_step;
             if (force_const_on) {
                 p.velocity = p.velocity + force_step;
@@ -1330,12 +1430,14 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                     p.velocity = p.velocity + (force_id ? fv : force_m * fv) * dt;
                 }
             }
-            p.animated_velocity = const_av;
             if (has_av) {
+                p.animated_velocity = const_av;
                 p.position = p.position + (p.velocity + const_av) * step_scale;
             } else {
+                if (clear_av) p.animated_velocity = {0, 0, 0};
                 p.position = p.position + p.velocity * step_scale;
             }
+#endif
             Vector3 angular = p.angular_velocity;
             if (rot_const_on) {
                 angular = angular + rot_val;
@@ -1349,10 +1451,17 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             }
             if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
                 const float dir = (flip_on && flipped(p, flip_rot)) ? -dt : dt;
+#if RADICAL_PARTICLES_NEON
+                neon_store_v3(p.rotation, vaddq_f32(neon_load_particle_v3(p.rotation),
+                                                    vmulq_f32(neon_from_v3(angular), vdupq_n_f32(dir))));
+#else
                 p.rotation = p.rotation + angular * dir;
+#endif
             }
             i++;
         }
+        if (has_av) ps->has_nonzero_av = !v.empty();
+        else if (clear_av) ps->has_nonzero_av = false;
         if (v.empty()) set_listed_nonempty(ps, false);
         return;
     }
@@ -1374,6 +1483,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         (pu.noise_active && !pu.noise_scroll_zero) ? pu.noise->scroll_speed.eval(tsys, 0.5f) * ps->total_time : 0.0f;
 
     const bool has_av = pu.has_av;
+    const bool clear_av = !has_av && ps->has_nonzero_av;
     const bool need_t = pu.need_t;
     const float flip_rotation = pu.flip_rotation;
     const int n_birth = pu.n_birth;
@@ -1557,11 +1667,12 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 }
             }
         }
-        p.animated_velocity = av;
         const float step_scale = (pu.vel_has_spd && !pu.vel_spd_const) ? (speed_mod * dt) : pu.const_step_scale;
         if (has_av) {
+            p.animated_velocity = av;
             p.position = p.position + (p.velocity + av) * step_scale;
         } else {
+            if (clear_av) p.animated_velocity = {0, 0, 0};
             p.position = p.position + p.velocity * step_scale;
         }
         Vector3 angular = p.angular_velocity;
@@ -1602,6 +1713,8 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         }
         i++;
     }
+    if (has_av) ps->has_nonzero_av = !v.empty();
+    else if (clear_av) ps->has_nonzero_av = false;
     if (v.empty() && ps->particles.empty()) set_listed_nonempty(ps, false);
 }
 
@@ -1705,6 +1818,7 @@ std::vector<ParticleSystem*> g_nonempty;
 std::vector<ParticleSystem*> g_pending, g_pending_scratch;
 platform::Mutex g_pending_mutex;  // systems may be made by a loading thread
 std::atomic<size_t> g_pending_unreconciled{0};
+std::atomic<bool> g_pending_nonempty{false};
 
 void set_listed_nonempty(ParticleSystem* ps, bool on) {
     if (!ps || on == (ps->nonempty_slot >= 0)) return;
@@ -1747,6 +1861,7 @@ void forget(ParticleSystem* ps) {
             ps->pending_unreconciled = false;
             g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
         }
+        if (g_pending.empty()) g_pending_nonempty.store(false, std::memory_order_release);
     }
 }
 
@@ -1831,6 +1946,7 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
         pending = true;
         pending_unreconciled = true;
         g_pending_unreconciled.fetch_add(1, std::memory_order_release);
+        g_pending_nonempty.store(true, std::memory_order_release);
     }
     register_object();
 }
@@ -1848,6 +1964,7 @@ void ParticleSystem::on_retire() {
     forget(this);
     particles.clear();
     particles.shrink_to_fit();
+    has_nonzero_av = false;
     sub_instances.clear();
     ++geometry_version;
     Component::on_retire();
@@ -2027,6 +2144,7 @@ void reconcile(ParticleSystem* ps) {
         ps->playing = ps->emitting = ps->paused = false;
         ps->needs_prewarm = false;
         ps->particles.clear();
+        ps->has_nonzero_av = false;
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
@@ -2069,6 +2187,7 @@ void stop(ParticleSystem* ps, int32_t behavior) {
     ps->needs_prewarm = false;
     if (behavior == 0) {
         ps->particles.clear();
+        ps->has_nonzero_av = false;
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
     }
@@ -2086,6 +2205,7 @@ void pause(ParticleSystem* ps) {
 void clear(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     ps->particles.clear();
+    ps->has_nonzero_av = false;
     ++ps->geometry_version;
     set_listed_nonempty(ps, false);
     ps->sub_instances.clear();
@@ -2113,6 +2233,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
     if (!simulated(ps)) return;
     if (restart) {
         ps->particles.clear();
+        ps->has_nonzero_av = false;
         ++ps->geometry_version;
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
@@ -2156,6 +2277,46 @@ void set_time(ParticleSystem* ps, float t) {
 
 namespace {
 
+void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_rot) {
+    std::vector<Particle>& v = ps->particles;
+    if (v.empty()) return;
+    ++ps->geometry_version;
+    const bool clear_av = ps->has_nonzero_av;
+#if RADICAL_PARTICLES_NEON
+    const float32x4_t vdt = vdupq_n_f32(dt);
+#endif
+    for (size_t i = 0; i < v.size();) {
+        if (i + 4 < v.size()) __builtin_prefetch(&v[i + 4], 1, 0);
+        Particle& p = v[i];
+        p.fresh = false;
+        p.lifetime -= dt;
+        if (!(p.lifetime > 0)) {
+            p = v.back();
+            v.pop_back();
+            continue;
+        }
+        if (clear_av) p.animated_velocity = {0, 0, 0};
+#if RADICAL_PARTICLES_NEON
+        const float32x4_t vvel = neon_load_particle_v3(p.velocity);
+        neon_store_v3(p.position, vaddq_f32(neon_load_particle_v3(p.position), vmulq_f32(vvel, vdt)));
+        if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
+            const float dir = flipped(p, flip_rot) ? -dt : dt;
+            const float32x4_t vang = neon_load_particle_v3(p.angular_velocity);
+            neon_store_v3(p.rotation, vaddq_f32(neon_load_particle_v3(p.rotation), vmulq_f32(vang, vdupq_n_f32(dir))));
+        }
+#else
+        p.position = p.position + p.velocity * dt;
+        if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
+            const float dir = flipped(p, flip_rot) ? -dt : dt;
+            p.rotation = p.rotation + p.angular_velocity * dir;
+        }
+#endif
+        i++;
+    }
+    if (clear_av) ps->has_nonzero_av = false;
+    if (v.empty()) set_listed_nonempty(ps, false);
+}
+
 // One step. frame_velocity: the emitter's velocity over the whole frame (update() splits a frame into sub-steps);
 // null to take it from this step's movement. step_pos: the emitter's world position at the end of this sub-step;
 // null to read the Transform's current position.
@@ -2185,29 +2346,7 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
         ps->last_world_pos = emitter_pos;
         ps->has_last_pos = true;
 
-        std::vector<Particle>& v = ps->particles;
-        if (!v.empty()) {
-            ++ps->geometry_version;
-            const float flip_rot = m.flip_rotation;
-            for (size_t i = 0; i < v.size();) {
-                Particle& p = v[i];
-                p.fresh = false;
-                p.lifetime -= dt;
-                if (!(p.lifetime > 0)) {
-                    p = v.back();
-                    v.pop_back();
-                    continue;
-                }
-                p.animated_velocity = {0, 0, 0};
-                p.position = p.position + p.velocity * dt;
-                if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
-                    const float dir = flipped(p, flip_rot) ? -dt : dt;
-                    p.rotation = p.rotation + p.angular_velocity * dir;
-                }
-                i++;
-            }
-            if (v.empty()) set_listed_nonempty(ps, false);
-        }
+        update_simple_no_mods_particles(ps, dt, m.flip_rotation);
         if (ps->playing && ps->emitting) {
             // Only build Frame & PreparedSpawn if emission could advance and spawn; for the common
             // non-spawning step (rate_accum < 1, no burst due, no rate_over_distance), advance clock inline.
@@ -2274,6 +2413,143 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
     check_finished(ps);
 }
 
+template <bool HasSubs>
+void step_substeps_general(ParticleSystem* ps, int n, float sub_dt, const Vector3& start_pos, const Vector3& end_pos,
+                           Frame& f, bool space_follows_emitter) {
+    PreparedUpdate pu;
+    bool update_prepared = false;
+    PreparedSpawn sp;
+    struct EmptyBuf {};
+    [[maybe_unused]] std::conditional_t<HasSubs, SubTarget[4], EmptyBuf> birth_buf;
+    [[maybe_unused]] std::conditional_t<HasSubs, SubTarget[4], EmptyBuf> death_buf;
+    SubTarget* birth_ptr = nullptr;
+    SubTarget* death_ptr = nullptr;
+    if constexpr (HasSubs) {
+        birth_ptr = birth_buf;
+        death_ptr = death_buf;
+    }
+
+    for (int i = 0; i < n; ++i) {
+        if (i > 0) {
+            const float u = float(i + 1) / float(n);
+            const Vector3 sub_pos = (i + 1 == n) ? end_pos : (start_pos + (end_pos - start_pos) * u);
+            f.emitter_pos = sub_pos;
+            if (space_follows_emitter) f.space_pos = sub_pos;
+        }
+        f.prev_emitter_pos = ps->has_last_pos ? ps->last_world_pos : f.emitter_pos;
+        const Vector3 moved = f.emitter_pos - f.prev_emitter_pos;
+        f.emitter_moved = moved.x != 0.0f || moved.y != 0.0f || moved.z != 0.0f;
+        const float distance = f.emitter_moved ? length(moved) : 0.0f;
+        ps->last_world_pos = f.emitter_pos;
+        ps->has_last_pos = true;
+
+        if (!ps->particles.empty()) {
+            if (!update_prepared) {
+                prepare_update(ps, f, sub_dt, pu, birth_ptr, death_ptr);
+                update_prepared = true;
+            } else if (pu.vel_has_orb || pu.vel_has_rad) {
+                pu.center = world_to_sim_point(f, f.emitter_pos);
+                if (pu.vel_off_const) {
+                    pu.center =
+                        pu.center + Vector3{pu.vel->offset_x.scalar, pu.vel->offset_y.scalar, pu.vel->offset_z.scalar};
+                }
+            }
+            update_particles_prepared(ps, f, pu);
+        }
+        if (!ps->sub_instances.empty()) step_sub_instances(ps, f, sp, sub_dt);
+        if (ps->playing && ps->emitting) emit_step(ps, f, sp, sub_dt, distance);
+        check_finished(ps);
+    }
+}
+
+// Multi-substep driver (n > 1): hoists Frame, PreparedUpdate, SubTargets, and PreparedSpawn invariants out of
+// the substep loop while preserving bit-exact parity with calling step_impl() once per substep.
+void step_substeps(ParticleSystem* ps, int n, float sub_dt, const Vector3& start_pos, const Vector3& end_pos,
+                   const Vector3& frame_velocity) {
+    if (!simulated(ps) || !(sub_dt > 0.0f) || n <= 0) return;
+    const Transform* t = ps->game_object->transform();
+    if (!t) return;
+    const SystemConfig& c = ps->cfg();
+    const MainModule& m = c.main;
+    const bool simple_no_mods =
+        m.gravity_modifier.mode == kConstant && m.gravity_modifier.scalar == 0.0f &&
+        (!c.velocity || !c.velocity.raw()->enabled) && (!c.limit_velocity || !c.limit_velocity.raw()->enabled) &&
+        (!c.force || !c.force.raw()->enabled) && (!c.noise || !c.noise.raw()->enabled) &&
+        (!c.rotation || !c.rotation.raw()->enabled) &&
+        (!c.rotation_by_speed || !c.rotation_by_speed.raw()->enabled) &&
+        (!c.sub_emitters || !c.sub_emitters.raw()->enabled);
+
+    ps->emitter_velocity = (m.emitter_velocity_mode == 2) ? m.custom_emitter_velocity : frame_velocity;
+
+    if (simple_no_mods && ps->sub_instances.empty()) {
+        Frame f;
+        bool frame_ready = false;
+        bool space_follows_emitter = false;
+        PreparedSpawn sp;
+        const float flip_rot = m.flip_rotation;
+        const EmissionModule& e = c.emission;
+        const float dur = std::max(m.duration, 1e-4f);
+        const bool fast_emit_eligible =
+            !ps->sub_emitter && e.enabled && e.bursts.empty() && e.rate_over_time.mode == kConstant;
+
+        for (int i = 0; i < n; ++i) {
+            const float u = float(i + 1) / float(n);
+            const Vector3 sub_pos = (i + 1 == n) ? end_pos : (start_pos + (end_pos - start_pos) * u);
+            const Vector3 prev_pos = ps->has_last_pos ? ps->last_world_pos : sub_pos;
+            const Vector3 moved = sub_pos - prev_pos;
+            const bool emitter_moved = moved.x != 0.0f || moved.y != 0.0f || moved.z != 0.0f;
+            const float distance = emitter_moved ? length(moved) : 0.0f;
+            ps->last_world_pos = sub_pos;
+            ps->has_last_pos = true;
+
+            update_simple_no_mods_particles(ps, sub_dt, flip_rot);
+            if (ps->playing && ps->emitting) {
+                const bool can_fast_emit =
+                    fast_emit_eligible && ps->delay_left <= 0.0f && !(distance > 0.0f) && (ps->time + sub_dt < dur);
+                if (can_fast_emit) {
+                    const float t0 = ps->time, t1 = t0 + sub_dt;
+                    const float span = t1 - t0;
+                    const double next_accum =
+                        span > 0.0f ? (ps->rate_accum + double(std::max(0.0f, e.rate_over_time.scalar)) * span)
+                                    : ps->rate_accum;
+                    if (!(span > 0.0f) || int32_t(next_accum + kAccumSlack) <= 0) {
+                        if (span > 0.0f) ps->rng.next();
+                        ps->rate_accum = next_accum;
+                        ps->total_time += sub_dt;
+                        ps->time = t1;
+                        check_finished(ps);
+                        continue;
+                    }
+                }
+                if (!frame_ready) {
+                    if (!make_frame_at(ps, f, &sub_pos, &space_follows_emitter)) return;
+                    f.step_dt = sub_dt;
+                    frame_ready = true;
+                } else {
+                    f.emitter_pos = sub_pos;
+                    if (space_follows_emitter) f.space_pos = sub_pos;
+                }
+                f.prev_emitter_pos = prev_pos;
+                f.emitter_moved = emitter_moved;
+                emit_step(ps, f, sp, sub_dt, distance);
+            }
+            check_finished(ps);
+        }
+        return;
+    }
+
+    Frame f;
+    bool space_follows_emitter = false;
+    const Vector3 first_pos = (n == 1) ? end_pos : (start_pos + (end_pos - start_pos) * (1.0f / float(n)));
+    if (!make_frame_at(ps, f, &first_pos, &space_follows_emitter)) return;
+    f.step_dt = sub_dt;
+    if (c.sub_emitters && c.sub_emitters.raw()->enabled) {
+        step_substeps_general<true>(ps, n, sub_dt, start_pos, end_pos, f, space_follows_emitter);
+    } else {
+        step_substeps_general<false>(ps, n, sub_dt, start_pos, end_pos, f, space_follows_emitter);
+    }
+}
+
 }  // namespace
 
 void step(ParticleSystem* ps, float dt) {
@@ -2292,41 +2568,48 @@ const std::vector<ParticleSystem*>& nonempty_systems() { return g_nonempty; }
 void sync_nonempty(ParticleSystem* ps) {
     if (!ps) return;
     ++ps->geometry_version;
-    set_listed_nonempty(ps, !ps->is_destroyed() && !ps->particles.empty());
+    const bool nonempty = !ps->is_destroyed() && !ps->particles.empty();
+    ps->has_nonzero_av = nonempty;
+    set_listed_nonempty(ps, nonempty);
 }
 
 void update(float delta_time, float unscaled_delta_time, float max_step) {
     // Systems made since the last frame: Play On Awake for the active ones.
-    {
-        std::lock_guard<platform::Mutex> lock(g_pending_mutex);
-        g_pending_scratch.swap(g_pending);
+    // Fast-path steady-state frames when g_pending is empty without locking g_pending_mutex.
+    if (g_pending_nonempty.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<platform::Mutex> lock(g_pending_mutex);
+            g_pending_scratch.swap(g_pending);
+            g_pending_nonempty.store(false, std::memory_order_release);
+            for (ParticleSystem* ps : g_pending_scratch) {
+                ps->pending = false;
+                if (ps->pending_unreconciled) {
+                    ps->pending_unreconciled = false;
+                    g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
+                }
+            }
+        }
+        std::vector<ParticleSystem*> defer_unattached;
         for (ParticleSystem* ps : g_pending_scratch) {
-            ps->pending = false;
-            if (ps->pending_unreconciled) {
-                ps->pending_unreconciled = false;
-                g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
+            if (simulated(ps)) {
+                reconcile(ps);
+            } else if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->game_object) {
+                // Made on a worker/loading thread before attachment: keep pending until attached or retired.
+                defer_unattached.push_back(ps);
             }
         }
-    }
-    std::vector<ParticleSystem*> defer_unattached;
-    for (ParticleSystem* ps : g_pending_scratch) {
-        if (simulated(ps)) {
-            reconcile(ps);
-        } else if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->game_object) {
-            // Made on a worker/loading thread before attachment: keep pending until attached or retired.
-            defer_unattached.push_back(ps);
-        }
-    }
-    g_pending_scratch.clear();
-    if (!defer_unattached.empty()) {
-        std::lock_guard<platform::Mutex> lock(g_pending_mutex);
-        for (ParticleSystem* ps : defer_unattached) {
-            if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->pending) {
-                g_pending.push_back(ps);
-                ps->pending = true;
-                ps->pending_unreconciled = true;
-                g_pending_unreconciled.fetch_add(1, std::memory_order_release);
+        g_pending_scratch.clear();
+        if (!defer_unattached.empty()) {
+            std::lock_guard<platform::Mutex> lock(g_pending_mutex);
+            for (ParticleSystem* ps : defer_unattached) {
+                if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->pending) {
+                    g_pending.push_back(ps);
+                    ps->pending = true;
+                    ps->pending_unreconciled = true;
+                    g_pending_unreconciled.fetch_add(1, std::memory_order_release);
+                }
             }
+            if (!g_pending.empty()) g_pending_nonempty.store(true, std::memory_order_release);
         }
     }
     if (g_active.empty() && g_stop_actions.empty()) return;  // a game without live particles pays nothing more
@@ -2369,11 +2652,10 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
         n = std::clamp(n, 1, 8);
         const float sub_dt = d / float(n);
-        for (int i = 0; i < n; i++) {
-            const float u = float(i + 1) / float(n);
-            // The last sub-step lands exactly on this frame's position (the lerp can be an ulp off).
-            const Vector3 sub_pos = i + 1 == n ? pos : start_pos + (pos - start_pos) * u;
-            step_impl(ps, sub_dt, &velocity, &sub_pos);
+        if (n == 1) {
+            step_impl(ps, sub_dt, &velocity, &pos);
+        } else {
+            step_substeps(ps, n, sub_dt, start_pos, pos, velocity);
         }
     }
     g_active_scratch.clear();
