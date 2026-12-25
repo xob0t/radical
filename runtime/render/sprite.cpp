@@ -2258,22 +2258,8 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     }
     if (vcount == 0 || icount == 0) return;
 
-    // Apply flipX / flipY on CPU so both Sprites/Default and custom shaders honor flip consistently.
     const bool fx = sr->flip_x;
     const bool fy = sr->flip_y;
-    if (fx || fy) {
-        if (src_pos != scratch_pos.data()) scratch_pos.assign(src_pos, src_pos + vcount);
-        for (Vector3& p : scratch_pos) {
-            if (fx) p.x = -p.x;
-            if (fy) p.y = -p.y;
-        }
-        src_pos = scratch_pos.data();
-        if (fx != fy) {
-            if (src_idx != scratch_idx.data()) scratch_idx.assign(src_idx, src_idx + icount);
-            for (size_t i = 0; i + 2 < icount; i += 3) std::swap(scratch_idx[i + 1], scratch_idx[i + 2]);
-            src_idx = scratch_idx.data();
-        }
-    }
 
     // Both D3D11 and GXM supply constant (1,1,1,1) for an omitted COLOR attribute; skip building and
     // uploading a per-vertex color stream when the sprite's tint is opaque white.
@@ -2308,25 +2294,43 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     }
     const bool use_plain = !has_pb && !alpha_tex && sec_count == 0;
 
-    auto emit_draw = [&](const gfx::DrawCall& call) {
+    auto emit_draw = [&](const gfx::DrawCall& call, const Matrix4& draw_world) {
         if (active_stencil) set_stencil_override(active_stencil);
         if (use_plain) {
-            submit_plain_sprite_draw(mat, main_tex, world, call);
+            submit_plain_sprite_draw(mat, main_tex, draw_world, call);
         } else {
             submit_sprite_draw_with_overrides(mat, main_tex, alpha_tex, sec_ptr, sec_count, has_pb ? pb : nullptr,
-                                              world, call);
+                                              draw_world, call);
         }
         if (active_stencil) set_stencil_override(nullptr);
     };
 
-    // Fast path for static unflipped sprites (draw_mode == 0, !flipX && !flipY): bind cached
-    // geometry_pool VB (interleaved pos+uv) + IB directly. White-tinted sprites do zero transient
-    // ring writes; tinted sprites bind a single stride-0 constant Color from the frame's vertex ring.
-    if (sr->draw_mode == 0 && !fx && !fy) {
+    // Fast path for static draw_mode == 0 sprites: bind cached geometry_pool VB (interleaved pos+uv)
+    // + IB directly. Unflipped sprites always take this path; flipped sprites (flipX || flipY) also
+    // take it by negating columns 0/1 of `world` whenever the material's shader is proven canonical
+    // (no Normal/Tangent/WorldToObject/WorldTransformParams reads, vertex only used through
+    // ObjectToWorld/MVP), so mirrored winding cancels identically with front_ccw = into_texture ^ neg_det
+    // and white-tinted flipped sprites perform zero transient ring writes.
+    const bool static_gpu_eligible =
+        (sr->draw_mode == 0) && ((!fx && !fy) || material_allows_cpu_transform_batching(mat, true, true));
+    if (static_gpu_eligible) {
         gfx::Buffer* vb = nullptr;
         gfx::Buffer* ib = nullptr;
         uint32_t vb_off = 0, ib_off = 0;
         if (sp->ensure_gpu_geometry(vb, vb_off, ib, ib_off)) {
+            Matrix4 draw_world = world;
+            if (fx) {
+                draw_world.m[0] = -draw_world.m[0];
+                draw_world.m[1] = -draw_world.m[1];
+                draw_world.m[2] = -draw_world.m[2];
+                draw_world.m[3] = -draw_world.m[3];
+            }
+            if (fy) {
+                draw_world.m[4] = -draw_world.m[4];
+                draw_world.m[5] = -draw_world.m[5];
+                draw_world.m[6] = -draw_world.m[6];
+                draw_world.m[7] = -draw_world.m[7];
+            }
             static const gfx::VertexAttrib kWhiteAttribs[2] = {
                 {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
                 {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
@@ -2347,7 +2351,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
                 call.stream_count = 1;
                 call.attribs = kWhiteAttribs;
                 call.attrib_count = 2;
-                emit_draw(call);
+                emit_draw(call, draw_world);
                 return;
             }
             gfx::Buffer* col_buf = nullptr;
@@ -2357,9 +2361,25 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
                 call.stream_count = 2;
                 call.attribs = kTintedAttribs;
                 call.attrib_count = 3;
-                emit_draw(call);
+                emit_draw(call, draw_world);
                 return;
             }
+        }
+    }
+
+    // Apply flipX / flipY on CPU for sliced/tiled sprites or custom shaders that may inspect object-space
+    // positions, normals, tangents, or unity_WorldTransformParams.
+    if (fx || fy) {
+        if (src_pos != scratch_pos.data()) scratch_pos.assign(src_pos, src_pos + vcount);
+        for (Vector3& p : scratch_pos) {
+            if (fx) p.x = -p.x;
+            if (fy) p.y = -p.y;
+        }
+        src_pos = scratch_pos.data();
+        if (fx != fy) {
+            if (src_idx != scratch_idx.data()) scratch_idx.assign(src_idx, src_idx + icount);
+            for (size_t i = 0; i + 2 < icount; i += 3) std::swap(scratch_idx[i + 1], scratch_idx[i + 2]);
+            src_idx = scratch_idx.data();
         }
     }
 
@@ -2423,7 +2443,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     if (uploaded && upload_transient_bytes(gfx::BufferKind::Index, src_idx, icount * sizeof(uint16_t), tib, tib_off)) {
         call.index_buffer = tib;
         call.first_index = tib_off / 2;
-        emit_draw(call);
+        emit_draw(call, world);
     }
 }
 
