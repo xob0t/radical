@@ -1140,6 +1140,7 @@ Convex convex_geometry(const render::Mesh& mesh, const Transform& t) {
         const auto& h = it->second;
         if (close(h.x, x) && close(h.y, y) && close(h.z, z)) return {h.hull, lengths};
     }
+    if (!mesh.ensure_cpu_data()) return {};
     const auto* positions = mesh.channel(0);
     if (!positions || !mesh.has_cpu_data() || positions->count() < 3) return {};
     std::vector<Vector3> points;
@@ -1367,6 +1368,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
         if (auto it = world.tri_meshes.find(mesh->revision()); it != world.tri_meshes.end()) {
             cooked = it->second;
         } else {
+            if (!mesh->ensure_cpu_data()) return prev_mesh ? kSyncMeshTriChanged : 0;
             const auto* positions = mesh->channel(0);
             if (!positions || !mesh->has_cpu_data() || positions->count() < 3)
                 return prev_mesh ? kSyncMeshTriChanged : 0;
@@ -1396,6 +1398,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
         return ((prev_mesh && prev_mesh != entry.shape.mesh) || (cooked && !entry.id)) ? kSyncMeshTriChanged : 0;
     }
 
+    if (!mesh->ensure_cpu_data()) return prev_mesh ? kSyncMeshTriChanged : 0;
     const auto* positions = mesh->channel(0);
     if (!positions || !mesh->has_cpu_data() || positions->count() < 3)
         return prev_mesh ? kSyncMeshTriChanged : 0;

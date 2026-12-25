@@ -34,11 +34,17 @@ struct SerializedMesh {
         uint32_t first_byte = 0, index_count = 0;
         int topology = 0;  // MeshTopology: 0 Triangles, 2 Quads, 3 Lines, 4 LineStrip, 5 Points
         int32_t base_vertex = 0;
+        uint32_t first_vertex = 0, vertex_count = 0;
+        Vector3 local_center{0, 0, 0}, local_extents{-1, -1, -1};  // localAABB (negative extents = absent)
     };
     std::vector<SubMesh> submeshes;
     Vector3 center{0, 0, 0}, extents{0, 0, 0};  // m_LocalAABB
     bool readable = true;
 };
+
+// True when every submesh carries a valid serialized localAABB (usable for culling without decoding vertex blobs).
+bool mesh_submeshes_have_local_aabb(const std::vector<SerializedMesh::SubMesh>& submeshes,
+                                    const Vector3& mesh_extents);
 
 // Where each stream starts in the vertex data and its stride: streams follow each other in order, each starting
 // at a multiple of 16 bytes, its stride the end of its last channel. False (with why) if the data is too short.

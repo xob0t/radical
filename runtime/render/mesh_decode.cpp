@@ -2,6 +2,7 @@
 #include "render/mesh_decode.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "gfx/device.h"
@@ -22,6 +23,24 @@ bool fail(std::string* why, const std::string& what) {
 bool known_format(uint8_t f) { return f <= uint8_t(gfx::AttribFormat::SInt32); }
 
 }  // namespace
+
+bool mesh_submeshes_have_local_aabb(const std::vector<SerializedMesh::SubMesh>& submeshes,
+                                    const Vector3& mesh_extents) {
+    if (submeshes.empty()) return false;
+    bool any_nonzero = false;
+    bool all_empty = true;
+    for (const auto& sm : submeshes) {
+        if (!std::isfinite(sm.local_center.x) || !std::isfinite(sm.local_center.y) ||
+            !std::isfinite(sm.local_center.z) || !std::isfinite(sm.local_extents.x) ||
+            !std::isfinite(sm.local_extents.y) || !std::isfinite(sm.local_extents.z))
+            return false;
+        if (sm.local_extents.x < 0.0f || sm.local_extents.y < 0.0f || sm.local_extents.z < 0.0f) return false;
+        if (sm.local_extents.x > 0.0f || sm.local_extents.y > 0.0f || sm.local_extents.z > 0.0f) any_nonzero = true;
+        if (sm.index_count > 0) all_empty = false;
+    }
+    if (any_nonzero || all_empty) return true;
+    return mesh_extents.x == 0.0f && mesh_extents.y == 0.0f && mesh_extents.z == 0.0f;
+}
 
 bool mesh_stream_layout(const SerializedMesh& s, std::vector<MeshStream>& streams, std::string* why) {
     streams.assign(kMaxStreams, MeshStream{});
@@ -94,7 +113,12 @@ bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) 
                 std::memcpy(&idx[k], p + 4 * k, 4);
             }
         }
-        m->set_indices(int(i), sm.topology, idx.data(), int(idx.size()), true, sm.base_vertex);
+        m->set_indices(int(i), sm.topology, idx.data(), int(idx.size()), false, sm.base_vertex);
+    }
+    if (mesh_submeshes_have_local_aabb(s.submeshes, s.extents)) {
+        for (size_t i = 0; i < s.submeshes.size(); i++) {
+            m->set_submesh_bounds(int(i), s.submeshes[i].local_center, s.submeshes[i].local_extents);
+        }
     }
     m->center = s.center;
     m->extents = s.extents;

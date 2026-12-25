@@ -1,8 +1,15 @@
 // Unity 2020 MeshFilter and Mesh instance calls take managed wrappers, including the Bounds calls.
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 #include "bindings/marshal.h"
+#include "gfx/device.h"
+#include "render/geometry_pool.h"
+#include "render/mesh_decode.h"
+#include "render/renderer.h"
 #include "render/sprite.h"
 #include "test_assert.h"
 
@@ -300,6 +307,179 @@ void test_bone_weights_and_bindposes() {
     expect(!has_bw(self) && !mesh.has_channel(12) && !mesh.has_channel(13) && bp_count(self) == 0,
            "null boneWeights and bindposes clear native skin data");
 }
+
+struct MockBuffer final : gfx::Buffer {
+    std::vector<uint8_t> data;
+};
+
+struct MockDevice final : gfx::Device {
+    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+        auto t = std::make_unique<gfx::Texture>();
+        t->desc = d;
+        return t;
+    }
+    void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+    void generate_mips(gfx::Texture*) override {}
+    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                               gfx::BufferUsage usage) override {
+        auto b = std::make_unique<MockBuffer>();
+        b->kind = kind;
+        b->usage = usage;
+        b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+        b->data.assign(b->size, 0);
+        if (data && size) std::memcpy(b->data.data(), data, size);
+        return b;
+    }
+    bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+        if (!buf || !data || !size || size > buf->size) return false;
+        std::memcpy(static_cast<MockBuffer*>(buf)->data.data(), data, size);
+        return true;
+    }
+    bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+        if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
+        std::memcpy(static_cast<MockBuffer*>(buf)->data.data() + offset, data, size);
+        return true;
+    }
+    uint64_t insert_fence() override { return 1; }
+    bool fence_done(uint64_t) override { return true; }
+    std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                 const gfx::ProgramLayout*) override {
+        auto p = std::make_unique<gfx::Program>();
+        p->stage = stage;
+        return p;
+    }
+    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+    void target_size(int& w, int& h) const override { w = 64; h = 64; }
+    void set_viewport(const gfx::Viewport&) override {}
+    void set_scissor(const gfx::Viewport&) override {}
+    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+    void set_constants(gfx::Stage, int, const void*, size_t) override {}
+    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+    void draw(const gfx::DrawCall&) override {}
+    void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+    void resize(int, int) override {}
+    void present(int) override {}
+    bool pump_events() override { return true; }
+    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+};
+
+void test_submesh_local_aabb_and_auto_cpu_drop() {
+    // 1. SubMesh.localAABB decode & static_batch_bounds
+    {
+        SerializedMesh s;
+        s.vertex_count = 4;
+        s.channels.assign(14, {});
+        s.channels[0] = {0, 0, uint8_t(gfx::AttribFormat::Float32), 3};
+        const Vector3 verts[4] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+        s.vertex_data.assign(reinterpret_cast<const uint8_t*>(verts),
+                             reinterpret_cast<const uint8_t*>(verts) + sizeof(verts));
+        const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        s.index_buffer.assign(reinterpret_cast<const uint8_t*>(idx),
+                              reinterpret_cast<const uint8_t*>(idx) + sizeof(idx));
+        s.submeshes = {
+            {0, 3, 0, 0, 0, 3, Vector3{10.f, 20.f, 30.f}, Vector3{1.f, 2.f, 3.f}},
+            {6, 3, 0, 0, 0, 4, Vector3{20.f, 20.f, 30.f}, Vector3{2.f, 2.f, 3.f}},
+        };
+        s.center = {15.f, 20.f, 30.f};
+        s.extents = {7.f, 2.f, 3.f};
+        Mesh m;
+        expect(decode_serialized_mesh(s, &m, nullptr), "localAABB: decode_serialized_mesh succeeds");
+        Vector3 c, e;
+        expect(m.static_batch_bounds(0, 1, c, e) && c.x == 10.f && e.x == 1.f && e.z == 3.f,
+               "localAABB: submesh 0 returns serialized localAABB");
+        expect(m.static_batch_bounds(0, 2, c, e) && c.x == 15.5f && e.x == 6.5f,
+               "localAABB: multi-submesh union uses serialized submesh localAABBs");
+    }
+
+    // 2. Automatic post-upload CPU drop in Mesh::geometry()
+    MockDevice dev;
+    set_device_for_test(&dev);
+
+    auto make_grid_mesh = [](Mesh& m, int nv, bool readable, int submeshes, bool skinned) {
+        std::vector<Vector3> pos(static_cast<size_t>(nv));
+        for (int i = 0; i < nv; ++i) pos[size_t(i)] = {float(i), float(i * 2), -float(i)};
+        m.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), nv, true);
+        if (skinned) {
+            std::vector<uint32_t> bi(size_t(nv), 0u);
+            m.set_channel(13, gfx::AttribFormat::UInt32, 1, reinterpret_cast<const uint8_t*>(bi.data()), nv, false);
+            m.set_bind_poses({Matrix4::identity()});
+        }
+        m.set_submesh_count(submeshes);
+        for (int s = 0; s < submeshes; ++s) {
+            const uint32_t tri[3] = {uint32_t((s * 3) % nv), uint32_t((s * 3 + 1) % nv), uint32_t((s * 3 + 2) % nv)};
+            m.set_indices(s, 0, tri, 3, false, 0);
+        }
+        m.readable = readable;
+    };
+
+    // 2a. Non-readable >256-vert single-submesh mesh auto-drops CPU data on first geometry() and returns valid GPU data.
+    {
+        Mesh m;
+        make_grid_mesh(m, 300, /*readable=*/false, /*submeshes=*/1, /*skinned=*/false);
+        expect(m.has_cpu_data(), "auto-drop: CPU data present before first draw");
+        gfx::DrawCall dc{};
+        gfx::VertexAttrib attribs[Mesh::kChannels]{};
+        expect(m.geometry(0, dc, attribs), "auto-drop: first geometry() succeeds");
+        expect(!m.has_cpu_data(), "auto-drop: !readable >256-vert non-skinned mesh drops CPU data after GPU upload");
+        expect(dc.stream_count == 1 && dc.streams[0].buffer != nullptr && dc.index_buffer != nullptr &&
+                   dc.index_count == 3,
+               "auto-drop: first geometry() returns live GPU vertex and index spans");
+        const auto* vb = static_cast<const MockBuffer*>(dc.streams[0].buffer);
+        Vector3 v0{}, v299{};
+        if (vb && dc.streams[0].offset + 300 * sizeof(Vector3) <= vb->data.size()) {
+            std::memcpy(&v0, vb->data.data() + dc.streams[0].offset, sizeof(Vector3));
+            std::memcpy(&v299, vb->data.data() + dc.streams[0].offset + 299 * sizeof(Vector3), sizeof(Vector3));
+        }
+        expect(v0.x == 0.f && v299.x == 299.f && v299.y == 598.f && v299.z == -299.f,
+               "auto-drop: uploaded GPU vertex buffer holds exact positions");
+        gfx::DrawCall dc2{};
+        gfx::VertexAttrib attribs2[Mesh::kChannels]{};
+        expect(m.geometry(0, dc2, attribs2) && dc2.streams[0].buffer == dc.streams[0].buffer &&
+                   dc2.streams[0].offset == dc.streams[0].offset && dc2.index_buffer == dc.index_buffer,
+               "auto-drop: subsequent geometry() hits geo_cache with identical live GPU spans");
+    }
+
+    // 2b. Non-readable >256-vert multi-submesh mesh preserves packed_ib across auto-drop.
+    {
+        Mesh m;
+        make_grid_mesh(m, 300, /*readable=*/false, /*submeshes=*/3, /*skinned=*/false);
+        const int subs[3] = {0, 1, 2};
+        gfx::DrawCall base{};
+        gfx::VertexAttrib attribs[Mesh::kChannels]{};
+        std::vector<gfx::DrawIndexRange> ranges;
+        expect(m.gather_packed_submesh_runs(subs, 3, base, attribs, ranges) && ranges.size() == 1 &&
+                   ranges[0].index_count == 9,
+               "auto-drop multi-submesh: gather_packed_submesh_runs coalesces 3 submeshes");
+        expect(!m.has_cpu_data(), "auto-drop multi-submesh: CPU data dropped after packed IB + VB upload");
+        gfx::DrawCall dc2{};
+        expect(m.geometry(2, dc2, attribs) && dc2.index_buffer == base.index_buffer && dc2.index_count == 3,
+               "auto-drop multi-submesh: later submesh draw uses preserved packed IB");
+        ranges.clear();
+        expect(m.gather_packed_submesh_runs(subs, 3, base, attribs, ranges) && ranges.size() == 1 &&
+                   ranges[0].index_count == 9,
+               "auto-drop multi-submesh: subsequent gather_packed_submesh_runs stays coalesced");
+    }
+
+    // 2c. Small (<=256), readable, and skinned meshes retain CPU data.
+    {
+        Mesh small_m, readable_m, skinned_m;
+        make_grid_mesh(small_m, 256, /*readable=*/false, /*submeshes=*/1, /*skinned=*/false);
+        make_grid_mesh(readable_m, 300, /*readable=*/true, /*submeshes=*/1, /*skinned=*/false);
+        make_grid_mesh(skinned_m, 300, /*readable=*/false, /*submeshes=*/1, /*skinned=*/true);
+        gfx::DrawCall dc{};
+        gfx::VertexAttrib attribs[Mesh::kChannels]{};
+        expect(small_m.geometry(0, dc, attribs) && small_m.has_cpu_data(),
+               "auto-drop: <=256-vert mesh keeps CPU data for dynamic batching");
+        expect(readable_m.geometry(0, dc, attribs) && readable_m.has_cpu_data(),
+               "auto-drop: readable >256-vert mesh keeps CPU data");
+        expect(skinned_m.geometry(0, dc, attribs) && skinned_m.has_cpu_data(),
+               "auto-drop: skinned >256-vert mesh keeps CPU data");
+    }
+
+    set_device_for_test(nullptr);
+}
 }  // namespace
 
 int main() {
@@ -313,5 +493,6 @@ int main() {
     test_mesh(self, mesh);
     test_float16_channel_conversion();
     test_bone_weights_and_bindposes();
+    test_submesh_local_aabb_and_auto_cpu_drop();
     return summary("mesh_bindings");
 }

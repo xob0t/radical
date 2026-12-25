@@ -319,7 +319,7 @@ MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     std::vector<uint32_t> idx;
     const int nv = m->vertex_count();
     const int topo = m->topology(0);
-    if (nv <= 0 || nv > 65535 || !m->has_cpu_data() || (topo != 0 && topo != 2) ||
+    if (nv <= 0 || nv > 65535 || (topo != 0 && topo != 2) || !m->ensure_cpu_data() ||
         !m->read_channel(0, gfx::AttribFormat::Float32, 3, pos_bytes) ||
         !m->read_indices(0, true, idx) || pos_bytes.size() != size_t(nv) * sizeof(Vector3)) {
         RWARN_ONCE("particles", "ParticleSystemRenderer mesh '%s' can't be drawn as particles (%d vertices, topology %d, "
@@ -361,7 +361,8 @@ void ensure_mesh_normals(MeshTemplate& mt) {
     mt.normals.resize(mt.nv());
     auto* mesh = fast_object_cast<render::Mesh>(find_object(mt.mesh_id));
     std::vector<uint8_t> bytes;
-    if (mesh && mesh->has_channel(1) && mesh->read_channel(1, gfx::AttribFormat::Float32, 3, bytes) &&
+    if (mesh && mesh->has_channel(1) && mesh->ensure_cpu_data() &&
+        mesh->read_channel(1, gfx::AttribFormat::Float32, 3, bytes) &&
         bytes.size() == mt.nv() * sizeof(Vector3)) {
         std::memcpy(mt.normals.data(), bytes.data(), bytes.size());
         return;
