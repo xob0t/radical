@@ -119,6 +119,12 @@ include("{platform_cmake.as_posix()}")
         assert neon_inline.count("vdupq_lane_f32(vget_low_f32(a), 0)") >= 2
         assert neon_inline.count("vdupq_lane_f32(vget_low_f32(a), 1)") >= 2
 
+        # Verify PsUnixThread.cpp yields via sceKernelDelayThread(1) instead of sched_yield() on Vita.
+        unix_thread = (out_dir / "physx/source/foundation/src/unix/PsUnixThread.cpp").read_text(encoding="utf-8")
+        assert "#include <psp2/kernel/threadmgr.h>" in unix_thread, "PsUnixThread.cpp missing threadmgr.h include"
+        assert "sceKernelDelayThread(1);" in unix_thread, "PsUnixThread.cpp missing sceKernelDelayThread(1) yield"
+        assert "sched_yield();" not in unix_thread, "PsUnixThread.cpp still calls sched_yield()"
+
         # Run the host C++ preprocessor with ARMv7 GCC + NEON macros against the adapted headers.
         stubs = tmp / "stubs"
         stubs.mkdir()

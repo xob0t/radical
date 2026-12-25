@@ -1,8 +1,9 @@
 // Multi-threaded task queue and worker pool for Physics3D (PhysX PxCpuDispatcher backend).
 //
 // Uses platform::Mutex and platform::CondVar (Vita-safe: zero std::mutex / pthread semaphore leaks)
-// and spawns Vita kernel threads pinned to Cores 1/2 (skipping the GC's VM-thread wrap when linked
-// with --wrap=sceKernelCreateThread) or std::thread on PC/Linux.
+// and spawns Vita kernel threads pinned to Core 2 first (keeping Core 1 isolated for Realtime audio
+// output and allocation-free utilities; skipping the GC's VM-thread wrap when linked with
+// --wrap=sceKernelCreateThread) or std::thread on PC/Linux.
 //
 // When worker_count == 0, submit() executes tasks inline on the calling thread with zero locking.
 // When worker_count > 0, the main thread also helps drain the queue during help_until_step_done()
@@ -39,9 +40,31 @@ public:
     using RunFn = void (*)(void*);
 
     static constexpr uint32_t kDefaultStackBytes = 256u * 1024u;
+    static constexpr int kVitaDefaultPriority = 0x10000100;
+    // PS Vita user-core affinity mask constants (matching SCE_KERNEL_CPU_MASK_USER_1/2 in threadmgr.h).
+    static constexpr int kVitaCpuMaskUser1 = 0x20000;
+    static constexpr int kVitaCpuMaskUser2 = 0x40000;
+    // Place worker 0 on Core 2 so Core 1 stays isolated for Priority::Realtime radical_audio_out
+    // and allocation-free utilities (preventing __malloc_lock preemption and audio-grain stalls).
+    // Note: RADICAL_PHYSICS_WORKERS=2 spills worker 1 onto Core 1 (benchmarking/debug only;
+    // sacrifices Core 1 audio isolation).
+    static constexpr int vita_worker_affinity(uint32_t index) noexcept {
+        return (index & 1u) == 0 ? kVitaCpuMaskUser2 : kVitaCpuMaskUser1;
+    }
+    // Match NativeThread::Priority::Low (current + 8, clamped to [64, 191]) so radical_px0 shares
+    // Core 2 FIFO with Priority::Low audio/preload workers and can never preempt a worker holding
+    // vitasdk newlib's global non-PI __malloc_lock.
+    static constexpr int vita_worker_priority(int current) noexcept {
+        if (current >= 64 && current <= 191) {
+            return current + 8 > 191 ? 191 : current + 8;
+        }
+        return current > 0 ? current : kVitaDefaultPriority;
+    }
 #ifdef __vita__
     static constexpr uint32_t kMaxWorkers = 2u;
-    static constexpr uint32_t kPlatformDefaultWorkers = 2u;
+    // 1 Core 2 worker + cooperative Core 0 main thread gives 2-core PhysX parallelism while keeping
+    // Core 1 completely free for Priority::Realtime audio output.
+    static constexpr uint32_t kPlatformDefaultWorkers = 1u;
 #else
     static constexpr uint32_t kMaxWorkers = 8u;
     static constexpr uint32_t kPlatformDefaultWorkers = 0u;
@@ -81,19 +104,15 @@ public:
         }
 
 #ifdef __vita__
-        constexpr int kDefaultPriority = 0x10000100;
-        const int current = sceKernelGetThreadCurrentPriority();
-        const int prio = current > 0 ? current : kDefaultPriority;
+        static_assert(kVitaCpuMaskUser1 == SCE_KERNEL_CPU_MASK_USER_1, "Vita CPU mask User 1 mismatch");
+        static_assert(kVitaCpuMaskUser2 == SCE_KERNEL_CPU_MASK_USER_2, "Vita CPU mask User 2 mismatch");
+        const int prio = vita_worker_priority(sceKernelGetThreadCurrentPriority());
         auto create_fn = __real_sceKernelCreateThread ? __real_sceKernelCreateThread : sceKernelCreateThread;
         workers_.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             char name[32];
             std::snprintf(name, sizeof name, "radical_px%u", unsigned(i));
-            // Single worker uses Core 2 (away from Core 0 main thread and Core 1 realtime audio);
-            // two workers spread across Core 1 (0x20000) and Core 2 (0x40000).
-            const int affinity = (count == 1)
-                                     ? SCE_KERNEL_CPU_MASK_USER_2
-                                     : ((i & 1u) == 0 ? SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_2);
+            const int affinity = vita_worker_affinity(i);
             SceUID uid = create_fn(name, &WorkerPool::vita_entry, prio, SceSize(kDefaultStackBytes), 0, affinity,
                                    nullptr);
             if (uid < 0 && affinity != SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT) {

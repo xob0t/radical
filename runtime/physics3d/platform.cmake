@@ -71,9 +71,14 @@ elseif(VITA)
     "feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);" "")
   px_adapt(PhysXFoundation ${unix}/PsUnixMutex.cpp
     "pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);" "")
+  # Adapt PsUnixThread.cpp for VitaSDK: no <bits/local_lim.h> or Linux syscalls, and Vita's
+  # sched_yield() does not yield equal-priority FIFO threads on Core 2 (use sceKernelDelayThread(1)
+  # like radical::platform::yield_thread() so PhysX WAIT_FOR_PROGRESS loops cannot livelock).
   px_adapt(PhysXFoundation ${unix}/PsUnixThread.cpp
     "#include <bits/local_lim.h>" ""
+    "#include <unistd.h>" "#include <unistd.h>\n#include <psp2/kernel/threadmgr.h>"
     "#if !PX_PS4\n#include <sys/syscall.h>" "#if 0"
     "syscall(__NR_gettid)" "int(uintptr_t(pthread_self()))"
+    "sched_yield();" "sceKernelDelayThread(1);"
     "#elif !PX_APPLE_FAMILY // Apple" "#elif 0 // Apple")
 endif()
