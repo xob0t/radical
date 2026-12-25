@@ -907,6 +907,97 @@ void test_cull_cache_object_lights_reuse() {
         retire_object(fresh_parent_go);
         flush_graveyard();
     }
+    // 3a4. Ancestor rotation/scale change in after_cull invalidates CullCache.
+    {
+        render_camera_scene_components(cam);  // prime cache
+        const Quaternion orig_rot = parent_tr->local_rotation;
+        const Vector3 orig_scale = parent_tr->local_scale;
+        const uint64_t h0 = sprite_bounds_cache_hits_for_test();
+        const std::function<bool()> twist_parent = [&]() {
+            parent_tr->local_rotation = quat_from_euler(0.f, 0.f, 80.f);
+            parent_tr->local_scale = {2.0f, 1.5f, 1.0f};
+            parent_tr->mark_transform_changed();
+            return true;
+        };
+        render_camera_scene_components(cam, -1, &twist_parent);
+        expect(sprite_bounds_cache_hits_for_test() == h0,
+               "CullCache invalidation: parent rotation/scale change in after_cull bypasses stale cache");
+        parent_tr->local_rotation = orig_rot;
+        parent_tr->local_scale = orig_scale;
+        parent_tr->mark_transform_changed();
+    }
+    // 3a5. Sprite under an unwatched RectTransform whose anchored_position changes in after_cull bypasses stale cache.
+    {
+        auto* rt_go = new GameObject();
+        auto* rt = new RectTransform();
+        rt_go->add_component(rt);
+        rt->anchored_position = {0.f, 0.f};
+        rt->size_delta = {4.f, 4.f};
+        rt->mark_transform_changed();
+
+        Transform* orig_parent = tr->parent;
+        tr->set_parent(rt, false);
+        render_camera_scene_components(cam);  // prime cache under RectTransform
+        const uint64_t h0 = sprite_bounds_cache_hits_for_test();
+        const std::function<bool()> move_rt = [&]() {
+            rt->anchored_position.x += 5.0f;
+            rt->mark_transform_changed();
+            return true;
+        };
+        render_camera_scene_components(cam, -1, &move_rt);
+        expect(sprite_bounds_cache_hits_for_test() == h0,
+               "CullCache invalidation: RectTransform layout change in after_cull bypasses stale cache");
+        tr->set_parent(orig_parent, false);
+        retire_object(rt);
+        retire_object(rt_go);
+        flush_graveyard();
+    }
+    // 3a6. MeshRenderer with retired+flushed batch_root_id Transform in after_cull must not UAF.
+    {
+        auto* mesh = new Mesh();
+        const float verts[12] = {-1.f, -1.f, 0.f, 1.f, -1.f, 0.f, 1.f, 1.f, 0.f, -1.f, 1.f, 0.f};
+        const uint32_t tris[6] = {0, 1, 2, 0, 2, 3};
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 4, true);
+        mesh->set_indices(0, 0, tris, 6, true, 0);
+
+        auto* batch_go = new GameObject();
+        auto* batch_tr = new Transform();
+        batch_go->add_component(batch_tr);
+        batch_tr->local_position = {1.f, 0.f, 0.f};
+        batch_tr->mark_transform_changed();
+
+        auto* m_go = new GameObject();
+        auto* m_tr = new Transform();
+        m_go->add_component(m_tr);
+        auto* mf = new MeshFilter();
+        mf->shared_mesh = mesh;
+        m_go->add_component(mf);
+        auto* mr = new MeshRenderer();
+        mr->set_shared_material(0, mat);
+        mr->batch_count = 1;
+        mr->batch_root_id = batch_tr->instance_id;
+        m_go->add_component(mr);
+
+        render_camera_scene_components(cam);  // prime mr->cull_cache with render_tf == batch_tr
+        expect(mr->cull_cache.valid && mr->cull_cache.render_tf == batch_tr,
+               "MeshRenderer CullCache primed with batch_root Transform");
+
+        const std::function<bool()> flush_batch_root = [&]() {
+            retire_object(batch_tr);
+            retire_object(batch_go);
+            flush_graveyard();
+            return true;
+        };
+        render_camera_scene_components(cam, -1, &flush_batch_root);
+        expect(true, "MeshRenderer CullCache safely ignores freed batch_root Transform after graveyard flush");
+
+        retire_object(mr);
+        retire_object(mf);
+        retire_object(m_tr);
+        retire_object(m_go);
+        retire_object(mesh);
+        flush_graveyard();
+    }
     // 3b. flip_x toggled in after_cull -> must NOT hit stale cache!
     {
         render_camera_scene_components(cam);  // prime cache

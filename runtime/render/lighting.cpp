@@ -93,7 +93,7 @@ bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vecto
         return false;
     if (!cc.tf_is_null) {
         const Transform* t = cc.render_tf;
-        if (!t || t->is_destroyed() || cc.graveyard_epoch != graveyard_flush_epoch() || cc.tf_creation != t->creation)
+        if (!t || cc.graveyard_epoch != graveyard_flush_epoch() || t->is_destroyed() || cc.tf_creation != t->creation)
             return false;
         if (mr->batch_count == 0 && (!mr->game_object || t->game_object != mr->game_object)) return false;
         const uint32_t slot = ctx->tcache->lookup_slot(t);

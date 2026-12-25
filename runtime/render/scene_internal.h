@@ -444,9 +444,10 @@ struct TransformWorldCache {
     // Read-only check that `t` and every ancestor still match their cull-time local TRS, parent link,
     // and world_ver snapshot without mutating `hot`/`worlds` or allocating slots during draw_scene_list().
     bool chain_unchanged_since_cull(const Transform* t) const {
+        if (!t) return false;
         int depth = 0;
         for (const Transform* cur = t; cur; cur = cur->parent) {
-            if (++depth > 256 || cur->is_destroyed()) return false;
+            if (++depth > 256 || cur->is_destroyed() || cur->class_id == ClassID::RectTransform) return false;
             const uint32_t s = lookup_slot(cur);
             if (s == kInvalid) return false;
             const HotEntry& e = hot[s];
