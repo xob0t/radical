@@ -4210,7 +4210,15 @@ index 3ee2171..046fe4a 100644
              }
              foreach (var (arr, buf) in charArrWritebacks)
                  Emit($"dn2cpp_pinvoke_chararr_from_ansi({arr}, {buf});");
-@@ -818,6 +820,7 @@ internal sealed partial class MethodCompiler
+@@ -653,6 +655,7 @@ internal sealed partial class MethodCompiler
+             // not an emitted managed struct layout.
+             string receiverType = CoreIntrinsics.IsScalarNumericLeaf(callee)
+                 || callee.DeclaringClass.FullName == "System.Text.StringBuilder"
++                || CoreIntrinsics.SpecialTypeCppName(callee.DeclaringClass.FullName) is not null
+                 || CoreIntrinsics.IsTaskFactoryApmBody(callee)
+                 || CoreIntrinsics.IsTaskSchedulerOperation(callee) || CoreIntrinsics.IsTaskLifecycle(callee)
+                 || CoreIntrinsics.IsDateTimeCultureManagedBody(callee)
+@@ -818,6 +821,7 @@ internal sealed partial class MethodCompiler
          // The raw ctor token, for rgctx slot keying (verified before use).
          _callSiteToken = insn.Token;
          var handle = SRME.EntityHandle(insn.Token);
@@ -4218,7 +4226,7 @@ index 3ee2171..046fe4a 100644
          TaintCanonicalVectorOperation(handle, includeFixed: false);
          var promiseCtor = handle.Kind == HandleKind.MemberReference
              ? _c.TryResolveTaskLifecycleReference(_module, (MemberReferenceHandle)handle, _method.Context)
-@@ -2130,6 +2133,8 @@ internal sealed partial class MethodCompiler
+@@ -2130,6 +2134,8 @@ internal sealed partial class MethodCompiler
                      $"{_method.DeclaringClass.FullName}.{_method.Name}: a delegate target without a preserved method identity is not supported");
              string dg = NewTemp(cls.CppStructName + "*");
              Emit($"{dg} = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
@@ -4227,7 +4235,7 @@ index 3ee2171..046fe4a 100644
              Emit($"((Dn2CppObject*){dg})->type = &{cls.CppTypeInfoName};");
              Emit($"{dg}->f_target = {Cast(target, "Dn2CppObject*")};");
              Emit($"{dg}->f_method = {Cast(fnPtr, "void*")};");
-@@ -2283,7 +2288,6 @@ internal sealed partial class MethodCompiler
+@@ -2283,7 +2289,6 @@ internal sealed partial class MethodCompiler
                      : "&" + _c.NoteDelegateIdentity(delegateMethod, fnPtr.DelegateVirtual);
                  Emit($"{dg}->f_identity = {identity};");
              }
