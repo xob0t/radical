@@ -886,6 +886,27 @@ void test_cull_cache_object_lights_reuse() {
         expect(sprite_bounds_cache_hits_for_test() > h0,
                "CullCache revalidate: unrelated camera transform move in after_cull preserves hits for unmoved sprites");
     }
+    // 3a3. Reparenting sprite to a brand-new Transform in after_cull bypasses stale cache without mutating tcache!
+    {
+        render_camera_scene_components(cam);  // prime cache
+        auto* fresh_parent_go = new GameObject();
+        auto* fresh_parent_tr = new Transform();
+        fresh_parent_go->add_component(fresh_parent_tr);
+        fresh_parent_tr->local_position = {3.0f, 1.0f, 0.0f};
+        Transform* orig_parent = tr->parent;
+        const uint64_t h0 = sprite_bounds_cache_hits_for_test();
+        const std::function<bool()> reparent_sprite = [&]() {
+            tr->set_parent(fresh_parent_tr, false);
+            return true;
+        };
+        render_camera_scene_components(cam, -1, &reparent_sprite);
+        expect(sprite_bounds_cache_hits_for_test() == h0,
+               "CullCache invalidation: reparenting to brand-new Transform in after_cull bypasses stale cache safely");
+        tr->set_parent(orig_parent, false);
+        retire_object(fresh_parent_tr);
+        retire_object(fresh_parent_go);
+        flush_graveyard();
+    }
     // 3b. flip_x toggled in after_cull -> must NOT hit stale cache!
     {
         render_camera_scene_components(cam);  // prime cache
