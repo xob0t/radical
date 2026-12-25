@@ -1050,8 +1050,10 @@ int build_bv_tree(const dtMeshHeader& h, const float* verts, const dtPoly* polys
         BVItem& it = items[i];
         it.i = i;
         for (int k = 0; k < 3; ++k) {
-            const float lo = std::clamp(std::floor((pmin[k] - h.bmin[k]) * qfac), 0.0f, 65535.0f);
-            const float hi = std::clamp(std::ceil((pmax[k] - h.bmin[k]) * qfac), 0.0f, 65535.0f);
+            const float pmin_c = dtClamp(pmin[k], h.bmin[k], h.bmax[k]);
+            const float pmax_c = dtClamp(pmax[k], h.bmin[k], h.bmax[k]);
+            const float lo = std::clamp(std::floor((pmin_c - h.bmin[k]) * qfac), 0.0f, 65535.0f);
+            const float hi = std::clamp(std::ceil((pmax_c - h.bmin[k]) * qfac), 0.0f, 65535.0f);
             it.bmin[k] = static_cast<unsigned short>(lo);
             it.bmax[k] = static_cast<unsigned short>(hi);
         }
@@ -1075,6 +1077,9 @@ void finalize_tile_neis(dtMeshTile& active) {
             // Use DT_EXT_LINK | 0xff so Detour's connectExtLinks ignores our explicit
             // links when an adjacent tile is later added incrementally, while wall/portal
             // queries (which test `neis[edge] & DT_EXT_LINK`) still treat the edge as a portal.
+            // Note: tiles.cpp rejects layer != 0 so same-cell multi-layer connectExtLinks
+            // (side == -1) cannot occur on decoded surfaces; zeroed neis on newly added tiles
+            // and linksFreeList = DT_NULL_LINK provide defense-in-depth.
             poly.neis[link.edge] = DT_EXT_LINK | 0xff;
             if (link.side == 0xff) link.bmax = 255;
         }
@@ -1216,15 +1221,10 @@ void CarvedMesh::restore_wall_ends(dtPolyRef ref, float* segments, int count) co
 // Test the actual funnel segments, not just their containing polygons. Use
 // the full XZ footprint even on slopes, where corner heights do not describe
 // the intervening detail triangles. An uncertain route uses the carved query.
-bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count) {
-    if (surface.carve_cache && surface.carve_cache->initialized) {
-        for (const auto& cutter : surface.carve_cache->cutters) {
-            if (segment_hits_cutter_xz(cutter, points, count)) return false;
-        }
-        return true;
-    }
-    for (const auto& box : boxes) {
-        if (segment_hits_cutter_xz(local_box(surface, box), points, count)) return false;
+bool path_clear(const Surface& surface, const float* points, int count) {
+    if (!surface.carve_cache || !surface.carve_cache->initialized) return true;
+    for (const auto& cutter : surface.carve_cache->cutters) {
+        if (segment_hits_cutter_xz(cutter, points, count)) return false;
     }
     return true;
 }
@@ -1500,11 +1500,12 @@ std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>&
             const int needed = std::max(4, total_nodes);
             existing->nodes = needed;
             if (needed > existing->query_capacity) {
-                if (dtStatusFailed(existing->query.init(&existing->mesh, needed))) {
+                const int alloc_nodes = std::min(65535, std::max(needed * 2, needed + 64));
+                if (dtStatusFailed(existing->query.init(&existing->mesh, alloc_nodes))) {
                     RWARN("navmesh", "cannot resize carved query");
                     return std::make_unique<CarvedMesh>();
                 }
-                existing->query_capacity = needed;
+                existing->query_capacity = alloc_nodes;
             }
         }
         return std::move(surface.carved);
@@ -1559,12 +1560,14 @@ std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>&
         if (active && active->header) finalize_tile_neis(*active);
     }
     if (total_nodes) {
-        result->nodes = std::max(4, total_nodes);
-        if (dtStatusFailed(result->query.init(&result->mesh, result->nodes))) {
+        const int needed = std::max(4, total_nodes);
+        result->nodes = needed;
+        const int alloc_nodes = std::min(65535, std::max(needed * 2, needed + 64));
+        if (dtStatusFailed(result->query.init(&result->mesh, alloc_nodes))) {
             RWARN("navmesh", "cannot allocate carved query");
             return std::make_unique<CarvedMesh>();
         }
-        result->query_capacity = result->nodes;
+        result->query_capacity = alloc_nodes;
     }
     return result;
 }

@@ -1249,6 +1249,178 @@ void carved_bv_tree_and_incremental_updates() {
         set_carve_boxes({});
         deactivate(1);
     }
+
+    // 4. Regression for P1: flat baked tile with bvNodeCount == 0, bvQuantFactor == 0, and
+    //    vertices slightly overshooting h.bmax within bound_eps must not be hidden by build_bv_tree().
+    {
+        Bake flat = floor_bake();
+        Blob blob = tile(1, 0, 0);  // x in [2, 4], y in [0, 0], z in [0, 2]
+        const uint32_t zero_u32 = 0;
+        const float zero_f32 = 0.0f;
+        std::memcpy(blob.data() + 40, &zero_u32, 4);  // bvNodeCount = 0
+        std::memcpy(blob.data() + 68, &zero_f32, 4);  // bvQuantFactor = 0
+        blob.resize(blob.size() - 16);                // strip trailing BV node
+        // Raise all 4 vertices by +8e-5f above h.bmax.y (= 0) and overshoot v2.x above h.bmax.x (= 4),
+        // both within decode()'s bound_eps = max(1e-4f, cell_size * 0.01f) = 2.5e-3f.
+        // With fallback qfac = 65530 / 2 = 32765, unclamped (8e-5 * 32765 = 2.62) would produce
+        // leaf.bmin[1] == 2 > query.bmax[1] == 1 and hide every carved polygon on the tile.
+        const float y_over = 8e-5f;
+        for (int v = 0; v < 4; ++v) std::memcpy(blob.data() + 72 + v * 12 + 4, &y_over, 4);
+        const float x_over = 4.0f + 5e-4f;
+        std::memcpy(blob.data() + 72 + 2 * 12 + 0, &x_over, 4);
+        flat.tiles = {std::move(blob)};
+
+        std::shared_ptr<Surface> fs = decode(flat);
+        CHECK(bool(fs));
+        activate(1, fs);
+        const CarveBox hole{{3.0f, 0.f, 1.0f}, {0.2f, 0.5f, 0.2f}, identity, 1};
+        set_carve_boxes({hole});
+        CHECK(bool(fs->carved));
+        validate_tile_bv_tree(tile_at(fs->carved->mesh, 0));
+
+        const Vector3 flat_probes[] = {
+            {2.2f, 0.f, 1.0f}, {3.95f, 0.f, 1.95f}, {2.95f, 0.f, 1.02f}, {3.8f, 0.f, 0.2f},
+        };
+        std::vector<Hit> flat_bv;
+        for (Vector3 p : flat_probes) {
+            Hit h;
+            CHECK(sample_position(p, 1.0f, -1, h));
+            flat_bv.push_back(h);
+        }
+        // Compare against forced linear scan (bvNodeCount = 0).
+        const_cast<dtMeshHeader*>(tile_at(fs->carved->mesh, 0)->header)->bvNodeCount = 0;
+        for (size_t i = 0; i < std::size(flat_probes); ++i) {
+            Hit h;
+            CHECK(sample_position(flat_probes[i], 1.0f, -1, h));
+            CHECK(std::abs(h.distance - flat_bv[i].distance) < 1e-4f);
+            CHECK(std::abs(h.position.x - flat_bv[i].position.x) < 1e-4f);
+            CHECK(std::abs(h.position.z - flat_bv[i].position.z) < 1e-4f);
+        }
+        set_carve_boxes({});
+        deactivate(1);
+    }
+
+    // 5. Incremental-to-full-rebuild fallback when carved polyCount exceeds existing maxPolys.
+    {
+        Bake dense = floor_bake();
+        dense.radius = 0.005f;
+        dense.tiles = {tile(1, 0, 0)};  // x in [2, 4], z in [0, 2]
+        std::shared_ptr<Surface> ds = decode(dense);
+        CHECK(bool(ds));
+        activate(1, ds);
+        const CarveBox single{{2.2f, 0.f, 0.2f}, {0.03f, 0.5f, 0.03f}, identity, 1};
+        set_carve_boxes({single});
+        CHECK(bool(ds->carved));
+        const int max_polys_before = ds->carved->mesh.getParams()->maxPolys;
+        CHECK(max_polys_before == 64);
+
+        // 7x7 grid of small non-overlapping square holes splits the single quad into >64 convex pieces,
+        // exceeding m_polyBits (maxPolys = 64) and forcing the incremental-to-full-rebuild fallback.
+        std::vector<CarveBox> holes;
+        for (int gz = 0; gz < 7; ++gz) {
+            for (int gx = 0; gx < 7; ++gx) {
+                holes.push_back({{2.22f + gx * 0.26f, 0.f, 0.22f + gz * 0.26f},
+                                 {0.04f, 0.5f, 0.04f}, identity, 1});
+            }
+        }
+        set_carve_boxes(holes);
+        CHECK(bool(ds->carved));
+        CHECK(tile_at(ds->carved->mesh, 0)->header->polyCount > max_polys_before);
+        CHECK(ds->carved->mesh.getParams()->maxPolys > max_polys_before);
+        validate_tile_bv_tree(tile_at(ds->carved->mesh, 0));
+
+        Path p_fallback;
+        CHECK(calculate_path({2.05f, 0.f, 0.05f}, {3.95f, 0.f, 1.95f}, -1, p_fallback));
+        CHECK(p_fallback.status == Status::Complete);
+        deactivate(1);
+
+        // Verify parity with a fresh carve from scratch.
+        std::shared_ptr<Surface> ds_fresh = decode(dense);
+        activate(1, ds_fresh);
+        CHECK(tile_at(ds_fresh->carved->mesh, 0)->header->polyCount ==
+              tile_at(ds->carved->mesh, 0)->header->polyCount);
+        Path p_fresh;
+        CHECK(calculate_path({2.05f, 0.f, 0.05f}, {3.95f, 0.f, 1.95f}, -1, p_fresh));
+        CHECK(p_fresh.status == p_fallback.status && p_fresh.corners.size() == p_fallback.corners.size());
+        for (size_t k = 0; k < p_fresh.corners.size(); ++k) {
+            CHECK(std::abs(p_fresh.corners[k].x - p_fallback.corners[k].x) < 1e-5f);
+            CHECK(std::abs(p_fresh.corners[k].z - p_fallback.corners[k].z) < 1e-5f);
+        }
+        set_carve_boxes({});
+        deactivate(1);
+    }
+
+    // 6. wall_ends (local_boundary / restore_wall_ends) parity on a dirty tile and its non-dirty
+    //    neighbor after an incremental update, plus clean clearing when the cut moves away.
+    {
+        Bake strip = floor_bake();
+        strip.tiles = {tile(0, 0, 1), tile(1, 0, 16 | 1), tile(2, 0, 16)};
+        std::shared_ptr<Surface> ss = decode(strip);
+        CHECK(bool(ss));
+        activate(1, ss);
+
+        // First carve tile 0 so CarvedMesh exists.
+        const CarveBox tile0_box{{1.4f, 0.f, 1.0f}, {0.05f, 0.5f, 0.05f}, identity, 1};
+        set_carve_boxes({tile0_box});
+        const CarvedMesh* sptr = ss->carved.get();
+        CHECK(sptr != nullptr);
+
+        // Incrementally add a cut inside tile 1 ([2,4]x[0,2]) flush with seam x=4 from z=0.5 to z=1.5
+        // (with radius=0.3: center x=3.6, half_x=0.1 -> x in [3.2, 4.0]; z in [0.5, 1.5]).
+        // Tile 1 is dirty while tile 2 ([4,6]x[0,2]) stays an uncut non-dirty neighbor whose
+        // shared portal at x=4 splits at z=0.5 and z=1.5 (where 8-bit packing rounds inward).
+        const CarveBox seam_cut{{3.6f, 0.f, 1.0f}, {0.1f, 0.5f, 0.2f}, identity, 1};
+        set_carve_boxes({tile0_box, seam_cut});
+        CHECK(ss->carved.get() == sptr);
+        CHECK(tile_at(ss->carved->mesh, 1)->header->polyCount > 1);
+        CHECK(tile_at(ss->carved->mesh, 2)->header->polyCount == 1);
+
+        // Grazing headings at z = 0.4995f from both dirty tile 1 (+X) and non-dirty neighbor tile 2 (-X)
+        // must see the exact unrounded z = 0.5 wall end rather than the 63/255 (~0.494118) inward rounding.
+        Boundary inc_b_dirty, inc_b_nei;
+        const Vector3 p_dirty{3.0f, 0.f, 0.4995f}, h_dirty{1.2f, 0.f, 0.f};
+        const Vector3 p_nei{4.3f, 0.f, 0.4995f}, h_nei{-1.2f, 0.f, 0.f};
+        const auto v_dirty = avoid_walls(p_dirty, h_dirty, h_dirty, 4, -1, 0, &inc_b_dirty, 1.5f);
+        const auto v_nei = avoid_walls(p_nei, h_nei, h_nei, 4, -1, 0, &inc_b_nei, 1.5f);
+        CHECK(v_dirty.x == h_dirty.x && v_dirty.z == 0.f);
+        CHECK(v_nei.x == h_nei.x && v_nei.z == 0.f);
+
+        // Verify local_boundary edges match a fresh full carve bit-for-bit on both tiles.
+        deactivate(1);
+        std::shared_ptr<Surface> ss_fresh = decode(strip);
+        activate(1, ss_fresh);
+        Boundary fresh_b_dirty, fresh_b_nei;
+        avoid_walls(p_dirty, h_dirty, h_dirty, 4, -1, 0, &fresh_b_dirty, 1.5f);
+        avoid_walls(p_nei, h_nei, h_nei, 4, -1, 0, &fresh_b_nei, 1.5f);
+        CHECK(inc_b_dirty.count == fresh_b_dirty.count && inc_b_dirty.count > 0);
+        for (int i = 0; i < inc_b_dirty.count; ++i) {
+            CHECK(inc_b_dirty.edges[i].origin.x == fresh_b_dirty.edges[i].origin.x);
+            CHECK(inc_b_dirty.edges[i].origin.z == fresh_b_dirty.edges[i].origin.z);
+            CHECK(inc_b_dirty.edges[i].delta.x == fresh_b_dirty.edges[i].delta.x);
+            CHECK(inc_b_dirty.edges[i].delta.z == fresh_b_dirty.edges[i].delta.z);
+        }
+        CHECK(inc_b_nei.count == fresh_b_nei.count && inc_b_nei.count > 0);
+        for (int i = 0; i < inc_b_nei.count; ++i) {
+            CHECK(inc_b_nei.edges[i].origin.x == fresh_b_nei.edges[i].origin.x);
+            CHECK(inc_b_nei.edges[i].origin.z == fresh_b_nei.edges[i].origin.z);
+            CHECK(inc_b_nei.edges[i].delta.x == fresh_b_nei.edges[i].delta.x);
+            CHECK(inc_b_nei.edges[i].delta.z == fresh_b_nei.edges[i].delta.z);
+        }
+
+        // Now incrementally remove seam_cut on ss and confirm wall_ends on tiles 1 & 2 clear cleanly.
+        deactivate(1);
+        set_carve_boxes({});
+        activate(1, ss);
+        set_carve_boxes({tile0_box, seam_cut});
+        const CarvedMesh* sptr2 = ss->carved.get();
+        set_carve_boxes({tile0_box});
+        CHECK(ss->carved.get() == sptr2);
+        CHECK(ss->carved->wall_ends[1].empty() && ss->carved->wall_ends[2].empty());
+        Boundary open_seam;
+        CHECK(local_boundary(open_seam, {4.0f, 0.f, 1.0f}, 0.5f, -1, 0, nullptr, 0) && open_seam.count == 0);
+        set_carve_boxes({});
+        deactivate(1);
+    }
 }
 
 }  // namespace

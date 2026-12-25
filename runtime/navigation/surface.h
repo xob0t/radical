@@ -80,7 +80,7 @@ bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_ty
 const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
                               Boundary* cache, float range);
 std::unique_ptr<Surface> decode(const Bake& bake);
-bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count);
+bool path_clear(const Surface& surface, const float* points, int count);
 std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>& boxes);
 
 }  // namespace radical::navigation
