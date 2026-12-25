@@ -1010,7 +1010,7 @@ def _verify_staged_data(c, data_dir, texture_subst="", texture_pack="", texture_
       (against texture_pack_sha256 when set)."""
     if not valid_data_path(data_dir):
         raise device.Failed(f"{c.host}: data folder {data_dir!r} is not inside ux0:radical-data")
-    if c.size(f"{data_dir}/globalgamemanagers") is None:
+    if c.size(f"{data_dir}/globalgamemanagers") is None and c.size(f"{data_dir}/data.unity3d") is None:
         raise device.Failed(f"{c.host}: no game data at {data_dir} (stage it with the game port's tool)")
 
     stage_rec = device.text_or_none(c, f"{data_dir}/.radical-stage")
@@ -1087,7 +1087,8 @@ def _verify_staged_data(c, data_dir, texture_subst="", texture_pack="", texture_
         hash_keys = []
         for low in sorted(want_keys):
             _, want_sz, _ = manifest_files[low]
-            if (low in ("globalgamemanagers", "radical-textures.required", "radical-textures/manifest.bin")
+            if (low in ("globalgamemanagers", "data.unity3d", "radical-textures.required",
+                        "radical-textures/manifest.bin")
                     or want_sz <= STAGE_HASH_SMALL_BYTES):
                 hash_keys.append(low)
         rel_list = [live_files[low][0] for low in hash_keys]

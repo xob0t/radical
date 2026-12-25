@@ -690,8 +690,8 @@ class Console:
         finally:
             try:
                 self.remove(remote)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"install: warning: failed to remove staged {remote}: {exc}", flush=True)
         if not reply.startswith("Installed"):
             raise Failed(f"installing {vpk} (via {remote}): {reply or 'no answer'}")
         return reply
@@ -706,6 +706,7 @@ class Console:
             s.sendall(f"install - {size}\n".encode())
             s.settimeout(300)  # the console stops reading while it writes out a large file
             sent, shown, t0 = 0, 0, time.monotonic()
+            send_err = None
             try:
                 while chunk := f.read(1 << 20):
                     s.sendall(chunk)
@@ -715,16 +716,20 @@ class Console:
                         secs = max(time.monotonic() - t0, 0.001)
                         print(f"install: sent {sent >> 20} of {size >> 20} MiB ({sent / 2**20 / secs:.1f} MiB/s)",
                               flush=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                send_err = exc
             wait = install_answer_seconds(size)
-            if size >= INSTALL_PROGRESS_BYTES:
+            if size >= INSTALL_PROGRESS_BYTES and sent == size:
                 print(f"install: all sent in {time.monotonic() - t0:.0f} s; waiting up to {wait} s for the console "
                       "to finish", flush=True)
             s.settimeout(wait)
             reply = b""
-            while not reply.endswith(b"\n") and (chunk := s.recv(4096)):
-                reply += chunk
+            try:
+                while not reply.endswith(b"\n") and (chunk := s.recv(4096)):
+                    reply += chunk
+            except OSError:
+                if not reply and send_err is not None:
+                    raise Failed(f"installing {vpk}: connection dropped after {sent} of {size} bytes ({send_err})")
         reply = reply.decode(errors="replace").strip()
         if "out of memory" in reply.lower():
             return self._install_via_ftp(vpk, size)
