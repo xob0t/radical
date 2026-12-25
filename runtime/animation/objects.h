@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -11,6 +12,7 @@
 
 #include "core/math.h"
 #include "core/object.h"
+#include "serialize/object_handle.h"
 
 struct Il2CppClass;
 
@@ -36,18 +38,41 @@ public:
     void on_retire() override;
     float length = 0.0f;
     float sample_rate = 60.0f;
+    float start_time = 0.0f;
+    float stop_time = 0.0f;
     bool legacy = false;
     int32_t wrap_mode = 0;
     bool loop_time = false;
     bool runtime_created = false;
+    bool has_pptr_curves = false;
     Vector3 local_bounds_center{0, 0, 0};
     Vector3 local_bounds_extents{0, 0, 0};
-    // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
-    std::shared_ptr<const anim::ClipData> data;
+    // Serialized asset origin for demand-loaded clips (empty for legacy, runtime, or mutated clips).
+    serialize::ObjectRef source;
+    // Curves, bindings and events (animation/data.h); null until ensure_bindings() or for a clip with none.
+    // Shared once loaded; curve arrays inside ClipData are populated on demand by ensure_curves().
+    mutable std::shared_ptr<const anim::ClipData> data;
     // Monotonic version bumped whenever `data` is replaced at runtime (prevents raw ClipData* ABA reuse in caches).
     uint64_t data_version = 0;
     // Runtime-authored curves (AnimationClip.SetCurve / ClearCurves / EnsureQuaternionContinuity).
     std::shared_ptr<anim::RuntimeClipCurves> runtime_curves;
+
+    // Ensures ClipData bindings, events, and PPtr tables are decoded (Tier 2a; curve arrays remain unloaded).
+    const std::shared_ptr<const anim::ClipData>& ensure_bindings() const {
+        if (!source || destroyed || destroying || bindings_loaded_.load(std::memory_order_acquire)) return data;
+        return load_bindings_slow();
+    }
+    // Ensures ClipData curve arrays are decoded (Tier 2b; implies ensure_bindings()).
+    const std::shared_ptr<const anim::ClipData>& ensure_curves() const {
+        if (!source || destroyed || destroying || curves_loaded_.load(std::memory_order_acquire)) return data;
+        return load_curves_slow();
+    }
+    const std::shared_ptr<const anim::ClipData>& ensure_data() const { return ensure_curves(); }
+    void mark_mutated() {
+        source = {};
+        bindings_loaded_.store(true, std::memory_order_release);
+        curves_loaded_.store(true, std::memory_order_release);
+    }
 
     bool set_curve(const std::string& path, int32_t type_id, Il2CppClass* script_class, const std::string& prop,
                    const NativeAnimationCurve* curve);
@@ -58,6 +83,12 @@ public:
     AnimationClip* clone_clip(const std::string& new_name, int32_t first_frame, int32_t last_frame,
                               bool add_loop_frame) const;
     void sample_animation(GameObject* go, float time, int32_t wrap) const;
+
+private:
+    const std::shared_ptr<const anim::ClipData>& load_bindings_slow() const;
+    const std::shared_ptr<const anim::ClipData>& load_curves_slow() const;
+    mutable std::atomic<bool> bindings_loaded_{false};
+    mutable std::atomic<bool> curves_loaded_{false};
 };
 
 class RuntimeAnimatorController final : public Object {

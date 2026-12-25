@@ -368,8 +368,10 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             }
             case ClassID::AnimationClip: {
                 auto* clip = static_cast<AnimationClip*>(o);
-                if (!clip->data || clip->data->pptrs.empty()) break;
-                const anim::ClipData& d = *clip->data;
+                if (!clip->data && (!clip->source || !clip->has_pptr_curves)) break;
+                const auto& cd = clip->ensure_bindings();
+                if (!cd || cd->pptrs.empty()) break;
+                const anim::ClipData& d = *cd;
                 const size_t n = d.pptrs.size();
                 for (size_t i = 0; i < n; i++) {
                     // Read already-resolved entries without mutating ClipData::pptr_resolved/pptr_ids.

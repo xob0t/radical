@@ -8420,6 +8420,33 @@ int main() {
         retire_object(c_s);
     }
 
+    // 53. Demand-loaded AnimationClip API: synthetic clips (!source) return data immediately and
+    // retired clips never reload even if source was populated.
+    {
+        auto* c_null = new AnimationClip();
+        expect(!c_null->source && !c_null->ensure_bindings() && !c_null->ensure_curves(),
+               "demand-load: empty synthetic clip returns null data immediately");
+
+        auto d48 = std::make_shared<anim::ClipData>();
+        d48->bindings = {pos_binding("")};
+        d48->constants = {3.0f, 4.0f, 5.0f};
+        auto* c_syn = make_clip("Syn48", 1.0f, false, d48);
+        expect(d48->curves_loaded.load(std::memory_order_relaxed),
+               "demand-load: synthetic ClipData defaults curves_loaded=true");
+        expect(c_syn->ensure_bindings().get() == d48.get() && c_syn->ensure_curves().get() == d48.get() &&
+                   c_syn->ensure_data().get() == d48.get(),
+               "demand-load: synthetic clip ensure_bindings/ensure_curves/ensure_data return data unchanged");
+
+        // Retiring a clip drops data and prevents reload even when source is non-empty.
+        c_syn->source.file = reinterpret_cast<serialize::SerializedFile*>(uintptr_t(0x1000));
+        c_syn->source.path_id = 42;
+        retire_object(c_syn);
+        expect(!c_syn->data && !c_syn->ensure_bindings() && !c_syn->ensure_curves(),
+               "demand-load: retired clip never reloads from source");
+
+        retire_object(c_null);
+    }
+
     delete move;
     delete a;
     delete ctrl;

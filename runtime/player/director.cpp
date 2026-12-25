@@ -98,7 +98,9 @@ float round_to_nearest_even(float x) {
 }
 
 bool animation_clip_empty(const AnimationClip* clip) {
-    return !clip || !clip->data || (clip->data->bindings.empty() && clip->data->events.empty());
+    if (!clip) return true;
+    const auto& d = clip->ensure_bindings();
+    return !d || (d->bindings.empty() && d->events.empty());
 }
 
 double track_curves_length(Il2CppObject* track_obj) {

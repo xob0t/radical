@@ -1176,7 +1176,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
                     break;
                 }
                 if (now_live) {
-                    const ClipData* cd = raw->data.get();
+                    const ClipData* cd = raw->ensure_bindings().get();
                     if (raw->instance_id != sig.instance_id || cd != sig.data ||
                         raw->data_version != sig.data_version ||
                         (cd && cd->bindings.size() != sig.binding_count)) {
@@ -1188,9 +1188,12 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             if (match && !cached->unresolved_scripts.empty()) {
                 for (const auto& [ci, bi] : cached->unresolved_scripts) {
                     AnimationClip* raw = cached->resolved_clips[ci];
-                    if (raw && raw->data && raw->data->resolve_binding_script(bi) != nullptr) {
-                        match = false;
-                        break;
+                    if (raw) {
+                        const auto& cd = raw->ensure_bindings();
+                        if (cd && cd->resolve_binding_script(bi) != nullptr) {
+                            match = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -1222,7 +1225,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
         AnimationClip* base_raw = owner->clips[ci];
         AnimationClip* raw = apply_overrides(base_raw);
         const bool live = raw && object_from_ptr(reinterpret_cast<intptr_t>(raw)) != nullptr;
-        const ClipData* cd = live ? raw->data.get() : nullptr;
+        const ClipData* cd = live ? raw->ensure_bindings().get() : nullptr;
         plan->clip_sigs.push_back(
             {base_raw, raw, live, live ? raw->instance_id : 0, cd, live ? raw->data_version : 0,
              cd ? cd->bindings.size() : 0});
@@ -1591,11 +1594,13 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
         rt.paths_full = true;
         for (AnimationClip* c : a->controller->all_clips()) {
-            if (!c || !c->data || rt.clip_slots.count(c->instance_id)) continue;
+            if (!c) continue;
+            const auto& cd = c->ensure_bindings();
+            if (!cd || rt.clip_slots.count(c->instance_id)) continue;
             std::vector<int32_t> per;
-            per.reserve(c->data->bindings.size());
-            for (size_t bi = 0; bi < c->data->bindings.size(); bi++)
-                per.push_back(bind_one(a, rt, *c->data, bi, c->data->bindings[bi], a->creation));
+            per.reserve(cd->bindings.size());
+            for (size_t bi = 0; bi < cd->bindings.size(); bi++)
+                per.push_back(bind_one(a, rt, *cd, bi, cd->bindings[bi], a->creation));
             rt.clip_slots.emplace(c->instance_id, std::move(per));
         }
         group_transform_trs_slots(rt);

@@ -3,6 +3,7 @@
 // work/typetrees; animation/load.cpp reads them.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -131,7 +132,11 @@ struct ClipData {
 
     float start = 0, stop = 0;  // the muscle clip's time range (seconds)
     bool loop_time = false;
+    bool loop_blend = false;
     bool streamed_branchless = false;  // true when all segments have finite times in (-1e30f, 1e30f]
+    // False while only bindings/events/pptrs are loaded (Tier 2a); true once curve arrays are populated (Tier 2b)
+    // or for synthetic/legacy/mutated clips.
+    std::atomic<bool> curves_loaded{true};
     // Curve index space: [streamed continuous][streamed discrete][dense][constant], in binding order.
     uint32_t streamed_count = 0;  // continuous + discrete
     uint32_t continuous_streamed_count = 0xffffffffu;  // 0xffffffffu: treat all streamed_count as continuous

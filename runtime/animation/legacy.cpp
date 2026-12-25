@@ -306,6 +306,7 @@ void rebuild_clip_data(AnimationClip* clip) {
     d->stop = has_any ? max_t : 1.0f;
     clip->length = d->stop;
     d->ensure_meta();
+    clip->mark_mutated();
     clip->data = std::move(d);
     clip->data_version = next_clip_data_version();
 }
@@ -386,7 +387,8 @@ bool parse_material_prop(const std::string& prop, uint32_t& out_attr) {
 void ensure_runtime_curves(AnimationClip* clip) {
     if (clip->runtime_curves) return;
     clip->runtime_curves = std::make_shared<anim::RuntimeClipCurves>();
-    if (clip->data) clip->runtime_curves->events = clip->data->events;
+    const auto& cd = clip->ensure_bindings();
+    if (cd) clip->runtime_curves->events = cd->events;
 }
 
 // ---- Legacy pose evaluation & mixing ----
@@ -410,9 +412,10 @@ bool slot_allowed_by_mixing(const AnimationState* s, const anim::Slot& slot, Obj
 
 void queue_events(const Animation* a, AnimationState* s, AnimationClip* clip, float from, float to, int wrap, bool fresh,
                   std::vector<anim::PendingEvent>& events) {
-    if (from == to || !clip->data || clip->data->events.empty()) return;
+    const auto& cd = clip->ensure_bindings();
+    if (from == to || !cd || cd->events.empty()) return;
     const size_t before = events.size();
-    anim::Contribution c{clip, clip->data.get(), 1, from, to, fresh, wrap == kLoop, clip->length, 0, 0, false};
+    anim::Contribution c{clip, cd.get(), 1, from, to, fresh, wrap == kLoop, clip->length, 0, 0, false};
     if (wrap != kPingPong) {
         anim::collect_events(a, c, events);
     } else {
@@ -915,10 +918,12 @@ void AnimationClip::add_event(anim::Event ev) {
     runtime_curves->events.push_back(std::move(ev));
     std::stable_sort(runtime_curves->events.begin(), runtime_curves->events.end(),
                      [](const anim::Event& a, const anim::Event& b) { return a.time < b.time; });
-    if (!runtime_curves->curves.empty() || !data || data->bindings.empty()) {
+    const auto& cur = ensure_curves();
+    if (!runtime_curves->curves.empty() || !cur || cur->bindings.empty()) {
         rebuild_clip_data(this);
     } else {
-        data = clone_clip_data_with_events(*data, runtime_curves->events);
+        mark_mutated();
+        data = clone_clip_data_with_events(*cur, runtime_curves->events);
         data_version = next_clip_data_version();
     }
 }
@@ -928,10 +933,12 @@ void AnimationClip::set_events(std::vector<anim::Event> events) {
     std::stable_sort(events.begin(), events.end(),
                      [](const anim::Event& a, const anim::Event& b) { return a.time < b.time; });
     runtime_curves->events = std::move(events);
-    if (!runtime_curves->curves.empty() || !data || data->bindings.empty()) {
+    const auto& cur = ensure_curves();
+    if (!runtime_curves->curves.empty() || !cur || cur->bindings.empty()) {
         rebuild_clip_data(this);
     } else {
-        data = clone_clip_data_with_events(*data, runtime_curves->events);
+        mark_mutated();
+        data = clone_clip_data_with_events(*cur, runtime_curves->events);
         data_version = next_clip_data_version();
     }
 }
@@ -949,10 +956,11 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
     c->local_bounds_center = local_bounds_center;
     c->local_bounds_extents = local_bounds_extents;
 
+    const auto& src_data = ensure_curves();
     const bool has_range = (first_frame != INT32_MIN || last_frame != INT32_MAX) && last_frame >= first_frame;
     if (!has_range) {
         c->length = length;
-        c->data = data;
+        c->data = src_data;
         if (runtime_curves) c->runtime_curves = std::make_shared<anim::RuntimeClipCurves>(*runtime_curves);
         return c;
     }
@@ -1072,7 +1080,9 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
 }
 
 void AnimationClip::sample_animation(GameObject* go, float time, int32_t wrap) const {
-    if (!go || go->destroying || !data || data->bindings.empty()) return;
+    if (!go || go->destroying) return;
+    const auto& cd = ensure_curves();
+    if (!cd || cd->bindings.empty()) return;
     float sample_t = time;
     if (length > 0.0f) {
         float nt = time / length;
@@ -1423,7 +1433,7 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
         for (auto& up : states) {
             AnimationState* s = up.get();
             if (s->enabled && s->pending_fade_stop) {
-                if (AnimationClip* clip = s->clip(); clip && clip->data && s->blend_mode == 0) {
+                if (AnimationClip* clip = s->clip(); clip && clip->ensure_curves() && s->blend_mode == 0) {
                     const float length = clip->length;
                     const int wrap = s->wrap_mode ? s->wrap_mode : (clip->wrap_mode ? clip->wrap_mode : 1);
                     float t = length > 0.0f ? float(s->time / length) : 0.0f;
@@ -1500,7 +1510,7 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
             AnimationState* s = states[i].get();
             if (!s->enabled) continue;
             AnimationClip* clip = s->clip();
-            if (!clip || !clip->data) {
+            if (!clip || !(s->weight > 0.0f ? clip->ensure_curves() : clip->ensure_bindings())) {
                 s->stop();
                 continue;
             }
@@ -1611,7 +1621,7 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
                 AnimationState* s = up.get();
                 if (!s->enabled || !(s->weight > 0.0f)) continue;
                 AnimationClip* clip = s->clip();
-                if (!clip || !clip->data) continue;
+                if (!clip || !clip->ensure_curves()) continue;
                 const float length = clip->length;
                 const int wrap = s->wrap_mode ? s->wrap_mode : (clip->wrap_mode ? clip->wrap_mode : 1);
                 float t = length > 0.0f ? float(s->time / length) : 0.0f;
@@ -1640,7 +1650,7 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
         AnimationState* s = up.get();
         if (!s->enabled || !(s->weight > 0.0f)) continue;
         AnimationClip* clip = s->clip();
-        if (!clip || !clip->data) continue;
+        if (!clip || !clip->ensure_curves()) continue;
         const float length = clip->length;
         const int wrap = s->wrap_mode ? s->wrap_mode : (clip->wrap_mode ? clip->wrap_mode : 1);
         float t = length > 0.0f ? float(s->time / length) : 0.0f;

@@ -404,9 +404,11 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
         if (tree->nodes[0].children.empty()) {
             const BlendNode& leaf = tree->nodes[0];
             AnimationClip* c = resolve_clip_fast(a->controller, &rt, leaf.clip_index, asset_epoch);
-            if (!c || !c->data) return;
-            if (events_only && c->data->events.empty()) return;
-            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw, prev_nt, nt, p.fresh, c->loop_time,
+            if (!c) return;
+            const auto& cd = c->ensure_bindings();
+            if (!cd) return;
+            if (events_only && cd->events.empty()) return;
+            out.list.push_back({c, cd.get(), events_only ? 0.0f : sw, prev_nt, nt, p.fresh, c->loop_time,
                                 c->length, offset + leaf.cycle_offset, which, events_only, leaf.clip_index});
             return;
         }
@@ -419,9 +421,11 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
         }
         for (const Leaf& l : *active_leaves) {
             AnimationClip* c = resolve_clip_fast(a->controller, &rt, l.clip_index, asset_epoch);
-            if (!c || !c->data || l.weight <= 0.0f) continue;
-            if (events_only && c->data->events.empty()) continue;
-            out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw * l.weight, prev_nt, nt, p.fresh, c->loop_time,
+            if (!c || l.weight <= 0.0f) continue;
+            const auto& cd = c->ensure_bindings();
+            if (!cd) continue;
+            if (events_only && cd->events.empty()) continue;
+            out.list.push_back({c, cd.get(), events_only ? 0.0f : sw * l.weight, prev_nt, nt, p.fresh, c->loop_time,
                                 c->length, offset + l.cycle_offset, which, events_only, l.clip_index});
         }
     };
@@ -1494,11 +1498,14 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             const BlendNode& dl = dtree->nodes[0];
                             AnimationClip* dc =
                                 resolve_clip_fast(a->controller, rt, dl.clip_index, asset_epoch);
-                            if (dc && dc->data && !dc->data->events.empty()) {
-                                const Contribution dcon{dc, dc->data.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
-                                                        dp.fresh, dc->loop_time, dc->length, doff + dl.cycle_offset, 2,
-                                                        true};
-                                collect_events(a, dcon, events);
+                            if (dc) {
+                                const auto& dcd = dc->ensure_bindings();
+                                if (dcd && !dcd->events.empty()) {
+                                    const Contribution dcon{dc, dcd.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
+                                                            dp.fresh, dc->loop_time, dc->length,
+                                                            doff + dl.cycle_offset, 2, true};
+                                    collect_events(a, dcon, events);
+                                }
                             }
                         } else {
                             scope.scratch->leaves.clear();
@@ -1506,11 +1513,14 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             for (const Leaf& dl : scope.scratch->leaves) {
                                 AnimationClip* dc =
                                     resolve_clip_fast(a->controller, rt, dl.clip_index, asset_epoch);
-                                if (dc && dc->data && dl.weight > 0.0f && !dc->data->events.empty()) {
-                                    const Contribution dcon{dc, dc->data.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
-                                                            dp.fresh, dc->loop_time, dc->length,
-                                                            doff + dl.cycle_offset, 2, true};
-                                    collect_events(a, dcon, events);
+                                if (dc && dl.weight > 0.0f) {
+                                    const auto& dcd = dc->ensure_bindings();
+                                    if (dcd && !dcd->events.empty()) {
+                                        const Contribution dcon{dc, dcd.get(), 0.0f, ddir * dp.prev, ddir * dp.time,
+                                                                dp.fresh, dc->loop_time, dc->length,
+                                                                doff + dl.cycle_offset, 2, true};
+                                        collect_events(a, dcon, events);
+                                    }
                                 }
                             }
                         }
@@ -1525,8 +1535,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     leaf_cycle_offset = leaf.cycle_offset;
                     clip = resolve_clip_fast(a->controller, rt, clip_index, asset_epoch);
                 }
-                if (clip && clip->data && !clip->data->bindings.empty()) {
-                    const ClipData& d = *clip->data;
+                const ClipData* clip_d = clip ? clip->ensure_bindings().get() : nullptr;
+                if (clip && clip_d && !clip_d->bindings.empty()) {
+                    const ClipData& d = *clip_d;
                     const float offset = state_cycle_offset(*rt, *cur_st);
                     const float dir = state_clip_dir(*cur_st);
                     const float prev_nt = dir * mr->cur.prev;
@@ -1554,6 +1565,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         out_stamp = rt->last_single_out_stamp;
                         same_pose = true;
                     } else {
+                        clip->ensure_curves();
                         out_stamp = ++rt->stamp;
                         const std::vector<int32_t>* compiled_map = nullptr;
                         const std::vector<int32_t>* direct_slots = nullptr;
@@ -1698,10 +1710,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         }
                     }
                 } else {
-                    if (clip && clip->data && a->fire_events && !clip->data->events.empty()) {
+                    if (clip && clip_d && a->fire_events && !clip_d->events.empty()) {
                         const float offset = state_cycle_offset(*rt, *cur_st);
                         const float dir = state_clip_dir(*cur_st);
-                        const Contribution con{clip, clip->data.get(), 1.0f, dir * mr->cur.prev, dir * mr->cur.time,
+                        const Contribution con{clip, clip_d, 1.0f, dir * mr->cur.prev, dir * mr->cur.time,
                                                mr->cur.fresh, clip->loop_time, clip->length, offset + leaf_cycle_offset,
                                                0, false};
                         collect_events(a, con, events);
@@ -1808,6 +1820,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             ((single_c->state == 0 && motions.state_weight[0] == 1.0f && motions.state_weight[1] == 0.0f) ||
              (single_c->state == 1 && motions.state_weight[1] == 1.0f && motions.state_weight[0] == 0.0f))) {
             const Contribution& c = *single_c;
+            if (c.clip) c.clip->ensure_curves();
             const ClipData& d = *c.data;
             if (!d.meta_ready) d.ensure_meta();
             if (!d.has_duplicate_slot_keys) {
@@ -2259,11 +2272,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         uint32_t active_clips_in_layer = 0;
         for (const Contribution& c : motions.list) {
             if (c.events_only) continue;
-            const std::vector<int32_t>* compiled_map = nullptr;
-            const std::vector<int32_t>* direct_slots = nullptr;
-            lookup_clip_slots(c.clip, *c.data, c.clip_index, compiled_map, direct_slots);
             const ClipData& d = *c.data;
             if (d.bindings.empty()) continue;
+            if (c.clip) c.clip->ensure_curves();
+            const std::vector<int32_t>* compiled_map = nullptr;
+            const std::vector<int32_t>* direct_slots = nullptr;
+            lookup_clip_slots(c.clip, d, c.clip_index, compiled_map, direct_slots);
             if (!d.meta_ready) d.ensure_meta();
             ++active_clips_in_layer;
             const MaskClipEntry* mask_entry =
