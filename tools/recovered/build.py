@@ -1064,7 +1064,8 @@ def cached_recovery(src, game, pack):
         parts = PureWindowsPath(rel).parts
         if len(parts) == 2 and parts[0] == "assemblies" and parts[1].lower().endswith(".dll"):
             files[parts[1][:-4]] = (src / rel).resolve()
-    missing = [n for n in pack.names() if n not in files]
+    expected = [x.name for x in pack.assemblies if not (x.replacement and x.replacement.new_assembly)]
+    missing = [n for n in expected if n not in files]
     if missing:
         raise Refused(f"{src} lacks {', '.join(missing)}")
     return src, rec, files
@@ -1343,7 +1344,8 @@ def resolve_replacement_references(p, asm, selected, produced=None):
     (validating before anything is built) those references resolve to None and nothing is read for them, not a
     stale earlier output and not the shipped copy, which a pack-added assembly doesn't have. A pack assembly not in
     `selected` (--recovered) is referenced as shipped."""
-    if p.unity is not None:
+    unity = p.try_tool("unity")
+    if unity is not None:
         dirs = [p.bcl, p.bcl / "Facades", p.engine_managed]
         if p.pack and (p.pack.is_mono or p.dn2cpp_backend) and (p.rewind_out / "assemblies").is_dir():
             dirs.append(p.rewind_out / "assemblies")
@@ -1356,15 +1358,20 @@ def resolve_replacement_references(p, asm, selected, produced=None):
     # dn2cpp resolves BCL via .NET CoreLib --auto-ref. Resolve BCL compile references from csc's own
     # framework folder first when present.
     csc_bcl_dir = p.csc.parent if (
-        p.unity is None and p.pack and not p.pack.is_mono and p.dn2cpp_backend and p.csc.parent.is_dir()
+        unity is None and p.pack and not p.pack.is_mono and p.dn2cpp_backend and p.csc.parent.is_dir()
     ) else None
     chosen = {n.lower() for n in selected}
     earlier = {}
     if p.pack:
+        seen_self = False
         for x in p.pack.assemblies:
             if x.name == asm.name:
-                break
-            if x.name.lower() in chosen or (produced is not None and x.name in produced):
+                seen_self = True
+                continue
+            if x.name.lower() in chosen:
+                if not seen_self:
+                    earlier[f"{x.name}.dll".lower()] = x.name
+            elif produced is None or x.name in produced:
                 earlier[f"{x.name}.dll".lower()] = x.name
     out = []
     for r in asm.replacement.references:

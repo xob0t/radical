@@ -157,7 +157,7 @@ internal sealed class RadicalBackend : IEmitBackend
     // Unit counts are powers of two, so a game's units only reshuffle when it doubles or halves.
     private static int UnitCount(int items, int perUnit)
     {
-        int want = Math.Max(1, (items + perUnit - 1) / perUnit), n = 1;
+        int want = items <= 0 ? 1 : (items - 1) / perUnit + 1, n = 1;
         while (n < want) n <<= 1;
         return n;
     }

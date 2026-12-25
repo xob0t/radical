@@ -4243,7 +4243,7 @@ index 3ee2171..046fe4a 100644
              _stack.Add(new StackEntry(dg, StackKind.Ref, cls.CppStructName + "*"));
              return;
          }
-@@ -2342,7 +2346,8 @@ internal sealed partial class MethodCompiler
+@@ -2342,7 +2347,8 @@ internal sealed partial class MethodCompiler
                + RgctxSlotAccess(RgctxSlotKind.ClassAlloc, _callSiteToken, "newobj", cls.FullName)
              : "&" + cls.CppTypeInfoName;
          string obj = NewTemp(cls.CppStructName + "*");
@@ -4253,7 +4253,7 @@ index 3ee2171..046fe4a 100644
          Emit($"((Dn2CppObject*){obj})->type = {allocTi};");
          // Register with Boehm's finalizer queue only for a type whose effective
          // Finalize is actually reached — a program with no finalizable type never
-@@ -2369,6 +2374,38 @@ internal sealed partial class MethodCompiler
+@@ -2369,6 +2375,38 @@ internal sealed partial class MethodCompiler
          _stack.Add(new StackEntry(obj, StackKind.Ref, cls.CppStructName + "*", StaticType: TypeDesc.MakeClass(cls)));
      }
  
