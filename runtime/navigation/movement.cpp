@@ -310,7 +310,8 @@ void Agent::sync_transform_active() {
     const uint64_t g_tgen = transform_change_generation();
     if (sync_global_tgen == g_tgen || (!t->parent && sync_tr_ver != 0 && t->transform_version == sync_tr_ver)) return;
     const Vector3 current = t->position();
-    if (distance(current, last_transform) <= 1e-6f) {
+    if ((current.x == last_transform.x && current.y == last_transform.y && current.z == last_transform.z) ||
+        distance(current, last_transform) <= 1e-6f) {
         stamp_transform_sync(t);
         return;
     }
