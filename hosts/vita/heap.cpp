@@ -69,8 +69,12 @@ void* _memalign_r(_reent* r, size_t alignment, size_t bytes) {
 
 void _free_r(_reent* r, void* ptr) {
     if (!ptr) return;
-    Lock lock(r);
-    heap.free(ptr);
+    radical::vita::Heap<Kernel>::ReleasedBlock rel;
+    {
+        Lock lock(r);
+        rel = heap.free_detached(ptr);
+    }
+    if (rel) Kernel::release(rel.uid, rel.base);
 }
 
 void* _calloc_r(_reent* r, size_t n, size_t bytes) {
@@ -79,8 +83,13 @@ void* _calloc_r(_reent* r, size_t n, size_t bytes) {
 }
 
 void* _realloc_r(_reent* r, void* ptr, size_t bytes) {
-    Lock lock(r);
-    void* p = heap.resize(ptr, bytes);
+    radical::vita::Heap<Kernel>::ReleasedBlock rel;
+    void* p;
+    {
+        Lock lock(r);
+        p = heap.resize_detached(ptr, bytes, rel);
+    }
+    if (rel) Kernel::release(rel.uid, rel.base);
     return ptr && !bytes ? nullptr : checked(r, p);
 }
 
