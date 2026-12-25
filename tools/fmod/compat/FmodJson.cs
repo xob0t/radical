@@ -1369,7 +1369,8 @@ namespace Radical.Fmod
                     return (float)(neg ? -v : v);
                 }
                 float parsed;
-                if (!float.TryParse(s.Substring(start, end - start), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                if (!float.TryParse(s.Substring(start, end - start), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) ||
+                    float.IsNaN(parsed) || float.IsInfinity(parsed))
                     throw new FormatException("Invalid or out-of-range float at " + start);
                 return parsed;
             }

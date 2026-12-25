@@ -598,12 +598,12 @@ namespace Radical.Fmod
             Assert(VoicesOf(eq1).Count == 1 && VoicesOf(eq2).Count == 0, "louder virtualized voice stole quieter voice");
         }
 
-        // Scenario 6 (Blocking #1): Loop transition with outgoing crossfade voice at MaxStreams cap (MemoryScene-style).
+        // Scenario 6 (Blocking #1): Loop transition with outgoing crossfade voice at MaxStreams cap (long BGM).
         // When a stream slot frees up before the crossfade finishes, the incoming epoch voice must revive without being
         // masked by the outgoing crossfade voice, and stay audible past crossfade end.
         static void TestLoopTransitionCrossfadeReviveAtStreamCap()
         {
-            // MemoryScene: sync streaming placement [0, 110.45s], loop transition at 107.4s -> 0 with 3.05s fadeOut & 1.0s fadeIn.
+            // Long BGM: sync streaming placement [0, 110.45s], loop transition at 107.4s -> 0 with 3.05s fadeOut & 1.0s fadeIn.
             var data = FmodJson.Deserialize(@"{
                 ""clips"":[
                     {""samples"":5301600,""rate"":48000,""channels"":2,""stream"":true},
@@ -616,7 +616,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":2,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/MemorySceneMusic"",""snapshot"":-1,""length"":5301600,""volume"":-6,
+                    {""path"":""event:/StorySceneMusic"",""snapshot"":-1,""length"":5301600,""volume"":-6,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":5301600,""async"":false,""volume"":0}],
                      ""transitions"":[{""start"":5155200,""end"":5155200,""destination"":0,""fadeOut"":146400,""fadeIn"":48000,""chance"":100}]},
                     {""path"":""event:/LongStreamBlocker"",""snapshot"":-1,""length"":5760000,""volume"":0,
@@ -995,7 +995,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/Story04_Scene01"",""snapshot"":-1,""length"":480000,""volume"":-6,
+                    {""path"":""event:/CutsceneTrack01"",""snapshot"":-1,""length"":480000,""volume"":-6,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":480000,""async"":false,""volume"":0}]},
                     {""path"":""event:/ShortLoudBlocker"",""snapshot"":-1,""length"":31200,""volume"":3,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":31200,""async"":false,""volume"":0}]}
@@ -1009,7 +1009,7 @@ namespace Radical.Fmod
             SetupPool(1, data, clips);
 
             FmodInstance track = StartEvent(0, 0.0);
-            Assert(VoicesOf(track).Count == 1, "Story04_Scene01 started");
+            Assert(VoicesOf(track).Count == 1, "CutsceneTrack01 started");
 
             // Steal at t=9.0s with 0.65s blocker (ends at 9.65s, leaving 350 ms before 10.0s).
             UnityEngine.AudioSettings.dspTime = 9.0;
@@ -1041,7 +1041,7 @@ namespace Radical.Fmod
         }
 
         // Scenario 11 (Re-review Blocking #1): Pausing inside the StreamLookahead window before a loop crossfade
-        // (MemoryScene paused at 107.12s before 107.448s loop jump, resumed 2s later) must preserve the outgoing
+        // (StoryScene paused at 107.12s before 107.448s loop jump, resumed 2s later) must preserve the outgoing
         // voice's full gain (not reuse the incoming occurrence's FadeInEnd) AND schedule the incoming crossfade cleanly.
         static void TestPauseBeforeLoopCrossfadePreservesOutgoingGain()
         {
@@ -1065,25 +1065,25 @@ namespace Radical.Fmod
             SetupPool(4, data, clips);
 
             FmodInstance music = StartEvent(0, 0.0);
-            Assert(VoicesOf(music).Count == 1, "MemoryScene started");
+            Assert(VoicesOf(music).Count == 1, "StoryScene started");
             float expectedGain = (float)Math.Pow(10.0, -8.0 / 20.0); // ~0.3981
 
             // Advance into StreamLookahead window (0.5s) just before the 107.448s (5157504 / 48000) loop jump.
             // At t=107.12s, Plan(107.62s) schedules the incoming crossfade voice at 107.448s (FadeInEnd=110.448s).
             UnityEngine.AudioSettings.dspTime = 107.12;
-            Assert(music.Update(107.12), "MemoryScene alive at 107.12");
+            Assert(music.Update(107.12), "StoryScene alive at 107.12");
             Assert(VoicesOf(music).Count == 2, "both outgoing and lookahead incoming voices exist at 107.12");
             Assert(Math.Abs(VoicesOf(music)[0].Volume - expectedGain) < 0.01f,
                 "outgoing voice at full ~0.398 gain before pause, got " + VoicesOf(music)[0].Volume);
 
             // Pause at 107.12s and resume 2s later at 109.12s.
             music.SetPaused(true);
-            Assert(music.Update(107.12), "MemoryScene paused at 107.12");
+            Assert(music.Update(107.12), "StoryScene paused at 107.12");
             Assert(VoicesOf(music).Count == 0, "voices freed on pause");
 
             music.SetPaused(false);
             UnityEngine.AudioSettings.dspTime = 109.12;
-            Assert(music.Update(109.12), "MemoryScene resumed at 109.12");
+            Assert(music.Update(109.12), "StoryScene resumed at 109.12");
             Assert(VoicesOf(music).Count == 2, "resumed outgoing + rescheduled lookahead incoming voice at 109.12");
 
             FmodVoice outVoice = null, inVoice = null;
@@ -1101,7 +1101,7 @@ namespace Radical.Fmod
 
             // Advance 0.15s (109.27s, still before 109.448s boundary) -> outgoing voice must stay at ~0.398!
             UnityEngine.AudioSettings.dspTime = 109.27;
-            Assert(music.Update(109.27), "MemoryScene alive at 109.27");
+            Assert(music.Update(109.27), "StoryScene alive at 109.27");
             Assert(Math.Abs(outVoice.Volume - expectedGain) < 0.01f,
                 "outgoing voice stays at ~0.398 through 109.27s before boundary, got " + outVoice.Volume);
 
@@ -1501,7 +1501,7 @@ namespace Radical.Fmod
             // Event 2: BossB_Minion_SuicideStartUp (tempos=[], start=7.8s, end=11.2s, dest=12.0s, q=2/1 -> 1 eighth = 0.25s grid -> 8.00, 8.25, 8.50s...).
             // Event 3: BossB_Phase2_FireCracking (120 BPM 4/4, start=3.0s, end=4.721s, dest=48, q=2/2 -> 2 eighths = 0.50s grid -> 3.0, 3.5, 4.0, 4.5s).
             // Event 4: Tempo-marker crossing (tempo at 1.5s = 60 BPM 4/4, q=1/1 -> crosses into 1.5s, next bar at 5.5s).
-            // Event 5: Master_LevelBGM_Memory stopping transition (tempo at 748481 = 15.59335s, 77 BPM 4/4, q=1/1, stopping=true -> 18.710s).
+            // Event 5: Master_LevelBGM_Story stopping transition (tempo at 748481 = 15.59335s, 77 BPM 4/4, q=1/1, stopping=true -> 18.710s).
             var data = FmodJson.Deserialize(@"{
                 ""clips"":[
                     {""samples"":4320000,""rate"":48000,""channels"":2,""stream"":true},
@@ -1678,7 +1678,7 @@ namespace Radical.Fmod
             Assert(VoicesOf(crossing).Count == 2 && Math.Abs(VoicesOf(crossing)[1].StartDsp - 5.50) < 0.002,
                 "crossing jumped at 5.50s (1.5s + 4.0s bar), got " + (VoicesOf(crossing).Count > 1 ? VoicesOf(crossing)[1].StartDsp.ToString() : "none"));
 
-            // Part F: Master_LevelBGM_Memory stopping transition (77 BPM 4/4 at 748481 = 15.59335s, q=1/1, stopping=true -> 18.710s).
+            // Part F: Master_LevelBGM_Story stopping transition (77 BPM 4/4 at 748481 = 15.59335s, q=1/1, stopping=true -> 18.710s).
             SetupPool(16, data, clips);
             FmodInstance mem = StartEvent(5, 0.0);
             // Advance to t=16.0s while playing: stopping=false, so must NOT jump!
@@ -2070,7 +2070,7 @@ namespace Radical.Fmod
                     {""kind"":0,""clip"":5,""loopCount"":0,""volume"":0,""probability"":100}
                 ],
                 ""events"":[
-                    {""path"":""event:/GhostBGM"",""snapshot"":-1,""length"":4800000,""bus"":1,""volume"":-7.5,
+                    {""path"":""event:/BossBGM"",""snapshot"":-1,""length"":4800000,""bus"":1,""volume"":-7.5,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":4800000,""async"":false,""volume"":0}]},
                     {""path"":""event:/WindWind"",""snapshot"":-1,""length"":4800000,""bus"":3,""volume"":0,
                      ""placements"":[
@@ -4025,7 +4025,7 @@ namespace Radical.Fmod
                 Assert(hCoalesced.State == FmodInstance.STOPPED && FmodRuntime.Events[0].Playing.Count == 1,
                     "80 ms 6-placement ArrowFallDown_Hit coalesced under 140 ms heavy window");
 
-                // 5 waves spaced 220 ms apart (matching real Bow Puppet Arrow Rain cadence):
+                // 5 waves spaced 220 ms apart (matching dense projectile barrage cadence):
                 // active ArrowFallDown_Hit instances MUST stay <= 2 and WindWind + FireLoopSpace keep ALL voices!
                 for (int w = 1; w <= 5; w++)
                 {
@@ -4038,7 +4038,7 @@ namespace Radical.Fmod
                     Assert(FmodRuntime.Events[0].Playing.Count <= 2,
                         "Vita heavy oneshot cap keeps ArrowFallDown_Hit <= 2 active, got " + FmodRuntime.Events[0].Playing.Count);
                     Assert(VoicesOf(wind).Count == 2 && VoicesOf(fires[0]).Count == 4,
-                        "WindWind and FireLoopSpace must suffer ZERO steals during Bow Puppet Arrow Rain (wave=" + w + ")");
+                        "WindWind and FireLoopSpace must suffer ZERO steals during projectile barrage (wave=" + w + ")");
                 }
 
                 // AppearClothNoise (maxInstances=0 unlimited, 5 placements) spaced 160 ms apart caps cleanly at 2 active!
@@ -4130,7 +4130,7 @@ namespace Radical.Fmod
         }
 
         // Scenario 32: Regression coverage for Vita audio review fixes:
-        // (1) Protected Player / SkillHit async resume (Girl_UseHPBottle, SlashHit) keeps all voices at hard budget;
+        // (1) Protected Player / SkillHit async resume (UsePotion, SlashHit) keeps all voices at hard budget;
         // (2) Paused or out-of-range siblings do not saturate cooldown floor (audible hit 20 ms later plays) and are
         //     evicted ahead of audible siblings;
         // (3) Fully stolen heavy event (BossB_Minion_MagicSound) with distant 400 ms future placement allows 80 ms retrigger;
@@ -4216,7 +4216,7 @@ namespace Radical.Fmod
                 var hp = StartEvent(0, 0.0);
                 var slash = StartEvent(1, 0.0);
                 Assert(VoicesOf(hp).Count == 1 && VoicesOf(slash).Count == 3,
-                    "Girl_UseHPBottle (1) and SlashHit (3) start with all voices");
+                    "UsePotion (1) and SlashHit (3) start with all voices");
 
                 // Pause both at t=0.05s.
                 UnityEngine.Time.frameCount = 2;
@@ -4234,14 +4234,14 @@ namespace Radical.Fmod
                     var f = StartEvent(2, 0.10);
                     f.Stop(true);
                 }
-                // Resume Girl_UseHPBottle and SlashHit at t=0.12s while HardBudget is saturated -> MUST keep 1/1 and 3/3!
+                // Resume UsePotion and SlashHit at t=0.12s while HardBudget is saturated -> MUST keep 1/1 and 3/3!
                 UnityEngine.Time.frameCount = 4;
                 UnityEngine.AudioSettings.dspTime = 0.12;
                 hp.SetPaused(false);
                 slash.SetPaused(false);
                 Assert(hp.Update(0.12) && slash.Update(0.12), "resumed cleanly at hard budget");
                 Assert(VoicesOf(hp).Count == 1,
-                    "Girl_UseHPBottle MUST keep 1/1 voice on resume at hard budget, got " + VoicesOf(hp).Count);
+                    "UsePotion MUST keep 1/1 voice on resume at hard budget, got " + VoicesOf(hp).Count);
                 Assert(VoicesOf(slash).Count == 3,
                     "SlashHit MUST keep 3/3 voices (async + 2 sync) on resume at hard budget, got " + VoicesOf(slash).Count);
             }
@@ -4541,9 +4541,9 @@ namespace Radical.Fmod
         }
 
         // Scenario 33: IsPlayerFeedback (Player / SkillHit / UI / Focus) gets its own higher steal tier
-        // (TierPlayerFeedbackActive) and AudioSource.priority = 64 (above Enemy/Talisman SFX priority 112 and
+        // (TierPlayerFeedbackActive) and AudioSource.priority = 64 (above Enemy/Item SFX priority 112 and
         // Environment priority 160, below Music 16/32) so PlayerHero's SlashSwing and FocusItem_start are NEVER stolen
-        // by loud enemy/arrow/fire/talisman spam!
+        // by loud enemy/arrow/fire/item spam!
         static void TestPlayerFeedbackStealTierAndSourcePriority()
         {
             var data = FmodJson.Deserialize(@"{
@@ -4558,7 +4558,7 @@ namespace Radical.Fmod
                     {""path"":""bus:/SFX/Gameplay/SkillHit"",""parent"":5,""volume"":0},
                     {""path"":""bus:/SFX/Gameplay/Enemy"",""parent"":5,""volume"":0},
                     {""path"":""bus:/SFX/Gameplay/Enemy/BossA"",""parent"":8,""volume"":0},
-                    {""path"":""bus:/SFX/Gameplay/Talisman"",""parent"":5,""volume"":0},
+                    {""path"":""bus:/SFX/Gameplay/Relic"",""parent"":5,""volume"":0},
                     {""path"":""bus:/SFX/UI"",""parent"":2,""volume"":0},
                     {""path"":""bus:/SFX/UI/Focus"",""parent"":11,""volume"":0}
                 ],
@@ -4584,7 +4584,7 @@ namespace Radical.Fmod
                      ""placements"":[{""instrument"":1,""start"":0,""length"":48000,""async"":false,""volume"":0}]},
                     {""path"":""event:/2D/SoundEvents/Enemy/BossB/ArrowSpam"",""snapshot"":-1,""length"":96000,""bus"":9,""oneshot"":true,""volume"":9,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":96000,""async"":false,""volume"":0}]},
-                    {""path"":""event:/2D/SoundEvents/Talisman/TalismanSpam"",""snapshot"":-1,""length"":96000,""bus"":10,""oneshot"":true,""volume"":9,
+                    {""path"":""event:/2D/SoundEvents/Relic/RelicSpam"",""snapshot"":-1,""length"":96000,""bus"":10,""oneshot"":true,""volume"":9,
                      ""placements"":[{""instrument"":1,""start"":0,""length"":96000,""async"":false,""volume"":0}]},
                     {""path"":""event:/2D/SoundEvents/Ambience/WindWind"",""snapshot"":-1,""length"":480000,""bus"":3,""oneshot"":false,""volume"":9,
                      ""placements"":[{""instrument"":0,""start"":0,""length"":480000,""async"":false,""volume"":0}]}
@@ -4604,7 +4604,7 @@ namespace Radical.Fmod
             var focus = StartEvent(2, 0.0);
             var hit = StartEvent(3, 0.0);
             var enemy = StartEvent(4, 0.0);
-            var talisman = StartEvent(5, 0.0);
+            var relic = StartEvent(5, 0.0);
             var env = StartEvent(6, 0.0);
 
             Assert(VoicesOf(bgm)[0].StealTier == FmodRuntime.TierMusicActive && VoicesOf(bgm)[0].Source.priority == 16,
@@ -4617,13 +4617,13 @@ namespace Radical.Fmod
                 "SlashHit must be TierPlayerFeedbackActive (prio 64)");
             Assert(VoicesOf(enemy)[0].StealTier == FmodRuntime.TierSfxActive && VoicesOf(enemy)[0].Source.priority == 112,
                 "Enemy SFX must be TierSfxActive (prio 112), got prio=" + VoicesOf(enemy)[0].Source.priority);
-            Assert(VoicesOf(talisman)[0].StealTier == FmodRuntime.TierSfxActive && VoicesOf(talisman)[0].Source.priority == 112,
-                "Talisman SFX must be TierSfxActive (prio 112), got prio=" + VoicesOf(talisman)[0].Source.priority);
+            Assert(VoicesOf(relic)[0].StealTier == FmodRuntime.TierSfxActive && VoicesOf(relic)[0].Source.priority == 112,
+                "Relic SFX must be TierSfxActive (prio 112), got prio=" + VoicesOf(relic)[0].Source.priority);
             Assert(VoicesOf(env)[0].StealTier == FmodRuntime.TierEnvActive && VoicesOf(env)[0].Source.priority == 160,
                 "Environment must be TierEnvActive (prio 160)");
 
             // Saturated 4-voice pool: quiet BGM (-9 dB) + quiet SlashSwing (-6 dB) + quiet FocusItem_start (2v, -6 dB).
-            // Flood with MUCH LOUDER (+9 dB) Enemy arrow spam, Talisman spam, and WindWind: ZERO steals of PlayerHero SFX!
+            // Flood with MUCH LOUDER (+9 dB) Enemy arrow spam, Relic spam, and WindWind: ZERO steals of PlayerHero SFX!
             SetupPool(4, data, clips);
             UnityEngine.Time.frameCount = 10;
             bgm = StartEvent(0, 0.0);
@@ -4636,10 +4636,10 @@ namespace Radical.Fmod
                 var t = StartEvent(5, 0.02 + i * 0.01);
                 var w = StartEvent(6, 0.02 + i * 0.01);
                 Assert(VoicesOf(e).Count == 0 && VoicesOf(t).Count == 0 && VoicesOf(w).Count == 0,
-                    "loud enemy/talisman/env spam MUST NOT steal PlayerFeedback or Music");
+                    "loud enemy/relic/env spam MUST NOT steal PlayerFeedback or Music");
             }
             Assert(VoicesOf(bgm).Count == 1 && VoicesOf(slash).Count == 1 && VoicesOf(focus).Count == 2,
-                "BGM, SlashSwing, and FocusItem_start all survived loud enemy/talisman/env spam untouched");
+                "BGM, SlashSwing, and FocusItem_start all survived loud enemy/relic/env spam untouched");
 
             // Stopping FocusItem_start with fade-out immediately demotes it to TierNonMusicFading (prio 224),
             // allowing fresh enemy SFX to reclaim its fading slots while active SlashSwing stays protected!
@@ -4666,7 +4666,7 @@ namespace Radical.Fmod
         }
 
         // Scenario 34: Vita platform defaults (MaxVoices=24, MaxStreams=6, MaxEnvStreams=2) vs PC defaults
-        // (MaxVoices=32, MaxStreams=12, MaxEnvStreams=0), and Ghost Phase 2 streaming mix:
+        // (MaxVoices=32, MaxStreams=12, MaxEnvStreams=0), and Boss Phase 2 streaming mix:
         // WindWind (5 streams in unsorted gain order) + FireCracking (2 streams + 2 non-stream) +
         // BossB_LevelBGM_2_BossBPart (2-track crossfade) + Fire_Loop_Space (3 overlapping streams):
         // - Vita caps concurrent Environment streams strictly <= 2 (selecting the 2 loudest with 0 wasted opens),
@@ -4746,7 +4746,7 @@ namespace Radical.Fmod
                 "Vita defaults must be MaxVoices=24, MaxStreams=6, MaxEnvStreams=2, got v=" + FmodRuntime.MaxVoices +
                 " s=" + FmodRuntime.MaxStreams + " env=" + FmodRuntime.MaxEnvStreams);
 
-            // Part A: Vita Ghost Phase 2 mix (MaxVoices=24, MaxStreams=6, MaxEnvStreams=2, BurstCoalesceEnabled=true).
+            // Part A: Vita Boss Phase 2 mix (MaxVoices=24, MaxStreams=6, MaxEnvStreams=2, BurstCoalesceEnabled=true).
             SetupPool(24, data, clips);
             Field(typeof(FmodRuntime), "isVita").SetValue(null, true);
             FmodRuntime.BurstCoalesceEnabled = true;
@@ -4805,7 +4805,7 @@ namespace Radical.Fmod
                     "WindWind must never steal/revive thrash at frame " + f);
             }
             Assert(TotalPoolPlays() == playsBefore,
-                "ZERO voice reopens/thrashing over steady Ghost Phase 2 playback, delta=" + (TotalPoolPlays() - playsBefore));
+                "ZERO voice reopens/thrashing over steady Boss Phase 2 playback, delta=" + (TotalPoolPlays() - playsBefore));
 
             // Stop WindWind -> FireCracking's 2 streaming placements cleanly revive into the freed env stream slots!
             wind.Stop(true);
@@ -4864,7 +4864,7 @@ namespace Radical.Fmod
                         {""instrument"":0,""start"":0,""length"":48000,""async"":false,""volume"":0},
                         {""instrument"":0,""start"":0,""length"":48000,""async"":false,""volume"":-5}
                      ]},
-                    {""path"":""event:/DominatedGhostOut"",""snapshot"":-1,""length"":96000,""bus"":4,""maxInstances"":0,""oneshot"":true,""volume"":0,
+                    {""path"":""event:/Encounter_PhaseOut"",""snapshot"":-1,""length"":96000,""bus"":4,""maxInstances"":0,""oneshot"":true,""volume"":0,
                      ""placements"":[
                         {""instrument"":0,""start"":0,""length"":48000,""async"":false,""volume"":-10},
                         {""instrument"":0,""start"":0,""length"":48000,""async"":false,""volume"":1},

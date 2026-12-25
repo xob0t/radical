@@ -503,8 +503,8 @@ namespace Radical.Fmod
         }
 
         // Matches real FMODUnity: WaitForDialogue / WaitForInput sets root.SetSpeed(0) while state stays Playing.
-        // Active clips MUST keep playing (e.g. Story08_Glitch_HoldLoop) and clips at the held timestamp
-        // (e.g. Story07_Shout_Cue) MUST start!
+        // Active clips MUST keep playing (e.g. Cutscene_HoldLoop) and clips at the held timestamp
+        // (e.g. Cutscene_Shout_Cue) MUST start!
         static void TestRootSpeedZeroParityWithFmodUnity()
         {
             TimelineClip c1, c2;
@@ -719,13 +719,13 @@ namespace Radical.Fmod
             TimelineFmod.Update();
             Assert(shortInst.Stopped && shortInst.Released, "crossed short clip stops cleanly after its authored duration");
 
-            // Deliberate SkipGate jump from t=0.42 to t=5.0 on a normal 16ms frame MUST NOT trigger pFar [2.0, 2.15)!
+            // Deliberate cutscene skip jump from t=0.42 to t=5.0 on a normal 16ms frame MUST NOT trigger pFar [2.0, 2.15)!
             Time.frameCount = 5;
             Time.deltaTime = 0.016f;
             Time.unscaledDeltaTime = 0.016f;
             dir.time = 5.0;
             TimelineFmod.Update();
-            Assert(RuntimeManager.Created.Count == 1, "deliberate SkipGate jump must NOT trigger skipped-over short clips");
+            Assert(RuntimeManager.Created.Count == 1, "deliberate skip jump must NOT trigger skipped-over short clips");
         }
 
         static void TestNormalEntryDoesNotChopAttackTransient()
