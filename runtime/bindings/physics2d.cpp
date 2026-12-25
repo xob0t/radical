@@ -1475,10 +1475,10 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::AddForceAtPosition_Injected(System.IntPt
 RADICAL_ICALL("UnityEngine.Rigidbody2D::AddTorque_Injected(System.IntPtr,System.Single,UnityEngine.ForceMode2D)", void,
               rigidbody2d_add_torque, (intptr_t self, float t, int32_t mode)) {
     b2Body* b = awake_dynamic(self);
-    if (!b) return;
-    // Unity's 2D torque is in degrees.
-    if (mode == 1) b->ApplyAngularImpulse(t * kDeg, true);
-    else b->ApplyTorque(t * kDeg, true);
+    if (!b || !std::isfinite(t)) return;
+    // Unity's 2D torque and angular impulse are in Newton-meters / Newton-meter-seconds (Box2D's native radian units).
+    if (mode == 1) b->ApplyAngularImpulse(t, true);
+    else b->ApplyTorque(t, true);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::GetPoint_Injected(System.IntPtr,UnityEngine.Vector2&,UnityEngine.Vector2&)", void,
               rigidbody2d_get_point, (intptr_t self, Vector2* p, Vector2* ret)) {

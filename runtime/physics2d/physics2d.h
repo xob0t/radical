@@ -93,7 +93,7 @@ public:
     int32_t material_id = 0;  // PhysicsMaterial2D by instance id
     uint32_t include_layers = 0;
     uint32_t exclude_layers = 0;
-    int32_t interpolation = 0;        // RigidbodyInterpolation2D: 0 None, 1 Interpolate, 2 Extrapolate (interpolated)
+    int32_t interpolation = 0;        // RigidbodyInterpolation2D: 0 None, 1 Interpolate, 2 Extrapolate
     int32_t sleep_mode = 1;           // RigidbodySleepMode2D: 0 NeverSleep, 1 StartAwake, 2 StartAsleep
     int32_t collision_detection = 0;  // CollisionDetectionMode2D: 0 Discrete, 1 Continuous (a Box2D bullet)
     int32_t constraints = 0;          // RigidbodyConstraints2D: 1 FreezePositionX, 2 FreezePositionY, 4 FreezeRotation
@@ -122,9 +122,14 @@ public:
     Vector2 move_target{0, 0};
     float move_angle = 0;  // radians
     uint32_t move_position_prep = 0, move_rotation_prep = 0;  // steps begun when each was asked (note_move)
-    // Interpolation: the body's poses before and after the last step.
+    // Interpolation: the body's poses before and after the last step, and any visual pose currently on Transform.
     Pose interp_from, interp_to;
+    Pose interp_displayed_pose;
     bool interp_valid = false;
+    bool interp_displayed = false;
+    uint64_t interp_written_version = 0;
+    // Set by set_body_position / set_body_angle so step() writes back even Static bodies.
+    bool body_pose_dirty = false;
     float inertia_override = -1;  // Rigidbody2D.inertia set by script (-1: from the shapes)
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
@@ -386,7 +391,10 @@ void settings_changed();
 // The FixedUpdate step (Physics2DFixedUpdate), the per-frame step (Physics2DUpdate) when simulationMode is Update,
 // and Physics2D.Simulate (any mode; false if the world is stepping already). Each dispatches the step's messages.
 // fixed_update takes the step's start time (Time.fixedTime); frame_update the frame's time, at which interpolated
-// bodies (Rigidbody2D.interpolation) are placed between their last two step poses.
+// bodies (Rigidbody2D.interpolation) are placed between their last two step poses (or extrapolated forward).
+// reset_interpolation restores displayed visual poses to interp_to before FixedUpdate without corrupting rb->synced
+// or clobbering external script edits to Transform.
+void reset_interpolation();
 void fixed_update(float dt, double fixed_time = 0);
 void frame_update(float dt, double time = 0);
 bool simulate(float dt, uint32_t layers = 0xffffffffu);
