@@ -153,6 +153,23 @@ bool same(Quaternion a, Quaternion b) {
 
 bool same(Pose a, Pose b) { return same(a.position, b.position) && same(a.rotation, b.rotation); }
 
+// Tight kinematic pose match used to suppress redundant PhysX setGlobalPose + dynamic-moved
+// tagging when animated kinematic limbs jitter by < 1e-5 m and < 1e-7 quaternion dot delta
+// (e.g. during slow-mo). Comparing against the last actually synced PhysX pose (entry.fixed)
+// ensures slow steady drift still flushes once cumulative delta crosses the threshold.
+bool kinematic_pose_near(const Pose& a, const Pose& b) {
+    const float dx = a.position.x - b.position.x;
+    const float dy = a.position.y - b.position.y;
+    const float dz = a.position.z - b.position.z;
+    if (dx * dx + dy * dy + dz * dz >= 1e-10f) return false;
+    const double ax = a.rotation.x, ay = a.rotation.y, az = a.rotation.z, aw = a.rotation.w;
+    const double bx = b.rotation.x, by = b.rotation.y, bz = b.rotation.z, bw = b.rotation.w;
+    const double dot = ax * bx + ay * by + az * bz + aw * bw;
+    const double la = ax * ax + ay * ay + az * az + aw * aw;
+    const double lb = bx * bx + by * by + bz * bz + bw * bw;
+    return la > 0.0 && lb > 0.0 && (dot * dot) > (1.0 - 2e-7) * la * lb;
+}
+
 // Lossy scale under a rotated parent can drift slightly during simulation.
 bool near(Vector3 a, Vector3 b) {
     return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f;
@@ -209,6 +226,63 @@ Rigidbodies::~Rigidbodies() = default;
 
 void Rigidbodies::bump_entry_epoch() {
     entry_epoch_ = g_rigidbody_entry_epoch.fetch_add(1, std::memory_order_relaxed);
+    step_slots_valid_ = false;
+}
+
+void Rigidbodies::invalidate_step_slots() {
+    step_slots_valid_ = false;
+}
+
+void Rigidbodies::mark_wb_slot(uint32_t idx) {
+    if (idx >= step_slots_.size()) return;
+    Entry* ep = step_slots_[idx].entry;
+    if (!ep || ep->wb_queued) return;
+    ep->wb_queued = true;
+    wb_slots_.push_back(idx);
+}
+
+void Rigidbodies::mark_wb_entry(Entry& entry) {
+    if (!step_slots_valid_ || entry.wb_queued) return;
+    if (entry.slot_idx < step_slots_.size() && step_slots_[entry.slot_idx].entry == &entry) {
+        entry.wb_queued = true;
+        wb_slots_.push_back(entry.slot_idx);
+    }
+}
+
+void Rigidbodies::ensure_step_slots() {
+    const auto& active = active_bodies();
+    if (step_slots_valid_) return;
+    for (const auto& s : step_slots_) {
+        if (s.id < body_id_to_slot_.size()) body_id_to_slot_[s.id] = ~0u;
+    }
+    step_slots_.clear();
+    step_slots_.reserve(active.size());
+    wb_slots_.clear();
+    for (Rigidbody* rb : active) {
+        Entry* ep = find_entry(*rb);
+        const BodyId id = ep ? ep->id : no_body;
+        const uint32_t idx = uint32_t(step_slots_.size());
+        step_slots_.push_back({rb, ep, id});
+        if (ep) {
+            ep->slot_idx = idx;
+            ep->wb_queued = false;
+            if (id) {
+                if (id >= body_id_to_slot_.size()) body_id_to_slot_.resize(size_t(id) + 64, ~0u);
+                body_id_to_slot_[id] = idx;
+                const auto& d = rb->dynamics;
+                const bool need_wb =
+                    (!d.kinematic && !rb->sleeping) ||
+                    rb->move_position.has_value() || rb->move_rotation.has_value() ||
+                    ep->displayed || ep->previous.has_value() ||
+                    (d.kinematic && (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {})));
+                if (need_wb) {
+                    ep->wb_queued = true;
+                    wb_slots_.push_back(idx);
+                }
+            }
+        }
+    }
+    step_slots_valid_ = true;
 }
 
 Rigidbodies::Entry* Rigidbodies::find_entry(const Rigidbody& rb) {
@@ -273,6 +347,7 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     active_class_gen_ = cgen;
     active_epoch_ = aep;
     active_reparent_gen_ = rgen;
+    step_slots_valid_ = false;
     return active_cache_;
 }
 
@@ -377,6 +452,7 @@ void Rigidbodies::prepare_teleport(Rigidbody& rb) {
     auto& e = *ep;
     e.previous.reset();
     e.pose_dirty = true;
+    e.teleport_dirty = true;
     if (!e.displayed) return;
     // Assigning the displayed position or rotation through Rigidbody is still a
     // teleport. Restore the other channel before the setter replaces its own.
@@ -559,9 +635,13 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
         }
     }
     const bool edited = entry.pose_dirty || !same(visible, entry.transform);
+    const bool was_teleport = entry.teleport_dirty;
     entry.pose_dirty = false;
+    entry.teleport_dirty = false;
     const auto current = entry.simulation_pose(visible);
-    if (edited) {
+    const bool skip_kinematic = edited && !was_teleport && !entry.displayed && rb->dynamics.kinematic &&
+                                kinematic_pose_near(current, entry.fixed);
+    if (edited && !skip_kinematic) {
         const bool autowake = !rb->dynamics.kinematic;
         if (entry.handle) {
             scene.set_pose_fast(entry.handle, current, autowake);
@@ -570,11 +650,14 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
             scene.set_pose(entry.id, current);
             if (autowake) rb->sleeping = scene.sleeping(entry.id);
         }
+        if (autowake && !rb->sleeping) mark_wb_entry(entry);
+        entry.fixed = current;
+    } else if (!edited) {
+        entry.fixed = current;
     }
     entry.transform = visible;
-    entry.fixed = current;
     entry.transform_ver = (shear_risk && !known_affine) ? ~uint64_t(0) : tver;
-    if (edited || rb->interpolation != 1) entry.previous.reset();
+    if ((edited && !skip_kinematic) || rb->interpolation != 1) entry.previous.reset();
     return true;
 }
 
@@ -628,7 +711,9 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         visible = {pos, rot};
     }
     const bool edited = entry.pose_dirty || (!t_unchanged && !same(visible, entry.transform));
+    const bool was_teleport = entry.teleport_dirty;
     entry.pose_dirty = false;
+    entry.teleport_dirty = false;
     const auto current = entry.simulation_pose(visible);
     bool geometry_changed = entry.shapes.size() != entry.pending.size();
     bool filter_changed = false;
@@ -652,6 +737,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     const bool shapes_changed = geometry_changed || filter_changed;
     const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
     const bool rebuild = body_changed || shapes_changed;
+    bool skipped_kinematic_pose = false;
     if (rebuild) {
         // Recreating just one actor reorders its constraints relative to the
         // rest of a joint chain, changing the result of a finite solver pass.
@@ -678,11 +764,16 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             entry.contact_listen = listen_mask;
             entry.velocity = {};
             entry.update_query_layer_mask();
+            invalidate_step_slots();
         }
         entry.dynamics = d;
     } else if (edited) {
-        if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
-        else scene.set_pose(entry.id, current);
+        skipped_kinematic_pose = !was_teleport && !entry.displayed && d.kinematic &&
+                                 kinematic_pose_near(current, entry.fixed);
+        if (!skipped_kinematic_pose) {
+            if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
+            else scene.set_pose(entry.id, current);
+        }
     }
     // A settings change can keep the actor. New actors already have this mask.
     if (entry.id && entry.contact_listen != listen_mask) {
@@ -698,7 +789,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     entry.pending.clear();
     entry.pending_relative.clear();
     entry.transform = visible;
-    entry.fixed = current;
+    if (!skipped_kinematic_pose) entry.fixed = current;
     if (!t_unchanged) {
         entry.lossy_scale = entry.sample_scale(*t, tver);
         entry.own_local_scale = t->local_scale;
@@ -745,6 +836,10 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             rb->forces = {};
         }
     }
+    if ((!d.kinematic && !rb->sleeping) || rb->move_position || rb->move_rotation ||
+        entry.previous.has_value() || entry.displayed) {
+        mark_wb_entry(entry);
+    }
     return entry.id != prev_id || !near(entry.lossy_scale, prev_scale);
 }
 
@@ -777,16 +872,17 @@ inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
 
 bool Rigidbodies::sync_step(Scene& scene) {
     any_interpolated_ = false;
-    const auto& active = active_bodies();
-    const size_t n = active.size();
+    ensure_step_slots();
+    const size_t n = step_slots_.size();
     if (n != actors_.size()) return false;
-    Rigidbody* const* data = active.data();
+    const StepSlot* slots = step_slots_.data();
     for (size_t i = 0; i < n; ++i) {
-        if (i + 2 < n) __builtin_prefetch(data[i + 2], 0, 1);
-        if (i + 1 < n && data[i + 1]->sync_epoch_ == entry_epoch_)
-            __builtin_prefetch(data[i + 1]->sync_entry_, 0, 1);
-        Rigidbody* rb = data[i];
-        auto* ep = find_entry(*rb);
+        if (i + 2 < n) {
+            __builtin_prefetch(slots[i + 2].rb, 0, 1);
+            __builtin_prefetch(slots[i + 2].entry, 0, 1);
+        }
+        Rigidbody* rb = slots[i].rb;
+        Entry* ep = slots[i].entry;
         if (!ep || !ep->id) return false;
         auto& entry = *ep;
         const auto& d = rb->dynamics;
@@ -798,15 +894,21 @@ bool Rigidbodies::sync_step(Scene& scene) {
         // and dynamic bodies that actually move during step() capture entry.previous from
         // entry.fixed inside write_back().
         if (!entry.pose_dirty && !rb->move_position && !rb->move_rotation &&
-            !rb->sleep_changed && !rb->forces.pending &&
-            (d.kinematic || (same(entry.velocity.linear, rb->velocity.linear) &&
-                             same(entry.velocity.angular, rb->velocity.angular)))) {
-            if (!d.kinematic && rb->interpolation == 1) {
-                any_interpolated_ = true;
-            } else if (entry.previous.has_value()) {
-                entry.previous.reset();
+            !rb->sleep_changed && !rb->forces.pending) {
+            if (d.kinematic) {
+                if (entry.previous.has_value()) entry.previous.reset();
+                continue;
             }
-            continue;
+            if (same(entry.velocity.linear, rb->velocity.linear) &&
+                same(entry.velocity.angular, rb->velocity.angular)) {
+                if (rb->interpolation == 1) {
+                    any_interpolated_ = true;
+                } else if (entry.previous.has_value()) {
+                    entry.previous.reset();
+                }
+                if (!rb->sleeping) mark_wb_slot(uint32_t(i));
+                continue;
+            }
         }
         if (entry.pose_dirty) {
             auto* t = rb->transform();
@@ -814,11 +916,16 @@ bool Rigidbodies::sync_step(Scene& scene) {
             const uint64_t tver = chain_transform_version(t);
             const Pose visible{t->position(), t->rotation()};
             const auto current = entry.simulation_pose(visible);
-            if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
-            else scene.set_pose(entry.id, current);
+            const bool skip_kinematic = d.kinematic && !entry.teleport_dirty && !entry.displayed &&
+                                        kinematic_pose_near(current, entry.fixed);
+            if (!skip_kinematic) {
+                if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
+                else scene.set_pose(entry.id, current);
+                entry.fixed = current;
+            }
             entry.pose_dirty = false;
+            entry.teleport_dirty = false;
             entry.transform = visible;
-            entry.fixed = current;
             entry.transform_ver = tver;
             entry.previous.reset();
         }
@@ -846,12 +953,15 @@ bool Rigidbodies::sync_step(Scene& scene) {
                 scene.apply(entry.id, rb->forces);
                 rb->forces = {};
             }
+            mark_wb_slot(uint32_t(i));
         } else if (rb->move_position || rb->move_rotation) {
             const Pose target{rb->move_position.value_or(entry.fixed.position),
                               rb->move_rotation.value_or(entry.fixed.rotation)};
             if (!scene.move_kinematic(entry.id, target)) {
                 rb->move_position.reset();
                 rb->move_rotation.reset();
+            } else {
+                mark_wb_slot(uint32_t(i));
             }
         }
     }
@@ -882,9 +992,19 @@ bool Rigidbodies::needs_write_back_without_step() const {
     return has_history_ || presenting_ || any_interpolated_;
 }
 
-void Rigidbodies::write_back(const Scene& scene) {
+void Rigidbodies::write_back(const Scene& scene, bool stepped) {
     has_history_ = false;
     interp_bodies_.clear();
+    ensure_step_slots();
+    if (stepped) {
+        for (BodyId id : scene.step_active_bodies()) {
+            if (id < body_id_to_slot_.size()) {
+                const uint32_t idx = body_id_to_slot_[id];
+                if (idx != ~0u) mark_wb_slot(idx);
+            }
+        }
+    }
+    if (wb_slots_.empty()) return;
     const uint64_t cur_flush = graveyard_flush_epoch();
     auto note_history = [&](Rigidbody* rb, const Entry& e) {
         if (e.previous.has_value()) {
@@ -894,17 +1014,13 @@ void Rigidbodies::write_back(const Scene& scene) {
     };
     // Nested bodies are independent actors. Resolve parent world poses before converting a
     // child's result back to local space, regardless of serialized component order.
-    struct Item {
-        unsigned depth;
-        Rigidbody* rb;
-        Entry* entry;
-    };
-    static std::vector<Item> order;
-    order.clear();
-    order.reserve(actors_.size());
+    wb_order_.clear();
+    wb_order_.reserve(wb_slots_.size());
     bool any_nested = false;
-    for (auto* rb : active_bodies()) {
-        auto* ep = find_entry(*rb);
+    for (uint32_t idx : wb_slots_) {
+        const StepSlot& slot = step_slots_[idx];
+        Rigidbody* rb = slot.rb;
+        Entry* ep = slot.entry;
         if (!ep || !ep->id) continue;
         // A kinematic body without a MovePosition/MoveRotation target (and not displayed)
         // cannot be moved by PhysX::simulate; only its velocity can drop back to zero on the
@@ -927,60 +1043,82 @@ void Rigidbodies::write_back(const Scene& scene) {
         }
         const unsigned d = hierarchy_depth(rb->transform());
         any_nested |= (d > 0);
-        order.push_back({d, rb, ep});
+        wb_order_.push_back({d, rb, ep});
     }
-    if (order.empty()) return;
-    if (any_nested && order.size() > 1) {
-        std::sort(order.begin(), order.end(), [](const Item& a, const Item& b) { return a.depth < b.depth; });
-    }
-    for (const auto& item : order) {
-        Rigidbody* rb = item.rb;
-        Entry& entry = *item.entry;
-        Pose pose;
-        bool now_sleeping;
-        if (entry.handle) {
-            pose = scene.pose_fast(entry.handle);
-            now_sleeping = scene.sleeping_fast(entry.handle);
-        } else {
-            auto p = scene.pose(entry.id);
-            if (!p) continue;
-            pose = *p;
-            now_sleeping = scene.sleeping(entry.id);
+    if (!wb_order_.empty()) {
+        if (any_nested && wb_order_.size() > 1) {
+            std::sort(wb_order_.begin(), wb_order_.end(),
+                      [](const WriteBackItem& a, const WriteBackItem& b) { return a.depth < b.depth; });
         }
-        auto* t = rb->transform();
-        const uint64_t cur_tver = chain_transform_version(t);
-        const Pose pre_step = entry.fixed;
-        const bool pose_unchanged = same(pre_step, pose);
-        if (!entry.displayed && pose_unchanged && cur_tver == entry.transform_ver) {
-            // Unchanged resting/kinematic body: avoid dirtying Transform/render caches.
-            if (!now_sleeping || !rb->sleeping) {
-                if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
-                else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
+        for (const auto& item : wb_order_) {
+            Rigidbody* rb = item.rb;
+            Entry& entry = *item.entry;
+            Pose pose;
+            bool now_sleeping;
+            if (entry.handle) {
+                pose = scene.pose_fast(entry.handle);
+                now_sleeping = scene.sleeping_fast(entry.handle);
+            } else {
+                auto p = scene.pose(entry.id);
+                if (!p) continue;
+                pose = *p;
+                now_sleeping = scene.sleeping(entry.id);
             }
+            auto* t = rb->transform();
+            const uint64_t cur_tver = chain_transform_version(t);
+            const Pose pre_step = entry.fixed;
+            const bool pose_unchanged = same(pre_step, pose);
+            if (!entry.displayed && pose_unchanged && cur_tver == entry.transform_ver) {
+                // Unchanged resting/kinematic body: avoid dirtying Transform/render caches.
+                if (!now_sleeping || !rb->sleeping) {
+                    if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
+                    else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
+                }
+                rb->sleeping = now_sleeping;
+                if (entry.previous.has_value()) entry.previous.reset();
+                rb->move_position.reset();
+                rb->move_rotation.reset();
+                continue;
+            }
+            t->set_position(pose.position);
+            t->set_rotation(pose.rotation);
+            entry.transform = {t->position(), t->rotation()};
+            entry.fixed = pose;
+            entry.transform_ver = chain_transform_version(t);
+            entry.displayed = false;
+            if (rb->interpolation == 1 && !pose_unchanged) {
+                entry.previous = pre_step;
+                note_history(rb, entry);
+            } else if (entry.previous.has_value()) {
+                entry.previous.reset();
+            }
+            if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
+            else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
             rb->sleeping = now_sleeping;
-            if (entry.previous.has_value()) entry.previous.reset();
             rb->move_position.reset();
             rb->move_rotation.reset();
-            continue;
         }
-        t->set_position(pose.position);
-        t->set_rotation(pose.rotation);
-        entry.transform = {t->position(), t->rotation()};
-        entry.fixed = pose;
-        entry.transform_ver = chain_transform_version(t);
-        entry.displayed = false;
-        if (rb->interpolation == 1 && !pose_unchanged) {
-            entry.previous = pre_step;
-            note_history(rb, entry);
-        } else if (entry.previous.has_value()) {
-            entry.previous.reset();
-        }
-        if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
-        else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
-        rb->sleeping = now_sleeping;
-        rb->move_position.reset();
-        rb->move_rotation.reset();
     }
+    // Retain only bodies that can still change or require post-step cleanup on the next fixed step;
+    // stationary kinematic and sleeping dynamic bodies are skipped in O(1) until woken/moved.
+    size_t keep = 0;
+    for (size_t i = 0; i < wb_slots_.size(); ++i) {
+        const uint32_t idx = wb_slots_[i];
+        const StepSlot& slot = step_slots_[idx];
+        Rigidbody* rb = slot.rb;
+        Entry* ep = slot.entry;
+        const bool stay = ep && ep->id &&
+                          ((!rb->dynamics.kinematic && !rb->sleeping) ||
+                           ep->displayed || ep->previous.has_value() ||
+                           (rb->dynamics.kinematic &&
+                            (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {}))));
+        if (stay) {
+            wb_slots_[keep++] = idx;
+        } else if (ep) {
+            ep->wb_queued = false;
+        }
+    }
+    wb_slots_.resize(keep);
 }
 
 void Rigidbodies::interpolate(float fraction) {
@@ -1162,6 +1300,7 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
         }
         entry->displayed = !restore;
         if (!restore) {
+            mark_wb_entry(*entry);
             displayed_bodies_.push_back({item.rb, item.rb->instance_id, item.rb->creation, cur_flush});
         }
     }

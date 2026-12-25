@@ -114,7 +114,7 @@ public:
     bool remove_one(uint32_t creation, class RemovalBatch& removals);
     void refresh_generation();
     void sync_detection(Scene& scene, const Rigidbody& rb);
-    void write_back(const Scene& scene);
+    void write_back(const Scene& scene, bool stepped = true);
     // True when write_back() still has interpolation history or displayed poses to maintain
     // even if Scene::step() was skipped (e.g. interpolated kinematic bodies).
     bool needs_write_back_without_step() const;
@@ -128,10 +128,13 @@ private:
         // Hot per-step fields packed into the first cache lines (sync_step / sync_pose / write_back).
         BodyId id = no_body;
         uint32_t query_layer_mask = 0;
+        uint32_t slot_idx = ~0u;
         DynamicHandle handle{};
         uint64_t transform_ver = ~uint64_t(0);
         bool pose_dirty = false;
+        bool teleport_dirty = false;
         bool displayed = false;
+        bool wb_queued = false;
         bool detect_collisions = true;
         bool shear_sensitive = false;
         bool pending_shear_sensitive = false;
@@ -187,18 +190,37 @@ private:
         uint32_t creation = 0;
         uint64_t flush_epoch = 0;
     };
+    struct StepSlot {
+        Rigidbody* rb = nullptr;
+        Entry* entry = nullptr;
+        BodyId id = no_body;
+    };
+    struct WriteBackItem {
+        unsigned depth;
+        Rigidbody* rb;
+        Entry* entry;
+    };
     bool has_history_ = false;
     bool presenting_ = false;
     bool has_nested_active_ = false;
     bool any_interpolated_ = false;
+    bool step_slots_valid_ = false;
     uint64_t active_class_gen_ = ~uint64_t(0);
     uint64_t active_epoch_ = ~uint64_t(0);
     uint64_t active_reparent_gen_ = ~uint64_t(0);
     std::vector<Rigidbody*> active_cache_;
+    std::vector<StepSlot> step_slots_;
+    std::vector<uint32_t> body_id_to_slot_;
+    std::vector<uint32_t> wb_slots_;
+    std::vector<WriteBackItem> wb_order_;
     std::vector<PoseTarget> pose_targets_;
     std::vector<BodyRef> interp_bodies_;
     std::vector<BodyRef> displayed_bodies_;
     const std::vector<Rigidbody*>& active_bodies();
+    void invalidate_step_slots();
+    void ensure_step_slots();
+    void mark_wb_slot(uint32_t idx);
+    void mark_wb_entry(Entry& entry);
     void apply_poses(bool restore, float fraction);
     Entry* find_entry(const Rigidbody& rb);
     const Entry* find_entry(const Rigidbody& rb) const;

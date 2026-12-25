@@ -1796,6 +1796,134 @@ void has_child_colliders_and_incremental_joints() {
     physics3d::shutdown();
 }
 
+void kinematic_epsilon_skip_and_incremental_writeback() {
+    physics3d::shutdown();
+
+    // Static trigger volume spanning all kinematic bodies so mark_dynamic_moved() is active.
+    auto* trig_go = player::create_game_object("Zone");
+    trig_go->transform()->set_position({0, 0, 0});
+    auto* trig_box = component<BoxCollider>(trig_go);
+    trig_box->size = {40, 10, 40};
+    trig_box->is_trigger = true;
+
+    // 16 animated kinematic body-part Rigidbodies.
+    std::vector<GameObject*> limbs;
+    for (int i = 0; i < 16; ++i) {
+        auto* go = player::create_game_object("Limb");
+        go->transform()->set_position({float(i) * 1.5f - 10.0f, 0.0f, 0.0f});
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.kinematic = true;
+        component<BoxCollider>(go);
+        limbs.push_back(go);
+    }
+
+    // Floor + sleeping dynamic body + falling striker to test incremental write_back wakeup.
+    auto* floor = player::create_game_object("Floor");
+    floor->transform()->set_position({0, -5.5f, 15});
+    component<BoxCollider>(floor)->size = {20, 1, 20};
+
+    auto* sleeper_go = player::create_game_object("Sleeper");
+    sleeper_go->transform()->set_position({0, -4.5f, 15});
+    auto* sleeper_rb = component<Rigidbody>(sleeper_go);
+    component<BoxCollider>(sleeper_go);
+
+    // Kinematic mover to verify MovePosition velocity set + post-move zeroing under incremental write_back.
+    auto* mover_go = player::create_game_object("Mover");
+    mover_go->transform()->set_position({0, 0, -15});
+    auto* mover_rb = component<Rigidbody>(mover_go);
+    mover_rb->dynamics.kinematic = true;
+    component<BoxCollider>(mover_go);
+
+    sync_transforms();
+    for (int i = 0; i < 60; ++i) fixed_update(dt);
+    expect(sleeper_rb->sleeping, "sleeper rests asleep on floor");
+
+    // 1. Sub-epsilon kinematic jitter (< 1e-5 m, < 1e-7 quat dot delta) must skip PhysX setGlobalPose
+    //    and avoid marking dynamic actors moved for trigger_pairs.
+    const auto* sc = query_scene();
+    expect(sc != nullptr, "scene active");
+    const uint64_t writes_before = sc->dynamic_pose_writes_for_test();
+    const uint64_t marks_before = sc->moved_dynamic_marks_for_test();
+    for (int i = 0; i < 16; ++i) {
+        auto* t = limbs[i]->transform();
+        const Vector3 base{float(i) * 1.5f - 10.0f, 0.0f, 0.0f};
+        t->set_position({base.x + 2.5e-6f, base.y - 2.0e-6f, base.z + 1.0e-6f});
+        // ~0.0001 rad turn around Y -> cos(theta/2) = 1 - 1.25e-9 (well within 1e-7).
+        t->set_rotation({0.0f, 0.00005f, 0.0f, 0.99999999875f});
+    }
+    // Check both query-time auto-sync and fixed_update: neither should push to PhysX or mark moved_dynamic.
+    expect(query_scene() == sc, "query_scene reuses active scene");
+    expect(sc->dynamic_pose_writes_for_test() == writes_before,
+           "sub-epsilon kinematic jitter skips PhysX set_pose_fast on query auto-sync");
+    expect(sc->moved_dynamic_marks_for_test() == marks_before,
+           "sub-epsilon kinematic jitter does not dirty moved_dynamic for trigger_pairs");
+    fixed_update(dt);
+    expect(sc->dynamic_pose_writes_for_test() == writes_before,
+           "sub-epsilon kinematic jitter skips PhysX set_pose_fast on fixed_update");
+    expect(sc->moved_dynamic_marks_for_test() - marks_before == sc->step_active_bodies().size(),
+           "only PhysX-simulated active dynamic bodies mark moved_dynamic during step");
+
+    // 2. Cumulative slow drift across multiple frames must flush once total delta >= 1e-5 m
+    //    (because comparison is against the last actually synced PhysX pose, not previous Transform).
+    auto* drift_t = limbs[0]->transform();
+    const Vector3 drift_start{-10.0f, 0.0f, 0.0f};
+    for (int step = 1; step <= 3; ++step) {
+        drift_t->set_position({drift_start.x + float(step) * 3.0e-6f, 0.0f, 0.0f});
+        fixed_update(dt);
+    }
+    expect(sc->dynamic_pose_writes_for_test() == writes_before,
+           "cumulative drift < 1e-5 m still skipped");
+    drift_t->set_position({drift_start.x + 1.2e-5f, 0.0f, 0.0f});
+    fixed_update(dt);
+    expect(sc->dynamic_pose_writes_for_test() == writes_before + 1,
+           "cumulative drift >= 1e-5 m flushes into PhysX");
+
+    // 3. Real kinematic movement updates queries & raycasts immediately.
+    const uint64_t writes_before_real = sc->dynamic_pose_writes_for_test();
+    limbs[1]->transform()->set_position({-8.5f, 3.0f, 0.0f});
+    fixed_update(dt);
+    expect(sc->dynamic_pose_writes_for_test() == writes_before_real + 1,
+           "real kinematic move updates PhysX pose");
+    expect(query_scene()->raycast({-8.5f, 3.0f, -3.0f}, {0, 0, 1}, 6.0f, QueryMask(~0u, 0u)).has_value() &&
+               !query_scene()->raycast({-8.5f, 0.0f, -3.0f}, {0, 0, 1}, 6.0f, QueryMask(~0u, 0u)).has_value(),
+           "raycast sees moved kinematic limb at new pose");
+
+    // 4. Explicit Rigidbody teleport flushes even for a sub-epsilon delta.
+    auto* limb2_rb = static_cast<Rigidbody*>(limbs[2]->components[1]);
+    const uint64_t writes_before_tp = sc->dynamic_pose_writes_for_test();
+    limb2_rb->prepare_teleport();
+    limbs[2]->transform()->set_position({-7.0f + 2.0e-6f, 0.0f, 0.0f});
+    fixed_update(dt);
+    expect(sc->dynamic_pose_writes_for_test() == writes_before_tp + 1,
+           "explicit Rigidbody teleport is never skipped by kinematic epsilon");
+
+    // 5. Incremental write_back: kinematic MovePosition sets velocity on step N and clears it on step N+1.
+    mover_rb->move_position = Vector3{2.0f, 0.0f, -15.0f};
+    fixed_update(dt);
+    expect_near(mover_go->transform()->position().x, 2.0f, 1e-4, "MovePosition updates kinematic transform");
+    expect(mover_rb->velocity.linear.x > 10.0f, "MovePosition reports nonzero kinematic velocity");
+    fixed_update(dt);
+    expect_near(mover_rb->velocity.linear.x, 0.0f, 1e-4, "kinematic velocity clears back to zero on next step");
+
+    // 6. Incremental write_back: sleeping dynamic body woken by a colliding body gets written back.
+    auto* striker_go = player::create_game_object("Striker");
+    striker_go->transform()->set_position({-1.5f, -4.5f, 15.0f});
+    auto* striker_rb = component<Rigidbody>(striker_go);
+    striker_rb->velocity.linear = {10.0f, 0.0f, 0.0f};
+    component<BoxCollider>(striker_go);
+    for (int i = 0; i < 20; ++i) fixed_update(dt);
+    expect(!sleeper_rb->sleeping && sleeper_go->transform()->position().x > 0.2f,
+           "sleeping dynamic body woken by impact is written back by incremental write_back");
+
+    player::destroy_immediate(striker_go);
+    player::destroy_immediate(mover_go);
+    player::destroy_immediate(sleeper_go);
+    player::destroy_immediate(floor);
+    for (auto* go : limbs) player::destroy_immediate(go);
+    player::destroy_immediate(trig_go);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1845,6 +1973,7 @@ int main() {
     explosion_force_and_materials();
     nonuniform_affine_sync_and_kinematic_interp();
     has_child_colliders_and_incremental_joints();
+    kinematic_epsilon_skip_and_incremental_writeback();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

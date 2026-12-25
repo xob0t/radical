@@ -1,10 +1,13 @@
 #include "physics3d/scene.h"
+#include "physics3d/worker_pool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -1010,6 +1013,216 @@ void trigger_listen_and_fast_overlap() {
     CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{103, 104}}));
 }
 
+void worker_pool_fanout_and_nested() {
+    // Verify 0-worker inline execution, multi-worker fan-out, deeply nested sub-task submission,
+    // main-thread cooperative draining, and clean repeated start/shutdown cycles.
+    for (uint32_t workers : {0u, 1u, 2u, 4u}) {
+        WorkerPool pool;
+        CHECK(pool.start(workers) == workers);
+        CHECK(pool.worker_count() == workers);
+
+        // Repeat multiple steps to catch any stale step_done_ / ring-buffer wrap issues.
+        for (int round = 0; round < 8; ++round) {
+            constexpr int kRoots = 16;
+            constexpr int kMid = 8;
+            constexpr int kLeaves = 4;
+            constexpr int kExpectedTotal = kRoots + kRoots * kMid + kRoots * kMid * kLeaves;
+
+            struct LeafTask {
+                WorkerPool* pool;
+                std::atomic<int>* remaining;
+                std::atomic<int>* executed;
+            };
+            struct MidTask {
+                WorkerPool* pool;
+                std::atomic<int>* remaining;
+                std::atomic<int>* executed;
+                LeafTask* leaves;
+            };
+            struct RootTask {
+                WorkerPool* pool;
+                std::atomic<int>* remaining;
+                std::atomic<int>* executed;
+                MidTask* mids;
+            };
+
+            std::atomic<int> remaining{kExpectedTotal};
+            std::atomic<int> executed{0};
+            std::vector<LeafTask> leaves(kRoots * kMid * kLeaves);
+            std::vector<MidTask> mids(kRoots * kMid);
+            std::vector<RootTask> roots(kRoots);
+
+            for (int r = 0; r < kRoots; ++r) {
+                roots[r] = {&pool, &remaining, &executed, &mids[r * kMid]};
+                for (int m = 0; m < kMid; ++m) {
+                    const int mid_idx = r * kMid + m;
+                    mids[mid_idx] = {&pool, &remaining, &executed, &leaves[mid_idx * kLeaves]};
+                    for (int l = 0; l < kLeaves; ++l) {
+                        leaves[mid_idx * kLeaves + l] = {&pool, &remaining, &executed};
+                    }
+                }
+            }
+
+            pool.begin_step();
+            for (int r = 0; r < kRoots; ++r) {
+                pool.submit(&roots[r], [](void* rp) {
+                    auto* rt = static_cast<RootTask*>(rp);
+                    rt->executed->fetch_add(1, std::memory_order_relaxed);
+                    for (int m = 0; m < kMid; ++m) {
+                        rt->pool->submit(&rt->mids[m], [](void* mp) {
+                            auto* mt = static_cast<MidTask*>(mp);
+                            mt->executed->fetch_add(1, std::memory_order_relaxed);
+                            for (int l = 0; l < kLeaves; ++l) {
+                                mt->pool->submit(&mt->leaves[l], [](void* lp) {
+                                    auto* lt = static_cast<LeafTask*>(lp);
+                                    lt->executed->fetch_add(1, std::memory_order_relaxed);
+                                    if (lt->remaining->fetch_sub(1, std::memory_order_acq_rel) == 1)
+                                        lt->pool->signal_step_done();
+                                });
+                            }
+                            if (mt->remaining->fetch_sub(1, std::memory_order_acq_rel) == 1)
+                                mt->pool->signal_step_done();
+                        });
+                    }
+                    if (rt->remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) rt->pool->signal_step_done();
+                });
+            }
+            pool.help_until_step_done();
+            CHECK(remaining.load(std::memory_order_acquire) == 0);
+            CHECK(executed.load(std::memory_order_acquire) == kExpectedTotal);
+        }
+        pool.shutdown();
+        CHECK(pool.worker_count() == 0);
+    }
+}
+
+void multithreaded_scene_simulation() {
+#ifndef __vita__
+    // Default on PC is single-threaded (0 workers) unless RADICAL_PHYSICS_WORKERS overrides it.
+    if (!std::getenv("RADICAL_PHYSICS_WORKERS")) {
+        auto default_scene = Scene::create();
+        CHECK(default_scene && default_scene->worker_count() == 0);
+    }
+#endif
+    auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, 2);
+    CHECK(s && s->worker_count() == 2);
+
+    const BodyId floor = s->add({Box{{30, 0.5f, 30}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 1});
+    const BodyId trigger = s->add({Box{{30, 1.0f, 30}}, {{0, 1.0f, 0}}, Motion::Static, 1, 0, ~0u, 2, true});
+    CHECK(floor && trigger);
+
+    std::vector<BodyId> balls;
+    balls.reserve(32);
+    for (int i = 0; i < 32; ++i) {
+        const float x = float(i % 8) * 1.5f - 5.25f;
+        const float z = float(i / 8) * 1.5f - 2.25f;
+        const float y = 2.0f + float(i % 3) * 1.2f;
+        const BodyId id = s->add({Sphere{0.4f}, {{x, y, z}}, Motion::Dynamic, 1.0f, 0, ~0u, uint32_t(10 + i)});
+        CHECK(id != no_body);
+        balls.push_back(id);
+    }
+
+    // Also attach a small joint pair to exercise multi-threaded solver constraints.
+    const BodyId anchor = s->add({Sphere{0.25f}, {{15, 4, 0}}, Motion::Kinematic, 1, 0, ~0u, 90});
+    const BodyId bob = s->add({Sphere{0.25f}, {{15, 2, 0}}, Motion::Dynamic, 1, 0, ~0u, 91});
+    CHECK(anchor && bob);
+    CharacterConstraint jc;
+    jc.anchor = {0, 1, 0};
+    jc.connected_anchor = {0, -1, 0};
+    CHECK(s->add_character_joint(bob, anchor, {0, 0, 0, 1}, jc) != no_joint);
+
+    bool saw_contact = false;
+    bool saw_active = false;
+    for (int step = 0; step < 90; ++step) {
+        CHECK(s->step(dt));
+        if (!s->step_active_bodies().empty()) saw_active = true;
+        for (const auto& r : s->take_contacts()) {
+            if (!r.contacts.empty()) saw_contact = true;
+        }
+    }
+    CHECK(saw_contact && saw_active);
+    for (BodyId id : balls) {
+        auto p = s->pose(id);
+        CHECK(p && p->position.y > 0.25f && p->position.y < 1.5f);
+    }
+    auto bob_p = s->pose(bob);
+    CHECK(bob_p && bob_p->position.y > 1.0f);
+    auto pairs = s->trigger_pairs();
+    CHECK(pairs.size() >= 32);
+    // Clean teardown joins all worker threads cleanly.
+    s.reset();
+}
+
+void pruner_rebuild_throttle_and_accuracy() {
+    auto s = Scene::create({0, 0, 0});
+    CHECK(s);
+    // Commit initial query so subsequent adds enter PhysX's bucket pruner.
+    const BodyId base = s->add({unit, {{-50, 0, 0}}, Motion::Static, 1, 0, ~0u, 1});
+    CHECK(base && s->raycast({-50, 5, 0}, {0, -1, 0}, 10));
+    const uint64_t rebuilds_init = s->pruner_rebuild_count_for_test();
+
+    // 1. Spawn 20 dynamic bodies (>8 old threshold, <48 new mid-query threshold):
+    //    queries must hit all 20 accurately WITHOUT forcing a mid-frame full tree rebuild.
+    std::vector<BodyId> wave1;
+    for (int i = 0; i < 20; ++i) {
+        const float x = float(i) * 3.0f;
+        const BodyId id = s->add({unit, {{x, 0, 0}}, Motion::Kinematic, 1, 0, ~0u, uint32_t(100 + i)});
+        CHECK(id != no_body);
+        wave1.push_back(id);
+    }
+    for (int i = 0; i < 20; ++i) {
+        const float x = float(i) * 3.0f;
+        auto hit = s->raycast({x, 5, 0}, {0, -1, 0}, 10);
+        CHECK(hit && hit->body == wave1[i] && hit->collider == uint32_t(100 + i));
+    }
+    CHECK(s->pruner_rebuild_count_for_test() == rebuilds_init);
+
+    // Stepping flushes accumulated (>=16) unindexed dynamic adds cleanly at step boundary.
+    CHECK(s->step(dt));
+    CHECK(s->pruner_rebuild_count_for_test() == rebuilds_init + 1);
+    for (int i = 0; i < 20; ++i) {
+        const float x = float(i) * 3.0f;
+        auto hit = s->raycast({x, 5, 0}, {0, -1, 0}, 10);
+        CHECK(hit && hit->body == wave1[i]);
+    }
+
+    // 2. Bulk spawn 52 dynamic bodies without stepping (>48 threshold):
+    //    triggers exactly 1 mid-query rebuild and every body is raycastable & overlappable.
+    const uint64_t rebuilds_before_bulk = s->pruner_rebuild_count_for_test();
+    std::vector<BodyId> wave2;
+    for (int i = 0; i < 52; ++i) {
+        const float x = float(i) * 3.0f;
+        const BodyId id = s->add({unit, {{x, 0, 10}}, Motion::Kinematic, 1, 0, ~0u, uint32_t(200 + i)});
+        CHECK(id != no_body);
+        wave2.push_back(id);
+    }
+    for (int i = 0; i < 52; ++i) {
+        const float x = float(i) * 3.0f;
+        auto hit = s->raycast({x, 5, 10}, {0, -1, 0}, 10);
+        CHECK(hit && hit->body == wave2[i] && hit->collider == uint32_t(200 + i));
+        auto ov = s->overlap(Sphere{0.25f}, {{x, 0, 10}});
+        CHECK(ov.size() == 1 && ov[0] == wave2[i]);
+    }
+    CHECK(s->pruner_rebuild_count_for_test() == rebuilds_before_bulk + 1);
+
+    // 3. Bulk spawn 36 static bodies without stepping (>32 static threshold):
+    //    triggers 1 static rebuild and all 36 static bodies are hit.
+    const uint64_t rebuilds_before_static = s->pruner_rebuild_count_for_test();
+    std::vector<BodyId> statics;
+    for (int i = 0; i < 36; ++i) {
+        const float x = float(i) * 3.0f;
+        const BodyId id = s->add({unit, {{x, 0, 20}}, Motion::Static, 1, 0, ~0u, uint32_t(300 + i)});
+        CHECK(id != no_body);
+        statics.push_back(id);
+    }
+    for (int i = 0; i < 36; ++i) {
+        const float x = float(i) * 3.0f;
+        auto hit = s->raycast({x, 5, 20}, {0, -1, 0}, 10);
+        CHECK(hit && hit->body == statics[i] && hit->collider == uint32_t(300 + i));
+    }
+    CHECK(s->pruner_rebuild_count_for_test() == rebuilds_before_static + 1);
+}
+
 }  // namespace
 
 int main() {
@@ -1040,5 +1253,8 @@ int main() {
     controller_lifetime();
     ignore_collision();
     trigger_listen_and_fast_overlap();
+    worker_pool_fanout_and_nested();
+    multithreaded_scene_simulation();
+    pruner_rebuild_throttle_and_accuracy();
     std::puts("Physics3D scene tests passed");
 }
