@@ -187,6 +187,51 @@ class EncodeTest(unittest.TestCase):
         px = np.array([[[255, 0, 0, 0], [0, 0, 0, 255]]], np.uint8)
         self.assertEqual(struct.unpack('<2H', subst.encode(px, subst.RGBA4444)), (0x000F, 0xF000))
 
+    def test_downsample_premultiplied_vs_straight_alpha(self):
+        # DXT5nm normal-map texels with A=0 (normal.x = -1) and G=128 (normal.y = 0):
+        # straight-alpha downsampling must preserve G=128 (and R=255, B=255) instead of zeroing RGB.
+        nm = np.zeros((8, 8, 4), np.uint8)
+        nm[..., 0] = 255
+        nm[..., 1] = 128
+        nm[..., 2] = 255
+        nm[..., 3] = 0
+
+        straight = subst.downsample(nm, premultiply_alpha=False)
+        self.assertEqual(straight.shape, (4, 4, 4))
+        self.assertTrue(np.all(straight[..., 0] == 255))
+        self.assertTrue(np.all(straight[..., 1] == 128))
+        self.assertTrue(np.all(straight[..., 2] == 255))
+        self.assertTrue(np.all(straight[..., 3] == 0))
+
+        # Default premultiply_alpha=True preserves backward-compatible edge behavior (zeroes RGB when all A==0).
+        premul = subst.downsample(nm)
+        self.assertTrue(np.all(premul == 0))
+
+        # Mixed A=0 and A=255 block: premultiply weights G toward opaque texels, straight averages independently.
+        mixed = np.array([
+            [[255, 100, 255, 0], [255, 200, 255, 255]],
+            [[255, 100, 255, 0], [255, 200, 255, 255]],
+        ], np.uint8)
+        self.assertEqual(tuple(int(c) for c in subst.downsample(mixed, premultiply_alpha=False)[0, 0]),
+                         (255, 150, 255, 128))
+        self.assertEqual(tuple(int(c) for c in subst.downsample(mixed, premultiply_alpha=True)[0, 0]),
+                         (255, 200, 255, 128))
+
+        # mip_chain forwards premultiply_alpha=False through every mip level.
+        chain_rgba = subst.mip_chain(nm, subst.RGBA8, 4, premultiply_alpha=False)
+        self.assertEqual(len(chain_rgba), subst.chain_bytes(subst.RGBA8, 8, 8, 4))
+        # Levels: 8x8 (256B), 4x4 (64B), 2x2 (16B), 1x1 (4B). Check mip 1 (4x4) and mip 3 (1x1).
+        mip1 = np.frombuffer(chain_rgba[256:256 + 64], dtype=np.uint8).reshape(4, 4, 4)
+        mip3 = np.frombuffer(chain_rgba[-4:], dtype=np.uint8).reshape(1, 1, 4)
+        self.assertTrue(np.all(mip1[..., 1] == 128) and np.all(mip1[..., 3] == 0))
+        self.assertEqual(tuple(int(c) for c in mip3[0, 0]), (255, 128, 255, 0))
+
+        # Verify default mip_chain stays backward-compatible (premultiplied) and DXT5 straight-alpha differs from premul.
+        dxt5_straight = subst.mip_chain(nm, subst.DXT5, 4, premultiply_alpha=False)
+        dxt5_premul = subst.mip_chain(nm, subst.DXT5, 4)
+        self.assertEqual(len(dxt5_straight), subst.chain_bytes(subst.DXT5, 8, 8, 4))
+        self.assertNotEqual(dxt5_straight, dxt5_premul)
+
     def test_paletted_transparent_normalization_and_determinism(self):
         # Different RGB garbage under alpha == 0 must collapse to one (0, 0, 0, 0) slot.
         img = np.array([

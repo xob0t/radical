@@ -14,7 +14,9 @@ Library (a port's builder imports it, as T2D's imports tools/texture-pack/manife
 - encode(rgba, fmt): the stored bytes of one level, rgba an (h, w, 4) uint8 array, rows bottom first (Unity's order,
   which the engine uploads as it is). DXT1 and DXT5 are etcpak's encoders (MIT); DXT1A is DXT1 with one-bit alpha,
   after an earlier Vita port's bc1a.py (MIT, (c) 2026 xob0t); RGBA 4444 is GXM's U4U4U4U4_ABGR.
-- mip_chain(rgba, fmt, mips): every level, each made from the level before by a box filter on premultiplied alpha.
+- mip_chain(rgba, fmt, mips, premultiply_alpha=True): every level, each made from the level before by a box filter
+  (on premultiplied alpha by default, or independently per channel when premultiply_alpha=False for normal maps /
+  straight-alpha packed data).
 - Writer: add() each texture's key, what its asset says (AssetInfo) and its stored bytes; write() lays them out in
   one container, back to back, and writes the manifest. A readable asset is refused unless add() is given
   approved_readable=True: the port's word that the game never reads or writes its pixels on the CPU (the manifest's
@@ -1043,25 +1045,32 @@ def encode(rgba, fmt):
     raise SubstError(f'unknown stored format {fmt}')
 
 
-def downsample(rgba):
-    """Half the size (at least 1), box filtered on premultiplied alpha so see-through texels don't darken the edges."""
+def downsample(rgba, premultiply_alpha=True):
+    """Half the size (at least 1) via a 2x2 box filter. When `premultiply_alpha=True` (default), filters on
+    premultiplied alpha so see-through texels don't darken edges. Set `premultiply_alpha=False` for straight-alpha /
+    independent-channel data (such as DXT5nm normal maps, where G=normal.y and A=normal.x) so RGB channels are averaged
+    independently without being weighted or zeroed by alpha."""
     np = _np()
     h, w = rgba.shape[:2]
     nh, nw = max(1, h // 2), max(1, w // 2)
     a = rgba.astype(np.float32)
-    a[..., :3] *= a[..., 3:4] / 255.0
+    if premultiply_alpha:
+        a[..., :3] *= a[..., 3:4] / 255.0
+        a = a[: nh * (h // nh), : nw * (w // nw)].reshape(nh, h // nh, nw, w // nw, 4).mean(axis=(1, 3))
+        alpha = a[..., 3:4]
+        rgb = np.where(alpha > 0, a[..., :3] * 255.0 / np.maximum(alpha, 1e-6), 0)
+        return np.clip(np.concatenate([rgb, alpha], axis=2) + 0.5, 0, 255).astype(np.uint8)
     a = a[: nh * (h // nh), : nw * (w // nw)].reshape(nh, h // nh, nw, w // nw, 4).mean(axis=(1, 3))
-    alpha = a[..., 3:4]
-    rgb = np.where(alpha > 0, a[..., :3] * 255.0 / np.maximum(alpha, 1e-6), 0)
-    return np.clip(np.concatenate([rgb, alpha], axis=2) + 0.5, 0, 255).astype(np.uint8)
+    return np.clip(a + 0.5, 0, 255).astype(np.uint8)
 
 
-def mip_chain(rgba, fmt, mips):
-    """The stored bytes of `mips` levels from rgba down."""
+def mip_chain(rgba, fmt, mips, premultiply_alpha=True):
+    """The stored bytes of `mips` levels from rgba down. Pass `premultiply_alpha=False` for independent-channel
+    textures such as DXT5nm normal maps."""
     out, level = [], rgba
     for m in range(mips):
         if m:
-            level = downsample(level)
+            level = downsample(level, premultiply_alpha=premultiply_alpha)
         out.append(encode(level, fmt))
     return b''.join(out)
 
