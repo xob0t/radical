@@ -83,10 +83,31 @@ Vector3 ref_position(const Transform* t) {
     return t->parent ? ref_transform_point(t->parent, lp) : lp;
 }
 
+Quaternion ref_conjugate_scale(const Vector3& s, const Quaternion& q) {
+    if (s.x >= 0.0f && s.y >= 0.0f && s.z >= 0.0f) return q;
+    const float sx = s.x < 0.0f ? -1.0f : 1.0f;
+    const float sy = s.y < 0.0f ? -1.0f : 1.0f;
+    const float sz = s.z < 0.0f ? -1.0f : 1.0f;
+    return {sy * sz * q.x, sx * sz * q.y, sx * sy * q.z, q.w};
+}
+
+Vector3 ref_apply_scale_signs(const Vector3& s, const Vector3& v) {
+    if (s.x >= 0.0f && s.y >= 0.0f && s.z >= 0.0f) return v;
+    return {s.x < 0.0f ? -v.x : v.x, s.y < 0.0f ? -v.y : v.y, s.z < 0.0f ? -v.z : v.z};
+}
+
 Quaternion ref_rotation(const Transform* t) {
     Quaternion q = t->local_rotation;
-    for (const Transform* cur = t->parent; cur; cur = cur->parent) q = ref_compose_rot(cur->local_rotation, q);
+    for (const Transform* cur = t->parent; cur; cur = cur->parent)
+        q = ref_compose_rot(cur->local_rotation, ref_conjugate_scale(cur->local_scale, q));
     return q;
+}
+
+Vector3 ref_transform_direction(const Transform* t, Vector3 d) {
+    Vector3 v = rotate(t->local_rotation, d);
+    for (const Transform* cur = t->parent; cur; cur = cur->parent)
+        v = rotate(cur->local_rotation, ref_apply_scale_signs(cur->local_scale, v));
+    return v;
 }
 
 Vector3 ref_transform_vector(const Transform* start, Vector3 v) {
@@ -176,7 +197,7 @@ void verify_all_queries_match_ref(const Transform* t, const char* label, float e
         std::printf("FAIL [%s]: transform_vector mismatch\n", label);
         ++g_failures;
     }
-    if (!near_v(td, rotate(ref_rotation(t), sample_v), eps)) {
+    if (!near_v(td, ref_transform_direction(t, sample_v), eps)) {
         std::printf("FAIL [%s]: transform_direction mismatch\n", label);
         ++g_failures;
     }

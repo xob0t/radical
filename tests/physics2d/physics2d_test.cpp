@@ -3313,14 +3313,15 @@ int main() {
             destroy(dyn);
             flush_graveyard();
 
-            // 10c. write_pose() rotation under a non-uniformly scaled parent + mirrored parent invalidates
+            // 10c. write_pose() rotation under a non-uniformly scaled parent (positive and mirrored) invalidates
             // has_synced_body_basis so a collider built while rotated rebuilds cleanly when rotated back.
+            // (Pure equal-magnitude reflection (-1,1,1) is rigid with Unity's conjugated set_rotation: S*R(-a)=R(a)*S.)
             for (int mode = 0; mode < 2; mode++) {
                 begin();
                 settings().gravity = {0, 0};
                 settings().auto_sync_transforms = true;
                 GameObject* p_go = make_go("rot_parent", {0.0f, 0.0f, 0.0f});
-                set_scale(p_go, mode == 0 ? Vector3{2.0f, 1.0f, 1.0f} : Vector3{-1.0f, 1.0f, 1.0f});
+                set_scale(p_go, mode == 0 ? Vector3{2.0f, 1.0f, 1.0f} : Vector3{-2.0f, 1.0f, 1.0f});
                 GameObject* b_go = make_go("rot_body", {0.0f, 0.0f, 0.0f});
                 b_go->transform()->set_parent(p_go->transform(), false);
                 auto* b_rb = add_body(b_go, 0);
@@ -3353,7 +3354,7 @@ int main() {
                 // Because has_synced_body_basis was invalidated, sync_transforms() must rebuild c_col to the angle-0 basis.
                 b_go->transform()->set_local_rotation({0.0f, 0.0f, 0.0f, 1.0f});
                 sync_transforms();
-                const float want_a = mode == 0 ? 2.0f : -1.0f;
+                const float want_a = mode == 0 ? 2.0f : -2.0f;
                 expect(c_col->build_seq > rot_build &&
                            std::fabs(c_col->built_relative.a - want_a) < 1e-5f &&
                            std::fabs(c_col->built_relative.b) < 1e-5f &&
