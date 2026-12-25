@@ -35,9 +35,7 @@ int32_t prop_flip() {
     return id;
 }
 
-// Salts of the draw-time randoms (particles/math.h rand01): fixed per particle.
-enum : uint32_t { kSaltRow = 101, kSaltStartFrame, kSaltFrameCurve, kSaltFlipX, kSaltFlipY, kSaltColorLife,
-                  kSaltColorSpeed, kSaltSizeX, kSaltSizeY, kSaltSizeSpeedX, kSaltSizeSpeedY };
+// Draw-time random salts live in particles/internal.h (DrawSalt) so render.cpp and GetCurrentSize*/Color agree.
 
 // Interleaved particle vertices (single GPU stream; uploaded directly to transient vertex ring).
 // Systems whose active color sources stay within LDR [0, 1] use 24-byte ParticleVert24 (UNorm8 RGBA);
@@ -1838,7 +1836,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             sy = sp.sy;
             wp = sp.wp;
         } else {
-            t = need_t ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
+            t = (need_t && p.start_lifetime > 0.0f) ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
             if (need_wvel || need_speed) {
                 wvel = f.vector_to_world(p.velocity + p.animated_velocity);
                 if (need_speed) speed = length(wvel);

@@ -10,6 +10,8 @@
 //   Gradient pointers (not modelled: colours only);
 // - Particle[] arrays arrive as a BlittableArrayWrapper over the array, written and read in place.
 #include <algorithm>
+#include <climits>
+#include <cstddef>
 #include <cstring>
 
 #include "bindings/direct.h"
@@ -56,6 +58,12 @@ struct MinMaxCurveBlittable {
     intptr_t curve_min, curve_max;
     float constant_min, constant_max;
 };
+static_assert(offsetof(MinMaxCurveBlittable, mode) == 0);
+static_assert(offsetof(MinMaxCurveBlittable, curve_multiplier) == 4);
+static_assert(offsetof(MinMaxCurveBlittable, curve_min) == 8);
+static_assert(offsetof(MinMaxCurveBlittable, curve_max) == 8 + sizeof(intptr_t));
+static_assert(offsetof(MinMaxCurveBlittable, constant_min) == 8 + 2 * sizeof(intptr_t));
+static_assert(offsetof(MinMaxCurveBlittable, constant_max) == 12 + 2 * sizeof(intptr_t));
 
 // UnityEngine.ParticleSystem.MinMaxGradientBlittable.
 struct MinMaxGradientBlittable {
@@ -63,6 +71,11 @@ struct MinMaxGradientBlittable {
     intptr_t gradient_min, gradient_max;
     Color color_min, color_max;
 };
+static_assert(offsetof(MinMaxGradientBlittable, mode) == 0);
+static_assert(offsetof(MinMaxGradientBlittable, gradient_min) == alignof(intptr_t));
+static_assert(offsetof(MinMaxGradientBlittable, gradient_max) == alignof(intptr_t) + sizeof(intptr_t));
+static_assert(offsetof(MinMaxGradientBlittable, color_min) == alignof(intptr_t) + 2 * sizeof(intptr_t));
+static_assert(offsetof(MinMaxGradientBlittable, color_max) == alignof(intptr_t) + 2 * sizeof(intptr_t) + 16);
 
 // UnityEngine.ParticleSystem.Particle.
 struct ManagedParticle {
@@ -93,6 +106,8 @@ struct ManagedEmitParams {
     uint8_t apply_shape_to_position;
 };
 static_assert(sizeof(ManagedEmitParams) == 144, "UnityEngine.ParticleSystem.EmitParams layout");
+static_assert(offsetof(ManagedEmitParams, position_set) == 132);
+static_assert(offsetof(ManagedEmitParams, apply_shape_to_position) == 142);
 
 // UnityEngine.ParticleSystem.Burst.
 struct ManagedBurst {
@@ -102,6 +117,11 @@ struct ManagedBurst {
     float repeat_interval;
     float inv_probability;
 };
+static_assert(offsetof(ManagedBurst, time) == 0);
+static_assert(offsetof(ManagedBurst, count) == alignof(MinMaxCurveBlittable));
+static_assert(offsetof(ManagedBurst, repeat_count) == alignof(MinMaxCurveBlittable) + sizeof(MinMaxCurveBlittable));
+static_assert(offsetof(ManagedBurst, repeat_interval) == offsetof(ManagedBurst, repeat_count) + 4);
+static_assert(offsetof(ManagedBurst, inv_probability) == offsetof(ManagedBurst, repeat_interval) + 4);
 
 // Per-ParticleSystem curve handle cache slots (max at base, min at base + 1).
 enum CurveSlotBase : uint32_t {
@@ -485,6 +505,8 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Emit_Injected(System.IntPtr,UnityEngi
     params.particle.start_lifetime = ep->particle.start_lifetime;
     params.position_set = ep->position_set != 0;
     params.velocity_set = ep->velocity_set != 0;
+    // axisOfRotation and meshIndex flags are preserved for ABI completeness; Radical's Particle
+    // uses Euler rotation and submesh 0 rather than per-particle axis-angle or mesh index.
     params.axis_of_rotation_set = ep->axis_of_rotation_set != 0;
     params.rotation_set = ep->rotation_set != 0;
     params.angular_velocity_set = ep->angular_velocity_set != 0;
@@ -520,10 +542,11 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticleCurrentSize3D_Injected(Sys
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticleCurrentColor_Injected(System.IntPtr,UnityEngine.ParticleSystem/Particle&,UnityEngine.Color32&)",
-              void, ps_get_particle_current_color, (intptr_t self, const ManagedParticle* mp, uint32_t* out)) {
+              void, ps_get_particle_current_color, (intptr_t self, const ManagedParticle* mp, void* out)) {
     if (!out) return;
     ParticleSystem* ps = sys(self);
-    *out = (ps && mp) ? current_color(ps, particle_from_managed(*mp)) : 0u;
+    const uint32_t col = (ps && mp) ? current_color(ps, particle_from_managed(*mp)) : 0u;
+    std::memcpy(out, &col, sizeof(col));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",
@@ -882,7 +905,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::SetBurst_Injected(Unit
     Burst& b = ps->edit().emission.bursts[size_t(i)];
     b.time = in->time;
     from_blittable(ps, kSlotBurstBase + uint32_t(i) * 2u, &in->count, b.count);
-    b.cycles = in->repeat_count < 0 ? 0 : (in->repeat_count + 1);
+    b.cycles = in->repeat_count < 0 ? 0 : (in->repeat_count == INT32_MAX ? INT32_MAX : (in->repeat_count + 1));
     b.interval = std::max(in->repeat_interval, 1e-4f);
     b.probability = 1 - in->inv_probability;
 }

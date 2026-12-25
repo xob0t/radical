@@ -6,6 +6,24 @@
 
 namespace radical::particles {
 
+// Salts of the draw-time / query-time randoms (particles/math.h rand01): fixed per particle.
+// Shared by render.cpp (quads/meshes/BakeMesh) and simulate.cpp (GetCurrentSize*/GetCurrentColor).
+enum DrawSalt : uint32_t {
+    kSaltRow = 101,
+    kSaltStartFrame,
+    kSaltFrameCurve,
+    kSaltFlipX,
+    kSaltFlipY,
+    kSaltColorLife,
+    kSaltColorSpeed,
+    kSaltSizeX,
+    kSaltSizeY,
+    kSaltSizeSpeedX,
+    kSaltSizeSpeedY,
+    kSaltSizeZ,
+    kSaltSizeSpeedZ,
+};
+
 // Where a system's particles live (its simulation space) and how emitter-local and world vectors reach it.
 struct Frame {
     Vector3 emitter_pos{0, 0, 0};
@@ -30,6 +48,7 @@ struct Frame {
     bool emitter_rot_is_identity = false;
     bool local_to_sim_is_identity = false;
     bool emitter_moved = false;
+    bool is_local_space = false;
 
     Vector3 to_world(Vector3 p) const {
         if (space_is_identity) return p;

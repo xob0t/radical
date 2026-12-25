@@ -1,5 +1,6 @@
 {
   "probe": "particle-modules",
+  "case": "default",
   "fps": 50,
-  "ulps": 384
+  "ulps": 8
 }

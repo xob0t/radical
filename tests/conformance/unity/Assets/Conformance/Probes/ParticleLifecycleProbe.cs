@@ -16,6 +16,16 @@ namespace RadicalConformance
         ParticleSystem speedFastPs;
         ParticleSystem speedSlowPs;
         ParticleSystem speedZeroPs;
+        ParticleSystem stopCbClearPs;
+        ParticleSystem stopCbEmitDiePs;
+        ParticleSystem stopCbEmitCapPs;
+        ParticleSystem stopCbEmitZeroLifePs;
+        ParticleSystem stopCbPauseClearPs;
+        ParticleStopCallbackLogger stopCbClearLog;
+        ParticleStopCallbackLogger stopCbEmitDieLog;
+        ParticleStopCallbackLogger stopCbEmitCapLog;
+        ParticleStopCallbackLogger stopCbEmitZeroLifeLog;
+        ParticleStopCallbackLogger stopCbPauseClearLog;
 
         static ParticleSystem MakeClean(string name, bool playOnAwake = false)
         {
@@ -164,6 +174,15 @@ namespace RadicalConformance
             ps.Pause(false);
             ps.Clear(false);
             LogState("pb-clear-paused", ps);
+
+            // Stop at time != 0 -> Pause -> Play.
+            ps.Play(false);
+            ps.time = 0.5f;
+            ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+            ps.Pause(false);
+            LogState("pb-stop-nonzero-pause", ps);
+            ps.Play(false);
+            LogState("pb-stop-nonzero-pause-play", ps);
 
             // Time setter (stopped vs playing, negative, past duration on loop vs non-loop).
             ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
@@ -601,9 +620,58 @@ namespace RadicalConformance
             Destroy(ps.gameObject);
         }
 
+        static ParticleSystem MakeStopCallbackSystem(string name, out ParticleStopCallbackLogger log)
+        {
+            var ps = MakeClean(name);
+            var m = ps.main;
+            m.loop = false;
+            m.duration = 1f;
+            m.startLifetime = 0.04f;
+            m.stopAction = ParticleSystemStopAction.Callback;
+            log = ps.gameObject.AddComponent<ParticleStopCallbackLogger>();
+            log.startFrame = Time.frameCount;
+            return ps;
+        }
+
+        void SetupStopActionCallbackTests()
+        {
+            // (a) Stop(StopEmitting) with live particle, then Clear().
+            stopCbClearPs = MakeStopCallbackSystem("StopCbClear", out stopCbClearLog);
+            stopCbClearPs.Play(false);
+            stopCbClearPs.Emit(1);
+            stopCbClearPs.Stop(false, ParticleSystemStopBehavior.StopEmitting);
+            stopCbClearPs.Clear(false);
+            LogState("scb-a-after", stopCbClearPs);
+
+            // (b) Emit(1) on a stopped system, then let the particle die across frames.
+            stopCbEmitDiePs = MakeStopCallbackSystem("StopCbEmitDie", out stopCbEmitDieLog);
+            stopCbEmitDiePs.Emit(1);
+            LogState("scb-b-after", stopCbEmitDiePs);
+
+            // (c1) Emit(1) when at maxParticles == 0 on a stopped system.
+            stopCbEmitCapPs = MakeStopCallbackSystem("StopCbEmitCap", out stopCbEmitCapLog);
+            var mc = stopCbEmitCapPs.main;
+            mc.maxParticles = 0;
+            stopCbEmitCapPs.Emit(1);
+            LogState("scb-c-cap-after", stopCbEmitCapPs);
+
+            // (c2) Emit(1) with startLifetime == 0 on a stopped system.
+            stopCbEmitZeroLifePs = MakeStopCallbackSystem("StopCbEmitZeroLife", out stopCbEmitZeroLifeLog);
+            var mz = stopCbEmitZeroLifePs.main;
+            mz.startLifetime = 0f;
+            stopCbEmitZeroLifePs.Emit(1);
+            LogState("scb-c-zlife-after", stopCbEmitZeroLifePs);
+
+            // (d) Pause() on a stopped system, then Clear().
+            stopCbPauseClearPs = MakeStopCallbackSystem("StopCbPauseClear", out stopCbPauseClearLog);
+            stopCbPauseClearPs.Pause(false);
+            stopCbPauseClearPs.Clear(false);
+            LogState("scb-d-after", stopCbPauseClearPs);
+        }
+
         void SetupFrameEmitters()
         {
-            // Rate over time: 25/s at 50 fps -> 1 particle every 2 frames.
+            // Rate over time: 25/s at 64 fps (~0.390625 particles/frame).
             ratePs = MakeClean("RateOverTime");
             var emR = ratePs.emission;
             emR.rateOverTime = 25f;
@@ -680,6 +748,7 @@ namespace RadicalConformance
                 RunEmitTests();
                 RunGetSetParticlesTests();
                 RunBurstTests();
+                SetupStopActionCallbackTests();
                 SetupFrameEmitters();
                 return;
             }
@@ -724,7 +793,27 @@ namespace RadicalConformance
                 Conf.End();
             }
 
-            if (Frame == 18) Finish();
+            if (Frame == 18)
+            {
+                Conf.Begin("stop-cb-summary");
+                Conf.Add("a", stopCbClearLog.calls);
+                Conf.Add("aFrame", stopCbClearLog.firstFrame);
+                Conf.Add("b", stopCbEmitDieLog.calls);
+                Conf.Add("bFrame", stopCbEmitDieLog.firstFrame);
+                Conf.Add("cCap", stopCbEmitCapLog.calls);
+                Conf.Add("cCapFrame", stopCbEmitCapLog.firstFrame);
+                Conf.Add("cZlife", stopCbEmitZeroLifeLog.calls);
+                Conf.Add("cZlifeFrame", stopCbEmitZeroLifeLog.firstFrame);
+                Conf.Add("d", stopCbPauseClearLog.calls);
+                Conf.Add("dFrame", stopCbPauseClearLog.firstFrame);
+                Conf.End();
+                LogState("scb-a-end", stopCbClearPs);
+                LogState("scb-b-end", stopCbEmitDiePs);
+                LogState("scb-c-cap-end", stopCbEmitCapPs);
+                LogState("scb-c-zlife-end", stopCbEmitZeroLifePs);
+                LogState("scb-d-end", stopCbPauseClearPs);
+                Finish();
+            }
         }
     }
 }

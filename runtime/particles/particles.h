@@ -495,6 +495,7 @@ public:
     std::vector<int32_t> burst_cycles_done;  // per burst, cycles emitted in this loop
     Rand rng;
     uint32_t emitted_total = 0;  // particles emitted since Play (arc Loop/PingPong modes)
+    uint32_t step_counter = 0;   // simulation steps since Play (per-frame force randomization hash)
     bool sub_emitter = false;    // driven by a parent's sub-emitters module: emits nothing on its own
     uint8_t sub_depth = 0;       // sub-emitter nesting (0: not one): update() steps parents before their sub-systems
     uint32_t seed_identity = 0;  // hierarchy hash, cached on first automatic seed

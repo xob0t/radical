@@ -221,24 +221,6 @@ namespace RadicalConformance
                 }
             }
 
-            // Orbital Z with and without offset.
-            var psOrb = MakeClean("VolOrb");
-            var volO = psOrb.velocityOverLifetime;
-            volO.enabled = true;
-            volO.orbitalZ = 1f;
-            psOrb.Emit(new ParticleSystem.EmitParams { position = new Vector3(2f, 0f, 0f), velocity = Vector3.zero }, 1);
-            psOrb.Simulate(0.1f, false, false, false);
-            psOrb.GetParticles(buf);
-            LogPV("vol-orbZ", buf[0]);
-
-            psOrb.Clear(false);
-            volO.orbitalOffsetX = 1f;
-            psOrb.Emit(new ParticleSystem.EmitParams { position = new Vector3(3f, 0f, 0f), velocity = Vector3.zero }, 1);
-            psOrb.Simulate(0.1f, false, false, false);
-            psOrb.GetParticles(buf);
-            LogPV("vol-orbZ-off", buf[0]);
-            Destroy(psOrb.gameObject);
-
             // Radial with offset.
             var psRad = MakeClean("VolRad");
             var volR = psRad.velocityOverLifetime;
@@ -482,6 +464,126 @@ namespace RadicalConformance
             Conf.Add("t075", cg75.r + "," + cg75.g + "," + cg75.b + "," + cg75.a);
             Conf.End();
             Destroy(psCol.gameObject);
+
+            // Random-blended SizeOverLifetime (TwoCurves) and ColorOverLifetime (RandomColor):
+            // verify GetCurrentSize / GetCurrentColor agree with ParticleSystemRenderer.BakeMesh on the same particle.
+            var camGo = new GameObject("ModulesCam");
+            camGo.transform.position = new Vector3(0f, 0f, -10f);
+            var cam = camGo.AddComponent<Camera>();
+            cam.orthographic = true;
+            cam.orthographicSize = 5f;
+            cam.enabled = false;
+
+            var psRand = MakeClean("RandModules");
+            var mr = psRand.main;
+            mr.startLifetime = 1f;
+            mr.startSize = 2f;
+            var rdr = psRand.GetComponent<ParticleSystemRenderer>();
+            if (rdr == null) rdr = psRand.gameObject.AddComponent<ParticleSystemRenderer>();
+            rdr.renderMode = ParticleSystemRenderMode.Billboard;
+            rdr.alignment = ParticleSystemRenderSpace.View;
+            rdr.minParticleSize = 0f;
+            rdr.maxParticleSize = 100f;
+
+            var sol2 = psRand.sizeOverLifetime;
+            sol2.enabled = true;
+            sol2.separateAxes = false;
+            sol2.size = new ParticleSystem.MinMaxCurve(
+                1f,
+                AnimationCurve.Linear(0f, 0.5f, 1f, 1.5f),
+                AnimationCurve.Linear(0f, 1.5f, 1f, 3.5f));
+            var colRand = psRand.colorOverLifetime;
+            colRand.enabled = true;
+            var gradRB = new Gradient();
+            gradRB.SetKeys(
+                new[] { new GradientColorKey(Color.red, 0f), new GradientColorKey(Color.blue, 1f) },
+                new[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(1f, 1f) });
+            var mmgRand = new ParticleSystem.MinMaxGradient(gradRB);
+            mmgRand.mode = ParticleSystemGradientMode.RandomColor;
+            colRand.color = mmgRand;
+
+            psRand.Emit(new ParticleSystem.EmitParams
+            {
+                position = Vector3.zero,
+                startSize = 2f,
+                startColor = new Color32(255, 255, 255, 255),
+                startLifetime = 1f,
+                randomSeed = 98765u
+            }, 1);
+            psRand.Simulate(0.5f, false, false, false);
+            psRand.GetParticles(buf);
+            float curSz = buf[0].GetCurrentSize(psRand);
+            float curSzRepeat = buf[0].GetCurrentSize(psRand);
+            Vector3 curSz3 = buf[0].GetCurrentSize3D(psRand);
+            Color32 curCol = buf[0].GetCurrentColor(psRand);
+            Color32 curColRepeat = buf[0].GetCurrentColor(psRand);
+
+            var baked = new Mesh();
+            rdr.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakePosition | ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+            Vector3[] bv = baked.vertices;
+            Color32[] bc = baked.colors32;
+            float minX = float.MaxValue, maxX = float.MinValue;
+            for (int i = 0; i < bv.Length; i++)
+            {
+                if (bv[i].x < minX) minX = bv[i].x;
+                if (bv[i].x > maxX) maxX = bv[i].x;
+            }
+            float bakedW = bv.Length >= 4 ? (maxX - minX) : -1f;
+            bool bakeColMatch = bc.Length >= 4 &&
+                Mathf.Abs(bc[0].r - curCol.r) <= 1 &&
+                Mathf.Abs(bc[0].g - curCol.g) <= 1 &&
+                Mathf.Abs(bc[0].b - curCol.b) <= 1 &&
+                Mathf.Abs(bc[0].a - curCol.a) <= 1;
+
+            Conf.Begin("rand-size-color");
+            // At t=0.5: minCurve=1.0 -> size 2.0, maxCurve=2.5 -> size 5.0.
+            Conf.Add("szInRange", Conf.B(curSz >= 1.99f && curSz <= 5.01f));
+            Conf.Add("szStable", Conf.B(curSz == curSzRepeat && curSz == curSz3.x && curSz == curSz3.y));
+            Conf.Add("szMatchesBake", Conf.B(Mathf.Abs(bakedW - curSz) < 1e-3f));
+            Conf.Add("colInRange", Conf.B(curCol.g == 0 && curCol.a == 255 && curCol.r + curCol.b >= 254 && curCol.r + curCol.b <= 256));
+            Conf.Add("colStable", Conf.B(curCol.r == curColRepeat.r && curCol.g == curColRepeat.g && curCol.b == curColRepeat.b && curCol.a == curColRepeat.a));
+            Conf.Add("colMatchesBake", Conf.B(bakeColMatch));
+            Conf.End();
+            Destroy(psRand.gameObject);
+            Destroy(camGo);
+        }
+
+        void RunOrbitalTests()
+        {
+            var buf = new ParticleSystem.Particle[1];
+            var psOrb = MakeClean("VolOrb");
+            var volO = psOrb.velocityOverLifetime;
+            volO.enabled = true;
+            volO.orbitalZ = 1f;
+            psOrb.Emit(new ParticleSystem.EmitParams { position = new Vector3(2f, 0f, 0f), velocity = Vector3.zero }, 1);
+            psOrb.Simulate(0.1f, false, false, false);
+            psOrb.GetParticles(buf);
+            LogPV("vol-orbZ", buf[0]);
+
+            psOrb.Clear(false);
+            volO.orbitalOffsetX = 1f;
+            psOrb.Emit(new ParticleSystem.EmitParams { position = new Vector3(3f, 0f, 0f), velocity = Vector3.zero }, 1);
+            psOrb.Simulate(0.1f, false, false, false);
+            psOrb.GetParticles(buf);
+            LogPV("vol-orbZ-off", buf[0]);
+
+            psOrb.Clear(false);
+            volO.orbitalOffsetX = 0f;
+            volO.orbitalZ = 0f;
+            volO.orbitalX = 1f;
+            psOrb.Emit(new ParticleSystem.EmitParams { position = new Vector3(0f, 2f, 0f), velocity = Vector3.zero }, 1);
+            psOrb.Simulate(0.1f, false, false, false);
+            psOrb.GetParticles(buf);
+            LogPV("vol-orbX", buf[0]);
+
+            psOrb.Clear(false);
+            volO.orbitalX = 0f;
+            volO.orbitalY = 1f;
+            psOrb.Emit(new ParticleSystem.EmitParams { position = new Vector3(0f, 0f, 2f), velocity = Vector3.zero }, 1);
+            psOrb.Simulate(0.1f, false, false, false);
+            psOrb.GetParticles(buf);
+            LogPV("vol-orbY", buf[0]);
+            Destroy(psOrb.gameObject);
         }
 
         void RunSeedTests()
@@ -520,12 +622,19 @@ namespace RadicalConformance
 
         protected override void Step()
         {
-            RunSpaceAndScalingTests();
-            RunGravityTests();
-            RunVelocityOverLifetimeTests();
-            RunLimitVelocityTests();
-            RunForceSizeRotColorTests();
-            RunSeedTests();
+            if (Conf.Case == "orbital")
+            {
+                RunOrbitalTests();
+            }
+            else
+            {
+                RunSpaceAndScalingTests();
+                RunGravityTests();
+                RunVelocityOverLifetimeTests();
+                RunLimitVelocityTests();
+                RunForceSizeRotColorTests();
+                RunSeedTests();
+            }
             Finish();
         }
     }

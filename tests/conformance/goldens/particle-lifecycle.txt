@@ -16,6 +16,8 @@ pb-stop-emit-empty playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 t
 pb-stop-clear playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3F000000 total=f:3F000000 count=0
 pb-clear-playing playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
 pb-clear-paused playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+pb-stop-nonzero-pause playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
+pb-stop-nonzero-pause-play playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:3F000000 count=0
 pb-time-stopped playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3EB33333 total=f:3EB33333 count=0
 pb-time-neg playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:BF000000 total=f:BF000000 count=0
 pb-time-over-loop playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3F000000 total=f:40200000 count=0
@@ -71,6 +73,11 @@ burst-single at005=3 at030=3
 burst-multi t005=2 t015=4 t025=6 t035=6
 burst-inf at035=8
 burst-prob0 count=0
+scb-a-after playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+scb-b-after playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=1
+scb-c-cap-after playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
+scb-c-zlife-after playing=1 emitting=0 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=1
+scb-d-after playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
 frame-emit-3 rate=1 distW=2 distL=2
 frame-delay-3 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:3D400000 count=0
 frame-loop-3 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3D400000 total=f:3D400000 count=2
@@ -88,4 +95,10 @@ frame-emit-18 rate=7 distW=10 distL=10
 frame-delay-18 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3E39999A total=f:3E900000 count=3
 frame-loop-18 playing=1 emitting=1 paused=0 stopped=0 alive=1 aliveTree=1 time=f:3DA66666 total=f:3E900000 count=2
 frame-noloop-18 playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3E4CCCCD total=f:3E4CCCCD count=0
+stop-cb-summary a=1 aFrame=0 b=1 bFrame=2 cCap=1 cCapFrame=0 cZlife=1 cZlifeFrame=0 d=0 dFrame=-1
+scb-a-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:00000000 total=f:00000000 count=0
+scb-b-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3D400000 total=f:3D400000 count=0
+scb-c-cap-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3C800000 total=f:3C800000 count=0
+scb-c-zlife-end playing=0 emitting=0 paused=0 stopped=1 alive=0 aliveTree=0 time=f:3C800000 total=f:3C800000 count=0
+scb-d-end playing=0 emitting=0 paused=1 stopped=0 alive=1 aliveTree=1 time=f:00000000 total=f:00000000 count=0
 END
