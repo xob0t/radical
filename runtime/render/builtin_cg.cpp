@@ -141,8 +141,8 @@ float4 main(float2 texcoord : TEXCOORD0) : COLOR {
 // Unlit/Texture and Unlit/Transparent: the texture.
 const char* kUnlitTextureFragment = R"(
 uniform sampler2D _MainTex;
-float4 main(float2 texcoord : TEXCOORD0) : COLOR {
-    return tex2D(_MainTex, texcoord);
+half4 main(float2 texcoord : TEXCOORD0) : COLOR {
+    return (half4)tex2D(_MainTex, texcoord);
 }
 )";
 
@@ -184,8 +184,8 @@ uniform float4 _Color;
 #else
 #define _Color float4(1.0, 1.0, 1.0, 1.0)
 #endif
-float4 main() : COLOR {
-    return _Color;
+half4 main() : COLOR {
+    return (half4)_Color;
 }
 )";
 
@@ -961,13 +961,13 @@ half4 main(
 #ifdef RADICAL_PREPASS_CUTOUT
            float2 uv : TEXCOORD0,
 #endif
-           float3 world_normal : TEXCOORD1) : COLOR {
+           half3 world_normal : TEXCOORD1) : COLOR {
 #ifdef RADICAL_PREPASS_CUTOUT
     half alpha = (half)tex2D(_MainTex, uv).a * (half)_Color.a;
     clip(alpha - (half)_Cutoff);
 #endif
-    float3 wn = world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12));
-    return half4((half3)(wn * 0.5 + 0.5), half(0.0));
+    half3 wn = world_normal * rsqrt(max(dot(world_normal, world_normal), half(1e-4)));
+    return half4(wn * half(0.5) + half(0.5), half(0.0));
 }
 )";
 
@@ -1014,7 +1014,7 @@ void main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord0 :
 #ifdef LIGHTMAP_ON
           , float2 texcoord1 : TEXCOORD1
 #endif
-          , out float4 o_position : POSITION, out float2 o_uv : TEXCOORD0, out float4 o_screen : TEXCOORD1
+          , out float4 o_position : POSITION, out float2 o_uv : TEXCOORD0, out float3 o_screen : TEXCOORD1
 #ifdef LIGHTMAP_ON
           , out float2 o_lm_uv : TEXCOORD2
 #ifdef DIRLIGHTMAP_COMBINED
@@ -1031,7 +1031,7 @@ void main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord0 :
 #else
     o_uv = texcoord0;
 #endif
-    o_screen = float4(c.x * 0.5 + c.w * 0.5, c.y * _ProjectionParams.x * 0.5 + c.w * 0.5, c.z, c.w);
+    o_screen = float3(c.x * 0.5 + c.w * 0.5, c.y * _ProjectionParams.x * 0.5 + c.w * 0.5, c.w);
 #if !defined(LIGHTMAP_ON) || defined(DIRLIGHTMAP_COMBINED)
 #ifdef HAS_unity_WorldToObject
     float3 wn = float3(dot(normal, unity_WorldToObject[0].xyz),
@@ -1104,43 +1104,42 @@ uniform float4 unity_Lightmap_HDR;
 uniform sampler2D unity_LightmapInd;
 #endif
 #endif
-half4 main(float2 uv : TEXCOORD0, float4 screen : TEXCOORD1
+half4 main(float2 uv : TEXCOORD0, float3 screen : TEXCOORD1
 #ifdef LIGHTMAP_ON
            , float2 lm_uv : TEXCOORD2
 #ifdef DIRLIGHTMAP_COMBINED
-           , float3 world_normal : TEXCOORD3
+           , half3 world_normal : TEXCOORD3
 #endif
 #else
-           , float3 ambient : TEXCOORD2
+           , half3 ambient : TEXCOORD2
 #endif
            ) : COLOR {
     half4 c = (half4)tex2D(_MainTex, uv) * (half4)_Color;
 #ifdef RADICAL_PREPASS_CUTOUT
     clip(c.a - (half)_Cutoff);
 #endif
-    float2 screen_uv = screen.xy / max(screen.w, 1e-6);
-    float4 light = tex2D(_LightBuffer, screen_uv);
+    half3 light = (half3)tex2Dproj(_LightBuffer, screen).rgb;
 #ifndef UNITY_HDR_ON
-    light = -log2(max(light, float4(0.001, 0.001, 0.001, 0.001)));
+    light = -log2(max(light, half3(half(0.001), half(0.001), half(0.001))));
 #endif
 #ifdef LIGHTMAP_ON
     half4 lm = (half4)tex2D(unity_Lightmap, lm_uv);
 #ifdef HAS_unity_Lightmap_HDR
-    float3 lm_rgb = unity_Lightmap_HDR.x * pow(max((float)lm.a, 1e-6), unity_Lightmap_HDR.y) * (float3)lm.rgb;
+    half3 lm_rgb = (half)(unity_Lightmap_HDR.x * pow(max((float)lm.a, 1e-6), unity_Lightmap_HDR.y)) * lm.rgb;
 #else
-    float3 lm_rgb = (float3)lm.rgb * 2.0;
+    half3 lm_rgb = lm.rgb * half(2.0);
 #endif
 #ifdef DIRLIGHTMAP_COMBINED
     half4 lmdir = (half4)tex2D(unity_LightmapInd, lm_uv);
-    float3 wn = world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12));
-    float hl = dot(wn, (float3)lmdir.xyz - 0.5) + 0.5;
-    lm_rgb *= hl / max((float)lmdir.w, 1e-4);
+    half3 wn = world_normal * rsqrt(max(dot(world_normal, world_normal), half(1e-4)));
+    half hl = dot(wn, lmdir.xyz - half(0.5)) + half(0.5);
+    lm_rgb *= hl / max(lmdir.w, half(1e-4));
 #endif
-    light.rgb += lm_rgb;
+    light += lm_rgb;
 #else
-    light.rgb += ambient;
+    light += ambient;
 #endif
-    return half4(c.rgb * (half3)light.rgb, c.a);
+    return half4(c.rgb * light, c.a);
 }
 )";
 
@@ -1570,11 +1569,11 @@ float ssd_pixels_per_unit(float2 uv) {
 }
 #endif
 
-float4 main(float4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1, float4 mask : TEXCOORD2
+half4 main(half4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1, float4 mask : TEXCOORD2
 #ifdef RADICAL_TMP_TEXTURED
-            , float4 textures : TEXCOORD3
+           , float4 textures : TEXCOORD3
 #endif
-            ) : COLOR {
+           ) : COLOR {
 #ifdef RADICAL_TMP_SSD
     float ppu = ssd_pixels_per_unit(uv.xy);
 #else
@@ -1582,15 +1581,23 @@ float4 main(float4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1
 #endif
     // The face's edge as an atlas alpha, and this pixel's depth inside it in screen pixels.
     float face_edge = 0.5 - sdf.y;
-    float depth = (tex2D(_MainTex, uv.xy).a - face_edge) * ppu;
+    float depth = ((float)(half)tex2D(_MainTex, uv.xy).a - face_edge) * ppu;
 
     // The layers' colours, premultiplied. The vertex colour tints the face; its alpha fades all of the text, last.
-    float4 face = _FaceColor;
+    half4 face = (half4)_FaceColor;
     face.rgb *= color.rgb;
-    float4 rim = _OutlineColor;
+    half4 rim = (half4)_OutlineColor;
 #ifdef RADICAL_TMP_TEXTURED
-    face *= tex2D(_FaceTex, textures.xy + float2(_FaceUVSpeedX, _FaceUVSpeedY) * _Time.y);
-    rim *= tex2D(_OutlineTex, textures.zw + float2(_OutlineUVSpeedX, _OutlineUVSpeedY) * _Time.y);
+#if defined(HAS__Time) && (defined(HAS__FaceUVSpeedX) || defined(HAS__FaceUVSpeedY))
+    face *= (half4)tex2D(_FaceTex, textures.xy + float2(_FaceUVSpeedX, _FaceUVSpeedY) * _Time.y);
+#else
+    face *= (half4)tex2D(_FaceTex, textures.xy);
+#endif
+#if defined(HAS__Time) && (defined(HAS__OutlineUVSpeedX) || defined(HAS__OutlineUVSpeedY))
+    rim *= (half4)tex2D(_OutlineTex, textures.zw + float2(_OutlineUVSpeedX, _OutlineUVSpeedY) * _Time.y);
+#else
+    rim *= (half4)tex2D(_OutlineTex, textures.zw);
+#endif
 #endif
     face.rgb *= face.a;
     rim.rgb *= rim.a;
@@ -1603,19 +1610,19 @@ float4 main(float4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1
 #else
     float band = 0.0;
 #endif
-    float4 c = lerp(lerp(face, rim, saturate(band)), face, coverage(depth - band * 0.5, 0.0));
-    c *= coverage(depth + band * 0.5, _OutlineSoftness * _ScaleRatioA * ppu);
+    half4 c = lerp(lerp(face, rim, (half)saturate(band)), face, (half)coverage(depth - band * 0.5, 0.0));
+    c *= (half)coverage(depth + band * 0.5, _OutlineSoftness * _ScaleRatioA * ppu);
 
 #if defined(UNDERLAY_ON) || defined(UNDERLAY_INNER)
     // The underlay: the moved copy's edge is the face's, grown by _UnderlayDilate; it goes under what is drawn so far.
-    float4 under = float4(_UnderlayColor.rgb * _UnderlayColor.a, _UnderlayColor.a);
+    half4 under = half4((half3)_UnderlayColor.rgb * (half)_UnderlayColor.a, (half)_UnderlayColor.a);
     float under_edge = face_edge - _UnderlayDilate * _ScaleRatioC * 0.5;
-    float under_depth = (tex2D(_MainTex, uv.zw).a - under_edge) * ppu;
-    float under_cover = coverage(under_depth, _UnderlaySoftness * _ScaleRatioC * ppu);
+    float under_depth = ((float)(half)tex2D(_MainTex, uv.zw).a - under_edge) * ppu;
+    half under_cover = (half)coverage(under_depth, _UnderlaySoftness * _ScaleRatioC * ppu);
 #ifdef UNDERLAY_ON
-    c += under * under_cover * (1.0 - c.a);
+    c += under * (under_cover * (half(1.0) - c.a));
 #else
-    c += under * (1.0 - under_cover) * coverage(depth, 0.0) * (1.0 - c.a);
+    c += under * ((half(1.0) - under_cover) * (half)coverage(depth, 0.0) * (half(1.0) - c.a));
 #endif
 #endif
 
@@ -1626,17 +1633,17 @@ float4 main(float4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1
     float glow_depth = depth + _GlowOffset * _ScaleRatioB * 0.5 * ppu;
     float reach = (glow_depth > 0.0 ? _GlowInner : _GlowOuter * _ScaleRatioB) * 0.5 * ppu;
     float t = saturate(abs(glow_depth) / max(reach, 1.0));
-    float glow = (1.0 - pow(max(t, 1e-4), _GlowPower)) * saturate(reach) * _GlowColor.a;
-    c.rgb += _GlowColor.rgb * glow;
+    half glow = (half)((1.0 - pow(max(t, 1e-4), _GlowPower)) * saturate(reach) * _GlowColor.a);
+    c.rgb += (half3)_GlowColor.rgb * glow;
 #endif
 
 #ifdef UNITY_UI_CLIP_RECT
     float2 m = saturate((_ClipRect.zw - _ClipRect.xy - abs(mask.xy)) * mask.zw);
-    c *= m.x * m.y;
+    c *= (half)(m.x * m.y);
 #endif
     c *= color.a;
 #ifdef UNITY_UI_ALPHACLIP
-    clip(c.a - 0.001);
+    clip(c.a - half(0.001));
 #endif
     return c;
 }
@@ -1704,25 +1711,26 @@ uniform float _Vignette_Opacity;
 #endif
 uniform sampler2D _Vignette_Mask;
 #endif
-float4 main(float2 uv : TEXCOORD0, float2 uv_stereo : TEXCOORD1) : COLOR {
-    float4 c = tex2D(_MainTex, uv_stereo);
+half4 main(float2 uv : TEXCOORD0, float2 uv_stereo : TEXCOORD1) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, uv_stereo);
 #ifdef VIGNETTE
-    float vfactor;
+    float aspectScale = lerp(1.0, _ScreenParams.x / _ScreenParams.y, _Vignette_Settings.w);
+    half vfactor;
     if (_Vignette_Mode < 0.5) {
         float2 d = abs(uv - _Vignette_Center) * _Vignette_Settings.x;
-        d.x *= lerp(1.0, _ScreenParams.x / _ScreenParams.y, _Vignette_Settings.w);
+        d.x *= aspectScale;
         d = pow(max(saturate(d), float2(1e-6, 1e-6)), _Vignette_Settings.zz);
-        vfactor = pow(max(saturate(1.0 - dot(d, d)), 1e-6), _Vignette_Settings.y);
+        vfactor = (half)pow(max(saturate(1.0 - dot(d, d)), 1e-6), _Vignette_Settings.y);
     } else {
         // Masked mode lerps in linear space: c_lin * lerp(1, lerp(col, 1, mask), op) == c_lin * lerp(col, 1, lerp(1, mask, op)).
-        vfactor = lerp(1.0, tex2D(_Vignette_Mask, uv).a, _Vignette_Opacity);
+        vfactor = lerp(half(1.0), (half)tex2D(_Vignette_Mask, uv).a, (half)_Vignette_Opacity);
     }
     // Built-in Cg programs assume Radical's gamma rendering path (see header note: "Radical renders in gamma space",
     // linear colour space not done). PPv2 applies vignette in linear space and converts back to sRGB:
     // LinearToSRGB(SRGBToLinear(c) * m) ~= c * m^(1/2.2), avoiding 6 per-pixel sRGB pows.
-    float3 m = lerp(_Vignette_Color.rgb, float3(1.0, 1.0, 1.0), vfactor);
-    c.rgb *= pow(max(m, float3(1e-6, 1e-6, 1e-6)), float3(0.45454545, 0.45454545, 0.45454545));
-    c.a = lerp(1.0, c.a, vfactor);
+    half3 m = lerp((half3)_Vignette_Color.rgb, half3(half(1.0), half(1.0), half(1.0)), vfactor);
+    c.rgb *= exp2(log2(max(m, half3(half(1e-4), half(1e-4), half(1e-4)))) * half(0.45454545));
+    c.a = lerp(half(1.0), c.a, vfactor);
 #endif
     return c;
 }
