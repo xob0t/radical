@@ -1627,6 +1627,47 @@ void test_review_regressions() {
         destroy_go(tr_a);
         destroy_go(tr_b);
     }
+
+    // R7: Rigidbody2D.AddTorque uses native radian/Newton-meter units (no erroneous * kDeg scaling).
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0, 0};
+
+        auto add_torque_icall = reinterpret_cast<void (*)(intptr_t, float, int32_t)>(
+            icalls::registered_for_test("UnityEngine.Rigidbody2D::AddTorque_Injected(System.IntPtr,System.Single,UnityEngine.ForceMode2D)"));
+        expect(add_torque_icall != nullptr, "AddTorque_Injected icall is registered");
+
+        GameObject* imp_go = make_go("torque_imp", {0, 0, 0});
+        Rigidbody2D* imp_rb = add_body(imp_go, 0);
+        imp_rb->angular_damping = 0.0f;
+        imp_rb->inertia_override = 1.0f;
+        body_changed(imp_rb);
+
+        GameObject* frc_go = make_go("torque_frc", {5, 0, 0});
+        Rigidbody2D* frc_rb = add_body(frc_go, 0);
+        frc_rb->angular_damping = 0.0f;
+        frc_rb->inertia_override = 1.0f;
+        body_changed(frc_rb);
+
+        fixed_update(0.02f);
+        if (add_torque_icall) {
+            add_torque_icall(reinterpret_cast<intptr_t>(imp_rb), 10.0f, 1);  // ForceMode2D.Impulse
+            const float imp_imm = body_angular_velocity(imp_rb);
+            add_torque_icall(reinterpret_cast<intptr_t>(frc_rb), 10.0f, 0);  // ForceMode2D.Force
+            add_torque_icall(reinterpret_cast<intptr_t>(imp_rb), std::numeric_limits<float>::quiet_NaN(), 1);
+            fixed_update(0.02f);
+            const float imp_after = body_angular_velocity(imp_rb);
+            const float frc_after = body_angular_velocity(frc_rb);
+            // 10 rad/s = 572.9578 deg/s; 10 * 0.02 = 0.2 rad/s = 11.4592 deg/s (matches Unity 6000.3).
+            expect(std::fabs(imp_imm - 572.9578f) < 0.01f && std::fabs(imp_after - 572.9578f) < 0.01f,
+                   "AddTorque(Impulse) applies Newton-meter-seconds (10 -> 572.9578 deg/s) and ignores NaN");
+            expect(std::fabs(frc_after - 11.4592f) < 0.01f,
+                   "AddTorque(Force) applies Newton-meters (10 * 0.02 -> 11.4592 deg/s)");
+        }
+        destroy_go(frc_go);
+        destroy_go(imp_go);
+    }
 }
 
 }  // namespace

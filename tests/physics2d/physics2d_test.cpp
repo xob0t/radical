@@ -1231,26 +1231,42 @@ int main() {
         destroy(parent);
     }
 
-    // 17. Sliver polygons that pass geom::convex_hull (weld = 0.5*b2_linearSlop) but fail Box2D's stricter
-    //     b2PolygonShape::Set (4*b2_linearSlop weld / 2*b2_linearSlop collinearity) must be dropped instead of
-    //     attaching an uninitialized m_count == 0 fixture.
+    // 17. Thin polygons and boxes above Unity/Box2D 2.3's 0.5*b2_linearSlop (0.0025) weld and b2_linearSlop^2
+    //     area thresholds are accepted via b2PolygonShape::Set(const b2Hull&), while truly sub-threshold slivers
+    //     and boxes are dropped cleanly without attaching invalid m_count == 0 fixtures.
     {
         begin();
         settings().gravity = {0, 0};
+        ContactFilter all;
+
+        // Valid thin shapes that Box2D 2.4.2's b2ComputeHull (4*b2_linearSlop weld) used to wrongly drop:
+        // a 0.005-high triangle, a 0.01x1 box, and a 0.006x1 box.
+        GameObject* valid_thin_poly_go = make_go("valid_thin_poly", {0, 0, 0});
+        auto* vtp = new Collider2D(ClassID::PolygonCollider2D);
+        vtp->paths = {{{-10.0f, 10.0f}, {-9.0f, 10.0f}, {-9.5f, 10.005f}}};
+        valid_thin_poly_go->add_component(vtp);
+        mark_dirty();
+
+        GameObject* valid_thin_box_go = make_go("valid_thin_box", {-20.0f, 0.0f, 0.0f});
+        Collider2D* vtb = add_box(valid_thin_box_go, {0.01f, 1.0f});
+
+        GameObject* valid_thinner_box_go = make_go("valid_thinner_box", {-25.0f, 0.0f, 0.0f});
+        Collider2D* vtb2 = add_box(valid_thinner_box_go, {0.006f, 1.0f});
+
         GameObject* wall = make_go("sliver_wall", {0, 0, 0});
         auto* pc = new Collider2D(ClassID::PolygonCollider2D);
-        // Sliver triangle at (10, 10): area 0.0025 >> b2_linearSlop^2, edge >= 0.5, but height 0.005 < 2*b2_linearSlop
-        // so b2PolygonShape::Set() rejects it. Second path is a valid 2x2 square at (20, 20).
+        // Sub-threshold sliver triangle at (10, 10): area 5e-6 < b2_linearSlop^2 (2.5e-5), dropped cleanly.
+        // Second path is a valid 2x2 square at (20, 20).
         pc->paths = {
-            {{10.0f, 10.0f}, {11.0f, 10.0f}, {10.5f, 10.005f}},
+            {{10.0f, 10.0f}, {11.0f, 10.0f}, {10.5f, 10.00001f}},
             {{20.0f, 20.0f}, {22.0f, 20.0f}, {22.0f, 22.0f}, {20.0f, 22.0f}},
         };
         wall->add_component(pc);
         mark_dirty();
 
-        // A tiny BoxCollider2D whose width < 4*b2_linearSlop also fails b2PolygonShape::Set().
+        // A sub-threshold BoxCollider2D whose width < 0.5*b2_linearSlop (0.0025) welds to < 3 vertices.
         GameObject* tiny = make_go("tiny_box", {0, 0, 0});
-        Collider2D* tc = add_box(tiny, {0.01f, 1.0f});
+        Collider2D* tc = add_box(tiny, {0.002f, 1.0f});
 
         // A dynamic circle moving straight through the origin, where uninitialized m_count == 0 fixtures used to
         // land with garbage AABBs and normals.
@@ -1260,37 +1276,46 @@ int main() {
         mrb->gravity_scale = 0.0f;
         steps(1);
 
-        expect(pc->fixtures.size() == 1, "PolygonCollider2D drops the Box2D-rejected sliver and keeps the valid path");
+        expect(vtp->fixtures.size() == 1 && vtp->error_state == ColliderErrorState::None,
+               "0.005-high PolygonCollider2D is accepted via b2Hull");
+        expect(overlap_point({-9.5f, 10.002f}, all).size() == 1, "OverlapPoint hits valid 0.005-high thin polygon");
+        expect(vtb->fixtures.size() == 1 && vtb->error_state == ColliderErrorState::None &&
+                   overlap_point({-20.0f, 0.0f}, all).size() == 1,
+               "0.01x1 BoxCollider2D is accepted via b2Hull");
+        expect(vtb2->fixtures.size() == 1 && vtb2->error_state == ColliderErrorState::None &&
+                   overlap_point({-25.0f, 0.0f}, all).size() == 1,
+               "0.006x1 BoxCollider2D is accepted via b2Hull");
+
+        expect(pc->fixtures.size() == 1, "PolygonCollider2D drops the sub-threshold sliver and keeps the valid path");
         bool all_valid = !pc->fixtures.empty();
         for (b2Fixture* f : pc->fixtures) {
             const auto* poly = static_cast<const b2PolygonShape*>(f->GetShape());
             if (!poly || poly->m_count < 3) all_valid = false;
         }
         expect(all_valid, "every PolygonCollider2D fixture has m_count >= 3");
-        expect(tc->fixtures.empty(), "tiny BoxCollider2D rejected by Box2D attaches no invalid fixture");
+        expect(tc->fixtures.empty(), "sub-threshold BoxCollider2D attaches no invalid fixture");
         expect(pc->error_state == ColliderErrorState::RemovedShapes,
                "PolygonCollider2D with dropped sliver and surviving path reports RemovedShapes");
         expect(tc->error_state == ColliderErrorState::NoShapes,
-               "tiny BoxCollider2D rejected by Box2D reports NoShapes");
+               "sub-threshold BoxCollider2D reports NoShapes");
 
         // Bounds, OverlapPoint, and Raycast see only the surviving square at [20, 22] x [20, 22], never the dropped
         // sliver at (10, 10) or a phantom shape at the origin.
-        ContactFilter all;
         Vector2 lo{}, hi{};
         expect(collider_bounds(pc, lo, hi) && std::fabs(lo.x - 20.0f) < 1e-3f && std::fabs(lo.y - 20.0f) < 1e-3f &&
                    std::fabs(hi.x - 22.0f) < 1e-3f && std::fabs(hi.y - 22.0f) < 1e-3f,
                "bounds of sliver+square PolygonCollider2D match only the surviving square");
-        expect(!collider_bounds(tc, lo, hi), "tiny BoxCollider2D with NoShapes has empty bounds");
+        expect(!collider_bounds(tc, lo, hi), "sub-threshold BoxCollider2D with NoShapes has empty bounds");
 
         std::vector<Collider2D*> ov_square = overlap_point({21.0f, 21.0f}, all);
         expect(ov_square.size() == 1 && ov_square[0] == pc, "OverlapPoint hits the surviving polygon path");
-        expect(overlap_point({10.5f, 10.002f}, all).empty(), "OverlapPoint misses the dropped sliver");
+        expect(overlap_point({10.5f, 10.000005f}, all).empty(), "OverlapPoint misses the dropped sliver");
         expect(overlap_point({0.0f, 0.0f}, all).empty(), "OverlapPoint at origin finds no phantom fixture");
 
         std::vector<Hit> r_square = raycast({18.0f, 21.0f}, {1.0f, 0.0f}, 10.0f, all);
         expect(r_square.size() == 1 && r_square[0].collider == pc && std::fabs(r_square[0].point.x - 20.0f) < 0.02f,
                "Raycast hits the surviving polygon path");
-        expect(raycast({9.0f, 10.002f}, {1.0f, 0.0f}, 5.0f, all).empty(), "Raycast misses the dropped sliver");
+        expect(raycast({9.0f, 10.000005f}, {1.0f, 0.0f}, 5.0f, all).empty(), "Raycast misses the dropped sliver");
 
         set_body_velocity(mrb, {5.0f, 0.0f});
         steps(20);
@@ -1309,11 +1334,11 @@ int main() {
         prepare_query();
         expect(tc->error_state == ColliderErrorState::None && tc->fixtures.size() == 1,
                "growing tiny BoxCollider2D back to valid size clears NoShapes");
-        pc->paths = {{{10.0f, 10.0f}, {11.0f, 10.0f}, {10.5f, 10.005f}}};
+        pc->paths = {{{10.0f, 10.0f}, {11.0f, 10.0f}, {10.5f, 10.00001f}}};
         collider_changed(pc);
         prepare_query();
         expect(pc->error_state == ColliderErrorState::NoShapes && pc->fixtures.empty(),
-               "PolygonCollider2D reduced to only the sliver reports NoShapes");
+               "PolygonCollider2D reduced to only the sub-threshold sliver reports NoShapes");
         pc->enabled = false;
         behaviour_enabled_changed(pc);
         prepare_query();
@@ -1323,9 +1348,13 @@ int main() {
         destroy(mover);
         destroy(tiny);
         destroy(wall);
+        destroy(valid_thinner_box_go);
+        destroy(valid_thin_box_go);
+        destroy(valid_thin_poly_go);
     }
 
-    // 18. Thin CapsuleCollider2D drops its Box2D-rejected center rectangle (keeping end caps as in main) and reports
+    // 18. Valid 0.01x2 thin CapsuleCollider2D keeps its center rectangle (3 fixtures, errorState None, matching Unity);
+    //     sub-threshold 0.002x2 thin CapsuleCollider2D drops its center rectangle (keeping end caps) and reports
     //     RemovedShapes; zero-radius capsules reject all shapes and report NoShapes; a self-crossing bow-tie whose
     //     smaller lobe collapses inside split_crossings() reports RemovedShapes.
     {
@@ -1341,6 +1370,16 @@ int main() {
         Rigidbody2D* thin_rb = add_body(thin_go, 0);
         thin_rb->gravity_scale = 0.0f;
         thin_rb->use_auto_mass = true;
+        mark_dirty();
+
+        GameObject* micro_cap_go = make_go("micro_capsule", {15.0f, 0.0f, 0.0f});
+        auto* micro_cap = new Collider2D(ClassID::CapsuleCollider2D);
+        micro_cap->size = {0.002f, 2.0f};
+        micro_cap->direction = 0;  // Vertical
+        micro_cap_go->add_component(micro_cap);
+        Rigidbody2D* micro_rb = add_body(micro_cap_go, 0);
+        micro_rb->gravity_scale = 0.0f;
+        micro_rb->use_auto_mass = true;
         mark_dirty();
 
         GameObject* degen_go = make_go("degenerate_capsule", {-5.0f, 0.0f, 0.0f});
@@ -1359,18 +1398,28 @@ int main() {
         mark_dirty();
 
         steps(1);
-        expect(thin->fixtures.size() == 2, "0.01x2 thin capsule drops Box2D-rejected center box and keeps both end caps");
-        expect(thin->error_state == ColliderErrorState::RemovedShapes, "0.01x2 thin capsule reports RemovedShapes");
-        expect(thin_rb->body && std::isfinite(thin_rb->body->GetMass()) && thin_rb->body->GetMass() > 0.0f,
-               "0.01x2 dynamic thin capsule computes valid positive auto mass from caps");
+        expect(thin->fixtures.size() == 3, "0.01x2 thin capsule keeps its center box and both end caps");
+        expect(thin->error_state == ColliderErrorState::None, "0.01x2 thin capsule reports errorState None");
+        expect(thin_rb->body && std::isfinite(thin_rb->body->GetMass()) && thin_rb->body->GetMass() > 0.01f,
+               "0.01x2 dynamic thin capsule computes valid positive auto mass including center box");
+        std::vector<Collider2D*> mid_ov = overlap_point({5.0f, 0.0f}, all);
+        expect(mid_ov.size() == 1 && mid_ov[0] == thin, "OverlapPoint hits center of 0.01x2 thin capsule");
+        expect(raycast({3.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all).size() == 1,
+               "Raycast hits center of 0.01x2 thin capsule");
 
-        std::vector<Collider2D*> top_ov = overlap_point({5.0f, 0.996f}, all);
-        expect(top_ov.size() == 1 && top_ov[0] == thin, "OverlapPoint hits the top cap of a 0.01x2 thin capsule");
-        std::vector<Collider2D*> bot_ov = overlap_point({5.0f, -0.996f}, all);
-        expect(bot_ov.size() == 1 && bot_ov[0] == thin, "OverlapPoint hits the bottom cap of a 0.01x2 thin capsule");
-        expect(overlap_point({5.0f, 0.0f}, all).empty(), "OverlapPoint misses dropped center of 0.01x2 thin capsule");
-        expect(raycast({3.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all).empty(),
-               "Raycast misses dropped center of 0.01x2 thin capsule");
+        expect(micro_cap->fixtures.size() == 2,
+               "0.002x2 sub-threshold capsule drops center box and keeps both end caps");
+        expect(micro_cap->error_state == ColliderErrorState::RemovedShapes,
+               "0.002x2 sub-threshold capsule reports RemovedShapes");
+        expect(micro_rb->body && std::isfinite(micro_rb->body->GetMass()) && micro_rb->body->GetMass() > 0.0f,
+               "0.002x2 dynamic sub-threshold capsule computes valid positive auto mass from caps");
+        std::vector<Collider2D*> top_ov = overlap_point({15.0f, 0.999f}, all);
+        expect(top_ov.size() == 1 && top_ov[0] == micro_cap, "OverlapPoint hits top cap of 0.002x2 capsule");
+        std::vector<Collider2D*> bot_ov = overlap_point({15.0f, -0.999f}, all);
+        expect(bot_ov.size() == 1 && bot_ov[0] == micro_cap, "OverlapPoint hits bottom cap of 0.002x2 capsule");
+        expect(overlap_point({15.0f, 0.0f}, all).empty(), "OverlapPoint misses dropped center of 0.002x2 capsule");
+        expect(raycast({13.0f, 0.0f}, {1.0f, 0.0f}, 5.0f, all).empty(),
+               "Raycast misses dropped center of 0.002x2 capsule");
 
         expect(degen->fixtures.empty(), "zero-radius capsule produces no fixtures");
         expect(degen->error_state == ColliderErrorState::NoShapes, "zero-radius capsule reports NoShapes");
@@ -1382,6 +1431,7 @@ int main() {
         settings().gravity = {0, -9.81f};
         destroy(bowtie_go);
         destroy(degen_go);
+        destroy(micro_cap_go);
         destroy(thin_go);
     }
 
@@ -4496,59 +4546,61 @@ int main() {
         //    and bound sheared box matching by minimum altitude rather than long edge length.
         {
             // 6a. Box (0.020005, 1) scaled to (0.9995, 1) crosses 4*b2_linearSlop -> must rebuild to 0 fixtures!
+            // 6a. Box (0.00251, 1) scaled to (0.99, 1) crosses geom::convex_hull's 0.0025 weld threshold -> 0 fixtures.
             GameObject* b_go = make_go("sym_thin_box", {-90.0f, 0.0f, 0.0f});
-            Collider2D* c_thin_box = add_box(b_go, {0.020005f, 1.0f}, false);
+            Collider2D* c_thin_box = add_box(b_go, {0.00251f, 1.0f}, false);
             sync_transforms();
-            expect(c_thin_box->fixtures.size() == 1, "symmetry boundary: Box (0.020005, 1) starts with 1 fixture");
+            expect(c_thin_box->fixtures.size() == 1, "symmetry boundary: Box (0.00251, 1) starts with 1 fixture");
             const uint32_t thin_box_seq0 = c_thin_box->build_seq;
-            set_scale(b_go, {0.9995f, 1.0f, 1.0f});
+            set_scale(b_go, {0.99f, 1.0f, 1.0f});
             sync_transforms();
             expect(c_thin_box->build_seq > thin_box_seq0 && c_thin_box->fixtures.empty(),
-                   "symmetry boundary: Box (0.020005, 1) scaled to (0.9995, 1) rebuilds to 0 fixtures");
+                   "symmetry boundary: Box (0.00251, 1) scaled to (0.99, 1) rebuilds to 0 fixtures");
 
-            // 6b. Box (0.02, 1), offset (0.125, 0), child X-flip with translation 0 -> 0.25 (exact center & extents,
-            //     but floating-point rounding of transformed corners crosses Box2D's 0.02 weld threshold -> 0 fixtures).
+            // 6b. Box (0.002505, 1), offset (0.125, 0), child X-flip + slight shrink crosses 0.0025 weld -> 0 fixtures.
             GameObject* b_off_host = make_go("sym_thin_off_host", {-93.0f, 0.0f, 0.0f});
             add_body(b_off_host, 1);
             GameObject* b_off_go = make_go("sym_thin_off_child", {0.0f, 0.0f, 0.0f});
             b_off_go->transform()->set_parent(b_off_host->transform(), false);
-            Collider2D* c_thin_off = add_box(b_off_go, {0.02f, 1.0f}, true);
+            Collider2D* c_thin_off = add_box(b_off_go, {0.002505f, 1.0f}, true);
             c_thin_off->offset = {0.125f, 0.0f};
             c_thin_off->changed();
             sync_transforms();
+            expect(c_thin_off->fixtures.size() == 1,
+                   "symmetry boundary: Box (0.002505, 1) offset (0.125, 0) starts with 1 fixture");
             const uint32_t thin_off_seq0 = c_thin_off->build_seq;
             b_off_go->transform()->set_local_position({0.25f, 0.0f, 0.0f});
-            set_scale(b_off_go, {-1.0f, 1.0f, 1.0f});
+            set_scale(b_off_go, {-0.995f, 1.0f, 1.0f});
             sync_transforms();
             expect(c_thin_off->build_seq > thin_off_seq0 && c_thin_off->fixtures.empty(),
-                   "symmetry boundary: Box (0.02, 1) offset (0.125, 0) X-flip + shift 0->0.25 rebuilds to 0 fixtures");
+                   "symmetry boundary: Box (0.002505, 1) offset (0.125, 0) X-flip + shrink rebuilds to 0 fixtures");
 
-            // 6c. Vertical capsule (0.020005, 1) scaled to (0.9995, 1) drops the middle box -> 2 fixtures & circle-only mass!
+            // 6c. Vertical capsule (0.00251, 1) scaled to (0.99, 1) drops the middle box -> 2 fixtures & circle-only mass!
             GameObject* cap_go = make_go("sym_thin_cap", {-100.0f, 0.0f, 0.0f});
             Rigidbody2D* cap_rb = add_body(cap_go, 0);
             cap_rb->use_auto_mass = true;
             auto* c_thin_cap = new Collider2D(ClassID::CapsuleCollider2D);
-            c_thin_cap->size = {0.020005f, 1.0f};
+            c_thin_cap->size = {0.00251f, 1.0f};
             c_thin_cap->direction = 0;  // Vertical
             cap_go->add_component(c_thin_cap);
             mark_dirty();
             sync_transforms();
             const float mass_before = cap_rb->body->GetMass();
-            expect(c_thin_cap->fixtures.size() == 3 && mass_before > 0.01f,
-                   "symmetry boundary: Vertical capsule (0.020005, 1) starts with 3 fixtures");
-            set_scale(cap_go, {0.9995f, 1.0f, 1.0f});
+            expect(c_thin_cap->fixtures.size() == 3 && mass_before > 0.001f,
+                   "symmetry boundary: Vertical capsule (0.00251, 1) starts with 3 fixtures");
+            set_scale(cap_go, {0.99f, 1.0f, 1.0f});
             sync_transforms();
             const float mass_after = cap_rb->body->GetMass();
-            expect(c_thin_cap->fixtures.size() == 2 && std::fabs(mass_after - 0.000314002f) < 1e-5f,
-                   "symmetry boundary: Vertical capsule (0.020005, 1) scaled to (0.9995, 1) rebuilds to 2 fixtures and exact mass");
+            expect(c_thin_cap->fixtures.size() == 2 && mass_after > 0.0f && mass_after < 1e-5f,
+                   "symmetry boundary: Vertical capsule (0.00251, 1) scaled to (0.99, 1) rebuilds to 2 fixtures and circle-only mass");
 
-            // 6d. Vertical capsule (0.02, 1), child X-flip with X translation 0.05 -> 0.049999 -> rebuilds to 2 fixtures!
+            // 6d. Vertical capsule (0.00251, 1), child X-flip + slight shrink -> rebuilds to 2 fixtures!
             GameObject* cap2_host = make_go("sym_thin_cap2_host", {-103.0f, 0.0f, 0.0f});
             add_body(cap2_host, 1);
             GameObject* cap2_go = make_go("sym_thin_cap2_child", {0.05f, 0.0f, 0.0f});
             cap2_go->transform()->set_parent(cap2_host->transform(), false);
             auto* c_thin_cap2 = new Collider2D(ClassID::CapsuleCollider2D);
-            c_thin_cap2->size = {0.02f, 1.0f};
+            c_thin_cap2->size = {0.00251f, 1.0f};
             c_thin_cap2->direction = 0;  // Vertical
             c_thin_cap2->is_trigger = true;
             cap2_go->add_component(c_thin_cap2);
@@ -4556,29 +4608,29 @@ int main() {
             sync_transforms();
             const uint32_t cap2_seq0 = c_thin_cap2->build_seq;
             cap2_go->transform()->set_local_position({0.049999f, 0.0f, 0.0f});
-            set_scale(cap2_go, {-1.0f, 1.0f, 1.0f});
+            set_scale(cap2_go, {-0.99f, 1.0f, 1.0f});
             sync_transforms();
             expect(c_thin_cap2->build_seq > cap2_seq0 && c_thin_cap2->fixtures.size() == 2,
-                   "symmetry boundary: Vertical capsule (0.02, 1) X-flip + shift 0.05->0.049999 rebuilds to 2 fixtures");
+                   "symmetry boundary: Vertical capsule (0.00251, 1) X-flip + shrink rebuilds to 2 fixtures");
 
-            // 6e. Unit box rotated 45 deg, parent scale (600, 0.018) -> (600, 0.013) with child X-flip:
-            //     high-aspect shear must never tolerate perpendicular drift across collinearity -> 0 fixtures!
+            // 6e. Unit box rotated 45 deg, parent scale (600, 5e-5) -> (600, 2e-8) with child X-flip:
+            //     high-aspect shear must never tolerate perpendicular drift across min_area -> 0 fixtures!
             GameObject* sh_host = make_go("sym_shear_host", {-110.0f, 0.0f, 0.0f});
             add_body(sh_host, 1);
-            set_scale(sh_host, {600.0f, 0.018f, 1.0f});
+            set_scale(sh_host, {600.0f, 5e-5f, 1.0f});
             GameObject* sh_child = make_go("sym_shear_child", {0.0f, 0.0f, 0.0f});
             sh_child->transform()->set_parent(sh_host->transform(), false);
             sh_child->transform()->set_local_rotation(rot_z(45.0f));
             Collider2D* c_shear = add_box(sh_child, {1.0f, 1.0f}, true);
             sync_transforms();
             expect(c_shear->fixtures.size() == 1,
-                   "symmetry boundary: rotated unit box under (600, 0.018) starts with 1 fixture");
+                   "symmetry boundary: rotated unit box under (600, 5e-5) starts with 1 fixture");
             const uint32_t shear_seq0 = c_shear->build_seq;
-            set_scale(sh_host, {600.0f, 0.013f, 1.0f});
+            set_scale(sh_host, {600.0f, 2e-8f, 1.0f});
             set_scale(sh_child, {-1.0f, 1.0f, 1.0f});
             sync_transforms();
             expect(c_shear->build_seq > shear_seq0 && c_shear->fixtures.empty(),
-                   "symmetry boundary: rotated unit box (600, 0.018)->(600, 0.013) + X-flip rebuilds to 0 fixtures");
+                   "symmetry boundary: rotated unit box (600, 5e-5)->(600, 2e-8) + X-flip rebuilds to 0 fixtures");
 
             // 6f. Tiny circle radius 0.000005 scaled to (0, 0) crosses zero-radius validity -> 0 fixtures!
             GameObject* cir_go = make_go("sym_tiny_cir", {-120.0f, 0.0f, 0.0f});
@@ -4755,20 +4807,20 @@ int main() {
 
             GameObject* go2 = make_go("interp_smooth_2", {0.0f, 0.0f, 0.0f});
             Rigidbody2D* rb2 = add_body(go2, 1);
-            rb2->interpolation = 2;  // Extrapolate (interpolated in physics2d)
+            rb2->interpolation = 2;  // Extrapolate: interp_to + velocity * (time - step_time)
             set_body_velocity(rb2, {20.0f, 0.0f});
 
             fixed_update(0.02f, 0.02);
-            frame_update(0.005f, 0.025);  // t = 0.25 -> (0.1, 0.05)
+            frame_update(0.005f, 0.025);  // t = 0.25 -> interp=(0.1, 0.05), extrap=0.4 + 20*0.005 = 0.5
             const Vector3 a1 = go1->transform()->position();
             const Vector3 a2 = go2->transform()->position();
             // Flipping sprite facing via local_scale.x must NOT cancel 2D interpolation.
             set_scale(go1, {-1.0f, 1.0f, 1.0f});
-            frame_update(0.01f, 0.035);  // t = 0.75 -> (0.3, 0.15)
+            frame_update(0.01f, 0.035);  // t = 0.75 -> interp=(0.3, 0.15), extrap=0.4 + 20*0.015 = 0.7
             const Vector3 b1 = go1->transform()->position();
             const Vector3 b2 = go2->transform()->position();
             expect(near_f(a1.x, 0.1f) && near_f(a1.y, 0.05f) && near_f(b1.x, 0.3f) && near_f(b1.y, 0.15f) &&
-                       near_f(a2.x, 0.1f) && near_f(b2.x, 0.3f),
+                       near_f(a2.x, 0.5f) && near_f(b2.x, 0.7f),
                    (std::string(tag) + "interp smooth: Interpolate/Extrapolate advance smoothly across sub-steps and scale flips").c_str());
             destroy(go2);
             destroy(go1);
@@ -4840,6 +4892,348 @@ int main() {
             destroy(go_none);
             destroy(go_rot);
             destroy(go_pos);
+        }
+    }
+
+    // 33. Core Physics2D correctness suite: reset_interpolation() + rb->synced preservation + Extrapolate,
+    //     unclamped MovePosition / MoveRotation (> 2.0 units / > 90 deg), Rigidbody2D.position / rotation setters
+    //     (Static writeback + non-pose Transform edit preservation), sleeping dynamic body waking on static moves /
+    //     scales / layer changes, multi-fixture internal seam suppression, and GetRayIntersection semantics.
+    {
+        auto near_f = [](float a, float b, float tol = 1e-4f) { return std::fabs(a - b) <= tol; };
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+
+        // 33a. reset_interpolation() restores interp_to without corrupting rb->synced, preserves external edits,
+        //      preserves Z/scale edits, keeps SyncTransforms() from dragging b2Body back to visual pose, and handles
+        //      Extrapolate (position + rotation) and nested bodies.
+        for (int cache_mode = 0; cache_mode < 2; cache_mode++) {
+            const bool cache_on = cache_mode == 1;
+            const char* tag = cache_on ? "[cached] " : "[uncached] ";
+            begin();
+            set_substep_cache_enabled_for_test(cache_on);
+            settings().gravity = {0, -10.0f};
+
+            GameObject* go_i = make_go("reset_interp", {0.0f, 0.0f, 2.0f});
+            Rigidbody2D* rb_i = add_body(go_i, 1);
+            rb_i->interpolation = 1;
+            set_body_velocity(rb_i, {20.0f, 0.0f});
+
+            GameObject* go_e = make_go("reset_extrap", {0.0f, 10.0f, 0.0f});
+            Rigidbody2D* rb_e = add_body(go_e, 1);
+            rb_e->interpolation = 2;
+            set_body_velocity(rb_e, {20.0f, 0.0f});
+            set_body_angular_velocity(rb_e, 90.0f);
+
+            GameObject* go_edyn = make_go("reset_extrap_dyn", {0.0f, 20.0f, 0.0f});
+            add_box(go_edyn, {1.0f, 1.0f});
+            Rigidbody2D* rb_edyn = add_body(go_edyn, 0);
+            rb_edyn->interpolation = 2;
+
+            GameObject* go_edit = make_go("reset_edit", {0.0f, 30.0f, 0.0f});
+            Rigidbody2D* rb_edit = add_body(go_edit, 1);
+            rb_edit->interpolation = 1;
+            set_body_velocity(rb_edit, {20.0f, 0.0f});
+
+            fixed_update(0.02f, 0.02);  // i: 0->0.4, e: 0->0.4 & 0->1.8 deg, edyn: vy=-0.2, y=19.996
+            frame_update(0.005f, 0.025);  // t = 0.25, dt_ex = 0.005
+            expect(near_f(go_i->transform()->position().x, 0.1f) && near_f(rb_i->synced.x, 0.4f),
+                   (std::string(tag) + "33a: interpolate writes visual 0.1 without corrupting rb->synced (0.4)").c_str());
+            expect(near_f(go_e->transform()->position().x, 0.5f) &&
+                       near_f(transform_pose(go_e->transform()).angle, (1.8f + 0.45f) * kDegToRad, 1e-3f),
+                   (std::string(tag) + "33a: Extrapolate advances position and angle forward by velocity*dt").c_str());
+            expect(near_f(go_edyn->transform()->position().y, 19.996f + (-0.2f) * 0.005f, 1e-4f),
+                   (std::string(tag) + "33a: dynamic Extrapolate uses post-step velocity").c_str());
+
+            // SyncTransforms() while displaying visual pose must NOT drag b2Body back to 0.1.
+            sync_transforms();
+            expect(near_f(body_pose(rb_i).x, 0.4f) && near_f(body_pose(rb_e).x, 0.4f),
+                   (std::string(tag) + "33a: SyncTransforms while interpolated does not corrupt b2Body pose").c_str());
+
+            // Scale + Z edit on go_i; external XY teleport on go_edit.
+            set_scale(go_i, {-1.0f, 1.0f, 1.0f});
+            const Vector3 cur_i = go_i->transform()->position();
+            go_i->transform()->set_position({cur_i.x, cur_i.y, 9.5f});
+            go_edit->transform()->set_position({77.0f, 30.0f, 0.0f});
+
+            reset_interpolation();
+            expect(near_f(go_i->transform()->position().x, 0.4f) && near_f(go_i->transform()->position().z, 9.5f) &&
+                       near_f(go_i->transform()->local_scale.x, -1.0f),
+                   (std::string(tag) + "33a: reset_interpolation restores XY to interp_to while preserving Z and scale").c_str());
+            expect(near_f(go_e->transform()->position().x, 0.4f) &&
+                       near_f(transform_pose(go_e->transform()).angle, 1.8f * kDegToRad, 1e-3f),
+                   (std::string(tag) + "33a: reset_interpolation restores Extrapolate Transform to interp_to").c_str());
+            expect(near_f(go_edit->transform()->position().x, 77.0f),
+                   (std::string(tag) + "33a: reset_interpolation preserves external Transform teleport").c_str());
+
+            fixed_update(0.02f, 0.04);
+            expect(near_f(body_pose(rb_i).x, 0.8f) && near_f(body_pose(rb_e).x, 0.8f) &&
+                       near_f(body_pose(rb_edit).x, 77.4f),
+                   (std::string(tag) + "33a: subsequent FixedUpdate steps from interp_to and edited teleport").c_str());
+
+            destroy(go_edit);
+            destroy(go_edyn);
+            destroy(go_e);
+            destroy(go_i);
+        }
+
+        // 33b. Large-step MovePosition / MoveRotation (> 2.0 units / > 90 deg) reach target in 1 step for both
+        //      Kinematic and Dynamic bodies, while normal linearVelocity remains clamped at b2_maxTranslation (2.0).
+        {
+            begin();
+            settings().gravity = {0, 0};
+
+            GameObject* k_go = make_go("move_big_kin", {0.0f, 0.0f, 0.0f});
+            add_box(k_go, {1.0f, 1.0f});
+            Rigidbody2D* k_rb = add_body(k_go, 1);
+
+            GameObject* d_go = make_go("move_big_dyn", {0.0f, 10.0f, 0.0f});
+            add_box(d_go, {1.0f, 1.0f});
+            Rigidbody2D* d_rb = add_body(d_go, 0);
+
+            GameObject* v_go = make_go("vel_clamped", {0.0f, 20.0f, 0.0f});
+            add_box(v_go, {1.0f, 1.0f});
+            Rigidbody2D* v_rb = add_body(v_go, 0);
+            set_body_velocity(v_rb, {500.0f, 0.0f});
+
+            steps(1);
+            k_rb->move_position = true;
+            k_rb->move_target = {10.0f, 0.0f};
+            k_rb->move_rotation = true;
+            k_rb->move_angle = 135.0f * kDegToRad;
+            note_move(k_rb, true, true);
+
+            d_rb->move_position = true;
+            d_rb->move_target = {10.0f, 10.0f};
+            d_rb->move_rotation = true;
+            d_rb->move_angle = 135.0f * kDegToRad;
+            note_move(d_rb, true, true);
+
+            const float vx0 = body_pose(v_rb).x;
+            steps(1);
+            expect(near_f(body_pose(k_rb).x, 10.0f, 1e-3f) &&
+                       near_f(body_pose(k_rb).angle, 135.0f * kDegToRad, 1e-3f) &&
+                       near_f(k_go->transform()->position().x, 10.0f, 1e-3f),
+                   "33b: Kinematic MovePosition (10u) and MoveRotation (135 deg) reach target in one step");
+            expect(near_f(body_pose(d_rb).x, 10.0f, 1e-3f) &&
+                       near_f(body_pose(d_rb).angle, 135.0f * kDegToRad, 1e-3f),
+                   "33b: Dynamic MovePosition (10u) and MoveRotation (135 deg) reach target in one step");
+            expect(near_f(body_pose(v_rb).x - vx0, 2.0f, 1e-3f),
+                   "33b: normal linearVelocity remains clamped at b2_maxTranslation (2.0 units/step)");
+
+            destroy(v_go);
+            destroy(d_go);
+            destroy(k_go);
+        }
+
+        // 33c. Rigidbody2D.position / rotation setters: Static writeback, preservation across scale/Z edits and
+        //      prior un-synced Transform moves, and override by subsequent Transform.position edits.
+        {
+            begin();
+            settings().gravity = {0, 0};
+
+            GameObject* s_go = make_go("set_static", {0.0f, 0.0f, 0.0f});
+            add_box(s_go, {1.0f, 1.0f});
+            Rigidbody2D* s_rb = add_body(s_go, 2);  // Static
+
+            GameObject* k_go = make_go("set_kin_scale", {0.0f, 10.0f, 0.0f});
+            add_box(k_go, {1.0f, 1.0f});
+            Rigidbody2D* k_rb = add_body(k_go, 1);
+
+            GameObject* d_go = make_go("set_dyn_override", {0.0f, 20.0f, 0.0f});
+            add_box(d_go, {1.0f, 1.0f});
+            Rigidbody2D* d_rb = add_body(d_go, 0);
+
+            GameObject* p_go = make_go("set_after_tr_move", {0.0f, 30.0f, 0.0f});
+            add_box(p_go, {1.0f, 1.0f});
+            Rigidbody2D* p_rb = add_body(p_go, 1);
+
+            steps(1);
+
+            set_body_position(s_rb, {5.0f, 0.0f});
+            set_body_angle(s_rb, 45.0f * kDegToRad);
+            expect(near_f(body_pose(s_rb).x, 5.0f) && near_f(s_go->transform()->position().x, 0.0f),
+                   "33c: Static set_body_position updates b2Body immediately without immediate Transform write");
+
+            set_body_position(k_rb, {5.0f, 10.0f});
+            set_scale(k_go, {-1.0f, 1.0f, 1.0f});
+
+            set_body_position(d_rb, {5.0f, 20.0f});
+            d_go->transform()->set_position({9.0f, 20.0f, 0.0f});
+
+            p_go->transform()->set_position({1.0f, 30.0f, 0.0f});
+            set_body_position(p_rb, {5.0f, 30.0f});
+
+            steps(1);
+            expect(near_f(body_pose(s_rb).x, 5.0f) && near_f(s_go->transform()->position().x, 5.0f) &&
+                       near_f(transform_pose(s_go->transform()).angle, 45.0f * kDegToRad, 1e-3f),
+                   "33c: Static Rigidbody2D writes updated rb.position/rotation back to Transform after step");
+            expect(near_f(body_pose(k_rb).x, 5.0f) && near_f(k_go->transform()->position().x, 5.0f),
+                   "33c: scale change after set_body_position does not clobber rb.position back to stale Transform");
+            expect(near_f(body_pose(d_rb).x, 9.0f) && near_f(d_go->transform()->position().x, 9.0f),
+                   "33c: later explicit Transform.position edit overrides earlier set_body_position");
+            expect(near_f(body_pose(p_rb).x, 5.0f) && near_f(p_go->transform()->position().x, 5.0f),
+                   "33c: set_body_position after unsynced Transform move is not clobbered at next step");
+
+            destroy(p_go);
+            destroy(d_go);
+            destroy(k_go);
+            destroy(s_go);
+        }
+
+        // 33d. Sleeping dynamic bodies wake when supporting static colliders/bodies move, scale, change layer,
+        //      or lose collision via layer_matrix_changed().
+        {
+            begin();
+            settings().gravity = {0, -10.0f};
+            constexpr int kDynLayer = 14, kFloorLayer = 15, kOtherLayer = 16;
+            settings().layer_collision[kDynLayer] &= ~(1u << kOtherLayer);
+            settings().layer_collision[kOtherLayer] &= ~(1u << kDynLayer);
+
+            auto make_pair = [&](const char* name, float x, bool static_rb, Rigidbody2D*& out_dyn,
+                                 GameObject*& out_floor, Rigidbody2D*& out_floor_rb) {
+                out_floor = make_go(name, {x, 0.0f, 0.0f}, kFloorLayer);
+                out_floor_rb = static_rb ? add_body(out_floor, 2) : nullptr;
+                add_box(out_floor, {4.0f, 1.0f});
+                GameObject* d = make_go("dyn", {x, 1.0f, 0.0f}, kDynLayer);
+                add_box(d, {1.0f, 1.0f});
+                out_dyn = add_body(d, 0);
+                return d;
+            };
+            Rigidbody2D *da, *db, *dc, *dd, *de, *df;
+            Rigidbody2D *fa_rb, *fb_rb, *fc_rb, *fd_rb, *fe_rb, *ff_rb;
+            GameObject *fa, *fb, *fc, *fd, *fe, *ff;
+            GameObject* go_a = make_pair("fa", 0.0f, false, da, fa, fa_rb);
+            GameObject* go_b = make_pair("fb", 10.0f, true, db, fb, fb_rb);
+            GameObject* go_c = make_pair("fc", 20.0f, true, dc, fc, fc_rb);
+            GameObject* go_d = make_pair("fd", 30.0f, false, dd, fd, fd_rb);
+            GameObject* go_e = make_pair("fe", 40.0f, false, de, fe, fe_rb);
+            GameObject* go_f = make_pair("ff", 50.0f, false, df, ff, ff_rb);
+
+            // Let all 6 settle naturally and sleep.
+            steps(80);
+            expect(!da->body->IsAwake() && !db->body->IsAwake() && !dc->body->IsAwake() &&
+                       !dd->body->IsAwake() && !de->body->IsAwake() && !df->body->IsAwake(),
+                   "33d: all 6 settled dynamic boxes are asleep on their static floors");
+            const float y0 = body_pose(da).y;
+
+            fa->transform()->set_position({0.0f, -10.0f, 0.0f});          // static own_body move
+            fb->transform()->set_position({10.0f, -10.0f, 0.0f});         // static Rigidbody2D Transform move
+            set_body_position(fc_rb, {20.0f, -10.0f});                    // static Rigidbody2D set_body_position
+            set_scale(fd, {1.0f, 0.2f, 1.0f});                            // static Transform-driven scale rebuild
+            fe->layer = kOtherLayer;                                      // static gameObject.layer change
+            bump_layer_generation();
+
+            steps(5);
+            expect(da->body->IsAwake() && body_pose(da).y < y0 - 0.01f,
+                   "33d: moving static own_body collider wakes sleeping dynamic body");
+            expect(db->body->IsAwake() && body_pose(db).y < y0 - 0.01f,
+                   "33d: moving static Rigidbody2D via Transform wakes sleeping dynamic body");
+            expect(dc->body->IsAwake() && body_pose(dc).y < y0 - 0.01f,
+                   "33d: moving static Rigidbody2D via set_body_position wakes sleeping dynamic body");
+            expect(dd->body->IsAwake() && body_pose(dd).y < y0 - 0.01f,
+                   "33d: scaling static collider wakes sleeping dynamic body");
+            expect(de->body->IsAwake() && body_pose(de).y < y0 - 0.01f,
+                   "33d: changing static collider layer wakes sleeping dynamic body");
+            expect(!df->body->IsAwake(), "33d: untouched 6th body remains asleep before layer_matrix_changed");
+
+            settings().layer_collision[kDynLayer] &= ~(1u << kFloorLayer);
+            settings().layer_collision[kFloorLayer] &= ~(1u << kDynLayer);
+            layer_matrix_changed();
+            steps(5);
+            expect(df->body->IsAwake() && body_pose(df).y < y0 - 0.01f,
+                   "33d: layer_matrix_changed wakes sleeping dynamic body");
+
+            destroy(go_f); destroy(ff);
+            destroy(go_e); destroy(fe);
+            destroy(go_d); destroy(fd);
+            destroy(go_c); destroy(fc);
+            destroy(go_b); destroy(fb);
+            destroy(go_a); destroy(fa);
+        }
+
+        // 33e. Multi-fixture internal seam suppression when queriesStartInColliders == false, plus
+        //      GetRayIntersection trigger, XY-plane (|d.z| <= 1e-6), and infinite-distance fraction fixes.
+        {
+            begin();
+            settings().gravity = {0, 0};
+
+            // Vertical CapsuleCollider2D at (0, 0), size (1, 3): 3 fixtures (box + 2 end circles).
+            GameObject* cap_go = make_go("seam_cap", {0.0f, 0.0f, 0.0f});
+            auto* cap = new Collider2D(ClassID::CapsuleCollider2D);
+            cap->size = {1.0f, 3.0f};
+            cap->direction = 0;
+            cap_go->add_component(cap);
+            mark_dirty();
+
+            // Concave L-shaped PolygonCollider2D at (10, 0): decomposed into 2 convex fixtures.
+            GameObject* poly_go = make_go("seam_poly", {10.0f, 0.0f, 0.0f});
+            auto* poly = new Collider2D(ClassID::PolygonCollider2D);
+            poly->paths = {{{0, 0}, {2, 0}, {2, 1}, {1, 1}, {1, 2}, {0, 2}}};
+            poly_go->add_component(poly);
+            mark_dirty();
+
+            // Distant box beyond the capsule to verify valid exterior hits are still returned.
+            GameObject* beyond_go = make_go("seam_beyond", {0.0f, 5.0f, 0.0f});
+            Collider2D* beyond = add_box(beyond_go, {2.0f, 1.0f});
+
+            // GetRayIntersection solid & trigger targets at z = 0.
+            GameObject* ri_solid_go = make_go("ri_solid", {50.0f, 0.0f, 0.0f});
+            Collider2D* ri_solid = add_box(ri_solid_go, {2.0f, 2.0f}, false);
+            GameObject* ri_trig_go = make_go("ri_trig", {55.0f, 0.0f, 0.0f});
+            Collider2D* ri_trig = add_box(ri_trig_go, {2.0f, 2.0f}, true);
+
+            steps(1);
+            ContactFilter all;
+            settings().queries_start_in_colliders = false;
+
+            auto cap_rays = raycast({0.0f, 0.0f}, {0.0f, 1.0f}, 3.0f, all);
+            Hit cap_first{};
+            const bool cap_first_hit = raycast_first({0.0f, 0.0f}, {0.0f, 1.0f}, 3.0f, all, cap_first);
+            auto cap_sc = shape_cast(0, {0.0f, 0.0f}, {0.1f, 0.1f}, 0.0f, 0, {0.0f, 1.0f}, 3.0f, all);
+            expect(cap_rays.empty() && !cap_first_hit && cap_sc.empty(),
+                   "33e: CapsuleCollider2D internal seams suppressed for raycast/raycast_first/shape_cast when queriesStartInColliders=false");
+
+            Hit beyond_hit{};
+            expect(raycast_first({0.0f, 0.0f}, {0.0f, 1.0f}, 10.0f, all, beyond_hit) && beyond_hit.collider == beyond,
+                   "33e: raycast starting inside capsule still hits exterior collider beyond it");
+
+            auto poly_rays = raycast({10.5f, 0.5f}, {0.0f, 1.0f}, 2.0f, all);
+            Hit poly_first{};
+            const bool poly_first_hit = raycast_first({10.5f, 0.5f}, {0.0f, 1.0f}, 2.0f, all, poly_first);
+            auto poly_sc = shape_cast(0, {10.5f, 0.5f}, {0.1f, 0.1f}, 0.0f, 0, {0.0f, 1.0f}, 2.0f, all);
+            expect(poly_rays.empty() && !poly_first_hit && poly_sc.empty(),
+                   "33e: PolygonCollider2D internal seams suppressed for raycast/raycast_first/shape_cast when queriesStartInColliders=false");
+            settings().queries_start_in_colliders = true;
+
+            // GetRayIntersection tests.
+            settings().queries_hit_triggers = true;
+            auto ri_t_on = ray_intersection({55.0f, 0.0f, -5.0f}, {0.0f, 0.0f, 1.0f}, 20.0f, -1);
+            settings().queries_hit_triggers = false;
+            auto ri_t_off = ray_intersection({55.0f, 0.0f, -5.0f}, {0.0f, 0.0f, 1.0f}, 20.0f, -1);
+            settings().queries_hit_triggers = true;
+            expect(ri_t_on.size() == 1 && ri_t_on[0].collider == ri_trig && ri_t_off.empty(),
+                   "33e: GetRayIntersection respects queriesHitTriggers");
+
+            auto ri_xy0 = ray_intersection({50.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f, -1);
+            auto ri_xym5 = ray_intersection({50.0f, 0.0f, -5.0f}, {1.0f, 0.0f, 0.0f}, 10.0f, -1);
+            expect(ri_xy0.empty() && ri_xym5.empty(),
+                   "33e: GetRayIntersection returns no hit for XY-parallel ray (|d.z| <= 1e-6)");
+
+            auto ri_inf = ray_intersection({50.0f, 0.0f, -5.0f}, {0.0f, 0.0f, 1.0f},
+                                           std::numeric_limits<float>::infinity(), -1);
+            auto ri_fin = ray_intersection({50.0f, 0.0f, -5.0f}, {0.0f, 0.0f, 1.0f}, 20.0f, -1);
+            expect(ri_inf.size() == 1 && ri_inf[0].collider == ri_solid &&
+                       near_f(ri_inf[0].distance, 5.0f) && near_f(ri_inf[0].fraction, 5.0f),
+                   "33e: GetRayIntersection with +inf distance sets fraction = t (matching Unity 6000.3)");
+            expect(ri_fin.size() == 1 && ri_fin[0].collider == ri_solid &&
+                       near_f(ri_fin[0].distance, 5.0f) && near_f(ri_fin[0].fraction, 0.25f),
+                   "33e: GetRayIntersection with finite distance sets fraction = t / distance");
+
+            destroy(ri_trig_go);
+            destroy(ri_solid_go);
+            destroy(beyond_go);
+            destroy(poly_go);
+            destroy(cap_go);
         }
     }
 

@@ -1,0 +1,27 @@
+BEGIN physics2d-core default
+fixed_interp step=1 itx=p:0 itr=p:0 irbx=p:0 emtx=p:0 iedx=p:0
+hulls b01=1:0:1 b006=1:0:1 b002=0:1:0 b001=0:1 cap=0:1:1 sliver=1:0:1 micro=0
+set_static_imm rbx=p:50000 tx=p:0 rbr=p:450000 tr=p:0
+torque_imm imp_w=p:5729578
+seams_si0 cap_ray=0 cap_cir=0
+rb_cast_move n=2 h0=CastTarget;start=p:0,p:5200000 h1=CastTarget;start=p:0,p:5200000
+ray_isect trig_on=RayIsectTrig trig_off=none xy_z0=none xy_zm5=none inf=p:50000;p:50000 fin=p:50000;p:2500
+update_interp f=1 itx=p:1000 itr=p:9000 irbx=p:2000 etx=p:3000 edty=p:199940 edvy=p:-2000 emtx=p:2000 iedx=p:1000
+update_interp f=2 itx=p:2000 itr=p:18000 irbx=p:2000 etx=p:4000 edty=p:199920 edvy=p:-2000 emtx=p:2000 iedx=p:2000
+fixed_interp step=2 itx=p:2000 itr=p:18000 irbx=p:2000 emtx=p:2000 iedx=p:2000
+move_after kx=p:100000 kr=p:1350000 ktx=p:100000 dx=p:100000 dr=p:1350000 dwx=p:100000
+set_after stat_rbx=p:50000 stat_tx=p:50000 stat_tr=p:450000 kin_rbx=p:50000 kin_tx=p:50000 dyn_rbx=p:90000 dyn_tx=p:90000
+torque_after imp_w=p:5729578 frc_w=p:114592
+update_interp f=3 itx=p:3000 itr=p:27000 irbx=p:4000 etx=p:5000 edty=p:199840 edvy=p:-4000 emtx=p:4000 iedx=p:3000
+update_interp f=4 itx=p:4000 itr=p:36000 irbx=p:4000 etx=p:6000 edty=p:199800 edvy=p:-4000 emtx=p:4000 iedx=p:500000
+fixed_interp step=3 itx=p:4000 itr=p:36000 irbx=p:4000 emtx=p:4000 iedx=p:500000
+wake_before sleep=11111
+update_interp f=5 itx=p:5000 itr=p:45000 irbx=p:6000 etx=p:7000 edty=p:199700 edvy=p:-6000 emtx=p:6000 iedx=p:501000
+update_interp f=6 itx=p:6000 itr=p:54000 irbx=p:6000 etx=p:8000 edty=p:199640 edvy=p:-6000 emtx=p:6000 iedx=p:502000
+fixed_interp step=4 itx=p:6000 itr=p:54000 irbx=p:6000 emtx=p:6000 iedx=p:502000
+update_interp f=7 itx=p:7000 itr=p:63000 irbx=p:8000 etx=p:9000 edty=p:199520 edvy=p:-8000 emtx=p:8000 iedx=p:503000
+update_interp f=8 itx=p:8000 itr=p:72000 irbx=p:8000 etx=p:10000 edty=p:199440 edvy=p:-8000 emtx=p:8000 iedx=p:504000
+fixed_interp step=5 itx=p:8000 itr=p:72000 irbx=p:8000 emtx=p:8000 iedx=p:504000
+wake_after sleep=00000 ay=p:4009942 by=p:4009942 cy=p:4009942 dy=p:4009942 ey=p:4009942
+update_interp f=9 itx=p:9000 itr=p:81000 irbx=p:10000 etx=p:11000 edty=p:199300 edvy=p:-10000 emtx=p:10000 iedx=p:505000
+END

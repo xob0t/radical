@@ -56,7 +56,7 @@ function(radical_box2d_write rel text)
   endif()
 endfunction()
 
-set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_broad_phase.h include/box2d/b2_distance_joint.h
+set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_body.h include/box2d/b2_broad_phase.h include/box2d/b2_distance_joint.h
   include/box2d/b2_dynamic_tree.h include/box2d/b2_fixture.h include/box2d/b2_math.h include/box2d/b2_world.h)
 file(GLOB RADICAL_B2_HEADERS RELATIVE ${box2d_SOURCE_DIR} ${box2d_SOURCE_DIR}/include/box2d/*.h)
 list(REMOVE_ITEM RADICAL_B2_HEADERS ${RADICAL_B2_EDITED_HEADERS})
@@ -256,6 +256,28 @@ radical_box2d_replace(RADICAL_B2_WORLD src/dynamics/b2_world.cpp
   "void b2World::SetSensorPairs(bool flag)\n{\n\tb2BroadPhase* broadPhase = &m_contactManager.m_broadPhase;\n\tif (broadPhase->GetSensorPairs() == flag)\n\t{\n\t\treturn;\n\t}\n\n\tbroadPhase->SetSensorPairs(flag);\n\tfor (b2Body* b = m_bodyList; b; b = b->m_next)\n\t{\n\t\tfor (b2Fixture* f = b->m_fixtureList; f; f = f->m_next)\n\t\t{\n\t\t\tif (f->m_isSensor == false)\n\t\t\t{\n\t\t\t\tcontinue;\n\t\t\t}\n\n\t\t\tfor (int32 i = 0; i < f->m_proxyCount; ++i)\n\t\t\t{\n\t\t\t\tbroadPhase->SetProxyNoPairs(f->m_proxies[i].proxyId, flag == false);\n\t\t\t}\n\t\t}\n\t}\n}\n\nb2World::~b2World()")
 radical_box2d_write(src/dynamics/b2_world.cpp "${RADICAL_B2_WORLD}")
 list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_world.cpp)
+# Unclamped MovePosition / MoveRotation: Box2D's island integration clamps h*v to b2_maxTranslation (2.0) and h*w to
+# b2_maxRotation (pi/2). Unity's Rigidbody2D.MovePosition / MoveRotation reach their target in one step even beyond
+# those limits (verified in conformance probe physics2d-core), while normal velocities remain clamped.
+radical_box2d_read(RADICAL_B2_BODY_H include/box2d/b2_body.h)
+radical_box2d_replace(RADICAL_B2_BODY_H include/box2d/b2_body.h
+  "\tvoid SetBullet(bool flag);"
+  "\tvoid SetBullet(bool flag);\n\n\t/// Radical: skip b2_maxTranslation / b2_maxRotation clamping during this step (MovePosition / MoveRotation).\n\tvoid SetUnclampedMove(bool translation, bool rotation)\n\t{\n\t\tif (translation) m_flags |= e_unclampedTranslationFlag;\n\t\telse m_flags &= ~e_unclampedTranslationFlag;\n\t\tif (rotation) m_flags |= e_unclampedRotationFlag;\n\t\telse m_flags &= ~e_unclampedRotationFlag;\n\t}")
+radical_box2d_replace(RADICAL_B2_BODY_H include/box2d/b2_body.h
+  "\t\te_toiFlag\t\t\t= 0x0040"
+  "\t\te_toiFlag\t\t\t= 0x0040,\n\t\te_unclampedTranslationFlag\t= 0x0080,\n\t\te_unclampedRotationFlag\t\t= 0x0100")
+radical_box2d_write(include/box2d/b2_body.h "${RADICAL_B2_BODY_H}")
+radical_box2d_read(RADICAL_B2_ISLAND_CPP src/dynamics/b2_island.cpp)
+radical_box2d_replace(RADICAL_B2_ISLAND_CPP src/dynamics/b2_island.cpp
+  "\t\t// Check for large velocities\n\t\tb2Vec2 translation = h * v;\n\t\tif (b2Dot(translation, translation) > b2_maxTranslationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxTranslation / translation.Length();\n\t\t\tv *= ratio;\n\t\t}\n\n\t\tfloat rotation = h * w;\n\t\tif (rotation * rotation > b2_maxRotationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxRotation / b2Abs(rotation);\n\t\t\tw *= ratio;\n\t\t}\n\n\t\t// Integrate\n\t\tc += h * v;\n\t\ta += h * w;\n\n\t\tm_positions[i].c = c;\n\t\tm_positions[i].a = a;\n\t\tm_velocities[i].v = v;\n\t\tm_velocities[i].w = w;\n\t}\n\n\t// Solve position constraints"
+  "\t\t// Check for large velocities\n\t\tb2Vec2 translation = h * v;\n\t\tif (!(m_bodies[i]->m_flags & b2Body::e_unclampedTranslationFlag) && b2Dot(translation, translation) > b2_maxTranslationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxTranslation / translation.Length();\n\t\t\tv *= ratio;\n\t\t}\n\n\t\tfloat rotation = h * w;\n\t\tif (!(m_bodies[i]->m_flags & b2Body::e_unclampedRotationFlag) && rotation * rotation > b2_maxRotationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxRotation / b2Abs(rotation);\n\t\t\tw *= ratio;\n\t\t}\n\n\t\t// Integrate\n\t\tc += h * v;\n\t\ta += h * w;\n\n\t\tm_positions[i].c = c;\n\t\tm_positions[i].a = a;\n\t\tm_velocities[i].v = v;\n\t\tm_velocities[i].w = w;\n\t}\n\n\t// Solve position constraints")
+radical_box2d_replace(RADICAL_B2_ISLAND_CPP src/dynamics/b2_island.cpp
+  "\t\t// Check for large velocities\n\t\tb2Vec2 translation = h * v;\n\t\tif (b2Dot(translation, translation) > b2_maxTranslationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxTranslation / translation.Length();\n\t\t\tv *= ratio;\n\t\t}\n\n\t\tfloat rotation = h * w;\n\t\tif (rotation * rotation > b2_maxRotationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxRotation / b2Abs(rotation);\n\t\t\tw *= ratio;\n\t\t}\n\n\t\t// Integrate\n\t\tc += h * v;\n\t\ta += h * w;\n\n\t\tm_positions[i].c = c;\n\t\tm_positions[i].a = a;\n\t\tm_velocities[i].v = v;\n\t\tm_velocities[i].w = w;\n\n\t\t// Sync bodies"
+  "\t\t// Check for large velocities\n\t\tb2Vec2 translation = h * v;\n\t\tif (!(m_bodies[i]->m_flags & b2Body::e_unclampedTranslationFlag) && b2Dot(translation, translation) > b2_maxTranslationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxTranslation / translation.Length();\n\t\t\tv *= ratio;\n\t\t}\n\n\t\tfloat rotation = h * w;\n\t\tif (!(m_bodies[i]->m_flags & b2Body::e_unclampedRotationFlag) && rotation * rotation > b2_maxRotationSquared)\n\t\t{\n\t\t\tfloat ratio = b2_maxRotation / b2Abs(rotation);\n\t\t\tw *= ratio;\n\t\t}\n\n\t\t// Integrate\n\t\tc += h * v;\n\t\ta += h * w;\n\n\t\tm_positions[i].c = c;\n\t\tm_positions[i].a = a;\n\t\tm_velocities[i].v = v;\n\t\tm_velocities[i].w = w;\n\n\t\t// Sync bodies")
+radical_box2d_write(src/dynamics/b2_island.cpp "${RADICAL_B2_ISLAND_CPP}")
+list(REMOVE_ITEM RADICAL_BOX2D_SOURCES ${box2d_SOURCE_DIR}/src/dynamics/b2_island.cpp)
+list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_island.cpp)
+
 add_library(radical_box2d STATIC ${RADICAL_BOX2D_SOURCES})
 target_include_directories(radical_box2d SYSTEM PUBLIC ${RADICAL_B2_COPY}/include)
 target_include_directories(radical_box2d PRIVATE ${box2d_SOURCE_DIR}/src ${box2d_SOURCE_DIR}/src/dynamics)

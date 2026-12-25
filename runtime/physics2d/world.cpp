@@ -862,6 +862,52 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     if (synced_changed || !own) t->mark_physics_dirty();
 }
 
+bool g_any_interp_displayed = false;
+
+// Writes an interpolated/extrapolated visual pose onto `rb`'s Transform without touching `rb->synced` (which stays
+// at the simulation pose `interp_to`). Tracks `interp_displayed_pose` and `interp_written_version` so
+// `reset_interpolation()` and `sync_body_pose()` can distinguish our visual write from an external script edit.
+void write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
+    Transform* t = transform_of(rb);
+    if (!t) return;
+    uint64_t before = 0;
+    bool rigid = t->local_rotation.x == 0.0f && t->local_rotation.y == 0.0f;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (cur->transform_version > before) before = cur->transform_version;
+        if (cur != t && (cur->local_scale.x != cur->local_scale.y ||
+                         cur->local_rotation.x != 0.0f || cur->local_rotation.y != 0.0f))
+            rigid = false;
+    }
+    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
+    const Pose now = transform_pose(t);
+    const bool write_pos =
+        std::fabs(p.x - now.x) > 1e-6f * (1 + std::fabs(p.x)) || std::fabs(p.y - now.y) > 1e-6f * (1 + std::fabs(p.y));
+    if (write_pos) {
+        const float z = t->position().z;
+        t->set_position({p.x, p.y, z});
+    }
+    const float delta = wrap_angle(angle - now.angle);
+    const bool write_rot = std::fabs(delta) > 1e-6f;
+    if (write_rot) {
+        const detmath::SinCos h = detmath::sincos(delta * 0.5f);
+        const Quaternion q{0, 0, h.s, h.c};
+        t->set_rotation(q * t->rotation());
+    }
+    const uint64_t after = std::max(before, t->transform_version);
+    rb->interp_displayed = true;
+    rb->interp_displayed_pose = {p.x, p.y, wrap_angle(angle)};
+    rb->interp_written_version = own ? after : 0;
+    g_any_interp_displayed = true;
+    if (own) {
+        rb->accounted_version = after;
+    } else {
+        rb->written_version = 0;
+        rb->accounted_version = 0;
+        rb->has_synced_body_basis = false;
+        t->mark_physics_dirty();
+    }
+}
+
 // How deep a Transform sits (parents are written before their children's bodies).
 int depth_of(const Transform* t) {
     int d = 0;
@@ -905,14 +951,32 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out, 
     bool dropped = false;
     auto polygon = [&](const geom::Path& pts, float extra_radius) -> bool {
         geom::Path hull = geom::convex_hull(pts, weld);
-        if (hull.size() < 3 || geom::signed_area(hull) < min_area || hull.size() > size_t(b2_maxPolygonVertices))
-            return false;
-        b2Vec2 v[b2_maxPolygonVertices];
-        for (size_t i = 0; i < hull.size(); i++) v[i] = {hull[i].x, hull[i].y};
+        const size_t n = hull.size();
+        if (n < 3 || n > size_t(b2_maxPolygonVertices) || geom::signed_area(hull) < min_area) return false;
+        b2Hull bh{};
+        bh.count = int32(n);
+        for (size_t i = 0; i < n; i++) {
+            if (!std::isfinite(hull[i].x) || !std::isfinite(hull[i].y)) return false;
+            bh.points[i] = {hull[i].x, hull[i].y};
+        }
+        // Construct b2Hull directly and call b2PolygonShape::Set(const b2Hull&) instead of Set(v, n) so Box2D 2.4.2's
+        // 4*b2_linearSlop (0.02) b2ComputeHull weld doesn't drop thin valid walls, boxes, or capsule center rectangles
+        // that Box2D 2.3 / Unity accept (welding at 0.5*b2_linearSlop = 0.0025). Validate every precondition Box2D's
+        // Set(const b2Hull&), ComputeCentroid, and ComputeMass assert in float32 (shifted by v[0] to match Box2D).
+        float f32_area = 0.0f;
+        const b2Vec2 origin = bh.points[0];
+        for (size_t i = 0; i < n; i++) {
+            const b2Vec2 a = bh.points[i];
+            const b2Vec2 b = bh.points[(i + 1) % n];
+            const b2Vec2 c = bh.points[(i + 2) % n];
+            const b2Vec2 edge = b - a;
+            if (!(edge.LengthSquared() > b2_epsilon * b2_epsilon)) return false;
+            if (!(b2Cross(edge, c - b) > 0.0f)) return false;
+            if (i > 0 && i + 1 < n) f32_area += 0.5f * b2Cross(a - origin, b - origin);
+        }
+        if (!(f32_area > b2_epsilon) || !std::isfinite(f32_area)) return false;
         auto s = std::make_unique<b2PolygonShape>();
-        // Box2D's b2ComputeHull welds at 4*b2_linearSlop and drops nearly-collinear points within 2*b2_linearSlop;
-        // when it rejects a sliver, Set() returns false and leaves m_count == 0 with uninitialized m_vertices/m_normals.
-        if (!s->Set(v, int32(hull.size())) || s->m_count < 3) return false;
+        s->Set(bh);
         s->m_radius = b2_polygonRadius + std::max(0.0f, extra_radius);
         out.push_back({std::move(s), 1.0f});
         return true;
@@ -1109,8 +1173,8 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     if (rb && rb->body) {
         c->host = rb->body;
         c->own_body = false;
-        host_pose = rb->synced;
-        // Fixtures bake relative_to(rb->synced, w). If rb->synced does not exactly match body_t's current
+        host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
+        // Fixtures bake relative_to(host_pose, w). If host_pose does not exactly match body_t's current
         // pose or body_t's unrotated linear basis differs from synced_body_basis, invalidate the basis cache
         // so the next sync_body_pose() bumps collider_pose_seq and rebuilds this collider once synced catches up.
         if (rb->has_synced_body_basis) {
@@ -1119,7 +1183,7 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
                 rb->has_synced_body_basis = false;
             } else {
                 const Pose bp = transform_pose(body_t);
-                if (bp.x != rb->synced.x || bp.y != rb->synced.y || bp.angle != rb->synced.angle) {
+                if (bp.x != host_pose.x || bp.y != host_pose.y || bp.angle != host_pose.angle) {
                     rb->has_synced_body_basis = false;
                 } else {
                     Affine bw;
@@ -1241,6 +1305,9 @@ void create_body(Rigidbody2D* rb) {
     rb->collider_pose_seq++;
     g_pose_full_dirty = true;
     rb->interp_valid = false;
+    rb->interp_displayed = false;
+    rb->interp_written_version = 0;
+    rb->body_pose_dirty = false;
     apply_mass(rb);
 }
 
@@ -1268,6 +1335,9 @@ void destroy_body(Rigidbody2D* rb) {
     g_live_dirty = true;
     g_joints_dirty = true;
     rb->interp_valid = false;  // as write_pose leaves a body out of the world
+    rb->interp_displayed = false;
+    rb->interp_written_version = 0;
+    rb->body_pose_dirty = false;
     rb->has_synced = false;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
@@ -1758,6 +1828,39 @@ void wake_overlapping(Collider2D* c) {
     cb.bp->Query(&cb, around);
 }
 
+// Wakes every non-static body overlapping any fixture on `b` (used when a static Rigidbody2D moves).
+void wake_body_overlapping(b2Body* b) {
+    if (!b || !g_world) return;
+    if (b->GetType() != b2_staticBody) b->SetAwake(true);
+    static std::vector<b2AABB> boxes;
+    boxes.clear();
+    b2AABB around;
+    for (b2Fixture* f = b->GetFixtureList(); f; f = f->GetNext())
+        for (int32 i = 0; i < f->GetShape()->GetChildCount(); i++) {
+            const b2AABB& box = f->GetAABB(i);
+            if (boxes.empty()) around = box;
+            else around.Combine(box);
+            boxes.push_back(box);
+        }
+    if (boxes.empty()) return;
+    struct Cb {
+        const b2BroadPhase* bp;
+        const b2Body* self;
+        bool QueryCallback(int32 proxy_id) {
+            b2Body* other = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id))->fixture->GetBody();
+            if (other == self || other->GetType() == b2_staticBody) return true;
+            const b2AABB& fat = bp->GetFatAABB(proxy_id);
+            for (const b2AABB& box : boxes)
+                if (b2TestOverlap(fat, box)) {
+                    other->SetAwake(true);
+                    break;
+                }
+            return true;
+        }
+    } cb{&g_world->GetContactManager().m_broadPhase, b};
+    cb.bp->Query(&cb, around);
+}
+
 // A collider's fixtures made again for its new shape, waking what its old and new shapes touch.
 void rebuild_shape(Collider2D* c) {
     if (!c->host || !g_world) return;
@@ -1786,8 +1889,13 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
     // Moved only by the body's own writes since (write_pose): the Transform shows the synced pose, so there is
     // nothing to set. Its colliders keep comparing the version from before the writes (collider_version) and
     // collider_pose_seq: the body and its Transforms moved together, so where they sit on the body is the same.
-    if (cache_on && rb->has_synced && rb->written_version != 0 && rb->written_version == wv) {
+    if (cache_on && !rb->interp_displayed && rb->has_synced && rb->written_version != 0 && rb->written_version == wv) {
         rb->synced_transform_version = wv;
+        return;
+    }
+    if (cache_on && rb->interp_displayed && rb->interp_written_version != 0 && rb->interp_written_version == wv) {
+        rb->synced_transform_version = wv;
+        rb->accounted_version = wv;
         return;
     }
     Pose p;
@@ -1824,23 +1932,30 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         }
     }
     const bool was_synced = rb->has_synced;
-    const bool moved_body = !was_synced || pose_differs(p, rb->synced);
+    // While Transform displays an interpolated visual pose, only a pose differing from `interp_displayed_pose` is an
+    // external script edit (e.g. teleport + SyncTransforms); unchanged visual poses must not drag the b2Body back.
+    const bool moved_body = rb->interp_displayed ? pose_differs(p, rb->interp_displayed_pose)
+                                                 : (!was_synced || pose_differs(p, rb->synced));
     if (moved_body) {
+        const bool is_static = rb->body->GetType() == b2_staticBody;
+        if (is_static) wake_body_overlapping(rb->body);
         rb->body->SetTransform({p.x, p.y}, p.angle);
-        if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
+        if (is_static) wake_body_overlapping(rb->body);
+        else rb->body->SetAwake(true);
         rb->synced = p;
         rb->has_synced = true;
         rb->synced_pose_seq++;
         rb->interp_valid = false;
+        rb->interp_displayed = false;
+        rb->interp_written_version = 0;
+        rb->body_pose_dirty = false;
     }
     if (cache_on) {
         // Only skip collider pose rechecks when the body pose exactly matches Transform's world pose
-        // (either SetTransform just updated rb->synced to p, or p was already identical to rb->synced).
-        // A sub-tolerance move that leaves rb->synced behind p can shift relative_to(rb->synced, w)
-        // past affine_differs's 1e-5 threshold when |p| is large; clear has_synced_body_basis so both
-        // this sync and the next SetTransform recheck colliders identically to the uncached path.
+        // (either SetTransform just updated rb->synced to p, or p was already identical to the active host pose).
+        const Pose& active_host = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
         const bool pose_exact =
-            moved_body || (p.x == rb->synced.x && p.y == rb->synced.y && p.angle == rb->synced.angle);
+            moved_body || (p.x == active_host.x && p.y == active_host.y && p.angle == active_host.angle);
         if (!pose_exact) {
             rb->has_synced_body_basis = false;
             rb->collider_pose_seq++;
@@ -1890,9 +2005,11 @@ bool shape_pose_equivalent(const Collider2D* c, const Affine& rel, const Affine&
         if (dynamic_solid) return std::isfinite(u.x) && std::isfinite(u.y) && u.x == v.x && u.y == v.y;
         return pose_vec2_close(u, v);
     };
-    // Box2D's b2ComputeHull welds points within 4*b2_linearSlop (0.02) and drops collinear edges within
-    // 2*b2_linearSlop (0.01); never skip rebuilds when any shape dimension is <= 5*b2_linearSlop (0.025).
-    constexpr float kHullBoundaryMargin = 5.0f * b2_linearSlop;
+    // geom::convex_hull welds at 0.5*b2_linearSlop (0.0025), requires signed area >= b2_linearSlop^2 (2.5e-5), and
+    // capsules degenerate to a circle at half <= b2_linearSlop (0.005); never skip rebuilds within 2*b2_linearSlop
+    // (0.01) of those thresholds.
+    constexpr float kHullBoundaryMargin = 2.0f * b2_linearSlop;
+    constexpr float kAreaBoundaryMargin = 4.0f * b2_linearSlop * b2_linearSlop;
     switch (c->class_id) {
         case ClassID::CircleCollider2D: {
             if (!center_matches(rel.apply(c->offset), built.apply(c->offset))) return false;
@@ -1912,8 +2029,8 @@ bool shape_pose_equivalent(const Collider2D* c, const Affine& rel, const Affine&
             const float lv_old = detmath::hypot(v_old.x, v_old.y);
             const float area_new = 4.0f * std::fabs(u_new.x * v_new.y - u_new.y * v_new.x);
             const float area_old = 4.0f * std::fabs(u_old.x * v_old.y - u_old.y * v_old.x);
-            if (!(lu_new > 0.0f) || !(lv_new > 0.0f) || !(area_new > 0.0f) || !std::isfinite(area_new) ||
-                !(lu_old > 0.0f) || !(lv_old > 0.0f) || !(area_old > 0.0f) || !std::isfinite(area_old))
+            if (!(lu_new > 0.0f) || !(lv_new > 0.0f) || !(area_new > kAreaBoundaryMargin) || !std::isfinite(area_new) ||
+                !(lu_old > 0.0f) || !(lv_old > 0.0f) || !(area_old > kAreaBoundaryMargin) || !std::isfinite(area_old))
                 return false;
             const float alt_u_new = area_new / (2.0f * lv_new);
             const float alt_v_new = area_new / (2.0f * lu_new);
@@ -2011,10 +2128,13 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
     if (c->own_body) {
         host_pose = transform_pose(t);
         const b2Vec2 bp = c->host->GetPosition();
-        if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()}))
+        if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()})) {
+            wake_overlapping(c);
             c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+            wake_overlapping(c);
+        }
     } else {
-        host_pose = rb->synced;
+        host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
     }
     const bool reshaped = c->built_version != c->shape_version;
     const Affine rel = relative_to(host_pose, w);
@@ -2026,13 +2146,16 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
             rebuild_shape(c);
         } else {
             // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+            wake_overlapping(c);
             const KnownPose known{w, host_pose, c->own_body};
             destroy_fixtures(c);
             build_fixtures(c, rb, &known);
+            wake_overlapping(c);
         }
     } else if (c->game_object->layer != c->built_layer) {
         c->built_layer = c->game_object->layer;
         for (b2Fixture* f : c->fixtures) f->Refilter();
+        wake_overlapping(c);
     }
     if (cache_on && c->host) {
         c->synced_transform_version = wv;
@@ -2160,6 +2283,8 @@ void sync(bool poses, bool for_step) {
                 rb->has_synced_joint_basis = false;
                 rb->has_synced_body_basis = false;
                 rb->interp_valid = false;
+                rb->interp_displayed = false;
+                rb->interp_written_version = 0;
                 g_dirty_all = true;  // colliders on old/new GameObject may change host
                 g_pose_full_dirty = true;
             }
@@ -3986,8 +4111,8 @@ void dispatch() {
 
 struct SavedBody {
     Rigidbody2D* rb;
-    b2Vec2 pos, vel;
-    float angle, ang_vel, gravity_scale, linear_damping, angular_damping;
+    b2Vec2 pos, vel, move_target;
+    float angle, ang_vel, move_angle, gravity_scale, linear_damping, angular_damping;
     bool restore_vel, restore_ang, held;
 };
 std::vector<SavedBody> g_saved_bodies;
@@ -4011,8 +4136,8 @@ void step(float dt, uint32_t layers) {
                 rb->move_position = rb->move_rotation = false;
                 continue;
             }
-            SavedBody s{rb, b->GetPosition(), b->GetLinearVelocity(), b->GetAngle(), b->GetAngularVelocity(),
-                        b->GetGravityScale(), b->GetLinearDamping(), b->GetAngularDamping(), false, false, false};
+            SavedBody s{rb, b->GetPosition(), b->GetLinearVelocity(), {0, 0}, b->GetAngle(), b->GetAngularVelocity(),
+                        0, b->GetGravityScale(), b->GetLinearDamping(), b->GetAngularDamping(), false, false, false};
             rb->interp_from = {s.pos.x, s.pos.y, s.angle};
             if (layers != 0xffffffffu && !((layers >> (rb->game_object ? rb->game_object->layer & 31 : 0)) & 1u)) {
                 // Not simulated this step (Physics2D.simulationLayers): it doesn't move. Moves wait for a step that runs it,
@@ -4029,13 +4154,16 @@ void step(float dt, uint32_t layers) {
                 b->SetLinearVelocity({(rb->move_target.x - s.pos.x) / dt, (rb->move_target.y - s.pos.y) / dt});
                 b->SetGravityScale(0);
                 b->SetLinearDamping(0);
+                s.move_target = {rb->move_target.x, rb->move_target.y};
                 s.restore_vel = true;
             }
             if (rb->move_rotation && dt > 0) {
                 b->SetAngularVelocity(wrap_angle(rb->move_angle - s.angle) / dt);
                 b->SetAngularDamping(0);
+                s.move_angle = rb->move_angle;
                 s.restore_ang = true;
             }
+            if (s.restore_vel || s.restore_ang) b->SetUnclampedMove(s.restore_vel, s.restore_ang);
             rb->move_position = rb->move_rotation = false;
             if (rb->constraints & 3) {
                 b2Vec2 v = b->GetLinearVelocity();
@@ -4060,11 +4188,20 @@ void step(float dt, uint32_t layers) {
         for (const SavedBody& s : g_saved_bodies) {
             b2Body* b = s.rb->body;
             if (!b) continue;
+            if (s.restore_vel || s.restore_ang) b->SetUnclampedMove(false, false);
             if (s.held) {
                 b->SetTransform(s.pos, s.angle);
                 b->SetLinearVelocity(s.vel);
                 b->SetAngularVelocity(s.ang_vel);
                 continue;
+            }
+            if (b->GetType() == b2_kinematicBody && (s.restore_vel || s.restore_ang)) {
+                b2Vec2 p = s.restore_vel ? s.move_target : b->GetPosition();
+                float a = s.restore_ang ? s.move_angle : b->GetAngle();
+                if (s.rb->constraints & 1) p.x = s.pos.x;
+                if (s.rb->constraints & 2) p.y = s.pos.y;
+                if (s.rb->constraints & 4) a = s.angle;
+                b->SetTransform(p, a);
             }
             if (s.rb->constraints & 3) {
                 b2Vec2 p = b->GetPosition(), v = b->GetLinearVelocity();
@@ -4103,17 +4240,27 @@ void step(float dt, uint32_t layers) {
         }
         auto skipped = [](const Rigidbody2D* rb) {
             const b2Body* b = rb->body;
-            return !b || b->GetType() == b2_staticBody || !b->IsEnabled();
+            if (!b || !b->IsEnabled()) return true;
+            return b->GetType() == b2_staticBody && !rb->body_pose_dirty;
         };
-        for (Rigidbody2D* rb : g_live_bodies)
-            if (skipped(rb)) rb->interp_valid = false;
+        for (Rigidbody2D* rb : g_live_bodies) {
+            if (skipped(rb)) {
+                rb->interp_valid = false;
+                rb->interp_displayed = false;
+                rb->interp_written_version = 0;
+            }
+        }
         for (const auto& [depth, rb] : g_write_order) {
             if (skipped(rb)) continue;
             b2Body* b = rb->body;
+            rb->interp_displayed = false;
+            rb->interp_written_version = 0;
+            rb->body_pose_dirty = false;
             write_pose(rb, b->GetPosition(), b->GetAngle());
             rb->interp_to = {b->GetPosition().x, b->GetPosition().y, b->GetAngle()};
-            rb->interp_valid = rb->interpolation != 0;
+            rb->interp_valid = b->GetType() != b2_staticBody && rb->interpolation != 0;
         }
+        g_any_interp_displayed = false;
     }
     build_step_cols();
     g_pairs_next.clear();
@@ -4149,12 +4296,13 @@ double g_step_time = 0;  // Time.fixedTime of the last FixedUpdate step
 float g_step_dt = 0;
 std::vector<Rigidbody2D*> g_interp_todo;
 
-// Interpolated bodies between their last two step poses, at `time` (Unity's Rigidbody2D.interpolation).
+// Interpolated / extrapolated bodies at `time` (Unity's Rigidbody2D.interpolation).
 void interpolate(double time) {
     if (!(g_step_dt > 0)) return;
     static profile::Counter* p_interp = nullptr;
     profile::Scope timed(physics_counter(p_interp, "physics2d: interpolate"));
     const float t = float(std::clamp((time - g_step_time) / g_step_dt, 0.0, 1.0));
+    const float dt_ex = float(std::clamp(time - g_step_time, 0.0, double(g_step_dt)));
     refresh_live();
     // Inspect all candidates before writing any Transform so an interpolated parent writing first does not look like
     // an external edit to an interpolated child, and skip bodies whose 2D pose was edited externally since the last
@@ -4167,18 +4315,26 @@ void interpolate(double time) {
         if (rb->interpolation == 0 || !rb->body || !rb->body->IsEnabled() ||
             rb->body->GetType() == b2_staticBody || !body_wanted(rb)) {
             rb->interp_valid = false;
+            rb->interp_displayed = false;
+            rb->interp_written_version = 0;
             continue;
         }
         Transform* tr = transform_of(rb);
         if (!tr) {
             rb->interp_valid = false;
+            rb->interp_displayed = false;
+            rb->interp_written_version = 0;
             continue;
         }
         if (epoch == 0) epoch = ++g_world_version_epoch;
         const uint64_t wv = effective_world_version(tr, epoch);
-        if (rb->written_version == 0 || rb->written_version != wv) {
-            if (!rb->has_synced || pose_differs(transform_pose(tr), rb->synced)) {
+        const uint64_t expected_ver = rb->interp_displayed ? rb->interp_written_version : rb->written_version;
+        if (expected_ver == 0 || expected_ver != wv) {
+            const Pose& expected_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
+            if ((!rb->interp_displayed && !rb->has_synced) || pose_differs(transform_pose(tr), expected_pose)) {
                 rb->interp_valid = false;
+                rb->interp_displayed = false;
+                rb->interp_written_version = 0;
                 continue;
             }
         }
@@ -4195,11 +4351,63 @@ void interpolate(double time) {
     for (Rigidbody2D* rb : g_interp_todo) {
         const Pose& a = rb->interp_from;
         const Pose& b = rb->interp_to;
-        write_pose(rb, {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t},
-                   a.angle + wrap_angle(b.angle - a.angle) * t);
+        if (rb->interpolation == 2) {
+            const b2Vec2 v = rb->body->GetLinearVelocity();
+            const float w = rb->body->GetAngularVelocity();
+            write_visual_pose(rb, {b.x + v.x * dt_ex, b.y + v.y * dt_ex}, b.angle + w * dt_ex);
+        } else {
+            write_visual_pose(rb, {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t},
+                              a.angle + wrap_angle(b.angle - a.angle) * t);
+        }
     }
 }
 }  // namespace
+
+void reset_interpolation() {
+    if (!g_any_interp_displayed) return;
+    g_any_interp_displayed = false;
+    if (!g_world) return;
+    static profile::Counter* p_reset = nullptr;
+    profile::Scope timed(physics_counter(p_reset, "physics2d: reset_interpolation"));
+    refresh_live();
+    g_interp_todo.clear();
+    uint64_t epoch = 0;
+    bool any_nested = false;
+    for (Rigidbody2D* rb : g_live_bodies) {
+        if (!rb->interp_displayed) continue;
+        rb->interp_displayed = false;
+        Transform* tr = transform_of(rb);
+        if (!tr || !rb->body || !rb->body->IsEnabled() || rb->body->GetType() == b2_staticBody || !body_wanted(rb)) {
+            rb->interp_valid = false;
+            rb->interp_written_version = 0;
+            continue;
+        }
+        if (epoch == 0) epoch = ++g_world_version_epoch;
+        const uint64_t wv = effective_world_version(tr, epoch);
+        if (rb->interp_written_version == 0 || rb->interp_written_version != wv) {
+            if (pose_differs(transform_pose(tr), rb->interp_displayed_pose)) {
+                // Script externally edited Transform between interpolate() and EarlyUpdate: keep the edit.
+                rb->interp_valid = false;
+                rb->interp_written_version = 0;
+                continue;
+            }
+        }
+        if (tr->parent) any_nested = true;
+        g_interp_todo.push_back(rb);
+    }
+    if (g_interp_todo.empty()) return;
+    if (any_nested && g_interp_todo.size() > 1) {
+        std::stable_sort(g_interp_todo.begin(), g_interp_todo.end(),
+                         [](const Rigidbody2D* a, const Rigidbody2D* b) {
+                             return depth_of(transform_of(a)) < depth_of(transform_of(b));
+                         });
+    }
+    for (Rigidbody2D* rb : g_interp_todo) {
+        rb->interp_written_version = 0;
+        const Pose& dst = rb->interp_to;
+        write_pose(rb, {dst.x, dst.y}, dst.angle);
+    }
+}
 
 void fixed_update(float dt, double fixed_time) {
     if (settings().simulation_mode != 0) return;
@@ -4343,6 +4551,8 @@ void layer_matrix_changed() {
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders)
         for (b2Fixture* f : c->fixtures) f->Refilter();
+    for (Rigidbody2D* rb : g_bodies)
+        if (rb->body && rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
 }
 
 void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
@@ -4379,18 +4589,37 @@ void set_body_position(Rigidbody2D* rb, Vector2 p) {
     if (!rb || !std::isfinite(p.x) || !std::isfinite(p.y)) return;
     prepare_query();
     rb->interp_valid = false;
+    rb->interp_displayed = false;
+    rb->interp_written_version = 0;
     if (!rb->body) {
         if (Transform* t = transform_of(rb)) t->set_position({p.x, p.y, t->position().z});
         return;
     }
+    const bool is_static = rb->body->GetType() == b2_staticBody;
+    if (is_static) wake_body_overlapping(rb->body);
     rb->body->SetTransform({p.x, p.y}, rb->body->GetAngle());
-    if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
+    if (is_static) wake_body_overlapping(rb->body);
+    else rb->body->SetAwake(true);
+    // Snapshot Transform's current 2D pose into rb->synced so subsequent non-pose Transform edits (scale, Z) do not
+    // cause sync_body_pose to overwrite rb->body back to the stale Transform, while an explicit later Transform move
+    // still wins. body_pose_dirty ensures Static bodies also write back to Transform at the end of the next step.
+    if (Transform* t = transform_of(rb)) {
+        rb->synced = transform_pose(t);
+        rb->has_synced = true;
+        rb->synced_transform_version = 0;
+        rb->written_version = 0;
+        rb->accounted_version = 0;
+        rb->has_synced_body_basis = false;
+    }
+    rb->body_pose_dirty = true;
 }
 
 void set_body_angle(Rigidbody2D* rb, float radians) {
     if (!rb || !std::isfinite(radians)) return;
     prepare_query();
     rb->interp_valid = false;
+    rb->interp_displayed = false;
+    rb->interp_written_version = 0;
     if (!rb->body) {
         if (Transform* t = transform_of(rb)) {
             const float d = wrap_angle(radians - transform_pose(t).angle);
@@ -4399,8 +4628,20 @@ void set_body_angle(Rigidbody2D* rb, float radians) {
         }
         return;
     }
+    const bool is_static = rb->body->GetType() == b2_staticBody;
+    if (is_static) wake_body_overlapping(rb->body);
     rb->body->SetTransform(rb->body->GetPosition(), radians);
-    if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
+    if (is_static) wake_body_overlapping(rb->body);
+    else rb->body->SetAwake(true);
+    if (Transform* t = transform_of(rb)) {
+        rb->synced = transform_pose(t);
+        rb->has_synced = true;
+        rb->synced_transform_version = 0;
+        rb->written_version = 0;
+        rb->accounted_version = 0;
+        rb->has_synced_body_basis = false;
+    }
+    rb->body_pose_dirty = true;
 }
 
 Vector2 body_velocity(Rigidbody2D* rb) {
@@ -4435,7 +4676,11 @@ void note_move(Rigidbody2D* rb, bool position, bool rotation) {
 
 void body_changed(Rigidbody2D* rb, bool material) {
     if (!rb) return;
-    if (rb->interpolation == 0 || !rb->simulated || box2d_type(rb) == b2_staticBody) rb->interp_valid = false;
+    if (rb->interpolation == 0 || !rb->simulated || box2d_type(rb) == b2_staticBody) {
+        rb->interp_valid = false;
+        rb->interp_displayed = false;
+        rb->interp_written_version = 0;
+    }
     if (rb->body) {
         const b2BodyType before = rb->body->GetType();
         apply_body_settings(rb);
@@ -4643,6 +4888,9 @@ void reset_for_test() {
         rb->collider_version_epoch = 0;
         rb->collider_pose_seq = 0;
         rb->interp_valid = false;
+        rb->interp_displayed = false;
+        rb->interp_written_version = 0;
+        rb->body_pose_dirty = false;
     }
     for (Joint2D* j : g_joints) {
         j->joint = nullptr;
@@ -4675,6 +4923,7 @@ void reset_for_test() {
     g_write_order.clear();
     g_write_order_valid = false;
     g_interp_todo.clear();
+    g_any_interp_displayed = false;
     g_step_time = 0;
     g_step_dt = 0;
     g_events.clear();

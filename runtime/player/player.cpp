@@ -5228,8 +5228,9 @@ int run(const Options& options) {
             deliver_focus(where);
         }
 
-#ifdef RADICAL_PHYSICS3D
         player_loop::run_to(player_loop::Native::PhysicsResetInterpolatedTransformPosition);
+        physics2d::reset_interpolation();
+#ifdef RADICAL_PHYSICS3D
         physics3d::reset_interpolation();
 #endif
         // Fixed-step catch-up loop (timing::step_fixed_time): evaluates each step with the current

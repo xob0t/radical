@@ -324,6 +324,13 @@ bool overlap_manifold(const b2Shape* target, int32 ct, const b2Transform& xt, co
     return true;
 }
 
+template <class Buf>
+inline bool contains_collider(const Buf& buf, const Collider2D* c) {
+    for (size_t i = 0; i < buf.size(); i++)
+        if (buf[i] == c) return true;
+    return false;
+}
+
 // Casts `shapes` (at `starts`) along `dir` for `dist`, keeping each collider's nearest hit; colliders marked with
 // `skip_mark` are left out. When displacement is zero (zero direction or zero distance), still tests overlapping
 // colliders when `queriesStartInColliders` is enabled. All constituent sub-shapes of the caster are resolved per target
@@ -339,6 +346,7 @@ void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t
     const bool start_in = settings().queries_start_in_colliders;
     if (!has_sweep && !start_in) return;
 
+    b2AABB start_box{};
     b2AABB swept{};
     bool has_box = false;
     for (size_t i = 0; i < count; i++) {
@@ -355,19 +363,52 @@ void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t
                 box.Combine(a0, a1);
             }
             if (!has_box) {
+                start_box = a0;
                 swept = box;
                 has_box = true;
             } else {
+                start_box.Combine(a0);
                 swept.Combine(box);
             }
         }
     }
     if (!has_box) return;
 
-    query_aabb(swept, layers_of(f), [&](b2Fixture* fx) {
+    // When queriesStartInColliders is false, pre-collect multi-fixture colliders (such as CapsuleCollider2D or
+    // decomposed PolygonCollider2D) that already overlap the starting pose so internal seams between their fixtures
+    // cannot produce spurious hits later in the sweep.
+    SmallBuf<Collider2D*, 8> start_in_excluded;
+    const QueryLayers layers = layers_of(f);
+    if (!start_in) {
+        query_aabb(start_box, layers, [&](b2Fixture* fx) {
+            if (!fixture_may_pass(fx, f)) return;
+            Collider2D* c = collider_of(fx);
+            if (!c || !c->multi_fixture || (skip_mark && c->skip_mark == skip_mark) ||
+                contains_collider(start_in_excluded, c) || !filter_collider(c, f))
+                return;
+            const b2Transform& xt = fx->GetBody()->GetTransform();
+            const b2Shape* target = fx->GetShape();
+            for (int32 ct = 0; ct < target->GetChildCount(); ct++) {
+                for (size_t i = 0; i < count; i++) {
+                    const b2Shape* s = shapes[i];
+                    const b2Transform& xs = starts[i];
+                    for (int32 cs = 0; cs < s->GetChildCount(); cs++) {
+                        if (b2TestOverlap(s, cs, target, ct, xs, xt)) {
+                            start_in_excluded.push_back(c);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    query_aabb(swept, layers, [&](b2Fixture* fx) {
         if (!fixture_may_pass(fx, f)) return;
         Collider2D* c = collider_of(fx);
-        if (!c || (skip_mark && c->skip_mark == skip_mark) || !filter_collider(c, f)) return;
+        if (!c || (skip_mark && c->skip_mark == skip_mark) ||
+            (!start_in_excluded.empty() && contains_collider(start_in_excluded, c)) || !filter_collider(c, f))
+            return;
         const b2Transform& xt = fx->GetBody()->GetTransform();
         const b2Shape* target = fx->GetShape();
         for (int32 ct = 0; ct < target->GetChildCount(); ct++) {
@@ -510,6 +551,18 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
         return;
     }
 
+    // When queriesStartInColliders is false, pre-collect multi-fixture colliders containing p1 so internal seams
+    // between their fixtures (e.g. CapsuleCollider2D box/cap seams or decomposed PolygonCollider2D pieces) are ignored.
+    SmallBuf<Collider2D*, 8> start_in_excluded;
+    if (!start_in_ok) {
+        query_aabb(point_box(p1), layers, [&](b2Fixture* fx) {
+            if (!fixture_may_pass(fx, f)) return;
+            Collider2D* c = collider_of(fx);
+            if (!c || !c->multi_fixture || contains_collider(start_in_excluded, c) || !filter_collider(c, f)) return;
+            if (fixture_test_point(fx, p1)) start_in_excluded.push_back(c);
+        });
+    }
+
     struct Walk {
         const b2BroadPhase* bp;
         const ContactFilter* f;
@@ -520,6 +573,7 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
         float dist;
         uint32_t mark;
         bool start_in_ok;
+        const SmallBuf<Collider2D*, 8>* start_in_excluded;
         OutVec* out;
         bool LayersPass(uint32 solid, uint32 sensor) const {
             return ((solid & layers.solid) | (sensor & layers.sensor)) != 0;
@@ -547,7 +601,9 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
             b2RayCastOutput o;
             if (!fx->RayCast(&o, input, proxy->childIndex)) return -1.0f;
             Collider2D* c = collider_of(fx);
-            if (!c || !filter_collider(c, *f) || !filter_normal(from_b2(o.normal), *f)) return -1.0f;
+            if (!c || (!start_in_excluded->empty() && contains_collider(*start_in_excluded, c)) ||
+                !filter_collider(c, *f) || !filter_normal(from_b2(o.normal), *f))
+                return -1.0f;
             const b2Vec2 point = (1.0f - o.fraction) * input.p1 + o.fraction * input.p2;
             Hit h;
             h.collider = c;
@@ -560,7 +616,7 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
             return -1.0f;
         }
     } walk{&detail::world()->GetContactManager().m_broadPhase, &f, layers, origin, p1, start_in_normal, dist, mark,
-           start_in_ok, &out};
+           start_in_ok, &start_in_excluded, &out};
 
     b2RayCastInput input;
     input.maxFraction = 1.0f;
@@ -604,6 +660,16 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
         return true;
     }
 
+    SmallBuf<Collider2D*, 8> start_in_excluded;
+    if (!start_in_ok) {
+        query_aabb(point_box(p1), layers, [&](b2Fixture* fx) {
+            if (!fixture_may_pass(fx, f)) return;
+            Collider2D* c = collider_of(fx);
+            if (!c || !c->multi_fixture || contains_collider(start_in_excluded, c) || !filter_collider(c, f)) return;
+            if (fixture_test_point(fx, p1)) start_in_excluded.push_back(c);
+        });
+    }
+
     struct Walk {
         const b2BroadPhase* bp;
         const ContactFilter* f;
@@ -613,6 +679,7 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
         Vector2 start_in_normal;
         float dist;
         bool start_in_ok;
+        const SmallBuf<Collider2D*, 8>* start_in_excluded;
         bool* found;
         Hit* best;
         bool LayersPass(uint32 solid, uint32 sensor) const {
@@ -649,7 +716,9 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
             if (!fx->RayCast(&o, input, proxy->childIndex)) return -1.0f;
             if (*found && o.fraction > best->fraction) return -1.0f;
             Collider2D* c = collider_of(fx);
-            if (!c || !filter_collider(c, *f) || !filter_normal(from_b2(o.normal), *f)) return -1.0f;
+            if (!c || (!start_in_excluded->empty() && contains_collider(*start_in_excluded, c)) ||
+                !filter_collider(c, *f) || !filter_normal(from_b2(o.normal), *f))
+                return -1.0f;
             const b2Vec2 point = (1.0f - o.fraction) * input.p1 + o.fraction * input.p2;
             Hit h;
             h.collider = c;
@@ -665,7 +734,7 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
             return clip < input.maxFraction ? clip : -1.0f;
         }
     } walk{&detail::world()->GetContactManager().m_broadPhase, &f, layers, origin, p1, start_in_normal, dist,
-           start_in_ok, &found, &best};
+           start_in_ok, &start_in_excluded, &found, &best};
 
     b2RayCastInput input;
     input.maxFraction = 1.0f;
@@ -848,24 +917,25 @@ void ray_intersection_impl(Vector3 origin, Vector3 dir, float distance, int32_t 
     const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
     if (!(len >= b2_epsilon)) return;
     const Vector3 d{dir.x / len, dir.y / len, dir.z / len};
+    // A ray parallel to the XY plane never intersects a collider's Z plane (verified in conformance probe physics2d-core).
+    if (std::fabs(d.z) <= 1e-6f) return;
+    const bool hit_triggers = settings().queries_hit_triggers;
     const float dist = query_distance(distance);
     const Vector3 end{origin.x + d.x * dist, origin.y + d.y * dist, origin.z + d.z * dist};
     b2AABB box;
     box.lowerBound = {std::min(origin.x, end.x) - b2_linearSlop, std::min(origin.y, end.y) - b2_linearSlop};
     box.upperBound = {std::max(origin.x, end.x) + b2_linearSlop, std::max(origin.y, end.y) + b2_linearSlop};
     const uint32_t mark = next_mark();
-    query_aabb(box, layers_of(uint32_t(layer_mask), true), [&](b2Fixture* fx) {
+    query_aabb(box, layers_of(uint32_t(layer_mask), hit_triggers), [&](b2Fixture* fx) {
+        if (!hit_triggers && fx->IsSensor()) return;
         if (!((uint32_t(layer_mask) >> detail::fixture_layer(fx)) & 1u)) return;
         Collider2D* c = collider_of(fx);
-        if (!c || !detail::in_world(c) || !((uint32_t(layer_mask) >> (detail::layer_of(c) & 31)) & 1u)) return;
+        if (!c || !detail::in_world(c) || (!hit_triggers && c->is_trigger) ||
+            !((uint32_t(layer_mask) >> (detail::layer_of(c) & 31)) & 1u))
+            return;
         // Where the ray crosses the collider's plane (its Transform's z).
         const float z = detail::depth_of(c);
-        float t;
-        if (std::fabs(d.z) > 1e-6f) {
-            t = (z - origin.z) / d.z;
-        } else {
-            t = 0;  // a ray in the XY plane: tested where it starts
-        }
+        const float t = (z - origin.z) / d.z;
         if (t < 0 || t > dist) return;
         const b2Vec2 p{origin.x + d.x * t, origin.y + d.y * t};
         if (!fx->TestPoint(p)) return;
@@ -874,7 +944,7 @@ void ray_intersection_impl(Vector3 origin, Vector3 dir, float distance, int32_t 
         h.centroid = h.point = from_b2(p);
         h.normal = {-d.x, -d.y};
         h.distance = t;
-        h.fraction = dist > 0 ? t / dist : 0;
+        h.fraction = std::isfinite(distance) ? (distance > 0.0f ? t / distance : 0.0f) : t;
         keep_nearest(out, mark, h);
     });
     sort_hits(out);
