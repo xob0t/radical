@@ -196,16 +196,14 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
         string escapedName = EscapeCppString(icallName);
         string slotName = IcallSlotName(icallName);
 
-        // Emit relaxed load from the shared per-icall BSS slot + cold out-of-line slow path.
-        // Soundness: every target registered by icalls::bind_all() is immutable before managed
-        // threads start (static .text functions/stubs or flushed/sealed thunks), so relaxed loads
-        // of the atomic function pointer slot have no data race (see dn2cpp_radical.h).
+        // Emit shared per-icall BSS slot load (relaxed on Vita/ARM, acquire elsewhere) + cold
+        // out-of-line slow path. See RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER in dn2cpp_radical.h.
         string callStmt = $"reinterpret_cast<{fnType}>(_rad_p)({string.Join(", ", callArgs)})";
         if (!hasRet)
         {
             mc.Emit(
                 $"{{ extern RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void*> {slotName}; " +
-                $"void* _rad_p = {slotName}.load(std::memory_order_relaxed); " +
+                $"void* _rad_p = {slotName}.load(RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER); " +
                 $"if (RADICAL_DN2CPP_UNLIKELY(!_rad_p)) _rad_p = dn2cpp_radical_resolve_icall_slot(&{slotName}, {escapedName}); " +
                 $"{callStmt}; }}");
         }
@@ -218,7 +216,7 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                     : (dnCpp.EndsWith("*", StringComparison.Ordinal) ? $"reinterpret_cast<{dnCpp}>({callStmt})" : $"static_cast<{dnCpp}>({callStmt})"));
             string lambda =
                 $"([&]() -> {dnCpp} {{ extern RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void*> {slotName}; " +
-                $"void* _rad_p = {slotName}.load(std::memory_order_relaxed); " +
+                $"void* _rad_p = {slotName}.load(RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER); " +
                 $"if (RADICAL_DN2CPP_UNLIKELY(!_rad_p)) _rad_p = dn2cpp_radical_resolve_icall_slot(&{slotName}, {escapedName}); " +
                 $"return {retExpr}; }}())";
             mc.Push(CppTypes.KindOf(sig.ReturnType), dnCpp, lambda);

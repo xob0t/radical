@@ -993,6 +993,42 @@ int main() {
         for (auto& t : threads) t.join();
         expect(mt_ok.load(std::memory_order_relaxed) == 8 && mt_slot.load(std::memory_order_relaxed) == expected_b,
                "concurrent threads resolving and reading shared icall slot all observe exact target");
+
+        // Early worker spawned BEFORE icall registration / backing-table publication (simulates a
+        // managed module-initializer worker started during il2cpp_init() before icalls::bind_all()).
+        // Another thread populates the shared slot first; the early worker loads the slot with
+        // relaxed semantics (matching Vita/ARM) and invokes the thunk, whose handler acquires the
+        // backing-table publication flag (mirroring icalls.cpp's g_tables_published).
+        static uint32_t early_backing_payload = 0;
+        static std::atomic<bool> early_published{false};
+        auto early_thunk = +[]() -> uint32_t {
+            (void)early_published.load(std::memory_order_acquire);
+            return early_backing_payload;
+        };
+        const char* kEarlyName = "UnityEngine.TestSlot::EarlyWorker()";
+        std::atomic<void*> early_slot{nullptr};
+        std::atomic<bool> worker_started{false};
+        std::atomic<uint32_t> worker_saw{0};
+        std::thread early_worker([&]() {
+            worker_started.store(true, std::memory_order_release);
+            void* p = nullptr;
+            while (!(p = early_slot.load(std::memory_order_relaxed))) {
+                std::this_thread::yield();
+            }
+            worker_saw.store(reinterpret_cast<uint32_t (*)()>(p)(), std::memory_order_release);
+        });
+        while (!worker_started.load(std::memory_order_acquire)) {}
+        early_backing_payload = 0xC0FFEE42u;
+        early_published.store(true, std::memory_order_release);
+        il2cpp_add_internal_call(kEarlyName, reinterpret_cast<Il2CppMethodPointer>(early_thunk));
+        // A different thread populates the shared slot so the early worker takes the relaxed fast path.
+        std::thread populator([&]() {
+            (void)dn2cpp_radical_resolve_icall_slot(&early_slot, kEarlyName);
+        });
+        populator.join();
+        early_worker.join();
+        expect(worker_saw.load(std::memory_order_acquire) == 0xC0FFEE42u,
+               "early worker spawned before bind_all observes published backing state via relaxed slot + thunk acquire");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

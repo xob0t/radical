@@ -34,6 +34,20 @@
 #define RADICAL_DN2CPP_ICALL_SLOT_VIS
 #endif
 
+// Fast-path load ordering for shared per-icall cache slots (`_rad_icall_<id>`):
+// - On PS Vita / ARM, all icall targets are static immutable `.text` addresses (direct C++
+//   implementations or static `stubs_arm.S` thunks whose C++ entry points acquire
+//   `icalls::detail::g_tables_published` in `icalls.cpp`). A relaxed load eliminates `dmb ish`
+//   on every icall site while remaining race-free even if a module initializer spawns a worker
+//   before `icalls::bind_all()`.
+// - On x86/x86-64 (and other targets with dynamically emitted JIT thunks), `memory_order_acquire`
+//   compiles to a plain MOV with zero barrier cost and orders JIT thunk code/table publication.
+#if defined(__vita__) || defined(__arm__)
+#define RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER std::memory_order_relaxed
+#else
+#define RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER std::memory_order_acquire
+#endif
+
 // Forward declarations matching runtime/scripting/il2cpp_api.h.
 struct Il2CppDomain;
 struct Il2CppAssembly;
@@ -167,20 +181,19 @@ extern "C" const RadicalModuleRegistration* dn2cpp_radical_get_module_reg();
 extern "C" void* dn2cpp_radical_resolve_icall(const char* name);
 
 // Cold out-of-line slow path for shared per-icall cache slots emitted by RadicalCallIntrinsics.
-// Fast path at every callsite loads `*slot` with memory_order_relaxed (eliminating ARMv7 DMB ISH
-// and inline resolve/throw code) and calls this helper only when `*slot == nullptr`.
+// Fast path at every callsite loads `*slot` with RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER
+// (`memory_order_relaxed` on Vita/ARM, eliminating ARMv7 DMB ISH and inline resolve/throw code;
+// `memory_order_acquire` on x86-64/other) and calls this helper only when `*slot == nullptr`.
 //
 // Memory-ordering soundness (C++17 + ARMv7 Cortex-A9):
-// - Concurrent fast-path loads (`relaxed`) and slow-path stores (`release`) access the same
-//   `std::atomic<void*>` slot, so slot reads/writes are race-free atomic operations.
-// - Every target registered through `il2cpp_add_internal_call` is immutable before managed code
-//   or worker threads run: `icalls::bind_all()` executes once on the main thread during startup,
-//   finalizing `g_icalls`, `g_targets`, `g_calls`, and sealing all thunks (on Vita/ARM, implemented
-//   icalls are direct `.text` function pointers and stub/counting thunks live in immutable `.text`
-//   tables in `stubs_arm.S`; on Win64/Linux x64, JIT thunks are flushed/sealed before `bind_all()`
-//   returns). Calling the loaded function pointer therefore never dereferences mutable memory
-//   published by the resolving thread without synchronization, so no acquire fence is needed on
-//   the fast path.
+// - Concurrent fast-path loads and slow-path release stores access the same `std::atomic<void*>`
+//   slot, so slot reads/writes are race-free atomic operations.
+// - On Vita/ARM, there are no dynamically generated JIT thunks: implemented icalls bind directly
+//   to immutable `.text` functions, and stub/counting thunks live in immutable `.text` tables
+//   (`stubs_arm.S`) whose C++ handlers (`radical_stub_called`, `radical_icall_entered`,
+//   `implementation`) acquire `icalls::detail::g_tables_published` (release-stored in `bind_all`
+//   before any thunk is registered). Thus even a worker spawned in a module initializer before
+//   `bind_all()` has a happens-before edge to all backing tables without a per-icall `dmb ish`.
 extern "C" RADICAL_DN2CPP_COLD_NOINLINE void* dn2cpp_radical_resolve_icall_slot(
     std::atomic<void*>* slot, const char* name);
 

@@ -126,9 +126,10 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
         sys.exit(f"FAIL: {after} field store(s) barriered after the store, {before} before (want 0 and some)")
     print(f"barrier order: {before} field stores dirtied before the store, none after")
 
-    # 2c. Shared per-icall cache slots: no per-callsite static _rad_fn or memory_order_acquire on
-    #     icall sites; every distinct icallName shares one _rad_icall_<16hex> BSS definition across
-    #     all its callsites and uses load(std::memory_order_relaxed) + dn2cpp_radical_resolve_icall_slot.
+    # 2c. Shared per-icall cache slots: no per-callsite static _rad_fn or hardcoded
+    #     memory_order_acquire on icall sites; every distinct icallName shares one
+    #     _rad_icall_<16hex> BSS definition across all its callsites and uses
+    #     load(RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER) + dn2cpp_radical_resolve_icall_slot.
     all_gen_files = [*(gen_dir.glob("generated*.cpp")), *([gen_dir / "generated.h"] if (gen_dir / "generated.h").is_file() else [])]
     all_gen_text = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in sorted(all_gen_files))
     if "_rad_fn" in all_gen_text:
@@ -137,7 +138,7 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
         sys.exit("FAIL: legacy inline dn2cpp_radical_resolve_icall(...) call still emitted")
     slot_call_re = re.compile(
         r'extern RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void\*> (_rad_icall_[0-9a-f]{16}); '
-        r'void\* _rad_p = \1\.load\(std::memory_order_relaxed\); '
+        r'void\* _rad_p = \1\.load\(RADICAL_DN2CPP_ICALL_SLOT_LOAD_ORDER\); '
         r'if \(RADICAL_DN2CPP_UNLIKELY\(!_rad_p\)\) _rad_p = dn2cpp_radical_resolve_icall_slot\(&\1, "([^"]+)"\);'
     )
     slot_def_re = re.compile(r'RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void\*> (_rad_icall_[0-9a-f]{16})\{nullptr\};')
