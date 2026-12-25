@@ -1,0 +1,19 @@
+BEGIN timeline-zero-length-clip infinite-sole
+init clipEmpty=0 clipLen=f:00000000 dur=d:0000000000000000
+frame i=0 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=1 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=2 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=3 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=4 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=5 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=6 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=7 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=8 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=9 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=10 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=11 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=12 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=13 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=14 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+frame i=15 t=d:0000000000000000 st=play x=f:40C00000 y=f:40000000 prop=1
+END

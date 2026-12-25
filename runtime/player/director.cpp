@@ -201,25 +201,23 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
             const double len = timeline_animation_clip_length(clip);
             if (len > max_end) max_end = len;
             // Unity's InfiniteRuntimeClip: the recorded clip plays at timeline time over the whole timeline,
-            // held at its ends by the clip's own sampling.
-            if (clip->length > 0.0f) {
-                PlayableDirector::AnimationClipState c;
-                c.start = 0.0;
-                c.end = len;
-                c.infinite = true;
-                c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
-                c.clip_id = clip->instance_id;
-                c.loop = 2;
-                {  // this track's recorded clip offsets, without removing its start (AnimationTrack's infinite playable)
-                    Vector3 pos{0, 0, 0}, euler{0, 0, 0};
-                    read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
-                    read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
-                    c.clip_offset_pos = pos;
-                    c.clip_offset_euler = euler;
-                    compose(c, pos, euler);
-                }
-                out.push_back(c);
+            // held at its ends by the clip's own sampling (including 0-length single-keyframe pose clips).
+            PlayableDirector::AnimationClipState c;
+            c.start = 0.0;
+            c.end = len;
+            c.infinite = true;
+            c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
+            c.clip_id = clip->instance_id;
+            c.loop = 2;
+            {  // this track's recorded clip offsets, without removing its start (AnimationTrack's infinite playable)
+                Vector3 pos{0, 0, 0}, euler{0, 0, 0};
+                read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
+                read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
+                c.clip_offset_pos = pos;
+                c.clip_offset_euler = euler;
+                compose(c, pos, euler);
             }
+            out.push_back(c);
         }
     } else {
         // inClipMode: AnimationTrack.GetSequenceTime() delegates to TrackAsset.GetSequenceTime(), which also
@@ -334,15 +332,19 @@ std::vector<std::vector<anim::TimelineSample>> collect_animator_layers(const Pla
                 float w = 1.0f;
                 if (!anim::timeline_clip_at(c, t, at_end, local, w) || w <= 0.0f) continue;
                 auto* clip = fast_object_cast<AnimationClip>(find_object(c.clip_id));
-                if (!clip || clip->length <= 0.0f) continue;
+                if (!clip || animation_clip_empty(clip)) continue;
                 const double len = clip->length;
-                // AnimationPlayableAsset.loop: the clip's own Loop Time unless the asset says otherwise.
-                const bool loops = c.loop == 1 || (c.loop == 0 && clip->loop_time);
-                if (loops) {
-                    local = std::fmod(local, len);
-                    if (local < 0) local += len;
+                if (len <= 0.0) {
+                    local = 0.0;
                 } else {
-                    local = std::clamp(local, 0.0, len);
+                    // AnimationPlayableAsset.loop: the clip's own Loop Time unless the asset says otherwise.
+                    const bool loops = c.loop == 1 || (c.loop == 0 && clip->loop_time);
+                    if (loops) {
+                        local = std::fmod(local, len);
+                        if (local < 0) local += len;
+                    } else {
+                        local = std::clamp(local, 0.0, len);
+                    }
                 }
                 anim::TimelineSample smp{c.clip_id, float(local), w};
                 smp.root_offset = c.root_offset;
@@ -1056,6 +1058,8 @@ void director_advance_impl(PlayableDirector* pd, double dt, std::vector<AutoStop
         return;
     }
     if (delta < 0.0 && pd->time < 0.0) pd->time = 0.0;  // Hold and None: a negative speed stops at the start
+    // Hold on a 0-duration timeline (e.g. sole 0-length m_InfiniteClip) clamps time to 0 (timeline-zero-length-clip-infinite-sole).
+    if (dur <= 0.0 && pd->wrap_mode == 0 && pd->time > 0.0) pd->time = 0.0;
     if (dur > 0.0 && pd->time >= dur) {
         pd->time = dur;  // Hold stays there; None evaluates at dur (below) and stops now (with ActivationTrack) or next update
         if (pd->wrap_mode != 2) {

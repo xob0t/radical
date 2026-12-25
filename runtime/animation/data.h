@@ -173,7 +173,7 @@ struct ClipData {
                                StreamedCursor* cursor = nullptr) const;
     // Pose sampling uses clip-local time after wrapping. Root motion still reads the raw curves.
     void prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints);
-    float loop_phase(float t) const { return loop_deltas.empty() ? 0.0f : t / (stop - start); }
+    float loop_phase(float t) const { return (loop_deltas.empty() || !(stop > start)) ? 0.0f : t / (stop - start); }
     void apply_loop_pose(size_t binding, float phase, float* value) const;
     // One curve's value at time t.
     float sample_curve(uint32_t curve, float t) const;
