@@ -13,7 +13,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 #include "audio/mixer.h"
 #include "audio/output.h"
@@ -38,6 +43,30 @@ inline int16_t float_to_s16(float sample, uint64_t& clipped) {
     const float v = std::min(32767.0f, std::max(-32768.0f, raw));
     return int16_t(std::lrintf(v));
 }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+// Converts 4 floats to clamped, rounded int16_t samples using ARMv7 NEON, accumulating per-lane clip
+// counts into clip_acc. ARMv7 NEON lacks vcvtnq_s32_f32, so adding copysign(0.5f, clamped) before
+// truncating vcvtq_s32_f32 rounds half-away-from-zero (vs std::lrintf's round-half-to-even, <=1 LSB
+// at exact half-integers). NaNs convert to 0 (safe silence) via ARMv7 VCVT.S32.F32, +/-inf and
+// out-of-range values clamp to [-32768, 32767], and vqmovn_s32 guarantees int16_t never wraps around.
+inline int16x4_t float4_to_s16x4(float32x4_t sample, uint32x4_t& clip_acc) {
+    const float32x4_t vscale = vdupq_n_f32(32767.0f);
+    const float32x4_t vclip_hi = vdupq_n_f32(32767.5f);
+    const float32x4_t vclip_lo = vdupq_n_f32(-32768.5f);
+    const float32x4_t vmax_val = vdupq_n_f32(32767.0f);
+    const float32x4_t vmin_val = vdupq_n_f32(-32768.0f);
+    const float32x4_t vhalf = vdupq_n_f32(0.5f);
+    const uint32x4_t vsign_mask = vdupq_n_u32(0x80000000u);
+
+    const float32x4_t raw = vmulq_f32(sample, vscale);
+    const uint32x4_t clipped = vorrq_u32(vcgtq_f32(raw, vclip_hi), vcltq_f32(raw, vclip_lo));
+    clip_acc = vsubq_u32(clip_acc, clipped);
+    const float32x4_t clamped = vminq_f32(vmax_val, vmaxq_f32(vmin_val, raw));
+    const float32x4_t rounded = vaddq_f32(clamped, vbslq_f32(vsign_mask, clamped, vhalf));
+    return vqmovn_s32(vcvtq_s32_f32(rounded));
+}
+#endif
 
 class VitaOutput : public Output {
 public:
@@ -79,6 +108,48 @@ public:
             if (silent_) {
                 std::fill(o, o + hw_grain * 2, int16_t(0));
             } else if (upsample2x_) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                int i = 0;
+                uint32x4_t clip_acc = vdupq_n_u32(0);
+                const float prev_init[4] = {0.0f, 0.0f, prev_l, prev_r};
+                float32x4_t prev_vec = vld1q_f32(prev_init);
+                for (; i + 4 <= mix_frames; i += 4) {
+                    const float* src = mix.data() + size_t(i) * 2;
+                    const float32x4_t cur0 = vld1q_f32(src);
+                    const float32x4_t cur1 = vld1q_f32(src + 4);
+                    const float32x4_t p0 = vextq_f32(prev_vec, cur0, 2);
+                    const float32x4_t p1 = vextq_f32(cur0, cur1, 2);
+                    prev_vec = cur1;
+                    const float32x4_t mid0 = vmulq_n_f32(vaddq_f32(p0, cur0), 0.5f);
+                    const float32x4_t mid1 = vmulq_n_f32(vaddq_f32(p1, cur1), 0.5f);
+                    const float32x4_t out0 = vcombine_f32(vget_low_f32(mid0), vget_low_f32(cur0));
+                    const float32x4_t out1 = vcombine_f32(vget_high_f32(mid0), vget_high_f32(cur0));
+                    const float32x4_t out2 = vcombine_f32(vget_low_f32(mid1), vget_low_f32(cur1));
+                    const float32x4_t out3 = vcombine_f32(vget_high_f32(mid1), vget_high_f32(cur1));
+                    int16_t* dst = o + size_t(i) * 4;
+                    vst1q_s16(dst, vcombine_s16(float4_to_s16x4(out0, clip_acc), float4_to_s16x4(out1, clip_acc)));
+                    vst1q_s16(dst + 8, vcombine_s16(float4_to_s16x4(out2, clip_acc), float4_to_s16x4(out3, clip_acc)));
+                }
+                if (i > 0) {
+                    prev_l = mix[size_t(i - 1) * 2];
+                    prev_r = mix[size_t(i - 1) * 2 + 1];
+                }
+                uint32_t clip_lanes[4];
+                vst1q_u32(clip_lanes, clip_acc);
+                clipped_ += uint64_t(clip_lanes[0]) + uint64_t(clip_lanes[1]) + uint64_t(clip_lanes[2]) +
+                            uint64_t(clip_lanes[3]);
+                for (; i < mix_frames; i++) {
+                    const float cur_l = mix[size_t(i) * 2];
+                    const float cur_r = mix[size_t(i) * 2 + 1];
+                    const size_t dst = size_t(i) * 4;
+                    o[dst] = float_to_s16(0.5f * (prev_l + cur_l), clipped_);
+                    o[dst + 1] = float_to_s16(0.5f * (prev_r + cur_r), clipped_);
+                    o[dst + 2] = float_to_s16(cur_l, clipped_);
+                    o[dst + 3] = float_to_s16(cur_r, clipped_);
+                    prev_l = cur_l;
+                    prev_r = cur_r;
+                }
+#else
                 for (int i = 0; i < mix_frames; i++) {
                     const float cur_l = mix[size_t(i) * 2];
                     const float cur_r = mix[size_t(i) * 2 + 1];
@@ -90,10 +161,29 @@ public:
                     prev_l = cur_l;
                     prev_r = cur_r;
                 }
+#endif
             } else {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                const int total = hw_grain * 2;
+                int i = 0;
+                uint32x4_t clip_acc = vdupq_n_u32(0);
+                for (; i + 8 <= total; i += 8) {
+                    const int16x4_t lo = float4_to_s16x4(vld1q_f32(mix.data() + i), clip_acc);
+                    const int16x4_t hi = float4_to_s16x4(vld1q_f32(mix.data() + i + 4), clip_acc);
+                    vst1q_s16(o + i, vcombine_s16(lo, hi));
+                }
+                uint32_t clip_lanes[4];
+                vst1q_u32(clip_lanes, clip_acc);
+                clipped_ += uint64_t(clip_lanes[0]) + uint64_t(clip_lanes[1]) + uint64_t(clip_lanes[2]) +
+                            uint64_t(clip_lanes[3]);
+                for (; i < total; i++) {
+                    o[i] = float_to_s16(mix[size_t(i)], clipped_);
+                }
+#else
                 for (int i = 0; i < hw_grain * 2; i++) {
                     o[i] = float_to_s16(mix[size_t(i)], clipped_);
                 }
+#endif
             }
             const SceUInt64 t_before = sceKernelGetProcessTimeWide();
             // Two buffers: the port may still read the one queued last.
