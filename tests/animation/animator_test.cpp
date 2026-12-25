@@ -47,12 +47,15 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/object.h"
+#include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #include "player/player.h"
+#include "player/player_test_hooks.h"
 #include "render/camera.h"
 #include "render/line.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
+#include "render/tilemap.h"
 #include "render/ui.h"
 #include "render/visibility.h"
 #include "scripting/icalls.h"
@@ -4544,8 +4547,8 @@ int main() {
             anim::Binding b_col = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_Color.a");
             b_col.first_curve = 13;
 
-            anim::Binding b_cg = prop_binding("sub", int32_t(ClassID::CanvasGroup), "m_Alpha");
-            b_cg.first_curve = 14;
+            anim::Binding b_size = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_Size.x");
+            b_size.first_curve = 14;
 
             anim::Binding b_spr;
             b_spr.path = h("sub");
@@ -4560,7 +4563,7 @@ int main() {
             anim::Binding b_flip = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_FlipX");
             b_flip.first_curve = 17;
 
-            d_held->bindings = {b_act, b_pos, b_rot, b_scl, b_ben, b_ren, b_col, b_cg, b_spr, b_c2d, b_flip};
+            d_held->bindings = {b_act, b_pos, b_rot, b_scl, b_ben, b_ren, b_col, b_size, b_spr, b_c2d, b_flip};
             d_held->constants = {
                 1.0f,                    // Active = true
                 5.0f,  6.0f, 7.0f,       // Position
@@ -4569,7 +4572,7 @@ int main() {
                 1.0f,                    // BoxCollider2D.enabled = true
                 1.0f,                    // SpriteRenderer.enabled = true
                 0.75f,                   // SpriteRenderer.color.a
-                0.6f,                    // CanvasGroup.alpha
+                2.5f,                    // SpriteRenderer.size.x
                 0.0f,                    // pptr index 0 -> sp_a
                 3.5f,                    // BoxCollider2D.size.x
                 1.0f,                    // SpriteRenderer.flip_x = true (RenderProp)
@@ -4687,11 +4690,10 @@ int main() {
         expect(sr30->enabled == true, "skip30b: external Renderer.enabled restored immediately");
 
         sr30->color.a = 0.1f;
+        sr30->size.x = 0.2f;
         note_anim_target_write(sr30, AnimWriteDomain::FloatField);
-        cg30->alpha = 0.2f;
-        note_anim_target_write(cg30, AnimWriteDomain::FloatField);
         anim::update_one(a30, 0.05f);
-        expect(near(sr30->color.a, 0.75f) && near(cg30->alpha, 0.6f),
+        expect(near(sr30->color.a, 0.75f) && near(sr30->size.x, 2.5f),
                "skip30b: external FloatField writes restored immediately");
 
         sr30->sprite = sp_b;
@@ -6865,6 +6867,608 @@ int main() {
         retire_object(dc);
         retire_object(ev_only);
         retire_object(ramp);
+    }
+
+    // 41. Material _<TexName>_ST partial-channel animation + multi-material slot indexing.
+    auto pos_binding = [](const char* path) {
+        anim::Binding b;
+        b.path = path && *path ? h(path) : 0;
+        b.type_id = 4;
+        b.attribute = anim::kTransformPosition;
+        b.curves = 3;
+        return b;
+    };
+    auto prop_binding = [](const char* path, int32_t type_id, const char* attr) {
+        anim::Binding b;
+        b.path = path && *path ? h(path) : 0;
+        b.type_id = type_id;
+        b.attribute = h(attr);
+        return b;
+    };
+    auto finalize_ctrl = [](RuntimeAnimatorController* ctrl) {
+        if (ctrl && ctrl->data) const_cast<anim::ControllerData*>(ctrl->data.get())->finalize();
+    };
+    {
+        auto* shader0 = new render::Shader();
+        shader0->data = std::make_shared<render::ShaderData>();
+        {
+            render::ShaderProperty tex_p;
+            tex_p.name = "_MainTex";
+            tex_p.prop = render::property_id("_MainTex");
+            tex_p.type = 4;  // Texture
+            shader0->data->properties.push_back(tex_p);
+        }
+        auto* shader1 = new render::Shader();
+        shader1->data = std::make_shared<render::ShaderData>();
+        {
+            render::ShaderProperty tex_p;
+            tex_p.name = "_OverlayTex";
+            tex_p.prop = render::property_id("_OverlayTex");
+            tex_p.type = 4;  // Texture (no entry in m1->props -> must seed default (1,1,0,0))
+            shader1->data->properties.push_back(tex_p);
+            render::ShaderProperty col_p;
+            col_p.name = "_Slot1Color";
+            col_p.prop = render::property_id("_Slot1Color");
+            col_p.type = 0;  // Color
+            shader1->data->properties.push_back(col_p);
+        }
+        auto* mat0 = new render::Material();
+        mat0->shader = shader0;
+        const float init_st0[4] = {2.0f, 3.0f, 0.1f, 0.2f};
+        mat0->props.set_texture_st(render::property_id("_MainTex"), init_st0);
+
+        auto* mat1 = new render::Material();
+        mat1->shader = shader1;
+        const float init_col1[4] = {0.25f, 0.4f, 0.6f, 0.9f};
+        mat1->props.set_vector(render::property_id("_Slot1Color"), init_col1);
+
+        auto* go_m = make_go("mat-st-root", nullptr);
+        auto* mr = new render::MeshRenderer();
+        mr->set_shared_materials({mat0, mat1});
+        go_m->add_component(mr);
+
+        auto make_mat_attr = [](const char* prop_name, uint32_t top) -> uint32_t {
+            return (top << 28) | (h(prop_name) & 0x0fffffffu);
+        };
+        auto dm = std::make_shared<anim::ClipData>();
+        // _MainTex_ST.z (vector component 2 -> top=6), _OverlayTex_ST.w (component 3 -> top=7), _Slot1Color.r (top=0)
+        anim::Binding bm0;
+        bm0.type_id = int32_t(ClassID::MeshRenderer);
+        bm0.custom_type = anim::kCustomRendererMaterial;
+        bm0.attribute = make_mat_attr("_MainTex_ST", 6);
+        bm0.first_curve = 0;
+        anim::Binding bm1;
+        bm1.type_id = int32_t(ClassID::MeshRenderer);
+        bm1.custom_type = anim::kCustomRendererMaterial;
+        bm1.attribute = make_mat_attr("_OverlayTex_ST", 7);
+        bm1.first_curve = 1;
+        anim::Binding bm2;
+        bm2.type_id = int32_t(ClassID::MeshRenderer);
+        bm2.custom_type = anim::kCustomRendererMaterial;
+        bm2.attribute = make_mat_attr("_Slot1Color", 0);
+        bm2.first_curve = 2;
+        dm->bindings = {bm0, bm1, bm2};
+        dm->constants = {0.75f, 0.5f, 0.8f};
+        auto* cm = make_clip("MatST", 1.0f, true, dm);
+        auto* cm_empty = make_clip("MatEmpty", 1.0f, true, std::make_shared<anim::ClipData>());
+        anim::StateMachine sm_m;
+        sm_m.states = {state("Anim", 0), state("Empty", 1)};
+        auto* ctrl_m = make_ctrl({cm, cm_empty}, {}, {sm_m}, {anim::Layer{}});
+        auto* am = new Animator();
+        am->controller = ctrl_m;
+        go_m->add_component(am);
+        am->ensure_initialized();
+
+        anim::update_one(am, 0.1f);
+        const render::PropertySheet* pb = mr->property_block_if_any();
+        const render::PropValue* pv_st0 = pb ? pb->find(render::property_id("_MainTex_ST")) : nullptr;
+        const render::PropValue* pv_st1 = pb ? pb->find(render::property_id("_OverlayTex_ST")) : nullptr;
+        const render::PropValue* pv_col1 = pb ? pb->find(render::property_id("_Slot1Color")) : nullptr;
+        float v0[4] = {}, v1[4] = {}, vc[4] = {};
+        if (pv_st0) pv_st0->copy_vec4(v0);
+        if (pv_st1) pv_st1->copy_vec4(v1);
+        if (pv_col1) pv_col1->copy_vec4(vc);
+        expect(pv_st0 && near(v0[0], 2.0f) && near(v0[1], 3.0f) && near(v0[2], 0.75f) && near(v0[3], 0.2f),
+               "mat-st: _MainTex_ST.z animates while preserving base texture scale (2,3) and offset.y (0.2)");
+        expect(pv_st1 && near(v1[0], 1.0f) && near(v1[1], 1.0f) && near(v1[2], 0.0f) && near(v1[3], 0.5f),
+               "mat-st: unseeded _OverlayTex_ST.w on material slot 1 seeds default (1,1,0,0) before writing .w");
+        expect(pv_col1 && near(vc[0], 0.8f) && near(vc[1], 0.4f) && near(vc[2], 0.6f) && near(vc[3], 0.9f),
+               "mat-st: material slot 1 _Slot1Color.r reads/writes slot 1 and preserves g/b/a");
+
+        // WriteDefaults restores original _MainTex_ST.z (0.1), _OverlayTex_ST.w (0.0), _Slot1Color.r (0.25).
+        anim::play(am, int32_t(h("Empty")), 0, 0.0f, false);
+        anim::update_one(am, 0.1f);
+        pb = mr->property_block_if_any();
+        pv_st0 = pb ? pb->find(render::property_id("_MainTex_ST")) : nullptr;
+        pv_st1 = pb ? pb->find(render::property_id("_OverlayTex_ST")) : nullptr;
+        pv_col1 = pb ? pb->find(render::property_id("_Slot1Color")) : nullptr;
+        if (pv_st0) pv_st0->copy_vec4(v0);
+        if (pv_st1) pv_st1->copy_vec4(v1);
+        if (pv_col1) pv_col1->copy_vec4(vc);
+        expect(near(v0[2], 0.1f) && near(v0[0], 2.0f) && near(v1[3], 0.0f) && near(v1[0], 1.0f) && near(vc[0], 0.25f),
+               "mat-st: WriteDefaults restores original _ST and slot-1 color channels");
+
+        player::destroy_immediate(go_m);
+        retire_object(ctrl_m);
+        retire_object(cm);
+        retire_object(cm_empty);
+        retire_object(mat0);
+        retire_object(mat1);
+        retire_object(shader0);
+        retire_object(shader1);
+    }
+
+    // 42. RectTransform.m_LocalPosition.{x,y} and Tilemap.m_Color.{r,g,b,a}.
+    {
+        auto* parent_go = new GameObject();
+        parent_go->name = "rt-parent";
+        auto* parent_rt = new RectTransform();
+        parent_rt->size_delta = {200.0f, 100.0f};
+        parent_rt->pivot = {0.5f, 0.5f};
+        parent_go->add_component(parent_rt);
+
+        auto* child_go = new GameObject();
+        child_go->name = "rt-child";
+        auto* child_rt = new RectTransform();
+        child_rt->anchor_min = {1.0f, 0.5f};
+        child_rt->anchor_max = {1.0f, 0.5f};
+        child_rt->anchored_position = {10.0f, 20.0f};
+        child_rt->local_position = {110.0f, 20.0f, 5.0f};
+        child_go->add_component(child_rt);
+        child_rt->set_parent(parent_rt, false);
+
+        auto* tm = new render::Tilemap();
+        tm->color = {1.0f, 1.0f, 1.0f, 1.0f};
+        tm->all_dirty = false;
+        const uint64_t tm_ver0 = tm->version;
+        child_go->add_component(tm);
+
+        auto drt = std::make_shared<anim::ClipData>();
+        auto bx = prop_binding("rt-child", 224, "m_LocalPosition.x");
+        bx.custom_type = anim::kCustomRectTransform;
+        bx.first_curve = 0;
+        auto by = prop_binding("rt-child", 224, "m_LocalPosition.y");
+        by.custom_type = anim::kCustomRectTransform;
+        by.first_curve = 1;
+        auto br = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.r");
+        br.first_curve = 2;
+        auto bg = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.g");
+        bg.first_curve = 3;
+        auto bb = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.b");
+        bb.first_curve = 4;
+        auto ba = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.a");
+        ba.first_curve = 5;
+        drt->bindings = {bx, by, br, bg, bb, ba};
+        drt->constants = {150.0f, -30.0f, 0.25f, 0.5f, 0.75f, 0.4f};
+        auto* crt = make_clip("RtTm", 1.0f, true, drt);
+        anim::StateMachine sm_rt;
+        sm_rt.states = {state("Run", 0)};
+        auto* ctrl_rt = make_ctrl({crt}, {}, {sm_rt}, {anim::Layer{}});
+        auto* art = new Animator();
+        art->controller = ctrl_rt;
+        parent_go->add_component(art);
+        art->ensure_initialized();
+
+        const uint64_t tver0 = child_rt->transform_version;
+        anim::update_one(art, 0.1f);
+        const Vector3 eff = child_rt->effective_local_position();
+        expect(near(eff.x, 150.0f) && near(eff.y, -30.0f) && near(eff.z, 5.0f) &&
+                   near(child_rt->local_position.x, 150.0f) && near(child_rt->local_position.y, -30.0f) &&
+                   near(child_rt->anchored_position.x, 50.0f) && near(child_rt->anchored_position.y, -30.0f) &&
+                   child_rt->transform_version > tver0,
+               "RectTransform.m_LocalPosition.{x,y}: updates local_position, anchored_position, and transform_version");
+        expect(near(tm->color.r, 0.25f) && near(tm->color.g, 0.5f) && near(tm->color.b, 0.75f) &&
+                   near(tm->color.a, 0.4f) && tm->all_dirty && tm->version > tm_ver0,
+               "Tilemap.m_Color.{r,g,b,a}: updates color and marks Tilemap all_dirty");
+
+        anim::write_defaults(art);
+        const Vector3 eff_restored = child_rt->effective_local_position();
+        expect(near(eff_restored.x, 110.0f) && near(eff_restored.y, 20.0f) && near(tm->color.a, 1.0f),
+               "RectTransform.m_LocalPosition & Tilemap.m_Color: write_defaults restores defaults");
+
+        player::destroy_immediate(parent_go);
+        retire_object(ctrl_rt);
+        retire_object(crt);
+    }
+
+    // 43. ParticleSystem module curves (customType=27) with COW config isolation.
+    {
+        auto shared_cfg = std::make_shared<particles::SystemConfig>();
+        shared_cfg->emission.enabled = false;
+        shared_cfg->emission.rate_over_time.scalar = 5.0f;
+        shared_cfg->shape.radius.value = 1.0f;
+        shared_cfg->shape.arc.value = 360.0f;
+        shared_cfg->main.start_lifetime.scalar = 2.0f;
+
+        auto* sibling_go = make_go("ps-sibling", nullptr);
+        auto* ps_sib = new particles::ParticleSystem();
+        ps_sib->config = shared_cfg;
+        sibling_go->add_component(ps_sib);
+
+        auto* ps_go = make_go("ps-root", nullptr);
+        auto* ps = new particles::ParticleSystem();
+        ps->config = shared_cfg;
+        ps_go->add_component(ps);
+        const uint64_t gver0 = ps->geometry_version;
+
+        auto dps = std::make_shared<anim::ClipData>();
+        auto add_ps = [&](const char* attr, float val) {
+            anim::Binding b;
+            b.type_id = int32_t(ClassID::ParticleSystem);
+            b.custom_type = anim::kCustomParticleSystem;
+            b.attribute = h(attr);
+            b.first_curve = uint32_t(dps->constants.size());
+            dps->bindings.push_back(b);
+            dps->constants.push_back(val);
+        };
+        add_ps("EmissionModule.enabled", 1.0f);
+        add_ps("EmissionModule.rateOverTime.scalar", 42.0f);
+        add_ps("EmissionModule.rateOverDistance.scalar", 3.5f);
+        add_ps("ShapeModule.enabled", 0.0f);
+        add_ps("ShapeModule.radius.value", 4.25f);
+        add_ps("ShapeModule.m_Position.x", 1.0f);
+        add_ps("ShapeModule.m_Position.y", 2.0f);
+        add_ps("ShapeModule.m_Position.z", 3.0f);
+        add_ps("ShapeModule.m_Scale.x", 2.0f);
+        add_ps("ShapeModule.m_Scale.y", 3.0f);
+        add_ps("ShapeModule.m_Scale.z", 4.0f);
+        add_ps("ShapeModule.m_Rotation.x", 10.0f);
+        add_ps("ShapeModule.m_Rotation.y", 20.0f);
+        add_ps("ShapeModule.m_Rotation.z", 30.0f);
+        add_ps("ShapeModule.angle", 45.0f);
+        add_ps("ShapeModule.arc.value", 180.0f);
+        add_ps("VelocityModule.enabled", 1.0f);
+        add_ps("VelocityModule.x.scalar", 5.0f);
+        add_ps("VelocityModule.y.scalar", -6.0f);
+        add_ps("VelocityModule.z.scalar", 7.0f);
+        add_ps("VelocityModule.speedModifier.scalar", 1.5f);
+        add_ps("InitialModule.startLifetime.scalar", 3.25f);
+        add_ps("InitialModule.startSpeed.scalar", 8.0f);
+        add_ps("InitialModule.startSize.scalar", 1.25f);
+        add_ps("InitialModule.startSizeY.scalar", 1.5f);
+        add_ps("InitialModule.startSizeZ.scalar", 1.75f);
+        add_ps("InitialModule.startColor.maxColor.r", 0.2f);
+        add_ps("InitialModule.startColor.maxColor.g", 0.4f);
+        add_ps("InitialModule.startColor.maxColor.b", 0.6f);
+        add_ps("InitialModule.startColor.maxColor.a", 0.8f);
+        add_ps("InitialModule.gravityModifier.scalar", -0.5f);
+        add_ps("ColorModule.enabled", 1.0f);
+        add_ps("NoiseModule.enabled", 1.0f);
+        add_ps("NoiseModule.strength.scalar", 2.75f);
+        add_ps("NoiseModule.frequency", 1.25f);
+
+        auto* cps = make_clip("PsModules", 1.0f, true, dps);
+        anim::StateMachine sm_ps;
+        sm_ps.states = {state("Run", 0)};
+        auto* ctrl_ps = make_ctrl({cps}, {}, {sm_ps}, {anim::Layer{}});
+        auto* aps = new Animator();
+        aps->controller = ctrl_ps;
+        ps_go->add_component(aps);
+        aps->ensure_initialized();
+
+        anim::update_one(aps, 0.1f);
+        const auto& c = ps->cfg();
+        expect(c.emission.enabled && near(c.emission.rate_over_time.scalar, 42.0f) &&
+                   near(c.emission.rate_over_distance.scalar, 3.5f),
+               "ParticleSystem: EmissionModule curves animated");
+        expect(!c.shape.enabled && near(c.shape.radius.value, 4.25f) && near(c.shape.position.x, 1.0f) &&
+                   near(c.shape.position.y, 2.0f) && near(c.shape.position.z, 3.0f) && near(c.shape.scale.x, 2.0f) &&
+                   near(c.shape.scale.y, 3.0f) && near(c.shape.scale.z, 4.0f) && near(c.shape.rotation.x, 10.0f) &&
+                   near(c.shape.rotation.y, 20.0f) && near(c.shape.rotation.z, 30.0f) && near(c.shape.angle, 45.0f) &&
+                   near(c.shape.arc.value, 180.0f),
+               "ParticleSystem: ShapeModule curves animated");
+        expect(c.velocity.get().enabled && near(c.velocity.get().x.scalar, 5.0f) &&
+                   near(c.velocity.get().y.scalar, -6.0f) && near(c.velocity.get().z.scalar, 7.0f) &&
+                   near(c.velocity.get().speed_modifier.scalar, 1.5f),
+               "ParticleSystem: VelocityModule curves animated");
+        expect(near(c.main.start_lifetime.scalar, 3.25f) && near(c.main.start_speed.scalar, 8.0f) &&
+                   near(c.main.start_size.scalar, 1.25f) && near(c.main.start_size_y.scalar, 1.5f) &&
+                   near(c.main.start_size_z.scalar, 1.75f) && near(c.main.start_color.max_color.r, 0.2f) &&
+                   near(c.main.start_color.max_color.g, 0.4f) && near(c.main.start_color.max_color.b, 0.6f) &&
+                   near(c.main.start_color.max_color.a, 0.8f) && near(c.main.gravity_modifier.scalar, -0.5f),
+               "ParticleSystem: InitialModule curves animated");
+        expect(c.color.get().enabled && c.noise.get().enabled && near(c.noise.get().strength.scalar, 2.75f) &&
+                   near(c.noise.get().frequency, 1.25f) && ps->geometry_version > gver0,
+               "ParticleSystem: ColorModule & NoiseModule curves animated and geometry_version bumped");
+        expect(!ps_sib->cfg().emission.enabled && near(ps_sib->cfg().emission.rate_over_time.scalar, 5.0f) &&
+                   !ps_sib->cfg().velocity && !ps_sib->cfg().noise,
+               "ParticleSystem: COW config clone preserves sibling prefab instance untouched");
+
+        anim::write_defaults(aps);
+        expect(!ps->cfg().emission.enabled && near(ps->cfg().emission.rate_over_time.scalar, 5.0f) &&
+                   !ps->cfg().velocity.get().enabled && !ps->cfg().noise.get().enabled,
+               "ParticleSystem: write_defaults restores pre-bind module values");
+
+        player::destroy_immediate(ps_go);
+        player::destroy_immediate(sibling_go);
+        retire_object(ctrl_ps);
+        retire_object(cps);
+    }
+
+    // 44. CanvasGroup clamping + OnCanvasGroupChanged notification.
+    {
+        static int g_cg_notify_count = 0;
+        static int32_t g_cg_notify_target = 0;
+        g_cg_notify_count = 0;
+        auto* cg_go = make_go("cg-root", nullptr);
+        auto* cg = new render::CanvasGroup();
+        cg->alpha = 0.5f;
+        cg->interactable = true;
+        cg->blocks_raycasts = true;
+        cg->ignore_parent_groups = false;
+        cg_go->add_component(cg);
+        auto* cg_child = make_go("cg-child", cg_go->transform());
+        auto* mb = new MonoBehaviour();
+        mb->did_awake = true;
+        cg_child->add_component(mb);
+        g_cg_notify_target = mb->instance_id;
+
+        auto dcg = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*dcg, {{0.0f, 1.5f}, {0.5f, 1.5f}, {1.0f, -0.25f}}, false);
+        add_streamed_curve(*dcg, {{0.0f, 0.0f}, {0.5f, 0.0f}, {1.0f, 1.0f}}, false);
+        add_streamed_curve(*dcg, {{0.0f, 0.0f}}, false);
+        add_streamed_curve(*dcg, {{0.0f, 1.0f}}, false);
+        auto ba = prop_binding("", int32_t(ClassID::CanvasGroup), "m_Alpha");
+        ba.first_curve = 0;
+        auto bi = prop_binding("", int32_t(ClassID::CanvasGroup), "m_Interactable");
+        bi.first_curve = 1;
+        auto bb = prop_binding("", int32_t(ClassID::CanvasGroup), "m_BlocksRaycasts");
+        bb.first_curve = 2;
+        auto bg = prop_binding("", int32_t(ClassID::CanvasGroup), "m_IgnoreParentGroups");
+        bg.first_curve = 3;
+        dcg->bindings = {ba, bi, bb, bg};
+        auto* ccg = make_clip("CgAnim", 1.0f, false, dcg);
+        anim::StateMachine sm_cg;
+        sm_cg.states = {state("Run", 0)};
+        auto* ctrl_cg = make_ctrl({ccg}, {}, {sm_cg}, {anim::Layer{}});
+        auto* acg = new Animator();
+        acg->controller = ctrl_cg;
+        cg_go->add_component(acg);
+        acg->ensure_initialized();
+
+        auto prev_obs = player::detail::g_hierarchy_observer;
+        player::detail::g_hierarchy_observer = [](int32_t bid, const char* msg) {
+            if (bid == g_cg_notify_target && std::strcmp(msg, "OnCanvasGroupChanged") == 0) g_cg_notify_count++;
+        };
+        anim::play(acg, int32_t(h("Run")), 0, 0.0f, false);
+        anim::update_one(acg, 0.0f);  // t=0: alpha 0.5->1.0 (clamped from 1.5), interactable->0, blocks->0, ignore->1
+        const int count_after_t0 = g_cg_notify_count;
+        expect(near(cg->alpha, 1.0f) && !cg->interactable && !cg->blocks_raycasts && cg->ignore_parent_groups &&
+                   count_after_t0 == 4,
+               "CanvasGroup: clamps alpha>1 to 1.0, sets flags, and notifies OnCanvasGroupChanged on each change");
+
+        anim::update_one(acg, 0.25f);  // t=0.25: alpha still 1.5 (clamped 1.0), flags unchanged -> no spurious notify
+        expect(near(cg->alpha, 1.0f) && g_cg_notify_count == count_after_t0,
+               "CanvasGroup: overshooting alpha at already-clamped 1.0 does not spam OnCanvasGroupChanged");
+
+        anim::update_one(acg, 0.75f);  // t=1.0: alpha 1.0->0.0 (clamped from -0.25), interactable 0->1
+        expect(near(cg->alpha, 0.0f) && cg->interactable && g_cg_notify_count == count_after_t0 + 2,
+               "CanvasGroup: clamps alpha<0 to 0.0 and notifies OnCanvasGroupChanged on subsequent changes");
+        player::detail::g_hierarchy_observer = prev_obs;
+
+        player::destroy_immediate(cg_go);
+        retire_object(ctrl_cg);
+        retire_object(ccg);
+    }
+
+    // 45. CullUpdateTransforms: self-enabling renderer, AnimatorFloat/Collider2D, ParticleSystemRenderer, CanvasRenderer.
+    {
+        auto* cam_go = make_go("cull45-cam", nullptr);
+        auto* cam = new Camera();
+        cam->orthographic = true;
+        cam->orthographic_size = 5.0f;
+        cam->culling_mask = 0xffffffffu;
+        cam_go->add_component(cam);
+
+        // 45a. Self-enabling SpriteRenderer + AnimatorFloat + Collider2D while Transform/color stay culled off-screen.
+        auto d45 = std::make_shared<anim::ClipData>();
+        anim::Binding b_pos = pos_binding("");
+        b_pos.first_curve = 0;
+        anim::Binding b_col = prop_binding("", int32_t(ClassID::SpriteRenderer), "m_Color.a");
+        b_col.first_curve = 3;
+        anim::Binding b_ren = prop_binding("", int32_t(ClassID::SpriteRenderer), "m_Enabled");
+        b_ren.first_curve = 4;
+        anim::Binding b_flt;
+        b_flt.type_id = int32_t(ClassID::Animator);
+        b_flt.attribute = h("Charge");
+        b_flt.first_curve = 5;
+        anim::Binding b_c2d = prop_binding("", int32_t(ClassID::BoxCollider2D), "m_Size.x");
+        b_c2d.first_curve = 6;
+        d45->bindings = {b_pos, b_col, b_ren, b_flt, b_c2d};
+        d45->constants = {2.0f, 0.0f, 0.0f, 0.2f, 1.0f, 42.0f, 5.0f};
+        auto* c45 = make_clip("SelfEnable", 1.0f, true, d45);
+        anim::StateMachine sm45;
+        sm45.states = {state("Run", 0)};
+        auto* ctrl45 = make_ctrl({c45}, {{h("Charge"), anim::kParamFloat, 0.0f}}, {sm45}, {anim::Layer{}});
+        auto* go45 = make_go("cull45-go", nullptr);
+        auto* sr45 = new render::SpriteRenderer();
+        sr45->enabled = false;  // starts disabled -> animator_visible() is false!
+        sr45->color = {1.0f, 1.0f, 1.0f, 1.0f};
+        go45->add_component(sr45);
+        auto* box45 = new physics2d::Collider2D(ClassID::BoxCollider2D);
+        box45->size = {1.0f, 1.0f};
+        go45->add_component(box45);
+        auto* a45 = new Animator();
+        a45->culling_mode = 1;  // CullUpdateTransforms
+        a45->controller = ctrl45;
+        go45->add_component(a45);
+        a45->ensure_initialized();
+
+        // Step 1: starts invisible (sr45->enabled == false). Non-culled slots still execute, Transform/color culled.
+        anim::update_one(a45, 0.1f);
+        expect(sr45->enabled == true && near(anim::get_float(a45, int32_t(h("Charge"))), 42.0f) &&
+                   near(box45->size.x, 5.0f) && near(go45->transform()->local_position.x, 0.0f) &&
+                   near(sr45->color.a, 1.0f),
+               "CullUpdateTransforms: self-enables renderer and updates AnimatorFloat/Collider2D while culling Transform/color");
+
+        // Step 2: sr45 is now enabled & on-screen -> Transform and color write immediately!
+        anim::update_one(a45, 0.1f);
+        expect(near(go45->transform()->local_position.x, 2.0f) && near(sr45->color.a, 0.2f),
+               "CullUpdateTransforms: once self-enabled renderer is visible, Transform and color update");
+
+        // 45b. ParticleSystemRenderer visibility tracking in rt.renderers.
+        auto dps_cull = std::make_shared<anim::ClipData>();
+        dps_cull->bindings = {pos_binding("child")};
+        dps_cull->constants = {7.0f, 0.0f, 0.0f};
+        auto* cps_cull = make_clip("PsCull", 1.0f, true, dps_cull);
+        anim::StateMachine sm_psc;
+        sm_psc.states = {state("Run", 0)};
+        auto* ctrl_psc = make_ctrl({cps_cull}, {}, {sm_psc}, {anim::Layer{}});
+        auto* go_psc = make_go("cull45-psr", nullptr);
+        auto* ch_psc = make_go("child", go_psc->transform());
+        auto* ps_comp = new particles::ParticleSystem();
+        auto* psr = new particles::ParticleSystemRenderer();
+        go_psc->add_component(ps_comp);
+        go_psc->add_component(psr);
+        auto* a_psc = new Animator();
+        a_psc->culling_mode = 1;
+        a_psc->controller = ctrl_psc;
+        go_psc->add_component(a_psc);
+        a_psc->ensure_initialized();
+
+        // Off-screen emitter -> culled.
+        go_psc->transform()->set_local_position({200.0f, 0.0f, 0.0f});
+        anim::update_one(a_psc, 0.1f);
+        expect(near(ch_psc->transform()->local_position.x, 0.0f),
+               "CullUpdateTransforms: off-screen ParticleSystemRenderer culls Transform writes");
+        // On-screen emitter -> visible, writes Transform.
+        go_psc->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+        anim::update_one(a_psc, 0.1f);
+        expect(near(ch_psc->transform()->local_position.x, 7.0f),
+               "CullUpdateTransforms: on-screen ParticleSystemRenderer marks Animator visible");
+
+        // 45c. CanvasRenderer visibility tracking (even under ScreenSpaceOverlay with no cameras).
+        auto* canvas_go = make_go("cull45-canvas", nullptr);
+        auto* canvas = new render::Canvas();
+        canvas->render_mode = 0;  // ScreenSpaceOverlay
+        canvas_go->add_component(canvas);
+        auto* ui_go = make_go("cull45-ui", canvas_go->transform());
+        auto* ui_ch = make_go("child", ui_go->transform());
+        auto* cr = new render::CanvasRenderer();
+        ui_go->add_component(cr);
+        auto* a_ui = new Animator();
+        a_ui->culling_mode = 1;
+        a_ui->controller = ctrl_psc;
+        ui_go->add_component(a_ui);
+        a_ui->ensure_initialized();
+
+        cr->cull = true;
+        anim::update_one(a_ui, 0.1f);
+        expect(near(ui_ch->transform()->local_position.x, 0.0f),
+               "CullUpdateTransforms: culled CanvasRenderer skips Transform writes");
+        cr->cull = false;
+        anim::update_one(a_ui, 0.1f);
+        expect(near(ui_ch->transform()->local_position.x, 7.0f),
+               "CullUpdateTransforms: active ScreenSpaceOverlay CanvasRenderer marks Animator visible");
+
+        player::destroy_immediate(canvas_go);
+        player::destroy_immediate(go_psc);
+        player::destroy_immediate(go45);
+        player::destroy_immediate(cam_go);
+        retire_object(ctrl_psc);
+        retire_object(cps_cull);
+        retire_object(ctrl45);
+        retire_object(c45);
+    }
+
+    // 46. PlayInFixedTime & CrossFadeInFixedTime respect State::speed and speedMultiplier.
+    {
+        auto d46 = std::make_shared<anim::ClipData>();
+        anim::Binding bp = pos_binding("");
+        bp.first_curve = 0;
+        d46->bindings = {bp};
+        add_streamed_curve(*d46, {{0.0f, 0.0f}, {2.0f, 10.0f}}, true);
+        add_streamed_curve(*d46, {{0.0f, 0.0f}}, false);
+        add_streamed_curve(*d46, {{0.0f, 0.0f}}, false);
+        auto* c46 = make_clip("Ramp2s", 2.0f, false, d46);
+
+        anim::State st_idle = state("Idle", 0);
+        anim::State st_fast = state("Fast", 0);
+        st_fast.speed = 2.0f;
+        st_fast.speed_param = h("SpeedMult");
+        anim::StateMachine sm46;
+        sm46.states = {st_idle, st_fast};
+        auto* ctrl46 = make_ctrl({c46}, {{h("SpeedMult"), anim::kParamFloat, 1.0f}}, {sm46}, {anim::Layer{}});
+        finalize_ctrl(ctrl46);
+
+        auto* a46 = make_animator("fixed-time-speed", ctrl46);
+        anim::StateInfo si;
+
+        // speed = 2.0, SpeedMult = 1.0 -> rate = 2.0, len = 2.0 -> 0.5s fixed = nt 0.5 -> x = 5.0.
+        anim::play(a46, int32_t(h("Fast")), 0, 0.5f, true);
+        anim::update_one(a46, 0.0f);
+        expect(anim::state_info(a46, 0, false, &si) && near(si.normalized_time, 0.5f) &&
+                   near(a46->game_object->transform()->local_position.x, 5.0f),
+               "PlayInFixedTime: scales offset by State::speed (2.0)");
+
+        // speed = 2.0, SpeedMult = 0.5 -> rate = 1.0, len = 2.0 -> 0.5s fixed = nt 0.25 -> x = 2.5.
+        anim::set_float(a46, int32_t(h("SpeedMult")), 0.5f);
+        anim::play(a46, int32_t(h("Fast")), 0, 0.5f, true);
+        anim::update_one(a46, 0.0f);
+        expect(anim::state_info(a46, 0, false, &si) && near(si.normalized_time, 0.25f) &&
+                   near(a46->game_object->transform()->local_position.x, 2.5f),
+               "PlayInFixedTime: scales offset by State::speed * speedMultiplier (2.0 * 0.5)");
+
+        // CrossFadeInFixedTime: destination offset scaled by effective rate (2.0 * 0.5 = 1.0 -> nt = 0.25).
+        anim::play(a46, int32_t(h("Idle")), 0, 0.0f, false);
+        anim::update_one(a46, 0.0f);
+        anim::cross_fade(a46, int32_t(h("Fast")), 0.5f, 0, 0.5f, 0.0f, true);
+        expect(anim::state_info(a46, 0, true, &si) && near(si.normalized_time, 0.25f),
+               "CrossFadeInFixedTime: scales destination offset by State::speed * speedMultiplier");
+
+        // Zero effective rate: nt clamps to 0.0 (no NaN/Inf).
+        anim::set_float(a46, int32_t(h("SpeedMult")), 0.0f);
+        anim::play(a46, int32_t(h("Fast")), 0, 0.5f, true);
+        expect(anim::state_info(a46, 0, false, &si) && std::isfinite(si.normalized_time) &&
+                   near(si.normalized_time, 0.0f),
+               "PlayInFixedTime: zero speedMultiplier produces finite nt=0");
+
+        player::destroy_immediate(a46->game_object);
+        retire_object(ctrl46);
+        retire_object(c46);
+    }
+
+    // 47. MultiPoseSnap must not hit/store when track_hold && has_active_upper_layer && base_wd < 1.0f.
+    {
+        auto* c_empty = make_clip("EmptyHold", 1.0f, true, std::make_shared<anim::ClipData>());
+        auto d_up = std::make_shared<anim::ClipData>();
+        d_up->bindings = {pos_binding("")};
+        d_up->constants = {10.0f, 0.0f, 0.0f};
+        auto* c_up = make_clip("UpperPose", 1.0f, true, d_up);
+
+        anim::State st_hold = state("Hold", 0);
+        st_hold.write_defaults = false;
+        anim::StateMachine sm_base;
+        sm_base.states = {st_hold};
+        anim::StateMachine sm_up;
+        sm_up.states = {state("Upper", 1)};
+        anim::Layer l0, l1;
+        l0.state_machine = 0;
+        l1.state_machine = 1;
+        l1.default_weight = 0.5f;
+        auto* ctrl47 = make_ctrl({c_empty, c_up}, {}, {sm_base, sm_up}, {l0, l1});
+        finalize_ctrl(ctrl47);
+
+        auto* a47 = make_animator("multipose-wd-false", ctrl47);
+        Transform* t47 = a47->game_object->transform();
+        t47->set_local_position({2.0f, 0.0f, 0.0f});
+
+        // Frame 1 (stationary dt=0): upper layer blends scene (2.0) with Upper (10.0) at 0.5 -> 6.0.
+        anim::update_one(a47, 0.0f);
+        expect(near(t47->local_position.x, 6.0f),
+               "MultiPoseSnap WD=false: frame 1 blends scene 2.0 with upper 10.0 -> 6.0");
+
+        // Between stationary frames, script writes 4.0 to the Transform.
+        t47->set_local_position({4.0f, 0.0f, 0.0f});
+        // Frame 2 (stationary dt=0): must NOT reuse stale MultiPoseSnap (6.0); must blend 4.0 with 10.0 -> 7.0!
+        anim::update_one(a47, 0.0f);
+        expect(near(t47->local_position.x, 7.0f),
+               "MultiPoseSnap WD=false: script write 4.0 between stationary frames blends to 7.0 (not clobbered)");
+
+        player::destroy_immediate(a47->game_object);
+        retire_object(ctrl47);
+        retire_object(c_empty);
+        retire_object(c_up);
     }
 
     delete move;

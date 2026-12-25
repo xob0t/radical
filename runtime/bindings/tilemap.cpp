@@ -419,6 +419,7 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::set_color_Injected(System.IntPtr,Un
     if (!tm || !v) return;
     tm->color = *v;
     tm->touch_all();
+    note_anim_target_write(tm, AnimWriteDomain::RenderProp);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::get_origin_Injected(System.IntPtr,UnityEngine.Vector3Int&)", void,

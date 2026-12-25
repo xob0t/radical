@@ -61,10 +61,57 @@ bool is_renderer(const Object* o) {
         case ClassID::SpriteShapeRenderer:
         case ClassID::LineRenderer:
         case ClassID::TrailRenderer:
+        case ClassID::ParticleSystemRenderer:
             return true;
         default:
             return false;
     }
+}
+
+bool is_culling_renderer(const Object* o) {
+    return is_renderer(o) || o->class_id == ClassID::CanvasRenderer;
+}
+
+bool slot_culled_offscreen(Kind kind, const Object* target, const Property* prop) {
+    switch (kind) {
+        case Kind::Position:
+        case Kind::Rotation:
+        case Kind::Scale:
+        case Kind::Material:
+        case Kind::Sprite:
+            return true;
+        case Kind::FloatField:
+            return target && is_renderer(target);
+        case Kind::Registered:
+            return target && is_renderer(target) && prop && prop->pure;
+        default:
+            return false;
+    }
+}
+
+void read_material_slot_vec(const Slot& s, const render::Renderer* r, float out[4]) {
+    const render::PropertySheet* pb = r->property_block_if_any();
+    const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
+    render::Material* m = r->active_material(s.material_index);
+    if (!pv && m) pv = m->props.find(s.prop_id);
+    if (pv) {
+        pv->copy_vec4(out);
+        return;
+    }
+    if (s.st_base_prop_id >= 0) {
+        const render::PropValue* base = pb ? pb->find(s.st_base_prop_id) : nullptr;
+        if (!base && m) base = m->props.find(s.st_base_prop_id);
+        if (base) {
+            base->copy_st(out);
+        } else {
+            out[0] = 1.0f;
+            out[1] = 1.0f;
+            out[2] = 0.0f;
+            out[3] = 0.0f;
+        }
+        return;
+    }
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
 }
 
 bool class_matches(int32_t have, int32_t want) {
@@ -79,7 +126,7 @@ bool class_matches(int32_t have, int32_t want) {
 void collect_renderers(Transform* t, std::vector<int32_t>& out, int depth) {
     if (!t || depth > 64 || !t->game_object) return;
     for (Component* c : t->game_object->components)
-        if (c && is_renderer(c)) out.push_back(c->instance_id);
+        if (c && is_culling_renderer(c)) out.push_back(c->instance_id);
     for (Transform* c : t->children) collect_renderers(c, out, depth + 1);
 }
 
@@ -113,7 +160,7 @@ void collect_bind_hierarchy(Transform* t, uint32_t prefix_crc, bool prefix_nonem
                             bool& has_empty_child_name, int depth) {
     if (!t || depth > 64 || !t->game_object) return;
     for (Component* comp : t->game_object->components)
-        if (comp && is_renderer(comp)) renderers.push_back(comp->instance_id);
+        if (comp && is_culling_renderer(comp)) renderers.push_back(comp->instance_id);
     for (Transform* c : t->children) {
         if (!c || !c->game_object) continue;
         if (c->destroyed) {
@@ -352,12 +399,9 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
             break;
         case Kind::Registered: v[0] = s.prop->get(static_cast<Component*>(o)); break;
         case Kind::Material: {
-            auto* r = static_cast<render::Renderer*>(o);
-            const render::PropertySheet* pb = r->property_block_if_any();
-            const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
-            if (!pv)
-                if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
-            if (pv) v[0] = pv->vec_component(s.comp < 0 ? 0 : s.comp);
+            float vec[4];
+            read_material_slot_vec(s, static_cast<render::Renderer*>(o), vec);
+            v[0] = vec[s.comp < 0 ? 0 : s.comp];
             break;
         }
         case Kind::Sprite: {
@@ -598,17 +642,13 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
         }
         case Kind::Material: {
             auto* r = static_cast<render::Renderer*>(o);
-            const render::PropertySheet* pb = r->property_block_if_any();
-            const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
-            if (!pv)
-                if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
-            const float cur = pv ? pv->vec_component(s.comp < 0 ? 0 : s.comp) : 0.0f;
-            if (cur == v[0]) return false;
+            float vec[4];
+            read_material_slot_vec(s, r, vec);
+            const int comp = s.comp < 0 ? 0 : s.comp;
+            if (vec[comp] == v[0]) return false;
             if (s.comp < 0) {
                 r->edit_property_block(from_animator).set_float(s.prop_id, v[0]);
             } else {
-                float vec[4] = {0, 0, 0, 0};
-                if (pv) pv->copy_vec4(vec);
                 vec[s.comp] = v[0];
                 r->edit_property_block(from_animator).set_vector(s.prop_id, vec);
             }
@@ -799,23 +839,53 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
             auto* r = static_cast<render::Renderer*>(comp);
             const uint32_t crc28 = b.attribute & 0x0fffffffu;
             const uint32_t top = b.attribute >> 28;
+            const size_t mat_count = std::max<size_t>(1, std::max(r->shared_material_count(), r->material_count()));
             int32_t id = -1;
-            for (size_t mi = 0; mi < std::max<size_t>(1, r->shared_material_count()) && id < 0; mi++) {
+            int32_t st_base_id = -1;
+            uint16_t matched_mi = 0;
+            auto crc28_st = [](std::string_view name) -> uint32_t {
+                uint32_t c = crc32_update(0xffffffffu, name.data(), name.size());
+                c = crc32_update(c, "_ST", 3);
+                return (c ^ 0xffffffffu) & 0x0fffffffu;
+            };
+            for (size_t mi = 0; mi < mat_count && id < 0; mi++) {
                 render::Material* m = r->active_material(mi);
                 if (!m) continue;
-                s.index = uint32_t(m->instance_id);
-                if (m->shader && m->shader->data)
-                    for (const render::ShaderProperty& p : m->shader->data->properties)
+                if (m->shader && m->shader->data) {
+                    for (const render::ShaderProperty& p : m->shader->data->properties) {
                         if ((crc32(p.name) & 0x0fffffffu) == crc28) {
-                            id = render::property_id(p.name);
+                            id = (p.prop >= 0) ? p.prop : render::property_id(p.name);
+                            if (p.name.size() > 3 && p.name.compare(p.name.size() - 3, 3, "_ST") == 0)
+                                st_base_id = render::property_id(std::string_view(p.name).substr(0, p.name.size() - 3));
                             break;
                         }
-                if (id < 0)
-                    for (const auto& kv : m->props.all())
-                        if ((crc32(render::property_name(kv.first)) & 0x0fffffffu) == crc28) {
+                        if (p.type == 4 && crc28_st(p.name) == crc28) {
+                            id = render::property_id(p.name + "_ST");
+                            st_base_id = (p.prop >= 0) ? p.prop : render::property_id(p.name);
+                            break;
+                        }
+                    }
+                }
+                if (id < 0) {
+                    for (const auto& kv : m->props.all()) {
+                        const std::string& name = render::property_name(kv.first);
+                        if ((crc32(name) & 0x0fffffffu) == crc28) {
                             id = kv.first;
+                            if (name.size() > 3 && name.compare(name.size() - 3, 3, "_ST") == 0)
+                                st_base_id = render::property_id(std::string_view(name).substr(0, name.size() - 3));
                             break;
                         }
+                        if (kv.second.type() == render::PropValue::Type::Texture && crc28_st(name) == crc28) {
+                            id = render::property_id(name + "_ST");
+                            st_base_id = kv.first;
+                            break;
+                        }
+                    }
+                }
+                if (id >= 0) {
+                    s.index = uint32_t(m->instance_id);
+                    matched_mi = uint16_t(mi);
+                }
             }
             if (id < 0) {
                 warn_unbound("no material property of the renderer has that name");
@@ -823,6 +893,8 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
             }
             s.kind = Kind::Material;
             s.prop_id = id;
+            s.st_base_prop_id = st_base_id;
+            s.material_index = matched_mi;
             s.comp = top < 8 ? int8_t(top & 3) : -1;
         } else if (b.is_pptr) {
             if (b.custom_type == kCustomSpriteRenderer && comp->class_id == ClassID::SpriteRenderer) {
@@ -897,6 +969,7 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
     s.key_attr = attr;
     s.key_custom_type = key_custom;
     s.write_domain = slot_write_domain(s.kind, target, s.prop);
+    s.culled_offscreen = slot_culled_offscreen(s.kind, target, s.prop);
     key = SlotKey{s.target, attr, uint8_t(s.kind), key_custom, 0};
     return true;
 }
@@ -917,6 +990,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     rt.slot_blends.emplace_back();
     const int32_t index = int32_t(rt.slots.size() - 1);
     rt.slot_keys.emplace(key, index);
+    if (s.kind != Kind::Root && !s.culled_offscreen) rt.has_unculled_slots = true;
     if (s.write_domain < kAnimWriteDomainCount) {
         // Check for intra-Animator aliasing between distinct SlotKeys writing the same native field. Both
         // aliasing slots must stay non-skippable so they always execute in Unity slot order.
@@ -935,8 +1009,8 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
         if (s.kind == Kind::Material) {
             auto* r = static_cast<render::Renderer*>(target);
             r->anim_material_bound = true;
-            if (render::Material* m = r->active_material(0)) m->anim_bound = true;
-            if (render::Material* sm = r->shared_material(0)) sm->anim_bound = true;
+            if (render::Material* m = r->active_material(s.material_index)) m->anim_bound = true;
+            if (render::Material* sm = r->shared_material(s.material_index)) sm->anim_bound = true;
         }
         if (aliased) {
             rt.slots[size_t(index)].write_domain = kAnimWriteDomainNone;
@@ -1230,7 +1304,9 @@ void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) 
         const int32_t i = rt.slot_keys.find({old.target, old.key_attr, uint8_t(old.kind), old.key_custom_type, 0});
         if (i < 0) continue;
         Slot& s = rt.slots[size_t(i)];
-        if (s.kind == Kind::Material && (s.index != old.index || s.prop_id != old.prop_id || s.comp != old.comp))
+        if (s.kind == Kind::Material &&
+            (s.index != old.index || s.prop_id != old.prop_id || s.comp != old.comp ||
+             s.material_index != old.material_index || s.st_base_prop_id != old.st_base_prop_id))
             continue;
         std::memcpy(s.def, old.def, sizeof s.def);
         s.def_obj = old.def_obj;
@@ -1264,6 +1340,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.last_visible_renderer = 0;
     rt.skippable_domain_mask = 0;
     rt.has_script_non_skippable = false;
+    rt.has_unculled_slots = false;
     rt.written_valid = false;
     rt.non_skippable_slots.clear();
     if (++rt.stamp == 0) rt.stamp = 1;
@@ -1315,6 +1392,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                 rt.compiled_unique_slots = bc.compiled_unique_slots;
                 rt.skippable_domain_mask = bc.skippable_domain_mask;
                 rt.has_script_non_skippable = bc.has_script_non_skippable;
+                rt.has_unculled_slots = bc.has_unculled_slots;
                 rt.non_skippable_slots = bc.non_skippable_slots;
                 rt.written_valid = false;
                 const size_t nslots = bc.slots.size();
@@ -1336,10 +1414,13 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                     s.prop = st.prop;
                     s.field_class = st.field_class;
                     s.prop_id = st.prop_id;
+                    s.st_base_prop_id = st.st_base_prop_id;
                     s.offset = st.offset;
                     s.index = st.index;
                     s.key_attr = st.key_attr;
+                    s.material_index = st.material_index;
                     s.key_custom_type = st.key_custom_type;
+                    s.culled_offscreen = st.culled_offscreen;
                     if (s.target_ptr && !s.target_ptr->destroyed && !s.target_ptr->destroying) {
                         capture_default(rt, s, s.target_ptr);
                         if (s.write_domain < kAnimWriteDomainCount)
@@ -1400,12 +1481,14 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             bc->root_motion = rt.root_motion;
             bc->skippable_domain_mask = rt.skippable_domain_mask;
             bc->has_script_non_skippable = rt.has_script_non_skippable;
+            bc->has_unculled_slots = rt.has_unculled_slots;
             bc->non_skippable_slots = rt.non_skippable_slots;
             bc->slots.reserve(rt.slots.size());
             for (const Slot& s : rt.slots) {
                 bc->slots.push_back({s.kind, s.width, s.discrete, s.comp, s.vtype, s.target, s.target_ptr,
-                                     s.prop, s.field_class, s.prop_id, s.offset, s.index, s.key_attr,
-                                     s.key_custom_type, s.write_domain});
+                                     s.prop, s.field_class, s.prop_id, s.st_base_prop_id, s.offset, s.index,
+                                     s.key_attr, s.material_index, s.key_custom_type, s.write_domain,
+                                     s.culled_offscreen});
             }
             bc->compiled_unique_slots = rt.compiled_unique_slots;
             bc->renderers = rt.renderers;

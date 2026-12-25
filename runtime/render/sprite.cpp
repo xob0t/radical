@@ -659,7 +659,7 @@ Material* Renderer::get_or_clone_material(size_t index) {
     clone->note_renderer_ref(this);
     if (prev_shared && prev_shared != clone) maybe_clear_sole_renderer(prev_shared);
     if (prev_inst && prev_inst != clone && prev_inst != prev_shared) maybe_clear_sole_renderer(prev_inst);
-    if (anim_material_bound && index == 0) {
+    if (anim_material_bound) {
         clone->anim_bound = true;
         note_anim_target_write(this, AnimWriteDomain::Material, false);
     }
@@ -678,6 +678,10 @@ void Renderer::push_shared_material(Material* m) {
         }
     } else {
         ensure_rare().extra_shared.push_back(m);
+        if (anim_material_bound) {
+            if (m) m->anim_bound = true;
+            note_anim_target_write(this, AnimWriteDomain::Material, false);
+        }
     }
 }
 
@@ -708,6 +712,10 @@ void Renderer::set_shared_material(size_t index, Material* m) {
         auto& extra = ensure_rare().extra_shared;
         if (extra.size() < index) extra.resize(index, nullptr);
         extra[index - 1] = m;
+        if (anim_material_bound) {
+            if (m) m->anim_bound = true;
+            note_anim_target_write(this, AnimWriteDomain::Material, false);
+        }
     }
     if (rare_ && index < rare_->instanced_materials.size()) rare_->instanced_materials[index] = nullptr;
 
@@ -741,6 +749,10 @@ void Renderer::set_material(size_t index, Material* m) {
         auto& extra = ensure_rare().extra_shared;
         if (extra.size() < index) extra.resize(index, nullptr);
         if (!extra[index - 1]) extra[index - 1] = m;
+        if (anim_material_bound) {
+            if (m) m->anim_bound = true;
+            note_anim_target_write(this, AnimWriteDomain::Material, false);
+        }
     }
     if (prev_inst && prev_inst != m) maybe_clear_sole_renderer(prev_inst);
 }
@@ -780,7 +792,8 @@ void Renderer::set_shared_materials(Material* const* mats, size_t count) {
     primary_shared_material_ = mats[0];
     has_primary_shared_ = true;
     if (anim_material_bound) {
-        if (mats[0]) mats[0]->anim_bound = true;
+        for (size_t i = 0; i < count; ++i)
+            if (mats[i]) mats[i]->anim_bound = true;
         note_anim_target_write(this, AnimWriteDomain::Material, false);
     }
     if (count > 1) {

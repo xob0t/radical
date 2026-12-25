@@ -112,10 +112,13 @@ struct Slot {
     const Property* prop = nullptr;       // Registered
     Il2CppClass* field_class = nullptr;   // ManagedObject: the field's declared class
     int32_t prop_id = -1;                 // Material
+    int32_t st_base_prop_id = -1;         // Material: base texture prop_id for implicit _<Tex>_ST fallback
     uint32_t offset = 0;                  // FloatField / ManagedValue / ManagedObject
     uint32_t index = 0;                   // MaterialRef slot, or Material source instance ID
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
+    uint16_t material_index = 0;          // Material: matched material slot on Renderer
     uint8_t key_custom_type = 0;          // SlotKey custom_type
+    bool culled_offscreen = false;        // CullUpdateTransforms: skipped when all renderers are off-screen
     bool last_write_was_def = false;
     bool retired = false;                 // Timeline slot retired mid-apply_layered_pose; compacted on exit
     float def[4] = {0, 0, 0, 0};
@@ -334,11 +337,14 @@ struct AnimatorBindCache {
         const Property* prop = nullptr;
         Il2CppClass* field_class = nullptr;
         int32_t prop_id = -1;
+        int32_t st_base_prop_id = -1;
         uint32_t offset = 0;
         uint32_t index = 0;
         uint32_t key_attr = 0;
+        uint16_t material_index = 0;
         uint8_t key_custom_type = 0;
         uint8_t write_domain = kAnimWriteDomainNone;
+        bool culled_offscreen = false;
     };
     int32_t controller_id = 0;
     std::shared_ptr<const CompiledControllerBindings> plan;
@@ -354,6 +360,7 @@ struct AnimatorBindCache {
     bool root_motion = false;
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
+    bool has_unculled_slots = false;
 
     std::vector<SlotTemplate> slots;
     std::vector<int32_t> non_skippable_slots;
@@ -532,6 +539,7 @@ struct AnimatorRuntime {
     // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
+    bool has_unculled_slots = false;
     bool written_valid = false;
     std::vector<int32_t> non_skippable_slots;
     uint64_t written_epochs[kAnimWriteDomainCount] = {};
