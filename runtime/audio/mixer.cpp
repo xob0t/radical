@@ -933,6 +933,14 @@ struct Mixer::Voice {
     int chunk_pos = 0, chunk_len = 0;
     Voice* next_dead = nullptr;  // intrusive link for dead_ and graveyard_
 
+    inline void refill_chunk() {
+        if (missing > 0) missing -= int64_t(stream->skip(size_t(missing)));
+        chunk_len = missing > 0 ? 0 : int(stream->read(chunk, kChunk));
+        chunk_pos = 0;
+        // High pitch or a high clip rate can consume more than a full ring in one DSP block.
+        // Only the decoder's owner may refill here. Worker streams still keep time through stalls.
+        if (!chunk_len && mixer_fills && stream->fill()) chunk_len = int(stream->read(chunk, kChunk));
+    }
     inline bool pull(float out[2], bool& ring_dry) {
         if (chunk_pos == chunk_len) {
             if (ring_dry) {
@@ -940,12 +948,7 @@ struct Mixer::Voice {
                 missing++;
                 return false;
             }
-            if (missing > 0) missing -= int64_t(stream->skip(size_t(missing)));
-            chunk_len = missing > 0 ? 0 : int(stream->read(chunk, kChunk));
-            chunk_pos = 0;
-            // High pitch or a high clip rate can consume more than a full ring in one DSP block.
-            // Only the decoder's owner may refill here. Worker streams still keep time through stalls.
-            if (!chunk_len && mixer_fills && stream->fill()) chunk_len = int(stream->read(chunk, kChunk));
+            refill_chunk();
             if (chunk_len == 0) {
                 out[0] = out[1] = 0;
                 missing++;
@@ -4259,13 +4262,8 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
                     break;
                 }
                 const int64_t safe_len = v.length - 2 - v.cur_index;
-                if (!ring_dry && !v.held_valid && safe_len >= 2 && e - i >= 2) {
-                    if (v.chunk_pos == v.chunk_len) {
-                        if (v.missing > 0) v.missing -= int64_t(st.skip(size_t(v.missing)));
-                        v.chunk_len = v.missing > 0 ? 0 : int(st.read(v.chunk, kChunk));
-                        v.chunk_pos = 0;
-                        if (!v.chunk_len && v.mixer_fills && st.fill()) v.chunk_len = int(st.read(v.chunk, kChunk));
-                    }
+                if (!ring_dry && !v.held_valid && v.missing == 0 && safe_len >= 2 && e - i >= 2) {
+                    if (v.chunk_pos == v.chunk_len) v.refill_chunk();
                     const int avail = v.chunk_len - v.chunk_pos;
                     const int k = int(std::min<int64_t>({int64_t(e - i), int64_t(avail), safe_len}));
                     if (k >= 2) {

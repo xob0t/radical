@@ -46,8 +46,10 @@ inline int16_t float_to_s16(float sample, uint64_t& clipped) {
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 // Converts 4 floats to clamped, rounded int16_t samples using ARMv7 NEON, accumulating per-lane clip
-// counts into clip_acc. NaNs convert to 0 via ARMv7 VCVT.S32.F32, +/-inf and out-of-range values
-// clamp to [-32768, 32767], and vqmovn_s32 guarantees int16_t never wraps around.
+// counts into clip_acc. ARMv7 NEON lacks vcvtnq_s32_f32, so adding copysign(0.5f, clamped) before
+// truncating vcvtq_s32_f32 rounds half-away-from-zero (vs std::lrintf's round-half-to-even, <=1 LSB
+// at exact half-integers). NaNs convert to 0 (safe silence) via ARMv7 VCVT.S32.F32, +/-inf and
+// out-of-range values clamp to [-32768, 32767], and vqmovn_s32 guarantees int16_t never wraps around.
 inline int16x4_t float4_to_s16x4(float32x4_t sample, uint32x4_t& clip_acc) {
     const float32x4_t vscale = vdupq_n_f32(32767.0f);
     const float32x4_t vclip_hi = vdupq_n_f32(32767.5f);
