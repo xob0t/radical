@@ -2373,6 +2373,72 @@ void test_two_tier_stepdown_uses_effective_grow_bytes() {
     }
 }
 
+void test_flat_freelist_splits_and_coalescing() {
+    constexpr size_t kBlock = 64 * 1024;
+    constexpr size_t kGranule = 4 * 1024;
+    FakeBackend be;
+    be.max_bytes = 256 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    // Exercise suffix-only split, prefix+suffix split (alignment padding), prefix-only split, and exact fit.
+    size_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    uint8_t* p0 = heap.alloc(16, 16, g0);       // [0, 16), suffix [16, 65536)
+    uint8_t* p1 = heap.alloc(256, 256, g1);     // [256, 512), prefix [16, 256), suffix [512, 65536)
+    uint8_t* p2 = heap.alloc(240, 16, g2);      // exact fit into prefix [16, 256)
+    uint8_t* p3 = heap.alloc(1024, 16, g3);     // [512, 1536), suffix [1536, 65536)
+    expect(p0 && p1 && p2 && p3 && p2 == p0 + 16 && p1 == p0 + 256 && p3 == p0 + 512,
+           "flat freelist: exact first-fit placement with alignment prefix/suffix split");
+    auto infos = heap.block_infos();
+    expect(infos.size() == 1 && infos[0].free_spans == 1 && infos[0].free_bytes == kBlock - (16 + 240 + 256 + 1024),
+           "flat freelist: free_bytes and free_spans match after exact-fit fill");
+
+    // Exercise all 4 coalescing cases: neither neighbor, merge-next, merge-prev, merge-both.
+    heap.free(p2, g2);  // isolated [16, 256) -> 2 spans: [16, 256), [1536, 65536)
+    infos = heap.block_infos();
+    expect(infos[0].free_spans == 2, "flat freelist: isolated free inserts sorted span");
+    heap.free(p0, g0);  // merge-next with [16, 256) -> [0, 256), [1536, 65536)
+    infos = heap.block_infos();
+    expect(infos[0].free_spans == 2 && infos[0].largest_free == kBlock - 1536,
+           "flat freelist: merge-next coalesces with successor span");
+    heap.free(p3, g3);  // merge-next with [1536, 65536) -> [0, 256), [512, 65536)
+    infos = heap.block_infos();
+    expect(infos[0].free_spans == 2, "flat freelist: second merge-next keeps 2 spans");
+    heap.free(p1, g1);  // merge-both bridging [0, 256) and [512, 65536) -> single [0, 65536)
+    infos = heap.block_infos();
+    expect(infos[0].free_spans == 1 && infos[0].free_bytes == kBlock && infos[0].largest_free == kBlock &&
+               heap.has_empty_shared(),
+           "flat freelist: merge-both restores full empty shared block");
+
+    // Prefix-only split: allocate 16B at start, then aligned 4096B at the very end of a 4096B+16B hole.
+    size_t ga = 0, gb = 0, gc = 0;
+    uint8_t* a = heap.alloc(4096, 16, ga);      // [0, 4096)
+    uint8_t* b = heap.alloc(16, 16, gb);        // [4096, 4112)
+    uint8_t* c = heap.alloc(4096, 16, gc);      // [4112, 8208)
+    heap.free(a, ga);                           // [0, 4096)
+    size_t gd = 0;
+    uint8_t* d = heap.alloc(2048, 2048, gd);    // [0, 2048), suffix [2048, 4096)
+    size_t ge = 0;
+    uint8_t* e = heap.alloc(2048, 2048, ge);    // [2048, 4096), exact fit
+    expect(d && e && d == a && e == a + 2048, "flat freelist: aligned sub-splits in hole");
+    heap.free(d, gd);  // [0, 2048)
+    heap.free(e, ge);  // merge-prev -> [0, 4096)
+    heap.free(b, gb);  // merge-prev -> [0, 4112)
+    heap.free(c, gc);  // merge-both with [8208, 65536) -> [0, 65536)
+    expect(heap.release_empty_shared() == kBlock && be.live_bytes == 0 && be.bad_frees == 0,
+           "flat freelist: full drain and release succeeds cleanly");
+}
+
+void test_rename_would_lose_mips() {
+    expect(!rename_would_lose_mips(1, 0, 0), "single-level texture allows rename before first write");
+    expect(!rename_would_lose_mips(1, 0, 1u), "single-level texture allows rename after mip 0 write");
+    expect(!rename_would_lose_mips(9, 0, 0), "multi-level texture with no written mips allows mip 0 rename");
+    expect(!rename_would_lose_mips(9, 0, 1u),
+           "multi-level texture with only mip 0 written (no-op generate_mips) allows mip 0 rename");
+    expect(rename_would_lose_mips(9, 0, 0b11u), "multi-level texture with mip 1 written blocks mip 0 rename");
+    expect(rename_would_lose_mips(9, 1, 1u), "uploading non-base mip 1 blocks rename");
+    expect(rename_would_lose_mips(9, 2, 0b111u), "uploading non-base mip 2 blocks rename");
+}
+
 }  // namespace
 
 int main() {
@@ -2406,6 +2472,8 @@ int main() {
     test_two_tier_hard_emergency_and_oom_evict_cold_lru();
     test_two_tier_empty_shared_recovery_downgrades_emergency_to_soft();
     test_two_tier_stepdown_uses_effective_grow_bytes();
+    test_flat_freelist_splits_and_coalescing();
+    test_rename_would_lose_mips();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

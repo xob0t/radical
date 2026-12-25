@@ -75,8 +75,10 @@ constexpr int kReadbackScenes = 2;
 
 size_t align_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
+// sceGxm does not support anisotropic filtering, so omit s.aniso to avoid spurious
+// sampler rebinds and descriptor rewrites when only aniso differs.
 inline uint32_t pack_sampler_key(const Sampler& s) {
-    return uint32_t(s.filter) | (uint32_t(s.wrap_u) << 8) | (uint32_t(s.wrap_v) << 16) | (uint32_t(s.aniso) << 24);
+    return uint32_t(s.filter) | (uint32_t(s.wrap_u) << 8) | (uint32_t(s.wrap_v) << 16);
 }
 
 inline uint64_t pack_vertex_attrib_key(const VertexAttrib& a) {
@@ -264,6 +266,10 @@ public:
     // into, copied into or uploaded to it since), so a clear to the same colour changes nothing.
     bool clear_known = false;
     float clear_rgba[4] = {};
+    // Colour targets start zero-initialized logically without a synchronous CPU memset on uncached CDRAM;
+    // a full-viewport clear satisfies it directly, and any partial clear, draw, sample, readback, or copy
+    // materializes the transparent-black clear first.
+    bool needs_init_clear = false;
     uint64_t last_use = 0;    // the scene number of the last draw that read or wrote it
     uint64_t last_write = 0;  // the scene number of the last scene that rendered into it
     bool ever_used = false;
@@ -1007,6 +1013,7 @@ private:
     SurfaceKeep* scene_keep_ = nullptr;
     bool scene_stencil_ = false;  // the scene's depth surface has stencil bits
     bool scene_stores_ = false;   // the scene stores its depth and stencil at its end
+    bool scene_loads_ = false;    // the scene force-loaded its depth and stencil at its start
     // The record of the bound targets' depth surface (null: none), that surface, whether it has stencil bits,
     // and pointers to the mirrored GXM force-store/force-load mode flags.
     SurfaceKeep* bound_keep(SceGxmDepthStencilSurface** surface = nullptr, bool* stencil = nullptr,
@@ -2097,24 +2104,28 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
     }
     if (fallback && heap == 0) {
         if (uint8_t* p = heaps_[1]->alloc(size, align, got)) {
-            RWARN_ONCE("gxm", "CDRAM is full: textures go to LPDDR from now on (%zu KiB)", size >> 10);
-            static const bool mem_log = [] {
-                const char* v = std::getenv("RADICAL_MEM_LOG");
-                return v && *v && std::strcmp(v, "0") != 0;
-            }();
-            if (lpddr_spill_logs_ < (mem_log ? size_t(256) : size_t(8))) {
-                const gxm::HeapStats cs = heaps_[0]->stats();
-                const gxm::HeapStats ls = heaps_[1]->stats();
-                const gxm::FreeMemory fm = gxm::free_memory();
-                RLOG("gxm",
-                     "LPDDR spill #%zu: req %.1f KiB (got %.1f KiB); CDRAM used %.1f/%.1f MiB (%zu blks, heap_free %.1f, "
-                     "kern_free %.1f, for_tex %.1f); LPDDR used %.1f/%.1f MiB (tex_spill %.1f MiB)",
-                     ++lpddr_spill_logs_, double(size) / 1024.0, double(got) / 1024.0,
-                     double(cs.used) / 1048576.0, double(cs.reserved) / 1048576.0, cs.blocks,
-                     double(fm.heap_cdram) / 1048576.0, double(fm.kernel_cdram) / 1048576.0,
-                     double(fm.cdram_for_textures) / 1048576.0, double(ls.used) / 1048576.0,
-                     double(ls.reserved) / 1048576.0, double(lpddr_tex_bytes_ + got) / 1048576.0);
-                if (lpddr_spill_logs_ == 1) log_heap_layout("first LPDDR spill");
+            if (kind == AllocKind::Texture) {
+                RWARN_ONCE("gxm", "CDRAM is full: textures go to LPDDR from now on (%zu KiB)", size >> 10);
+                static const bool mem_log = [] {
+                    const char* v = std::getenv("RADICAL_MEM_LOG");
+                    return v && *v && std::strcmp(v, "0") != 0;
+                }();
+                if (lpddr_spill_logs_ < (mem_log ? size_t(256) : size_t(8))) {
+                    const gxm::HeapStats cs = heaps_[0]->stats();
+                    const gxm::HeapStats ls = heaps_[1]->stats();
+                    const gxm::FreeMemory fm = gxm::free_memory();
+                    RLOG("gxm",
+                         "LPDDR spill #%zu: req %.1f KiB (got %.1f KiB); CDRAM used %.1f/%.1f MiB (%zu blks, heap_free %.1f, "
+                         "kern_free %.1f, for_tex %.1f); LPDDR used %.1f/%.1f MiB (tex_spill %.1f MiB)",
+                         ++lpddr_spill_logs_, double(size) / 1024.0, double(got) / 1024.0,
+                         double(cs.used) / 1048576.0, double(cs.reserved) / 1048576.0, cs.blocks,
+                         double(fm.heap_cdram) / 1048576.0, double(fm.kernel_cdram) / 1048576.0,
+                         double(fm.cdram_for_textures) / 1048576.0, double(ls.used) / 1048576.0,
+                         double(ls.reserved) / 1048576.0, double(lpddr_tex_bytes_ + got) / 1048576.0);
+                    if (lpddr_spill_logs_ == 1) log_heap_layout("first LPDDR spill");
+                }
+            } else {
+                RWARN_ONCE("gxm", "CDRAM is full: sampled depth target fell back to LPDDR (%zu KiB)", size >> 10);
             }
             return record(p, 1);
         }
@@ -2235,7 +2246,10 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         const size_t bpp = desc.format == Format::D16 ? 2 : 4;
         size_t bytes = bpp * aw * ah;
         const size_t align = std::max<size_t>(256, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT);
-        t->mem = alloc(depth_heap_, bytes, align, depth_heap_ == 0, AllocKind::Depth, !desc.no_reclaim);
+        // Sampled depth targets (shadow maps) are both ForceStored and texture-sampled every frame:
+        // place them in CDRAM with LPDDR fallback while keeping transient unsampled 2D depth in LPDDR.
+        const int heap = desc.sample_depth ? 0 : depth_heap_;
+        t->mem = alloc(heap, bytes, align, heap == 0 && !desc.fast_memory_only, AllocKind::Depth, !desc.no_reclaim);
         if (!t->mem) return nullptr;
         SceGxmDepthStencilFormat f = desc.format == Format::D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16
                                    : desc.format == Format::D32F ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32
@@ -2297,7 +2311,6 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
             const size_t bytes = tile_stride * tile_h * bpp;
             t->mem = alloc_texture_memory(bytes, 256, desc.fast_memory_only, desc.no_reclaim);
             if (!t->mem) return nullptr;
-            std::memset(t->mem.ptr, 0, bytes);
             int sr = sceGxmColorSurfaceInit(&t->color, cf, SCE_GXM_COLOR_SURFACE_TILED, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
                                             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h),
                                             unsigned(tile_stride), t->mem.ptr);
@@ -2319,7 +2332,6 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
             t->stride = stride_px * bpp;
             t->mem = alloc_texture_memory(t->stride * size_t(h), 256, desc.fast_memory_only, desc.no_reclaim);
             if (!t->mem) return nullptr;
-            std::memset(t->mem.ptr, 0, t->stride * size_t(h));
             int sr = sceGxmColorSurfaceInit(&t->color, cf, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
                                             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, unsigned(w), unsigned(h),
                                             unsigned(stride_px), t->mem.ptr);
@@ -2337,6 +2349,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
             t->linear_strided = true;
         }
         t->is_color_target = true;
+        t->needs_init_clear = (data == nullptr);
         if (!render_target(w, h)) return nullptr;
     } else if (is_paletted(desc.format)) {
         if (desc.mips != 1 || desc.width <= 0 || desc.height <= 0) {
@@ -2505,8 +2518,9 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     // block the heap already has (no new kernel block, no LPDDR, no eviction). Otherwise it waits, as before.
     constexpr size_t kRenameFrameBytes = size_t(4) << 20;
     if (t->last_use && !fence_done(t->last_use)) {
-        // Fresh memory holds only the level written: a chain's other levels would be lost, so it waits.
-        const bool target = t->is_color_target || t->is_depth_target || t->tiled || t->levels > 1;
+        // Fresh memory holds only the level written: wait only if other written mip levels would be lost.
+        const bool target = t->is_color_target || t->is_depth_target || t->tiled ||
+                            gxm::rename_would_lose_mips(t->levels, mip, t->written);
         const size_t align = t->texel_offset ? SCE_GXM_PALETTE_ALIGNMENT : SCE_GXM_TEXTURE_ALIGNMENT;
         if (gxm::may_rename_upload(target, t->mem.size, renamed_frame_bytes_, kRenameFrameBytes,
                                    heaps_[0]->can_fit_shared(t->mem.size, align, /*include_reserve=*/false))) {
@@ -2537,6 +2551,7 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
         return;
     }
     t->clear_known = false;
+    if (mip == 0) t->needs_init_clear = false;
     if (t == scene_color_) opaque_.reset();
     const auto* src = static_cast<const uint8_t*>(data);
     if (is_paletted(t->desc.format)) {
@@ -2924,7 +2939,8 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
         bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), true, format_bytes(d.format));
     } else if (is_depth(d.format)) {
         const size_t bpp = d.format == Format::D16 ? 2 : 4;
-        return align_up(w, SCE_GXM_TILE_SIZEX) * align_up(h, SCE_GXM_TILE_SIZEY) * bpp;
+        bytes = align_up(w, SCE_GXM_TILE_SIZEX) * align_up(h, SCE_GXM_TILE_SIZEY) * bpp;
+        if (!d.sample_depth) return bytes;
     } else if (is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8)
         bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), false, format_bytes(d.format));
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
@@ -3581,6 +3597,7 @@ void GxmDevice::begin_scene(bool readback_sync) {
     scene_keep_ = keep;
     scene_stencil_ = has_stencil;
     scene_stores_ = stores;
+    scene_loads_ = loads;
     if (!readback_sync) gxm::on_begin_scene(keep, km);
     if (sync_prof) {
         scene_prof_active_ = true;
@@ -3662,6 +3679,7 @@ bool GxmDevice::end_scene() {
     scene_keep_ = nullptr;
     scene_stencil_ = false;
     scene_stores_ = false;
+    scene_loads_ = false;
     if (r < 0) {
         // Its notification may never come: its fence stays pending for good (ended_scenes_
         // doesn't reach it), so nothing its draws read is reused, and the device stops.
@@ -3817,10 +3835,7 @@ void GxmDevice::retain_depth(Texture* depth) {
     if (!target) return;
     const bool active_on_surface =
         in_scene_ && (scene_depth_ == target || (target == &display_depth_tex_ && !scene_color_ && !scene_depth_));
-    if (active_on_surface && !scene_stores_ && !target->keep.depth_live && !target->keep.stencil_live) end_scene();
-    target->keep.keep = true;
-    target->keep.keep_confirmed = true;
-    target->keep.stored_unloaded = false;
+    if (gxm::retain_depth_keep(&target->keep, active_on_surface, scene_stores_)) end_scene();
 }
 
 Texture* GxmDevice::snapshot_depth(Texture* depth) {
@@ -4030,6 +4045,7 @@ void GxmDevice::draw_pending_color() {
     if (!in_scene_) return;
     if (scene_quad(clear_fp_color_, false, false, pending_rgba_)) {
         if (scene_color_) {
+            scene_color_->needs_init_clear = false;
             scene_color_->clear_known = true;
             std::memcpy(scene_color_->clear_rgba, pending_rgba_, sizeof pending_rgba_);
         } else if (!scene_depth_) {
@@ -4093,8 +4109,9 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     if (stencil && s != 0) keep_stencil();
     // Depth and stencil clears cover the whole surface: a scene this begins needn't load what they replace. A scene
     // that doesn't begin leaves the surface as it was, so its tracking is put back.
+    const bool was_in_scene = in_scene_;
     const SurfaceKeep before = keep ? *keep : SurfaceKeep{};
-    if (keep && !in_scene_) {
+    if (keep && !was_in_scene) {
         if (depth) keep->depth_live = keep->depth_lost = false;
         if (stencil) keep->stencil_live = keep->stencil_lost = false;
     }
@@ -4106,10 +4123,18 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     // Colour inside the viewport; depth and stencil over the whole target (D3D's ClearDepthStencilView).
     const bool is_backbuffer = !scene_color_ && !scene_depth_;
     const bool has_depth = scene_depth_ || !scene_color_;
-    const bool clear_depth = depth && has_depth;
-    const bool clear_stencil = stencil && scene_stencil_;
+    bool clear_depth = depth && has_depth;
+    bool clear_stencil = stencil && scene_stencil_;
+    // A fresh scene started with ForceLoad=DISABLED already initialized on-chip depth to 0.0f and stencil to 0.
+    if (clear_depth && gxm::clear_satisfied_by_scene_start(was_in_scene, scene_loads_, z == 0.0f))
+        clear_depth = false;
+    if (clear_stencil && gxm::clear_satisfied_by_scene_start(was_in_scene, scene_loads_, s == 0))
+        clear_stencil = false;
     const bool valid_clear_z = gxm::BackbufferClear::valid_clear_depth(clear_depth, z);
     const bool needs_back_init = back_clear_.needs_full_clear_for_clear(is_backbuffer, color, full_viewport);
+    const bool needs_rt_init = scene_color_ && scene_color_->needs_init_clear && !(color && full_viewport);
+    const bool needs_target_init = needs_back_init || needs_rt_init;
+    if (!clear_depth && !clear_stencil && !color && !needs_target_init) return;
     static const float kZero[4] = {0, 0, 0, 0};
     Viewport saved = viewport_;
     bool saved_scissor = scissor_on_;
@@ -4117,6 +4142,13 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     // The depth and stencil tracking follows the clear only once its quad is submitted.
     bool depth_stencil_cleared = false;
     bool color_cleared = false;
+    auto mark_target_initialized = [&] {
+        if (is_backbuffer) back_clear_.mark_cleared();
+        else if (scene_color_) scene_color_->needs_init_clear = false;
+    };
+    auto target_init_pending = [&] {
+        return is_backbuffer ? back_clear_.pending() : (scene_color_ && scene_color_->needs_init_clear);
+    };
     if (clear_depth || clear_stencil) {
         viewport_ = {0, 0, target_w_, target_h_};
         apply_viewport();
@@ -4124,25 +4156,25 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
             depth_stencil_cleared = clear_quad(clear_fp_color_, clear_depth, clear_stencil, clear_depth ? z : 0.0f, s, rgba);
             color_cleared = depth_stencil_cleared;
             color = false;
-            if (color_cleared && is_backbuffer) back_clear_.mark_cleared();
-        } else if (needs_back_init && valid_clear_z) {
-            // Merge the frame's initial full-backbuffer black clear with the full-target depth/stencil clear.
+            if (color_cleared) mark_target_initialized();
+        } else if (needs_target_init && valid_clear_z) {
+            // Merge the target's initial full-surface black clear with the full-target depth/stencil clear.
             depth_stencil_cleared = clear_quad(clear_fp_color_, clear_depth, clear_stencil, clear_depth ? z : 0.0f, s, kZero);
-            if (depth_stencil_cleared) back_clear_.mark_cleared();
+            if (depth_stencil_cleared) mark_target_initialized();
         } else {
             depth_stencil_cleared = clear_quad(clear_fp_depth_, clear_depth, clear_stencil, z, s, rgba);
         }
     }
-    if (needs_back_init && back_clear_.pending()) {
+    if (needs_target_init && target_init_pending()) {
         viewport_ = {0, 0, target_w_, target_h_};
         apply_viewport();
-        if (clear_quad(clear_fp_color_, false, false, 0.0f, 0, kZero)) back_clear_.mark_cleared();
+        if (clear_quad(clear_fp_color_, false, false, 0.0f, 0, kZero)) mark_target_initialized();
     }
-    if (color && (!needs_back_init || !back_clear_.pending())) {
+    if (color && (!needs_target_init || !target_init_pending())) {
         viewport_ = saved;
         apply_viewport();
         color_cleared = clear_quad(clear_fp_color_, false, false, 0.0f, 0, rgba);
-        if (color_cleared && is_backbuffer && full_viewport) back_clear_.mark_cleared();
+        if (color_cleared && full_viewport) mark_target_initialized();
     }
     reset_scene_state_cache();
     if (depth_stencil_cleared && clear_depth && scene_keep_) {
@@ -4277,6 +4309,11 @@ void GxmDevice::draw(const DrawCall& c) {
         static const float kZero[4] = {0, 0, 0, 0};
         if (!clear_vp_ || !clear_fp_color_ || !scene_quad(clear_fp_color_, false, false, kZero)) return;
         back_clear_.mark_cleared();
+    }
+    if (scene_color_ && scene_color_->needs_init_clear) {
+        static const float kZero[4] = {0, 0, 0, 0};
+        if (!clear_vp_ || !clear_fp_color_ || !scene_quad(clear_fp_color_, false, false, kZero)) return;
+        scene_color_->needs_init_clear = false;
     }
     if (scene_keep_ && (scene_keep_->depth_pending || scene_keep_->stencil_pending)) {
         // A deferred background clear is drawn before the first draw whose result depends on it or that writes what
@@ -4696,6 +4733,10 @@ void GxmDevice::draw(const DrawCall& c) {
                 continue;
             }
             if (!t || (!t->mem && !t->sampleable_depth)) t = fallback_texture_.get();
+            if (t->needs_init_clear && t->mem) {
+                std::memset(t->mem.ptr, 0, t->mem.size);
+                t->needs_init_clear = false;
+            }
             if (t->last_use != scene_number_) t->last_use = scene_number_;
             if (!t->ever_used) t->ever_used = true;
             if (sm.unit < kSlots && state_cache_.tex[s][sm.unit] == t && state_cache_.smp_key[s][sm.unit] == smp_key) {
@@ -5007,6 +5048,14 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         th = kDisplayHeight;
     }
     if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > tw || y + height > th) return false;
+    if (t && t->needs_init_clear) {
+        rgba.assign(size_t(width) * size_t(height) * 4, 0);
+        if (r8 || opaque_alpha) {
+            const size_t n = size_t(width) * size_t(height);
+            for (size_t i = 0; i < n; ++i) rgba[i * 4 + 3] = 255;
+        }
+        return true;
+    }
     // Only render targets and the display are written by the GPU. A plain texture's memory is
     // what the CPU uploaded, read as it is, with no scene run on anything.
     const bool gpu_written = !t || t->is_color_target;
@@ -5146,30 +5195,58 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
 void GxmDevice::copy_texture(Texture* s, Texture* d) {
     auto* src = static_cast<GxmTexture*>(s);
     auto* dst = static_cast<GxmTexture*>(d);
-    if (!src || !dst || !src->mem || !dst->mem) return;
+    if (!src || !dst || src == dst || !src->mem || !dst->mem) return;
     src->ever_used = true;
     dst->ever_used = true;
     counters().copies++;
-    if (!finish()) return;  // the GPU may still use them
-    // Invalidate after finish() so a flushed deferred clear on dst cannot re-arm clear_known before the copy.
+    const bool active_in_scene = in_scene_ && (scene_color_ == src || scene_depth_ == src ||
+                                               scene_color_ == dst || scene_depth_ == dst);
+    if (active_in_scene || (vita3k_readback_sync_ && (src->is_color_target || dst->is_color_target))) {
+        if (!finish()) return;
+    } else {
+        const uint64_t need_fence = std::max(src->last_write, dst->last_use);
+        if (need_fence && !fence_done(need_fence)) {
+            if (!in_scene_ || !wait_fence(need_fence)) {
+                if (!finish()) return;
+            }
+        }
+    }
+    // Invalidate after syncing so a flushed deferred clear on dst cannot re-arm clear_known before the copy.
     dst->clear_known = false;
     if (dst == scene_color_) opaque_.reset();
-    if (src->swizzled == dst->swizzled && src->tiled == dst->tiled && src->texel_offset == dst->texel_offset &&
-        (!src->tiled || src->tile_stride_px == dst->tile_stride_px)) {
+    const bool same_layout = src->swizzled == dst->swizzled && src->tiled == dst->tiled &&
+                             src->texel_offset == dst->texel_offset &&
+                             (!src->tiled || src->tile_stride_px == dst->tile_stride_px);
+    if (!same_layout && (is_block(src->desc.format) || is_block(dst->desc.format) || is_paletted(src->desc.format) ||
+                         is_paletted(dst->desc.format) || src->desc.format != dst->desc.format))
+        return;
+    if (src->needs_init_clear) {
+        std::memset(src->mem.ptr, 0, src->mem.size);
+        src->needs_init_clear = false;
+    }
+    const bool covers_dst = src->desc.width >= dst->desc.width && src->desc.height >= dst->desc.height;
+    if (dst->needs_init_clear) {
+        if (!covers_dst) std::memset(dst->mem.ptr, 0, dst->mem.size);
+        dst->needs_init_clear = false;
+    }
+    if (same_layout) {
         if (src->swizzled || src->tiled || !src->stride || !dst->stride) {
-            std::memcpy(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
+            copy_to_device(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
             return;
         }
         if (src->texel_offset) std::memcpy(dst->mem.ptr, src->mem.ptr, src->texel_offset);
+        const int rows = std::min(src->desc.height, dst->desc.height);
+        if (src->stride == dst->stride) {
+            copy_to_device(dst->mem.ptr + dst->texel_offset, src->mem.ptr + src->texel_offset,
+                           src->stride * size_t(rows));
+            return;
+        }
         size_t row = std::min(src->stride, dst->stride);
-        for (int y = 0; y < std::min(src->desc.height, dst->desc.height); y++)
+        for (int y = 0; y < rows; y++)
             std::memcpy(dst->mem.ptr + dst->texel_offset + size_t(y) * dst->stride,
                         src->mem.ptr + src->texel_offset + size_t(y) * src->stride, row);
         return;
     }
-    if (is_block(src->desc.format) || is_block(dst->desc.format) || is_paletted(src->desc.format) ||
-        is_paletted(dst->desc.format) || src->desc.format != dst->desc.format)
-        return;
     const size_t bpp = format_bytes(src->desc.format);
     const int w = std::min(src->desc.width, dst->desc.width);
     const int h = std::min(src->desc.height, dst->desc.height);
