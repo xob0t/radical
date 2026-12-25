@@ -190,6 +190,7 @@ struct PendingEvent {
     std::shared_ptr<const ClipData> data;
     size_t index;
     int32_t clip_id;
+    std::string legacy_state_name;
 };
 
 struct SlotKey {
@@ -288,6 +289,7 @@ struct CompiledControllerBindings {
         bool live = false;
         int32_t instance_id = 0;
         const ClipData* data = nullptr;
+        uint64_t data_version = 0;
         size_t binding_count = 0;
     };
     struct UniqueBinding {
@@ -577,6 +579,7 @@ struct TimelineRuntime {
     AnimatorRuntime rt;
     int32_t director_id = 0;
     std::vector<std::vector<TimelineSample>> layers;
+    std::unordered_map<int32_t, uint64_t> legacy_clip_versions;
     bool pending = false;
     bool pending_prune = false;
     uint64_t prune_epoch = 0;

@@ -452,7 +452,7 @@ std::atomic<size_t> g_activity_hook_count{0};
 std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_component_attach_hook_count{0};
 
-uint8_t activity_observer_bit(const Component* c) {
+uint16_t activity_observer_bit(const Component* c) {
     if (!c) return 0;
     switch (c->class_id) {
         case ClassID::SpriteRenderer: return GameObject::kObserverSpriteRenderer;
@@ -465,6 +465,7 @@ uint8_t activity_observer_bit(const Component* c) {
         case ClassID::SpriteMask:
             return GameObject::kObserverSceneRenderer;
         case ClassID::Animator: return GameObject::kObserverAnimator;
+        case ClassID::Animation: return GameObject::kObserverLegacyAnimation;
         case ClassID::Canvas: return GameObject::kObserverCanvas;
         case ClassID::Camera: return GameObject::kObserverCamera;
 #ifdef RADICAL_PHYSICS3D
@@ -1558,7 +1559,7 @@ void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     Transform* tr = transform();
     if (tr) tr->bump_subtree_structure();
-    const uint8_t prev_mask = activity_observer_mask_;
+    const uint16_t prev_mask = activity_observer_mask_;
     const bool notify_obs = prev_mask != 0;
     if (prev_mask & kObserverUi) {
         if (prev_mask & kObserverCanvas) notify_ui_structure_changed();
@@ -1827,7 +1828,7 @@ void GameObject::add_component(Component* c, bool refresh_active) {
         if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
         if (old_go && old_go->has_activity_observer(kObserverUi)) notify_ui_structure_changed_for(old_go);
     }
-    if (uint8_t obs = activity_observer_bit(c)) {
+    if (uint16_t obs = activity_observer_bit(c)) {
         activity_observer_mask_ |= obs;
         notify_component_attach(c);
     }

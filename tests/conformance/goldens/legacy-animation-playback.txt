@@ -1,0 +1,39 @@
+BEGIN legacy-animation-state playback
+auto 0 1
+sample playNull=0 x=p:40000 t=f:3E800000 ev=0 playing=0
+start p1=1 p2=1 isP=1 c1=1 c2=1
+physProps phys=1 umode=0
+props 1 1 1 0
+late f=0 c1=1:f:00000000 c2=1:f:00000000 x=p:100000 auto=1:f:00000000 physT=f:00000000:p:0
+fixed f=0 pt=f:00000000 px=p:0
+fixed f=0 pt=f:3D6B8513 px=p:9200
+late f=1 c1=1:f:3E000000 c2=1:f:3E000000 x=p:120000 auto=1:f:3E000000 physT=f:3DF5C28A:p:19200
+fixed f=1 pt=f:3DF5C28A px=p:19200
+fixed f=1 pt=f:3E3AE145 px=p:29200
+playAgain ok=1 tBefore=f:3E000000 tAfter=f:3E000000 wAfter=f:3F800000 c2=1
+pbev 2 1
+late f=2 c1=1:f:3E800000 c2=1:f:3E800000 x=p:140000 auto=1:f:3E800000 physT=f:3E7AE145:p:39200
+fixed f=2 pt=f:3E7AE145 px=p:39200
+fixed f=2 pt=f:3E9D70A2 px=p:49200
+rewindC1 t=f:00000000 en=1 c2t=f:3E800000
+stopC2 c1=1 c2=0 c2t=f:00000000
+late f=3 c1=1:f:3E000000 c2=0:f:00000000 x=p:20000 auto=1:f:3EC00000 physT=f:3EBD70A2:p:59200
+fixed f=3 pt=f:3EBD70A2 px=p:59200
+fixed f=3 pt=f:3EDD70A2 px=p:69200
+pbev 4 1
+late f=4 c1=1:f:3E800000 c2=0:f:00000000 x=p:40000 auto=1:f:3F000000 physT=f:3EFD70A2:p:79200
+disable before=1 after=1 playWhileDis=1
+late f=5 c1=1:f:00000000 c2=1:f:00000000 x=p:40000 auto=1:f:3F200000 physT=f:3F1EB851:p:99200
+stillDis isP=1 c2=1
+reenable isP=1 c2=1
+autoToggle dis=1 reen=1
+late f=6 c1=1:f:3E000000 c2=1:f:3E000000 x=p:120000 auto=1:f:3F400000 physT=f:3F3EB851:p:119200
+activeToggle before=1 deact=0 playInact=1 react=1
+directEn isP=1 t=f:3E000000
+late f=7 c1=1:f:3E000000 c2=0:f:00000000 x=p:20000 auto=1:f:00000000 physT=f:3F5EB851:p:139200
+pbev 8 1
+late f=8 c1=1:f:3E800000 c2=0:f:00000000 x=p:40000 auto=1:f:3E000000 physT=f:3F7EB851:p:159200
+directDis isP=0 t=f:3E800000
+late f=9 c1=1:f:3E800000 c2=0:f:00000000 x=p:40000 auto=1:f:3E800000 physT=f:3F8F5C29:p:19200
+late f=10 c1=1:f:3EC00000 c2=0:f:00000000 x=p:60000 auto=1:f:3EC00000 physT=f:3F9F5C29:p:39200
+END

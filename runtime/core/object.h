@@ -719,17 +719,18 @@ public:
     Transform* transform() const;
     void add_component(Component* c, bool refresh_active = true);
 
-    static constexpr uint8_t kObserverSpriteRenderer = 1u << 0;
-    static constexpr uint8_t kObserverAnimator = 1u << 1;
-    static constexpr uint8_t kObserverCanvas = 1u << 2;
-    static constexpr uint8_t kObserverUi = 1u << 3;
-    static constexpr uint8_t kObserverSceneRenderer = 1u << 4;
-    static constexpr uint8_t kObserverCamera = 1u << 5;
-    static constexpr uint8_t kObserverPhysics3D = 1u << 6;
-    static constexpr uint8_t kObserverRigidbody = 1u << 7;
+    static constexpr uint16_t kObserverSpriteRenderer = 1u << 0;
+    static constexpr uint16_t kObserverAnimator = 1u << 1;
+    static constexpr uint16_t kObserverCanvas = 1u << 2;
+    static constexpr uint16_t kObserverUi = 1u << 3;
+    static constexpr uint16_t kObserverSceneRenderer = 1u << 4;
+    static constexpr uint16_t kObserverCamera = 1u << 5;
+    static constexpr uint16_t kObserverPhysics3D = 1u << 6;
+    static constexpr uint16_t kObserverRigidbody = 1u << 7;
+    static constexpr uint16_t kObserverLegacyAnimation = 1u << 8;
 
     bool has_activity_observer() const { return activity_observer_mask_ != 0; }
-    bool has_activity_observer(uint8_t mask) const { return (activity_observer_mask_ & mask) != 0; }
+    bool has_activity_observer(uint16_t mask) const { return (activity_observer_mask_ & mask) != 0; }
     void mark_ui_observed() { activity_observer_mask_ |= kObserverUi; }
     void apply_active_in_hierarchy(bool v);
     uint32_t tag_index_slot_for_test() const noexcept { return tag_index_slot_; }
@@ -769,9 +770,9 @@ private:
     void unlink_game_object();
     uint32_t tag_index_slot_ = ~uint32_t(0);  // index in g_tag_buckets[tag_id_] when tag_id_ != 0, ~0u otherwise
     uint16_t tag_id_ = 0;                     // interned tag index (0 = "Untagged")
+    uint16_t activity_observer_mask_ = 0;
     bool active_ = true;
     bool active_in_hierarchy_ = true;
-    uint8_t activity_observer_mask_ = 0;
     uint8_t visibility_msg_flags_ = 0;
 };
 
