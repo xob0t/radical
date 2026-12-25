@@ -25,6 +25,7 @@ struct FakeKernel {
     static inline size_t min_reserve = emergency_reserve;
     static inline size_t available_calls = 0;
     static inline size_t release_calls = 0;
+    static inline size_t drain_on_fail = 0;
     static inline int next_id = 1;
     struct Block { void* base; size_t bytes; };
     static inline std::map<int, Block> blocks;
@@ -35,7 +36,13 @@ struct FakeKernel {
     }
     static void* acquire(size_t size, int& uid) {
         check(!(size % 4096) && remaining >= min_reserve && size <= remaining - min_reserve);
-        if (size > max_block) return nullptr;
+        if (size > max_block) {
+            if (drain_on_fail) {
+                remaining = remaining > drain_on_fail ? remaining - drain_on_fail : 0;
+                drain_on_fail = 0;
+            }
+            return nullptr;
+        }
         void* p = ::operator new(size, std::align_val_t(4096));
         remaining -= size;
         uid = next_id++;
@@ -54,7 +61,7 @@ struct FakeKernel {
 
 using NativeHeap = Heap<FakeKernel>;
 static_assert(std::is_trivially_destructible<NativeHeap>::value);
-NativeHeap static_heap_check{};
+constexpr NativeHeap static_heap_check{};
 
 void growth() {
     NativeHeap h;
@@ -856,21 +863,30 @@ void allocate_single_available_syscall() {
     check(!h.allocate(1 * MiB));
     check(FakeKernel::available_calls == 1);
 
-    // 5. Fragmented kernel partition (max_block forces target->minimum fallback, and complete failure):
-    //    each allocate() still queries Backend::available() only ONCE.
+    // 5. Fragmented kernel partition (max_block forces target->minimum fallback): an actual
+    //    Backend::acquire() failure invalidates AvailCache so concurrent kernel allocations
+    //    (e.g. GXM) are observed before retrying a smaller block.
     FakeKernel::remaining = saved_remaining;
     FakeKernel::max_block = 1500 * 1024;
     FakeKernel::available_calls = 0;
     void* min_fallback = h.allocate(1 * MiB);
-    check(min_fallback && FakeKernel::available_calls == 1);
+    check(min_fallback && FakeKernel::available_calls == 2);
     h.free(min_fallback);
 
-    FakeKernel::max_block = 32 * 1024;
+    // 6. Concurrent drop below soft_reserve between a failed 4 MiB acquire and its smaller retry:
+    //    allocate_soft() must re-query available() and refuse rather than crossing soft_reserve.
+    FakeKernel::remaining = user_reserve + 5 * MiB;
+    FakeKernel::max_block = 2 * MiB;
+    FakeKernel::drain_on_fail = 5 * MiB;
+    FakeKernel::min_reserve = user_reserve;
     FakeKernel::available_calls = 0;
-    check(!h.allocate(1 * MiB));
-    check(FakeKernel::available_calls == 1);
+    check(!h.allocate_soft(1 * MiB));
+    check(FakeKernel::available_calls == 2);
+    check(FakeKernel::remaining == user_reserve);
 
+    FakeKernel::min_reserve = emergency_reserve;
     FakeKernel::max_block = SIZE_MAX;
+    FakeKernel::drain_on_fail = 0;
     FakeKernel::remaining = saved_remaining;
     check(FakeKernel::blocks.empty());
 }

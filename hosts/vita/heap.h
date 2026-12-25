@@ -183,7 +183,10 @@ private:
         if (bytes > avail.room_above(reserve)) return nullptr;
         int uid;
         void* base = Backend::acquire(bytes, uid);
-        if (!base) return nullptr;
+        if (!base) {
+            avail.invalidate();
+            return nullptr;
+        }
         Region* r = new (base) Region{nullptr, nullptr, bytes, uid, nullptr, SIZE_MAX, kind, false};
         RegionList& list = list_for(kind);
         if (append_tail) {
