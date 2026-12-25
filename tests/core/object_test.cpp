@@ -1663,6 +1663,108 @@ int main() {
                        animation_curve_graveyard_size_for_test() == 0,
                    "AnimCurveRegistry generation-exhaustion test frees all curves cleanly");
         }
+
+        // Transform::rotation() / set_rotation() / world_pose_and_basis() / world_point_rot_lossy_scale()
+        // conjugate child rotations by negative ancestor scale signs S = diag(sx, sy, sz), matching Unity.
+        {
+            auto q_near = [](const Quaternion& a, const Quaternion& b, float eps = 1e-4f) {
+                const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                const float s = dot < 0.0f ? -1.0f : 1.0f;
+                return std::fabs(a.x - s * b.x) < eps && std::fabs(a.y - s * b.y) < eps &&
+                       std::fabs(a.z - s * b.z) < eps && std::fabs(a.w - s * b.w) < eps;
+            };
+            auto v_near = [](const Vector3& a, const Vector3& b, float eps = 1e-3f) {
+                return std::fabs(a.x - b.x) < eps && std::fabs(a.y - b.y) < eps && std::fabs(a.z - b.z) < eps;
+            };
+            // FromToRotation(down, (-0.9620, -0.2730, 0))
+            const Quaternion q_down{0.0f, 0.0f, -0.60291f, 0.79781f};
+            // FromToRotation(right, (-0.9620, -0.2730, 0))
+            const Quaternion q_right{0.0f, 0.0f, -0.99046f, 0.13782f};
+            // 3D quaternion (normalized)
+            const Quaternion q_3d_raw{0.23f, -0.41f, 0.37f, 0.80f};
+            const float inv_n = 1.0f / std::sqrt(q_3d_raw.x * q_3d_raw.x + q_3d_raw.y * q_3d_raw.y +
+                                                 q_3d_raw.z * q_3d_raw.z + q_3d_raw.w * q_3d_raw.w);
+            const Quaternion q_3d{q_3d_raw.x * inv_n, q_3d_raw.y * inv_n, q_3d_raw.z * inv_n, q_3d_raw.w * inv_n};
+
+            auto make_go_t = [](const char* name) {
+                auto* go = new GameObject();
+                go->name = name;
+                auto* t = new Transform();
+                go->add_component(t);
+                return go;
+            };
+            auto* p_go = make_go_t("NegScaleParent");
+            auto* c_go = make_go_t("NegScaleChild");
+            Transform* pt = p_go->transform();
+            Transform* ct = c_go->transform();
+            ct->set_parent(pt, false);
+
+            // Parent scale (-1, 1, 1): Z-rotation conjugates to -Z.
+            pt->local_scale = {-1.0f, 1.0f, 1.0f};
+            ct->set_rotation(q_down);
+            expect(q_near(ct->local_rotation, {0.0f, 0.0f, 0.60291f, 0.79781f}) && q_near(ct->rotation(), q_down),
+                   "negative X parent scale conjugates set_rotation/rotation for q_down");
+            expect(v_near(ct->transform_vector({0.0f, -1.0f, 0.0f}), {-0.9620f, -0.2730f, 0.0f}),
+                   "child world down aligns with target direction under (-1,1,1) parent");
+
+            // Child with localScale=(-1,1,1) under parent (-1,1,1) with set_rotation(q_right): world X aligns!
+            ct->local_scale = {-1.0f, 1.0f, 1.0f};
+            ct->set_rotation(q_right);
+            expect(q_near(ct->local_rotation, {0.0f, 0.0f, 0.99046f, 0.13782f}) && q_near(ct->rotation(), q_right),
+                   "double-negative scale child+parent conjugates rotation by parent scale only");
+            expect(v_near(ct->transform_vector({1.0f, 0.0f, 0.0f}), {-0.9620f, -0.2730f, 0.0f}),
+                   "double-negative scale child world right aligns straight along target dir");
+
+            // Parent rotated 25 deg + scale (-1, 1, 1) + 3D target rotation: world_pose_and_basis & lossy match.
+            const float rad = 25.0f * 3.14159265f / 180.0f;
+            pt->set_local_rotation({0.0f, 0.0f, std::sin(rad * 0.5f), std::cos(rad * 0.5f)});
+            pt->local_scale = {-2.0f, 1.0f, 1.0f};
+            ct->local_scale = {1.0f, 1.0f, 1.0f};
+            ct->set_rotation(q_3d);
+            expect(q_near(ct->rotation(), q_3d), "3D rotation round-trips under rotated (-2,1,1) parent");
+            Vector3 wp{}, wx{}, wy{}, wz{}, wpt{}, ls{};
+            Quaternion wr{}, wr2{};
+            ct->world_pose_and_basis(wp, wr, wx, wy, wz);
+            ct->world_point_rot_lossy_scale({0.0f, 0.0f, 0.0f}, wpt, wr2, ls);
+            expect(q_near(wr, q_3d) && q_near(wr2, q_3d) && v_near(ls, ct->lossy_scale()),
+                   "world_pose_and_basis and world_point_rot_lossy_scale agree with rotation() and lossy_scale()");
+
+            // 2-level hierarchy: GP(-1,1,1) -> P(-1,1,1) -> C cancels out to identity conjugation.
+            auto* gp_go = make_go_t("NegScaleGP");
+            Transform* gpt = gp_go->transform();
+            gpt->local_scale = {-1.0f, 1.0f, 1.0f};
+            pt->set_parent(gpt, false);
+            pt->set_local_rotation({0.0f, 0.0f, 0.0f, 1.0f});
+            pt->local_scale = {-1.0f, 1.0f, 1.0f};
+            ct->set_rotation(q_3d);
+            expect(q_near(ct->local_rotation, q_3d) && q_near(ct->rotation(), q_3d),
+                   "two (-1,1,1) ancestors cancel out to identity rotation conjugation");
+
+            // (-1,-1,-1) parent scale leaves rotation unchanged (sy*sz = sx*sz = sx*sy = +1).
+            pt->set_parent(nullptr, false);
+            pt->local_scale = {-1.0f, -1.0f, -1.0f};
+            ct->set_rotation(q_3d);
+            expect(q_near(ct->local_rotation, q_3d) && q_near(ct->rotation(), q_3d),
+                   "uniform negative (-1,-1,-1) parent scale preserves child rotation");
+
+            // SetParent(..., true) into (-1,1,1) parent preserves world direction and world rotation.
+            pt->local_scale = {-1.0f, 1.0f, 1.0f};
+            ct->set_parent(nullptr, false);
+            ct->local_scale = {1.0f, 1.0f, 1.0f};
+            ct->set_rotation(q_down);
+            const Vector3 before_down = ct->transform_vector({0.0f, -1.0f, 0.0f});
+            ct->set_parent(pt, true);
+            expect(q_near(ct->rotation(), q_down) && v_near(ct->transform_vector({0.0f, -1.0f, 0.0f}), before_down),
+                   "SetParent(worldPositionStays=true) into (-1,1,1) parent preserves world rotation and axes");
+
+            retire_object(ct);
+            retire_object(c_go);
+            retire_object(pt);
+            retire_object(p_go);
+            retire_object(gpt);
+            retire_object(gp_go);
+            flush_graveyard();
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

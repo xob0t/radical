@@ -1837,13 +1837,31 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
 }
 
+// Unity's Transform::GetRotation() / SetRotation() conjugates child rotations by
+// each ancestor's scale signs S = diag(sx, sy, sz) (sx = s.x < 0 ? -1 : +1, etc.):
+//   S * R(qx, qy, qz, qw) * S^-1 = (sy*sz*qx, sx*sz*qy, sx*sy*qz, qw)
+// This is an involutive automorphism of SU(2), matching M_parent * M_local for
+// reflected ancestors (e.g. localScale.x = -1 flips Z/Y rotation handedness).
+static Quaternion conjugate_by_scale_signs(const Vector3& s, const Quaternion& q) {
+    if (s.x >= 0.0f && s.y >= 0.0f && s.z >= 0.0f) return q;
+    const float sx = s.x < 0.0f ? -1.0f : 1.0f;
+    const float sy = s.y < 0.0f ? -1.0f : 1.0f;
+    const float sz = s.z < 0.0f ? -1.0f : 1.0f;
+    return {sy * sz * q.x, sx * sz * q.y, sx * sy * q.z, q.w};
+}
+
+static Vector3 apply_scale_signs(const Vector3& s, const Vector3& v) {
+    if (s.x >= 0.0f && s.y >= 0.0f && s.z >= 0.0f) return v;
+    return {s.x < 0.0f ? -v.x : v.x, s.y < 0.0f ? -v.y : v.y, s.z < 0.0f ? -v.z : v.z};
+}
+
 // Transform hierarchy composition rounds in a different order from the managed
 // Quaternion product. Preserve the order observed in Unity's native transforms.
 static Quaternion compose_rotation(const Quaternion& p, const Quaternion& q) {
-    return {-(p.z * q.y - p.y * q.z - p.w * q.x - p.x * q.w),
-            -(p.x * q.z - p.z * q.x - p.w * q.y - p.y * q.w),
-            -(p.y * q.x - p.w * q.z - p.z * q.w - p.x * q.y),
-            p.w * q.w - p.x * q.x - p.z * q.z - p.y * q.y};
+    return {-(p.z * q.y - p.y * q.z - p.w * q.x - p.x * q.w) + 0.0f,
+            -(p.x * q.z - p.z * q.x - p.w * q.y - p.y * q.w) + 0.0f,
+            -(p.y * q.x - p.w * q.z - p.z * q.w - p.x * q.y) + 0.0f,
+            (p.w * q.w - p.x * q.x - p.z * q.z - p.y * q.y) + 0.0f};
 }
 
 void Transform::mark_world_pose_dirty_slow() noexcept {
@@ -1908,7 +1926,7 @@ void Transform::ensure_world_pose_slow() const noexcept {
         p.x += lp.x;
         p.y += lp.y;
         p.z += lp.z;
-        q = compose_rotation(pq, q);
+        q = compose_rotation(pq, conjugate_by_scale_signs(ps, q));
     }
     cached_world_pos_ = p;
     cached_world_rot_ = q;
@@ -1936,7 +1954,7 @@ void Transform::ensure_world_basis_slow() const noexcept {
         wx = rotate(pq, {wx.x * ps.x, wx.y * ps.y, wx.z * ps.z});
         wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
         wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
-        q = compose_rotation(pq, q);
+        q = compose_rotation(pq, conjugate_by_scale_signs(ps, q));
     }
     cached_world_pos_ = p;
     cached_world_rot_ = q;
@@ -2062,13 +2080,29 @@ Vector3 Transform::inverse_transform_vector(const Vector3& world_v) const {
 }
 
 Vector3 Transform::transform_direction(const Vector3& local_d) const {
-    const Quaternion q = rotation();
-    return (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) ? rotate(q, local_d) : local_d;
+    Vector3 v = (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
+                    ? rotate(local_rotation, local_d)
+                    : local_d;
+    for (const Transform* t = parent; t; t = t->parent) {
+        v = apply_scale_signs(t->local_scale, v);
+        const Quaternion& q = t->local_rotation;
+        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) v = rotate(q, v);
+    }
+    return v;
 }
 
 Vector3 Transform::inverse_transform_direction(const Vector3& world_d) const {
-    const Quaternion q = rotation();
-    return (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) ? rotate(quat_inverse(q), world_d) : world_d;
+    Vector3 v = world_d;
+    if (parent) {
+        walk_ancestors_root_first(parent, [&](const Transform* t) {
+            const Quaternion& q = t->local_rotation;
+            if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) v = rotate(quat_inverse(q), v);
+            v = apply_scale_signs(t->local_scale, v);
+        });
+    }
+    if (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
+        v = rotate(quat_inverse(local_rotation), v);
+    return v;
 }
 
 void Transform::set_position(const Vector3& world_pos) {
@@ -2088,7 +2122,8 @@ void Transform::set_rotation(const Quaternion& world_rot) {
     }
     if (!parent->parent) {
         const Quaternion& p = parent->local_rotation;
-        set_local_rotation(compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot));
+        set_local_rotation(
+            conjugate_by_scale_signs(parent->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot)));
         return;
     }
     Quaternion local = world_rot;
@@ -2096,7 +2131,7 @@ void Transform::set_rotation(const Quaternion& world_rot) {
     // parent chain first can change a child's angle by a float step.
     walk_ancestors_root_first(parent, [&](const Transform* t) {
         const Quaternion& p = t->local_rotation;
-        local = compose_rotation({-p.x, -p.y, -p.z, p.w}, local);
+        local = conjugate_by_scale_signs(t->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, local));
     });
     set_local_rotation(local);
 }
@@ -2108,7 +2143,7 @@ void Transform::set_local_rotation(const Quaternion& v) {
     const float xz = std::sqrt((xx + yy) + (zz + ww));
     const float yw = std::sqrt((yy + zz) + (ww + xx));
     const Quaternion q = xz > 1e-15f && yw > 1e-15f
-                             ? Quaternion{v.x / xz, v.y / yw, v.z / xz, v.w / yw}
+                             ? Quaternion{v.x / xz + 0.0f, v.y / yw + 0.0f, v.z / xz + 0.0f, v.w / yw + 0.0f}
                              : Quaternion{0, 0, 0, 1};
     if (local_rotation.x == q.x && local_rotation.y == q.y && local_rotation.z == q.z && local_rotation.w == q.w) return;
     local_rotation = q;
