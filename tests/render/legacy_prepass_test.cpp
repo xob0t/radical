@@ -1211,9 +1211,11 @@ int main() {
         fragment.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(normals), 4);
         ps.edit().main.size3d = true;
         ps.particles[0].start_size = {2, 1, 1};
+        particles::sync_nonempty(&ps);
         render_camera_scene(&camera);
         pixel(32, 32, 185, 128, 13, "mesh particle normal uses inverse transpose for nonuniform size");
         ps.particles[0].rotation = {0.0f, 0.0f, 1.57079633f};
+        particles::sync_nonempty(&ps);
         render_camera_scene(&camera);
         pixel(32, 32, 128, 185, 13, "particle rotation rotates the authored mesh normal");
         camera.orthographic = true;

@@ -914,6 +914,8 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
     out_frustum = c.frustum;
 }
 
+void detach_persistent_vb(const ParticleSystemRenderer* r, bool flush = true);
+
 }  // namespace
 
 int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, float speed, int32_t frames) {
@@ -949,6 +951,7 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
 void ParticleSystem::unlink_cached_renderer() {
     if (ParticleSystemRenderer* r = cached_renderer) {
         cached_renderer = nullptr;
+        detach_persistent_vb(r, true);
         if (r->cached_system == this) r->cached_system = nullptr;
     }
 }
@@ -962,12 +965,14 @@ void ParticleSystemRenderer::unlink_cached_system() {
 
 ParticleSystemRenderer::~ParticleSystemRenderer() {
     begin_destroy();
+    detach_persistent_vb(this, true);
     unlink_cached_system();
 }
 
 void ParticleSystemRenderer::on_retire() {
     geom_cache_gen = 0;
     geom_cache_slot = 0xffffu;
+    detach_persistent_vb(this, true);
     unlink_cached_system();
     render::Renderer::on_retire();
 }
@@ -2491,6 +2496,7 @@ struct RendererGeomProps {
     float length_scale = 0;
     float pivot_x = 0, pivot_y = 0;
     float flip_x = 0, flip_y = 0;
+    float normal_direction = 1;
     int32_t mesh_id = 0;
     uint64_t mesh_rev = 0;
 };
@@ -2507,6 +2513,7 @@ inline void fill_renderer_props(const ParticleSystemRenderer* r, const MeshTempl
     p.pivot_y = r->pivot.y;
     p.flip_x = r->flip.x;
     p.flip_y = r->flip.y;
+    p.normal_direction = r->normal_direction;
     p.mesh_id = mt ? mt->mesh_id : 0;
     p.mesh_rev = mt ? mt->revision : 0;
 }
@@ -2516,8 +2523,21 @@ inline bool renderer_matches_props(const ParticleSystemRenderer* r, const MeshTe
            r->render_alignment == b.render_alignment && r->min_particle_size == b.min_particle_size &&
            r->max_particle_size == b.max_particle_size && r->velocity_scale == b.velocity_scale &&
            r->length_scale == b.length_scale && r->pivot.x == b.pivot_x && r->pivot.y == b.pivot_y &&
-           r->flip.x == b.flip_x && r->flip.y == b.flip_y && (mt ? mt->mesh_id : 0) == b.mesh_id &&
-           (mt ? mt->revision : 0) == b.mesh_rev;
+           r->flip.x == b.flip_x && r->flip.y == b.flip_y && r->normal_direction == b.normal_direction &&
+           (mt ? mt->mesh_id : 0) == b.mesh_id && (mt ? mt->revision : 0) == b.mesh_rev;
+}
+
+enum VertLayout : uint8_t {
+    kVertLayoutU8 = 0,
+    kVertLayoutF32 = 1,
+    kVertLayoutLit = 2,
+};
+
+template <typename VertT>
+constexpr uint8_t vert_layout_of() {
+    if constexpr (std::is_same_v<VertT, ParticleVert24>) return kVertLayoutU8;
+    else if constexpr (std::is_same_v<VertT, LitParticleVert>) return kVertLayoutLit;
+    else return kVertLayoutF32;
 }
 
 enum CamDepBits : uint8_t {
@@ -2585,12 +2605,13 @@ struct CachedRendererGeom {
     gfx::Buffer* ib = nullptr; // mesh mode only (quad mode uses shared static quad IB)
     uint32_t ib_first_index = 0;
     uint64_t ib_epoch = 0;
-    bool packed_color = false;
+    uint8_t vert_layout = 0;
     bool is_mesh = false;
     render::Texture* override_tex = nullptr;
 };
 
-bool same_camera_for_entry(const CachedRendererGeom& e, const CameraBasis& cam, const ParticleFrustum& frustum) {
+template <typename EntryT>
+bool same_camera_for_entry(const EntryT& e, const CameraBasis& cam, const ParticleFrustum& frustum) {
     // If the cached vertex span dropped off-screen particles for the producing camera, another camera can
     // reuse it only when its clip frustum is identical (otherwise particles visible in the second camera
     // would be missing). When no particle was culled, all particles are present and frustum differences
@@ -2666,6 +2687,34 @@ struct FrameGeomCache {
 
 FrameGeomCache g_geom_cache;
 
+// --- Cross-frame persistent particle VB cache -------------------------------------------------------------------
+//
+// Bounded per-renderer persistent GPU vertex buffer cache for ParticleSystemRenderers whose particles and
+// render parameters stay unchanged across frames (slow-mo, paused, FixedUpdate-driven Simulate(), or idle).
+// Mirrors SkinnedVBCache in runtime/render/sprite.cpp:
+//   - Frame N (first frame or after change): builds into transient ring (zero create_buffer churn at 60Hz).
+//   - Frame N+1 (unchanged key across frame_number() boundary): promotes once into a BufferUsage::Dynamic VB.
+//   - Frames N+2..N+k: binds the persistent VB directly with 0 CPU transforms and 0 GPU uploads.
+//   - Intermittent change (< kDemoteChanges): updates in-place via write_buffer(0) (GXM allocates fresh backing
+//     memory & retires in-flight memory by fence; D3D11 maps WRITE_DISCARD), flushing legacy prepass first.
+//   - Sustained per-frame motion (>= kDemoteChanges): demotes back to the transient ring.
+//   - Camera-independent modes (e.g. Mesh with Local/World/Velocity alignment, cam_deps == 0) remain valid
+//     across camera rotations; partially culled <= 64 KiB steady systems promote unculled on frustum rotation.
+
+int g_particle_vb_cache_override = -1;
+size_t g_particle_vb_budget_override = 0;
+ParticleVBCacheStats g_pvb_stats;
+
+bool particle_vb_cache_enabled() {
+    if (g_particle_vb_cache_override >= 0) return g_particle_vb_cache_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_PARTICLE_VB_CACHE", true);
+        if (!on) RLOG("particles", "persistent particle VB cache off (RADICAL_PARTICLE_VB_CACHE=0)");
+    }
+    return on != 0;
+}
+
 inline uint64_t current_sprite_sheet_ver(const ParticleSystem* ps) {
     const TextureSheetModule& ts = ps->cfg().texture_sheet.get();
     if (!ts.enabled || ts.mode != 1 || ts.sprite_ids.empty()) return 0;
@@ -2673,21 +2722,267 @@ inline uint64_t current_sprite_sheet_ver(const ParticleSystem* ps) {
     return ts.cache_content_version;
 }
 
+template <typename EntryT>
+bool sim_and_props_match(const EntryT& e, const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
+                         const MeshTemplate* mt, uint64_t sprite_sheet_ver, uint8_t vert_layout, bool is_mesh) {
+    if (e.ps != ps || e.ps_id != ps->instance_id || e.config_ptr != ps->config.get() ||
+        e.ps_version != ps->geometry_version || e.particle_count != ps->particles.size() ||
+        e.particles_data != ps->particles.data())
+        return false;
+    if (e.vert_layout != vert_layout || e.is_mesh != is_mesh) return false;
+    if (e.sprite_sheet_ver != sprite_sheet_ver) return false;
+    if (!renderer_matches_props(r, mt, e.rprops)) return false;
+    if (!frame_matches_key(r, f, e.frame)) return false;
+    return true;
+}
+
+struct PersistentVBEntry {
+    const ParticleSystemRenderer* renderer = nullptr;
+    int32_t renderer_id = 0;
+    const ParticleSystem* ps = nullptr;
+    int32_t ps_id = 0;
+    const SystemConfig* config_ptr = nullptr;
+    uint64_t ps_version = 0;
+    size_t particle_count = 0;
+    const Particle* particles_data = nullptr;
+    uint64_t sprite_sheet_ver = 0;
+    RenderFrameKey frame;
+    RendererGeomProps rprops;
+    CameraBasis cam;
+    uint8_t cam_deps = 0;
+    OrthoSizeBounds ortho_bounds;
+    bool culled_any = false;
+    ParticleFrustum frustum;
+    uint8_t vert_layout = 0;
+    bool is_mesh = false;
+
+    std::unique_ptr<gfx::Buffer> vb;
+    size_t vb_cap_bytes = 0;
+    uint32_t vb_used_bytes = 0;
+    uint32_t vert_count = 0;
+    uint32_t draw_count = 0;   // quads (billboard) or index_count (mesh)
+    uint32_t mesh_drawn = 0;   // drawn particle count (mesh mode)
+    render::Texture* override_tex = nullptr;
+
+    int last_seen_frame = -1;
+    uint8_t consecutive_changes = 0;
+    bool has_key = false;
+};
+
+struct ParticleVBCache {
+#ifdef __vita__
+    static constexpr size_t kDefaultMaxTotalBytes = 3 * 1024 * 1024;   // 3 MiB persistent budget on Vita
+    static constexpr size_t kDefaultMaxSingleBytes = 512 * 1024;       // 512 KiB max per renderer on Vita
+#else
+    static constexpr size_t kDefaultMaxTotalBytes = 16 * 1024 * 1024;  // 16 MiB persistent budget on PC
+    static constexpr size_t kDefaultMaxSingleBytes = 2 * 1024 * 1024;  // 2 MiB max per renderer on PC
+#endif
+    static constexpr size_t kMaxTrackedRenderers = 256;
+    static constexpr size_t kMaxUnculledPromoteBytes = 64 * 1024;
+    static constexpr int kIdleFrames = 48;
+    static constexpr uint8_t kDemoteChanges = 4;
+
+    std::vector<PersistentVBEntry> entries;
+    size_t total_bytes = 0;
+    size_t resident_buffers = 0;
+    const gfx::Device* dev = nullptr;
+    int last_prune_frame = -1;
+
+    static size_t max_total_bytes() {
+        return g_particle_vb_budget_override > 0 ? g_particle_vb_budget_override : kDefaultMaxTotalBytes;
+    }
+    static size_t max_single_bytes() { return std::min(kDefaultMaxSingleBytes, max_total_bytes()); }
+    static size_t align_bytes(size_t bytes) { return (std::max<size_t>(bytes, 16) + 15) & ~size_t(15); }
+
+    PersistentVBEntry* find(const ParticleSystemRenderer* r) {
+        if (!r) return nullptr;
+        const int32_t slot = r->persistent_vb_slot;
+        if (slot < 0 || size_t(slot) >= entries.size()) return nullptr;
+        PersistentVBEntry& e = entries[size_t(slot)];
+        if (e.renderer != r || e.renderer_id != r->instance_id) return nullptr;
+        return &e;
+    }
+
+    void release_buffer(PersistentVBEntry& e, bool flush, bool count_demotion) {
+        if (!e.vb) return;
+        if (flush) render::flush_legacy_prepass();
+        total_bytes = (e.vb_cap_bytes <= total_bytes) ? (total_bytes - e.vb_cap_bytes) : 0;
+        resident_buffers = (resident_buffers > 0) ? (resident_buffers - 1) : 0;
+        e.vb.reset();
+        e.vb_cap_bytes = 0;
+        e.vb_used_bytes = 0;
+        e.vert_count = 0;
+        e.consecutive_changes = 0;
+        if (count_demotion) ++g_pvb_stats.demotions;
+    }
+
+    void detach(const ParticleSystemRenderer* r, bool flush) {
+        if (!r) return;
+        const int32_t slot = r->persistent_vb_slot;
+        r->persistent_vb_slot = -1;
+        if (slot < 0 || size_t(slot) >= entries.size()) return;
+        if (entries[size_t(slot)].renderer != r) return;
+        if (entries[size_t(slot)].vb) {
+            if (flush) render::flush_legacy_prepass();
+            // Re-index after flush (defensive).
+            PersistentVBEntry& e = entries[size_t(slot)];
+            if (e.vb) {
+                total_bytes = (e.vb_cap_bytes <= total_bytes) ? (total_bytes - e.vb_cap_bytes) : 0;
+                resident_buffers = (resident_buffers > 0) ? (resident_buffers - 1) : 0;
+                e.vb.reset();
+                e.vb_cap_bytes = 0;
+            }
+        }
+        const size_t last = entries.size() - 1;
+        if (size_t(slot) != last) {
+            entries[size_t(slot)] = std::move(entries[last]);
+            if (entries[size_t(slot)].renderer) entries[size_t(slot)].renderer->persistent_vb_slot = slot;
+        }
+        entries.pop_back();
+    }
+
+    void detach_by_mesh(int32_t mesh_id) {
+        if (!mesh_id) return;
+        for (size_t i = entries.size(); i-- > 0;) {
+            if (entries[i].is_mesh && entries[i].rprops.mesh_id == mesh_id) {
+                detach(entries[i].renderer, true);
+            }
+        }
+    }
+
+    void clear(bool flush) {
+        if (flush && resident_buffers > 0) render::flush_legacy_prepass();
+        while (!entries.empty()) {
+            if (entries.back().renderer) entries.back().renderer->persistent_vb_slot = -1;
+            entries.pop_back();
+        }
+        total_bytes = 0;
+        resident_buffers = 0;
+        dev = nullptr;
+        last_prune_frame = -1;
+    }
+
+    void sync_context(const gfx::Device* cur_dev, int cur_frame) {
+        if (dev != cur_dev) {
+            clear(false);
+            dev = cur_dev;
+        }
+        if (cur_frame != last_prune_frame && (cur_frame < last_prune_frame || cur_frame - last_prune_frame >= 8)) {
+            last_prune_frame = cur_frame;
+            for (size_t i = entries.size(); i-- > 0;) {
+                const int last = entries[i].last_seen_frame;
+                if (cur_frame < last || cur_frame - last > kIdleFrames) {
+                    const bool had_vb = (entries[i].vb != nullptr);
+                    detach(entries[i].renderer, true);
+                    if (had_vb) ++g_pvb_stats.evictions;
+                }
+            }
+        }
+    }
+
+    bool make_room(size_t need_bytes, int cur_frame, const ParticleSystemRenderer* keep) {
+        const size_t aligned = align_bytes(need_bytes);
+        const size_t max_tot = max_total_bytes();
+        const size_t max_one = max_single_bytes();
+        if (need_bytes == 0 || aligned > max_one || aligned > max_tot) return false;
+        while (total_bytes + aligned > max_tot) {
+            size_t victim = SIZE_MAX;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const PersistentVBEntry& e = entries[i];
+                if (!e.vb || e.renderer == keep || e.last_seen_frame == cur_frame) continue;
+                if (victim == SIZE_MAX || e.last_seen_frame < entries[victim].last_seen_frame) victim = i;
+            }
+            if (victim == SIZE_MAX) return false;
+            release_buffer(entries[victim], true, false);
+            ++g_pvb_stats.evictions;
+        }
+        return true;
+    }
+
+    PersistentVBEntry* ensure_entry(const ParticleSystemRenderer* r, int cur_frame) {
+        if (PersistentVBEntry* existing = find(r)) return existing;
+        if (entries.size() >= kMaxTrackedRenderers) {
+            // Prefer evicting an older metadata-only entry; otherwise an older non-current-frame resident entry.
+            size_t victim = SIZE_MAX;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (entries[i].vb || entries[i].last_seen_frame == cur_frame) continue;
+                if (victim == SIZE_MAX || entries[i].last_seen_frame < entries[victim].last_seen_frame) victim = i;
+            }
+            if (victim == SIZE_MAX) {
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    if (entries[i].last_seen_frame == cur_frame) continue;
+                    if (victim == SIZE_MAX || entries[i].last_seen_frame < entries[victim].last_seen_frame) victim = i;
+                }
+            }
+            if (victim == SIZE_MAX) return nullptr;
+            const bool had_vb = (entries[victim].vb != nullptr);
+            detach(entries[victim].renderer, true);
+            if (had_vb) ++g_pvb_stats.evictions;
+        }
+        if (entries.capacity() < kMaxTrackedRenderers) entries.reserve(kMaxTrackedRenderers);
+        const int32_t slot = int32_t(entries.size());
+        entries.emplace_back();
+        PersistentVBEntry& e = entries.back();
+        e.renderer = r;
+        e.renderer_id = r->instance_id;
+        r->persistent_vb_slot = slot;
+        return &e;
+    }
+
+    void attach_buffer(PersistentVBEntry& e, std::unique_ptr<gfx::Buffer> buf, uint32_t used_bytes,
+                       uint32_t vert_count, int cur_frame) {
+        if (e.vb) release_buffer(e, true, false);
+        const size_t cap = buf->size > 0 ? buf->size : align_bytes(used_bytes);
+        e.vb = std::move(buf);
+        e.vb_cap_bytes = cap;
+        e.vb_used_bytes = used_bytes;
+        e.vert_count = vert_count;
+        e.last_seen_frame = cur_frame;
+        e.consecutive_changes = 0;
+        total_bytes += cap;
+        ++resident_buffers;
+    }
+};
+
+ParticleVBCache g_pvb_cache;
+
+void detach_persistent_vb(const ParticleSystemRenderer* r, bool flush) { g_pvb_cache.detach(r, flush); }
+
+void fill_persistent_key(PersistentVBEntry& e, const ParticleSystemRenderer* r, const ParticleSystem* ps,
+                         const Frame& f, const MeshTemplate* mt, const CameraBasis& cam, uint8_t cam_deps,
+                         const OrthoSizeBounds& ortho_bounds, bool culled_any, const ParticleFrustum& frustum,
+                         uint64_t sprite_sheet_ver, uint32_t draw_count, uint32_t mesh_drawn, uint8_t vert_layout,
+                         bool is_mesh, render::Texture* override_tex, int cur_frame) {
+    e.ps = ps;
+    e.ps_id = ps->instance_id;
+    e.config_ptr = ps->config.get();
+    e.ps_version = ps->geometry_version;
+    e.particle_count = ps->particles.size();
+    e.particles_data = ps->particles.data();
+    e.sprite_sheet_ver = sprite_sheet_ver;
+    fill_frame_key(r, f, e.frame);
+    fill_renderer_props(r, mt, e.rprops);
+    e.cam = cam;
+    e.cam_deps = cam_deps;
+    e.ortho_bounds = ortho_bounds;
+    e.culled_any = culled_any;
+    e.frustum = frustum;
+    e.draw_count = draw_count;
+    e.mesh_drawn = mesh_drawn;
+    e.vert_layout = vert_layout;
+    e.is_mesh = is_mesh;
+    e.override_tex = override_tex;
+    e.last_seen_frame = cur_frame;
+    e.has_key = true;
+}
+
 const CachedRendererGeom* lookup_valid_entry(const ParticleSystemRenderer* r, const ParticleSystem* ps,
                                              const Frame& f, const MeshTemplate* mt, const CameraBasis& cam,
-                                             const ParticleFrustum& frustum, bool packed_color, bool is_mesh) {
+                                             const ParticleFrustum& frustum, uint8_t vert_layout, bool is_mesh) {
     const CachedRendererGeom* e = g_geom_cache.find(r);
     if (!e) return nullptr;
-    if (e->ps != ps || e->ps_id != ps->instance_id || e->config_ptr != ps->config.get() ||
-        e->ps_version != ps->geometry_version || e->particle_count != ps->particles.size() ||
-        e->particles_data != ps->particles.data())
-        return nullptr;
-    if (e->packed_color != packed_color || e->is_mesh != is_mesh) return nullptr;
-    if (is_mesh && e->ib && e->ib_epoch != render::transient_ring_epoch(gfx::BufferKind::Index))
-        return nullptr;
-    if (e->sprite_sheet_ver != current_sprite_sheet_ver(ps)) return nullptr;
-    if (!renderer_matches_props(r, mt, e->rprops)) return nullptr;
-    if (!frame_matches_key(r, f, e->frame)) return nullptr;
+    if (!sim_and_props_match(*e, r, ps, f, mt, current_sprite_sheet_ver(ps), vert_layout, is_mesh)) return nullptr;
+    if (is_mesh && e->ib && e->ib_epoch != render::transient_ring_epoch(gfx::BufferKind::Index)) return nullptr;
     if (!same_camera_for_entry(*e, cam, frustum)) return nullptr;
     return e;
 }
@@ -2697,7 +2992,7 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
                       const OrthoSizeBounds& ortho_bounds, bool culled_any, const ParticleFrustum& frustum,
                       uint64_t sprite_sheet_ver, gfx::Buffer* vb, uint32_t vb_off, uint32_t draw_count,
                       uint32_t mesh_drawn, gfx::Buffer* ib, uint32_t ib_first_index, uint64_t ib_epoch,
-                      bool packed_color, bool is_mesh, render::Texture* override_tex) {
+                      uint8_t vert_layout, bool is_mesh, render::Texture* override_tex) {
     e.ps = ps;
     e.ps_id = ps->instance_id;
     e.config_ptr = ps->config.get();
@@ -2719,7 +3014,7 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
     e.ib = ib;
     e.ib_first_index = ib_first_index;
     e.ib_epoch = ib_epoch;
-    e.packed_color = packed_color;
+    e.vert_layout = vert_layout;
     e.is_mesh = is_mesh;
     e.override_tex = override_tex;
 }
@@ -2730,16 +3025,46 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
                               const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
                               MeshTemplate& mt, ScratchBuf<VertT>& verts) {
     constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
+    constexpr uint8_t kLayout = vert_layout_of<VertT>();
     const size_t nv = mt.nv();
     const size_t max_particles = std::min<size_t>(kMaxBatchQuads * 4 / nv, ps->particles.size());
     if (max_particles == 0) return;
 
-    // The multi-camera cache only stores forward layouts.
-    const bool use_cache = !std::is_same_v<VertT, LitParticleVert> && multicam_cache_enabled();
     gfx::Device* dev = render::device();
-    if (use_cache && dev) {
+    const bool use_pvb = particle_vb_cache_enabled() && dev != nullptr;
+    const bool use_mc = multicam_cache_enabled() && dev != nullptr;
+    const int cur_frame = render::frame_number();
+    const uint64_t ss_ver = (use_pvb || use_mc) ? current_sprite_sheet_ver(ps) : 0;
+
+    // 1. Cross-frame persistent VB fast path (0 CPU vertex transforms, 0 GPU uploads).
+    PersistentVBEntry* pe = nullptr;
+    if (use_pvb) {
+        g_pvb_cache.sync_context(dev, cur_frame);
+        pe = g_pvb_cache.find(r);
+        if (pe && pe->vb && sim_and_props_match(*pe, r, ps, f, &mt, ss_ver, kLayout, true) &&
+            same_camera_for_entry(*pe, cam, frustum)) {
+            gfx::Buffer* ib = nullptr;
+            uint32_t first_index = 0;
+            bool transient_ib = false;
+            if (pe->draw_count > 0 && get_mesh_index_buffer(mt, pe->mesh_drawn, ib, first_index, transient_ib)) {
+                render::Texture* otex =
+                    (pe->override_tex && !pe->override_tex->is_destroyed()) ? pe->override_tex : nullptr;
+                submit_particle_gpu_draw(mat, otex, r->property_block_if_any(), pe->vb.get(), 0, sizeof(VertT),
+                                         kPacked, ib, first_index, pe->draw_count);
+                pe->last_seen_frame = cur_frame;
+                pe->consecutive_changes = 0;
+                ++g_pvb_stats.hits;
+                g_pvb_stats.verts_saved += pe->vert_count;
+                g_pvb_stats.bytes_saved += pe->vb_used_bytes;
+                return;
+            }
+        }
+    }
+
+    // 2. Same-frame multi-camera transient ring cache (covers LitParticleVert, ParticleVert24, and ParticleVert).
+    if (use_mc) {
         g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
-        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, &mt, cam, frustum, kPacked, true)) {
+        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, &mt, cam, frustum, kLayout, true)) {
             ++g_mc_stats.hits;
             if (hit->draw_count > 0) {
                 gfx::Buffer* ib = hit->ib;
@@ -2756,48 +3081,127 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
         ++g_mc_stats.misses;
     }
 
+    // 3. Decide steady-state promotion (and optional unculled build for camera-independent steady meshes).
+    const uint8_t cur_cam_deps = (use_pvb || use_mc) ? compute_cam_deps(r, max_particles, true, cam.ortho) : 0;
+    const bool same_frame_active_pvb = (pe && pe->vb && pe->last_seen_frame == cur_frame);
+    const bool sim_steady_cross_frame =
+        use_pvb && pe && pe->has_key && !same_frame_active_pvb && pe->last_seen_frame != cur_frame &&
+        sim_and_props_match(*pe, r, ps, f, &mt, ss_ver, kLayout, true);
+    const bool exact_steady_repeat = sim_steady_cross_frame && same_camera_for_entry(*pe, cam, frustum);
+    const size_t full_bytes = max_particles * nv * sizeof(VertT);
+    const bool promote_unculled =
+        sim_steady_cross_frame && !exact_steady_repeat && cur_cam_deps == 0 && pe->culled_any &&
+        pe->mesh_drawn * 2u >= max_particles && full_bytes > 0 &&
+        full_bytes <= ParticleVBCache::kMaxUnculledPromoteBytes;
+
+    // 4. CPU vertex generation.
     verts.clear();
     bool culled_any = false;
-    const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, max_particles, verts, &mt, nullptr,
-                                                           frustum.valid ? &frustum : nullptr, &culled_any);
+    const ParticleFrustum* cull_frustum = (frustum.valid && !promote_unculled) ? &frustum : nullptr;
+    const render::Sprite* first_sprite =
+        append_quads_impl(r, ps, f, cam, max_particles, verts, &mt, nullptr, cull_frustum, &culled_any);
     const size_t drawn = verts.size() / nv;
     render::Texture* override_tex =
         (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
                                                                                          : nullptr;
     if (drawn == 0) {
-        if (use_cache && dev) {
+        if (use_mc) {
             g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
             if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
-                fill_cache_entry(*slot, r, ps, f, &mt, cam, compute_cam_deps(r, max_particles, true, cam.ortho),
-                                 OrthoSizeBounds{}, culled_any, frustum, current_sprite_sheet_ver(ps), nullptr, 0, 0, 0,
-                                 nullptr, 0, 0, kPacked, true, override_tex);
+                fill_cache_entry(*slot, r, ps, f, &mt, cam, cur_cam_deps, OrthoSizeBounds{}, culled_any, frustum,
+                                 ss_ver, nullptr, 0, 0, 0, nullptr, 0, 0, kLayout, true, override_tex);
             }
         }
         return;
     }
-    gfx::Buffer* vb = nullptr;
-    uint32_t vb_off = 0;
+
+    const size_t verts_bytes = verts.size() * sizeof(VertT);
+    const uint32_t index_count = uint32_t(drawn * mt.indices.size());
     gfx::Buffer* ib = nullptr;
     uint32_t first_index = 0;
     bool transient_ib = false;
-    const uint32_t index_count = uint32_t(drawn * mt.indices.size());
+
+    // 5. Upload: Case A (promote steady to persistent VB), Case B (intermittent update / demote), Case C (ring).
+    if (use_pvb && !same_frame_active_pvb) {
+        // Case A: steady across frames without a persistent VB -> promote to persistent Dynamic VB.
+        if ((!pe || !pe->vb) && (exact_steady_repeat || promote_unculled) &&
+            g_pvb_cache.make_room(verts_bytes, cur_frame, r)) {
+            if (auto buf = dev->create_buffer(gfx::BufferKind::Vertex, verts_bytes, verts.data(),
+                                              gfx::BufferUsage::Dynamic)) {
+                if (PersistentVBEntry* slot = g_pvb_cache.ensure_entry(r, cur_frame)) {
+                    g_pvb_cache.attach_buffer(*slot, std::move(buf), uint32_t(verts_bytes), uint32_t(verts.size()),
+                                              cur_frame);
+                    fill_persistent_key(*slot, r, ps, f, &mt, cam, cur_cam_deps, OrthoSizeBounds{}, culled_any,
+                                        frustum, ss_ver, index_count, uint32_t(drawn), kLayout, true, override_tex,
+                                        cur_frame);
+                    ++g_pvb_stats.promotions;
+                    ++g_pvb_stats.misses;
+                    if (get_mesh_index_buffer(mt, drawn, ib, first_index, transient_ib)) {
+                        submit_particle_gpu_draw(mat, override_tex, r->property_block_if_any(), slot->vb.get(), 0,
+                                                 sizeof(VertT), kPacked, ib, first_index, index_count);
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Case B: already owns a persistent VB and key changed on a new frame -> update in-place or demote.
+        pe = g_pvb_cache.find(r);
+        if (pe && pe->vb && pe->last_seen_frame != cur_frame) {
+            if (pe->consecutive_changes < 255) ++pe->consecutive_changes;
+            const bool fits_cap = (verts_bytes <= pe->vb_cap_bytes && verts_bytes * 2 >= pe->vb_cap_bytes);
+            if (pe->consecutive_changes < ParticleVBCache::kDemoteChanges && fits_cap &&
+                verts_bytes <= ParticleVBCache::max_single_bytes() &&
+                g_pvb_cache.total_bytes <= ParticleVBCache::max_total_bytes()) {
+                render::flush_legacy_prepass();
+                if (dev->write_buffer(pe->vb.get(), 0, verts.data(), verts_bytes)) {
+                    pe->vb_used_bytes = uint32_t(verts_bytes);
+                    pe->vert_count = uint32_t(verts.size());
+                    fill_persistent_key(*pe, r, ps, f, &mt, cam, cur_cam_deps, OrthoSizeBounds{}, culled_any, frustum,
+                                        ss_ver, index_count, uint32_t(drawn), kLayout, true, override_tex, cur_frame);
+                    ++g_pvb_stats.updates;
+                    ++g_pvb_stats.misses;
+                    if (get_mesh_index_buffer(mt, drawn, ib, first_index, transient_ib)) {
+                        submit_particle_gpu_draw(mat, override_tex, r->property_block_if_any(), pe->vb.get(), 0,
+                                                 sizeof(VertT), kPacked, ib, first_index, index_count);
+                    }
+                    return;
+                }
+            }
+            g_pvb_cache.release_buffer(*pe, true, true);
+        }
+    }
+
+    // Case C: upload to the transient vertex ring.
+    gfx::Buffer* vb = nullptr;
+    uint32_t vb_off = 0;
     const bool uploaded =
-        render::upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(VertT), vb,
-                                       vb_off) &&
+        render::upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts_bytes, vb, vb_off) &&
         get_mesh_index_buffer(mt, drawn, ib, first_index, transient_ib);
     if (uploaded) {
         submit_particle_gpu_draw(mat, override_tex, r->property_block_if_any(), vb, vb_off, sizeof(VertT), kPacked, ib,
                                  first_index, index_count);
     }
-    if (use_cache && dev && uploaded) {
+    if (use_pvb && uploaded) {
+        ++g_pvb_stats.misses;
+        if (!same_frame_active_pvb) {
+            if (PersistentVBEntry* slot = g_pvb_cache.ensure_entry(r, cur_frame)) {
+                if (!slot->vb) {
+                    fill_persistent_key(*slot, r, ps, f, &mt, cam, cur_cam_deps, OrthoSizeBounds{}, culled_any,
+                                        frustum, ss_ver, index_count, uint32_t(drawn), kLayout, true, override_tex,
+                                        cur_frame);
+                }
+            }
+        }
+    }
+    if (use_mc && uploaded) {
         const uint64_t post_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
         const uint64_t post_ib_epoch = transient_ib ? render::transient_ring_epoch(gfx::BufferKind::Index) : 0;
         g_geom_cache.sync(dev, post_vb_epoch);
         if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
-            fill_cache_entry(*slot, r, ps, f, &mt, cam, compute_cam_deps(r, max_particles, true, cam.ortho),
-                             OrthoSizeBounds{}, culled_any, frustum, current_sprite_sheet_ver(ps), vb, vb_off,
-                             index_count, uint32_t(drawn), transient_ib ? ib : nullptr,
-                             transient_ib ? first_index : 0, post_ib_epoch, kPacked, true, override_tex);
+            fill_cache_entry(*slot, r, ps, f, &mt, cam, cur_cam_deps, OrthoSizeBounds{}, culled_any, frustum, ss_ver,
+                             vb, vb_off, index_count, uint32_t(drawn), transient_ib ? ib : nullptr,
+                             transient_ib ? first_index : 0, post_ib_epoch, kLayout, true, override_tex);
         }
     }
 }
@@ -2810,14 +3214,192 @@ void draw_mesh_particles(const ParticleSystemRenderer* r, const ParticleSystem* 
     else draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, g_verts);
 }
 
+// Standalone billboard draw (all 3 vertex layouts: ParticleVert24, ParticleVert, LitParticleVert) with both
+// cross-frame persistent VB caching and same-frame multi-camera transient caching.
+template <typename VertT>
+void draw_billboard_particles_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
+                                   const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
+                                   ScratchBuf<VertT>& verts) {
+    constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
+    constexpr uint8_t kLayout = vert_layout_of<VertT>();
+    const size_t n = std::min<size_t>(ps->particles.size(), kMaxBatchQuads);
+    if (n == 0) return;
+
+    gfx::Device* dev = render::device();
+    const bool use_pvb = particle_vb_cache_enabled() && dev != nullptr;
+    const bool use_mc = multicam_cache_enabled() && dev != nullptr;
+    const int cur_frame = render::frame_number();
+    const uint64_t ss_ver = (use_pvb || use_mc) ? current_sprite_sheet_ver(ps) : 0;
+
+    // 1. Cross-frame persistent VB fast path.
+    PersistentVBEntry* pe = nullptr;
+    if (use_pvb) {
+        g_pvb_cache.sync_context(dev, cur_frame);
+        pe = g_pvb_cache.find(r);
+        if (pe && pe->vb && sim_and_props_match(*pe, r, ps, f, nullptr, ss_ver, kLayout, false) &&
+            same_camera_for_entry(*pe, cam, frustum)) {
+            gfx::Buffer* ib = nullptr;
+            uint32_t first_index = 0;
+            if (pe->draw_count > 0 && get_quad_index_buffer(pe->draw_count, ib, first_index)) {
+                render::Texture* otex =
+                    (pe->override_tex && !pe->override_tex->is_destroyed()) ? pe->override_tex : nullptr;
+                submit_particle_gpu_draw(mat, otex, r->property_block_if_any(), pe->vb.get(), 0, sizeof(VertT),
+                                         kPacked, ib, first_index, pe->draw_count * 6u);
+                pe->last_seen_frame = cur_frame;
+                pe->consecutive_changes = 0;
+                ++g_pvb_stats.hits;
+                g_pvb_stats.verts_saved += pe->vert_count;
+                g_pvb_stats.bytes_saved += pe->vb_used_bytes;
+                return;
+            }
+        }
+    }
+
+    // 2. Same-frame multi-camera transient ring cache.
+    if (use_mc) {
+        g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
+        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, nullptr, cam, frustum, kLayout, false)) {
+            ++g_mc_stats.hits;
+            if (hit->draw_count > 0) {
+                gfx::Buffer* ib = nullptr;
+                uint32_t first_index = 0;
+                if (get_quad_index_buffer(hit->draw_count, ib, first_index)) {
+                    g_mc_stats.quads_saved += hit->draw_count;
+                    submit_particle_gpu_draw(mat, hit->override_tex, r->property_block_if_any(), hit->vb, hit->vb_off,
+                                             sizeof(VertT), kPacked, ib, first_index, hit->draw_count * 6u);
+                }
+            }
+            return;
+        }
+        ++g_mc_stats.misses;
+    }
+
+    // 3. Steady-state promotion decision.
+    const uint8_t cur_cam_deps = (use_pvb || use_mc) ? compute_cam_deps(r, n, false, cam.ortho) : 0;
+    const bool same_frame_active_pvb = (pe && pe->vb && pe->last_seen_frame == cur_frame);
+    const bool sim_steady_cross_frame =
+        use_pvb && pe && pe->has_key && !same_frame_active_pvb && pe->last_seen_frame != cur_frame &&
+        sim_and_props_match(*pe, r, ps, f, nullptr, ss_ver, kLayout, false);
+    const bool exact_steady_repeat = sim_steady_cross_frame && same_camera_for_entry(*pe, cam, frustum);
+    const size_t full_bytes = n * 4 * sizeof(VertT);
+    const bool promote_unculled =
+        sim_steady_cross_frame && !exact_steady_repeat && cur_cam_deps == 0 && pe->culled_any &&
+        pe->draw_count * 2u >= n && full_bytes > 0 && full_bytes <= ParticleVBCache::kMaxUnculledPromoteBytes;
+
+    // 4. CPU vertex generation.
+    OrthoSizeBounds ob;
+    bool culled_any = false;
+    verts.clear();
+    const ParticleFrustum* cull_frustum = (frustum.valid && !promote_unculled) ? &frustum : nullptr;
+    const render::Sprite* first_sprite =
+        append_quads_impl(r, ps, f, cam, kMaxBatchQuads, verts, nullptr, (use_pvb || use_mc) ? &ob : nullptr,
+                          cull_frustum, &culled_any);
+    const size_t quads = verts.size() / 4;
+    render::Texture* override_tex =
+        (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
+                                                                                         : nullptr;
+    if (quads == 0) {
+        if (use_mc) {
+            g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
+            if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
+                fill_cache_entry(*slot, r, ps, f, nullptr, cam, cur_cam_deps, ob, culled_any, frustum, ss_ver, nullptr,
+                                 0, 0, 0, nullptr, 0, 0, kLayout, false, override_tex);
+            }
+        }
+        return;
+    }
+
+    const size_t verts_bytes = quads * 4 * sizeof(VertT);
+
+    // 5. Upload: Case A (promote), Case B (intermittent update / demote), Case C (transient ring).
+    if (use_pvb && !same_frame_active_pvb) {
+        if ((!pe || !pe->vb) && (exact_steady_repeat || promote_unculled) &&
+            g_pvb_cache.make_room(verts_bytes, cur_frame, r)) {
+            if (auto buf = dev->create_buffer(gfx::BufferKind::Vertex, verts_bytes, verts.data(),
+                                              gfx::BufferUsage::Dynamic)) {
+                if (PersistentVBEntry* slot = g_pvb_cache.ensure_entry(r, cur_frame)) {
+                    g_pvb_cache.attach_buffer(*slot, std::move(buf), uint32_t(verts_bytes), uint32_t(quads * 4),
+                                              cur_frame);
+                    fill_persistent_key(*slot, r, ps, f, nullptr, cam, cur_cam_deps, ob, culled_any, frustum, ss_ver,
+                                        uint32_t(quads), 0, kLayout, false, override_tex, cur_frame);
+                    ++g_pvb_stats.promotions;
+                    ++g_pvb_stats.misses;
+                    gfx::Buffer* ib = nullptr;
+                    uint32_t first_index = 0;
+                    if (get_quad_index_buffer(quads, ib, first_index)) {
+                        submit_particle_gpu_draw(mat, override_tex, r->property_block_if_any(), slot->vb.get(), 0,
+                                                 sizeof(VertT), kPacked, ib, first_index, uint32_t(quads * 6));
+                    }
+                    return;
+                }
+            }
+        }
+
+        pe = g_pvb_cache.find(r);
+        if (pe && pe->vb && pe->last_seen_frame != cur_frame) {
+            if (pe->consecutive_changes < 255) ++pe->consecutive_changes;
+            const bool fits_cap = (verts_bytes <= pe->vb_cap_bytes && verts_bytes * 2 >= pe->vb_cap_bytes);
+            if (pe->consecutive_changes < ParticleVBCache::kDemoteChanges && fits_cap &&
+                verts_bytes <= ParticleVBCache::max_single_bytes() &&
+                g_pvb_cache.total_bytes <= ParticleVBCache::max_total_bytes()) {
+                render::flush_legacy_prepass();
+                if (dev->write_buffer(pe->vb.get(), 0, verts.data(), verts_bytes)) {
+                    pe->vb_used_bytes = uint32_t(verts_bytes);
+                    pe->vert_count = uint32_t(quads * 4);
+                    fill_persistent_key(*pe, r, ps, f, nullptr, cam, cur_cam_deps, ob, culled_any, frustum, ss_ver,
+                                        uint32_t(quads), 0, kLayout, false, override_tex, cur_frame);
+                    ++g_pvb_stats.updates;
+                    ++g_pvb_stats.misses;
+                    gfx::Buffer* ib = nullptr;
+                    uint32_t first_index = 0;
+                    if (get_quad_index_buffer(quads, ib, first_index)) {
+                        submit_particle_gpu_draw(mat, override_tex, r->property_block_if_any(), pe->vb.get(), 0,
+                                                 sizeof(VertT), kPacked, ib, first_index, uint32_t(quads * 6));
+                    }
+                    return;
+                }
+            }
+            g_pvb_cache.release_buffer(*pe, true, true);
+        }
+    }
+
+    gfx::Buffer* vb = nullptr;
+    uint32_t vb_off = 0;
+    const bool uploaded = upload_and_submit_particle_quads(mat, override_tex, r->property_block_if_any(), verts.data(),
+                                                           sizeof(VertT), kPacked, quads, vb, vb_off);
+    if (use_pvb && uploaded) {
+        ++g_pvb_stats.misses;
+        if (!same_frame_active_pvb) {
+            if (PersistentVBEntry* slot = g_pvb_cache.ensure_entry(r, cur_frame)) {
+                if (!slot->vb) {
+                    fill_persistent_key(*slot, r, ps, f, nullptr, cam, cur_cam_deps, ob, culled_any, frustum, ss_ver,
+                                        uint32_t(quads), 0, kLayout, false, override_tex, cur_frame);
+                }
+            }
+        }
+    }
+    if (use_mc && uploaded) {
+        const uint64_t post_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
+        g_geom_cache.sync(dev, post_vb_epoch);
+        if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
+            fill_cache_entry(*slot, r, ps, f, nullptr, cam, cur_cam_deps, ob, culled_any, frustum, ss_ver, vb, vb_off,
+                             uint32_t(quads), 0, nullptr, 0, 0, kLayout, false, override_tex);
+        }
+    }
+}
+
 template <typename VertT>
 void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t count, const ParticleBatchKey& k0,
                               const CameraBasis& cam, const ParticleFrustum& frustum, ScratchBuf<VertT>& verts) {
     constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
+    constexpr uint8_t kLayout = vert_layout_of<VertT>();
     constexpr uint32_t kStride = uint32_t(sizeof(VertT));
     const bool use_cache = multicam_cache_enabled();
+    const bool use_pvb = particle_vb_cache_enabled();
+    const int cur_frame = render::frame_number();
     gfx::Device* dev = render::device();
     if (!dev) return;
+    if (use_pvb) g_pvb_cache.sync_context(dev, cur_frame);
 
     struct PendingCacheEntry {
         const ParticleSystemRenderer* r;
@@ -2872,7 +3454,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                             slot->ib = nullptr;
                             slot->ib_first_index = 0;
                             slot->ib_epoch = 0;
-                            slot->packed_color = kPacked;
+                            slot->vert_layout = kLayout;
                             slot->is_mesh = false;
                             slot->override_tex = pe.override_tex;
                         }
@@ -2905,7 +3487,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                     slot->ib = nullptr;
                     slot->ib_first_index = 0;
                     slot->ib_epoch = 0;
-                    slot->packed_color = kPacked;
+                    slot->vert_layout = kLayout;
                     slot->is_mesh = false;
                     slot->override_tex = pe.override_tex;
                 }
@@ -2927,8 +3509,47 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
             ++i;
             continue;
         }
+        // Large (>= kMinSplitCachedQuads) steady batched renderers participate in the cross-frame persistent
+        // VB cache; small emitters stay merged in one transient batch draw call.
+        if (use_pvb) {
+            if (PersistentVBEntry* pe = g_pvb_cache.find(r)) {
+                const uint64_t ss_ver = current_sprite_sheet_ver(ps);
+                const bool key_ok = sim_and_props_match(*pe, r, ps, f, nullptr, ss_ver, kLayout, false) &&
+                                    same_camera_for_entry(*pe, cam, frustum);
+                if (pe->vb && key_ok && (pe->draw_count >= kMinSplitCachedQuads || (verts.empty() && i + 1 == count))) {
+                    if (!verts.empty()) flush_pending();
+                    gfx::Buffer* ib = nullptr;
+                    uint32_t first_index = 0;
+                    if (pe->draw_count > 0 && get_quad_index_buffer(pe->draw_count, ib, first_index)) {
+                        render::Texture* otex =
+                            (pe->override_tex && !pe->override_tex->is_destroyed()) ? pe->override_tex : nullptr;
+                        submit_particle_gpu_draw(k0.mat, otex ? otex : k0.override_tex, nullptr, pe->vb.get(), 0,
+                                                 sizeof(VertT), kPacked, ib, first_index, pe->draw_count * 6u);
+                        pe->last_seen_frame = cur_frame;
+                        pe->consecutive_changes = 0;
+                        ++g_pvb_stats.hits;
+                        g_pvb_stats.verts_saved += pe->vert_count;
+                        g_pvb_stats.bytes_saved += pe->vb_used_bytes;
+                        ++i;
+                        continue;
+                    }
+                } else if (pe->has_key && pe->last_seen_frame != cur_frame &&
+                           ((!pe->vb && key_ok && pe->draw_count >= kMinSplitCachedQuads) ||
+                            (pe->vb && pe->draw_count >= kMinSplitCachedQuads))) {
+                    if (!verts.empty()) flush_pending();
+                    draw_billboard_particles_impl(r, ps, k0.mat, f, cam, frustum, verts);
+                    verts.clear();
+                    if (use_cache) {
+                        cur_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
+                        g_geom_cache.sync(dev, cur_vb_epoch);
+                    }
+                    ++i;
+                    continue;
+                }
+            }
+        }
         if (use_cache) {
-            if (const CachedRendererGeom* first_hit = lookup_valid_entry(r, ps, f, nullptr, cam, frustum, kPacked, false)) {
+            if (const CachedRendererGeom* first_hit = lookup_valid_entry(r, ps, f, nullptr, cam, frustum, kLayout, false)) {
                 gfx::Buffer* run_vb = first_hit->draw_count > 0 ? first_hit->vb : nullptr;
                 uint32_t run_vb_off = first_hit->draw_count > 0 ? first_hit->vb_off : 0u;
                 uint32_t run_quads = first_hit->draw_count;
@@ -2946,7 +3567,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                         ++j;
                         continue;
                     }
-                    const CachedRendererGeom* hj = lookup_valid_entry(rj, psj, fj, nullptr, cam, frustum, kPacked, false);
+                    const CachedRendererGeom* hj = lookup_valid_entry(rj, psj, fj, nullptr, cam, frustum, kLayout, false);
                     if (!hj) break;
                     if (hj->draw_count > 0) {
                         if (!run_vb) {
@@ -3001,23 +3622,34 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
         const uint32_t rel_quad_off = uint32_t(verts.size() / 4);
         OrthoSizeBounds ob;
         bool culled_any = false;
-        const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, n, verts, nullptr, use_cache ? &ob : nullptr,
-                                                               frustum.valid ? &frustum : nullptr, &culled_any);
+        const render::Sprite* first_sprite = append_quads_impl(
+            r, ps, f, cam, n, verts, nullptr, (use_cache || use_pvb) ? &ob : nullptr, frustum.valid ? &frustum : nullptr,
+            &culled_any);
         const uint32_t added_quads = uint32_t(verts.size() / 4) - rel_quad_off;
+        render::Texture* override_tex =
+            (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
+                                                                                             : nullptr;
+        const uint8_t cur_cam_deps = (use_cache || use_pvb) ? compute_cam_deps(r, n, false, cam.ortho) : 0;
+        const uint64_t ss_ver = (use_cache || use_pvb) ? current_sprite_sheet_ver(ps) : 0;
+        if (use_pvb && added_quads >= kMinSplitCachedQuads) {
+            ++g_pvb_stats.misses;
+            if (PersistentVBEntry* slot = g_pvb_cache.ensure_entry(r, cur_frame)) {
+                if (!slot->vb) {
+                    fill_persistent_key(*slot, r, ps, f, nullptr, cam, cur_cam_deps, ob, culled_any, frustum, ss_ver,
+                                        added_quads, 0, kLayout, false, override_tex, cur_frame);
+                }
+            }
+        }
         if (use_cache) {
             ++g_mc_stats.misses;
-            render::Texture* override_tex =
-                (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed())
-                    ? first_sprite->texture
-                    : nullptr;
             PendingCacheEntry& pe = pending.emplace_back();
             pe.r = r;
             pe.ps = ps;
             fill_frame_key(r, f, pe.fkey);
-            pe.cam_deps = compute_cam_deps(r, n, false, cam.ortho);
+            pe.cam_deps = cur_cam_deps;
             pe.ortho_bounds = ob;
             pe.culled_any = culled_any;
-            pe.sprite_sheet_ver = current_sprite_sheet_ver(ps);
+            pe.sprite_sheet_ver = ss_ver;
             pe.rel_quad_off = rel_quad_off;
             pe.quads = added_quads;
             pe.override_tex = override_tex;
@@ -3046,6 +3678,7 @@ bool system_uses_unorm8_color(const SystemConfig& c) {
 void forget_mesh(const render::Mesh* m) {
     if (!m) return;
     const int32_t id = m->instance_id;
+    g_pvb_cache.detach_by_mesh(id);
     for (size_t i = 0; i < kMeshTemplates; ++i) {
         if (g_mesh_templates[i].mesh_id == id) {
             if (g_mesh_templates[i].ib) render::flush_legacy_prepass();
@@ -3056,6 +3689,7 @@ void forget_mesh(const render::Mesh* m) {
 }
 
 void release_gpu_resources() {
+    g_pvb_cache.clear(false);
     for (size_t i = 0; i < kMeshTemplates; ++i) {
         g_mesh_templates[i].ib.reset();
         g_mesh_templates[i].ib_dev = nullptr;
@@ -3069,6 +3703,19 @@ void release_gpu_resources() {
 
 MulticamCacheStats multicam_cache_stats() { return g_mc_stats; }
 void reset_multicam_cache_stats() { g_mc_stats = MulticamCacheStats{}; }
+
+ParticleVBCacheStats particle_vb_cache_stats() {
+    ParticleVBCacheStats st = g_pvb_stats;
+    st.resident_buffers = g_pvb_cache.resident_buffers;
+    st.resident_bytes = g_pvb_cache.total_bytes;
+    return st;
+}
+void reset_particle_vb_cache_stats() { g_pvb_stats = ParticleVBCacheStats{}; }
+void set_particle_vb_cache_for_test(int mode) {
+    g_particle_vb_cache_override = mode;
+    if (mode == 0) g_pvb_cache.clear(render::device() != nullptr);
+}
+void set_particle_vb_cache_budget_for_test(size_t max_total_bytes) { g_particle_vb_budget_override = max_total_bytes; }
 
 ParticleCullStats particle_cull_stats() { return g_cull_stats; }
 void reset_particle_cull_stats() {
@@ -3124,15 +3771,7 @@ void draw_renderer(const ParticleSystemRenderer* r) {
             ensure_mesh_normals(*mt);
             draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, verts);
         } else {
-            verts.clear();
-            const auto* sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, verts, nullptr, nullptr,
-                                                   frustum.valid ? &frustum : nullptr);
-            render::Texture* tex = sprite ? sprite->texture : nullptr;
-            if (tex && tex->is_destroyed()) tex = nullptr;
-            gfx::Buffer* vb = nullptr;
-            uint32_t offset = 0;
-            upload_and_submit_particle_quads(mat, tex, r->property_block_if_any(), verts.data(), sizeof(LitParticleVert),
-                                             false, verts.size() / 4, vb, offset);
+            draw_billboard_particles_impl(r, ps, mat, f, cam, frustum, verts);
         }
         return;
     }
@@ -3141,77 +3780,8 @@ void draw_renderer(const ParticleSystemRenderer* r) {
         draw_mesh_particles(r, ps, mat, f, cam, frustum, use_u8);
         return;
     }
-
-    const bool use_cache = multicam_cache_enabled();
-    gfx::Device* dev = render::device();
-    if (use_cache && dev) {
-        g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
-        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, nullptr, cam, frustum, use_u8, false)) {
-            ++g_mc_stats.hits;
-            if (hit->draw_count > 0) {
-                gfx::Buffer* ib = nullptr;
-                uint32_t first_index = 0;
-                if (get_quad_index_buffer(hit->draw_count, ib, first_index)) {
-                    g_mc_stats.quads_saved += hit->draw_count;
-                    submit_particle_gpu_draw(mat, hit->override_tex, r->property_block_if_any(), hit->vb, hit->vb_off,
-                                             use_u8 ? sizeof(ParticleVert24) : sizeof(ParticleVert), use_u8, ib,
-                                             first_index, hit->draw_count * 6u);
-                }
-            }
-            return;
-        }
-        ++g_mc_stats.misses;
-    }
-
-    const size_t n = std::min<size_t>(ps->particles.size(), kMaxBatchQuads);
-    OrthoSizeBounds ob;
-    bool culled_any = false;
-    const render::Sprite* first_sprite = nullptr;
-    size_t quads = 0;
-    if (use_u8) {
-        g_verts24.clear();
-        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts24, nullptr, use_cache ? &ob : nullptr,
-                                         frustum.valid ? &frustum : nullptr, &culled_any);
-        quads = g_verts24.size() / 4;
-    } else {
-        g_verts.clear();
-        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts, nullptr, use_cache ? &ob : nullptr,
-                                         frustum.valid ? &frustum : nullptr, &culled_any);
-        quads = g_verts.size() / 4;
-    }
-    render::Texture* override_tex =
-        (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
-                                                                                         : nullptr;
-    if (quads == 0) {
-        if (use_cache && dev) {
-            g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
-            if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
-                fill_cache_entry(*slot, r, ps, f, nullptr, cam, compute_cam_deps(r, n, false, cam.ortho), ob,
-                                 culled_any, frustum, current_sprite_sheet_ver(ps), nullptr, 0, 0, 0, nullptr, 0, 0,
-                                 use_u8, false, override_tex);
-            }
-        }
-        return;
-    }
-    gfx::Buffer* vb = nullptr;
-    uint32_t vb_off = 0;
-    bool uploaded = false;
-    if (use_u8) {
-        uploaded = upload_and_submit_particle_quads(mat, override_tex, r->property_block_if_any(), g_verts24.data(),
-                                                    sizeof(ParticleVert24), true, quads, vb, vb_off);
-    } else {
-        uploaded = upload_and_submit_particle_quads(mat, override_tex, r->property_block_if_any(), g_verts.data(),
-                                                    sizeof(ParticleVert), false, quads, vb, vb_off);
-    }
-    if (use_cache && dev && uploaded) {
-        const uint64_t post_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
-        g_geom_cache.sync(dev, post_vb_epoch);
-        if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
-            fill_cache_entry(*slot, r, ps, f, nullptr, cam, compute_cam_deps(r, n, false, cam.ortho), ob, culled_any,
-                             frustum, current_sprite_sheet_ver(ps), vb, vb_off, uint32_t(quads), 0, nullptr, 0, 0,
-                             use_u8, false, override_tex);
-        }
-    }
+    if (use_u8) draw_billboard_particles_impl(r, ps, mat, f, cam, frustum, g_verts24);
+    else draw_billboard_particles_impl(r, ps, mat, f, cam, frustum, g_verts);
 }
 
 void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count,
