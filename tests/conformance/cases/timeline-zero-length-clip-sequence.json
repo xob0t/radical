@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-zero-length-clip",
+  "case": "sequence",
+  "fps": 50,
+  "ulps": 16
+}

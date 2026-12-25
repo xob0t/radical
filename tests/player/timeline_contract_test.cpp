@@ -2763,6 +2763,323 @@ int main() {
         }
     }
 
+    // 13. Zero-length (single-keyframe / constant-pose) AnimationClips on AnimationTracks.
+    {
+        auto is_finite_vec3 = [](const Vector3& v) {
+            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+        };
+
+        // 13a. Non-zero clip immediately followed by 0-length AnimationPlayableAsset clip (Show -> Show_Idle) with
+        //      both streamed and constant curves + child visibility (m_IsActive) + LoopMode.On.
+        {
+            GameObject* o = make_go("zero-len-seq-dir");
+            Animator* a = actor("zero-len-seq-actor");
+            a->game_object->transform()->set_local_position({5.0f, -2.0f, 0.0f});
+            GameObject* prop = make_go("Prop", false);
+            prop->transform()->set_parent(a->game_object->transform(), false);
+            const uint32_t prop_path = anim::crc32(std::string("Prop"));
+            const uint32_t is_active_attr = anim::crc32(std::string("m_IsActive"));
+
+            // Show clip (1.0 s): streamed root x 0 -> 2, constant y = 1, z = 0, constant Prop.m_IsActive = 1.
+            auto d_show = std::make_shared<anim::ClipData>();
+            anim::Binding b_pos;
+            b_pos.path = 0;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.type_id = 4;
+            b_pos.curves = 3;
+            b_pos.first_curve = 0;
+            d_show->bindings.push_back(b_pos);
+            add_curve(*d_show, {{0.0f, 0.0f}, {1.0f, 2.0f}});
+            add_curve(*d_show, {{0.0f, 1.0f}});
+            add_curve(*d_show, {{0.0f, 0.0f}});
+            anim::Binding b_act;
+            b_act.path = prop_path;
+            b_act.attribute = is_active_attr;
+            b_act.type_id = 1;  // GameObject
+            b_act.curves = 1;
+            b_act.first_curve = 3;
+            d_show->bindings.push_back(b_act);
+            d_show->constants = {1.0f};
+            d_show->start = 0.0f;
+            d_show->stop = 1.0f;
+            auto* clip_show = new AnimationClip();
+            clip_show->name = "Show";
+            clip_show->length = 1.0f;
+            clip_show->data = std::move(d_show);
+
+            // Show_Idle clip (0.0 s): streamed x = 9, streamed y = 3, streamed z = 0, constant Prop.m_IsActive = 1.
+            auto d_idle = std::make_shared<anim::ClipData>();
+            d_idle->bindings.push_back(b_pos);
+            add_curve(*d_idle, {{0.0f, 9.0f}});
+            add_curve(*d_idle, {{0.0f, 3.0f}});
+            add_curve(*d_idle, {{0.0f, 0.0f}});
+            d_idle->bindings.push_back(b_act);
+            d_idle->constants = {1.0f};
+            d_idle->start = 0.0f;
+            d_idle->stop = 0.0f;
+            d_idle->loop_time = true;
+            auto* clip_idle = new AnimationClip();
+            clip_idle->name = "Show_Idle";
+            clip_idle->length = 0.0f;
+            clip_idle->loop_time = true;
+            clip_idle->data = std::move(d_idle);
+
+            PlayableDirector* pd = director(2.0, o, nullptr, 0, 0, 0, a, clip_show);
+            auto& layer = pd->animation_tracks[0].layers[0];
+            layer[0].start = 0.0;
+            layer[0].end = 1.0;
+            PlayableDirector::AnimationClipState idle_st{};
+            idle_st.start = 1.0;
+            idle_st.end = 2.0;
+            idle_st.clip_id = clip_idle->instance_id;
+            idle_st.loop = 1;  // LoopMode.On (would fmod by 0.0 if unguarded)
+            layer.push_back(idle_st);
+
+            player::director_play(pd);
+            player::director_advance(pd, 0.5);
+            animate();
+            const Vector3 p_show = a->game_object->transform()->local_position;
+            const bool show_ok = near(p_show.x, 1.0) && near(p_show.y, 1.0) && prop->active_self();
+
+            player::director_advance(pd, 0.5);  // t = 1.0: transitions into 0-length Show_Idle
+            animate();
+            const Vector3 p_idle0 = a->game_object->transform()->local_position;
+            const bool idle0_ok =
+                is_finite_vec3(p_idle0) && near(p_idle0.x, 9.0) && near(p_idle0.y, 3.0) && prop->active_self();
+
+            player::director_advance(pd, 0.5);  // t = 1.5: mid-way through 0-length Show_Idle
+            animate();
+            const Vector3 p_idle1 = a->game_object->transform()->local_position;
+            const bool idle1_ok =
+                is_finite_vec3(p_idle1) && near(p_idle1.x, 9.0) && near(p_idle1.y, 3.0) && prop->active_self();
+
+            expect(show_ok && idle0_ok && idle1_ok,
+                   "zero-len clip sequence (Show -> Show_Idle): holds 0-length streamed+constant pose instead of reverting to Slot::def");
+            player::director_stop(pd);
+        }
+
+        // 13b. Cross-fade blend from non-zero clip into 0-length clip.
+        {
+            GameObject* o = make_go("zero-len-blend-dir");
+            Animator* a = actor("zero-len-blend-actor");
+            auto d_zero = std::make_shared<anim::ClipData>();
+            anim::Binding b_pos;
+            b_pos.path = 0;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.type_id = 4;
+            b_pos.curves = 3;
+            b_pos.first_curve = 0;
+            d_zero->bindings.push_back(b_pos);
+            d_zero->constants = {10.0f, 0.0f, 0.0f};
+            d_zero->start = 0.0f;
+            d_zero->stop = 0.0f;
+            auto* clip_zero = new AnimationClip();
+            clip_zero->name = "ZeroConst";
+            clip_zero->length = 0.0f;
+            clip_zero->data = std::move(d_zero);
+
+            PlayableDirector* pd = director(3.0, o, nullptr, 0, 0, 0, a, walk);
+            auto& layer = pd->animation_tracks[0].layers[0];
+            layer[0].start = 0.0;
+            layer[0].end = 2.0;
+            layer[0].mix_out = 1.0;
+            PlayableDirector::AnimationClipState c2{};
+            c2.start = 1.0;
+            c2.end = 3.0;
+            c2.mix_in = 1.0;
+            c2.clip_id = clip_zero->instance_id;
+            layer.push_back(c2);
+
+            player::director_play(pd);
+            player::director_advance(pd, 1.5);  // 50/50 mix of walk(1.5)=1.5 and clip_zero(0)=10.0 -> 5.75
+            animate();
+            const bool mid_ok = std::isfinite(x_of(a)) && near(x_of(a), 5.75);
+            player::director_advance(pd, 1.0);  // t = 2.5: clip_zero only -> 10.0
+            animate();
+            const bool end_ok = std::isfinite(x_of(a)) && near(x_of(a), 10.0);
+            expect(mid_ok && end_ok, "zero-len clip blend: cross-fades cleanly into 0-length constant clip (5.75 -> 10.0)");
+            player::director_stop(pd);
+        }
+
+        // 13c. 0-length m_InfiniteClip (constant curve + SpriteRenderer color alpha), both with a non-zero timeline
+        //      duration and as the sole 0-duration timeline track evaluated at t = 0 and later times.
+        {
+            GameObject* o = make_go("zero-len-inf-dir");
+            Animator* a = actor("zero-len-inf-actor");
+            a->game_object->transform()->set_local_position({5.0f, 0.0f, 0.0f});
+            auto* sr = new render::SpriteRenderer();
+            sr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+            a->game_object->add_component(sr);
+
+            auto d_inf = std::make_shared<anim::ClipData>();
+            anim::Binding b_pos;
+            b_pos.path = 0;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.type_id = 4;
+            b_pos.curves = 3;
+            b_pos.first_curve = 0;
+            d_inf->bindings.push_back(b_pos);
+            anim::Binding b_alpha;
+            b_alpha.path = 0;
+            b_alpha.attribute = anim::crc32(std::string("m_Color.a"));
+            b_alpha.type_id = int32_t(ClassID::SpriteRenderer);
+            b_alpha.curves = 1;
+            b_alpha.first_curve = 3;
+            d_inf->bindings.push_back(b_alpha);
+            d_inf->constants = {7.5f, 1.25f, 0.0f, 0.25f};
+            d_inf->start = 0.0f;
+            d_inf->stop = 0.0f;
+            auto* clip_inf = new AnimationClip();
+            clip_inf->name = "ZeroInfinite";
+            clip_inf->length = 0.0f;
+            clip_inf->data = std::move(d_inf);
+
+            // Non-zero timeline duration (e.g. alongside another track) and 0-duration sole track.
+            for (double tdur : {1.0, 0.0}) {
+                a->game_object->transform()->set_local_position({5.0f, 0.0f, 0.0f});
+                sr->color.a = 1.0f;
+                PlayableDirector* pd = director(tdur, o, nullptr, 0, 0, 0, a, clip_inf);
+                auto& c = pd->animation_tracks[0].layers[0][0];
+                c.start = 0.0;
+                c.end = 0.0;
+                c.infinite = true;
+                c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
+                c.loop = 2;
+
+                player::director_play(pd);
+                animate();
+                const Vector3 p0 = a->game_object->transform()->local_position;
+                const bool t0_ok = is_finite_vec3(p0) && near(p0.x, 7.5) && near(p0.y, 1.25) && near(sr->color.a, 0.25);
+                player::director_advance(pd, 0.5);
+                animate();
+                const Vector3 p1 = a->game_object->transform()->local_position;
+                const bool time_ok = tdur > 0.0 ? near(pd->time, 0.5) : near(pd->time, 0.0);
+                const bool t1_ok = time_ok && is_finite_vec3(p1) && near(p1.x, 7.5) && near(p1.y, 1.25) &&
+                                   near(sr->color.a, 0.25);
+                expect(t0_ok && t1_ok,
+                       tdur > 0.0 ? "zero-len infinite clip (timeline dur 1.0): applies constant pos + alpha at t=0 and t=0.5"
+                                  : "zero-len infinite clip (sole track dur 0.0): applies constant pos + alpha at t=0 and t=0.5");
+                player::director_stop(pd);
+            }
+        }
+
+        // 13d. 0-length clip with Hold/Loop/PingPong/Continue extrapolation, time_scale, clip_in, and loop_blend
+        //      (loop_phase guard): zero NaNs and exact sampling at t = 0.
+        {
+            auto d_lp = std::make_shared<anim::ClipData>();
+            anim::Binding b_pos;
+            b_pos.path = 0;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.type_id = 4;
+            b_pos.curves = 3;
+            b_pos.first_curve = 0;
+            d_lp->bindings.push_back(b_pos);
+            add_curve(*d_lp, {{0.0f, 4.0f}});
+            add_curve(*d_lp, {{0.0f, -3.0f}});
+            add_curve(*d_lp, {{0.0f, 0.0f}});
+            d_lp->start = 0.5f;
+            d_lp->stop = 0.5f;
+            d_lp->loop_time = true;
+            // Force non-empty loop_deltas to directly test ClipData::loop_phase() div-by-zero guard.
+            d_lp->loop_deltas = {{1.0f, 2.0f, 3.0f, 0.0f}};
+            expect(d_lp->loop_phase(0.0f) == 0.0f && d_lp->loop_phase(0.5f) == 0.0f &&
+                       std::isfinite(d_lp->loop_phase(1.0f)),
+                   "ClipData::loop_phase() returns finite 0.0f when stop <= start even with non-empty loop_deltas");
+
+            auto* clip_lp = new AnimationClip();
+            clip_lp->name = "ZeroLoopBlend";
+            clip_lp->length = 0.0f;
+            clip_lp->loop_time = true;
+            clip_lp->data = std::move(d_lp);
+
+            for (int32_t mode : {1 /* Hold */, 2 /* Loop */, 3 /* PingPong */, 4 /* Continue */}) {
+                GameObject* o = make_go("zero-len-extrap-dir");
+                Animator* a = actor("zero-len-extrap-actor");
+                PlayableDirector* pd = director(3.0, o, nullptr, 0, 0, 0, a, clip_lp);
+                auto& c = pd->animation_tracks[0].layers[0][0];
+                c.start = 1.0;
+                c.end = 2.0;
+                c.clip_in = 0.3;
+                c.time_scale = 2.0;
+                c.loop = 1;  // LoopMode.On
+                c.pre_mode = mode;
+                c.post_mode = mode;
+                anim::calculate_extrapolation_times(pd->animation_tracks[0].layers[0]);
+
+                player::director_play(pd);
+                // Pre-extrapolation at t = 0.25, inside at t = 1.5, post-extrapolation at t = 2.5.
+                player::director_advance(pd, 0.25);
+                animate();
+                const Vector3 p_pre = a->game_object->transform()->local_position;
+                player::director_advance(pd, 1.25);
+                animate();
+                const Vector3 p_in = a->game_object->transform()->local_position;
+                player::director_advance(pd, 1.0);
+                animate();
+                const Vector3 p_post = a->game_object->transform()->local_position;
+                const bool ok = is_finite_vec3(p_pre) && is_finite_vec3(p_in) && is_finite_vec3(p_post) &&
+                                near(p_pre.x, 4.0) && near(p_pre.y, -3.0) && near(p_in.x, 4.0) &&
+                                near(p_in.y, -3.0) && near(p_post.x, 4.0) && near(p_post.y, -3.0);
+                char msg[160];
+                std::snprintf(msg, sizeof msg,
+                              "zero-len clip extrap mode=%d with loop+loop_blend+clip_in+time_scale: finite exact pose",
+                              mode);
+                expect(ok, msg);
+                player::director_stop(pd);
+            }
+        }
+
+        // 13e. Truly empty 0-length clip (animation_clip_empty == true): does not crash or emit NaNs.
+        {
+            auto d_empty = std::make_shared<anim::ClipData>();
+            d_empty->start = 0.0f;
+            d_empty->stop = 0.0f;
+            auto* clip_empty = new AnimationClip();
+            clip_empty->name = "TrulyEmptyZero";
+            clip_empty->length = 0.0f;
+            clip_empty->data = std::move(d_empty);
+
+            GameObject* o = make_go("zero-len-empty-dir");
+            Animator* a = actor("zero-len-empty-actor");
+            a->game_object->transform()->set_local_position({5.0f, 0.0f, 0.0f});
+            PlayableDirector* pd = director(2.0, o, nullptr, 0, 0, 0, a, walk);
+            auto& layer = pd->animation_tracks[0].layers[0];
+            layer[0].start = 0.0;
+            layer[0].end = 1.0;
+            PlayableDirector::AnimationClipState ce{};
+            ce.start = 1.0;
+            ce.end = 2.0;
+            ce.clip_id = clip_empty->instance_id;
+            ce.loop = 1;
+            layer.push_back(ce);
+
+            player::director_play(pd);
+            player::director_advance(pd, 0.5);
+            animate();
+            const bool walk_ok = near(x_of(a), 0.5);
+            player::director_advance(pd, 1.0);  // t = 1.5: empty 0-length clip -> reverts to Slot::def (5.0), no crash/NaN
+            animate();
+            const Vector3 p = a->game_object->transform()->local_position;
+            expect(walk_ok && is_finite_vec3(p) && near(p.x, 5.0),
+                   "truly empty 0-length clip after walk: cleanly skipped, reverts to Slot::def (5.0) without NaN");
+            player::director_stop(pd);
+
+            // Empty 0-length clip marked infinite: also cleanly skipped without crashing or disturbing rest pose.
+            a->game_object->transform()->set_local_position({5.0f, 0.0f, 0.0f});
+            PlayableDirector* pd2 = director(1.0, o, nullptr, 0, 0, 0, a, clip_empty);
+            auto& ci = pd2->animation_tracks[0].layers[0][0];
+            ci.infinite = true;
+            ci.pre_time = ci.post_time = std::numeric_limits<double>::infinity();
+            player::director_play(pd2);
+            player::director_advance(pd2, 0.5);
+            animate();
+            const Vector3 p2 = a->game_object->transform()->local_position;
+            expect(is_finite_vec3(p2) && near(p2.x, 5.0),
+                   "truly empty 0-length infinite clip: cleanly skipped without NaN or modifying rest pose");
+            player::director_stop(pd2);
+        }
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;

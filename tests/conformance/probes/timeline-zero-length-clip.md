@@ -1,0 +1,6 @@
+`AnimationTrack` evaluation of non-empty 0-length (single-keyframe / constant-pose) `AnimationClip`s (`AnimationClip.length == 0` with `AnimationClip.empty == false`).
+
+- `sequence`: a `0.4` s clip (`Body.x` 0 -> 2, `Body.y = 1`, `Prop` active) followed immediately on the same `AnimationTrack` by a 0-length non-empty clip (`[0.4, 0.9)`, `Body.x = 5`, `Body.y = 3`, `Prop` active, `LoopMode.On`); verifies the 0-length clip holds its pose instead of dropping out and reverting to rest defaults or producing `NaN`.
+- `infinite`: a 0-length non-empty `m_InfiniteClip` (`Body.x = 7`, `Body.y = 4`, `Prop` active) paired with a `0.5` s `ActivationTrack` (`LeaveAsIs`); verifies the recorded 0-length infinite clip compiles and applies from `t = 0` through the timeline's end.
+- `infinite-sole`: a 0-length non-empty `m_InfiniteClip` as the sole track of a `BasedOnClips` `DirectorWrapMode.Hold` timeline; verifies `duration == 0` and pose evaluation at `t = 0` and subsequent frames.
+- `extrapolation`: a 0-length non-empty clip (`[0.2, 0.5)`, `Hold` pre-extrapolation, `Loop` post-extrapolation, `LoopMode.On`, `timeScale = 2`, `clipIn = 0.25`) paired with a `0.8` s `ActivationTrack`; verifies finite, exact pose sampling across pre-extrapolation, in-clip, and post-extrapolation intervals.
