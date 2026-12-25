@@ -5238,6 +5238,509 @@ int main() {
         }
     }
 
+    // 34. Incremental static StepCols / persistent static per-layer AABB buckets and step() sleep-skip parity.
+    {
+        auto near_f = [](float a, float b, float tol = 1e-4f) { return std::fabs(a - b) <= tol; };
+        // 34a. Sleep skip in step() g_saved_bodies prep/post & write_pose(): exact pose, interpolation, reset,
+        //      wakeup, parent-child body, frozen-axis, body_pose_dirty+Sleep, MovePosition, and sub-tolerance parity.
+        {
+            struct SleepSnapshot {
+                int step;
+                std::vector<Vector3> positions;
+                std::vector<float> angles;
+                std::vector<bool> awake;
+            };
+            auto run_sleep_scenario = [&](bool cache_enabled, uint64_t& steady_writes,
+                                          uint64_t& steady_saved) -> std::vector<SleepSnapshot> {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0.0f, -9.81f};
+                std::vector<GameObject*> cleanup;
+                auto track = [&](GameObject* go) {
+                    cleanup.push_back(go);
+                    return go;
+                };
+
+                // Static floor for settled boxes.
+                GameObject* floor_go = track(make_go("s34_floor", {0.0f, 0.0f, 0.0f}));
+                add_box(floor_go, {200.0f, 1.0f});
+
+                std::vector<GameObject*> tracked_gos;
+                std::vector<Rigidbody2D*> tracked_rbs;
+                auto add_tracked = [&](GameObject* go, Rigidbody2D* rb) {
+                    tracked_gos.push_back(go);
+                    tracked_rbs.push_back(rb);
+                };
+
+                // 12 unconstrained dynamic boxes that settle and sleep (mix of interpolation 0, 1, 2).
+                std::vector<Rigidbody2D*> sleepers;
+                for (int i = 0; i < 12; i++) {
+                    GameObject* g = track(make_go("s34_box", {-40.0f + i * 3.0f, 1.05f, 0.0f}));
+                    add_box(g, {1.0f, 1.0f});
+                    Rigidbody2D* rb = add_body(g, 0);
+                    rb->interpolation = i % 3;  // 0 None, 1 Interpolate, 2 Extrapolate
+                    sleepers.push_back(rb);
+                    add_tracked(g, rb);
+                }
+
+                // StartAsleep body floating with gravityScale=0.
+                GameObject* start_asleep_go = track(make_go("s34_start_asleep", {10.0f, 5.0f, 0.0f}));
+                add_box(start_asleep_go, {1.0f, 1.0f});
+                Rigidbody2D* start_asleep_rb = add_body(start_asleep_go, 0);
+                start_asleep_rb->gravity_scale = 0.0f;
+                start_asleep_rb->sleep_mode = 2;  // StartAsleep
+                add_tracked(start_asleep_go, start_asleep_rb);
+
+                // Sleeping body under a non-uniformly scaled static parent.
+                GameObject* nu_parent = track(make_go("s34_nu_parent", {15.0f, 0.0f, 0.0f}));
+                set_scale(nu_parent, {2.0f, 1.0f, 1.0f});
+                GameObject* nu_child = track(make_go("s34_nu_child", {0.0f, 1.05f, 0.0f}));
+                nu_child->transform()->set_parent(nu_parent->transform(), false);
+                add_box(nu_child, {1.0f, 1.0f});
+                Rigidbody2D* nu_rb = add_body(nu_child, 0);
+                add_tracked(nu_child, nu_rb);
+
+                // Awake moving parent Rigidbody2D with a sleeping child Rigidbody2D (child must keep its world pose).
+                GameObject* mov_parent = track(make_go("s34_mov_parent", {25.0f, 8.0f, 0.0f}));
+                add_box(mov_parent, {1.0f, 1.0f});
+                Rigidbody2D* mov_parent_rb = add_body(mov_parent, 1);  // Kinematic
+                mov_parent_rb->gravity_scale = 0.0f;
+                add_tracked(mov_parent, mov_parent_rb);
+
+                GameObject* sleep_child = track(make_go("s34_sleep_child", {30.0f, 8.0f, 0.0f}));
+                sleep_child->transform()->set_parent(mov_parent->transform(), true);
+                add_box(sleep_child, {1.0f, 1.0f});
+                Rigidbody2D* sleep_child_rb = add_body(sleep_child, 0);
+                sleep_child_rb->gravity_scale = 0.0f;
+                sleep_child_rb->sleep_mode = 2;  // StartAsleep
+                add_tracked(sleep_child, sleep_child_rb);
+
+                // Sleeping body with FreezePositionX (constraints=1) hit by an awake projectile.
+                GameObject* frozen_go = track(make_go("s34_frozen_x", {45.0f, 5.0f, 0.0f}));
+                add_box(frozen_go, {1.0f, 1.0f});
+                Rigidbody2D* frozen_rb = add_body(frozen_go, 0);
+                frozen_rb->gravity_scale = 0.0f;
+                frozen_rb->constraints = 1;  // FreezePositionX
+                frozen_rb->sleep_mode = 2;   // StartAsleep
+                add_tracked(frozen_go, frozen_rb);
+
+                GameObject* hitter_go = track(make_go("s34_hitter", {41.0f, 5.0f, 0.0f}));
+                add_box(hitter_go, {1.0f, 1.0f});
+                Rigidbody2D* hitter_rb = add_body(hitter_go, 0);
+                hitter_rb->gravity_scale = 0.0f;
+                add_tracked(hitter_go, hitter_rb);
+
+                // Body for body_pose_dirty + Sleep() and MovePosition while asleep.
+                GameObject* dirty_sleep_go = track(make_go("s34_dirty_sleep", {60.0f, 5.0f, 0.0f}));
+                add_box(dirty_sleep_go, {1.0f, 1.0f});
+                Rigidbody2D* dirty_sleep_rb = add_body(dirty_sleep_go, 0);
+                dirty_sleep_rb->gravity_scale = 0.0f;
+                dirty_sleep_rb->sleep_mode = 2;  // StartAsleep
+                add_tracked(dirty_sleep_go, dirty_sleep_rb);
+
+                // Body for Interpolate wakeup + direct Simulate without reset_interpolation().
+                GameObject* interp_wake_go = track(make_go("s34_interp_wake", {70.0f, 5.0f, 0.0f}));
+                add_box(interp_wake_go, {1.0f, 1.0f});
+                Rigidbody2D* interp_wake_rb = add_body(interp_wake_go, 0);
+                interp_wake_rb->gravity_scale = 0.0f;
+                interp_wake_rb->interpolation = 1;  // Interpolate
+                add_tracked(interp_wake_go, interp_wake_rb);
+
+                // Body for Extrapolate velocity-while-asleep before frame_update.
+                GameObject* extrap_sleep_go = track(make_go("s34_extrap_sleep", {80.0f, 5.0f, 0.0f}));
+                add_box(extrap_sleep_go, {1.0f, 1.0f});
+                Rigidbody2D* extrap_sleep_rb = add_body(extrap_sleep_go, 0);
+                extrap_sleep_rb->gravity_scale = 0.0f;
+                extrap_sleep_rb->interpolation = 2;  // Extrapolate
+                extrap_sleep_rb->sleep_mode = 2;     // StartAsleep
+                add_tracked(extrap_sleep_go, extrap_sleep_rb);
+
+                std::vector<SleepSnapshot> snaps;
+                double sim_t = 0.0;
+                auto snap = [&](int step_id) {
+                    SleepSnapshot s;
+                    s.step = step_id;
+                    for (size_t i = 0; i < tracked_gos.size(); i++) {
+                        s.positions.push_back(tracked_gos[i]->transform()->position());
+                        s.angles.push_back(transform_pose(tracked_gos[i]->transform()).angle);
+                        s.awake.push_back(tracked_rbs[i]->body && tracked_rbs[i]->body->IsAwake());
+                    }
+                    snaps.push_back(std::move(s));
+                };
+
+                // 1. Settle all sleepers naturally (80 steps).
+                for (int i = 0; i < 80; i++) {
+                    reset_interpolation();
+                    fixed_update(0.02f, sim_t);
+                    sim_t += 0.02;
+                }
+                snap(1);
+
+                // Confirm boxes & nu_rb are asleep, and hitter stays still while we measure steady-state skips.
+                hitter_rb->body->SetAwake(false);
+                interp_wake_rb->body->SetAwake(false);
+                mov_parent_rb->body->SetAwake(false);
+                // One settle step so interp_wake / hitter / mov_parent have synced transforms.
+                reset_interpolation();
+                fixed_update(0.02f, sim_t);
+                sim_t += 0.02;
+
+                // Measure 5 steady-state steps where ALL bodies are asleep (only frozen_rb has constraints & 3).
+                const uint64_t writes_before = step_write_pose_calls_for_test();
+                const uint64_t saved_before = step_saved_bodies_for_test();
+                for (int i = 0; i < 5; i++) {
+                    reset_interpolation();
+                    fixed_update(0.02f, sim_t);
+                    frame_update(0.01f, sim_t + 0.01);
+                    sim_t += 0.02;
+                }
+                steady_writes = step_write_pose_calls_for_test() - writes_before;
+                steady_saved = step_saved_bodies_for_test() - saved_before;
+                snap(2);
+
+                // 2. Move parent Kinematic Rigidbody2D while sleep_child_rb is asleep: child must keep world pos (30, 8).
+                set_body_velocity(mov_parent_rb, {5.0f, 0.0f});
+                for (int i = 0; i < 3; i++) {
+                    reset_interpolation();
+                    fixed_update(0.02f, sim_t);
+                    sim_t += 0.02;
+                }
+                set_body_velocity(mov_parent_rb, {0.0f, 0.0f});
+                snap(3);
+
+                // 3. Fire hitter into sleeping FreezePositionX body: frozen_rb must wake/collide yet keep X == 45.
+                set_body_velocity(hitter_rb, {25.0f, 0.0f});
+                for (int i = 0; i < 12; i++) {
+                    reset_interpolation();
+                    fixed_update(0.02f, sim_t);
+                    sim_t += 0.02;
+                }
+                snap(4);
+
+                // 4. set_body_position + immediate Sleep() -> body_pose_dirty must still write Transform on step().
+                set_body_position(dirty_sleep_rb, {63.5f, 6.25f});
+                dirty_sleep_rb->body->SetAwake(false);
+                reset_interpolation();
+                fixed_update(0.02f, sim_t);
+                sim_t += 0.02;
+                snap(5);
+
+                // 5. MovePosition on sleeping body: must wake and reach target in one step.
+                dirty_sleep_rb->body->SetAwake(false);
+                dirty_sleep_rb->move_position = true;
+                dirty_sleep_rb->move_target = {67.0f, 7.0f};
+                note_move(dirty_sleep_rb, true, false);
+                reset_interpolation();
+                fixed_update(0.02f, sim_t);
+                sim_t += 0.02;
+                snap(6);
+
+                // 6. Interpolate wakeup + sleeping frame_update + direct Simulate without reset_interpolation().
+                set_body_velocity(interp_wake_rb, {10.0f, 0.0f});
+                reset_interpolation();
+                fixed_update(0.02f, sim_t);
+                frame_update(0.01f, sim_t + 0.01);  // midpoint visual pose
+                snap(7);
+                sim_t += 0.02;
+                // Put to sleep mid-frame while interp_displayed is true, then call simulate() directly (no reset_interpolation).
+                interp_wake_rb->body->SetAwake(false);
+                simulate(0.02f);
+                snap(8);
+                // Next frame_update while asleep must NOT replay the earlier move.
+                frame_update(0.01f, sim_t + 0.01);
+                snap(9);
+                // Wake again: interp_from must be the sleeping pose, producing smooth interpolation.
+                reset_interpolation();
+                set_body_velocity(interp_wake_rb, {10.0f, 0.0f});
+                fixed_update(0.02f, sim_t);
+                frame_update(0.01f, sim_t + 0.01);
+                snap(10);
+                sim_t += 0.02;
+
+                // 7. Extrapolate body: asleep during fixed_update, then velocity set before frame_update.
+                reset_interpolation();
+                fixed_update(0.02f, sim_t);
+                set_body_velocity(extrap_sleep_rb, {10.0f, 0.0f});
+                frame_update(0.01f, sim_t + 0.01);
+                snap(11);
+                reset_interpolation();
+                snap(12);
+
+                // 8. Sub-tolerance Transform edit (5e-6) on sleeping body snaps back identically to uncached.
+                const Vector3 before_sub = start_asleep_go->transform()->position();
+                start_asleep_go->transform()->set_position({before_sub.x + 5e-6f, before_sub.y, before_sub.z});
+                fixed_update(0.02f, sim_t);
+                snap(13);
+
+                for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
+                return snaps;
+            };
+
+            uint64_t ref_writes = 0, ref_saved = 0, opt_writes = 0, opt_saved = 0;
+            const auto ref = run_sleep_scenario(false, ref_writes, ref_saved);
+            const auto opt = run_sleep_scenario(true, opt_writes, opt_saved);
+            bool exact = ref.size() == opt.size();
+            for (size_t s = 0; exact && s < ref.size(); s++) {
+                if (ref[s].step != opt[s].step || ref[s].positions.size() != opt[s].positions.size() ||
+                    ref[s].awake != opt[s].awake) {
+                    exact = false;
+                    break;
+                }
+                for (size_t i = 0; i < ref[s].positions.size(); i++) {
+                    if (std::fabs(ref[s].positions[i].x - opt[s].positions[i].x) > 1e-6f ||
+                        std::fabs(ref[s].positions[i].y - opt[s].positions[i].y) > 1e-6f ||
+                        std::fabs(ref[s].angles[i] - opt[s].angles[i]) > 1e-6f) {
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+            expect(exact, "34a: sleep skip in step() prep/post & write_pose() matches uncached pose/interp/wake state");
+            expect(opt_writes == 0 && ref_writes > 0,
+                   "34a: steady-state sleeping bodies perform 0 write_pose() calls under cache");
+            expect(opt_saved == 5,  // only frozen_rb (constraints=1) x 5 steps
+                   "34a: g_saved_bodies only saves bodies needing post-step restoration");
+            // Verify key semantic invariants on the cached run directly:
+            // snap(3): sleep_child (index 15) stayed at x=30 while mov_parent (index 14) moved right.
+            expect(opt.size() >= 13 && opt[2].positions[14].x > 25.2f && near_f(opt[2].positions[15].x, 30.0f, 1e-4f),
+                   "34a: sleeping child Rigidbody2D under moving parent keeps its own world pose");
+            // snap(4): frozen_rb (index 16) kept x=45 after collision.
+            expect(opt.size() >= 13 && near_f(opt[3].positions[16].x, 45.0f, 1e-4f),
+                   "34a: sleeping FreezePositionX body woken by collision still clamps X");
+            // snap(5): dirty_sleep_rb (index 18) wrote (63.5, 6.25) despite Sleep() after set_body_position.
+            expect(opt.size() >= 13 && near_f(opt[4].positions[18].x, 63.5f, 1e-4f) &&
+                       near_f(opt[4].positions[18].y, 6.25f, 1e-4f),
+                   "34a: set_body_position + Sleep() still writes Transform on next step");
+            // snap(6): MovePosition on sleeping body reached (67, 7).
+            expect(opt.size() >= 13 && near_f(opt[5].positions[18].x, 67.0f, 1e-3f) &&
+                       near_f(opt[5].positions[18].y, 7.0f, 1e-3f),
+                   "34a: MovePosition wakes sleeping body and reaches target");
+            // snap(8) & snap(9): direct simulate() cleared visual pose and subsequent asleep frame_update did not drift.
+            expect(opt.size() >= 13 && near_f(opt[7].positions[19].x, opt[8].positions[19].x, 1e-5f),
+                   "34a: sleeping Interpolate body does not replay prior step interpolation");
+            // snap(11) & snap(12): sleeping Extrapolate body extrapolates on velocity set before frame_update and resets.
+            expect(opt.size() >= 13 && opt[10].positions[20].x > 80.05f && near_f(opt[11].positions[20].x, 80.0f, 1e-4f),
+                   "34a: sleeping Extrapolate body still extrapolates and resets cleanly");
+        }
+
+        // 34b. Persistent static StepCols & persistent per-layer static AABB buckets: exact trigger/collision parity,
+        //      zero steady-state static rebuilds, incremental own_body static move, and full invalidation coverage.
+        {
+            struct StepRecord {
+                int step;
+                EventKind kind;
+                int32_t a, b;
+            };
+            auto run_static_cache_scenario = [&](bool cache_enabled, uint64_t& steady_rebuilds,
+                                                 uint64_t& steady_bucket_builds,
+                                                 uint64_t& own_move_rebuilds) -> std::vector<StepRecord> {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0.0f, 0.0f};
+                // Layer 10 vs 11 blocked in matrix (tested with override).
+                settings().layer_collision[10] &= ~(1u << 11);
+                settings().layer_collision[11] &= ~(1u << 10);
+                // Asymmetric matrix row: layer 12 hits layer 13, but not vice versa.
+                settings().layer_collision[12] |= (1u << 13);
+                settings().layer_collision[13] &= ~(1u << 12);
+                layer_matrix_changed();
+
+                std::vector<GameObject*> cleanup;
+                auto track = [&](GameObject* go) {
+                    cleanup.push_back(go);
+                    return go;
+                };
+
+                int32_t next_id = 3400001;
+                // 40 static walls on layer 0.
+                for (int i = 0; i < 40; i++) {
+                    GameObject* w = track(make_go("s34_wall", {-100.0f + i * 5.0f, -20.0f, 0.0f}, 0));
+                    Collider2D* wc = add_box(w, {1.0f, 1.0f}, false);
+                    set_instance_id(wc, next_id++);
+                }
+                // 20 static trigger zones on layer 5 along x = 0..40.
+                std::vector<Collider2D*> zones;
+                std::vector<GameObject*> zone_gos;
+                for (int i = 0; i < 20; i++) {
+                    GameObject* z = track(make_go("s34_zone", {i * 2.0f, 0.0f, 0.0f}, 5));
+                    Collider2D* zc = add_box(z, {1.5f, 1.5f}, true);
+                    set_instance_id(zc, next_id++);
+                    zones.push_back(zc);
+                    zone_gos.push_back(z);
+                }
+                // 140 bulk static walls on layer 8 (> kLinearScanThreshold = 128) to exercise tree-query fallback.
+                for (int i = 0; i < 140; i++) {
+                    GameObject* b = track(make_go("s34_bulk", {float(i) * 3.0f, 40.0f, 0.0f}, 8));
+                    Collider2D* bc = add_box(b, {1.0f, 1.0f}, false);
+                    set_instance_id(bc, next_id++);
+                }
+                // Static override trigger on layer 10 including layer 11.
+                GameObject* ovr_z_go = track(make_go("s34_ovr_z", {4.0f, 10.0f, 0.0f}, 10));
+                Collider2D* ovr_z = add_box(ovr_z_go, {2.0f, 2.0f}, true);
+                ovr_z->include_layers = 1u << 11;
+                set_instance_id(ovr_z, next_id++);
+
+                // Animated own_body static trigger on layer 6 (moves incrementally without full static rebuild).
+                GameObject* anim_stat_go = track(make_go("s34_anim_stat", {0.0f, -6.0f, 0.0f}, 6));
+                Collider2D* anim_stat = add_box(anim_stat_go, {2.0f, 2.0f}, true);
+                set_instance_id(anim_stat, next_id++);
+
+                // Static Rigidbody2D trigger on layer 7 (for simulated/body_type/set_body_position tests).
+                GameObject* srb_go = track(make_go("s34_srb", {0.0f, -12.0f, 0.0f}, 7));
+                Collider2D* srb_col = add_box(srb_go, {2.0f, 2.0f}, true);
+                Rigidbody2D* srb = add_body(srb_go, 2);  // Static Rigidbody2D
+                set_instance_id(srb_col, next_id++);
+
+                // Moving kinematic solid sweeping across layer-5 trigger zones.
+                GameObject* player_go = track(make_go("s34_player", {-1.0f, 0.0f, 0.0f}, 1));
+                Collider2D* player_col = add_box(player_go, {1.0f, 1.0f}, false);
+                Rigidbody2D* player_rb = add_body(player_go, 1);
+                set_instance_id(player_col, next_id++);
+
+                // Moving kinematic solid on layer 11 for override trigger test.
+                GameObject* ovr_m_go = track(make_go("s34_ovr_m", {0.0f, 10.0f, 0.0f}, 11));
+                Collider2D* ovr_m = add_box(ovr_m_go, {1.0f, 1.0f}, false);
+                add_body(ovr_m_go, 1);
+                set_instance_id(ovr_m, next_id++);
+
+                // Moving solid at (2, -6) for animated own_body static trigger to sweep across.
+                GameObject* target6_go = track(make_go("s34_target6", {2.0f, -6.0f, 0.0f}, 6));
+                Collider2D* target6 = add_box(target6_go, {1.0f, 1.0f}, false);
+                add_body(target6_go, 1);
+                set_instance_id(target6, next_id++);
+
+                // Moving solid at (0, -12) for static Rigidbody2D tests.
+                GameObject* target7_go = track(make_go("s34_target7", {0.0f, -12.0f, 0.0f}, 7));
+                Collider2D* target7 = add_box(target7_go, {1.0f, 1.0f}, false);
+                add_body(target7_go, 1);
+                set_instance_id(target7, next_id++);
+
+                // Moving trigger on layer 8 sweeping near bulk layer-8 walls (>128 candidates -> tree query).
+                GameObject* bulk_t_go = track(make_go("s34_bulk_t", {-2.0f, 40.0f, 0.0f}, 8));
+                Collider2D* bulk_t = add_box(bulk_t_go, {1.5f, 1.5f}, true);
+                Rigidbody2D* bulk_t_rb = add_body(bulk_t_go, 1);
+                set_instance_id(bulk_t, next_id++);
+
+                // Moving solid on layer 13 + static trigger on layer 12 (asymmetric layer matrix).
+                GameObject* asym_t_go = track(make_go("s34_asym_t", {10.0f, -12.0f, 0.0f}, 12));
+                Collider2D* asym_t = add_box(asym_t_go, {2.0f, 2.0f}, true);
+                set_instance_id(asym_t, next_id++);
+                GameObject* asym_m_go = track(make_go("s34_asym_m", {10.0f, -12.0f, 0.0f}, 13));
+                Collider2D* asym_m = add_box(asym_m_go, {1.0f, 1.0f}, false);
+                add_body(asym_m_go, 1);
+                set_instance_id(asym_m, next_id++);
+
+                std::vector<StepRecord> log;
+                int step_num = 0;
+                auto do_step = [&]() {
+                    step_num++;
+                    g_seen.clear();
+                    fixed_update(0.02f);
+                    for (const Event& e : g_seen) log.push_back({step_num, e.kind, e.collider_a, e.collider_b});
+                };
+
+                // Steps 1-2: initial build + settle into clean static buckets.
+                do_step();
+                do_step();
+
+                // Step 3: first steady step warms persistent static buckets for layer 5 + override.
+                set_body_velocity(player_rb, {50.0f, 0.0f});
+                set_body_velocity(bulk_t_rb, {50.0f, 0.0f});
+                do_step();
+
+                // Steps 4-13: 10 steady-state steps sweeping across static zones & >128 bulk walls.
+                const uint64_t rb_before = static_step_rebuilds_for_test();
+                const uint64_t bk_before = static_aabb_bucket_builds_for_test();
+                for (int i = 0; i < 10; i++) {
+                    ovr_m_go->transform()->set_position({1.0f + i * 0.6f, 10.0f, 0.0f});
+                    do_step();
+                }
+                steady_rebuilds = static_step_rebuilds_for_test() - rb_before;
+                steady_bucket_builds = static_aabb_bucket_builds_for_test() - bk_before;
+                set_body_velocity(player_rb, {0.0f, 0.0f});
+                set_body_velocity(bulk_t_rb, {0.0f, 0.0f});
+
+                // Incremental animated own_body static trigger sweep (must NOT rebuild all 200+ static colliders).
+                const uint64_t own_rb_before = static_step_rebuilds_for_test();
+                for (int i = 1; i <= 6; i++) {
+                    anim_stat_go->transform()->set_position({float(i) * 0.7f, -6.0f, 0.0f});
+                    do_step();
+                }
+                // Stop moving anim_stat and step twice to verify settle back into clean static trigger bucket.
+                do_step();
+                do_step();
+                // Move target6 into now-clean anim_stat trigger.
+                target6_go->transform()->set_position({4.2f, -6.0f, 0.0f});
+                do_step();
+                own_move_rebuilds = static_step_rebuilds_for_test() - own_rb_before;
+
+                // Invalidation checks on static colliders:
+                // a) Static Rigidbody2D simulated=false -> true.
+                srb->simulated = false;
+                body_changed(srb);
+                do_step();
+                srb->simulated = true;
+                body_changed(srb);
+                do_step();
+                // b) Static Rigidbody2D set_body_position away and back.
+                set_body_position(srb, {50.0f, -12.0f});
+                do_step();
+                set_body_position(srb, {0.0f, -12.0f});
+                do_step();
+                // c) Static Rigidbody2D body_type Static -> Kinematic -> Static.
+                srb->body_type = 1;
+                body_changed(srb);
+                do_step();
+                srb->body_type = 2;
+                body_changed(srb);
+                do_step();
+                // d) set_ignore_collision on static trigger + moving solid.
+                set_ignore_collision(srb_col, target7, true);
+                do_step();
+                set_ignore_collision(srb_col, target7, false);
+                do_step();
+                // e) Static collider layer change + is_trigger flip.
+                asym_t_go->layer = 14;
+                bump_layer_generation();
+                do_step();
+                asym_t_go->layer = 12;
+                bump_layer_generation();
+                do_step();
+                asym_t->is_trigger = false;
+                collider_changed(asym_t);
+                do_step();
+                asym_t->is_trigger = true;
+                collider_changed(asym_t);
+                do_step();
+                // f) Destroy static trigger mid-contact.
+                destroy(asym_t_go);
+                cleanup.erase(std::remove(cleanup.begin(), cleanup.end(), asym_t_go), cleanup.end());
+                do_step();
+
+                for (size_t i = cleanup.size(); i-- > 0;) destroy(cleanup[i]);
+                return log;
+            };
+
+            uint64_t ref_rb = 0, ref_bk = 0, ref_own_rb = 0;
+            uint64_t opt_rb = 0, opt_bk = 0, opt_own_rb = 0;
+            const auto ref = run_static_cache_scenario(false, ref_rb, ref_bk, ref_own_rb);
+            const auto opt = run_static_cache_scenario(true, opt_rb, opt_bk, opt_own_rb);
+            bool identical = ref.size() == opt.size();
+            for (size_t i = 0; identical && i < ref.size(); i++) {
+                if (ref[i].step != opt[i].step || ref[i].kind != opt[i].kind || ref[i].a != opt[i].a ||
+                    ref[i].b != opt[i].b) {
+                    identical = false;
+                }
+            }
+            expect(!ref.empty() && identical,
+                   "34b: persistent static StepCols & static AABB buckets match full scan event-for-event");
+            expect(opt_rb == 0 && opt_bk == 0,
+                   "34b: steady-state steps do 0 static StepCol rebuilds and 0 static AABB bucket rebuilds");
+            expect(opt_own_rb == 0,
+                   "34b: incremental own_body static trigger moves do 0 full static StepCol rebuilds");
+        }
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
