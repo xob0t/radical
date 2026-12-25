@@ -834,16 +834,27 @@ std::vector<uint8_t> encode_cache_pack(const std::vector<std::pair<uint64_t, std
     return out;
 }
 
-bool parse_cache_pack_index(const uint8_t* data, size_t size, size_t total_file_size,
-                            std::vector<CachePackEntry>& out, std::string& why) {
-    out.clear();
+bool parse_cache_pack_header(const uint8_t* data, size_t size, uint64_t total_file_size, size_t& index_bytes_out,
+                             std::string& why) {
+    index_bytes_out = 0;
     if (!data || size < 12 || std::memcmp(data, kPackMagic, 4) != 0) return why = "bad RGXP magic", false;
     const uint32_t ver = get32(data + 4);
     if (ver != kPackVersion) return why = "unsupported RGXP version", false;
     const uint32_t count = get32(data + 8);
     if (count > kMaxPackEntries) return why = "too many RGXP entries", false;
-    const size_t index_end = 12 + size_t(count) * 16;
-    if (index_end > size || index_end > total_file_size) return why = "truncated RGXP index", false;
+    const uint64_t index_end = 12ull + uint64_t(count) * 16ull;
+    if (index_end > total_file_size) return why = "truncated RGXP index", false;
+    index_bytes_out = size_t(index_end);
+    return true;
+}
+
+bool parse_cache_pack_index(const uint8_t* data, size_t size, size_t total_file_size,
+                            std::vector<CachePackEntry>& out, std::string& why) {
+    out.clear();
+    size_t index_end = 0;
+    if (!parse_cache_pack_header(data, size, uint64_t(total_file_size), index_end, why)) return false;
+    if (index_end > size) return why = "truncated RGXP index", false;
+    const uint32_t count = get32(data + 8);
     out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t* p = data + 12 + size_t(i) * 16;
@@ -851,9 +862,14 @@ bool parse_cache_pack_index(const uint8_t* data, size_t size, size_t total_file_
         e.key = get64(p);
         e.offset = get32(p + 8);
         e.size = get32(p + 12);
-        if (i > 0 && e.key <= out.back().key) return why = "unsorted or duplicate RGXP keys", false;
-        if (e.offset < index_end || uint64_t(e.offset) + e.size > total_file_size)
+        if (i > 0 && e.key <= out.back().key) {
+            out.clear();
+            return why = "unsorted or duplicate RGXP keys", false;
+        }
+        if (e.offset < index_end || uint64_t(e.offset) + e.size > total_file_size) {
+            out.clear();
             return why = "RGXP entry range outside file", false;
+        }
         out.push_back(e);
     }
     return true;

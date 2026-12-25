@@ -35,12 +35,14 @@ namespace {
 const char* const kModulePaths[] = {"ur0:data/libshacccg.suprx", "ur0:data/external/libshacccg.suprx"};
 
 platform::Mutex g_mutex;
+platform::Mutex g_pack_io_mutex;  // serializes g_pack_fd I/O; lock order: g_pack_io_mutex -> g_mutex
 int g_state = 0;  // 0 not tried, 1 loaded, -1 missing
 std::string g_why;
 std::string g_cache_dir = "ux0:data/radical/shader-cache";
 std::string g_precompiled_dir;
 bool g_precompiled_is_pack = false;
 bool g_precompiled_loaded = false;
+uint64_t g_precompiled_gen = 0;
 std::vector<CachePackEntry> g_pack_index;
 std::vector<uint8_t> g_pack_bytes;
 bool g_pack_streaming = false;
@@ -121,85 +123,80 @@ std::string join_cache_file(const std::string& dir, uint64_t key) {
 }
 
 bool pread_all(SceUID fd, void* dst, size_t len, SceOff off) {
+    constexpr size_t kMaxChunk = 1u << 20;
     uint8_t* p = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < len) {
-        int got = sceIoPread(fd, p + done, SceSize(len - done), off + SceOff(done));
-        if (got <= 0) return false;
+        const size_t chunk = std::min(len - done, kMaxChunk);
+        const int got = sceIoPread(fd, p + done, SceSize(chunk), off + SceOff(done));
+        if (got <= 0 || size_t(got) > chunk) return false;
         done += size_t(got);
     }
     return true;
 }
 
-bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string& label_out) {
-    std::string path;
-    bool is_pack = false;
-    bool need_load = false;
-    {
-        std::lock_guard<platform::Mutex> lock(g_mutex);
-        path = g_precompiled_dir;
-        is_pack = g_precompiled_is_pack;
-        need_load = is_pack && !g_precompiled_loaded;
-    }
-    if (path.empty()) return false;
-    if (!is_pack) {
-        label_out = join_cache_file(path, key);
-        return read_file(label_out, out);
-    }
-    if (need_load) {
-        // Keep small packs (<= 1 MiB) resident in RAM; stream larger packs (e.g. 15+ MiB)
-        // by keeping only the sorted index (~16 B/entry) and preading individual hits on demand.
-        constexpr SceOff kResidentPackLimit = 1 << 20;
-        std::vector<uint8_t> whole;
-        std::vector<CachePackEntry> idx;
-        std::string why;
-        bool ok = false;
-        bool streaming = false;
-        uint64_t total_size = 0;
-        SceUID fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
-        if (fd >= 0) {
-            SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
-            if (size >= 12 && uint64_t(size) <= uint64_t(UINT32_MAX)) {
-                total_size = uint64_t(size);
-                if (size <= kResidentPackLimit) {
-                    whole.resize(size_t(size));
-                    if (pread_all(fd, whole.data(), whole.size(), 0)) {
-                        ok = parse_cache_pack_index(whole.data(), whole.size(), whole.size(), idx, why);
-                    }
+void ensure_precompiled_pack_loaded(const std::string& path, uint64_t gen) {
+    // Keep small packs (<= 1 MiB) resident in RAM; stream larger packs (e.g. 15+ MiB)
+    // by keeping only the sorted index (~16 B/entry) and preading individual hits on demand.
+    constexpr SceOff kResidentPackLimit = 1 << 20;
+    std::vector<uint8_t> whole;
+    std::vector<CachePackEntry> idx;
+    std::string why;
+    bool ok = false;
+    bool streaming = false;
+    uint64_t total_size = 0;
+    SceUID fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
+    if (fd < 0) {
+        why = "sceIoOpen failed (" + std::to_string(int(fd)) + ")";
+    } else {
+        const SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
+        if (size >= 12 && uint64_t(size) <= uint64_t(UINT32_MAX)) {
+            total_size = uint64_t(size);
+            if (size <= kResidentPackLimit) {
+                whole.resize(size_t(size));
+                if (pread_all(fd, whole.data(), whole.size(), 0)) {
+                    ok = parse_cache_pack_index(whole.data(), whole.size(), whole.size(), idx, why);
                 } else {
-                    uint8_t hdr[12];
-                    if (pread_all(fd, hdr, sizeof hdr, 0)) {
-                        const uint32_t count = uint32_t(hdr[8]) | (uint32_t(hdr[9]) << 8) |
-                                               (uint32_t(hdr[10]) << 16) | (uint32_t(hdr[11]) << 24);
-                        const uint64_t index_end = 12ull + uint64_t(count) * 16ull;
-                        if (count <= 65536 && index_end <= total_size) {
-                            std::vector<uint8_t> ibuf(static_cast<size_t>(index_end));
-                            if (pread_all(fd, ibuf.data(), ibuf.size(), 0)) {
-                                ok = parse_cache_pack_index(ibuf.data(), ibuf.size(), size_t(total_size), idx, why);
-                                streaming = ok;
-                            }
-                        } else {
-                            why = "truncated or oversized RGXP index";
-                        }
-                    }
+                    why = "short read of RGXP pack";
                 }
             } else {
-                why = "invalid RGXP file size";
+                uint8_t hdr[12];
+                size_t index_end = 0;
+                if (!pread_all(fd, hdr, sizeof hdr, 0)) {
+                    why = "short read of RGXP header";
+                } else if (parse_cache_pack_header(hdr, sizeof hdr, total_size, index_end, why)) {
+                    std::vector<uint8_t> ibuf(index_end);
+                    if (pread_all(fd, ibuf.data(), ibuf.size(), 0)) {
+                        ok = parse_cache_pack_index(ibuf.data(), ibuf.size(), size_t(total_size), idx, why);
+                        // Don't hold an open FD forever for an empty >1 MiB pack.
+                        streaming = ok && !idx.empty();
+                    } else {
+                        why = "short read of RGXP index";
+                    }
+                }
             }
-            if (!streaming) {
-                sceIoClose(fd);
-                fd = -1;
-            }
+        } else {
+            why = "invalid RGXP file size";
         }
+        if (!streaming) {
+            sceIoClose(fd);
+            fd = -1;
+        }
+    }
+    {
+        std::lock_guard<platform::Mutex> io_lock(g_pack_io_mutex);
         std::lock_guard<platform::Mutex> lock(g_mutex);
-        if (!g_precompiled_loaded && g_precompiled_is_pack && g_precompiled_dir == path) {
+        if (!g_precompiled_loaded && g_precompiled_is_pack && g_precompiled_gen == gen) {
             if (ok) {
                 g_pack_index = std::move(idx);
                 g_pack_bytes = std::move(whole);
                 g_pack_streaming = streaming;
                 g_pack_file_size = total_size;
-                g_pack_fd = fd;
-                fd = -1;
+                if (streaming && fd >= 0) {
+                    g_pack_fd = fd;
+                    fd = -1;
+                    serialize::external_descriptor_opened();
+                }
                 g_precompiled_loaded = true;
                 RLOG("shacccg", "loaded pre-compiled shader pack %s: %u entries (%.2f MiB, %s)", path.c_str(),
                      unsigned(g_pack_index.size()), double(total_size) / 1048576.0,
@@ -210,11 +207,34 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
                       why.empty() ? "" : ": ", why.c_str());
             }
         }
-        if (fd >= 0) sceIoClose(fd);
     }
+    if (fd >= 0) sceIoClose(fd);
+}
+
+bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string& label_out) {
+    constexpr uint32_t kMaxEntryBytes = 16u << 20;
+    std::string path;
+    bool is_pack = false;
+    bool need_load = false;
+    uint64_t gen = 0;
     {
         std::lock_guard<platform::Mutex> lock(g_mutex);
-        if (!g_precompiled_is_pack || g_precompiled_dir != path) return false;
+        path = g_precompiled_dir;
+        is_pack = g_precompiled_is_pack;
+        need_load = is_pack && !g_precompiled_loaded;
+        gen = g_precompiled_gen;
+    }
+    if (path.empty()) return false;
+    if (!is_pack) {
+        label_out = join_cache_file(path, key);
+        return read_file(label_out, out);
+    }
+    if (need_load) ensure_precompiled_pack_loaded(path, gen);
+    uint32_t entry_off = 0;
+    uint32_t entry_sz = 0;
+    {
+        std::lock_guard<platform::Mutex> lock(g_mutex);
+        if (!g_precompiled_is_pack || g_precompiled_gen != gen) return false;
         const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
         if (!e) return false;
         if (!g_pack_streaming) {
@@ -224,15 +244,30 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
             label_out = path + ":" + cache_filename(key);
             return true;
         }
-        if (uint64_t(e->offset) + e->size > g_pack_file_size) return false;
-        if (g_pack_fd < 0) g_pack_fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
-        if (g_pack_fd < 0) return false;
-        out.resize(e->size);
-        if (!pread_all(g_pack_fd, out.data(), e->size, SceOff(e->offset))) {
-            // Descriptor may have been invalidated; reopen once and retry.
+        if (e->size >= kMaxEntryBytes || uint64_t(e->offset) + e->size > g_pack_file_size) return false;
+        entry_off = e->offset;
+        entry_sz = e->size;
+    }
+    {
+        std::lock_guard<platform::Mutex> io_lock(g_pack_io_mutex);
+        {
+            std::lock_guard<platform::Mutex> lock(g_mutex);
+            if (!g_precompiled_is_pack || g_precompiled_gen != gen || !g_pack_streaming) return false;
+        }
+        if (g_pack_fd < 0) {
+            const int opened = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, true);
+            if (opened < 0) return false;
+            g_pack_fd = SceUID(opened);
+        }
+        out.resize(entry_sz);
+        if (!pread_all(g_pack_fd, out.data(), entry_sz, SceOff(entry_off))) {
+            // Descriptor may have been invalidated (e.g. after suspend); close, reopen once, and retry.
             sceIoClose(g_pack_fd);
-            g_pack_fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
-            if (g_pack_fd < 0 || !pread_all(g_pack_fd, out.data(), e->size, SceOff(e->offset))) {
+            g_pack_fd = -1;
+            serialize::external_descriptor_closed();
+            const int reopened = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, true);
+            if (reopened >= 0) g_pack_fd = SceUID(reopened);
+            if (g_pack_fd < 0 || !pread_all(g_pack_fd, out.data(), entry_sz, SceOff(entry_off))) {
                 out.clear();
                 return false;
             }
@@ -307,18 +342,25 @@ void set_cache_dir(const std::string& dir) {
 }
 
 void set_precompiled_cache_dir(const std::string& dir) {
-    std::lock_guard<platform::Mutex> lock(g_mutex);
-    if (g_pack_fd >= 0) {
-        sceIoClose(g_pack_fd);
+    std::lock_guard<platform::Mutex> io_lock(g_pack_io_mutex);
+    SceUID old_fd = -1;
+    {
+        std::lock_guard<platform::Mutex> lock(g_mutex);
+        old_fd = g_pack_fd;
         g_pack_fd = -1;
+        g_precompiled_dir = dir;
+        g_precompiled_is_pack = dir.size() >= 4 && dir.compare(dir.size() - 4, 4, ".bin") == 0;
+        g_precompiled_loaded = false;
+        ++g_precompiled_gen;
+        g_pack_streaming = false;
+        g_pack_file_size = 0;
+        g_pack_index.clear();
+        std::vector<uint8_t>().swap(g_pack_bytes);
     }
-    g_precompiled_dir = dir;
-    g_precompiled_is_pack = dir.size() >= 4 && dir.compare(dir.size() - 4, 4, ".bin") == 0;
-    g_precompiled_loaded = false;
-    g_pack_streaming = false;
-    g_pack_file_size = 0;
-    g_pack_index.clear();
-    std::vector<uint8_t>().swap(g_pack_bytes);
+    if (old_fd >= 0) {
+        sceIoClose(old_fd);
+        serialize::external_descriptor_closed();
+    }
 }
 
 ShaderCacheStats shader_cache_stats() {
@@ -345,11 +387,13 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
     std::string path;
     bool is_pack = false;
     bool need_load = false;
+    uint64_t gen = 0;
     {
         std::lock_guard<platform::Mutex> lock(g_mutex);
         path = g_precompiled_dir;
         is_pack = g_precompiled_is_pack;
         need_load = is_pack && !g_precompiled_loaded;
+        gen = g_precompiled_gen;
     }
     if (path.empty()) return false;
     if (!is_pack) {
@@ -357,12 +401,9 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
         SceIoStat st;
         return !f.empty() && sceIoGetstat(f.c_str(), &st) >= 0 && st.st_size > 0;
     }
-    if (need_load) {
-        std::vector<uint8_t> dummy;
-        std::string label;
-        return read_precompiled_entry(key, dummy, label);
-    }
+    if (need_load) ensure_precompiled_pack_loaded(path, gen);
     std::lock_guard<platform::Mutex> lock(g_mutex);
+    if (!g_precompiled_is_pack || g_precompiled_gen != gen) return false;
     const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
     const uint64_t limit = g_pack_streaming ? g_pack_file_size : uint64_t(g_pack_bytes.size());
     return e && uint64_t(e->offset) + e->size <= limit;

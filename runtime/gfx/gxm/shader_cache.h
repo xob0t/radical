@@ -109,6 +109,10 @@ struct CachePackEntry {
     uint32_t size = 0;
 };
 std::vector<uint8_t> encode_cache_pack(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& entries);
+// Validates the 12-byte RGXP header and returns the total header + index byte length (`12 + count * 16`),
+// allowing callers to read only the index prefix of large shader packs before calling parse_cache_pack_index().
+bool parse_cache_pack_header(const uint8_t* data, size_t size, uint64_t total_file_size, size_t& index_bytes_out,
+                             std::string& why);
 bool parse_cache_pack_index(const uint8_t* data, size_t size, size_t total_file_size,
                             std::vector<CachePackEntry>& out, std::string& why);
 const CachePackEntry* find_in_cache_pack(const std::vector<CachePackEntry>& index, uint64_t key);
