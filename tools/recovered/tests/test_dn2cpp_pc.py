@@ -417,6 +417,58 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             self.assertEqual(sorted(f.name for f in p.linked.glob("*.dll")),
                              ["Game.dll", "Mono.Cecil.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
 
+    def test_il2cpp_dn2cpp_link_uses_recovered_assemblies_without_unity(self):
+        work = self.dir / "work-il2cpp-no-unity"
+        tc = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k"}
+        il2cpp_dir = self.dir / "il2cpp-pack"
+        il2cpp_dir.mkdir()
+        (il2cpp_dir / "game-pack.json").write_text(json.dumps({
+            "format": 1,
+            "name": "il2cpp-demo",
+            "game": {
+                "scripting": "il2cpp",
+                "binary": "GameAssembly.dll",
+                "metadata": "Demo_Data/il2cpp_data/Metadata/global-metadata.dat",
+                "builds": [{"name": "v1", "binary": "a" * 64, "metadata": "b" * 64}],
+            },
+            "assemblies": [{"name": "Game"}],
+        }), encoding="utf-8")
+        il2cpp_pack = packs.load(il2cpp_dir)
+        a = type("A", (), {
+            "arch": "x64", "config": "Release", "backend": "dn2cpp",
+            "recovered": [], "game": None, "unity": None,
+        })()
+        with mock.patch.object(build, "WORK", work), \
+             mock.patch.object(build, "toolchain", lambda p, keys: {k: tc[k] for k in keys}):
+            p = build.Paths(a, il2cpp_pack)
+            asm_dir = p.rewind_out / "assemblies"
+            asm_dir.mkdir(parents=True)
+            for fname in ("Game.dll", "UnityEngine.CoreModule.dll", "mscorlib.dll"):
+                (asm_dir / fname).write_bytes(fname.encode())
+            after = build.write_record(
+                p, a, "recover", None, [f"assemblies/{f.name}" for f in sorted(asm_dir.glob("*.dll"))],
+                extra={"game": {"build": "v1", "binary": "a" * 64, "metadata": "b" * 64}},
+            )
+            p.il.mkdir(parents=True)
+            (p.il / "Game.dll").write_bytes(b"repaired-Game")
+            build.write_record(p, a, "repair", after, ["Game.dll"])
+            p.exe.parent.mkdir(parents=True, exist_ok=True)
+            p.exe.write_bytes(b"fake-exe")
+            seen_pool = []
+
+            def fake_run(cmd, out=None, **kw):
+                pool_dir = Path(cmd[2])
+                seen_pool.extend(sorted(f.name for f in pool_dir.glob("*.dll")))
+                Path(out).write_text("Game\nUnityEngine.CoreModule\nmissing mscorlib\n", encoding="utf-8")
+                return 0
+
+            with mock.patch.object(build, "run", fake_run):
+                build.stage_link(p, a)
+            self.assertEqual(seen_pool, ["Game.dll", "UnityEngine.CoreModule.dll"])
+            self.assertEqual((p.linked / "Game.dll").read_bytes(), b"repaired-Game")
+            self.assertEqual(sorted(f.name for f in p.linked.glob("*.dll")),
+                             ["Game.dll", "UnityEngine.CoreModule.dll"])
+
     def test_repeatable_preserve_list_provenance_keeps_duplicate_basenames(self):
         work = self.dir / "work-preserve"
         d1 = self.dir / "pl_a"

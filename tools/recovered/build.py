@@ -583,7 +583,7 @@ def stage_toolchain(p, stage):
         table = DN2CPP_TOOLCHAIN if p.vita else DN2CPP_PC_TOOLCHAIN
         if stage in table:
             keys = table[stage]
-            if p.pack and p.pack.is_mono and p.try_tool("unity") is None:
+            if p.pack and (p.pack.is_mono or p.dn2cpp_backend) and p.try_tool("unity") is None:
                 keys = tuple(k for k in keys if k != "engine_managed")
             return keys
     return TOOLCHAIN[stage]
@@ -955,7 +955,8 @@ def check_chain(p, a, stage, _verified_out=None):
                 if s == "repair":
                     if rec.get("gate") != file_or_none(p.gate):
                         raise Refused(f"repair: built with another gate list than {p.gate}; run from repair on")
-                    if want and (p.try_tool("unity") is not None or p.pack.is_mono):
+                    if want and (p.try_tool("unity") is not None or p.pack.is_mono
+                                 or (p.dn2cpp_backend and "replacement_references" in rec)):
                         built = repair_outputs(p, want)
                         cur_refs = {asm.name: replacement_reference_record(
                                         resolve_replacement_references(p, asm, want, built))
@@ -1248,7 +1249,7 @@ def stage_repair(p, a, reset_gate=True):
     p.need("engine", "cecil")
     swap = replaced(p, a)
     if swap:
-        if not p.pack.is_mono:
+        if not (p.pack.is_mono or p.dn2cpp_backend):
             p.need("unity")
         for asm in p.pack.assemblies:
             if asm.name in swap:
@@ -1331,9 +1332,9 @@ def resolve_replacement_references(p, asm, selected, produced=None):
     `selected` (--recovered) is referenced as shipped."""
     if p.unity is not None:
         dirs = [p.bcl, p.bcl / "Facades", p.engine_managed]
-        if p.pack and p.pack.is_mono and (p.rewind_out / "assemblies").is_dir():
+        if p.pack and (p.pack.is_mono or p.dn2cpp_backend) and (p.rewind_out / "assemblies").is_dir():
             dirs.append(p.rewind_out / "assemblies")
-    elif p.pack and p.pack.is_mono and (p.rewind_out / "assemblies").is_dir():
+    elif p.pack and (p.pack.is_mono or p.dn2cpp_backend) and (p.rewind_out / "assemblies").is_dir():
         dirs = [p.rewind_out / "assemblies"]
     else:
         raise Refused(f"{asm.name}'s replacement needs --unity")
@@ -1377,7 +1378,7 @@ def resolve_replacement_references(p, asm, selected, produced=None):
 
 
 def replacement_references(p, asm, selected, produced=None):
-    if not (p.pack and p.pack.is_mono):
+    if not (p.pack and (p.pack.is_mono or p.dn2cpp_backend)):
         p.need("unity")
     try:
         return resolve_replacement_references(p, asm, selected, produced)
@@ -1399,7 +1400,7 @@ def build_replacement(p, asm, out, selected, produced):
     """A pack assembly's replacement: the pack's C# sources as an assembly of the same name, compiled with the .NET
     Framework's csc (C# 5) against the class libraries and engine modules UnityLinker links it with, and against the
     earlier replacements this repair run built (`produced`)."""
-    if not (p.pack and p.pack.is_mono):
+    if not (p.pack and (p.pack.is_mono or p.dn2cpp_backend)):
         p.need("unity")
     refs = replacement_references(p, asm, selected, produced)
     unsafe_flag = ["-unsafe+"] if asm.replacement.unsafe else []
@@ -1426,7 +1427,7 @@ def stable_private_impl_name(dll):
 # --- link -----------------------------------------------------------------------------------------
 
 def stage_link(p, a):
-    if not (p.dn2cpp_backend and p.pack.is_mono):
+    if not p.dn2cpp_backend:
         p.need("unity")
     after = check_chain(p, a, "link")
     invalidate(p, "link")
@@ -1443,7 +1444,7 @@ def stage_link(p, a):
         for n in names:
             shutil.copy2(p.il / f"{n}.dll", pool / f"{n}.dll")
             seen.add(f"{n}.dll".lower())
-        if p.pack.is_mono:
+        if p.pack.is_mono or p.try_tool("unity") is None:
             for mod in sorted((p.rewind_out / "assemblies").glob("*.dll")):
                 if is_dn2cpp_bcl(mod.stem):
                     continue

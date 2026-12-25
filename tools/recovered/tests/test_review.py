@@ -463,9 +463,21 @@ class Provenance(unittest.TestCase):
         """Finding 4: vpk checks upstream Unity keys (link/il2cpp) so switching --unity is refused. The PS Vita builds
         with dn2cpp: its Unity key is the engine modules it links against, and the transpiler is checked too."""
         self.a.arch = "armv7"
+        self.a.unity = str(self.dir / "unity")
+        bcl = self.dir / "unity" / "MonoBleedingEdge/lib/mono/unityaot-win32"
+        bcl.mkdir(parents=True, exist_ok=True)
+        (bcl / "mscorlib.dll").write_bytes(b"mscorlib")
         self.p = self.build.Paths(self.a, self.pack)
         self.assertEqual(self.p.backend, "dn2cpp")
-        after = self.chain("il2cpp")
+        after = self.stage("recover", None)
+        self.p.il.mkdir(parents=True, exist_ok=True)
+        for n in ("Game", "Lib"):
+            (self.p.il / f"{n}.dll").write_bytes(f"repaired {n}".encode())
+        after = self.build.write_record(
+            self.p, self.a, "repair", after, ["Game.dll", "Lib.dll"],
+            extra={"replacement_references": {"Lib": {"mscorlib.dll": self.build.sha256(bcl / "mscorlib.dll")}}},
+        )
+        after = self.stage("link", after)
         for rel in ("cpp/Game.cpp", "cpp/generated.cpp"):
             (self.p.il2cpp_out / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.p.il2cpp_out / rel).write_bytes(rel.encode())
