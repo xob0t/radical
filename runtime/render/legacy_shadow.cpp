@@ -954,12 +954,13 @@ void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_
                             const float* precomputed_det3) {
     const float det3 = precomputed_det3 ? *precomputed_det3 : compute_det3(world);
     const CasterConstants cb{
-        world,
         Matrix4::identity(),
-        resources.world_to_clip,
+        Matrix4::identity(),
+        resources.world_to_clip.mul_affine(world),
         {0.0f, 0.0f, 0.0f, 0.0f},
         {0.0f, 0.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {cutout.st[0], cutout.st[1], cutout.st[2], cutout.st[3]},
     };
     resources.dev->set_constants(gfx::Stage::Vertex, 0, &cb, sizeof cb);
     geometry.vs = resources.vs.get();
@@ -983,7 +984,7 @@ void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_
     if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
         geometry.vs = resources.cutout_vs.get();
         geometry.ps = resources.cutout_ps.get();
-        const float params[8] = {cutout.st[0], cutout.st[1], cutout.st[2], cutout.st[3], cutout.alpha, cutout.cutoff};
+        const float params[4] = {cutout.alpha, cutout.cutoff, 0.0f, 0.0f};
         resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
         resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
         resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
