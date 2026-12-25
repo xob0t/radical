@@ -17,6 +17,23 @@
 #define RADICAL_DN2CPP_EXPORT
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RADICAL_DN2CPP_COLD_NOINLINE __attribute__((noinline, cold))
+#define RADICAL_DN2CPP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RADICAL_DN2CPP_COLD_NOINLINE
+#define RADICAL_DN2CPP_UNLIKELY(x) (x)
+#endif
+
+// Explicit hidden visibility for generated per-icall cache slots (`_rad_icall_<id>`) on ELF targets
+// so declarations inside `#pragma GCC visibility push(hidden)` (generated.h inline bodies), split
+// body TUs, and metadata TU definitions match without visibility warnings or GOT indirection.
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && (defined(__GNUC__) || defined(__clang__))
+#define RADICAL_DN2CPP_ICALL_SLOT_VIS __attribute__((visibility("hidden")))
+#else
+#define RADICAL_DN2CPP_ICALL_SLOT_VIS
+#endif
+
 // Forward declarations matching runtime/scripting/il2cpp_api.h.
 struct Il2CppDomain;
 struct Il2CppAssembly;
@@ -148,6 +165,24 @@ extern "C" const RadicalModuleRegistration* dn2cpp_radical_get_module_reg();
 
 // Called by generated RadicalCallIntrinsics sites for UnityEngine.* / game InternalCalls.
 extern "C" void* dn2cpp_radical_resolve_icall(const char* name);
+
+// Cold out-of-line slow path for shared per-icall cache slots emitted by RadicalCallIntrinsics.
+// Fast path at every callsite loads `*slot` with memory_order_relaxed (eliminating ARMv7 DMB ISH
+// and inline resolve/throw code) and calls this helper only when `*slot == nullptr`.
+//
+// Memory-ordering soundness (C++17 + ARMv7 Cortex-A9):
+// - Concurrent fast-path loads (`relaxed`) and slow-path stores (`release`) access the same
+//   `std::atomic<void*>` slot, so slot reads/writes are race-free atomic operations.
+// - Every target registered through `il2cpp_add_internal_call` is immutable before managed code
+//   or worker threads run: `icalls::bind_all()` executes once on the main thread during startup,
+//   finalizing `g_icalls`, `g_targets`, `g_calls`, and sealing all thunks (on Vita/ARM, implemented
+//   icalls are direct `.text` function pointers and stub/counting thunks live in immutable `.text`
+//   tables in `stubs_arm.S`; on Win64/Linux x64, JIT thunks are flushed/sealed before `bind_all()`
+//   returns). Calling the loaded function pointer therefore never dereferences mutable memory
+//   published by the resolving thread without synchronization, so no acquire fence is needed on
+//   the fast path.
+extern "C" RADICAL_DN2CPP_COLD_NOINLINE void* dn2cpp_radical_resolve_icall_slot(
+    std::atomic<void*>* slot, const char* name);
 
 // Clean-room MS-NRBF BinaryFormatter entry points (runtime/dn2cpp/dn2cpp_nrbf.cpp).
 extern "C" void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph);

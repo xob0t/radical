@@ -212,7 +212,13 @@ Dn2CppObject* dn2cpp_gchandle_target(Dn2CppGCHandle) { return nullptr; }
 int64_t dn2cpp_gchandle_to_intptr(Dn2CppGCHandle) { return 0; }
 void dn2cpp_exc_inflight_push(Dn2CppObject*) {}
 void dn2cpp_exc_stamp_trace(Dn2CppObject*) {}
+static std::string g_last_missing_method;
 [[noreturn]] void dn2cpp_throw_null_reference() { std::abort(); }
+[[noreturn]] void dn2cpp_throw_missing_method(const char* msg) {
+    g_last_missing_method = msg ? msg : "";
+    static Dn2CppObject missing_ex{&dn2cpp_exception_type};
+    throw Dn2CppException{&missing_ex};
+}
 [[noreturn]] void dn2cpp_throw_entry_point_not_found(const char*) { std::abort(); }
 extern "C" void dn2cpp_radical_bootstrap_generated() {}
 extern "C" void* __real__Z31dn2cpp_native_library_load_namePKciii(const char*, int32_t, int32_t, int32_t) {
@@ -937,6 +943,56 @@ int main() {
         il2cpp_runtime_invoke(&mi_noflag, &inst, nullptr, &rt_ex);
         expect(rt_ex == nullptr && s_noflag_calls == 2 && radical_method_direct_void0(&mi_noflag) == nullptr,
                "cctor_ensure without cctor_done flag is never cached and never unlocks direct_void0");
+    }
+
+    // 10. dn2cpp_radical_resolve_icall_slot: lazy resolution, missing-icall throw (without caching
+    //     null), shared-slot caching, and concurrent multi-threaded resolution.
+    {
+        auto dummy_icall_a = []() {};
+        auto dummy_icall_b = []() {};
+        const char* kName = "UnityEngine.TestSlot::Ping(System.Int32)";
+
+        std::atomic<void*> slot{nullptr};
+        bool threw = false;
+        g_last_missing_method.clear();
+        try {
+            (void)dn2cpp_radical_resolve_icall_slot(&slot, kName);
+        } catch (Dn2CppException&) {
+            threw = true;
+        }
+        expect(threw && g_last_missing_method == kName && slot.load(std::memory_order_relaxed) == nullptr,
+               "resolve_icall_slot throws MissingMethodException on missing icall and leaves slot null");
+
+        il2cpp_add_internal_call(kName, reinterpret_cast<Il2CppMethodPointer>(+dummy_icall_a));
+        void* resolved = dn2cpp_radical_resolve_icall_slot(&slot, kName);
+        void* expected_a = reinterpret_cast<void*>(+dummy_icall_a);
+        expect(resolved == expected_a && slot.load(std::memory_order_relaxed) == expected_a,
+               "resolve_icall_slot resolves lazily after registration and populates shared slot");
+
+        // Concurrent multi-threaded resolution on a fresh slot.
+        const char* kMtName = "UnityEngine.TestSlot::Concurrent(System.Int32)";
+        il2cpp_add_internal_call(kMtName, reinterpret_cast<Il2CppMethodPointer>(+dummy_icall_b));
+        void* expected_b = reinterpret_cast<void*>(+dummy_icall_b);
+        std::atomic<void*> mt_slot{nullptr};
+        std::atomic<bool> start{false};
+        std::atomic<int> mt_ok{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&]() {
+                while (!start.load(std::memory_order_acquire)) {}
+                bool ok = true;
+                for (int iter = 0; iter < 64; ++iter) {
+                    void* p = mt_slot.load(std::memory_order_relaxed);
+                    if (RADICAL_DN2CPP_UNLIKELY(!p)) p = dn2cpp_radical_resolve_icall_slot(&mt_slot, kMtName);
+                    if (p != expected_b) ok = false;
+                }
+                if (ok) mt_ok.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& t : threads) t.join();
+        expect(mt_ok.load(std::memory_order_relaxed) == 8 && mt_slot.load(std::memory_order_relaxed) == expected_b,
+               "concurrent threads resolving and reading shared icall slot all observe exact target");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

@@ -1,6 +1,6 @@
 // RadicalCallIntrinsics: lowers non-CoreLib MethodImplAttributes.InternalCall
-// declarations (UnityEngine.*, Radical.QuadBatch, etc.) directly to cached
-// dn2cpp_radical_resolve_icall("FullType::Method") invocations.
+// declarations (UnityEngine.*, Radical.QuadBatch, etc.) directly to shared
+// per-icall cached slots resolved via dn2cpp_radical_resolve_icall_slot().
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -11,6 +11,9 @@ namespace Dn2Cpp.Radical;
 internal sealed class RadicalCallIntrinsics : ICallIntrinsics
 {
     internal ConcurrentDictionary<string, byte> EmittedIcalls { get; } = new(StringComparer.Ordinal);
+
+    internal static string IcallSlotName(string icallName)
+        => "_rad_icall_" + RadicalBackend.StableId(icallName);
 
     internal static bool IsCoreLibOrBcl(string? assemblyName)
     {
@@ -191,17 +194,19 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
 
         string fnType = $"{retCpp}(*)({string.Join(", ", fnParams)})";
         string escapedName = EscapeCppString(icallName);
+        string slotName = IcallSlotName(icallName);
 
-        // Emit thread-safe cached resolution + direct indirect call.
+        // Emit relaxed load from the shared per-icall BSS slot + cold out-of-line slow path.
+        // Soundness: every target registered by icalls::bind_all() is immutable before managed
+        // threads start (static .text functions/stubs or flushed/sealed thunks), so relaxed loads
+        // of the atomic function pointer slot have no data race (see dn2cpp_radical.h).
         string callStmt = $"reinterpret_cast<{fnType}>(_rad_p)({string.Join(", ", callArgs)})";
         if (!hasRet)
         {
             mc.Emit(
-                $"{{ static std::atomic<void*> _rad_fn{{nullptr}}; " +
-                $"void* _rad_p = _rad_fn.load(std::memory_order_acquire); " +
-                $"if (!_rad_p) {{ _rad_p = dn2cpp_radical_resolve_icall({escapedName}); " +
-                $"if (!_rad_p) dn2cpp_throw_missing_method({escapedName}); " +
-                $"_rad_fn.store(_rad_p, std::memory_order_release); }} " +
+                $"{{ extern RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void*> {slotName}; " +
+                $"void* _rad_p = {slotName}.load(std::memory_order_relaxed); " +
+                $"if (RADICAL_DN2CPP_UNLIKELY(!_rad_p)) _rad_p = dn2cpp_radical_resolve_icall_slot(&{slotName}, {escapedName}); " +
                 $"{callStmt}; }}");
         }
         else
@@ -212,11 +217,9 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 : (dnCpp == retCpp ? callStmt
                     : (dnCpp.EndsWith("*", StringComparison.Ordinal) ? $"reinterpret_cast<{dnCpp}>({callStmt})" : $"static_cast<{dnCpp}>({callStmt})"));
             string lambda =
-                $"([&]() -> {dnCpp} {{ static std::atomic<void*> _rad_fn{{nullptr}}; " +
-                $"void* _rad_p = _rad_fn.load(std::memory_order_acquire); " +
-                $"if (!_rad_p) {{ _rad_p = dn2cpp_radical_resolve_icall({escapedName}); " +
-                $"if (!_rad_p) dn2cpp_throw_missing_method({escapedName}); " +
-                $"_rad_fn.store(_rad_p, std::memory_order_release); }} " +
+                $"([&]() -> {dnCpp} {{ extern RADICAL_DN2CPP_ICALL_SLOT_VIS std::atomic<void*> {slotName}; " +
+                $"void* _rad_p = {slotName}.load(std::memory_order_relaxed); " +
+                $"if (RADICAL_DN2CPP_UNLIKELY(!_rad_p)) _rad_p = dn2cpp_radical_resolve_icall_slot(&{slotName}, {escapedName}); " +
                 $"return {retExpr}; }}())";
             mc.Push(CppTypes.KindOf(sig.ReturnType), dnCpp, lambda);
         }
