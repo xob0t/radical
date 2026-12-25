@@ -225,6 +225,7 @@ public:
     bool use_mipmap = false;
     bool auto_generate_mips = true;
     bool srgb = false;
+    bool sample_depth = false;
     int shadow_sampling = 2;    // ShadowSamplingMode.None
     uint32_t creation_flags = 0;
     int vr_usage = 0;

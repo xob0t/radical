@@ -140,10 +140,12 @@ struct Builtins {
         ObjectToWorld, WorldToObject, MatrixVP, MatrixV, MatrixInvV, MatrixP, MatrixMVP, MatrixMV,
         WorldTransformParams, Time, SinTime, CosTime, DeltaTime, ProjectionParams, ScreenParams,
         ZBufferParams, OrthoParams, CameraPos, CameraProjection, CameraInvProjection, ColorSpaceDouble,
+        ProbesOcclusion,
     };
     int32_t object_to_world, world_to_object, matrix_vp, matrix_v, matrix_inv_v, matrix_p, matrix_mvp, matrix_mv,
         world_transform_params, time, sin_time, cos_time, delta_time, projection_params, screen_params, zbuffer_params,
-        ortho_params, camera_pos, camera_projection, camera_inv_projection, color_space_double, lod_fade, main_tex,
+        ortho_params, camera_pos, camera_projection, camera_inv_projection, color_space_double, probes_occlusion,
+        lod_fade, main_tex,
         glstate_mvp, glstate_mv;
     std::vector<uint8_t> kinds;  // indexed by property_id for O(1) dispatch
     Builtins() {
@@ -178,6 +180,7 @@ struct Builtins {
         camera_projection = reg("unity_CameraProjection", CameraProjection);
         camera_inv_projection = reg("unity_CameraInvProjection", CameraInvProjection);
         color_space_double = reg("unity_ColorSpaceDouble", ColorSpaceDouble);
+        probes_occlusion = reg("unity_ProbesOcclusion", ProbesOcclusion);
         lod_fade = reg("unity_LODFade", None);
         main_tex = reg("_MainTex", None);
     }
@@ -462,6 +465,8 @@ inline void sync_deferred_blit_for_draw() {
     if (__builtin_expect(g_deferred_blit_or_target_dirty, 0)) flush_deferred_blit_and_sync_target();
 }
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
+bool material_has_opaque_shadow_caster(const Material* material);
+bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Texture* depth_target);
 struct ShadowCutout {
     gfx::Texture* texture = nullptr;  // null for a solid caster
     gfx::Sampler sampler;
@@ -470,11 +475,17 @@ struct ShadowCutout {
 };
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout,
                           const Matrix4* world_inv = nullptr, const float* precomputed_det3 = nullptr);
+void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_t cull, const ShadowCutout& cutout,
+                            const float* precomputed_det3 = nullptr);
 // Fast shadow-caster submission for a single submesh (skips DrawEnv/lightmap/keyword merges).
 void submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& world, const Matrix4* world_inv,
                              const float* precomputed_det3, Material* material,
                              const PropertySheet* override_props, int casting_mode,
                              const gfx::VertexStream* skinned = nullptr);
+// Camera-depth submission for a single opaque submesh (respects ShadowCaster cull/zwrite/cutout).
+void submit_camera_depth_draw(Mesh* mesh, int submesh, const Matrix4& world, const float* precomputed_det3,
+                              Material* material, const PropertySheet* override_props,
+                              const gfx::VertexStream* skinned = nullptr);
 
 // --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------
 

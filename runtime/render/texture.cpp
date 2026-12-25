@@ -1479,15 +1479,18 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         created_gformat = fmt::None;
         created_mips = 0;
     }
-    if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
+    if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height ||
+                       depth->desc.format != df || depth->desc.sample_depth != sample_depth)) {
         gfx::TextureDesc d;
         d.width = width;
         d.height = height;
         d.format = df;
         d.render_target = true;
-        d.no_reclaim = no_reclaim;
+        d.sample_depth = sample_depth;
+        d.no_reclaim = no_reclaim || sample_depth;
         buffer_token = 0;
         depth = dev->create_texture(d, nullptr);
+        if (depth && sample_depth) bump_texture_state_generation();
         if (!depth && optional_prewarm) {
             color.reset();
             created_color_format = gfx::Format::Unknown;
@@ -1515,7 +1518,7 @@ bool RenderTexture::attachments_ready() const {
     }
     if (depth_format != fmt::None) {
         if (!depth || depth->desc.width != width || depth->desc.height != height ||
-            depth->desc.format != fmt::to_device(depth_format))
+            depth->desc.format != fmt::to_device(depth_format) || depth->desc.sample_depth != sample_depth)
             return false;
     } else if (depth) {
         return false;
@@ -1539,7 +1542,8 @@ void RenderTexture::release() {
 gfx::Texture* RenderTexture::gpu() {
     if (is_deferred_blit_dst(this)) flush_deferred_blit_for(this);
     if (released || !attachments_ready()) create();
-    return color.get();
+    if (color) return color.get();
+    return (depth && depth->desc.sample_depth) ? depth.get() : nullptr;
 }
 
 // --- factories ---------------------------------------------------------------------------
@@ -1592,6 +1596,7 @@ struct RenderTextureData {
     int32_t height = 256;
     int32_t color_format = fmt::R8G8B8A8_UNorm;
     int32_t depth_format = fmt::None;
+    int32_t legacy_depth_format = 0;  // Unity <=2021 RenderTexture.m_DepthFormat (0=None, 1=16-bit, 2=24-bit, 3=32-bit)
     bool use_mipmap = false;
     int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1, wrap_w = 1;
     float mip_bias = 0;
@@ -1602,6 +1607,7 @@ const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Height", I32, height),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_ColorFormat", I32, color_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthStencilFormat", I32, depth_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthFormat", I32, legacy_depth_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_MipMap", Bool, use_mipmap),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_FilterMode", I32, filter),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_Aniso", I32, aniso),
@@ -1617,6 +1623,14 @@ const serialize::FieldTable kRenderTextureTable = {
 Object* load_render_texture(serialize::ObjectHandle h) {
     RenderTextureData d;
     if (!assets::db().load_into(h, kRenderTextureTable, &d)) return nullptr;
+    if (d.depth_format == fmt::None && d.legacy_depth_format > 0) {
+        switch (d.legacy_depth_format) {
+            case 1: d.depth_format = fmt::D16_UNorm; break;
+            case 2: d.depth_format = fmt::D24_UNorm_S8_UInt; break;
+            case 3: d.depth_format = fmt::D32_SFloat_S8_UInt; break;
+            default: d.depth_format = fmt::D24_UNorm_S8_UInt; break;
+        }
+    }
     auto* rt = new RenderTexture();
     rt->name = std::move(d.name);
     rt->width = d.width;

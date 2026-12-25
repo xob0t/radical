@@ -65,7 +65,7 @@ namespace {
 // object (render/lighting.h). Outside those passes they are ordinary properties.
 struct LightIds {
     enum Kind : uint8_t {
-        None = 0, LightPos0, LightColor0, WorldToLight, PosX, PosY, PosZ, Atten4, VertexColors,
+        None = 0, LightPos0, LightColor0, WorldToLight, OcclusionMaskSelector, PosX, PosY, PosZ, Atten4, VertexColors,
         SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
     };
     int32_t tex0, tex_b0;
@@ -81,6 +81,7 @@ struct LightIds {
         reg("_LightColor0", LightColor0);
         reg("unity_WorldToLight", WorldToLight);
         reg("_LightMatrix0", WorldToLight);
+        reg("unity_OcclusionMaskSelector", OcclusionMaskSelector);
         reg("unity_4LightPosX0", PosX);
         reg("unity_4LightPosY0", PosY);
         reg("unity_4LightPosZ0", PosZ);
@@ -603,6 +604,11 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
             write_fast_vec(cp, v, buf, size);
             return true;
         }
+        case Builtins::ProbesOcclusion: {
+            const float v[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            write_fast_vec(cp, v, buf, size);
+            return true;
+        }
         default: return false;
     }
 }
@@ -614,6 +620,7 @@ void write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uin
         case LightIds::LightPos0: write_fast_vec(cp, b.light_pos, buf, size); return;
         case LightIds::LightColor0: write_fast_vec(cp, b.light_color, buf, size); return;
         case LightIds::WorldToLight: write_fast_mat(cp, b.world_to_light, buf, size); return;
+        case LightIds::OcclusionMaskSelector: write_fast_vec(cp, b.occlusion_mask_selector, buf, size); return;
         case LightIds::PosX: write_fast_vec(cp, b.pos_x, buf, size); return;
         case LightIds::PosY: write_fast_vec(cp, b.pos_y, buf, size); return;
         case LightIds::PosZ: write_fast_vec(cp, b.pos_z, buf, size); return;
@@ -823,6 +830,9 @@ void for_each_pass_state_value(const PassState& s, F&& fn) {
 gfx::Texture* default_for(const ShaderData* sd, int32_t prop) {
     if (sd)
         if (const ShaderProperty* p = sd->property(prop)) return default_texture(p->default_texture);
+    static const int32_t kShadowMask = property_id("unity_ShadowMask");
+    static const int32_t kProbeVol = property_id("unity_ProbeVolumeSH");
+    if (prop == kShadowMask || prop == kProbeVol) return default_texture("white");
     return default_texture("gray");
 }
 
@@ -2527,6 +2537,9 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     if (bk == Builtins::ColorSpaceDouble) {
                         const float two[4] = {2.0f, 2.0f, 2.0f, 2.0f};
                         write_fast_vec(cp, two, dst, sz);
+                    } else if (bk == Builtins::ProbesOcclusion) {
+                        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                        write_fast_vec(cp, one, dst, sz);
                     } else if (bk == Builtins::ObjectToWorld || bk == Builtins::WorldToObject ||
                                bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV ||
                                bk == Builtins::WorldTransformParams) {
@@ -5382,7 +5395,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             for (const CBParam& cp : cb.params) {
                 write_param(cp, env, props, out.bytes.data(), out.bytes.size());
                 const uint8_t kind = bi.kind_of(cp.prop);
-                if (kind != Builtins::None && kind != Builtins::ColorSpaceDouble) {
+                if (kind != Builtins::None && kind != Builtins::ColorSpaceDouble &&
+                    kind != Builtins::ProbesOcclusion) {
                     if (kind == Builtins::Time || kind == Builtins::SinTime || kind == Builtins::CosTime ||
                         kind == Builtins::DeltaTime) {
                         b.time_params.push_back({cb_idx, &cp, kind});
@@ -6730,6 +6744,54 @@ static ShadowCutout shadow_cutout(const SubShader& sub, const Props& props, cons
     return result;
 }
 
+static int16_t shadow_caster_pass_index(const SubShader& sub) {
+    const uint32_t pcount = uint32_t(sub.passes.size());
+    if (sub.shadow_caster_idx != -2 && sub.shadow_caster_pass_count == pcount) return sub.shadow_caster_idx;
+    int16_t found = -1;
+    for (size_t i = 0; i < sub.passes.size(); ++i) {
+        const ShaderPass& pass = sub.passes[i];
+        bool is_sc = false;
+        for (const auto& t : pass.tags) {
+            if (strcasecmp(t.first.c_str(), "LightMode") == 0 && strcasecmp(t.second.c_str(), "ShadowCaster") == 0) {
+                is_sc = true;
+                break;
+            }
+        }
+        if (!is_sc && pass.type == 1 && pass.use_name.size() >= 13) {
+            const char* tail = pass.use_name.c_str() + (pass.use_name.size() - 13);
+            if (strcasecmp(tail, "/SHADOWCASTER") == 0) is_sc = true;
+        }
+        if (is_sc) {
+            found = int16_t(i);
+            break;
+        }
+    }
+    sub.shadow_caster_idx = found;
+    sub.shadow_caster_pass_count = pcount;
+    return found;
+}
+
+static bool shader_has_opaque_fallback(const ShaderData& sd, const SubShader& sub) {
+    if (sd.fallback.empty() || strcasecmp(sd.fallback.c_str(), "Off") == 0 ||
+        strncasecmp(sd.fallback.c_str(), "Transparent/", 12) == 0)
+        return false;
+    for (const ShaderPass& pass : sub.passes) {
+        if (pass.type == 0 && pass_drawn_by_camera(pass) &&
+            (pass.state.zwrite.prop >= 0 || pass.state.zwrite.value != 0.0f))
+            return true;
+    }
+    return false;
+}
+
+bool detail::material_has_opaque_shadow_caster(const Material* m) {
+    if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
+    const ShaderData& sd = *m->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub || m->queue() > 2500) return false;
+    if (shadow_caster_pass_index(*sub) >= 0) return true;
+    return shader_has_opaque_fallback(sd, *sub);
+}
+
 void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& world, const Matrix4* world_inv,
                                      const float* precomputed_det3, Material* material,
                                      const PropertySheet* override_props, int casting_mode,
@@ -6752,6 +6814,44 @@ void detail::submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& wor
         cutout = shadow_cutout(*sub, props, material->keywords);
     }
     submit_shadow_caster(world, mc.call, casting_mode, cutout, world_inv, precomputed_det3);
+}
+
+void detail::submit_camera_depth_draw(Mesh* mesh, int submesh, const Matrix4& world, const float* precomputed_det3,
+                                      Material* material, const PropertySheet* override_props,
+                                      const gfx::VertexStream* skinned) {
+    if (!device() || !mesh || mesh->is_destroyed() || !material_has_opaque_shadow_caster(material)) return;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return;
+    if (!skinned && mesh->positions_collapsed()) {
+        const int topo = mesh->topology(submesh);
+        if ((topo == 0 || topo == 2) && !material_may_displace_ui_vertices(material, nullptr)) return;
+    }
+    MeshCall mc;
+    if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned)) return;
+    const Props props{override_props, &material->props, &sd, nullptr};
+    uint8_t cull = 2;  // Back
+    const int16_t sc_idx = shadow_caster_pass_index(*sub);
+    if (sc_idx >= 0 && sub->passes[size_t(sc_idx)].type == 0) {
+        const PassState& st = sub->passes[size_t(sc_idx)].state;
+        if (state_float(st.zwrite, props) == 0.0f) return;
+        const int c = int(state_float(st.cull, props));
+        if (c >= 0 && c <= 2) cull = uint8_t(c);
+    } else {
+        for (const ShaderPass& pass : sub->passes) {
+            if (pass.type == 0 && pass_drawn_by_camera(pass)) {
+                if (state_float(pass.state.zwrite, props) == 0.0f) return;
+                const int c = int(state_float(pass.state.cull, props));
+                if (c >= 0 && c <= 2) cull = uint8_t(c);
+                break;
+            }
+        }
+    }
+    ShadowCutout cutout;
+    if (subshader_is_cutout(*sub) || !material->keywords.empty()) {
+        cutout = shadow_cutout(*sub, props, material->keywords);
+    }
+    submit_depth_only_draw(world, mc.call, cull, cutout, precomputed_det3);
 }
 
 bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call) {

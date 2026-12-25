@@ -733,6 +733,12 @@ if(WIN32 OR RADICAL_LINUX_X64)
   if(WIN32)
     radical_add_test(legacy_prepass SOURCES tests/render/legacy_prepass_test.cpp RUNTIME BUILD_DIR GPU)
     set_tests_properties(legacy_prepass PROPERTIES SKIP_RETURN_CODE 77)
+    radical_add_test(camera_depth_opaque SOURCES tests/render/camera_depth_opaque_test.cpp RUNTIME BUILD_DIR GPU)
+    set_tests_properties(camera_depth_opaque PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME camera_depth_opaque_far_fallback
+             COMMAND radical_camera_depth_opaque_test far-fallback
+             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(camera_depth_opaque_far_fallback PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
   endif()
   radical_add_test(lightmap SOURCES tests/render/lightmap_test.cpp RUNTIME BUILD_DIR)
   # Light grid cell clamping, 4-wide NEON chunking parity, GridTexture pool, and CullCache reuse in object_lights().

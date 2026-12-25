@@ -149,8 +149,7 @@ struct Resources {
     Vector4 bias;
     bool perspective = false;
 
-    enum class MapKind { Directional, Spot, Point };
-    gfx::Texture* prepare(gfx::Device* device, MapKind kind, int width, int height) {
+    bool ensure_programs(gfx::Device* device) {
         if (dev != device) {
             *this = {};
             dev = device;
@@ -164,10 +163,16 @@ struct Resources {
             vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kCaster);
 #endif
         }
-        if (!vs) return nullptr;
+        if (!vs) return false;
 #ifdef __vita__
-        if (!depth_ps) return nullptr;
+        if (!depth_ps) return false;
 #endif
+        return true;
+    }
+
+    enum class MapKind { Directional, Spot, Point };
+    gfx::Texture* prepare(gfx::Device* device, MapKind kind, int width, int height) {
+        if (!ensure_programs(device)) return nullptr;
         auto& map = kind == MapKind::Point ? point_map : (kind == MapKind::Spot ? spot_map : directional_map);
         if (!map || map->desc.width != width || map->desc.height != height) {
             gfx::TextureDesc desc{width, height, 1, gfx::Format::D32F, true};
@@ -943,6 +948,113 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     geometry.state.offset_factor = resources.bias.w > 0 ? -1.5f : -1.0f;
     resources.dev->draw(geometry);
     if (bound_cutout) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
+}
+
+static uint64_t g_camera_depth_draws = 0;
+
+void submit_depth_only_draw(const Matrix4& world, gfx::DrawCall geometry, uint8_t cull, const ShadowCutout& cutout,
+                            const float* precomputed_det3) {
+    const float det3 = precomputed_det3 ? *precomputed_det3 : compute_det3(world);
+    const CasterConstants cb{
+        Matrix4::identity(),
+        Matrix4::identity(),
+        resources.world_to_clip.mul_affine(world),
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {cutout.st[0], cutout.st[1], cutout.st[2], cutout.st[3]},
+    };
+    resources.dev->set_constants(gfx::Stage::Vertex, 0, &cb, sizeof cb);
+    geometry.vs = resources.vs.get();
+    geometry.ps = resources.depth_ps.get();
+    geometry.state.blend.write_mask = 0;
+    bool bound_cutout = false;
+    if (cutout.texture && !resources.tried_cutout) {
+        resources.tried_cutout = true;
+#ifdef __vita__
+        const gfx::ProgramLayout vlayout = cg_caster_layout();
+        const gfx::ProgramLayout flayout = cg_cutout_fragment_layout();
+        resources.cutout_vs = compile_gxm_program(resources.dev, gfx::Stage::Vertex, "<legacy-shadow-cutout> vertex",
+                                                  gfx::gxm::kLegacyShadowCutoutVertexCg, &vlayout);
+        resources.cutout_ps = compile_gxm_program(resources.dev, gfx::Stage::Fragment, "<legacy-shadow-cutout> fragment",
+                                                  gfx::gxm::kLegacyShadowCutoutFragmentCg, &flayout);
+#else
+        resources.cutout_vs = gfx::compile_hlsl(resources.dev, gfx::Stage::Vertex, kCutoutVertex);
+        resources.cutout_ps = gfx::compile_hlsl(resources.dev, gfx::Stage::Fragment, kCutoutFragment);
+#endif
+    }
+    if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
+        geometry.vs = resources.cutout_vs.get();
+        geometry.ps = resources.cutout_ps.get();
+        const float params[4] = {cutout.alpha, cutout.cutoff, 0.0f, 0.0f};
+        resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
+        resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
+        resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
+        bound_cutout = true;
+    }
+    geometry.state.ztest = 7;  // GreaterEqual, clear depth 0
+    geometry.state.zwrite = true;
+    geometry.state.front_ccw = det3 >= 0.0f;
+    geometry.state.cull = cull;
+    geometry.state.offset_factor = 0.0f;
+    geometry.state.offset_units = 0.0f;
+    resources.dev->draw(geometry);
+    ++g_camera_depth_draws;
+    if (bound_cutout) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
+}
+
+bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Texture* depth_target) {
+    static profile::Counter* const c_cam_depth = profile::counter("render: camera_depth");
+    profile::Scope sc_depth(c_cam_depth);
+    gfx::Device* dev = device();
+    if (!dev || !cam || !depth_target || !resources.ensure_programs(dev)) return false;
+
+    const Matrix4 view = camera_world_to_camera(cam);
+    const Matrix4 proj_gl = camera_projection(cam);
+    resources.world_to_clip = gpu_projection(proj_gl, true) * view;
+
+    RestoreTarget restore{dev};
+    dev->set_render_target(nullptr, depth_target);
+    dev->set_viewport({0, 0, depth_target->desc.width, depth_target->desc.height});
+    const float empty[4] = {};
+    dev->clear(false, empty, true, 0.0f, false, 0);
+
+    const uint64_t draws_before = g_camera_depth_draws;
+    const uint32_t mask = cam->culling_mask;
+    if (mask != 0) {
+        if (g_cull_visible_list && g_cull_visible_cam == cam) {
+            for (const Drawable& d : *g_cull_visible_list) {
+                if (d.kind != Drawable::MeshR) continue;
+                const auto* r = static_cast<const Renderer*>(d.obj);
+                if (!r || r->is_destroyed() || r->destroying || !r->enabled || r->force_rendering_off ||
+                    r->shadow_casting_mode == 3 || !r->game_object || r->game_object->is_destroyed() ||
+                    r->game_object->destroying || !r->game_object->active_in_hierarchy())
+                    continue;
+                if (r->material_count() == 1 && d.transparent) continue;
+                const Matrix4 world = g_cull_visible_tcache
+                                          ? g_cull_visible_tcache->mesh_world_at(d.world_idx)
+                                          : (r->render_transform() ? transform_local_to_world(r->render_transform())
+                                                                   : Matrix4::identity());
+                draw_mesh_renderer_depth(r, world, g_cull_visible_tcache, d.world_idx);
+            }
+        } else {
+            static std::vector<CameraDepthMesh> meshes;
+            meshes.clear();
+            collect_camera_depth_meshes(cam, meshes);
+            for (const CameraDepthMesh& m : meshes) {
+                draw_mesh_renderer_depth(m.renderer, m.world);
+            }
+        }
+    }
+
+    for (const Item& item : items) {
+        if (!item.q) continue;
+        const Queued& q = *item.q;
+        if (q.quad_data || q.cast_shadows == 3 || !material_has_opaque_shadow_caster(q.material)) continue;
+        submit_camera_depth_draw(q.mesh, q.submesh, q.matrix, nullptr, q.material, q.has_props ? &q.props : nullptr,
+                                 nullptr);
+    }
+    return g_camera_depth_draws != draws_before;
 }
 
 }  // namespace radical::render::detail

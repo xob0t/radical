@@ -259,6 +259,8 @@ struct SubShader {
     mutable int16_t prepass_base_idx = -2;   // -2 unchecked, -1 none, >= 0 pass index
     mutable int16_t prepass_final_idx = -2;  // -2 unchecked, -1 none, >= 0 pass index
     mutable uint32_t prepass_pass_count = 0;
+    mutable int16_t shadow_caster_idx = -2;  // -2 unchecked, -1 none, >= 0 pass index
+    mutable uint32_t shadow_caster_pass_count = 0;
 };
 
 struct ShaderProperty {

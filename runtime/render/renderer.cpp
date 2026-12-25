@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profile.h"
@@ -710,9 +711,11 @@ bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
 
 namespace {
 gfx::Device* g_test_device = nullptr;
+void release_camera_depth_rt_for_device_change();
 }
 
 void set_device_for_test(gfx::Device* dev) {
+    release_camera_depth_rt_for_device_change();
     g_deferred_blit = {};
     g_device_target_dirty = false;
     update_deferred_dirty_flag();
@@ -1106,34 +1109,36 @@ Matrix4 transform_world_to_local(const Transform* t) { return transform_local_to
 
 namespace {
 
-// 1x1 far-plane Texture2D bound as global _CameraDepthTexture while a camera with DepthTextureMode.Depth draws
-// (cleared in forget_texture_in_renderer when destroyed, avoiding RenderTexture tile-buffer/scene-split overhead on GXM).
+// 1x1 far-plane Texture2D bound as global _CameraDepthTexture when a camera with DepthTextureMode.Depth has no
+// opaque shadow casters (or RADICAL_CAMERA_DEPTH_OPAQUES=0), avoiding RenderTexture tile-buffer/scene-split
+// overhead on GXM. When opaque shadow casters are present, a sampleable D32F RenderTexture is rendered instead.
 Texture2D* g_camera_depth_texture = nullptr;
+RenderTexture* g_camera_depth_rt = nullptr;
+gfx::Device* g_camera_depth_rt_dev = nullptr;
+bool g_camera_depth_rt_in_use = false;
 bool g_camera_depth_logged = false;
+bool g_camera_depth_opaques_logged = false;
 bool g_shadow_caster_warned = false;
+
+void release_camera_depth_rt_for_device_change() {
+    if (g_camera_depth_rt) g_camera_depth_rt->release();
+    g_camera_depth_rt_dev = nullptr;
+}
+
+bool camera_depth_opaques_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_CAMERA_DEPTH_OPAQUES", true) ? 1 : 0;
+        if (!on) RLOG("render", "camera depth opaque pass off (RADICAL_CAMERA_DEPTH_OPAQUES=0)");
+    }
+    return on != 0;
+}
 
 class ScopedCameraDepthTexture;
 ScopedCameraDepthTexture* g_depth_scope_top = nullptr;
 
-bool has_opaque_shadow_caster(const Material* m) {
-    if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
-    const SubShader* sub = m->shader->data->active();
-    if (!sub || m->queue() > 2500) return false;
-    for (const ShaderPass& pass : sub->passes)
-        for (const auto& t : pass.tags)
-            if (strcasecmp(t.first.c_str(), "LightMode") == 0 && strcasecmp(t.second.c_str(), "ShadowCaster") == 0)
-                return true;
-    return false;
-}
-
-void warn_opaque_shadow_casters(Camera* cam, const std::vector<Item>& items) {
-    if (g_shadow_caster_warned || !cam) return;
-    auto warn_once = [&](const Material* m) {
-        RWARN("render", "camera %s wants a depth texture and draws opaque shadow casters (%s): they aren't "
-              "in it, it holds the far plane",
-              cam->game_object ? cam->game_object->name.c_str() : "?", m->name.c_str());
-        g_shadow_caster_warned = true;
-    };
+bool camera_has_opaque_shadow_casters(Camera* cam, const std::vector<Item>& items, const Material** first_mat = nullptr) {
+    if (!cam) return false;
     static std::vector<const Material*> seen_mats;
     seen_mats.clear();
     auto check_m = [&](const Material* m) -> bool {
@@ -1141,40 +1146,114 @@ void warn_opaque_shadow_casters(Camera* cam, const std::vector<Item>& items) {
         for (const Material* s : seen_mats)
             if (s == m) return false;
         seen_mats.push_back(m);
-        return has_opaque_shadow_caster(m);
+        if (detail::material_has_opaque_shadow_caster(m)) {
+            if (first_mat) *first_mat = m;
+            return true;
+        }
+        return false;
     };
     for (const Item& it : items) {
-        const Material* m = it.q && !it.q->quad_data ? it.q->material : nullptr;
-        if (check_m(m)) {
-            warn_once(m);
-            return;
-        }
+        if (!it.q || it.q->quad_data || it.q->cast_shadows == 3) continue;
+        if (check_m(it.q->material)) return true;
     }
     const uint32_t mask = cam->culling_mask;
-    if (mask == 0) return;
+    if (mask == 0) return false;
     auto check_renderer = [&](const Renderer* mr) -> bool {
-        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) return false;
+        if (!mr || mr->is_destroyed() || mr->destroying || !mr->enabled || mr->force_rendering_off ||
+            mr->shadow_casting_mode == 3 || !mr->game_object || mr->game_object->is_destroyed() ||
+            mr->game_object->destroying || !mr->game_object->active_in_hierarchy())
+            return false;
         const size_t n = mr->material_count();
         for (size_t i = 0; i < n; i++) {
-            const Material* m = mr->active_material(i);
-            if (check_m(m)) {
-                warn_once(m);
-                return true;
-            }
+            if (check_m(mr->active_material(i))) return true;
         }
         return false;
     };
     if (detail::g_cull_visible_list && detail::g_cull_visible_cam == cam) {
         for (const Drawable& d : *detail::g_cull_visible_list) {
-            if (d.kind == Drawable::MeshR && check_renderer(static_cast<const Renderer*>(d.obj))) return;
+            if (d.kind == Drawable::MeshR && check_renderer(static_cast<const Renderer*>(d.obj))) return true;
         }
-        return;
+        return false;
     }
     static std::vector<Renderer*> active_buf;
     detail::g_active_meshes.collect_in_mask(mask, active_buf);
     for (Renderer* r : active_buf) {
-        if (r->class_id == ClassID::MeshRenderer && check_renderer(r)) return;
+        if (check_renderer(r)) return true;
     }
+    return false;
+}
+
+void warn_opaque_shadow_casters(Camera* cam, const Material* first_mat) {
+    if (g_shadow_caster_warned || !cam || !first_mat) return;
+    RWARN("render", "camera %s wants a depth texture and draws opaque shadow casters (%s): they aren't "
+          "in it, it holds the far plane",
+          cam->game_object ? cam->game_object->name.c_str() : "?", first_mat->name.c_str());
+    g_shadow_caster_warned = true;
+}
+
+RenderTexture* acquire_camera_depth_rt(gfx::Device* dev, int width, int height, bool& out_shared,
+                                       RenderTexture*& out_owned) {
+    out_shared = false;
+    out_owned = nullptr;
+    if (!dev) return nullptr;
+    const int max_side = std::max(1, dev->max_texture_side());
+    const int w = std::clamp(width, 1, max_side);
+    const int h = std::clamp(height, 1, max_side);
+    RenderTexture* rt = nullptr;
+    if (!g_camera_depth_rt_in_use) {
+        if (!g_camera_depth_rt) {
+            g_camera_depth_rt = new RenderTexture();
+            g_camera_depth_rt->name = "_CameraDepthTexture";
+            g_camera_depth_rt->managed_class = render_classes().render_texture;
+            g_camera_depth_rt->hide_flags = 61;  // HideAndDontSave
+            g_camera_depth_rt->color_format = fmt::None;
+            g_camera_depth_rt->depth_format = fmt::D32_SFloat;
+            g_camera_depth_rt->sample_depth = true;
+            g_camera_depth_rt->filter = 0;  // Point
+            g_camera_depth_rt->wrap_u = 1;  // Clamp
+            g_camera_depth_rt->wrap_v = 1;  // Clamp
+            g_camera_depth_rt_dev = dev;
+        } else if (g_camera_depth_rt_dev != dev) {
+            g_camera_depth_rt->release();
+            g_camera_depth_rt_dev = dev;
+        }
+        rt = g_camera_depth_rt;
+        out_shared = true;
+    } else {
+        rt = new RenderTexture();
+        rt->name = "_CameraDepthTexture";
+        rt->managed_class = render_classes().render_texture;
+        rt->hide_flags = 61;
+        rt->color_format = fmt::None;
+        rt->depth_format = fmt::D32_SFloat;
+        rt->sample_depth = true;
+        rt->filter = 0;
+        rt->wrap_u = 1;
+        rt->wrap_v = 1;
+        out_owned = rt;
+    }
+    const bool size_changed = (rt->width != w || rt->height != h);
+    if (size_changed && rt->depth) rt->release();
+    rt->width = w;
+    rt->height = h;
+    rt->color_format = fmt::None;
+    rt->depth_format = fmt::D32_SFloat;
+    rt->sample_depth = true;
+    rt->filter = 0;
+    rt->wrap_u = 1;
+    rt->wrap_v = 1;
+    if (rt->released || !rt->attachments_ready()) {
+        if (!rt->create_on(dev, false, true) || !rt->depth || !rt->depth->desc.sample_depth) {
+            if (out_owned) {
+                out_owned->release();
+                retire_object(out_owned);
+                out_owned = nullptr;
+            }
+            out_shared = false;
+            return nullptr;
+        }
+    }
+    return rt;
 }
 
 Texture2D* camera_depth_far_texture() {
@@ -1200,16 +1279,16 @@ Texture2D* camera_depth_far_texture() {
     g_camera_depth_texture = far;
     if (!g_camera_depth_logged) {
         g_camera_depth_logged = true;
-        RLOG("render", "camera depth texture: the far plane (opaque shadow casters aren't drawn into it)");
+        RLOG("render", "camera depth texture: the far plane (no opaque shadow casters)");
     }
     return g_camera_depth_texture;
 }
 
 // Camera.depthTextureMode Depth: Unity draws the ShadowCaster passes of the camera's opaque objects (queue 2500 and
-// below) into _CameraDepthTexture, cleared to the far plane, before the camera's own draw, and image effects sample it.
-// Radical's devices don't sample depth yet, so the texture is a 1x1 Texture2D holding the far plane (0 with reversed Z),
-// which matches Unity when the camera draws no opaque shadow caster (2D sprites are transparent). A camera that does
-// draw some still gets the far plane everywhere, and the log says so once.
+// below) into _CameraDepthTexture, cleared to the far plane, before the camera's own draw, and scene shaders / image
+// effects sample it. When the camera draws no opaque shadow casters (2D sprites are transparent), keep the 1x1
+// far-plane Texture2D so 2D scenes pay zero RT/scene-split overhead on GXM. When opaque shadow casters are present
+// (and RADICAL_CAMERA_DEPTH_OPAQUES != 0), render them into a sampleable D32F RenderTexture.
 //
 // RAII-scoped across the camera's draw and image effects (covering early exits and Camera.Render): restores any prior
 // global _CameraDepthTexture value (or erases the entry if none existed) when the camera finishes, unless a script
@@ -1221,22 +1300,53 @@ public:
     ScopedCameraDepthTexture& operator=(const ScopedCameraDepthTexture&) = delete;
     ~ScopedCameraDepthTexture() { restore(); }
 
-    void bind(Camera* cam, const std::vector<Item>& items) {
+    void bind(Camera* cam, const std::vector<Item>& items, int width, int height) {
         if (active_ || !cam || !(cam->depth_texture_mode & 1)) return;
-        Texture2D* far = camera_depth_far_texture();
-        if (!far) return;
+        const Material* first_caster = nullptr;
+        const bool has_casters = camera_has_opaque_shadow_casters(cam, items, &first_caster);
+        Texture* chosen = nullptr;
+        bool attempted_depth_pass = false;
+        if (has_casters && camera_depth_opaques_enabled()) {
+            gfx::Device* dev = device();
+            bool shared = false;
+            RenderTexture* owned = nullptr;
+            if (RenderTexture* rt = acquire_camera_depth_rt(dev, width, height, shared, owned)) {
+                attempted_depth_pass = true;
+                if (detail::render_camera_depth(cam, items, rt->depth.get())) {
+                    chosen = rt;
+                    if (shared) {
+                        g_camera_depth_rt_in_use = true;
+                        holds_shared_rt_ = true;
+                    } else {
+                        own_rt_ = owned;
+                    }
+                    if (!g_camera_depth_opaques_logged) {
+                        g_camera_depth_opaques_logged = true;
+                        RLOG("render", "camera depth texture: rendering opaque shadow casters (%dx%d D32F)",
+                             rt->width, rt->height);
+                    }
+                } else if (owned) {
+                    owned->release();
+                    retire_object(owned);
+                }
+            }
+        }
+        if (!chosen) {
+            chosen = camera_depth_far_texture();
+            if (!chosen) return;
+            if (has_casters && !attempted_depth_pass) warn_opaque_shadow_casters(cam, first_caster);
+        }
         id_ = property_id("_CameraDepthTexture");
         if (const PropValue* existing = global_properties().find(id_)) {
             had_prev_ = true;
             prev_ = *existing;
         }
-        global_properties().set_texture(id_, far);
-        bound_ = far;
+        global_properties().set_texture(id_, chosen);
+        bound_ = chosen;
         bound_destroyed_ = false;
         active_ = true;
         next_ = g_depth_scope_top;
         g_depth_scope_top = this;
-        warn_opaque_shadow_casters(cam, items);
     }
 
     void restore() {
@@ -1256,6 +1366,16 @@ public:
             if (had_prev_) global_properties().set_value(id_, prev_);
             else global_properties().erase(id_);
         }
+        if (holds_shared_rt_) {
+            g_camera_depth_rt_in_use = false;
+            holds_shared_rt_ = false;
+        }
+        if (own_rt_) {
+            RenderTexture* tmp = own_rt_;
+            own_rt_ = nullptr;
+            tmp->release();
+            retire_object(tmp);
+        }
         bound_ = nullptr;
         bound_destroyed_ = false;
         had_prev_ = false;
@@ -1268,6 +1388,7 @@ public:
             bound_ = nullptr;
             bound_destroyed_ = true;
         }
+        if (own_rt_ && own_rt_ == t) own_rt_ = nullptr;
     }
 
     template <typename Fn>
@@ -1277,6 +1398,7 @@ public:
             bound_ = nullptr;
             bound_destroyed_ = true;
         }
+        if (own_rt_ && gone(own_rt_)) own_rt_ = nullptr;
     }
 
     ScopedCameraDepthTexture* next() const { return next_; }
@@ -1284,6 +1406,8 @@ public:
 private:
     int32_t id_ = 0;
     Texture* bound_ = nullptr;
+    RenderTexture* own_rt_ = nullptr;
+    bool holds_shared_rt_ = false;
     bool active_ = false;
     bool bound_destroyed_ = false;
     bool had_prev_ = false;
@@ -1543,12 +1667,13 @@ void render_camera_scene(Camera* cam) {
     begin_camera_lighting();
     std::vector<Item> items = resolve_queue(cam);
     ScopedCameraDepthTexture depth_scope;
-    depth_scope.bind(cam, items);
     g_active = target;
     bind_device_target(target);
     const bool need_prepass = camera_needs_legacy_prepass_targets(cam, items, /*allow_visible_list=*/false);
     if (need_prepass) dev->retain_depth(target ? target->depth.get() : dev->backbuffer_depth());
-    set_pixel_viewport(camera_pixel_rect(cam));
+    const Rect cam_pr = camera_pixel_rect(cam);
+    set_pixel_viewport(cam_pr);
+    depth_scope.bind(cam, items, std::max(1, int(cam_pr.width)), std::max(1, int(cam_pr.height)));
     if (need_prepass) {
         render_legacy_shadow(cam, items);
     } else {
@@ -1841,7 +1966,6 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             }
             begin_camera_lighting();
             items = resolve_queue(cam);
-            depth_scope.bind(cam, items);
             sync_deferred_blit_for_draw();
             g_active = scene;
             bind_device_target(scene);
@@ -1851,7 +1975,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
             // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
             // are screen-sized and use the camera's pixel rect directly.
-            set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
+            const Rect vp_rect = src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr;
+            set_pixel_viewport(vp_rect);
+            depth_scope.bind(cam, items, std::max(1, int(vp_rect.width)), std::max(1, int(vp_rect.height)));
             if (need_prepass) {
                 sc_setup.reset();
                 render_legacy_shadow(cam, items);
@@ -2935,6 +3061,11 @@ bool is_cpu_affine_matrix(const Matrix4& m) { return cpu_affine_matrix(m); }
 void forget_texture_in_renderer(Texture* t) {
     if (!t) return;
     if (t == g_camera_depth_texture) g_camera_depth_texture = nullptr;
+    if (t == g_camera_depth_rt) {
+        g_camera_depth_rt = nullptr;
+        g_camera_depth_rt_dev = nullptr;
+        g_camera_depth_rt_in_use = false;
+    }
     for (ScopedCameraDepthTexture* s = g_depth_scope_top; s; s = s->next()) s->on_forget_texture(t);
     g_pass.props.forget_texture(t);
     for (Queued& q : g_queue) {
@@ -2955,6 +3086,11 @@ void forget_textures_in_renderer(const std::vector<const Texture*>& sorted) {
         return t && !lt(t, lo) && !lt(hi, t) && std::binary_search(sorted.begin(), sorted.end(), t, lt);
     };
     if (gone(g_camera_depth_texture)) g_camera_depth_texture = nullptr;
+    if (gone(g_camera_depth_rt)) {
+        g_camera_depth_rt = nullptr;
+        g_camera_depth_rt_dev = nullptr;
+        g_camera_depth_rt_in_use = false;
+    }
     for (ScopedCameraDepthTexture* s = g_depth_scope_top; s; s = s->next()) s->on_forget_textures(gone);
     g_pass.props.forget_textures(sorted);
     for (Queued& q : g_queue) {
