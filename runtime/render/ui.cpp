@@ -3940,6 +3940,12 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
     rt->anchor_max = {0.0f, 0.0f};
     rt->pivot = {0.5f, 0.5f};
     rt->size_delta = {w, h};
+    if (rt->anchor_min.x != prev_anchor_min.x || rt->anchor_min.y != prev_anchor_min.y ||
+        rt->anchor_max.x != prev_anchor_max.x || rt->anchor_max.y != prev_anchor_max.y ||
+        rt->pivot.x != prev_pivot.x || rt->pivot.y != prev_pivot.y ||
+        rt->size_delta.x != prev_size_delta.x || rt->size_delta.y != prev_size_delta.y) {
+        rt->mark_world_pose_dirty();
+    }
 
     if (cam) {
         float frustum_h = cam->orthographic

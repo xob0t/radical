@@ -1078,17 +1078,27 @@ Matrix4 compose_transform_local(const Matrix4& parent, const Transform* c) {
 
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
-    Matrix4 m = Matrix4::identity();
-    bool first = true;
-    // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
-    walk_ancestors_root_first(t, [&](const Transform* c) {
-        if (first) {
-            m = transform_local_matrix(c);
-            first = false;
-        } else {
-            m = compose_transform_local(m, c);
-        }
-    });
+    if (!t->parent) return transform_local_matrix(t);
+    Vector3 pos, wx, wy, wz;
+    Quaternion rot;
+    t->world_pose_and_basis(pos, rot, wx, wy, wz);
+    Matrix4 m;
+    m.m[0] = wx.x;
+    m.m[1] = wx.y;
+    m.m[2] = wx.z;
+    m.m[3] = 0.0f;
+    m.m[4] = wy.x;
+    m.m[5] = wy.y;
+    m.m[6] = wy.z;
+    m.m[7] = 0.0f;
+    m.m[8] = wz.x;
+    m.m[9] = wz.y;
+    m.m[10] = wz.z;
+    m.m[11] = 0.0f;
+    m.m[12] = pos.x;
+    m.m[13] = pos.y;
+    m.m[14] = pos.z;
+    m.m[15] = 1.0f;
     return m;
 }
 

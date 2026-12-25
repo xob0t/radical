@@ -459,6 +459,7 @@ public:
     void mark_transform_changed_from_animator() noexcept { mark_transform_changed_impl(anim_shared); }
     void mark_transform_changed_impl(bool notify_animator) noexcept {
         transform_version = bump_transform_change_generation();
+        mark_world_pose_dirty();
 #ifdef RADICAL_PHYSICS3D
         if (physics3d_watched) mark_physics3d_dirty();
 #endif
@@ -466,6 +467,18 @@ public:
         if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
         if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
+    }
+    bool world_pose_dirty() const noexcept { return (world_cache_flags_ & kWorldPoseValid) == 0; }
+    bool world_basis_dirty() const noexcept { return (world_cache_flags_ & kWorldBasisValid) == 0; }
+    bool subtree_has_cached_world_pose() const noexcept { return (world_cache_flags_ & kSubtreeHasCache) != 0; }
+    void mark_world_pose_dirty() noexcept {
+        if (world_cache_flags_ & kSubtreeHasCache) mark_world_pose_dirty_slow();
+    }
+    void ensure_world_pose() const noexcept {
+        if (!(world_cache_flags_ & kWorldPoseValid)) ensure_world_pose_slow();
+    }
+    void ensure_world_basis() const noexcept {
+        if (!(world_cache_flags_ & kWorldBasisValid)) ensure_world_basis_slow();
     }
     void mark_physics_dirty() noexcept;
     void clear_physics_dirty() noexcept;
@@ -516,6 +529,21 @@ public:
 #ifdef RADICAL_PHYSICS3D
     bool physics3d_watched = false;
 #endif
+    // Flags for the hierarchical lazy world-space transform cache below (fits in tail padding).
+    // Invariant: if kWorldPoseValid or kWorldBasisValid is set on a Transform, kSubtreeHasCache is
+    // set on this Transform and every ancestor up to the root, so invalidation early-stops at any
+    // child with kSubtreeHasCache == 0 in O(1) amortized time.
+    static constexpr uint8_t kWorldPoseValid = 1u << 0;
+    static constexpr uint8_t kWorldBasisValid = 1u << 1;
+    static constexpr uint8_t kSubtreeHasCache = 1u << 2;
+    mutable uint8_t world_cache_flags_ = 0;
+    // Hierarchical lazy world-space transform cache: world position & rotation (kWorldPoseValid)
+    // and world linear basis columns x, y, z (kWorldBasisValid).
+    mutable Vector3 cached_world_pos_{0, 0, 0};
+    mutable Quaternion cached_world_rot_{0, 0, 0, 1};
+    mutable Vector3 cached_world_x_{1, 0, 0};
+    mutable Vector3 cached_world_y_{0, 1, 0};
+    mutable Vector3 cached_world_z_{0, 0, 1};
     void bump_subtree_structure() noexcept {
         for (Transform* cur = this; cur; cur = cur->parent) {
             if (++cur->subtree_structure_version == 0) cur->subtree_structure_version = 1;
@@ -525,6 +553,12 @@ public:
 protected:
     Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
     void unlink_transform();
+
+private:
+    void mark_world_pose_dirty_slow() noexcept;
+    void ensure_world_pose_slow() const noexcept;
+    void ensure_world_basis_slow() const noexcept;
+    Vector3 lossy_scale_from_cache() const noexcept;
 };
 
 // Visits `t` and every ancestor from root down to `t` (root-first), iteratively.
