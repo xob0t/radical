@@ -4094,7 +4094,7 @@ void fixed_update(float seconds) {
     } else if (world.bodies.needs_write_back_without_step()) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_writeback);
-        world.bodies.write_back(*world.scene);
+        world.bodies.write_back(*world.scene, false);
     }
 
     // Trigger overlap sampling only needs two or more actors with at least one moving participant
@@ -4125,7 +4125,7 @@ int32_t move(CharacterController* c, Vector3 displacement) {
         const unsigned cl = c->game_object->layer;
         const uint32_t cbit = 1u << cl;
         const uint32_t cmask = settings().layers[cl];
-        uint32_t collide_mask = cbit;
+        uint32_t collide_mask = 0;
         for (unsigned l = 0; l < 32; ++l)
             if ((cmask & (1u << l)) && (settings().layers[l] & cbit)) collide_mask |= (1u << l);
         sync_mask = uint64_t(collide_mask);

@@ -1,6 +1,7 @@
 #include "physics3d/scene.h"
 
 #include "core/det_math.h"
+#include "physics3d/worker_pool.h"
 
 #include <PxPhysicsAPI.h>
 
@@ -96,11 +97,37 @@ struct Geometry {
 };
 
 struct Dispatcher final : PxCpuDispatcher {
-    void submitTask(PxBaseTask& task) override {
-        task.run();
-        task.release();
+    WorkerPool pool;
+
+    static void run_task(void* ptr) {
+        auto* task = static_cast<PxBaseTask*>(ptr);
+        task->run();
+        task->release();
     }
-    uint32_t getWorkerCount() const override { return 0; }
+
+    uint32_t start(int requested_workers) {
+        return pool.start(WorkerPool::resolve_worker_count(requested_workers));
+    }
+
+    void submitTask(PxBaseTask& task) override {
+        pool.submit(&task, &Dispatcher::run_task);
+    }
+
+    uint32_t getWorkerCount() const override { return pool.worker_count(); }
+};
+
+// Completion task chained onto PxScene::simulate() so the main thread can cooperatively
+// drain queued tasks alongside background workers until mSceneCompletion finishes.
+struct StepWaiter final : PxLightCpuTask {
+    WorkerPool* pool = nullptr;
+
+    void run() override {}
+    void release() override {
+        // mCont is always null; cache pool locally and never touch `this` after signal_step_done().
+        WorkerPool* p = pool;
+        p->signal_step_done();
+    }
+    const char* getName() const override { return "RadicalStepWaiter"; }
 };
 
 constexpr uint32_t kFilterHasIgnored = 1u << 10;
@@ -744,11 +771,21 @@ struct Scene::Impl {
     std::unordered_map<ControllerId, Owned<PxController>> controllers;
     uint32_t next_controller = 1;
     // PhysX's eDYNAMIC_AABB_TREE places actors added after the first query commit into a flat
-    // bucket pruner until 100 simulation steps finish an incremental rebuild. On scene transitions
-    // or bulk spawns (especially at low timeScale), force an immediate balanced tree rebuild.
+    // bucket pruner until 100 simulation steps finish an incremental rebuild. Keep the mid-query
+    // threshold high enough that combat spawns / shatter bursts avoid synchronous full-tree rebuilds
+    // inside mid-frame RaycastAll / CharacterController.Move, while still rebuilding bulk level
+    // spawns immediately and flushing smaller accumulations cleanly at step() boundaries.
+    static constexpr uint32_t kQueryStaticRebuildThreshold = 32;
+    static constexpr uint32_t kQueryDynamicRebuildThreshold = 48;
+    static constexpr uint32_t kStepStaticRebuildThreshold = 16;
+    static constexpr uint32_t kStepDynamicRebuildThreshold = 16;
     mutable uint32_t unindexed_static_adds = 0;
     mutable uint32_t unindexed_dynamic_adds = 0;
     mutable bool query_committed = false;
+    mutable uint64_t pruner_rebuild_count = 0;
+    uint64_t dynamic_pose_writes = 0;
+    mutable uint64_t moved_dynamic_marks = 0;
+    std::vector<BodyId> step_active_ids;
 
     // Per-layer active query shape counts and bitmasks, split by static vs dynamic pruner.
     // Lets scene queries skip pruners (or the entire PhysX call) when no matching layer exists.
@@ -976,6 +1013,7 @@ struct Scene::Impl {
         if (moved_dynamic_stamp[id] != moved_stamp) {
             moved_dynamic_stamp[id] = moved_stamp;
             moved_dynamic_ids.push_back(id);
+            ++moved_dynamic_marks;
         }
     }
     bool is_dynamic_moved(BodyId id) const {
@@ -1181,11 +1219,11 @@ struct Scene::Impl {
     }
 
     void ensure_pruners_built(bool want_static = true, bool want_dynamic = true) const {
-        constexpr uint32_t kBucketRebuildThreshold = 8;
-        const bool rebuild_static = want_static && unindexed_static_adds >= kBucketRebuildThreshold;
-        const bool rebuild_dynamic = want_dynamic && unindexed_dynamic_adds >= kBucketRebuildThreshold;
+        const bool rebuild_static = want_static && unindexed_static_adds >= kQueryStaticRebuildThreshold;
+        const bool rebuild_dynamic = want_dynamic && unindexed_dynamic_adds >= kQueryDynamicRebuildThreshold;
         if (rebuild_static || rebuild_dynamic) {
             scene->forceDynamicTreeRebuild(rebuild_static, rebuild_dynamic);
+            ++pruner_rebuild_count;
             if (rebuild_static) unindexed_static_adds = 0;
             if (rebuild_dynamic) unindexed_dynamic_adds = 0;
         }
@@ -1333,13 +1371,14 @@ struct Scene::Impl {
 Scene::Scene() : impl_(std::make_unique<Impl>()) {}
 Scene::~Scene() = default;
 
-std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, float bounce_threshold) {
+std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, float bounce_threshold, int worker_count) {
     if (!px(gravity).isFinite() || !std::isfinite(contact_offset) || contact_offset <= 0 ||
         !std::isfinite(bounce_threshold) || bounce_threshold < 0) return {};
     std::unique_ptr<Scene> result(new Scene);
     auto& w = *result->impl_;
     w.contact_offset = contact_offset;
     if (!w.sdk->material) return {};
+    w.dispatcher.start(worker_count);
     w.filter_callback.ignored = &w.ignored;
     PxSceneDesc desc(w.sdk->physics->getTolerancesScale());
     desc.cpuDispatcher = &w.dispatcher;
@@ -1353,6 +1392,12 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, floa
     if (!w.scene) return {};
     return result;
 }
+
+uint32_t Scene::worker_count() const { return impl_->dispatcher.getWorkerCount(); }
+const std::vector<BodyId>& Scene::step_active_bodies() const { return impl_->step_active_ids; }
+uint64_t Scene::pruner_rebuild_count_for_test() const { return impl_->pruner_rebuild_count; }
+uint64_t Scene::dynamic_pose_writes_for_test() const { return impl_->dynamic_pose_writes; }
+uint64_t Scene::moved_dynamic_marks_for_test() const { return impl_->moved_dynamic_marks; }
 
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
@@ -1878,6 +1923,7 @@ bool Scene::set_pose(BodyId id, Pose pose) {
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end() || !it->second->is<PxRigidDynamic>() || !px(pose).isValid()) return false;
     it->second->setGlobalPose(px(pose));
+    ++impl_->dynamic_pose_writes;
     impl_->mark_dynamic_moved(id);
     return true;
 }
@@ -1924,6 +1970,7 @@ bool Scene::set_pose_fast(DynamicHandle handle, Pose pose, bool autowake) {
     auto* rb = static_cast<PxRigidDynamic*>(handle.ptr);
     if (!rb || !px(pose).isValid()) return false;
     rb->setGlobalPose(px(pose), autowake);
+    ++impl_->dynamic_pose_writes;
     impl_->mark_dynamic_moved(body_id(*rb));
     return true;
 }
@@ -2151,16 +2198,42 @@ void Scene::clear_ignored_collisions(uint32_t collider) {
 
 bool Scene::step(float seconds) {
     impl_->contacts.reports.clear();
+    impl_->step_active_ids.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
-    impl_->scene->simulate(seconds);
+    if (impl_->dispatcher.getWorkerCount() > 0) {
+        StepWaiter waiter;
+        waiter.pool = &impl_->dispatcher.pool;
+        impl_->dispatcher.pool.begin_step();
+        waiter.setContinuation(*impl_->scene->getTaskManager(), nullptr);
+        impl_->scene->simulate(seconds, &waiter);
+        waiter.removeReference();
+        impl_->dispatcher.pool.help_until_step_done();
+    } else {
+        impl_->scene->simulate(seconds);
+    }
     PxU32 error = 0;
     const bool ok = impl_->scene->fetchResults(true, &error) && !error;
     if (ok) {
         PxU32 nb_active = 0;
         if (PxActor** active = impl_->scene->getActiveActors(nb_active)) {
+            impl_->step_active_ids.reserve(nb_active);
             for (PxU32 i = 0; i < nb_active; ++i) {
-                if (auto* dy = active[i]->is<PxRigidDynamic>()) impl_->mark_dynamic_moved(body_id(*dy));
+                if (auto* dy = active[i]->is<PxRigidDynamic>()) {
+                    const BodyId id = body_id(*dy);
+                    impl_->step_active_ids.push_back(id);
+                    impl_->mark_dynamic_moved(id);
+                }
             }
+        }
+        // Rebuild pruners cleanly at step boundaries once moderate spawns have accumulated so
+        // mid-frame queries don't pay synchronous tree rebuild stalls while keeping trees balanced.
+        const bool rebuild_static = impl_->unindexed_static_adds >= Impl::kStepStaticRebuildThreshold;
+        const bool rebuild_dynamic = impl_->unindexed_dynamic_adds >= Impl::kStepDynamicRebuildThreshold;
+        if (rebuild_static || rebuild_dynamic) {
+            impl_->scene->forceDynamicTreeRebuild(rebuild_static, rebuild_dynamic);
+            ++impl_->pruner_rebuild_count;
+            if (rebuild_static) impl_->unindexed_static_adds = 0;
+            if (rebuild_dynamic) impl_->unindexed_dynamic_adds = 0;
         }
     }
     const bool had_kin_target = impl_->kinematic_target_pending;
@@ -3307,9 +3380,11 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
         !(seconds > 0) || !std::isfinite(seconds) || min_distance < 0 || !std::isfinite(min_distance))
         return {};
 
-    impl_->ensure_pruners_built();
     auto& c = *it->second;
     ControllerFilter filter(c, impl_->ignored);
+    const uint32_t solid_mask = filter.self.word1;
+    impl_->ensure_pruners_built((impl_->static_solid_mask & solid_mask) != 0,
+                                (impl_->dynamic_solid_mask & solid_mask) != 0);
     // Reject triggers and layers excluded by the controller's own mask in PhysX's fast filter equation
     // before invoking ControllerFilter::preFilter (which still enforces symmetric layer collision).
     const PxFilterData query_data(filter.self.word1, 0, 0, 0);

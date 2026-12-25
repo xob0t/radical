@@ -1,4 +1,5 @@
-// Single-threaded CPU physics. No SDK types or managed objects cross this boundary.
+// CPU physics scene wrapper (optional worker pool on Vita or via RADICAL_PHYSICS_WORKERS).
+// No SDK types or managed objects cross this boundary.
 #pragma once
 
 #include "core/math.h"
@@ -203,10 +204,19 @@ class Scene {
 public:
     static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0},
                                          float contact_offset = kDefaultContactOffset,
-                                         float bounce_threshold = kDefaultBounceThreshold);
+                                         float bounce_threshold = kDefaultBounceThreshold,
+                                         int worker_count = -1);
     ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
+
+    uint32_t worker_count() const;
+    // Bodies reported active by PhysX during the most recent Scene::step() call.
+    const std::vector<BodyId>& step_active_bodies() const;
+    // Diagnostic counters for tests (zero steady-state overhead).
+    uint64_t pruner_rebuild_count_for_test() const;
+    uint64_t dynamic_pose_writes_for_test() const;
+    uint64_t moved_dynamic_marks_for_test() const;
 
     bool empty() const;
     // True when PhysX simulate()+fetchResults() can have any observable effect (at least one
