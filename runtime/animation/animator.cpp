@@ -490,17 +490,18 @@ void collect_events(const Component* a, const Contribution& c, std::vector<Pendi
             for (size_t i = d.events.size(); i-- > 0;) {
                 const float e = d.events[i].time / c.length;
                 if (e >= hi && (inclusive ? e <= lo : e < lo))
-                    out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
+                    out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id, {}});
             }
             return;
         }
         const float k0 = std::floor(lo), k1 = std::floor(hi);
         for (int step = 0; step <= 4 && k0 - step >= k1; ++step) {
             const float k = k0 - step;
+            const bool inc = inclusive || (k < k0);
             for (size_t i = d.events.size(); i-- > 0;) {
                 const float e = k + d.events[i].time / c.length;
-                if (e >= hi && (inclusive ? e <= lo : e < lo))
-                    out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
+                if (e >= hi && (inc ? e <= lo : e < lo))
+                    out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id, {}});
             }
         }
         return;
@@ -511,7 +512,7 @@ void collect_events(const Component* a, const Contribution& c, std::vector<Pendi
         if (hi == lo && !inclusive) return;
         for (size_t i = 0; i < d.events.size(); i++) {
             const float e = d.events[i].time / c.length;
-            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
+            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id, {}});
         }
         return;
     }
@@ -521,7 +522,7 @@ void collect_events(const Component* a, const Contribution& c, std::vector<Pendi
         const float k = k0 + step;
         for (size_t i = 0; i < d.events.size(); i++) {
             const float e = k + d.events[i].time / c.length;
-            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
+            if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id, {}});
         }
     }
 }
@@ -925,7 +926,8 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
     return false;
 }
 
-void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id);
+void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id,
+                const std::string& legacy_state_name);
 
 // Whether the scene's value of a slot is still the one this Animator last wrote there (as the scene stores it: a
 // bool as on/off, an integer field rounded).
@@ -3202,7 +3204,16 @@ const Receiver& receiver_of(Il2CppClass* klass, const std::string& name) {
     return per.emplace(name, r).first->second;
 }
 
-Il2CppObject* make_event_object(const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id) {
+Object* resolve_event_object(const ClipData& d, const Event& e) {
+    if (e.object_instance_id != 0) {
+        Object* o = find_object(e.object_instance_id);
+        return (o && !o->destroying) ? o : nullptr;
+    }
+    return d.resolve(e.object_file_id, e.object_path_id);
+}
+
+Il2CppObject* make_event_object(const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id,
+                                const std::string& legacy_state_name) {
     Il2CppClass* k = managed::find_class("UnityEngine", "AnimationEvent");
     if (!k) return nullptr;
     Il2CppObject* o = il2cpp::il2cpp_object_new(k);
@@ -3219,23 +3230,28 @@ Il2CppObject* make_event_object(const ClipData& d, const Event& e, const Animati
     set("m_Time", &e.time, false);
     set("m_FunctionName", il2cpp::il2cpp_string_new(e.function.c_str()), true);
     set("m_StringParameter", il2cpp::il2cpp_string_new(e.string_param.c_str()), true);
-    Object* obj = d.resolve(e.object_file_id, e.object_path_id);
+    Object* obj = resolve_event_object(d, e);
     set("m_ObjectReferenceParameter", obj ? managed::wrapper_of(obj) : nullptr, true);
     set("m_FloatParameter", &e.float_param, false);
     set("m_IntParameter", &e.int_param, false);
     set("m_MessageOptions", &e.message_options, false);
     const int32_t source = legacy_id ? 1 : 2;  // AnimationEventSource.Legacy / Animator
-    if (legacy_id && clip) {
+    if (legacy_id) {
         if (auto* a = fast_object_cast<Animation>(find_object(legacy_id))) {
-            for (const auto& state : a->states)
-                if (state->clip_id == clip->instance_id) set("m_StateSender", state->wrapper(), true);
+            AnimationState* sender = !legacy_state_name.empty() ? a->state(legacy_state_name) : nullptr;
+            if (!sender && clip) {
+                for (const auto& state : a->states)
+                    if (state->clip_id == clip->instance_id) { sender = state.get(); break; }
+            }
+            if (sender) set("m_StateSender", sender->wrapper(), true);
         }
     }
     set("m_Source", &source, false);
     return o;
 }
 
-void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id) {
+void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id,
+                const std::string& legacy_state_name) {
     if (e.function.empty()) return;
     std::vector<int32_t> scripts;
     for (Component* c : go->components)
@@ -3258,11 +3274,11 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
             case ParamKind::Int: args[0] = &i; break;
             case ParamKind::String: args[0] = il2cpp::il2cpp_string_new(e.string_param.c_str()); break;
             case ParamKind::Object: {
-                Object* o = d.resolve(e.object_file_id, e.object_path_id);
+                Object* o = resolve_event_object(d, e);
                 args[0] = o ? managed::wrapper_of(o) : nullptr;
                 break;
             }
-            case ParamKind::Event: args[0] = make_event_object(d, e, clip, legacy_id); break;
+            case ParamKind::Event: args[0] = make_event_object(d, e, clip, legacy_id, legacy_state_name); break;
             case ParamKind::Unsupported: continue;
         }
         // A receiver that returns IEnumerator runs as a coroutine (Unity starts it), not as a bare call.
@@ -3747,7 +3763,7 @@ void dispatch_events(const std::vector<PendingEvent>& events, int32_t legacy_id)
         auto* clip = (clip_obj && clip_obj->class_id == ClassID::AnimationClip)
                          ? static_cast<AnimationClip*>(clip_obj)
                          : nullptr;
-        send_event(go, *pe.data, e, clip, legacy_id);
+        send_event(go, *pe.data, e, clip, legacy_id, pe.legacy_state_name);
     }
 }
 
@@ -3806,6 +3822,7 @@ void update_fixed(float fixed_delta_time, float time_scale) {
     prebind_runnable_animators(1);
     TransformPassGuard tx_guard;
     update_mode(1, fixed_delta_time, fixed_delta_time, time_scale);
+    update_legacy_fixed(fixed_delta_time);
 }
 
 void update_one(Animator* a, float delta_time) {

@@ -9,12 +9,19 @@
 #include <utility>
 #include <vector>
 
+#include "core/math.h"
 #include "core/object.h"
+
+struct Il2CppClass;
 
 namespace radical {
 
+struct NativeAnimationCurve;
+
 namespace anim {
 struct ClipData;
+struct RuntimeClipCurves;
+struct Event;
 struct ControllerData;
 struct CompiledControllerBindings;
 struct AnimatorBindCache;
@@ -32,8 +39,23 @@ public:
     bool legacy = false;
     int32_t wrap_mode = 0;
     bool loop_time = false;
+    bool runtime_created = false;
+    Vector3 local_bounds_center{0, 0, 0};
+    Vector3 local_bounds_extents{0, 0, 0};
     // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
     std::shared_ptr<const anim::ClipData> data;
+    // Runtime-authored curves (AnimationClip.SetCurve / ClearCurves / EnsureQuaternionContinuity).
+    std::shared_ptr<anim::RuntimeClipCurves> runtime_curves;
+
+    bool set_curve(const std::string& path, int32_t type_id, Il2CppClass* script_class, const std::string& prop,
+                   const NativeAnimationCurve* curve);
+    void clear_curves();
+    void ensure_quaternion_continuity();
+    void add_event(anim::Event ev);
+    void set_events(std::vector<anim::Event> events);
+    AnimationClip* clone_clip(const std::string& new_name, int32_t first_frame, int32_t last_frame,
+                              bool add_loop_frame) const;
+    void sample_animation(GameObject* go, float time, int32_t wrap) const;
 };
 
 class RuntimeAnimatorController final : public Object {

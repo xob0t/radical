@@ -190,6 +190,7 @@ struct PendingEvent {
     std::shared_ptr<const ClipData> data;
     size_t index;
     int32_t clip_id;
+    std::string legacy_state_name;
 };
 
 struct SlotKey {

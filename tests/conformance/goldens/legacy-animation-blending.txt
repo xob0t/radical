@@ -1,0 +1,82 @@
+BEGIN legacy-animation-state blending
+bl p=0 f=0 x=p:100000 y=p:0
+bl p=0 f=1 x=p:100000 y=p:0
+bl p=0 f=2 x=p:100000 y=p:0
+bl p=1 f=0 x=p:175000 y=p:0
+bl p=1 f=1 x=p:175000 y=p:0
+bl p=1 f=2 x=p:175000 y=p:0
+bl p=2 f=0 x=p:150000 y=p:0
+bl p=2 f=1 x=p:150000 y=p:0
+bl p=2 f=2 x=p:150000 y=p:0
+bl p=3 f=0 x=p:150000 y=p:0
+bl p=3 f=1 x=p:150000 y=p:0
+bl p=3 f=2 x=p:150000 y=p:0
+bl p=4 f=0 x=p:200000 y=p:0
+bl p=4 f=1 x=p:200000 y=p:0
+bl p=4 f=2 x=p:200000 y=p:0
+bl p=5 f=0 x=p:150000 y=p:150000
+bl p=5 f=1 x=p:150000 y=p:150000
+bl p=5 f=2 x=p:150000 y=p:150000
+bl p=6 f=0 x=p:100000 y=p:300000
+bl p=6 f=1 x=p:115000 y=p:300000
+bl p=6 f=2 x=p:130000 y=p:300000
+bl p=6 f=3 x=p:145000 y=p:300000
+bl p=7 f=0 rx=p:20000 cx=p:600000 gx=p:700000
+bl p=7 f=1 rx=p:20000 cx=p:600000 gx=p:700000
+bl p=7 f=2 rx=p:20000 cx=p:600000 gx=p:700000
+bl p=8 f=0 rx=p:20000 cx=p:600000 gx=p:20000
+bl p=8 f=1 rx=p:20000 cx=p:600000 gx=p:20000
+bl p=8 f=2 rx=p:20000 cx=p:600000 gx=p:20000
+bl p=9 f=0 a=1:p:10000 b=1:p:0 xy=1 x=p:100000
+bl p=9 f=1 a=1:p:5000 b=1:p:5000 xy=1 x=p:100000
+bl p=9 f=2 a=1:p:0 b=1:p:10000 xy=1 x=p:100000
+bl p=9 f=3 a=0:p:0 b=1:p:10000 xy=1 x=p:100000
+bl p=9 f=4 a=0:p:0 b=1:p:10000 xy=1 x=p:100000
+bl p=10 f=0 a=0:p:0 b=1:p:10000 xy=0 x=p:200000
+bl p=10 f=1 a=0:p:0 b=1:p:10000 xy=0 x=p:200000
+bl p=10 f=2 a=0:p:0 b=1:p:10000 xy=0 x=p:200000
+bl p=11 f=0 a=1:p:10000 b=1:p:0 xy=0 x=p:100000
+bl p=11 f=1 a=1:p:10000 b=1:p:2500 xy=0 x=p:120000
+bl p=11 f=2 a=1:p:10000 b=1:p:5000 xy=0 x=p:133333
+bl p=11 f=3 a=1:p:10000 b=1:p:2500 xy=0 x=p:120000
+bl p=11 f=4 a=1:p:10000 b=1:p:0 xy=0 x=p:100000
+bl p=11 f=5 a=1:p:10000 b=1:p:0 xy=0 x=p:100000
+bl p=11 f=6 a=1:p:10000 b=1:p:0 xy=0 x=p:100000
+pq1 name=ShortB - Queued Clone en=0 w=f:00000000 clips=11
+bl p=12 f=0 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:0
+bl p=12 f=1 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:20000
+bl p=12 f=2 sa=0:p:0 q=1:1:p:10000:f:00000000 clips=11 x=p:100000
+bl p=12 f=3 sa=0:p:0 q=1:1:p:10000:f:3E000000 clips=11 x=p:120000
+bl p=12 f=4 sa=0:p:0 q=1:1:p:10000:f:3E800000 clips=11 x=p:140000
+bl p=12 f=5 sa=0:p:0 q=0:0:0:0 clips=11 x=p:140000
+bl p=12 f=6 sa=0:p:0 q=0:0:0:0 clips=11 x=p:140000
+bl p=12 f=7 sa=0:p:0 q=0:0:0:0 clips=11 x=p:140000
+cfq name=ShortB - Queued Clone en=0 clips=11
+bl p=13 f=0 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:0
+bl p=13 f=1 sa=1:p:10000 q=1:1:p:0:f:00000000 clips=11 x=p:20000
+bl p=13 f=2 sa=1:p:0 q=1:1:p:10000:f:3E000000 clips=11 x=p:120000
+bl p=13 f=3 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
+bl p=13 f=4 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
+bl p=13 f=5 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
+bl p=13 f=6 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
+bl p=13 f=7 sa=0:p:0 q=0:0:0:0 clips=11 x=p:40000
+pqNow name=ShortA - Queued Clone en=1 shortAEn=0
+bl p=14 f=0 sa=0:f:00000000 q=1:1:f:00000000
+bl p=14 f=1 sa=0:f:00000000 q=1:1:f:3E000000
+bl p=14 f=2 sa=0:f:00000000 q=1:1:f:3E800000
+bl p=14 f=3 sa=0:f:00000000 q=0:0:0
+bl p=14 f=4 sa=0:f:00000000 q=0:0:0
+bl p=15 f=0 sNt=p:0 lNt=p:0 sSp=p:10000 lSp=p:10000
+bl p=15 f=1 sNt=p:1875 lNt=p:1875 sSp=p:10000 lSp=p:10000
+bl p=15 f=2 sNt=p:3750 lNt=p:3750 sSp=p:10000 lSp=p:10000
+bl p=15 f=3 sNt=p:5625 lNt=p:5625 sSp=p:10000 lSp=p:10000
+bl p=15 f=4 sNt=p:7500 lNt=p:7500 sSp=p:10000 lSp=p:10000
+bl p=16 f=0 sa=1:p:10000 q=1:0:p:0:f:00000000 clips=11 x=p:0
+bl p=16 f=1 sa=1:p:10000 q=1:1:p:0:f:00000000 clips=11 x=p:20000
+bl p=16 f=2 sa=1:p:0 q=1:1:p:10000:f:3E000000 clips=11 x=p:120000
+bl p=16 f=3 sa=0:p:0 q=1:1:p:10000:f:3E800000 clips=11 x=p:139990
+bl p=16 f=4 sa=0:p:0 q=1:1:p:10000:f:3EC00000 clips=11 x=p:160000
+bl p=16 f=5 sa=0:p:0 q=0:0:0:0 clips=11 x=p:160000
+bl p=16 f=6 sa=0:p:0 q=0:0:0:0 clips=11 x=p:160000
+bl p=16 f=7 sa=0:p:0 q=0:0:0:0 clips=11 x=p:160000
+END

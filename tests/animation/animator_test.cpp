@@ -38,6 +38,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #endif
 
 #include "animation/animation.h"
+#include "core/animation_curve.h"
 #include "render/visibility.h"
 #include "animation/data.h"
 #include "animation/objects.h"
@@ -7469,6 +7470,195 @@ int main() {
         retire_object(ctrl47);
         retire_object(c_empty);
         retire_object(c_up);
+    }
+
+    // 48. Legacy Animation & runtime AnimationClip API (SetCurve, ClearCurves, EnsureQuaternionContinuity,
+    //     AddEvent/set_events, SampleAnimation, AddClip/sub-clip/RemoveClip, Blend/CrossFade/Queued/SyncLayer,
+    //     MixingTransform, layer normalization, reverse loop events, animatePhysics, disable vs deactivate).
+    {
+        auto make_linear_curve = [](float t0, float v0, float t1, float v1) {
+            auto c = std::make_unique<NativeAnimationCurve>();
+            const float slope = (t1 > t0) ? (v1 - v0) / (t1 - t0) : 0.0f;
+            c->keys.push_back({t0, v0, slope, slope, 0, 0.0f, 0.0f});
+            c->keys.push_back({t1, v1, slope, slope, 0, 0.0f, 0.0f});
+            return c;
+        };
+
+        // Runtime AnimationClip SetCurve, partial Transform channels, ClearCurves, SampleAnimation.
+        auto* rc = new AnimationClip();
+        rc->legacy = true;
+        rc->length = 1.0f;
+        rc->runtime_created = true;
+        rc->sample_rate = 8.0f;
+        rc->wrap_mode = 2;  // Loop
+
+        auto px = make_linear_curve(0.0f, 0.0f, 1.0f, 8.0f);
+        rc->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", px.get());
+        expect(near(rc->length, 1.0f), "runtime AnimationClip: SetCurve sets length");
+
+        GameObject* go48 = make_go("legacy-rt", nullptr);
+        go48->transform()->set_local_position({0.0f, 7.0f, 9.0f});
+        rc->sample_animation(go48, 0.25f, 1);
+        expect(near(go48->transform()->local_position.x, 2.0f) &&
+                   near(go48->transform()->local_position.y, 0.0f) &&
+                   near(go48->transform()->local_position.z, 0.0f),
+               "runtime AnimationClip: SampleAnimation evaluates partial localPosition.x with zeroed y/z");
+        rc->sample_animation(go48, 1.25f, 2);  // Loop wraps 1.25 -> 0.25
+        expect(near(go48->transform()->local_position.x, 2.0f),
+               "runtime AnimationClip: SampleAnimation Loop wraps time");
+        rc->sample_animation(go48, 1.25f, 4);  // PingPong wraps 1.25 -> 0.75 -> 6.0
+        expect(near(go48->transform()->local_position.x, 6.0f),
+               "runtime AnimationClip: SampleAnimation PingPong wraps time");
+
+        // EnsureQuaternionContinuity flips negated hemisphere and interpolates shortest arc.
+        auto* qclip = new AnimationClip();
+        qclip->legacy = true;
+        qclip->length = 1.0f;
+        qclip->runtime_created = true;
+        const float s45 = std::sin(3.14159265f * 0.25f);
+        const float c45 = std::cos(3.14159265f * 0.25f);
+        auto qx = make_linear_curve(0.0f, 0.0f, 1.0f, 0.0f);
+        auto qy = make_linear_curve(0.0f, 0.0f, 1.0f, 0.0f);
+        auto qz = make_linear_curve(0.0f, 0.0f, 1.0f, -s45);
+        auto qw = make_linear_curve(0.0f, 1.0f, 1.0f, -c45);
+        qclip->set_curve("", int32_t(ClassID::Transform), nullptr, "localRotation.x", qx.get());
+        qclip->set_curve("", int32_t(ClassID::Transform), nullptr, "localRotation.y", qy.get());
+        qclip->set_curve("", int32_t(ClassID::Transform), nullptr, "localRotation.z", qz.get());
+        qclip->set_curve("", int32_t(ClassID::Transform), nullptr, "localRotation.w", qw.get());
+        qclip->ensure_quaternion_continuity();
+        qclip->sample_animation(go48, 0.5f, 1);
+        const float expected_sin225 = std::sin(3.14159265f * 0.125f);
+        expect(near(std::fabs(go48->transform()->local_rotation.z), expected_sin225, 1e-2f),
+               "runtime AnimationClip: EnsureQuaternionContinuity takes shortest arc");
+
+        // Events sorting & ClearCurves preserving events.
+        anim::Event e1;
+        e1.time = 0.5f;
+        e1.function = "EvB";
+        anim::Event e2;
+        e2.time = 0.1f;
+        e2.function = "EvA";
+        rc->add_event(e1);
+        rc->add_event(e2);
+        expect(rc->data && rc->data->events.size() == 2 && rc->data->events[0].function == "EvA" &&
+                   rc->data->events[1].function == "EvB",
+               "runtime AnimationClip: AddEvent sorts events by time");
+        rc->clear_curves();
+        expect(rc->data && rc->data->bindings.empty() && rc->data->events.size() == 2 && near(rc->length, 0.5f),
+               "runtime AnimationClip: ClearCurves clears curves and preserves events");
+        rc->set_events({});
+        expect(rc->data && rc->data->events.empty() && near(rc->length, 1.0f),
+               "runtime AnimationClip: empty clip has length 1.0");
+
+        // Legacy Animation: AddClip sub-range + addLoopFrame, RemoveClip, layer normalization, CrossFade, Blend,
+        // MixingTransform, SyncLayer, PlayQueued, animatePhysics.
+        auto* clipA = new AnimationClip();
+        clipA->name = "ClipA";
+        clipA->legacy = true;
+        clipA->sample_rate = 8.0f;
+        clipA->wrap_mode = 2;  // Loop
+        clipA->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", px.get());
+
+        auto* clipB = new AnimationClip();
+        clipB->name = "ClipB";
+        clipB->legacy = true;
+        clipB->sample_rate = 8.0f;
+        clipB->wrap_mode = 2;  // Loop
+        auto px20 = make_linear_curve(0.0f, 20.0f, 1.0f, 20.0f);
+        clipB->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", px20.get());
+
+        GameObject* child48 = make_go("Child", go48->transform());
+        auto* mixClip = new AnimationClip();
+        mixClip->name = "Mix";
+        mixClip->legacy = true;
+        mixClip->wrap_mode = 2;
+        auto c50 = make_linear_curve(0.0f, 50.0f, 1.0f, 50.0f);
+        auto c60 = make_linear_curve(0.0f, 60.0f, 1.0f, 60.0f);
+        mixClip->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", c50.get());
+        mixClip->set_curve("Child", int32_t(ClassID::Transform), nullptr, "localPosition.x", c60.get());
+
+        auto* anim48 = new Animation();
+        anim48->play_automatically = false;
+        go48->add_component(anim48);
+        anim48->add_clip(clipA, "ClipA");
+        anim48->add_clip(clipA, "sub", 2, 6, true);
+        anim48->add_clip(clipB, "ClipB");
+        anim48->add_clip(mixClip, "Mix");
+
+        AnimationState* st_sub = anim48->state("sub");
+        expect(st_sub && near(st_sub->length(), 0.625f),
+               "legacy Animation: AddClip sub-range with addLoopFrame sets length = (last-first+1)/fps");
+        st_sub->enabled = true;
+        st_sub->weight = 1.0f;
+        st_sub->time = 0.0f;
+        anim48->evaluate(0.0f, true);
+        const float sub0 = go48->transform()->local_position.x;
+        st_sub->time = 0.625f;
+        anim48->evaluate(0.0f, true);
+        const float sub_loop = go48->transform()->local_position.x;
+        expect(near(sub0, 2.0f) && near(sub_loop, 2.0f),
+               "legacy Animation: AddClip sub-range loop frame returns to start frame value");
+        anim48->stop_all();
+
+        // Single Blend state with weight 0.5 normalizes to 1.0.
+        go48->transform()->set_local_position({2.0f, 0.0f, 0.0f});
+        AnimationState* stB = anim48->state("ClipB");
+        stB->enabled = true;
+        stB->weight = 0.5f;
+        anim48->evaluate(0.0f, true);
+        expect(near(go48->transform()->local_position.x, 20.0f),
+               "legacy Animation: single Blend state normalizes weight < 1 to 1.0");
+        anim48->stop_all();
+
+        // MixingTransform restricts state to Child.
+        go48->transform()->set_local_position({2.0f, 0.0f, 0.0f});
+        child48->transform()->set_local_position({2.0f, 0.0f, 0.0f});
+        AnimationState* stMix = anim48->state("Mix");
+        stMix->add_mixing_transform(child48->transform(), true);
+        stMix->enabled = true;
+        stMix->weight = 1.0f;
+        anim48->evaluate(0.0f, true);
+        expect(near(go48->transform()->local_position.x, 2.0f) &&
+                   near(child48->transform()->local_position.x, 60.0f),
+               "legacy Animation: AddMixingTransform restricts animation to child subtree");
+        anim48->stop_all();
+
+        // CrossFade fades out ClipA and fades in ClipB.
+        auto c10 = make_linear_curve(0.0f, 10.0f, 1.0f, 10.0f);
+        auto* clip10 = new AnimationClip();
+        clip10->name = "C10";
+        clip10->legacy = true;
+        clip10->wrap_mode = 2;
+        clip10->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", c10.get());
+        anim48->add_clip(clip10, "C10");
+        anim48->play(anim48->state("C10"), 0);
+        anim48->cross_fade(anim48->state("ClipB"), 0.25f, 0);
+        anim48->evaluate(0.125f);  // entry frame (t=0)
+        anim48->evaluate(0.125f);  // half fade (w=0.5 / 0.5 -> x=15)
+        expect(near(anim48->state("C10")->weight, 0.5f) && near(anim48->state("ClipB")->weight, 0.5f) &&
+                   near(go48->transform()->local_position.x, 15.0f),
+               "legacy Animation: CrossFade interpolates weights and pose cleanly");
+        anim48->evaluate(0.125f);  // fade reaches 0/1
+        anim48->evaluate(0.125f);  // C10 stops on frame after reaching 0
+        expect(!anim48->state("C10")->enabled && anim48->state("ClipB")->enabled &&
+                   near(anim48->state("ClipB")->weight, 1.0f),
+               "legacy Animation: CrossFade disables faded-out state on frame after reaching 0");
+
+        // RemoveClip by name and clip.
+        const int32_t count_before = anim48->clip_count();
+        anim48->remove_clip("C10");
+        expect(anim48->clip_count() == count_before - 1 && anim48->state("C10") == nullptr,
+               "legacy Animation: RemoveClip(name) removes state");
+        anim48->remove_clip(clipB);
+        expect(anim48->state("ClipB") == nullptr, "legacy Animation: RemoveClip(clip) removes matching state");
+
+        player::destroy_immediate(go48);
+        retire_object(clip10);
+        retire_object(mixClip);
+        retire_object(clipB);
+        retire_object(clipA);
+        retire_object(qclip);
+        retire_object(rc);
     }
 
     delete move;

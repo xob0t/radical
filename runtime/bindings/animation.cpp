@@ -12,6 +12,7 @@
 #include "bindings/direct.h"
 #include "bindings/managed_list.h"
 #include "bindings/marshal.h"
+#include "core/animation_curve.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "player/active.h"
@@ -785,8 +786,175 @@ RADICAL_ICALL("UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr(Syste
 // --- AnimationClip ------------------------------------------------------------------------------
 
 namespace {
+
 AnimationClip* clip(intptr_t self) { return object_cast<AnimationClip>(self); }
+
+struct AnimationEventBlittable {
+    float time;
+    intptr_t function_name;
+    intptr_t string_param;
+    intptr_t object_param;
+    float float_param;
+    int32_t int_param;
+    int32_t message_options;
+    int32_t source;
+    intptr_t state_sender;
+    anim::StateInfo state_info;
+    ManagedClipInfo clip_info;
+};
+static_assert(sizeof(AnimationEventBlittable) == 56 + 6 * sizeof(void*),
+              "UnityEngine.AnimationEventBlittable layout");
+
+std::string gchandle_to_utf8(intptr_t handle) {
+    if (!handle) return {};
+    Il2CppObject* obj = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(handle));
+    return obj ? managed::to_utf8(reinterpret_cast<Il2CppString*>(obj)) : std::string{};
+}
+
+int32_t gchandle_to_object_id(intptr_t handle) {
+    if (!handle) return 0;
+    Il2CppObject* obj = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(handle));
+    if (!obj) return 0;
+    Object* native = object_from_ptr(managed::cached_ptr(obj));
+    return (native && !native->destroying) ? native->instance_id : 0;
+}
+
+anim::Event event_from_blittable(const AnimationEventBlittable& b) {
+    anim::Event e;
+    e.time = b.time;
+    e.function = gchandle_to_utf8(b.function_name);
+    e.string_param = gchandle_to_utf8(b.string_param);
+    e.object_instance_id = gchandle_to_object_id(b.object_param);
+    e.float_param = b.float_param;
+    e.int_param = b.int_param;
+    e.message_options = b.message_options;
+    return e;
+}
+
+anim::Event event_from_managed(Il2CppObject* obj) {
+    anim::Event e;
+    if (!obj) return e;
+    Il2CppClass* k = il2cpp::il2cpp_object_get_class(obj);
+    if (k && std::strcmp(il2cpp::il2cpp_class_get_name(k), "AnimationEventBlittable") == 0) {
+        const auto* b = reinterpret_cast<const AnimationEventBlittable*>(
+            reinterpret_cast<const uint8_t*>(obj) + managed::object_header_size());
+        return event_from_blittable(*b);
+    }
+    managed::instance_field(obj, "m_Time", &e.time);
+    Il2CppString* fn = nullptr;
+    if (managed::instance_field(obj, "m_FunctionName", &fn) && fn) e.function = managed::to_utf8(fn);
+    Il2CppString* sp = nullptr;
+    if (managed::instance_field(obj, "m_StringParameter", &sp) && sp) e.string_param = managed::to_utf8(sp);
+    Il2CppObject* op = nullptr;
+    if (managed::instance_field(obj, "m_ObjectReferenceParameter", &op) && op) {
+        if (Object* native = object_from_ptr(managed::cached_ptr(op)); native && !native->destroying)
+            e.object_instance_id = native->instance_id;
+    }
+    managed::instance_field(obj, "m_FloatParameter", &e.float_param);
+    managed::instance_field(obj, "m_IntParameter", &e.int_param);
+    managed::instance_field(obj, "m_MessageOptions", &e.message_options);
+    return e;
+}
+
+void resolve_curve_type(Il2CppReflectionType* type, int32_t& out_type_id, Il2CppClass*& out_script_class) {
+    out_type_id = 0;
+    out_script_class = nullptr;
+    Il2CppClass* k = bindings::class_of(type);
+    if (!k) return;
+    if (managed::classes.mono_behaviour && managed::is_subclass(k, managed::classes.mono_behaviour)) {
+        out_type_id = int32_t(ClassID::MonoBehaviour);
+        out_script_class = k;
+        return;
+    }
+    const char* name = il2cpp::il2cpp_class_get_name(k);
+    if (!name) return;
+    if (std::strcmp(name, "GameObject") == 0) out_type_id = int32_t(ClassID::GameObject);
+    else if (std::strcmp(name, "Transform") == 0) out_type_id = int32_t(ClassID::Transform);
+    else if (std::strcmp(name, "RectTransform") == 0) out_type_id = int32_t(ClassID::RectTransform);
+    else if (std::strcmp(name, "Camera") == 0) out_type_id = int32_t(ClassID::Camera);
+    else if (std::strcmp(name, "SpriteRenderer") == 0) out_type_id = int32_t(ClassID::SpriteRenderer);
+    else if (std::strcmp(name, "MeshRenderer") == 0) out_type_id = int32_t(ClassID::MeshRenderer);
+    else if (std::strcmp(name, "SkinnedMeshRenderer") == 0) out_type_id = int32_t(ClassID::SkinnedMeshRenderer);
+    else if (std::strcmp(name, "Renderer") == 0) out_type_id = int32_t(ClassID::Renderer);
+    else if (std::strcmp(name, "CanvasGroup") == 0) out_type_id = 225;
+    else if (std::strcmp(name, "SpriteMask") == 0) out_type_id = 331;
+    else if (std::strcmp(name, "LineRenderer") == 0) out_type_id = 120;
+    else if (std::strcmp(name, "TrailRenderer") == 0) out_type_id = 96;
+    else if (std::strcmp(name, "Tilemap") == 0) out_type_id = int32_t(ClassID::Tilemap);
+    else if (std::strcmp(name, "Light") == 0) out_type_id = 108;
+    else if (std::strcmp(name, "Animator") == 0) out_type_id = int32_t(ClassID::Animator);
+    else if (std::strcmp(name, "Animation") == 0) out_type_id = int32_t(ClassID::Animation);
+    else if (std::strcmp(name, "AudioSource") == 0) out_type_id = int32_t(ClassID::AudioSource);
+    else if (std::strcmp(name, "ParticleSystem") == 0) out_type_id = 198;
+    else if (std::strcmp(name, "BoxCollider2D") == 0) out_type_id = 61;
+    else if (std::strcmp(name, "CircleCollider2D") == 0) out_type_id = 58;
+    else if (std::strcmp(name, "Behaviour") == 0) out_type_id = int32_t(ClassID::Behaviour);
+    else if (std::strcmp(name, "Component") == 0) out_type_id = int32_t(ClassID::Component);
+    else {
+        out_type_id = int32_t(ClassID::MonoBehaviour);
+        out_script_class = k;
+    }
+}
+
 }  // namespace
+
+RADICAL_ICALL("UnityEngine.AnimationClip::Internal_CreateAnimationClip(UnityEngine.AnimationClip)", void,
+              animation_clip_create, (Il2CppObject* self)) {
+    auto* c = new AnimationClip();
+    c->length = 1.0f;
+    c->sample_rate = 60.0f;
+    c->runtime_created = true;
+    managed::bind_wrapper(c, self);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::SampleAnimation_Injected(System.IntPtr,System.IntPtr,System.Single,UnityEngine.WrapMode)",
+              void, animation_clip_sample_animation, (intptr_t go_ptr, intptr_t clip_ptr, float time, int32_t wrap)) {
+    auto* go = object_cast<GameObject>(go_ptr);
+    AnimationClip* c = clip(clip_ptr);
+    if (go && c) c->sample_animation(go, time, wrap);
+}
+RADICAL_ICALL("UnityEngine.AnimationClip::SampleAnimation(UnityEngine.GameObject,UnityEngine.AnimationClip,System.Single,UnityEngine.WrapMode)",
+              void, animation_clip_sample_animation_direct,
+              (Il2CppObject* go, Il2CppObject* c, float time, int32_t wrap)) {
+    animation_clip_sample_animation(managed::cached_ptr(go), managed::cached_ptr(c), time, wrap);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::SetCurve_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Type,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr)",
+              void, animation_clip_set_curve,
+              (intptr_t self, ManagedSpanWrapper* rel_path, Il2CppReflectionType* type, ManagedSpanWrapper* prop,
+               intptr_t curve_ptr)) {
+    AnimationClip* c = clip(self);
+    if (!c) return;
+    int32_t type_id = 0;
+    Il2CppClass* script_class = nullptr;
+    resolve_curve_type(type, type_id, script_class);
+    std::shared_ptr<NativeAnimationCurve> held = curve_ptr ? acquire_animation_curve(curve_ptr) : nullptr;
+    c->set_curve(managed::to_utf8(rel_path), type_id, script_class, managed::to_utf8(prop), held.get());
+}
+RADICAL_ICALL("UnityEngine.AnimationClip::SetCurve(System.String,System.Type,System.String,UnityEngine.AnimationCurve)",
+              void, animation_clip_set_curve_direct,
+              (Il2CppObject* self, Il2CppString* rel_path, Il2CppReflectionType* type, Il2CppString* prop,
+               Il2CppObject* curve_obj)) {
+    intptr_t curve_ptr = 0;
+    if (curve_obj) managed::instance_field(curve_obj, "m_Ptr", &curve_ptr);
+    auto rp = string_span(rel_path);
+    auto pp = string_span(prop);
+    animation_clip_set_curve(managed::cached_ptr(self), &rp, type, &pp, curve_ptr);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::ClearCurves_Injected(System.IntPtr)", void, animation_clip_clear_curves,
+              (intptr_t self)) {
+    if (AnimationClip* c = clip(self)) c->clear_curves();
+}
+RADICAL_DIRECT_VOID0("UnityEngine.AnimationClip::ClearCurves()", animation_clip_clear_curves_direct,
+                     animation_clip_clear_curves)
+
+RADICAL_ICALL("UnityEngine.AnimationClip::EnsureQuaternionContinuity_Injected(System.IntPtr)", void,
+              animation_clip_ensure_quat_cont, (intptr_t self)) {
+    if (AnimationClip* c = clip(self)) c->ensure_quaternion_continuity();
+}
+RADICAL_DIRECT_VOID0("UnityEngine.AnimationClip::EnsureQuaternionContinuity()",
+                     animation_clip_ensure_quat_cont_direct, animation_clip_ensure_quat_cont)
 
 RADICAL_ICALL("UnityEngine.AnimationClip::get_length_Injected(System.IntPtr)", float, animation_clip_get_length,
               (intptr_t self)) {
@@ -800,20 +968,28 @@ RADICAL_ICALL("UnityEngine.AnimationClip::get_startTime_Injected(System.IntPtr)"
     AnimationClip* c = clip(self);
     return c && c->data ? c->data->start : 0.0f;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_startTime()", float, animation_clip_get_start_time_direct,
+                   animation_clip_get_start_time)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_stopTime_Injected(System.IntPtr)", float, animation_clip_get_stop_time,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
     return c && c->data ? c->data->stop : (c ? c->length : 0.0f);
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_stopTime()", float, animation_clip_get_stop_time_direct,
+                   animation_clip_get_stop_time)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_frameRate_Injected(System.IntPtr)", float, animation_clip_get_frame_rate,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
     return c ? c->sample_rate : 60.0f;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_frameRate()", float, animation_clip_get_frame_rate_direct,
+                   animation_clip_get_frame_rate)
 RADICAL_ICALL("UnityEngine.AnimationClip::set_frameRate_Injected(System.IntPtr,System.Single)", void,
               animation_clip_set_frame_rate, (intptr_t self, float fps)) {
     if (AnimationClip* c = clip(self)) c->sample_rate = fps;
 }
+RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_frameRate(System.Single)", animation_clip_set_frame_rate_direct,
+                   animation_clip_set_frame_rate, float)
 // Motion.isLooping: an AnimationClip's Loop Time (m_MuscleClip.m_LoopTime). Timeline's AnimationPlayableAsset reads it
 // for its clip caps, Rubinite's AnimatorTimelineFix to wrap its own clock.
 RADICAL_ICALL("UnityEngine.Motion::get_isLooping_Injected(System.IntPtr)", bool, motion_get_is_looping, (intptr_t self)) {
@@ -825,43 +1001,144 @@ RADICAL_ICALL("UnityEngine.AnimationClip::get_legacy_Injected(System.IntPtr)", b
     AnimationClip* c = clip(self);
     return c && c->legacy;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_legacy()", bool, animation_clip_get_legacy_direct,
+                   animation_clip_get_legacy)
 RADICAL_ICALL("UnityEngine.AnimationClip::set_legacy_Injected(System.IntPtr,System.Boolean)", void,
               animation_clip_set_legacy, (intptr_t self, bool v)) {
     if (AnimationClip* c = clip(self)) c->legacy = v;
 }
+RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_legacy(System.Boolean)", animation_clip_set_legacy_direct,
+                   animation_clip_set_legacy, bool)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_empty_Injected(System.IntPtr)", bool, animation_clip_get_empty,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
     return !c || !c->data || (c->data->bindings.empty() && c->data->events.empty());
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_empty()", bool, animation_clip_get_empty_direct,
+                   animation_clip_get_empty)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasGenericRootTransform_Injected(System.IntPtr)", bool,
               animation_clip_has_generic_root, (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && c->data && c->data->has_root_curve;
+    return c && !c->legacy && c->data && c->data->has_root_curve;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasGenericRootTransform()", bool,
+                   animation_clip_has_generic_root_direct, animation_clip_has_generic_root)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasRootCurves_Injected(System.IntPtr)", bool, animation_clip_has_root_curves,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && c->data && c->data->has_root_curve;
+    return c && !c->legacy && c->data && c->data->has_root_curve;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasRootCurves()", bool, animation_clip_has_root_curves_direct,
+                   animation_clip_has_root_curves)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasMotionCurves_Injected(System.IntPtr)", bool,
               animation_clip_has_motion_curves, (intptr_t)) {
     return false;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasMotionCurves()", bool, animation_clip_has_motion_curves_direct,
+                   animation_clip_has_motion_curves)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_hasRootMotion_Injected(System.IntPtr)", bool, animation_clip_has_root_motion,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    return c && c->data && c->data->has_root_curve;
+    return c && !c->legacy && c->data && c->data->has_root_curve;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_hasRootMotion()", bool, animation_clip_has_root_motion_direct,
+                   animation_clip_has_root_motion)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_humanMotion_Injected(System.IntPtr)", bool, animation_clip_human_motion,
               (intptr_t)) {
     return false;
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_humanMotion()", bool, animation_clip_human_motion_direct,
+                   animation_clip_human_motion)
 RADICAL_ICALL("UnityEngine.AnimationClip::get_wrapMode_Injected(System.IntPtr)", int32_t, animation_clip_get_wrap_mode,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    if (c && c->legacy) return c->wrap_mode;
+    if (c && (c->legacy || c->runtime_created)) return c->wrap_mode;
     return c && c->loop_time ? 2 : 0;  // WrapMode.Loop / Default
+}
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_wrapMode()", int32_t, animation_clip_get_wrap_mode_direct,
+                   animation_clip_get_wrap_mode)
+RADICAL_ICALL("UnityEngine.AnimationClip::set_wrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)", void,
+              animation_clip_set_wrap_mode, (intptr_t self, int32_t mode)) {
+    if (AnimationClip* c = clip(self)) {
+        c->wrap_mode = mode;
+        if (c->legacy) c->loop_time = (mode == 2);
+    }
+}
+RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_wrapMode(UnityEngine.WrapMode)",
+                   animation_clip_set_wrap_mode_direct, animation_clip_set_wrap_mode, int32_t)
+
+RADICAL_ICALL("UnityEngine.AnimationClip::get_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              animation_clip_get_local_bounds, (intptr_t self, bindings::Bounds* ret)) {
+    AnimationClip* c = clip(self);
+    if (ret) *ret = c ? bindings::Bounds{c->local_bounds_center, c->local_bounds_extents} : bindings::Bounds{};
+}
+RADICAL_ICALL("UnityEngine.AnimationClip::set_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              animation_clip_set_local_bounds, (intptr_t self, bindings::Bounds* value)) {
+    if (AnimationClip* c = clip(self); c && value) {
+        c->local_bounds_center = value->center;
+        c->local_bounds_extents = value->extents;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::AddEventInternal_Injected(System.IntPtr,System.Object)", void,
+              animation_clip_add_event, (intptr_t self, Il2CppObject* evt)) {
+    AnimationClip* c = clip(self);
+    if (!c || !evt) return;
+    c->add_event(event_from_managed(evt));
+}
+RADICAL_DIRECT_VOID1("UnityEngine.AnimationClip::AddEventInternal(System.Object)", animation_clip_add_event_direct,
+                     animation_clip_add_event, Il2CppObject*)
+
+RADICAL_ICALL("UnityEngine.AnimationClip::SetEventsInternal_Injected(System.IntPtr,System.Void*,System.Int32)", void,
+              animation_clip_set_events, (intptr_t self, const void* data, int32_t length)) {
+    AnimationClip* c = clip(self);
+    if (!c) return;
+    std::vector<anim::Event> evs;
+    if (data && length > 0) {
+        const auto* arr = static_cast<const AnimationEventBlittable*>(data);
+        evs.reserve(size_t(length));
+        for (int32_t i = 0; i < length; ++i) evs.push_back(event_from_blittable(arr[i]));
+    }
+    c->set_events(std::move(evs));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationClip::GetEventsInternal_Injected(System.IntPtr,System.IntPtr&,System.Int32&)", void,
+              animation_clip_get_events, (intptr_t self, intptr_t* out_values, int32_t* out_size)) {
+    if (out_values) *out_values = 0;
+    if (out_size) *out_size = 0;
+    AnimationClip* c = clip(self);
+    if (!c || !c->data || c->data->events.empty() || !out_values || !out_size) return;
+    const auto& evs = c->data->events;
+    auto* buf = new AnimationEventBlittable[evs.size()]();
+    for (size_t i = 0; i < evs.size(); ++i) {
+        const anim::Event& e = evs[i];
+        buf[i].time = e.time;
+        if (!e.function.empty()) {
+            Il2CppString* s = il2cpp::il2cpp_string_new(e.function.c_str());
+            buf[i].function_name = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(s), false));
+        }
+        if (!e.string_param.empty()) {
+            Il2CppString* s = il2cpp::il2cpp_string_new(e.string_param.c_str());
+            buf[i].string_param = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(s), false));
+        }
+        Object* obj = nullptr;
+        if (e.object_instance_id != 0) obj = find_object(e.object_instance_id);
+        else obj = c->data->resolve(e.object_file_id, e.object_path_id);
+        if (obj && !obj->destroying) {
+            if (Il2CppObject* w = managed::wrapper_of(obj))
+                buf[i].object_param = reinterpret_cast<intptr_t>(il2cpp::il2cpp_gchandle_new(w, false));
+        }
+        buf[i].float_param = e.float_param;
+        buf[i].int_param = e.int_param;
+        buf[i].message_options = e.message_options;
+    }
+    *out_values = reinterpret_cast<intptr_t>(buf);
+    *out_size = int32_t(evs.size());
+}
+
+RADICAL_ICALL("UnityEngine.AnimationEventBlittable::FreeEventsInternal(System.IntPtr)", void,
+              animation_event_blittable_free, (intptr_t value)) {
+    delete[] reinterpret_cast<AnimationEventBlittable*>(value);
 }
 
 // --- controllers --------------------------------------------------------------------------------

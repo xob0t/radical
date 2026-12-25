@@ -1,0 +1,122 @@
+BEGIN legacy-animation-state wrap-speed
+ws p=0 f=0 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=0 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=0 f=1 en=1 t=f:3E000000 nt=f:3E800000 x=p:10000
+wsev p=0 f=2 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=0 f=2 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+ws p=0 f=3 en=1 t=f:3EC00000 nt=f:3F400000 x=p:30000
+wsev p=0 f=4 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=0 f=4 en=1 t=f:3F000000 nt=f:3F800000 x=p:40000
+ws p=0 f=5 en=0 t=f:00000000 nt=f:00000000 x=p:40000
+ws p=0 f=6 en=0 t=f:00000000 nt=f:00000000 x=p:40000
+ws p=1 f=0 en=1 t=f:3F000000 nt=f:3F800000 x=p:40000
+wsev p=1 f=1 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=1 f=1 en=1 t=f:3EC00000 nt=f:3F400000 x=p:30000
+wsev p=1 f=2 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=1 f=2 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+ws p=1 f=3 en=1 t=f:3E000000 nt=f:3E800000 x=p:10000
+wsev p=1 f=4 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=1 f=4 en=1 t=f:00000000 nt=f:00000000 x=p:0
+ws p=1 f=5 en=0 t=f:00000000 nt=f:00000000 x=p:0
+ws p=1 f=6 en=0 t=f:00000000 nt=f:00000000 x=p:0
+ws p=2 f=0 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=2 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=2 f=1 en=0 t=f:00000000 nt=f:00000000 x=p:0
+ws p=2 f=2 en=0 t=f:00000000 nt=f:00000000 x=p:0
+ws p=3 f=0 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=3 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+wsev p=3 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=3 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=3 f=2 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=3 f=2 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=3 f=2 en=1 t=f:3F000000 nt=f:3F800000 x=p:0
+wsev p=3 f=3 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=3 f=3 en=1 t=f:3F400000 nt=f:3FC00000 x=p:20000
+wsev p=3 f=4 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=3 f=4 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=3 f=4 en=1 t=f:3F800000 nt=f:40000000 x=p:0
+wsev p=3 f=5 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=3 f=5 en=1 t=f:3FA00000 nt=f:40200000 x=p:20000
+wsev p=3 f=6 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=3 f=6 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=3 f=6 en=1 t=f:3FC00000 nt=f:40400000 x=p:0
+ws p=4 f=0 en=1 t=f:3F000000 nt=f:3F800000 x=p:0
+wsev p=4 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+wsev p=4 f=1 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=4 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=4 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=4 f=2 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=4 f=2 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=4 f=3 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=4 f=3 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=4 f=3 en=1 t=f:BE800000 nt=f:BF000000 x=p:20000
+wsev p=4 f=4 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=4 f=4 en=1 t=f:BF000000 nt=f:BF800000 x=p:0
+wsev p=4 f=5 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=4 f=5 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=4 f=5 en=1 t=f:BF400000 nt=f:BFC00000 x=p:20000
+wsev p=4 f=6 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=4 f=6 en=1 t=f:BF800000 nt=f:C0000000 x=p:0
+ws p=5 f=0 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=5 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+wsev p=5 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=5 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=5 f=2 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=5 f=2 en=1 t=f:3F000000 nt=f:3F800000 x=p:40000
+wsev p=5 f=3 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=5 f=3 en=1 t=f:3F400000 nt=f:3FC00000 x=p:20000
+wsev p=5 f=4 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=5 f=4 en=1 t=f:3F800000 nt=f:40000000 x=p:0
+wsev p=5 f=5 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=5 f=5 en=1 t=f:3FA00000 nt=f:40200000 x=p:20000
+wsev p=5 f=6 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=5 f=6 en=1 t=f:3FC00000 nt=f:40400000 x=p:40000
+ws p=6 f=0 en=1 t=f:3F000000 nt=f:3F800000 x=p:40000
+wsev p=6 f=1 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+wsev p=6 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=6 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=6 f=2 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=6 f=2 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=6 f=3 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=6 f=3 en=1 t=f:BE800000 nt=f:BF000000 x=p:20000
+wsev p=6 f=4 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=6 f=4 en=1 t=f:BF000000 nt=f:BF800000 x=p:40000
+wsev p=6 f=5 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=6 f=5 en=1 t=f:BF400000 nt=f:BFC00000 x=p:20000
+wsev p=6 f=6 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=6 f=6 en=1 t=f:BF800000 nt=f:C0000000 x=p:0
+ws p=7 f=0 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=7 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+wsev p=7 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=7 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=7 f=2 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=7 f=2 en=1 t=f:3F000000 nt=f:3F800000 x=p:40000
+ws p=7 f=3 en=1 t=f:3F400000 nt=f:3FC00000 x=p:40000
+ws p=7 f=4 en=1 t=f:3F800000 nt=f:40000000 x=p:40000
+ws p=7 f=5 en=1 t=f:3FA00000 nt=f:40200000 x=p:40000
+ws p=7 f=6 en=1 t=f:3FC00000 nt=f:40400000 x=p:40000
+ws p=8 f=0 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=8 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+wsev p=8 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+ws p=8 f=1 en=1 t=f:00000000 nt=f:00000000 x=p:0
+ws p=8 f=2 en=1 t=f:BE800000 nt=f:BF000000 x=p:0
+ws p=8 f=3 en=1 t=f:BF000000 nt=f:BF800000 x=p:0
+ws p=8 f=4 en=1 t=f:BF400000 nt=f:BFC00000 x=p:0
+ws p=8 f=5 en=1 t=f:BF800000 nt=f:C0000000 x=p:0
+ws p=8 f=6 en=1 t=f:BFA00000 nt=f:C0200000 x=p:0
+animWrapPropagated 2
+ws p=9 f=0 en=1 t=f:00000000 nt=f:00000000 x=p:0
+wsev p=9 f=1 t=f:00000000 s=start fl=f:3FC00000 i=10 obj=1 leg=1 anm=0 st=W
+wsev p=9 f=1 t=f:3E800000 s=mid fl=f:40200000 i=20 obj=0 leg=1 anm=0 st=W
+ws p=9 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+wsev p=9 f=2 t=f:3F000000 s=end fl=f:40600000 i=30 obj=0 leg=1 anm=0 st=W
+ws p=9 f=2 en=1 t=f:3F000000 nt=f:3F800000 x=p:40000
+ws p=9 f=3 en=0 t=f:00000000 nt=f:00000000 x=p:40000
+ws p=9 f=4 en=0 t=f:00000000 nt=f:00000000 x=p:40000
+ws p=9 f=5 en=0 t=f:00000000 nt=f:00000000 x=p:40000
+ws p=9 f=6 en=0 t=f:00000000 nt=f:00000000 x=p:40000
+zero len=f:3F800000 t=f:3F000000 nt=f:3F000000 sp=f:40000000 nsp=f:40000000
+ws p=10 f=0 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+ws p=10 f=1 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+ws p=10 f=2 en=1 t=f:3E800000 nt=f:3F000000 x=p:20000
+END
