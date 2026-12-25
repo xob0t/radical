@@ -3837,6 +3837,660 @@ int main() {
         flush_graveyard();
     }
 
+    // --- Cross-frame persistent particle VB cache (steady-state promotion, LitParticleVert, camera-independent
+    //     Mesh resilience, intermittent update, sustained-motion demotion, LRU budget, idle eviction, parity) --------
+    {
+        struct PvbMockBuffer final : gfx::Buffer {
+            std::vector<uint8_t> data;
+            int* live_counter = nullptr;
+            ~PvbMockBuffer() override {
+                if (live_counter) --(*live_counter);
+            }
+        };
+        struct PvbRecordedDraw {
+            gfx::Buffer* vb = nullptr;
+            uint32_t vb_off = 0;
+            uint32_t stride = 0;
+            gfx::Buffer* ib = nullptr;
+            uint32_t first_index = 0;
+            uint32_t index_count = 0;
+            std::vector<uint8_t> vert_bytes;
+            std::vector<uint16_t> indices;
+        };
+        struct PvbMockDevice final : gfx::Device {
+            int vertex_writes = 0;
+            int dynamic_vb_creates = 0;
+            int live_dynamic_vbs = 0;
+            int live_static_ibs = 0;
+            int update_buffer_calls = 0;
+            gfx::Buffer* last_written_buf = nullptr;
+            size_t last_written_offset = SIZE_MAX;
+            std::vector<PvbRecordedDraw> draws;
+
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                                       gfx::BufferUsage usage) override {
+                auto b = std::make_unique<PvbMockBuffer>();
+                b->kind = kind;
+                b->usage = usage;
+                b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+                b->data.assign(b->size, 0);
+                if (data && size) std::memcpy(b->data.data(), data, size);
+                if (kind == gfx::BufferKind::Vertex && usage == gfx::BufferUsage::Dynamic && data != nullptr) {
+                    // Persistent particle VBs are created with initial vertex data (unlike empty transient ring).
+                    ++dynamic_vb_creates;
+                    ++live_dynamic_vbs;
+                    b->live_counter = &live_dynamic_vbs;
+                } else if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static) {
+                    ++live_static_ibs;
+                    b->live_counter = &live_static_ibs;
+                }
+                return b;
+            }
+            bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+                ++update_buffer_calls;
+                if (!buf || !data || !size || size > buf->size) return false;
+                std::memcpy(static_cast<PvbMockBuffer*>(buf)->data.data(), data, size);
+                return true;
+            }
+            bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+                if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
+                if (buf->kind == gfx::BufferKind::Vertex) {
+                    ++vertex_writes;
+                    last_written_buf = buf;
+                    last_written_offset = offset;
+                }
+                std::memcpy(static_cast<PvbMockBuffer*>(buf)->data.data() + offset, data, size);
+                return true;
+            }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<gfx::Program>();
+                p->stage = stage;
+                return p;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 128; h = 128; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall& call) override {
+                PvbRecordedDraw rd;
+                if (call.stream_count > 0) {
+                    rd.vb = call.streams[0].buffer;
+                    rd.vb_off = call.streams[0].offset;
+                    rd.stride = call.streams[0].stride;
+                }
+                rd.ib = call.index_buffer;
+                rd.first_index = call.first_index;
+                rd.index_count = call.index_count;
+                if (rd.ib && rd.index_count > 0 && !call.index32) {
+                    const auto* mb = static_cast<const PvbMockBuffer*>(rd.ib);
+                    const size_t ib_byte_off = size_t(rd.first_index) * sizeof(uint16_t);
+                    const size_t ib_bytes = size_t(rd.index_count) * sizeof(uint16_t);
+                    if (ib_byte_off + ib_bytes <= mb->data.size()) {
+                        rd.indices.resize(rd.index_count);
+                        std::memcpy(rd.indices.data(), mb->data.data() + ib_byte_off, ib_bytes);
+                    }
+                }
+                if (rd.vb && rd.stride > 0 && rd.index_count > 0) {
+                    const auto* mb = static_cast<const PvbMockBuffer*>(rd.vb);
+                    size_t verts = (rd.index_count / 6u) * 4u;
+                    if (!rd.indices.empty()) {
+                        uint16_t max_ix = 0;
+                        for (uint16_t ix : rd.indices) max_ix = std::max(max_ix, ix);
+                        verts = size_t(max_ix) + 1u;
+                    }
+                    const size_t bytes = verts * rd.stride;
+                    if (rd.vb_off + bytes <= mb->data.size()) {
+                        rd.vert_bytes.assign(mb->data.data() + rd.vb_off, mb->data.data() + rd.vb_off + bytes);
+                    }
+                }
+                draws.push_back(std::move(rd));
+            }
+            void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        PvbMockDevice dev;
+        render::set_device_for_test(&dev);
+        set_particle_vb_cache_for_test(1);
+        set_particle_vb_cache_budget_for_test(0);
+
+        auto make_fwd_shader = [&]() {
+            auto* sh = new render::Shader();
+            sh->data = std::make_shared<render::ShaderData>();
+            render::SubShader sub;
+            render::ShaderPass pass;
+            pass.type = 0;
+            render::ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            render::ProgramVariant ps_v;
+            ps_v.materialized = true;
+            ps_v.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps_v));
+            sub.passes.push_back(std::move(pass));
+            sh->data->subshaders.push_back(std::move(sub));
+            return sh;
+        };
+        auto make_deferred_shader = [&]() {
+            auto* sh = new render::Shader();
+            sh->data = std::make_shared<render::ShaderData>();
+            sh->data->ok = true;
+            render::SubShader sub;
+            for (const char* mode : {"PrePassBase", "PrePassFinal"}) {
+                render::ShaderPass pass;
+                pass.type = 0;
+                pass.tags["LightMode"] = mode;
+                pass.state.zwrite.value = 1.0f;
+                pass.state.ztest.value = 4.0f;
+                render::ProgramVariant vs;
+                vs.materialized = true;
+                vs.program =
+                    std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                render::ProgramVariant ps_v;
+                ps_v.materialized = true;
+                ps_v.program =
+                    std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                pass.vs.variants.push_back(std::move(vs));
+                pass.ps.variants.push_back(std::move(ps_v));
+                sub.passes.push_back(std::move(pass));
+            }
+            sh->data->subshaders.push_back(std::move(sub));
+            return sh;
+        };
+
+        auto* fwd_sh = make_fwd_shader();
+        auto* fwd_mat = new render::Material();
+        fwd_mat->shader = fwd_sh;
+
+        auto* lit_sh = make_deferred_shader();
+        auto* lit_mat = new render::Material();
+        lit_mat->shader = lit_sh;
+
+        auto* mesh = new render::Mesh();
+        const Vector3 tri_pos[3] = {{-0.5f, -0.5f, 0.0f}, {0.5f, -0.5f, 0.0f}, {0.0f, 0.5f, 0.25f}};
+        const Vector3 tri_nrm[3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+        const Vector2 tri_uv[3] = {{0, 0}, {1, 0}, {0.5f, 1}};
+        const uint32_t tri_idx[3] = {0, 1, 2};
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos), 3, true);
+        mesh->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_nrm), 3, true);
+        mesh->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(tri_uv), 3, true);
+        mesh->set_indices(-1, 0, tri_idx, 3, true, 0);
+
+        auto make_pvb_p = [](Vector3 pos, float size, Vector3 vel = {1, 0.5f, 0}, uint32_t seed = 7u) {
+            Particle p{};
+            p.position = pos;
+            p.velocity = vel;
+            p.start_size = {size, size, size};
+            p.start_color = 0xffbb7733u;
+            p.start_lifetime = 5.0f;
+            p.lifetime = 3.0f;
+            p.seed = seed;
+            return p;
+        };
+
+        auto make_pvb_ps = [&](const char* name, int count, render::Material* m, int render_mode, int alignment,
+                               int sim_space = 1, int layer = 0) {
+            GameObject* g = make_go(name, {0, 0, 0});
+            g->layer = layer;
+            auto* ps = new ParticleSystem();
+            auto* pr = new ParticleSystemRenderer();
+            g->add_component(ps);
+            g->add_component(pr);
+            ps->edit().main.simulation_space = sim_space;
+            ps->edit().main.play_on_awake = false;
+            ps->edit().emission.rate_over_time = MinMaxCurve(0.0f);
+            ps->edit().shape.enabled = false;
+            reconcile(ps);
+            pr->set_shared_material(0, m);
+            pr->render_mode = render_mode;
+            pr->render_alignment = alignment;
+            pr->mesh_id = (render_mode == 4) ? mesh->instance_id : 0;
+            pr->max_particle_size = 0.0f;
+            pr->min_particle_size = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                ps->particles.push_back(
+                    make_pvb_p({float(i % 5) * 0.4f - 0.8f, float(i / 5) * 0.3f, 0.0f}, 0.5f, {1, 0, 0}, uint32_t(i + 1)));
+            }
+            sync_nonempty(ps);
+            return std::tuple<GameObject*, ParticleSystem*, ParticleSystemRenderer*>{g, ps, pr};
+        };
+
+        GameObject* dcam_go = make_go("pvb_dcam", {0, 0, -10});
+        auto* dcam = new Camera();
+        dcam->orthographic = false;
+        dcam->field_of_view = 60.0f;
+        dcam->near_clip = 0.1f;
+        dcam->far_clip = 100.0f;
+        dcam->rendering_path = Camera::DeferredLighting;
+        dcam->culling_mask = 1u << 0;
+        dcam_go->add_component(dcam);
+
+        GameObject* dcam2_go = make_go("pvb_dcam2", {0, 0, -10});
+        auto* dcam2 = new Camera();
+        dcam2->orthographic = false;
+        dcam2->field_of_view = 60.0f;
+        dcam2->near_clip = 0.1f;
+        dcam2->far_clip = 100.0f;
+        dcam2->rendering_path = Camera::DeferredLighting;
+        dcam2->culling_mask = 1u << 0;
+        dcam2_go->add_component(dcam2);
+
+        // 1. LitParticleVert (48B) Mesh particles: steady-state promotion, 0-upload hits across frames,
+        //    camera rotation resilience (Local alignment => cam_deps == 0), and same-frame multicam cache!
+        {
+            auto [go_lit, ps_lit, pr_lit] = make_pvb_ps("pvb_lit_mesh", 10, lit_mat, 4, 2, 1, 0);  // Mesh, Local align
+            render::present_frame();
+            reset_particle_vb_cache_stats();
+            reset_multicam_cache_stats();
+            dev.draws.clear();
+            dev.vertex_writes = 0;
+            dev.dynamic_vb_creates = 0;
+
+            // Frame 0: builds into transient ring (0 persistent buffers created yet).
+            render::render_camera_scene(dcam);
+            const ParticleVBCacheStats s0 = particle_vb_cache_stats();
+            expect(dev.draws.size() >= 1 && dev.draws[0].stride == 48u && dev.vertex_writes == 1 &&
+                       dev.dynamic_vb_creates == 0 && s0.resident_buffers == 0 && s0.promotions == 0,
+                   "LitParticleVert Mesh frame 0 uses transient ring with 48B stride and 0 persistent VB creates");
+
+            // Frame 0 second camera: hits same-frame multicam cache even for LitParticleVert!
+            render::render_camera_scene(dcam2);
+            const MulticamCacheStats mc_lit = multicam_cache_stats();
+            expect(dev.vertex_writes == 1 && mc_lit.hits == 1 && mc_lit.mesh_particles_saved == 10u,
+                   "same-frame multicam cache hits for LitParticleVert Mesh particles with 0 extra uploads");
+
+            // Frame 1 (unchanged): promotes once into a persistent Dynamic VB!
+            render::present_frame();
+            dev.draws.clear();
+            render::render_camera_scene(dcam);
+            const ParticleVBCacheStats s1 = particle_vb_cache_stats();
+            gfx::Buffer* promoted_vb = dev.draws.empty() ? nullptr : dev.draws[0].vb;
+            expect(dev.draws.size() >= 1 && dev.draws[0].stride == 48u && dev.draws[0].vb_off == 0u &&
+                       dev.dynamic_vb_creates == 1 && dev.live_dynamic_vbs == 1 && dev.vertex_writes == 1 &&
+                       s1.promotions == 1 && s1.resident_buffers == 1 && s1.resident_bytes >= 10u * 3u * 48u,
+                   "LitParticleVert Mesh frame 1 promotes to persistent Dynamic VB with 0 ring writes");
+
+            // Frames 2..6: rotate AND translate camera every frame -> camera-independent Mesh stays 100% cache hit!
+            const int writes_before_rot = dev.vertex_writes;
+            const int creates_before_rot = dev.dynamic_vb_creates;
+            for (int f = 0; f < 5; ++f) {
+                render::present_frame();
+                const float ang = 0.08f * float(f + 1);
+                dcam_go->transform()->set_local_position({float(f) * 0.25f, float(f) * 0.1f, -10.0f});
+                dcam_go->transform()->local_rotation = {0.0f, std::sin(ang * 0.5f), 0.0f, std::cos(ang * 0.5f)};
+                dcam_go->transform()->mark_transform_changed();
+                dev.draws.clear();
+                render::render_camera_scene(dcam);
+                expect(dev.draws.size() >= 1 && dev.draws[0].vb == promoted_vb && dev.draws[0].vb_off == 0u,
+                       "LitParticleVert camera-independent Mesh reuses persistent VB while camera rotates/moves");
+            }
+            const ParticleVBCacheStats s_rot = particle_vb_cache_stats();
+            expect(dev.vertex_writes == writes_before_rot && dev.dynamic_vb_creates == creates_before_rot &&
+                       s_rot.hits == 5 && s_rot.verts_saved == 5u * 30u && s_rot.bytes_saved == 5u * 30u * 48u,
+                   "LitParticleVert camera-independent Mesh achieves 0 writes and 0 creates across 5 rotating frames");
+            dcam_go->transform()->set_local_position({0, 0, -10});
+            dcam_go->transform()->local_rotation = {0, 0, 0, 1};
+            dcam_go->transform()->mark_transform_changed();
+
+            // Intermittent slow-mo step(): updates persistent VB in-place via write_buffer(0), then next frame hits!
+            render::present_frame();
+            step(ps_lit, 0.02f);
+            dev.draws.clear();
+            const int writes_before_step = dev.vertex_writes;
+            const int creates_before_step = dev.dynamic_vb_creates;
+            render::render_camera_scene(dcam);
+            const ParticleVBCacheStats s_upd = particle_vb_cache_stats();
+            const std::vector<uint8_t> cached_bytes_after_step = dev.draws.empty() ? std::vector<uint8_t>{}
+                                                                                   : dev.draws[0].vert_bytes;
+            expect(dev.draws.size() >= 1 && !cached_bytes_after_step.empty() && dev.draws[0].vb == promoted_vb &&
+                       dev.draws[0].vb_off == 0u && dev.vertex_writes == writes_before_step + 1 &&
+                       dev.dynamic_vb_creates == creates_before_step && dev.last_written_buf == promoted_vb &&
+                       dev.last_written_offset == 0u && s_upd.updates == 1 && s_upd.resident_buffers == 1,
+                   "intermittent slow-mo step() updates persistent VB in-place via write_buffer(0) with 0 reallocs");
+
+            // Next unchanged frame immediately hits updated persistent VB with 0 writes!
+            render::present_frame();
+            dev.draws.clear();
+            render::render_camera_scene(dcam);
+            expect(dev.vertex_writes == writes_before_step + 1 && particle_vb_cache_stats().hits == 6 &&
+                       dev.draws.size() >= 1 && dev.draws[0].vert_bytes == cached_bytes_after_step,
+                   "frame after intermittent step() immediately hits updated persistent VB with 0 writes");
+
+            // Bit-exact parity against RADICAL_PARTICLE_VB_CACHE=0!
+            set_particle_vb_cache_for_test(0);
+            expect(particle_vb_cache_stats().resident_buffers == 0 && dev.live_dynamic_vbs == 0,
+                   "disabling persistent VB cache immediately releases all resident buffers");
+            render::present_frame();
+            dev.draws.clear();
+            render::render_camera_scene(dcam);
+            expect(dev.draws.size() >= 1 && !cached_bytes_after_step.empty() &&
+                       dev.draws[0].vert_bytes == cached_bytes_after_step,
+                   "LitParticleVert Mesh persistent VB bytes are 100% bit-exact vs RADICAL_PARTICLE_VB_CACHE=0");
+            set_particle_vb_cache_for_test(1);
+
+            // Sustained per-frame motion (4 consecutive changing frames) demotes persistent VB back to transient ring!
+            render::present_frame();
+            render::render_camera_scene(dcam);  // frame A: transient
+            render::present_frame();
+            render::render_camera_scene(dcam);  // frame B: promote
+            expect(particle_vb_cache_stats().resident_buffers == 1, "re-promoted before sustained motion test");
+            for (int f = 0; f < 4; ++f) {
+                render::present_frame();
+                step(ps_lit, 0.016f);
+                render::render_camera_scene(dcam);
+            }
+            const ParticleVBCacheStats s_dem = particle_vb_cache_stats();
+            expect(s_dem.demotions >= 1 && s_dem.resident_buffers == 0 && dev.live_dynamic_vbs == 0,
+                   "sustained per-frame motion demotes persistent VB back to transient ring");
+
+            // Cleanup via retire releases immediately.
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            expect(dev.live_dynamic_vbs == 1, "resident before renderer retire");
+            for (Component* c : go_lit->components) retire_object(c);
+            retire_object(go_lit);
+            expect(dev.live_dynamic_vbs == 0 && particle_vb_cache_stats().resident_buffers == 0 &&
+                       particle_vb_cache_stats().resident_bytes == 0,
+                   "retiring ParticleSystemRenderer immediately frees its persistent VB with 0 leaks");
+        }
+
+        // 2. LitParticleVert Billboard: promotion, hits, normal_direction invalidation, and camera rotation
+        //    invalidation (View-aligned) + same-frame dual-camera mismatch safety (camera 2 must not clobber camera 1)!
+        {
+            auto [go_lb, ps_lb, pr_lb] = make_pvb_ps("pvb_lit_bb", 6, lit_mat, 0, 0, 1, 0);  // Billboard, View align
+            pr_lb->normal_direction = 1.0f;
+            render::present_frame();
+            reset_particle_vb_cache_stats();
+            dev.draws.clear();
+            dev.vertex_writes = 0;
+            dev.dynamic_vb_creates = 0;
+
+            render::render_camera_scene(dcam);  // frame 0: transient
+            render::present_frame();
+            render::render_camera_scene(dcam);  // frame 1: promote
+            expect(particle_vb_cache_stats().promotions == 1 && dev.live_dynamic_vbs == 1,
+                   "LitParticleVert Billboard promotes to persistent VB on frame 1");
+
+            // Frame 2: camera 1 hits persistent VB; camera 2 (rotated 90 deg around Z) misses and uses transient ring
+            // WITHOUT clobbering or demoting camera 1's persistent VB!
+            render::present_frame();
+            const int vw_before_dual = dev.vertex_writes;
+            render::render_camera_scene(dcam);  // hit!
+            expect(particle_vb_cache_stats().hits == 1 && dev.vertex_writes == vw_before_dual,
+                   "LitParticleVert Billboard hits persistent VB on frame 2 for camera 1");
+            dcam2_go->transform()->local_rotation = {0, 0, 0.70710678f, 0.70710678f};
+            dcam2_go->transform()->mark_transform_changed();
+            render::render_camera_scene(dcam2);  // misses (View-aligned + rotated), uses ring without demoting!
+            expect(dev.vertex_writes == vw_before_dual + 1 && particle_vb_cache_stats().resident_buffers == 1 &&
+                       particle_vb_cache_stats().demotions == 0,
+                   "same-frame rotated camera 2 uses ring without clobbering or demoting camera 1's persistent VB");
+            dcam2_go->transform()->local_rotation = {0, 0, 0, 1};
+            dcam2_go->transform()->mark_transform_changed();
+
+            // Frame 3: camera 1 STILL hits its persistent VB with 0 writes!
+            render::present_frame();
+            const int vw_f3 = dev.vertex_writes;
+            render::render_camera_scene(dcam);
+            expect(dev.vertex_writes == vw_f3 && particle_vb_cache_stats().hits == 2,
+                   "camera 1 still hits persistent VB on next frame after dual-camera mismatch");
+
+            // Changing normal_direction invalidates LitParticleVert Billboard and updates bytes accurately!
+            render::present_frame();
+            pr_lb->normal_direction = 0.25f;
+            dev.draws.clear();
+            const int vw_nd = dev.vertex_writes;
+            render::render_camera_scene(dcam);
+            const std::vector<uint8_t> nd_cached = dev.draws.empty() ? std::vector<uint8_t>{} : dev.draws[0].vert_bytes;
+            expect(dev.vertex_writes == vw_nd + 1 && particle_vb_cache_stats().updates == 1,
+                   "changing normal_direction invalidates LitParticleVert Billboard persistent VB");
+            set_particle_vb_cache_for_test(0);
+            render::present_frame();
+            dev.draws.clear();
+            render::render_camera_scene(dcam);
+            expect(dev.draws.size() >= 1 && !nd_cached.empty() && dev.draws[0].vert_bytes == nd_cached,
+                   "LitParticleVert Billboard bytes after normal_direction update are bit-exact vs cache off");
+            set_particle_vb_cache_for_test(1);
+
+            for (Component* c : go_lb->components) retire_object(c);
+            retire_object(go_lb);
+        }
+
+        // 3. Partially-culled camera-independent Mesh promotes unculled when camera rotates, then hits 100%!
+        {
+            auto [go_pc, ps_pc, pr_pc] = make_pvb_ps("pvb_part_cull", 0, lit_mat, 4, 2, 1, 0);
+            for (int i = 0; i < 4; ++i)
+                ps_pc->particles.push_back(make_pvb_p({float(i) * 0.3f, 0.0f, 0.0f}, 0.5f, {0, 0, 0}, uint32_t(i + 1)));
+            // 1 off-screen particle to the far right (4 of 5 = 80% >= 50% visible).
+            ps_pc->particles.push_back(make_pvb_p({40.0f, 0.0f, 0.0f}, 0.5f, {0, 0, 0}, 99u));
+            sync_nonempty(ps_pc);
+            set_particle_frustum_cull_for_test(1);
+            render::present_frame();
+            reset_particle_vb_cache_stats();
+            dev.draws.clear();
+            render::render_camera_scene(dcam);  // frame 0: culled_any == true (4 drawn)
+            expect(dev.draws.size() >= 1 && dev.draws[0].index_count == 12u,
+                   "partially culled Mesh culls off-screen particle on frame 0");
+            // Frame 1: camera rotates slightly while particles stay steady -> promotes unculled (all 5)!
+            render::present_frame();
+            dcam_go->transform()->local_rotation = {0, 0.05f, 0, std::sqrt(1.0f - 0.0025f)};
+            dcam_go->transform()->mark_transform_changed();
+            dev.draws.clear();
+            render::render_camera_scene(dcam);
+            expect(particle_vb_cache_stats().promotions == 1 && dev.draws.size() >= 1 &&
+                       dev.draws[0].index_count == 15u,
+                   "partially culled steady camera-independent Mesh promotes unculled on camera rotation");
+            // Frame 2: camera rotates again -> 100% persistent VB hit with 0 writes!
+            render::present_frame();
+            dcam_go->transform()->local_rotation = {0, 0.10f, 0, std::sqrt(1.0f - 0.01f)};
+            dcam_go->transform()->mark_transform_changed();
+            const int vw_c2 = dev.vertex_writes;
+            render::render_camera_scene(dcam);
+            expect(dev.vertex_writes == vw_c2 && particle_vb_cache_stats().hits == 1,
+                   "subsequent camera rotations hit promoted unculled Mesh VB with 0 writes");
+            dcam_go->transform()->local_rotation = {0, 0, 0, 1};
+            dcam_go->transform()->mark_transform_changed();
+            set_particle_frustum_cull_for_test(-1);
+            for (Component* c : go_pc->components) retire_object(c);
+            retire_object(go_pc);
+        }
+
+        // 4. Forward invalidations (emit, SetParticles/sync_nonempty, clear, local transform move, forget_mesh)
+        //    + large batched billboard (>= 32 quads) promotion & draw-order preservation!
+        {
+            GameObject* fcam_go = make_go("pvb_fcam", {0, 0, -10});
+            auto* fcam = new Camera();
+            fcam->orthographic = true;
+            fcam->orthographic_size = 10.0f;
+            fcam->culling_mask = 1u << 3;
+            fcam_go->add_component(fcam);
+
+            auto [go_f, ps_f, pr_f] = make_pvb_ps("pvb_fwd_mesh", 6, fwd_mat, 4, 2, 0, 3);  // Local space, Mesh
+            render::present_frame();
+            reset_particle_vb_cache_stats();
+            dev.vertex_writes = 0;
+            render::render_camera_scene(fcam);  // frame 0
+            render::present_frame();
+            render::render_camera_scene(fcam);  // frame 1: promote
+            expect(particle_vb_cache_stats().promotions == 1 && dev.live_dynamic_vbs == 1,
+                   "forward ParticleVert24 Mesh promotes on frame 1");
+
+            // Local-space transform move invalidates and updates persistent VB.
+            render::present_frame();
+            go_f->transform()->set_local_position({2.0f, 1.0f, 0.0f});
+            const int vw_mv = dev.vertex_writes;
+            render::render_camera_scene(fcam);
+            expect(dev.vertex_writes == vw_mv + 1 && particle_vb_cache_stats().updates == 1,
+                   "local-space emitter move invalidates persistent VB");
+
+            // SetParticles / sync_nonempty invalidates.
+            render::present_frame();
+            ps_f->particles[0].position.x += 0.5f;
+            sync_nonempty(ps_f);
+            render::render_camera_scene(fcam);
+            expect(particle_vb_cache_stats().updates == 2, "SetParticles/sync_nonempty invalidates persistent VB");
+
+            // emit() grows particle count past current vb_cap_bytes -> demotes and rebuilds cleanly!
+            render::present_frame();
+            emit(ps_f, 4);
+            render::render_camera_scene(fcam);
+            expect(particle_vb_cache_stats().demotions >= 1 && ps_f->particle_count() == 10,
+                   "emit() growth past persistent VB capacity demotes cleanly without corruption");
+
+            // Re-promote and verify clear() stops drawing; retire Mesh (forget_mesh) frees persistent VB!
+            render::present_frame();
+            render::render_camera_scene(fcam);  // promote at 10 particles
+            expect(particle_vb_cache_stats().resident_buffers == 1, "re-promoted at 10 particles");
+            auto* tmp_mesh = new render::Mesh();
+            tmp_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos), 3, true);
+            tmp_mesh->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(tri_uv), 3, true);
+            tmp_mesh->set_indices(-1, 0, tri_idx, 3, true, 0);
+            pr_f->mesh_id = tmp_mesh->instance_id;
+            render::present_frame();
+            render::render_camera_scene(fcam);  // updates to tmp_mesh
+            expect(particle_vb_cache_stats().resident_buffers == 1, "resident with tmp_mesh");
+            retire_object(tmp_mesh);
+            expect(particle_vb_cache_stats().resident_buffers == 0 && dev.live_dynamic_vbs == 0,
+                   "retiring referenced Mesh (forget_mesh) immediately releases Mesh persistent VB");
+            pr_f->mesh_id = mesh->instance_id;
+            clear(ps_f);
+            dev.draws.clear();
+            render::render_camera_scene(fcam);
+            expect(dev.draws.empty(), "clear() draws nothing");
+
+            for (Component* c : go_f->components) retire_object(c);
+            retire_object(go_f);
+
+            // Large (>= 32 quads) batched billboard promotes cleanly while small neighbors stay unsplit,
+            // preserving exact draw order [small_a (6), large_b (40), small_c (8)]!
+            auto [go_sa, ps_sa, pr_sa] = make_pvb_ps("pvb_ba", 6, fwd_mat, 0, 0, 1, 3);
+            auto [go_lb2, ps_lb2, pr_lb2] = make_pvb_ps("pvb_bb", 40, fwd_mat, 0, 0, 1, 3);
+            auto [go_sc, ps_sc, pr_sc] = make_pvb_ps("pvb_bc", 8, fwd_mat, 0, 0, 1, 3);
+            pr_sa->sorting_order = 1;
+            pr_lb2->sorting_order = 2;
+            pr_sc->sorting_order = 3;
+            render::present_frame();
+            reset_particle_vb_cache_stats();
+            dev.draws.clear();
+            render::render_camera_scene(fcam);  // frame 0: single merged batch of 54 quads (324 indices)
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 324u &&
+                       particle_vb_cache_stats().resident_buffers == 0,
+                   "batched billboards merge into 1 draw on frame 0 before steady promotion");
+            render::present_frame();
+            dev.draws.clear();
+            render::render_camera_scene(fcam);  // frame 1: large_b (40 quads) promotes; exact order [6, 40, 8]
+            expect(dev.draws.size() == 3 && dev.draws[0].index_count == 36u && dev.draws[1].index_count == 240u &&
+                       dev.draws[2].index_count == 48u && particle_vb_cache_stats().promotions == 1 &&
+                       particle_vb_cache_stats().resident_buffers == 1,
+                   "large (>=32 quads) batched billboard promotes on frame 1 preserving exact draw order");
+            gfx::Buffer* batch_pvb = dev.draws[1].vb;
+            render::present_frame();
+            dev.draws.clear();
+            render::render_camera_scene(fcam);  // frame 2: large_b hits persistent VB!
+            expect(dev.draws.size() == 3 && dev.draws[1].vb == batch_pvb && dev.draws[1].vb_off == 0u &&
+                       particle_vb_cache_stats().hits == 1,
+                   "large batched billboard hits persistent VB on frame 2 in exact draw order");
+
+            for (GameObject* g : {go_sa, go_lb2, go_sc, fcam_go}) {
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+        }
+
+        // 5. Idle-frame eviction (> 48 unseen frames) and strict LRU total byte budget enforcement!
+        {
+            auto [go_e1, ps_e1, pr_e1] = make_pvb_ps("pvb_lru1", 10, lit_mat, 4, 2, 1, 0);  // 10*3*48 = 1440 B
+            auto [go_e2, ps_e2, pr_e2] = make_pvb_ps("pvb_lru2", 10, lit_mat, 4, 2, 1, 0);  // 1440 B
+            auto [go_e3, ps_e3, pr_e3] = make_pvb_ps("pvb_lru3", 10, lit_mat, 4, 2, 1, 0);  // 1440 B
+            pr_e2->enabled = false;
+            pr_e3->enabled = false;
+            // Tight budget: fits at most 2 buffers (2 * 1440 = 2880 <= 3200 < 3 * 1440 = 4320).
+            set_particle_vb_cache_budget_for_test(3200);
+            reset_particle_vb_cache_stats();
+
+            // Promote e1 on frames N, N+1.
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            expect(particle_vb_cache_stats().resident_buffers == 1, "LRU test: e1 promoted");
+
+            // Promote e2 on frames N+2, N+3 (e1 unseen on N+2, N+3 -> older LRU timestamp).
+            pr_e1->enabled = false;
+            pr_e2->enabled = true;
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            expect(particle_vb_cache_stats().resident_buffers == 2 && particle_vb_cache_stats().resident_bytes <= 3200,
+                   "LRU test: e1 and e2 both fit inside 3200B budget");
+
+            // Promote e3 on frames N+4, N+5 -> must evict oldest (e1) and stay <= 3200B!
+            pr_e2->enabled = false;
+            pr_e3->enabled = true;
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            render::present_frame();
+            render::render_camera_scene(dcam);
+            const ParticleVBCacheStats s_lru = particle_vb_cache_stats();
+            expect(s_lru.resident_buffers == 2 && s_lru.resident_bytes <= 3200 && s_lru.evictions == 1 &&
+                       dev.live_dynamic_vbs == 2,
+                   "LRU budget cap evicts oldest persistent VB and keeps resident_bytes strictly within budget");
+
+            // Idle-frame eviction: advance 56 frames without drawing e2/e3, then draw e1 once -> sweeps & frees e2, e3!
+            set_particle_vb_cache_budget_for_test(0);
+            pr_e3->enabled = false;
+            for (int f = 0; f < 56; ++f) render::present_frame();
+            pr_e1->enabled = true;
+            render::render_camera_scene(dcam);  // e1 is frame 0 (transient); sync_context sweeps idle e2 & e3!
+            const ParticleVBCacheStats s_idle = particle_vb_cache_stats();
+            expect(s_idle.resident_buffers == 0 && dev.live_dynamic_vbs == 0 && s_idle.evictions >= 3,
+                   "idle sweep evicts persistent VBs unseen for > 48 frames");
+
+            for (GameObject* g : {go_e1, go_e2, go_e3}) {
+                for (Component* c : g->components) retire_object(c);
+                retire_object(g);
+            }
+        }
+
+        expect(dev.update_buffer_calls == 0, "persistent VB cache never calls update_buffer (GXM safety invariant)");
+        set_particle_vb_cache_for_test(-1);
+        set_particle_vb_cache_budget_for_test(0);
+        render::set_device_for_test(nullptr);
+        expect(dev.live_dynamic_vbs == 0 && dev.live_static_ibs == 0,
+               "set_device_for_test(nullptr) releases all persistent particle VBs and static IBs with 0 leaks");
+        for (GameObject* g : {dcam_go, dcam2_go}) {
+            for (Component* c : g->components) retire_object(c);
+            retire_object(g);
+        }
+        retire_object(mesh);
+        retire_object(fwd_mat);
+        retire_object(fwd_sh);
+        retire_object(lit_mat);
+        retire_object(lit_sh);
+        flush_graveyard();
+    }
+
     // --- Tight-cropped Sprites-mode TextureSheetAnimation, Velocity alignment, and 3D rotations ---------------------
     {
         auto read_pos = [](render::Mesh* m) {

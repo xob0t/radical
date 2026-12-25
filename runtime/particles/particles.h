@@ -586,6 +586,8 @@ public:
     // Per-frame multi-camera transient geometry cache hint (render.cpp).
     mutable uint32_t geom_cache_gen = 0;
     mutable uint16_t geom_cache_slot = 0xffffu;
+    // Cross-frame persistent GPU vertex buffer cache slot (render.cpp, -1 when not tracked).
+    mutable int32_t persistent_vb_slot = -1;
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
     void compute_world_bounds(Vector3& center, Vector3& extents) const override;
@@ -686,6 +688,25 @@ struct MulticamCacheStats {
 };
 MulticamCacheStats multicam_cache_stats();
 void reset_multicam_cache_stats();
+// Cross-frame persistent GPU vertex buffer cache statistics and test overrides (render.cpp).
+struct ParticleVBCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t promotions = 0;
+    uint64_t updates = 0;
+    uint64_t demotions = 0;
+    uint64_t evictions = 0;
+    uint64_t verts_saved = 0;
+    uint64_t bytes_saved = 0;
+    size_t resident_buffers = 0;
+    size_t resident_bytes = 0;
+};
+ParticleVBCacheStats particle_vb_cache_stats();
+void reset_particle_vb_cache_stats();
+// Override RADICAL_PARTICLE_VB_CACHE in unit tests (-1: use env, 0: force off, 1: force on).
+void set_particle_vb_cache_for_test(int mode);
+// Override total byte budget in unit tests (0: restore platform default).
+void set_particle_vb_cache_budget_for_test(size_t max_total_bytes);
 // Per-particle frustum culling statistics and test override (render.cpp).
 struct ParticleCullStats {
     uint64_t tested = 0;
