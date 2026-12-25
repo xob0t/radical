@@ -48,7 +48,8 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
     const Sprite* sp = sr->sprite;
     const GameObject* go = sr->game_object;
     if (!sp || !go) return false;
-    if (transform_change_generation() != ctx->tgen || ui_transform_change_generation() != ctx->ui_tgen) return false;
+    if (ui_transform_change_generation() != ctx->ui_tgen) return false;
+    const bool tgen_changed = (transform_change_generation() != ctx->tgen);
     const SpriteRenderer::CullCache& cc = sr->cull_cache;
     const uint64_t gy_epoch = graveyard_flush_epoch();
     const uint64_t sb_epoch = detail::g_sprite_bounds_epoch.load(std::memory_order_relaxed);
@@ -64,6 +65,7 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
     if (slot == detail::TransformWorldCache::kInvalid) return false;
     const auto& he = ctx->tcache->hot[slot];
     if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
+    if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t)) return false;
     if (cc.sprite != sp) return false;
     const bool sprite_ok =
         (fast_epoch && cc.sprite_bounds_epoch == sb_epoch) ||
@@ -81,7 +83,8 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
 bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vector3& extents) {
     const detail::SpriteBoundsCacheContext* ctx = g_sprite_bounds_ctx;
     if (!ctx || !ctx->tcache || !mr || mr->has_custom_bounds) return false;
-    if (transform_change_generation() != ctx->tgen || ui_transform_change_generation() != ctx->ui_tgen) return false;
+    if (ui_transform_change_generation() != ctx->ui_tgen) return false;
+    const bool tgen_changed = (transform_change_generation() != ctx->tgen);
     const MeshRenderer::CullCache& cc = mr->cull_cache;
     if (!cc.valid || !cc.has_bounds || cc.mesh_is_dynamic) return false;
     if (cc.mesh_cull_epoch != mesh_cull_epoch()) return false;
@@ -90,11 +93,14 @@ bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vecto
         return false;
     if (!cc.tf_is_null) {
         const Transform* t = cc.render_tf;
-        if (!t || cc.graveyard_epoch != graveyard_flush_epoch() || cc.tf_creation != t->creation) return false;
+        if (!t || cc.graveyard_epoch != graveyard_flush_epoch() || t->is_destroyed() || cc.tf_creation != t->creation)
+            return false;
+        if (mr->batch_count == 0 && (!mr->game_object || t->game_object != mr->game_object)) return false;
         const uint32_t slot = ctx->tcache->lookup_slot(t);
         if (slot == detail::TransformWorldCache::kInvalid) return false;
         const auto& he = ctx->tcache->hot[slot];
         if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
+        if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t)) return false;
     }
     center = cc.wc;
     extents = cc.we;
