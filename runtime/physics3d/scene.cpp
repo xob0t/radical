@@ -800,7 +800,8 @@ struct Scene::Impl {
     static constexpr uint32_t kStepDynamicRebuildThreshold = 16;
     // Below this many non-kinematic dynamic bodies, running PhysX tasks inline on the main thread
     // avoids mutex + kernel condvar wakeups for tiny sequential steps while keeping full worker
-    // parallelism for multi-body / ragdoll / combat scenes.
+    // parallelism for multi-body / ragdoll / combat scenes. non_kinematic_dynamic_count
+    // intentionally counts sleeping dynamics too so wakeups from impulses/contacts are never missed.
     static constexpr uint32_t kParallelDynamicThreshold = 4;
     mutable uint32_t unindexed_static_adds = 0;
     mutable uint32_t unindexed_dynamic_adds = 0;

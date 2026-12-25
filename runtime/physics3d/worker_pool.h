@@ -40,14 +40,25 @@ public:
     using RunFn = void (*)(void*);
 
     static constexpr uint32_t kDefaultStackBytes = 256u * 1024u;
+    static constexpr int kVitaDefaultPriority = 0x10000100;
     // PS Vita user-core affinity mask constants (matching SCE_KERNEL_CPU_MASK_USER_1/2 in threadmgr.h).
     static constexpr int kVitaCpuMaskUser1 = 0x20000;
     static constexpr int kVitaCpuMaskUser2 = 0x40000;
     // Place worker 0 on Core 2 so Core 1 stays isolated for Priority::Realtime radical_audio_out
     // and allocation-free utilities (preventing __malloc_lock preemption and audio-grain stalls).
-    // A second explicitly requested worker (RADICAL_PHYSICS_WORKERS=2) spills onto Core 1.
+    // Note: RADICAL_PHYSICS_WORKERS=2 spills worker 1 onto Core 1 (benchmarking/debug only;
+    // sacrifices Core 1 audio isolation).
     static constexpr int vita_worker_affinity(uint32_t index) noexcept {
         return (index & 1u) == 0 ? kVitaCpuMaskUser2 : kVitaCpuMaskUser1;
+    }
+    // Match NativeThread::Priority::Low (current + 8, clamped to [64, 191]) so radical_px0 shares
+    // Core 2 FIFO with Priority::Low audio/preload workers and can never preempt a worker holding
+    // vitasdk newlib's global non-PI __malloc_lock.
+    static constexpr int vita_worker_priority(int current) noexcept {
+        if (current >= 64 && current <= 191) {
+            return current + 8 > 191 ? 191 : current + 8;
+        }
+        return current > 0 ? current : kVitaDefaultPriority;
     }
 #ifdef __vita__
     static constexpr uint32_t kMaxWorkers = 2u;
@@ -95,9 +106,7 @@ public:
 #ifdef __vita__
         static_assert(kVitaCpuMaskUser1 == SCE_KERNEL_CPU_MASK_USER_1, "Vita CPU mask User 1 mismatch");
         static_assert(kVitaCpuMaskUser2 == SCE_KERNEL_CPU_MASK_USER_2, "Vita CPU mask User 2 mismatch");
-        constexpr int kDefaultPriority = 0x10000100;
-        const int current = sceKernelGetThreadCurrentPriority();
-        const int prio = current > 0 ? current : kDefaultPriority;
+        const int prio = vita_worker_priority(sceKernelGetThreadCurrentPriority());
         auto create_fn = __real_sceKernelCreateThread ? __real_sceKernelCreateThread : sceKernelCreateThread;
         workers_.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {

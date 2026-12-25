@@ -1137,6 +1137,19 @@ void triangle_mesh_cache_reuse_transforms_and_invalidation() {
     expect(hit && hit->collider == c_neg_x->creation && std::abs(hit->point.y - 2.0f) < 0.01f &&
                hit->normal.y > 0.99f,
            "cached mirrored deck hits at y=2");
+    // Sweeps and overlaps against the negatively scaled cached MeshCollider.
+    auto sw = query_scene()->sweep(Sphere{0.25f}, {{58, 6, 1}}, {0, -1, 0}, 10, mask);
+    expect(sw && sw->collider == c_neg_x->creation && sw->normal.x > 0.4f && sw->normal.y > 0.8f,
+           "sphere sweep hits mirrored cached MeshCollider with flipped normal");
+    sw = query_scene()->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{54, 6, 1}}, {0, -1, 0}, 10, mask);
+    expect(sw && sw->collider == c_neg_x->creation && std::abs(sw->distance - 3.5f) < 0.02f && sw->normal.y > 0.99f,
+           "box sweep hits mirrored cached MeshCollider deck");
+    expect(query_scene()->overlap(Sphere{0.4f}, {{54, 2.2f, 1}}, mask).size() == 1 &&
+               query_scene()->overlap(Sphere{0.4f}, {{54, 3.0f, 1}}, mask).empty(),
+           "sphere overlap matches mirrored cached MeshCollider");
+    expect(query_scene()->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{58, 1.0f, 1}}, mask).size() == 1 &&
+               query_scene()->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{58, 3.5f, 1}}, mask).empty(),
+           "box overlap matches mirrored cached MeshCollider ramp");
     // Negative parent (-1, 1, 1) at x=80 + child rotated +90 deg around Y:
     // local +X -> child -Z -> parent -Z; local +Z -> child +X -> parent -X -> deck at x in [78, 80], z in [-4, -2].
     hit = cast_down(79, -3);
@@ -1222,9 +1235,31 @@ void triangle_mesh_cache_reuse_transforms_and_invalidation() {
     expect(hit && hit->collider == c_reborn->creation && std::abs(hit->point.y - 4.0f) < 0.01f,
            "reborn MeshCollider collides accurately after cache prune");
 
+    // Incremental mesh_id = 0 clears the static actor and prunes the unused cached PxTriangleMesh
+    // without requiring a full sync_transforms(), so re-assigning the mesh cooks once again.
+    const bool prev_auto_sync = settings().auto_sync_transforms;
+    settings().auto_sync_transforms = true;
+    const uint64_t full_syncs_before_inc = sync_stats_for_test().full_syncs;
+    const uint64_t cooks_before_inc_clear = query_scene()->triangle_mesh_cook_count_for_test();
+    c_reborn->mesh_id = 0;
+    note_state_changed(c_reborn);
+    expect(!cast_down(3, 1), "incremental mesh_id = 0 removes static actor");
+    c_reborn->mesh_id = mesh->instance_id;
+    note_state_changed(c_reborn);
+    hit = cast_down(3, 1);
+    expect(hit && hit->collider == c_reborn->creation &&
+               sync_stats_for_test().full_syncs == full_syncs_before_inc &&
+               query_scene()->triangle_mesh_cook_count_for_test() == cooks_before_inc_clear + 1,
+           "incremental mesh_id = 0 prunes unused PxTriangleMesh and re-assigning cooks cleanly");
+    settings().auto_sync_transforms = prev_auto_sync;
+
+    // Retiring the Mesh while the MeshCollider remains active removes the actor and prunes the cache.
+    retire_object(mesh);
+    sync_transforms();
+    expect(!cast_down(3, 1), "retiring Mesh while MeshCollider stays active removes actor cleanly");
+
     retire_object(c_reborn->game_object);
     retire_object(anchor);
-    retire_object(mesh);
     physics3d::shutdown();
 }
 

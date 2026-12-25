@@ -1219,7 +1219,19 @@ void cooked_triangle_mesh_sharing_and_negative_scale() {
     hit = s->raycast({107, -6, -1}, {0, 1, 0}, 10);
     CHECK(hit && hit->body == neg_xyz_id && near(hit->point.y, -2.0f) && near(hit->normal.y, -1.0f));
 
-    // 6. Dynamic sphere + CharacterController collide with mirrored deck (neg_x_id at x=44, y=2).
+    // 6. Sweeps (sphere/capsule/box) and overlaps (sphere/box) against mirrored cached mesh (neg_x_id).
+    auto sw = s->sweep(Sphere{0.25f}, {{48, 5, 1}}, {0, -1, 0}, 10);
+    CHECK(sw && sw->body == neg_x_id && sw->collider == 12 && sw->normal.x > 0.4f && sw->normal.y > 0.8f);
+    sw = s->sweep(Capsule{0.25f, 0.5f}, {{44, 5, 1}}, {0, -1, 0}, 10);
+    CHECK(sw && sw->body == neg_x_id && near(sw->distance, 2.25f, 0.02f) && near(sw->normal.y, 1.0f));
+    sw = s->sweep(Box{{0.5f, 0.5f, 0.5f}}, {{44, 5, 1}}, {0, -1, 0}, 10);
+    CHECK(sw && sw->body == neg_x_id && near(sw->distance, 2.5f, 0.02f) && near(sw->normal.y, 1.0f));
+    CHECK(s->overlap(Sphere{0.4f}, {{44, 2.2f, 1}}) == std::vector<BodyId>{neg_x_id});
+    CHECK(s->overlap(Sphere{0.4f}, {{44, 3.0f, 1}}).empty());
+    CHECK(s->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{48, 1.0f, 1}}) == std::vector<BodyId>{neg_x_id});
+    CHECK(s->overlap(Box{{0.5f, 0.5f, 0.5f}}, {{48, 3.5f, 1}}).empty());
+
+    // 7. Dynamic sphere + CharacterController collide with mirrored deck (neg_x_id at x=44, y=2).
     const auto ball = s->add({Sphere{0.25f}, {{44, 3.5f, 1}}, Motion::Dynamic, 1, 0, ~0u, 20});
     CHECK(ball);
     for (int i = 0; i < 90; ++i) CHECK(s->step(dt));
@@ -1236,10 +1248,16 @@ void worker_pool_vita_affinity_and_inline_bypass() {
     // and only spills an explicitly requested second worker onto Core 1.
     CHECK(WorkerPool::vita_worker_affinity(0) == WorkerPool::kVitaCpuMaskUser2);
     CHECK(WorkerPool::vita_worker_affinity(1) == WorkerPool::kVitaCpuMaskUser1);
+    // Vita worker priority matches NativeThread::Priority::Low (current + 8, clamped to [64, 191]).
+    CHECK(WorkerPool::vita_worker_priority(160) == 168);
+    CHECK(WorkerPool::vita_worker_priority(188) == 191);
+    CHECK(WorkerPool::vita_worker_priority(64) == 72);
+    CHECK(WorkerPool::vita_worker_priority(0) == WorkerPool::kVitaDefaultPriority);
 
     // Light scenes (<4 non-kinematic dynamic bodies) bypass mutex/condvar worker submission
     // and run inline even when background workers exist, then transition seamlessly to parallel
-    // execution once >=4 dynamic bodies are present, and back to inline when bodies are removed.
+    // execution once >=4 dynamic bodies are present (including via set_motion kinematic toggles),
+    // and back to inline when bodies are removed or turned kinematic.
     for (int workers : {1, 2}) {
         auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, workers);
         CHECK(s && s->worker_count() == uint32_t(workers));
@@ -1259,21 +1277,47 @@ void worker_pool_vita_affinity_and_inline_bypass() {
         CHECK(s->inline_step_count_for_test() == 5 && s->parallel_step_count_for_test() == 0);
         for (BodyId id : dyn) CHECK(s->pose(id)->position.y < 3.0f);
 
-        // Adding a 4th dynamic body crosses the parallel threshold.
-        for (int i = 3; i < 8; ++i) {
-            auto id = s->add({Sphere{0.4f}, {{float(i) * 2.f, 3.f, 0}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
+        // Toggling a kinematic body to dynamic via set_motion() crosses the threshold (3 -> 4).
+        Dynamics toggle_d;
+        toggle_d.kinematic = true;
+        const BodyId toggle_id = s->add_moving({{-4.f, 3.f, 0}}, toggle_d, {{Sphere{0.4f}, {}, 0, ~0u, 40}});
+        CHECK(toggle_id);
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 6 && s->parallel_step_count_for_test() == 0);
+        toggle_d.kinematic = false;
+        CHECK(s->set_motion(toggle_id, toggle_d));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 6 && s->parallel_step_count_for_test() == 1);
+        // Toggling back to kinematic drops non_kinematic_dynamic_count from 4 -> 3 (inline again).
+        toggle_d.kinematic = true;
+        CHECK(s->set_motion(toggle_id, toggle_d));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 1);
+        CHECK(s->remove(toggle_id));
+
+        // Adding dynamic bodies across two separated islands exercises multi-island parallel solving
+        // (including workers == 1 where Dispatcher::getWorkerCount() reports 2 participating threads).
+        for (int i = 3; i < 12; ++i) {
+            const float x = (i < 8) ? float(i - 3) * 1.1f : (12.f + float(i - 8) * 1.1f);
+            const float y = 2.0f + float(i % 2) * 0.9f;
+            auto id = s->add({Sphere{0.4f}, {{x, y, 3.f}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
             CHECK(id);
             dyn.push_back(id);
         }
-        for (int step = 0; step < 60; ++step) CHECK(s->step(dt));
-        CHECK(s->inline_step_count_for_test() == 5 && s->parallel_step_count_for_test() == 60);
+        bool saw_contact = false;
+        for (int step = 0; step < 60; ++step) {
+            CHECK(s->step(dt));
+            for (const auto& r : s->take_contacts()) saw_contact |= !r.contacts.empty();
+        }
+        CHECK(saw_contact);
+        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 61);
         for (BodyId id : dyn) CHECK(near(s->pose(id)->position.y, 0.4f, 0.05f));
 
         // Removing back below 4 dynamic bodies returns cleanly to inline bypass.
-        for (int i = 2; i < 8; ++i) CHECK(s->remove(dyn[i]));
+        for (size_t i = 2; i < dyn.size(); ++i) CHECK(s->remove(dyn[i]));
         CHECK(s->set_velocity(dyn[0], {0, 4, 0}));
         for (int step = 0; step < 4; ++step) CHECK(s->step(dt));
-        CHECK(s->inline_step_count_for_test() == 9 && s->parallel_step_count_for_test() == 60);
+        CHECK(s->inline_step_count_for_test() == 11 && s->parallel_step_count_for_test() == 61);
         CHECK(s->pose(dyn[0])->position.y > 0.5f);
     }
 }
