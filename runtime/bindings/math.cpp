@@ -434,17 +434,6 @@ RADICAL_ICALL("UnityEngine.Matrix4x4::GetRotation_Injected(UnityEngine.Matrix4x4
     *ret = um::look_rotation(z, y);
 }
 
-RADICAL_ICALL("UnityEngine.Matrix4x4::IsIdentity_Injected(UnityEngine.Matrix4x4&)", bool, matrix_is_identity,
-              (const Matrix4* m)) {
-    if (!m) return false;
-    constexpr float kEps = 1e-5f;
-    for (int i = 0; i < 16; ++i) {
-        const float expected = (i % 5 == 0) ? 1.0f : 0.0f;
-        if (!(std::fabs(m->m[i] - expected) <= kEps)) return false;
-    }
-    return true;
-}
-
 // --- Hash128 --------------------------------------------------------------------------------------
 
 namespace {

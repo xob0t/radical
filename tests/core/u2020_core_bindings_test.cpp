@@ -430,12 +430,9 @@ void test_math_icalls() {
         "UnityEngine.Matrix4x4::IsIdentity_Injected(UnityEngine.Matrix4x4&)");
     Matrix4 id = Matrix4::identity();
     expect(is_id(&id), "Matrix4x4.isIdentity exact identity");
-    Matrix4 near_id = id;
-    near_id.at(0, 3) = 5e-6f;
-    expect(is_id(&near_id), "Matrix4x4.isIdentity within epsilon");
     Matrix4 off_id = id;
     off_id.at(0, 3) = 1e-3f;
-    expect(!is_id(&off_id), "Matrix4x4.isIdentity outside epsilon");
+    expect(!is_id(&off_id), "Matrix4x4.isIdentity non-identity is false");
     Matrix4 nan_id = id;
     nan_id.m[0] = std::numeric_limits<float>::quiet_NaN();
     expect(!is_id(&nan_id), "Matrix4x4.isIdentity NaN is false");

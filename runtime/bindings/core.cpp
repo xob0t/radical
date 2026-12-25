@@ -2643,11 +2643,6 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey(System.Int32)", void, anim_
     anim_curve_remove_key(direct_curve_handle(self), index);
 }
 
-RADICAL_ICALL("UnityEngine.AnimationCurve::SmoothTangents(System.Int32,System.Single)", void,
-              anim_curve_smooth_tangents_direct, (Il2CppObject* self, int32_t index, float weight)) {
-    anim_curve_smooth_tangents(direct_curve_handle(self), index, weight);
-}
-
 // --- Gradient ------------------------------------------------------------------------------
 
 namespace {

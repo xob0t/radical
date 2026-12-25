@@ -1175,7 +1175,9 @@ void unity2020_direct_sweep() {
         first_sib(bw);
         expect(parent->transform()->children[0] == b->transform(), "Transform direct SetAsFirstSibling");
         set_changed(bw, false);
-        expect(get_changed(bw), "Transform direct hasChanged");
+        expect(!get_changed(bw), "Transform direct hasChanged cleared");
+        set_changed(bw, true);
+        expect(get_changed(bw), "Transform direct hasChanged set");
 
         auto* gow = wrap(a);
         go_set_active(gow, false);

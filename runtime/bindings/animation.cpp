@@ -915,57 +915,6 @@ struct AnimationEventBlittable {
 static_assert(sizeof(AnimationEventBlittable) == 56 + 6 * sizeof(void*),
               "UnityEngine.AnimationEventBlittable layout");
 
-std::string gchandle_to_utf8(intptr_t handle) {
-    if (!handle) return {};
-    Il2CppObject* obj = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(handle));
-    return obj ? managed::to_utf8(reinterpret_cast<Il2CppString*>(obj)) : std::string{};
-}
-
-int32_t gchandle_to_object_id(intptr_t handle) {
-    if (!handle) return 0;
-    Il2CppObject* obj = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(handle));
-    if (!obj) return 0;
-    Object* native = object_from_ptr(managed::cached_ptr(obj));
-    return (native && !native->destroying) ? native->instance_id : 0;
-}
-
-anim::Event event_from_blittable(const AnimationEventBlittable& b) {
-    anim::Event e;
-    e.time = b.time;
-    e.function = gchandle_to_utf8(b.function_name);
-    e.string_param = gchandle_to_utf8(b.string_param);
-    e.object_instance_id = gchandle_to_object_id(b.object_param);
-    e.float_param = b.float_param;
-    e.int_param = b.int_param;
-    e.message_options = b.message_options;
-    return e;
-}
-
-anim::Event event_from_managed(Il2CppObject* obj) {
-    anim::Event e;
-    if (!obj) return e;
-    Il2CppClass* k = il2cpp::il2cpp_object_get_class(obj);
-    if (k && std::strcmp(il2cpp::il2cpp_class_get_name(k), "AnimationEventBlittable") == 0) {
-        AnimationEventBlittable b{};
-        std::memcpy(&b, reinterpret_cast<const uint8_t*>(obj) + managed::object_header_size(), sizeof(b));
-        return event_from_blittable(b);
-    }
-    managed::instance_field(obj, "m_Time", &e.time);
-    Il2CppString* fn = nullptr;
-    if (managed::instance_field(obj, "m_FunctionName", &fn) && fn) e.function = managed::to_utf8(fn);
-    Il2CppString* sp = nullptr;
-    if (managed::instance_field(obj, "m_StringParameter", &sp) && sp) e.string_param = managed::to_utf8(sp);
-    Il2CppObject* op = nullptr;
-    if (managed::instance_field(obj, "m_ObjectReferenceParameter", &op) && op) {
-        if (Object* native = object_from_ptr(managed::cached_ptr(op)); native && !native->destroying)
-            e.object_instance_id = native->instance_id;
-    }
-    managed::instance_field(obj, "m_FloatParameter", &e.float_param);
-    managed::instance_field(obj, "m_IntParameter", &e.int_param);
-    managed::instance_field(obj, "m_MessageOptions", &e.message_options);
-    return e;
-}
-
 void resolve_curve_type(Il2CppReflectionType* type, int32_t& out_type_id, Il2CppClass*& out_script_class) {
     out_type_id = 0;
     out_script_class = nullptr;
@@ -1176,6 +1125,17 @@ RADICAL_ICALL("UnityEngine.AnimationClip::get_wrapMode_Injected(System.IntPtr)",
     if (c && (c->legacy || c->runtime_created)) return c->wrap_mode;
     return c && c->loop_time ? 2 : 0;  // WrapMode.Loop / Default
 }
+RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_wrapMode()", int32_t, animation_clip_get_wrap_mode_direct,
+                   animation_clip_get_wrap_mode)
+RADICAL_ICALL("UnityEngine.AnimationClip::set_wrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)", void,
+              animation_clip_set_wrap_mode, (intptr_t self, int32_t mode)) {
+    if (AnimationClip* c = clip(self)) {
+        c->wrap_mode = mode;
+        c->loop_time = (mode == 2);  // WrapMode.Loop
+    }
+}
+RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_wrapMode(UnityEngine.WrapMode)", animation_clip_set_wrap_mode_direct,
+                   animation_clip_set_wrap_mode, int32_t)
 RADICAL_ICALL("UnityEngine.AnimationEventBlittable::FreeEventsInternal(System.IntPtr)", void,
               animation_event_blittable_free, (intptr_t value)) {
     delete[] reinterpret_cast<AnimationEventBlittable*>(value);

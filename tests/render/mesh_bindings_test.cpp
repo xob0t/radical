@@ -55,8 +55,9 @@ FakeClass g_cls_obj{sizeof(intptr_t)};
 Il2CppAssembly* g_fake_asm = reinterpret_cast<Il2CppAssembly*>(1);
 
 void install_fakes() {
+    managed::classes.object = reinterpret_cast<Il2CppClass*>(&g_cls_obj);
     il2cpp::il2cpp_object_get_class = [](Obj) -> Il2CppClass* { return nullptr; };
-    il2cpp::il2cpp_object_new = [](Il2CppClass*) -> Obj { return static_cast<Obj>(std::calloc(1, sizeof(intptr_t))); };
+    il2cpp::il2cpp_object_new = [](const Il2CppClass*) -> Obj { return static_cast<Obj>(std::calloc(1, sizeof(intptr_t))); };
     il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
     il2cpp::il2cpp_gc_wbarrier_set_field = [](Obj, void** p, void* v) { *p = v; };
     il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) { return reinterpret_cast<Array*>(a)->data; };
@@ -83,6 +84,9 @@ void install_fakes() {
             return reinterpret_cast<Il2CppClass*>(&g_cls_renderer);
         if (std::strcmp(ns, "UnityEngine.Rendering") == 0 && std::strcmp(name, "CommandBuffer") == 0)
             return reinterpret_cast<Il2CppClass*>(&g_cls_cb);
+        if (std::strcmp(ns, "UnityEngine") == 0 &&
+            (std::strcmp(name, "Mesh") == 0 || std::strcmp(name, "Sprite") == 0))
+            return reinterpret_cast<Il2CppClass*>(&g_cls_obj);
         if (std::strcmp(ns, "UnityEngine") == 0 &&
             (std::strcmp(name, "Sprite") == 0 || std::strcmp(name, "Mesh") == 0))
             return reinterpret_cast<Il2CppClass*>(&g_cls_obj);
@@ -556,12 +560,17 @@ void test_mesh_triangles_and_vertex_attributes() {
     Mesh mesh;
     managed::bind_wrapper(&mesh, self);
 
-    const Vector3 pos[4] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
-    const Vector3 nrm[4] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
-    const Vector2 uv[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
-    mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 4);
-    mesh.set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4);
+    Vector3 pos[14]{};
+    Vector3 nrm[14]{};
+    Vector2 uv[14]{};
+    pos[0] = {0, 0, 0}; pos[1] = {1, 0, 0}; pos[2] = {1, 1, 0}; pos[3] = {0, 1, 0};
+    for (int i = 0; i < 14; ++i) {
+        nrm[i] = {0, 0, 1};
+        uv[i] = {float(i & 1), float((i >> 1) & 1)};
+    }
+    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 14);
+    mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 14);
+    mesh.set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 14);
 
     expect(attr_count(self) == 3, "GetVertexAttributeCountImpl counts present channels");
     VertexAttributeDescriptor d0{}, d1{}, d2{};
