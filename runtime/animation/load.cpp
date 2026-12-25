@@ -18,6 +18,7 @@
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "core/det_math.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/unity_math.h"
@@ -317,6 +318,8 @@ bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& 
         d.segs.insert(d.segs.end(), per[c].begin(), per[c].end());
     }
     d.seg_begin[curves] = uint32_t(d.segs.size());
+    d.streamed_count = curves;
+    d.normalize_streamed_sentinels();
     return true;
 }
 
@@ -365,6 +368,7 @@ void convert_legacy(ClipRaw& r, ClipData& d) {
     append(r.scale, kTransformScale);
     append(r.floats, 0);
     d.streamed_count = d.continuous_streamed_count = uint32_t(d.seg_begin.size() - 1);
+    d.normalize_streamed_sentinels();
 }
 
 Object* load_animation_clip(ser::ObjectHandle h) {
@@ -1006,6 +1010,20 @@ void ControllerData::finalize() {
                 for (BlendNode& bn : bt.nodes) {
                     bn.param_x_index = (bn.param_x != 0xffffffffu) ? parameter_index(bn.param_x) : -1;
                     bn.param_y_index = (bn.param_y != 0xffffffffu) ? parameter_index(bn.param_y) : -1;
+                    if (bn.type == kBlendSimpleDirectional2D && !bn.positions.empty()) {
+                        const size_t k = bn.positions.size();
+                        int32_t center = -1;
+                        bn.simple2d_angles.resize(k);
+                        for (size_t i = 0; i < k; ++i) {
+                            const Vector2& pos = bn.positions[i];
+                            if (std::fabs(pos.x) < 1e-5f && std::fabs(pos.y) < 1e-5f) center = int32_t(i);
+                            bn.simple2d_angles[i] = detmath::atan2(pos.y, pos.x);
+                        }
+                        bn.simple2d_center = center;
+                    } else {
+                        bn.simple2d_angles.clear();
+                        bn.simple2d_center = -2;
+                    }
                 }
             }
         }
@@ -1234,11 +1252,42 @@ void ClipData::apply_loop_pose(size_t binding, float phase, float* value) const 
     }
 }
 
+void ClipData::normalize_streamed_sentinels() {
+    streamed_branchless = false;
+    if (streamed_count == 0 || seg_begin.size() < size_t(streamed_count) + 1u) {
+        streamed_branchless = true;
+        return;
+    }
+    bool all_ok = true;
+    for (uint32_t c = 0; c < streamed_count; ++c) {
+        const uint32_t b = seg_begin[c];
+        const uint32_t e = seg_begin[c + 1];
+        if (b >= e || e > segs.size()) continue;
+        // find_streamed_segment(), sample_curve(), and valid_lo/valid_hi never compare against segs[b].time.
+        // Normalizing a leading -FLT_MAX/+inf sentinel at segs[b] to a constant {0, 0, 0, 0, d} segment
+        // preserves exact evaluation for all finite t while eliminating the per-curve sentinel branch.
+        Segment& first = segs[b];
+        if (!(first.time > -1e30f) || first.time > 1e30f) {
+            first = {0.0f, 0.0f, 0.0f, 0.0f, first.d};
+        }
+        if (all_ok) {
+            for (uint32_t k = b; k < e; ++k) {
+                const float st = segs[k].time;
+                if (!(st > -1e30f) || st > 1e30f) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    streamed_branchless = all_ok;
+}
+
 float ClipData::sample_curve(uint32_t curve, float t) const {
     if (curve < streamed_count) {
         const uint32_t b = seg_begin[curve], e = seg_begin[curve + 1];
         if (b == e) return 0.0f;
-        // The last segment that starts at or before t (the first one starts at -FLT_MAX).
+        // The last segment that starts at or before t (the first one starts at -FLT_MAX, or 0 once normalized).
         uint32_t lo = b, hi = e;
         while (hi - lo > 1) {
             const uint32_t mid = (lo + hi) / 2;
@@ -1246,7 +1295,10 @@ float ClipData::sample_curve(uint32_t curve, float t) const {
             else hi = mid;
         }
         const Segment& s = segs[lo];
-        if (!std::isfinite(s.time) || s.time < -1e30f) return s.d;
+        if (!std::isfinite(s.time) || s.time < -1e30f ||
+            (!std::isfinite(t) && s.a == 0.0f && s.b == 0.0f && s.c == 0.0f)) {
+            return s.d;
+        }
         const float dt = t - s.time;
         return ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
     }
@@ -1303,6 +1355,51 @@ inline uint32_t find_streamed_segment(const Segment* seg_data, uint32_t b, uint3
     return lo;
 }
 
+// Evaluates contiguous SoA cubics [begin, end) via Horner's method with bit-exact float32 rounding.
+inline void eval_horner_soa(float t, const float* st, const float* sa, const float* sb, const float* sc,
+                            const float* sd, float* out, uint32_t begin, uint32_t end) {
+    uint32_t i = begin;
+#if defined(__ARM_NEON)
+    const float32x4_t vt = vdupq_n_f32(t);
+    for (; i + 4u <= end; i += 4u) {
+        const float32x4_t vdt = vsubq_f32(vt, vld1q_f32(st + i));
+        // Explicit mul+add (never FMA) to guarantee bit-exact IEEE-754 float32 parity with scalar Horner.
+        float32x4_t vr = vaddq_f32(vmulq_f32(vld1q_f32(sa + i), vdt), vld1q_f32(sb + i));
+        vr = vaddq_f32(vmulq_f32(vr, vdt), vld1q_f32(sc + i));
+        vr = vaddq_f32(vmulq_f32(vr, vdt), vld1q_f32(sd + i));
+        vst1q_f32(out + i, vr);
+    }
+#endif
+    for (; i < end; ++i) {
+        const float dt = t - st[i];
+        out[i] = ((sa[i] * dt + sb[i]) * dt + sc[i]) * dt + sd[i];
+    }
+}
+
+inline void eval_horner_soa_indexed(float t, const float* st, const float* sa, const float* sb, const float* sc,
+                                    const float* sd, const uint32_t* ids, float* out, uint32_t begin, uint32_t end) {
+    uint32_t k = begin;
+#if defined(__ARM_NEON)
+    const float32x4_t vt = vdupq_n_f32(t);
+    for (; k + 4u <= end; k += 4u) {
+        const float32x4_t vdt = vsubq_f32(vt, vld1q_f32(st + k));
+        float32x4_t vr = vaddq_f32(vmulq_f32(vld1q_f32(sa + k), vdt), vld1q_f32(sb + k));
+        vr = vaddq_f32(vmulq_f32(vr, vdt), vld1q_f32(sc + k));
+        vr = vaddq_f32(vmulq_f32(vr, vdt), vld1q_f32(sd + k));
+        float tmp[4];
+        vst1q_f32(tmp, vr);
+        out[ids[k + 0u]] = tmp[0];
+        out[ids[k + 1u]] = tmp[1];
+        out[ids[k + 2u]] = tmp[2];
+        out[ids[k + 3u]] = tmp[3];
+    }
+#endif
+    for (; k < end; ++k) {
+        const float dt = t - st[k];
+        out[ids[k]] = ((sa[k] * dt + sb[k]) * dt + sc[k]) * dt + sd[k];
+    }
+}
+
 }  // namespace
 
 void ClipData::sample_dynamic(float t, float* out, StreamedCursor* cursor) const {
@@ -1311,31 +1408,50 @@ void ClipData::sample_dynamic(float t, float* out, StreamedCursor* cursor) const
     const uint32_t* sb = seg_begin.data();
     const uint32_t cont_end = continuous_streamed_count < streamed_count ? continuous_streamed_count : streamed_count;
     if (streamed_count > 0) {
+        constexpr uint32_t kChunk = StreamedCursor::kChunkSize;
+        const uint32_t disc_count = streamed_count - cont_end;
+        const uint32_t cont_chunks = (cont_end + kChunk - 1u) / kChunk;
+        const uint32_t disc_chunks = (disc_count + kChunk - 1u) / kChunk;
+        const uint32_t total_chunks = cont_chunks + disc_chunks;
         StreamedCursor& cur = cursor ? *cursor : seg_cursor;
-        if (cur.clip == this && cur.subset == nullptr && cur.seg_idx.size() == streamed_count &&
-            t >= cur.valid_lo && t < cur.valid_hi) {
-            const uint32_t* sidx = cur.seg_idx.data();
-            for (uint32_t i = 0; i < cont_end; i++) {
-                const Segment& s = seg_data[sidx[i]];
-                if (!(s.time > -1e30f) || s.time > 1e30f) {
-                    out[i] = s.d;
-                } else {
-                    const float dt = t - s.time;
-                    out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
-                }
-            }
-            for (uint32_t i = cont_end; i < streamed_count; i++) {
-                out[i] = seg_data[sidx[i]].d;
-            }
-        } else {
+        if (cur.clip != this || cur.subset != nullptr || cur.cont_count != cont_end ||
+            cur.disc_count != disc_count || cur.chunks.size() != total_chunks ||
+            cur.offsets.size() != streamed_count) {
             if (cur.offsets.size() != streamed_count) cur.offsets.assign(streamed_count, 0);
-            if (cur.seg_idx.size() != streamed_count) cur.seg_idx.resize(streamed_count);
-            uint16_t* cursors = cur.offsets.data();
-            uint32_t* sidx = cur.seg_idx.data();
+            cur.seg_t.resize(cont_end);
+            cur.seg_a.resize(cont_end);
+            cur.seg_b.resize(cont_end);
+            cur.seg_c.resize(cont_end);
+            cur.seg_d.resize(cont_end);
+            cur.disc_d.resize(disc_count);
+            cur.chunks.assign(total_chunks, StreamedCursor::ChunkRange{1.0f, -1.0f});
+            cur.clip = this;
+            cur.subset = nullptr;
+            cur.cont_count = cont_end;
+            cur.disc_count = disc_count;
+        }
+        uint16_t* cursors = cur.offsets.data();
+        StreamedCursor::ChunkRange* chunks = cur.chunks.data();
+        float* st = cur.seg_t.data();
+        float* sa = cur.seg_a.data();
+        float* sb_c = cur.seg_b.data();
+        float* sc = cur.seg_c.data();
+        float* sd = cur.seg_d.data();
+        const bool finite_t = std::isfinite(t);
+        const bool branchless = streamed_branchless;
+
+        for (uint32_t ci = 0; ci < cont_chunks; ++ci) {
+            const uint32_t begin = ci * kChunk;
+            const uint32_t end = begin + kChunk < cont_end ? begin + kChunk : cont_end;
+            StreamedCursor::ChunkRange& ch = chunks[ci];
+            if (finite_t && t >= ch.valid_lo && t < ch.valid_hi) {
+                eval_horner_soa(t, st, sa, sb_c, sc, sd, out, begin, end);
+                continue;
+            }
             float valid_lo = -std::numeric_limits<float>::infinity();
             float valid_hi = std::numeric_limits<float>::infinity();
-            bool cacheable = std::isfinite(t);
-            for (uint32_t i = 0; i < cont_end; i++) {
+            bool cacheable = finite_t;
+            for (uint32_t i = begin; i < end; ++i) {
                 const uint32_t b = sb[i], e = sb[i + 1];
                 if (b == e) {
                     cacheable = false;
@@ -1343,37 +1459,71 @@ void ClipData::sample_dynamic(float t, float* out, StreamedCursor* cursor) const
                     continue;
                 }
                 const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
-                sidx[i] = lo;
                 if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
                 if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
                 const Segment& s = seg_data[lo];
-                if (!(s.time > -1e30f) || s.time > 1e30f) {
+                if ((!branchless && (!(s.time > -1e30f) || s.time > 1e30f)) ||
+                    (!finite_t && s.a == 0.0f && s.b == 0.0f && s.c == 0.0f)) {
+                    st[i] = 0.0f;
+                    sa[i] = 0.0f;
+                    sb_c[i] = 0.0f;
+                    sc[i] = 0.0f;
+                    sd[i] = s.d;
                     out[i] = s.d;
                 } else {
+                    st[i] = s.time;
+                    sa[i] = s.a;
+                    sb_c[i] = s.b;
+                    sc[i] = s.c;
+                    sd[i] = s.d;
                     const float dt = t - s.time;
                     out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
                 }
             }
-            for (uint32_t i = cont_end; i < streamed_count; i++) {
-                const uint32_t b = sb[i], e = sb[i + 1];
-                if (b == e) {
-                    cacheable = false;
-                    out[i] = 0.0f;
+            if (cacheable && t >= valid_lo && t < valid_hi) {
+                ch.valid_lo = valid_lo;
+                ch.valid_hi = valid_hi;
+            } else {
+                ch.valid_lo = 1.0f;
+                ch.valid_hi = -1.0f;
+            }
+        }
+
+        if (disc_count > 0) {
+            float* dd = cur.disc_d.data();
+            for (uint32_t ci = 0; ci < disc_chunks; ++ci) {
+                const uint32_t d_begin = ci * kChunk;
+                const uint32_t d_end = d_begin + kChunk < disc_count ? d_begin + kChunk : disc_count;
+                StreamedCursor::ChunkRange& ch = chunks[cont_chunks + ci];
+                if (finite_t && t >= ch.valid_lo && t < ch.valid_hi) {
+                    std::memcpy(out + cont_end + d_begin, dd + d_begin, size_t(d_end - d_begin) * sizeof(float));
                     continue;
                 }
-                const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
-                sidx[i] = lo;
-                if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
-                if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
-                out[i] = seg_data[lo].d;
-            }
-            if (cacheable && t >= valid_lo && t < valid_hi) {
-                cur.clip = this;
-                cur.subset = nullptr;
-                cur.valid_lo = valid_lo;
-                cur.valid_hi = valid_hi;
-            } else {
-                cur.reset();
+                float valid_lo = -std::numeric_limits<float>::infinity();
+                float valid_hi = std::numeric_limits<float>::infinity();
+                bool cacheable = finite_t;
+                for (uint32_t d_i = d_begin; d_i < d_end; ++d_i) {
+                    const uint32_t i = cont_end + d_i;
+                    const uint32_t b = sb[i], e = sb[i + 1];
+                    if (b == e) {
+                        cacheable = false;
+                        out[i] = 0.0f;
+                        continue;
+                    }
+                    const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
+                    if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
+                    if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
+                    const float val = seg_data[lo].d;
+                    dd[d_i] = val;
+                    out[i] = val;
+                }
+                if (cacheable && t >= valid_lo && t < valid_hi) {
+                    ch.valid_lo = valid_lo;
+                    ch.valid_hi = valid_hi;
+                } else {
+                    ch.valid_lo = 1.0f;
+                    ch.valid_hi = -1.0f;
+                }
             }
         }
     }
@@ -1454,39 +1604,54 @@ void ClipData::build_curve_subset(const std::vector<uint32_t>& binding_indices, 
 void ClipData::sample_subset_dynamic(float t, float* out, const CurveSubset& subset,
                                      StreamedCursor* cursor) const {
     if (!subset.streamed_cont.empty() || !subset.streamed_disc.empty()) {
+        constexpr uint32_t kChunk = StreamedCursor::kChunkSize;
         const Segment* seg_data = segs.data();
         const uint32_t* sb = seg_begin.data();
-        const size_t n_cont = subset.streamed_cont.size();
-        const size_t n_disc = subset.streamed_disc.size();
-        const size_t n_sub = n_cont + n_disc;
+        const uint32_t n_cont = uint32_t(subset.streamed_cont.size());
+        const uint32_t n_disc = uint32_t(subset.streamed_disc.size());
+        const uint32_t cont_chunks = (n_cont + kChunk - 1u) / kChunk;
+        const uint32_t disc_chunks = (n_disc + kChunk - 1u) / kChunk;
+        const uint32_t total_chunks = cont_chunks + disc_chunks;
         StreamedCursor& cur = cursor ? *cursor : seg_cursor;
-        if (cur.clip == this && cur.subset == &subset && cur.seg_idx.size() == n_sub &&
-            t >= cur.valid_lo && t < cur.valid_hi) {
-            const uint32_t* sidx = cur.seg_idx.data();
-            const uint32_t* cont_ids = subset.streamed_cont.data();
-            for (size_t k = 0; k < n_cont; ++k) {
-                const Segment& s = seg_data[sidx[k]];
-                if (!(s.time > -1e30f) || s.time > 1e30f) {
-                    out[cont_ids[k]] = s.d;
-                } else {
-                    const float dt = t - s.time;
-                    out[cont_ids[k]] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
-                }
-            }
-            const uint32_t* disc_ids = subset.streamed_disc.data();
-            for (size_t k = 0; k < n_disc; ++k) {
-                out[disc_ids[k]] = seg_data[sidx[n_cont + k]].d;
-            }
-        } else {
+        if (cur.clip != this || cur.subset != &subset || cur.cont_count != n_cont ||
+            cur.disc_count != n_disc || cur.chunks.size() != total_chunks ||
+            cur.offsets.size() != streamed_count) {
             if (cur.offsets.size() != streamed_count) cur.offsets.assign(streamed_count, 0);
-            if (cur.seg_idx.size() != n_sub) cur.seg_idx.resize(n_sub);
-            uint16_t* cursors = cur.offsets.data();
-            uint32_t* sidx = cur.seg_idx.data();
+            cur.seg_t.resize(n_cont);
+            cur.seg_a.resize(n_cont);
+            cur.seg_b.resize(n_cont);
+            cur.seg_c.resize(n_cont);
+            cur.seg_d.resize(n_cont);
+            cur.disc_d.resize(n_disc);
+            cur.chunks.assign(total_chunks, StreamedCursor::ChunkRange{1.0f, -1.0f});
+            cur.clip = this;
+            cur.subset = &subset;
+            cur.cont_count = n_cont;
+            cur.disc_count = n_disc;
+        }
+        uint16_t* cursors = cur.offsets.data();
+        StreamedCursor::ChunkRange* chunks = cur.chunks.data();
+        float* st = cur.seg_t.data();
+        float* sa = cur.seg_a.data();
+        float* sb_c = cur.seg_b.data();
+        float* sc = cur.seg_c.data();
+        float* sd = cur.seg_d.data();
+        const bool finite_t = std::isfinite(t);
+        const bool branchless = streamed_branchless;
+        const uint32_t* cont_ids = subset.streamed_cont.data();
+
+        for (uint32_t ci = 0; ci < cont_chunks; ++ci) {
+            const uint32_t begin = ci * kChunk;
+            const uint32_t end = begin + kChunk < n_cont ? begin + kChunk : n_cont;
+            StreamedCursor::ChunkRange& ch = chunks[ci];
+            if (finite_t && t >= ch.valid_lo && t < ch.valid_hi) {
+                eval_horner_soa_indexed(t, st, sa, sb_c, sc, sd, cont_ids, out, begin, end);
+                continue;
+            }
             float valid_lo = -std::numeric_limits<float>::infinity();
             float valid_hi = std::numeric_limits<float>::infinity();
-            bool cacheable = std::isfinite(t);
-            const uint32_t* cont_ids = subset.streamed_cont.data();
-            for (size_t k = 0; k < n_cont; ++k) {
+            bool cacheable = finite_t;
+            for (uint32_t k = begin; k < end; ++k) {
                 const uint32_t i = cont_ids[k];
                 const uint32_t b = sb[i], e = sb[i + 1];
                 if (b == e) {
@@ -1495,39 +1660,72 @@ void ClipData::sample_subset_dynamic(float t, float* out, const CurveSubset& sub
                     continue;
                 }
                 const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
-                sidx[k] = lo;
                 if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
                 if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
                 const Segment& s = seg_data[lo];
-                if (!(s.time > -1e30f) || s.time > 1e30f) {
+                if ((!branchless && (!(s.time > -1e30f) || s.time > 1e30f)) ||
+                    (!finite_t && s.a == 0.0f && s.b == 0.0f && s.c == 0.0f)) {
+                    st[k] = 0.0f;
+                    sa[k] = 0.0f;
+                    sb_c[k] = 0.0f;
+                    sc[k] = 0.0f;
+                    sd[k] = s.d;
                     out[i] = s.d;
                 } else {
+                    st[k] = s.time;
+                    sa[k] = s.a;
+                    sb_c[k] = s.b;
+                    sc[k] = s.c;
+                    sd[k] = s.d;
                     const float dt = t - s.time;
                     out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
                 }
             }
+            if (cacheable && t >= valid_lo && t < valid_hi) {
+                ch.valid_lo = valid_lo;
+                ch.valid_hi = valid_hi;
+            } else {
+                ch.valid_lo = 1.0f;
+                ch.valid_hi = -1.0f;
+            }
+        }
+
+        if (n_disc > 0) {
             const uint32_t* disc_ids = subset.streamed_disc.data();
-            for (size_t k = 0; k < n_disc; ++k) {
-                const uint32_t i = disc_ids[k];
-                const uint32_t b = sb[i], e = sb[i + 1];
-                if (b == e) {
-                    cacheable = false;
-                    out[i] = 0.0f;
+            float* dd = cur.disc_d.data();
+            for (uint32_t ci = 0; ci < disc_chunks; ++ci) {
+                const uint32_t begin = ci * kChunk;
+                const uint32_t end = begin + kChunk < n_disc ? begin + kChunk : n_disc;
+                StreamedCursor::ChunkRange& ch = chunks[cont_chunks + ci];
+                if (finite_t && t >= ch.valid_lo && t < ch.valid_hi) {
+                    for (uint32_t k = begin; k < end; ++k) out[disc_ids[k]] = dd[k];
                     continue;
                 }
-                const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
-                sidx[n_cont + k] = lo;
-                if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
-                if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
-                out[i] = seg_data[lo].d;
-            }
-            if (cacheable && t >= valid_lo && t < valid_hi) {
-                cur.clip = this;
-                cur.subset = &subset;
-                cur.valid_lo = valid_lo;
-                cur.valid_hi = valid_hi;
-            } else {
-                cur.reset();
+                float valid_lo = -std::numeric_limits<float>::infinity();
+                float valid_hi = std::numeric_limits<float>::infinity();
+                bool cacheable = finite_t;
+                for (uint32_t k = begin; k < end; ++k) {
+                    const uint32_t i = disc_ids[k];
+                    const uint32_t b = sb[i], e = sb[i + 1];
+                    if (b == e) {
+                        cacheable = false;
+                        out[i] = 0.0f;
+                        continue;
+                    }
+                    const uint32_t lo = find_streamed_segment(seg_data, b, e, t, &cursors[i]);
+                    if (lo > b && seg_data[lo].time > valid_lo) valid_lo = seg_data[lo].time;
+                    if (lo + 1 < e && seg_data[lo + 1].time < valid_hi) valid_hi = seg_data[lo + 1].time;
+                    const float val = seg_data[lo].d;
+                    dd[k] = val;
+                    out[i] = val;
+                }
+                if (cacheable && t >= valid_lo && t < valid_hi) {
+                    ch.valid_lo = valid_lo;
+                    ch.valid_hi = valid_hi;
+                } else {
+                    ch.valid_lo = 1.0f;
+                    ch.valid_hi = -1.0f;
+                }
             }
         }
     }
