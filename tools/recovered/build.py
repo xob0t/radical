@@ -583,7 +583,7 @@ def stage_toolchain(p, stage):
         table = DN2CPP_TOOLCHAIN if p.vita else DN2CPP_PC_TOOLCHAIN
         if stage in table:
             keys = table[stage]
-            if p.pack and p.pack.is_mono and p.try_tool("unity") is None:
+            if p.pack and (p.pack.is_mono or p.dn2cpp_backend) and p.try_tool("unity") is None:
                 keys = tuple(k for k in keys if k != "engine_managed")
             return keys
     return TOOLCHAIN[stage]
@@ -955,7 +955,8 @@ def check_chain(p, a, stage, _verified_out=None):
                 if s == "repair":
                     if rec.get("gate") != file_or_none(p.gate):
                         raise Refused(f"repair: built with another gate list than {p.gate}; run from repair on")
-                    if want and (p.try_tool("unity") is not None or p.pack.is_mono):
+                    if want and (p.try_tool("unity") is not None or p.pack.is_mono
+                                 or (p.dn2cpp_backend and "replacement_references" in rec)):
                         built = repair_outputs(p, want)
                         cur_refs = {asm.name: replacement_reference_record(
                                         resolve_replacement_references(p, asm, want, built))
@@ -1063,7 +1064,8 @@ def cached_recovery(src, game, pack):
         parts = PureWindowsPath(rel).parts
         if len(parts) == 2 and parts[0] == "assemblies" and parts[1].lower().endswith(".dll"):
             files[parts[1][:-4]] = (src / rel).resolve()
-    missing = [n for n in pack.names() if n not in files]
+    expected = [x.name for x in pack.assemblies if not (x.replacement and x.replacement.new_assembly)]
+    missing = [n for n in expected if n not in files]
     if missing:
         raise Refused(f"{src} lacks {', '.join(missing)}")
     return src, rec, files
@@ -1118,7 +1120,7 @@ def _stage_recover_mono(p, a, checked, game):
 
 
 def stage_recover(p, a):
-    names = p.pack.names()
+    names = [x.name for x in p.pack.assemblies if not (x.replacement and x.replacement.new_assembly)]
     p.need("game")
     try:
         checked = check_game(p.game, p.pack)
@@ -1248,7 +1250,7 @@ def stage_repair(p, a, reset_gate=True):
     p.need("engine", "cecil")
     swap = replaced(p, a)
     if swap:
-        if not p.pack.is_mono:
+        if not (p.pack.is_mono or p.dn2cpp_backend):
             p.need("unity")
         for asm in p.pack.assemblies:
             if asm.name in swap:
@@ -1265,9 +1267,21 @@ def stage_repair(p, a, reset_gate=True):
         shutil.copy2(f, il)
     report = []
     count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    # Build replacements first so passes on other assemblies can reference pack-added assemblies in p.il.
-    ordered_assemblies = [a_item for a_item in p.pack.assemblies if a_item.name in swap] + \
-                         [a_item for a_item in p.pack.assemblies if a_item.name not in swap]
+    # Build non-replacement assemblies that a replacement references first (e.g. UnityEngine modules
+    # repaired before a pack-added compat assembly compiles against them), then replacements so passes
+    # on other assemblies can reference pack-added assemblies in p.il, then remaining assemblies.
+    repl_refs = {
+        r.lower() for a_item in p.pack.assemblies
+        if a_item.name in swap and a_item.replacement
+        for r in a_item.replacement.references
+    }
+    pre_repl = [a_item for a_item in p.pack.assemblies
+                if a_item.name not in swap and f"{a_item.name}.dll".lower() in repl_refs]
+    pre_repl_names = {a_item.name for a_item in pre_repl}
+    ordered_assemblies = pre_repl + \
+                         [a_item for a_item in p.pack.assemblies if a_item.name in swap] + \
+                         [a_item for a_item in p.pack.assemblies
+                          if a_item.name not in swap and a_item.name not in pre_repl_names]
     produced = {}
     for asm in ordered_assemblies:
         name = asm.name
@@ -1294,6 +1308,7 @@ def stage_repair(p, a, reset_gate=True):
         run(_managed_cmd(exe, "gaps", src / f"{name}.dll", before), out=p.root / f"gaps-{name}-rewind.log")
         run(_managed_cmd(exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate, *p.pack.driver_args(asm)),
             out=p.root / f"repair-{name}.log")
+        produced[name] = il / f"{name}.dll"
         run(_managed_cmd(exe, "gaps", il / f"{name}.dll", after_gaps), out=p.root / f"gaps-{name}.log")
         b, c = count(before), count(after_gaps)
         gated = [l[len("GATED "):] for l in (p.root / f"repair-{name}.log").read_text(encoding="utf-8").splitlines() if l.startswith("GATED ")]
@@ -1329,21 +1344,34 @@ def resolve_replacement_references(p, asm, selected, produced=None):
     (validating before anything is built) those references resolve to None and nothing is read for them, not a
     stale earlier output and not the shipped copy, which a pack-added assembly doesn't have. A pack assembly not in
     `selected` (--recovered) is referenced as shipped."""
-    if p.unity is not None:
+    unity = p.try_tool("unity")
+    if unity is not None:
         dirs = [p.bcl, p.bcl / "Facades", p.engine_managed]
-        if p.pack and p.pack.is_mono and (p.rewind_out / "assemblies").is_dir():
+        if p.pack and (p.pack.is_mono or p.dn2cpp_backend) and (p.rewind_out / "assemblies").is_dir():
             dirs.append(p.rewind_out / "assemblies")
-    elif p.pack and p.pack.is_mono and (p.rewind_out / "assemblies").is_dir():
+    elif p.pack and (p.pack.is_mono or p.dn2cpp_backend) and (p.rewind_out / "assemblies").is_dir():
         dirs = [p.rewind_out / "assemblies"]
     else:
         raise Refused(f"{asm.name}'s replacement needs --unity")
+    # For IL2CPP + dn2cpp without --unity, Rewind's recovered BCL (mscorlib/System/System.Core) is
+    # IL2CPP-stripped and missing compile-time attributes/indexers needed by csc -nostdlib, whereas
+    # dn2cpp resolves BCL via .NET CoreLib --auto-ref. Resolve BCL compile references from csc's own
+    # framework folder first when present.
+    csc_bcl_dir = p.csc.parent if (
+        unity is None and p.pack and not p.pack.is_mono and p.dn2cpp_backend and p.csc.parent.is_dir()
+    ) else None
     chosen = {n.lower() for n in selected}
     earlier = {}
     if p.pack:
+        seen_self = False
         for x in p.pack.assemblies:
             if x.name == asm.name:
-                break
+                seen_self = True
+                continue
             if x.name.lower() in chosen:
+                if not seen_self:
+                    earlier[f"{x.name}.dll".lower()] = x.name
+            elif produced is None or x.name in produced:
                 earlier[f"{x.name}.dll".lower()] = x.name
     out = []
     for r in asm.replacement.references:
@@ -1362,7 +1390,8 @@ def resolve_replacement_references(p, asm, selected, produced=None):
             out.append(Path(built).resolve())
             continue
         hit = None
-        for d in dirs:
+        search_dirs = ([csc_bcl_dir] + dirs) if (csc_bcl_dir is not None and is_dn2cpp_bcl(Path(r).stem)) else dirs
+        for d in search_dirs:
             f = d / r
             if f.is_file():
                 res = f.resolve()
@@ -1371,13 +1400,13 @@ def resolve_replacement_references(p, asm, selected, produced=None):
                 hit = res
                 break
         if hit is None:
-            raise Refused(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in dirs)}")
+            raise Refused(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in search_dirs)}")
         out.append(hit)
     return out
 
 
 def replacement_references(p, asm, selected, produced=None):
-    if not (p.pack and p.pack.is_mono):
+    if not (p.pack and (p.pack.is_mono or p.dn2cpp_backend)):
         p.need("unity")
     try:
         return resolve_replacement_references(p, asm, selected, produced)
@@ -1391,15 +1420,18 @@ def replacement_reference_record(refs):
 
 
 def repair_outputs(p, selected):
-    """The replacements a finished repair stage built (its il folder), for checking what it recorded."""
-    return {n: p.il / f"{n}.dll" for n in selected}
+    """The assemblies a finished repair stage built (its il folder), for checking what it recorded."""
+    names = set(selected)
+    if p.pack:
+        names.update(a.name for a in p.pack.assemblies)
+    return {n: p.il / f"{n}.dll" for n in names}
 
 
 def build_replacement(p, asm, out, selected, produced):
     """A pack assembly's replacement: the pack's C# sources as an assembly of the same name, compiled with the .NET
     Framework's csc (C# 5) against the class libraries and engine modules UnityLinker links it with, and against the
     earlier replacements this repair run built (`produced`)."""
-    if not (p.pack and p.pack.is_mono):
+    if not (p.pack and (p.pack.is_mono or p.dn2cpp_backend)):
         p.need("unity")
     refs = replacement_references(p, asm, selected, produced)
     unsafe_flag = ["-unsafe+"] if asm.replacement.unsafe else []
@@ -1426,7 +1458,7 @@ def stable_private_impl_name(dll):
 # --- link -----------------------------------------------------------------------------------------
 
 def stage_link(p, a):
-    if not (p.dn2cpp_backend and p.pack.is_mono):
+    if not p.dn2cpp_backend:
         p.need("unity")
     after = check_chain(p, a, "link")
     invalidate(p, "link")
@@ -1443,7 +1475,7 @@ def stage_link(p, a):
         for n in names:
             shutil.copy2(p.il / f"{n}.dll", pool / f"{n}.dll")
             seen.add(f"{n}.dll".lower())
-        if p.pack.is_mono:
+        if p.pack.is_mono or p.try_tool("unity") is None:
             for mod in sorted((p.rewind_out / "assemblies").glob("*.dll")):
                 if is_dn2cpp_bcl(mod.stem):
                     continue

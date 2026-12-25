@@ -136,11 +136,16 @@ if (persistentCalls is not null)
     persistentCallArgTypes = PersistentCalls.ReadArgTypes(persistentCalls);
 }
 
+int splitBytes = 1 << 20;
+if (int.TryParse(Environment.GetEnvironmentVariable("DN2CPP_SPLIT_BYTES"), out int splitOverride))
+    splitBytes = splitOverride;
+
 var options = new TranspileOptions
 {
     Input = input,
     References = references,
     OutDir = outDir,
+    SplitBytes = splitBytes,
     AutoRef = autoRef,
     DefaultRefDir = AppContext.BaseDirectory,
     UseILDiet = useILDiet,
