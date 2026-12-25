@@ -1,11 +1,12 @@
 // LineRenderer and TrailRenderer icalls (render/line.h): the positions (a trail's points), widths, colours and the
-// shared settings. The width curve as an AnimationCurve (GetWidthCurveCopy, SetWidthCurve) copies keys both ways; the
-// colour gradient as a Gradient object (GetColorGradientCopy, SetColorGradient), BakeMesh and Simplify stay stubs.
-// startWidth, endWidth, startColor and endColor read and write the curve's and gradient's ends.
+// shared settings. Both widthCurve (AnimationCurve) and colorGradient (Gradient) copy keys both ways; BakeMesh and
+// Simplify stay stubs. startWidth, endWidth, startColor and endColor read and write the curve's and gradient's ends.
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "bindings/direct.h"
+#include "core/gradient.h"
 #include "player/player.h"
 #include "render/line.h"
 #include "scripting/icalls.h"
@@ -21,17 +22,22 @@ namespace {
 LineRenderer* line(intptr_t self) { return object_cast<LineRenderer>(self); }
 TrailRenderer* trail(intptr_t self) { return object_cast<TrailRenderer>(self); }
 
-// The width curve's first or last key, made if the curve is empty (a constant 1 over the line).
+// The width curve's first or last key: setting startWidth on a 1-key curve updates key 0 in place (matching Unity),
+// whereas setting endWidth on a 1-key curve splits it into 2 keys at t=0 and t=1.
 NativeKeyframe& width_end(LineParameters* r, bool end) {
     if (r->width_curve.empty()) {
-        NativeKeyframe k0{}, k1{};
+        NativeKeyframe k0{};
         k0.time = 0;
         k0.value = 1;
-        k1.time = 1;
-        k1.value = 1;
-        k0.in_weight = k0.out_weight = k1.in_weight = k1.out_weight = 1.0f / 3;
-        r->width_curve.set_keys({k0, k1});
-    } else if (r->width_curve.keys.size() == 1) {
+        k0.in_weight = k0.out_weight = 1.0f / 3;
+        if (!end) {
+            r->width_curve.set_keys({k0});
+        } else {
+            NativeKeyframe k1 = k0;
+            k1.time = 1;
+            r->width_curve.set_keys({k0, k1});
+        }
+    } else if (end && r->width_curve.keys.size() == 1) {
         NativeKeyframe k1 = r->width_curve.keys[0];
         k1.time = 1;
         std::vector<NativeKeyframe> k = r->width_curve.keys;
@@ -43,21 +49,28 @@ NativeKeyframe& width_end(LineParameters* r, bool end) {
 }
 
 void set_width_end(const Object* obj, LineParameters* r, bool end, float v) {
+    (void)obj;
     NativeKeyframe& k = width_end(r, end);
-    k.value = r->width_multiplier != 0 ? v / r->width_multiplier : v;
-    if (r->width_multiplier == 0) {
-        r->width_multiplier = 1;
-        note_anim_target_write(obj, AnimWriteDomain::FloatField);
-    }
+    k.value = v / r->width_multiplier;
     std::vector<NativeKeyframe> keys = r->width_curve.keys;
     r->width_curve.set_keys(keys);
+}
+
+float quantize_color8(float f) {
+    constexpr float kInv255 = 1.0f / 255.0f;
+    return float(uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f)) * kInv255;
+}
+
+float quantize_time16(float t) {
+    return float(uint16_t(std::lround(std::clamp(t, 0.0f, 1.0f) * 65535.0f))) / 65535.0f;
 }
 
 Color color_end(const LineParameters* r, bool end) {
     const particles::Gradient& g = r->color_gradient;
     const int nc = std::clamp<int>(g.color_count, 1, 8), na = std::clamp<int>(g.alpha_count, 1, 8);
     const int ci = end ? nc - 1 : 0, ai = end ? na - 1 : 0;
-    return {g.colors[ci].r, g.colors[ci].g, g.colors[ci].b, g.alphas[ai]};
+    return {quantize_color8(g.colors[ci].r), quantize_color8(g.colors[ci].g), quantize_color8(g.colors[ci].b),
+            quantize_color8(g.alphas[ai])};
 }
 
 void set_color_end(LineParameters* r, bool end, const Color& c) {
@@ -77,8 +90,45 @@ void set_color_end(LineParameters* r, bool end, const Color& c) {
         g.alpha_count = 2;
     }
     const int ci = end ? g.color_count - 1 : 0, ai = end ? g.alpha_count - 1 : 0;
-    g.colors[ci] = {c.r, c.g, c.b, 1};
-    g.alphas[ai] = c.a;
+    g.colors[ci] = {quantize_color8(c.r), quantize_color8(c.g), quantize_color8(c.b), 1};
+    g.alphas[ai] = quantize_color8(c.a);
+}
+
+intptr_t color_gradient_copy(const LineParameters* r) {
+    NativeGradient ng;
+    if (r) {
+        const particles::Gradient& g = r->color_gradient;
+        ng.mode = int32_t(g.mode);
+        ng.color_count = uint8_t(std::clamp<int>(g.color_count, 1, 8));
+        ng.alpha_count = uint8_t(std::clamp<int>(g.alpha_count, 1, 8));
+        for (int i = 0; i < ng.color_count; ++i) {
+            ng.colors[i] = {g.colors[i].r, g.colors[i].g, g.colors[i].b, 1.0f};
+            ng.color_times[i] = g.color_times[i];
+        }
+        for (int i = 0; i < ng.alpha_count; ++i) {
+            ng.alphas[i] = g.alphas[i];
+            ng.alpha_times[i] = g.alpha_times[i];
+        }
+    }
+    return create_gradient(ng);
+}
+
+void set_color_gradient(LineParameters* r, intptr_t handle) {
+    if (!r) return;
+    NativeGradient ng;
+    if (!copy_gradient(handle, ng)) return;
+    particles::Gradient& g = r->color_gradient;
+    g.mode = uint8_t(std::clamp<int32_t>(ng.mode, 0, 2));
+    g.color_count = uint8_t(std::clamp<int>(ng.color_count, 1, 8));
+    g.alpha_count = uint8_t(std::clamp<int>(ng.alpha_count, 1, 8));
+    for (int i = 0; i < g.color_count; ++i) {
+        g.colors[i] = {ng.colors[i].r, ng.colors[i].g, ng.colors[i].b, 1.0f};
+        g.color_times[i] = quantize_time16(ng.color_times[i]);
+    }
+    for (int i = 0; i < g.alpha_count; ++i) {
+        g.alphas[i] = ng.alphas[i];
+        g.alpha_times[i] = quantize_time16(ng.alpha_times[i]);
+    }
 }
 
 intptr_t width_curve_copy(const LineParameters* r) {
@@ -141,7 +191,10 @@ RADICAL_ICALL("UnityEngine.LineRenderer::get_positionCount_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.LineRenderer::set_positionCount_Injected(System.IntPtr,System.Int32)", void,
               line_set_position_count, (intptr_t self, int32_t n)) {
-    if (LineRenderer* r = line(self)) r->positions.resize(size_t(std::max(0, n)), Vector3{0, 0, 0});
+    if (LineRenderer* r = line(self)) {
+        r->positions.resize(size_t(std::max(0, n)), Vector3{0, 0, 0});
+        r->invalidate_bounds();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.LineRenderer::GetPosition_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&)", void,
@@ -154,7 +207,10 @@ RADICAL_ICALL("UnityEngine.LineRenderer::GetPosition_Injected(System.IntPtr,Syst
 RADICAL_ICALL("UnityEngine.LineRenderer::SetPosition_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&)", void,
               line_set_position, (intptr_t self, int32_t i, const Vector3* p)) {
     LineRenderer* r = line(self);
-    if (r && p && i >= 0 && size_t(i) < r->positions.size()) r->positions[size_t(i)] = *p;
+    if (r && p && i >= 0 && size_t(i) < r->positions.size()) {
+        r->positions[size_t(i)] = *p;
+        r->invalidate_bounds();
+    }
 }
 
 // GetPositions(Vector3[]): fills as many as fit, returns the count copied.
@@ -174,6 +230,7 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositions_Injected(System.IntPtr,Uni
     if (!r || !span || !span->begin || span->length <= 0) return;
     const size_t n = std::min(size_t(span->length), r->positions.size());
     std::memcpy(r->positions.data(), span->begin, n * sizeof(Vector3));
+    r->invalidate_bounds();
 }
 
 // Get/SetPositions(NativeArray<Vector3>) and (NativeSlice<Vector3>): the container's pointer and its length.
@@ -192,6 +249,7 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     if (!r || !data || count <= 0) return;
     const size_t n = std::min(size_t(count), r->positions.size());
     std::memcpy(r->positions.data(), reinterpret_cast<const void*>(data), n * sizeof(Vector3));
+    r->invalidate_bounds();
 }
 
 #define LINE_PARAMETER_ICALLS(CLS, GET, P)                                                                          \
@@ -250,6 +308,14 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     RADICAL_ICALL("UnityEngine." #CLS "::SetWidthCurve_Injected(System.IntPtr,System.IntPtr)", void,                 \
                   P##_set_width_curve, (intptr_t self, intptr_t curve)) {                                           \
         set_width_curve(GET(self), curve);                                                                          \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::GetColorGradientCopy_Injected(System.IntPtr)", intptr_t,                   \
+                  P##_get_color_gradient, (intptr_t self)) {                                                        \
+        return color_gradient_copy(GET(self));                                                                      \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::SetColorGradient_Injected(System.IntPtr,System.IntPtr)", void,             \
+                  P##_set_color_gradient, (intptr_t self, intptr_t grad)) {                                         \
+        set_color_gradient(GET(self), grad);                                                                        \
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::get_textureScale_Injected(System.IntPtr,UnityEngine.Vector2&)", void,       \
                   P##_get_texture_scale, (intptr_t self, Vector2* out)) {                                           \

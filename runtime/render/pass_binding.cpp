@@ -627,6 +627,14 @@ inline void write_prop_value_fast(const CBParam& cp, const PropValue& pv, uint8_
         write_fast_mat(cp, m, buf, size);
         return;
     }
+    if (pv.type() == PropValue::Type::Int && (cp.type == 1 || cp.type == 2 || cp.type == 5)) {
+        const int32_t iv = pv.as_int();
+        const int n = std::clamp(cp.rows, 1, 4);
+        uint8_t* dst = buf + cp.offset;
+        const size_t room = size - size_t(cp.offset);
+        for (int i = 0; i < n && size_t(i + 1) * 4 <= room; ++i) std::memcpy(dst + size_t(i) * 4, &iv, 4);
+        return;
+    }
     float v[4];
     pv.copy_vec4(v);
     write_fast_vec(cp, v, buf, size);

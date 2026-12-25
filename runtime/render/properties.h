@@ -32,6 +32,7 @@ struct PropValue {
 
     Type type() const { return type_; }
     float as_float() const { return vec_component(0); }
+    int32_t as_int() const { return type_ == Type::Int ? u_.int_val : int32_t(vec_component(0)); }
     float vec_component(int idx) const;
     void copy_vec4(float dst[4]) const;
     void copy_matrix(float dst[16]) const;
@@ -47,9 +48,10 @@ struct PropValue {
         if (type_ != o.type_) return false;
         switch (type_) {
             case Type::Float:
-            case Type::Int:
             case Type::Vector:
                 return std::memcmp(u_.vec, o.u_.vec, sizeof u_.vec) == 0;
+            case Type::Int:
+                return u_.int_val == o.u_.int_val;
             case Type::Texture:
                 return u_.tex.ptr == o.u_.tex.ptr && std::memcmp(u_.tex.st, o.u_.tex.st, sizeof u_.tex.st) == 0;
             case Type::Matrix:
@@ -66,6 +68,7 @@ struct PropValue {
     }
 
     void set_float(float f);
+    void set_int(int32_t v);
     void set_vector(const float v[4]);
     void set_matrix(const float m[16]);
     void set_texture(Texture* t, const float st[4]);
@@ -76,6 +79,7 @@ private:
     Type type_ = Type::Float;
     union Storage {
         float vec[4];
+        int32_t int_val;
         struct {
             Texture* ptr;
             float st[4];
@@ -133,6 +137,7 @@ public:
         return (idx < props_.size() && props_[idx].first == id) ? &props_[idx].second : nullptr;
     }
     void set_float(int32_t id, float v);
+    void set_int(int32_t id, int32_t v);
     void set_vector(int32_t id, const float v[4]);
     void set_matrix(int32_t id, const float m[16]);
     void set_texture(int32_t id, Texture* t);

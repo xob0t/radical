@@ -121,12 +121,49 @@ void test_mesh(Obj self, Mesh& mesh) {
     uint32_t line[] = {99, 0, 1};
     Array elements{line, 3};
     set_indices(self, 1, 3, 1, elements.managed(), 1, 2, true, 0);
+    auto index_start = test_icall<uint32_t (*)(Obj, int32_t)>("UnityEngine.Mesh::GetIndexStartImpl(System.Int32)");
+    auto base_vertex = test_icall<uint32_t (*)(Obj, int32_t)>("UnityEngine.Mesh::GetBaseVertexImpl(System.Int32)");
     expect(indices(self, 0) == 0 && indices(self, 1) == 2 && topology(self, 1) == 3,
            "index slice populates only the requested line submesh");
+    if (index_start && base_vertex) {
+        uint32_t tri0[] = {0, 1, 0};
+        Array tri0_arr{tri0, 3};
+        set_indices(self, 0, 0, 1, tri0_arr.managed(), 0, 3, false, 0);
+        set_indices(self, 1, 3, 1, elements.managed(), 1, 2, false, 0);
+        expect(index_start(self, 0) == 0 && index_start(self, 1) == 3 && base_vertex(self, 0) == 0,
+               "GetIndexStart accumulates preceding submesh index counts");
+    }
+    // Clear preserves bounds (matching Unity 6000.3).
+    Bounds before_clear{};
+    bounds(self, &before_clear);
     clear(self, true);
-    expect(!vertices(self) && count(self) == 1 && has(self, 0), "Clear(true) keeps the layout");
+    Bounds after_clear{};
+    bounds(self, &after_clear);
+    expect(!vertices(self) && count(self) == 1 && has(self, 0) &&
+               !std::memcmp(&before_clear, &after_clear, sizeof before_clear),
+           "Clear(true) keeps the layout and preserves bounds");
     clear(self, false);
     expect(!has(self, 0), "Clear(false) drops the layout");
+
+    // RecalculateBounds bounds all vertices (including unreferenced), and RecalculateNormals is area-weighted.
+    {
+        Mesh m;
+        const Vector3 v[5] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 4}, {0, 4, 0}};
+        const uint32_t tris[6] = {0, 1, 2, 0, 3, 4};
+        m.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v), 5, false);
+        m.set_indices(0, 0, tris, 3, false, 0);  // only refs 0,1,2
+        m.recalculate_bounds();
+        expect(m.center.z == 2.0f && m.extents.z == 2.0f, "RecalculateBounds covers unreferenced vertices");
+        m.set_indices(0, 0, tris, 6, false, 0);
+        m.recalculate_normals();
+        std::vector<uint8_t> nbuf;
+        expect(m.get_channel(1, gfx::AttribFormat::Float32, 3, nbuf) && nbuf.size() == 5 * 12,
+               "RecalculateNormals produces normals for all vertices");
+        Vector3 n0{};
+        std::memcpy(&n0, nbuf.data(), sizeof n0);
+        // Area-weighted sum: (0,0,1) + (-16,0,0) normalized -> x ~ -0.99805, z ~ 0.06238
+        expect(n0.x < -0.99f && n0.z > 0.05f && n0.z < 0.07f, "RecalculateNormals uses area-weighted face cross products");
+    }
 }
 
 void test_float16_channel_conversion() {

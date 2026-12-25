@@ -163,8 +163,8 @@ RADICAL_ICALL("UnityEngine.Texture::set_filterMode_Injected(System.IntPtr,UnityE
 
 RADICAL_ICALL("UnityEngine.Texture::set_wrapMode_Injected(System.IntPtr,UnityEngine.TextureWrapMode)", void,
               texture_set_wrap_mode, (intptr_t self, int32_t mode)) {
-    if (Texture* t = object_cast<Texture>(self); t && (t->wrap_u != mode || t->wrap_v != mode)) {
-        t->wrap_u = t->wrap_v = mode;
+    if (Texture* t = object_cast<Texture>(self); t && (t->wrap_u != mode || t->wrap_v != mode || t->wrap_w != mode)) {
+        t->wrap_u = t->wrap_v = t->wrap_w = mode;
         bump_texture_state_generation();
     }
 }
@@ -178,6 +178,45 @@ RADICAL_ICALL("UnityEngine.Texture::get_filterMode_Injected(System.IntPtr)", int
 RADICAL_ICALL("UnityEngine.Texture::get_wrapMode_Injected(System.IntPtr)", int32_t, texture_get_wrap_mode, (intptr_t self)) {
     Texture* t = object_cast<Texture>(self);
     return t ? t->wrap_u : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Texture::get_wrapModeU_Injected(System.IntPtr)", int32_t, texture_get_wrap_u, (intptr_t self)) {
+    Texture* t = object_cast<Texture>(self);
+    return t ? t->wrap_u : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Texture::set_wrapModeU_Injected(System.IntPtr,UnityEngine.TextureWrapMode)", void,
+              texture_set_wrap_u, (intptr_t self, int32_t mode)) {
+    if (Texture* t = object_cast<Texture>(self); t && t->wrap_u != mode) {
+        t->wrap_u = mode;
+        bump_texture_state_generation();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Texture::get_wrapModeV_Injected(System.IntPtr)", int32_t, texture_get_wrap_v, (intptr_t self)) {
+    Texture* t = object_cast<Texture>(self);
+    return t ? t->wrap_v : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Texture::set_wrapModeV_Injected(System.IntPtr,UnityEngine.TextureWrapMode)", void,
+              texture_set_wrap_v, (intptr_t self, int32_t mode)) {
+    if (Texture* t = object_cast<Texture>(self); t && t->wrap_v != mode) {
+        t->wrap_v = mode;
+        bump_texture_state_generation();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Texture::get_wrapModeW_Injected(System.IntPtr)", int32_t, texture_get_wrap_w, (intptr_t self)) {
+    Texture* t = object_cast<Texture>(self);
+    return t ? t->wrap_w : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Texture::set_wrapModeW_Injected(System.IntPtr,UnityEngine.TextureWrapMode)", void,
+              texture_set_wrap_w, (intptr_t self, int32_t mode)) {
+    if (Texture* t = object_cast<Texture>(self); t && t->wrap_w != mode) {
+        t->wrap_w = mode;
+        bump_texture_state_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Texture::get_anisoLevel_Injected(System.IntPtr)", int32_t, texture_get_aniso, (intptr_t self)) {
@@ -212,6 +251,15 @@ RADICAL_DIRECT_PROP("UnityEngine.Texture", anisoLevel, int32_t, "System.Int32", 
 RADICAL_DIRECT_SET("UnityEngine.Texture::set_wrapMode(UnityEngine.TextureWrapMode)", texture_set_wrap_direct,
                    texture_set_wrap_mode, int32_t)
 RADICAL_DIRECT_GET("UnityEngine.Texture::get_wrapMode()", int32_t, texture_get_wrap_direct, texture_get_wrap_mode)
+RADICAL_DIRECT_SET("UnityEngine.Texture::set_wrapModeU(UnityEngine.TextureWrapMode)", texture_set_wrap_u_direct,
+                   texture_set_wrap_u, int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_wrapModeU()", int32_t, texture_get_wrap_u_direct, texture_get_wrap_u)
+RADICAL_DIRECT_SET("UnityEngine.Texture::set_wrapModeV(UnityEngine.TextureWrapMode)", texture_set_wrap_v_direct,
+                   texture_set_wrap_v, int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_wrapModeV()", int32_t, texture_get_wrap_v_direct, texture_get_wrap_v)
+RADICAL_DIRECT_SET("UnityEngine.Texture::set_wrapModeW(UnityEngine.TextureWrapMode)", texture_set_wrap_w_direct,
+                   texture_set_wrap_w, int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_wrapModeW()", int32_t, texture_get_wrap_w_direct, texture_get_wrap_w)
 
 // --- Texture2D ----------------------------------------------------------------------------
 
@@ -291,37 +339,21 @@ bool read_for_script(Texture2D* t, int x, int y, int w, int h, int mip, const ch
     return false;
 }
 
+// Unity's CPU pixel accessors (GetPixel, SetPixel, GetPixelBilinear) wrap only for Repeat (0) and clamp for
+// Clamp (1), Mirror (2), and MirrorOnce (3).
 int wrap_texel_coord(int i, int n, int wrap_mode) {
     if (n <= 1) return 0;
-    switch (wrap_mode) {
-        case 1:  // Clamp
-            return std::clamp(i, 0, n - 1);
-        case 2: {  // Mirror
-            const int period = 2 * n;
-            int m = i % period;
-            if (m < 0) m += period;
-            return m < n ? m : (period - 1 - m);
-        }
-        case 3:  // MirrorOnce
-            return std::clamp(i < 0 ? -i - 1 : i, 0, n - 1);
-        default: {  // 0: Repeat
-            int m = i % n;
-            return m < 0 ? m + n : m;
-        }
+    if (wrap_mode == 0) {  // Repeat
+        int m = i % n;
+        return m < 0 ? m + n : m;
     }
+    return std::clamp(i, 0, n - 1);
 }
 
 float wrap_uv_range(float u, int wrap_mode) {
     if (!std::isfinite(u)) return 0.0f;
-    switch (wrap_mode) {
-        case 1: return std::clamp(u, 0.0f, 1.0f);  // Clamp
-        case 2: {  // Mirror (period 2)
-            float m = std::fmod(u, 2.0f);
-            return m < 0.0f ? m + 2.0f : m;
-        }
-        case 3: return std::clamp(u, -1.0f, 1.0f);  // MirrorOnce
-        default: return u - std::floor(u);          // 0: Repeat
-    }
+    if (wrap_mode == 0) return u - std::floor(u);  // Repeat
+    return std::clamp(u, 0.0f, 1.0f);              // Clamp / Mirror / MirrorOnce
 }
 
 Color lerp_color(const Color& a, const Color& b, float t) {
@@ -353,8 +385,10 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixels_Injected(System.IntPtr,System.In
     if (!color) return nullptr;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(color, size_t(w) * size_t(h));
     auto* out = static_cast<Color*>(managed::array_data(arr));
+    constexpr float kInv255 = 1.0f / 255.0f;
     for (size_t i = 0; i < rgba.size() / 4; i++)
-        out[i] = {rgba[4 * i] / 255.0f, rgba[4 * i + 1] / 255.0f, rgba[4 * i + 2] / 255.0f, rgba[4 * i + 3] / 255.0f};
+        out[i] = {rgba[4 * i] * kInv255, rgba[4 * i + 1] * kInv255, rgba[4 * i + 2] * kInv255,
+                  rgba[4 * i + 3] * kInv255};
     return arr;
 }
 
@@ -386,9 +420,8 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System
     if (!c) return;
     *c = {0, 0, 0, 0};
     if (!t || t->width <= 0 || t->height <= 0) return;
-    // Out-of-range coordinates clamp (the default wrap mode's answer).
-    x = std::clamp(x, 0, t->width - 1);
-    y = std::clamp(y, 0, t->height - 1);
+    x = wrap_texel_coord(x, t->width, t->wrap_u);
+    y = wrap_texel_coord(y, t->height, t->wrap_v);
     // Hot fast path: already-loaded readable RGBA8 mip 0 (zero C-heap allocations).
     if (mip == 0 && t->readable && (!t->source || t->source_loaded) && t->stored_width == 0 && t->pixels_level == 0 &&
         t->pixel_format == gfx::Format::RGBA8) {
@@ -417,8 +450,9 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixelBilinearImpl_Injected(System.IntPt
     u = wrap_uv_range(u, t->wrap_u);
     v = wrap_uv_range(v, t->wrap_v);
     const int w = t->width, h = t->height;
-    const float fx = u * float(w) - 0.5f;
-    const float fy = v * float(h) - 0.5f;
+    // Unity samples GetPixelBilinear at u * width, v * height (without a -0.5 texel-center bias).
+    const float fx = u * float(w);
+    const float fy = v * float(h);
     const float f0x = std::floor(fx);
     const float f0y = std::floor(fy);
     const int x0 = int(f0x), y0 = int(f0y);
@@ -483,21 +517,53 @@ size_t prepare_pixels(Texture2D* t) {
         t->pixels.resize(n);
         t->pixel_format = gfx::Format::RGBA16F;
         t->pixels_level = 0;
+    } else if (t->texture_format == fmt::tex::Alpha8 || t->texture_format == fmt::tex::R8) {
+        t->load_source();
+        t->revoke_prewarm_eviction();
+        t->clear_stored();
+        const gfx::Format want_fmt = t->texture_format == fmt::tex::Alpha8 ? gfx::Format::A8 : gfx::Format::R8;
+        const size_t n = size_t(t->width) * t->height;
+        if (t->pixel_format != want_fmt || t->pixels_level) {
+            t->pixels.clear();
+            bump_texture_state_generation();
+        }
+        t->pixels.resize(n);
+        t->pixel_format = want_fmt;
+        t->pixels_level = 0;
     } else {
         t->cpu_rgba8();
     }
     t->pixels_have_mips = false;
     t->dirty = true;
-    return t->pixel_format == gfx::Format::RGBA16F ? 8 : 4;
+    if (t->pixel_format == gfx::Format::RGBA16F) return 8;
+    if (t->pixel_format == gfx::Format::A8 || t->pixel_format == gfx::Format::R8) return 1;
+    return 4;
 }
 
-void write_color(uint8_t* dst, size_t stride, Color c) {
+void write_color(uint8_t* dst, const Texture2D* t, size_t stride, Color c) {
     if (stride == 8) return write_half_color(dst, c);
     auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    if (stride == 1) {
+        dst[0] = (t->pixel_format == gfx::Format::A8) ? u8(c.a) : u8(c.r);
+        return;
+    }
     dst[0] = u8(c.r);
     dst[1] = u8(c.g);
     dst[2] = u8(c.b);
-    dst[3] = u8(c.a);
+    dst[3] = (t->texture_format == fmt::tex::RGB24) ? 255 : u8(c.a);
+}
+
+void write_rgba8_pixel(uint8_t* dst, const Texture2D* t, size_t stride, const uint8_t* src) {
+    if (stride == 8) {
+        expand_half_colors(dst, src, 1);
+    } else if (stride == 1) {
+        dst[0] = (t->pixel_format == gfx::Format::A8) ? src[3] : src[0];
+    } else {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = (t->texture_format == fmt::tex::RGB24) ? 255 : src[3];
+    }
 }
 
 }  // namespace
@@ -507,11 +573,16 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetAllPixels32_Injected(System.IntPtr,Unit
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || colors->length <= 0) return;
     if (t->width <= 0 || t->height <= 0) return;
-    size_t want = size_t(t->width) * size_t(t->height) * 4;
+    const size_t n_px = std::min(size_t(t->width) * size_t(t->height), size_t(colors->length));
     const size_t stride = prepare_pixels(t);
-    size_t copy_bytes = std::min(want, size_t(colors->length) * 4);
-    if (stride == 8) expand_half_colors(t->pixels.data(), static_cast<const uint8_t*>(colors->begin), copy_bytes / 4);
-    else std::memcpy(t->pixels.data(), colors->begin, copy_bytes);
+    const auto* src = static_cast<const uint8_t*>(colors->begin);
+    if (stride == 8) {
+        expand_half_colors(t->pixels.data(), src, n_px);
+    } else if (stride == 4 && t->texture_format != fmt::tex::RGB24) {
+        std::memcpy(t->pixels.data(), src, n_px * 4);
+    } else {
+        for (size_t i = 0; i < n_px; ++i) write_rgba8_pixel(t->pixels.data() + i * stride, t, stride, src + i * 4);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::SetBlockOfPixels32_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)",
@@ -530,8 +601,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetBlockOfPixels32_Injected(System.IntPtr,
             size_t si = size_t(row) * size_t(w) + size_t(col);
             if (si >= size_t(colors->length)) break;
             auto* dst = t->pixels.data() + (size_t(dy) * t->width + dx) * stride;
-            if (stride == 8) expand_half_colors(dst, src + si * 4, 1);
-            else std::memcpy(dst, src + si * 4, 4);
+            write_rgba8_pixel(dst, t, stride, src + si * 4);
         }
     }
 }
@@ -552,17 +622,20 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,Syste
             if (dx < 0 || dx >= t->width) continue;
             size_t si = size_t(row) * size_t(w) + size_t(col);
             if (si >= size_t(colors->length)) break;
-            write_color(t->pixels.data() + (size_t(dy) * t->width + dx) * stride, stride, src[si]);
+            write_color(t->pixels.data() + (size_t(dy) * t->width + dx) * stride, t, stride, src[si]);
         }
     }
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
               void, texture2d_set_pixel, (intptr_t self, int32_t image, int32_t mip, int32_t x, int32_t y, const Color* c)) {
+    (void)image;
     auto* t = object_cast<Texture2D>(self);
-    if (!t || !t->readable || mip != 0 || !c || x < 0 || y < 0 || x >= t->width || y >= t->height) return;
+    if (!t || !t->readable || mip != 0 || !c || t->width <= 0 || t->height <= 0) return;
+    x = wrap_texel_coord(x, t->width, t->wrap_u);
+    y = wrap_texel_coord(y, t->height, t->wrap_v);
     const size_t stride = prepare_pixels(t);
-    write_color(t->pixels.data() + (size_t(y) * t->width + x) * stride, stride, *c);
+    write_color(t->pixels.data() + (size_t(y) * t->width + x) * stride, t, stride, *c);
 }
 
 RADICAL_DIRECT_GET("UnityEngine.Texture2D::get_isReadable()", bool, texture2d_readable_direct, texture2d_get_is_readable)

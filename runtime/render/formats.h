@@ -21,6 +21,7 @@ enum : int32_t {
     R32_SInt = 41, R32G32_SInt = 42, R32G32B32A32_SInt = 44,
     R16_SFloat = 45, R16G16_SFloat = 46, R16G16B16A16_SFloat = 48,
     R32_SFloat = 49, R32G32_SFloat = 50, R32G32B32A32_SFloat = 52,
+    A8_UNorm = 55,
     B8G8R8_SRGB = 56, B8G8R8A8_SRGB = 57, B8G8R8_UNorm = 58, B8G8R8A8_UNorm = 59,
     B4G4R4A4_UNormPack16 = 67, B5G6R5_UNormPack16 = 69, B5G5R5A1_UNormPack16 = 71,
     B10G11R11_UFloatPack32 = 74, A2B10G10R10_UNormPack32 = 75,

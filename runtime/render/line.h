@@ -58,7 +58,16 @@ public:
     bool apply_active_color_space = true;
 
     bool looped() const;  // loop, with at least three positions
+    void invalidate_bounds() noexcept { bounds_dirty_ = true; }
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+    void compute_world_bounds(Vector3& center, Vector3& extents) const override;
+
+private:
+    float bounds_half_width() const;
+    mutable float cached_bounds_pad_ = -1.0f;
+    mutable size_t cached_bounds_count_ = 0;
+    mutable bool cached_bounds_world_ = true;
+    mutable bool bounds_dirty_ = true;
 };
 
 // The centre of the line's positions in world space (for sorting), in one pass over them.

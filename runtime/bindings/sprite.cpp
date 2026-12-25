@@ -568,22 +568,10 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.I
     auto* r = object_cast<Renderer>(self);
     if (!r) return;
     MaterialPropertyBlock* mpb = property_block(mpb_ptr);
-    if (!mpb || mpb->props.all().empty()) {
+    if (!mpb) {
         // SetPropertyBlock(null) clears user overrides while SpriteRenderer keeps its sprite's _MainTex at draw time.
         r->clear_property_block();
         return;
-    }
-    // If the user fetched a SpriteRenderer's block via GetPropertyBlock and passed it back with only its unchanged
-    // sprite _MainTex, avoid allocating rare_ or copying+erasing.
-    if (r->class_id == ClassID::SpriteRenderer && mpb->props.all().size() == 1) {
-        auto* sr = static_cast<SpriteRenderer*>(r);
-        if (sr->sprite && !sr->sprite->is_destroyed() && sr->sprite->texture) {
-            const auto& sole = mpb->props.all()[0];
-            if (sole.first == prop_main_tex() && sole.second.texture() == sr->sprite->texture) {
-                r->clear_property_block();
-                return;
-            }
-        }
     }
     PropertySheet& pb = r->edit_property_block();
     pb = mpb->props;
@@ -599,7 +587,6 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.I
             }
         }
     }
-    r->has_property_block = !pb.all().empty();
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.IntPtr,System.IntPtr)", void,
@@ -607,7 +594,7 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.I
     auto* r = object_cast<Renderer>(self);
     MaterialPropertyBlock* mpb = property_block(mpb_ptr);
     if (!r || !mpb) return;
-    const PropertySheet* pb = r->property_block_if_any();
+    const PropertySheet* pb = r->global_property_block();
     if (pb) mpb->props = *pb;
     else mpb->props.clear();
     if (r->class_id == ClassID::SpriteRenderer) {
@@ -628,12 +615,25 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.I
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex_Injected(System.IntPtr,System.IntPtr,System.Int32)",
               void, renderer_set_property_block_idx, (intptr_t self, intptr_t mpb_ptr, int32_t mat_index)) {
-    renderer_set_property_block(self, mpb_ptr);
+    auto* r = object_cast<Renderer>(self);
+    if (!r || mat_index < 0) return;
+    MaterialPropertyBlock* mpb = property_block(mpb_ptr);
+    if (!mpb) {
+        r->clear_property_block_for_material(mat_index);
+        return;
+    }
+    PropertySheet& pb = r->edit_property_block_for_material(mat_index);
+    pb = mpb->props;
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex_Injected(System.IntPtr,System.IntPtr,System.Int32)",
               void, renderer_get_property_block_idx, (intptr_t self, intptr_t mpb_ptr, int32_t mat_index)) {
-    renderer_get_property_block(self, mpb_ptr);
+    auto* r = object_cast<Renderer>(self);
+    MaterialPropertyBlock* mpb = property_block(mpb_ptr);
+    if (!r || !mpb) return;
+    const PropertySheet* pb = r->property_block_for_material(mat_index);
+    if (pb) mpb->props = *pb;
+    else mpb->props.clear();
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::HasPropertyBlock_Injected(System.IntPtr)", bool, renderer_has_property_block,

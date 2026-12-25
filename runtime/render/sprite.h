@@ -140,11 +140,17 @@ public:
         }
     };
     // Allocate extra materials, property blocks, custom bounds and lightmap state on demand.
+    struct MaterialBlockSlot {
+        bool set = false;
+        PropertySheet props;
+    };
     struct Rare {
         Lightmap baked, realtime;
         std::vector<Material*> extra_shared;
         std::vector<Material*> instanced_materials;
         PropertySheet property_block;
+        bool has_global_property_block = false;
+        std::vector<MaterialBlockSlot> material_property_blocks;
         Vector3 custom_bounds_center{0, 0, 0};
         Vector3 custom_bounds_extents{0, 0, 0};
     };
@@ -199,9 +205,30 @@ public:
     void forget_material(const Material* m);
     void forget_materials(const std::vector<const Material*>& sorted);
 
-    const PropertySheet* property_block_if_any() const { return (has_property_block && rare_) ? &rare_->property_block : nullptr; }
+    const PropertySheet* property_block_if_any() const {
+        return (has_property_block && rare_ && rare_->has_global_property_block && !rare_->property_block.empty())
+                   ? &rare_->property_block
+                   : nullptr;
+    }
+    const PropertySheet* global_property_block() const {
+        return (has_property_block && rare_ && rare_->has_global_property_block) ? &rare_->property_block : nullptr;
+    }
+    const PropertySheet* property_block_for_material(int32_t mat_index) const {
+        if (!has_property_block || !rare_ || mat_index < 0 || size_t(mat_index) >= rare_->material_property_blocks.size())
+            return nullptr;
+        const auto& slot = rare_->material_property_blocks[size_t(mat_index)];
+        return slot.set ? &slot.props : nullptr;
+    }
+    bool has_nonempty_material_property_blocks() const {
+        if (!has_property_block || !rare_) return false;
+        for (const auto& slot : rare_->material_property_blocks)
+            if (slot.set && !slot.props.empty()) return true;
+        return false;
+    }
     PropertySheet& edit_property_block(bool from_animator = false);
+    PropertySheet& edit_property_block_for_material(int32_t mat_index);
     void clear_property_block();
+    void clear_property_block_for_material(int32_t mat_index);
     void forget_property_block_texture(const Texture* t);
     void forget_property_block_textures(const std::vector<const Texture*>& sorted);
 

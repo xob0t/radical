@@ -68,7 +68,7 @@ int32_t to_render_texture_format(int32_t gf) {
 
 int32_t from_texture_format(int32_t tf, bool srgb) {
     switch (tf) {
-        case tex::Alpha8: return R8_UNorm;
+        case tex::Alpha8: return A8_UNorm;
         case tex::ARGB4444: return B4G4R4A4_UNormPack16;
         case tex::RGB24: return srgb ? R8G8B8_SRGB : R8G8B8_UNorm;
         case tex::RGBA32: case tex::ARGB32: return srgb ? R8G8B8A8_SRGB : R8G8B8A8_UNorm;
@@ -101,6 +101,7 @@ int32_t to_texture_format(int32_t gf) {
         case R8G8B8_SRGB: case R8G8B8_UNorm: return tex::RGB24;
         case B8G8R8A8_SRGB: case B8G8R8A8_UNorm: return tex::BGRA32;
         case R8_SRGB: case R8_UNorm: return tex::R8;
+        case A8_UNorm: return tex::Alpha8;
         case R8G8_SRGB: case R8G8_UNorm: return tex::RG16;
         case R16_SFloat: return tex::RHalf;
         case R16G16_SFloat: return tex::RGHalf;
@@ -167,7 +168,8 @@ bool three_channel(int32_t gf) {
 // UNorm colour formats of 8 bits a channel or fewer: R8..R8G8B8A8 (sRGB and UNorm), B8G8R8(A8), the 16-bit packed
 // ones (R4G4B4A4 .. A1R5G5B5).
 bool unorm8_or_less(int32_t gf) {
-    return (gf >= R8_SRGB && gf <= R8G8B8A8_UNorm) || (gf >= B8G8R8_SRGB && gf <= B8G8R8A8_UNorm) || (gf >= 66 && gf <= 72);
+    return (gf >= R8_SRGB && gf <= R8G8B8A8_UNorm) || gf == A8_UNorm || (gf >= B8G8R8_SRGB && gf <= B8G8R8A8_UNorm) ||
+           (gf >= 66 && gf <= 72);
 }
 }  // namespace
 
@@ -239,6 +241,7 @@ gfx::Format to_device(int32_t gf) {
         case R8G8B8A8_SRGB: case R8G8B8A8_UNorm: return gfx::Format::RGBA8;
         case B8G8R8A8_SRGB: case B8G8R8A8_UNorm: return gfx::Format::BGRA8;
         case R8_SRGB: case R8_UNorm: return gfx::Format::R8;
+        case A8_UNorm: return gfx::Format::A8;
         case R8G8_SRGB: case R8G8_UNorm: return gfx::Format::RG8;
         case R16_SFloat: return gfx::Format::R16F;
         case R16G16_SFloat: return gfx::Format::RG16F;

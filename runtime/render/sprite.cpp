@@ -872,24 +872,63 @@ void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
 }
 
 PropertySheet& Renderer::edit_property_block(bool from_animator) {
+    Rare& r = ensure_rare();
+    r.has_global_property_block = true;
     has_property_block = true;
     if (anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, from_animator);
-    return ensure_rare().property_block;
+    return r.property_block;
+}
+
+PropertySheet& Renderer::edit_property_block_for_material(int32_t mat_index) {
+    Rare& r = ensure_rare();
+    const size_t idx = size_t(std::max<int32_t>(0, mat_index));
+    if (r.material_property_blocks.size() <= idx) r.material_property_blocks.resize(idx + 1);
+    r.material_property_blocks[idx].set = true;
+    has_property_block = true;
+    if (anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
+    return r.material_property_blocks[idx].props;
 }
 
 void Renderer::clear_property_block() {
-    const bool had = has_property_block || (rare_ && !rare_->property_block.empty());
-    has_property_block = false;
-    if (rare_) rare_->property_block.clear();
+    const bool had = has_property_block || (rare_ && (rare_->has_global_property_block || !rare_->property_block.empty()));
+    if (rare_) {
+        rare_->has_global_property_block = false;
+        rare_->property_block.clear();
+        bool any = false;
+        for (const auto& slot : rare_->material_property_blocks)
+            if (slot.set) { any = true; break; }
+        has_property_block = any;
+    } else {
+        has_property_block = false;
+    }
+    if (had && anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
+}
+
+void Renderer::clear_property_block_for_material(int32_t mat_index) {
+    if (!rare_ || mat_index < 0 || size_t(mat_index) >= rare_->material_property_blocks.size()) return;
+    auto& slot = rare_->material_property_blocks[size_t(mat_index)];
+    const bool had = slot.set;
+    slot.set = false;
+    slot.props.clear();
+    bool any = rare_->has_global_property_block;
+    if (!any) {
+        for (const auto& s : rare_->material_property_blocks)
+            if (s.set) { any = true; break; }
+    }
+    has_property_block = any;
     if (had && anim_material_bound) note_anim_target_write(this, AnimWriteDomain::Material, false);
 }
 
 void Renderer::forget_property_block_texture(const Texture* t) {
-    if (rare_) rare_->property_block.forget_texture(t);
+    if (!rare_) return;
+    rare_->property_block.forget_texture(t);
+    for (auto& slot : rare_->material_property_blocks) slot.props.forget_texture(t);
 }
 
 void Renderer::forget_property_block_textures(const std::vector<const Texture*>& sorted) {
-    if (rare_) rare_->property_block.forget_textures(sorted);
+    if (!rare_) return;
+    rare_->property_block.forget_textures(sorted);
+    for (auto& slot : rare_->material_property_blocks) slot.props.forget_textures(sorted);
 }
 
 void Renderer::set_custom_bounds(Vector3 center, Vector3 extents) {
@@ -922,7 +961,11 @@ void Renderer::copy_rare_from(const Renderer& src) {
                 if (m) m->note_renderer_ref(this);
             dr.baked = sr.baked;
             dr.realtime = sr.realtime;
-            if (src.has_property_block) dr.property_block = sr.property_block;
+            if (src.has_property_block) {
+                dr.has_global_property_block = sr.has_global_property_block;
+                dr.property_block = sr.property_block;
+                dr.material_property_blocks = sr.material_property_blocks;
+            }
             if (src.has_custom_bounds) {
                 dr.custom_bounds_center = sr.custom_bounds_center;
                 dr.custom_bounds_extents = sr.custom_bounds_extents;
@@ -938,6 +981,11 @@ void Renderer::add_renderer_memory(HeapBytes& h) const {
     h.add(rare_->instanced_materials.capacity() * sizeof(Material*));
     h.add(rare_->property_block.all().capacity() * sizeof(std::pair<int32_t, PropValue>));
     for (const auto& kv : rare_->property_block.all()) h.add(kv.second.heap_bytes());
+    h.add(rare_->material_property_blocks.capacity() * sizeof(MaterialBlockSlot));
+    for (const auto& slot : rare_->material_property_blocks) {
+        h.add(slot.props.all().capacity() * sizeof(std::pair<int32_t, PropValue>));
+        for (const auto& kv : slot.props.all()) h.add(kv.second.heap_bytes());
+    }
 }
 
 void Renderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
@@ -3478,7 +3526,9 @@ void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world,
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        submit_mesh_shadow_draw(mesh, first + s, *draw_world, draw_inv, draw_det3, mat, mpb, casting_mode, stream);
+        const PropertySheet* sub_mpb = mr->property_block_for_material(s);
+        submit_mesh_shadow_draw(mesh, first + s, *draw_world, draw_inv, draw_det3, mat,
+                                (sub_mpb && !sub_mpb->empty()) ? sub_mpb : mpb, casting_mode, stream);
     }
 }
 
@@ -3521,7 +3571,10 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat, mpb, nullptr, stream, inv_tcache, inv_idx);
+        const PropertySheet* sub_mpb = mr->property_block_for_material(s);
+        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat,
+                                        (sub_mpb && !sub_mpb->empty()) ? sub_mpb : mpb, nullptr, stream, inv_tcache,
+                                        inv_idx);
     }
     // `large_buffer` is local to this draw; flush any pending legacy deferred finals that reference it.
     if (large_buffer) flush_legacy_prepass_fast();
@@ -3829,7 +3882,7 @@ void draw_trail_renderer(TrailRenderer* tr, const Vector3& cam_forward) {
 }
 
 Material* strip_batch_material(const Renderer* r) {
-    if (!r || r->property_block_if_any() != nullptr) return nullptr;
+    if (!r || r->property_block_if_any() != nullptr || r->has_nonempty_material_property_blocks()) return nullptr;
     if (r->mask_interaction == 1 || r->mask_interaction == 2) return nullptr;
     Material* mat = r->active_material(0);
     if (!mat) mat = default_sprite_material();
