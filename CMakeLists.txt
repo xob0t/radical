@@ -1000,6 +1000,10 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     add_test(NAME mathf_intrinsics COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/mathf_intrinsics_test.py
              --work ${CMAKE_BINARY_DIR}/mathf-intrinsics)
     set_tests_properties(mathf_intrinsics PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
+    # dn2cpp runtime & codegen fast paths (inline interface/byref/casts, elem_addr_t, atomic alloc, entry-block cctor); skipped (77) like native_invokers.
+    add_test(NAME fastpath_opt COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/fastpath_opt_test.py
+             --work ${CMAKE_BINARY_DIR}/fastpath-opt)
+    set_tests_properties(fastpath_opt PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
     # The Unity conformance suite (docs/conformance.md): the probes in radical.exe against goldens recorded in Unity's
     # player; skipped (77) until the probes' player and its Radical build exist (tools/conformance/conformance.py).
     add_test(NAME unity_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
