@@ -552,6 +552,19 @@ public:
     // Whether a bus id has been given a bus (set_bus or add_bus_effect). Main thread.
     bool bus_allocated(int bus_id) const { return bus_id > 0 && bus_id < kMaxBuses && bus_allocated_[bus_id]; }
 
+    // Per-bus optional lock-free 512-frame mono tap + radix-2 FFT spectrum.
+    // Tap storage is allocated lazily on first set_bus_tap(bus_id, true); the mixer thread performs
+    // zero locks and zero heap allocations while writing tapped bus samples.
+    static constexpr int kBusTapFrames = 512;
+    static constexpr int kBusSpectrumBins = kBusTapFrames / 2;
+    void set_bus_tap(int bus_id, bool enabled);
+    // Copies the latest 512 mono samples from the bus tap, applies window_type
+    // (0=Rect, 1=Triangle, 2=Hamming, 3=Hanning, 4=Blackman, 5=BlackmanHarris), runs a 512-point
+    // radix-2 FFT, writes min(out_len, 256) normalized linear magnitudes (|X[k]| / 512) into
+    // out_magnitudes (zeroing any entries beyond 256), and returns the bin count written (or 0 if
+    // the bus is invalid or not tapped).
+    int get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int window_type) const;
+
     // DSP clock, in output frames and seconds.
     int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
     double dsp_time() const { return double(dsp_frames()) / double(config_.rate); }
@@ -723,6 +736,7 @@ public:
 private:
     struct Voice;
     struct BusEffectState;
+    struct BusTap;
     struct Bus;
     struct Command;
     struct CommandBatch;
@@ -841,6 +855,7 @@ private:
     std::unique_ptr<Reverb> zone_;  // mixer thread
     std::unique_ptr<float[]> zone_buf_;
     std::unique_ptr<Bus[]> buses_;  // kMaxBuses slots, allocated once in Mixer()
+    std::unique_ptr<BusTap> bus_taps_[kMaxBuses];  // lazily allocated on main thread when tapped; freed in ~Mixer()
     int bus_order_[kMaxBuses] = {};
     int bus_order_count_ = 0;
     int configured_bus_count_ = 0;

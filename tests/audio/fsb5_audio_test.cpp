@@ -2324,6 +2324,277 @@ void test_decode_once_byte_budget_and_multi_instance() {
     ClipAudio::set_decode_cache(0, 3.0);
 }
 
+void test_fsb5_xor_bitrev_decryption() {
+    auto bitrev = [](uint8_t b) -> uint8_t {
+        uint8_t r = 0;
+        for (int i = 0; i < 8; i++) {
+            r = uint8_t((r << 1) | (b & 1u));
+            b >>= 1;
+        }
+        return r;
+    };
+    auto encrypt = [&](const std::vector<uint8_t>& plain, std::string_view key) {
+        std::vector<uint8_t> enc(plain.size());
+        for (size_t i = 0; i < plain.size(); i++) {
+            enc[i] = bitrev(uint8_t(plain[i] ^ uint8_t(key[i % key.size()])));
+        }
+        return enc;
+    };
+
+    // Synthetic test key with prime length (13) so reads cross key boundaries at non-aligned offsets.
+    const std::string key = "test-key-13!!";
+    const std::string wrong_key = "wrong-key-999";
+
+    // 1. Direct Fsb5DecryptBytes random-access & cross-key-boundary seek check.
+    {
+        std::vector<uint8_t> plain(257);
+        for (size_t i = 0; i < plain.size(); i++) plain[i] = uint8_t((i * 37 + 11) & 0xff);
+        std::vector<uint8_t> enc = encrypt(plain, key);
+        std::vector<uint8_t> padded(40, 0xaa);
+        padded.insert(padded.end(), enc.begin(), enc.end());
+        auto base = std::make_shared<MemoryBytes>(padded);
+        Fsb5DecryptBytes dec(base, 40, plain.size(), key);
+        check(!dec.in_memory() && dec.data() == nullptr && dec.view(0, 4) == nullptr && dec.memory_prefix() == 0,
+              "fsb5_decrypt: decorator reports non-in-memory and no raw data/view");
+        check(dec.size() == plain.size(), "fsb5_decrypt: size matches encrypted slice");
+
+        // Read full range and multiple random slices crossing 13-byte key boundaries.
+        std::vector<uint8_t> got(plain.size());
+        check(dec.read(0, got.data(), got.size()) && got == plain, "fsb5_decrypt: full slice decrypts bit-exact");
+        for (uint64_t off : {uint64_t(1), uint64_t(12), uint64_t(13), uint64_t(14), uint64_t(31), uint64_t(200)}) {
+            const size_t len = size_t(std::min<uint64_t>(37, plain.size() - off));
+            std::vector<uint8_t> chunk(len);
+            check(dec.read(off, chunk.data(), len) &&
+                      std::memcmp(chunk.data(), plain.data() + off, len) == 0,
+                  "fsb5_decrypt: random-access seek across key boundary matches plaintext");
+        }
+        // Sub-slice using key_offset matches bank-relative key phase.
+        Fsb5DecryptBytes sub_dec(base, 40 + 19, 50, key, 19);
+        std::vector<uint8_t> sub_got(50);
+        check(sub_dec.read(7, sub_got.data(), 29) &&
+                  std::memcmp(sub_got.data(), plain.data() + 19 + 7, 29) == 0,
+              "fsb5_decrypt: key_offset sub-slice decrypts at exact bank-relative key phase");
+        // Out-of-bounds read fails cleanly.
+        uint8_t tmp[4];
+        check(!dec.read(plain.size(), tmp, 1) && !dec.read(plain.size() - 2, tmp, 4),
+              "fsb5_decrypt: out-of-bounds reads rejected");
+    }
+
+    // Build a 2-subsound FSB5 bank: subsound 0 = PCM16 ramp, subsound 1 = Vorbis 440 Hz sine.
+    SoundSpec pcm_spec;
+    pcm_spec.rate_index = 9;  // 48000 Hz
+    pcm_spec.ch_index = 0;    // mono
+    pcm_spec.samples = 512;
+    pcm_spec.payload.resize(512 * 2);
+    for (int i = 0; i < 512; i++) {
+        const int16_t v = int16_t((i - 256) * 64);
+        pcm_spec.payload[size_t(2 * i)] = uint8_t(v & 0xff);
+        pcm_spec.payload[size_t(2 * i + 1)] = uint8_t((uint16_t(v) >> 8) & 0xff);
+    }
+
+    std::vector<uint8_t> vorbis_payload;
+    uint32_t vorbis_crc = 0;
+    check(encode_fsb5_vorbis(2, 48000, 4800, 0.30f, vorbis_payload, vorbis_crc),
+          "fsb5_decrypt: encode Vorbis payload");
+    SoundSpec vorb_spec;
+    vorb_spec.rate_index = 9;  // 48000 Hz
+    vorb_spec.ch_index = 1;    // stereo
+    vorb_spec.samples = 4800;
+    vorb_spec.payload = vorbis_payload;
+    {
+        ExtraChunkSpec vc{11, {}};
+        put32(vc.body, vorbis_crc);
+        vorb_spec.chunks.push_back(vc);
+    }
+
+    const std::vector<uint8_t> plain_pcm_fsb = build_fsb5(Codec::PCM16, {pcm_spec}, 1, 16);
+    const std::vector<uint8_t> enc_pcm_fsb = encrypt(plain_pcm_fsb, key);
+    const std::vector<uint8_t> plain_vorb_fsb = build_fsb5(Codec::Vorbis, {vorb_spec}, 1, 16);
+    const std::vector<uint8_t> enc_vorb_fsb = encrypt(plain_vorb_fsb, key);
+
+    // 2. Encrypted raw FSB5: rejected without key & with wrong key, accepted with right key.
+    set_fsb5_decrypt_key({});
+    {
+        MemoryBytes raw_enc(enc_pcm_fsb);
+        Fsb5Bank parsed;
+        Fsb5Location loc;
+        std::string err;
+        check(!locate_fsb5(raw_enc, loc, &err), "fsb5_decrypt: encrypted raw FSB5 rejected with no key");
+        set_fsb5_decrypt_key(wrong_key);
+        check(!locate_fsb5(raw_enc, loc, &err), "fsb5_decrypt: encrypted raw FSB5 rejected with wrong key");
+        set_fsb5_decrypt_key(key);
+        check(parse_fsb5_bank(raw_enc, parsed, &err, &loc) && loc.offset == 0 && loc.encrypted &&
+                  parsed.sounds.size() == 1 && parsed.sounds[0].samples == 512,
+              "fsb5_decrypt: encrypted raw FSB5 located and parsed with right key");
+
+        // Decode PCM16 subsound via Fsb5DecryptBytes (both CompressedInMemory and Streaming) and seek across key boundary.
+        if (parsed.sounds.size() == 1) {
+            const Fsb5Sound& s = parsed.sounds[0];
+            auto enc_base = std::make_shared<MemoryBytes>(enc_pcm_fsb);
+            auto sub_slice = std::make_shared<Fsb5DecryptBytes>(enc_base, loc.offset + s.data_offset, s.data_size, key,
+                                                                s.data_offset);
+            auto mem_clip = ClipAudio::from_sound("enc-pcm-mem", s, sub_slice, LoadType::CompressedInMemory, &err);
+            auto str_clip = ClipAudio::from_sound("enc-pcm-str", s, sub_slice, LoadType::Streaming, &err);
+            check(mem_clip && mem_clip->ready() && str_clip && str_clip->ready(),
+                  "fsb5_decrypt: encrypted PCM16 loads for both CompressedInMemory and Streaming");
+            if (mem_clip && str_clip) {
+                auto dm = mem_clip->open(137);
+                auto ds = str_clip->open(137);
+                float pm[64]{}, ps[64]{};
+                check(dm && ds && dm->read(pm, 64) == 64 && ds->read(ps, 64) == 64,
+                      "fsb5_decrypt: seeked reads succeed across key boundary");
+                float max_err = 0.0f;
+                for (int i = 0; i < 64; i++) {
+                    const float expected = float((137 + i - 256) * 64) / 32768.0f;
+                    max_err = std::max(max_err, std::fabs(pm[i] - expected));
+                    max_err = std::max(max_err, std::fabs(ps[i] - expected));
+                }
+                check(max_err < 1e-4f, "fsb5_decrypt: seeked PCM16 samples match exact plaintext ramp");
+            }
+        }
+    }
+
+    // 3. Encrypted RIFF FEV/SND (both 32-byte aligned and unaligned SND+8) + Vorbis streaming decode.
+    for (bool align32 : {true, false}) {
+        const std::vector<uint8_t> riff_enc = wrap_riff_fev(enc_vorb_fsb, align32 ? 101 : 100, align32);
+        auto tracked = std::make_shared<TrackingBytes>(riff_enc);
+        Fsb5Bank parsed;
+        Fsb5Location loc;
+        std::string err;
+
+        set_fsb5_decrypt_key(wrong_key);
+        check(!parse_fsb5_bank(*tracked, parsed, &err, &loc),
+              align32 ? "fsb5_decrypt: encrypted RIFF (aligned) rejected with wrong key"
+                      : "fsb5_decrypt: encrypted RIFF (unaligned) rejected with wrong key");
+
+        tracked->reset_stats();
+        set_fsb5_decrypt_key(key);
+        check(parse_fsb5_bank(*tracked, parsed, &err, &loc) && loc.encrypted && loc.size == enc_vorb_fsb.size() &&
+                  parsed.sounds.size() == 1 && parsed.sounds[0].codec == Codec::Vorbis,
+              align32 ? "fsb5_decrypt: encrypted RIFF (aligned) parsed cleanly"
+                      : "fsb5_decrypt: encrypted RIFF (unaligned) parsed cleanly");
+        if (align32) check((loc.offset % 32u) == 0, "fsb5_decrypt: aligned RIFF encrypted FSB5 is 32-byte aligned");
+        check(tracked->total_bytes_read < 4096, "fsb5_decrypt: bounded header read on encrypted RIFF");
+
+        if (parsed.sounds.size() == 1) {
+            const Fsb5Sound& s = parsed.sounds[0];
+            auto sub_slice = std::make_shared<Fsb5DecryptBytes>(tracked, loc.offset + s.data_offset, s.data_size, key,
+                                                                s.data_offset);
+            auto clip = ClipAudio::from_sound("enc-vorb", s, sub_slice, LoadType::Streaming, &err);
+            check(clip && clip->ready(), "fsb5_decrypt: encrypted RIFF Vorbis streaming clip ready");
+            if (clip) {
+                auto dec = clip->open(0);
+                std::vector<float> buf(1024 * 2);
+                int64_t total = 0;
+                double energy = 0.0;
+                for (int64_t n; dec && (n = dec->read(buf.data(), 1024)) > 0;) {
+                    for (int64_t i = 0; i < n * 2; i++) energy += double(buf[size_t(i)]) * double(buf[size_t(i)]);
+                    total += n;
+                }
+                check(total == 4800 && energy > 10.0 && dec && dec->packet_errors() == 0,
+                      "fsb5_decrypt: encrypted RIFF Vorbis decodes full 4800 frames with non-silent sine energy");
+            }
+        }
+    }
+
+    // 4. Plaintext raw FSB5 and plaintext RIFF FEV/SND still work cleanly (encrypted == false) while a key is set!
+    {
+        set_fsb5_decrypt_key(key);
+        MemoryBytes plain_raw(plain_pcm_fsb);
+        Fsb5Bank parsed;
+        Fsb5Location loc;
+        std::string err;
+        check(parse_fsb5_bank(plain_raw, parsed, &err, &loc) && !loc.encrypted && parsed.sounds.size() == 1,
+              "fsb5_decrypt: plaintext raw FSB5 still parses as unencrypted when key is set");
+
+        const std::vector<uint8_t> plain_riff = wrap_riff_fev(plain_pcm_fsb, 101, true);
+        MemoryBytes plain_riff_bytes(plain_riff);
+        check(parse_fsb5_bank(plain_riff_bytes, parsed, &err, &loc) && !loc.encrypted && parsed.sounds.size() == 1,
+              "fsb5_decrypt: plaintext RIFF FEV/SND still parses as unencrypted when key is set");
+    }
+
+    // 5. Clearing key restores rejection of encrypted banks.
+    set_fsb5_decrypt_key({});
+    {
+        MemoryBytes raw_enc(enc_pcm_fsb);
+        Fsb5Location loc;
+        std::string err;
+        check(!locate_fsb5(raw_enc, loc, &err), "fsb5_decrypt: cleared key rejects encrypted bank again");
+    }
+
+    // 6. Edge cases: short keys (1-byte & 3-byte), empty-key passthrough, multi-subsound non-key-aligned offset,
+    //    and error messages must never leak the configured decryption key.
+    {
+        for (const std::string& short_key : {std::string("K"), std::string("a!9")}) {
+            const std::vector<uint8_t> enc_short = encrypt(plain_pcm_fsb, short_key);
+            MemoryBytes mb(enc_short);
+            Fsb5Bank parsed;
+            Fsb5Location loc;
+            std::string err;
+            set_fsb5_decrypt_key(short_key);
+            check(parse_fsb5_bank(mb, parsed, &err, &loc) && loc.encrypted && parsed.sounds.size() == 1 &&
+                      parsed.sounds[0].samples == 512,
+                  "fsb5_decrypt: short key (1-byte / 3-byte) locates and parses encrypted FSB5");
+        }
+
+        // Empty key in Fsb5DecryptBytes acts as a clean identity passthrough (no div-by-zero).
+        std::vector<uint8_t> plain_bytes = {1, 2, 3, 4, 5, 6, 7, 8};
+        auto plain_mb = std::make_shared<MemoryBytes>(plain_bytes);
+        Fsb5DecryptBytes empty_dec(plain_mb, 0, plain_bytes.size(), "", 0);
+        std::vector<uint8_t> passthrough(plain_bytes.size());
+        check(empty_dec.read(0, passthrough.data(), passthrough.size()) && passthrough == plain_bytes,
+              "fsb5_decrypt: empty key acts as safe passthrough");
+
+        // Multi-subsound encrypted bank: subsound 1 starts at a non-key-aligned offset (key.size() == 13).
+        SoundSpec s_first = pcm_spec;
+        SoundSpec s_second;
+        s_second.rate_index = 9;
+        s_second.ch_index = 0;
+        s_second.samples = 256;
+        s_second.payload.resize(256 * 2);
+        for (int i = 0; i < 256; i++) {
+            const int16_t v = int16_t(12000 - i * 40);
+            s_second.payload[size_t(2 * i)] = uint8_t(v & 0xff);
+            s_second.payload[size_t(2 * i + 1)] = uint8_t((uint16_t(v) >> 8) & 0xff);
+        }
+        const std::vector<uint8_t> plain_two = build_fsb5(Codec::PCM16, {s_first, s_second}, 1, 16);
+        const std::vector<uint8_t> enc_two = encrypt(plain_two, key);
+        auto enc_two_mb = std::make_shared<MemoryBytes>(enc_two);
+        Fsb5Bank parsed_two;
+        Fsb5Location loc_two;
+        std::string err;
+        set_fsb5_decrypt_key(key);
+        check(parse_fsb5_bank(*enc_two_mb, parsed_two, &err, &loc_two) && loc_two.encrypted &&
+                  parsed_two.sounds.size() == 2 && (parsed_two.sounds[1].data_offset % key.size()) != 0,
+              "fsb5_decrypt: multi-subsound encrypted bank parses with non-key-aligned subsound 1 offset");
+        if (parsed_two.sounds.size() == 2) {
+            const Fsb5Sound& sub1 = parsed_two.sounds[1];
+            auto sub1_slice = std::make_shared<Fsb5DecryptBytes>(enc_two_mb, loc_two.offset + sub1.data_offset,
+                                                                 sub1.data_size, key, sub1.data_offset);
+            auto clip1 = ClipAudio::from_sound("enc-sub1", sub1, sub1_slice, LoadType::CompressedInMemory, &err);
+            auto dec1 = clip1 ? clip1->open(17) : nullptr;
+            float out1[32]{};
+            check(dec1 && dec1->read(out1, 32) == 32, "fsb5_decrypt: subsound 1 decodes cleanly after seek");
+            float max_err = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                const float want = float(12000 - (17 + i) * 40) / 32768.0f;
+                max_err = std::max(max_err, std::fabs(out1[i] - want));
+            }
+            check(max_err < 1e-4f, "fsb5_decrypt: subsound 1 samples match exact plaintext at non-key-aligned offset");
+        }
+
+        // Wrong-key error message must never leak the secret key.
+        const std::string secret_marker = "SUPER_SECRET_KEY_MARKER_99";
+        set_fsb5_decrypt_key(secret_marker);
+        MemoryBytes raw_enc(enc_pcm_fsb);
+        Fsb5Location loc_fail;
+        std::string fail_err;
+        check(!locate_fsb5(raw_enc, loc_fail, &fail_err) && fail_err.find(secret_marker) == std::string::npos,
+              "fsb5_decrypt: locate_fsb5 error message never leaks key material");
+        set_fsb5_decrypt_key({});
+    }
+}
+
 int main() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
@@ -2339,6 +2610,7 @@ int main() {
     test_clip_decompress_safety();
     test_c_heap_eviction_hysteresis();
     test_decode_once_byte_budget_and_multi_instance();
+    test_fsb5_xor_bitrev_decryption();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

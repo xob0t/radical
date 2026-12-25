@@ -118,6 +118,7 @@ struct CachedFsb5Bank {
     std::shared_ptr<SharedFile> file;
     Fsb5Location location;
     Fsb5Bank bank;
+    std::shared_ptr<const std::vector<uint8_t>> decrypt_key;
 };
 
 struct Fsb5BankPathKey {
@@ -307,6 +308,38 @@ ResolvedAudioPolicy resolve_audio_policy(bool vita, bool frame_driven, const std
     return out;
 }
 
+std::string resolve_output_kind(bool disable_audio, const std::string& audio_env, const std::string& window_env,
+                                bool ignore_disable_env, std::string* wav_path_out, bool log_warnings) {
+    if (wav_path_out) wav_path_out->clear();
+    std::string spec = audio_env;
+    const bool explicit_audio = !spec.empty();
+    if (!explicit_audio) {
+        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
+        // RADICAL_AUDIO, a window other than the normal one means null.
+        spec = window_env.empty() || window_env == "normal" ? "device" : "null";
+        if (log_warnings && spec == "null")
+            RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window_env.c_str());
+    }
+    std::string kind = spec;
+    if (spec.compare(0, 4, "wav:") == 0) {
+        kind = "wav";
+        if (wav_path_out) *wav_path_out = spec.substr(4);
+    }
+    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
+        if (log_warnings) RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
+        kind = "null";
+    }
+    const bool ignore_disable = ignore_disable_env || explicit_audio;
+    if (disable_audio && !ignore_disable) {
+        if (log_warnings) RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
+        kind = "null";
+    } else if (disable_audio && log_warnings) {
+        RLOG("audio", "AudioManager.m_DisableAudio is set, overridden by %s: output %s",
+             explicit_audio ? "RADICAL_AUDIO" : "RADICAL_AUDIO_IGNORE_DISABLE=1", kind.c_str());
+    }
+    return kind;
+}
+
 namespace {
 
 struct OutputConfig {
@@ -317,37 +350,16 @@ struct OutputConfig {
 
 OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings) {
     OutputConfig out;
-    std::string spec = env("RADICAL_AUDIO");
-    if (spec.empty()) {
-        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
-        // RADICAL_AUDIO, a window other than the normal one means null.
-        const std::string window = env("RADICAL_WINDOW");
-        spec = window.empty() || window == "normal" ? "device" : "null";
-        if (log_warnings && spec == "null")
-            RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window.c_str());
-    }
-    std::string kind = spec;
-    if (spec.compare(0, 4, "wav:") == 0) {
-        kind = "wav";
-        out.wav_path = spec.substr(4);
-    }
-    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
-        if (log_warnings) RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
-        kind = "null";
-    }
-    if (am.disable_audio) {
-        if (log_warnings) RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
-        kind = "null";
-    }
+    out.kind = resolve_output_kind(am.disable_audio, env("RADICAL_AUDIO"), env("RADICAL_WINDOW"),
+                                   env("RADICAL_AUDIO_IGNORE_DISABLE") == "1", &out.wav_path, log_warnings);
     const std::string clock = env("RADICAL_AUDIO_CLOCK");
     const bool deterministic = player::timing::deterministic();
-    out.frame_driven = frame_driven_clock(kind, clock, deterministic);
+    out.frame_driven = frame_driven_clock(out.kind, clock, deterministic);
     if (log_warnings && clock == "frames" && !out.frame_driven)
         RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
-    if (log_warnings && clock.empty() && kind == "null" && deterministic)
+    if (log_warnings && clock.empty() && out.kind == "null" && deterministic)
         RLOG("audio", "deterministic run (RADICAL_FIXED_DT): the null mixer follows the frames "
                       "(RADICAL_AUDIO_CLOCK=realtime for the wall clock)");
-    out.kind = std::move(kind);
     return out;
 }
 
@@ -692,13 +704,22 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
         }
     }
 
+    const uint64_t key_gen = fsb5_decrypt_key_generation();
+    const std::shared_ptr<const std::vector<uint8_t>> decrypt_key = fsb5_decrypt_key();
+    const std::string_view key_view =
+        (decrypt_key && !decrypt_key->empty())
+            ? std::string_view(reinterpret_cast<const char*>(decrypt_key->data()), decrypt_key->size())
+            : std::string_view{};
+
     auto cached = std::make_shared<CachedFsb5Bank>();
     cached->file = std::move(opened.file);
     FileBytes whole(cached->file, 0, cached->file->size());
-    if (!parse_fsb5_bank(whole, cached->bank, error, &cached->location)) return nullptr;
+    if (!parse_fsb5_bank(whole, cached->bank, key_view, error, &cached->location)) return nullptr;
+    if (cached->location.encrypted) cached->decrypt_key = decrypt_key;
     traced.done(uint32_t(cached->bank.sounds.size()));
 
     std::lock_guard<platform::Mutex> lock(g_fsb5_banks_mutex);
+    if (fsb5_decrypt_key_generation() != key_gen) return cached;
     auto [it, added] = g_fsb5_banks.emplace(opened.cache_key, std::move(cached));
     if (cache_path) g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
     return it->second;
@@ -784,23 +805,35 @@ bool make_fsb5_clip_audio(const std::string& bank_path, int32_t subsound_index, 
     // is deferred once a real-time loader is running.
     async_payload_out = !stream && use_async_fsb5();
     const bool deferred = stream || async_payload_out;
+    const bool encrypted = bank->location.encrypted && bank->decrypt_key && !bank->decrypt_key->empty();
+    const uint64_t sub_bank_offset = s.data_offset;
     if (deferred) {
         std::shared_ptr<SharedFile> file = bank->file;
+        std::shared_ptr<const std::vector<uint8_t>> key = encrypted ? bank->decrypt_key : nullptr;
         audio_out = ClipAudio::deferred_sound(
             name_out, s, load_type,
-            [file = std::move(file), payload_offset, payload_size](std::string* err_out,
-                                                                   double*) -> std::shared_ptr<Bytes> {
+            [file = std::move(file), key = std::move(key), encrypted, payload_offset, payload_size,
+             sub_bank_offset](std::string* err_out, double*) -> std::shared_ptr<Bytes> {
                 try {
-                    return std::make_shared<FileBytes>(file, payload_offset, payload_size);
+                    std::shared_ptr<Bytes> slice = std::make_shared<FileBytes>(file, payload_offset, payload_size);
+                    if (encrypted && key && !key->empty()) {
+                        slice = std::make_shared<Fsb5DecryptBytes>(std::move(slice), 0, payload_size, key,
+                                                                   sub_bank_offset);
+                    }
+                    return slice;
                 } catch (const std::bad_alloc&) {
                     if (err_out) *err_out = "out of memory";
                     return nullptr;
                 }
             });
     } else {
-        std::shared_ptr<FileBytes> slice;
+        std::shared_ptr<Bytes> slice;
         try {
             slice = std::make_shared<FileBytes>(bank->file, payload_offset, payload_size);
+            if (encrypted) {
+                slice = std::make_shared<Fsb5DecryptBytes>(std::move(slice), 0, payload_size, bank->decrypt_key,
+                                                           sub_bank_offset);
+            }
         } catch (const std::bad_alloc&) {
             RWARN("audio", "CreateFsb5Clip('%s', %d): out of memory", matched.c_str(), subsound_index);
             return false;
@@ -2131,6 +2164,10 @@ void clear_fsb5_bank_cache() {
     g_fsb5_bank_paths.clear();
 }
 
+void set_fsb5_key(std::string_view key) {
+    if (set_fsb5_decrypt_key(key)) clear_fsb5_bank_cache();
+}
+
 void end_frame(double dt) {
     if (!g.mixer) return;
     g.mixer->flush_staged();  // bus effect edits made after update_frame
@@ -2316,6 +2353,7 @@ void shutdown() {
     }
     g_fsb5_clip_meta.clear();
     g_pending_vorbis_prewarms.clear();
+    set_fsb5_decrypt_key({});
     clear_fsb5_bank_cache();
     {
         std::lock_guard<platform::Mutex> lock(g_files_mutex);

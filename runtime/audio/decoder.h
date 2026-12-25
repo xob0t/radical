@@ -28,27 +28,6 @@ inline double now_seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-class Bytes {
-public:
-    virtual ~Bytes() = default;
-    virtual uint64_t size() const = 0;
-    // Reads exactly len bytes at offset (relative to the range). False past the end or on error.
-    virtual bool read(uint64_t offset, void* dst, size_t len) = 0;
-    // True when reads never touch a file, so the mixer thread may decode from it.
-    virtual bool in_memory() const = 0;
-    // Memory ranges: the bytes themselves, else null.
-    virtual const uint8_t* data() const { return nullptr; }
-    // The `len` bytes at `offset` if they are in memory (all of a memory range, or a file range's read-ahead),
-    // else null.
-    virtual const uint8_t* view(uint64_t offset, size_t len) const {
-        const uint8_t* d = data();
-        return d && offset <= size() && len <= size() - offset ? d + offset : nullptr;
-    }
-    // Bytes from the start held in memory (view() shows any range inside them): all of a memory range, a file
-    // range's read-ahead, else 0.
-    virtual uint64_t memory_prefix() const { return data() ? size() : 0; }
-};
-
 class MemoryBytes : public Bytes {
 public:
     explicit MemoryBytes(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}

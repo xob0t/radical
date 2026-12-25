@@ -1,12 +1,18 @@
 // AudioMixer (audio/audio_mixer.h, bindings/audio_mixer.cpp): a source routed to a group plays at the group chain's
 // volume; snapshots and their transitions, SetFloat / GetFloat / ClearFloat on exposed parameters, group pitch and
 // mute, a mixer played into another's group, and Play On Awake. Null frame-driven output; the mix is read directly.
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "test_env.h"
@@ -285,6 +291,279 @@ void test_room(audio::Mixer& m, int argc, char** argv) {
     room.update(.5f);
     expect(!room.groups[1].reverbs.empty() && room.groups[1].reverbs[0].sent[0] == -1200,
            "snapshot transition interpolates dry level in millibels");
+}
+
+void test_bus_tap_and_spectrum(audio::Mixer& m) {
+    const int rate = m.rate();
+    const int block = m.config().block;
+    constexpr int kTapBus = 10;
+    constexpr int kUntappedBus = 11;
+    m.set_bus(kTapBus, 0, 1.0f, 1.0f);
+    m.set_bus(kUntappedBus, 0, 1.0f, 1.0f);
+
+    // Untapped and invalid bus IDs must return 0.
+    float spec[300]{};
+    expect(m.get_bus_spectrum(0, spec, 256, 0) == 0, "bus tap: bus 0 (invalid) returns 0");
+    expect(m.get_bus_spectrum(-1, spec, 256, 0) == 0, "bus tap: negative bus returns 0");
+    expect(m.get_bus_spectrum(audio::Mixer::kMaxBuses, spec, 256, 0) == 0, "bus tap: out-of-range bus returns 0");
+    expect(m.get_bus_spectrum(kUntappedBus, spec, 256, 0) == 0, "bus tap: untapped bus returns 0");
+    expect(m.get_bus_spectrum(kTapBus, spec, 256, 0) == 0, "bus tap: bus returns 0 before SetBusTap(true)");
+
+    // Enable tap via Radical.Audio::SetBusTap icall and check Radical.Audio::GetBusSpectrum icall.
+    auto set_tap_icall = icall<void (*)(int32_t, bool)>("Radical.Audio::SetBusTap(System.Int32,System.Boolean)");
+    auto get_spec_icall =
+        icall<int32_t (*)(int32_t, Il2CppArray*, int32_t)>("Radical.Audio::GetBusSpectrum(System.Int32,System.Single[],System.Int32)");
+    auto set_key_icall = icall<void (*)(Il2CppString*)>("Radical.Audio::SetFsb5Key(System.String)");
+    expect(set_tap_icall && get_spec_icall && set_key_icall,
+           "bus tap & fsb5 key icalls are registered");
+    if (!set_tap_icall || !get_spec_icall) return;
+
+    set_tap_icall(kTapBus, true);
+
+    // Pure sine wave aligned to exact FFT bin k = 16 (frequency = 16 * rate / 512).
+    constexpr int kBin = 16;
+    constexpr double kTwoPi = 6.28318530717958647692;
+    const int clip_frames = std::max(block * 4, 4096);
+    std::vector<int16_t> sine(static_cast<size_t>(clip_frames));
+    for (int i = 0; i < clip_frames; i++) {
+        const double v = 0.8 * std::sin(kTwoPi * double(kBin) * double(i) / double(audio::Mixer::kBusTapFrames));
+        sine[size_t(i)] = int16_t(std::lrint(v * 32767.0));
+    }
+    auto sine_clip = audio::ClipAudio::from_pcm16("sine_bin16", sine, 1, rate);
+    audio::Source s;
+    m.set_clip(s, sine_clip);
+    m.set_loop(s, true);
+    m.set_source_bus(s, kTapBus, 1.0f);
+    m.play(s);
+
+    std::vector<float> mix_out(size_t(block) * 2, 0.0f);
+    for (int i = 0; i < 4; i++) m.render(mix_out.data(), block);
+    m.collect();
+
+    // Rectangular window (0): exact single-bin peak at bin 16 (~A/2 = 0.4), negligible elsewhere.
+    std::fill(std::begin(spec), std::end(spec), 99.0f);
+    const int n_rect = m.get_bus_spectrum(kTapBus, spec, 300, 0);
+    int peak_bin = 0;
+    float peak_val = 0.0f;
+    float off_peak_max = 0.0f;
+    for (int i = 0; i < 256; i++) {
+        if (spec[i] > peak_val) {
+            peak_val = spec[i];
+            peak_bin = i;
+        }
+    }
+    for (int i = 0; i < 256; i++) {
+        if (i != kBin) off_peak_max = std::max(off_peak_max, spec[i]);
+    }
+    bool tail_zeroed = true;
+    for (int i = 256; i < 300; i++) {
+        if (spec[i] != 0.0f) tail_zeroed = false;
+    }
+    expect(n_rect == 256, "bus tap: GetBusSpectrum returns min(out_len, 256) == 256");
+    expect(peak_bin == kBin && std::fabs(peak_val - 0.4f) < 0.02f && off_peak_max < 1e-3f,
+           "bus tap: Rectangular FFT peaks sharply at exact bin 16 (~0.4) with ~0 off-bin leakage");
+    expect(tail_zeroed, "bus tap: entries beyond 256 are zeroed when out_len > 256");
+
+    // All standard window functions (1=Triangle, 2=Hamming, 3=Hanning, 4=Blackman, 5=BlackmanHarris) peak at bin 16.
+    bool all_windows_ok = true;
+    for (int win = 1; win <= 5; win++) {
+        float wspec[256]{};
+        const int nw = m.get_bus_spectrum(kTapBus, wspec, 256, win);
+        int wbin = 0;
+        float wpeak = 0.0f;
+        float far_max = 0.0f;
+        for (int i = 0; i < 256; i++) {
+            if (wspec[i] > wpeak) {
+                wpeak = wspec[i];
+                wbin = i;
+            }
+            if (std::abs(i - kBin) > 4) far_max = std::max(far_max, wspec[i]);
+        }
+        if (nw != 256 || wbin != kBin || wpeak < 0.1f || far_max > wpeak * 0.05f) all_windows_ok = false;
+    }
+    expect(all_windows_ok, "bus tap: Triangle/Hamming/Hanning/Blackman/BlackmanHarris windows all peak sharply at bin 16");
+
+    // Verify GetBusSpectrum icall via mock Il2CppArray with out_len < 256 (e.g. 64).
+    {
+        struct MockFloatArray {
+            uint32_t len;
+            float* data;
+        };
+        float small_out[64]{};
+        MockFloatArray arr{64, small_out};
+        auto prev_len = il2cpp::il2cpp_array_length;
+        auto prev_data = il2cpp::il2cpp_array_data_ptr;
+        il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<MockFloatArray*>(a)->len; };
+        il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<MockFloatArray*>(a)->data; };
+        const int32_t written = get_spec_icall(kTapBus, reinterpret_cast<Il2CppArray*>(&arr), 3);
+        const int32_t untapped_written = get_spec_icall(kUntappedBus, reinterpret_cast<Il2CppArray*>(&arr), 3);
+        il2cpp::il2cpp_array_length = prev_len;
+        il2cpp::il2cpp_array_data_ptr = prev_data;
+        int ibin = 0;
+        float ipeak = 0.0f;
+        for (int i = 0; i < 64; i++) {
+            if (small_out[i] > ipeak) {
+                ipeak = small_out[i];
+                ibin = i;
+            }
+        }
+        expect(written == 64 && ibin == kBin && ipeak > 0.15f && untapped_written == 0,
+               "bus tap: GetBusSpectrum icall writes min(len, 256), peaks at bin 16, returns 0 on untapped bus");
+    }
+
+    // Quiet bus returns ~0 after stopping the source and rendering >= 512 silent frames.
+    m.stop(s, true);
+    for (int i = 0; i < 4; i++) m.render(mix_out.data(), block);
+    m.collect();
+    float quiet_spec[256]{};
+    const int n_quiet = m.get_bus_spectrum(kTapBus, quiet_spec, 256, 0);
+    float quiet_max = 0.0f;
+    for (float v : quiet_spec) quiet_max = std::max(quiet_max, v);
+    expect(n_quiet == 256 && quiet_max < 1e-5f, "bus tap: quiet bus returns ~0 across all bins");
+
+    // Disabling tap returns 0 immediately.
+    set_tap_icall(kTapBus, false);
+    expect(m.get_bus_spectrum(kTapBus, quiet_spec, 256, 0) == 0,
+           "bus tap: disabled tap returns 0 immediately");
+
+    // Edge cases: nullptr / out_len <= 0 / out-of-range window_type / NaN+Inf sanitization / concurrent render+read.
+    {
+        set_tap_icall(kTapBus, true);
+        expect(m.get_bus_spectrum(kTapBus, nullptr, 256, 0) == 0, "bus tap: nullptr output returns 0");
+        expect(m.get_bus_spectrum(kTapBus, quiet_spec, 0, 0) == 0 && m.get_bus_spectrum(kTapBus, quiet_spec, -4, 0) == 0,
+               "bus tap: out_len <= 0 returns 0");
+        // Out-of-range window_type falls back cleanly to Rectangular without UB/crash.
+        float fallback_spec[256]{};
+        expect(m.get_bus_spectrum(kTapBus, fallback_spec, 256, -7) == 256 &&
+                   m.get_bus_spectrum(kTapBus, fallback_spec, 256, 99) == 256,
+               "bus tap: out-of-range window_type handled safely");
+
+        // Concurrent render() (writer) and get_bus_spectrum() (reader) stress test: every returned bin must be finite
+        // and non-negative, and zero tearing/garbage values should occur.
+        m.play(s);
+        std::atomic<bool> stop_flag{false};
+        std::atomic<bool> reader_bad{false};
+        std::atomic<int> reader_ok{0};
+        std::thread reader([&] {
+            float buf[256]{};
+            while (!stop_flag.load(std::memory_order_relaxed)) {
+                const int n = m.get_bus_spectrum(kTapBus, buf, 256, 3);
+                if (n < 0 || n > 256) {
+                    reader_bad.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                for (int i = 0; i < n; i++) {
+                    if (!std::isfinite(buf[i]) || buf[i] < 0.0f) {
+                        reader_bad.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                if (n == 256) reader_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        for (int i = 0; i < 400; i++) m.render(mix_out.data(), block);
+        stop_flag.store(true, std::memory_order_relaxed);
+        reader.join();
+        m.stop(s, true);
+        m.collect();
+        expect(!reader_bad.load() && reader_ok.load() > 0,
+               "bus tap: concurrent render() + get_bus_spectrum() stress returns finite non-negative spectra");
+        set_tap_icall(kTapBus, false);
+    }
+
+    // Also exercise Radical.Audio::SetFsb5Key icall + audio::set_fsb5_key end-to-end with encrypted bank file.
+    if (set_key_icall) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmp = fs::temp_directory_path(ec) / "radical_audio_mixer_fsb5_key_test";
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp / "StreamingAssets", ec);
+
+        // Build a minimal 1-subsound PCM16 FSB5 bank and encrypt it with a synthetic key.
+        auto put32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; i++) b.push_back(uint8_t(v >> (8 * i)));
+        };
+        auto put64 = [](std::vector<uint8_t>& b, uint64_t v) {
+            for (int i = 0; i < 8; i++) b.push_back(uint8_t(v >> (8 * i)));
+        };
+        std::vector<uint8_t> pcm_bytes(64 * 2);
+        for (int i = 0; i < 64; i++) {
+            const int16_t v = 16384;
+            pcm_bytes[size_t(2 * i)] = uint8_t(v & 0xff);
+            pcm_bytes[size_t(2 * i + 1)] = uint8_t((uint16_t(v) >> 8) & 0xff);
+        }
+        std::vector<uint8_t> fsb;
+        fsb.insert(fsb.end(), {'F', 'S', 'B', '5'});
+        put32(fsb, 1);  // version
+        put32(fsb, 1);  // 1 sound
+        put32(fsb, 8);  // sample_headers
+        put32(fsb, 0);  // name_table
+        put32(fsb, uint32_t(pcm_bytes.size()));
+        put32(fsb, uint32_t(audio::Codec::PCM16));
+        fsb.resize(0x3c, 0);
+        const uint64_t packed = (9ull << 1) | (0ull << 5) | (0ull << 7) | (64ull << 34);
+        put64(fsb, packed);
+        fsb.insert(fsb.end(), pcm_bytes.begin(), pcm_bytes.end());
+
+        const std::string test_key = "icall-test-key!";
+        auto bitrev = [](uint8_t b) {
+            uint8_t r = 0;
+            for (int i = 0; i < 8; i++) {
+                r = uint8_t((r << 1) | (b & 1u));
+                b >>= 1;
+            }
+            return r;
+        };
+        std::vector<uint8_t> enc(fsb.size());
+        for (size_t i = 0; i < fsb.size(); i++)
+            enc[i] = bitrev(uint8_t(fsb[i] ^ uint8_t(test_key[i % test_key.size()])));
+
+        const fs::path bank_path = tmp / "StreamingAssets" / "enc.bank";
+        {
+            std::ofstream f(bank_path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(enc.data()), std::streamsize(enc.size()));
+        }
+
+        const std::string prev_sa = player::state.streaming_assets_path;
+        const std::string prev_data = player::state.data_path;
+        player::state.streaming_assets_path = (tmp / "StreamingAssets").generic_string();
+        player::state.data_path = tmp.generic_string();
+
+        audio::set_fsb5_key({});
+        expect(audio::create_fsb5_clip("enc.bank", 0, false) == nullptr,
+               "SetFsb5Key: encrypted bank rejected when no key is set");
+        Span key_span(test_key.c_str());
+        set_key_icall(reinterpret_cast<Il2CppString*>(&key_span));
+        AudioClip* c_mem = audio::create_fsb5_clip("enc.bank", 0, false);
+        AudioClip* c_str = audio::create_fsb5_clip("enc.bank", 0, true);
+        expect(c_mem != nullptr && c_str != nullptr,
+               "SetFsb5Key icall: encrypted bank opens for both CompressedInMemory and Streaming");
+        if (c_mem) {
+            auto ca = audio::clip_audio(c_mem);
+            auto dec = ca ? ca->open(0) : nullptr;
+            float smp[4]{};
+            expect(dec && dec->read(smp, 4) == 4 && std::fabs(smp[0] - 0.5f) < 1e-3f,
+                   "SetFsb5Key icall: decrypted clip decodes exact expected PCM16 sample (+0.5)");
+            audio::release_fsb5_clip(c_mem);
+        }
+        if (c_str) {
+            auto ca = audio::clip_audio(c_str);
+            expect(ca && ca->read(), "SetFsb5Key icall: decrypted streaming clip reads cleanly");
+            auto dec = ca ? ca->open(0) : nullptr;
+            float smp[4]{};
+            expect(dec && dec->read(smp, 4) == 4 && std::fabs(smp[0] - 0.5f) < 1e-3f,
+                   "SetFsb5Key icall: decrypted streaming clip decodes exact expected PCM16 sample (+0.5)");
+            audio::release_fsb5_clip(c_str);
+        }
+        // Clearing key via null invalidates cached bank entries so re-opening encrypted bank fails.
+        set_key_icall(nullptr);
+        expect(audio::create_fsb5_clip("enc.bank", 0, false) == nullptr,
+               "SetFsb5Key(null): clears key and invalidates cached encrypted bank");
+
+        player::state.streaming_assets_path = prev_sa;
+        player::state.data_path = prev_data;
+        fs::remove_all(tmp, ec);
+    }
 }
 
 }  // namespace
@@ -575,6 +854,7 @@ int main(int argc, char** argv) {
     m->stop(d->source);
     test_room(*m, argc, argv);
     test_direct_bindings(mx, groups[1], src);
+    test_bus_tap_and_spectrum(*m);
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(stdout);
