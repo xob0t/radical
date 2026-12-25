@@ -6,6 +6,7 @@
  * - stored with the barrier first (GC_end_stubborn_change, then the store), they are neither reported nor lost;
  * - the check's own self-test is found.
  * Counts, not single objects: the allocator's last result or two can stay reachable from its own state. */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 
 int radical_gc_verify_barriers_start(void (*report)(const char* line), const char* (*describe)(const void* type));
 int radical_gc_has_fast_dirty_scan(void);
+extern volatile uintptr_t *GC_manual_vdb_dirty_pages;
 
 enum { kSlots = 64 };
 
@@ -112,8 +114,10 @@ int main(void)
 {
     int reported;
     GC_INIT();
+    expect(GC_manual_vdb_dirty_pages == NULL, "GC_manual_vdb_dirty_pages is NULL before incremental mode");
     GC_enable_incremental();
     expect(GC_is_incremental_mode(), "the collector is incremental (manual VDB)");
+    expect(GC_manual_vdb_dirty_pages != NULL, "GC_manual_vdb_dirty_pages is exported once manual VDB is active");
     expect(radical_gc_has_fast_dirty_scan(), "fast dirty-page bitmap scan (GC_next_dirty_block) is active");
     expect(radical_gc_verify_barriers_start(report, NULL), "the check starts");
 
@@ -124,6 +128,27 @@ int main(void)
     g_barriered = (void**)GC_MALLOC_UNCOLLECTABLE(4 * kSlots * sizeof(void*));
     GC_gcollect();  /* the holders are marked, and every dirty bit read */
     incremental_cycle();
+
+    /* Verify inline dirty-page bitmap indexing matches GC_end_stubborn_change when the lock-free
+     * bitmap pointer (not the `(uintptr_t)1` slow-path sentinel) is published: after a fresh
+     * GC_read_dirty the holder's page bit is 0, and GC_end_stubborn_change sets the exact bit read
+     * by the inline barrier. */
+    if ((uintptr_t)GC_manual_vdb_dirty_pages > (uintptr_t)1) {
+        const unsigned word_shift = sizeof(uintptr_t) == 4 ? 5u : 6u;
+        const uintptr_t word_mask = sizeof(uintptr_t) * 8u - 1u;
+        const uintptr_t idx = ((uintptr_t)g_barriered >> 12) & (uintptr_t)0x3FFFFu;
+        const uintptr_t bit = (uintptr_t)1 << (idx & word_mask);
+        expect((GC_manual_vdb_dirty_pages[idx >> word_shift] & bit) == 0,
+               "holder page dirty bit is 0 right after incremental cycle");
+        GC_end_stubborn_change(g_barriered);
+        expect((GC_manual_vdb_dirty_pages[idx >> word_shift] & bit) != 0,
+               "GC_end_stubborn_change sets the exact bit read by inline barrier");
+        /* Re-dirtying an already-dirty page hits the read-before-RMW fast path and leaves the bit set. */
+        GC_end_stubborn_change(g_barriered);
+        expect((GC_manual_vdb_dirty_pages[idx >> word_shift] & bit) != 0,
+               "repeated GC_end_stubborn_change keeps dirty bit set");
+        incremental_cycle();
+    }
 
     /* Stores without their barrier. */
     publish(g_missed, 0, g_weak_missed);
