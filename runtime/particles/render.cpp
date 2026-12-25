@@ -7,6 +7,8 @@
 #include <limits>
 #include <type_traits>
 
+// Rendering/culling-only ARM NEONv1 paths (renderer_world_bounds & ParticleFrustum::intersects_sphere).
+// Kept strictly out of simulation to avoid ARMv7 NEON forced-FTZ simulation drift.
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define RADICAL_PARTICLES_NEON 1
@@ -1032,7 +1034,8 @@ bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3
     if (!ps || ps->particles.empty()) return false;
     // If full bounds are already cached for this frame stamp, let renderer_world_bounds() hit O(1) directly.
     if (cache_stamp >= 0 && r->bounds_cache_stamp == cache_stamp && r->bounds_cache_count == ps->particles.size() &&
-        r->bounds_cache_tgen == transform_change_generation() && (!is_mesh || r->bounds_cache_mesh_id == r->mesh_id))
+        r->bounds_cache_tgen == transform_change_generation() &&
+        r->bounds_cache_mesh_id == (is_mesh ? r->mesh_id : 0))
         return false;
     const size_t n = ps->particles.size();
     const size_t idxs[3] = {0, n >> 1, n - 1};
@@ -1535,39 +1538,10 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
     ff = right * c2.x + up * c2.y + fwd * c2.z;
 }
 
-// Emits a 2D Z-rotated XY-plane billboard quad with exact IEEE-754 float32 corner parity (no FMA).
+// Emits a 2D Z-rotated XY-plane billboard quad.
 template <typename VertT, typename ColT>
 inline void emit_xy_rotated_quad(VertT* dst, float cx, float cy, float z, float ca, float sa, float hx, float hy,
                                  ColT out_col, float u0, float v0, float u1, float v1) {
-#if RADICAL_PARTICLES_NEON
-    alignas(16) const float trig[4] = {ca, sa, -sa, ca};
-    alignas(16) const float halfs[4] = {hx, hx, hy, hy};
-    const float32x4_t axes = vmulq_f32(vld1q_f32(trig), vld1q_f32(halfs));
-    const float32x2_t vax = vget_low_f32(axes);   // (ax_x, ax_y)
-    const float32x2_t vay = vget_high_f32(axes);  // (ay_x, ay_y)
-    alignas(8) const float c_arr[2] = {cx, cy};
-    const float32x2_t vc = vld1_f32(c_arr);
-    const float32x4_t vlr = vcombine_f32(vsub_f32(vc, vax), vadd_f32(vc, vax));  // (l_x, l_y, r_x, r_y)
-    const float32x4_t vay2 = vcombine_f32(vay, vay);
-    const float32x4_t v03 = vsubq_f32(vlr, vay2);  // (v0.x, v0.y, v3.x, v3.y)
-    const float32x4_t v12 = vaddq_f32(vlr, vay2);  // (v1.x, v1.y, v2.x, v2.y)
-    vst1_f32(&dst[0].pos.x, vget_low_f32(v03));
-    dst[0].pos.z = z;
-    dst[0].col = out_col;
-    dst[0].uv = {u0, v0};
-    vst1_f32(&dst[1].pos.x, vget_low_f32(v12));
-    dst[1].pos.z = z;
-    dst[1].col = out_col;
-    dst[1].uv = {u0, v1};
-    vst1_f32(&dst[2].pos.x, vget_high_f32(v12));
-    dst[2].pos.z = z;
-    dst[2].col = out_col;
-    dst[2].uv = {u1, v1};
-    vst1_f32(&dst[3].pos.x, vget_high_f32(v03));
-    dst[3].pos.z = z;
-    dst[3].col = out_col;
-    dst[3].uv = {u1, v0};
-#else
     const float ax_x = ca * hx, ax_y = sa * hx;
     const float ay_x = -sa * hy, ay_y = ca * hy;
     const float l_x = cx - ax_x, l_y = cy - ax_y;
@@ -1576,7 +1550,6 @@ inline void emit_xy_rotated_quad(VertT* dst, float cx, float cy, float z, float 
     dst[1] = {{l_x + ay_x, l_y + ay_y, z}, out_col, {u0, v1}};
     dst[2] = {{r_x + ay_x, r_y + ay_y, z}, out_col, {u1, v1}};
     dst[3] = {{r_x - ay_x, r_y - ay_y, z}, out_col, {u1, v0}};
-#endif
 }
 
 // Appends world-space vertices for a quad or, with `mt`, a mesh per particle. Returns the first sprite of a

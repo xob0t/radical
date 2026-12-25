@@ -4811,13 +4811,34 @@ int main() {
         //    verifies bit-exact parity for simple_no_mods, fast_ballistic, orbital/radial moving emitter
         //    (pu.center per-substep update), Local space, and birth/death sub-emitters.
         {
+            auto same_f32 = [](float a, float b) {
+                uint32_t ba = 0, bb = 0;
+                std::memcpy(&ba, &a, sizeof(ba));
+                std::memcpy(&bb, &b, sizeof(bb));
+                return ba == bb;
+            };
+            auto same_v3 = [&](const Vector3& a, const Vector3& b) {
+                return same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z);
+            };
+            auto particle_equal_exact = [&](const Particle& a, const Particle& b) {
+                return same_v3(a.position, b.position) && same_v3(a.velocity, b.velocity) &&
+                       same_v3(a.animated_velocity, b.animated_velocity) && same_v3(a.start_size, b.start_size) &&
+                       same_v3(a.rotation, b.rotation) && same_v3(a.angular_velocity, b.angular_velocity) &&
+                       same_f32(a.lifetime, b.lifetime) && same_f32(a.start_lifetime, b.start_lifetime) &&
+                       a.start_color == b.start_color && a.seed == b.seed && a.fresh == b.fresh;
+            };
+            auto particle_arrays_equal_exact = [&](const std::vector<Particle>& a, const std::vector<Particle>& b) {
+                if (a.size() != b.size() || a.empty()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!particle_equal_exact(a[i], b[i])) return false;
+                return true;
+            };
             auto expect_particles_exact = [&](const ParticleSystem* a, const ParticleSystem* b, const char* msg) {
                 const bool same =
-                    a->particles.size() == b->particles.size() && !a->particles.empty() &&
-                    std::memcmp(a->particles.data(), b->particles.data(), a->particles.size() * sizeof(Particle)) == 0 &&
-                    a->time == b->time && a->total_time == b->total_time && a->rate_accum == b->rate_accum &&
-                    a->distance_accum == b->distance_accum && a->last_world_pos.x == b->last_world_pos.x &&
-                    a->last_world_pos.y == b->last_world_pos.y && a->last_world_pos.z == b->last_world_pos.z &&
+                    particle_arrays_equal_exact(a->particles, b->particles) &&
+                    same_f32(a->time, b->time) && same_f32(a->total_time, b->total_time) &&
+                    a->rate_accum == b->rate_accum && a->distance_accum == b->distance_accum &&
+                    same_v3(a->last_world_pos, b->last_world_pos) &&
                     a->rng.x == b->rng.x && a->rng.y == b->rng.y && a->rng.z == b->rng.z && a->rng.w == b->rng.w;
                 expect(same, msg);
             };
@@ -4998,9 +5019,7 @@ int main() {
                 }
                 p_multi->paused = s_multi->paused = p_ref->paused = s_ref->paused = false;
                 expect_particles_exact(p_multi, p_ref, "multi-substep hoisting parity: parent with birth/death sub-emitters");
-                expect(s_multi->particles.size() == s_ref->particles.size() && !s_multi->particles.empty() &&
-                           std::memcmp(s_multi->particles.data(), s_ref->particles.data(),
-                                       s_multi->particles.size() * sizeof(Particle)) == 0,
+                expect(particle_arrays_equal_exact(s_multi->particles, s_ref->particles),
                        "multi-substep hoisting parity: sub-emitter particles match bit-for-bit");
                 player::set_active(p_multi->game_object, false);
                 player::set_active(s_multi->game_object, false);
@@ -5156,11 +5175,14 @@ int main() {
             go->transform()->mark_transform_changed();
             verify_bounds_contain_baked(702, "Mesh renderer_world_bounds contains Local-space 3D-sized pivoted mesh vertices");
 
-            // Switching Mesh -> Billboard within the same cache_stamp must invalidate the Mesh bounds cache.
+            // Switching Mesh -> Billboard within the same cache_stamp must invalidate the Mesh bounds cache
+            // (both renderer_sample_world_points and renderer_world_bounds).
             Vector3 mb_c{}, mb_e{}, bb_c{}, bb_e{};
             expect(renderer_world_bounds(pr, mb_c, mb_e, 703), "cache Mesh bounds at stamp 703");
             pr->render_mode = 0;  // Billboard
             pr->min_particle_size = 0.0f;
+            expect(renderer_sample_world_points(pr, samples, n_samples, 703) && n_samples == 1,
+                   "switching Mesh to Billboard invalidates renderer_sample_world_points cache check");
             expect(renderer_world_bounds(pr, bb_c, bb_e, 703) && bb_e.x < mb_e.x,
                    "switching Mesh to Billboard invalidates same-frame bounds cache");
             player::set_active(go, false);

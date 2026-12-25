@@ -2,19 +2,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
-
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#define RADICAL_PARTICLES_NEON 1
-#else
-#define RADICAL_PARTICLES_NEON 0
-#endif
 
 #include "core/det_math.h"
 #include "core/log.h"
@@ -28,27 +20,6 @@ namespace radical::particles {
 
 namespace {
 void set_listed_nonempty(ParticleSystem* ps, bool on);
-
-#if RADICAL_PARTICLES_NEON
-static_assert(sizeof(Vector3) == 12);
-static_assert(offsetof(Particle, velocity) == offsetof(Particle, position) + 12);
-static_assert(offsetof(Particle, animated_velocity) == offsetof(Particle, velocity) + 12);
-static_assert(offsetof(Particle, angular_velocity) == offsetof(Particle, rotation) + 12);
-static_assert(offsetof(Particle, lifetime) == offsetof(Particle, angular_velocity) + 12);
-
-// Exact IEEE-754 float32 Vector3 NEONv1 helpers (Cortex-A9 safe: explicit vmulq+vaddq, no FMA,
-// zero NEON->ARM GPR transfers). `neon_load_particle_v3` reads 4 floats starting at `&v.x`, safe for any
-// Particle field followed by >= 4 bytes inside Particle (verified by static_asserts above).
-inline float32x4_t neon_load_particle_v3(const Vector3& v) { return vld1q_f32(&v.x); }
-inline float32x4_t neon_from_v3(const Vector3& v) {
-    alignas(16) const float buf[4] = {v.x, v.y, v.z, 0.0f};
-    return vld1q_f32(buf);
-}
-inline void neon_store_v3(Vector3& dst, float32x4_t v) {
-    vst1_f32(&dst.x, vget_low_f32(v));
-    vst1_lane_f32(&dst.z, vget_high_f32(v), 0);
-}
-#endif
 }  // namespace
 
 // --- The emitter's frame (internal.h) ----------------------------------------------------------------------------
@@ -1296,13 +1267,6 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         const Vector3 f_span_dt = f_span * dt;
         const Vector3 force_m_c0_dt = force_m.c0 * dt;
         const bool clear_av = !has_av && ps->has_nonzero_av;
-#if RADICAL_PARTICLES_NEON
-        const float32x4_t vgrav_step = neon_from_v3(grav_step);
-        const float32x4_t vforce_step = neon_from_v3(force_step);
-        const float32x4_t vforce_c0_dt = neon_from_v3(force_m_c0_dt);
-        const float32x4_t vconst_av = neon_from_v3(const_av);
-        const float32x4_t vstep_scale = vdupq_n_f32(step_scale);
-#endif
         // Common 2D ballistic snow/weather/sparks path: single-axis kTwoConstants force (X only),
         // optional 2D Z rotation over lifetime, no animated velocity, no flip_rotation.
         if (f_only_x && !has_av && !flip_on && !rot_sep && !rot_const_on) {
@@ -1320,23 +1284,8 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                     v.pop_back();
                     continue;
                 }
-                const uint32_t s = p.seed;
-#if RADICAL_PARTICLES_NEON
-                float32x4_t vvel = neon_load_particle_v3(p.velocity);
-                if (grav_on) vvel = vaddq_f32(vvel, vgrav_step);
-                if (force_id) {
-                    if (grav_on) neon_store_v3(p.velocity, vvel);
-                    p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
-                    vvel = neon_load_particle_v3(p.velocity);
-                } else {
-                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
-                    vvel = vaddq_f32(vvel, vmulq_f32(vforce_c0_dt, vdupq_n_f32(fx)));
-                    neon_store_v3(p.velocity, vvel);
-                }
-                if (clear_av) p.animated_velocity = {0, 0, 0};
-                neon_store_v3(p.position, vaddq_f32(neon_load_particle_v3(p.position), vmulq_f32(vvel, vstep_scale)));
-#else
                 if (grav_on) p.velocity = p.velocity + grav_step;
+                const uint32_t s = p.seed;
                 if (force_id) {
                     p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
                 } else {
@@ -1345,7 +1294,6 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 }
                 if (clear_av) p.animated_velocity = {0, 0, 0};
                 p.position = p.position + p.velocity * step_scale;
-#endif
                 float ang_z = p.angular_velocity.z;
                 if (r_z_on) ang_z += r_z_rand ? (r_lo_z + r_span_z * rand01(s, kSaltRot)) : r_lo_z;
                 if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || ang_z != 0.0f) {
@@ -1369,47 +1317,6 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 v.pop_back();
                 continue;
             }
-#if RADICAL_PARTICLES_NEON
-            float32x4_t vvel = neon_load_particle_v3(p.velocity);
-            bool vel_dirty = false;
-            if (grav_on) {
-                vvel = vaddq_f32(vvel, vgrav_step);
-                vel_dirty = true;
-            }
-            if (force_const_on) {
-                vvel = vaddq_f32(vvel, vforce_step);
-                vel_dirty = true;
-            } else if (force_rand_on) {
-                const uint32_t s = p.seed;
-                if (f_only_x) {
-                    if (force_id) {
-                        if (vel_dirty) {
-                            neon_store_v3(p.velocity, vvel);
-                            vel_dirty = false;
-                        }
-                        p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
-                        vvel = neon_load_particle_v3(p.velocity);
-                    } else {
-                        const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
-                        vvel = vaddq_f32(vvel, vmulq_f32(vforce_c0_dt, vdupq_n_f32(fx)));
-                        vel_dirty = true;
-                    }
-                } else {
-                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
-                    const float fy = f_ry ? (f_lo.y + f_span.y * rand01(s, kSaltForceY)) : f_lo.y;
-                    const float fz = f_rz ? (f_lo.z + f_span.z * rand01(s, kSaltForceZ)) : f_lo.z;
-                    const Vector3 fv{fx, fy, fz};
-                    const Vector3 dfv = (force_id ? fv : force_m * fv) * dt;
-                    vvel = vaddq_f32(vvel, neon_from_v3(dfv));
-                    vel_dirty = true;
-                }
-            }
-            if (vel_dirty) neon_store_v3(p.velocity, vvel);
-            if (has_av) p.animated_velocity = const_av;
-            else if (clear_av) p.animated_velocity = {0, 0, 0};
-            const float32x4_t move_v = has_av ? vaddq_f32(vvel, vconst_av) : vvel;
-            neon_store_v3(p.position, vaddq_f32(neon_load_particle_v3(p.position), vmulq_f32(move_v, vstep_scale)));
-#else
             if (grav_on) p.velocity = p.velocity + grav_step;
             if (force_const_on) {
                 p.velocity = p.velocity + force_step;
@@ -1437,7 +1344,6 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 if (clear_av) p.animated_velocity = {0, 0, 0};
                 p.position = p.position + p.velocity * step_scale;
             }
-#endif
             Vector3 angular = p.angular_velocity;
             if (rot_const_on) {
                 angular = angular + rot_val;
@@ -1451,12 +1357,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             }
             if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
                 const float dir = (flip_on && flipped(p, flip_rot)) ? -dt : dt;
-#if RADICAL_PARTICLES_NEON
-                neon_store_v3(p.rotation, vaddq_f32(neon_load_particle_v3(p.rotation),
-                                                    vmulq_f32(neon_from_v3(angular), vdupq_n_f32(dir))));
-#else
                 p.rotation = p.rotation + angular * dir;
-#endif
             }
             i++;
         }
@@ -2277,14 +2178,21 @@ void set_time(ParticleSystem* ps, float t) {
 
 namespace {
 
+bool is_simple_no_mods(const SystemConfig& c) {
+    const MainModule& m = c.main;
+    return m.gravity_modifier.mode == kConstant && m.gravity_modifier.scalar == 0.0f &&
+           (!c.velocity || !c.velocity.raw()->enabled) && (!c.limit_velocity || !c.limit_velocity.raw()->enabled) &&
+           (!c.force || !c.force.raw()->enabled) && (!c.noise || !c.noise.raw()->enabled) &&
+           (!c.rotation || !c.rotation.raw()->enabled) &&
+           (!c.rotation_by_speed || !c.rotation_by_speed.raw()->enabled) &&
+           (!c.sub_emitters || !c.sub_emitters.raw()->enabled);
+}
+
 void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_rot) {
     std::vector<Particle>& v = ps->particles;
     if (v.empty()) return;
     ++ps->geometry_version;
     const bool clear_av = ps->has_nonzero_av;
-#if RADICAL_PARTICLES_NEON
-    const float32x4_t vdt = vdupq_n_f32(dt);
-#endif
     for (size_t i = 0; i < v.size();) {
         if (i + 4 < v.size()) __builtin_prefetch(&v[i + 4], 1, 0);
         Particle& p = v[i];
@@ -2296,21 +2204,11 @@ void update_simple_no_mods_particles(ParticleSystem* ps, float dt, float flip_ro
             continue;
         }
         if (clear_av) p.animated_velocity = {0, 0, 0};
-#if RADICAL_PARTICLES_NEON
-        const float32x4_t vvel = neon_load_particle_v3(p.velocity);
-        neon_store_v3(p.position, vaddq_f32(neon_load_particle_v3(p.position), vmulq_f32(vvel, vdt)));
-        if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
-            const float dir = flipped(p, flip_rot) ? -dt : dt;
-            const float32x4_t vang = neon_load_particle_v3(p.angular_velocity);
-            neon_store_v3(p.rotation, vaddq_f32(neon_load_particle_v3(p.rotation), vmulq_f32(vang, vdupq_n_f32(dir))));
-        }
-#else
         p.position = p.position + p.velocity * dt;
         if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
             const float dir = flipped(p, flip_rot) ? -dt : dt;
             p.rotation = p.rotation + p.angular_velocity * dir;
         }
-#endif
         i++;
     }
     if (clear_av) ps->has_nonzero_av = false;
@@ -2326,13 +2224,7 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
     if (!t) return;
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
-    const bool simple_no_mods =
-        m.gravity_modifier.mode == kConstant && m.gravity_modifier.scalar == 0.0f &&
-        (!c.velocity || !c.velocity.raw()->enabled) && (!c.limit_velocity || !c.limit_velocity.raw()->enabled) &&
-        (!c.force || !c.force.raw()->enabled) && (!c.noise || !c.noise.raw()->enabled) &&
-        (!c.rotation || !c.rotation.raw()->enabled) &&
-        (!c.rotation_by_speed || !c.rotation_by_speed.raw()->enabled) &&
-        (!c.sub_emitters || !c.sub_emitters.raw()->enabled);
+    const bool simple_no_mods = is_simple_no_mods(c);
 
     if (simple_no_mods && ps->sub_instances.empty()) {
         const Vector3 emitter_pos = step_pos ? *step_pos : fast_transform_pos(t);
@@ -2471,13 +2363,7 @@ void step_substeps(ParticleSystem* ps, int n, float sub_dt, const Vector3& start
     if (!t) return;
     const SystemConfig& c = ps->cfg();
     const MainModule& m = c.main;
-    const bool simple_no_mods =
-        m.gravity_modifier.mode == kConstant && m.gravity_modifier.scalar == 0.0f &&
-        (!c.velocity || !c.velocity.raw()->enabled) && (!c.limit_velocity || !c.limit_velocity.raw()->enabled) &&
-        (!c.force || !c.force.raw()->enabled) && (!c.noise || !c.noise.raw()->enabled) &&
-        (!c.rotation || !c.rotation.raw()->enabled) &&
-        (!c.rotation_by_speed || !c.rotation_by_speed.raw()->enabled) &&
-        (!c.sub_emitters || !c.sub_emitters.raw()->enabled);
+    const bool simple_no_mods = is_simple_no_mods(c);
 
     ps->emitter_velocity = (m.emitter_velocity_mode == 2) ? m.custom_emitter_velocity : frame_velocity;
 
