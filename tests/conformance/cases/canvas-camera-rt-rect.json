@@ -1,0 +1,7 @@
+{
+  "probe": "canvas-group-utility",
+  "case": "camera-rt-rect",
+  "fps": 50,
+  "graphics": true,
+  "xfail": "Unity applies Camera.rect to Camera.pixelRect and Canvas.pixelRect even when Camera.targetTexture is set; Radical's get_camera_proj_cache (runtime/render/renderer.cpp) forces rect to (0,0,1,1) for RenderTexture targets"
+}

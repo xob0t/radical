@@ -82,12 +82,18 @@ int main() {
     expect(deep.canvas->effective_render_mode() == 1 && deep.canvas->effective_world_camera() == other,
            "a deeper nested canvas follows the reparented ancestor's new root");
 
-    // Disabled ancestor Canvas remains the rootCanvas; inactive ancestor detaches inactive descendants.
-    root2.canvas->enabled = false;
+    // Disabled root Canvas remains rootCanvas for active nested descendants; disabled mid Canvas detaches
+    // from its own parent (isRootCanvas=true, rootCanvas=self) while descendants below stop at it.
+    player::set_behaviour_enabled(root2.canvas, false);
     expect(!nested.canvas->is_root_canvas() && nested.canvas->root_canvas() == root2.canvas &&
                !deep.canvas->is_root_canvas() && deep.canvas->root_canvas() == root2.canvas,
            "disabled root Canvas remains rootCanvas for active nested descendants");
-    root2.canvas->enabled = true;
+    player::set_behaviour_enabled(root2.canvas, true);
+    player::set_behaviour_enabled(nested.canvas, false);
+    expect(nested.canvas->is_root_canvas() && nested.canvas->root_canvas() == nested.canvas &&
+               !deep.canvas->is_root_canvas() && deep.canvas->root_canvas() == nested.canvas,
+           "disabled nested Canvas reports itself as rootCanvas and children below stop at it");
+    player::set_behaviour_enabled(nested.canvas, true);
     root2.go->set_active_self(false);
     expect(nested.canvas->is_root_canvas() && nested.canvas->root_canvas() == nested.canvas &&
                deep.canvas->is_root_canvas() && deep.canvas->root_canvas() == deep.canvas,
@@ -207,6 +213,49 @@ int main() {
         expect(std::fabs(get_nsgs(ptr(c_root.canvas)) - 0.1f) < 1e-6f, "normalizedSortingGridSize <0 resets to 0.1");
         set_nsgs(ptr(c_root.canvas), 2.0f);
         expect(get_nsgs(ptr(c_root.canvas)) == 1.0f, "normalizedSortingGridSize >1 clamps to 1.0");
+
+        // Regression test (PR #992 review): setting scaleFactor on an inactive nested canvas (render_mode=0)
+        // must NOT overwrite its RectTransform anchors, pivot, sizeDelta, position, or localScale even though
+        // managed isRootCanvas returns true while inactive. Also verify overrideSorting is ignored while inactive.
+        auto update_rt = reinterpret_cast<void (*)(intptr_t, bool)>(
+            icall("UnityEngine.Canvas::UpdateCanvasRectTransform_Injected(System.IntPtr,System.Boolean)"));
+        expect(update_rt != nullptr, "UpdateCanvasRectTransform icall registered");
+        if (update_rt) {
+            player::state.screen_width = 1280;
+            player::state.screen_height = 720;
+            Node ov_root = canvas_node(nullptr, 0, nullptr);
+            Node popup = canvas_node(ov_root.rt, 0, nullptr);
+            popup.rt->anchor_min = {0.2f, 0.3f};
+            popup.rt->anchor_max = {0.8f, 0.9f};
+            popup.rt->pivot = {0.25f, 0.75f};
+            popup.rt->size_delta = {120.0f, 64.0f};
+            popup.rt->anchored_position = {14.0f, -18.0f};
+            popup.rt->local_position = {14.0f, -18.0f, 5.0f};
+            popup.rt->local_scale = {1.5f, 0.75f, 1.0f};
+            popup.go->set_active_self(false);
+            expect(popup.canvas->is_root_canvas() && popup.canvas->has_ancestor_canvas(),
+                   "inactive nested canvas reports isRootCanvas=true but has_ancestor_canvas=true");
+            set_sf(ptr(popup.canvas), 0.5f);
+            update_rt(ptr(popup.canvas), true);
+            expect(popup.rt->anchor_min.x == 0.2f && popup.rt->anchor_min.y == 0.3f &&
+                       popup.rt->anchor_max.x == 0.8f && popup.rt->anchor_max.y == 0.9f &&
+                       popup.rt->pivot.x == 0.25f && popup.rt->pivot.y == 0.75f &&
+                       popup.rt->size_delta.x == 120.0f && popup.rt->size_delta.y == 64.0f &&
+                       popup.rt->anchored_position.x == 14.0f && popup.rt->anchored_position.y == -18.0f &&
+                       popup.rt->local_position.x == 14.0f && popup.rt->local_position.y == -18.0f &&
+                       popup.rt->local_position.z == 5.0f &&
+                       popup.rt->local_scale.x == 1.5f && popup.rt->local_scale.y == 0.75f &&
+                       popup.rt->local_scale.z == 1.0f,
+                   "set_scaleFactor and UpdateCanvasRectTransform on inactive nested canvas preserve RectTransform");
+            set_os(ptr(popup.canvas), true);
+            set_so(ptr(popup.canvas), 7);
+            expect(!get_os(ptr(popup.canvas)) && get_so(ptr(popup.canvas)) == 7,
+                   "inactive nested canvas ignores overrideSorting=true while storing sortingOrder");
+            popup.go->set_active_self(true);
+            expect(!popup.canvas->is_root_canvas() && !get_os(ptr(popup.canvas)) &&
+                       get_so(ptr(popup.canvas)) == ov_root.canvas->sorting_order,
+                   "activating nested canvas keeps overrideSorting=false and inherits root sortingOrder");
+        }
     }
 
     // RectTransformUtility.RectangleContainsScreenPoint edge cases (inclusive max edge, overlay negative Z,

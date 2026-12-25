@@ -16,7 +16,7 @@ camnull_toggle before=0 after=1 clear=0
 crt_ov_Ov1 rectMatch=1 posMatch=1 scale=f:3F800000,f:3F800000,f:3F800000
 crt_ov_Ov2 rectMatch=1 posMatch=1 scale=f:40000000,f:40000000,f:40000000
 crt_ov_CamNull rectMatch=1 posMatch=1 scale=f:3F800000,f:3F800000,f:3F800000
-crt_CamPersp rect=f:C3200001,f:C2B40000,f:43A00001,f:43340000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3D908466,f:3D908466,f:3D908466
+crt_CamPersp rect=f:C3200000,f:C2B40000,f:43A00000,f:43340000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3D908466,f:3D908466,f:3D908466
 crt_CamOrtho rect=f:C2A00000,f:C2340000,f:43200000,f:42B40000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3DE38E39,f:3DE38E39,f:3DE38E39
 crt_WorldCanvas rect=f:C2C80000,f:C2480000,f:43480000,f:42C80000 pos=f:00000000,f:00000000,f:3F800000 scale=f:3CA3D70A,f:3CA3D70A,f:3CA3D70A
 c_nestRoot isRoot=1 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:42480000 pp=1 opp=0 os=0 so=10 slid=0 sln=Default cslv=0 td=0 pd=f:41C80000 asc=1 nsgs=f:3DCCCCCD vcg=1 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00001,f:43340000
@@ -25,8 +25,19 @@ c_nestLeaf isRoot=0 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:4
 c_nestOvSort isRoot=0 rootName=NestRoot mode=1 cam=PerspCam sf=f:40000000 rppu=f:42480000 pp=0 opp=1 os=1 so=40 slid=0 sln=Default cslv=0 td=0 pd=f:41C80000 asc=0 nsgs=f:3DCCCCCD vcg=0 pr=f:00000000,f:00000000,f:43A00000,f:43340000 rds=f:43A00001,f:43340000
 nest_setter_fwd r_mode=0 r_cam=OrthoCam r_sf=f:3F800000 r_rppu=f:42960000 r_pd=f:41200000 r_td=0 c_mode=0 c_sf=f:3F800000 c_rppu=f:42960000 c_pd=f:41200000 c_td=0
 nest_root_disabled mid_isRoot=0 mid_root=NestRoot leaf_isRoot=0 leaf_root=NestRoot
+nest_mid_disabled mid_isRoot=1 mid_root=NestMid leaf_isRoot=0 leaf_root=NestMid
 nest_root_inactive mid_isRoot=1 mid_root=NestMid leaf_isRoot=1 leaf_root=NestLeaf
 nest_mid_inactive mid_isRoot=1 mid_root=NestMid leaf_isRoot=1 leaf_root=NestLeaf
+inact_nest_os_before isRoot=1 os=0 so=7
+inact_nest_os_after isRoot=0 os=0 so=10
+target_display_modes camC_td=0 camCh_td=0 ovC_td=2 ovCh_td=2
+dims_resize_begin
+dims_msg En
+dims_msg Dis
+dims_msg Inact
+dims_msg Root
+dims_msg Root
+dims_resize_end
 render_order_rel b_lt_c=1 c_lt_a=1 ov1_lt_ov2=1
 cg_default a=f:3F800000 int=1 blk=1 ign=0 en=1 ray=1
 cg_clamp neg=f:00000000 over=f:3F800000 half=f:3F000000

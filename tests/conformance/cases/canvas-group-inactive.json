@@ -1,0 +1,6 @@
+{
+  "probe": "canvas-group-utility",
+  "case": "inactive-group-msg",
+  "fps": 50,
+  "xfail": "Unity delivers OnCanvasGroupChanged to MonoBehaviours on inactive child GameObjects too; Radical's player::send_hierarchy_message (runtime/player/player.cpp) skips inactive GameObjects"
+}

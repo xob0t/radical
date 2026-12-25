@@ -1,15 +1,17 @@
 // Thorough Canvas, CanvasGroup, and RectTransformUtility conformance probe (resolution-independent):
 // - default case: Canvas defaults, scaleFactor clamping/inheritance, sortingOrder int16 wrapping & inheritance,
-//   overrideSorting on root vs nested (and across reparenting), isRootCanvas/rootCanvas across 3 levels and
-//   disabled/inactive roots/mids, nested getter inheritance vs setter forwarding, pixelRect & renderingDisplaySize
-//   across Overlay, ScreenSpaceCamera (perspective + ortho + sub-viewport + null camera -> assigned camera), and
-//   WorldSpace (including nested under WorldSpace), additionalShaderChannels, normalizedSortingGridSize, renderOrder;
-//   CanvasGroup defaults, alpha clamping, interactable/blocksRaycasts/ignoreParentGroups, IsRaycastLocationValid,
-//   CanvasRenderer.GetInheritedAlpha across nested enabled/disabled/ignoreParentGroups hierarchies, and
-//   OnCanvasGroupChanged dispatch (including disabled child); RectTransformUtility across Overlay (sf=1, sf=2),
-//   ScreenSpaceCamera (persp + ortho), and WorldSpace canvases, plus FlipLayoutOnAxis and FlipLayoutAxes.
-// - known-engine-gaps case (xfail): tracks out-of-scope engine divergences discovered against Unity 6000.3.23f1:
-//   (1) OnCanvasGroupChanged delivered to inactive child GameObjects; (2) Camera.rect respected with targetTexture.
+//   overrideSorting on root vs nested (reparenting + inactive nested activation), isRootCanvas/rootCanvas across 3
+//   levels and disabled/inactive roots/mids, nested getter inheritance vs setter forwarding, targetDisplay with
+//   camera.targetDisplay = 1, root canvas scaleFactor resize OnRectTransformDimensionsChange subtree delivery,
+//   pixelRect & renderingDisplaySize across Overlay, ScreenSpaceCamera (perspective + ortho + sub-viewport + null
+//   camera -> assigned camera), and WorldSpace (including nested under WorldSpace), additionalShaderChannels,
+//   normalizedSortingGridSize, renderOrder; CanvasGroup defaults, alpha clamping, interactable/blocksRaycasts/
+//   ignoreParentGroups, IsRaycastLocationValid, CanvasRenderer.GetInheritedAlpha across nested enabled/disabled/
+//   ignoreParentGroups hierarchies, and OnCanvasGroupChanged dispatch (including disabled child);
+//   RectTransformUtility across Overlay (sf=1, sf=2), ScreenSpaceCamera (persp + ortho), and WorldSpace canvases,
+//   plus FlipLayoutOnAxis and FlipLayoutAxes.
+// - inactive-group-msg case (xfail): OnCanvasGroupChanged delivered to inactive child GameObjects (player.cpp).
+// - camera-rt-rect case (xfail): Camera.rect respected when Camera.targetTexture is set (renderer.cpp).
 using UnityEngine;
 
 namespace RadicalConformance
@@ -18,6 +20,7 @@ namespace RadicalConformance
     public class CanvasGroupUtilityProbe : Probe
     {
         public static bool LoggingGroups;
+        public static bool LoggingDims;
         public override int Frames { get { return 6; } }
 
         Camera _perspCam, _orthoCam, _subScreenCam, _subRtCam;
@@ -25,6 +28,7 @@ namespace RadicalConformance
         Canvas _ov1, _ov2, _camPersp, _camOrtho, _camSubScreen, _camSubRt, _camNull, _world, _worldNested;
         Canvas _nestRoot, _nestMid, _nestLeaf, _nestOvSort;
         Canvas _ordA, _ordB, _ordC;
+        Canvas _dimsCanvas;
         RectTransform _ov1Child, _ov2Child, _ov1ZNeg, _ov1ZPos, _ov1RotZ, _ov1RotY45, _ov1NegScale, _ov1ZeroX, _ov1ZeroZ, _ov1NegSize;
         RectTransform _camPerspChild, _camPerspBackface, _camOrthoChild, _worldChild, _worldBehind;
 
@@ -70,6 +74,21 @@ namespace RadicalConformance
             cam.farClipPlane = 1000f;
             cam.rect = viewport;
             return cam;
+        }
+
+        void ReleaseRenderTextures()
+        {
+            if (_perspCam != null) _perspCam.targetTexture = null;
+            if (_orthoCam != null) _orthoCam.targetTexture = null;
+            if (_subRtCam != null) _subRtCam.targetTexture = null;
+            if (_rtPersp != null) { _rtPersp.Release(); Destroy(_rtPersp); _rtPersp = null; }
+            if (_rtOrtho != null) { _rtOrtho.Release(); Destroy(_rtOrtho); _rtOrtho = null; }
+            if (_rtSub != null) { _rtSub.Release(); Destroy(_rtSub); _rtSub = null; }
+        }
+
+        void OnDestroy()
+        {
+            ReleaseRenderTextures();
         }
 
         static void LogCanvasProps(string tag, Canvas c, bool logExactRects)
@@ -130,9 +149,14 @@ namespace RadicalConformance
 
         protected override void Step()
         {
-            if (Conf.Case == "known-engine-gaps")
+            if (Conf.Case == "inactive-group-msg")
             {
-                StepKnownGaps();
+                StepInactiveGroupMsg();
+                return;
+            }
+            if (Conf.Case == "camera-rt-rect")
+            {
+                StepCameraRtRect();
                 return;
             }
             if (Frame == 0)
@@ -143,27 +167,16 @@ namespace RadicalConformance
             if (Frame == 1)
             {
                 RunFrame1();
+                ReleaseRenderTextures();
                 Finish();
             }
         }
 
-        void StepKnownGaps()
+        void StepInactiveGroupMsg()
         {
-            if (Frame == 0)
-            {
-                _subRtCam = MakeCamera("SubRtCam", false, new Vector3(0f, 0f, -10f), new Rect(0.1f, 0.2f, 0.5f, 0.6f), true, out _rtSub);
-                _camSubRt = MakeCanvas("CamSubRt", transform, RenderMode.ScreenSpaceCamera);
-                _camSubRt.worldCamera = _subRtCam;
-                _camSubRt.planeDistance = 10f;
-                return;
-            }
+            if (Frame == 0) return;
             if (Frame == 1)
             {
-                Conf.Begin("sub_rt_cam");
-                Conf.Add("pr", R(_camSubRt.pixelRect));
-                Conf.Add("rds", Conf.V(_camSubRt.renderingDisplaySize));
-                Conf.End();
-
                 var pGo = new GameObject("GapCG", typeof(RectTransform));
                 pGo.transform.SetParent(transform, false);
                 var cgP = pGo.AddComponent<CanvasGroup>();
@@ -181,6 +194,27 @@ namespace RadicalConformance
                 Conf.Line("gap_disable");
                 cgP.enabled = false;
                 LoggingGroups = false;
+                Finish();
+            }
+        }
+
+        void StepCameraRtRect()
+        {
+            if (Frame == 0)
+            {
+                _subRtCam = MakeCamera("SubRtCam", false, new Vector3(0f, 0f, -10f), new Rect(0.1f, 0.2f, 0.5f, 0.6f), true, out _rtSub);
+                _camSubRt = MakeCanvas("CamSubRt", transform, RenderMode.ScreenSpaceCamera);
+                _camSubRt.worldCamera = _subRtCam;
+                _camSubRt.planeDistance = 10f;
+                return;
+            }
+            if (Frame == 1)
+            {
+                Conf.Begin("sub_rt_cam");
+                Conf.Add("pr", R(_camSubRt.pixelRect));
+                Conf.Add("rds", Conf.V(_camSubRt.renderingDisplaySize));
+                Conf.End();
+                ReleaseRenderTextures();
                 Finish();
             }
         }
@@ -280,7 +314,7 @@ namespace RadicalConformance
 
             _camPersp = MakeCanvas("CamPersp", transform, RenderMode.ScreenSpaceCamera);
             _camPersp.worldCamera = _perspCam;
-            _camPersp.planeDistance = 11f; // world z = 1.0f (non-zero for exact ULP comparisons)
+            _camPersp.planeDistance = 11f;
             _camPersp.scaleFactor = 1f;
             _camPersp.sortingOrder = 1;
 
@@ -304,7 +338,7 @@ namespace RadicalConformance
             var worldRt = (RectTransform)_world.transform;
             worldRt.sizeDelta = new Vector2(200f, 100f);
             worldRt.position = new Vector3(0f, 0f, 1f);
-            worldRt.rotation = new Quaternion(0f, 0.25881904f, 0f, 0.9659258f); // exact 30 deg Y
+            worldRt.rotation = new Quaternion(0f, 0.25881904f, 0f, 0.9659258f);
             worldRt.localScale = new Vector3(0.02f, 0.02f, 0.02f);
 
             _worldNested = MakeCanvas("WorldNested", _world.transform, null);
@@ -343,7 +377,30 @@ namespace RadicalConformance
             _ordC = MakeCanvas("OrdC", transform, RenderMode.ScreenSpaceOverlay);
             _ordC.sortingOrder = 10;
 
-            // 6. RectTransforms for RectTransformUtility tests.
+            // 6. Canvas for root-canvas scaleFactor resize -> OnRectTransformDimensionsChange subtree check.
+            _dimsCanvas = MakeCanvas("DimsCanvas", transform, RenderMode.ScreenSpaceOverlay);
+            _dimsCanvas.scaleFactor = 1f;
+            _dimsCanvas.gameObject.AddComponent<CanvasDimsWatcher>().label = "Root";
+
+            var dEn = MakeRt(_dimsCanvas.transform, "DimsEn", Vector2.zero, Vector2.zero);
+            dEn.anchorMin = Vector2.zero; dEn.anchorMax = Vector2.one;
+            dEn.gameObject.AddComponent<CanvasDimsWatcher>().label = "En";
+
+            var dDis = MakeRt(_dimsCanvas.transform, "DimsDis", Vector2.zero, Vector2.zero);
+            dDis.anchorMin = Vector2.zero; dDis.anchorMax = Vector2.one;
+            var wDis = dDis.gameObject.AddComponent<CanvasDimsWatcher>();
+            wDis.label = "Dis";
+            wDis.enabled = false;
+
+            var dInact = MakeRt(_dimsCanvas.transform, "DimsInact", Vector2.zero, Vector2.zero);
+            dInact.anchorMin = Vector2.zero; dInact.anchorMax = Vector2.one;
+            dInact.gameObject.AddComponent<CanvasDimsWatcher>().label = "Inact";
+            dInact.gameObject.SetActive(false);
+
+            var dFix = MakeRt(_dimsCanvas.transform, "DimsFix", Vector2.zero, new Vector2(40f, 40f));
+            dFix.gameObject.AddComponent<CanvasDimsWatcher>().label = "Fix";
+
+            // 7. RectTransforms for RectTransformUtility tests.
             _ov1Child = MakeRt(_ov1.transform, "Ov1Child", new Vector2(10f, -5f), new Vector2(100f, 60f));
             _ov2Child = MakeRt(_ov2.transform, "Ov2Child", new Vector2(10f, -5f), new Vector2(50f, 30f));
 
@@ -354,10 +411,10 @@ namespace RadicalConformance
             _ov1ZPos.localPosition = new Vector3(0f, 0f, 200f);
 
             _ov1RotZ = MakeRt(_ov1.transform, "Ov1RotZ", Vector2.zero, new Vector2(100f, 40f));
-            _ov1RotZ.localRotation = new Quaternion(0f, 0f, 0.38268343f, 0.92387953f); // exact 45 deg Z
+            _ov1RotZ.localRotation = new Quaternion(0f, 0f, 0.38268343f, 0.92387953f);
 
             _ov1RotY45 = MakeRt(_ov1.transform, "Ov1RotY45", Vector2.zero, new Vector2(100f, 40f));
-            _ov1RotY45.localRotation = new Quaternion(0f, 0.38268343f, 0f, 0.92387953f); // exact 45 deg Y
+            _ov1RotY45.localRotation = new Quaternion(0f, 0.38268343f, 0f, 0.92387953f);
 
             _ov1NegScale = MakeRt(_ov1.transform, "Ov1NegScale", Vector2.zero, new Vector2(100f, 60f));
             _ov1NegScale.localScale = new Vector3(-1f, 1f, 1f);
@@ -372,7 +429,7 @@ namespace RadicalConformance
 
             _camPerspChild = MakeRt(_camPersp.transform, "CamPerspChild", new Vector2(20f, -10f), new Vector2(100f, 60f));
             _camPerspBackface = MakeRt(_camPersp.transform, "CamPerspBackface", Vector2.zero, new Vector2(100f, 60f));
-            _camPerspBackface.localRotation = new Quaternion(0f, 1f, 0f, 0f); // exact 180 deg Y
+            _camPerspBackface.localRotation = new Quaternion(0f, 1f, 0f, 0f);
 
             _camOrthoChild = MakeRt(_camOrtho.transform, "CamOrthoChild", new Vector2(10f, -5f), new Vector2(50f, 30f));
 
@@ -475,7 +532,7 @@ namespace RadicalConformance
             Conf.End();
             Destroy(fRoot.gameObject);
 
-            // Disabled & inactive ancestor Canvas behavior for isRootCanvas / rootCanvas.
+            // Disabled & inactive ancestor / nested Canvas behavior for isRootCanvas / rootCanvas / overrideSorting.
             _nestRoot.enabled = false;
             Conf.Begin("nest_root_disabled");
             Conf.Add("mid_isRoot", Conf.B(_nestMid.isRootCanvas));
@@ -484,6 +541,15 @@ namespace RadicalConformance
             Conf.Add("leaf_root", _nestLeaf.rootCanvas.name);
             Conf.End();
             _nestRoot.enabled = true;
+
+            _nestMid.enabled = false;
+            Conf.Begin("nest_mid_disabled");
+            Conf.Add("mid_isRoot", Conf.B(_nestMid.isRootCanvas));
+            Conf.Add("mid_root", _nestMid.rootCanvas.name);
+            Conf.Add("leaf_isRoot", Conf.B(_nestLeaf.isRootCanvas));
+            Conf.Add("leaf_root", _nestLeaf.rootCanvas.name);
+            Conf.End();
+            _nestMid.enabled = true;
 
             _nestRoot.gameObject.SetActive(false);
             Conf.Begin("nest_root_inactive");
@@ -502,6 +568,53 @@ namespace RadicalConformance
             Conf.Add("leaf_root", _nestLeaf.rootCanvas.name);
             Conf.End();
             _nestMid.gameObject.SetActive(true);
+
+            // overrideSorting + sortingOrder set on an inactive nested canvas, then activated.
+            var inactNest = MakeCanvas("InactNest", _nestRoot.transform, null);
+            inactNest.gameObject.SetActive(false);
+            inactNest.overrideSorting = true;
+            inactNest.sortingOrder = 7;
+            Conf.Begin("inact_nest_os_before");
+            Conf.Add("isRoot", Conf.B(inactNest.isRootCanvas));
+            Conf.Add("os", Conf.B(inactNest.overrideSorting));
+            Conf.Add("so", inactNest.sortingOrder);
+            Conf.End();
+            inactNest.gameObject.SetActive(true);
+            Conf.Begin("inact_nest_os_after");
+            Conf.Add("isRoot", Conf.B(inactNest.isRootCanvas));
+            Conf.Add("os", Conf.B(inactNest.overrideSorting));
+            Conf.Add("so", inactNest.sortingOrder);
+            Conf.End();
+            Destroy(inactNest.gameObject);
+
+            // targetDisplay with camera.targetDisplay = 1 vs Overlay targetDisplay = 2.
+            var tdCamGo = new GameObject("TdCam");
+            tdCamGo.transform.SetParent(transform, false);
+            var tdCam = tdCamGo.AddComponent<Camera>();
+            tdCam.targetDisplay = 1;
+            var tdCamCanvas = MakeCanvas("TdCamCanvas", transform, RenderMode.ScreenSpaceCamera);
+            tdCamCanvas.worldCamera = tdCam;
+            tdCamCanvas.targetDisplay = 2;
+            var tdCamChild = MakeCanvas("TdCamChild", tdCamCanvas.transform, null);
+            var tdOvCanvas = MakeCanvas("TdOvCanvas", transform, RenderMode.ScreenSpaceOverlay);
+            tdOvCanvas.targetDisplay = 2;
+            var tdOvChild = MakeCanvas("TdOvChild", tdOvCanvas.transform, null);
+            Conf.Begin("target_display_modes");
+            Conf.Add("camC_td", tdCamCanvas.targetDisplay);
+            Conf.Add("camCh_td", tdCamChild.targetDisplay);
+            Conf.Add("ovC_td", tdOvCanvas.targetDisplay);
+            Conf.Add("ovCh_td", tdOvChild.targetDisplay);
+            Conf.End();
+            Destroy(tdCamCanvas.gameObject);
+            Destroy(tdOvCanvas.gameObject);
+            Destroy(tdCamGo);
+
+            // Root canvas scaleFactor resize -> OnRectTransformDimensionsChange subtree delivery.
+            LoggingDims = true;
+            Conf.Line("dims_resize_begin");
+            _dimsCanvas.scaleFactor = 2f;
+            Conf.Line("dims_resize_end");
+            LoggingDims = false;
 
             // C. Canvas.renderOrder checks.
             Conf.Begin("render_order_rel");

@@ -195,7 +195,8 @@ int main() {
         expect(g_got.empty(), "a fixed-size one keeps its size: nothing");
     }
 
-    // 4. A root canvas's scaleFactor change reaches its subtree.
+    // 4. A root canvas's scaleFactor change notifies resized children (including disabled & inactive) bottom-up
+    //    and skips fixed-size children, matching Unity's RectTransform resize rules.
     {
         auto* go = new GameObject();
         auto* rt = new RectTransform();
@@ -205,11 +206,17 @@ int main() {
         auto* mb = new MonoBehaviour();
         go->add_component(mb);
         Node inside = node(rt, lo, hi, {0, 0});
+        Node inside_dis = node(rt, lo, hi, {0, 0});
+        inside_dis.mb->enabled = false;
+        Node inside_inact = node(rt, lo, hi, {0, 0});
+        inside_inact.go->set_active_self(false);
+        Node fixed_ch = node(rt, mid, mid, {40, 40});
         canvas->update_rect_transform(true);
         g_got.clear();
         canvas->scale_factor = 2.0f;
         canvas->update_rect_transform(true);
-        expect(got(mb) && got(inside.mb), "a scaleFactor change notifies the canvas's subtree");
+        expect(got(mb) && got(inside.mb) && got(inside_dis.mb) && got(inside_inact.mb) && !got(fixed_ch.mb),
+               "a scaleFactor change notifies stretched children (including disabled/inactive) and skips fixed ones");
     }
 
     render::set_dimensions_change_observer_for_test(nullptr);

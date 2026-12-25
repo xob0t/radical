@@ -77,12 +77,14 @@ RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor_Injected(System.IntPtr,System
               canvas_set_scale_factor, (intptr_t self, float v)) {
     if (auto* c = object_cast<Canvas>(self)) {
         const float next = (v > 1e-4f && std::isfinite(v)) ? v : 1e-4f;
-        if (c->scale_factor != next) {
+        const bool changed = (c->scale_factor != next);
+        if (changed) {
             c->scale_factor = next;
             bump_canvas_drive_generation();
         }
-        // The canvas's rect changes size with its scale: its subtree hears of it (OnRectTransformDimensionsChange).
-        if (c->is_root_canvas()) c->update_rect_transform(true);
+        // Only a true root canvas (no ancestor Canvas, regardless of activity) drives its own RectTransform.
+        if (!c->has_ancestor_canvas()) c->update_rect_transform(true);
+        if (changed && c->game_object) notify_go_dimensions_change(c->game_object);
     }
 }
 
@@ -165,8 +167,8 @@ RADICAL_ICALL("UnityEngine.Canvas::get_overrideSorting_Injected(System.IntPtr)",
 
 RADICAL_ICALL("UnityEngine.Canvas::set_overrideSorting_Injected(System.IntPtr,System.Boolean)", void,
               canvas_set_override_sorting, (intptr_t self, bool v)) {
-    // Unity ignores overrideSorting writes on a root Canvas (keeps override_sorting unchanged).
-    if (auto* c = object_cast<Canvas>(self); c && (!c->game_object || !c->is_root_canvas())) {
+    // Unity ignores overrideSorting writes when isRootCanvas is true (including inactive/disabled nested canvases).
+    if (auto* c = object_cast<Canvas>(self); c && !c->is_root_canvas()) {
         if (c->override_sorting != v) {
             c->override_sorting = v;
             bump_canvas_drive_generation();
