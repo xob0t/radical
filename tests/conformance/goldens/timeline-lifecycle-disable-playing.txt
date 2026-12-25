@@ -1,0 +1,48 @@
+BEGIN timeline-lifecycle disable-playing
+event f=-1 what=played who=poa t=d:3FB999999999999A st=play gv=1
+cb f=-1 who=DisPoa.Inactive what=Awake
+cb f=-1 who=DisPoa.Inactive what=OnEnable
+event f=0 what=played who=man t=d:0000000000000000 st=play gv=1
+cb f=0 who=DisPoa.Leave what=Awake
+cb f=0 who=DisPoa.Leave what=OnEnable
+cb f=0 who=DisPoa.Revert what=Awake
+cb f=0 who=DisPoa.Revert what=OnEnable
+cb f=0 who=DisPoa.Active what=Awake
+cb f=0 who=DisPoa.Active what=OnEnable
+cb f=0 who=DisMan.Revert what=Awake
+cb f=0 who=DisMan.Revert what=OnEnable
+frame f=0 who=poa t=d:3FB999999999999A st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:2000
+frame f=0 who=man t=d:0000000000000000 st=play gv=1 gp=1 on=1 x=p:0
+frame f=1 who=poa t=d:3FBEB851C999999A st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:2400
+frame f=1 who=man t=d:3F947AE0C0000000 st=play gv=1 gp=1 on=1 x=p:400
+frame f=2 who=poa t=d:3FC1EB84FCCCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:2800
+frame f=2 who=man t=d:3FA47AE0C0000000 st=play gv=1 gp=1 on=1 x=p:800
+before_dis f=3 who=poa t=d:3FC1EB84FCCCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:2800
+before_dis f=3 who=man t=d:3FA47AE0C0000000 st=play gv=1 gp=1 on=1 x=p:800
+after_dis f=3 who=poa t=d:3FC1EB84FCCCCCCD st=pause gv=1 leave=1 rev=1 act=1 inact=1 x=p:2800
+after_dis f=3 who=man t=d:3FA47AE0C0000000 st=pause gv=1 gp=0 on=1 x=p:800
+frame f=3 who=poa t=d:3FC1EB84FCCCCCCD st=pause gv=1 leave=1 rev=1 act=1 inact=1 x=p:100000
+frame f=3 who=man t=d:3FA47AE0C0000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=4 who=poa t=d:3FC1EB84FCCCCCCD st=pause gv=1 leave=1 rev=1 act=1 inact=1 x=p:100000
+frame f=4 who=man t=d:3FA47AE0C0000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=5 who=poa t=d:3FC1EB84FCCCCCCD st=pause gv=1 leave=1 rev=1 act=1 inact=1 x=p:100000
+frame f=5 who=man t=d:3FA47AE0C0000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=6 who=poa t=d:3FC1EB84FCCCCCCD st=pause gv=1 leave=1 rev=1 act=1 inact=1 x=p:100000
+frame f=6 who=man t=d:3FA47AE0C0000000 st=pause gv=1 gp=0 on=1 x=p:100000
+before_en f=7 who=poa t=d:3FC1EB84FCCCCCCD st=pause gv=1 leave=1 rev=1 act=1 inact=1 x=p:100000
+before_en f=7 who=man t=d:3FA47AE0C0000000 st=pause gv=1 gp=0 on=1 x=p:100000
+event f=7 what=played who=poa t=d:3FC1EB84FCCCCCCD st=play gv=1
+event f=7 what=played who=man t=d:3FA47AE0C0000000 st=play gv=1
+after_en f=7 who=poa t=d:3FC1EB84FCCCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:100000
+after_en f=7 who=man t=d:3FA47AE0C0000000 st=play gv=1 gp=1 on=1 x=p:100000
+frame f=7 who=poa t=d:3FC47AE114CCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:3200
+frame f=7 who=man t=d:3FAEB85120000000 st=play gv=1 gp=1 on=1 x=p:1200
+frame f=8 who=poa t=d:3FC70A3D2CCCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:3600
+frame f=8 who=man t=d:3FB47AE0C0000000 st=play gv=1 gp=1 on=1 x=p:1600
+frame f=9 who=poa t=d:3FC9999944CCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:4000
+frame f=9 who=man t=d:3FB99998F0000000 st=play gv=1 gp=1 on=1 x=p:2000
+frame f=10 who=poa t=d:3FCC28F55CCCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:4400
+frame f=10 who=man t=d:3FBEB85120000000 st=play gv=1 gp=1 on=1 x=p:2400
+frame f=11 who=poa t=d:3FCEB85174CCCCCD st=play gv=1 leave=1 rev=1 act=1 inact=1 x=p:4800
+frame f=11 who=man t=d:3FC1EB84A8000000 st=play gv=1 gp=1 on=1 x=p:2800
+END

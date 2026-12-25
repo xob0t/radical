@@ -1,0 +1,56 @@
+BEGIN timeline-lifecycle stopped-evaluate
+frame f=0 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=0 who=deact t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=0 who=destroy t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=0 who=null t=d:0000000000000000 st=pause gv=0 gp=0
+cb f=1 who=EvalStop.Revert what=Awake
+cb f=1 who=EvalStop.Revert what=OnEnable
+after_eval f=1 who=stop t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:10000
+cb f=1 who=EvalDeact.Revert what=Awake
+cb f=1 who=EvalDeact.Revert what=OnEnable
+after_eval f=1 who=deact t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:10000
+cb f=1 who=EvalDestroy.Revert what=Awake
+cb f=1 who=EvalDestroy.Revert what=OnEnable
+after_eval f=1 who=destroy t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:10000
+after_eval f=1 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=1 who=stop t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=1 who=deact t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=1 who=destroy t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=1 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=2 who=stop t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=2 who=deact t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=2 who=destroy t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=2 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=3 who=stop t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=3 who=deact t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=3 who=destroy t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+frame f=3 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+event f=4 what=stopped who=stop t=d:0000000000000000 st=pause gv=0
+after_act f=4 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=1 x=p:100000
+after_act f=4 who=deact t=d:3FE0000000000000 st=pause gv=0 gp=0 on=1 x=p:100000
+after_act f=4 who=destroy t=d:3FE0000000000000 st=pause gv=1 gp=0 on=1 x=p:100000
+event f=4 what=stopped who=destroy t=d:0000000000000000 st=pause gv=0
+cb f=4 who=EvalStop.Revert what=OnDisable
+cb f=4 who=EvalDeact.Revert what=OnDisable
+cb f=4 who=EvalDestroy.Revert what=OnDisable
+frame f=4 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=4 who=deact t=d:3FE0000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=4 who=destroy gone=1 on=0 x=p:100000
+frame f=4 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=5 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=5 who=deact t=d:3FE0000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=5 who=destroy gone=1 on=0 x=p:100000
+frame f=5 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=6 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=6 who=deact t=d:3FE0000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=6 who=destroy gone=1 on=0 x=p:100000
+frame f=6 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=7 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=7 who=deact t=d:3FE0000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=7 who=destroy gone=1 on=0 x=p:100000
+frame f=7 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+frame f=8 who=stop t=d:0000000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=8 who=deact t=d:3FE0000000000000 st=pause gv=0 gp=0 on=0 x=p:100000
+frame f=8 who=destroy gone=1 on=0 x=p:100000
+frame f=8 who=null t=d:3FE0000000000000 st=pause gv=0 gp=0
+END

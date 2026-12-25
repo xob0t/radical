@@ -1,0 +1,23 @@
+BEGIN timeline-lifecycle activation-hitch-20fps
+event f=-1 what=played who=multi t=d:0000000000000000 st=play gv=1
+event f=-1 what=played who=sole t=d:0000000000000000 st=play gv=1
+frame i=0 mt=d:0000000000000000 mst=play m=0 st=d:0000000000000000 sst=play s=0
+frame i=1 mt=d:3FA99999A0000000 mst=play m=0 st=d:3FA99999A0000000 sst=play s=0
+frame i=2 mt=d:3FB99999A0000000 mst=play m=0 st=d:3FB99999A0000000 sst=play s=0
+frame i=3 mt=d:3FC3333338000000 mst=play m=0 st=d:3FC3333338000000 sst=play s=0
+frame i=4 mt=d:3FC99999A0000000 mst=play m=0 st=d:3FC99999A0000000 sst=play s=0
+frame i=5 mt=d:3FD0000004000000 mst=play m=0 st=d:3FD0000004000000 sst=play s=0
+frame i=6 mt=d:3FD3333338000000 mst=play m=0 st=d:3FD3333338000000 sst=play s=0
+frame i=7 mt=d:3FD666666C000000 mst=play m=0 st=d:3FD666666C000000 sst=play s=0
+frame i=8 mt=d:3FD99999A0000000 mst=play m=0 st=d:3FD99999A0000000 sst=play s=0
+cb f=9 who=Multi what=Awake
+cb f=9 who=Multi what=OnEnable
+frame i=9 mt=d:3FDCCCCCD4000000 mst=play m=1 st=d:3FDCCCCCD4000000 sst=play s=0
+event f=10 what=stopped who=sole t=d:0000000000000000 st=pause gv=0
+frame i=10 mt=d:3FE0000004000000 mst=play m=1 st=d:0000000000000000 sst=pause s=0
+event f=11 what=stopped who=multi t=d:0000000000000000 st=pause gv=0
+frame i=11 mt=d:0000000000000000 mst=pause m=1 st=d:0000000000000000 sst=pause s=0
+frame i=12 mt=d:0000000000000000 mst=pause m=1 st=d:0000000000000000 sst=pause s=0
+frame i=13 mt=d:0000000000000000 mst=pause m=1 st=d:0000000000000000 sst=pause s=0
+frame i=14 mt=d:0000000000000000 mst=pause m=1 st=d:0000000000000000 sst=pause s=0
+END

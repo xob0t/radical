@@ -3197,28 +3197,7 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
     }
     const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
 
-    if (activating) {
-        // Activation pass: scripts that transitioned inactive -> active, in execution order.
-        if (!sc.mbs.empty()) {
-            sort_mbs_execution_order(sc.mbs);
-            for (const MbEntry& e : sc.mbs) {
-                if (MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0)) awake_and_enable(mb);
-            }
-        }
-    } else {
-        // Deactivation pass: scripts that transitioned active -> inactive, re-checking activeInHierarchy per component.
-        for (const MbEntry& e : sc.mbs) {
-            MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0);
-            if (!mb || mb->destroying || !mb->game_object || active_in_hierarchy(mb->game_object)) continue;
-            stop_all_coroutines(mb);
-            send_disable(mb);
-        }
-    }
-
-    // PlayableDirector activation/deactivation transitions over the original collected GameObject set,
-    // resolving each object's directors when its turn comes (handles reparenting and add/remove during OnEnable).
-    const bool director_gen_changed = class_generation(ClassID::PlayableDirector) != director_gen_before;
-    if (has_directors || director_gen_changed) {
+    auto run_directors = [&]() {
         for (const GoEntry& ge : sc.tree) {
             GameObject* g = resolve_go_fast(ge.go, ge.id, epoch0);
             if (!g || g->destroying) continue;
@@ -3239,25 +3218,42 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
                         director_play(pd);
                     }
                 } else if (!now_active && !active_in_hierarchy(pd->game_object)) {
-                    const bool was_active = pd->play_state != 0 || pd->graph_active;
-                    pd->play_state = 0;
-                    pd->graph_active = false;
-                    pd->started_initial = false;
-                    pd->time_dirty = false;
-                    pd->eval_pending = false;
-                    pd->eval_done = false;
-                    pd->end_evaluated = false;
-                    if (was_active) {
-                        pd->play_epoch++;
-                        pd->post_playback_epoch++;
-                    }
-                    if (pd->bindings_stale_on_stop) director_rebind_outputs(pd);
+                    director_deactivate(pd);
                 }
             }
         }
-        // If callbacks added a director on an inactive descendant that wasn't in sc.tree, clear it too.
-        if (director_gen_changed) {
+    };
+
+    if (activating) {
+        // PlayableDirector playOnAwake fires before newly activated scripts' Awake/OnEnable, matching Unity.
+        if (has_directors) run_directors();
+        // Activation pass: scripts that transitioned inactive -> active, in execution order.
+        if (!sc.mbs.empty()) {
+            sort_mbs_execution_order(sc.mbs);
+            for (const MbEntry& e : sc.mbs) {
+                if (MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0)) awake_and_enable(mb);
+            }
+        }
+        // If scripts added a director during Awake/OnEnable, reconcile it too.
+        if (class_generation(ClassID::PlayableDirector) != director_gen_before) {
+            run_directors();
             if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0)) reset_inactive_directors_in_subtree(g_root);
+        }
+    } else {
+        // Deactivation pass: scripts that transitioned active -> inactive, re-checking activeInHierarchy per component.
+        for (const MbEntry& e : sc.mbs) {
+            MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0);
+            if (!mb || mb->destroying || !mb->game_object || active_in_hierarchy(mb->game_object)) continue;
+            stop_all_coroutines(mb);
+            send_disable(mb);
+        }
+        const bool director_gen_changed = class_generation(ClassID::PlayableDirector) != director_gen_before;
+        if (has_directors || director_gen_changed) {
+            run_directors();
+            if (director_gen_changed) {
+                if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0))
+                    reset_inactive_directors_in_subtree(g_root);
+            }
         }
     }
 }
@@ -3287,19 +3283,7 @@ void reset_inactive_directors_in_subtree(GameObject* root) {
         Transform* dt = pd->game_object->transform();
         if (!dt) continue;
         if ((dt == root_t || dt->is_child_of(root_t)) && !active_in_hierarchy(pd->game_object)) {
-            const bool was_active = pd->play_state != 0 || pd->graph_active;
-            pd->play_state = 0;
-            pd->graph_active = false;
-            pd->started_initial = false;
-            pd->time_dirty = false;
-            pd->eval_pending = false;
-            pd->eval_done = false;
-            pd->end_evaluated = false;
-            if (was_active) {
-                pd->play_epoch++;
-                pd->post_playback_epoch++;
-            }
-            if (pd->bindings_stale_on_stop) director_rebind_outputs(pd);
+            director_deactivate(pd);
         }
     }
 }
@@ -3432,6 +3416,10 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
     if (b->class_id == ClassID::CanvasGroup && b->game_object && !b->persistent_asset)
         send_hierarchy_message(b->game_object, "OnCanvasGroupChanged");
+    if (b->class_id == ClassID::PlayableDirector && !b->persistent_asset) {
+        director_set_enabled(static_cast<PlayableDirector*>(b), enabled);
+        return;
+    }
     if (b->class_id != ClassID::MonoBehaviour || b->persistent_asset) return;
     auto* mb = static_cast<MonoBehaviour*>(b);
     if (!mb->game_object || mb->game_object->persistent_asset) return;
