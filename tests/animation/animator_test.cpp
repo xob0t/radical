@@ -2450,7 +2450,7 @@ int main() {
         player::state.screen_width = 100;
         player::state.screen_height = 100;
 
-        extra->transform()->local_position = {100.0f, 0.0f, 0.0f};  // off-screen
+        extra->transform()->set_local_position({100.0f, 0.0f, 0.0f});  // off-screen
         anim::StateInfo before_cull{}, after_cull{}, after_vis{};
         anim::state_info(a23, 0, false, &before_cull);
         a23->culling_mode = 2;  // CullCompletely switched on after initial AlwaysAnimate bind
@@ -2458,7 +2458,7 @@ int main() {
         anim::state_info(a23, 0, false, &after_cull);
         expect(near(after_cull.normalized_time, before_cull.normalized_time),
                "fast-bind: switching culling_mode 0 -> 2 lazily collects renderers and culls off-screen Animator");
-        extra->transform()->local_position = {0.0f, 0.0f, 0.0f};  // move renderer back into camera view
+        extra->transform()->set_local_position({0.0f, 0.0f, 0.0f});  // move renderer back into camera view
         step(1, 0.2f);
         anim::state_info(a23, 0, false, &after_vis);
         expect(after_vis.normalized_time > after_cull.normalized_time + 0.1f,

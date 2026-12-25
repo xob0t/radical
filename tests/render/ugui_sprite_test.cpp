@@ -130,7 +130,7 @@ void test_rect_contains_screen_point_tilted_under_scale() {
 
     // Turned 90 degrees about Y, the rect is edge-on to a +z ray: parallel, no hit.
     const float h = std::sqrt(0.5f);
-    child->local_rotation = {0.0f, h, 0.0f, h};
+    child->set_local_rotation({0.0f, h, 0.0f, h});
     expect(!render::rect_contains_screen_point(child, {500.0f, 300.0f}, nullptr, none),
            "a ray parallel to the rect's plane misses");
 

@@ -2521,8 +2521,12 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             if (!rt->children.empty()) {
                 bump_transform_reparent_generation();
             }
-            for (Transform* ch : rt->children)
-                if (ch) ch->parent = rt;
+            for (Transform* ch : rt->children) {
+                if (ch) {
+                    ch->parent = rt;
+                    ch->mark_world_pose_dirty();
+                }
+            }
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;

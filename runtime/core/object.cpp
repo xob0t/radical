@@ -1443,6 +1443,7 @@ void Transform::unlink_transform() {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
+        mark_world_pose_dirty();
         if (!self_destroying) {
             mark_transform_changed();
             bump_transform_reparent_generation();
@@ -1480,6 +1481,7 @@ void Transform::unlink_transform() {
         if (child && child->parent == this) {
             if (child->physics_subtree_count > 0) adjust_physics_subtree_count(-int32_t(child->physics_subtree_count));
             child->parent = nullptr;
+            child->mark_world_pose_dirty();
             if (!child->destroying && (!child->game_object || !child->game_object->destroying))
                 child->mark_transform_changed();
         }
@@ -1835,24 +1837,132 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
 }
 
-static Vector3 transform_point_from(const Transform* start, Vector3 p) {
-    for (const Transform* t = start; t; t = t->parent) {
-        p.x *= t->local_scale.x;
-        p.y *= t->local_scale.y;
-        p.z *= t->local_scale.z;
-        const Quaternion& q = t->local_rotation;
-        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) p = rotate(q, p);
+// Transform hierarchy composition rounds in a different order from the managed
+// Quaternion product. Preserve the order observed in Unity's native transforms.
+static Quaternion compose_rotation(const Quaternion& p, const Quaternion& q) {
+    return {-(p.z * q.y - p.y * q.z - p.w * q.x - p.x * q.w),
+            -(p.x * q.z - p.z * q.x - p.w * q.y - p.y * q.w),
+            -(p.y * q.x - p.w * q.z - p.z * q.w - p.x * q.y),
+            p.w * q.w - p.x * q.x - p.z * q.z - p.y * q.y};
+}
+
+void Transform::mark_world_pose_dirty_slow() noexcept {
+    world_cache_flags_ = 0;
+    if (children.empty()) return;
+    Transform* small[64];
+    std::vector<Transform*> big;
+    bool using_big = false;
+    size_t sp = 0;
+    auto push = [&](Transform* node) noexcept {
+        if (!using_big && sp < 64) {
+            small[sp++] = node;
+            return;
+        }
+        try {
+            if (!using_big) {
+                big.assign(small, small + sp);
+                using_big = true;
+            }
+            big.push_back(node);
+        } catch (...) {
+            // Best-effort fallback: clear remaining subtree recursively if heap allocation fails.
+            for (Transform* ch : node->children)
+                if (ch && (ch->world_cache_flags_ & kSubtreeHasCache)) ch->mark_world_pose_dirty_slow();
+        }
+    };
+    for (Transform* ch : children) {
+        if (ch && (ch->world_cache_flags_ & kSubtreeHasCache)) {
+            ch->world_cache_flags_ = 0;
+            if (!ch->children.empty()) push(ch);
+        }
+    }
+    while (using_big ? !big.empty() : (sp > 0)) {
+        Transform* cur;
+        if (using_big) {
+            cur = big.back();
+            big.pop_back();
+        } else {
+            cur = small[--sp];
+        }
+        for (Transform* ch : cur->children) {
+            if (ch && (ch->world_cache_flags_ & kSubtreeHasCache)) {
+                ch->world_cache_flags_ = 0;
+                if (!ch->children.empty()) push(ch);
+            }
+        }
+    }
+}
+
+void Transform::ensure_world_pose_slow() const noexcept {
+    Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+    Quaternion q = local_rotation;
+    for (const Transform* t = parent; t; t = t->parent) {
+        t->world_cache_flags_ |= kSubtreeHasCache;
+        const Vector3& ps = t->local_scale;
+        const Quaternion& pq = t->local_rotation;
+        p.x *= ps.x;
+        p.y *= ps.y;
+        p.z *= ps.z;
+        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
         const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         p.x += lp.x;
         p.y += lp.y;
         p.z += lp.z;
+        q = compose_rotation(pq, q);
     }
+    cached_world_pos_ = p;
+    cached_world_rot_ = q;
+    world_cache_flags_ |= (kWorldPoseValid | kSubtreeHasCache);
+}
+
+void Transform::ensure_world_basis_slow() const noexcept {
+    Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+    Quaternion q = local_rotation;
+    Vector3 wx = rotate(q, {local_scale.x, 0.0f, 0.0f});
+    Vector3 wy = rotate(q, {0.0f, local_scale.y, 0.0f});
+    Vector3 wz = rotate(q, {0.0f, 0.0f, local_scale.z});
+    for (const Transform* t = parent; t; t = t->parent) {
+        t->world_cache_flags_ |= kSubtreeHasCache;
+        const Vector3& ps = t->local_scale;
+        const Quaternion& pq = t->local_rotation;
+        p.x *= ps.x;
+        p.y *= ps.y;
+        p.z *= ps.z;
+        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
+        const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+        p.x += lp.x;
+        p.y += lp.y;
+        p.z += lp.z;
+        wx = rotate(pq, {wx.x * ps.x, wx.y * ps.y, wx.z * ps.z});
+        wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
+        wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
+        q = compose_rotation(pq, q);
+    }
+    cached_world_pos_ = p;
+    cached_world_rot_ = q;
+    cached_world_x_ = wx;
+    cached_world_y_ = wy;
+    cached_world_z_ = wz;
+    world_cache_flags_ |= (kWorldPoseValid | kWorldBasisValid | kSubtreeHasCache);
+}
+
+static Vector3 transform_point_single(const Transform* t, Vector3 p) {
+    p.x *= t->local_scale.x;
+    p.y *= t->local_scale.y;
+    p.z *= t->local_scale.z;
+    const Quaternion& q = t->local_rotation;
+    if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) p = rotate(q, p);
+    const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+    p.x += lp.x;
+    p.y += lp.y;
+    p.z += lp.z;
     return p;
 }
 
 Vector3 Transform::position() const {
-    const Vector3 lp = (class_id == ClassID::Transform) ? local_position : effective_local_position();
-    return parent ? transform_point_from(parent, lp) : lp;
+    if (!parent) return (class_id == ClassID::Transform) ? local_position : effective_local_position();
+    ensure_world_pose();
+    return cached_world_pos_;
 }
 
 static Quaternion quat_normalize(const Quaternion& q) {
@@ -1873,70 +1983,114 @@ static Vector3 divide_scale(const Vector3& v, const Vector3& s) {
 }
 
 // World -> local of `t` for a direction (rotation and scale only). Iterative root-first.
+// Skips identity rotations and unit scales (exact IEEE-754 identity) so unrotated/unscaled
+// ancestor levels avoid quat_inverse's sqrt and 3 scale divisions while remaining bit-exact.
 static Vector3 inverse_transform_vector_impl(const Transform* t, Vector3 v) {
     walk_ancestors_root_first(t, [&](const Transform* cur) {
-        v = divide_scale(rotate(quat_inverse(cur->local_rotation), v), cur->local_scale);
+        const Quaternion& q = cur->local_rotation;
+        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) v = rotate(quat_inverse(q), v);
+        const Vector3& s = cur->local_scale;
+        if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) v = divide_scale(v, s);
     });
     return v;
 }
 
 // World -> local of `t` for a point. Iterative root-first.
+// Applying each ancestor's inverse separately preserves exact IEEE-754 rounding and Unity's
+// zero-scale axis preservation, while skipping virtual dispatch, identity rotations, and unit scales.
 static Vector3 inverse_transform_point_impl(const Transform* t, Vector3 p) {
     walk_ancestors_root_first(t, [&](const Transform* cur) {
-        const Vector3 lp = cur->effective_local_position();
+        const Vector3 lp = (cur->class_id == ClassID::Transform) ? cur->local_position : cur->effective_local_position();
         p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
-        p = divide_scale(rotate(quat_inverse(cur->local_rotation), p), cur->local_scale);
+        const Quaternion& q = cur->local_rotation;
+        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) p = rotate(quat_inverse(q), p);
+        const Vector3& s = cur->local_scale;
+        if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) p = divide_scale(p, s);
     });
     return p;
 }
 
-Vector3 Transform::transform_point(const Vector3& local_p) const { return transform_point_from(this, local_p); }
+Vector3 Transform::transform_point(const Vector3& local_p) const {
+    if (!parent) return transform_point_single(this, local_p);
+    ensure_world_basis();
+    return {
+        cached_world_x_.x * local_p.x + cached_world_y_.x * local_p.y + cached_world_z_.x * local_p.z +
+            cached_world_pos_.x,
+        cached_world_x_.y * local_p.x + cached_world_y_.y * local_p.y + cached_world_z_.y * local_p.z +
+            cached_world_pos_.y,
+        cached_world_x_.z * local_p.x + cached_world_y_.z * local_p.y + cached_world_z_.z * local_p.z +
+            cached_world_pos_.z,
+    };
+}
 
 Vector3 Transform::inverse_transform_point(const Vector3& world_p) const {
+    if (!parent) {
+        const Vector3 lp = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+        Vector3 p{world_p.x - lp.x, world_p.y - lp.y, world_p.z - lp.z};
+        if (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
+            p = rotate(quat_inverse(local_rotation), p);
+        if (local_scale.x != 1.0f || local_scale.y != 1.0f || local_scale.z != 1.0f)
+            p = divide_scale(p, local_scale);
+        return p;
+    }
     return inverse_transform_point_impl(this, world_p);
 }
 
 Vector3 Transform::transform_vector(const Vector3& local_v) const {
-    Vector3 v = local_v;
-    for (const Transform* t = this; t; t = t->parent) {
-        v = {v.x * t->local_scale.x, v.y * t->local_scale.y, v.z * t->local_scale.z};
-        v = rotate(t->local_rotation, v);
+    if (!parent) {
+        return rotate(local_rotation,
+                      {local_v.x * local_scale.x, local_v.y * local_scale.y, local_v.z * local_scale.z});
     }
-    return v;
+    ensure_world_basis();
+    return {
+        cached_world_x_.x * local_v.x + cached_world_y_.x * local_v.y + cached_world_z_.x * local_v.z,
+        cached_world_x_.y * local_v.x + cached_world_y_.y * local_v.y + cached_world_z_.y * local_v.z,
+        cached_world_x_.z * local_v.x + cached_world_y_.z * local_v.y + cached_world_z_.z * local_v.z,
+    };
 }
 
 Vector3 Transform::inverse_transform_vector(const Vector3& world_v) const {
+    if (!parent) {
+        Vector3 v = (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
+                        ? rotate(quat_inverse(local_rotation), world_v)
+                        : world_v;
+        if (local_scale.x != 1.0f || local_scale.y != 1.0f || local_scale.z != 1.0f)
+            v = divide_scale(v, local_scale);
+        return v;
+    }
     return inverse_transform_vector_impl(this, world_v);
 }
 
 Vector3 Transform::transform_direction(const Vector3& local_d) const {
-    return rotate(rotation(), local_d);
+    const Quaternion q = rotation();
+    return (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) ? rotate(q, local_d) : local_d;
 }
 
 Vector3 Transform::inverse_transform_direction(const Vector3& world_d) const {
-    return rotate(quat_inverse(rotation()), world_d);
+    const Quaternion q = rotation();
+    return (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) ? rotate(quat_inverse(q), world_d) : world_d;
 }
 
 void Transform::set_position(const Vector3& world_pos) {
-    set_local_position(parent ? inverse_transform_point_impl(parent, world_pos) : world_pos);
-}
-
-// Transform hierarchy composition rounds in a different order from the managed
-// Quaternion product. Preserve the order observed in Unity's native transforms.
-static Quaternion compose_rotation(const Quaternion& p, const Quaternion& q) {
-    return {-(p.z * q.y - p.y * q.z - p.w * q.x - p.x * q.w),
-            -(p.x * q.z - p.z * q.x - p.w * q.y - p.y * q.w),
-            -(p.y * q.x - p.w * q.z - p.z * q.w - p.x * q.y),
-            p.w * q.w - p.x * q.x - p.z * q.z - p.y * q.y};
+    set_local_position(parent ? parent->inverse_transform_point(world_pos) : world_pos);
 }
 
 Quaternion Transform::rotation() const {
-    Quaternion q = local_rotation;
-    for (const Transform* t = parent; t; t = t->parent) q = compose_rotation(t->local_rotation, q);
-    return q;
+    if (!parent) return local_rotation;
+    ensure_world_pose();
+    return cached_world_rot_;
 }
 
 void Transform::set_rotation(const Quaternion& world_rot) {
+    if (!parent) {
+        set_local_rotation(world_rot);
+        return;
+    }
+    if (!parent->parent) {
+        const Quaternion& p = parent->local_rotation;
+        set_local_rotation(compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot));
+        return;
+    }
     Quaternion local = world_rot;
     // Apply each inverse separately, starting at the root. Flattening the
     // parent chain first can change a child's angle by a float step.
@@ -1961,87 +2115,60 @@ void Transform::set_local_rotation(const Quaternion& v) {
     mark_transform_changed();
 }
 
+Vector3 Transform::lossy_scale_from_cache() const noexcept {
+    const Vector3& bx = cached_world_x_;
+    const Vector3& by = cached_world_y_;
+    const Vector3& bz = cached_world_z_;
+    if (cached_world_rot_.x == 0.0f && cached_world_rot_.y == 0.0f && cached_world_rot_.z == 0.0f) {
+        return {bx.x, by.y, bz.z};
+    }
+    const Quaternion inv_rot = quat_inverse(cached_world_rot_);
+    const float x2 = inv_rot.x * 2.0f, y2 = inv_rot.y * 2.0f, z2 = inv_rot.z * 2.0f;
+    const float xx = inv_rot.x * x2, yy = inv_rot.y * y2, zz = inv_rot.z * z2;
+    const float xy = inv_rot.x * y2, xz = inv_rot.x * z2, yz = inv_rot.y * z2;
+    const float wx = inv_rot.w * x2, wy = inv_rot.w * y2, wz = inv_rot.w * z2;
+    return {
+        (1.0f - (yy + zz)) * bx.x + (xy - wz) * bx.y + (xz + wy) * bx.z,
+        (xy + wz) * by.x + (1.0f - (xx + zz)) * by.y + (yz - wx) * by.z,
+        (xz - wy) * bz.x + (yz + wx) * bz.y + (1.0f - (xx + yy)) * bz.z,
+    };
+}
+
 Vector3 Transform::lossy_scale() const {
     if (!parent) return local_scale;
-    const Quaternion inv_rot = quat_inverse(rotation());
-    const Vector3 cx = rotate(inv_rot, transform_vector({1.0f, 0.0f, 0.0f}));
-    const Vector3 cy = rotate(inv_rot, transform_vector({0.0f, 1.0f, 0.0f}));
-    const Vector3 cz = rotate(inv_rot, transform_vector({0.0f, 0.0f, 1.0f}));
-    return {cx.x, cy.y, cz.z};
+    ensure_world_basis();
+    return lossy_scale_from_cache();
 }
 
 void Transform::world_pose_and_basis(Vector3& out_pos, Quaternion& out_rot,
                                      Vector3& out_wx, Vector3& out_wy, Vector3& out_wz) const {
-    Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
-    Quaternion q = local_rotation;
-    Vector3 wx = rotate(q, {local_scale.x, 0.0f, 0.0f});
-    Vector3 wy = rotate(q, {0.0f, local_scale.y, 0.0f});
-    Vector3 wz = rotate(q, {0.0f, 0.0f, local_scale.z});
-    for (const Transform* t = parent; t; t = t->parent) {
-        const Vector3& ps = t->local_scale;
-        const Quaternion& pq = t->local_rotation;
-        p.x *= ps.x;
-        p.y *= ps.y;
-        p.z *= ps.z;
-        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
-        const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
-        p.x += lp.x;
-        p.y += lp.y;
-        p.z += lp.z;
-        wx = rotate(pq, {wx.x * ps.x, wx.y * ps.y, wx.z * ps.z});
-        wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
-        wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
-        q = compose_rotation(pq, q);
-    }
-    out_pos = p;
-    out_rot = q;
-    out_wx = wx;
-    out_wy = wy;
-    out_wz = wz;
+    ensure_world_basis();
+    out_pos = cached_world_pos_;
+    out_rot = cached_world_rot_;
+    out_wx = cached_world_x_;
+    out_wy = cached_world_y_;
+    out_wz = cached_world_z_;
 }
 
 void Transform::world_point_rot_lossy_scale(const Vector3& local_p,
                                             Vector3& out_wpoint, Quaternion& out_wrot, Vector3& out_lossy) const {
     if (!parent) {
-        out_wpoint = transform_point_from(this, local_p);
+        out_wpoint = transform_point_single(this, local_p);
         out_wrot = local_rotation;
         out_lossy = local_scale;
         return;
     }
-    Vector3 p = local_p;
-    p.x *= local_scale.x;
-    p.y *= local_scale.y;
-    p.z *= local_scale.z;
-    if (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
-        p = rotate(local_rotation, p);
-    const Vector3 lp0 = (class_id == ClassID::Transform) ? local_position : effective_local_position();
-    p.x += lp0.x;
-    p.y += lp0.y;
-    p.z += lp0.z;
-    Quaternion q = local_rotation;
-    Vector3 wx = rotate(q, {local_scale.x, 0.0f, 0.0f});
-    Vector3 wy = rotate(q, {0.0f, local_scale.y, 0.0f});
-    Vector3 wz = rotate(q, {0.0f, 0.0f, local_scale.z});
-    for (const Transform* t = parent; t; t = t->parent) {
-        const Vector3& ps = t->local_scale;
-        const Quaternion& pq = t->local_rotation;
-        p.x *= ps.x;
-        p.y *= ps.y;
-        p.z *= ps.z;
-        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
-        const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
-        p.x += lp.x;
-        p.y += lp.y;
-        p.z += lp.z;
-        wx = rotate(pq, {wx.x * ps.x, wx.y * ps.y, wx.z * ps.z});
-        wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
-        wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
-        q = compose_rotation(pq, q);
-    }
-    out_wpoint = p;
-    out_wrot = q;
-    const Quaternion inv_rot = quat_inverse(q);
-    out_lossy = {rotate(inv_rot, wx).x, rotate(inv_rot, wy).y, rotate(inv_rot, wz).z};
+    ensure_world_basis();
+    out_wpoint = {
+        cached_world_x_.x * local_p.x + cached_world_y_.x * local_p.y + cached_world_z_.x * local_p.z +
+            cached_world_pos_.x,
+        cached_world_x_.y * local_p.x + cached_world_y_.y * local_p.y + cached_world_z_.y * local_p.z +
+            cached_world_pos_.y,
+        cached_world_x_.z * local_p.x + cached_world_y_.z * local_p.y + cached_world_z_.z * local_p.z +
+            cached_world_pos_.z,
+    };
+    out_wrot = cached_world_rot_;
+    out_lossy = lossy_scale_from_cache();
 }
 
 void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
@@ -2051,11 +2178,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     Quaternion world_rot{0.0f, 0.0f, 0.0f, 1.0f};
     Vector3 world_x{}, world_y{}, world_z{};
     if (world_position_stays) {
-        world_pos = position();
-        world_rot = rotation();
-        world_x = transform_vector({1.0f, 0.0f, 0.0f});
-        world_y = transform_vector({0.0f, 1.0f, 0.0f});
-        world_z = transform_vector({0.0f, 0.0f, 1.0f});
+        world_pose_and_basis(world_pos, world_rot, world_x, world_y, world_z);
     }
     Transform* old_parent = parent;
     const bool ui_touched =
@@ -2075,6 +2198,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D));
 #endif
     parent = new_parent;
+    mark_world_pose_dirty();
     bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
     if (notify_p3d) notify_physics3d_reparent(this, old_parent);
@@ -2281,6 +2405,7 @@ void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
 
 void Transform::attach_parent_direct(Transform* new_parent) noexcept {
     parent = new_parent;
+    mark_world_pose_dirty();
     if (new_parent && physics_subtree_count > 0)
         new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
 #ifdef RADICAL_PHYSICS3D

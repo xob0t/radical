@@ -854,6 +854,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(deep_transform SOURCES tests/render/deep_transform_test.cpp RUNTIME BUILD_DIR)
   # Transform.LookAt (bindings/core.cpp).
   radical_add_test(transform_look_at SOURCES tests/core/transform_look_at_test.cpp RUNTIME BUILD_DIR)
+  # Hierarchical lazy world-space Transform cache: dirty propagation, parity, reparenting, non-uniform/negative scales.
+  radical_add_test(transform_world_cache SOURCES tests/core/transform_world_cache_test.cpp RUNTIME BUILD_DIR)
   # Hot-path core icalls: GetComponentsForListInternal, Transform::Find, wrapper table chunks.
   radical_add_test(core_hotpath SOURCES tests/core/core_hotpath_test.cpp RUNTIME BUILD_DIR)
   # LineRenderer's strip and icalls (render/line.h).

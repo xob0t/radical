@@ -1010,7 +1010,7 @@ int main() {
         expect(approx(p_unrot.x, 12.0f) && approx(p_unrot.y, 26.0f) && approx(p_unrot.z, 42.0f),
                "Transform::position() fast unrotated path applies parent scale and translation");
         // 90 deg around Z: (x, y) -> (-y, x)
-        t_root->local_rotation = {0.0f, 0.0f, std::sqrt(0.5f), std::sqrt(0.5f)};
+        t_root->set_local_rotation({0.0f, 0.0f, std::sqrt(0.5f), std::sqrt(0.5f)});
         const Vector3 p_rot = t_child->position();
         expect(approx(p_rot.x, 4.0f) && approx(p_rot.y, 22.0f) && approx(p_rot.z, 42.0f),
                "Transform::position() rotated parent path applies rotation accurately");
