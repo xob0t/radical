@@ -1610,6 +1610,33 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
 #endif
 }
 
+int32_t SetFileAttributesW(void* file_name, int32_t file_attributes) {
+    (void)file_attributes;
+    if (!file_name) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    std::string path = utf16_path_to_vita_utf8(file_name);
+    if (path.empty()) {
+        set_win_err(kErrPathNotFound);
+        return 0;
+    }
+#ifdef __vita__
+    SceIoStat st{};
+    int rc = sceIoGetstat(path.c_str(), &st);
+    if (rc < 0) {
+        VitaFs fs;
+        set_win_err(lookup_error(fs, path, rc));
+        return 0;
+    }
+    set_win_err(kErrSuccess);
+    return 1;
+#else
+    set_win_err(kErrNotSupported);
+    return 0;
+#endif
+}
+
 int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
     WIN32_PROFILE_SCOPE(prof_mv, "win32io: MoveFileExW");
     std::string src = utf16_path_to_vita_utf8(existing_name);
@@ -2009,6 +2036,18 @@ uint32_t BCryptGetProperty(intptr_t obj, void* prop, void* output, int32_t outpu
 uint32_t BCryptDestroyHash(intptr_t hash_handle) {
     (void)hash_handle;
     return kStatusSuccess;
+}
+
+uint32_t BCryptHash(uintptr_t algorithm, void* secret, int32_t secret_len, void* input, int32_t input_len,
+                    void* output, int32_t output_len) {
+    (void)algorithm;
+    (void)secret;
+    (void)secret_len;
+    (void)input;
+    (void)input_len;
+    (void)output;
+    (void)output_len;
+    return kStatusNotSupported;
 }
 
 void* GetCommandLineW() {
