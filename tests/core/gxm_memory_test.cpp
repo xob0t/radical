@@ -2409,21 +2409,24 @@ void test_flat_freelist_splits_and_coalescing() {
                heap.has_empty_shared(),
            "flat freelist: merge-both restores full empty shared block");
 
-    // Prefix-only split: allocate 16B at start, then aligned 4096B at the very end of a 4096B+16B hole.
-    size_t ga = 0, gb = 0, gc = 0;
-    uint8_t* a = heap.alloc(4096, 16, ga);      // [0, 4096)
+    // Prefix-only split (`pad > 0 && tail == 0`): keep [0, 16) and barrier [4096, 4112) allocated,
+    // leave hole [16, 4096), and allocate 2048 aligned to 2048 -> [2048, 4096) leaving prefix [16, 2048).
+    size_t gp0 = 0, ga = 0, gb = 0, gc = 0;
+    uint8_t* pa0 = heap.alloc(16, 16, gp0);     // [0, 16)
+    uint8_t* a = heap.alloc(4080, 16, ga);      // [16, 4096)
     uint8_t* b = heap.alloc(16, 16, gb);        // [4096, 4112)
     uint8_t* c = heap.alloc(4096, 16, gc);      // [4112, 8208)
-    heap.free(a, ga);                           // [0, 4096)
+    heap.free(a, ga);                           // hole [16, 4096)
     size_t gd = 0;
-    uint8_t* d = heap.alloc(2048, 2048, gd);    // [0, 2048), suffix [2048, 4096)
-    size_t ge = 0;
-    uint8_t* e = heap.alloc(2048, 2048, ge);    // [2048, 4096), exact fit
-    expect(d && e && d == a && e == a + 2048, "flat freelist: aligned sub-splits in hole");
-    heap.free(d, gd);  // [0, 2048)
-    heap.free(e, ge);  // merge-prev -> [0, 4096)
-    heap.free(b, gb);  // merge-prev -> [0, 4112)
-    heap.free(c, gc);  // merge-both with [8208, 65536) -> [0, 65536)
+    uint8_t* d = heap.alloc(2048, 2048, gd);    // takes [2048, 4096): pad=2032, tail=0 (prefix-only split!)
+    expect(d && d == pa0 + 2048, "flat freelist: prefix-only split takes aligned tail of hole");
+    infos = heap.block_infos();
+    expect(infos[0].free_spans == 2 && infos[0].free_bytes == (kBlock - 8208) + 2032,
+           "flat freelist: prefix-only split leaves [16, 2048) and [8208, 65536)");
+    heap.free(d, gd);   // merge-prev with [16, 2048) -> [16, 4096)
+    heap.free(pa0, gp0);// merge-next with [16, 4096) -> [0, 4096)
+    heap.free(b, gb);   // merge-prev -> [0, 4112)
+    heap.free(c, gc);   // merge-both with [8208, 65536) -> [0, 65536)
     expect(heap.release_empty_shared() == kBlock && be.live_bytes == 0 && be.bad_frees == 0,
            "flat freelist: full drain and release succeeds cleanly");
 }

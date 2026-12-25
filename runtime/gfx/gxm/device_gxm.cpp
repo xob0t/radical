@@ -2125,7 +2125,7 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
                     if (lpddr_spill_logs_ == 1) log_heap_layout("first LPDDR spill");
                 }
             } else {
-                RWARN_ONCE("gxm", "CDRAM is full: sampled depth target fell back to LPDDR (%zu KiB)", size >> 10);
+                RWARN_ONCE("gxm", "CDRAM is full: depth target fell back to LPDDR (%zu KiB)", size >> 10);
             }
             return record(p, 1);
         }
@@ -4132,7 +4132,8 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         clear_stencil = false;
     const bool valid_clear_z = gxm::BackbufferClear::valid_clear_depth(clear_depth, z);
     const bool needs_back_init = back_clear_.needs_full_clear_for_clear(is_backbuffer, color, full_viewport);
-    const bool needs_rt_init = scene_color_ && scene_color_->needs_init_clear && !(color && full_viewport);
+    const bool needs_rt_init =
+        scene_color_ && scene_color_->needs_init_clear && !(color && full_viewport) && !color_pending_;
     const bool needs_target_init = needs_back_init || needs_rt_init;
     if (!clear_depth && !clear_stencil && !color && !needs_target_init) return;
     static const float kZero[4] = {0, 0, 0, 0};
@@ -5048,7 +5049,7 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         th = kDisplayHeight;
     }
     if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > tw || y + height > th) return false;
-    if (t && t->needs_init_clear) {
+    if (t && t->needs_init_clear && !(in_scene_ && scene_color_ == t && color_pending_)) {
         rgba.assign(size_t(width) * size_t(height) * 4, 0);
         if (r8 || opaque_alpha) {
             const size_t n = size_t(width) * size_t(height);
@@ -5224,7 +5225,9 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
         std::memset(src->mem.ptr, 0, src->mem.size);
         src->needs_init_clear = false;
     }
-    const bool covers_dst = src->desc.width >= dst->desc.width && src->desc.height >= dst->desc.height;
+    const bool covers_dst =
+        src->desc.width >= dst->desc.width && src->desc.height >= dst->desc.height &&
+        src->desc.format == dst->desc.format && (!same_layout || src->mem.size >= dst->mem.size);
     if (dst->needs_init_clear) {
         if (!covers_dst) std::memset(dst->mem.ptr, 0, dst->mem.size);
         dst->needs_init_clear = false;
