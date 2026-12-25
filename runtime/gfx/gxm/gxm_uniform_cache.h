@@ -217,20 +217,28 @@ inline void coalesce_direct_f16_uniforms(std::vector<DirectF16Uniform>& list) {
 }
 
 // Computes the minimal sorted list of uncovered byte gaps in [0, ub_bytes) not written by
-// direct F32 + F16 uniforms. Empty result means direct writes cover the entire buffer.
-inline std::vector<ZeroGap> compute_ub_zero_gaps(size_t ub_bytes, const std::vector<DirectUniform>& f32,
-                                                 const std::vector<DirectF16Uniform>& f16) {
+// direct F32 + F16 uniforms across one or two stages (e.g. vertex own + cross-stage uniforms).
+// Empty result means direct writes cover the entire buffer.
+inline std::vector<ZeroGap> compute_ub_zero_gaps(size_t ub_bytes,
+                                                 const std::vector<DirectUniform>& f32_a,
+                                                 const std::vector<DirectF16Uniform>& f16_a,
+                                                 const std::vector<DirectUniform>& f32_b,
+                                                 const std::vector<DirectF16Uniform>& f16_b) {
     std::vector<ZeroGap> gaps;
     if (ub_bytes == 0 || ub_bytes > 65535u) return gaps;
     std::vector<uint8_t> cov(ub_bytes, 0);
-    for (const DirectUniform& du : f32) {
-        const size_t end = std::min<size_t>(ub_bytes, size_t(du.dst_off) + du.bytes);
-        if (du.dst_off < end) std::memset(cov.data() + du.dst_off, 1, end - du.dst_off);
-    }
-    for (const DirectF16Uniform& hu : f16) {
-        const size_t end = std::min<size_t>(ub_bytes, size_t(hu.dst_off) + size_t(hu.floats) * 2u);
-        if (hu.dst_off < end) std::memset(cov.data() + hu.dst_off, 1, end - hu.dst_off);
-    }
+    auto mark = [&](const std::vector<DirectUniform>& f32, const std::vector<DirectF16Uniform>& f16) {
+        for (const DirectUniform& du : f32) {
+            const size_t end = std::min<size_t>(ub_bytes, size_t(du.dst_off) + du.bytes);
+            if (du.dst_off < end) std::memset(cov.data() + du.dst_off, 1, end - du.dst_off);
+        }
+        for (const DirectF16Uniform& hu : f16) {
+            const size_t end = std::min<size_t>(ub_bytes, size_t(hu.dst_off) + size_t(hu.floats) * 2u);
+            if (hu.dst_off < end) std::memset(cov.data() + hu.dst_off, 1, end - hu.dst_off);
+        }
+    };
+    mark(f32_a, f16_a);
+    mark(f32_b, f16_b);
     size_t i = 0;
     while (i < ub_bytes) {
         if (cov[i]) {
@@ -245,48 +253,227 @@ inline std::vector<ZeroGap> compute_ub_zero_gaps(size_t ub_bytes, const std::vec
     return gaps;
 }
 
+inline std::vector<ZeroGap> compute_ub_zero_gaps(size_t ub_bytes, const std::vector<DirectUniform>& f32,
+                                                 const std::vector<DirectF16Uniform>& f16) {
+    static const std::vector<DirectUniform> kNoF32;
+    static const std::vector<DirectF16Uniform> kNoF16;
+    return compute_ub_zero_gaps(ub_bytes, f32, f16, kNoF32, kNoF16);
+}
+
+// True when direct F32 uniform copies are coarse enough (>= 16 B, 4-byte aligned dst_off, <= 8 pieces)
+// to stream directly into uncached GPU uniform memory without staging through an L1 stack buffer.
+inline bool direct_uniforms_uncached_ok(const std::vector<DirectUniform>& f32_a,
+                                        const std::vector<DirectUniform>& f32_b = {}) {
+    if (f32_a.size() + f32_b.size() > 8) return false;
+    for (const DirectUniform& du : f32_a) {
+        if (du.bytes < 16 || (du.dst_off & 3) != 0) return false;
+    }
+    for (const DirectUniform& du : f32_b) {
+        if (du.bytes < 16 || (du.dst_off & 3) != 0) return false;
+    }
+    return true;
+}
+
+template <typename SlotT>
+inline bool direct_uniforms_all_fit(const std::vector<DirectUniform>& f32,
+                                    const std::vector<DirectF16Uniform>& f16, const SlotT* slots) {
+    for (const DirectUniform& du : f32) {
+        if (slots[du.slot].size() < size_t(du.src_off) + du.bytes) return false;
+    }
+    for (const DirectF16Uniform& hu : f16) {
+        if (slots[hu.slot].size() < size_t(hu.src_off) + size_t(hu.floats) * 4u) return false;
+    }
+    return true;
+}
+
+template <typename SlotT>
+inline void copy_direct_f32_uniforms(uint8_t* dst, const std::vector<DirectUniform>& list, const SlotT* slots) {
+    for (const DirectUniform& du : list) {
+        const SlotT& slot = slots[du.slot];
+        const size_t bsz = slot.size();
+        if (du.src_off < bsz) {
+            const size_t avail = (bsz - du.src_off) & ~size_t(3);
+            const size_t n = avail < du.bytes ? avail : du.bytes;
+            if (n) std::memcpy(dst + du.dst_off, slot.data() + du.src_off, n);
+        }
+    }
+}
+
+template <typename SlotT>
+inline void copy_direct_f16_uniforms(uint8_t* dst, const std::vector<DirectF16Uniform>& list, const SlotT* slots) {
+    for (const DirectF16Uniform& hu : list) {
+        const SlotT& slot = slots[hu.slot];
+        const size_t bsz = slot.size();
+        if (hu.src_off < bsz) {
+            const unsigned avail_f = unsigned((bsz - hu.src_off) / 4);
+            const unsigned n = avail_f < hu.floats ? avail_f : hu.floats;
+            const uint8_t* src_b = slot.data() + hu.src_off;
+            uint8_t* dst_b = dst + hu.dst_off;
+            for (unsigned k = 0; k < n; ++k) {
+                float fv;
+                std::memcpy(&fv, src_b + size_t(k) * 4, 4);
+                const uint16_t hv = f32_to_f16(fv);
+                std::memcpy(dst_b + size_t(k) * 2, &hv, 2);
+            }
+        }
+    }
+}
+
+// Coalesced direct-copy layout for a vertex program's cross-stage uniforms resolved against one
+// paired fragment program (`ps_serial`). Reads fragment-stage constant slots (`constants_[1]`)
+// directly inside `fill_buf` (or straight to uncached GPU UB when `ub_direct_uncached_ok`).
+struct CrossUniformLayout {
+    static constexpr uint8_t kMaxSlots = 16;
+    uint64_t ps_serial = 0;
+    std::vector<DirectUniform> direct_uniforms;
+    std::vector<DirectF16Uniform> direct_f16_uniforms;
+    std::vector<ZeroGap> zero_gaps;
+    uint32_t frag_slot_mask = 0;
+    uint8_t frag_used_slots[kMaxSlots]{};
+    uint8_t frag_used_slot_count = 0;
+    bool ub_use_zero_gaps = false;
+    bool ub_direct_uncached_ok = false;
+
+    void finalize(size_t ub_bytes, const std::vector<DirectUniform>& vs_f32,
+                  const std::vector<DirectF16Uniform>& vs_f16, bool any_fallback) {
+        coalesce_direct_uniforms(direct_uniforms);
+        coalesce_direct_f16_uniforms(direct_f16_uniforms);
+        frag_used_slot_count = 0;
+        for (uint32_t m = frag_slot_mask; m != 0; m &= (m - 1u)) {
+            const uint8_t s = uint8_t(__builtin_ctz(m));
+            if (s < kMaxSlots) frag_used_slots[frag_used_slot_count++] = s;
+        }
+        ub_use_zero_gaps = !any_fallback && ub_bytes > 0 && ub_bytes <= 65535u;
+        zero_gaps.clear();
+        if (ub_use_zero_gaps) {
+            zero_gaps = compute_ub_zero_gaps(ub_bytes, vs_f32, vs_f16, direct_uniforms, direct_f16_uniforms);
+        }
+        ub_direct_uncached_ok = ub_use_zero_gaps && zero_gaps.empty() && vs_f16.empty() &&
+                                direct_f16_uniforms.empty() && direct_uniforms_uncached_ok(vs_f32, direct_uniforms);
+    }
+};
+
 // Per-stage bound default uniform buffer identity within an active GXM scene.
 // Cleared on begin_scene(), clear(), and whenever sceGxmSet*Program changes the bound program.
 // When matches() returns true, the previously reserved default uniform buffer for the bound
 // program is already live in GXM's scene ring with identical contents, so reservation and copy
-// can be skipped completely.
+// can be skipped completely. For vertex programs with cross-stage uniforms, `aux_serial` carries
+// the paired fragment program's serial and `keys` includes both vertex and referenced fragment
+// constant-buffer slot cache keys.
 struct BoundUbState {
-    static constexpr uint8_t kMaxTrackedSlots = 4;
+    static constexpr uint8_t kMaxTrackedSlots = 8;
     uint64_t prog_serial = 0;
+    uint64_t aux_serial = 0;
     uint8_t slot_count = 0;
     uint64_t keys[kMaxTrackedSlots]{};
 
     void clear() {
         prog_serial = 0;
+        aux_serial = 0;
         slot_count = 0;
     }
 
     bool matches1(uint64_t serial, uint64_t key0) const {
-        return prog_serial == serial && slot_count == 1 && keys[0] == key0;
+        return prog_serial == serial && aux_serial == 0 && slot_count == 1 && keys[0] == key0;
     }
 
     void set1(uint64_t serial, uint64_t key0) {
         prog_serial = serial;
+        aux_serial = 0;
         slot_count = 1;
         keys[0] = key0;
     }
 
-    bool matches(uint64_t serial, const uint64_t* cur_keys, uint8_t n) const {
-        if (prog_serial != serial || slot_count != n) return false;
+    bool matches(uint64_t serial, const uint64_t* cur_keys, uint8_t n, uint64_t aux = 0) const {
+        if (prog_serial != serial || aux_serial != aux || slot_count != n) return false;
         for (uint8_t i = 0; i < n; ++i) {
             if (keys[i] != cur_keys[i]) return false;
         }
         return true;
     }
 
-    void set(uint64_t serial, const uint64_t* cur_keys, uint8_t n) {
+    void set(uint64_t serial, const uint64_t* cur_keys, uint8_t n, uint64_t aux = 0) {
         if (n > kMaxTrackedSlots) {
             clear();
             return;
         }
         prog_serial = serial;
+        aux_serial = aux;
         slot_count = n;
         for (uint8_t i = 0; i < n; ++i) keys[i] = cur_keys[i];
+    }
+};
+
+// Cached packed default uniform buffers (32-entry ring) for programs whose layout needs
+// zero-gap fills, F16 conversion, or multi-piece copies so alternating materials with
+// unchanged constant slots copy into GPU uniform memory in a single memcpy.
+// On a cache miss, `pack_into_slot()` packs directly into the cached slot buffer (`dst_cached`),
+// avoiding an extra intermediate stack_buf staging copy before copying to uncached GPU memory.
+struct UbPackCache {
+    static constexpr uint8_t kCap = 32;
+    static_assert((kCap & (kCap - 1u)) == 0, "UbPackCache::kCap must be a power of two");
+    struct Entry {
+        bool valid = false;
+        uint8_t slot_count = 0;
+        uint64_t keys[BoundUbState::kMaxTrackedSlots]{};
+    };
+    Entry entries[kCap]{};
+    uint8_t last = 0;
+    uint8_t next = 0;
+    uint16_t stride = 0;
+    std::vector<uint8_t> bytes;  // kCap * stride
+
+    void init(size_t ub_bytes) {
+        stride = uint16_t(ub_bytes);
+        bytes.resize(size_t(kCap) * ub_bytes);
+        clear();
+    }
+
+    void clear() {
+        for (Entry& e : entries) {
+            e.valid = false;
+            e.slot_count = 0;
+        }
+        last = 0;
+        next = 0;
+    }
+
+    const uint8_t* find(const uint64_t* cur_keys, uint8_t nslots) {
+        if (nslots > BoundUbState::kMaxTrackedSlots || stride == 0) return nullptr;
+        auto match_entry = [&](const Entry& e) -> bool {
+            if (!e.valid || e.slot_count != nslots) return false;
+            for (uint8_t i = 0; i < nslots; ++i) {
+                if (e.keys[i] != cur_keys[i]) return false;
+            }
+            return true;
+        };
+        if (match_entry(entries[last])) {
+            return bytes.data() + size_t(last) * stride;
+        }
+        for (uint8_t idx = 0; idx < kCap; ++idx) {
+            if (idx != last && match_entry(entries[idx])) {
+                last = idx;
+                return bytes.data() + size_t(idx) * stride;
+            }
+        }
+        return nullptr;
+    }
+
+    template <typename FillFn>
+    const uint8_t* pack_into_slot(const uint64_t* cur_keys, uint8_t nslots, FillFn&& fill_fn) {
+        uint8_t slot_idx = next;
+        if (slot_idx == last && entries[slot_idx].valid) {
+            slot_idx = uint8_t((slot_idx + 1u) & (kCap - 1u));
+        }
+        next = uint8_t((slot_idx + 1u) & (kCap - 1u));
+        last = slot_idx;
+        uint8_t* dst_cached = bytes.data() + size_t(slot_idx) * stride;
+        fill_fn(dst_cached);
+        Entry& e = entries[slot_idx];
+        e.slot_count = nslots;
+        for (uint8_t i = 0; i < nslots; ++i) e.keys[i] = cur_keys[i];
+        e.valid = true;
+        return dst_cached;
     }
 };
 

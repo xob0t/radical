@@ -141,10 +141,24 @@ void test_bound_ub_state() {
     CHECK(!st.matches(5, k2b, 2));
     CHECK(!st.matches1(5, 10));
 
+    // Paired aux_serial (cross-uniform fragment program serial) must match too.
+    st.set(5, k2, 2, 99);
+    CHECK(st.matches(5, k2, 2, 99));
+    CHECK(!st.matches(5, k2, 2, 100));
+    CHECK(!st.matches(5, k2, 2, 0));
+    CHECK(!st.matches1(5, 10));
+
+    // Up to kMaxTrackedSlots (8) slots are tracked accurately.
+    const uint64_t k8[BoundUbState::kMaxTrackedSlots] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint64_t k8b[BoundUbState::kMaxTrackedSlots] = {1, 2, 3, 4, 5, 6, 7, 9};
+    st.set(7, k8, BoundUbState::kMaxTrackedSlots, 42);
+    CHECK(st.matches(7, k8, BoundUbState::kMaxTrackedSlots, 42));
+    CHECK(!st.matches(7, k8b, BoundUbState::kMaxTrackedSlots, 42));
+
     // > kMaxTrackedSlots clears so it never falsely skips.
-    const uint64_t k5[5] = {1, 2, 3, 4, 5};
-    st.set(5, k5, 5);
-    CHECK(!st.matches(5, k5, 5));
+    const uint64_t kOver[BoundUbState::kMaxTrackedSlots + 1] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    st.set(5, kOver, BoundUbState::kMaxTrackedSlots + 1);
+    CHECK(!st.matches(5, kOver, BoundUbState::kMaxTrackedSlots + 1));
 
     st.set1(1, 100);
     st.clear();

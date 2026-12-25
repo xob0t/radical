@@ -33,6 +33,132 @@ inline void transform_aabb(const Matrix4& m, const Vector3& lc, const Vector3& l
 bool cull_cache_enabled();
 // RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
 bool scan_prefetch_enabled();
+// RADICAL_TBDR_OPAQUE_SORT: on PowerVR SGX543 (TBDR with hardware HSR; default on Vita, off on PC so
+// PC golden hashes stay unchanged), sort opaque non-cutout drawables (queue <= 2400) by
+// (queue, shader_id, material_id, mesh_id, dist) instead of (queue, dist) to minimize GXM state churn.
+bool tbdr_opaque_sort_enabled();
+// Test-only override for tbdr_opaque_sort_enabled(): -1 restores env/default, 0 off, 1 on.
+void set_tbdr_opaque_sort_for_test(int mode);
+
+inline constexpr int32_t kTbdrOpaqueMaxQueue = 2400;
+
+inline uint32_t float_order_key(float f) {
+    if (f == 0.0f) f = 0.0f;  // canonicalize -0.0f == +0.0f so float == matches uint32 ==
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+    return u ^ mask;
+}
+
+inline float order_key_to_float(uint32_t dk) {
+    const uint32_t mask = (dk & 0x80000000u) ? 0x80000000u : 0xffffffffu;
+    const uint32_t u = dk ^ mask;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline bool pack_primary_sort_key(bool transparent, int32_t sl_order, int32_t sort_order, int32_t queue,
+                                  uint32_t shader_id, uint32_t material_id, uint64_t& out) {
+    if (queue < -(1 << 21) || queue >= (1 << 21)) return false;
+    const uint64_t q = uint64_t(int64_t(queue) + (1LL << 21));  // 22 bits
+    if (!transparent) {
+        if (shader_id >= (1u << 21) || material_id >= (1u << 20)) return false;
+        // bit 63 = 0 (opaque < transparent), bits 62..41 = queue ASC,
+        // bits 40..20 = shader_id ASC (0 when TBDR sort off or queue > 2400),
+        // bits 19..0  = material_id ASC (0 when TBDR sort off or queue > 2400).
+        out = (q << 41) | (uint64_t(shader_id) << 20) | uint64_t(material_id);
+        return true;
+    }
+    if (sl_order < -32768 || sl_order > 32767 || sort_order < -32768 || sort_order > 32767) return false;
+    const uint64_t sl = uint64_t(int64_t(sl_order) + 32768);    // 16 bits
+    const uint64_t so = uint64_t(int64_t(sort_order) + 32768);  // 16 bits
+    out = (uint64_t(1) << 63) | (sl << 47) | (so << 31) | (q << 9);
+    return true;
+}
+
+struct SortKey {
+    uint64_t key0 = 0;
+    uint64_t key1 = 0;
+    uint32_t key_mid = 0;  // opaque TBDR mesh/geometry sort ID (0 when off, queue > 2400, or transparent)
+    uint32_t idx = 0;
+};
+static_assert(sizeof(SortKey) == 24, "SortKey stays 24 bytes");
+
+inline bool sort_key_less(const SortKey& a, const SortKey& b) {
+    if (a.key0 != b.key0) return a.key0 < b.key0;
+    if (a.key_mid != b.key_mid) return a.key_mid < b.key_mid;
+    if (a.key1 != b.key1) return a.key1 < b.key1;
+    return a.idx < b.idx;
+}
+
+struct FullSortItem {
+    uint32_t idx = 0;
+    int32_t sorting_layer_order = 0;
+    int32_t sorting_order = 0;
+    int32_t queue = 3000;
+    uint32_t shader_id = 0;
+    uint32_t material_id = 0;
+    uint32_t mesh_id = 0;
+    float dist = 0.0f;
+    uint32_t tie = 0;
+    bool transparent = true;
+};
+
+inline bool full_sort_item_less(const FullSortItem& a, const FullSortItem& b) {
+    if (a.transparent != b.transparent) return !a.transparent;
+    if (!a.transparent) {
+        if (a.queue != b.queue) return a.queue < b.queue;
+        if (a.shader_id != b.shader_id) return a.shader_id < b.shader_id;
+        if (a.material_id != b.material_id) return a.material_id < b.material_id;
+        if (a.mesh_id != b.mesh_id) return a.mesh_id < b.mesh_id;
+        if (a.dist != b.dist) return a.dist < b.dist;
+        if (a.tie != b.tie) return a.tie < b.tie;
+        return a.idx < b.idx;
+    }
+    if (a.sorting_layer_order != b.sorting_layer_order) return a.sorting_layer_order < b.sorting_layer_order;
+    if (a.sorting_order != b.sorting_order) return a.sorting_order < b.sorting_order;
+    if (a.queue != b.queue) return a.queue < b.queue;
+    if (a.dist != b.dist) return a.dist > b.dist;
+    if (a.tie != b.tie) return a.tie < b.tie;
+    return a.idx < b.idx;
+}
+
+inline FullSortItem unpack_sort_key(const SortKey& sk) {
+    FullSortItem f;
+    f.idx = sk.idx;
+    f.transparent = (sk.key0 >> 63) != 0;
+    if (!f.transparent) {
+        f.queue = int32_t(int64_t((sk.key0 >> 41) & 0x3fffffull) - (1LL << 21));
+        f.shader_id = uint32_t((sk.key0 >> 20) & 0x1fffffull);
+        f.material_id = uint32_t(sk.key0 & 0xfffffull);
+        f.mesh_id = sk.key_mid;
+    } else {
+        f.sorting_layer_order = int32_t(int64_t((sk.key0 >> 47) & 0xffffull) - 32768);
+        f.sorting_order = int32_t(int64_t((sk.key0 >> 31) & 0xffffull) - 32768);
+        f.queue = int32_t(int64_t((sk.key0 >> 9) & 0x3fffffull) - (1LL << 21));
+    }
+    uint32_t dk = uint32_t(sk.key1 >> 32);
+    if (f.transparent) dk = ~dk;
+    f.dist = order_key_to_float(dk);
+    f.tie = uint32_t(sk.key1);
+    return f;
+}
+
+inline bool make_sort_key(uint32_t idx, bool transparent, int32_t sl_order, int32_t sort_order, int32_t queue,
+                          uint32_t shader_id, uint32_t material_id, uint32_t mesh_id, float dist, uint32_t tie,
+                          bool tbdr_opaque, SortKey& out) {
+    const bool use_tbdr = tbdr_opaque && !transparent && queue <= kTbdrOpaqueMaxQueue;
+    const uint32_t s_id = use_tbdr ? shader_id : 0u;
+    const uint32_t m_id = use_tbdr ? material_id : 0u;
+    const uint32_t g_id = use_tbdr ? mesh_id : 0u;
+    uint64_t k0 = 0;
+    if (!pack_primary_sort_key(transparent, sl_order, sort_order, queue, s_id, m_id, k0)) return false;
+    const uint32_t dk = float_order_key(dist);
+    const uint64_t k1 = (uint64_t(transparent ? ~dk : dk) << 32) | uint64_t(tie);
+    out = {k0, k1, g_id, idx};
+    return true;
+}
 
 // Scene renderers of one ClassID bucketed by Unity layer (0..31), excluding persistent prefab assets.
 // Rebuilt only when objects of that class are created/destroyed or any GameObject's layer changes.
