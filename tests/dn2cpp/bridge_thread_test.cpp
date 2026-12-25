@@ -15,6 +15,7 @@
 
 #include <gc.h>
 
+#define DN2CPP_GC_NO_INLINE_WRITE_BARRIER 1
 #include "dn2cpp.h"
 
 DN2CPP_RT_EXPORT void dn2cpp_set_diag_sink(void (*sink)(int32_t level, const char* line));
