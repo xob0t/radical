@@ -1,0 +1,5 @@
+{
+  "probe": "core-hierarchy-messages",
+  "fps": 60,
+  "ulps": 16
+}

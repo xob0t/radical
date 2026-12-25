@@ -23,6 +23,7 @@
 
 #include "bindings/marshal.h"
 #include "core/animation_curve.h"
+#include "core/gradient.h"
 #include "core/object.h"
 #include "core/profile.h"
 #include "player/player.h"
@@ -303,11 +304,13 @@ void test_animation_curve() {
         test_icall<int32_t (*)(intptr_t)>("UnityEngine.AnimationCurve::get_postWrapMode_Injected(System.IntPtr)");
     auto set_post_wrap = test_icall<void (*)(intptr_t, int32_t)>(
         "UnityEngine.AnimationCurve::set_postWrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)");
+    auto smooth_tangents = test_icall<void (*)(intptr_t, int32_t, float)>(
+        "UnityEngine.AnimationCurve::SmoothTangents_Injected(System.IntPtr,System.Int32,System.Single)");
     auto free_native = test_icall<void (*)(void*)>(
         "UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(System.Void*)");
     if (!create || !destroy || !equals || !copy_from || !evaluate || !get_len || !get_key || !add_key_tv ||
         !add_key_kf || !move_key || !clear_keys || !remove_key || !get_keys || !get_keys_span || !set_keys ||
-        !get_pre_wrap || !set_pre_wrap || !get_post_wrap || !set_post_wrap || !free_native)
+        !get_pre_wrap || !set_pre_wrap || !get_post_wrap || !set_post_wrap || !smooth_tangents || !free_native)
         return;
 
     // 1. Empty and single-key curves
@@ -361,13 +364,21 @@ void test_animation_curve() {
         expect_near(evaluate(ca, -5.0f), 2.0f, 1e-5f, "ClampForever pre-clamps to first key value");
         expect_near(evaluate(ca, 9.0f), 6.0f, 1e-5f, "ClampForever post-clamps to last key value");
 
-        // WrapMode.Loop (2): period span = 2.0 -> t=5.5 wraps to 1.5; t=-0.5 wraps to 1.5
+        // WrapMode.Loop (2): period span = 2.0 -> t=5.5 wraps to 1.5; t=-0.5 wraps to 1.5; t=3.0 (== t1) wraps to t0
         set_pre_wrap(ca, 2);
         set_post_wrap(ca, 2);
         expect_eq(get_pre_wrap(ca), 2, "preWrapMode set to Loop (2)");
         expect_eq(get_post_wrap(ca), 2, "postWrapMode set to Loop (2)");
         expect_near(evaluate(ca, 5.5f), 3.9375f, 1e-5f, "PostWrapMode.Loop wraps t=5.5 -> 1.5");
         expect_near(evaluate(ca, -0.5f), 3.9375f, 1e-5f, "PreWrapMode.Loop wraps t=-0.5 -> 1.5");
+        expect_near(evaluate(ca, 3.0f), 2.0f, 1e-5f, "PostWrapMode.Loop wraps exact end time t1 -> t0");
+
+        // WrapMode.Default (0) behaves identically to WrapMode.Loop (2) in Unity.
+        set_pre_wrap(ca, 0);
+        set_post_wrap(ca, 0);
+        expect_near(evaluate(ca, 5.5f), 3.9375f, 1e-5f, "PostWrapMode.Default wraps like Loop");
+        expect_near(evaluate(ca, -0.5f), 3.9375f, 1e-5f, "PreWrapMode.Default wraps like Loop");
+        expect_near(evaluate(ca, 3.0f), 2.0f, 1e-5f, "PostWrapMode.Default wraps exact end time t1 -> t0");
 
         // WrapMode.PingPong (4): period 2*span = 4.0
         // t=4.5 -> r = 3.5 -> reflected to t0 + (4 - 3.5) = 1.5 -> 3.9375
@@ -445,15 +456,66 @@ void test_animation_curve() {
         expect_near(k2.time, 3.0f, 1e-6f, "moved key time updated");
         expect_near(k2.value, 30.0f, 1e-6f, "moved key value updated");
 
-        // MoveKey onto an EXISTING key's time: Unity preserves the old key's time rather than deleting the key!
-        // Currently keys are at times [1.0, 2.0, 3.0]; move index 0 (t=1.0) to colliding t=2.0 with value 55.0.
+        // MoveKey onto an EXISTING key's time: Unity removes the moved key, rejects the colliding insert, and returns -1.
+        // Currently keys are at times [1.0, 2.0, 3.0]; move index 0 (t=1.0) to colliding t=2.0.
         const NativeKeyframe moved_collide = make_kf(2.0f, 55.0f);
         const int32_t collide_idx = move_key(c, 0, &moved_collide);
-        expect_eq(collide_idx, 0, "MoveKey onto colliding time retains old time at index 0");
-        expect_eq(get_len(c), 3, "MoveKey onto colliding time does not delete key");
+        expect_eq(collide_idx, -1, "MoveKey onto colliding time returns -1");
+        expect_eq(get_len(c), 2, "MoveKey onto colliding time drops the moved key");
+        // Re-insert key at t=1.0, v=55.0 before verifying BlittableArrayWrapper round-trip of 3 keys.
+        const NativeKeyframe reinserted = make_kf(1.0f, 55.0f);
+        expect_eq(add_key_kf(c, &reinserted), 0, "re-insert key at t=1.0");
         get_key(c, 0, &k0);
-        expect_near(k0.time, 1.0f, 1e-6f, "colliding MoveKey keeps old key's time");
-        expect_near(k0.value, 55.0f, 1e-6f, "colliding MoveKey applies new key's value");
+        expect_near(k0.time, 1.0f, 1e-6f, "re-inserted key time is 1.0");
+        expect_near(k0.value, 55.0f, 1e-6f, "re-inserted key value is 55.0");
+
+        // SmoothTangents and AddKey(time, value) auto-smoothing
+        {
+            ManagedSpanWrapper empty_sp{nullptr, 0};
+            intptr_t cs = create(&empty_sp);
+            expect_eq(add_key_tv(cs, 0.0f, 0.0f), 0, "AddKey(0,0)");
+            expect_eq(add_key_tv(cs, 2.0f, 4.0f), 1, "AddKey(2,4)");
+            expect_eq(add_key_tv(cs, 1.0f, 3.0f), 1, "AddKey(1,3)");
+            NativeKeyframe sk0{}, sk1{}, sk2{};
+            get_key(cs, 0, &sk0);
+            get_key(cs, 1, &sk1);
+            get_key(cs, 2, &sk2);
+            expect_near(sk0.out_tangent, 3.0f, 1e-5f, "AddKey auto-smooths neighbor k0 tangent");
+            expect_near(sk1.in_tangent, 2.0f, 1e-5f, "AddKey auto-smooths inserted k1 tangent");
+            expect_near(sk2.in_tangent, 1.0f, 1e-5f, "AddKey auto-smooths neighbor k2 tangent");
+            expect_near(sk1.in_weight, 1.0f / 3.0f, 1e-5f, "AddKey sets default 1/3 weights");
+            smooth_tangents(cs, 1, 0.5f);
+            get_key(cs, 1, &sk1);
+            expect_near(sk1.in_tangent, 2.5f, 1e-5f, "SmoothTangents(1, 0.5) biases toward left slope");
+            smooth_tangents(cs, 1, -1.0f);
+            get_key(cs, 1, &sk1);
+            expect_near(sk1.out_tangent, 1.0f, 1e-5f, "SmoothTangents(1, -1) matches right slope");
+            destroy(cs);
+        }
+
+        // NativeGradient: 16-bit key time quantization, 1-key minimum 2 keys, PerceptualBlend (Oklab)
+        {
+            NativeGradient g;
+            GradientColorKey one_c{{0.25f, 0.5f, 0.75f, 1.0f}, 0.5f};
+            GradientAlphaKey one_a{0.4f, 0.25f};
+            g.set_color_keys(&one_c, 1);
+            g.set_alpha_keys(&one_a, 1);
+            std::vector<GradientColorKey> cks;
+            std::vector<GradientAlphaKey> aks;
+            g.get_color_keys(cks);
+            g.get_alpha_keys(aks);
+            expect_eq(int32_t(cks.size()), 2, "1-key Gradient keeps minimum 2 color keys");
+            expect_eq(int32_t(aks.size()), 2, "1-key Gradient keeps minimum 2 alpha keys");
+            expect_near(aks[0].time, 16384.0f / 65535.0f, 1e-7f, "Gradient quantizes key times to 16-bit");
+
+            g.mode = 2;  // GradientMode.PerceptualBlend
+            GradientColorKey perc_c[2] = {{{1.0f, 0.0f, 0.0f, 1.0f}, 0.0f}, {{0.0f, 0.0f, 1.0f, 1.0f}, 1.0f}};
+            g.set_color_keys(perc_c, 2);
+            Color mid = g.evaluate(0.5f);
+            expect_near(mid.r, 140.0f / 255.0f, 1e-5f, "PerceptualBlend R-B midpoint r == 140/255");
+            expect_near(mid.g, 83.0f / 255.0f, 1e-5f, "PerceptualBlend R-B midpoint g == 83/255");
+            expect_near(mid.b, 162.0f / 255.0f, 1e-5f, "PerceptualBlend R-B midpoint b == 162/255");
+        }
 
         // BlittableArrayWrapper round-trip via get_keys_Injected -> inspect NativeOwnedMemory -> FreeNativeOwnedMemory!
         BlittableArrayWrapper baw{};

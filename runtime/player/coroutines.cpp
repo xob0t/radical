@@ -40,17 +40,26 @@ struct CoroutineState {
     void* yielded_handle = nullptr;
     WaitKind wait_kind = WaitKind::NextFrame;
     double resume_at = 0.0;
+    double due_time = 0.0;
     int64_t resume_frame = 0;
     intptr_t wait_coroutine_id = 0;
+    uint64_t yield_seq = 0;
     bool done = false;
 };
 
+struct CoroTickEntry {
+    intptr_t id = 0;
+    double due_time = 0.0;
+    uint64_t yield_seq = 0;
+};
+
 intptr_t g_next_coro_id = 1;
+uint64_t g_next_yield_seq = 1;
 std::unordered_map<intptr_t, std::unique_ptr<CoroutineState>> g_coroutines_by_id;
 std::vector<intptr_t> g_coroutine_order;
 int g_coro_tick_depth = 0;
-std::deque<std::vector<intptr_t>> g_coro_snapshots;  // one scratch list per tick depth, reused (a deque: a nested
-                                                      // tick adding one keeps the outer ticks' lists in place)
+std::deque<std::vector<CoroTickEntry>> g_coro_snapshots;  // one scratch list per tick depth, reused (a deque: a nested
+                                                          // tick adding one keeps the outer ticks' lists in place)
 
 // Finalizers on IL2CPP's GC thread only enqueue released coroutine ids here; drained on the player thread.
 platform::Mutex g_coro_release_mutex;
@@ -248,6 +257,30 @@ YieldKind yield_kind(Il2CppClass* ck) {
     return k;
 }
 
+void step_coroutine(intptr_t coro_id);
+
+void resume_coroutine_waiters(intptr_t finished_id) {
+    std::vector<std::pair<intptr_t, uint64_t>> waiters;
+    for (intptr_t id : g_coroutine_order) {
+        const CoroutineState* w = find_coroutine(id);
+        if (w && !w->done && w->wait_kind == WaitKind::Coroutine && w->wait_coroutine_id == finished_id) {
+            waiters.emplace_back(id, w->yield_seq);
+        }
+    }
+    if (waiters.size() > 1) {
+        std::stable_sort(waiters.begin(), waiters.end(),
+                         [](const std::pair<intptr_t, uint64_t>& a, const std::pair<intptr_t, uint64_t>& b) {
+                             return a.second < b.second;
+                         });
+    }
+    for (const auto& entry : waiters) {
+        CoroutineState* w = find_coroutine(entry.first);
+        if (!w || w->done || w->wait_kind != WaitKind::Coroutine || w->wait_coroutine_id != finished_id) continue;
+        w->wait_coroutine_id = 0;
+        step_coroutine(entry.first);
+    }
+}
+
 void step_coroutine(intptr_t coro_id) {
     init_coro_classes();
     for (int depth = 0; depth < 64; depth++) {
@@ -261,6 +294,7 @@ void step_coroutine(intptr_t coro_id) {
         }
         if (c->stack.empty()) {
             finish_coroutine(c);
+            resume_coroutine_waiters(coro_id);
             return;
         }
         Il2CppObject* top = c->stack.back().enumerator;
@@ -272,6 +306,7 @@ void step_coroutine(intptr_t coro_id) {
             c->stack.pop_back();
             if (c->stack.empty()) {
                 finish_coroutine(c);
+                resume_coroutine_waiters(coro_id);
                 return;
             }
             continue;
@@ -283,7 +318,9 @@ void step_coroutine(intptr_t coro_id) {
         c->wait_coroutine_id = 0;
         if (!cur) {
             c->wait_kind = WaitKind::NextFrame;
+            c->due_time = 0.0;
             c->resume_frame = g_coro_frame + 1;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         Il2CppClass* ck = il2cpp::il2cpp_object_get_class(cur);
@@ -295,21 +332,29 @@ void step_coroutine(intptr_t coro_id) {
                             sizeof secs);
             c->wait_kind = WaitKind::Time;
             c->resume_at = state.time + double(secs);
+            c->due_time = c->resume_at;
             c->resume_frame = g_coro_frame + 1;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         if (yk == YieldKind::Fixed) {
             c->wait_kind = WaitKind::FixedUpdate;
+            c->due_time = 0.0;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         if (yk == YieldKind::EndOfFrame) {
             c->wait_kind = WaitKind::EndOfFrame;
+            c->due_time = 0.0;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         if (yk == YieldKind::AsyncOp) {
             set_coroutine_yielded(c, cur);
             c->wait_kind = WaitKind::AsyncOp;
+            c->due_time = 0.0;
             c->resume_frame = g_coro_frame + 1;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         if (yk == YieldKind::Coroutine) {
@@ -320,18 +365,24 @@ void step_coroutine(intptr_t coro_id) {
             CoroutineState* child = find_coroutine(child_id);
             if (!child || child->done) {
                 c->wait_kind = WaitKind::NextFrame;
+                c->due_time = 0.0;
                 c->resume_frame = g_coro_frame + 1;
+                c->yield_seq = g_next_yield_seq++;
                 return;
             }
             c->wait_kind = WaitKind::Coroutine;
+            c->due_time = 0.0;
             c->wait_coroutine_id = child_id;
             c->resume_frame = g_coro_frame + 1;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         if (yk == YieldKind::Custom) {
             set_coroutine_yielded(c, cur);
             c->wait_kind = WaitKind::CustomYield;
+            c->due_time = 0.0;
             c->resume_frame = g_coro_frame + 1;
+            c->yield_seq = g_next_yield_seq++;
             return;
         }
         if (yk == YieldKind::Enumerator) {
@@ -339,7 +390,9 @@ void step_coroutine(intptr_t coro_id) {
             continue;
         }
         c->wait_kind = WaitKind::NextFrame;
+        c->due_time = 0.0;
         c->resume_frame = g_coro_frame + 1;
+        c->yield_seq = g_next_yield_seq++;
         return;
     }
 }
@@ -357,12 +410,32 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
         }
     } guard;
     while (g_coro_snapshots.size() < size_t(g_coro_tick_depth)) g_coro_snapshots.emplace_back();
-    std::vector<intptr_t>& snap = g_coro_snapshots[size_t(g_coro_tick_depth - 1)];
-    snap.assign(g_coroutine_order.begin(), g_coroutine_order.end());
-    std::string phase_name;  // where + " Coroutine", made for the first coroutine resumed
-    for (intptr_t id : snap) {
-        CoroutineState* c = find_coroutine(id);
+    auto& snap = g_coro_snapshots[size_t(g_coro_tick_depth - 1)];
+    snap.clear();
+    auto entry_less = [](const CoroTickEntry& a, const CoroTickEntry& b) {
+        if (a.due_time != b.due_time) return a.due_time < b.due_time;
+        return a.yield_seq < b.yield_seq;
+    };
+    bool sorted = true;
+    CoroTickEntry prev{};
+    bool has_prev = false;
+    for (intptr_t id : g_coroutine_order) {
+        const CoroutineState* c = find_coroutine(id);
         if (!c || c->done) continue;
+        CoroTickEntry e{id, c->due_time, c->yield_seq};
+        if (has_prev && entry_less(e, prev)) sorted = false;
+        prev = e;
+        has_prev = true;
+        snap.push_back(e);
+    }
+    if (!sorted) {
+        std::stable_sort(snap.begin(), snap.end(), entry_less);
+    }
+    std::string phase_name;  // where + " Coroutine", made for the first coroutine resumed
+    for (const auto& entry : snap) {
+        const intptr_t id = entry.id;
+        CoroutineState* c = find_coroutine(id);
+        if (!c || c->done || c->yield_seq != entry.yield_seq) continue;
         MonoBehaviour* owner = live_mono_behaviour(c->owner_id);
         if (!owner || owner->destroying || !owner->game_object || owner->game_object->destroying ||
             !active_in_hierarchy(owner->game_object)) {

@@ -1598,58 +1598,50 @@ struct MessageReceiver {
 };
 
 // The script's method for SendMessage(name, value), by class level from the most derived up to MonoBehaviour, as
-// Unity looks it up: the first level with a method of that name decides. With a value, a one-parameter method the
-// value fits, else a parameterless one at that level. A null value means no argument: only a parameterless method;
-// a one-parameter one is skipped with Unity's error, once per name. Cached per (class, name, the value's class).
+// Unity looks it up: Unity caches a single method slot per name by scanning methods in declaration order at each
+// class level (derived to base), so the first 0- or 1-parameter method of that name decides (overloading is not
+// supported by SendMessage). If that method takes 0 parameters, it is invoked ignoring any value; if it takes 1
+// parameter, a null value logs Unity's "requires 1" error and a non-null value is passed when assignable.
 const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& name, Il2CppClass* value_class) {
     using Key = std::tuple<Il2CppClass*, std::string, Il2CppClass*>;
     static std::map<Key, MessageReceiver> cache;
     const Key key{klass, name, value_class};
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
-    struct Found {
-        const MethodInfo *none = nullptr, *fitting = nullptr;
-    };
-    std::vector<MessageLevel> levels;
-    std::vector<Found> found;
-    for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
-        MessageLevel l;
-        Found f;
+    const MethodInfo* first = nullptr;
+    uint32_t first_argc = 0;
+    for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour && !first;
+         k = il2cpp::il2cpp_class_get_parent(k)) {
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
-            if (!il2cpp::il2cpp_method_is_instance(m) || name != il2cpp::il2cpp_method_get_name(m) || managed::takes_byref(m))
+            if (!il2cpp::il2cpp_method_is_instance(m) || name != il2cpp::il2cpp_method_get_name(m) ||
+                managed::takes_byref(m))
                 continue;
             const uint32_t argc = il2cpp::il2cpp_method_get_param_count(m);
-            if (argc == 0) {
-                l.parameterless = true;
-                if (!f.none) f.none = m;
-            } else if (argc == 1) {
-                l.one_parameter = true;
-                Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0));
-                if (value_class && p && !f.fitting && managed::is_subclass(value_class, p)) {
-                    l.one_parameter_fits = true;
-                    f.fitting = m;
-                }
+            if (argc <= 1) {
+                first = m;
+                first_argc = argc;
+                break;
             }
         }
-        levels.push_back(l);
-        found.push_back(f);
     }
     MessageReceiver r;
-    MessagePick pick = MessagePick::None;
-    const int level = pick_message_receiver(levels, value_class != nullptr, &pick);
-    if (pick == MessagePick::WithValue) {
-        r.method = found[size_t(level)].fitting;
-        r.with_arg = true;
-        r.value_type = il2cpp::il2cpp_class_is_valuetype(
-            il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(r.method, 0)));
-    } else if (pick == MessagePick::Parameterless) {
-        r.method = found[size_t(level)].none;
-    } else if (pick == MessagePick::RequiresOne) {
-        RERROR_ONCE_KEY("Debug", name.c_str(),
-                        "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
-                        "function requires 1.",
-                        name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
+    if (first) {
+        if (first_argc == 0) {
+            r.method = first;
+        } else if (!value_class) {
+            RERROR_ONCE_KEY("Debug", name.c_str(),
+                            "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
+                            "function requires 1.",
+                            name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
+        } else {
+            Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(first, 0));
+            if (p && managed::is_subclass(value_class, p)) {
+                r.method = first;
+                r.with_arg = true;
+                r.value_type = il2cpp::il2cpp_class_is_valuetype(p);
+            }
+        }
     }
     return cache.emplace(key, r).first->second;
 }
@@ -2871,7 +2863,7 @@ void get_components_impl(GameObject* go, Il2CppClass* klass, bool recursive, boo
         for (Transform* t = go->transform(); t; t = t->parent) {
             GameObject* cur = t->game_object;
             if (!cur) continue;
-            if (cur != go && !include_inactive && !active_in_hierarchy(cur)) continue;
+            if (!include_inactive && !active_in_hierarchy(cur)) continue;
             if (plan) {
                 for (Component* c : cur->components)
                     if (component_matches_plan(c, klass, *plan)) out.push_back(c);
@@ -2914,7 +2906,7 @@ Component* get_component_in_parent(GameObject* go, Il2CppClass* klass, bool incl
     for (Transform* t = go->transform(); t; t = t->parent) {
         GameObject* cur = t->game_object;
         if (!cur) continue;
-        if (cur != go && !include_inactive && !active_in_hierarchy(cur)) continue;
+        if (!include_inactive && !active_in_hierarchy(cur)) continue;
         if (Component* c = find_component_on_go(cur, klass, plan)) return c;
     }
     return nullptr;
@@ -3023,11 +3015,7 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
             const ClassID cid = c->class_id;
             if (cid == ClassID::MonoBehaviour) {
                 auto* mb = static_cast<MonoBehaviour*>(c);
-                if (activating) {
-                    if (!mb->destroying) sc.mbs.push_back({mb, mb->instance_id});
-                } else if (mb->enabled_active || mb->has_coroutines) {
-                    sc.mbs.push_back({mb, mb->instance_id});
-                }
+                if (activating && !mb->destroying) sc.mbs.push_back({mb, mb->instance_id});
             } else if (cid == ClassID::ParticleSystem) {
                 sc.particle_systems.push_back({static_cast<particles::ParticleSystem*>(c), c->instance_id, index});
             } else if (cid == ClassID::AudioSource) {
@@ -3068,10 +3056,15 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                                               has_physics2d, has_directors);
         }
     }
-    // Deactivation visits children before their parent, in sibling order. Keep the original preorder for
-    // script and director delivery and for Play On Awake.
+    // Deactivation visits children before their parent, in sibling order (components on each GameObject in
+    // component order), matching Unity's OnDisable and ParticleSystem deactivation order.
     if (in_active_branch && !activating) {
         sc.tree[index].disable_order = ++sc.disable_order;
+        for (Component* c : node->components) {
+            if (!c || c->destroyed || c->class_id != ClassID::MonoBehaviour) continue;
+            auto* mb = static_cast<MonoBehaviour*>(c);
+            if (mb->enabled_active || mb->has_coroutines) sc.mbs.push_back({mb, mb->instance_id});
+        }
 #ifdef RADICAL_PHYSICS3D
         physics3d::note_disabled(node);
 #endif

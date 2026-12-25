@@ -799,13 +799,22 @@ int main() {
         return unwrap_handle(find_rel(reinterpret_cast<intptr_t>(base), &span, active_only));
     };
 
+    Transform* dup1 = make_node("Dup", root, false);
+    Transform* dup2 = make_node("Dup", root, true);
+    Transform* only_in_dup2 = make_node("OnlyInSecond", dup2);
+
     expect(call_find(root, "A") == a, "Transform::Find: single segment");
     expect(call_find(root, "A/B/C") == c, "Transform::Find: multi-segment a/b/c");
-    expect(call_find(root, "/A/B") == b, "Transform::Find: leading slash");
+    expect(call_find(root, "/A/B") == nullptr, "Transform::Find: leading slash searches scene roots (not relative)");
+    expect(call_find(a, "/Root/A/B") == b, "Transform::Find: leading slash resolves from scene root");
     expect(call_find(root, "A/B/") == b, "Transform::Find: trailing slash");
-    expect(call_find(root, "/A//B///C/") == c, "Transform::Find: leading, trailing, and repeated slashes");
+    expect(call_find(root, "A//B") == nullptr, "Transform::Find: repeated middle slash returns null");
     expect(call_find(root, "") == root, "Transform::Find: empty path returns self");
-    expect(call_find(root, "///") == root, "Transform::Find: slashes-only path returns self");
+    expect(call_find(root, "/") == nullptr && call_find(root, "///") == nullptr,
+           "Transform::Find: slashes-only path returns null");
+    expect(call_find(root, "Dup") == dup1, "Transform::Find: duplicate sibling returns first match");
+    expect(call_find(root, "Dup/OnlyInSecond") == only_in_dup2,
+           "Transform::Find: backtracks across duplicate siblings to find descendant");
     expect(call_find(root, "Missing") == nullptr, "Transform::Find: missing single segment");
     expect(call_find(root, "A/Missing/C") == nullptr, "Transform::Find: missing middle segment");
     expect(call_find(root, "Hidden", false) == inactive_child, "Transform::Find: finds inactive when is_active_only=false");
@@ -813,6 +822,88 @@ int main() {
     expect(call_find(root, long_seg1 + "/" + long_seg2) == long2,
            "Transform::Find: long path (>128 UTF-16 chars) falls back to heap cleanly");
     expect(call_find(root, utf8_name) == utf8_node, "Transform::Find: non-ASCII UTF-16 path matches UTF-8 name");
+
+    // ---- 2b. Transform.hasChanged, SetParent scale preservation, Matrix4x4 & Quaternion icalls ----
+    {
+        auto get_hc = reinterpret_cast<bool (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)"));
+        auto set_hc = reinterpret_cast<void (*)(intptr_t, bool)>(
+            icalls::registered_for_test("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)"));
+        expect(get_hc && set_hc, "Transform.hasChanged icalls registered");
+        if (get_hc && set_hc) {
+            Transform* hp = make_node("HC_P", nullptr);
+            Transform* hc = make_node("HC_C", hp);
+            expect(get_hc(reinterpret_cast<intptr_t>(hp)), "hasChanged starts true");
+            set_hc(reinterpret_cast<intptr_t>(hp), false);
+            set_hc(reinterpret_cast<intptr_t>(hc), false);
+            expect(!get_hc(reinterpret_cast<intptr_t>(hp)) && !get_hc(reinterpret_cast<intptr_t>(hc)),
+                   "hasChanged clears to false");
+            hp->set_local_position(hp->local_position);
+            expect(!get_hc(reinterpret_cast<intptr_t>(hp)), "same-value write keeps hasChanged false");
+            hp->set_local_position({3.0f, 0.0f, 0.0f});
+            expect(get_hc(reinterpret_cast<intptr_t>(hp)) && get_hc(reinterpret_cast<intptr_t>(hc)),
+                   "moving parent sets hasChanged on parent and descendants");
+            // Even when only a leaf child is cleared, moving an already-dirty ancestor marks the leaf changed.
+            set_hc(reinterpret_cast<intptr_t>(hc), false);
+            hp->set_local_position({4.0f, 0.0f, 0.0f});
+            expect(get_hc(reinterpret_cast<intptr_t>(hc)),
+                   "moving already-dirty ancestor still marks clean descendant hasChanged");
+        }
+
+        // SetParent(..., worldPositionStays=true) preserves world lossyScale under rotated non-uniform & negative parent.
+        Transform* sp_p = make_node("SP_P", nullptr);
+        sp_p->local_position = {1.0f, 2.0f, 3.0f};
+        sp_p->local_rotation = unity_math::from_euler_rad({15.0f * unity_math::kDeg2Rad, 30.0f * unity_math::kDeg2Rad,
+                                                           45.0f * unity_math::kDeg2Rad});
+        sp_p->local_scale = {2.0f, 3.0f, 4.0f};
+        Transform* sp_c = make_node("SP_C", nullptr);
+        sp_c->local_position = {1.0f, -0.5f, 2.0f};
+        sp_c->local_rotation = unity_math::from_euler_rad({10.0f * unity_math::kDeg2Rad, 45.0f * unity_math::kDeg2Rad,
+                                                           -20.0f * unity_math::kDeg2Rad});
+        sp_c->local_scale = {1.0f, 2.0f, 3.0f};
+        sp_c->set_parent(sp_p, true);
+        const Vector3 ws = sp_c->lossy_scale();
+        expect(std::fabs(ws.x - 1.0f) < 1e-4f && std::fabs(ws.y - 2.0f) < 1e-4f && std::fabs(ws.z - 3.0f) < 1e-4f,
+               "SetParent(rotated non-uniform parent, true) preserves world lossyScale");
+
+        // Matrix4x4 ValidTRS, GetDeterminant, IsIdentity, Frustum, LookAt + Quaternion FromToRotation antiparallel.
+        auto m_valid = reinterpret_cast<bool (*)(const render::Matrix4*)>(
+            icalls::registered_for_test("UnityEngine.Matrix4x4::ValidTRS()"));
+        auto m_det = reinterpret_cast<float (*)(const render::Matrix4*)>(
+            icalls::registered_for_test("UnityEngine.Matrix4x4::GetDeterminant()"));
+        auto m_id = reinterpret_cast<bool (*)(const render::Matrix4*)>(
+            icalls::registered_for_test("UnityEngine.Matrix4x4::IsIdentity()"));
+        auto m_frust = reinterpret_cast<void (*)(float, float, float, float, float, float, render::Matrix4*)>(
+            icalls::registered_for_test("UnityEngine.Matrix4x4::Frustum_Injected(System.Single,System.Single,System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)"));
+        auto m_look = reinterpret_cast<void (*)(const Vector3*, const Vector3*, const Vector3*, render::Matrix4*)>(
+            icalls::registered_for_test("UnityEngine.Matrix4x4::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Matrix4x4&)"));
+        auto q_ft = reinterpret_cast<void (*)(const Vector3*, const Vector3*, Quaternion*)>(
+            icalls::registered_for_test("UnityEngine.Quaternion::Internal_FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)"));
+        expect(m_valid && m_det && m_id && m_frust && m_look && q_ft,
+               "Matrix4x4 ValidTRS/Determinant/IsIdentity/Frustum/LookAt and Quaternion FromToRotation registered");
+        if (m_valid && m_det && m_id && m_frust && m_look && q_ft) {
+            render::Matrix4 id = render::Matrix4::identity();
+            render::Matrix4 zero{};
+            render::Matrix4 trs = render::Matrix4::trs({1, 2, 3}, {0, 0, 0, 1}, {2, -3, 4});
+            expect(m_valid(&id) && m_valid(&trs) && !m_valid(&zero), "Matrix4x4::ValidTRS checks finite + affine bottom row");
+            expect(std::fabs(m_det(&trs) - (-24.0f)) < 1e-4f, "Matrix4x4::GetDeterminant computes 4x4 determinant");
+            expect(m_id(&id) && !m_id(&trs), "Matrix4x4::IsIdentity matches identity matrix");
+            render::Matrix4 fr{};
+            m_frust(-1.0f, 2.0f, -0.5f, 1.5f, 0.5f, 50.0f, &fr);
+            expect(std::fabs(fr.at(0, 0) - 1.0f / 3.0f) < 1e-5f && fr.at(3, 2) == -1.0f && !m_valid(&fr),
+                   "Matrix4x4::Frustum matches OpenGL/Unity projection");
+            render::Matrix4 lk{};
+            Vector3 from{1, 2, 3}, to{4, 5, 6}, up{0, 1, 0};
+            m_look(&from, &to, &up, &lk);
+            expect(m_valid(&lk) && lk.at(0, 3) == 1.0f && lk.at(1, 3) == 2.0f && lk.at(2, 3) == 3.0f,
+                   "Matrix4x4::LookAt builds valid model matrix from eye toward target");
+            Quaternion qa{};
+            Vector3 px{1, 0, 0}, nx{-1, 0, 0};
+            q_ft(&px, &nx, &qa);
+            expect(qa.x == 0.0f && qa.y == 1.0f && qa.z == 0.0f && qa.w == 0.0f,
+                   "Quaternion::FromToRotation(+X, -X) picks canonical +Y axis with exact w=0");
+        }
+    }
 
     // ---- 3. managed::return_object & kKeepChunk=256 multi-chunk wrapper table ----
     {

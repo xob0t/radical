@@ -1325,25 +1325,55 @@ RADICAL_ICALL("UnityEngine.Transform::SetAsLastSibling_Injected(System.IntPtr)",
     transform_set_sibling_index(self, -1);
 }
 
-static Transform* find_relative(Transform* cur, std::string_view path, bool is_active_only) {
-    size_t pos = 0;
-    while (pos < path.size() && cur) {
-        const size_t slash = path.find('/', pos);
-        const std::string_view part = slash == std::string_view::npos ? path.substr(pos) : path.substr(pos, slash - pos);
-        pos = slash == std::string_view::npos ? path.size() : slash + 1;
-        if (part.empty()) continue;
-        Transform* next = nullptr;
-        for (Transform* ch : cur->children) {
-            if (!ch || !ch->game_object) continue;
-            if (is_active_only && !ch->game_object->active_self()) continue;
-            if (ch->game_object->name == part) {
-                next = ch;
-                break;
-            }
-        }
-        cur = next;
+static Transform* find_relative_rec(Transform* cur, std::string_view path, bool is_active_only) {
+    if (!cur) return nullptr;
+    if (path.empty()) return cur;
+    const size_t slash = path.find('/');
+    const std::string_view part = (slash == std::string_view::npos) ? path : path.substr(0, slash);
+    if (part.empty()) return nullptr;  // rejects empty middle segments like "A//B"
+    const std::string_view rest = (slash == std::string_view::npos) ? std::string_view{} : path.substr(slash + 1);
+    for (Transform* ch : cur->children) {
+        if (!ch || !ch->game_object) continue;
+        if (is_active_only && !ch->game_object->active_self()) continue;
+        if (ch->game_object->name != part) continue;
+        if (rest.empty()) return ch;
+        if (Transform* found = find_relative_rec(ch, rest, is_active_only)) return found;
     }
-    return cur;
+    return nullptr;
+}
+
+static Transform* find_relative(Transform* cur, std::string_view path, bool is_active_only) {
+    if (path.empty()) return cur;
+    if (path.front() == '/') {
+        const std::string_view tail = path.substr(1);
+        if (tail.empty()) return nullptr;
+        const size_t slash = tail.find('/');
+        const std::string_view first = (slash == std::string_view::npos) ? tail : tail.substr(0, slash);
+        if (first.empty()) return nullptr;
+        const std::string_view rest =
+            (slash == std::string_view::npos) ? std::string_view{} : tail.substr(slash + 1);
+        // Leading '/' searches scene root Transforms (in creation/scene order), including inactive roots unless
+        // is_active_only is set.
+        ObjectSnapshot gos = objects_of_class_raw(ClassID::GameObject);
+        std::vector<Transform*> roots;
+        for (Object* o : gos) {
+            auto* go = static_cast<GameObject*>(o);
+            if (!go || go->destroyed || go->destroying || go->persistent_asset) continue;
+            if (is_active_only && !go->active_self()) continue;
+            Transform* tr = go->transform();
+            if (!tr || tr->parent != nullptr) continue;
+            if (go->name == first) roots.push_back(tr);
+        }
+        std::sort(roots.begin(), roots.end(), [](const Transform* a, const Transform* b) {
+            return a->game_object->creation < b->game_object->creation;
+        });
+        for (Transform* r : roots) {
+            if (rest.empty()) return r;
+            if (Transform* found = find_relative_rec(r, rest, is_active_only)) return found;
+        }
+        return nullptr;
+    }
+    return find_relative_rec(cur, path, is_active_only);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean)",
@@ -1476,6 +1506,11 @@ static void transform_rotate_around_internal(intptr_t self, const Vector3* axis,
     t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
 }
 
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_internal_injected, (intptr_t self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(self, axis, radians);
+}
+
 RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
               void, transform_rotate_around, (intptr_t self, const Vector3* axis, float radians)) {
     transform_rotate_around_internal(self, axis, radians);
@@ -1555,11 +1590,14 @@ RADICAL_DIRECT_VOID2(
     transform_get_local_pos_rot_direct, transform_get_local_pos_rot, Vector3*, Quaternion*)
 
 RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", bool, transform_get_has_changed, (intptr_t self)) {
-    return true;
+    Transform* t = object_cast<Transform>(self);
+    return t && t->has_changed();
 }
 
 RADICAL_ICALL("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)", void, transform_set_has_changed,
-              (intptr_t self, bool v)) {}
+              (intptr_t self, bool v)) {
+    if (Transform* t = object_cast<Transform>(self)) t->set_has_changed(v);
+}
 
 RADICAL_DIRECT_PROP("UnityEngine.Transform", hasChanged, bool, "System.Boolean", transform_get_has_changed,
                     transform_set_has_changed)
@@ -2180,14 +2218,68 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.Int32,UnityEng
     anim_curve_get_key(direct_curve_handle(self), index, ret);
 }
 
+namespace {
+
+void smooth_curve_tangent_locked(NativeAnimationCurve& c, int32_t index, float weight, bool set_weights) {
+    if (index < 0 || size_t(index) >= c.keys.size()) return;
+    constexpr float kDefaultWeight = 1.0f / 3.0f;
+    NativeKeyframe& k = c.keys[size_t(index)];
+    const bool has_left = index > 0;
+    const bool has_right = size_t(index) + 1 < c.keys.size();
+    float tangent = 0.0f;
+    if (has_left && has_right) {
+        const NativeKeyframe& prev = c.keys[size_t(index - 1)];
+        const NativeKeyframe& next = c.keys[size_t(index + 1)];
+        const float dt_l = k.time - prev.time;
+        const float dt_r = next.time - k.time;
+        const float sl = dt_l > 0.0f ? (k.value - prev.value) / dt_l : 0.0f;
+        const float sr = dt_r > 0.0f ? (next.value - k.value) / dt_r : 0.0f;
+        tangent = 0.5f * ((1.0f + weight) * sl + (1.0f - weight) * sr);
+        if (set_weights) {
+            k.weighted_mode = 0;
+            k.in_weight = kDefaultWeight;
+            k.out_weight = kDefaultWeight;
+        }
+    } else if (has_right) {
+        const NativeKeyframe& next = c.keys[size_t(index + 1)];
+        const float dt_r = next.time - k.time;
+        tangent = dt_r > 0.0f ? (next.value - k.value) / dt_r : 0.0f;
+        if (set_weights) {
+            k.weighted_mode = 0;
+            k.out_weight = kDefaultWeight;
+        }
+    } else if (has_left) {
+        const NativeKeyframe& prev = c.keys[size_t(index - 1)];
+        const float dt_l = k.time - prev.time;
+        tangent = dt_l > 0.0f ? (k.value - prev.value) / dt_l : 0.0f;
+        if (set_weights) {
+            k.weighted_mode = 0;
+            k.in_weight = kDefaultWeight;
+        }
+    }
+    k.in_tangent = tangent;
+    k.out_tangent = tangent;
+}
+
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Injected(System.IntPtr,System.Single,System.Single)", int32_t,
               anim_curve_add_key_tv, (intptr_t self, float time, float value)) {
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return -1;
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     NativeKeyframe k;
     k.time = time;
     k.value = value;
-    return c->add_key(k);
+    k.in_weight = 1.0f / 3.0f;
+    k.out_weight = 1.0f / 3.0f;
+    const int32_t idx = c->add_key_locked(k);
+    if (idx >= 0) {
+        smooth_curve_tangent_locked(*c, idx, 0.0f, false);
+        if (idx > 0) smooth_curve_tangent_locked(*c, idx - 1, 0.0f, false);
+        if (size_t(idx) + 1 < c->keys.size()) smooth_curve_tangent_locked(*c, idx + 1, 0.0f, false);
+    }
+    return idx;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Internal_Injected(System.IntPtr,UnityEngine.Keyframe&)", int32_t,
@@ -2202,16 +2294,8 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.IntPtr,System
     if (!c || !key) return -1;
     std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index < 0 || size_t(index) >= c->keys.size()) return -1;
-    NativeKeyframe moved = *key;
-    const float old_time = c->keys[size_t(index)].time;
     c->keys.erase(c->keys.begin() + index);
-    int32_t idx = c->add_key_locked(moved);
-    if (idx < 0) {
-        // Unity AnimationCurve.MoveKey: if another key already exists at key.time, keep the old key's time.
-        moved.time = old_time;
-        idx = c->add_key_locked(moved);
-    }
-    return idx;
+    return c->add_key_locked(*key);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::ClearKeys_Injected(System.IntPtr)", void, anim_curve_clear_keys,
@@ -2304,7 +2388,17 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetHashCode_Injected(System.IntPtr)",
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::SmoothTangents_Injected(System.IntPtr,System.Int32,System.Single)", void,
-              anim_curve_smooth_tangents, (intptr_t, int32_t, float)) {}
+              anim_curve_smooth_tangents, (intptr_t self, int32_t index, float weight)) {
+    if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
+        smooth_curve_tangent_locked(*c, index, weight, true);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::SmoothTangents(System.Int32,System.Single)", void,
+              anim_curve_smooth_tangents_direct, (Il2CppObject* self, int32_t index, float weight)) {
+    anim_curve_smooth_tangents(direct_curve_handle(self), index, weight);
+}
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_preWrapMode_Injected(System.IntPtr)", int32_t,
               anim_curve_get_pre_wrap, (intptr_t self)) {
@@ -2504,6 +2598,50 @@ RADICAL_ICALL("UnityEngine.Gradient::set_alphaKeys(UnityEngine.GradientAlphaKey[
     const auto* keys = n ? static_cast<const GradientAlphaKey*>(managed::array_data(arr)) : nullptr;
     g.set_alpha_keys(keys, n);
     update_gradient(h, g);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_colorKeyCount_Injected(System.IntPtr)", int32_t,
+              gradient_get_color_key_count, (intptr_t self)) {
+    NativeGradient g;
+    return copy_gradient(self, g) ? std::clamp<int32_t>(g.color_count, 1, 8) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::get_alphaKeyCount_Injected(System.IntPtr)", int32_t,
+              gradient_get_alpha_key_count, (intptr_t self)) {
+    NativeGradient g;
+    return copy_gradient(self, g) ? std::clamp<int32_t>(g.alpha_count, 1, 8) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::GetColorKeysWithSpan_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_get_color_keys_span, (intptr_t self, ManagedSpanWrapper* dst)) {
+    if (!dst || !dst->begin || dst->length <= 0) return;
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    std::vector<GradientColorKey> keys;
+    g.get_color_keys(keys);
+    const size_t n = std::min(keys.size(), size_t(dst->length));
+    if (n > 0) std::memcpy(dst->begin, keys.data(), n * sizeof(GradientColorKey));
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::GetAlphaKeysWithSpan_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_get_alpha_keys_span, (intptr_t self, ManagedSpanWrapper* dst)) {
+    if (!dst || !dst->begin || dst->length <= 0) return;
+    NativeGradient g;
+    if (!copy_gradient(self, g)) return;
+    std::vector<GradientAlphaKey> keys;
+    g.get_alpha_keys(keys);
+    const size_t n = std::min(keys.size(), size_t(dst->length));
+    if (n > 0) std::memcpy(dst->begin, keys.data(), n * sizeof(GradientAlphaKey));
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::SetColorKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_set_color_keys_fn, (intptr_t self, ManagedSpanWrapper* span)) {
+    gradient_set_color_keys(self, span);
+}
+
+RADICAL_ICALL("UnityEngine.Gradient::SetAlphaKeys_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, gradient_set_alpha_keys_fn, (intptr_t self, ManagedSpanWrapper* span)) {
+    gradient_set_alpha_keys(self, span);
 }
 
 RADICAL_ICALL("UnityEngine.Gradient::get_mode_Injected(System.IntPtr)", int32_t, gradient_get_mode, (intptr_t self)) {

@@ -1,0 +1,247 @@
+BEGIN core-hierarchy-messages default
+sp-init lp=f:3F800000,f:BF000000,f:40000000 lr=f:3C569BD8,f:3EC761C9,f:BE454A33,f:3F668D0D ls=f:3F800000,f:40000000,f:40400000 wp=f:3F800000,f:BF000000,f:40000000 wr=f:3C569BD8,f:3EC761C9,f:BE454A33,f:3F668D0D ws=f:3F7FFFFF,f:40000000,f:40400000
+sp-pA-stay lp=f:BF4198B0,f:BF3D6770,f:BD420414 lr=f:BC6FDB71,f:3E08FB78,f:BF0E5780,f:3F51F8B1 ls=f:3EAF3E8C,f:3F6831A5,f:3F4647AA wp=f:3F800001,f:BF000000,f:40000000 wr=f:3C569BE0,f:3EC761CA,f:BE454A34,f:3F668D0E ws=f:3F800000,f:40000000,f:403FFFFF
+sp-pA-same lp=f:BF4198B0,f:BF3D6770,f:BD420414 lr=f:BC6FDB71,f:3E08FB78,f:BF0E5780,f:3F51F8B1 ls=f:3EAF3E8C,f:3F6831A5,f:3F4647AA wp=f:3F800001,f:BF000000,f:40000000 wr=f:3C569BE0,f:3EC761CA,f:BE454A34,f:3F668D0E ws=f:3F800000,f:40000000,f:403FFFFF
+sp-pNeg-stay lp=f:BF6C8DC1,f:BF000000,f:C0332372 lr=f:BD80096A,f:3E127E12,f:3E3B1887,f:3F787F40 ls=f:BEFD1395,f:3F338C04,f:C02A9FFE wp=f:3F800000,f:BF000000,f:40000000 wr=f:3C569BDC,f:3EC761CA,f:BE454A35,f:3F668D0E ws=f:3F7FFFFE,f:40000000,f:403FFFFE
+sp-null-stay lp=f:3F800000,f:BF000000,f:40000000 lr=f:3C569BDC,f:3EC761CA,f:BE454A35,f:3F668D0E ls=f:3F7FFFFE,f:40000000,f:403FFFFE wp=f:3F800000,f:BF000000,f:40000000 wr=f:3C569BDC,f:3EC761CA,f:BE454A35,f:3F668D0E ws=f:3F7FFFFF,f:40000000,f:403FFFFF
+sp-pA-nostay lp=f:3F800000,f:BF000000,f:40000000 lr=f:3C569BDC,f:3EC761CA,f:BE454A35,f:3F668D0E ls=f:3F7FFFFE,f:40000000,f:403FFFFE wp=f:40E1B036,f:3E8ABA80,f:41088B05 wr=f:3D1C4A6C,f:3F10BCF8,f:3E5727EB,f:3F4BF4D5 ws=f:404724C5,f:40B8DB3C,f:410FFFFE
+sp-null-nostay lp=f:3F800000,f:BF000000,f:40000000 lr=f:3C569BDC,f:3EC761CA,f:BE454A35,f:3F668D0E ls=f:3F7FFFFE,f:40000000,f:403FFFFE wp=f:3F800000,f:BF000000,f:40000000 wr=f:3C569BDC,f:3EC761CA,f:BE454A35,f:3F668D0E ws=f:3F7FFFFF,f:40000000,f:403FFFFF
+sp-to-off
+LC disable M name=Mover
+sp-off-state self=1 hier=0
+sp-to-on
+LC enable M name=Mover
+sp-on-state self=1 hier=1
+sp-cycle-self parent=TH_Root
+sp-cycle-desc parent=TH_Root
+sib-init n=4 kids=A:0,B:1,C:2,D:3
+sib-C0 n=4 kids=C:0,A:1,B:2,D:3
+sib-C0-same n=4 kids=C:0,A:1,B:2,D:3
+sib-A-neg1 n=4 kids=C:0,B:1,D:2,A:3
+sib-B-neg5 n=4 kids=C:0,D:1,A:2,B:3
+sib-C-99 n=4 kids=D:0,A:1,B:2,C:3
+sib-D-first n=4 kids=D:0,A:1,B:2,C:3
+sib-D-last n=4 kids=A:0,B:1,C:2,D:3
+tfind q='A' hit=A
+tfind q='A/B' hit=B
+tfind q='A/B/C' hit=C
+tfind q='Inactive' hit=Inactive
+tfind q='Inactive/Sub' hit=Sub
+tfind q='/A' hit=null
+tfind q='/A/B' hit=null
+tfind q='/Probes' hit=Probes
+tfind q='A//B' hit=null
+tfind q='A/' hit=A
+tfind q='/' hit=null
+tfind q='' hit=TF_Root
+tfind q='Nope' hit=null
+tfind q='Dup' hit=Dup(dup1)
+tfind q='Dup/OnlyInSecond' hit=OnlyInSecond(only2)
+tfind-from-inact hit=Sub
+ischild self=1 child=1 grand=1 parent=0 unrel=0
+detach count=0 p1=null p2=null pos1=f:403FFFFF,f:BF800000,f:B4800000 pos1_same=1 rot1=f:80000000,f:3F3504F4,f:80000000,f:3F3504F4 rot1_same=1
+tr-self lp=f:3F257D87,f:4007C3B6,f:3F800002 lr=f:00000000,f:00000000,f:3EC3EF16,f:3F6C835E ls=f:3F800000,f:3F800000,f:3F800000 wp=f:40800002,f:4083E1DB,f:BFA57D8C wr=f:3E8A8BD5,f:3F273D75,f:3E8A8BD5,f:3F273D75 ws=f:3FC00001,f:3FC00002,f:40400004
+tr-world lp=f:BF5A827A,f:4083E1DB,f:3FAAAAAE lr=f:00000000,f:00000000,f:3EC3EF16,f:3F6C835E ls=f:3F800000,f:3F800000,f:3F800000 wp=f:40A00004,f:40C3E1DB,f:3FDA8278 wr=f:3E8A8BD5,f:3F273D75,f:3E8A8BD5,f:3F273D75 ws=f:3FC00001,f:3FC00002,f:40400004
+tr-rel lp=f:BF5A827C,f:40A3E1DA,f:3F2AAAB3 lr=f:00000000,f:00000000,f:3EC3EF16,f:3F6C835E ls=f:3F800000,f:3F800000,f:3F800000 wp=f:40400008,f:40E3E1DA,f:3FDA827C wr=f:3E8A8BD5,f:3F273D75,f:3E8A8BD5,f:3F273D75 ws=f:3FC00001,f:3FC00002,f:40400004
+rot-euler-self lr=f:3EA50253,f:3EA2F7BE,f:3F06DF91,f:3F381D9B wr=f:3F19B598,f:3F3BCEA7,f:3E141F0A,f:3E9124AE
+rot-euler-world lr=f:3DA279E5,f:3F2AD80D,f:3EEB67CE,f:3F149994 wr=f:3EC32DC8,f:3F61E185,f:3E89BC1E,f:BD7BA9A0
+rot-axis-self lr=f:3E5655E2,f:3F3F6276,f:3F099DEE,f:3EA880B5 wr=f:3F07330A,f:3F42E772,f:3E6DAE6E,f:BE978260
+rot-axis-world lr=f:3E161E29,f:3F698E03,f:3EA68694,f:3E4DCC02 wr=f:3EAAD37D,f:3F49873B,f:3E015A84,f:BF00C49F
+lookat-basic r=f:BE500354,f:3E6615D5,f:3D446BBC,f:3F73AA0B
+lookat-up-right r=f:BE9AE421,f:BC79B830,f:BF34FA2F,f:3F239DB1
+lookat-collinear-up r=f:BF3504F4,f:80000000,f:80000000,f:3F3504F4
+lookat-collinear-down r=f:3F3504F4,f:80000000,f:80000000,f:3F3504F4
+lookat-zero same=1 r=f:3E6CED90,f:3EC9B1B5,f:BC657840,f:3F63B1AD
+lookat-parented lr=f:3E6C1BC0,f:3E6FD5E6,f:BD6AA4A8,f:3F715546 wr=f:3DFAF2E6,f:3F550BAE,f:BE506EED,f:3F00403E
+hc-fresh p=1
+hc-cleared p=0
+hc-lpos-same p=0
+hc-lpos-diff p=1
+hc-wpos-same p=0
+hc-wpos-diff p=1
+hc-lrot-same p=0
+hc-lrot-diff p=1
+hc-wrot-same p=0
+hc-wrot-diff p=1
+hc-lscale-same p=0
+hc-lscale-diff p=1
+hc-tr-zero p=0
+hc-tr-nonzero p=1
+hc-rot-zero p=0
+hc-rot-nonzero p=1
+hc-parent-move p=1 c1=1
+hc-sibling p=0 c1=0 c2=0
+hc-setparent-same c1=0
+hc-setparent-new c1=1
+hc-manual-true c1=1
+act-init P=0/0 C1=1/0 GC1=1/0 C2=0/0 GC2=1/0
+act-P-true
+LC awake P1 name=P
+LC enable P1 name=P
+LC awake P2 name=P
+LC enable P2 name=P
+LC awake C1 name=C1
+LC enable C1 name=C1
+LC awake GC1 name=GC1
+LC enable GC1 name=GC1
+act-after-P-true P=1/1 C1=1/1 GC1=1/1 C2=0/0 GC2=1/0
+act-P-false
+LC disable GC1 name=GC1
+LC disable C1 name=C1
+LC disable P1 name=P
+LC disable P2 name=P
+act-after-P-false P=0/0 C1=1/0 GC1=1/0 C2=0/0 GC2=1/0
+act-C2-true-while-P-off
+act-after-C2-true P=0/0 C1=1/0 GC1=1/0 C2=1/0 GC2=1/0
+act-P-true2
+LC enable P1 name=P
+LC enable P2 name=P
+LC enable C1 name=C1
+LC enable GC1 name=GC1
+LC awake C2 name=C2
+LC enable C2 name=C2
+LC awake GC2 name=GC2
+LC enable GC2 name=GC2
+act-after-P-true2 P=1/1 C1=1/1 GC1=1/1 C2=1/1 GC2=1/1
+gc-P-single=P1
+gc-P-str=P1
+gc-P-all=P1,P2
+gc-P-ch-act=P1
+gc-P-chs-act=P1,P2,C1,GC1
+gc-P-chs-all=P1,P2,C1,GC1,C2,GC2
+gc-C2-single=C2
+gc-C2-ch-act=C2
+gc-C2-ch-all=C2
+gc-C2-chs-act=C2,GC2
+gc-C2-chs-all=C2,GC2
+gc-C2-par-act=P1
+gc-C2-par-all=C2
+gc-C2-pars-act=P1,P2
+gc-C2-pars-all=C2,P1,P2
+gc-GC2-ch-act=GC2
+gc-GC2-chs-act=GC2
+gc-GC2-par-act=P1
+gc-GC2-par-all=GC2
+gc-GC2-pars-act=P1,P2
+gc-GC2-pars-all=GC2,C2,P1,P2
+gc-GC1-par-act=GC1
+gc-GC1-pars-act=GC1,C1,P1,P2
+gc-list-self=C1
+gc-list-chs=P1,P2,C1,GC1
+gc-list-pars=GC1,C1,P1,P2
+gc-list-empty-self=-
+gc-list-empty-chs=-
+gc-iface-single=C1
+gc-iface-all=C1,R1
+gc-iface-chs=P1,P2,C1,R1,GC1
+gc-iface-pars=GC1,C1,R1,P1,P2
+gc-iface-list=P1,P2,C1,R1,GC1
+inst-off
+inst-off-info name=ProtoOff(Clone) child=Inner self=0 hier=0
+inst-off-activate
+LC awake PO name=ProtoOff(Clone)
+LC enable PO name=ProtoOff(Clone)
+LC awake POI name=Inner
+LC enable POI name=Inner
+inst-on-root
+LC awake POn name=ProtoOn(Clone)
+LC enable POn name=ProtoOn(Clone)
+inst-on-info name=ProtoOn(Clone) self=1 hier=1
+inst-parent-stay
+LC awake POn name=ProtoOn(Clone)
+LC enable POn name=ProtoOn(Clone)
+inst-stay-pose lp=f:BFBFFFFE,f:3F800000,f:C0900002 lr=f:80000000,f:BEC3EF15,f:80000000,f:3F6C8360 ls=f:3F7FFFFE,f:3FC00000,f:3FFFFFFE wp=f:3F7FFFD0,f:40000000,f:40400004 wr=f:80000000,f:3EC3EF18,f:80000000,f:3F6C8360 ws=f:40000001,f:40400000,f:40800001
+inst-parent-nostay
+LC awake POn name=ProtoOn(Clone)
+LC enable POn name=ProtoOn(Clone)
+inst-nostay-pose lp=f:3F800000,f:40000000,f:40400000 lr=f:00000000,f:3EC3EF16,f:00000000,f:3F6C835E ls=f:40000000,f:40400000,f:40800000 wp=f:41800000,f:40800000,f:C0000005 wr=f:80000000,f:3F6C8360,f:80000000,f:3EC3EF15 ws=f:40800002,f:40C00000,f:41000002
+inst-pos-rot-parent
+LC awake POn name=ProtoOn(Clone)
+LC enable POn name=ProtoOn(Clone)
+inst-pr-pose lp=f:C0600001,f:40400000,f:C0200003 lr=f:3DE780FD,f:BEFDCF54,f:3D85A8A8,f:3F5BCE49 ls=f:40000000,f:40400000,f:40800000 wp=f:409FFFFE,f:40C00000,f:40E00004 wr=f:3E011AC2,f:3E8361B4,f:BD0A5FB2,f:3F75295A ws=f:40800000,f:40C00000,f:41000001
+inst-comp
+LC awake POn name=ProtoOn(Clone)
+LC enable POn name=ProtoOn(Clone)
+inst-comp-info name=ProtoOn(Clone) label=POn
+tags init=Untagged cmp_untagged=1 cmp_player0=0 after=Player cmp_player1=1 cmp_maincam=0 h_player=1 h_respawn=0
+ddol-root same_as_before=0 root_scene=DontDestroyOnLoad child_scene=DontDestroyOnLoad
+ddol-nonroot unchanged=1
+msg-send-basic
+MSG On1.PrivNoArg
+MSG On2.PrivNoArg
+MSG On1.PubNoArg
+MSG On2.PubNoArg
+MSG On1.PrivInt=42
+MSG On2.PrivInt=42
+MSG On1.PubString=hello
+MSG On2.PubString=hello
+MSG On1.PubObj=boxed
+MSG On2.PubObj=boxed
+MSG On1.Overload()
+MSG On2.Overload()
+MSG On1.Overload()
+MSG On2.Overload()
+MSG On1.BaseOnly
+MSG On2.BaseOnly
+MSG On1.BaseOverridden(derived)
+MSG On2.BaseOverridden(derived)
+MSG On1.BaseArg=9
+MSG On2.BaseArg=9
+MSG On1.BaseNoArg
+MSG On2.BaseNoArg
+msg-send-inactive
+msg-broadcast
+MSG Root.PubNoArg
+MSG On1.PubNoArg
+MSG On2.PubNoArg
+MSG Grand.PubNoArg
+msg-broadcast-comp
+MSG Root.PrivInt=5
+MSG On1.PrivInt=5
+MSG On2.PrivInt=5
+MSG Grand.PrivInt=5
+msg-upwards-active
+MSG Grand.PubNoArg
+MSG On1.PubNoArg
+MSG On2.PubNoArg
+MSG Root.PubNoArg
+msg-upwards-inactive
+MSG Root.PubNoArg
+msg-upwards-comp
+MSG Grand.BaseOnly
+MSG On1.BaseOnly
+MSG On2.BaseOnly
+MSG Root.BaseOnly
+coro tag=w45_start f=0
+coro tag=w40_start f=0
+coro tag=p1_before f=0
+coro tag=p1_child_start f=0
+coro tag=p2_before f=0
+coro tag=p2_child_start f=0
+coro tag=psec_before f=0
+coro tag=psec_child_start f=0
+coro tag=pre_child_start f=0
+coro tag=p_pre_before f=0
+coro tag=null_loop_0 f=1
+coro tag=p1_child_step0 f=1
+coro tag=p1_child_end f=1
+coro tag=p1_after f=1
+coro tag=p2_child_step0 f=1
+coro tag=pre_child_step0 f=1
+coro tag=after_pre_0 f=1
+coro tag=null_loop_1 f=2
+coro tag=p2_child_step1 f=2
+coro tag=p2_child_end f=2
+coro tag=p2_after f=2
+coro tag=pre_child_step1 f=2
+coro tag=pre_child_end f=2
+coro tag=p_pre_after f=2
+coro tag=after_pre_1 f=2
+coro tag=psec_child_done f=2
+coro tag=psec_after f=2
+coro tag=null_loop_2 f=3
+coro tag=after_pre_2 f=3
+coro tag=w40_done f=3
+coro tag=w45_done f=3
+coro tag=null_loop_3 f=4
+END
