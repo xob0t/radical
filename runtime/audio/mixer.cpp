@@ -1204,9 +1204,10 @@ struct Mixer::BusEffectState {
 
 struct Mixer::BusTap {
     static constexpr uint32_t kFftSize = kBusTapFrames;
-    // Double-sized ring (1024 floats = 4 KiB) ensures a 512-frame reader snapshot never overlaps
-    // a single mixer block write (at most 512 frames), making lock-free reads torn-free.
-    static constexpr uint32_t kRingSize = kFftSize * 2;
+    // Quadruple-sized ring (2048 floats = 8 KiB) guarantees that while the reader copies
+    // [w1 - 512, w1) and verifies (w2 - w1) <= (kRingSize - 2 * kFftSize) == 1024, even an
+    // uncommitted in-progress mixer write [w2, w2 + 512) is strictly disjoint from [w1 - 512, w1).
+    static constexpr uint32_t kRingSize = kFftSize * 4;
     static constexpr uint32_t kRingMask = kRingSize - 1;
     static_assert((kFftSize & (kFftSize - 1)) == 0, "kFftSize must be a power of two");
     static_assert((kRingSize & (kRingSize - 1)) == 0, "kRingSize must be a power of two");
@@ -2797,6 +2798,7 @@ int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int 
 
     float re[BusTap::kFftSize];
     float im[BusTap::kFftSize];
+    bool clean = false;
     for (int attempt = 0; attempt < 3; attempt++) {
         const uint32_t w1 = tap->write_pos.load(std::memory_order_acquire);
         const uint32_t base = w1 - BusTap::kFftSize;
@@ -2805,8 +2807,12 @@ int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int 
         }
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint32_t w2 = tap->write_pos.load(std::memory_order_acquire);
-        if (uint32_t(w2 - w1) <= (BusTap::kRingSize - BusTap::kFftSize)) break;
+        if (uint32_t(w2 - w1) <= (BusTap::kRingSize - 2 * BusTap::kFftSize)) {
+            clean = true;
+            break;
+        }
     }
+    if (!clean) return 0;
 
     const float* win = fft_window_table(window_type);
     for (int i = 0; i < kBusTapFrames; i++) {
@@ -2818,7 +2824,8 @@ int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int 
     const int written = std::min(out_len, kBusSpectrumBins);
     constexpr float kInvN = 1.0f / float(kBusTapFrames);
     for (int i = 0; i < written; i++) {
-        out_magnitudes[i] = std::sqrt(re[i] * re[i] + im[i] * im[i]) * kInvN;
+        const float mag = std::hypot(re[i], im[i]) * kInvN;
+        out_magnitudes[i] = std::isfinite(mag) ? mag : 0.0f;
     }
     if (out_len > kBusSpectrumBins) {
         std::memset(out_magnitudes + kBusSpectrumBins, 0, size_t(out_len - kBusSpectrumBins) * sizeof(float));

@@ -7,6 +7,9 @@
 //                                deterministic run (RADICAL_FIXED_DT)
 //   RADICAL_AUDIO=wav:<path>     write the mix to a WAV file, fed by the frame loop
 //   RADICAL_AUDIO=device-silent  test mode: opens the device muted and writes silence
+//   RADICAL_AUDIO_IGNORE_DISABLE=1  ignore AudioManager.m_DisableAudio (for games that ship with Unity's
+//                                   built-in audio disabled because they use third-party middleware such as FMOD;
+//                                   setting RADICAL_AUDIO explicitly also overrides m_DisableAudio)
 //   RADICAL_AUDIO_CLOCK=frames|realtime   who drives the mixer (default: frames for wav, and for null in a
 //                                         deterministic run, so when a sound ends falls on the same frame every
 //                                         run; realtime otherwise). A device always runs on its own clock.
@@ -267,6 +270,10 @@ void shutdown();
 // "null", "wav") and RADICAL_AUDIO_CLOCK's value ("" when unset): the defaults at the top of this file.
 // `deterministic` is player::timing::deterministic().
 bool frame_driven_clock(const std::string& kind, const std::string& clock, bool deterministic);
+// Resolves the audio output kind ("device", "device-silent", "null", "wav") from AudioManager.m_DisableAudio and
+// the RADICAL_AUDIO / RADICAL_WINDOW / RADICAL_AUDIO_IGNORE_DISABLE env values.
+std::string resolve_output_kind(bool disable_audio, const std::string& audio_env, const std::string& window_env,
+                                bool ignore_disable_env, std::string* wav_path_out = nullptr, bool log_warnings = false);
 
 // Platform-specific audio decode cache, ring buffer, and real-voice cap defaults (desktop vs PS Vita).
 struct PlatformAudioDefaults {

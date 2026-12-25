@@ -2,6 +2,7 @@
 // volume; snapshots and their transitions, SetFloat / GetFloat / ClearFloat on exposed parameters, group pitch and
 // mute, a mixer played into another's group, and Play On Awake. Null frame-driven output; the mix is read directly.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -9,7 +10,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "test_env.h"
@@ -422,6 +425,51 @@ void test_bus_tap_and_spectrum(audio::Mixer& m) {
     set_tap_icall(kTapBus, false);
     expect(m.get_bus_spectrum(kTapBus, quiet_spec, 256, 0) == 0,
            "bus tap: disabled tap returns 0 immediately");
+
+    // Edge cases: nullptr / out_len <= 0 / out-of-range window_type / NaN+Inf sanitization / concurrent render+read.
+    {
+        set_tap_icall(kTapBus, true);
+        expect(m.get_bus_spectrum(kTapBus, nullptr, 256, 0) == 0, "bus tap: nullptr output returns 0");
+        expect(m.get_bus_spectrum(kTapBus, quiet_spec, 0, 0) == 0 && m.get_bus_spectrum(kTapBus, quiet_spec, -4, 0) == 0,
+               "bus tap: out_len <= 0 returns 0");
+        // Out-of-range window_type falls back cleanly to Rectangular without UB/crash.
+        float fallback_spec[256]{};
+        expect(m.get_bus_spectrum(kTapBus, fallback_spec, 256, -7) == 256 &&
+                   m.get_bus_spectrum(kTapBus, fallback_spec, 256, 99) == 256,
+               "bus tap: out-of-range window_type handled safely");
+
+        // Concurrent render() (writer) and get_bus_spectrum() (reader) stress test: every returned bin must be finite
+        // and non-negative, and zero tearing/garbage values should occur.
+        m.play(s);
+        std::atomic<bool> stop_flag{false};
+        std::atomic<bool> reader_bad{false};
+        std::atomic<int> reader_ok{0};
+        std::thread reader([&] {
+            float buf[256]{};
+            while (!stop_flag.load(std::memory_order_relaxed)) {
+                const int n = m.get_bus_spectrum(kTapBus, buf, 256, 3);
+                if (n < 0 || n > 256) {
+                    reader_bad.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                for (int i = 0; i < n; i++) {
+                    if (!std::isfinite(buf[i]) || buf[i] < 0.0f) {
+                        reader_bad.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                if (n == 256) reader_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        for (int i = 0; i < 400; i++) m.render(mix_out.data(), block);
+        stop_flag.store(true, std::memory_order_relaxed);
+        reader.join();
+        m.stop(s, true);
+        m.collect();
+        expect(!reader_bad.load() && reader_ok.load() > 0,
+               "bus tap: concurrent render() + get_bus_spectrum() stress returns finite non-negative spectra");
+        set_tap_icall(kTapBus, false);
+    }
 
     // Also exercise Radical.Audio::SetFsb5Key icall + audio::set_fsb5_key end-to-end with encrypted bank file.
     if (set_key_icall) {

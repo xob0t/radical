@@ -2521,6 +2521,78 @@ void test_fsb5_xor_bitrev_decryption() {
         std::string err;
         check(!locate_fsb5(raw_enc, loc, &err), "fsb5_decrypt: cleared key rejects encrypted bank again");
     }
+
+    // 6. Edge cases: short keys (1-byte & 3-byte), empty-key passthrough, multi-subsound non-key-aligned offset,
+    //    and error messages must never leak the configured decryption key.
+    {
+        for (const std::string& short_key : {std::string("K"), std::string("a!9")}) {
+            const std::vector<uint8_t> enc_short = encrypt(plain_pcm_fsb, short_key);
+            MemoryBytes mb(enc_short);
+            Fsb5Bank parsed;
+            Fsb5Location loc;
+            std::string err;
+            set_fsb5_decrypt_key(short_key);
+            check(parse_fsb5_bank(mb, parsed, &err, &loc) && loc.encrypted && parsed.sounds.size() == 1 &&
+                      parsed.sounds[0].samples == 512,
+                  "fsb5_decrypt: short key (1-byte / 3-byte) locates and parses encrypted FSB5");
+        }
+
+        // Empty key in Fsb5DecryptBytes acts as a clean identity passthrough (no div-by-zero).
+        std::vector<uint8_t> plain_bytes = {1, 2, 3, 4, 5, 6, 7, 8};
+        auto plain_mb = std::make_shared<MemoryBytes>(plain_bytes);
+        Fsb5DecryptBytes empty_dec(plain_mb, 0, plain_bytes.size(), "", 0);
+        std::vector<uint8_t> passthrough(plain_bytes.size());
+        check(empty_dec.read(0, passthrough.data(), passthrough.size()) && passthrough == plain_bytes,
+              "fsb5_decrypt: empty key acts as safe passthrough");
+
+        // Multi-subsound encrypted bank: subsound 1 starts at a non-key-aligned offset (key.size() == 13).
+        SoundSpec s_first = pcm_spec;
+        SoundSpec s_second;
+        s_second.rate_index = 9;
+        s_second.ch_index = 0;
+        s_second.samples = 256;
+        s_second.payload.resize(256 * 2);
+        for (int i = 0; i < 256; i++) {
+            const int16_t v = int16_t(12000 - i * 40);
+            s_second.payload[size_t(2 * i)] = uint8_t(v & 0xff);
+            s_second.payload[size_t(2 * i + 1)] = uint8_t((uint16_t(v) >> 8) & 0xff);
+        }
+        const std::vector<uint8_t> plain_two = build_fsb5(Codec::PCM16, {s_first, s_second}, 1, 16);
+        const std::vector<uint8_t> enc_two = encrypt(plain_two, key);
+        auto enc_two_mb = std::make_shared<MemoryBytes>(enc_two);
+        Fsb5Bank parsed_two;
+        Fsb5Location loc_two;
+        std::string err;
+        set_fsb5_decrypt_key(key);
+        check(parse_fsb5_bank(*enc_two_mb, parsed_two, &err, &loc_two) && loc_two.encrypted &&
+                  parsed_two.sounds.size() == 2 && (parsed_two.sounds[1].data_offset % key.size()) != 0,
+              "fsb5_decrypt: multi-subsound encrypted bank parses with non-key-aligned subsound 1 offset");
+        if (parsed_two.sounds.size() == 2) {
+            const Fsb5Sound& sub1 = parsed_two.sounds[1];
+            auto sub1_slice = std::make_shared<Fsb5DecryptBytes>(enc_two_mb, loc_two.offset + sub1.data_offset,
+                                                                 sub1.data_size, key, sub1.data_offset);
+            auto clip1 = ClipAudio::from_sound("enc-sub1", sub1, sub1_slice, LoadType::CompressedInMemory, &err);
+            auto dec1 = clip1 ? clip1->open(17) : nullptr;
+            float out1[32]{};
+            check(dec1 && dec1->read(out1, 32) == 32, "fsb5_decrypt: subsound 1 decodes cleanly after seek");
+            float max_err = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                const float want = float(12000 - (17 + i) * 40) / 32768.0f;
+                max_err = std::max(max_err, std::fabs(out1[i] - want));
+            }
+            check(max_err < 1e-4f, "fsb5_decrypt: subsound 1 samples match exact plaintext at non-key-aligned offset");
+        }
+
+        // Wrong-key error message must never leak the secret key.
+        const std::string secret_marker = "SUPER_SECRET_KEY_MARKER_99";
+        set_fsb5_decrypt_key(secret_marker);
+        MemoryBytes raw_enc(enc_pcm_fsb);
+        Fsb5Location loc_fail;
+        std::string fail_err;
+        check(!locate_fsb5(raw_enc, loc_fail, &fail_err) && fail_err.find(secret_marker) == std::string::npos,
+              "fsb5_decrypt: locate_fsb5 error message never leaks key material");
+        set_fsb5_decrypt_key({});
+    }
 }
 
 int main() {

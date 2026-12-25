@@ -308,6 +308,38 @@ ResolvedAudioPolicy resolve_audio_policy(bool vita, bool frame_driven, const std
     return out;
 }
 
+std::string resolve_output_kind(bool disable_audio, const std::string& audio_env, const std::string& window_env,
+                                bool ignore_disable_env, std::string* wav_path_out, bool log_warnings) {
+    if (wav_path_out) wav_path_out->clear();
+    std::string spec = audio_env;
+    const bool explicit_audio = !spec.empty();
+    if (!explicit_audio) {
+        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
+        // RADICAL_AUDIO, a window other than the normal one means null.
+        spec = window_env.empty() || window_env == "normal" ? "device" : "null";
+        if (log_warnings && spec == "null")
+            RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window_env.c_str());
+    }
+    std::string kind = spec;
+    if (spec.compare(0, 4, "wav:") == 0) {
+        kind = "wav";
+        if (wav_path_out) *wav_path_out = spec.substr(4);
+    }
+    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
+        if (log_warnings) RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
+        kind = "null";
+    }
+    const bool ignore_disable = ignore_disable_env || explicit_audio;
+    if (disable_audio && !ignore_disable) {
+        if (log_warnings) RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
+        kind = "null";
+    } else if (disable_audio && log_warnings) {
+        RLOG("audio", "AudioManager.m_DisableAudio is set, overridden by %s: output %s",
+             explicit_audio ? "RADICAL_AUDIO" : "RADICAL_AUDIO_IGNORE_DISABLE=1", kind.c_str());
+    }
+    return kind;
+}
+
 namespace {
 
 struct OutputConfig {
@@ -318,42 +350,16 @@ struct OutputConfig {
 
 OutputConfig resolve_output_config(const AudioManagerData& am, bool log_warnings) {
     OutputConfig out;
-    std::string spec = env("RADICAL_AUDIO");
-    if (spec.empty()) {
-        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
-        // RADICAL_AUDIO, a window other than the normal one means null.
-        const std::string window = env("RADICAL_WINDOW");
-        spec = window.empty() || window == "normal" ? "device" : "null";
-        if (log_warnings && spec == "null")
-            RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window.c_str());
-    }
-    std::string kind = spec;
-    if (spec.compare(0, 4, "wav:") == 0) {
-        kind = "wav";
-        out.wav_path = spec.substr(4);
-    }
-    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
-        if (log_warnings) RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
-        kind = "null";
-    }
-    const bool explicit_audio = !env("RADICAL_AUDIO").empty();
-    const bool ignore_disable = env("RADICAL_AUDIO_IGNORE_DISABLE") == "1" || explicit_audio;
-    if (am.disable_audio && !ignore_disable) {
-        if (log_warnings) RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
-        kind = "null";
-    } else if (am.disable_audio && log_warnings) {
-        RLOG("audio", "AudioManager.m_DisableAudio is set, overridden by %s: output %s",
-             explicit_audio ? "RADICAL_AUDIO" : "RADICAL_AUDIO_IGNORE_DISABLE=1", kind.c_str());
-    }
+    out.kind = resolve_output_kind(am.disable_audio, env("RADICAL_AUDIO"), env("RADICAL_WINDOW"),
+                                   env("RADICAL_AUDIO_IGNORE_DISABLE") == "1", &out.wav_path, log_warnings);
     const std::string clock = env("RADICAL_AUDIO_CLOCK");
     const bool deterministic = player::timing::deterministic();
-    out.frame_driven = frame_driven_clock(kind, clock, deterministic);
+    out.frame_driven = frame_driven_clock(out.kind, clock, deterministic);
     if (log_warnings && clock == "frames" && !out.frame_driven)
         RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
-    if (log_warnings && clock.empty() && kind == "null" && deterministic)
+    if (log_warnings && clock.empty() && out.kind == "null" && deterministic)
         RLOG("audio", "deterministic run (RADICAL_FIXED_DT): the null mixer follows the frames "
                       "(RADICAL_AUDIO_CLOCK=realtime for the wall clock)");
-    out.kind = std::move(kind);
     return out;
 }
 

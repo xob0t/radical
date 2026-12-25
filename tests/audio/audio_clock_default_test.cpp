@@ -272,6 +272,25 @@ void table() {
     policy_table();
     vita_thread_affinity_policy();
     vita_gap_tracker_policy();
+
+    // AudioManager.m_DisableAudio + RADICAL_AUDIO_IGNORE_DISABLE + explicit RADICAL_AUDIO + RADICAL_WINDOW=hidden.
+    {
+        std::string wav_path;
+        expect(audio::resolve_output_kind(true, "", "", false) == "null",
+               "m_DisableAudio=true with unset env mixes to null");
+        expect(audio::resolve_output_kind(true, "", "", true) == "device",
+               "m_DisableAudio=true with RADICAL_AUDIO_IGNORE_DISABLE=1 opens device");
+        expect(audio::resolve_output_kind(true, "", "hidden", true) == "null",
+               "m_DisableAudio=true with RADICAL_AUDIO_IGNORE_DISABLE=1 + RADICAL_WINDOW=hidden stays null");
+        expect(audio::resolve_output_kind(true, "device", "hidden", false) == "device",
+               "m_DisableAudio=true with explicit RADICAL_AUDIO=device overrides both m_DisableAudio and hidden window");
+        expect(audio::resolve_output_kind(true, "wav:out.wav", "", false, &wav_path) == "wav" && wav_path == "out.wav",
+               "m_DisableAudio=true with explicit RADICAL_AUDIO=wav:out.wav overrides m_DisableAudio");
+        expect(audio::resolve_output_kind(false, "", "", false) == "device",
+               "m_DisableAudio=false with default window opens device");
+        expect(audio::resolve_output_kind(false, "", "hidden", false) == "null",
+               "m_DisableAudio=false with RADICAL_WINDOW=hidden uses null");
+    }
     struct Row {
         const char* kind;
         const char* clock;
