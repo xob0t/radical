@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <utility>
 #include <vector>
 
@@ -74,6 +73,15 @@ inline bool may_rename_upload(bool render_target, size_t bytes, size_t renamed_t
     if (render_target || bytes == 0) return false;
     if (renamed_this_frame > frame_cap || bytes > frame_cap - renamed_this_frame) return false;
     return fits_existing_shared;
+}
+
+// Whether renaming a texture upload to `mip` would lose other already-written mip levels.
+// When only mip 0 has ever been written (e.g. a mip-allocated texture whose generate_mips() was a
+// no-op), renaming mip 0 loses no data and avoids a GPU pipeline stall.
+inline bool rename_would_lose_mips(int levels, int mip, uint32_t written) {
+    if (levels <= 1) return false;
+    if (mip != 0) return true;
+    return (written & ~uint32_t(1)) != 0u;
 }
 
 struct BlockHandle {
@@ -186,10 +194,11 @@ public:
             if (b->own) continue;
             // alloc() uses the first fit. Until the first ordinary use, this block is empty.
             if (!include_reserve && b->upload_reserve) return false;
-            for (const auto& [off, len] : b->free) {
-                const size_t start = align_up_size(off, align);
-                const size_t pad = start - off;
-                if (pad + size <= len) return true;
+            if (b->free_bytes < size) continue;
+            for (const FreeSpan& s : b->free) {
+                const size_t start = align_up_size(s.off, align);
+                const size_t pad = start - s.off;
+                if (pad + size <= s.len) return true;
             }
         }
         return false;
@@ -253,21 +262,23 @@ public:
                 release_block(i);
                 return;
             }
-            size_t off = size_t(p - b->base);
-            auto it = b->free.emplace(off, size).first;
-            // Coalesce with the neighbours.
-            if (it != b->free.begin()) {
-                auto prev = std::prev(it);
-                if (prev->first + prev->second == it->first) {
-                    prev->second += it->second;
-                    b->free.erase(it);
-                    it = prev;
-                }
-            }
-            auto next = std::next(it);
-            if (next != b->free.end() && it->first + it->second == next->first) {
-                it->second += next->second;
-                b->free.erase(next);
+            const size_t off = size_t(p - b->base);
+            b->free_bytes += size;
+            auto it = std::lower_bound(b->free.begin(), b->free.end(), off,
+                                       [](const FreeSpan& s, size_t o) { return s.off < o; });
+            // Coalesce with the neighbours in place when possible.
+            const bool merge_prev = (it != b->free.begin()) && (std::prev(it)->off + std::prev(it)->len == off);
+            const bool merge_next = (it != b->free.end()) && (off + size == it->off);
+            if (merge_prev && merge_next) {
+                std::prev(it)->len += size + it->len;
+                b->free.erase(it);
+            } else if (merge_prev) {
+                std::prev(it)->len += size;
+            } else if (merge_next) {
+                it->off = off;
+                it->len += size;
+            } else {
+                b->free.insert(it, FreeSpan{off, size});
             }
             return;
         }
@@ -432,10 +443,9 @@ public:
             info.own = b->own;
             if (!b->own) {
                 info.free_spans = b->free.size();
-                for (const auto& [off, len] : b->free) {
-                    (void)off;
-                    info.free_bytes += len;
-                    if (len > info.largest_free) info.largest_free = len;
+                info.free_bytes = b->free_bytes;
+                for (const FreeSpan& s : b->free) {
+                    if (s.len > info.largest_free) info.largest_free = s.len;
                 }
             }
             out.push_back(info);
@@ -449,30 +459,45 @@ public:
     void set_limit(size_t limit) { limit_ = limit; }
 
 private:
+    struct FreeSpan {
+        size_t off;
+        size_t len;
+    };
+
     struct Block {
         BlockHandle handle;
         uint8_t* base = nullptr;
         size_t size = 0;
-        std::map<size_t, size_t> free;  // offset -> size, coalesced
+        std::vector<FreeSpan> free;     // sorted by offset, coalesced
+        size_t free_bytes = 0;          // total free bytes in `free` (0 for `own` blocks)
         bool own = false;               // one allocation's own block
         bool upload_reserve = false;    // ordinary allocations may take it, optional renames may not
         uint64_t empty_since_stamp = 0; // frame+1 when first observed empty by trim_empty_shared (0 = not empty)
         uint64_t last_alloc_stamp = 0;  // frame+1 of most recent suballocation in this shared block
     };
 
-    static bool is_empty_shared(const Block& b) {
-        return !b.own && b.free.size() == 1 && b.free.begin()->first == 0 && b.free.begin()->second == b.size;
-    }
+    static bool is_empty_shared(const Block& b) { return !b.own && b.free_bytes == b.size; }
 
     uint8_t* fit(Block& b, size_t size, size_t align) {
+        if (b.free_bytes < size) return nullptr;
         for (auto it = b.free.begin(); it != b.free.end(); ++it) {
-            size_t start = align_up_size(it->first, align);
-            size_t pad = start - it->first;
-            if (pad + size > it->second) continue;
-            size_t off = it->first, len = it->second;
-            b.free.erase(it);
-            if (pad) b.free.emplace(off, pad);
-            if (pad + size < len) b.free.emplace(start + size, len - pad - size);
+            const size_t off = it->off, len = it->len;
+            const size_t start = align_up_size(off, align);
+            const size_t pad = start - off;
+            if (pad + size > len) continue;
+            const size_t tail = len - pad - size;
+            if (pad && tail) {
+                it->len = pad;
+                b.free.insert(it + 1, FreeSpan{start + size, tail});
+            } else if (pad) {
+                it->len = pad;
+            } else if (tail) {
+                it->off = start + size;
+                it->len = tail;
+            } else {
+                b.free.erase(it);
+            }
+            b.free_bytes -= size;
             b.upload_reserve = false;
             b.empty_since_stamp = 0;
             b.last_alloc_stamp = current_frame_ + 1;
@@ -489,7 +514,10 @@ private:
         b->base = h.base;
         b->size = size;
         b->own = own;
-        if (!own) b->free.emplace(0, size);
+        if (!own) {
+            b->free.push_back(FreeSpan{0, size});
+            b->free_bytes = size;
+        }
         blocks_.push_back(b);
         stats_.reserved += size;
         stats_.blocks++;
