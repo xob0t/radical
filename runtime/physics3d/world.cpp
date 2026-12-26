@@ -1249,7 +1249,14 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
         auto& centry = world.convexes[c->creation];
         const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
         auto* mesh = resolve_mesh_fast(c->mesh_id, centry.mesh_id, centry.mesh_ptr, centry.mesh_flush_epoch, flush);
-        if (!mesh) return 0;
+        if (!mesh) {
+            if (!mark_seen && centry.shape.geometry.hull) {
+                if (centry.id) world.scene->remove(centry.id);
+                world.convexes.erase(c->creation);
+                return kSyncMeshConvexChanged;
+            }
+            return 0;
+        }
         mesh->watch_physics3d();
         return sync_convex(c, t, *mesh, rb, version, mark_seen, trigger_out) ? kSyncMeshConvexChanged : 0;
     }
@@ -2105,6 +2112,7 @@ uint64_t joint_activity_epoch() {
 
 SyncStats sync_stats_for_test() { return g_sync_stats; }
 void reset_sync_stats_for_test() { g_sync_stats = {}; }
+size_t hull_cache_size_for_test() { return world.hulls.size(); }
 
 void note_disabled(const GameObject* go) {
     // Every synchronized actor marks its Transform. Skip unrelated hierarchies.
@@ -2130,6 +2138,7 @@ void note_destroyed_hierarchy(const GameObject* root) {
 }
 
 static void prune_unused_hulls() {
+    ++g_sync_stats.hull_prunes;
     for (auto it = world.hulls.begin(); it != world.hulls.end();) {
         if (it->second.hull.use_count() == 1) it = world.hulls.erase(it);
         else ++it;
@@ -2403,9 +2412,9 @@ static Rigidbody* own_rigidbody(GameObject* go) {
     return nullptr;
 }
 
-static void sync_body_subtree_shapes(Rigidbody* rb) {
+static bool sync_body_subtree_shapes(Rigidbody* rb) {
     Transform* root = rb->transform();
-    if (!root) return;
+    if (!root) return false;
     world.dirty_meshes.clear();
     world.dirty_boxes.clear();
     world.dirty_spheres.clear();
@@ -2456,9 +2465,10 @@ static void sync_body_subtree_shapes(Rigidbody* rb) {
     if (world.dirty_spheres.size() > 1) std::sort(world.dirty_spheres.begin(), world.dirty_spheres.end(), by_creation);
     if (world.dirty_capsules.size() > 1) std::sort(world.dirty_capsules.begin(), world.dirty_capsules.end(), by_creation);
     const uint64_t cur_flush = graveyard_flush_epoch();
+    bool convex_changed = false;
     for (auto* mc : world.dirty_meshes) {
         world.colliders.upsert(mc, cur_flush);
-        sync_mesh(mc, false, cur_flush);
+        convex_changed |= (sync_mesh(mc, false, cur_flush) & kSyncMeshConvexChanged) != 0;
     }
     for (auto* bc : world.dirty_boxes) {
         world.colliders.upsert(bc, cur_flush);
@@ -2472,6 +2482,7 @@ static void sync_body_subtree_shapes(Rigidbody* rb) {
         world.colliders.upsert(cc, cur_flush);
         sync_collider(cc, cc->shape, world.capsules, false);
     }
+    return convex_changed;
 }
 
 struct BodyStructuralChange {
@@ -2482,8 +2493,7 @@ struct BodyStructuralChange {
 
 static BodyStructuralChange sync_body_subtree_and_actor(Rigidbody* rb, BodyId prev_id) {
     const bool had_joint = prev_id && !world.joints.empty() && world.scene->has_joint(prev_id);
-    sync_body_subtree_shapes(rb);
-    const bool convex_rebuilt = !world.dirty_meshes.empty();
+    const bool convex_rebuilt = sync_body_subtree_shapes(rb);
     const bool changed = world.bodies.sync_one(*world.scene, rb, false, false);
     return {changed, changed && had_joint, convex_rebuilt};
 }
@@ -2507,6 +2517,7 @@ static void finish_body_structural_sync(bool structural, bool replaced_jointed,
 static void sync_single_body_structural(Rigidbody* rb) {
     const BodyId prev_id = !world.joints.empty() ? world.bodies.id(rb) : no_body;
     const auto res = sync_body_subtree_and_actor(rb, prev_id);
+    if (res.convex_rebuilt) prune_unused_hulls();
     const uint32_t c = rb->creation;
     finish_body_structural_sync(res.structural, res.replaced_jointed, &c, 1);
 }
@@ -3789,8 +3800,7 @@ static bool try_sync_structural_incremental() {
                 }
                 continue;
             }
-            sync_body_subtree_shapes(rb);
-            convex_rebuilt |= !world.dirty_meshes.empty();
+            convex_rebuilt |= sync_body_subtree_shapes(rb);
             if (world.bodies.sync_one(*world.scene, rb, false, false)) {
                 body_structural = true;
                 world.changed_body_creations.push_back(rb->creation);
@@ -3907,8 +3917,9 @@ void Rigidbody::set_constraints(int32_t flags) {
     // A body added to an existing collider can predate its first actor.
     if (!world.bodies.id(this)) {
         if (world.scene) {
-            sync_body_subtree_shapes(this);
+            const bool convex_rebuilt = sync_body_subtree_shapes(this);
             const bool structural = world.bodies.sync_one(*world.scene, this, false, false);
+            if (convex_rebuilt) prune_unused_hulls();
             if (structural) {
                 world.subtree_layers.clear();
                 if (!world.joints.empty()) world.dirty_joints = true;

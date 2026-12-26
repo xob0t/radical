@@ -1254,72 +1254,257 @@ void worker_pool_vita_affinity_and_inline_bypass() {
     CHECK(WorkerPool::vita_worker_priority(64) == 72);
     CHECK(WorkerPool::vita_worker_priority(0) == WorkerPool::kVitaDefaultPriority);
 
-    // Light scenes (<4 non-kinematic dynamic bodies) bypass mutex/condvar worker submission
-    // and run inline even when background workers exist, then transition seamlessly to parallel
-    // execution once >=4 dynamic bodies are present (including via set_motion kinematic toggles),
-    // and back to inline when bodies are removed or turned kinematic.
+    // Light or mostly-sleeping scenes (<12 awake non-kinematic dynamic bodies) bypass mutex/condvar
+    // worker submission and run inline even when background workers exist, then transition seamlessly
+    // to parallel execution once >=12 dynamic bodies are awake (including via set_motion kinematic
+    // toggles or set_sleeping wakeups), and return to inline when bodies sleep, turn kinematic, or
+    // are removed.
     for (int workers : {1, 2}) {
         auto s = Scene::create({0, -9.81f, 0}, kDefaultContactOffset, kDefaultBounceThreshold, workers);
         CHECK(s && s->worker_count() == uint32_t(workers));
-        CHECK(s->add({Box{{30, 0.5f, 30}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 1}));
+        CHECK(s->add({Box{{40, 0.5f, 40}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 1}));
 
-        // Kinematic bodies alone plus 3 dynamic bodies stay on the inline fast path.
+        // Kinematic bodies alone plus 11 awake dynamic bodies stay on the inline fast path.
         for (int k = 0; k < 6; ++k) {
             CHECK(s->add({unit, {{float(k) * 3.f - 7.5f, 10, 0}}, Motion::Kinematic, 1, 0, ~0u, uint32_t(10 + k)}));
         }
         std::vector<BodyId> dyn;
-        for (int i = 0; i < 3; ++i) {
-            auto id = s->add({Sphere{0.4f}, {{float(i) * 2.f, 3.f, 0}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
+        for (int i = 0; i < 11; ++i) {
+            const float x = float(i % 6) * 2.f - 5.f;
+            const float z = float(i / 6) * 2.f;
+            auto id = s->add({Sphere{0.4f}, {{x, 4.f, z}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
             CHECK(id);
             dyn.push_back(id);
         }
         for (int step = 0; step < 5; ++step) CHECK(s->step(dt));
         CHECK(s->inline_step_count_for_test() == 5 && s->parallel_step_count_for_test() == 0);
-        for (BodyId id : dyn) CHECK(s->pose(id)->position.y < 3.0f);
+        for (BodyId id : dyn) CHECK(s->pose(id)->position.y < 4.0f);
 
-        // Toggling a kinematic body to dynamic via set_motion() crosses the threshold (3 -> 4).
+        // Toggling a kinematic body to dynamic via set_motion() raises non_kinematic_dynamic_count
+        // from 11 -> 12, but PhysX leaves a formerly-kinematic actor asleep until woken, so the
+        // step stays inline until set_sleeping(false) brings awake dynamics to 12.
         Dynamics toggle_d;
         toggle_d.kinematic = true;
-        const BodyId toggle_id = s->add_moving({{-4.f, 3.f, 0}}, toggle_d, {{Sphere{0.4f}, {}, 0, ~0u, 40}});
+        const BodyId toggle_id = s->add_moving({{-8.f, 4.f, 0}}, toggle_d, {{Sphere{0.4f}, {}, 0, ~0u, 60}});
         CHECK(toggle_id);
         CHECK(s->step(dt));
         CHECK(s->inline_step_count_for_test() == 6 && s->parallel_step_count_for_test() == 0);
         toggle_d.kinematic = false;
         CHECK(s->set_motion(toggle_id, toggle_d));
+        CHECK(s->sleeping(toggle_id));
         CHECK(s->step(dt));
-        CHECK(s->inline_step_count_for_test() == 6 && s->parallel_step_count_for_test() == 1);
-        // Toggling back to kinematic drops non_kinematic_dynamic_count from 4 -> 3 (inline again).
+        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 0);
+        s->set_sleeping(toggle_id, false);
+        CHECK(!s->sleeping(toggle_id));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 1);
+
+        // Putting one dynamic body to sleep drops awake dynamics from 12 -> 11 (inline again),
+        // even though total non_kinematic_dynamic_count is still 12.
+        s->set_sleeping(toggle_id, true);
+        CHECK(s->sleeping(toggle_id));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 8 && s->parallel_step_count_for_test() == 1);
+
+        // Waking it back up returns immediately to parallel execution.
+        s->set_sleeping(toggle_id, false);
+        CHECK(!s->sleeping(toggle_id));
+        CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == 8 && s->parallel_step_count_for_test() == 2);
+
+        // Toggling back to kinematic drops awake dynamics from 12 -> 11 (inline again).
         toggle_d.kinematic = true;
         CHECK(s->set_motion(toggle_id, toggle_d));
         CHECK(s->step(dt));
-        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 1);
+        CHECK(s->inline_step_count_for_test() == 9 && s->parallel_step_count_for_test() == 2);
         CHECK(s->remove(toggle_id));
 
         // Adding dynamic bodies across two separated islands exercises multi-island parallel solving
         // (including workers == 1 where Dispatcher::getWorkerCount() reports 2 participating threads).
-        for (int i = 3; i < 12; ++i) {
-            const float x = (i < 8) ? float(i - 3) * 1.1f : (12.f + float(i - 8) * 1.1f);
+        for (int i = 11; i < 18; ++i) {
+            const float x = (i < 15) ? float(i - 11) * 1.1f : (12.f + float(i - 15) * 1.1f);
             const float y = 2.0f + float(i % 2) * 0.9f;
-            auto id = s->add({Sphere{0.4f}, {{x, y, 3.f}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
+            auto id = s->add({Sphere{0.4f}, {{x, y, 5.f}}, Motion::Dynamic, 1, 0, ~0u, uint32_t(20 + i)});
             CHECK(id);
             dyn.push_back(id);
         }
         bool saw_contact = false;
+        const uint64_t par_before = s->parallel_step_count_for_test();
         for (int step = 0; step < 60; ++step) {
             CHECK(s->step(dt));
             for (const auto& r : s->take_contacts()) saw_contact |= !r.contacts.empty();
         }
         CHECK(saw_contact);
-        CHECK(s->inline_step_count_for_test() == 7 && s->parallel_step_count_for_test() == 61);
+        CHECK(s->parallel_step_count_for_test() > par_before);
         for (BodyId id : dyn) CHECK(near(s->pose(id)->position.y, 0.4f, 0.05f));
 
-        // Removing back below 4 dynamic bodies returns cleanly to inline bypass.
+        // Putting all 18 dynamic bodies to sleep returns to the inline path even with 18 dynamics present.
+        for (BodyId id : dyn) s->set_sleeping(id, true);
+        const uint64_t inl_sleep = s->inline_step_count_for_test();
+        const uint64_t par_sleep = s->parallel_step_count_for_test();
+        for (int step = 0; step < 3; ++step) CHECK(s->step(dt));
+        CHECK(s->inline_step_count_for_test() == inl_sleep + 3 && s->parallel_step_count_for_test() == par_sleep);
+
+        // Removing back below 12 dynamic bodies stays cleanly on inline bypass even when awake.
         for (size_t i = 2; i < dyn.size(); ++i) CHECK(s->remove(dyn[i]));
         CHECK(s->set_velocity(dyn[0], {0, 4, 0}));
+        const uint64_t inl_after = s->inline_step_count_for_test();
         for (int step = 0; step < 4; ++step) CHECK(s->step(dt));
-        CHECK(s->inline_step_count_for_test() == 11 && s->parallel_step_count_for_test() == 61);
+        CHECK(s->inline_step_count_for_test() == inl_after + 4 && s->parallel_step_count_for_test() == par_sleep);
         CHECK(s->pose(dyn[0])->position.y > 0.5f);
     }
+}
+
+void worker_pool_stress_waiter_gated_notify() {
+    // Stress waiter-gated worker_cv_ / main_cv_ notifications across repeated single-task,
+    // delayed-completion (main parked), fast-completion (main not parked), and fan-out bursts.
+    for (uint32_t workers : {1u, 2u, 4u}) {
+        WorkerPool pool;
+        CHECK(pool.start(workers) == workers);
+        for (int iter = 0; iter < 64; ++iter) {
+            struct Task {
+                WorkerPool* pool;
+                std::atomic<int>* remaining;
+                std::atomic<int>* ran;
+                bool spin;
+            };
+            const int count = (iter % 4 == 0) ? 1 : ((iter % 4 == 1) ? 3 : 24);
+            std::atomic<int> remaining{count};
+            std::atomic<int> ran{0};
+            std::vector<Task> tasks(static_cast<size_t>(count));
+            pool.begin_step();
+            for (int i = 0; i < count; ++i) {
+                tasks[size_t(i)] = {&pool, &remaining, &ran, (iter % 4 == 0)};
+                pool.submit(&tasks[size_t(i)], [](void* p) {
+                    auto* t = static_cast<Task*>(p);
+                    if (t->spin) {
+                        // Brief work so the main thread frequently parks on main_cv_ before signal_step_done().
+                        std::this_thread::yield();
+                    }
+                    t->ran->fetch_add(1, std::memory_order_relaxed);
+                    if (t->remaining->fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        t->pool->signal_step_done();
+                });
+            }
+            pool.help_until_step_done();
+            CHECK(remaining.load(std::memory_order_acquire) == 0);
+            CHECK(ran.load(std::memory_order_acquire) == count);
+        }
+        pool.shutdown();
+        CHECK(pool.worker_count() == 0);
+    }
+}
+
+void in_place_shape_local_poses_and_granular_triggers() {
+    auto s = Scene::create({0, 0, 0});
+    CHECK(s);
+
+    // 1. Dynamic compound actor with rotation lock on Y: Box + Capsule + Sphere.
+    Dynamics dyn;
+    dyn.mass = 4.f;
+    dyn.use_gravity = false;
+    dyn.constraints = 32;  // freeze Y rotation
+    std::vector<Attachment> shapes{
+        {Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, 0, ~0u, 10, false},
+        {Capsule{0.25f, 0.75f}, {{2, 0, 0}}, 0, ~0u, 11, false},  // upright along Y at x=2
+        {Sphere{0.5f}, {{0, 0, 4}}, 0, ~0u, 12, true},            // trigger at z=4
+    };
+    const BodyId actor = s->add_moving({{0, 0, 0}}, dyn, shapes);
+    CHECK(actor != no_body);
+
+    // Static solid overlapping actor's trigger shape (12) at z=4.
+    const BodyId st_solid = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 4}}, Motion::Static, 1, 0, ~0u, 1, false});
+    // Static trigger at x=6 (not initially overlapped).
+    const BodyId st_trig = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{6, 0, 0}}, Motion::Static, 1, 0, ~0u, 30, true});
+    // Separate stationary dynamic trigger actor B at x=8 (not initially overlapped).
+    Dynamics kin;
+    kin.kinematic = true;
+    const BodyId actor_b = s->add_moving({{8, 0, 0}}, kin, {{Box{{0.5f, 0.5f, 0.5f}}, {}, 0, ~0u, 20, true}});
+    CHECK(st_solid && st_trig && actor_b);
+
+    // Baseline trigger_pairs initializes both dynamic trigger caches (actor + actor_b).
+    auto p0 = s->trigger_pairs();
+    CHECK(p0.size() == 1 && p0[0] == TriggerPair(1, 12));
+    const uint64_t full_evals_base = s->dynamic_trigger_full_evals_for_test();
+
+    // Put dynamic actor to sleep, then move ONLY solid shapes (box to x=6, capsule to x=8 rotated 90 deg around Z -> along X).
+    s->set_sleeping(actor, true);
+    CHECK(s->sleeping(actor));
+    const auto com_before = s->mass_properties(actor);
+    CHECK(com_before && near(com_before->inertia_tensor.y, 0.f));
+
+    constexpr float pi = 3.14159265358979323846f;
+    shapes[0].local.position = {6, 0, 0};
+    shapes[1].local.position = {8, 0, 0};
+    shapes[1].local.rotation = Quaternion{0, 0, std::sin(pi * 0.25f), std::cos(pi * 0.25f)};  // 90 deg around Z -> capsule along X
+    bool solid_changed = false;
+    CHECK(s->set_shape_local_poses(actor, shapes, dyn, &solid_changed));
+    CHECK(solid_changed);
+    // Moving a solid shape wakes the sleeping dynamic actor and recomputes COM while preserving Y rotation lock.
+    CHECK(!s->sleeping(actor));
+    const auto com_after = s->mass_properties(actor);
+    CHECK(com_after && com_after->center_of_mass.x > 6.f && near(com_after->inertia_tensor.y, 0.f));
+
+    // Raycasts see box at x=6 and horizontal capsule spanning x in [7, 9], y in [-0.25, 0.25].
+    auto hit_box = s->raycast({6, 3, 0}, {0, -1, 0}, 6);
+    CHECK(hit_box && hit_box->body == actor && hit_box->collider == 10 && near(hit_box->point.y, 0.5f));
+    auto hit_cap_x = s->raycast({8.7f, 3, 0}, {0, -1, 0}, 6);
+    CHECK(hit_cap_x && hit_cap_x->body == actor && hit_cap_x->collider == 11);
+    CHECK(!s->raycast({8, 3, 0}, {0, -1, 0}, 2.4f));  // top of horizontal capsule is y=0.25, not y=1.0!
+
+    // Granular trigger check: moving ONLY solid shapes must NOT force a full DynamicTriggerCache rebuild on actor,
+    // yet BOTH static trigger (30) AND Actor B's dynamic trigger (20) must detect the moved solid shapes!
+    auto p1 = s->trigger_pairs();
+    CHECK(s->dynamic_trigger_full_evals_for_test() == full_evals_base);
+    CHECK(p1.size() == 3 && p1[0] == TriggerPair(1, 12) && p1[1] == TriggerPair(10, 30) &&
+          p1[2] == TriggerPair(11, 20));
+
+    // Move solid shapes back out -> static and dynamic trigger overlaps drop, actor's own trigger stays cached.
+    shapes[0].local.position = {0, 0, 0};
+    shapes[1].local.position = {2, 0, 0};
+    shapes[1].local.rotation = {0, 0, 0, 1};
+    CHECK(s->set_shape_local_poses(actor, shapes, dyn, &solid_changed));
+    CHECK(solid_changed);
+    auto p2 = s->trigger_pairs();
+    CHECK(s->dynamic_trigger_full_evals_for_test() == full_evals_base);
+    CHECK(p2.size() == 1 && p2[0] == TriggerPair(1, 12));
+
+    // Move ONLY actor's trigger shape (12) away from st_solid while actor is sleeping ->
+    // stays asleep, DOES bump dynamic trigger full eval, and drops (1, 12).
+    s->set_sleeping(actor, true);
+    shapes[2].local.position = {0, 0, 20};
+    CHECK(s->set_shape_local_poses(actor, shapes, dyn, &solid_changed));
+    CHECK(!solid_changed);
+    CHECK(s->sleeping(actor));
+    auto p3 = s->trigger_pairs();
+    CHECK(s->dynamic_trigger_full_evals_for_test() == full_evals_base + 1);
+    CHECK(p3.empty());
+
+    // 2. Kinematic compound actor: lazy mass_properties() refresh and kinematic -> dynamic set_motion() refresh.
+    std::vector<Attachment> kin_shapes{{Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, 0, ~0u, 50, false}};
+    const BodyId kin_actor = s->add_moving({{0, 20, 0}}, kin, kin_shapes);
+    CHECK(kin_actor != no_body);
+    kin_shapes[0].local.position = {3, 0, 0};
+    CHECK(s->set_shape_local_poses(kin_actor, kin_shapes, kin, &solid_changed));
+    CHECK(solid_changed);
+    const auto kmp = s->mass_properties(kin_actor);
+    CHECK(kmp && near(kmp->center_of_mass.x, 3.f));
+    kin_shapes[0].local.position = {-2, 0, 0};
+    CHECK(s->set_shape_local_poses(kin_actor, kin_shapes, kin, &solid_changed));
+    Dynamics now_dyn = kin;
+    now_dyn.kinematic = false;
+    CHECK(s->set_motion(kin_actor, now_dyn));
+    const auto dmp = s->mass_properties(kin_actor);
+    CHECK(dmp && near(dmp->center_of_mass.x, -2.f));
+
+    // 3. Validation failures return false without mutating existing poses.
+    auto bad_shapes = kin_shapes;
+    bad_shapes[0].local.rotation = {0, 0, 0, 0};  // invalid zero quaternion
+    CHECK(!s->set_shape_local_poses(kin_actor, bad_shapes, now_dyn));
+    bad_shapes = kin_shapes;
+    bad_shapes[0].collider = 999;  // mismatched collider ID
+    CHECK(!s->set_shape_local_poses(kin_actor, bad_shapes, now_dyn));
+    CHECK(s->raycast({-2, 23, 0}, {0, -1, 0}, 6)->collider == 50);
 }
 
 void pruner_rebuild_throttle_and_accuracy() {
@@ -1522,6 +1707,8 @@ int main() {
     multithreaded_scene_simulation();
     cooked_triangle_mesh_sharing_and_negative_scale();
     worker_pool_vita_affinity_and_inline_bypass();
+    worker_pool_stress_waiter_gated_notify();
+    in_place_shape_local_poses_and_granular_triggers();
     pruner_rebuild_throttle_and_accuracy();
     stationary_controller_trigger_cache();
     std::puts("Physics3D scene tests passed");

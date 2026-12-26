@@ -222,6 +222,7 @@ public:
     uint64_t inline_step_count_for_test() const;
     uint64_t parallel_step_count_for_test() const;
     uint64_t controller_static_trigger_tests_for_test() const;
+    uint64_t dynamic_trigger_full_evals_for_test() const;
 
     bool empty() const;
     // True when PhysX simulate()+fetchResults() can have any observable effect (at least one
@@ -253,6 +254,11 @@ public:
     bool set_motion(BodyId id, const Dynamics& dynamics);
     // Same shapes in attachment order, with new layers or collision masks.
     bool set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled);
+    // Same shapes in attachment order, updating only moved shape local poses in place.
+    // Recomputes mass/inertia and wakes non-kinematic bodies when a solid shape moves;
+    // defers inertia refresh on kinematic bodies until mass_properties() or set_motion().
+    bool set_shape_local_poses(BodyId id, const std::vector<Attachment>& shapes, const Dynamics& dynamics,
+                               bool* solid_changed = nullptr);
     // Update contact listener hint bits on all shapes of an existing actor (static or dynamic).
     void set_contact_listen(BodyId id, uint8_t contact_listen);
     // Update trigger listener hint bit on all shapes of an actor, one shape of an actor, or a controller.

@@ -812,11 +812,10 @@ struct Scene::Impl {
     static constexpr uint32_t kQueryDynamicRebuildThreshold = 48;
     static constexpr uint32_t kStepStaticRebuildThreshold = 16;
     static constexpr uint32_t kStepDynamicRebuildThreshold = 16;
-    // Below this many non-kinematic dynamic bodies, running PhysX tasks inline on the main thread
-    // avoids mutex + kernel condvar wakeups for tiny sequential steps while keeping full worker
-    // parallelism for multi-body / ragdoll / combat scenes. non_kinematic_dynamic_count
-    // intentionally counts sleeping dynamics too so wakeups from impulses/contacts are never missed.
-    static constexpr uint32_t kParallelDynamicThreshold = 4;
+    // Below this many awake non-kinematic dynamic bodies, running PhysX tasks inline on the main
+    // thread avoids mutex + kernel condvar wakeups for light or mostly-sleeping steps while keeping
+    // full worker parallelism for active multi-body / ragdoll / combat scenes.
+    static constexpr uint32_t kParallelDynamicThreshold = 12;
     mutable uint32_t unindexed_static_adds = 0;
     mutable uint32_t unindexed_dynamic_adds = 0;
     mutable bool query_committed = false;
@@ -827,6 +826,7 @@ struct Scene::Impl {
     uint64_t inline_step_count = 0;
     uint64_t parallel_step_count = 0;
     mutable uint64_t controller_static_trigger_tests = 0;
+    mutable uint64_t dynamic_trigger_full_evals = 0;
     std::vector<BodyId> step_active_ids;
 
     // Per-layer active query shape counts and bitmasks, split by static vs dynamic pruner.
@@ -902,6 +902,7 @@ struct Scene::Impl {
         PxTransform last_dyn_pose{PxIdentity};
         uint64_t last_dyn_shape_epoch = 0;
         bool dyn_pose_valid = false;
+        bool mass_properties_stale = false;
     };
     struct DynamicTriggerCache {
         const PxRigidDynamic* actor = nullptr;
@@ -1213,16 +1214,18 @@ struct Scene::Impl {
         }
     }
 
-    void invalidate_dynamic_actor(const PxRigidDynamic* dy) {
+    void invalidate_dynamic_actor(const PxRigidDynamic* dy, bool invalidate_own_triggers = true) {
         const BodyId id = body_id(*dy);
         uint32_t idx = 0;
         if (dyn_index_map.find(id, idx) && idx < dynamic_actors.size()) {
             ++dynamic_actors[idx].shape_epoch;
         }
-        for (auto& e : dynamic_trigger_actors) {
-            if (e.actor == dy) {
-                ++e.shape_epoch;
-                break;
+        if (invalidate_own_triggers) {
+            for (auto& e : dynamic_trigger_actors) {
+                if (e.actor == dy) {
+                    ++e.shape_epoch;
+                    break;
+                }
             }
         }
         mark_dynamic_moved(id);
@@ -1456,6 +1459,7 @@ uint64_t Scene::triangle_mesh_cook_count_for_test() const { return impl_->triang
 uint64_t Scene::inline_step_count_for_test() const { return impl_->inline_step_count; }
 uint64_t Scene::parallel_step_count_for_test() const { return impl_->parallel_step_count; }
 uint64_t Scene::controller_static_trigger_tests_for_test() const { return impl_->controller_static_trigger_tests; }
+uint64_t Scene::dynamic_trigger_full_evals_for_test() const { return impl_->dynamic_trigger_full_evals; }
 
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
@@ -1743,6 +1747,14 @@ bool Scene::set_motion(BodyId id, const Dynamics& d) {
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return false;
     const bool was_kinematic = rb->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
+    if (was_kinematic && !d.kinematic) {
+        uint32_t didx = 0;
+        if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size() &&
+            impl_->dynamic_actors[didx].mass_properties_stale) {
+            if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, rb->getMass())) return false;
+            impl_->dynamic_actors[didx].mass_properties_stale = false;
+        }
+    }
     configure_motion(*rb, d);
     if (was_kinematic != d.kinematic) {
         if (d.kinematic) {
@@ -1952,18 +1964,42 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end()) return false;
     auto* rb = it->second->is<PxRigidDynamic>();
-    if (!rb || shapes.size() != rb->getNbShapes()) return false;
-    // Validate the entire compound before publishing any new masks.
-    for (PxU32 i = 0; i < shapes.size(); ++i) {
-        PxShape* shape = nullptr;
-        if (shapes[i].layer >= 32 || !rb->getShapes(&shape, 1, i) || collider_id(*shape) != shapes[i].collider)
-            return false;
+    const PxU32 count = rb ? rb->getNbShapes() : 0;
+    if (!rb || shapes.size() != count) return false;
+    PxShape* stack_shapes[16];
+    std::vector<PxShape*> heap_shapes;
+    PxShape** px_shapes = stack_shapes;
+    if (count > 16) {
+        heap_shapes.resize(count);
+        px_shapes = heap_shapes.data();
     }
-    impl_->track_actor_query_layers(*rb, -1);
-    for (PxU32 i = 0; i < shapes.size(); ++i) {
+    if (count > 0 && rb->getShapes(px_shapes, count) != count) return false;
+    // Validate the entire compound before publishing any new masks.
+    bool any_changed = false;
+    bool trigger_changed = false;
+    for (PxU32 i = 0; i < count; ++i) {
         const auto& part = shapes[i];
-        PxShape* shape = nullptr;
-        rb->getShapes(&shape, 1, i);
+        PxShape* shape = px_shapes[i];
+        if (part.layer >= 32 || !shape || collider_id(*shape) != part.collider) return false;
+        const uint32_t bit = 1u << part.layer;
+        const auto filter = shape->getSimulationFilterData();
+        const uint32_t next_w0 = enabled ? bit : 0;
+        const uint32_t next_w1 = part.collision_mask;
+        const uint32_t next_w2 =
+            (filter.word2 & ~kFilterTriggerListen) | (part.trigger_listen ? kFilterTriggerListen : 0u);
+        const auto old_qfd = shape->getQueryFilterData();
+        const PxFilterData next_qfd(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0);
+        if (filter.word0 != next_w0 || filter.word1 != next_w1 || filter.word2 != next_w2 ||
+            old_qfd.word0 != next_qfd.word0 || old_qfd.word1 != next_qfd.word1) {
+            any_changed = true;
+            if (part.trigger || old_qfd.word1 != 0) trigger_changed = true;
+        }
+    }
+    if (!any_changed) return true;
+    impl_->track_actor_query_layers(*rb, -1);
+    for (PxU32 i = 0; i < count; ++i) {
+        const auto& part = shapes[i];
+        PxShape* shape = px_shapes[i];
         const uint32_t bit = 1u << part.layer;
         auto filter = shape->getSimulationFilterData();
         filter.word0 = enabled ? bit : 0;
@@ -1973,7 +2009,64 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
         shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0));
     }
     impl_->track_actor_query_layers(*rb, +1);
-    impl_->invalidate_dynamic_actor(rb);
+    impl_->invalidate_dynamic_actor(rb, trigger_changed);
+    return true;
+}
+
+bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shapes, const Dynamics& d,
+                                  bool* solid_changed_out) {
+    if (solid_changed_out) *solid_changed_out = false;
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return false;
+    auto* rb = it->second->is<PxRigidDynamic>();
+    const PxU32 count = rb ? rb->getNbShapes() : 0;
+    if (!rb || shapes.size() != count) return false;
+    PxShape* stack_shapes[16];
+    std::vector<PxShape*> heap_shapes;
+    PxShape** px_shapes = stack_shapes;
+    if (count > 16) {
+        heap_shapes.resize(count);
+        px_shapes = heap_shapes.data();
+    }
+    if (count > 0 && rb->getShapes(px_shapes, count) != count) return false;
+    // Validate the entire compound before mutating any shape pose.
+    for (PxU32 i = 0; i < count; ++i) {
+        if (!px(shapes[i].local).isValid() || !px_shapes[i] || collider_id(*px_shapes[i]) != shapes[i].collider)
+            return false;
+    }
+    bool any_changed = false;
+    bool solid_changed = false;
+    bool trigger_changed = false;
+    for (PxU32 i = 0; i < count; ++i) {
+        const auto& part = shapes[i];
+        PxTransform next = px(part.local);
+        if (std::holds_alternative<Capsule>(part.shape)) {
+            next.q = next.q * PxQuat(PxHalfPi, PxVec3(0, 0, 1));
+        }
+        // NpShape::setLocalPose() stores next.getNormalized(), so compare against the
+        // normalized transform to avoid 1-ULP false positives on unchanged capsule/rotated shapes.
+        if (Impl::same_px_transform(px_shapes[i]->getLocalPose(), next.getNormalized())) continue;
+        px_shapes[i]->setLocalPose(next);
+        any_changed = true;
+        if (part.trigger) trigger_changed = true;
+        else solid_changed = true;
+    }
+    if (!any_changed) return true;
+    if (solid_changed) {
+        if (solid_changed_out) *solid_changed_out = true;
+        const bool is_kinematic = rb->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
+        if (!is_kinematic) {
+            if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d.mass)) return false;
+            if (d.constraints & Dynamics::freeze_rotation)
+                rb->setMassSpaceInertiaTensor(px(d.unlocked_rotation(vec(rb->getMassSpaceInertiaTensor()))));
+            rb->wakeUp();
+        } else {
+            uint32_t didx = 0;
+            if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size())
+                impl_->dynamic_actors[didx].mass_properties_stale = true;
+        }
+    }
+    impl_->invalidate_dynamic_actor(rb, trigger_changed);
     return true;
 }
 
@@ -2084,6 +2177,12 @@ std::optional<MassProperties> Scene::mass_properties(BodyId id) const {
     if (it == impl_->actors.end()) return {};
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return {};
+    uint32_t didx = 0;
+    if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size() &&
+        impl_->dynamic_actors[didx].mass_properties_stale) {
+        PxRigidBodyExt::setMassAndUpdateInertia(*rb, rb->getMass());
+        impl_->dynamic_actors[didx].mass_properties_stale = false;
+    }
     const auto pose = rb->getCMassLocalPose();
     return MassProperties{vec(pose.p), vec(rb->getMassSpaceInertiaTensor()),
                           {pose.q.x, pose.q.y, pose.q.z, pose.q.w}};
@@ -2286,8 +2385,20 @@ bool Scene::step(float seconds) {
     impl_->contacts.reports.clear();
     impl_->step_active_ids.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
-    const bool use_parallel = impl_->dispatcher.pool.worker_count() > 0 &&
-                              impl_->non_kinematic_dynamic_count >= Impl::kParallelDynamicThreshold;
+    bool use_parallel = false;
+    if (impl_->dispatcher.pool.worker_count() > 0 &&
+        impl_->non_kinematic_dynamic_count >= Impl::kParallelDynamicThreshold) {
+        uint32_t awake_dynamics = 0;
+        for (const auto& da : impl_->dynamic_actors) {
+            const PxRigidDynamic* dy = da.actor;
+            if (!dy->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC) && !dy->isSleeping()) {
+                if (++awake_dynamics >= Impl::kParallelDynamicThreshold) {
+                    use_parallel = true;
+                    break;
+                }
+            }
+        }
+    }
     if (use_parallel) {
         ++impl_->parallel_step_count;
         StepWaiter waiter;
@@ -2939,6 +3050,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
             evals[idx] = {pose, need_full_static, need_inc_static, need_full_dyn};
 
             if (need_full_static || need_full_dyn) {
+                ++impl_->dynamic_trigger_full_evals;
                 entry.trigger_shapes.clear();
                 entry.bounds = PxBounds3::empty();
                 entry.layer_union = 0;

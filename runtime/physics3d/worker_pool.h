@@ -100,6 +100,8 @@ public:
             step_done_ = true;
             head_ = 0;
             tail_ = 0;
+            idle_workers_ = 0;
+            main_waiting_ = false;
             if (ring_.size() < 256) ring_.assign(256, TaskEntry{});
         }
 
@@ -152,8 +154,9 @@ public:
             std::lock_guard<platform::Mutex> lk(mu_);
             stop_ = true;
             step_done_ = true;
+            worker_cv_.notify_all();
+            if (main_waiting_) main_cv_.notify_one();
         }
-        cv_.notify_all();
 #ifdef __vita__
         for (SceUID uid : workers_) {
             if (uid < 0) continue;
@@ -172,6 +175,8 @@ public:
             std::lock_guard<platform::Mutex> lk(mu_);
             head_ = 0;
             tail_ = 0;
+            idle_workers_ = 0;
+            main_waiting_ = false;
             stop_ = false;
         }
     }
@@ -183,11 +188,11 @@ public:
             fn(task);
             return;
         }
-        {
-            std::lock_guard<platform::Mutex> lk(mu_);
-            push_locked({task, fn});
-        }
-        cv_.notify_one();
+        std::lock_guard<platform::Mutex> lk(mu_);
+        push_locked({task, fn});
+        const size_t queued = queue_size_locked();
+        if (idle_workers_ > 0) worker_cv_.notify_one();
+        if (main_waiting_ && queued > idle_workers_) main_cv_.notify_one();
     }
 
     void begin_step() {
@@ -196,11 +201,9 @@ public:
     }
 
     void signal_step_done() {
-        {
-            std::lock_guard<platform::Mutex> lk(mu_);
-            step_done_ = true;
-        }
-        cv_.notify_all();
+        std::lock_guard<platform::Mutex> lk(mu_);
+        step_done_ = true;
+        if (main_waiting_) main_cv_.notify_one();
     }
 
     // Main-thread cooperative drain: runs queued tasks alongside workers until signal_step_done()
@@ -217,7 +220,9 @@ public:
                         break;
                     }
                     if (step_done_ || stop_) return;
-                    cv_.wait(lk, [this] { return !empty_locked() || step_done_ || stop_; });
+                    main_waiting_ = true;
+                    main_cv_.wait(lk);
+                    main_waiting_ = false;
                 }
             }
             item.fn(item.task);
@@ -231,6 +236,7 @@ private:
     };
 
     bool empty_locked() const noexcept { return head_ == tail_; }
+    size_t queue_size_locked() const noexcept { return (tail_ - head_) & (ring_.size() - 1); }
 
     void push_locked(TaskEntry entry) {
         const size_t cap = ring_.size();
@@ -262,7 +268,11 @@ private:
             TaskEntry item{};
             {
                 std::unique_lock<platform::Mutex> lk(mu_);
-                cv_.wait(lk, [this] { return !empty_locked() || stop_; });
+                while (empty_locked() && !stop_) {
+                    ++idle_workers_;
+                    worker_cv_.wait(lk);
+                    --idle_workers_;
+                }
                 if (empty_locked()) {
                     if (stop_) return;
                     continue;
@@ -288,10 +298,13 @@ private:
 
     uint32_t worker_count_ = 0;
     platform::Mutex mu_;
-    platform::CondVar cv_;
+    platform::CondVar worker_cv_;
+    platform::CondVar main_cv_;
     std::vector<TaskEntry> ring_;
     size_t head_ = 0;
     size_t tail_ = 0;
+    uint32_t idle_workers_ = 0;
+    bool main_waiting_ = false;
     bool stop_ = false;
     bool step_done_ = true;
 };

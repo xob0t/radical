@@ -9,6 +9,7 @@
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
 
@@ -2014,6 +2015,121 @@ void point_velocity_and_simple_move() {
     physics3d::shutdown();
 }
 
+void in_place_animated_child_colliders_and_convex_hulls() {
+    physics3d::shutdown();
+    settings().auto_sync_transforms = true;
+
+    // 1. Dynamic Rigidbody with animated child Box, Capsule, and convex MeshCollider.
+    auto* root = player::create_game_object("AnimRoot");
+    root->transform()->set_position({0.f, 5.f, 0.f});
+    auto* rb = component<Rigidbody>(root);
+    rb->dynamics.use_gravity = false;
+    rb->dynamics.mass = 2.f;
+
+    auto* box_child = player::create_game_object("ArmBox");
+    player::set_parent(box_child->transform(), root->transform(), false);
+    box_child->transform()->set_local_position({0.f, 0.f, 0.f});
+    auto* box_col = component<BoxCollider>(box_child);
+    box_col->size = {1.f, 1.f, 1.f};
+
+    auto* cap_child = player::create_game_object("LegCap");
+    player::set_parent(cap_child->transform(), root->transform(), false);
+    cap_child->transform()->set_local_position({2.f, 0.f, 0.f});
+    auto* cap_col = component<CapsuleCollider>(cap_child);
+    cap_col->shape.radius = 0.25f;
+    cap_col->shape.height = 2.f;
+    cap_col->shape.direction = 1;  // Y
+
+    auto* mesh = new render::Mesh();
+    Vector3 tetra[] = {{-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f}, {0.f, -0.5f, 0.5f}, {0.f, 0.5f, 0.f}};
+    mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tetra), 4, true);
+
+    auto* mesh_child = player::create_game_object("HeadConvex");
+    player::set_parent(mesh_child->transform(), root->transform(), false);
+    mesh_child->transform()->set_local_position({0.f, 0.f, 3.f});
+    auto* mc = component<MeshCollider>(mesh_child);
+    mc->convex = true;
+    mc->mesh_id = mesh->instance_id;
+
+    sync_transforms();
+    auto hit0 = query_scene()->raycast({0.f, 8.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+    expect(hit0.has_value() && hit0->body != no_body, "initial child box hit succeeds");
+    const BodyId orig_id = hit0 ? hit0->body : no_body;
+    expect(hull_cache_size_for_test() == 1, "one convex hull cooked initially");
+
+    // Put dynamic body to sleep, reset stats, then animate all 3 child colliders across multiple frames.
+    rb->set_sleeping(true);
+    fixed_update(dt);
+    expect(rb->sleeping, "body starts asleep before child animation");
+    reset_sync_stats_for_test();
+
+    box_child->transform()->set_local_position({4.f, 0.f, 0.f});
+    cap_child->transform()->set_local_position({6.f, 0.f, 0.f});
+    cap_child->transform()->set_local_rotation({0.f, 0.f, std::sin(3.14159265f * 0.25f), std::cos(3.14159265f * 0.25f)});
+    mesh_child->transform()->set_local_position({0.f, 0.f, 7.f});
+    fixed_update(dt);
+
+    // Actor BodyId must be unchanged (in-place setLocalPose, NOT destroy+recreate),
+    // sleeping body must have woken, and prune_unused_hulls must NOT have run!
+    auto hit_box = query_scene()->raycast({4.f, 8.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+    auto hit_cap = query_scene()->raycast({6.7f, 8.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+    auto hit_mesh = query_scene()->raycast({0.f, 8.f, 7.f}, {0.f, -1.f, 0.f}, 6.f);
+    expect(hit_box && hit_box->body == orig_id && hit_box->collider == box_col->creation,
+           "animated child box updates world pose in-place without recreating actor");
+    expect(hit_cap && hit_cap->body == orig_id && hit_cap->collider == cap_col->creation,
+           "animated rotated child capsule updates world pose in-place without recreating actor");
+    expect(hit_mesh && hit_mesh->body == orig_id && hit_mesh->collider == mc->creation,
+           "animated child convex MeshCollider updates world pose in-place without recreating actor");
+    expect(!query_scene()->raycast({0.f, 8.f, 0.f}, {0.f, -1.f, 0.f}, 6.f).has_value(),
+           "old child box position is cleared after in-place update");
+    expect(!rb->sleeping, "moving a solid child collider wakes sleeping dynamic Rigidbody");
+    expect(rb->mass_properties().center_of_mass.x > 2.f,
+           "dynamic Rigidbody center_of_mass reflects moved child colliders");
+    expect(sync_stats_for_test().hull_prunes == 0,
+           "rigidly animating a child convex MeshCollider does not run prune_unused_hulls()");
+
+    // Modifying the mesh vertices replaces the convex hull and MUST prune the old hull cleanly.
+    tetra[3] = {0.f, 1.5f, 0.f};
+    mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tetra), 4, true);
+    fixed_update(dt);
+    expect(sync_stats_for_test().hull_prunes >= 1,
+           "mutating convex MeshCollider vertices runs prune_unused_hulls()");
+    expect(hull_cache_size_for_test() == 1,
+           "old unused convex hull is pruned with zero cache leak");
+
+    // 2. Write-back with translating-only root body and nested child Rigidbody under a rotating parent.
+    auto* parent_go = player::create_game_object("WbParent");
+    parent_go->transform()->set_position({20.f, 0.f, 0.f});
+    auto* parent_rb = component<Rigidbody>(parent_go);
+    parent_rb->dynamics.use_gravity = false;
+    parent_rb->dynamics.angular_drag = 0.f;
+    component<BoxCollider>(parent_go);
+
+    auto* nested_go = player::create_game_object("WbNested");
+    player::set_parent(nested_go->transform(), parent_go->transform(), false);
+    nested_go->transform()->set_local_position({0.f, 3.f, 0.f});
+    auto* nested_rb = component<Rigidbody>(nested_go);
+    nested_rb->dynamics.use_gravity = false;
+    nested_rb->dynamics.constraints = Dynamics::freeze_rotation;
+    component<BoxCollider>(nested_go);
+
+    sync_transforms();
+    parent_rb->velocity.angular = {0.f, 2.f, 0.f};
+    nested_rb->velocity.linear = {1.f, 0.f, 0.f};
+    fixed_update(dt);
+    const Quaternion nested_world_rot = nested_go->transform()->rotation();
+    expect_near(std::abs(nested_world_rot.w), 1.f, 1e-4,
+                "nested Rigidbody keeps frozen world rotation when parent Rigidbody rotates");
+    expect_near(nested_go->transform()->position().x, 20.f + dt, 1e-3,
+                "nested Rigidbody translates accurately in write_back");
+
+    player::destroy_immediate(nested_go);
+    player::destroy_immediate(parent_go);
+    player::destroy_immediate(root);
+    player::destroy_immediate(mesh);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -2065,6 +2181,7 @@ int main() {
     has_child_colliders_and_incremental_joints();
     kinematic_epsilon_skip_and_incremental_writeback();
     point_velocity_and_simple_move();
+    in_place_animated_child_colliders_and_convex_hulls();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }
