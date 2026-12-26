@@ -30,41 +30,77 @@ public:
     // whether it's new. Without a method, the context `where` stands in for it.
     ExceptionRecord& add(const void* method, const std::string& method_name, const std::string& text,
                          const std::string& trace, const std::string& where, const std::string& phase, bool* is_new) {
-        std::string key;
-        key.reserve(32 + text.size() + trace.size());
-        if (method) {
-            char id[32];
-            std::snprintf(id, sizeof id, "m%p", method);
-            key += id;
-        } else {
-            key += "w";
-            key += where;
+        build_key(method, where, text, trace);
+        auto it = index_.find(key_buf_);
+        if (it != index_.end()) {
+            ExceptionRecord& r = records_[it->second];
+            r.count++;
+            if (is_new) *is_new = false;
+            return r;
         }
-        key += '\x1f';
-        key += text;
-        key += '\x1f';
-        key += trace;
-        auto [it, inserted] = index_.try_emplace(std::move(key), records_.size());
-        if (inserted) {
-            ExceptionRecord rec;
-            rec.text = text;
-            rec.trace = trace;
-            rec.method = method_name;
-            rec.first_where = where;
-            rec.first_phase = phase;
-            records_.push_back(std::move(rec));
-        }
-        ExceptionRecord& r = records_[it->second];
-        r.count++;
-        if (is_new) *is_new = inserted;
-        return r;
+        const size_t idx = records_.size();
+        index_.emplace(key_buf_, idx);
+        ExceptionRecord rec;
+        rec.text = text;
+        rec.trace = trace;
+        rec.method = method_name;
+        rec.first_where = where;
+        rec.first_phase = phase;
+        rec.count = 1;
+        records_.push_back(std::move(rec));
+        if (is_new) *is_new = true;
+        return records_.back();
+    }
+
+    // Fast path for repeated exceptions: increments the existing record's count with zero heap allocations
+    // and returns true if (method/where, text, trace) is already recorded; returns false if new.
+    bool increment_if_present(const void* method, const char* where, const char* text, const std::string& trace) {
+        build_key(method, where ? where : "", text ? text : "", trace);
+        auto it = index_.find(key_buf_);
+        if (it == index_.end()) return false;
+        records_[it->second].count++;
+        return true;
     }
 
     const std::vector<ExceptionRecord>& records() const { return records_; }
 
 private:
+    void build_key(const void* method, const std::string& where, const std::string& text, const std::string& trace) {
+        key_buf_.clear();
+        key_buf_.reserve(32 + text.size() + trace.size());
+        if (method) {
+            char id[32];
+            std::snprintf(id, sizeof id, "m%p", method);
+            key_buf_ += id;
+        } else {
+            key_buf_ += 'w';
+            key_buf_ += where;
+        }
+        key_buf_ += '\x1f';
+        key_buf_ += text;
+        key_buf_ += '\x1f';
+        key_buf_ += trace;
+    }
+
+    void build_key(const void* method, const char* where, const char* text, const std::string& trace) {
+        key_buf_.clear();
+        if (method) {
+            char id[32];
+            std::snprintf(id, sizeof id, "m%p", method);
+            key_buf_ += id;
+        } else {
+            key_buf_ += 'w';
+            key_buf_ += where;
+        }
+        key_buf_ += '\x1f';
+        key_buf_ += text;
+        key_buf_ += '\x1f';
+        key_buf_ += trace;
+    }
+
     std::vector<ExceptionRecord> records_;
     std::unordered_map<std::string, size_t> index_;
+    std::string key_buf_;
 };
 
 }  // namespace radical::managed

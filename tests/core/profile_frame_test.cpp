@@ -185,8 +185,12 @@ int main() {
     expect(near(double(render->frame_total_ns) * 1e-6, 10.0) && near(double(render->frame_self_ns) * 1e-6, 8.0),
            "a scope around the screenshots: total and self less them (" + std::to_string(render->frame_total_ns) + ", " +
                std::to_string(render->frame_self_ns) + " ns)");
+    expect(near(double(render->total_ns.load()) * 1e-6, 10.0) && near(double(render->self_ns.load()) * 1e-6, 8.0),
+           "cumulative total_ns/self_ns also exclude Excluded tooling time (" + std::to_string(render->total_ns.load()) +
+               ", " + std::to_string(render->self_ns.load()) + " ns)");
     expect(near(double(draw->frame_self_ns) * 1e-6, 2.0), "a scope beside them keeps its time");
-    expect(readback->frame_total_ns == 0, "a scope inside them counts nothing in the frame");
+    expect(readback->frame_total_ns == 0 && readback->total_ns.load() == 0,
+           "a scope inside them counts nothing in frame or cumulative totals");
     expect(between->frame_total_ns == 0 || between->frame_serial != render->frame_serial,
            "a scope between frames isn't in the frame");
 

@@ -31,6 +31,7 @@ struct Counter {
 namespace detail {
 extern std::atomic<bool> g_main_set;
 extern std::atomic<bool> g_enabled;
+extern std::atomic<uint8_t> g_profile_state;  // 0: unset, 1: off, 2: on
 #if defined(__vita__)
 extern std::atomic<uintptr_t> g_main_stack_lo;
 extern std::atomic<uintptr_t> g_main_stack_size;
@@ -43,12 +44,15 @@ bool on_main_slow();
 // few microseconds a call on the PS Vita, so a frame of a thousand icalls reads several ms slower than it runs; with
 // RADICAL_PROFILE_ICALLS=0 icalls are bound directly and their time counts in their callers' (the scripts') self time.
 bool icalls_timed();
+// Whether the profile times each MonoBehaviour callback under its own script counter (RADICAL_PROFILE_SCRIPTS,
+// default 1). With RADICAL_PROFILE_SCRIPTS=0 per-script Scopes are skipped while phase counters remain active.
+bool scripts_timed();
 // Whether RADICAL_PROFILE is 1. Before set_main_thread() runs this reads the environment directly
 // (so early calls before a host's setenv loop don't latch false); set_main_thread() latches the
-// value for the rest of the run so hot-path checks are a single atomic load.
+// value into g_profile_state so hot-path checks are a single relaxed load with no memory barrier.
 inline bool enabled() {
-    if (detail::g_main_set.load(std::memory_order_acquire))
-        return detail::g_enabled.load(std::memory_order_relaxed);
+    const uint8_t st = detail::g_profile_state.load(std::memory_order_relaxed);
+    if (__builtin_expect(st != 0, 1)) return st == 2;
     return detail::read_env_enabled();
 }
 // Records the calling thread as the main thread (the hosts' game thread, before the engine starts)
