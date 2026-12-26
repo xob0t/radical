@@ -373,8 +373,8 @@ bool is_sv_depth_name(const char* name, size_t max_len) {
            !_stricmp(name, "SV_DepthLessEqual");
 }
 
-// DXBC output signature (OSGN / OSG5): true when a pixel shader outputs SV_Depth / SV_DepthGreaterEqual /
-// SV_DepthLessEqual (custom fragment depth replacement).
+// DXBC output signature (OSGN / OSG5 / OSG1): true when a pixel shader outputs SV_Depth /
+// SV_DepthGreaterEqual / SV_DepthLessEqual (custom fragment depth replacement).
 bool parse_osgn_writes_depth(const uint8_t* blob, size_t size) {
     if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return false;
     uint32_t chunks = 0;
@@ -385,14 +385,15 @@ bool parse_osgn_writes_depth(const uint8_t* blob, size_t size) {
         if (off + 8 > size) continue;
         const bool is_osgn = std::memcmp(blob + off, "OSGN", 4) == 0;
         const bool is_osg5 = !is_osgn && std::memcmp(blob + off, "OSG5", 4) == 0;
-        if (!is_osgn && !is_osg5) continue;
+        const bool is_osg1 = !is_osgn && !is_osg5 && std::memcmp(blob + off, "OSG1", 4) == 0;
+        if (!is_osgn && !is_osg5 && !is_osg1) continue;
         const uint8_t* data = blob + off + 8;
         uint32_t chunk_size = 0, count = 0;
         std::memcpy(&chunk_size, blob + off + 4, 4);
         if (off + 8 + chunk_size > size || chunk_size < 8) continue;
         std::memcpy(&count, data, 4);
-        const size_t elem_size = is_osg5 ? 28 : 24;
-        const size_t entry_off = is_osg5 ? 4 : 0;  // OSG5 prepends a 4-byte stream index
+        const size_t elem_size = is_osg1 ? 32 : (is_osg5 ? 28 : 24);
+        const size_t entry_off = (is_osg5 || is_osg1) ? 4 : 0;  // OSG5/OSG1 prepend a 4-byte stream index
         for (uint32_t i = 0; i < count && 8 + (i + 1) * elem_size <= chunk_size; i++) {
             const uint8_t* e = data + 8 + i * elem_size + entry_off;
             uint32_t name_off = 0, sysval = 0;

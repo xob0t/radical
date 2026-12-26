@@ -54,9 +54,10 @@ bool pixel_is(Device* dev, Texture* t, int x, int y, int r, int g, int b) {
 }
 
 std::unique_ptr<Program> compile_test_shader(Device* dev, pD3DCompile d3d_compile, Stage stage, const char* name,
-                                             const char* source) {
+                                             const char* source, const char* profile_override = nullptr,
+                                             std::string* out_chunk_tag = nullptr) {
     ID3DBlob *code = nullptr, *errors = nullptr;
-    const char* profile = stage == Stage::Vertex ? "vs_4_0" : "ps_4_0";
+    const char* profile = profile_override ? profile_override : (stage == Stage::Vertex ? "vs_4_0" : "ps_4_0");
     const HRESULT hr =
         d3d_compile(source, std::strlen(source), name, nullptr, nullptr, "main", profile, 0, 0, &code, &errors);
     if (FAILED(hr) || !code) {
@@ -69,6 +70,25 @@ std::unique_ptr<Program> compile_test_shader(Device* dev, pD3DCompile d3d_compil
         return nullptr;
     }
     if (errors) errors->Release();
+    if (out_chunk_tag) {
+        out_chunk_tag->clear();
+        const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
+        const size_t sz = code->GetBufferSize();
+        if (sz >= 32 && std::memcmp(bytes, "DXBC", 4) == 0) {
+            uint32_t chunks = 0;
+            std::memcpy(&chunks, bytes + 28, 4);
+            for (uint32_t i = 0; i < chunks && 32 + i * 4 + 4 <= sz; ++i) {
+                uint32_t off = 0;
+                std::memcpy(&off, bytes + 32 + i * 4, 4);
+                if (off + 4 <= sz &&
+                    (std::memcmp(bytes + off, "OSGN", 4) == 0 || std::memcmp(bytes + off, "OSG5", 4) == 0 ||
+                     std::memcmp(bytes + off, "OSG1", 4) == 0)) {
+                    out_chunk_tag->assign(reinterpret_cast<const char*>(bytes + off), 4);
+                    break;
+                }
+            }
+        }
+    }
     auto prog = dev->create_program(stage, code->GetBufferPointer(), code->GetBufferSize());
     code->Release();
     if (!prog) {
@@ -525,6 +545,56 @@ void test_d3d11_gpu_behavior() {
             dev->draw(c);
             check(pixel_is(dev, color.get(), 32, 32, 0, 255, 128),
                   "GPU: draw with unread NORMAL0/TANGENT0 creates valid InputLayout and renders exact pixels");
+        }
+    }
+
+    // GPU Test 8: DXBC output signature reflection for SV_Depth / SV_DepthGreaterEqual / SV_DepthLessEqual
+    // across both OSGN (float4) and OSG1 (min16float4) pixel shaders.
+    {
+        struct DepthCase {
+            const char* name;
+            const char* src;
+            const char* expect_tag;
+            bool expect_writes_depth;
+        };
+        const DepthCase cases[] = {
+            {"ps_osgn_color", "float4 main() : SV_Target { return float4(1, 0, 0, 1); }", "OSGN", false},
+            {"ps_osgn_depth",
+             "struct O { float4 c : SV_Target; float d : SV_Depth; };"
+             "O main() { O o; o.c = float4(1, 0, 0, 1); o.d = 0.5; return o; }",
+             "OSGN", true},
+            {"ps_osgn_depth_ge",
+             "struct O { float4 c : SV_Target; float d : SV_DepthGreaterEqual; };"
+             "O main() { O o; o.c = float4(1, 0, 0, 1); o.d = 0.5; return o; }",
+             "OSGN", true},
+            {"ps_osgn_depth_le",
+             "struct O { float4 c : SV_Target; float d : SV_DepthLessEqual; };"
+             "O main() { O o; o.c = float4(1, 0, 0, 1); o.d = 0.5; return o; }",
+             "OSGN", true},
+            {"ps_osg1_color", "min16float4 main() : SV_Target { return min16float4(1, 0, 0, 1); }", "OSG1", false},
+            {"ps_osg1_depth",
+             "struct O { min16float4 c : SV_Target; float d : SV_Depth; };"
+             "O main() { O o; o.c = min16float4(1, 0, 0, 1); o.d = 0.5; return o; }",
+             "OSG1", true},
+            {"ps_osg1_depth_ge",
+             "struct O { min16float4 c : SV_Target; float d : SV_DepthGreaterEqual; };"
+             "O main() { O o; o.c = min16float4(1, 0, 0, 1); o.d = 0.5; return o; }",
+             "OSG1", true},
+            {"ps_osg1_depth_le",
+             "struct O { min16float4 c : SV_Target; float d : SV_DepthLessEqual; };"
+             "O main() { O o; o.c = min16float4(1, 0, 0, 1); o.d = 0.5; return o; }",
+             "OSG1", true},
+        };
+        for (const DepthCase& tc : cases) {
+            std::string tag;
+            auto prog = compile_test_shader(dev, d3d_compile, Stage::Fragment, tc.name, tc.src, "ps_5_0", &tag);
+            check(prog != nullptr, tc.name);
+            if (prog) {
+                check(tag == tc.expect_tag,
+                      (std::string("GPU: ") + tc.name + " emitted expected DXBC chunk " + tc.expect_tag).c_str());
+                check(prog->writes_depth == tc.expect_writes_depth,
+                      (std::string("GPU: ") + tc.name + " writes_depth reflection matches").c_str());
+            }
         }
     }
 
