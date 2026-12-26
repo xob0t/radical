@@ -3363,7 +3363,7 @@ struct PendingSkin {
     Matrix4 world;
     SkinBonePoses poses;
     SkinBoneWorldStamp stamp;
-    bool same_mesh, pose_unchanged;
+    bool same_mesh, promote;
     uint32_t stride;
     size_t bytes;
     gfx::VertexStream stream;
@@ -3486,7 +3486,8 @@ bool prepare_skin(const SkinnedMeshRenderer* skin, Matrix4 world, gfx::VertexStr
     pending.mesh = mesh;
     pending.world = world;
     pending.same_mesh = same_mesh;
-    pending.pose_unchanged = pose_unchanged;
+    // Rebuilding a discarded slice in the same frame says nothing about motion.
+    pending.promote = pose_unchanged && c.frame != cur_frame;
     pending.stride = stride;
     pending.bytes = size_t(mesh->vertex_count()) * stride;
     pending.stream = {};
@@ -3501,7 +3502,6 @@ bool finish_skin(PendingSkin& pending, const uint8_t* data, gfx::VertexStream& o
     const int cur_frame = frame_number();
     const size_t bytes = pending.bytes;
     const uint32_t stride = pending.stride;
-    const bool pose_unchanged = pending.pose_unchanged;
     auto update_meta = [&]() {
         c.dev = dev;
         c.mesh = pending.mesh;
@@ -3512,14 +3512,13 @@ bool finish_skin(PendingSkin& pending, const uint8_t* data, gfx::VertexStream& o
         c.bone_hash = skin->bone_ids_hash();
         c.world = pending.world;
         std::swap(c.world_stamp, pending.stamp);
-        if (!pose_unchanged || skin_pose_epsilon() > 0.0f) {
-            std::swap(c.poses, pending.poses);
-            c.has_poses = true;
-        }
+        // Anchor epsilon comparisons to the pose that produced these vertices.
+        std::swap(c.poses, pending.poses);
+        c.has_poses = true;
     };
 
     // Case A: pose just repeated across frames -> promote into a persistent Dynamic GPU VB.
-    if (pose_unchanged && !c.persistent_buf && g_skinned_vb_cache.make_room(bytes, cur_frame, skin)) {
+    if (pending.promote && !c.persistent_buf && g_skinned_vb_cache.make_room(bytes, cur_frame, skin)) {
         auto buf = dev->create_buffer(gfx::BufferKind::Vertex, bytes, data, gfx::BufferUsage::Dynamic);
         if (buf) {
             g_skinned_vb_cache.attach(skin, std::move(buf), bytes, stride, cur_frame);
@@ -3579,25 +3578,27 @@ bool submit_skins(PendingSkin* pending, size_t count, gfx::VertexStream& stream,
     auto* dev = device();
     static std::vector<SkinJob> jobs;
     static std::vector<uint8_t> scratch;
-    jobs.resize(count);
-    size_t ring_bytes = 0, staged = 0;
+    const auto& space = g_ring[0].space;
+    const size_t ring_limit = large ? space.capacity() : space.contiguous_free();
+    size_t ring_bytes = 0, staged = 0, accepted = 0;
     for (size_t i = 0; i < count; ++i) {
         auto& p = pending[i];
-        if (p.pose_unchanged || p.skin->skin_cache_.persistent_buf) {
-            if (p.bytes > SIZE_MAX - staged) return false;
-            if (!large && p.bytes > g_ring[0].space.capacity() - staged) return false;
+        if (p.promote || p.skin->skin_cache_.persistent_buf || p.bytes > space.capacity()) {
+            if (!large && p.bytes > space.capacity() - staged) continue;
             staged += p.bytes;
         } else {
             const size_t aligned = (p.bytes + 15) & ~size_t(15);
-            if (aligned > g_ring[0].space.capacity() - ring_bytes) {
-                if (!large) return false;
-                staged = p.bytes;  // Oversized individual draw.
-                break;
-            }
+            if (aligned > ring_limit - ring_bytes) continue;
             p.stream = {nullptr, p.stride, uint32_t(ring_bytes)};
             ring_bytes += aligned;
         }
+        // Keep later jobs that fit, leaving skipped renderers for their draws.
+        if (accepted != i) std::swap(pending[accepted], p);
+        ++accepted;
     }
+    if (!accepted) return false;
+    count = accepted;
+    jobs.resize(count);
     gfx::Buffer* buf = nullptr;
     uint32_t base = 0;
     if (ring_bytes && !reserve_transient_bytes(gfx::BufferKind::Vertex, ring_bytes, large != nullptr, buf, base)) {
@@ -3623,7 +3624,7 @@ bool submit_skins(PendingSkin* pending, size_t count, gfx::VertexStream& stream,
         jobs[i] = {p.mesh, &p.poses, dst};
     }
     // Shadow and depth passes can be the first user of a large mesh too.
-    skin_vertex_batch(jobs.data(), count, !large || buf != nullptr);
+    skin_vertex_batch(jobs.data(), count, true);
     if (mapped) {
         dev->unmap_ring_write(buf, ring_bytes);
     } else if (buf && !dev->write_buffer(buf, base, scratch.data() + staged, ring_bytes)) {

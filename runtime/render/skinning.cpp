@@ -16,6 +16,7 @@
 #endif
 
 #include "core/env_switch.h"
+#include "core/log.h"
 #include "core/native_thread.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
@@ -2335,6 +2336,17 @@ public:
 
 std::optional<SkinWorkers> skin_workers;
 size_t last_skin_chunks = 0;
+int parallel_skin_override = -1;
+
+bool parallel_skin_enabled() {
+    if (parallel_skin_override >= 0) return parallel_skin_override != 0;
+    static const bool enabled = [] {
+        const bool on = env_switch("RADICAL_PARALLEL_SKIN", true);
+        if (!on) RLOG("render", "parallel skinning disabled (RADICAL_PARALLEL_SKIN=0)");
+        return on;
+    }();
+    return enabled;
+}
 
 template <typename OutVertex>
 bool prepare_vertices(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* out_v, PreparedSkin& job) {
@@ -3307,6 +3319,7 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
 
 void shutdown_skin_workers() { skin_workers.reset(); }
 
+void detail::set_parallel_skin_for_test(int mode) { parallel_skin_override = mode; }
 size_t detail::skin_worker_count_for_test() { return skin_workers ? skin_workers->count() : 0; }
 size_t detail::skin_chunk_count_for_test() { return last_skin_chunks; }
 
@@ -3332,7 +3345,7 @@ void detail::skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel) {
             last_skin_chunks += job.packed->chunk_offsets.size() - 1;
         }
     }
-    if (parallel && vertices >= 1024 && last_skin_chunks >= 2 && env_switch("RADICAL_PARALLEL_SKIN", true)) {
+    if (parallel && vertices >= 1024 && last_skin_chunks >= 2 && parallel_skin_enabled()) {
         if (!skin_workers) skin_workers.emplace();
         auto& chunks = skin_workers->chunks;
         chunks.clear();

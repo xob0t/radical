@@ -16,8 +16,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <string>
 #include <thread>
 #include <cstring>
 #include <limits>
@@ -32,7 +30,6 @@
 #include "render/skinning.h"
 #include "render/sprite.h"
 #include "test_assert.h"
-#include "test_env.h"
 
 namespace {
 
@@ -256,7 +253,8 @@ void init_basic_mesh(Mesh& mesh, size_t nv, bool with_normals, bool with_tangent
         mesh.set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tan.data()), int(nv));
     }
     const uint32_t tri[3] = {0, nv > 1 ? 1u : 0u, nv > 2 ? 2u : 0u};
-    mesh.set_indices(0, 0, tri, 3, false, 0);
+    if (nv) mesh.set_indices(0, 0, tri, 3, false, 0);
+    else mesh.set_submesh_count(1);
     mesh.set_bind_poses(binds);
 }
 
@@ -729,8 +727,7 @@ void test_parallel_scene_skins() {
     dev.direct = true;
     set_device_for_test(&dev);
     shutdown_skin_workers();
-    const char* setting = std::getenv("RADICAL_PARALLEL_SKIN");
-    const std::string saved = setting ? setting : "";
+    detail::set_parallel_skin_for_test(1);
     {
         GameObject go;
         Transform root, bones[4];
@@ -781,10 +778,21 @@ void test_parallel_scene_skins() {
             return std::vector<uint8_t>(first, first + skin.active_mesh()->vertex_count() * stream.stride);
         };
 
+        auto expect_workers = [](const char* message) {
+            if (std::thread::hardware_concurrency() > 1) expect(detail::skin_worker_count_for_test() > 0, message);
+        };
+        auto check_serial = [&](SkinnedMeshRenderer& skin) {
+            std::vector<uint8_t> expected;
+            uint32_t stride = 0;
+            expect(skin_vertices_packed(*skin.active_mesh(), skin.skin_cache_.poses, expected, stride),
+                   "serial reference for cached pose");
+            expect(read(skin) == expected, "prepass matches serial bytes");
+        };
+
         preskin({&d, &c});
         expect(!c.skin_cache_.has_poses && d.skin_cache_.has_poses, "exclude rigid, skin tiny mesh");
         expect_eq(detail::skin_worker_count_for_test(), size_t(0), "513 vertices avoid waking workers");
-        test::set_env("RADICAL_PARALLEL_SKIN", "0");
+        detail::set_parallel_skin_for_test(0);
         preskin({&a, &b});
         const auto ref_a = read(a), ref_b = read(b);
         expect_eq(detail::skin_worker_count_for_test(), size_t(0), "disabled dispatch stays serial");
@@ -792,21 +800,62 @@ void test_parallel_scene_skins() {
         expect_eq(ref_b.size(), size_t(2053 * 40), "tangent stream size");
         a.release_skin_cache();
         b.release_skin_cache();
-        test::set_env("RADICAL_PARALLEL_SKIN", "1");
+        detail::set_parallel_skin_for_test(1);
         const int before = dev.maps;
         preskin({&a, &c, &b, &a});
         expect_eq(detail::skin_chunk_count_for_test(), size_t(14), "two meshes, duplicate excluded");
         expect(dev.maps == before + 1 && dev.unmaps == dev.maps && dev.write_buffer_calls == 0,
                "one direct reservation, no second copy");
         expect(read(a) == ref_a && read(b) == ref_b, "parallel mixed streams bit-identical to serial");
-        if (std::thread::hardware_concurrency() > 1)
-            expect(detail::skin_worker_count_for_test() > 0, "large batch starts workers");
+        expect_workers("large batch starts workers");
         preskin({&a, &b});
         expect_eq(dev.maps, before + 1, "same-epoch cache hits skip work");
         a.release_skin_cache();
         preskin({&a});
         expect_eq(detail::skin_chunk_count_for_test(), size_t(9), "one large mesh split at 512 vertices");
         expect(read(a) == ref_a, "single mesh chunk parity");
+
+        {
+            Mesh empty, one_chunk, two_chunks, fallback;
+            SkinnedMeshRenderer zero, one, two, missing;
+            init(zero, empty, 0, false, false);
+            init(one, one_chunk, 512, false, false);
+            init(two, two_chunks, 1024, false, false);
+            init(missing, fallback, 513, true, false);
+            missing.bone_ids[2] = 0;  // A referenced missing joint forces the serial fallback.
+            shutdown_skin_workers();
+            const int maps = dev.maps;
+            preskin({&zero});
+            gfx::VertexStream stream{};
+            std::unique_ptr<gfx::Buffer> large;
+            expect(empty.vertex_count() == 0 && empty.submesh_count() == 1 && !zero.skin_cache_.has_poses &&
+                       !detail::skin_mesh_renderer_once(&zero, Matrix4::identity(), stream, large) && dev.maps == maps,
+                   "zero vertices skip the prepass and draw without a reservation");
+            preskin({&one});
+            expect_eq(detail::skin_chunk_count_for_test(), size_t(1), "512 vertices form exactly one chunk");
+            expect_eq(detail::skin_worker_count_for_test(), size_t(0), "one chunk stays serial");
+            check_serial(one);
+            preskin({&two});
+            expect_eq(detail::skin_chunk_count_for_test(), size_t(2), "1024 vertices form exactly two chunks");
+            expect_workers("1024 vertices start workers");
+            check_serial(two);
+
+            two.release_skin_cache();
+            shutdown_skin_workers();
+            const int mixed_maps = dev.maps;
+            preskin({&missing, &two});
+            const auto& first = missing.skin_cache_.stream;
+            const auto& second = two.skin_cache_.stream;
+            constexpr size_t fallback_bytes = (513 * sizeof(SkinnedVertex) + 15) & ~size_t(15);
+            expect(dev.maps == mixed_maps + 1 && dev.unmaps == dev.maps && first.buffer &&
+                       first.buffer == second.buffer && second.offset == first.offset + fallback_bytes &&
+                       dev.mapped_bytes == fallback_bytes + 1024 * sizeof(SkinnedPosNormal),
+                   "fallback and packed outputs share one aligned reservation");
+            expect_eq(detail::skin_chunk_count_for_test(), size_t(2), "only packed vertices enter the queue");
+            expect_workers("fallback neighbor permits parallel dispatch");
+            check_serial(missing);
+            check_serial(two);
+        }
 
         present_frame();
         preskin({&a, &b});
@@ -829,15 +878,8 @@ void test_parallel_scene_skins() {
             }
             preskin({&a, &b, &a});
             expect(bool(a.skin_cache_.persistent_buf) == (f < 4), "four changing frames demote");
-            if (f == 40 && std::thread::hardware_concurrency() > 1)
-                expect(detail::skin_worker_count_for_test() > 0, "lazy worker restart");
-            for (auto* skin : {&a, &b}) {
-                std::vector<uint8_t> expected;
-                uint32_t stride = 0;
-                expect(skin_vertices_packed(*skin->active_mesh(), skin->skin_cache_.poses, expected, stride),
-                       "serial reference for moving pose");
-                expect(read(*skin) == expected, "repeated parallel frame matches serial bytes");
-            }
+            if (f == 40) expect_workers("lazy worker restart");
+            for (auto* skin : {&a, &b}) check_serial(*skin);
         }
 
         const auto expected = read(b);
@@ -854,10 +896,24 @@ void test_parallel_scene_skins() {
         std::unique_ptr<gfx::Buffer> large;
         expect(detail::skin_mesh_renderer_once(&b, Matrix4::identity(), recovered, large),
                "draw recovers invalidated stream");
+        expect(!b.skin_cache_.persistent_buf && recovered.buffer == b.skin_cache_.stream.buffer,
+               "same-frame rollover recovery stays transient");
         expect(read(b) == expected, "rollover recovery restores exact bytes");
+
+        // Leave room for the smaller sibling only, while the recovered stream is still live.
+        const auto recovered_epoch = transient_ring_epoch(gfx::BufferKind::Vertex);
+        const size_t used = recovered.offset + dev.mapped_bytes;
+        const size_t remaining = (tiny.vertex_count() * sizeof(SkinnedPosNormal) + 15) & ~size_t(15);
+        expect(reserve_transient_bytes(gfx::BufferKind::Vertex, capacity - used - remaining, false, buf, off),
+               "fill ring up to the final small slice");
         a.release_skin_cache();
-        preskin({&a});
-        expect(!a.skin_cache_.has_poses, "prepass defers when live ring cannot fit the batch");
+        d.release_skin_cache();
+        preskin({&a, &d});
+        expect(!a.skin_cache_.has_poses && d.skin_cache_.stream.buffer == recovered.buffer,
+               "prepass skips only the mesh that cannot fit");
+        expect_eq(transient_ring_epoch(gfx::BufferKind::Vertex), recovered_epoch, "partial batch preserves live slices");
+        check_serial(d);
+        expect(read(b) == expected, "partial batch preserves the recovered stream");
         expect(detail::skin_mesh_renderer_once(&a, Matrix4::identity(), recovered, large) && !large,
                "draw starts new ring after prepass refusal");
 
@@ -892,13 +948,48 @@ void test_parallel_scene_skins() {
 
         Mesh oversized;
         SkinnedMeshRenderer huge;
-        init(huge, oversized, int(capacity / 40 + 1), true, false);
+        // Few bone runs keep this oversized output within the packed input cache.
+        const int n = int(capacity / sizeof(SkinnedVertex) + 1);
+        init(huge, oversized, n, true, true);
+        std::vector<uint8_t> ids(n, 2);
+        ids.front() = 0;
+        oversized.set_channel(13, gfx::AttribFormat::UInt8, 1, ids.data(), n);
+        a.release_skin_cache();
+        b.release_skin_cache();
+        shutdown_skin_workers();
+        const int sibling_maps = dev.maps;
+        preskin({&a, &huge, &b});
+        expect(!huge.skin_cache_.has_poses && dev.maps == sibling_maps + 1 &&
+                   a.skin_cache_.stream.buffer && b.skin_cache_.stream.buffer == a.skin_cache_.stream.buffer,
+               "oversized mesh defers while both siblings share a reservation");
+        expect_eq(detail::skin_chunk_count_for_test(), size_t(14), "both siblings contribute packed chunks");
+        expect_workers("oversized neighbor permits parallel dispatch");
+        check_serial(a);
+        check_serial(b);
+        shutdown_skin_workers();
         expect(detail::skin_mesh_renderer_once(&huge, Matrix4::identity(), recovered, large) &&
                    large && recovered.buffer == large.get() && !huge.skin_cache_.stream.buffer,
                "oversized stream retains draw-owned buffer lifetime");
+        expect_workers("oversized draw can use workers");
+
+        present_frame();
+        shutdown_skin_workers();
+        large.reset();
+        expect(detail::skin_mesh_renderer_once(&a, Matrix4::identity(), recovered, large) &&
+                   a.skin_cache_.persistent_buf, "individual draw promotes a repeated pose");
+        expect_workers("staged promotion can use workers");
+        check_serial(a);
+        present_frame();
+        shutdown_skin_workers();
+        bones[1].local_position.x += 1.0f;
+        bones[1].mark_transform_changed();
+        expect(detail::skin_mesh_renderer_once(&a, Matrix4::identity(), recovered, large) &&
+                   recovered.buffer == a.skin_cache_.persistent_buf.get(), "individual draw updates the persistent buffer");
+        expect_workers("staged update can use workers");
+        check_serial(a);
     }
     shutdown_skin_workers();
-    test::set_env("RADICAL_PARALLEL_SKIN", saved.c_str());
+    detail::set_parallel_skin_for_test(-1);
     set_device_for_test(nullptr);
     expect_eq(dev.live_buffers, 0, "parallel test releases GPU buffers");
 }
@@ -1245,9 +1336,21 @@ void test_pose_epsilon_tolerance() {
     expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 frame 0 warm");
     expect(skin.skin_cache_.persistent_buf == nullptr, "frame 0 stays on ring before repeat");
 
-    // Frame 1: +0.0005f <= 0.002f -> promotes into persistent VB!
+    // A lost slice must be rebuilt with the current pose even for a sub-epsilon change.
+    gfx::Buffer* buf = nullptr;
+    uint32_t offset = 0;
+    expect(reserve_transient_bytes(gfx::BufferKind::Vertex, stream.buffer->size, true, buf, offset),
+           "roll over the warm stream");
+    b1.local_position.x -= 0.0005f;
+    b1.mark_transform_changed();
+    SkinBonePoses rebuilt;
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large) && !skin.skin_cache_.persistent_buf &&
+               compute_skin_bone_poses(*mesh, skin, world, rebuilt) && skin.skin_cache_.poses.matches(rebuilt),
+           "same-frame rollover refreshes the exact reference pose without promoting");
+
+    // Frame 1: +0.001f <= 0.002f -> promotes into persistent VB!
     present_frame();
-    b1.local_position.x += 0.0005f;  // 2.0005
+    b1.local_position.x = 2.0005f;
     b1.mark_transform_changed();
     expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 frame 1 promote");
     expect(skin.skin_cache_.persistent_buf != nullptr, "slow-mo drift <= eps promotes to persistent VB");

@@ -117,6 +117,7 @@ struct SkinJob {
 // Synchronous. Outputs are disjoint, write-only ranges of vertex_count * skin_stride bytes.
 uint32_t skin_stride(const Mesh& mesh);
 void skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel);
+void set_parallel_skin_for_test(int mode);  // -1: cached environment, 0: serial, 1: parallel
 size_t skin_worker_count_for_test();
 size_t skin_chunk_count_for_test();
 
