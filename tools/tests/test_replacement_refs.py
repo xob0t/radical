@@ -1,10 +1,9 @@
 """tools/recovered/build.py: a replacement's references (resolve_replacement_references).
 
-A reference to a pack assembly this build replaces, earlier in the pack's order, is to that replacement as this
-repair run built it; before anything is built it resolves to None and nothing is read for it (not a stale il file,
-not a shipped copy a pack-added assembly doesn't have). An assembly opted out with --recovered, and everything
-else, resolves to the shipped bytes. A replacement can't reference itself. The repair stage's record and the later
-stages' check resolve the same way.
+The repair stage builds referenced pack assemblies before their consumers. A replacement can use
+earlier replacements and repaired dependencies, including assemblies opted out with --recovered.
+Preflight must validate these references without reading stale files. Later stages must resolve
+the same bytes as the compiler.
 
     python -I -m unittest discover -s tools/tests
 """
@@ -66,26 +65,32 @@ class ReplacementReferences(unittest.TestCase):
         return build.resolve_replacement_references(self.paths(), a, self.selected if selected is None else selected,
                                                     produced)
 
-    def test_compiling_takes_earlier_replacements_from_this_run(self):
-        got = self.resolve(self.compat, produced=self.produce("Middleware", "Addon"))
+    def test_compiling_uses_repaired_dependencies_and_earlier_replacements(self):
+        got = self.resolve(self.compat, produced=self.produce("Game", "Middleware", "Addon"))
         self.assertEqual([f.read_bytes() for f in got],
-                         [b"shipped mscorlib.dll", b"built Middleware", b"built Addon", b"shipped Game.dll"])
+                         [b"shipped mscorlib.dll", b"built Middleware", b"built Addon", b"built Game"])
 
-    def test_preflight_reads_nothing_for_them_even_with_a_stale_il(self):
+    def test_preflight_ignores_stale_pack_outputs(self):
         (self.il / "Middleware.dll").write_bytes(b"stale")
+        (self.il / "Game.dll").write_bytes(b"stale")
         got = self.resolve(self.compat)
-        self.assertEqual(got[1:3], [None, None])  # Middleware and the pack-added Addon: validated, not read
+        self.assertEqual(got[1:], [None, None, None])
         self.assertEqual(got[0].read_bytes(), b"shipped mscorlib.dll")
 
     def test_a_pack_added_dependency_must_have_been_built_by_this_run(self):
         with self.assertRaises(build.Refused):
-            self.resolve(self.compat, produced=self.produce("Middleware"))  # no Addon output yet
+            self.resolve(self.compat, produced=self.produce("Game", "Middleware"))  # no Addon output yet
 
-    def test_a_dependency_opted_out_with_recovered_is_the_shipped_copy(self):
-        compat = asm("Compat", ["Middleware.dll"], new=True)
-        self.pack[2] = compat
-        got = self.resolve(compat, selected=["Compat"], produced={})
-        self.assertEqual([f.read_bytes() for f in got], [b"shipped Middleware.dll"])
+    def test_recovered_uses_the_repaired_dependency(self):
+        selected = ["Addon", "Compat"]  # --recovered Middleware
+        produced = self.produce("Middleware", "Game", "Addon")
+        produced["Middleware"].write_bytes(b"repaired original")
+        compiled = self.resolve(self.compat, selected, produced)
+        self.assertEqual(compiled[1].read_bytes(), b"repaired original")
+        for f in produced.values():
+            (self.il / f.name).write_bytes(f.read_bytes())
+        checked = self.resolve(self.compat, selected, build.repair_outputs(self.paths(), selected))
+        self.assertEqual(build.replacement_reference_record(compiled), build.replacement_reference_record(checked))
 
     def test_a_replacement_cannot_reference_itself(self):
         selfref = asm("Compat", ["Compat.dll"], new=True)
@@ -105,10 +110,15 @@ class ReplacementReferences(unittest.TestCase):
             self.resolve(self.compat, produced=build.repair_outputs(self.paths(), self.selected)))
         self.assertEqual(record, check)
         self.assertEqual(record["Game.dll"], build.sha256(produced["Game"]))
-        (self.il / "Addon.dll").write_bytes(b"rebuilt differently")
-        changed = build.replacement_reference_record(
-            self.resolve(self.compat, produced=build.repair_outputs(self.paths(), self.selected)))
-        self.assertNotEqual(record, changed)
+        for name in ("Addon.dll", "Game.dll"):
+            with self.subTest(name=name):
+                path = self.il / name
+                original = path.read_bytes()
+                path.write_bytes(b"rebuilt differently")
+                changed = build.replacement_reference_record(
+                    self.resolve(self.compat, produced=build.repair_outputs(self.paths(), self.selected)))
+                self.assertNotEqual(record[name], changed[name])
+                path.write_bytes(original)
 
 
 if __name__ == "__main__":

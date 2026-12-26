@@ -1340,10 +1340,9 @@ def resolve_replacement_references(p, asm, selected, produced=None):
 
     A reference to a pack assembly that this build replaces (`selected`, as replaced() chose it) and that comes
     earlier in the pack's order is to that replacement as built, so one replacement can use the types another adds.
-    `produced` maps the names of the replacements this repair run built to their outputs; with produced None
-    (validating before anything is built) those references resolve to None and nothing is read for them, not a
-    stale earlier output and not the shipped copy, which a pack-added assembly doesn't have. A pack assembly not in
-    `selected` (--recovered) is referenced as shipped."""
+    The repair stage also builds referenced pack assemblies outside `selected` (including --recovered) before
+    replacements compile. `produced` maps names to this run's outputs for both kinds of dependency. During
+    preflight (`produced` is None), these references resolve to None without reading stale or shipped files."""
     unity = p.try_tool("unity")
     if unity is not None:
         dirs = [p.bcl, p.bcl / "Facades", p.engine_managed]
