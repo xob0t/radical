@@ -2571,8 +2571,14 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
     };
 
     auto add_stage = [&](gfx::Stage stage, const ProgramVariant& v) {
+        const gfx::Program* stage_prog = stage == gfx::Stage::Vertex ? programs.vs : programs.ps;
+        // Sprite plans can be replayed with alternate grid/spot shaders. Only
+        // prune plans submitted with the exact pair whose reads we queried.
+        const gfx::Program* fixed = kind == DrawPlanKind::Direct ? stage_prog : nullptr;
+        const gfx::Program* paired_vs = stage == gfx::Stage::Fragment ? programs.vs : nullptr;
         for (const CBLayout& cb : v.cbs) {
             if (cb.slot < 0 || cb.size <= 0) continue;
+            if (fixed && !fixed->reads_constant_range(cb.slot, 0, UINT32_MAX, paired_vs)) continue;
             const uint16_t cb_idx = uint16_t(plan.cbs.size());
             Material::PassDrawPlan::StageCB out;
             out.stage = stage;
@@ -2583,6 +2589,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
 
             for (const CBParam& cp : cb.params) {
                 if (cp.offset < 0 || size_t(cp.offset) >= sz) continue;
+                if (fixed && !fixed->reads_constant_range(cb.slot, cp.offset, param_bytes(cp), paired_vs)) continue;
                 if (lit && cp.light_kind) {
                     lay.per_light_patches.push_back({cb_idx, &cp});
                     continue;
@@ -2714,7 +2721,6 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
             plan.cbs.push_back(std::move(out));
         }
 
-        const gfx::Program* stage_prog = stage == gfx::Stage::Vertex ? programs.vs : programs.ps;
         for (const TexBinding& tb : v.textures) {
             if (stage_prog && !stage_prog->reads_texture_slot(tb.slot)) continue;
             if (lit && tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) {

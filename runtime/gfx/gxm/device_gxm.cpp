@@ -359,6 +359,9 @@ public:
             if (s.slot == slot) return true;
         return false;
     }
+    bool reads_constant_range(int slot, uint32_t offset, uint32_t bytes, const Program* paired_vs) const override {
+        return gxm::reads_constant_range(*this, slot, offset, bytes, static_cast<const GxmProgram*>(paired_vs));
+    }
     std::optional<bool> reads_any_uniform(bool (*matches)(std::string_view)) const override {
         // The retained GXP includes default and secondary uniforms. `constants`
         // instead describes the source layout, including unused cross-stage inputs.

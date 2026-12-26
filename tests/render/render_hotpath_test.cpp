@@ -11,6 +11,7 @@
 #include "draw_bench.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,8 @@
 #include "core/animation_curve.h"
 #include "core/object.h"
 #include "gfx/device.h"
+#include "gfx/gxm/gxm_secondary.h"
+#include "gfx/gxm/gxm_uniform_cache.h"
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/formats.h"
@@ -508,6 +511,109 @@ void test_draw_matrix_scratch(SpyDevice& spy) {
     gl_pop_matrix();
     expect(spy.draws.at(0).cb_versions == spy.draws.at(1).cb_versions,
            "world-only variant keeps both CB versions through projection changes");
+}
+
+// Use the device's actual source-range test without depending on Vita SDK types.
+struct ReflectedProg final : gfx::Program {
+    struct Fallback { int slot, offset; unsigned floats, elements; };
+    struct Cross { std::string name; };
+    std::vector<gfx::gxm::DirectUniform> direct_uniforms;
+    std::vector<gfx::gxm::DirectF16Uniform> direct_f16_uniforms;
+    std::vector<Fallback> fallback_uniforms;
+    std::vector<gfx::gxm::CameraCopy> camera_copies;
+    std::vector<Cross> cross_uniforms;
+    std::vector<gfx::ProgramLayout::Constant> constants;
+    bool reflect = true;
+    bool reads_constant_range(int slot, uint32_t offset, uint32_t bytes, const Program* paired_vs) const override {
+        return !reflect || gfx::gxm::reads_constant_range(*this, slot, offset, bytes,
+                                                         static_cast<const ReflectedProg*>(paired_vs));
+    }
+};
+
+void test_gxm_constant_reads(SpyDevice& spy) {
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    auto& pass = sh.data->subshaders.emplace_back().passes.emplace_back();
+    pass.tags["LightMode"] = "ForwardBase";
+    auto vs = std::make_shared<ReflectedProg>();
+    auto ps = std::make_shared<ReflectedProg>();
+    ps->stage = gfx::Stage::Fragment;
+    auto& vv = pass.vs.variants.emplace_back();
+    auto& pv = pass.ps.variants.emplace_back();
+    vv.program = vs;
+    pv.program = ps;
+    const auto tint = property_id("_Tint"), cross = property_id("_Cross");
+    vv.cbs.push_back({-1, "", 0, 128,
+                      {{property_id("unity_ObjectToWorld"), "unity_ObjectToWorld", 0, 0, 4, 4, true},
+                       {property_id("unity_WorldToObject"), "unity_WorldToObject", 64, 0, 4, 4, true}}});
+    vv.cbs.push_back({-1, "", 1, 64, {{property_id("unity_MatrixVP"), "unity_MatrixVP", 0, 0, 4, 4, true}}});
+    pv.cbs.push_back({-1, "", 0, 80, {{tint, "_Tint", 0, 0, 4},
+                                       {property_id("unity_WorldToObject"), "unity_WorldToObject", 16, 0, 4, 4, true}}});
+    pv.cbs.push_back({-1, "", 1, 16, {{cross, "_Cross", 0, 0, 4}}});
+    pv.cbs.push_back(vv.cbs[0]);
+    pv.cbs.back().slot = 2;
+    vs->direct_uniforms.push_back({0, 0, 64, 0});
+    vs->camera_copies.push_back({1, 0, 0, 64});
+    vs->cross_uniforms.push_back({"_Cross"});
+    ps->constants.push_back({"_Cross", 1, 0, 16});
+    ps->direct_f16_uniforms.push_back({0, 0, 4, 0});
+    ps->fallback_uniforms.push_back({3, 32, 2, 3});
+    expect(ps->reads_constant_range(3, 68, 4, vs.get()) && !ps->reads_constant_range(3, 72, 4, vs.get()),
+           "fallback arrays use 16-byte source strides");
+    expect(ps->reads_constant_range(0, 12, 8, vs.get()) && !ps->reads_constant_range(0, 16, 64, vs.get()),
+           "half uniform reads four F32 source components, excluding the next field");
+    expect(!ps->reads_constant_range(1, 0, 16, nullptr), "cross-stage interest belongs to the paired VS");
+
+    Material mat;
+    mat.shader = &sh;
+    Mesh mesh;
+    init_mesh(mesh);
+    const float color[] = {1, 2, 3, 4};
+    mat.props.set_vector(tint, color);
+    PropertySheet mpb;
+    mpb.set_vector(cross, color);
+    RecordedDraw ref;
+    for (bool reflect : {false, true}) {
+        vs->reflect = ps->reflect = reflect;
+        mat.touch_keywords();
+        Matrix4 world = Matrix4::scale(2, 3, 4);
+        spy.reset_recording();
+        submit_mesh_draw(&mesh, 0, world, &mat, &mpb);
+        const auto& draw = spy.draws.at(0);
+        if (!reflect) {
+            ref = draw;
+            expect(ref.cbs.size() == 5, "unknown reflection retains every buffer");
+        } else {
+            expect(draw.cbs.size() == 4 && !draw.cbs.count({1, 2}), "unused fragment slot omitted");
+            expect(!std::memcmp(draw.cbs.at({1, 1}).data(), color, sizeof color),
+                   "vertex shader receives the fragment-only property block override");
+            for (auto [stage, slot, bytes] : {std::array{0, 0, 64}, std::array{0, 1, 64},
+                                             std::array{1, 0, 16}, std::array{1, 1, 16}}) {
+                const auto key = std::make_pair(stage, slot);
+                expect(!std::memcmp(draw.cbs.at(key).data(), ref.cbs.at(key).data(), bytes),
+                       "direct, camera, half and cross-stage override sources match full plan");
+            }
+            world.m[12] = 7;
+            submit_mesh_draw(&mesh, 0, world, &mat, &mpb);
+            expect(spy.draws[0].cb_versions.at({1, 0}) == spy.draws[1].cb_versions.at({1, 0}) &&
+                   spy.draws[0].cb_versions.at({0, 0}) != spy.draws[1].cb_versions.at({0, 0}),
+                   "unused inverse no longer invalidates the fragment uniform buffer on every object");
+        }
+        spy.bench = true;
+        spy.submitted = 0;
+        radical::test::draw_bench(reflect ? "forward reflected" : "forward full", 300000, [&](int i) {
+            world.m[12] = float(i);
+            submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+            return spy.submitted;
+        });
+        spy.bench = false;
+    }
+    spy.reset_recording();
+    gfx::DrawCall call;
+    call.index_count = 3;
+    expect(submit_plain_sprite_draw(&mat, nullptr, Matrix4::identity(), call) && spy.draws.at(0).cbs.size() == 5,
+           "sprite plans retain all slots for replay with alternate programs");
 }
 
 // 2. MaterialPropertyBlock overrides on PassDrawPlan fast path vs slow path.
@@ -1725,6 +1831,7 @@ int main() {
 
     test_property_sheet_texture_version(spy);
     test_draw_matrix_scratch(spy);
+    test_gxm_constant_reads(spy);
     test_mpb_pass_draw_plan_parity(spy);
     test_clone_draw_plan_remaps_tex_version(spy);
     test_lightmapped_forward_pass_draw_plan(spy);

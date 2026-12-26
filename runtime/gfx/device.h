@@ -245,6 +245,10 @@ public:
     // Match names from the compiled program, including buffer members. No reflection
     // (nullopt) is distinct from a program with no uniforms (false).
     virtual std::optional<bool> reads_any_uniform(bool (*)(std::string_view)) const { return std::nullopt; }
+    // Plan construction only. Keep all Unity constant writes unless the backend
+    // can rule out a read, including by the vertex shader of a fragment program.
+    virtual bool reads_constant_range(int /*slot*/, uint32_t /*offset*/, uint32_t /*bytes*/,
+                                      const Program* /*paired_vs*/) const { return true; }
     Stage stage = Stage::Vertex;
     std::string debug_name;
     std::vector<UniformBufferLayout> uniform_buffers;

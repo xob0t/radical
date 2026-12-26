@@ -31,6 +31,38 @@ struct DirectF16Uniform {
     uint8_t pad = 0;
 };
 
+// At draw-plan construction, intersect Unity's writes with the source ranges
+// consumed by the compiled pair. Offsets here are in the original F32 buffers,
+// even for half-precision destinations. Keep aliases and partial overlaps.
+template <class Program>
+bool reads_constant_range(const Program& p, int slot, uint32_t offset, uint32_t bytes, const Program* paired_vs) {
+    const auto overlaps = [&](uint32_t start, uint64_t size) {
+        return start < uint64_t(offset) + bytes && offset < start + size;
+    };
+    for (const auto& u : p.direct_uniforms)
+        if (u.slot == slot && overlaps(u.src_off, u.bytes)) return true;
+    for (const auto& u : p.direct_f16_uniforms)
+        if (u.slot == slot && overlaps(u.src_off, 4u * u.floats)) return true;
+    for (const auto& u : p.fallback_uniforms) {
+        if (u.slot != slot) continue;
+        // Narrow arrays start each element on a new 16-byte register.
+        if (u.offset < 0 || !u.elements || overlaps(u.offset, 16ull * (u.elements - 1) + 4ull * u.floats))
+            return true;
+    }
+    for (const auto& c : p.camera_copies)
+        if (c.slot == uint32_t(slot) && overlaps(c.src, c.bytes)) return true;
+    // Vertex uniforms missing from the VS layout can read this fragment
+    // slot. Keep the entire slot until draw() resolves their packing.
+    if (paired_vs && !paired_vs->cross_uniforms.empty()) {
+        for (const auto& c : p.constants) {
+            if (c.slot != slot) continue;
+            for (const auto& u : paired_vs->cross_uniforms)
+                if (u.name == c.name) return true;
+        }
+    }
+    return false;
+}
+
 // An uncovered byte range inside a default uniform buffer that must be zeroed when packing.
 struct ZeroGap {
     uint16_t off = 0;
