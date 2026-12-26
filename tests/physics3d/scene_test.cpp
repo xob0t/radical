@@ -1392,6 +1392,102 @@ void pruner_rebuild_throttle_and_accuracy() {
     CHECK(s->pruner_rebuild_count_for_test() == rebuilds_before_static + 1);
 }
 
+void stationary_controller_trigger_cache() {
+    auto s = Scene::create({0, 0, 0});
+    CHECK(s);
+
+    // Spawn 20 static triggers: trigger 100 overlaps the controller at origin, 101..119 are spread far away.
+    BodyId trig0 = s->add({Box{{1, 1, 1}}, {{0, 0, 0}}, Motion::Static, 1, 0, ~0u, 100, true});
+    CHECK(trig0 != no_body);
+    std::vector<BodyId> far_trigs;
+    for (int i = 1; i < 20; ++i) {
+        BodyId id = s->add({Box{{1, 1, 1}}, {{float(i) * 10.f, 0, 0}}, Motion::Static, 1, 0, ~0u, uint32_t(100 + i),
+                            true});
+        CHECK(id != no_body);
+        far_trigs.push_back(id);
+    }
+
+    CapsuleController cc;
+    cc.position = {0, 0, 0};
+    cc.radius = 0.5f;
+    cc.height = 2.0f;
+    cc.collider = 1;
+    cc.trigger_listen = true;
+    ControllerId cid = s->add_controller(cc);
+    CHECK(cid != no_controller);
+
+    // Step 1: initial full scan finds {1, 100}.
+    auto p1 = s->trigger_pairs();
+    CHECK(p1.size() == 1 && p1[0] == TriggerPair(1, 100));
+    const uint64_t tests_after_init = s->controller_static_trigger_tests_for_test();
+    CHECK(tests_after_init == 20);
+
+    // Steps 2..4: stationary controller with no static-trigger changes -> 0 static-trigger tests, pair stays!
+    for (int i = 0; i < 3; ++i) {
+        auto p = s->trigger_pairs();
+        CHECK(p.size() == 1 && p[0] == TriggerPair(1, 100));
+    }
+    CHECK(s->controller_static_trigger_tests_for_test() == tests_after_init);
+
+    // Step 5: move ONE far static trigger onto the stationary controller -> incrementally tests ONLY 1 trigger!
+    CHECK(s->set_static_pose(far_trigs[0], {{0.2f, 0, 0}}));
+    auto p5 = s->trigger_pairs();
+    CHECK(p5.size() == 2 && p5[0] == TriggerPair(1, 100) && p5[1] == TriggerPair(1, 101));
+    CHECK(s->controller_static_trigger_tests_for_test() == tests_after_init + 1);
+
+    // Step 6: move far_trigs[0] back away -> pair 101 exits cleanly, pair 100 stays.
+    CHECK(s->set_static_pose(far_trigs[0], {{10.f, 0, 0}}));
+    auto p6 = s->trigger_pairs();
+    CHECK(p6.size() == 1 && p6[0] == TriggerPair(1, 100));
+
+    // Step 7: add a brand-new static trigger overlapping the stationary controller -> incrementally detected (1 test).
+    const uint64_t tests_before_add = s->controller_static_trigger_tests_for_test();
+    BodyId trig_new = s->add({Box{{1, 1, 1}}, {{0, 0.5f, 0}}, Motion::Static, 1, 0, ~0u, 200, true});
+    CHECK(trig_new != no_body);
+    auto p7 = s->trigger_pairs();
+    CHECK(p7.size() == 2 && p7[0] == TriggerPair(1, 100) && p7[1] == TriggerPair(1, 200));
+    CHECK(s->controller_static_trigger_tests_for_test() == tests_before_add + 1);
+
+    // Step 8: set_ignore_collision / clear_ignored_collisions invalidates controller cache accurately.
+    s->set_ignore_collision(1, 200, true);
+    auto p8 = s->trigger_pairs();
+    CHECK(p8.size() == 1 && p8[0] == TriggerPair(1, 100));
+    s->clear_ignored_collisions(1);
+    auto p8b = s->trigger_pairs();
+    CHECK(p8b.size() == 2 && p8b[0] == TriggerPair(1, 100) && p8b[1] == TriggerPair(1, 200));
+
+    // Step 9: set_controller_trigger_listen(false) drops non-listening static trigger overlap.
+    s->set_trigger_listen(trig_new, false);
+    s->set_controller_trigger_listen(cid, false);
+    auto p9 = s->trigger_pairs();
+    CHECK(p9.size() == 1 && p9[0] == TriggerPair(1, 100));
+    s->set_controller_trigger_listen(cid, true);
+    auto p9b = s->trigger_pairs();
+    CHECK(p9b.size() == 2 && p9b[0] == TriggerPair(1, 100) && p9b[1] == TriggerPair(1, 200));
+
+    // Step 10: remove overlapping triggers and all remaining static triggers while controller is stationary,
+    // then add a fresh overlapping static trigger -> must clear and re-enter cleanly.
+    CHECK(s->remove(trig0));
+    CHECK(s->remove(trig_new));
+    for (BodyId id : far_trigs) CHECK(s->remove(id));
+    CHECK(s->trigger_pairs().empty());
+    BodyId trig_reborn = s->add({Box{{1, 1, 1}}, {{0, 0, 0}}, Motion::Static, 1, 0, ~0u, 300, true});
+    CHECK(trig_reborn != no_body);
+    auto p10 = s->trigger_pairs();
+    CHECK(p10.size() == 1 && p10[0] == TriggerPair(1, 300));
+
+    // Step 11: elongated dynamic box vs static trigger (verifies tight world AABB rejection in update_dyn_full_st).
+    BodyId slim = s->add({Box{{10.f, 0.25f, 0.25f}}, {{0, 3.0f, 0}}, Motion::Kinematic, 1, 0, ~0u, 400, false});
+    CHECK(slim != no_body);
+    // Bounding sphere radius (~10) overlaps trig_reborn at origin, but world AABB y=[2.75, 3.25] does NOT overlap [-1, 1].
+    auto p11a = s->trigger_pairs();
+    CHECK(p11a.size() == 1 && p11a[0] == TriggerPair(1, 300));
+    // Move slim down to y=1.1 (AABB y=[0.85, 1.35] overlaps [-1, 1]) -> must detect {300, 400}.
+    CHECK(s->set_pose(slim, {{0, 1.1f, 0}}));
+    auto p11b = s->trigger_pairs();
+    CHECK(p11b.size() == 2 && p11b[0] == TriggerPair(1, 300) && p11b[1] == TriggerPair(300, 400));
+}
+
 }  // namespace
 
 int main() {
@@ -1427,5 +1523,6 @@ int main() {
     cooked_triangle_mesh_sharing_and_negative_scale();
     worker_pool_vita_affinity_and_inline_bypass();
     pruner_rebuild_throttle_and_accuracy();
+    stationary_controller_trigger_cache();
     std::puts("Physics3D scene tests passed");
 }

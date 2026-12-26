@@ -5982,6 +5982,116 @@ int main() {
             destroy(box_go);
             retire_object(pm);
         }
+
+        // In-place pose rebuild avoids full pose_sync walks, refresh_live(), and own_body recreation,
+        // while keeping geometry, auto-mass, triggers, and overlap wake-ups accurate; plus idle simulate() skip.
+        {
+            begin();
+            settings().gravity = {0, 0};
+            settings().auto_sync_transforms = true;
+            ContactFilter all_filter;
+
+            // Populate background colliders so any accidental full scan or refresh_live stands out.
+            std::vector<GameObject*> bg;
+            for (int i = 0; i < 16; i++) {
+                std::string name = "bg_inplace_" + std::to_string(i);
+                GameObject* g = make_go(name.c_str(), {100.0f + float(i) * 3.0f, 0, 0});
+                add_box(g, {1, 1});
+                bg.push_back(g);
+            }
+
+            // 1. Static own_body collider with animated 3D tilt / scale changes (triggering !reshaped pose rebuild).
+            GameObject* tilted_go = make_go("tilted_own", {0, 0, 0});
+            Collider2D* tilted_col = add_box(tilted_go, {2, 2}, true);
+
+            // 2. Dynamic Rigidbody2D with use_auto_mass and an animated child BoxCollider2D.
+            GameObject* dyn_go = make_go("dyn_parent", {5, 0, 0});
+            Rigidbody2D* dyn_rb = add_body(dyn_go, 0);
+            dyn_rb->use_auto_mass = true;
+            GameObject* child_go = make_go("dyn_child", {5, 0, 0});
+            child_go->transform()->set_parent(dyn_go->transform(), false);
+            child_go->transform()->set_local_position({0, 0, 0});
+            Collider2D* child_col = add_box(child_go, {1, 1});
+
+            // 3. Sleeping dynamic probe that tilted_own will expand into (testing wake_overlapping + triggers).
+            GameObject* probe_go = make_go("sleep_probe", {2.2f, 0, 0});
+            Rigidbody2D* probe_rb = add_body(probe_go, 0);
+            probe_rb->sleep_mode = 2;  // StartAsleep
+            Collider2D* probe_col = add_box(probe_go, {0.5f, 0.5f});
+
+            simulate(1.0f / 60.0f);
+            sync_transforms();
+            expect(tilted_col->own_body && tilted_col->host != nullptr, "in-place test: tilted_col has own_body");
+            b2Body* const orig_own_host = tilted_col->host;
+            b2Body* const orig_child_host = child_col->host;
+            expect(orig_child_host == dyn_rb->body, "in-place test: child_col attaches to dyn_rb->body");
+            expect(probe_rb->body && !probe_rb->body->IsAwake(), "in-place test: probe starts asleep");
+
+            const uint64_t full0 = pose_sync_full_walks_for_test();
+            const uint64_t live0 = live_refresh_count_for_test();
+
+            // Tilt tilted_go around X (3D tilt changes 2D XY projection) and scale X to reach probe at x=2.2.
+            tilted_go->transform()->set_local_rotation({0.258819f, 0, 0, 0.965926f});  // 30 deg X tilt
+            set_scale(tilted_go, {2.5f, 1.0f, 1.0f});  // half-width 2.5 covers x=2.2
+            // Scale child collider on dynamic body (2x2 -> 4x mass via use_auto_mass).
+            set_scale(child_go, {2.0f, 2.0f, 1.0f});
+
+            g_seen.clear();
+            simulate(1.0f / 60.0f);
+            expect(pose_sync_full_walks_for_test() == full0,
+                   "in-place pose rebuild does not force a full pose_sync scan");
+            expect(live_refresh_count_for_test() == live0,
+                   "in-place pose rebuild does not dirty g_live_dirty / trigger refresh_live");
+            expect(tilted_col->host == orig_own_host && child_col->host == orig_child_host,
+                   "in-place pose rebuild reuses own_body and host b2Body without destroy/recreate");
+            expect(probe_rb->body->IsAwake(), "in-place pose rebuild still wakes overlapping sleeping body");
+
+            expect(count(EventKind::TriggerEnter, tilted_col->instance_id, probe_col->instance_id) == 1,
+                   "in-place pose rebuild expanding own_body trigger fires TriggerEnter");
+            expect(std::fabs(dyn_rb->body->GetMass() - 4.0f) < 0.05f,
+                   "in-place pose rebuild on dynamic child collider recomputes use_auto_mass");
+
+            // Shrink tilted_go back so probe exits, and check next step STILL has 0 full scans / 0 live refreshes.
+            set_scale(tilted_go, {0.5f, 1.0f, 1.0f});
+            g_seen.clear();
+            simulate(1.0f / 60.0f);
+            expect(count(EventKind::TriggerExit, tilted_col->instance_id, probe_col->instance_id) == 1,
+                   "in-place pose rebuild shrinking own_body trigger fires TriggerExit");
+            expect(pose_sync_full_walks_for_test() == full0 && live_refresh_count_for_test() == live0,
+                   "consecutive in-place pose rebuilds never trigger full scan or refresh_live");
+
+            // Verify geometry queries see the updated shape right away.
+            auto ov_hit = overlap_point({0.3f, 0.0f}, all_filter);
+            auto ov_miss = overlap_point({2.2f, 0.0f}, all_filter);
+            bool has_tilted = std::find(ov_hit.begin(), ov_hit.end(), tilted_col) != ov_hit.end();
+            bool miss_tilted = std::find(ov_miss.begin(), ov_miss.end(), tilted_col) == ov_miss.end();
+            expect(has_tilted && miss_tilted, "in-place pose rebuild updates Box2D broadphase/fixture geometry");
+
+            // 4. Idle simulate() early-out when g_world exists but all bodies/colliders are disabled/inactive.
+            for (GameObject* g : bg) destroy(g);
+            bg.clear();
+            destroy(probe_go);
+            destroy(child_go);
+            destroy(dyn_go);
+            player::set_active(tilted_go, false);
+            simulate(1.0f / 60.0f);  // flushes removals; g_live_bodies and g_live_colliders are now empty
+
+            const uint64_t b2_before_idle = b2_step_calls_for_test();
+            for (int i = 0; i < 5; i++) {
+                expect(simulate(1.0f / 60.0f), "idle simulate() with 0 live bodies/colliders still returns true");
+            }
+            expect(b2_step_calls_for_test() == b2_before_idle && last_events().empty(),
+                   "idle simulate() with 0 live bodies/colliders skips b2World::Step");
+
+            // Re-activating tilted_go resumes stepping normally (and genuine structural add bumps live_refresh).
+            const uint64_t live_before_reactivate = live_refresh_count_for_test();
+            player::set_active(tilted_go, true);
+            expect(simulate(1.0f / 60.0f) && b2_step_calls_for_test() == b2_before_idle + 1 &&
+                       live_refresh_count_for_test() > live_before_reactivate,
+                   "re-activating a collider resumes b2World::Step and refreshes live lists");
+
+            destroy(tilted_go);
+        }
     }
 
     if (g_failures) {
