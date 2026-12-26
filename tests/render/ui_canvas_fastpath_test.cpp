@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
 
 namespace {
 
@@ -56,6 +58,8 @@ struct DummyProg : gfx::Program {};
 class FastPathTrackingDevice final : public gfx::Device {
 public:
     int draw_calls = 0;
+    int buffer_writes = 0;
+    int screen_width = 960, screen_height = 544;
     uint32_t total_indices = 0;
     uint64_t last_vs_cb_version = 0;
     int vs_cb_version_changes = 0;
@@ -83,12 +87,14 @@ public:
         return b;
     }
     bool update_buffer(gfx::Buffer* b, const void* data, size_t sz) override {
+        ++buffer_writes;
         auto* db = static_cast<DummyBuf*>(b);
         if (!db || sz > db->bytes.size()) return false;
         if (data && sz) std::memcpy(db->bytes.data(), data, sz);
         return true;
     }
     bool write_buffer(gfx::Buffer* b, size_t off, const void* data, size_t sz) override {
+        ++buffer_writes;
         auto* db = static_cast<DummyBuf*>(b);
         if (!db || off + sz > db->bytes.size()) return false;
         if (data && sz) std::memcpy(db->bytes.data() + off, data, sz);
@@ -102,8 +108,8 @@ public:
     }
     void set_render_target(gfx::Texture*, gfx::Texture*) override {}
     void target_size(int& w, int& h) const override {
-        w = 960;
-        h = 544;
+        w = screen_width;
+        h = screen_height;
     }
     void set_viewport(const gfx::Viewport&) override {}
     void set_scissor(const gfx::Viewport&) override {}
@@ -145,8 +151,8 @@ public:
         }
     }
     void backbuffer_size(int& w, int& h) const override {
-        w = 960;
-        h = 544;
+        w = screen_width;
+        h = screen_height;
     }
     void resize(int, int) override {}
     void present(int) override {}
@@ -643,6 +649,376 @@ void test_prepare_canvases_skip_and_invalidation(FastPathTrackingDevice& dev) {
     flush_graveyard();
 }
 
+void test_reentrant_prepare(FastPathTrackingDevice& dev) {
+    auto pixel_perfect = get_icall<void (*)(intptr_t, bool)>(
+        "UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,System.Boolean)");
+    if (!pixel_perfect) return;
+    auto* root = new GameObject();
+    auto* rt = new RectTransform();
+    root->add_component(rt, false);
+    auto* cv = new Canvas();
+    root->add_component(cv, false);
+    auto child = make_ui_node(rt, "Child", nullptr, nullptr);
+    auto* mb = new MonoBehaviour();
+    mb->did_awake = true;
+    child.go->add_component(mb, false);
+    prepare_canvases();
+
+    const int width = player::state.screen_width;
+    const int device_width = dev.screen_width;
+    auto restore_width = [&] {
+        player::state.screen_width = width;
+        dev.screen_width = device_width;
+    };
+    static std::function<void(int)> on_event;
+    for (int stage : {0, 1}) {
+        // A temporarily zero-sized backbuffer invalidates the inner drive without
+        // changing any generation. The outer key matches again on callback return.
+        bool entered = false;
+        on_event = [&](int event) {
+            if (entered || event != stage) return;
+            entered = true;
+            player::state.screen_width = dev.screen_width = 0;
+            prepare_canvases();
+            expect(!cv->driven_valid, "zero-width nested prepare invalidates the root");
+            restore_width();
+        };
+        set_prepare_canvas_callback_for_test([](int event) { on_event(event); });
+        prepare_canvases();
+        set_prepare_canvas_callback_for_test(nullptr);
+        expect(entered && cv->driven_valid, "outer prepare re-drives after an invalid nested pass");
+        reset_canvas_cache_stats_for_test();
+        prepare_canvases();
+        expect(canvas_cache_stats_for_test().prepare_root_skips == 0,
+               "outer prepare preserves the nested pass's invalid baseline");
+    }
+
+    const intptr_t id = reinterpret_cast<intptr_t>(cv);
+    auto* other = new GameObject();
+    auto* other_rt = new RectTransform();
+    other->add_component(other_rt, false);
+    auto* other_cv = new Canvas();
+    pixel_perfect(id, true);
+    prepare_canvases();
+    child.rt->set_local_position({1, 0, 0});
+    bool entered = false;
+    on_event = [&](int target) {
+        if (target != mb->instance_id || entered) return;
+        entered = true;
+        pixel_perfect(id, false);
+        other->add_component(other_cv, false);
+        prepare_canvases();
+    };
+    set_dimensions_change_observer_for_test([](int32_t target, DimensionMessage) { on_event(target); });
+    prepare_canvases();
+    expect(entered && !cv->pp_watching, "pixel-perfect movement callback prepared with pixel-perfect off");
+    reset_canvas_cache_stats_for_test();
+    prepare_canvases();
+    const auto stats = canvas_cache_stats_for_test();
+    expect(stats.prepare_root_skips == 1 && stats.rect_drive_fast_skips == 6,
+           "nested prepare publishes the new drive key and both roots for all three passes");
+    expect(stats.pixel_perfect_scans == 0, "outer notification cannot overwrite nested pixel-perfect state");
+
+    // Even without re-entry, a change after the final drive must invalidate the
+    // baseline. Restore the input before the next call to expose stale validity.
+    pixel_perfect(id, true);
+    prepare_canvases();
+    child.rt->set_local_position({2, 0, 0});
+    entered = false;
+    on_event = [&](int target) {
+        if (target != mb->instance_id) return;
+        entered = true;
+        player::state.screen_width = dev.screen_width = width + 1;
+    };
+    prepare_canvases();
+    restore_width();
+    set_dimensions_change_observer_for_test(nullptr);
+    on_event = {};
+    reset_canvas_cache_stats_for_test();
+    prepare_canvases();
+    expect(entered && canvas_cache_stats_for_test().prepare_root_skips == 0,
+           "pixel-perfect callback changing drive inputs invalidates the final pass");
+
+    for (Object* o : std::vector<Object*>{child.go, child.rt, child.cr, mb, root, rt, cv, other, other_rt, other_cv})
+        retire_object(o);
+    flush_graveyard();
+}
+
+void test_renderer_edits(FastPathTrackingDevice& dev) {
+    using SetFlag = void (*)(intptr_t, bool);
+    using SetCount = void (*)(intptr_t, int32_t);
+    using SetMaterial = void (*)(intptr_t, intptr_t, int32_t);
+    auto clip = get_icall<void (*)(intptr_t, const Rect*)>(
+        "UnityEngine.CanvasRenderer::EnableRectClipping_Injected(System.IntPtr,UnityEngine.Rect&)");
+    auto disable = get_icall<void (*)(intptr_t)>(
+        "UnityEngine.CanvasRenderer::DisableRectClipping_Injected(System.IntPtr)");
+    auto softness = get_icall<void (*)(intptr_t, const Vector2*)>(
+        "UnityEngine.CanvasRenderer::set_clippingSoftness_Injected(System.IntPtr,UnityEngine.Vector2&)");
+    auto color = get_icall<void (*)(intptr_t, const Color*)>(
+        "UnityEngine.CanvasRenderer::SetColor_Injected(System.IntPtr,UnityEngine.Color&)");
+    auto cull = get_icall<SetFlag>("UnityEngine.CanvasRenderer::set_cull_Injected(System.IntPtr,System.Boolean)");
+    auto transparent = get_icall<SetFlag>(
+        "UnityEngine.CanvasRenderer::set_cullTransparentMesh_Injected(System.IntPtr,System.Boolean)");
+    auto pop = get_icall<SetFlag>(
+        "UnityEngine.CanvasRenderer::set_hasPopInstruction_Injected(System.IntPtr,System.Boolean)");
+    auto count = get_icall<SetCount>(
+        "UnityEngine.CanvasRenderer::set_materialCount_Injected(System.IntPtr,System.Int32)");
+    auto pop_count = get_icall<SetCount>(
+        "UnityEngine.CanvasRenderer::set_popMaterialCount_Injected(System.IntPtr,System.Int32)");
+    auto material = get_icall<SetMaterial>(
+        "UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)");
+    auto pop_material = get_icall<SetMaterial>(
+        "UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)");
+    auto texture = get_icall<SetPtrIcall>(
+        "UnityEngine.CanvasRenderer::SetTexture_Injected(System.IntPtr,System.IntPtr)");
+    auto alpha = get_icall<SetPtrIcall>(
+        "UnityEngine.CanvasRenderer::SetAlphaTexture_Injected(System.IntPtr,System.IntPtr)");
+    auto secondary_count = get_icall<SetCount>(
+        "UnityEngine.CanvasRenderer::SetSecondaryTextureCount_Injected(System.IntPtr,System.Int32)");
+    auto secondary = get_icall<void (*)(intptr_t, int32_t, managed::ManagedSpanWrapper*, intptr_t)>(
+        "UnityEngine.CanvasRenderer::SetSecondaryTexture_Injected(System.IntPtr,System.Int32,"
+        "UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr)");
+    auto clear = get_icall<void (*)(intptr_t)>("UnityEngine.CanvasRenderer::Clear_Injected(System.IntPtr)");
+    auto mesh = get_icall<SetPtrIcall>("UnityEngine.CanvasRenderer::SetMesh_Injected(System.IntPtr,System.IntPtr)");
+    if (!clip || !disable || !softness || !color || !cull || !transparent || !pop || !count || !pop_count ||
+        !material || !pop_material || !texture || !alpha || !secondary_count || !secondary || !clear || !mesh) return;
+
+    auto* root = new GameObject();
+    auto* rt = new RectTransform();
+    root->add_component(rt, false);
+    auto* cv = new Canvas();
+    root->add_component(cv, false);
+    auto* mat = make_mat_with_matrix(dev, "unity_ObjectToWorld");
+    auto* alt = make_mat_with_matrix(dev, "unity_ObjectToWorld");
+    auto* tex = new Texture2D();
+    auto* quad = make_quad_mesh(-4, -4, 4, 4);
+    auto* big = make_quad_mesh(-8, -8, 8, 8);
+    auto n = make_ui_node(rt, "Graphic", quad, mat);
+    const intptr_t id = reinterpret_cast<intptr_t>(n.cr);
+    auto draw = [&] {
+        dev.total_indices = 0;
+        draw_canvas_tree(cv, cv->render_mode == 0, ~0u);
+    };
+    prepare_canvases();
+    draw();
+    draw();
+    // Settle after each real change (including layout-incompatible rebuilds). Repeating
+    // the exact same setter must take the scan-free path without writing new geometry.
+    auto edit = [&](const char* name, auto change, int expected_indices = 6) {
+        const auto before = cv->renderer_gen;
+        change();
+        expect(cv->renderer_gen != before, name);
+        reset_canvas_cache_stats_for_test();
+        draw();
+        auto st = canvas_cache_stats_for_test();
+        expect(!st.renderer_scan_skips && dev.total_indices == uint32_t(expected_indices), name);
+        draw();
+        draw();
+        const auto after = cv->renderer_gen;
+        const auto writes = dev.buffer_writes;
+        reset_canvas_cache_stats_for_test();
+        change();
+        draw();
+        st = canvas_cache_stats_for_test();
+        expect(cv->renderer_gen == after && st.hits == 1 && st.renderer_scan_skips == 1 &&
+                   dev.buffer_writes == writes && dev.total_indices == uint32_t(expected_indices), name);
+    };
+    const Rect a{0, 0, 40, 30}, b{0, 0, 35, 32};
+    const Vector2 v{3, 4};
+    const Color tint{0.2f, 0.3f, 0.4f, 1}, fade{0.2f, 0.3f, 0.4f, 0.5f};
+    edit("enable clipping", [&] { clip(id, &a); });
+    edit("change clipping rectangle", [&] { clip(id, &b); });
+    edit("clipping softness", [&] { softness(id, &v); });
+    edit("disable clipping", [&] { disable(id); });
+    edit("restore retained clipping rectangle", [&] { clip(id, &b); });
+    edit("tint", [&] { color(id, &tint); });
+    edit("alpha only", [&] { color(id, &fade); });
+    edit("mesh", [&] { mesh(id, reinterpret_cast<intptr_t>(big)); });
+    expect(read_f32(dev.last_vb_bytes, 0) == -8.0f, "replacement mesh reached the GPU");
+    edit("material", [&] { material(id, reinterpret_cast<intptr_t>(alt), 0); });
+    edit("texture", [&] { texture(id, reinterpret_cast<intptr_t>(tex)); });
+    edit("alpha texture", [&] { alpha(id, reinterpret_cast<intptr_t>(tex)); });
+    edit("secondary texture count", [&] { secondary_count(id, 1); });
+    char16_t label[] = u"_Extra";
+    managed::ManagedSpanWrapper span{label, 6};
+    edit("secondary texture", [&] { secondary(id, 0, &span, reinterpret_cast<intptr_t>(tex)); });
+    label[1] = u'e';
+    edit("rename secondary texture", [&] { secondary(id, 0, &span, reinterpret_cast<intptr_t>(tex)); });
+    edit("cull transparent", [&] { transparent(id, false); });
+    edit("cull", [&] { cull(id, true); }, 0);
+    edit("uncull", [&] { cull(id, false); });
+    edit("pop material", [&] { pop_material(id, reinterpret_cast<intptr_t>(mat), 0); });
+    edit("enable pop", [&] { pop(id, true); }, 12);
+    edit("disable pop", [&] { pop(id, false); });
+    edit("clear pop material count", [&] { pop_count(id, 0); });
+    edit("clear material count", [&] { count(id, 0); }, 0);
+    edit("restore material", [&] { material(id, reinterpret_cast<intptr_t>(mat), 0); });
+
+    edit("clear while retaining clipping", [&] { clear(id); }, 0);
+    expect(n.cr->has_rect_clipping() && n.cr->data() && n.cr->data()->secondary_textures.empty(),
+           "clear keeps clipping and drops secondary textures");
+    disable(id);
+    const Vector2 zero{};
+    softness(id, &zero);
+    clear(id);
+    draw();
+    draw();
+    const auto no_data_gen = cv->renderer_gen;
+    clear(id);
+    mesh(id, 0);
+    expect(!n.cr->data() && cv->renderer_gen == no_data_gen, "clear and null mesh leave NoData unchanged");
+    auto* empty = new Mesh();
+    edit("empty mesh invalidates NoData", [&] { mesh(id, reinterpret_cast<intptr_t>(empty)); }, 0);
+    expect(n.cr->data() && n.cr->data()->source_mesh == empty, "empty mesh remains available to GetMesh");
+    edit("clear empty mesh", [&] { clear(id); }, 0);
+
+    // Compare bits without submitting non-finite values to the device.
+    auto write_twice = [&](const char* name, auto write) {
+        const auto before = cv->renderer_gen;
+        write();
+        const auto after = cv->renderer_gen;
+        write();
+        expect(after != before && cv->renderer_gen == after, name);
+    };
+    const Vector2 neg_zero{-0.0f, 0};
+    write_twice("negative zero softness on NoData", [&] { softness(id, &neg_zero); });
+    clear(id);
+    expect(n.cr->data() && std::signbit(n.cr->data()->clipping_softness.x),
+           "clear preserves negative zero softness");
+    for (float x : {0.0f, -0.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        const Vector2 soft{x, 0};
+        const Color col{x, 1, 1, 1};
+        const Rect rect{x, 0, 20, 20};
+        write_twice("softness distinguishes signed zero and skips identical NaN", [&] { softness(id, &soft); });
+        write_twice("color distinguishes signed zero and skips identical NaN", [&] { color(id, &col); });
+        write_twice("clipping distinguishes signed zero and skips identical NaN", [&] { clip(id, &rect); });
+    }
+    disable(id);
+    softness(id, &zero);
+    color(id, &tint);
+    mesh(id, reinterpret_cast<intptr_t>(quad));
+    material(id, reinterpret_cast<intptr_t>(mat), 0);
+    draw();
+    draw();
+
+    auto pixel_perfect = get_icall<SetFlag>("UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,System.Boolean)");
+    if (pixel_perfect) {
+        prepare_canvases();
+        prepare_canvases();
+        expect(!cv->pp_watching, "ordinary overlay needs no pixel-perfect watch");
+        pixel_perfect(reinterpret_cast<intptr_t>(cv), true);
+        prepare_canvases();
+        expect(cv->pp_watching, "enabling pixel-perfect after a static frame establishes watches");
+        pixel_perfect(reinterpret_cast<intptr_t>(cv), false);
+        prepare_canvases();
+        expect(!cv->pp_watching, "disabling pixel-perfect drops watches");
+    }
+    reset_canvas_cache_stats_for_test();
+    dev.total_indices = 0;
+    draw_canvas_tree(cv, false, 0);
+    expect(dev.total_indices == 0 && canvas_cache_stats_for_test().misses == 0, "masked camera skips draw");
+    // Headless preparation takes its backbuffer dimensions from player state.
+    const auto old_width = player::state.screen_width;
+    dev.screen_width = player::state.screen_width = 1024;
+    prepare_canvases();
+    draw();
+    expect(rt->size_delta.x == 1024 && canvas_cache_stats_for_test().misses == 1,
+           "backbuffer resize re-drives root and invalidates draw cache");
+    dev.screen_width = player::state.screen_width = old_width;
+    auto* cam_go = new GameObject();
+    auto* cam_t = new Transform();
+    cam_go->add_component(cam_t, false);
+    auto* cam = new Camera();
+    cam_go->add_component(cam, false);
+    auto* target = new RenderTexture();
+    target->width = 400;
+    target->height = 300;
+    cam->target_texture = target;
+    cv->render_mode = 1;
+    cv->world_camera = cam;
+    bump_canvas_drive_generation();
+    auto width = get_icall<SetCount>("UnityEngine.RenderTexture::set_width_Injected(System.IntPtr,System.Int32)");
+    prepare_canvases();
+    draw();
+    draw();
+    reset_canvas_cache_stats_for_test();
+    prepare_canvases();
+    expect(canvas_cache_stats_for_test().prepare_root_skips == 1 && rt->size_delta.x == 400,
+           "unchanged camera target skips first drive pass");
+    if (width) width(reinterpret_cast<intptr_t>(target), 640);
+    prepare_canvases();
+    draw();
+    expect(rt->size_delta.x == 640 && canvas_cache_stats_for_test().misses == 1,
+           "camera target resize invalidates drive and draw cache");
+
+    draw();
+    draw();
+    n.go->set_active_self(false);
+    draw();
+    expect(dev.total_indices == 0, "deactivation hides a previously cached renderer");
+    n.go->set_active_self(true);
+    draw();
+    expect(dev.total_indices == 6, "reactivation draws immediately");
+    draw();
+    n.rt->set_parent(nullptr, false);
+    draw();
+    expect(dev.total_indices == 0, "reparenting removes the renderer from the cache");
+    n.rt->set_parent(rt, false);
+    draw();
+    expect(dev.total_indices == 6, "reparenting back restores the renderer");
+    for (int i = 0; i < 6; ++i) draw();  // settle the cache after consecutive structural edits
+    reset_canvas_cache_stats_for_test();
+    draw();
+    expect(canvas_cache_stats_for_test().renderer_scan_skips == 1, "static before renderer retirement");
+    retire_object(n.cr);
+    flush_graveyard();
+    draw();
+    expect(dev.total_indices == 0, "retired renderer absent after graveyard flush");
+
+    for (Object* o : std::vector<Object*>{n.go, n.rt, root, rt, cv, cam_go, cam_t, cam, target, mat,
+                                          mat->shader, alt, alt->shader, tex, quad, big, empty})
+        retire_object(o);
+    flush_graveyard();
+}
+
+void test_nested_renderer_depth(FastPathTrackingDevice& dev) {
+    auto override_sorting = get_icall<void (*)(intptr_t, bool)>(
+        "UnityEngine.Canvas::set_overrideSorting_Injected(System.IntPtr,System.Boolean)");
+    if (!override_sorting) return;
+    auto* root = new GameObject();
+    auto* rt = new RectTransform();
+    root->add_component(rt, false);
+    auto* parent = new Canvas();
+    root->add_component(parent, false);
+    auto* mat = make_mat_with_matrix(dev, "unity_ObjectToWorld");
+    auto* quad = make_quad_mesh(-4, -4, 4, 4);
+    auto first = make_ui_node(rt, "First", quad, mat);
+    auto child = make_ui_node(rt, "Nested", quad, mat);
+    auto* sub = new Canvas();
+    child.go->add_component(sub, false);
+    auto skipped = make_ui_node(child.rt, "Empty", nullptr, nullptr);
+    prepare_canvases();
+
+    // Draw only the current owner so both caches survive the same-frame switches.
+    for (int i = 0; i < 6; ++i) {
+        const bool separate = i % 2 != 0;
+        override_sorting(reinterpret_cast<intptr_t>(sub), separate);
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_tree(separate ? sub : parent, true, ~0u);
+        const int depth = separate ? 0 : 1;
+        expect(child.cr->absolute_depth() == depth && skipped.cr->absolute_depth() == depth + 1,
+               "switching canvas owner restores drawn and skipped renderer depths");
+        if (i >= 2) {
+            const auto stats = canvas_cache_stats_for_test();
+            expect(stats.hits == 1 && !stats.renderer_scan_skips, "depth change invalidates the other owner's scan");
+        }
+    }
+    for (Object* o : std::vector<Object*>{skipped.go, skipped.rt, skipped.cr, child.go, child.rt, child.cr, sub,
+                                          first.go, first.rt, first.cr, root, rt, parent, quad, mat, mat->shader})
+        retire_object(o);
+    flush_graveyard();
+}
+
 void test_screenspace_camera_mvp_invariance_and_sparse_xforms(FastPathTrackingDevice& dev) {
     auto set_ortho = get_icall<SetFloatIcall>("UnityEngine.Camera::set_orthographicSize_Injected(System.IntPtr,System.Single)");
     auto set_fov = get_icall<SetFloatIcall>("UnityEngine.Camera::set_fieldOfView_Injected(System.IntPtr,System.Single)");
@@ -1050,7 +1426,7 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
     n1.rt->mark_transform_changed();
     n2.rt->anchored_position = {70.0f, 80.0f};
     n2.rt->mark_transform_changed();
-    n2.cr->color = {0.5f, 0.25f, 1.0f, 0.5f};
+    n2.cr->set_color({0.5f, 0.25f, 1.0f, 0.5f});
     cv->structure_gen++;
     draw_ov();
     expect(dev.draw_calls == 1 && dev.total_indices == 18,
@@ -1090,7 +1466,7 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
 
     // 3. Restoring unit tint returns to 24-byte UNorm8x4 on rebuild, and switching mesh color channel to
     //    Float32x4 cleanly invalidates and falls back to 36-byte Float32x4.
-    n2.cr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+    n2.cr->set_color({1.0f, 1.0f, 1.0f, 1.0f});
     cv->structure_gen++;
     draw_ov();
     expect(dev.last_stride == 24 && dev.last_color_format == gfx::AttribFormat::UNorm8,
@@ -1142,8 +1518,11 @@ int main() {
 
     test_rect_transform_noop_setters();
     test_prepare_canvases_skip_and_invalidation(dev);
+    test_reentrant_prepare(dev);
     test_screenspace_camera_mvp_invariance_and_sparse_xforms(dev);
     test_ui_unorm8_vertex_color_packing(dev);
+    test_renderer_edits(dev);
+    test_nested_renderer_depth(dev);
 
     set_canvas_cache_for_test(-1);
     set_device_for_test(nullptr);

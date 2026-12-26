@@ -1451,6 +1451,30 @@ void u2020_query_icalls() {
                hit.collider == 0 && hit.distance == 0.f,
            "BoxCast miss clears RaycastHit");
 
+    const bool saved_auto_sync = physics3d::settings().auto_sync_transforms;
+    auto nearest = [&] {
+        return box_cast(&scene, &cast_origin, &cast_half, &cast_dir, &id_q, 20.f, &hit, mask_a, 1)
+                   ? hit.collider : 0;
+    };
+    physics3d::settings().auto_sync_transforms = false;
+    expect(nearest() == near_solid->instance_id, "BoxCast warms the synchronized pose");
+    near_solid->game_object->transform()->set_position({4, 5, 0});
+    expect(nearest() == near_solid->instance_id, "BoxCast defers edits while auto-sync is disabled");
+    physics3d::settings().auto_sync_transforms = true;
+    expect(nearest() == far_solid->instance_id, "enabling auto-sync publishes the earlier edit before BoxCast");
+    physics3d::reset_sync_stats_for_test();
+    expect(nearest() == far_solid->instance_id && !physics3d::sync_stats_for_test().full_syncs &&
+               !physics3d::sync_stats_for_test().dirty_syncs, "unchanged BoxCast skips all sync walks");
+    near_solid->game_object->transform()->set_position(at_near);
+    expect(nearest() == near_solid->instance_id, "BoxCast sees a restored static pose");
+    near_solid->is_trigger = true;
+    physics3d::note_state_changed(near_solid);
+    expect(nearest() == far_solid->instance_id, "BoxCast invalidates a converted trigger");
+    near_solid->is_trigger = false;
+    physics3d::note_state_changed(near_solid);
+    expect(nearest() == near_solid->instance_id, "BoxCast sees a restored solid");
+    physics3d::settings().auto_sync_transforms = saved_auto_sync;
+
     // 5. Collider::Raycast_Injected: must hit ONLY this collider, ignoring occluders in front.
     bool has_hit = false;
     collider_raycast(reinterpret_cast<Il2CppObject*>(&w_far), &ray, 20.f, &has_hit, &hit);

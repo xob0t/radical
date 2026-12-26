@@ -122,7 +122,10 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_interpolation()", int32_t, rb_get_inte
 }
 RADICAL_ICALL("UnityEngine.Rigidbody::set_interpolation(UnityEngine.RigidbodyInterpolation)", void, rb_set_interpolation,
               (Il2CppObject* self, int32_t v)) {
-    if (auto* rb = body(self)) rb->interpolation = v;
+    if (auto* rb = body(self); rb && rb->interpolation != v) {
+        rb->interpolation = v;
+        mark_body_state_dirty(*rb);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System.IntPtr)", int32_t,
@@ -278,7 +281,6 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void,
         if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) {                                          \
             rb->velocity.field = (value);                                                                          \
             rb->set_sleeping(false);                                                                               \
-            mark_body_state_dirty(false);                                                                          \
         }                                                                                                          \
     }
 VELOCITY(velocity, linear, *v)
@@ -296,7 +298,6 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_linearVelocity_Injected(System.IntPtr,
     if (auto* rb = object_cast<Rigidbody>(self); rb && v && !rb->dynamics.kinematic) {
         rb->velocity.linear = *v;
         rb->set_sleeping(false);
-        mark_body_state_dirty(false);
     }
 }
 RADICAL_ICALL("UnityEngine.Rigidbody::get_angularVelocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
@@ -309,7 +310,6 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_angularVelocity_Injected(System.IntPtr
     if (auto* rb = object_cast<Rigidbody>(self); rb && v && !rb->dynamics.kinematic) {
         rb->velocity.angular = rb->dynamics.unlocked_rotation(*v);
         rb->set_sleeping(false);
-        mark_body_state_dirty(false);
     }
 }
 
@@ -386,7 +386,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(System.IntPtr,UnityE
               rb_move_position_native, (intptr_t self, const Vector3* value)) {
     if (auto* rb = object_cast<Rigidbody>(self); rb && value) {
         rb->move_position = *value;
-        mark_body_state_dirty(!rb->dynamics.kinematic);
+        mark_body_state_dirty(*rb, !rb->dynamics.kinematic);
     }
 }
 
@@ -394,7 +394,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(System.IntPtr,UnityE
               rb_move_rotation_native, (intptr_t self, const Quaternion* value)) {
     if (auto* rb = object_cast<Rigidbody>(self); rb && value) {
         rb->move_rotation = *value;
-        mark_body_state_dirty(!rb->dynamics.kinematic);
+        mark_body_state_dirty(*rb, !rb->dynamics.kinematic);
     }
 }
 

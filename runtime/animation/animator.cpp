@@ -934,7 +934,7 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
 }
 
 bool canvas_renderer_visible(const render::CanvasRenderer* cr, const std::vector<CullingCam>& cams) {
-    if (!cr || cr->cull || !cr->game_object || !player::active_in_hierarchy(cr->game_object)) return false;
+    if (!cr || cr->cull() || !cr->game_object || !player::active_in_hierarchy(cr->game_object)) return false;
     const render::Canvas* canvas = nullptr;
     for (Transform* t = cr->game_object->transform(); t; t = t->parent) {
         if (!t->game_object) continue;

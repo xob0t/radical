@@ -2167,6 +2167,8 @@ struct Material::PassDrawPlan {
     };
 
     struct Layout {
+        bool draw_reads_camera = false;
+        bool draw_reads_inverse = false;
         bool reads_cam_clip_params = false;
         bool reads_cam_pos = false;
         uint16_t vs_cb_count = 0;
@@ -2205,6 +2207,10 @@ struct Material::PassDrawPlan {
     float last_cam_far = 0.0f;
     float last_cam_ortho_size = 0.0f;
     bool last_cam_ortho = false;
+    // Direct draws without a transform-cache handle can reuse derived matrices
+    // across submeshes and repeated passes. The caller's address can be reused.
+    Matrix4 last_direct_world{};
+    bool has_direct_world = false;
     bool last_world_identity = false;
     uint32_t last_world_tcache_epoch = 0;
     uint32_t last_world_ver = 0;
@@ -2590,6 +2596,8 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                     } else if (bk == Builtins::ObjectToWorld || bk == Builtins::WorldToObject ||
                                bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV ||
                                bk == Builtins::WorldTransformParams) {
+                        lay.draw_reads_camera |= bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV;
+                        lay.draw_reads_inverse |= bk == Builtins::WorldToObject;
                         lay.per_draw_env_patches.push_back({cb_idx, &cp});
                         out.has_per_draw_patch = true;
                     } else if (bk == Builtins::Time || bk == Builtins::SinTime || bk == Builtins::CosTime ||
@@ -2918,9 +2926,14 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
                 : 0u;
         const uint32_t cur_wver =
             cur_tepoch ? scratch->tcache->world_ver_at(scratch->world_idx) : 0u;
+        // Comparing and saving a matrix only pays for derived matrices.
+        const bool direct_world = kind == DrawPlanKind::Direct && !cur_wver && !world_is_identity &&
+                                  (lay.draw_reads_camera || lay.draw_reads_inverse);
         const bool same_world =
-            plan.last_draw_cam_ver == cam.gl_ver &&
-            ((world_is_identity && plan.last_world_identity) ||
+            (!lay.draw_reads_camera || plan.last_draw_cam_ver == cam.gl_ver) &&
+            ((direct_world && plan.has_direct_world &&
+              std::memcmp(plan.last_direct_world.m, world.m, sizeof world.m) == 0) ||
+             (world_is_identity && plan.last_world_identity) ||
              (cur_wver != 0u && cur_wver == plan.last_world_ver && cur_tepoch == plan.last_world_tcache_epoch));
         if (!same_world) {
             uint32_t touched = 0;
@@ -2932,6 +2945,8 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
                 else cb.version = next_cb_version();
             }
             if (touched) bump_touched(touched);
+            plan.has_direct_world = direct_world;
+            if (direct_world) plan.last_direct_world = world;
             plan.last_world_identity = world_is_identity;
             plan.last_world_tcache_epoch = cur_tepoch;
             plan.last_world_ver = cur_wver;
@@ -3139,9 +3154,14 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
         }
     };
     const auto& lay = *plan.layout;
-    bind_stage(0, lay.vs_cb_count, 0, lay.vs_texel_count, 0, lay.vs_tex_count, 0, lay.vs_smp_count);
-    bind_stage(lay.vs_cb_count, plan.cbs.size(), lay.vs_texel_count, plan.texel_patches.size(), lay.vs_tex_count,
-               plan.textures.size(), lay.vs_smp_count, lay.inline_samplers.size());
+    if (plan.textures.empty() && plan.texel_patches.empty() && lay.inline_samplers.empty()) {
+        for (const auto& cb : plan.cbs)
+            dev->set_constants_borrowed(cb.stage, cb.slot, cb.bytes.data(), cb.bytes.size(), cb.version);
+    } else {
+        bind_stage(0, lay.vs_cb_count, 0, lay.vs_texel_count, 0, lay.vs_tex_count, 0, lay.vs_smp_count);
+        bind_stage(lay.vs_cb_count, plan.cbs.size(), lay.vs_texel_count, plan.texel_patches.size(), lay.vs_tex_count,
+                   plan.textures.size(), lay.vs_smp_count, lay.inline_samplers.size());
+    }
 
     static gfx::DrawCall geometry;
     geometry.vs = replay_vs ? replay_vs : pc.programs.vs;
@@ -4744,33 +4764,43 @@ bool is_safe_opaque_add_state(const gfx::PipelineState& add_st, const gfx::Progr
     return true;
 }
 
-struct OpaqueForwardAddEntry {
-    uint32_t light_index = 0;
-    uint32_t seq = 0;
-    const LightBlock* light_block = nullptr;
-    Material* material = nullptr;
-    const ShaderData* sd = nullptr;
-    const ShaderPass* add_pass = nullptr;
-    Material::PassCache* add_pc = nullptr;
-    const gfx::Program* vs = nullptr;
-    const gfx::Program* ps = nullptr;
-    Matrix4 world{};
-    detail::TransformWorldCache* tcache = nullptr;
-    uint32_t world_idx = detail::TransformWorldCache::kInvalid;
-    bool world_is_identity = false;
-    bool has_scissor = false;
-    gfx::Viewport scissor{};
-    gfx::DrawCall call{};
+// The world, streams, attributes and index ranges are shared by all lights
+// queued for one mesh. Keep only light-specific state in the sortable list.
+struct OpaqueForwardAddGeometry {
+    Matrix4 world;
+    detail::TransformWorldCache* tcache;
+    uint32_t world_idx;
+    bool world_is_identity;
+    gfx::DrawCall call;
     std::unique_ptr<SavedUniformBuffer> uniforms;
+    const gfx::Program* resolved_vs = nullptr;
     uint32_t attrib_first = 0;
-    uint8_t attrib_count = 0;
     uint32_t range_first = 0;
     uint32_t range_count = 0;
+
+    OpaqueForwardAddGeometry(const Matrix4& w, detail::TransformWorldCache* tc, uint32_t idx, bool identity,
+                             const gfx::DrawCall& c)
+        : world(w), tcache(tc), world_idx(idx), world_is_identity(identity), call(c) {}
+};
+
+struct OpaqueForwardAddEntry {
+    uint32_t light_index;
+    uint32_t geometry;
+    const LightBlock* light_block;
+    Material* material;
+    const ShaderData* sd;
+    const ShaderPass* add_pass;
+    Material::PassCache* add_pc;
+    const gfx::Program* vs;
+    const gfx::Program* ps;
+    bool has_scissor;
+    gfx::Viewport scissor;
 };
 
 struct OpaqueForwardAddBatch {
     static constexpr size_t kMaxEntries = 4096;
     std::vector<OpaqueForwardAddEntry> entries;
+    std::vector<OpaqueForwardAddGeometry> geometry;
     std::vector<gfx::VertexAttrib> attribs;
     std::vector<gfx::DrawIndexRange> ranges;
     std::vector<uint32_t> order;
@@ -4781,6 +4811,7 @@ struct OpaqueForwardAddBatch {
 
     void clear() {
         entries.clear();
+        geometry.clear();
         attribs.clear();
         ranges.clear();
         dev = nullptr;
@@ -4798,7 +4829,7 @@ inline bool opaque_forward_add_can_defer() {
     return g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled() && active_target_has_depth();
 }
 
-void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t light_index,
+void enqueue_opaque_forward_add(uint32_t& geometry, gfx::Device* dev, const CamEnv& cam, uint32_t light_index,
                                 const LightBlock* light_block, bool has_scissor, const gfx::Viewport& scissor,
                                 Material* material, const ShaderData& sd, const ShaderPass& add_pass,
                                 Material::PassCache& add_pc, uint8_t add_write_mask, const Matrix4& world,
@@ -4815,42 +4846,38 @@ void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t li
         b.target_rt = detail::g_target_rt;
         b.cam_gl_ver = cam.gl_ver;
     }
-    OpaqueForwardAddEntry e;
-    e.light_index = light_index;
-    e.seq = uint32_t(b.entries.size());
-    e.light_block = light_block;
-    e.material = material;
-    e.sd = &sd;
-    e.add_pass = &add_pass;
-    e.add_pc = &add_pc;
-    e.vs = add_pc.programs.vs;
-    e.ps = add_pc.programs.ps;
-    e.world = world;
-    e.tcache = tcache;
-    e.world_idx = world_idx;
-    e.world_is_identity = world_is_identity;
-    e.has_scissor = has_scissor;
-    e.scissor = scissor;
-    e.call = call;
-    if (!e.call.resolve_vertices(add_pc.programs.vs)) return;
-    if (e.call.uniform_buffers) {
-        e.uniforms = std::make_unique<SavedUniformBuffer>(*e.call.uniform_buffers);
-        e.call.uniform_buffers = &e.uniforms->binding;
+    // A capacity flush can split a mesh's lights. So can a change between
+    // palette and CPU variants. Share the snapshot across compatible lights.
+    if (geometry == UINT32_MAX || b.geometry.empty() ||
+        (call.vertex_source && b.geometry[geometry].resolved_vs != add_pc.programs.vs)) {
+        geometry = uint32_t(b.geometry.size());
+        auto& g = b.geometry.emplace_back(world, tcache, world_idx, world_is_identity, call);
+        g.resolved_vs = add_pc.programs.vs;
+        if (!g.call.resolve_vertices(add_pc.programs.vs)) {
+            b.geometry.pop_back();
+            geometry = UINT32_MAX;
+            return;
+        }
+        if (g.call.uniform_buffers) {
+            g.uniforms = std::make_unique<SavedUniformBuffer>(*g.call.uniform_buffers);
+            g.call.uniform_buffers = &g.uniforms->binding;
+        }
+        g.attrib_first = uint32_t(b.attribs.size());
+        g.call.attrib_count = std::clamp(g.call.attrib_count, 0, 18);
+        if (g.call.attrib_count > 0 && g.call.attribs) {
+            b.attribs.insert(b.attribs.end(), g.call.attribs, g.call.attribs + g.call.attrib_count);
+        } else {
+            g.call.attrib_count = 0;
+        }
+        g.call.attribs = nullptr;
+        g.range_first = uint32_t(b.ranges.size());
+        g.range_count = (ranges && range_count > 0) ? uint32_t(range_count) : 0u;
+        if (g.range_count > 0) {
+            b.ranges.insert(b.ranges.end(), ranges, ranges + g.range_count);
+        }
     }
-    e.attrib_first = uint32_t(b.attribs.size());
-    e.attrib_count = uint8_t(std::clamp(e.call.attrib_count, 0, 18));
-    if (e.attrib_count > 0 && e.call.attribs) {
-        b.attribs.insert(b.attribs.end(), e.call.attribs, e.call.attribs + e.attrib_count);
-    } else {
-        e.attrib_count = 0;
-    }
-    e.range_first = uint32_t(b.ranges.size());
-    e.range_count = (ranges && range_count > 0) ? uint32_t(range_count) : 0u;
-    if (e.range_count > 0) {
-        b.ranges.insert(b.ranges.end(), ranges, ranges + e.range_count);
-    }
-    e.call.attribs = nullptr;
-    b.entries.push_back(std::move(e));
+    b.entries.push_back({light_index, geometry, light_block, material, &sd, &add_pass, &add_pc,
+                         add_pc.programs.vs, add_pc.programs.ps, has_scissor, scissor});
     b.pending_write_mask |= add_write_mask;
     detail::g_opaque_fwdadd_has_pending = true;
 }
@@ -4887,20 +4914,22 @@ void flush_opaque_forward_add() {
         if (a.vs != c.vs) return a.vs < c.vs;
         if (a.ps != c.ps) return a.ps < c.ps;
         if (a.material != c.material) return a.material < c.material;
-        return a.seq < c.seq;
+        return ia < ib;
     };
-    b.order.resize(n);
     bool already_sorted = true;
-    for (size_t i = 0; i < n; ++i) {
-        b.order[i] = uint32_t(i);
-        if (i > 0 && entry_less(uint32_t(i), uint32_t(i - 1))) already_sorted = false;
+    for (size_t i = 1; i < n; ++i) {
+        if (!entry_less(uint32_t(i), uint32_t(i - 1))) continue;
+        already_sorted = false;
+        b.order.resize(n);
+        for (size_t j = 0; j < n; ++j) b.order[j] = uint32_t(j);
+        std::sort(b.order.begin(), b.order.end(), entry_less);
+        break;
     }
-    if (!already_sorted) std::sort(b.order.begin(), b.order.end(), entry_less);
 
     bool prev_scissor_set = false;
     gfx::Viewport prev_scissor{};
     for (size_t k = 0; k < n; ++k) {
-        const OpaqueForwardAddEntry& e = b.entries[b.order[k]];
+        const OpaqueForwardAddEntry& e = b.entries[already_sorted ? k : b.order[k]];
         if (e.has_scissor) {
             if (!prev_scissor_set || prev_scissor.x != e.scissor.x || prev_scissor.y != e.scissor.y ||
                 prev_scissor.width != e.scissor.width || prev_scissor.height != e.scissor.height) {
@@ -4913,15 +4942,15 @@ void flush_opaque_forward_add() {
             g_light_scissor_active = false;
         }
         g_lit_block = e.light_block;
-        gfx::DrawCall dc = e.call;
-        dc.attribs = e.attrib_count ? (b.attribs.data() + e.attrib_first) : nullptr;
-        dc.attrib_count = int(e.attrib_count);
-        const gfx::DrawIndexRange* ranges = e.range_count ? (b.ranges.data() + e.range_first) : nullptr;
+        auto& g = b.geometry[e.geometry];
+        // No further inserts during flush, so vector storage is now stable.
+        if (g.call.attrib_count) g.call.attribs = b.attribs.data() + g.attrib_first;
+        const auto* ranges = g.range_count ? b.ranges.data() + g.range_first : nullptr;
         DrawMatrixScratch scratch;
-        scratch.tcache = e.tcache;
-        scratch.world_idx = e.world_idx;
+        scratch.tcache = g.tcache;
+        scratch.world_idx = g.world_idx;
         execute_pass_draw_plan_runs(dev, e.material, *e.sd, *e.add_pass, *e.add_pc, DrawPlanKind::Direct, nullptr,
-                                    e.world, dc, e.world_is_identity, &scratch, ranges, e.range_count, &cur_cam);
+                                    g.world, g.call, g.world_is_identity, &scratch, ranges, g.range_count, &cur_cam);
     }
     g_light_scissor_active = false;
     g_lit_block = nullptr;
@@ -7823,6 +7852,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
         if (flm.is_forward_base[pi] && ol_ptr && ol_ptr->add_count > 0 && flm.add_pass_index >= 0) {
             const ShaderPass& add_pass = sub.passes[size_t(flm.add_pass_index)];
             if (defer_lm_add) {
+                uint32_t geometry = UINT32_MAX;
                 for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
                     bool clipped = false;
                     gfx::Viewport sc_rect{};
@@ -7832,7 +7862,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                     if (!a || !a->programs.vs || !a->programs.ps) continue;
                     const uint32_t light_idx =
                         ol_ptr->add_light_index ? ol_ptr->add_light_index[li] : uint32_t(uintptr_t(ol_ptr->add[li]) >> 4);
-                    enqueue_opaque_forward_add(dev, cur_cam, light_idx, ol_ptr->add[li], clipped, sc_rect, material,
+                    enqueue_opaque_forward_add(geometry, dev, cur_cam, light_idx, ol_ptr->add[li], clipped, sc_rect, material,
                                                sd, add_pass, *a, lm_add_write_masks[ak], world, world_is_identity,
                                                tcache, world_idx, draw_geom, ranges, range_count);
                 }
@@ -7993,6 +8023,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                     if (ol.add_count && lp.add_index >= 0) {
                         const ShaderPass& add_pass = sub.passes[size_t(lp.add_index)];
                         if (want_defer && all_adds_safe) {
+                            uint32_t geometry = UINT32_MAX;
                             for (uint32_t i = 0; i < ol.add_count; ++i) {
                                 bool clipped = false;
                                 gfx::Viewport sc_rect{};
@@ -8002,7 +8033,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                                 const uint32_t light_idx =
                                     ol.add_light_index ? ol.add_light_index[i] : uint32_t(uintptr_t(ol.add[i]) >> 4);
-                                enqueue_opaque_forward_add(dev, cur_cam, light_idx, ol.add[i], clipped, sc_rect,
+                                enqueue_opaque_forward_add(geometry, dev, cur_cam, light_idx, ol.add[i], clipped, sc_rect,
                                                            material, sd, add_pass, *a, add_write_masks[ak], world,
                                                            world_is_identity, tcache, world_idx, c, ranges,
                                                            range_count);

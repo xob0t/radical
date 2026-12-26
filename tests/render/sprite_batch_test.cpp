@@ -673,7 +673,7 @@ int main() {
             expect_eq(geometry::stats(gfx::BufferKind::Index).spans, ci0 + 1, "cache hit adds 0 IB spans");
 
             // Color animation (mesh_version unchanged): releases VB, keeps promoted IB without reallocating.
-            cr->color = {0.5f, 0.5f, 0.5f, 1.0f};
+            cr->set_color({0.5f, 0.5f, 0.5f, 1.0f});
             draw_canvas_tree(canvas, true, ~0u);
             expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0,
                       "color change releases cached canvas VB span");
@@ -871,7 +871,7 @@ int main() {
             });
             check_invalidates("CanvasGroup alpha change invalidates canvas cache", [&] { cg->alpha = 0.5f; });
             check_invalidates("CanvasRenderer color change invalidates canvas cache",
-                              [&] { cr2->color = {0.25f, 0.75f, 1.0f, 1.0f}; });
+                              [&] { cr2->set_color({0.25f, 0.75f, 1.0f, 1.0f}); });
             check_invalidates("CanvasRenderer SetMesh invalidates canvas cache", [&] {
                 const Vector3 verts_shifted[4] = {{1, 0, 0}, {11, 0, 0}, {11, 10, 0}, {1, 10, 0}};
                 ui_mesh->set_channel(0, gfx::AttribFormat::Float32, 3,
@@ -879,12 +879,9 @@ int main() {
                 cr1->set_mesh(ui_mesh);
             });
             check_invalidates("RectMask2D clipping change invalidates canvas cache", [&] {
-                cr1->has_rect_clipping = true;
-                cr1->ensure_data().clip_rect = {0, 0, 50, 50};
-                cr2->has_rect_clipping = true;
-                cr2->ensure_data().clip_rect = {0, 0, 50, 50};
-                cr3->has_rect_clipping = true;
-                cr3->ensure_data().clip_rect = {0, 0, 50, 50};
+                cr1->enable_rect_clipping({0, 0, 50, 50});
+                cr2->enable_rect_clipping({0, 0, 50, 50});
+                cr3->enable_rect_clipping({0, 0, 50, 50});
             });
             check_invalidates("inactive child SetActive(true) invalidates canvas cache",
                               [&] { e3_go->set_active_self(true); });
@@ -1007,8 +1004,7 @@ int main() {
                 alt_mat2->shader = ui_shader;
                 auto [m_go, m_cr] = make_elem({80, 0}, true);
                 m_cr->ensure_data().materials[0] = alt_mat;
-                m_cr->has_rect_clipping = true;
-                m_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+                m_cr->enable_rect_clipping({0, 0, 50, 50});
                 draw_canvas_tree(canvas, false, ~0u);
                 draw_canvas_tree(canvas, false, ~0u);
                 expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
@@ -1058,8 +1054,7 @@ int main() {
                 sub_elem_go->add_component(sub_cr);
                 sub_cr->ensure_data().materials.push_back(ui_mat);
                 sub_cr->set_mesh(ui_mesh);
-                sub_cr->has_rect_clipping = true;
-                sub_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+                sub_cr->enable_rect_clipping({0, 0, 50, 50});
 
                 draw_canvas_tree(canvas, false, ~0u);
                 draw_canvas_tree(canvas, false, ~0u);
@@ -1096,14 +1091,14 @@ int main() {
                 // Drawing nested Canvas independently builds its valid cache and assigns depth 0; toggling
                 // overrideSorting off lets parent take over (depth 3); toggling back on must restore depth 0.
                 draw_canvas_tree(sub_canvas, false, ~0u);
-                expect_eq(sub_cr->relative_depth, 0, "overrideSorting=true nested Canvas assigns depth 0");
-                expect_eq(sub_cr->absolute_depth, 0, "overrideSorting=true nested Canvas assigns absolute_depth 0");
+                expect_eq(sub_cr->relative_depth(), 0, "overrideSorting=true nested Canvas assigns depth 0");
+                expect_eq(sub_cr->absolute_depth(), 0, "overrideSorting=true nested Canvas assigns absolute_depth 0");
 
                 check_invalidates("nested Canvas overrideSorting=false invalidates canvas cache",
                                   [&] { sub_canvas->override_sorting = false; });
-                expect_eq(sub_cr->relative_depth, 3,
+                expect_eq(sub_cr->relative_depth(), 3,
                           "overrideSorting=false lets parent Canvas assign depth 3 to nested child");
-                expect_eq(sub_cr->absolute_depth, 3,
+                expect_eq(sub_cr->absolute_depth(), 3,
                           "overrideSorting=false lets parent Canvas assign absolute_depth 3");
                 {
                     const uint64_t bd = render_counters().batched_draws;
@@ -1113,17 +1108,16 @@ int main() {
                 }
                 sub_canvas->override_sorting = true;
                 draw_canvas_tree(sub_canvas, false, ~0u);
-                expect_eq(sub_cr->relative_depth, 0,
+                expect_eq(sub_cr->relative_depth(), 0,
                           "toggling overrideSorting back on restores nested child relative_depth to 0");
-                expect_eq(sub_cr->absolute_depth, 0,
+                expect_eq(sub_cr->absolute_depth(), 0,
                           "toggling overrideSorting back on restores nested child absolute_depth to 0");
                 // Also verify replay restores depths even if mutated externally while cache stays valid.
                 draw_canvas_tree(sub_canvas, false, ~0u);  // promote nested cache
-                sub_cr->relative_depth = 77;
-                sub_cr->absolute_depth = 77;
+                sub_cr->set_depth(77);
                 draw_canvas_tree(sub_canvas, false, ~0u);  // replay hit
-                expect_eq(sub_cr->relative_depth, 0, "cache replay restores cached relative_depth");
-                expect_eq(sub_cr->absolute_depth, 0, "cache replay restores cached absolute_depth");
+                expect_eq(sub_cr->relative_depth(), 0, "cache replay restores cached relative_depth");
+                expect_eq(sub_cr->absolute_depth(), 0, "cache replay restores cached absolute_depth");
                 sub_canvas->override_sorting = false;
                 draw_canvas_tree(canvas, false, ~0u);
                 draw_canvas_tree(canvas, false, ~0u);
@@ -1160,8 +1154,7 @@ int main() {
                     empty_go->add_component(empty_cr);
                     empty_cr->ensure_data().materials.push_back(ui_mat);
                     empty_cr->set_mesh(ui_mesh);
-                    empty_cr->has_rect_clipping = true;
-                    empty_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+                    empty_cr->enable_rect_clipping({0, 0, 50, 50});
                 });
                 {
                     const uint64_t bd = render_counters().batched_draws;
@@ -1186,8 +1179,7 @@ int main() {
                 ext_go->add_component(ext_cr);
                 ext_cr->ensure_data().materials.push_back(ui_mat);
                 ext_cr->set_mesh(ui_mesh);
-                ext_cr->has_rect_clipping = true;
-                ext_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+                ext_cr->enable_rect_clipping({0, 0, 50, 50});
 
                 check_invalidates("set_parent into canvas invalidates canvas cache",
                                   [&] { ext_rt->set_parent(group_rt, false); });
@@ -1257,8 +1249,7 @@ int main() {
             single_mat->shader = ui_shader;
             auto [s_go, s_cr] = make_elem({60, 0}, true);
             s_cr->ensure_data().materials[0] = single_mat;
-            s_cr->has_rect_clipping = true;
-            s_cr->ensure_data().clip_rect = {0, 0, 50, 50};
+            s_cr->enable_rect_clipping({0, 0, 50, 50});
             draw_canvas_tree(canvas, false, ~0u);  // build (1 merged + 1 standalone single)
             draw_canvas_tree(canvas, false, ~0u);  // promote both merged batch & single_cr GpuCache
             const size_t spans_with_both = geometry::stats(gfx::BufferKind::Vertex).spans;
@@ -1277,7 +1268,7 @@ int main() {
             expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 2,
                       "standalone SingleSubmesh re-promotes after SetMesh");
             // 2. Standalone color change (non-culled): keeps merged batch promoted.
-            s_cr->color = {0.5f, 0.5f, 1.0f, 1.0f};
+            s_cr->set_color({0.5f, 0.5f, 1.0f, 1.0f});
             draw_canvas_tree(canvas, false, ~0u);
             expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
                       "standalone SingleSubmesh color change keeps sibling MergedBatch promoted");
@@ -1606,7 +1597,7 @@ int main() {
             {
                 auto [c_go, c_rt, canvas] = make_canvas();
                 auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, tri_mesh);
-                m_cr->has_pop_instruction = true;
+                m_cr->set_has_pop_instruction(true);
                 m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
                 auto [ch_go, ch_rt, ch_cr] = add_cr(m_rt, mat2, tri_mesh);
                 (void)ch_rt;
@@ -1654,7 +1645,7 @@ int main() {
                 auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, multi_mesh);
                 (void)m_rt;
                 m_cr->ensure_data().materials.push_back(mat2);
-                m_cr->has_pop_instruction = true;
+                m_cr->set_has_pop_instruction(true);
                 m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
                 m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
 
@@ -1697,7 +1688,7 @@ int main() {
             {
                 auto [c_go, c_rt, canvas] = make_canvas();
                 auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, raw_mesh);
-                m_cr->has_pop_instruction = true;
+                m_cr->set_has_pop_instruction(true);
                 m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
                 auto [ch_go, ch_rt, ch_cr] = add_cr(m_rt, mat2, tri_mesh);
                 (void)ch_rt;
@@ -1735,7 +1726,7 @@ int main() {
                 auto [m_go, m_rt, m_cr] = add_cr(c_rt, mat1, multi_mesh);
                 (void)m_rt;
                 m_cr->ensure_data().materials.push_back(mat2);
-                m_cr->has_pop_instruction = true;
+                m_cr->set_has_pop_instruction(true);
                 m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
                 m_cr->ensure_data().pop_materials.push_back(mask_pop_mat);
 
@@ -1847,7 +1838,7 @@ int main() {
                                               reinterpret_cast<const uint8_t*>(shifted), 4);
                         b1_cr->set_mesh(tri_mesh);
                     } else if (f % 3 == 1) {
-                        b1_cr->color = {1.0f, 0.5f, 0.25f * float(f), 1.0f};
+                        b1_cr->set_color({1.0f, 0.5f, 0.25f * float(f), 1.0f});
                     } else {
                         b1_rt->anchored_position.x += 2.0f;
                         b1_rt->mark_transform_changed();
@@ -4586,7 +4577,7 @@ int main() {
                 auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
                 auto [g_go, g_rt, cr] = add_ui_cr(c_rt, mat_ui_def, t1, q_alpha0, {0, 0});
                 (void)g_rt;
-                cr->cull_transparent_mesh = true;
+                cr->set_cull_transparent_mesh(true);
                 dev.draw_calls = 0;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 0, "17a: UI/Default all-vertex-alpha-0 mesh culled when cullTransparentMesh=true");
@@ -4613,12 +4604,12 @@ int main() {
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 0, "17a: restoring UI/Default shader re-culls");
 
-                cr->cull_transparent_mesh = false;
+                cr->set_cull_transparent_mesh(false);
                 dev.draw_calls = 0;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 1, "17a: all-vertex-alpha-0 mesh draws when cullTransparentMesh=false");
 
-                cr->cull_transparent_mesh = true;
+                cr->set_cull_transparent_mesh(true);
                 dev.draw_calls = 0;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 0, "17a: toggling cullTransparentMesh back to true re-culls");
@@ -4665,7 +4656,7 @@ int main() {
                 expect_eq(dev.draw_calls, 1, "17b: expanding collapsed mesh recovers draw");
 
                 // Mask push/pop with collapsed mesh is NOT culled in single-submesh path (preserves stencil).
-                cr->has_pop_instruction = true;
+                cr->set_has_pop_instruction(true);
                 cr->ensure_data().pop_materials.push_back(mat_p2);
                 cr->set_mesh(q_collapsed);
                 dev.draw_calls = 0;
@@ -4877,7 +4868,7 @@ int main() {
             {
                 auto [c_go, c_rt, canvas] = make_overlay_canvas(0);
                 auto [m_go, m_rt, m_cr] = add_ui_cr(c_rt, mat_p1, t1, q_vis, {10, 10});
-                m_cr->has_pop_instruction = true;
+                m_cr->set_has_pop_instruction(true);
                 m_cr->ensure_data().pop_materials.push_back(mat_p2);
                 auto [ch_go, ch_rt, ch_cr] = add_ui_cr(m_rt, mat_p2, t2, q_vis, {0, 0});
                 (void)ch_rt;

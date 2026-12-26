@@ -8429,11 +8429,11 @@ int main() {
         ui_go->add_component(a_ui);
         a_ui->ensure_initialized();
 
-        cr->cull = true;
+        cr->set_cull(true);
         anim::update_one(a_ui, 0.1f);
         expect(near(ui_ch->transform()->local_position.x, 0.0f),
                "CullUpdateTransforms: culled CanvasRenderer skips Transform writes");
-        cr->cull = false;
+        cr->set_cull(false);
         anim::update_one(a_ui, 0.1f);
         expect(near(ui_ch->transform()->local_position.x, 7.0f),
                "CullUpdateTransforms: active ScreenSpaceOverlay CanvasRenderer marks Animator visible");

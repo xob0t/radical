@@ -413,7 +413,7 @@ void canvas_renderer() {
 
     auto* cr = new render::CanvasRenderer();
     auto* self = wrap(cr);
-    cr->cull = true;
+    cr->set_cull(true);
     expect(cull(self), "renderer cull flag");
     (new render::Shader())->name = "UI/Default";
     auto* ui = render::default_canvas_material();
@@ -1453,11 +1453,11 @@ void unity2020_direct_sweep() {
         cr_set_pmc(crw, 1);
         cr_set_pop(crw, matw, 0);
         cr_set_hp(crw, true);
-        expect(cr->cull && col_out.b == 0.6f && cr->has_rect_clipping && cr_get_mc(crw) == 1 &&
-                   cr_get_mat(crw, 0) == matw && cr->has_pop_instruction && cr_ad(crw) == -1 && !cr_hm(crw),
+        expect(cr->cull() && col_out.b == 0.6f && cr->has_rect_clipping() && cr_get_mc(crw) == 1 &&
+                   cr_get_mat(crw, 0) == matw && cr->has_pop_instruction() && cr_ad(crw) == -1 && !cr_hm(crw),
                "CanvasRenderer direct properties and material wrapper");
         cr_dis_clip(crw);
-        expect(!cr->has_rect_clipping, "CanvasRenderer direct DisableRectClipping");
+        expect(!cr->has_rect_clipping(), "CanvasRenderer direct DisableRectClipping");
 
         auto* rt = new RectTransform();
         auto* rtw = wrap(rt);

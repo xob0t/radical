@@ -1,8 +1,10 @@
 // Drive the fixed step and the real player dispatcher, substituting only the managed methods.
+#include <chrono>
 #include <functional>
 #include <string>
 
 #include "bindings/box_collider.h"
+#include "core/profile.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "listeners.h"
@@ -916,10 +918,101 @@ void exercise_simultaneous_child_pose_and_layer_exit() {
     shutdown();
 }
 
+// Run with RADICAL_PROFILE=1 and --benchmark. No wall-clock thresholds in CTest.
+void benchmark() {
+    profile::set_main_thread();
+    expect(profile::enabled(), "benchmark requires RADICAL_PROFILE=1");
+    if (!profile::enabled()) return;
+    struct CastHit {
+        Vector3 point, normal;
+        uint32_t face;
+        float distance;
+        Vector2 uv;
+        int32_t collider;
+    };
+    auto cast = test_icall<bool (*)(const int32_t*, const Vector3*, const Vector3*, const Vector3*,
+                                    const Quaternion*, float, CastHit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Query_BoxCast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    if (!cast) return;
+    static int component_type, body_type;
+    managed::classes.component = reinterpret_cast<Il2CppClass*>(&component_type);
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* c) {
+        return c == reinterpret_cast<Il2CppClass*>(&body_type) ? "Rigidbody" : "Listener";
+    };
+    il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) { return "UnityEngine"; };
+    il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass*, Il2CppClass* base, bool) {
+        return base == managed::classes.component;
+    };
+    settings().auto_sync_transforms = true;
+    std::vector<GameObject*> objects;
+    auto create = [&](Vector3 position) {
+        auto* go = player::create_game_object("Body");
+        objects.push_back(go);
+        go->transform()->set_position(position);
+        return go;
+    };
+    for (int i = 0; i < 512; ++i) {
+        auto* zone = create({float(i * 3), 0, 0});
+        add<BoxCollider>(zone)->is_trigger = true;
+        if (i < 16) listen(zone);
+        if (i < 256) {
+            auto* body = create({float(i * 3), 0, 0});
+            add<BoxCollider>(body);
+            auto* rb = fast_object_cast<Rigidbody>(player::add_component(
+                body, reinterpret_cast<Il2CppClass*>(&body_type)));
+            rb->dynamics.kinematic = true;
+        }
+    }
+    auto* wall = add<BoxCollider>(create({4, 8, 0}));
+    auto* mover = objects[1]->transform();
+    const int32_t scene = 0;
+    const Vector3 half{0.25f, 0.25f, 0.25f}, dir{1, 0, 0};
+    const Quaternion rotation{0, 0, 0, 1};
+    auto sweep = [&](float x) {
+        const Vector3 origin{x, 8, 0};
+        CastHit hit{};
+        return cast(&scene, &origin, &half, &dir, &rotation, 8.f, &hit, 1, 1) &&
+               hit.collider == wall->instance_id;
+    };
+    auto* sync = profile::counter("physics3d: fixed_sync");
+    auto* pairs = profile::counter("physics3d: trigger_pairs");
+    auto* dispatch = profile::counter("physics3d: dispatch");
+    for (int i = 0; i < 32; ++i) step();
+    expect(step() == 16 && sweep(0), "benchmark has 16 persistent overlaps and a box hit");
+    constexpr int n = 10000;
+    reset_sync_stats_for_test();
+    for (bool moving : {false, true}) {
+        const auto s = sync->total_ns.load(), p = pairs->total_ns.load(), d = dispatch->total_ns.load();
+        for (int i = 0; i < n; ++i) {
+            if (moving) mover->set_position({(i & 1) * 0.125f, 0, 0});
+            step();
+        }
+        std::printf("%s ns/step fixed_sync %.1f trigger_pairs %.1f dispatch %.1f\n",
+                    moving ? "moving" : "idle", double(sync->total_ns - s) / n,
+                    double(pairs->total_ns - p) / n, double(dispatch->total_ns - d) / n);
+    }
+    for (bool varying : {false, true}) {
+        int hits = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) hits += sweep(varying ? (i & 1) * 0.125f : 0.f);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::printf("%s ns/BoxCast %.1f\n", varying ? "varying" : "repeat",
+                    std::chrono::duration<double, std::nano>(elapsed).count() / n);
+        expect(hits == n, "all benchmark sweeps hit the wall");
+    }
+    expect(!sync_stats_for_test().full_syncs, "no full resync after warmup");
+    for (auto* go : objects) retire_object(go);
+    shutdown();
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     install_methods();
+    if (argc == 2 && std::string(argv[1]) == "--benchmark") {
+        benchmark();
+        return summary("physics3d_benchmark");
+    }
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
     exercise_listener_aware_trigger_filtering();

@@ -29,6 +29,12 @@ Rigidbody::Rigidbody(const Dynamics& authored)
     register_object();
 }
 
+Rigidbody* Rigidbody::create_managed(const Dynamics& authored) {
+    auto* rb = new Rigidbody(authored);
+    rb->notified_writes_ = true;
+    return rb;
+}
+
 namespace {
 
 namespace ser = serialize;
@@ -56,7 +62,7 @@ const ser::FieldTable kBodyTable{"Rigidbody", kFields, std::size(kFields)};
 Object* load_body(ser::ObjectHandle h) {
     BodyData data;
     if (!assets::db().load_into(h, kBodyTable, &data)) return nullptr;
-    auto* rb = new Rigidbody(data.dynamics);
+    auto* rb = Rigidbody::create_managed(data.dynamics);
     rb->managed_class = assets::engine_class(int32_t(ClassID::Rigidbody));
     rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = data.interpolation;
@@ -68,7 +74,7 @@ Object* load_body(ser::ObjectHandle h) {
 Component* clone_body(const Component* src) {
     auto* from = fast_object_cast<Rigidbody>(src);
     if (!from) return nullptr;
-    auto* rb = new Rigidbody(from->dynamics);
+    auto* rb = Rigidbody::create_managed(from->dynamics);
     // Only authored properties are serialized. Velocity, targets and detectCollisions are runtime state.
     rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = from->interpolation;
@@ -117,14 +123,14 @@ void force_added(Component* c) {
     auto* go = c->game_object;
     auto* body = attached_rigidbody(go->transform());
     if (body && body->game_object == go) return;
-    auto* rb = new Rigidbody();
+    auto* rb = Rigidbody::create_managed();
     rb->managed_class = assets::engine_class(int32_t(ClassID::Rigidbody));
     go->add_component(rb);
 }
 
 const bool registered = [] {
     assets::register_factory(ClassID::Rigidbody, load_body);
-    player::register_component_maker("UnityEngine.Rigidbody", []() -> Component* { return new Rigidbody(); }, clone_body);
+    player::register_component_maker("UnityEngine.Rigidbody", []() -> Component* { return Rigidbody::create_managed(); }, clone_body);
     assets::register_factory(ClassID::ConstantForce, load_force);
     player::register_component_maker("UnityEngine.ConstantForce", []() -> Component* { return new ConstantForce(); },
                                      clone_force, force_added);
@@ -218,6 +224,7 @@ void Rigidbody::set_sleeping(bool sleep) {
     }
     sleeping = sleep;
     sleep_changed = true;
+    mark_body_state_dirty(*this);
 }
 
 namespace {
@@ -252,6 +259,20 @@ void Rigidbodies::mark_wb_entry(Entry& entry) {
     }
 }
 
+void Rigidbodies::queue_step_entry(Entry& entry) {
+    if (!step_slots_valid_ || entry.step_queued) return;
+    const uint32_t idx = entry.slot_idx;
+    if (idx >= step_slots_.size() || step_slots_[idx].entry != &entry) return;
+    entry.step_queued = true;
+    if (!step_work_.empty() && step_work_.back() > idx) step_work_unsorted_ = true;
+    step_work_.push_back(idx);
+}
+
+void Rigidbodies::queue_step(const Rigidbody& rb) {
+    if (!step_slots_valid_) return;
+    if (auto* ep = find_entry(rb)) queue_step_entry(*ep);
+}
+
 void Rigidbodies::ensure_step_slots() {
     const auto& active = active_bodies();
     if (step_slots_valid_) return;
@@ -260,14 +281,19 @@ void Rigidbodies::ensure_step_slots() {
     }
     step_slots_.clear();
     step_slots_.reserve(active.size());
+    step_work_.clear();
+    step_work_.reserve(active.size());
+    step_work_unsorted_ = false;
     wb_slots_.clear();
     for (Rigidbody* rb : active) {
         Entry* ep = find_entry(*rb);
         const BodyId id = ep ? ep->id : no_body;
         const uint32_t idx = uint32_t(step_slots_.size());
         step_slots_.push_back({rb, ep, id});
+        step_work_.push_back(idx);
         if (ep) {
             ep->slot_idx = idx;
+            ep->step_queued = true;
             ep->wb_queued = false;
             if (id) {
                 if (id >= body_id_to_slot_.size()) body_id_to_slot_.resize(size_t(id) + 64, ~0u);
@@ -342,8 +368,10 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
         GameObject* go = rb->game_object;
         if (!go || !go->active_in_hierarchy() || go->persistent_asset || go->destroying) continue;
         active_cache_.push_back(rb);
-        if (!has_nested_active_) {
-            if (Transform* t = rb->transform(); t && t->parent && attached_rigidbody(t->parent) != nullptr)
+        if (Transform* t = rb->transform()) {
+            // Interpolation can cache this hierarchy before sync_one watches its ancestors.
+            if (!t->physics3d_watched) t->watch_physics3d();
+            if (!has_nested_active_ && t->parent && attached_rigidbody(t->parent) != nullptr)
                 has_nested_active_ = true;
         }
     }
@@ -539,6 +567,7 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     // until the next simulation step or Rigidbody::pose() read.
     if (defer_unqueryable && (entry.shapes.empty() || !entry.detect_collisions)) {
         entry.pose_dirty = true;
+        queue_step_entry(entry);
         entry.transform_ver = ~uint64_t(0);
         return true;
     }
@@ -677,6 +706,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     if (!t->physics3d_watched) t->watch_physics3d();
     auto& entry = get_or_create_entry(*rb);
     if (mark_seen) entry.seen = true;
+    queue_step_entry(entry);
     const BodyId prev_id = entry.id;
     const Vector3 prev_scale = entry.lossy_scale;
     const auto& d = rb->dynamics;
@@ -950,24 +980,31 @@ inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
            a.max_depenetration_velocity == b.max_depenetration_velocity;
 }
 
-bool Rigidbodies::sync_step(Scene& scene) {
+bool Rigidbodies::sync_step(Scene& scene, uint64_t& visits) {
     any_interpolated_ = false;
     ensure_step_slots();
     const size_t n = step_slots_.size();
     if (n != actors_.size()) return false;
-    const StepSlot* slots = step_slots_.data();
-    for (size_t i = 0; i < n; ++i) {
-        if (i + 2 < n) {
-            __builtin_prefetch(slots[i + 2].rb, 0, 1);
-            __builtin_prefetch(slots[i + 2].entry, 0, 1);
+    // Rebuilds enqueue every slot. Otherwise visit only pending inputs and native
+    // bodies with unobservable field writes. Preserve actor order for simultaneous edits.
+    order_step_work();
+    visits += step_work_.size();
+    size_t keep = 0;
+    for (uint32_t i : step_work_) {
+        Rigidbody* rb = step_slots_[i].rb;
+        Entry* ep = step_slots_[i].entry;
+        if (!ep || !ep->id) {
+            invalidate_step_slots();
+            return false;
         }
-        Rigidbody* rb = slots[i].rb;
-        Entry* ep = slots[i].entry;
-        if (!ep || !ep->id) return false;
         auto& entry = *ep;
         const auto& d = rb->dynamics;
-        if (!same_dynamics(d, entry.dynamics)) return false;
-        if (entry.detect_collisions != rb->detect_collisions) return false;
+        if (!same_dynamics(d, entry.dynamics) || entry.detect_collisions != rb->detect_collisions) {
+            invalidate_step_slots();
+            return false;
+        }
+        entry.step_queued = !rb->notified_writes_;
+        if (entry.step_queued) step_work_[keep++] = i;
         // Fast path for steady-state kinematic and sleeping bodies whose pose, velocity,
         // forces, sleep state, and kinematic targets have not changed since the last step.
         // Stationary kinematic bodies (even with interpolation == 1) cannot be moved by step(),
@@ -992,7 +1029,10 @@ bool Rigidbodies::sync_step(Scene& scene) {
         }
         if (entry.pose_dirty) {
             auto* t = rb->transform();
-            if (!t) return false;
+            if (!t) {
+                invalidate_step_slots();
+                return false;
+            }
             const uint64_t tver = chain_transform_version(t);
             const Pose visible{t->position(), t->rotation()};
             const auto current = entry.simulation_pose(visible);
@@ -1045,13 +1085,23 @@ bool Rigidbodies::sync_step(Scene& scene) {
             }
         }
     }
+    step_work_.resize(keep);
     return true;
 }
 
+void Rigidbodies::order_step_work() {
+    if (!step_work_unsorted_) return;
+    std::sort(step_work_.begin(), step_work_.end());
+    step_work_unsorted_ = false;
+}
+
 void Rigidbodies::flush_dynamic_moves(Scene& scene) {
-    for (auto* rb : active_bodies()) {
+    ensure_step_slots();
+    order_step_work();
+    for (uint32_t idx : step_work_) {
+        auto* rb = step_slots_[idx].rb;
         if (rb->dynamics.kinematic || (!rb->move_position && !rb->move_rotation)) continue;
-        auto* ep = find_entry(*rb);
+        auto* ep = step_slots_[idx].entry;
         if (!ep || !ep->id) continue;
         const Pose target{rb->move_position.value_or(ep->fixed.position),
                           rb->move_rotation.value_or(ep->fixed.rotation)};
@@ -1096,7 +1146,6 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
     // child's result back to local space, regardless of serialized component order.
     wb_order_.clear();
     wb_order_.reserve(wb_slots_.size());
-    bool any_nested = false;
     for (uint32_t idx : wb_slots_) {
         const StepSlot& slot = step_slots_[idx];
         Rigidbody* rb = slot.rb;
@@ -1121,12 +1170,13 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
             rb->move_rotation.reset();
             continue;
         }
-        const unsigned d = hierarchy_depth(rb->transform());
-        any_nested |= (d > 0);
+        // The active list checks nesting on membership and reparent changes. A shared
+        // non-physics ancestor imposes no ordering constraint between independent actors.
+        const unsigned d = has_nested_active_ ? hierarchy_depth(rb->transform()) : 0;
         wb_order_.push_back({d, rb, ep});
     }
     if (!wb_order_.empty()) {
-        if (any_nested && wb_order_.size() > 1) {
+        if (has_nested_active_ && wb_order_.size() > 1) {
             std::sort(wb_order_.begin(), wb_order_.end(),
                       [](const WriteBackItem& a, const WriteBackItem& b) { return a.depth < b.depth; });
         }
@@ -1180,6 +1230,7 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
             entry.displayed = false;
             if (rb->interpolation == 1 && !pose_unchanged) {
                 entry.previous = pre_step;
+                queue_step_entry(entry);
                 note_history(rb, entry);
             } else if (entry.previous.has_value()) {
                 entry.previous.reset();
@@ -1259,6 +1310,7 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 if (!same(current, e.transform)) {
                     e.previous.reset();
                     e.pose_dirty = true;
+                    queue_step_entry(e);
                     edited = true;
                 }
                 target = e.simulation_pose(current);

@@ -23,6 +23,9 @@ class Rigidbody final : public Component {
 public:
     explicit Rigidbody(const Dynamics& authored = {});
     ~Rigidbody() override { begin_destroy(); }
+    // Runtime factories route post-creation writes through bindings and Rigidbody methods.
+    // Native callers constructing bodies directly may also edit the fields between steps.
+    static Rigidbody* create_managed(const Dynamics& authored = {});
 
     Dynamics dynamics;
     int32_t interpolation = 0;
@@ -51,6 +54,10 @@ public:
     void add_force(ForceMode mode, Vector3 force, Vector3 torque = {}, const Vector3* position = nullptr);
     void add_explosion_force(float explosion_force, Vector3 explosion_position, float explosion_radius,
                              float upwards_modifier, ForceMode mode);
+
+private:
+    friend class Rigidbodies;
+    bool notified_writes_ = false;
 };
 
 // Includes colliders on child objects up to the next Rigidbody.
@@ -76,7 +83,9 @@ public:
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
     // Incremental simulation-step sync when no structural collider/body changes occurred.
     // Returns false if any active body requires a full structural sync_world(true).
-    bool sync_step(Scene& scene);
+    bool sync_step(Scene& scene, uint64_t& visits);
+    void queue_step(const Rigidbody& rb);
+    void invalidate_step_slots();
     // Flushes pending non-kinematic MovePosition/MoveRotation targets before a scene query.
     void flush_dynamic_moves(Scene& scene);
     struct KnownAffine {
@@ -136,6 +145,7 @@ private:
         bool teleport_dirty = false;
         bool displayed = false;
         bool wb_queued = false;
+        bool step_queued = false;
         bool detect_collisions = true;
         bool shear_sensitive = false;
         bool pending_shear_sensitive = false;
@@ -211,6 +221,8 @@ private:
     uint64_t active_reparent_gen_ = ~uint64_t(0);
     std::vector<Rigidbody*> active_cache_;
     std::vector<StepSlot> step_slots_;
+    std::vector<uint32_t> step_work_;
+    bool step_work_unsorted_ = false;
     std::vector<uint32_t> body_id_to_slot_;
     std::vector<uint32_t> wb_slots_;
     std::vector<WriteBackItem> wb_order_;
@@ -218,10 +230,11 @@ private:
     std::vector<BodyRef> interp_bodies_;
     std::vector<BodyRef> displayed_bodies_;
     const std::vector<Rigidbody*>& active_bodies();
-    void invalidate_step_slots();
     void ensure_step_slots();
+    void order_step_work();
     void mark_wb_slot(uint32_t idx);
     void mark_wb_entry(Entry& entry);
+    void queue_step_entry(Entry& entry);
     void apply_poses(bool restore, float fraction);
     Entry* find_entry(const Rigidbody& rb);
     const Entry* find_entry(const Rigidbody& rb) const;

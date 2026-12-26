@@ -898,6 +898,7 @@ struct Scene::Impl {
         uint64_t last_st_trig_bulk_epoch = 0;
         bool st_cache_valid = false;
         std::vector<DynTriggerPair> st_trig_pairs;
+        uint32_t st_pair_slot = ~0u;
         // Incremental dynamic-vs-dynamic trigger change tracking:
         PxTransform last_dyn_pose{PxIdentity};
         uint64_t last_dyn_shape_epoch = 0;
@@ -1016,7 +1017,8 @@ struct Scene::Impl {
     mutable bool st_need_full_dyn_scan = true;
     mutable bool dt_need_full_dyn_scan = true;
     mutable bool dt_skipped_track = false;
-    mutable uint32_t st_trig_nonempty_count = 0;
+    // Dense subset of dynamic_actors with cached static trigger pairs.
+    mutable std::vector<uint32_t> st_paired_actors;
     mutable uint64_t last_st_bulk_seen = 0;
     mutable std::vector<uint32_t> moved_dynamic_stamp;
     mutable uint32_t moved_stamp = 1;
@@ -1038,7 +1040,27 @@ struct Scene::Impl {
     mutable std::vector<DynTrigEval> trig_dyn_eval;
     mutable std::vector<uint64_t> trig_pair_keys;
     mutable uint32_t trig_step_id = 0;
-    mutable size_t last_trig_pairs_cap = 0;
+    mutable std::vector<TriggerPair> sampled_pairs;
+    mutable bool pairs_current = false;
+    mutable uint64_t sampled_static_trigger_epoch = 0;
+
+    // One exact single-hit box sweep, including misses. Never retain PhysX pointers.
+    struct BoxSweep {
+        PxTransform pose{PxIdentity};
+        PxVec3 half{0}, direction{0};
+        float distance = 0;
+        QueryMask mask;
+        InitialOverlap initial{};
+        std::optional<Hit> result;
+        bool valid = false;
+    };
+    mutable BoxSweep box_sweep;
+
+    void invalidate_spatial_queries() const {
+        pairs_current = false;
+        box_sweep.valid = false;
+    }
+
     uint64_t static_actor_epoch = 1;
     uint64_t static_bulk_epoch = 1;
     uint64_t static_trigger_change_epoch = 1;
@@ -1068,6 +1090,7 @@ struct Scene::Impl {
     }
 
     void mark_dynamic_moved(BodyId id) const {
+        invalidate_spatial_queries();
         if (!id || (static_trigger_actors.empty() && dynamic_trigger_actors.empty())) return;
         if (id >= moved_dynamic_stamp.size()) moved_dynamic_stamp.resize(size_t(id) + 128, 0);
         if (moved_dynamic_stamp[id] != moved_stamp) {
@@ -1100,6 +1123,7 @@ struct Scene::Impl {
     }
 
     void note_static_dirty(BodyId id, bool removed) {
+        invalidate_spatial_queries();
         ++static_actor_epoch;
         if (dynamic_trigger_actors.empty()) return;
         if (removed) {
@@ -1184,6 +1208,21 @@ struct Scene::Impl {
         }
     }
 
+    void update_static_pair_slot(DynamicActorCache& entry) {
+        auto& slot = entry.st_pair_slot;
+        if (entry.st_trig_pairs.empty()) {
+            if (slot == ~0u) return;
+            const uint32_t last = st_paired_actors.back();
+            st_paired_actors[slot] = last;
+            dynamic_actors[last].st_pair_slot = slot;
+            st_paired_actors.pop_back();
+            slot = ~0u;
+        } else if (slot == ~0u) {
+            slot = uint32_t(st_paired_actors.size());
+            st_paired_actors.push_back(uint32_t(&entry - dynamic_actors.data()));
+        }
+    }
+
     void track_dynamic_actor(const PxRigidDynamic* actor, int delta) {
         const BodyId id = body_id(*actor);
         uint32_t idx = 0;
@@ -1200,12 +1239,15 @@ struct Scene::Impl {
                 mark_dynamic_moved(id);
             }
         } else if (found) {
-            const auto& victim = dynamic_actors[idx];
-            if (!victim.st_trig_pairs.empty() && st_trig_nonempty_count > 0) --st_trig_nonempty_count;
+            auto& victim = dynamic_actors[idx];
+            victim.st_trig_pairs.clear();
+            update_static_pair_slot(victim);
             const uint32_t last_idx = uint32_t(dynamic_actors.size() - 1);
             if (idx != last_idx) {
                 dynamic_actors[idx] = std::move(dynamic_actors[last_idx]);
                 dyn_index_map.set(dynamic_actors[idx].id, idx);
+                const auto slot = dynamic_actors[idx].st_pair_slot;
+                if (slot != ~0u) st_paired_actors[slot] = idx;
             }
             dynamic_actors.pop_back();
             dyn_index_map.erase(id);
@@ -1247,6 +1289,7 @@ struct Scene::Impl {
     }
 
     void track_actor_query_layers(const PxRigidActor& actor, int delta, bool update_trigger_cache = true) {
+        invalidate_spatial_queries();
         const PxU32 total = actor.getNbShapes();
         if (!total) return;
         const auto* st = actor.is<PxRigidStatic>();
@@ -1894,6 +1937,7 @@ void Scene::set_controller_trigger_listen(ControllerId id, bool trigger_listen) 
     filter.word2 = (filter.word2 & ~kFilterTriggerListen) | bit;
     shape.setSimulationFilterData(filter);
     it->second.st_cache_valid = false;
+    impl_->pairs_current = false;
 }
 
 std::vector<TriggerPair> Scene::trigger_pairs_for_actor(BodyId id) const {
@@ -2130,6 +2174,7 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
         else solid_changed = true;
     }
     if (!any_changed) return true;
+    impl_->invalidate_dynamic_actor(rb, trigger_changed);
     if (solid_changed) {
         if (solid_changed_out) *solid_changed_out = true;
         if (!is_kinematic) {
@@ -2229,7 +2274,6 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
         }
         if (self_da) self_da->last_sim_pose = new_actor_pose;
     }
-    impl_->invalidate_dynamic_actor(rb, trigger_changed);
     return true;
 }
 
@@ -2520,6 +2564,7 @@ bool Scene::set_bounce_threshold(float threshold) {
 void Scene::set_ignore_collision(uint32_t a, uint32_t b, bool ignore) {
     auto& w = *impl_;
     if (!w.ignored.set(a, b, ignore)) return;
+    w.pairs_current = false;
     w.refresh_collider_filter(a);
     w.refresh_collider_filter(b);
     for (auto& [_, centry] : w.controllers) {
@@ -2536,6 +2581,7 @@ void Scene::clear_ignored_collisions(uint32_t collider) {
     auto& w = *impl_;
     std::vector<uint32_t> partners;
     if (!w.ignored.clear_for(collider, partners)) return;
+    w.pairs_current = false;
     w.refresh_collider_filter(collider);
     for (uint32_t p : partners) w.refresh_collider_filter(p);
     for (auto& [_, centry] : w.controllers) {
@@ -2545,6 +2591,7 @@ void Scene::clear_ignored_collisions(uint32_t collider) {
 }
 
 bool Scene::step(float seconds) {
+    impl_->box_sweep.valid = false;
     impl_->contacts.reports.clear();
     impl_->step_active_ids.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
@@ -2626,10 +2673,17 @@ bool Scene::step(float seconds) {
 
 std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->contacts.reports); }
 
+void Scene::take_contacts(std::vector<ContactReport>& out) {
+    out.clear();
+    out.swap(impl_->contacts.reports);
+}
+
 bool Scene::has_body(BodyId id) const { return impl_->actors.count(id) != 0; }
 
-std::vector<TriggerPair> Scene::trigger_pairs() const {
-    std::vector<TriggerPair> pairs;
+const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
+    auto& pairs = impl_->sampled_pairs;
+    if (impl_->pairs_current) return pairs;
+    pairs.clear();
     if (impl_->static_trigger_actors.empty() && impl_->dynamic_trigger_actors.empty()) {
         if (impl_->static_trigger_total_shapes != 0) impl_->clear_static_trigger_summary();
         for (const auto& [_, centry] : impl_->controllers) {
@@ -2645,9 +2699,9 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         impl_->removed_static_set.clear();
         impl_->removed_static_trigger_bodies.clear();
         impl_->clear_moved_dynamic();
+        impl_->pairs_current = true;
         return pairs;
     }
-    if (impl_->last_trig_pairs_cap > 0) pairs.reserve(impl_->last_trig_pairs_cap);
 
     // Incremental trigger-centric overlap sampling:
     // Every valid trigger pair has at least one trigger shape and at least one moving participant
@@ -2777,7 +2831,11 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         for (BodyId rid : impl_->removed_static_trigger_bodies) dirty_or_removed_st_set.insert(rid);
         impl_->removed_static_trigger_bodies.clear();
 
-        for (uint32_t si = 0; si < uint32_t(impl_->static_trigger_actors.size()); ++si) {
+        // Dynamic movement alone never dirties static trigger geometry.
+        const uint32_t scan_count = impl_->sampled_static_trigger_epoch == st_change_epoch
+            ? 0 : uint32_t(impl_->static_trigger_actors.size());
+        impl_->sampled_static_trigger_epoch = st_change_epoch;
+        for (uint32_t si = 0; si < scan_count; ++si) {
             auto& stc = impl_->static_trigger_actors[si];
             if (!stc.dirty) continue;
             stc.dirty = false;
@@ -3003,7 +3061,6 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
             };
 
             auto update_dyn_full_st = [&](Impl::DynamicActorCache& entry, const PxTransform& pose) {
-                const bool was_nonempty = !entry.st_trig_pairs.empty();
                 entry.st_trig_pairs.clear();
                 const PxVec3 acenter =
                     entry.solid_center_zero ? pose.p : pose.transform(entry.solid_sphere_center);
@@ -3063,11 +3120,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         }
                     }
                 }
-                const bool now_nonempty = !entry.st_trig_pairs.empty();
-                if (was_nonempty != now_nonempty) {
-                    if (now_nonempty) ++impl_->st_trig_nonempty_count;
-                    else if (impl_->st_trig_nonempty_count > 0) --impl_->st_trig_nonempty_count;
-                }
+                impl_->update_static_pair_slot(entry);
                 entry.last_st_pose = pose;
                 entry.last_st_shape_epoch = entry.shape_epoch;
                 entry.last_st_trig_change_epoch = st_change_epoch;
@@ -3088,7 +3141,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     if ((entry.solid_layer_union & eff_masks) == 0 || (entry.solid_mask_union & eff_layers) == 0) {
                         if (!entry.st_trig_pairs.empty()) {
                             entry.st_trig_pairs.clear();
-                            if (impl_->st_trig_nonempty_count > 0) --impl_->st_trig_nonempty_count;
+                            impl_->update_static_pair_slot(entry);
                         }
                         entry.last_st_shape_epoch = entry.shape_epoch;
                         entry.last_st_trig_change_epoch = st_change_epoch;
@@ -3102,10 +3155,8 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                         update_dyn_full_st(entry, pose);
                     }
                 }
-                if (impl_->st_trig_nonempty_count > 0) {
-                    for (const auto& entry : impl_->dynamic_actors) {
-                        for (const auto& p : entry.st_trig_pairs) pairs.push_back(p.pair);
-                    }
+                for (uint32_t idx : impl_->st_paired_actors) {
+                    for (const auto& p : impl_->dynamic_actors[idx].st_trig_pairs) pairs.push_back(p.pair);
                 }
             } else {
                 for (auto& entry : impl_->dynamic_actors) {
@@ -3115,7 +3166,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     if ((entry.solid_layer_union & eff_masks) == 0 || (entry.solid_mask_union & eff_layers) == 0) {
                         if (!entry.st_trig_pairs.empty()) {
                             entry.st_trig_pairs.clear();
-                            if (impl_->st_trig_nonempty_count > 0) --impl_->st_trig_nonempty_count;
+                            impl_->update_static_pair_slot(entry);
                         }
                         entry.last_st_shape_epoch = entry.shape_epoch;
                         entry.last_st_trig_change_epoch = st_change_epoch;
@@ -3160,11 +3211,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                                 }
                             }
                         }
-                        const bool now_nonempty = !entry.st_trig_pairs.empty();
-                        if (was_nonempty != now_nonempty) {
-                            if (now_nonempty) ++impl_->st_trig_nonempty_count;
-                            else if (impl_->st_trig_nonempty_count > 0) --impl_->st_trig_nonempty_count;
-                        }
+                        impl_->update_static_pair_slot(entry);
                         entry.last_st_trig_change_epoch = st_change_epoch;
                     }
                     for (const auto& p : entry.st_trig_pairs) pairs.push_back(p.pair);
@@ -3782,7 +3829,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         }
         pairs.resize(out);
     }
-    if (pairs.size() > impl_->last_trig_pairs_cap) impl_->last_trig_pairs_cap = pairs.size();
+    impl_->pairs_current = true;
     return pairs;
 }
 
@@ -3821,6 +3868,7 @@ ControllerId Scene::add_controller(const CapsuleController& c) {
     Impl::ControllerEntry centry;
     centry.controller = std::move(controller);
     w.controllers.emplace(id, std::move(centry));
+    w.pairs_current = false;
     return id;
 }
 
@@ -3830,6 +3878,7 @@ bool Scene::remove_controller(ControllerId id) {
     auto& shape = proxy(*it->second.controller);
     impl_->unregister_collider_shape(collider_id(shape), &shape);
     impl_->controllers.erase(it);
+    impl_->pairs_current = false;
     return true;
 }
 
@@ -3855,6 +3904,7 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
     // before invoking ControllerFilter::preFilter (which still enforces symmetric layer collision).
     const PxFilterData query_data(filter.self.word1, 0, 0, 0);
     const PxFilterData* qfd = filter.self.word1 ? &query_data : nullptr;
+    impl_->pairs_current = false;
     const auto hits = c.move(px(displacement), min_distance, seconds, PxControllerFilters(qfd, &filter, &filter));
     ControllerMove result{centre(c), 0};
     if (hits & PxControllerCollisionFlag::eCOLLISION_SIDES) result.flags |= ControllerMove::Sides;
@@ -3890,16 +3940,35 @@ bool Scene::raycast_any(Vector3 origin, Vector3 direction, float distance, Query
 
 std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
                                 InitialOverlap initial) const {
+    const auto* box = std::get_if<Box>(&shape);
+    auto& cached = impl_->box_sweep;
+    const auto pose = px(start);
+    const auto raw_dir = px(direction);
+    if (box && cached.valid && Impl::same_px_transform(cached.pose, pose) && cached.direction == raw_dir &&
+        cached.distance == distance && cached.mask.solids == mask.solids && cached.mask.triggers == mask.triggers &&
+        cached.initial == initial && cached.half == px(box->half_extents))
+        return cached.result;
+
+    auto dir = raw_dir;
+    if (!pose.isValid() || !valid_cast(dir, distance, mask)) return {};
+    auto cast = [&](const PxGeometry& geometry, const PxTransform& transform) -> std::optional<Hit> {
+        auto data = query_filter(mask, initial);
+        if (!impl_->prepare_query(mask, data)) return {};
+        PxSweepBuffer hits;
+        CastFilter filter;
+        if (!impl_->scene->sweep(geometry, transform, dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter))
+            return {};
+        return convert_hit(hits.block);
+    };
+    if (box) {
+        const PxBoxGeometry geometry(px(box->half_extents));
+        if (!geometry.isValid()) return {};
+        cached = {pose, geometry.halfExtents, raw_dir, distance, mask, initial, cast(geometry, pose), true};
+        return cached.result;
+    }
     Geometry geom;
-    auto dir = px(direction);
-    if (!px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return {};
-    auto data = query_filter(mask, initial);
-    if (!impl_->prepare_query(mask, data)) return {};
-    PxSweepBuffer hits;
-    CastFilter filter;
-    if (!impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits,
-                             PxHitFlag::eDEFAULT, data, &filter)) return {};
-    return convert_hit(hits.block);
+    if (!geom.init(shape)) return {};
+    return cast(geom.value.any(), pose * geom.local);
 }
 
 void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, QueryMask mask,

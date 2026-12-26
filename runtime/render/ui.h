@@ -49,6 +49,8 @@ public:
     // allowing unchanged canvases to skip walking CanvasDrawCache::transforms when unrelated world
     // objects or other canvases move.
     uint64_t transform_gen = 1;
+    // Changes to renderer inputs (including skipped renderers) are independent of layout and structure.
+    uint64_t renderer_gen = 1;
     // Pixel-perfect CanvasRenderer move tracking (Unity sends OnRectTransformDimensionsChange after
     // willRenderCanvases to every CanvasRenderer under an active pixel-perfect screen-space Canvas
     // whose transform or ancestor transform changed).
@@ -232,23 +234,53 @@ public:
         mutable std::unique_ptr<GpuCache> gpu_cache;
     };
 
-    Color color{1, 1, 1, 1};
-    int32_t absolute_depth = -1;
-    int32_t relative_depth = -1;
-    bool cull_transparent_mesh = true;
-    bool cull = false;
-    bool has_pop_instruction = false;
-    bool has_rect_clipping = false;
-    bool has_moved = false;
-    bool mesh_all_alpha_zero = false;  // cached from mesh_data's 4-component COLOR channel; fits padding before data_
-    bool mesh_all_collapsed = false;   // cached from mesh_data Float32 positions (zero-area); fits padding before data_
-    uint64_t pp_transform_ver = 0;     // last ancestor-chain transform_version observed by pixel-perfect Canvas pass
-    std::unique_ptr<Data> data_;
+    const Color& color() const { return color_; }
+    int32_t absolute_depth() const { return depth_; }
+    int32_t relative_depth() const { return depth_; }
+    bool cull_transparent_mesh() const { return cull_transparent_mesh_; }
+    bool cull() const { return cull_; }
+    bool has_pop_instruction() const { return has_pop_instruction_; }
+    bool has_rect_clipping() const { return has_rect_clipping_; }
 
-    const Data* data() const { return data_.get(); }
-    Data& ensure_data() {
+    void set_depth(int32_t v);
+    void set_cull_transparent_mesh(bool v);
+    void set_cull(bool v);
+    void set_has_pop_instruction(bool v);
+    void set_color(const Color& v);
+    void enable_rect_clipping(const Rect& rect);
+    void disable_rect_clipping();
+    void set_clipping_softness(const Vector2& v);
+
+private:
+    void renderer_changed();
+    Data& allocate_data() {
         if (!data_) data_ = std::make_unique<Data>();
         return *data_;
+    }
+    Color color_{1, 1, 1, 1};
+    int32_t depth_ = -1;
+    bool cull_transparent_mesh_ = true;
+    bool cull_ = false;
+    bool has_pop_instruction_ = false;
+    bool has_rect_clipping_ = false;
+    std::unique_ptr<Data> data_;
+    friend void forget_texture_in_ui(const Texture*);
+    friend void forget_material_in_ui(const Material*);
+    friend void forget_mesh_in_ui(const Mesh*);
+    friend void forget_assets_in_ui(const std::vector<const Texture*>&, const std::vector<const Material*>&,
+                                    const std::vector<const Mesh*>&);
+
+public:
+    bool has_moved = false;
+    bool mesh_all_alpha_zero = false;  // cached from mesh_data's 4-component COLOR channel
+    bool mesh_all_collapsed = false;   // cached from mesh_data Float32 positions (zero-area)
+    uint64_t pp_transform_ver = 0;     // last ancestor-chain transform_version observed by pixel-perfect Canvas pass
+
+    const Data* data() const { return data_.get(); }
+    // Begin a native edit. Do not retain a mutable reference across a draw.
+    Data& ensure_data() {
+        renderer_changed();
+        return allocate_data();
     }
 
     void set_mesh(Mesh* m);
@@ -323,6 +355,9 @@ void forget_camera_in_ui(const Camera* c);
 
 // TEST-ONLY: override RADICAL_CANVAS_CACHE (-1: env default, 0: off, 1: on) and inspect dirty-skip counters.
 struct CanvasCacheStats {
+    uint64_t renderer_scan_skips = 0;
+    uint64_t prepare_root_skips = 0;
+    uint64_t pixel_perfect_scans = 0;
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t empty_fast_skips = 0;

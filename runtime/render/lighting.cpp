@@ -469,25 +469,31 @@ void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_count, Light
             out.main = int32_t(i);
         }
     // The rest in Unity's order: Important (ForcePixel) first, then by brightness.
-    static thread_local std::vector<uint32_t> order;
-    order.clear();
-    for (size_t i = 0; i < n; i++)
-        if (int32_t(i) != out.main) order.push_back(uint32_t(i));
-    // Stable insertion sort (no allocation; a renderer is reached by few lights).
+    // Avoid emulated TLS access on ARM for the usual short candidate list.
+    uint32_t local[16];
+    uint32_t* order = local;
+    if (n > 16) {
+        static thread_local std::vector<uint32_t> large;
+        large.resize(n);
+        order = large.data();
+    }
+    // Stable insertion sort, omitting the main light as we insert.
     auto before = [&](uint32_t a, uint32_t b) {
         const bool ia = c[a].render_mode == Light::ForcePixel, ib = c[b].render_mode == Light::ForcePixel;
         if (ia != ib) return ia;
         return c[a].importance > c[b].importance;
     };
-    for (size_t i = 1; i < order.size(); i++) {
-        const uint32_t v = order[i];
-        size_t j = i;
+    size_t count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (int32_t(i) == out.main) continue;
+        const uint32_t v = uint32_t(i);
+        size_t j = count++;
         for (; j > 0 && before(v, order[j - 1]); j--) order[j] = order[j - 1];
         order[j] = v;
     }
     int32_t pixels = out.main >= 0 ? 1 : 0;
-    for (uint32_t i : order) {
-        const LightCandidate& l = c[i];
+    for (size_t j = 0; j < count; ++j) {
+        const LightCandidate& l = c[order[j]];
         const bool pixel = out.pixel.size() < max_add &&
                            (l.render_mode == Light::ForcePixel || (l.render_mode == Light::Auto && pixels < pixel_count));
         if (pixel) {
@@ -1556,6 +1562,7 @@ struct FrameLight {
     float range = 10.0f;
     float range_sq = 100.0f;
     float inv_range_sq = 0.01f;
+    float vertex_atten = 0.25f;
     Vector3 aabb_min{0, 0, 0};
     Vector3 aabb_max{0, 0, 0};
     Color raw_color{1, 1, 1, 1};
@@ -1707,6 +1714,7 @@ void populate_frame_light(FrameLight& fl, const Light* l, const Vector3& pos, co
     fl.range = l->range;
     fl.range_sq = fl.range * fl.range;
     fl.inv_range_sq = fl.range_sq > 0.0f ? (1.0f / fl.range_sq) : 0.0f;
+    fl.vertex_atten = fl.type == Light::Directional ? 0.0f : 25.0f / fl.range_sq;
     fl.spot_angle = l->spot_angle;
     fl.raw_color = l->color;
     fl.raw_intensity = l->intensity;
@@ -2566,7 +2574,6 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     static LightAssignment assign;
     static std::vector<const LightBlock*> add_blocks;
     static std::vector<AddKind> add_kinds;
-    static std::vector<uint32_t> add_indices;
     static LightBlock base;
     FrameLights& f = frame_lights();
 
@@ -2827,15 +2834,16 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     Pass0Light pass0[4];
     size_t pass0_n = 0;
 
-    static std::vector<uint32_t> remain_pixel;
+    static std::vector<uint32_t> unfolded;
     static std::vector<Pass0Light> extra_sh;
-    remain_pixel.clear();
+    unfolded.clear();
     extra_sh.clear();
 
     const Vector3 ext{std::fabs(be.x), std::fabs(be.y), std::fabs(be.z)};
     const bool is_small = have_bounds && std::max({ext.x, ext.y, ext.z}) <= kOnePassSmallExtent;
 
-    if (onepass != OnePassLightMode::Off && (!assign.pixel.empty() || !assign.vertex.empty())) {
+    const bool fold = onepass != OnePassLightMode::Off;
+    if (fold) {
         for (uint32_t li : assign.pixel) {
             const FrameLight& p = f.lights[li];
             if (p.type == Light::Point && !p.cookie) {
@@ -2845,7 +2853,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                 } else if (is_small) {
                     extra_sh.push_back({li, 1.0f});
                 } else {
-                    remain_pixel.push_back(li);
+                    unfolded.push_back(li);
                 }
             } else if (p.type == Light::Spot && !p.cookie && !f.spot_cookie_custom) {
                 if (is_small) {
@@ -2855,13 +2863,13 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                         else extra_sh.push_back({li, sc});
                     }
                 } else {
-                    remain_pixel.push_back(li);
+                    unfolded.push_back(li);
                 }
             } else if (p.type == Light::Directional && !p.cookie) {
                 if (is_small) extra_sh.push_back({li, 1.0f});
-                else remain_pixel.push_back(li);
+                else unfolded.push_back(li);
             } else {
-                remain_pixel.push_back(li);
+                unfolded.push_back(li);
             }
         }
         for (uint32_t li : assign.vertex) {
@@ -2870,8 +2878,31 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         }
     } else {
         for (size_t k = 0; k < assign.vertex.size() && pass0_n < 4; k++) pass0[pass0_n++] = {assign.vertex[k], 1.0f};
-        remain_pixel = assign.pixel;
     }
+    const auto& remain_pixel = fold ? unfolded : assign.pixel;
+
+    // Moving bounds can miss the object cache while selecting exactly the same
+    // ordered vertex lights. Only reuse the packed base if no SH contribution
+    // depends on the object centre. Local changes also advance content_epoch.
+    struct VertexBase {
+        uint64_t epoch = 0;
+        int32_t main = -1;
+        size_t count = 0;
+        Pass0Light lights[4]{};
+        const LightBlock* block = nullptr;
+        uint64_t version = 0;
+    };
+    static VertexBase previous;
+    const bool vertex_only = pass0_n && assign.sh.empty() && extra_sh.empty();
+    auto same_vertex_base = [&] {
+        if (previous.epoch != f.content_epoch || previous.main != assign.main || previous.count != pass0_n ||
+            !previous.block || previous.block->version != previous.version)
+            return false;
+        for (size_t k = 0; k < pass0_n; ++k)
+            if (previous.lights[k].index != pass0[k].index || !float_eq_bits(previous.lights[k].scale, pass0[k].scale))
+                return false;
+        return true;
+    };
 
     bool demoted_local = (pass0_n > 0);
     if (pass0_n == 0 && assign.sh.empty() && extra_sh.empty()) {
@@ -2895,6 +2926,8 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             f.plain_base_ver = out.base->version;
             f.plain_base_main = assign.main;
         }
+    } else if (vertex_only && same_vertex_base()) {
+        out.base = previous.block;
     } else {
         base = f.base_template;
         if (assign.main >= 0) {
@@ -2913,7 +2946,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             base.pos_x[k] = v.pos.x;
             base.pos_y[k] = v.pos.y;
             base.pos_z[k] = v.pos.z;
-            base.atten4[k] = 25.0f / (v.range * v.range);
+            base.atten4[k] = v.vertex_atten;
             base.vertex_colors[k][0] = v.color[0] * sc;
             base.vertex_colors[k][1] = v.color[1] * sc;
             base.vertex_colors[k][2] = v.color[2] * sc;
@@ -2957,13 +2990,20 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             sh.to_shader(base.sh);
         }
         out.base = intern_base(base, f.epoch);
+        if (vertex_only) {
+            previous.epoch = f.content_epoch;
+            previous.main = assign.main;
+            previous.count = pass0_n;
+            std::copy_n(pass0, pass0_n, previous.lights);
+            previous.block = out.base;
+            previous.version = out.base->version;
+        }
     }
     out.vertex_lights = pass0_n > 0;
     out.has_demoted_local = demoted_local;
 
     add_blocks.clear();
     add_kinds.clear();
-    add_indices.clear();
     for (uint32_t li : remain_pixel) {
         FrameLight& p = f.lights[li];
         add_blocks.push_back(&add_block(f, p));
@@ -2971,12 +3011,11 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                             : p.type == Light::Spot && (p.cookie || f.spot_cookie_custom) ? AddKind::SpotCookie
                             : p.type == Light::Spot                                      ? AddKind::Spot
                                                                                          : AddKind::Point);
-        add_indices.push_back(li);
     }
     out.add_count = uint32_t(add_blocks.size());
     out.add = add_blocks.data();
     out.add_kind = add_kinds.data();
-    out.add_light_index = add_indices.data();
+    out.add_light_index = remain_pixel.data();
     if (dir_only_bounds_free && out.add_count <= kOlMaxAdd && out.base) {
         DirOnlyCacheEntry& de = dir_only_cache[layer_idx];
         de.epoch = f.epoch;

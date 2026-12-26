@@ -161,7 +161,7 @@ void note_joints_dirty();
 void mark_dirty();
 // Marks runtime Rigidbody state (velocity, force, sleep, MovePosition/MoveRotation) without
 // forcing a full structural collider walk on queries or fixed steps.
-void mark_body_state_dirty(bool dynamic_move = false);
+void mark_body_state_dirty(const Rigidbody& rb, bool dynamic_move = false);
 uint64_t rigidbody_activity_epoch();
 uint64_t joint_activity_epoch();
 void sync_transforms();
@@ -172,6 +172,7 @@ struct SyncStats {
     uint64_t full_syncs = 0;
     uint64_t dirty_syncs = 0;
     uint64_t dirty_visits = 0;
+    uint64_t step_body_visits = 0;
     uint64_t sim_steps = 0;
     uint64_t trigger_evals = 0;
     uint64_t hull_prunes = 0;

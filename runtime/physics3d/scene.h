@@ -307,6 +307,7 @@ public:
     void clear_ignored_collisions(uint32_t collider);
     bool step(float seconds);  // one synchronous step, including fetchResults
     std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
+    void take_contacts(std::vector<ContactReport>& out);
     bool has_body(BodyId id) const;
 
     // Rest rotation maps the owner's local axes to the connected body's space.
@@ -322,7 +323,9 @@ public:
                                                   float min_distance = 0.0001f);
 
     // Discrete overlaps after a step, one per pair. Participants need unique collider identifiers.
-    std::vector<TriggerPair> trigger_pairs() const;
+    // The view is valid until the next sample. Copy before dispatching user callbacks.
+    const std::vector<TriggerPair>& sample_trigger_pairs() const;
+    std::vector<TriggerPair> trigger_pairs() const { return sample_trigger_pairs(); }
 
     // Query masks select layers independently of simulation filtering. Directions are normalized
     // internally. By default, hits include initial overlaps (distance zero, point unspecified).
