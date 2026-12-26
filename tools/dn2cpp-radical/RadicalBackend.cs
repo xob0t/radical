@@ -520,10 +520,12 @@ internal sealed class RadicalBackend : IEmitBackend
         => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m);
 
     private static bool IsOpenGenericClass(ClassInfo cls)
-        => cls.GenericArity > 0 && cls.Context.TypeArgs.Length == 0;
+        => (cls.GenericArity > 0 && cls.Context.TypeArgs.Length != cls.GenericArity)
+           || Compilation.ContainsGenericVar(cls)
+           || cls.Context.TypeArgs.Any(Compilation.ContainsCanonAny);
 
     private static bool IsClosedGenericClass(ClassInfo cls)
-        => cls.Context.TypeArgs.Length > 0;
+        => cls.Context.TypeArgs.Length > 0 && !IsOpenGenericClass(cls);
 
     private static string MetadataNameOf(ClassInfo cls)
     {
@@ -539,7 +541,16 @@ internal sealed class RadicalBackend : IEmitBackend
            && MetadataNameOf(cls) == "List`1";
 
     private static bool IsOpenGenericMethod(MethodInfo m)
-        => m.Signature.GenericParameterCount > 0 && m.Context.MethodArgs.Length == 0;
+    {
+        if (IsOpenGenericClass(m.DeclaringClass))
+            return true;
+        int arity = !m.Handle.IsNil
+            ? m.Module.Reader.GetMethodDefinition(m.Handle).GetGenericParameters().Count
+            : 0;
+        if (arity > 0 && m.Context.MethodArgs.Length != arity)
+            return true;
+        return m.Context.MethodArgs.Any(a => Compilation.ContainsGenericVar(a) || Compilation.ContainsCanonAny(a));
+    }
 
     private static bool IsSerializableType(ClassInfo cls)
         => !cls.Handle.IsNil && ((uint)cls.Module.Reader.GetTypeDefinition(cls.Handle).Attributes & 0x2000u) != 0;
