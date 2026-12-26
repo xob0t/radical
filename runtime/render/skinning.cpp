@@ -3331,29 +3331,110 @@ bool supports_gpu_skin(const gfx::Program* vs, size_t bones, bool enabled) {
     return ids && weights;
 }
 
-bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows) {
+namespace {
+// Inverse-transpose normals differ from the position palette by 1 / scale^2.
+// That factor cancels on normalization if it is common to the influences of
+// each vertex. Bones in disjoint parts need not share a scale. Build this
+// partition only when the cheaper whole-palette check would reject a draw.
+struct SkinGroups {
+    uint64_t revision = 0;
+    static constexpr uint16_t unused = 256;
+    std::vector<uint16_t> group;
+
+    uint16_t root(uint16_t i) {
+        while (group[i] != i) {
+            group[i] = group[group[i]];
+            i = group[i];
+        }
+        return i;
+    }
+
+    void build(const Mesh& mesh) {
+        revision = mesh.revision();
+        group.clear();
+        const auto* ids = mesh.channel(13);
+        const auto* weights = mesh.channel(12);
+        const size_t bones = mesh.bind_poses().size();
+        const int count = mesh.vertex_count();
+        if (!ids || !weights || !mesh.has_cpu_data() || count <= 0 || !bones || bones > 256 ||
+            ids->count() != uint32_t(count) || weights->count() != uint32_t(count) ||
+            !ids->dim || ids->dim > 4 || !weights->dim || weights->dim > 4) return;
+        group.assign(bones, unused);
+        for (int v = 0; v < count; ++v) {
+            float indices[4], w[4];
+            ids->read_floats(v, indices);
+            weights->read_floats(v, w);
+            uint16_t first = unused;
+            for (int k = 0; k < 4; ++k) {
+                if (!w[k]) continue;
+                const float id = indices[k];
+                if (!(w[k] > 0 && std::isfinite(w[k]) && k < ids->dim &&
+                      id >= 0 && id < bones && id == std::floor(id))) {
+                    group.clear();
+                    return;
+                }
+                const auto i = uint16_t(id);
+                if (group[i] == unused) group[i] = i;
+                const auto r = root(i);
+                if (first != unused) group[std::max(first, r)] = std::min(first, r);
+                first = std::min(first, r);
+            }
+            if (first == unused) {
+                group.clear();
+                return;
+            }
+        }
+        for (uint16_t i = 0; i < bones; ++i)
+            if (group[i] != unused) group[i] = root(i);
+    }
+};
+
+auto& skin_groups() {
+    static auto* cache = new std::unordered_map<const Mesh*, SkinGroups>();
+    return *cache;
+}
+
+bool try_pack_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows,
+                      const uint16_t* groups) {
     const size_t n = poses.poses.size();
     if (!n || n > 256 || n != poses.valid.size()) return false;
     float scale2 = 1;
     bool have_scale = false;
-    const auto packed = poses.sparse ? packed_skin_cache().get_or_build(mesh) : nullptr;
+    const auto packed = poses.sparse && !groups ? packed_skin_cache().get_or_build(mesh) : nullptr;
     rows.resize(3 * n);
     for (size_t i = 0; i < n; ++i) {
-        if (!poses.valid[i]) {
-            // Sparse pose plans skip unused slots. Preserve their indices and
-            // never read the scratch matrix left by an earlier renderer.
-            if (!packed || packed->uses_bone(i)) return false;
+        if (groups ? groups[i] == SkinGroups::unused : (!poses.valid[i] && packed && !packed->uses_bone(i))) {
+            // Keep addressing stable even for zero-weight lanes that load row zero.
             std::fill_n(rows.data() + 3 * i, 3, Vector4{});
             continue;
         }
+        if (!poses.valid[i]) return false;
         const auto& a = poses.poses[i];
         for (float v : a.m) if (!std::isfinite(v)) return false;
-        // Same shared-scale condition as prepare_normal_matrices. A general pose
-        // would need a separate inverse-transpose palette for normals.
+        if (groups) {
+            // The representative is the lowest index and has already passed
+            // the same finite, affine and uniform-orthogonal checks.
+            have_scale = groups[i] != i;
+            if (have_scale) {
+                const auto* m = poses.poses[groups[i]].m;
+                scale2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+            }
+        }
         if (!is_affine_row3(a.m) || !is_uniform_orthogonal_3x3(a.m, scale2, have_scale)) return false;
         for (int r = 0; r < 3; ++r) rows[i * 3 + r] = {a.at(r, 0), a.at(r, 1), a.at(r, 2), a.at(r, 3)};
     }
     return have_scale;
+}
+}  // namespace
+
+bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows) {
+    if (try_pack_palette(mesh, poses, rows, nullptr)) return true;
+    const size_t n = poses.poses.size();
+    if (!n || n > 256 || n != poses.valid.size() || n != mesh.bind_poses().size()) return false;
+    auto [it, inserted] = skin_groups().try_emplace(&mesh);
+    auto& plan = it->second;
+    if (inserted || plan.revision != mesh.revision()) plan.build(mesh);
+    return plan.group.size() == n && try_pack_palette(mesh, poses, rows, plan.group.data());
 }
 
 float skin_pose_epsilon() {
@@ -3374,7 +3455,10 @@ void set_skin_pose_epsilon_for_test(float eps) {
 }
 
 void forget_mesh_skin_cache(const Mesh* mesh) {
-    if (mesh) packed_skin_cache().erase(mesh);
+    if (mesh) {
+        packed_skin_cache().erase(mesh);
+        skin_groups().erase(mesh);
+    }
 }
 
 void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin) {
