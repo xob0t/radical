@@ -638,6 +638,7 @@ uint64_t step_saved_bodies_for_test();
 uint64_t trigger_bucket_builds_for_test();
 uint64_t live_refresh_count_for_test();
 uint64_t b2_step_calls_for_test();
+uint64_t step_cols_full_rebuilds_for_test();
 // TEST-ONLY: number of active IgnoreCollision pairs in g_ignored (tests/physics2d/physics2d_test.cpp).
 size_t ignored_pair_count_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).

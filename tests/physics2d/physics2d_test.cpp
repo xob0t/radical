@@ -3196,21 +3196,36 @@ int main() {
             sync_transforms();
             expect(rb->collider_pose_seq == seq1 + 1, "parent scale change invalidates synced_body_basis");
 
-            // Sub-tolerance move at large world coordinates: pose_differs is false so SetTransform is skipped,
-            // leaving rb->synced behind Transform. has_synced_body_basis must clear so colliders still recheck
-            // relative_to(rb->synced, w) identically to the uncached path.
+            // Small move at x=-50 (2e-4 > pose_coord_tol(-50,-50) ~= 4.77e-5) now moves the body via SetTransform
+            // with zero fixture rebuilds instead of hitting the old 1e-5*(1+|x|) deadzone.
             set_scale(parent, {1, 1, 1});
             set_scale(body, {1, 1, 1});
             body->transform()->set_position({-50.0f, 0.0f, 0.0f});
             sync_transforms();
             expect(rb->has_synced_body_basis, "large-coord move records synced_body_basis");
+            const uint32_t seq2a = rb->collider_pose_seq;
+            const uint32_t build2a_body = body_col->build_seq;
+            body->transform()->set_position({-50.0002f, 0.0f, 0.0f});
+            sync_transforms();
+            expect(rb->has_synced_body_basis && rb->collider_pose_seq == seq2a &&
+                       body_col->build_seq == build2a_body && std::fabs(body_pose(rb).x - (-50.0002f)) < 1e-6f,
+                   "small large-coord move past ULP tolerance calls SetTransform without fixture rebuild");
+
+            // True sub-tolerance move at x=-500 (2e-4 < pose_coord_tol(-500,-500) ~= 4.77e-4, > 1e-5 relative):
+            // pose_differs is false so SetTransform is skipped, leaving rb->synced behind Transform.
+            // has_synced_body_basis must clear and bump collider_pose_seq so child colliders recheck relative_to,
+            // while same-GO collider_relative_affine avoids a spurious rebuild on body_col.
+            body->transform()->set_position({-500.0f, 0.0f, 0.0f});
+            sync_transforms();
+            expect(rb->has_synced_body_basis, "x=-500 move records synced_body_basis");
             const uint32_t seq2 = rb->collider_pose_seq;
             const uint32_t build2_body = body_col->build_seq;
-            body->transform()->set_position({-50.0002f, 0.0f, 0.0f});  // 2e-4 < 1e-5 * 51, > 1e-5 relative
+            const uint32_t build2_child = child_col->build_seq;
+            body->transform()->set_position({-500.0002f, 0.0f, 0.0f});
             sync_transforms();
             expect(!rb->has_synced_body_basis && rb->collider_pose_seq == seq2 + 1 &&
-                       body_col->build_seq > build2_body,
-                   "sub-tolerance large-coord move clears basis cache and rechecks fixtures");
+                       body_col->build_seq == build2_body && child_col->build_seq > build2_child,
+                   "sub-tolerance large-coord move clears basis cache, rechecks child fixtures, skips spurious same-GO rebuild");
 
             destroy(child);
             destroy(body);
@@ -3219,7 +3234,7 @@ int main() {
         }
 
         // 10. Rigid-body basis cache invalidation across write_pose() and build_fixtures():
-        //     - write_pose() sub-tolerance skip at large coordinate (-94) leaving rb->synced != transform_pose(body_t),
+        //     - write_pose() sub-tolerance skip at large coordinate (-500) leaving rb->synced != transform_pose(body_t),
         //       followed by child collider activation while offset exists, then external body move must bump
         //       collider_pose_seq and rebuild the child collider cleanly to built_relative.tx == 0;
         //     - normal unparented dynamic translation via write_pose() preserves has_synced_body_basis;
@@ -3228,11 +3243,11 @@ int main() {
         //     - build_fixtures() invalidates has_synced_body_basis when built while rb->synced != transform_pose(body_t)
         //       or while body_t's unrotated linear basis differs from synced_body_basis.
         {
-            // 10a. Exact write_pose() sub-tolerance skip at x=-94 -> child collider activated -> external move.
+            // 10a. Exact write_pose() sub-tolerance skip at x=-500 -> child collider activated -> external move.
             begin();
             settings().gravity = {0, 0};
             settings().auto_sync_transforms = true;
-            GameObject* body = make_go("subtol_body", {-94.0f, 0.0f, 0.0f});
+            GameObject* body = make_go("subtol_body", {-500.0f, 0.0f, 0.0f});
             auto* rb = add_body(body, 0);  // Dynamic
             rb->linear_damping = 0.0f;
             rb->angular_damping = 0.0f;
@@ -3242,20 +3257,20 @@ int main() {
             Collider2D* child_col = add_box(child, {1.0f, 1.0f});
             player::set_active(child, false);
             sync_transforms();
-            expect(rb->has_synced_body_basis && rb->synced.x == -94.0f,
-                   "subtol: initial sync records synced_body_basis at x=-94");
+            expect(rb->has_synced_body_basis && rb->synced.x == -500.0f,
+                   "subtol: initial sync records synced_body_basis at x=-500");
 
-            // Step with tiny velocity so Box2D moves by ~ -3.82e-5 <= 1e-6 * (1 + 94) = 9.5e-5.
-            // write_pose() skips set_position(), leaving Transform at -94 while rb->synced moves by -3.82e-5.
-            set_body_velocity(rb, {-0.00191f, 0.0f});
+            // Step with tiny velocity so Box2D moves by ~ -6.1e-5 <= write_pose_coord_tol(-500,-500) ~= 1.19e-4.
+            // write_pose() skips set_position(), leaving Transform at -500 while rb->synced moves by ~ -6.1e-5.
+            set_body_velocity(rb, {-0.003f, 0.0f});
             simulate(0.02f);
-            expect(body->transform()->position().x == -94.0f && std::fabs(rb->synced.x - (-94.0f)) > 2e-5f,
+            expect(body->transform()->position().x == -500.0f && std::fabs(rb->synced.x - (-500.0f)) > 2e-5f,
                    "subtol: write_pose skipped set_position while advancing rb->synced");
             expect(!rb->has_synced_body_basis,
                    "subtol: write_pose sub-tolerance skip invalidates has_synced_body_basis");
 
             // Activate child collider while rb->synced != transform_pose(body_t) and sync:
-            // build_fixtures() bakes the +3.82e-5 residual into built_relative.tx, and sync_body_pose() takes
+            // build_fixtures() bakes the +6.1e-5 residual into built_relative.tx, and sync_body_pose() takes
             // the written_version fast path so child_col syncs to current collider_pose_seq with that residual.
             player::set_active(child, true);
             sync_transforms();
@@ -3267,7 +3282,7 @@ int main() {
             // External body move snaps rb->synced back to Transform: collider_pose_seq must bump and rebuild child.
             const uint32_t seq_before = rb->collider_pose_seq;
             const uint32_t build_before = child_col->build_seq;
-            body->transform()->set_position({-93.0f, 0.0f, 0.0f});
+            body->transform()->set_position({-499.0f, 0.0f, 0.0f});
             sync_transforms();
             expect(rb->collider_pose_seq == seq_before + 1 && child_col->build_seq > build_before,
                    "subtol: external body move bumps collider_pose_seq and rebuilds shifted child collider");
@@ -3277,7 +3292,7 @@ int main() {
             // Subsequent rigid external move reuses the re-established basis cache without rebuilding.
             const uint32_t seq_after = rb->collider_pose_seq;
             const uint32_t build_after = child_col->build_seq;
-            body->transform()->set_position({-92.0f, 0.0f, 0.0f});
+            body->transform()->set_position({-498.0f, 0.0f, 0.0f});
             sync_transforms();
             expect(rb->collider_pose_seq == seq_after && child_col->build_seq == build_after,
                    "subtol: subsequent rigid move preserves collider_pose_seq with no redundant rebuild");
@@ -6091,6 +6106,450 @@ int main() {
                    "re-activating a collider resumes b2World::Step and refreshes live lists");
 
             destroy(tilted_go);
+        }
+
+        // 36. Large-coordinate pose tolerance & collider stability (x=500..1000):
+        //     - No spurious Box2D fixture rebuilds for static own_body, kinematic, and dynamic colliders at large
+        //       world coordinates when stationary, under sub-ULP jitter, under slow continuous motion (which used
+        //       to fall inside the old 1 cm deadzone at x=1000 and rebuild every step), or under cancelling 3D
+        //       parent/child X rotations (-90 deg X parent + +90 deg X child).
+        //     - Real movement (> ULP tolerance) updates b2Body pose immediately via SetTransform without fixture
+        //       rebuilds, while real rotation/scale/offset/shape edits rebuild fixtures immediately.
+        {
+            begin();
+            settings().gravity = {0, 0};
+            settings().auto_sync_transforms = true;
+            ContactFilter all_filter;
+            all_filter.use_triggers = true;
+
+            // Static own_body collider at x=1000.
+            GameObject* st_go = make_go("large_static", {1000.0f, 500.0f, 0.0f});
+            Collider2D* st_col = add_box(st_go, {2.0f, 2.0f}, true);
+
+            // Kinematic Rigidbody2D with same-GO collider at x=800.
+            GameObject* kin_go = make_go("large_kin", {800.0f, 600.0f, 0.0f});
+            Rigidbody2D* kin_rb = add_body(kin_go, 1);
+            Collider2D* kin_col = add_box(kin_go, {2.0f, 2.0f});
+
+            // Dynamic Rigidbody2D parented under cancelling 3D rotations (-90 deg X parent, +90 deg X child) at x=900.
+            GameObject* room = make_go("large_room", {900.0f, 700.0f, 0.0f});
+            const float s45 = std::sqrt(0.5f);
+            room->transform()->set_local_rotation({-s45, 0.0f, 0.0f, s45});  // -90 deg X
+            GameObject* dyn_go = make_go("large_dyn", {0.0f, 0.0f, 0.0f});
+            dyn_go->transform()->set_parent(room->transform(), false);
+            dyn_go->transform()->set_local_rotation({s45, 0.0f, 0.0f, s45});  // +90 deg X -> upright world Z
+            Rigidbody2D* dyn_rb = add_body(dyn_go, 0);
+            dyn_rb->linear_damping = 0.0f;
+            Collider2D* dyn_col = add_box(dyn_go, {1.0f, 1.0f});
+
+            simulate(1.0f / 60.0f);
+            const uint32_t st_b0 = st_col->build_seq;
+            const uint32_t kin_b0 = kin_col->build_seq;
+            const uint32_t dyn_b0 = dyn_col->build_seq;
+
+            // Stationary steps at x=800..1000: zero spurious fixture rebuilds.
+            for (int i = 0; i < 5; i++) simulate(1.0f / 60.0f);
+            expect(st_col->build_seq == st_b0 && kin_col->build_seq == kin_b0 && dyn_col->build_seq == dyn_b0,
+                   "36: stationary colliders at x=800..1000 perform zero spurious fixture rebuilds");
+
+            // Sub-ULP / sub-pose_coord_tol jitter at x=1000 (2e-4 < pose_coord_tol(1000,1000) ~= 9.5e-4):
+            // same-GO kinematic & static colliders must not spuriously rebuild.
+            st_go->transform()->set_position({1000.0002f, 500.0f, 0.0f});
+            kin_go->transform()->set_position({800.0002f, 600.0f, 0.0f});
+            simulate(1.0f / 60.0f);
+            expect(st_col->build_seq == st_b0 && kin_col->build_seq == kin_b0,
+                   "36: sub-tolerance jitter at x=800..1000 triggers zero spurious fixture rebuilds");
+
+            // Slow continuous movement (0.003 per step at x=800..1000 — inside the old ~0.01 deadzone!):
+            // must update b2Body pose immediately every step with zero fixture rebuilds.
+            bool pose_tracked = true;
+            for (int i = 1; i <= 10; i++) {
+                const float sx = 1000.0f + i * 0.003f;
+                const float kx = 800.0f + i * 0.003f;
+                st_go->transform()->set_position({sx, 500.0f, 0.0f});
+                kin_go->transform()->set_position({kx, 600.0f, 0.0f});
+                simulate(1.0f / 60.0f);
+                if (std::fabs(st_col->host->GetPosition().x - sx) > 1e-4f ||
+                    std::fabs(body_pose(kin_rb).x - kx) > 1e-4f) {
+                    pose_tracked = false;
+                }
+            }
+            expect(pose_tracked && st_col->build_seq == st_b0 && kin_col->build_seq == kin_b0,
+                   "36: slow 3mm/step motion at x=800..1000 tracks b2Body immediately without fixture rebuilds");
+
+            // Dynamic body moving & spinning under cancelling 3D parent/child X rotations at x=900:
+            // body_chain_rigid_2d recognizes upright composed Z rotation -> own write -> zero fixture rebuilds.
+            set_body_velocity(dyn_rb, {1.5f, -0.5f});
+            set_body_angular_velocity(dyn_rb, 90.0f);
+            for (int i = 0; i < 6; i++) simulate(1.0f / 60.0f);
+            expect(dyn_col->build_seq == dyn_b0 && dyn_rb->written_version != 0,
+                   "36: dynamic body under cancelling 3D X rotations at x=900 preserves own-write fast path with 0 rebuilds");
+
+            // Real scale, offset, shape, and non-uniform-parent rotation changes rebuild immediately and update queries.
+            const uint32_t st_before_scale = st_col->build_seq;
+            set_scale(st_go, {3.0f, 1.0f, 1.0f});  // half-width 1 -> 3
+            sync_transforms();
+            expect(st_col->build_seq > st_before_scale, "36: real scale change at x=1000 rebuilds fixtures immediately");
+            auto ov_scaled = overlap_point({1002.5f, 500.0f}, all_filter);
+            expect(std::find(ov_scaled.begin(), ov_scaled.end(), st_col) != ov_scaled.end(),
+                   "36: scaled collider at x=1000 updates query geometry immediately");
+
+            const uint32_t kin_before_off = kin_col->build_seq;
+            kin_col->offset = {4.0f, 0.0f};
+            collider_changed(kin_col);
+            expect(kin_col->build_seq > kin_before_off, "36: offset change at x=800 rebuilds fixtures immediately");
+            auto ov_off = overlap_point({804.0f, 600.0f}, all_filter);
+            expect(std::find(ov_off.begin(), ov_off.end(), kin_col) != ov_off.end(),
+                   "36: offset collider at x=800 updates query geometry immediately");
+
+            const uint32_t kin_before_size = kin_col->build_seq;
+            kin_col->size = {6.0f, 2.0f};
+            collider_changed(kin_col);
+            expect(kin_col->build_seq > kin_before_size, "36: shape resize at x=800 rebuilds fixtures immediately");
+
+            // Real rotation on a static collider with non-uniform scale (3,1,1) rotates the box in world space.
+            const uint32_t st_before_rot = st_col->build_seq;
+            const float cur_sx = st_go->transform()->position().x;
+            st_go->transform()->set_local_rotation({0.0f, 0.0f, 0.70710678f, 0.70710678f});
+            sync_transforms();
+            auto ov_rot_y = overlap_point({cur_sx, 502.5f}, all_filter);
+            auto ov_rot_x = overlap_point({cur_sx + 2.5f, 500.0f}, all_filter);
+            expect(std::find(ov_rot_y.begin(), ov_rot_y.end(), st_col) != ov_rot_y.end() &&
+                       std::find(ov_rot_x.begin(), ov_rot_x.end(), st_col) == ov_rot_x.end(),
+                   "36: real rotation at x=1000 updates b2Body and query geometry immediately");
+            (void)st_before_rot;
+
+            // Genuine 3D tilt (non-cancelling 30 deg X on parent) must NOT claim own-write fast path.
+            room->transform()->set_local_rotation({0.258819f, 0.0f, 0.0f, 0.965926f});
+            dyn_go->transform()->set_local_rotation({0.0f, 0.0f, 0.0f, 1.0f});
+            simulate(1.0f / 60.0f);
+            expect(dyn_rb->written_version == 0,
+                   "36: genuine 3D tilt rejects body_chain_rigid_2d own-write fast path");
+
+            destroy(dyn_go);
+            destroy(room);
+            destroy(kin_go);
+            destroy(st_go);
+            flush_graveyard();
+        }
+
+        // 37. Persistent g_step_cols & cached static AABB buckets: steady-state reuse, incremental static mutations,
+        //     full lifecycle transitions, scene reset, mid-dispatch callback re-entrancy, and cached vs uncached parity.
+        {
+            struct StepEventRec {
+                int step;
+                int kind;
+                int32_t a, b;
+                bool operator==(const StepEventRec& o) const {
+                    return step == o.step && kind == o.kind && a == o.a && b == o.b;
+                }
+            };
+
+            auto run_persistent_scenario = [&](bool cache_enabled, bool verify_counters) -> std::vector<StepEventRec> {
+                begin();
+                set_substep_cache_enabled_for_test(cache_enabled);
+                settings().gravity = {0, 0};
+                settings().callbacks_on_disable = true;
+                settings().auto_sync_transforms = true;
+                settings().layer_collision[4] &= ~(1u << 5);
+                settings().layer_collision[5] &= ~(1u << 4);
+                layer_matrix_changed();
+
+                std::vector<GameObject*> tracked;
+                auto track = [&](GameObject* g) {
+                    tracked.push_back(g);
+                    return g;
+                };
+                int32_t next_id = 3700001;
+                auto tag = [&](Collider2D* c) {
+                    set_instance_id(c, next_id++);
+                    return c;
+                };
+
+                // Background static solids & triggers across layers 0, 1, 2 plus override layer 4/5.
+                for (int i = 0; i < 36; i++) {
+                    GameObject* g = track(make_go("bg_st", {100.0f + i * 3.0f, 0.0f, 0.0f}, i % 3));
+                    tag(add_box(g, {1.0f, 1.0f}, (i % 2) == 0));
+                }
+
+                // Static own_body trigger on layer 0.
+                GameObject* st_trig_go = track(make_go("st_trig", {0.0f, 0.0f, 0.0f}, 0));
+                Collider2D* st_trig = tag(add_box(st_trig_go, {2.0f, 2.0f}, true));
+
+                // Static Rigidbody2D with trigger collider on layer 0.
+                GameObject* st_rb_go = track(make_go("st_rb", {10.0f, 0.0f, 0.0f}, 0));
+                Rigidbody2D* st_rb = add_body(st_rb_go, 2);  // Static
+                Collider2D* st_rb_col = tag(add_box(st_rb_go, {2.0f, 2.0f}, true));
+
+                // Static override trigger (layer 4, include_layers = layer 5).
+                GameObject* ovr_trig_go = track(make_go("ovr_trig", {20.0f, 0.0f, 0.0f}, 4));
+                Collider2D* ovr_trig = tag(add_box(ovr_trig_go, {2.0f, 2.0f}, true));
+                ovr_trig->include_layers = 1u << 5;
+
+                // Dynamic moving solid on layer 0.
+                GameObject* dyn_go = track(make_go("dyn_mover", {-5.0f, 0.0f, 0.0f}, 0));
+                Rigidbody2D* dyn_rb = add_body(dyn_go, 0);
+                dyn_rb->linear_damping = 0.0f;
+                Collider2D* dyn_col = tag(add_box(dyn_go, {1.0f, 1.0f}, false));
+
+                // Kinematic solid on layer 5 for override trigger.
+                GameObject* kin_go = track(make_go("kin_ovr", {25.0f, 0.0f, 0.0f}, 5));
+                add_body(kin_go, 1);
+                Collider2D* kin_col = tag(add_box(kin_go, {1.0f, 1.0f}, false));
+                (void)kin_col;
+
+                // Parent hierarchy for activation / reparenting tests.
+                GameObject* parent_go = track(make_go("act_parent", {30.0f, 0.0f, 0.0f}, 0));
+                GameObject* child_go = track(make_go("act_child", {0.0f, 0.0f, 0.0f}, 0));
+                child_go->transform()->set_parent(parent_go->transform(), false);
+                Collider2D* child_trig = tag(add_box(child_go, {2.0f, 2.0f}, true));
+
+                GameObject* probe_go = track(make_go("probe", {30.0f, 0.0f, 0.0f}, 0));
+                add_body(probe_go, 1);
+                Collider2D* probe_col = tag(add_box(probe_go, {1.0f, 1.0f}, false));
+                (void)probe_col;
+
+                std::vector<StepEventRec> log;
+                auto do_step = [&](int s) {
+                    g_seen.clear();
+                    simulate(1.0f / 60.0f);
+                    for (const Event& e : g_seen) log.push_back({s, int(e.kind), e.collider_a, e.collider_b});
+                };
+
+                // Step 1: initial full build.
+                do_step(1);
+                const uint64_t rb_after_1 = step_cols_full_rebuilds_for_test();
+                if (verify_counters) {
+                    expect(rb_after_1 == 1, "37: initial step performs exactly 1 g_step_cols full rebuild");
+                }
+
+                // Steps 2..9: steady-state dynamic motion through static triggers (normal + override):
+                // ZERO additional g_step_cols full rebuilds!
+                for (int s = 2; s <= 5; s++) {
+                    dyn_go->transform()->set_position({-3.0f + float(s - 2) * 1.5f, 0.0f, 0.0f});
+                    kin_go->transform()->set_position({23.0f - float(s - 2) * 1.5f, 0.0f, 0.0f});
+                    do_step(s);
+                }
+                for (int s = 6; s <= 9; s++) {
+                    dyn_go->transform()->set_position({1.5f - float(s - 6) * 1.5f, 0.0f, 0.0f});
+                    kin_go->transform()->set_position({20.0f + float(s - 6) * 1.5f, 0.0f, 0.0f});
+                    do_step(s);
+                }
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == rb_after_1,
+                           "37: steady-state steps across normal & override static triggers do 0 full rebuilds");
+                }
+
+                // Steps 10..13: move own_body static trigger into & out of dyn_col (incremental, 0 full rebuilds).
+                dyn_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                do_step(10);
+                st_trig_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                do_step(11);
+                do_step(12);  // stays clean on following step
+                st_trig_go->transform()->set_position({0.0f, 0.0f, 0.0f});
+                do_step(13);
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == rb_after_1,
+                           "37: moving own_body static trigger updates incrementally with 0 full rebuilds");
+                }
+
+                // Steps 14..18: move Static Rigidbody2D via Transform, set_body_position, and set_body_angle (0 full rebuilds).
+                st_rb_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                do_step(14);
+                set_body_position(st_rb, {10.0f, 0.0f});
+                do_step(15);
+                set_body_position(st_rb, {-5.0f, 0.0f});
+                do_step(16);
+                set_body_angle(st_rb, 0.785398f);
+                do_step(17);
+                set_body_position(st_rb, {10.0f, 0.0f});
+                do_step(18);
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == rb_after_1,
+                           "37: moving Static Rigidbody2D via Transform/set_body_position/angle does 0 full rebuilds");
+                }
+
+                // Steps 19..21: reshape static own_body trigger in place & IgnoreCollision toggle (0 full rebuilds).
+                st_trig_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                st_trig->size = {0.2f, 0.2f};
+                collider_changed(st_trig);
+                do_step(19);
+                set_ignore_collision(st_trig, dyn_col, true);
+                do_step(20);
+                set_ignore_collision(st_trig, dyn_col, false);
+                do_step(21);
+                st_trig->size = {2.0f, 2.0f};
+                collider_changed(st_trig);
+                st_trig_go->transform()->set_position({0.0f, 0.0f, 0.0f});
+                do_step(22);
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == rb_after_1,
+                           "37: in-place static shape resize and IgnoreCollision toggle do 0 full rebuilds");
+                }
+
+                // Steps 23..25: degenerate resize to 0 fixtures and restore to valid size.
+                st_trig_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                do_step(23);
+                st_trig->size = {0.0f, 0.0f};
+                collider_changed(st_trig);
+                do_step(24);
+                st_trig->size = {2.0f, 2.0f};
+                collider_changed(st_trig);
+                do_step(25);
+                st_trig_go->transform()->set_position({0.0f, 0.0f, 0.0f});
+                do_step(26);
+
+                // Steps 27..29: toggle Collider2D.enabled and parent GameObject SetActive.
+                child_trig->enabled = false;
+                behaviour_enabled_changed(child_trig);
+                do_step(27);
+                child_trig->enabled = true;
+                behaviour_enabled_changed(child_trig);
+                do_step(28);
+                player::set_active(parent_go, false);
+                do_step(29);
+                player::set_active(parent_go, true);
+                do_step(30);
+
+                // Steps 31..34: reparent static collider ONTO a Rigidbody2D and back OFF a Rigidbody2D.
+                st_trig_go->transform()->set_parent(dyn_go->transform(), false);
+                st_trig_go->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+                mark_dirty(st_trig_go);
+                do_step(31);  // now attached to dyn_rb (same host -> no self-overlap with dyn_col)
+                st_trig_go->transform()->set_parent(nullptr, false);
+                st_trig_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                mark_dirty(st_trig_go);
+                do_step(32);  // back to own_body static -> overlaps dyn_col again!
+                st_trig_go->transform()->set_position({0.0f, 0.0f, 0.0f});
+                do_step(33);
+
+                // Steps 34..37: add a new static trigger mid-run -> 1 rebuild, then 0 rebuilds on subsequent steps.
+                GameObject* late_go = track(make_go("late_trig", {-5.0f, 0.0f, 0.0f}, 0));
+                Collider2D* late_trig = tag(add_box(late_go, {2.0f, 2.0f}, true));
+                do_step(34);
+                const uint64_t rb_after_add = step_cols_full_rebuilds_for_test();
+                do_step(35);
+                do_step(36);
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == rb_after_add,
+                           "37: after adding a new static collider, subsequent steady steps do 0 full rebuilds");
+                }
+                // Flip is_trigger, body_type (Static -> Kinematic -> Static), simulated (false -> true), layer.
+                late_trig->is_trigger = false;
+                collider_changed(late_trig);
+                do_step(37);
+                late_trig->is_trigger = true;
+                collider_changed(late_trig);
+                do_step(38);
+                st_rb->body_type = 1;  // Kinematic
+                body_changed(st_rb);
+                do_step(39);
+                st_rb->simulated = false;
+                body_changed(st_rb);
+                do_step(40);
+                st_rb->simulated = true;
+                st_rb->body_type = 2;  // back to Static
+                body_changed(st_rb);
+                do_step(41);
+                late_go->layer = 4;
+                bump_layer_generation();
+                do_step(42);
+                late_go->layer = 0;
+                bump_layer_generation();
+                do_step(43);
+
+                // Steps 44..48: mid-step callback re-entrancy!
+                // Inside dispatch() callbacks:
+                //  - recursively call simulate() (must return false)
+                //  - spawn a brand new static trigger & query overlap_point() (runs prepare_query -> sync mid-dispatch)
+                //  - move & resize a static collider + sync_transforms()
+                //  - disable one collider, deactivate parent_go, and destroy late_go
+                struct ReentryCtx {
+                    GameObject* kill_go = nullptr;
+                    GameObject* deact_parent = nullptr;
+                    Collider2D* disable_col = nullptr;
+                    GameObject* move_go = nullptr;
+                    Collider2D* move_col = nullptr;
+                    std::vector<GameObject*>* tracked = nullptr;
+                    int32_t* next_id = nullptr;
+                    bool fired = false;
+                    bool nested_sim_rejected = false;
+                    bool query_saw_spawned = false;
+                };
+                static ReentryCtx s_ctx;
+                s_ctx = {};
+                s_ctx.kill_go = late_go;
+                s_ctx.deact_parent = parent_go;
+                s_ctx.disable_col = st_rb_col;
+                s_ctx.move_go = st_trig_go;
+                s_ctx.move_col = st_trig;
+                s_ctx.tracked = &tracked;
+                s_ctx.next_id = &next_id;
+
+                set_event_sink([](const Event& e) {
+                    g_seen.push_back(e);
+                    if (!s_ctx.fired) {
+                        s_ctx.fired = true;
+                        s_ctx.nested_sim_rejected = !simulate(1.0f / 60.0f);
+                        // Spawn a new static trigger and query it immediately mid-dispatch.
+                        GameObject* sp = make_go("mid_spawn", {-5.0f, 0.0f, 0.0f}, 0);
+                        s_ctx.tracked->push_back(sp);
+                        Collider2D* sp_col = add_box(sp, {2.0f, 2.0f}, true);
+                        set_instance_id(sp_col, (*s_ctx.next_id)++);
+                        ContactFilter cf;
+                        cf.use_triggers = true;
+                        auto hits = overlap_point({-5.0f, 0.0f}, cf);
+                        s_ctx.query_saw_spawned = std::find(hits.begin(), hits.end(), sp_col) != hits.end();
+                        // Move and resize an existing static trigger mid-dispatch.
+                        s_ctx.move_go->transform()->set_position({-5.0f, 0.0f, 0.0f});
+                        s_ctx.move_col->size = {3.0f, 3.0f};
+                        collider_changed(s_ctx.move_col, true);
+                        sync_transforms();
+                        // Disable st_rb_col, deactivate parent_go, destroy late_go.
+                        s_ctx.disable_col->enabled = false;
+                        behaviour_enabled_changed(s_ctx.disable_col);
+                        player::set_active(s_ctx.deact_parent, false);
+                        for (Component* c : std::vector<Component*>(s_ctx.kill_go->components)) retire_object(c);
+                        retire_object(s_ctx.kill_go);
+                        s_ctx.kill_go = nullptr;
+                    }
+                });
+                do_step(44);
+                set_event_sink(sink);
+                flush_graveyard();
+                if (verify_counters) {
+                    expect(s_ctx.fired && s_ctx.nested_sim_rejected && s_ctx.query_saw_spawned,
+                           "37: mid-dispatch callback re-entrancy rejects nested simulate() and safely syncs queries");
+                }
+                // Post-callback steps must work cleanly and return to 0 steady-state full rebuilds.
+                do_step(45);
+                const uint64_t rb_post_cb = step_cols_full_rebuilds_for_test();
+                do_step(46);
+                do_step(47);
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == rb_post_cb,
+                           "37: steady-state steps after mid-dispatch mutations return to 0 full rebuilds");
+                }
+
+                for (GameObject* g : tracked) {
+                    if (g && !g->destroyed) destroy(g);
+                }
+                flush_graveyard();
+
+                // Scene reset clears persistent g_step_cols state and counters cleanly.
+                reset_for_test();
+                if (verify_counters) {
+                    expect(step_cols_full_rebuilds_for_test() == 0,
+                           "37: reset_for_test() clears persistent g_step_cols state and rebuild counter");
+                }
+                return log;
+            };
+
+            const std::vector<StepEventRec> ref = run_persistent_scenario(false, false);
+            const std::vector<StepEventRec> opt = run_persistent_scenario(true, true);
+            expect(!ref.empty() && ref == opt,
+                   "37: persistent g_step_cols matches uncached full rebuild event-for-event across all mutations & callbacks");
+            set_substep_cache_enabled_for_test(true);
         }
     }
 
