@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <!-- Matches Dn2Cpp.Transpiler's InternalsVisibleTo("dn2cpp") so no fork patch is needed. -->
+    <AssemblyName>dn2cpp</AssemblyName>
+    <RootNamespace>Dn2Cpp.Radical</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <WasmMainJSPath>dn2cpp_wasm.mjs</WasmMainJSPath>
+    <PublishTrimmed>true</PublishTrimmed>
+    <RunAOTCompilation Condition="'$(RunAOTCompilation)' == ''">true</RunAOTCompilation>
+    <WasmStripILAfterAOT Condition="'$(RunAOTCompilation)' == 'true'">true</WasmStripILAfterAOT>
+    <Dn2CppRoot Condition="'$(Dn2CppRoot)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\work\dn2cpp</Dn2CppRoot>
+    <RadicalDn2CppDir Condition="'$(RadicalDn2CppDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\dn2cpp-radical</RadicalDn2CppDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(RadicalDn2CppDir)/EngineCalledMethods.cs" Link="EngineCalledMethods.cs" />
+    <Compile Include="$(RadicalDn2CppDir)/PersistentCalls.cs" Link="PersistentCalls.cs" />
+    <Compile Include="$(RadicalDn2CppDir)/RadicalBackend.cs" Link="RadicalBackend.cs" />
+    <Compile Include="$(RadicalDn2CppDir)/RadicalCallIntrinsics.cs" Link="RadicalCallIntrinsics.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(Dn2CppRoot)/src/Dn2Cpp.Transpiler/Dn2Cpp.Transpiler.csproj" />
+    <ProjectReference Include="$(Dn2CppRoot)/src/Dn2Cpp.Runtime/Dn2Cpp.Runtime.csproj" SetTargetFramework="TargetFramework=net11.0" />
+  </ItemGroup>
+</Project>
