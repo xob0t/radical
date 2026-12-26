@@ -978,6 +978,34 @@ void probe_set(Component*, float v) {
 }  // namespace
 
 int main() {
+    // Unity player samples for the six serialized Transform Euler orders, rounded to 1e-5.
+    const Quaternion orders[] = {
+        {-.64145f, -.02818f, .76663f, .00536f}, {.61534f, -.02818f, .76663f, .18121f},
+        {-.64145f, .18331f, .74493f, .00536f}, {-.64145f, -.02818f, .74493f, .18121f},
+        {.61534f, .18331f, .76663f, .00536f},  {.61534f, .18331f, .74493f, .18121f},
+    };
+    for (uint8_t order = 0; order < 6; ++order) {
+        const Quaternion q = anim::euler_to_quat(order, -15.93f, 79.484f, 165.927f);
+        const Quaternion r = orders[order];
+        expect(near(q.x, r.x, 6e-6f) && near(q.y, r.y, 6e-6f) &&
+               near(q.z, r.z, 6e-6f) && near(q.w, r.w, 6e-6f), "serialized Euler curve order");
+    }
+    {
+        anim::ClipData clip;
+        clip.loop_time = true;
+        clip.stop = 1;
+        clip.constants.resize(3);
+        anim::Binding b;
+        b.type_id = 4;
+        b.attribute = anim::kTransformEuler;
+        b.curves = 3;
+        clip.bindings.push_back(b);
+        clip.prepare_loop_pose({{-15.93f, 30}, {79.484f, 60}, {165.927f, 90}});
+        float end[] = {-.183013f, .5f, .5f, .683013f};
+        clip.apply_loop_pose(0, 1, end);
+        expect(near(end[0], orders[0].x) && near(end[1], orders[0].y) &&
+               near(end[2], orders[0].z) && near(end[3], orders[0].w), "loop correction uses XYZ endpoints");
+    }
     anim::set_event_observer_for_test(on_event);
     test_freeform_weights();
     test_skeleton_masks();
@@ -1780,9 +1808,9 @@ int main() {
             b.curves = 3;
             b.first_curve = 0;
             spin_data->bindings.push_back(b);
-            add_streamed_curve(*spin_data, {{0.0f, 0.0f}}, false);
-            add_streamed_curve(*spin_data, {{0.0f, 0.0f}}, false);
-            add_streamed_curve(*spin_data, {{0.0f, 45.0f}}, false);
+            add_streamed_curve(*spin_data, {{0.0f, 30.0f}}, false);
+            add_streamed_curve(*spin_data, {{0.0f, 60.0f}}, false);
+            add_streamed_curve(*spin_data, {{0.0f, 90.0f}}, false);
         }
         AnimationClip* spin = make_clip("Spin", 1.0f, false, spin_data);
         auto* sa = new Animator();
@@ -1795,6 +1823,9 @@ int main() {
         step(1, 0.1f);
         p = spinner->transform()->local_position;
         expect(near(p.x, 2) && near(p.y, 13) && near(p.z, 0), "timeline: a rotation-only clip still gets the translation");
+        const Quaternion spin_q = spinner->transform()->local_rotation;
+        expect(near(spin_q.x, -.183013f) && near(spin_q.y, .5f) && near(spin_q.z, .5f) &&
+               near(spin_q.w, .683013f), "timeline: root offset samples XYZ Euler curves");
         anim::release_timeline(sa, cdir->instance_id);
         retire_object(cdir);
     }

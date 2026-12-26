@@ -150,6 +150,7 @@ struct SlotBlend {
     float hold[4] = {0, 0, 0, 0};
     int32_t hold_obj = 0;
     bool hold_valid = false;
+    bool additive_euler = false;  // Euler contribution to this layer's rotation delta
     float wrote[4] = {0, 0, 0, 0};
     int32_t wrote_obj = 0;
     bool has_wrote = false;
@@ -672,7 +673,7 @@ void collect_events(const Component* a, const Contribution& c, std::vector<Pendi
 void dispatch_events(const std::vector<PendingEvent>& events, int32_t legacy_id = 0);
 void add_relative_rotation(float* out, const float* base, const float* value, const float* ref, float weight,
                            bool spherical = false);
-Quaternion euler_to_quat(float x, float y, float z);
+Quaternion euler_to_quat(uint8_t order, float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);

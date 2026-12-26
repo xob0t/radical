@@ -659,6 +659,7 @@ void convert_legacy(ClipRaw& r, ClipData& d) {
             BindingData b;
             b.path = crc32(curve.path);
             b.type_id = transform_attr ? 4 : curve.class_id;
+            // Legacy Animation samples Euler curves as ZXY (4) even with m_RotationOrder = 0.
             b.custom_type = transform_attr ? kCustomTransform : kCustomNone;
             b.attribute = transform_attr ? transform_attr : crc32(curve.attribute);
             b.script = curve.script;
@@ -1817,9 +1818,8 @@ void ClipData::prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints) {
                 first = {c[0].start, c[1].start, c[2].start, c[3].start};
                 last = {c[0].stop, c[1].stop, c[2].stop, c[3].stop};
             } else {
-                constexpr float rad = unity_math::kDeg2Rad;
-                first = unity_math::from_euler_rad({c[0].start * rad, c[1].start * rad, c[2].start * rad});
-                last = unity_math::from_euler_rad({c[0].stop * rad, c[1].stop * rad, c[2].stop * rad});
+                first = euler_to_quat(b.custom_type, c[0].start, c[1].start, c[2].start);
+                last = euler_to_quat(b.custom_type, c[0].stop, c[1].stop, c[2].stop);
             }
             const Quaternion q = unity_math::inverse(last) * first;
             loop_deltas[i] = {q.x, q.y, q.z, q.w};

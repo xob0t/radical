@@ -134,13 +134,22 @@ using unity_math::kDeg2Rad;
 
 }  // namespace
 
-Quaternion euler_to_quat(float x, float y, float z) {
+Quaternion euler_to_quat(uint8_t order, float x, float y, float z) {
     const float hx = x * kDeg2Rad * 0.5f, hy = y * kDeg2Rad * 0.5f, hz = z * kDeg2Rad * 0.5f;
     const detmath::SinCos sx = detmath::sincos(hx), sy = detmath::sincos(hy), sz = detmath::sincos(hz);
     const Quaternion qx{sx.s, 0, 0, sx.c};
     const Quaternion qy{0, sy.s, 0, sy.c};
     const Quaternion qz{0, 0, sz.s, sz.c};
-    return qy * qx * qz;  // Unity's Euler order: z, then x, then y
+    // Transform Euler bindings store RotationOrder in customType. Apply the first axis last
+    // in the product. Unknown orders retain the public Euler API's ZXY default.
+    switch (order) {
+        case 0: return qz * qy * qx;  // XYZ
+        case 1: return qy * qz * qx;  // XZY
+        case 2: return qx * qz * qy;  // YZX
+        case 3: return qz * qx * qy;  // YXZ
+        case 5: return qx * qy * qz;  // ZYX
+        default: return qy * qx * qz;  // ZXY (4)
+    }
 }
 
 namespace {
@@ -534,6 +543,17 @@ void add_relative_rotation(float* res, const float* base, const float* lv, const
     const Quaternion o = Quaternion{base[0], base[1], base[2], base[3]} * Quaternion{dq[0], dq[1], dq[2], dq[3]};
     res[0] = o.x, res[1] = o.y, res[2] = o.z, res[3] = o.w;
     normalize_quat(res);
+}
+
+// Animator Euler layers use the same relative rotation scaling as loop pose correction.
+// Unity scales the vector part only, then normalizes the composed rotation.
+static void add_euler_delta(float* out, const float* base, const float* value, const float* ref, float weight) {
+    const Quaternion delta = Quaternion{-ref[0], -ref[1], -ref[2], ref[3]} *
+                             Quaternion{value[0], value[1], value[2], value[3]};
+    const Quaternion q = Quaternion{base[0], base[1], base[2], base[3]} *
+                         Quaternion{delta.x * weight, delta.y * weight, delta.z * weight, delta.w};
+    out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+    normalize_quat(out);
 }
 
 void collect_events(const Component* a, const Contribution& c, std::vector<PendingEvent>& out) {
@@ -1880,7 +1900,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (s.human_rotation()) {
                                     if (!d.read_human_rotation(bi, vals, phase, sb.out)) return;
                                 } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                                    const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
+                                    const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
                                     sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
                                     if (nlayers > 1) normalize_quat_inline(sb.out);
                                 } else {
@@ -2182,7 +2202,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (s.human_rotation()) {
                                     if (!d.read_human_rotation(bi, vals, phase, qv)) return;
                                 } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                                    const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
+                                    const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
                                     qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                                     normalize_quat_inline(qv);
                                 } else {
@@ -2376,7 +2396,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (s.human_rotation()) {
                                 if (!d.read_human_rotation(bi, vals, phase, qv)) return;
                             } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                                const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
+                                const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
                                 qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                             } else {
                                 qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
@@ -2505,8 +2525,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (!d.read_human_rotation(bi, vals, phase, v)) return;
                             d.read_human_rotation(bi, rvals, 0, ref);
                         } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                            const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
-                            const Quaternion rq = euler_to_quat(rsrc[0], rsrc[1], rsrc[2]);
+                            const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
+                            const Quaternion rq = euler_to_quat(b.custom_type, rsrc[0], rsrc[1], rsrc[2]);
                             v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
                             ref[0] = rq.x, ref[1] = rq.y, ref[2] = rq.z, ref[3] = rq.w;
                         } else {
@@ -2518,7 +2538,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             }
                         }
                         if (phase && !s.human_rotation()) d.apply_loop_pose(bi, phase, v);
-                        add_relative_rotation(sb.out, base, v, ref, lw, s.human_rotation());
+                        if (b.type_id == 4 && b.attribute == kTransformEuler)
+                            add_euler_delta(sb.out, base, v, ref, lw);
+                        else
+                            add_relative_rotation(sb.out, base, v, ref, lw, s.human_rotation());
                     } else if (kind == Kind::Position || kind == Kind::Scale) {
                         float v0 = src[0], v1 = src[1], v2 = src[2];
                         if (loop_deltas) {
@@ -2650,7 +2673,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (s.human_rotation()) {
                                 if (!d.read_human_rotation(bi, vals, phase, qv)) return;
                             } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                                const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
+                                const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
                                 qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                             } else {
                                 qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
@@ -2908,7 +2931,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 auto value_of = [&](const float* base_ptr, float* out) {
                     const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (base_ptr + fc);
                     if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                        const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
+                        const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
                         out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
                     } else {
                         for (int k = 0; k < b.curves && k < 4; k++) out[k] = src[k];
@@ -2936,7 +2959,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                 }
                 SlotBlend& sb = blend_data[size_t(si)];
-                if (sb.layer_stamp != layer_stamp) touched.push_back(si);
+                if (sb.layer_stamp != layer_stamp) {
+                    touched.push_back(si);
+                    sb.additive_euler = false;
+                }
+                if (b.type_id == 4 && b.attribute == kTransformEuler) sb.additive_euler = true;
                 accumulate(s, sb, layer_stamp, v, additive && !b.is_pptr ? ref : nullptr, cw, b.is_pptr, obj,
                            cstate, pobj);
             };
@@ -3067,7 +3094,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         res_obj_ptr = base_obj_ptr;
                     }
                 } else if (s.rotation()) {
-                    add_relative_rotation(res, base, lv, ref, lw, s.human_rotation());
+                    if (sb.additive_euler) add_euler_delta(res, base, lv, ref, lw);
+                    else add_relative_rotation(res, base, lv, ref, lw, s.human_rotation());
                 } else {
                     for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - ref[i]) * lw;
                 }
