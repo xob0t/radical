@@ -712,6 +712,7 @@ void draw_mesh_renderer_shadow(const Renderer* renderer, const Matrix4& world, c
 void draw_mesh_renderer_depth(const Renderer* renderer, const Matrix4& world,
                               TransformWorldCache* tcache = nullptr,
                               uint32_t world_idx = TransformWorldCache::kInvalid);
+void preskin_visible_skinned_meshes(const std::vector<Drawable>& list, TransformWorldCache& tcache);
 // Skins `skin` once into a transient vertex stream for reuse across shadow cascades/faces.
 bool skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world, gfx::VertexStream& out_stream,
                              std::unique_ptr<gfx::Buffer>& out_large_buffer, TransformWorldCache* tcache = nullptr,

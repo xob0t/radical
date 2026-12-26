@@ -3356,9 +3356,25 @@ void SkinnedMeshRenderer::release_skin_cache() const {
 
 void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
-bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world,
-                                     gfx::VertexStream& out_stream, std::unique_ptr<gfx::Buffer>& out_large_buffer,
-                                     TransformWorldCache* tcache, uint32_t world_idx) {
+namespace {
+
+struct PendingSkin {
+    const SkinnedMeshRenderer* skin = nullptr;
+    const Mesh* mesh;
+    Matrix4 world;
+    SkinBonePoses poses;
+    SkinBoneWorldStamp stamp;
+    bool same_mesh, promote;
+    uint32_t stride;
+    size_t bytes;
+    gfx::VertexStream stream;
+};
+
+// Both the scene pass and individual draws use the same cache tests. A miss with a
+// non-null pending.skin needs vertex work. Copy world before bone lookups grow tcache.
+bool prepare_skin(const SkinnedMeshRenderer* skin, Matrix4 world, gfx::VertexStream& out_stream,
+                  TransformWorldCache* tcache, uint32_t world_idx, PendingSkin& pending) {
+    pending.skin = nullptr;
     if (!skin || skin->is_destroyed()) return false;
     Mesh* mesh = skin->active_mesh();
     if (!mesh || mesh->submesh_count() <= 0 || mesh->bind_poses().empty()) return false;
@@ -3427,8 +3443,8 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     }
 
     // Step 1: evaluate local-space bone poses (cheap: O(bones), no normal inverse-transpose yet).
-    static SkinBonePoses cur_poses;
-    static SkinBoneWorldStamp cur_stamp;
+    auto& cur_poses = pending.poses;
+    auto& cur_stamp = pending.stamp;
     if (!compute_skin_bone_poses(*mesh, *skin, world, cur_poses, tcache, bhash, root_wver, &cur_stamp)) return false;
 
     const float pose_eps = skin_pose_epsilon();
@@ -3465,31 +3481,46 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         return true;
     }
 
-    // Step 2: CPU skin into packed vertex bytes (24 B SkinnedPosNormal without tangents, 40 B with).
-    static std::vector<uint8_t> vertex_bytes;
-    uint32_t stride = 0;
-    if (!skin_vertices_packed(*mesh, cur_poses, vertex_bytes, stride)) return false;
-    const size_t bytes = vertex_bytes.size();
+    const uint32_t stride = skin_stride(*mesh);
+    if (mesh->vertex_count() <= 0 || size_t(mesh->vertex_count()) > (SIZE_MAX - 15) / stride) return false;
+    pending.skin = skin;
+    pending.mesh = mesh;
+    pending.world = world;
+    pending.same_mesh = same_mesh;
+    // Rebuilding a discarded slice in the same frame says nothing about motion.
+    pending.promote = pose_unchanged && c.frame != cur_frame;
+    pending.stride = stride;
+    pending.bytes = size_t(mesh->vertex_count()) * stride;
+    pending.stream = {};
+    return false;
+}
 
+bool finish_skin(PendingSkin& pending, const uint8_t* data, gfx::VertexStream& out_stream,
+                 std::unique_ptr<gfx::Buffer>* large) {
+    const auto* skin = pending.skin;
+    auto& c = skin->skin_cache_;
+    auto* dev = device();
+    const int cur_frame = frame_number();
+    const size_t bytes = pending.bytes;
+    const uint32_t stride = pending.stride;
     auto update_meta = [&]() {
         c.dev = dev;
-        c.mesh = mesh;
-        c.mesh_rev = mesh_rev;
+        c.mesh = pending.mesh;
+        c.mesh_rev = pending.mesh->revision();
         c.frame = cur_frame;
-        c.transform_gen = cur_tgen;
+        c.transform_gen = transform_change_generation();
         c.bone_count = skin->bone_ids.size();
-        c.bone_hash = bhash;
-        c.world = world;
-        c.world_stamp = cur_stamp;
-        if (!pose_unchanged || pose_eps > 0.0f) {
-            c.poses = cur_poses;
-            c.has_poses = true;
-        }
+        c.bone_hash = skin->bone_ids_hash();
+        c.world = pending.world;
+        std::swap(c.world_stamp, pending.stamp);
+        // Anchor epsilon comparisons to the pose that produced these vertices.
+        std::swap(c.poses, pending.poses);
+        c.has_poses = true;
     };
 
     // Case A: pose just repeated across frames -> promote into a persistent Dynamic GPU VB.
-    if (pose_unchanged && !c.persistent_buf && g_skinned_vb_cache.make_room(bytes, cur_frame, skin)) {
-        auto buf = dev->create_buffer(gfx::BufferKind::Vertex, bytes, vertex_bytes.data(), gfx::BufferUsage::Dynamic);
+    if (pending.promote && !c.persistent_buf && g_skinned_vb_cache.make_room(bytes, cur_frame, skin)) {
+        auto buf = dev->create_buffer(gfx::BufferKind::Vertex, bytes, data, gfx::BufferUsage::Dynamic);
         if (buf) {
             g_skinned_vb_cache.attach(skin, std::move(buf), bytes, stride, cur_frame);
             c.stream = {};
@@ -3504,9 +3535,9 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     // intermittent, or demote back to transient ring after sustained per-frame motion.
     if (c.persistent_buf) {
         if (cur_frame != c.persistent_last_frame && c.consecutive_changes < 255) ++c.consecutive_changes;
-        if (same_mesh && c.persistent_bytes == bytes && c.persistent_stride == stride &&
+        if (pending.same_mesh && c.persistent_bytes == bytes && c.persistent_stride == stride &&
             c.consecutive_changes < SkinnedVBCache::kDemoteChanges &&
-            dev->write_buffer(c.persistent_buf.get(), 0, vertex_bytes.data(), bytes)) {
+            dev->write_buffer(c.persistent_buf.get(), 0, data, bytes)) {
             c.persistent_last_frame = cur_frame;
             c.stream = {};
             c.ring_epoch = 0;
@@ -3517,22 +3548,133 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         g_skinned_vb_cache.detach(skin);
     }
 
-    // Case C: upload to the shared transient vertex ring (zero GXM heap churn while animating).
+    // Only staged promotions, updates and demotions can reach here without a reservation.
+    out_stream = pending.stream;
     out_stream.stride = stride;
-    if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertex_bytes.data(), bytes, out_stream.buffer, out_stream.offset)) {
-        out_large_buffer = dev->create_buffer(gfx::BufferKind::Vertex, bytes, vertex_bytes.data(), gfx::BufferUsage::Static);
-        if (!out_large_buffer) return false;
-        out_stream.buffer = out_large_buffer.get();
-        out_stream.offset = 0;
+    if (!out_stream.buffer &&
+        (!reserve_transient_bytes(gfx::BufferKind::Vertex, bytes, large != nullptr, out_stream.buffer, out_stream.offset) ||
+         !dev->write_buffer(out_stream.buffer, out_stream.offset, data, bytes))) {
+        if (!large) return false;  // Leave the miss to the draw, which owns the large-buffer lifetime.
+        *large = dev->create_buffer(gfx::BufferKind::Vertex, bytes, data, gfx::BufferUsage::Static);
+        if (!*large) return false;
+        out_stream = {large->get(), stride, 0};
         c.stream = {};
         c.ring_epoch = 0;
-        update_meta();
     } else {
         c.ring_epoch = g_ring[0].epoch;
         c.stream = out_stream;
-        update_meta();
     }
+    update_meta();
     return true;
+}
+
+// One reservation and map for all transient jobs. A prepass may never roll the ring,
+// including during persistent cache demotion. Individual draws can safely start a new
+// epoch because subsequent draws recheck their cached streams before binding them.
+bool submit_skins(PendingSkin* pending, size_t count, gfx::VertexStream& stream,
+                  std::unique_ptr<gfx::Buffer>* large = nullptr) {
+    static profile::Counter* const counter = profile::counter("skin: cpu_skin_vertices");
+    std::optional<profile::Scope> scope;
+    if (profile::enabled()) scope.emplace(counter);
+    auto* dev = device();
+    static std::vector<SkinJob> jobs;
+    static std::vector<uint8_t> scratch;
+    const auto& space = g_ring[0].space;
+    const size_t ring_limit = large ? space.capacity() : space.contiguous_free();
+    size_t ring_bytes = 0, staged = 0, accepted = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto& p = pending[i];
+        if (p.promote || p.skin->skin_cache_.persistent_buf || p.bytes > space.capacity()) {
+            if (!large && p.bytes > space.capacity() - staged) continue;
+            staged += p.bytes;
+        } else {
+            const size_t aligned = (p.bytes + 15) & ~size_t(15);
+            if (aligned > ring_limit - ring_bytes) continue;
+            p.stream = {nullptr, p.stride, uint32_t(ring_bytes)};
+            ring_bytes += aligned;
+        }
+        // Keep later jobs that fit, leaving skipped renderers for their draws.
+        if (accepted != i) std::swap(pending[accepted], p);
+        ++accepted;
+    }
+    if (!accepted) return false;
+    count = accepted;
+    jobs.resize(count);
+    gfx::Buffer* buf = nullptr;
+    uint32_t base = 0;
+    if (ring_bytes && !reserve_transient_bytes(gfx::BufferKind::Vertex, ring_bytes, large != nullptr, buf, base)) {
+        if (!large) return false;
+        staged = pending->bytes;
+        ring_bytes = 0;
+    }
+    if (scratch.size() < staged) scratch.resize(staged);
+    uint8_t* mapped = buf ? dev->map_ring_write(buf, base, ring_bytes) : nullptr;
+    if (buf && !mapped && scratch.size() < staged + ring_bytes) scratch.resize(staged + ring_bytes);
+    size_t cursor = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto& p = pending[i];
+        uint8_t* dst;
+        if (buf && p.stream.stride) {
+            dst = (mapped ? mapped : scratch.data() + staged) + p.stream.offset;
+            p.stream.buffer = buf;
+            p.stream.offset += base;
+        } else {
+            dst = scratch.data() + cursor;
+            cursor += p.bytes;
+        }
+        jobs[i] = {p.mesh, &p.poses, dst};
+    }
+    // Shadow and depth passes can be the first user of a large mesh too.
+    skin_vertex_batch(jobs.data(), count, true);
+    if (mapped) {
+        dev->unmap_ring_write(buf, ring_bytes);
+    } else if (buf && !dev->write_buffer(buf, base, scratch.data() + staged, ring_bytes)) {
+        if (!large) return false;
+        pending->stream = {};
+    }
+
+    bool ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        auto& p = pending[i];
+        // Never use a mapped pointer after unmapping. Transient jobs only publish the stream.
+        if (!jobs[i].success || !finish_skin(p, p.stream.buffer ? nullptr : jobs[i].output, stream, large)) ok = false;
+    }
+    return ok;
+}
+
+}  // namespace
+
+bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world,
+                                     gfx::VertexStream& out_stream, std::unique_ptr<gfx::Buffer>& out_large_buffer,
+                                     TransformWorldCache* tcache, uint32_t world_idx) {
+    static PendingSkin pending;
+    if (prepare_skin(skin, world, out_stream, tcache, world_idx, pending)) return true;
+    return pending.skin && submit_skins(&pending, 1, out_stream, &out_large_buffer);
+}
+
+void detail::preskin_visible_skinned_meshes(const std::vector<Drawable>& list, TransformWorldCache& tcache) {
+    if (tcache.invalidated_in_pass) return;
+    static std::vector<PendingSkin> pending;
+    static uint64_t pass = 0;
+    ++pass;
+    size_t count = 0;
+    gfx::VertexStream ignored{};
+    for (const Drawable& d : list) {
+        if (d.kind != Drawable::MeshR) continue;
+        const auto* skin = fast_object_cast<SkinnedMeshRenderer>(d.obj);
+        if (!skin || skin->is_destroyed() || !skin->enabled || skin->force_rendering_off || !skin->game_object ||
+            skin->skin_cache_.preskin_pass == pass) continue;
+        skin->skin_cache_.preskin_pass = pass;
+        const Mesh* mesh = skin->active_mesh();
+        if (!mesh || mesh->bind_poses().empty() || mesh->submesh_count() <= 0) continue;
+        const Matrix4 world = tcache.mesh_world_at(d.world_idx);
+        Matrix4 rigid_world;
+        if (try_rigid_single_bone_world(*mesh, *skin, world, rigid_world, &tcache)) continue;
+        if (count == pending.size()) pending.emplace_back();
+        prepare_skin(skin, world, ignored, &tcache, d.world_idx, pending[count]);
+        if (pending[count].skin) ++count;
+    }
+    if (count) submit_skins(pending.data(), count, ignored);
 }
 
 void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world, const Matrix4* world_inv,
@@ -5748,6 +5890,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     const bool allow_dynamic_batch_3d = dynamic_batching_3d_enabled();
     ScopedOpaqueForwardAddBatch opaque_fwdadd(false);
 
+    if (!use_fast || !g_active_meshes.empty_in_mask(mask)) preskin_visible_skinned_meshes(list, tcache);
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
         if (kind != Drawable::MeshR) opaque_fwdadd.set_active(false);

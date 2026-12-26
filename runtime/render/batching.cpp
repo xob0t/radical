@@ -240,8 +240,7 @@ struct DeviceFences final : RingFences {
 
 namespace detail {
 
-// Appends bytes to a ring buffer; returns their offset, or SIZE_MAX if there's no device.
-size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
+size_t ring_reserve(gfx::BufferKind kind, size_t bytes, bool allow_rollover) {
     gfx::Device* dev = device();
     Ring& r = g_ring[int(kind)];
     const size_t cap = r.space.capacity();
@@ -250,6 +249,7 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     const size_t want = (bytes + 15) & ~size_t(15);
     size_t off = r.buf ? r.space.place(want, fences) : RingSpace::kNoRoom;
     if (off == RingSpace::kNoRoom) {
+        if (r.buf && !allow_rollover) return SIZE_MAX;
         // Pending deferred passes may reference the current transient ring buffer.
         flush_opaque_forward_add_fast();
         flush_legacy_prepass();
@@ -263,7 +263,12 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
         off = r.space.place(want, fences);
         if (off == RingSpace::kNoRoom) return SIZE_MAX;
     }
-    if (!dev->write_buffer(r.buf.get(), off, data, bytes)) return SIZE_MAX;
+    return off;
+}
+
+size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
+    const size_t off = ring_reserve(kind, bytes, true);
+    if (off == SIZE_MAX || !device()->write_buffer(g_ring[int(kind)].buf.get(), off, data, bytes)) return SIZE_MAX;
     return off;
 }
 

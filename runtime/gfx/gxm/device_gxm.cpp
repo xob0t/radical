@@ -746,6 +746,8 @@ public:
     void mark_written(GxmTexture* t, int mip);
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     bool update_buffer(Buffer* b, const void* data, size_t size) override;
+    uint8_t* map_ring_write(Buffer* buf, size_t offset, size_t size) override;
+    void unmap_ring_write(Buffer* buf, size_t size) override;
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
@@ -2854,6 +2856,20 @@ bool GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
     return true;
+}
+
+uint8_t* GxmDevice::map_ring_write(Buffer* buf, size_t offset, size_t size) {
+    auto* b = static_cast<GxmBuffer*>(buf);
+    if (!b || !b->mem || b->usage != BufferUsage::Static || !size || offset >= b->size ||
+        size > b->size - offset) return nullptr;
+    // Uncached LPDDR. Static ring writes never rename the backing allocation.
+    b->base = b->mem.ptr;
+    return b->mem.ptr + offset;
+}
+
+void GxmDevice::unmap_ring_write(Buffer*, size_t size) {
+    counters().buffer_writes++;
+    counters().buffer_write_bytes += size;
 }
 
 bool GxmDevice::write_buffer(Buffer* buf, size_t offset, const void* data, size_t size) {

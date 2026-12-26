@@ -129,12 +129,16 @@ int main() {
         ring.place(160, gpu);   // 64..224
         ring.end_frame(gpu);    // fence 2
         gpu.finished = 1;
+        ring.end_frame(gpu);
+        expect(ring.contiguous_free() == 64, "prefer the free prefix over the shorter tail");
         expect(ring.place(64, gpu) == 0, "too short a tail is skipped");  // 224..256 skipped, then 0..64
+        expect(ring.contiguous_free() == 0, "a skipped tail is unavailable");
         expect(ring.live() == 256 && gpu.waited == 0, "the skipped tail counts as written; the free range is reused");
         ring.end_frame(gpu);
         gpu.finished = gpu.next - 1;
         ring.end_frame(gpu);
         expect(ring.live() == 0, "all free once the fences are done");
+        expect(ring.contiguous_free() == 256, "empty ring can use its entire capacity");
         expect(ring.place(256, gpu) == 0, "a whole-ring write fits when everything is free");
     }
 

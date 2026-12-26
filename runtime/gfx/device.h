@@ -370,6 +370,11 @@ public:
     // BufferUsage::Dynamic; use write_buffer(b, 0, ...) when contents must survive across
     // frames without re-uploading). False if nothing was written (contents are then unchanged).
     virtual bool update_buffer(Buffer* b, const void* data, size_t size) = 0;
+    // Map a fresh range of a Static ring for sequential, write-only CPU access. The caller
+    // owns synchronization and must unmap on the render thread before any other device use.
+    // A null result leaves the range available for write_buffer.
+    virtual uint8_t* map_ring_write(Buffer*, size_t, size_t) { return nullptr; }
+    virtual void unmap_ring_write(Buffer*, size_t) {}
     // Writes size bytes at offset into persistent buffer memory (see BufferUsage for the rules
     // of each kind). False if nothing was written (the range's contents are then unchanged).
     virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;

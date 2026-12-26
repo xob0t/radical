@@ -491,6 +491,10 @@ struct RenderEnvDelta {
 bool check_and_update_render_env_key(RenderEnvKey& key);
 RenderEnvDelta check_and_update_render_env_key(RenderEnvKey& key, Matrix4& last_world, bool& last_world_valid,
                                                const Matrix4& world);
+// Reserve one contiguous range. With rollover disabled, never replace an existing ring.
+// Fill via map_ring_write/unmap_ring_write or write_buffer before any more ring allocations.
+bool reserve_transient_bytes(gfx::BufferKind kind, size_t bytes, bool allow_rollover,
+                             gfx::Buffer*& out_buf, uint32_t& out_offset);
 // Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset);

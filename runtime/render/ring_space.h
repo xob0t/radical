@@ -46,6 +46,8 @@ public:
     // A new, empty buffer.
     void reset();
 
+    // Largest single placement without waiting for or reclaiming any live range.
+    size_t contiguous_free() const;
     size_t capacity() const { return cap_; }
     size_t live() const { return live_; }        // bytes from the oldest range still held to the head
     size_t open() const { return open_; }        // of which written since the last end_frame

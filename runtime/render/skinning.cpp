@@ -15,6 +15,9 @@
 #define RADICAL_SKIN_NEON 0
 #endif
 
+#include "core/env_switch.h"
+#include "core/log.h"
+#include "core/native_thread.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
 #include "render/objects.h"
@@ -701,11 +704,9 @@ void dispatch_fast_ortho(bool all_uniform_ortho, int dim, size_t nv, size_t coun
 
 enum class OrthoKind : uint8_t { Orthonormal, UniformOrtho, General };
 
-// Pre-packed per-Mesh skinning streams (built lazily once per Mesh::revision() when a mesh has
-// Float32 pos+normal, no tangents, and <= 65535 bind poses). Weights are pre-validated, duplicate
-// bone slots merged, weights normalized to sum=1.0, source normals pre-normalized (for bound
-// vertices), and vertices bucketed by influence count with 1-bone and 2-bone buckets sorted into
-// contiguous bone / bone-pair runs so bone matrices load once per run instead of per vertex.
+// Pre-validate and normalize influences once per mesh revision. Preserve destination order
+// across all influence counts so a chunk can stream directly into write-combined memory.
+constexpr size_t kSkinChunkVerts = 512;
 struct PackedSkin0 {
     float px, py, pz, nx, ny, nz;
     uint32_t dst;
@@ -744,14 +745,10 @@ struct PackedSkin4 {
 };
 static_assert(sizeof(PackedSkin4) == 56, "PackedSkin4 is 56 bytes");
 
-struct BoneRun1 {
-    uint16_t b0;
-    uint32_t begin, end;
-};
-
-struct BoneRun2 {
-    uint16_t b0, b1;
-    uint32_t begin, end;
+struct SkinRun {
+    uint32_t begin, end;  // range in the corresponding influence stream
+    uint16_t b0, b1;      // shared by one- and two-bone runs
+    uint8_t influences;
 };
 
 struct PackedSkin {
@@ -765,9 +762,9 @@ struct PackedSkin {
     std::vector<uint8_t> bone_used;
     std::vector<PackedSkin0> v0;
     std::vector<PackedSkin1> v1;
-    std::vector<BoneRun1> runs1;
+    std::vector<SkinRun> runs;
+    std::vector<uint32_t> chunk_offsets;
     std::vector<PackedSkin2> v2;
-    std::vector<BoneRun2> runs2;
     std::vector<PackedSkin3> v3;
     std::vector<PackedSkin4> v4;
     // Parallel tangent streams (populated only when has_tangents == true; xyz pre-normalized for bound vertices).
@@ -780,16 +777,16 @@ struct PackedSkin {
 
 struct PackedSkinCache {
     static constexpr size_t kMaxBytes = 8u * 1024u * 1024u;  // 8 MiB cap across live skinned meshes
-    std::unordered_map<const Mesh*, PackedSkin> entries;
+    std::unordered_map<const Mesh*, std::shared_ptr<PackedSkin>> entries;
     const Mesh* last_mesh = nullptr;
-    PackedSkin* last_entry = nullptr;
+    std::shared_ptr<PackedSkin> last_entry = nullptr;
     size_t total_bytes = 0;
     uint64_t tick = 0;
 
     void erase(const Mesh* mesh) {
         auto it = entries.find(mesh);
         if (it == entries.end()) return;
-        total_bytes = (it->second.approx_bytes <= total_bytes) ? (total_bytes - it->second.approx_bytes) : 0;
+        total_bytes = (it->second->approx_bytes <= total_bytes) ? (total_bytes - it->second->approx_bytes) : 0;
         if (last_mesh == mesh) {
             last_mesh = nullptr;
             last_entry = nullptr;
@@ -803,8 +800,8 @@ struct PackedSkinCache {
             uint64_t oldest = UINT64_MAX;
             for (const auto& kv : entries) {
                 if (kv.first == keep) continue;
-                if (kv.second.last_use < oldest) {
-                    oldest = kv.second.last_use;
+                if (kv.second->last_use < oldest) {
+                    oldest = kv.second->last_use;
                     victim = kv.first;
                 }
             }
@@ -813,7 +810,7 @@ struct PackedSkinCache {
         }
     }
 
-    const PackedSkin* get_or_build(const Mesh& mesh) {
+    std::shared_ptr<const PackedSkin> get_or_build(const Mesh& mesh) {
         const uint64_t rev = mesh.revision();
         const size_t bind_count = mesh.bind_poses().size();
         const size_t nv = size_t(mesh.vertex_count());
@@ -824,10 +821,10 @@ struct PackedSkinCache {
             return last_entry;
         }
         auto it = entries.find(&mesh);
-        if (it != entries.end() && it->second.rev == rev && it->second.bind_count == bind_count) {
-            it->second.last_use = ++tick;
+        if (it != entries.end() && it->second->rev == rev && it->second->bind_count == bind_count) {
+            it->second->last_use = ++tick;
             last_mesh = &mesh;
-            last_entry = &it->second;
+            last_entry = it->second;
             return last_entry;
         }
         if (it != entries.end()) erase(&mesh);
@@ -857,25 +854,6 @@ struct PackedSkinCache {
         const uint16_t* idx_u16 = fast_idx_u16 ? reinterpret_cast<const uint16_t*>(indices->data()) : nullptr;
         const uint8_t* idx_u8 = fast_idx_u8 ? reinterpret_cast<const uint8_t*>(indices->data()) : nullptr;
 
-        struct Tmp1 {
-            uint16_t b0;
-            PackedSkin1 v;
-            Vector4 t;
-        };
-        struct Tmp2 {
-            uint32_t key;  // (uint32_t(b0) << 16) | b1
-            PackedSkin2 v;
-            Vector4 t;
-        };
-        struct Tmp3 {
-            PackedSkin3 v;
-            Vector4 t;
-        };
-        struct Tmp4 {
-            PackedSkin4 v;
-            Vector4 t;
-        };
-
         PackedSkin ps;
         ps.rev = rev;
         ps.bind_count = bind_count;
@@ -884,12 +862,16 @@ struct PackedSkinCache {
         ps.bone_used.assign(bind_count, 0);
         size_t max_bone_p1 = 0;
 
-        std::vector<Tmp1> tmp1;
-        std::vector<Tmp2> tmp2;
-        std::vector<Tmp3> tmp3;
-        std::vector<Tmp4> tmp4;
-        tmp1.reserve(nv);
-
+        uint32_t counts[5]{};
+        auto add_run = [&](size_t v, uint8_t n, uint16_t b0, uint16_t b1) {
+            const bool new_chunk = v % kSkinChunkVerts == 0;
+            if (new_chunk) ps.chunk_offsets.push_back(uint32_t(ps.runs.size()));
+            if (new_chunk || ps.runs.back().influences != n ||
+                (n <= 2 && (ps.runs.back().b0 != b0 || ps.runs.back().b1 != b1))) {
+                ps.runs.push_back({counts[n], counts[n], b0, b1, n});
+            }
+            ps.runs.back().end = ++counts[n];
+        };
         for (size_t v = 0; v < nv; ++v) {
             const float* psrc = pos_f + v * 3;
             const float* nsrc = nrm_f + v * 3;
@@ -943,6 +925,7 @@ struct PackedSkinCache {
             }
 
             if (nb == 0) {
+                add_run(v, 0, 0, 0);
                 ps.v0.push_back({psrc[0], psrc[1], psrc[2], nsrc[0], nsrc[1], nsrc[2], uint32_t(v), 0u});
                 if (has_tan) ps.t0.push_back(tval);
                 continue;
@@ -987,131 +970,46 @@ struct PackedSkinCache {
                 }
             }
 
+            add_run(v, uint8_t(nb), b[0], b[1]);
             if (nb == 1) {
-                tmp1.push_back({b[0], {psrc[0], psrc[1], psrc[2], nx, ny, nz, uint32_t(v), 0u}, tval});
+                ps.v1.push_back({psrc[0], psrc[1], psrc[2], nx, ny, nz, uint32_t(v), 0u});
+                if (has_tan) ps.t1.push_back(tval);
             } else if (nb == 2) {
                 const float inv_sum = 1.0f / (w[0] + w[1]);
-                const float w1n = w[1] * inv_sum;
-                const uint32_t key = (uint32_t(b[0]) << 16) | uint32_t(b[1]);
-                tmp2.push_back({key, {psrc[0], psrc[1], psrc[2], nx, ny, nz, w1n, uint32_t(v)}, tval});
+                ps.v2.push_back({psrc[0], psrc[1], psrc[2], nx, ny, nz, w[1] * inv_sum, uint32_t(v)});
+                if (has_tan) ps.t2.push_back(tval);
             } else if (nb == 3) {
                 const float inv_sum = 1.0f / (w[0] + w[1] + w[2]);
                 const PackedSkin3 p3{psrc[0], psrc[1], psrc[2], nx, ny, nz, w[0] * inv_sum, w[1] * inv_sum,
                                      w[2] * inv_sum, b[0], b[1], b[2], 0u, uint32_t(v)};
-                if (has_tan) tmp3.push_back({p3, tval});
-                else ps.v3.push_back(p3);
+                ps.v3.push_back(p3);
+                if (has_tan) ps.t3.push_back(tval);
             } else {
                 const float inv_sum = 1.0f / (w[0] + w[1] + w[2] + w[3]);
                 const PackedSkin4 p4{psrc[0], psrc[1], psrc[2], nx, ny, nz, w[0] * inv_sum, w[1] * inv_sum,
                                      w[2] * inv_sum, w[3] * inv_sum, b[0], b[1], b[2], b[3], uint32_t(v), 0u};
-                if (has_tan) tmp4.push_back({p4, tval});
-                else ps.v4.push_back(p4);
+                ps.v4.push_back(p4);
+                if (has_tan) ps.t4.push_back(tval);
             }
         }
 
         ps.max_bone_plus_one = max_bone_p1;
         ps.bone_used.resize(max_bone_p1);
 
-        if (!tmp1.empty()) {
-            std::sort(tmp1.begin(), tmp1.end(), [](const Tmp1& a, const Tmp1& b) {
-                return a.b0 != b.b0 ? a.b0 < b.b0 : a.v.dst < b.v.dst;
-            });
-            ps.v1.reserve(tmp1.size());
-            if (has_tan) ps.t1.reserve(tmp1.size());
-            size_t i = 0;
-            while (i < tmp1.size()) {
-                const uint16_t b0 = tmp1[i].b0;
-                const uint32_t begin = uint32_t(i);
-                while (i < tmp1.size() && tmp1[i].b0 == b0) {
-                    ps.v1.push_back(tmp1[i].v);
-                    if (has_tan) ps.t1.push_back(tmp1[i].t);
-                    ++i;
-                }
-                ps.runs1.push_back({b0, begin, uint32_t(i)});
-            }
-        }
-
-        if (!tmp2.empty()) {
-            std::sort(tmp2.begin(), tmp2.end(), [](const Tmp2& a, const Tmp2& b) {
-                return a.key != b.key ? a.key < b.key : a.v.dst < b.v.dst;
-            });
-            ps.v2.reserve(tmp2.size());
-            if (has_tan) ps.t2.reserve(tmp2.size());
-            size_t i = 0;
-            while (i < tmp2.size()) {
-                const uint32_t key = tmp2[i].key;
-                const uint32_t begin = uint32_t(i);
-                while (i < tmp2.size() && tmp2[i].key == key) {
-                    ps.v2.push_back(tmp2[i].v);
-                    if (has_tan) ps.t2.push_back(tmp2[i].t);
-                    ++i;
-                }
-                ps.runs2.push_back({uint16_t(key >> 16), uint16_t(key & 0xffffu), begin, uint32_t(i)});
-            }
-        }
-
-        if (has_tan) {
-            if (tmp3.size() > 1) {
-                std::sort(tmp3.begin(), tmp3.end(), [](const Tmp3& a, const Tmp3& b) {
-                    if (a.v.b0 != b.v.b0) return a.v.b0 < b.v.b0;
-                    if (a.v.b1 != b.v.b1) return a.v.b1 < b.v.b1;
-                    if (a.v.b2 != b.v.b2) return a.v.b2 < b.v.b2;
-                    return a.v.dst < b.v.dst;
-                });
-            }
-            ps.v3.reserve(tmp3.size());
-            ps.t3.reserve(tmp3.size());
-            for (const Tmp3& e : tmp3) {
-                ps.v3.push_back(e.v);
-                ps.t3.push_back(e.t);
-            }
-            if (tmp4.size() > 1) {
-                std::sort(tmp4.begin(), tmp4.end(), [](const Tmp4& a, const Tmp4& b) {
-                    if (a.v.b0 != b.v.b0) return a.v.b0 < b.v.b0;
-                    if (a.v.b1 != b.v.b1) return a.v.b1 < b.v.b1;
-                    if (a.v.b2 != b.v.b2) return a.v.b2 < b.v.b2;
-                    if (a.v.b3 != b.v.b3) return a.v.b3 < b.v.b3;
-                    return a.v.dst < b.v.dst;
-                });
-            }
-            ps.v4.reserve(tmp4.size());
-            ps.t4.reserve(tmp4.size());
-            for (const Tmp4& e : tmp4) {
-                ps.v4.push_back(e.v);
-                ps.t4.push_back(e.t);
-            }
-        } else {
-            if (ps.v3.size() > 1) {
-                std::sort(ps.v3.begin(), ps.v3.end(), [](const PackedSkin3& a, const PackedSkin3& b) {
-                    if (a.b0 != b.b0) return a.b0 < b.b0;
-                    if (a.b1 != b.b1) return a.b1 < b.b1;
-                    if (a.b2 != b.b2) return a.b2 < b.b2;
-                    return a.dst < b.dst;
-                });
-            }
-            if (ps.v4.size() > 1) {
-                std::sort(ps.v4.begin(), ps.v4.end(), [](const PackedSkin4& a, const PackedSkin4& b) {
-                    if (a.b0 != b.b0) return a.b0 < b.b0;
-                    if (a.b1 != b.b1) return a.b1 < b.b1;
-                    if (a.b2 != b.b2) return a.b2 < b.b2;
-                    if (a.b3 != b.b3) return a.b3 < b.b3;
-                    return a.dst < b.dst;
-                });
-            }
-        }
-
-        ps.approx_bytes = ps.v0.size() * sizeof(PackedSkin0) + ps.v1.size() * sizeof(PackedSkin1) +
-                          ps.runs1.size() * sizeof(BoneRun1) + ps.v2.size() * sizeof(PackedSkin2) +
-                          ps.runs2.size() * sizeof(BoneRun2) + ps.v3.size() * sizeof(PackedSkin3) +
-                          ps.v4.size() * sizeof(PackedSkin4) + ps.bone_used.size() +
-                          (ps.t0.size() + ps.t1.size() + ps.t2.size() + ps.t3.size() + ps.t4.size()) * sizeof(Vector4);
+        ps.chunk_offsets.push_back(uint32_t(ps.runs.size()));
+        ps.approx_bytes = ps.v0.capacity() * sizeof(PackedSkin0) + ps.v1.capacity() * sizeof(PackedSkin1) +
+                          ps.runs.capacity() * sizeof(SkinRun) + ps.v2.capacity() * sizeof(PackedSkin2) +
+                          ps.chunk_offsets.capacity() * sizeof(uint32_t) + ps.v3.capacity() * sizeof(PackedSkin3) +
+                          ps.v4.capacity() * sizeof(PackedSkin4) + ps.bone_used.capacity() +
+                          (ps.t0.capacity() + ps.t1.capacity() + ps.t2.capacity() + ps.t3.capacity() +
+                           ps.t4.capacity()) * sizeof(Vector4);
         if (ps.approx_bytes > kMaxBytes) return nullptr;
         evict_to_fit(ps.approx_bytes, &mesh);
         ps.last_use = ++tick;
         total_bytes += ps.approx_bytes;
-        auto [ins_it, _] = entries.emplace(&mesh, std::move(ps));
+        auto [ins_it, _] = entries.emplace(&mesh, std::make_shared<PackedSkin>(std::move(ps)));
         last_mesh = &mesh;
-        last_entry = &ins_it->second;
+        last_entry = ins_it->second;
         return last_entry;
     }
 };
@@ -1129,19 +1027,6 @@ inline void neon_store_packed_pn(OutVertex& dst, float32x4_t p, float32x4_t n) {
     vst1_f32(&dst.normal.x, vget_low_f32(n));
     vst1_lane_f32(&dst.normal.z, vget_high_f32(n), 0);
     if constexpr (std::is_same_v<OutVertex, SkinnedVertex> && !HasTangents) dst.tangent = {0.0f, 0.0f, 0.0f, 0.0f};
-}
-
-template <typename OutVertex, bool HasTangents = false>
-inline void neon_store_packed_pos(OutVertex& dst, float32x4_t p) {
-    vst1_f32(&dst.position.x, vget_low_f32(p));
-    vst1_lane_f32(&dst.position.z, vget_high_f32(p), 0);
-    if constexpr (std::is_same_v<OutVertex, SkinnedVertex> && !HasTangents) dst.tangent = {0.0f, 0.0f, 0.0f, 0.0f};
-}
-
-template <typename OutVertex>
-inline void neon_store_packed_nrm(OutVertex& dst, float32x4_t n) {
-    vst1_f32(&dst.normal.x, vget_low_f32(n));
-    vst1_lane_f32(&dst.normal.z, vget_high_f32(n), 0);
 }
 
 template <typename OutVertex>
@@ -1480,46 +1365,32 @@ inline void neon_eval_v4_general(const PackedSkin4* vk, const Vector4* tk, const
 }
 
 template <typename OutVertex, bool AllUniformOrtho, bool HasTangents>
-void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, const Matrix4* pose_m,
-                      const Matrix4* norm_m, OutVertex* out_v) {
+void skin_packed_neon(const PackedSkin& ps, uint32_t first, uint32_t last, OrthoKind ortho, float inv_scale,
+                      const Matrix4* pose_m, const Matrix4* norm_m, OutVertex* out_v) {
     (void)ortho;
     (void)inv_scale;
     (void)norm_m;
-    // Copy used bone poses into a 16-byte-aligned L1-hot array with m[3]=m[7]=m[11]=0 guaranteed
-    // so transformed normals/tangents always have lane 3 == 0 (enabling zero-mask neon_unit3_x4).
-    const size_t nb = ps.max_bone_plus_one;
-    alignas(16) Matrix4 stack_poses[64];
-    static std::vector<Matrix4> heap_poses;
-    Matrix4* ap = stack_poses;
-    if (nb > 64) {
-        heap_poses.resize(nb);
-        ap = heap_poses.data();
-    }
-    for (size_t i = 0; i < nb; ++i) {
-        if (!ps.bone_used[i]) continue;
-        ap[i] = pose_m[i];
-        ap[i].m[3] = 0.0f;
-        ap[i].m[7] = 0.0f;
-        ap[i].m[11] = 0.0f;
-    }
-
-    // 0-bone vertices: copy raw source position, normal (and tangent) unchanged.
-    for (size_t i = 0; i < ps.v0.size(); ++i) {
-        const PackedSkin0& v = ps.v0[i];
-        if constexpr (HasTangents) {
-            write_skinned_vertex(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz}, ps.t0[i]);
-        } else {
-            write_skinned_vertex_no_tan(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz});
+    const Matrix4* ap = pose_m;
+    for (uint32_t ri = first; ri < last; ++ri) {
+        const SkinRun& run = ps.runs[ri];
+        // 0-bone vertices: copy raw source position, normal (and tangent) unchanged.
+        if (run.influences == 0) {
+            for (size_t i = run.begin; i < run.end; ++i) {
+                const PackedSkin0& v = ps.v0[i];
+                if constexpr (HasTangents) {
+                    write_skinned_vertex(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz}, ps.t0[i]);
+                } else {
+                    write_skinned_vertex_no_tan(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz});
+                }
+            }
         }
-    }
 
-    // 1-bone vertices grouped by bone index: load bone matrix ONCE per run.
-    if (!ps.runs1.empty()) {
-        const PackedSkin1* v1 = ps.v1.data();
-        const Vector4* t1 = HasTangents ? ps.t1.data() : nullptr;
-        if constexpr (AllUniformOrtho) {
-            const bool unit_scale = (ortho == OrthoKind::Orthonormal);
-            for (const BoneRun1& run : ps.runs1) {
+        // 1-bone vertices grouped by bone index: load bone matrix ONCE per run.
+        if (run.influences == 1) {
+            const PackedSkin1* v1 = ps.v1.data();
+            const Vector4* t1 = HasTangents ? ps.t1.data() : nullptr;
+            if constexpr (AllUniformOrtho) {
+                const bool unit_scale = (ortho == OrthoKind::Orthonormal);
                 const float* mp = ap[run.b0].m;
                 const float32x4_t c0 = vld1q_f32(mp + 0);
                 const float32x4_t c1 = vld1q_f32(mp + 4);
@@ -1553,7 +1424,6 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                     nbv = vmlaq_lane_f32(nbv, nc2, b45, 1);
                     // Orthonormal/uniform-ortho rotated unit normal & tangent are already unit length: zero rsqrt!
                     neon_store_packed_pn<OutVertex, HasTangents>(out_v[a.dst], pa, na);
-                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[b.dst], pb, nbv);
                     if constexpr (HasTangents) {
                         const Vector4& ta_s = t1[i];
                         const Vector4& tb_s = t1[i + 1];
@@ -1566,7 +1436,10 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         ta = vmlaq_lane_f32(ta, nc2, ta23, 0);
                         tb = vmlaq_lane_f32(tb, nc2, tb23, 0);
                         neon_store_packed_tan(out_v[a.dst], ta, ta_s.w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[b.dst], pb, nbv);
                         neon_store_packed_tan(out_v[b.dst], tb, tb_s.w);
+                    } else {
+                        neon_store_packed_pn<OutVertex, false>(out_v[b.dst], pb, nbv);
                     }
                 }
                 if (i < end) {
@@ -1590,9 +1463,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         neon_store_packed_tan(out_v[a.dst], ta, ta_s.w);
                     }
                 }
-            }
-        } else {
-            for (const BoneRun1& run : ps.runs1) {
+            } else {
                 const float* mp = ap[run.b0].m;
                 const float* nm = norm_m[run.b0].m;
                 const float32x4_t c0 = vld1q_f32(mp + 0), c1 = vld1q_f32(mp + 4);
@@ -1601,7 +1472,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                 uint32_t i = run.begin;
                 const uint32_t end = run.end;
                 for (; i + 3 < end; i += 4) {
-                    float32x4_t nv[4], tv[4];
+                    float32x4_t pv[4], nv[4], tv[4];
                     float tw[4];
                     uint32_t dsts[4];
                     for (int k = 0; k < 4; ++k) {
@@ -1615,7 +1486,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         n = vmlaq_lane_f32(n, nc1, a45, 0);
                         p = vmlaq_lane_f32(p, c2, a23, 0);
                         n = vmlaq_lane_f32(n, nc2, a45, 1);
-                        neon_store_packed_pos<OutVertex, HasTangents>(out_v[dsts[k]], p);
+                        pv[k] = p;
                         nv[k] = n;
                         if constexpr (HasTangents) {
                             const Vector4& ts = t1[idx];
@@ -1625,10 +1496,10 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         }
                     }
                     neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-                    if constexpr (HasTangents) {
-                        neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
-                        for (int k = 0; k < 4; ++k) neon_store_packed_tan(out_v[dsts[k]], tv[k], tw[k]);
+                    if constexpr (HasTangents) neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
+                    for (int k = 0; k < 4; ++k) {
+                        neon_store_packed_pn<OutVertex, HasTangents>(out_v[dsts[k]], pv[k], nv[k]);
+                        if constexpr (HasTangents) neon_store_packed_tan(out_v[dsts[k]], tv[k], tw[k]);
                     }
                 }
                 for (; i < end; ++i) {
@@ -1651,15 +1522,13 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                 }
             }
         }
-    }
 
-    // 2-bone vertices grouped by (b0, b1) pair: hoist M0 and dM = M1 - M0 once per pair,
-    // blend column-by-column in-register (zero matrix loads per vertex), and batch-normalize 4 normals/tangents.
-    if (!ps.runs2.empty()) {
-        const PackedSkin2* v2 = ps.v2.data();
-        const Vector4* t2 = HasTangents ? ps.t2.data() : nullptr;
-        if constexpr (AllUniformOrtho) {
-            for (const BoneRun2& run : ps.runs2) {
+        // 2-bone vertices grouped by (b0, b1) pair: hoist M0 and dM = M1 - M0 once per pair,
+        // blend column-by-column in-register (zero matrix loads per vertex), and batch-normalize 4 normals/tangents.
+        if (run.influences == 2) {
+            const PackedSkin2* v2 = ps.v2.data();
+            const Vector4* t2 = HasTangents ? ps.t2.data() : nullptr;
+            if constexpr (AllUniformOrtho) {
                 const float* m0 = ap[run.b0].m;
                 const float* m1 = ap[run.b1].m;
                 const float32x4_t a0 = vld1q_f32(m0 + 0), d0 = vsubq_f32(vld1q_f32(m1 + 0), a0);
@@ -1669,7 +1538,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                 uint32_t i = run.begin;
                 const uint32_t end = run.end;
                 for (; i + 3 < end; i += 4) {
-                    float32x4_t nv[4], tv[4];
+                    float32x4_t pv[4], nv[4], tv[4];
                     float tw[4];
                     uint32_t dsts[4];
                     for (int k = 0; k < 4; ++k) {
@@ -1698,14 +1567,14 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         p = vmlaq_lane_f32(p, col, v23, 0);
                         n = vmlaq_lane_f32(n, col, v45, 1);
                         if constexpr (HasTangents) tv[k] = vmlaq_lane_f32(t, col, t23, 0);
-                        neon_store_packed_pos<OutVertex, HasTangents>(out_v[dsts[k]], p);
+                        pv[k] = p;
                         nv[k] = n;
                     }
                     neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-                    if constexpr (HasTangents) {
-                        neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
-                        for (int k = 0; k < 4; ++k) neon_store_packed_tan(out_v[dsts[k]], tv[k], tw[k]);
+                    if constexpr (HasTangents) neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
+                    for (int k = 0; k < 4; ++k) {
+                        neon_store_packed_pn<OutVertex, HasTangents>(out_v[dsts[k]], pv[k], nv[k]);
+                        if constexpr (HasTangents) neon_store_packed_tan(out_v[dsts[k]], tv[k], tw[k]);
                     }
                 }
                 for (; i < end; ++i) {
@@ -1734,9 +1603,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                     neon_store_packed_pn<OutVertex, HasTangents>(out_v[v.dst], p, neon_unit3_z0(n));
                     if constexpr (HasTangents) neon_store_packed_tan(out_v[v.dst], neon_unit3_z0(t), t2[i].w);
                 }
-            }
-        } else {
-            for (const BoneRun2& run : ps.runs2) {
+            } else {
                 const float* m0 = ap[run.b0].m;
                 const float* m1 = ap[run.b1].m;
                 const float* nm0 = norm_m[run.b0].m;
@@ -1744,7 +1611,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                 uint32_t i = run.begin;
                 const uint32_t end = run.end;
                 for (; i + 3 < end; i += 4) {
-                    float32x4_t nv[4], tv[4];
+                    float32x4_t pv[4], nv[4], tv[4];
                     float tw[4];
                     uint32_t dsts[4];
                     for (int k = 0; k < 4; ++k) {
@@ -1768,7 +1635,7 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         const float32x4_t n1 = vmlaq_lane_f32(
                             vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(nm1 + 0), v23, 1), vld1q_f32(nm1 + 4), v45, 0),
                             vld1q_f32(nm1 + 8), v45, 1);
-                        neon_store_packed_pos<OutVertex, HasTangents>(out_v[dsts[k]], p);
+                        pv[k] = p;
                         nv[k] = vmlaq_n_f32(vmulq_n_f32(n0, w0), n1, w1);
                         if constexpr (HasTangents) {
                             const Vector4& ts = t2[idx];
@@ -1784,10 +1651,10 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                         }
                     }
                     neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-                    if constexpr (HasTangents) {
-                        neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
-                        for (int k = 0; k < 4; ++k) neon_store_packed_tan(out_v[dsts[k]], tv[k], tw[k]);
+                    if constexpr (HasTangents) neon_unit3_x4(tv[0], tv[1], tv[2], tv[3]);
+                    for (int k = 0; k < 4; ++k) {
+                        neon_store_packed_pn<OutVertex, HasTangents>(out_v[dsts[k]], pv[k], nv[k]);
+                        if constexpr (HasTangents) neon_store_packed_tan(out_v[dsts[k]], tv[k], tw[k]);
                     }
                 }
                 for (; i < end; ++i) {
@@ -1825,240 +1692,227 @@ void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, co
                 }
             }
         }
-    }
 
-    // 3-bone vertices (sorted by (b0, b1, b2)): process contiguous bone-triple runs, hoisting
-    // bone matrix loads across 4-vertex (2-vertex with tangents) chunks with bit-equivalent ops.
-    if (!ps.v3.empty()) {
-        const PackedSkin3* v3 = ps.v3.data();
-        const Vector4* t3 = HasTangents ? ps.t3.data() : nullptr;
-        const size_t n3 = ps.v3.size();
-        size_t r = 0;
-        while (r < n3) {
-            const uint16_t b0 = v3[r].b0, b1 = v3[r].b1, b2 = v3[r].b2;
-            size_t end = r + 1;
-            while (end < n3 && v3[end].b0 == b0 && v3[end].b1 == b1 && v3[end].b2 == b2) ++end;
-            const float* m0 = ap[b0].m;
-            const float* m1 = ap[b1].m;
-            const float* m2 = ap[b2].m;
-            const float* nm0 = AllUniformOrtho ? nullptr : norm_m[b0].m;
-            const float* nm1 = AllUniformOrtho ? nullptr : norm_m[b1].m;
-            const float* nm2 = AllUniformOrtho ? nullptr : norm_m[b2].m;
-            (void)nm0;
-            (void)nm1;
-            (void)nm2;
-            size_t i = r;
-            if constexpr (!HasTangents) {
-                for (; i + 3 < end; i += 4) {
-                    float32x4_t pv[4], nv[4], tv[4];
-                    if constexpr (AllUniformOrtho) {
-                        neon_eval_v3_ortho<4, false>(v3 + i, nullptr, m0, m1, m2, pv, nv, tv);
-                    } else {
-                        neon_eval_v3_general<4, false>(v3 + i, nullptr, m0, m1, m2, nm0, nm1, nm2, pv, nv, tv);
+        // 3-bone vertices: process contiguous bone-triple runs, hoisting
+        // bone matrix loads across 4-vertex (2-vertex with tangents) chunks with bit-equivalent ops.
+        if (run.influences == 3) {
+            const PackedSkin3* v3 = ps.v3.data();
+            const Vector4* t3 = HasTangents ? ps.t3.data() : nullptr;
+            const size_t n3 = run.end;
+            size_t r = run.begin;
+            while (r < n3) {
+                const uint16_t b0 = v3[r].b0, b1 = v3[r].b1, b2 = v3[r].b2;
+                size_t end = r + 1;
+                while (end < n3 && v3[end].b0 == b0 && v3[end].b1 == b1 && v3[end].b2 == b2) ++end;
+                const float* m0 = ap[b0].m;
+                const float* m1 = ap[b1].m;
+                const float* m2 = ap[b2].m;
+                const float* nm0 = AllUniformOrtho ? nullptr : norm_m[b0].m;
+                const float* nm1 = AllUniformOrtho ? nullptr : norm_m[b1].m;
+                const float* nm2 = AllUniformOrtho ? nullptr : norm_m[b2].m;
+                (void)nm0;
+                (void)nm1;
+                (void)nm2;
+                size_t i = r;
+                if constexpr (!HasTangents) {
+                    for (; i + 3 < end; i += 4) {
+                        float32x4_t pv[4], nv[4], tv[4];
+                        if constexpr (AllUniformOrtho) {
+                            neon_eval_v3_ortho<4, false>(v3 + i, nullptr, m0, m1, m2, pv, nv, tv);
+                        } else {
+                            neon_eval_v3_general<4, false>(v3 + i, nullptr, m0, m1, m2, nm0, nm1, nm2, pv, nv, tv);
+                        }
+                        neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                        for (int k = 0; k < 4; ++k)
+                            neon_store_packed_pn<OutVertex, false>(out_v[v3[i + k].dst], pv[k], nv[k]);
                     }
-                    uint32_t dsts[4];
-                    for (int k = 0; k < 4; ++k) {
-                        dsts[k] = v3[i + size_t(k)].dst;
-                        neon_store_packed_pos<OutVertex, false>(out_v[dsts[k]], pv[k]);
-                    }
-                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-                }
-            } else {
-                for (; i + 3 < end; i += 4) {
-                    float32x4_t pv0[2], nv0[2], tv0[2];
-                    if constexpr (AllUniformOrtho) {
-                        neon_eval_v3_ortho<2, true>(v3 + i, t3 + i, m0, m1, m2, pv0, nv0, tv0);
-                    } else {
-                        neon_eval_v3_general<2, true>(v3 + i, t3 + i, m0, m1, m2, nm0, nm1, nm2, pv0, nv0, tv0);
-                    }
-                    const uint32_t d0 = v3[i + 0].dst, d1 = v3[i + 1].dst;
-                    neon_store_packed_pos<OutVertex, true>(out_v[d0], pv0[0]);
-                    neon_store_packed_pos<OutVertex, true>(out_v[d1], pv0[1]);
-                    float32x4_t pv1[2], nv1[2], tv1[2];
-                    if constexpr (AllUniformOrtho) {
-                        neon_eval_v3_ortho<2, true>(v3 + i + 2, t3 + i + 2, m0, m1, m2, pv1, nv1, tv1);
-                    } else {
-                        neon_eval_v3_general<2, true>(v3 + i + 2, t3 + i + 2, m0, m1, m2, nm0, nm1, nm2, pv1, nv1, tv1);
-                    }
-                    const uint32_t d2 = v3[i + 2].dst, d3 = v3[i + 3].dst;
-                    neon_store_packed_pos<OutVertex, true>(out_v[d2], pv1[0]);
-                    neon_store_packed_pos<OutVertex, true>(out_v[d3], pv1[1]);
-                    neon_unit3_x4(nv0[0], nv0[1], nv1[0], nv1[1]);
-                    neon_store_packed_nrm(out_v[d0], nv0[0]);
-                    neon_store_packed_nrm(out_v[d1], nv0[1]);
-                    neon_store_packed_nrm(out_v[d2], nv1[0]);
-                    neon_store_packed_nrm(out_v[d3], nv1[1]);
-                    neon_unit3_x4(tv0[0], tv0[1], tv1[0], tv1[1]);
-                    neon_store_packed_tan(out_v[d0], tv0[0], t3[i + 0].w);
-                    neon_store_packed_tan(out_v[d1], tv0[1], t3[i + 1].w);
-                    neon_store_packed_tan(out_v[d2], tv1[0], t3[i + 2].w);
-                    neon_store_packed_tan(out_v[d3], tv1[1], t3[i + 3].w);
-                }
-            }
-            if (i + 1 < end) {
-                float32x4_t pv[2], nv[2], tv[2];
-                if constexpr (AllUniformOrtho) {
-                    neon_eval_v3_ortho<2, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, pv, nv, tv);
                 } else {
-                    neon_eval_v3_general<2, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, nm0, nm1,
-                                                         nm2, pv, nv, tv);
-                }
-                for (int k = 0; k < 2; ++k) {
-                    const uint32_t dst = v3[i + size_t(k)].dst;
-                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[k], neon_unit3_z0(nv[k]));
-                    if constexpr (HasTangents) {
-                        neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[k]), t3[i + size_t(k)].w);
+                    for (; i + 3 < end; i += 4) {
+                        float32x4_t pv0[2], nv0[2], tv0[2];
+                        if constexpr (AllUniformOrtho) {
+                            neon_eval_v3_ortho<2, true>(v3 + i, t3 + i, m0, m1, m2, pv0, nv0, tv0);
+                        } else {
+                            neon_eval_v3_general<2, true>(v3 + i, t3 + i, m0, m1, m2, nm0, nm1, nm2, pv0, nv0, tv0);
+                        }
+                        const uint32_t d0 = v3[i + 0].dst, d1 = v3[i + 1].dst;
+                        float32x4_t pv1[2], nv1[2], tv1[2];
+                        if constexpr (AllUniformOrtho) {
+                            neon_eval_v3_ortho<2, true>(v3 + i + 2, t3 + i + 2, m0, m1, m2, pv1, nv1, tv1);
+                        } else {
+                            neon_eval_v3_general<2, true>(v3 + i + 2, t3 + i + 2, m0, m1, m2, nm0, nm1, nm2, pv1, nv1, tv1);
+                        }
+                        const uint32_t d2 = v3[i + 2].dst, d3 = v3[i + 3].dst;
+                        neon_unit3_x4(nv0[0], nv0[1], nv1[0], nv1[1]);
+                        neon_unit3_x4(tv0[0], tv0[1], tv1[0], tv1[1]);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d0], pv0[0], nv0[0]);
+                        neon_store_packed_tan(out_v[d0], tv0[0], t3[i + 0].w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d1], pv0[1], nv0[1]);
+                        neon_store_packed_tan(out_v[d1], tv0[1], t3[i + 1].w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d2], pv1[0], nv1[0]);
+                        neon_store_packed_tan(out_v[d2], tv1[0], t3[i + 2].w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d3], pv1[1], nv1[1]);
+                        neon_store_packed_tan(out_v[d3], tv1[1], t3[i + 3].w);
                     }
                 }
-                i += 2;
-            }
-            if (i < end) {
-                float32x4_t pv[1], nv[1], tv[1];
-                if constexpr (AllUniformOrtho) {
-                    neon_eval_v3_ortho<1, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, pv, nv, tv);
-                } else {
-                    neon_eval_v3_general<1, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, nm0, nm1,
-                                                         nm2, pv, nv, tv);
+                if (i + 1 < end) {
+                    float32x4_t pv[2], nv[2], tv[2];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v3_ortho<2, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, pv, nv, tv);
+                    } else {
+                        neon_eval_v3_general<2, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, nm0, nm1,
+                                                             nm2, pv, nv, tv);
+                    }
+                    for (int k = 0; k < 2; ++k) {
+                        const uint32_t dst = v3[i + size_t(k)].dst;
+                        neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[k], neon_unit3_z0(nv[k]));
+                        if constexpr (HasTangents) {
+                            neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[k]), t3[i + size_t(k)].w);
+                        }
+                    }
+                    i += 2;
                 }
-                const uint32_t dst = v3[i].dst;
-                neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[0], neon_unit3_z0(nv[0]));
-                if constexpr (HasTangents) neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[0]), t3[i].w);
+                if (i < end) {
+                    float32x4_t pv[1], nv[1], tv[1];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v3_ortho<1, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, pv, nv, tv);
+                    } else {
+                        neon_eval_v3_general<1, HasTangents>(v3 + i, HasTangents ? t3 + i : nullptr, m0, m1, m2, nm0, nm1,
+                                                             nm2, pv, nv, tv);
+                    }
+                    const uint32_t dst = v3[i].dst;
+                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[0], neon_unit3_z0(nv[0]));
+                    if constexpr (HasTangents) neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[0]), t3[i].w);
+                }
+                r = end;
             }
-            r = end;
         }
-    }
 
-    // 4-bone vertices (sorted by (b0, b1, b2, b3)): process contiguous bone-quad runs, hoisting
-    // bone matrix loads across 4-vertex (2-vertex with tangents) chunks with bit-equivalent ops.
-    if (!ps.v4.empty()) {
-        const PackedSkin4* v4 = ps.v4.data();
-        const Vector4* t4 = HasTangents ? ps.t4.data() : nullptr;
-        const size_t n4 = ps.v4.size();
-        size_t r = 0;
-        while (r < n4) {
-            const uint16_t b0 = v4[r].b0, b1 = v4[r].b1, b2 = v4[r].b2, b3 = v4[r].b3;
-            size_t end = r + 1;
-            while (end < n4 && v4[end].b0 == b0 && v4[end].b1 == b1 && v4[end].b2 == b2 && v4[end].b3 == b3) ++end;
-            const float* m0 = ap[b0].m;
-            const float* m1 = ap[b1].m;
-            const float* m2 = ap[b2].m;
-            const float* m3 = ap[b3].m;
-            const float* nm0 = AllUniformOrtho ? nullptr : norm_m[b0].m;
-            const float* nm1 = AllUniformOrtho ? nullptr : norm_m[b1].m;
-            const float* nm2 = AllUniformOrtho ? nullptr : norm_m[b2].m;
-            const float* nm3 = AllUniformOrtho ? nullptr : norm_m[b3].m;
-            (void)nm0;
-            (void)nm1;
-            (void)nm2;
-            (void)nm3;
-            size_t i = r;
-            if constexpr (!HasTangents) {
-                for (; i + 3 < end; i += 4) {
-                    float32x4_t pv[4], nv[4], tv[4];
-                    if constexpr (AllUniformOrtho) {
-                        neon_eval_v4_ortho<4, false>(v4 + i, nullptr, m0, m1, m2, m3, pv, nv, tv);
-                    } else {
-                        neon_eval_v4_general<4, false>(v4 + i, nullptr, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv, nv, tv);
+        // 4-bone vertices: process contiguous bone-quad runs, hoisting
+        // bone matrix loads across 4-vertex (2-vertex with tangents) chunks with bit-equivalent ops.
+        if (run.influences == 4) {
+            const PackedSkin4* v4 = ps.v4.data();
+            const Vector4* t4 = HasTangents ? ps.t4.data() : nullptr;
+            const size_t n4 = run.end;
+            size_t r = run.begin;
+            while (r < n4) {
+                const uint16_t b0 = v4[r].b0, b1 = v4[r].b1, b2 = v4[r].b2, b3 = v4[r].b3;
+                size_t end = r + 1;
+                while (end < n4 && v4[end].b0 == b0 && v4[end].b1 == b1 && v4[end].b2 == b2 && v4[end].b3 == b3) ++end;
+                const float* m0 = ap[b0].m;
+                const float* m1 = ap[b1].m;
+                const float* m2 = ap[b2].m;
+                const float* m3 = ap[b3].m;
+                const float* nm0 = AllUniformOrtho ? nullptr : norm_m[b0].m;
+                const float* nm1 = AllUniformOrtho ? nullptr : norm_m[b1].m;
+                const float* nm2 = AllUniformOrtho ? nullptr : norm_m[b2].m;
+                const float* nm3 = AllUniformOrtho ? nullptr : norm_m[b3].m;
+                (void)nm0;
+                (void)nm1;
+                (void)nm2;
+                (void)nm3;
+                size_t i = r;
+                if constexpr (!HasTangents) {
+                    for (; i + 3 < end; i += 4) {
+                        float32x4_t pv[4], nv[4], tv[4];
+                        if constexpr (AllUniformOrtho) {
+                            neon_eval_v4_ortho<4, false>(v4 + i, nullptr, m0, m1, m2, m3, pv, nv, tv);
+                        } else {
+                            neon_eval_v4_general<4, false>(v4 + i, nullptr, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv, nv, tv);
+                        }
+                        neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                        for (int k = 0; k < 4; ++k)
+                            neon_store_packed_pn<OutVertex, false>(out_v[v4[i + k].dst], pv[k], nv[k]);
                     }
-                    uint32_t dsts[4];
-                    for (int k = 0; k < 4; ++k) {
-                        dsts[k] = v4[i + size_t(k)].dst;
-                        neon_store_packed_pos<OutVertex, false>(out_v[dsts[k]], pv[k]);
-                    }
-                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
-                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
-                }
-            } else {
-                for (; i + 3 < end; i += 4) {
-                    float32x4_t pv0[2], nv0[2], tv0[2];
-                    if constexpr (AllUniformOrtho) {
-                        neon_eval_v4_ortho<2, true>(v4 + i, t4 + i, m0, m1, m2, m3, pv0, nv0, tv0);
-                    } else {
-                        neon_eval_v4_general<2, true>(v4 + i, t4 + i, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv0, nv0, tv0);
-                    }
-                    const uint32_t d0 = v4[i + 0].dst, d1 = v4[i + 1].dst;
-                    neon_store_packed_pos<OutVertex, true>(out_v[d0], pv0[0]);
-                    neon_store_packed_pos<OutVertex, true>(out_v[d1], pv0[1]);
-                    float32x4_t pv1[2], nv1[2], tv1[2];
-                    if constexpr (AllUniformOrtho) {
-                        neon_eval_v4_ortho<2, true>(v4 + i + 2, t4 + i + 2, m0, m1, m2, m3, pv1, nv1, tv1);
-                    } else {
-                        neon_eval_v4_general<2, true>(v4 + i + 2, t4 + i + 2, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv1,
-                                                      nv1, tv1);
-                    }
-                    const uint32_t d2 = v4[i + 2].dst, d3 = v4[i + 3].dst;
-                    neon_store_packed_pos<OutVertex, true>(out_v[d2], pv1[0]);
-                    neon_store_packed_pos<OutVertex, true>(out_v[d3], pv1[1]);
-                    neon_unit3_x4(nv0[0], nv0[1], nv1[0], nv1[1]);
-                    neon_store_packed_nrm(out_v[d0], nv0[0]);
-                    neon_store_packed_nrm(out_v[d1], nv0[1]);
-                    neon_store_packed_nrm(out_v[d2], nv1[0]);
-                    neon_store_packed_nrm(out_v[d3], nv1[1]);
-                    neon_unit3_x4(tv0[0], tv0[1], tv1[0], tv1[1]);
-                    neon_store_packed_tan(out_v[d0], tv0[0], t4[i + 0].w);
-                    neon_store_packed_tan(out_v[d1], tv0[1], t4[i + 1].w);
-                    neon_store_packed_tan(out_v[d2], tv1[0], t4[i + 2].w);
-                    neon_store_packed_tan(out_v[d3], tv1[1], t4[i + 3].w);
-                }
-            }
-            if (i + 1 < end) {
-                float32x4_t pv[2], nv[2], tv[2];
-                if constexpr (AllUniformOrtho) {
-                    neon_eval_v4_ortho<2, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, pv, nv,
-                                                       tv);
                 } else {
-                    neon_eval_v4_general<2, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, nm0,
-                                                         nm1, nm2, nm3, pv, nv, tv);
-                }
-                for (int k = 0; k < 2; ++k) {
-                    const uint32_t dst = v4[i + size_t(k)].dst;
-                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[k], neon_unit3_z0(nv[k]));
-                    if constexpr (HasTangents) {
-                        neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[k]), t4[i + size_t(k)].w);
+                    for (; i + 3 < end; i += 4) {
+                        float32x4_t pv0[2], nv0[2], tv0[2];
+                        if constexpr (AllUniformOrtho) {
+                            neon_eval_v4_ortho<2, true>(v4 + i, t4 + i, m0, m1, m2, m3, pv0, nv0, tv0);
+                        } else {
+                            neon_eval_v4_general<2, true>(v4 + i, t4 + i, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv0, nv0, tv0);
+                        }
+                        const uint32_t d0 = v4[i + 0].dst, d1 = v4[i + 1].dst;
+                        float32x4_t pv1[2], nv1[2], tv1[2];
+                        if constexpr (AllUniformOrtho) {
+                            neon_eval_v4_ortho<2, true>(v4 + i + 2, t4 + i + 2, m0, m1, m2, m3, pv1, nv1, tv1);
+                        } else {
+                            neon_eval_v4_general<2, true>(v4 + i + 2, t4 + i + 2, m0, m1, m2, m3, nm0, nm1, nm2, nm3, pv1,
+                                                          nv1, tv1);
+                        }
+                        const uint32_t d2 = v4[i + 2].dst, d3 = v4[i + 3].dst;
+                        neon_unit3_x4(nv0[0], nv0[1], nv1[0], nv1[1]);
+                        neon_unit3_x4(tv0[0], tv0[1], tv1[0], tv1[1]);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d0], pv0[0], nv0[0]);
+                        neon_store_packed_tan(out_v[d0], tv0[0], t4[i + 0].w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d1], pv0[1], nv0[1]);
+                        neon_store_packed_tan(out_v[d1], tv0[1], t4[i + 1].w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d2], pv1[0], nv1[0]);
+                        neon_store_packed_tan(out_v[d2], tv1[0], t4[i + 2].w);
+                        neon_store_packed_pn<OutVertex, true>(out_v[d3], pv1[1], nv1[1]);
+                        neon_store_packed_tan(out_v[d3], tv1[1], t4[i + 3].w);
                     }
                 }
-                i += 2;
-            }
-            if (i < end) {
-                float32x4_t pv[1], nv[1], tv[1];
-                if constexpr (AllUniformOrtho) {
-                    neon_eval_v4_ortho<1, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, pv, nv,
-                                                       tv);
-                } else {
-                    neon_eval_v4_general<1, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, nm0,
-                                                         nm1, nm2, nm3, pv, nv, tv);
+                if (i + 1 < end) {
+                    float32x4_t pv[2], nv[2], tv[2];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v4_ortho<2, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, pv, nv,
+                                                           tv);
+                    } else {
+                        neon_eval_v4_general<2, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, nm0,
+                                                             nm1, nm2, nm3, pv, nv, tv);
+                    }
+                    for (int k = 0; k < 2; ++k) {
+                        const uint32_t dst = v4[i + size_t(k)].dst;
+                        neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[k], neon_unit3_z0(nv[k]));
+                        if constexpr (HasTangents) {
+                            neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[k]), t4[i + size_t(k)].w);
+                        }
+                    }
+                    i += 2;
                 }
-                const uint32_t dst = v4[i].dst;
-                neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[0], neon_unit3_z0(nv[0]));
-                if constexpr (HasTangents) neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[0]), t4[i].w);
+                if (i < end) {
+                    float32x4_t pv[1], nv[1], tv[1];
+                    if constexpr (AllUniformOrtho) {
+                        neon_eval_v4_ortho<1, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, pv, nv,
+                                                           tv);
+                    } else {
+                        neon_eval_v4_general<1, HasTangents>(v4 + i, HasTangents ? t4 + i : nullptr, m0, m1, m2, m3, nm0,
+                                                             nm1, nm2, nm3, pv, nv, tv);
+                    }
+                    const uint32_t dst = v4[i].dst;
+                    neon_store_packed_pn<OutVertex, HasTangents>(out_v[dst], pv[0], neon_unit3_z0(nv[0]));
+                    if constexpr (HasTangents) neon_store_packed_tan(out_v[dst], neon_unit3_z0(tv[0]), t4[i].w);
+                }
+                r = end;
             }
-            r = end;
         }
     }
 }
 #else
 template <typename OutVertex, bool AllUniformOrtho, bool HasTangents>
-void skin_packed_scalar(const PackedSkin& ps, OrthoKind ortho, float inv_scale, const Matrix4* pose_m,
-                        const Matrix4* norm_m, OutVertex* out_v) {
+void skin_packed_scalar(const PackedSkin& ps, uint32_t first, uint32_t last, OrthoKind ortho, float inv_scale,
+                        const Matrix4* pose_m, const Matrix4* norm_m, OutVertex* out_v) {
     (void)ortho;
     (void)inv_scale;
     (void)norm_m;
-    for (size_t i = 0; i < ps.v0.size(); ++i) {
-        const PackedSkin0& v = ps.v0[i];
-        if constexpr (HasTangents) {
-            write_skinned_vertex(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz}, ps.t0[i]);
-        } else {
-            write_skinned_vertex_no_tan(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz});
+    for (uint32_t ri = first; ri < last; ++ri) {
+        const SkinRun& run = ps.runs[ri];
+        if (run.influences == 0) {
+            for (size_t i = run.begin; i < run.end; ++i) {
+                const PackedSkin0& v = ps.v0[i];
+                if constexpr (HasTangents) {
+                    write_skinned_vertex(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz}, ps.t0[i]);
+                } else {
+                    write_skinned_vertex_no_tan(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz});
+                }
+            }
         }
-    }
 
-    if (!ps.runs1.empty()) {
-        const PackedSkin1* v1 = ps.v1.data();
-        const Vector4* t1 = HasTangents ? ps.t1.data() : nullptr;
-        if constexpr (AllUniformOrtho) {
-            const bool unit_scale = (ortho == OrthoKind::Orthonormal);
-            for (const BoneRun1& run : ps.runs1) {
+        if (run.influences == 1) {
+            const PackedSkin1* v1 = ps.v1.data();
+            const Vector4* t1 = HasTangents ? ps.t1.data() : nullptr;
+            if constexpr (AllUniformOrtho) {
+                const bool unit_scale = (ortho == OrthoKind::Orthonormal);
                 const float* m = pose_m[run.b0].m;
                 const float m0 = m[0], m1 = m[1], m2 = m[2];
                 const float m4 = m[4], m5 = m[5], m6 = m[6];
@@ -2091,9 +1945,7 @@ void skin_packed_scalar(const PackedSkin& ps, OrthoKind ortho, float inv_scale, 
                         write_skinned_vertex_no_tan(out_v[v.dst], p, n);
                     }
                 }
-            }
-        } else {
-            for (const BoneRun1& run : ps.runs1) {
+            } else {
                 const Matrix4& pm = pose_m[run.b0];
                 const Matrix4& nm = norm_m[run.b0];
                 for (uint32_t i = run.begin; i < run.end; ++i) {
@@ -2110,13 +1962,11 @@ void skin_packed_scalar(const PackedSkin& ps, OrthoKind ortho, float inv_scale, 
                 }
             }
         }
-    }
 
-    if (!ps.runs2.empty()) {
-        const PackedSkin2* v2 = ps.v2.data();
-        const Vector4* t2 = HasTangents ? ps.t2.data() : nullptr;
-        if constexpr (AllUniformOrtho) {
-            for (const BoneRun2& run : ps.runs2) {
+        if (run.influences == 2) {
+            const PackedSkin2* v2 = ps.v2.data();
+            const Vector4* t2 = HasTangents ? ps.t2.data() : nullptr;
+            if constexpr (AllUniformOrtho) {
                 const float* a = pose_m[run.b0].m;
                 const float* b = pose_m[run.b1].m;
                 const float d0 = b[0] - a[0], d1 = b[1] - a[1], d2 = b[2] - a[2];
@@ -2146,9 +1996,7 @@ void skin_packed_scalar(const PackedSkin& ps, OrthoKind ortho, float inv_scale, 
                         write_skinned_vertex_no_tan(out_v[v.dst], p, n);
                     }
                 }
-            }
-        } else {
-            for (const BoneRun2& run : ps.runs2) {
+            } else {
                 const Matrix4& pm0 = pose_m[run.b0];
                 const Matrix4& pm1 = pose_m[run.b1];
                 const Matrix4& nm0 = norm_m[run.b0];
@@ -2174,122 +2022,126 @@ void skin_packed_scalar(const PackedSkin& ps, OrthoKind ortho, float inv_scale, 
                 }
             }
         }
-    }
 
-    for (size_t i = 0; i < ps.v3.size(); ++i) {
-        const PackedSkin3& v = ps.v3[i];
-        const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
-        if constexpr (AllUniformOrtho) {
-            const float* m0 = pose_m[v.b0].m;
-            const float* m1 = pose_m[v.b1].m;
-            const float* m2 = pose_m[v.b2].m;
-            const float w0 = v.w0, w1 = v.w1, w2 = v.w2;
-            const float c0 = m0[0] * w0 + m1[0] * w1 + m2[0] * w2;
-            const float c1 = m0[1] * w0 + m1[1] * w1 + m2[1] * w2;
-            const float c2 = m0[2] * w0 + m1[2] * w1 + m2[2] * w2;
-            const float c4 = m0[4] * w0 + m1[4] * w1 + m2[4] * w2;
-            const float c5 = m0[5] * w0 + m1[5] * w1 + m2[5] * w2;
-            const float c6 = m0[6] * w0 + m1[6] * w1 + m2[6] * w2;
-            const float c8 = m0[8] * w0 + m1[8] * w1 + m2[8] * w2;
-            const float c9 = m0[9] * w0 + m1[9] * w1 + m2[9] * w2;
-            const float c10 = m0[10] * w0 + m1[10] * w1 + m2[10] * w2;
-            const float c12 = m0[12] * w0 + m1[12] * w1 + m2[12] * w2;
-            const float c13 = m0[13] * w0 + m1[13] * w1 + m2[13] * w2;
-            const float c14 = m0[14] * w0 + m1[14] * w1 + m2[14] * w2;
-            const Vector3 p{c0 * vp.x + c4 * vp.y + c8 * vp.z + c12,
-                            c1 * vp.x + c5 * vp.y + c9 * vp.z + c13,
-                            c2 * vp.x + c6 * vp.y + c10 * vp.z + c14};
-            const Vector3 n = unit({c0 * vn.x + c4 * vn.y + c8 * vn.z,
-                                    c1 * vn.x + c5 * vn.y + c9 * vn.z,
-                                    c2 * vn.x + c6 * vn.y + c10 * vn.z});
-            if constexpr (HasTangents) {
-                const Vector4& ts = ps.t3[i];
-                const Vector3 td = unit({c0 * ts.x + c4 * ts.y + c8 * ts.z,
-                                         c1 * ts.x + c5 * ts.y + c9 * ts.z,
-                                         c2 * ts.x + c6 * ts.y + c10 * ts.z});
-                write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
-            } else {
-                write_skinned_vertex_no_tan(out_v[v.dst], p, n);
-            }
-        } else {
-            const Vector3 p0 = pose_m[v.b0].point(vp), p1 = pose_m[v.b1].point(vp), p2 = pose_m[v.b2].point(vp);
-            const Vector3 n0 = norm_m[v.b0].vector(vn), n1 = norm_m[v.b1].vector(vn), n2 = norm_m[v.b2].vector(vn);
-            const Vector3 p{p0.x * v.w0 + p1.x * v.w1 + p2.x * v.w2, p0.y * v.w0 + p1.y * v.w1 + p2.y * v.w2,
-                            p0.z * v.w0 + p1.z * v.w1 + p2.z * v.w2};
-            const Vector3 n = unit({n0.x * v.w0 + n1.x * v.w1 + n2.x * v.w2, n0.y * v.w0 + n1.y * v.w1 + n2.y * v.w2,
-                                    n0.z * v.w0 + n1.z * v.w1 + n2.z * v.w2});
-            if constexpr (HasTangents) {
-                const Vector4& ts = ps.t3[i];
-                const Vector3 vt{ts.x, ts.y, ts.z};
-                const Vector3 t0v = pose_m[v.b0].vector(vt), t1v = pose_m[v.b1].vector(vt), t2v = pose_m[v.b2].vector(vt);
-                const Vector3 td = unit({t0v.x * v.w0 + t1v.x * v.w1 + t2v.x * v.w2,
-                                         t0v.y * v.w0 + t1v.y * v.w1 + t2v.y * v.w2,
-                                         t0v.z * v.w0 + t1v.z * v.w1 + t2v.z * v.w2});
-                write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
-            } else {
-                write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+        if (run.influences == 3) {
+            for (size_t i = run.begin; i < run.end; ++i) {
+                const PackedSkin3& v = ps.v3[i];
+                const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
+                if constexpr (AllUniformOrtho) {
+                    const float* m0 = pose_m[v.b0].m;
+                    const float* m1 = pose_m[v.b1].m;
+                    const float* m2 = pose_m[v.b2].m;
+                    const float w0 = v.w0, w1 = v.w1, w2 = v.w2;
+                    const float c0 = m0[0] * w0 + m1[0] * w1 + m2[0] * w2;
+                    const float c1 = m0[1] * w0 + m1[1] * w1 + m2[1] * w2;
+                    const float c2 = m0[2] * w0 + m1[2] * w1 + m2[2] * w2;
+                    const float c4 = m0[4] * w0 + m1[4] * w1 + m2[4] * w2;
+                    const float c5 = m0[5] * w0 + m1[5] * w1 + m2[5] * w2;
+                    const float c6 = m0[6] * w0 + m1[6] * w1 + m2[6] * w2;
+                    const float c8 = m0[8] * w0 + m1[8] * w1 + m2[8] * w2;
+                    const float c9 = m0[9] * w0 + m1[9] * w1 + m2[9] * w2;
+                    const float c10 = m0[10] * w0 + m1[10] * w1 + m2[10] * w2;
+                    const float c12 = m0[12] * w0 + m1[12] * w1 + m2[12] * w2;
+                    const float c13 = m0[13] * w0 + m1[13] * w1 + m2[13] * w2;
+                    const float c14 = m0[14] * w0 + m1[14] * w1 + m2[14] * w2;
+                    const Vector3 p{c0 * vp.x + c4 * vp.y + c8 * vp.z + c12,
+                                    c1 * vp.x + c5 * vp.y + c9 * vp.z + c13,
+                                    c2 * vp.x + c6 * vp.y + c10 * vp.z + c14};
+                    const Vector3 n = unit({c0 * vn.x + c4 * vn.y + c8 * vn.z,
+                                            c1 * vn.x + c5 * vn.y + c9 * vn.z,
+                                            c2 * vn.x + c6 * vn.y + c10 * vn.z});
+                    if constexpr (HasTangents) {
+                        const Vector4& ts = ps.t3[i];
+                        const Vector3 td = unit({c0 * ts.x + c4 * ts.y + c8 * ts.z,
+                                                 c1 * ts.x + c5 * ts.y + c9 * ts.z,
+                                                 c2 * ts.x + c6 * ts.y + c10 * ts.z});
+                        write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
+                    } else {
+                        write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+                    }
+                } else {
+                    const Vector3 p0 = pose_m[v.b0].point(vp), p1 = pose_m[v.b1].point(vp), p2 = pose_m[v.b2].point(vp);
+                    const Vector3 n0 = norm_m[v.b0].vector(vn), n1 = norm_m[v.b1].vector(vn), n2 = norm_m[v.b2].vector(vn);
+                    const Vector3 p{p0.x * v.w0 + p1.x * v.w1 + p2.x * v.w2, p0.y * v.w0 + p1.y * v.w1 + p2.y * v.w2,
+                                    p0.z * v.w0 + p1.z * v.w1 + p2.z * v.w2};
+                    const Vector3 n = unit({n0.x * v.w0 + n1.x * v.w1 + n2.x * v.w2, n0.y * v.w0 + n1.y * v.w1 + n2.y * v.w2,
+                                            n0.z * v.w0 + n1.z * v.w1 + n2.z * v.w2});
+                    if constexpr (HasTangents) {
+                        const Vector4& ts = ps.t3[i];
+                        const Vector3 vt{ts.x, ts.y, ts.z};
+                        const Vector3 t0v = pose_m[v.b0].vector(vt), t1v = pose_m[v.b1].vector(vt), t2v = pose_m[v.b2].vector(vt);
+                        const Vector3 td = unit({t0v.x * v.w0 + t1v.x * v.w1 + t2v.x * v.w2,
+                                                 t0v.y * v.w0 + t1v.y * v.w1 + t2v.y * v.w2,
+                                                 t0v.z * v.w0 + t1v.z * v.w1 + t2v.z * v.w2});
+                        write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
+                    } else {
+                        write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+                    }
+                }
             }
         }
-    }
 
-    for (size_t i = 0; i < ps.v4.size(); ++i) {
-        const PackedSkin4& v = ps.v4[i];
-        const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
-        if constexpr (AllUniformOrtho) {
-            const float* m0 = pose_m[v.b0].m;
-            const float* m1 = pose_m[v.b1].m;
-            const float* m2 = pose_m[v.b2].m;
-            const float* m3 = pose_m[v.b3].m;
-            const float w0 = v.w0, w1 = v.w1, w2 = v.w2, w3 = v.w3;
-            const float c0 = m0[0] * w0 + m1[0] * w1 + m2[0] * w2 + m3[0] * w3;
-            const float c1 = m0[1] * w0 + m1[1] * w1 + m2[1] * w2 + m3[1] * w3;
-            const float c2 = m0[2] * w0 + m1[2] * w1 + m2[2] * w2 + m3[2] * w3;
-            const float c4 = m0[4] * w0 + m1[4] * w1 + m2[4] * w2 + m3[4] * w3;
-            const float c5 = m0[5] * w0 + m1[5] * w1 + m2[5] * w2 + m3[5] * w3;
-            const float c6 = m0[6] * w0 + m1[6] * w1 + m2[6] * w2 + m3[6] * w3;
-            const float c8 = m0[8] * w0 + m1[8] * w1 + m2[8] * w2 + m3[8] * w3;
-            const float c9 = m0[9] * w0 + m1[9] * w1 + m2[9] * w2 + m3[9] * w3;
-            const float c10 = m0[10] * w0 + m1[10] * w1 + m2[10] * w2 + m3[10] * w3;
-            const float c12 = m0[12] * w0 + m1[12] * w1 + m2[12] * w2 + m3[12] * w3;
-            const float c13 = m0[13] * w0 + m1[13] * w1 + m2[13] * w2 + m3[13] * w3;
-            const float c14 = m0[14] * w0 + m1[14] * w1 + m2[14] * w2 + m3[14] * w3;
-            const Vector3 p{c0 * vp.x + c4 * vp.y + c8 * vp.z + c12,
-                            c1 * vp.x + c5 * vp.y + c9 * vp.z + c13,
-                            c2 * vp.x + c6 * vp.y + c10 * vp.z + c14};
-            const Vector3 n = unit({c0 * vn.x + c4 * vn.y + c8 * vn.z,
-                                    c1 * vn.x + c5 * vn.y + c9 * vn.z,
-                                    c2 * vn.x + c6 * vn.y + c10 * vn.z});
-            if constexpr (HasTangents) {
-                const Vector4& ts = ps.t4[i];
-                const Vector3 td = unit({c0 * ts.x + c4 * ts.y + c8 * ts.z,
-                                         c1 * ts.x + c5 * ts.y + c9 * ts.z,
-                                         c2 * ts.x + c6 * ts.y + c10 * ts.z});
-                write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
-            } else {
-                write_skinned_vertex_no_tan(out_v[v.dst], p, n);
-            }
-        } else {
-            const Vector3 p0 = pose_m[v.b0].point(vp), p1 = pose_m[v.b1].point(vp);
-            const Vector3 p2 = pose_m[v.b2].point(vp), p3 = pose_m[v.b3].point(vp);
-            const Vector3 n0 = norm_m[v.b0].vector(vn), n1 = norm_m[v.b1].vector(vn);
-            const Vector3 n2 = norm_m[v.b2].vector(vn), n3 = norm_m[v.b3].vector(vn);
-            const Vector3 p{p0.x * v.w0 + p1.x * v.w1 + p2.x * v.w2 + p3.x * v.w3,
-                            p0.y * v.w0 + p1.y * v.w1 + p2.y * v.w2 + p3.y * v.w3,
-                            p0.z * v.w0 + p1.z * v.w1 + p2.z * v.w2 + p3.z * v.w3};
-            const Vector3 n = unit({n0.x * v.w0 + n1.x * v.w1 + n2.x * v.w2 + n3.x * v.w3,
-                                    n0.y * v.w0 + n1.y * v.w1 + n2.y * v.w2 + n3.y * v.w3,
-                                    n0.z * v.w0 + n1.z * v.w1 + n2.z * v.w2 + n3.z * v.w3});
-            if constexpr (HasTangents) {
-                const Vector4& ts = ps.t4[i];
-                const Vector3 vt{ts.x, ts.y, ts.z};
-                const Vector3 t0v = pose_m[v.b0].vector(vt), t1v = pose_m[v.b1].vector(vt);
-                const Vector3 t2v = pose_m[v.b2].vector(vt), t3v = pose_m[v.b3].vector(vt);
-                const Vector3 td = unit({t0v.x * v.w0 + t1v.x * v.w1 + t2v.x * v.w2 + t3v.x * v.w3,
-                                         t0v.y * v.w0 + t1v.y * v.w1 + t2v.y * v.w2 + t3v.y * v.w3,
-                                         t0v.z * v.w0 + t1v.z * v.w1 + t2v.z * v.w2 + t3v.z * v.w3});
-                write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
-            } else {
-                write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+        if (run.influences == 4) {
+            for (size_t i = run.begin; i < run.end; ++i) {
+                const PackedSkin4& v = ps.v4[i];
+                const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
+                if constexpr (AllUniformOrtho) {
+                    const float* m0 = pose_m[v.b0].m;
+                    const float* m1 = pose_m[v.b1].m;
+                    const float* m2 = pose_m[v.b2].m;
+                    const float* m3 = pose_m[v.b3].m;
+                    const float w0 = v.w0, w1 = v.w1, w2 = v.w2, w3 = v.w3;
+                    const float c0 = m0[0] * w0 + m1[0] * w1 + m2[0] * w2 + m3[0] * w3;
+                    const float c1 = m0[1] * w0 + m1[1] * w1 + m2[1] * w2 + m3[1] * w3;
+                    const float c2 = m0[2] * w0 + m1[2] * w1 + m2[2] * w2 + m3[2] * w3;
+                    const float c4 = m0[4] * w0 + m1[4] * w1 + m2[4] * w2 + m3[4] * w3;
+                    const float c5 = m0[5] * w0 + m1[5] * w1 + m2[5] * w2 + m3[5] * w3;
+                    const float c6 = m0[6] * w0 + m1[6] * w1 + m2[6] * w2 + m3[6] * w3;
+                    const float c8 = m0[8] * w0 + m1[8] * w1 + m2[8] * w2 + m3[8] * w3;
+                    const float c9 = m0[9] * w0 + m1[9] * w1 + m2[9] * w2 + m3[9] * w3;
+                    const float c10 = m0[10] * w0 + m1[10] * w1 + m2[10] * w2 + m3[10] * w3;
+                    const float c12 = m0[12] * w0 + m1[12] * w1 + m2[12] * w2 + m3[12] * w3;
+                    const float c13 = m0[13] * w0 + m1[13] * w1 + m2[13] * w2 + m3[13] * w3;
+                    const float c14 = m0[14] * w0 + m1[14] * w1 + m2[14] * w2 + m3[14] * w3;
+                    const Vector3 p{c0 * vp.x + c4 * vp.y + c8 * vp.z + c12,
+                                    c1 * vp.x + c5 * vp.y + c9 * vp.z + c13,
+                                    c2 * vp.x + c6 * vp.y + c10 * vp.z + c14};
+                    const Vector3 n = unit({c0 * vn.x + c4 * vn.y + c8 * vn.z,
+                                            c1 * vn.x + c5 * vn.y + c9 * vn.z,
+                                            c2 * vn.x + c6 * vn.y + c10 * vn.z});
+                    if constexpr (HasTangents) {
+                        const Vector4& ts = ps.t4[i];
+                        const Vector3 td = unit({c0 * ts.x + c4 * ts.y + c8 * ts.z,
+                                                 c1 * ts.x + c5 * ts.y + c9 * ts.z,
+                                                 c2 * ts.x + c6 * ts.y + c10 * ts.z});
+                        write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
+                    } else {
+                        write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+                    }
+                } else {
+                    const Vector3 p0 = pose_m[v.b0].point(vp), p1 = pose_m[v.b1].point(vp);
+                    const Vector3 p2 = pose_m[v.b2].point(vp), p3 = pose_m[v.b3].point(vp);
+                    const Vector3 n0 = norm_m[v.b0].vector(vn), n1 = norm_m[v.b1].vector(vn);
+                    const Vector3 n2 = norm_m[v.b2].vector(vn), n3 = norm_m[v.b3].vector(vn);
+                    const Vector3 p{p0.x * v.w0 + p1.x * v.w1 + p2.x * v.w2 + p3.x * v.w3,
+                                    p0.y * v.w0 + p1.y * v.w1 + p2.y * v.w2 + p3.y * v.w3,
+                                    p0.z * v.w0 + p1.z * v.w1 + p2.z * v.w2 + p3.z * v.w3};
+                    const Vector3 n = unit({n0.x * v.w0 + n1.x * v.w1 + n2.x * v.w2 + n3.x * v.w3,
+                                            n0.y * v.w0 + n1.y * v.w1 + n2.y * v.w2 + n3.y * v.w3,
+                                            n0.z * v.w0 + n1.z * v.w1 + n2.z * v.w2 + n3.z * v.w3});
+                    if constexpr (HasTangents) {
+                        const Vector4& ts = ps.t4[i];
+                        const Vector3 vt{ts.x, ts.y, ts.z};
+                        const Vector3 t0v = pose_m[v.b0].vector(vt), t1v = pose_m[v.b1].vector(vt);
+                        const Vector3 t2v = pose_m[v.b2].vector(vt), t3v = pose_m[v.b3].vector(vt);
+                        const Vector3 td = unit({t0v.x * v.w0 + t1v.x * v.w1 + t2v.x * v.w2 + t3v.x * v.w3,
+                                                 t0v.y * v.w0 + t1v.y * v.w1 + t2v.y * v.w2 + t3v.y * v.w3,
+                                                 t0v.z * v.w0 + t1v.z * v.w1 + t2v.z * v.w2 + t3v.z * v.w3});
+                        write_skinned_vertex(out_v[v.dst], p, n, {td.x, td.y, td.z, ts.w});
+                    } else {
+                        write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+                    }
+                }
             }
         }
     }
@@ -2375,19 +2227,136 @@ OrthoKind prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix
     return OrthoKind::General;
 }
 
-template <typename OutVertex>
-bool skin_vertices_core(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* out_v) {
-    static profile::Counter* const c_skin_cpu = profile::counter("skin: cpu_skin_vertices");
-    std::optional<profile::Scope> sc_skin_cpu;
-    if (profile::enabled()) sc_skin_cpu.emplace(c_skin_cpu);
+// Retain the cache entry while later mesh preparation can evict it. Only the render
+// thread changes ownership, builds matrices or resizes these arrays.
+struct PreparedSkin {
+    std::shared_ptr<const PackedSkin> packed;
+    std::vector<Matrix4> normals;
+#if RADICAL_SKIN_NEON
+    std::vector<Matrix4> affine;
+#endif
+    const Matrix4* poses;
+    OrthoKind ortho;
+    float inv_scale;
+    uint8_t* output;
+    void (*execute)(const PreparedSkin&, uint32_t, uint32_t);
+};
 
+template <typename OutVertex, bool Uniform, bool Tangents>
+void skin_runs(const PreparedSkin& job, uint32_t first, uint32_t end) {
+    const PackedSkin& ps = *job.packed;
+    auto* dst = reinterpret_cast<OutVertex*>(job.output);
+    const Matrix4* normals = Uniform ? job.poses : job.normals.data();
+#if RADICAL_SKIN_NEON
+    skin_packed_neon<OutVertex, Uniform, Tangents>(ps, first, end, job.ortho, job.inv_scale, job.poses, normals, dst);
+#else
+    skin_packed_scalar<OutVertex, Uniform, Tangents>(ps, first, end, job.ortho, job.inv_scale, job.poses, normals, dst);
+#endif
+}
+
+struct SkinChunk {
+    const PreparedSkin* job;
+    uint32_t first, end;
+};
+
+class SkinWorkers {
+    using Thread = platform::NativeThread;
+    struct Worker {
+        platform::WakeSignal wake;
+        std::atomic<bool> requested{false};
+        Thread thread;
+    };
+    Worker workers_[2];
+    platform::WakeSignal done_;
+    std::atomic<unsigned> remaining_{0};
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    std::atomic<uint32_t> next_{0};
+    bool stopping_ = false;  // Published by requested, only set between batches.
+    unsigned count_ = 0;
+
+    void claim() {
+        for (;;) {
+            const uint32_t i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= chunks.size()) return;
+            const auto& c = chunks[i];
+            c.job->execute(*c.job, c.first, c.end);
+        }
+    }
+
+    void run(Worker& worker) {
+        for (;;) {
+            while (!worker.requested.exchange(false, std::memory_order_acquire)) worker.wake.wait();
+            if (stopping_) return;
+            claim();
+            // The last worker publishes every worker's stores before the render thread unmaps.
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) done_.notify();
+        }
+    }
+
+    void wake_all() {
+        for (unsigned i = 0; i < count_; ++i) {
+            workers_[i].requested.store(true, std::memory_order_release);
+            workers_[i].wake.notify();
+        }
+    }
+
+public:
+    std::vector<SkinChunk> chunks;
+    unsigned count() const { return count_; }
+
+    SkinWorkers() {
+        unsigned limit = 2;
+#ifndef __vita__
+        const unsigned cores = std::thread::hardware_concurrency();
+        limit = cores > 1 ? std::min(2u, cores - 1) : 0;
+#endif
+        for (unsigned i = 0; i < limit; ++i) {
+            Worker& w = workers_[i];
+            if (!w.thread.start(i ? "radical_skin2" : "radical_skin1", [this, &w] { run(w); },
+                                Thread::kDefaultStack, Thread::Priority::Normal,
+                                i ? Thread::Affinity::Core2 : Thread::Affinity::Core1)) break;
+            ++count_;
+        }
+    }
+
+    ~SkinWorkers() {
+        stopping_ = true;
+        wake_all();
+        for (unsigned i = 0; i < count_; ++i) workers_[i].thread.join();
+    }
+
+    void dispatch() {
+        next_.store(0, std::memory_order_relaxed);
+        remaining_.store(count_, std::memory_order_relaxed);
+        wake_all();
+        claim();
+        while (remaining_.load(std::memory_order_acquire)) done_.wait();
+    }
+};
+
+std::optional<SkinWorkers> skin_workers;
+size_t last_skin_chunks = 0;
+int parallel_skin_override = -1;
+
+bool parallel_skin_enabled() {
+    if (parallel_skin_override >= 0) return parallel_skin_override != 0;
+    static const bool enabled = [] {
+        const bool on = env_switch("RADICAL_PARALLEL_SKIN", true);
+        if (!on) RLOG("render", "parallel skinning disabled (RADICAL_PARALLEL_SKIN=0)");
+        return on;
+    }();
+    return enabled;
+}
+
+template <typename OutVertex>
+bool prepare_vertices(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* out_v, PreparedSkin& job) {
     const size_t count = poses.poses.size();
     const MeshBlob *positions = mesh.channel(0), *normals = mesh.channel(1), *tangents = mesh.channel(2);
     const MeshBlob *weights = mesh.channel(12), *indices = mesh.channel(13);
     if (!positions || !indices || !count || !mesh.vertex_count() || !mesh.has_cpu_data()) return false;
 
     const bool has_tangents = (tangents && tangents->size > 0);
-    static std::vector<Matrix4> norm_mats;
+    auto& norm_mats = job.normals;
     float inv_scale = 1.0f;
     const OrthoKind ortho = normals ? prepare_normal_matrices(poses, norm_mats, inv_scale) : OrthoKind::Orthonormal;
     const bool all_uniform_ortho = (ortho != OrthoKind::General);
@@ -2406,48 +2375,39 @@ bool skin_vertices_core(const Mesh& mesh, const SkinBonePoses& poses, OutVertex*
     // Primary ultra-fast path: pre-packed per-Mesh bone-run streams (zero weight/bounds validation,
     // hoisted per-run bone matrices, 0-rsqrt orthonormal 1-bone normals/tangents, 4-wide NEON normalizer).
     if (fast_pos && fast_nrm && (!has_tangents || (std::is_same_v<OutVertex, SkinnedVertex> && fast_tan))) {
-        if (const PackedSkin* ps = packed_skin_cache().get_or_build(mesh)) {
-            bool all_used_valid = (count >= ps->max_bone_plus_one && ps->has_tangents == has_tangents);
-            if (all_used_valid) {
-                for (size_t i = 0; i < ps->max_bone_plus_one; ++i) {
-                    if (ps->bone_used[i] && !valid_b[i]) {
-                        all_used_valid = false;
-                        break;
-                    }
+        auto ps = packed_skin_cache().get_or_build(mesh);
+        if (ps && count >= ps->max_bone_plus_one && ps->has_tangents == has_tangents) {
+            bool valid = true;
+            for (size_t i = 0; i < ps->max_bone_plus_one; ++i) {
+                if (ps->bone_used[i] && !valid_b[i]) {
+                    valid = false;
+                    break;
                 }
             }
-            if (all_used_valid) {
-                if (!has_tangents) {
+            if (valid) {
+                job.ortho = ortho;
+                job.inv_scale = inv_scale;
+                job.output = reinterpret_cast<uint8_t*>(out_v);
 #if RADICAL_SKIN_NEON
-                    if (all_uniform_ortho) {
-                        skin_packed_neon<OutVertex, true, false>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    } else {
-                        skin_packed_neon<OutVertex, false, false>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    }
-#else
-                    if (all_uniform_ortho) {
-                        skin_packed_scalar<OutVertex, true, false>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    } else {
-                        skin_packed_scalar<OutVertex, false, false>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    }
-#endif
-                    return true;
-                } else if constexpr (std::is_same_v<OutVertex, SkinnedVertex>) {
-#if RADICAL_SKIN_NEON
-                    if (all_uniform_ortho) {
-                        skin_packed_neon<OutVertex, true, true>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    } else {
-                        skin_packed_neon<OutVertex, false, true>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    }
-#else
-                    if (all_uniform_ortho) {
-                        skin_packed_scalar<OutVertex, true, true>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    } else {
-                        skin_packed_scalar<OutVertex, false, true>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
-                    }
-#endif
-                    return true;
+                // Lane 3 must be zero for the four-wide normalizer, including rigs over 64 bones.
+                job.affine.resize(ps->max_bone_plus_one);
+                for (size_t i = 0; i < ps->max_bone_plus_one; ++i) {
+                    if (!ps->bone_used[i]) continue;
+                    Matrix4& m = job.affine[i];
+                    m = pose_m[i];
+                    m.m[3] = m.m[7] = m.m[11] = 0;
                 }
+                job.poses = job.affine.data();
+#else
+                job.poses = pose_m;
+#endif
+                job.packed = std::move(ps);
+                job.execute = all_uniform_ortho ? skin_runs<OutVertex, true, false> : skin_runs<OutVertex, false, false>;
+                if constexpr (std::is_same_v<OutVertex, SkinnedVertex>) {
+                    if (has_tangents)
+                        job.execute = all_uniform_ortho ? skin_runs<OutVertex, true, true> : skin_runs<OutVertex, false, true>;
+                }
+                return true;
             }
         }
     }
@@ -3357,19 +3317,79 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
     return true;
 }
 
+void shutdown_skin_workers() { skin_workers.reset(); }
+
+void detail::set_parallel_skin_for_test(int mode) { parallel_skin_override = mode; }
+size_t detail::skin_worker_count_for_test() { return skin_workers ? skin_workers->count() : 0; }
+size_t detail::skin_chunk_count_for_test() { return last_skin_chunks; }
+
+uint32_t detail::skin_stride(const Mesh& mesh) {
+    const MeshBlob* tangent = mesh.channel(2);
+    return tangent && tangent->size ? sizeof(SkinnedVertex) : sizeof(SkinnedPosNormal);
+}
+
+void detail::skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel) {
+    static std::vector<PreparedSkin> prepared;
+    if (prepared.size() < count) prepared.resize(count);
+    size_t vertices = 0;
+    last_skin_chunks = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto& in = jobs[i];
+        auto& job = prepared[i];
+        // Non-packed formats and missing joints use the existing serial fallback here.
+        in.success = skin_stride(*in.mesh) == sizeof(SkinnedVertex)
+            ? prepare_vertices(*in.mesh, *in.poses, reinterpret_cast<SkinnedVertex*>(in.output), job)
+            : prepare_vertices(*in.mesh, *in.poses, reinterpret_cast<SkinnedPosNormal*>(in.output), job);
+        if (job.packed) {
+            vertices += job.packed->nv;
+            last_skin_chunks += job.packed->chunk_offsets.size() - 1;
+        }
+    }
+    if (parallel && vertices >= 1024 && last_skin_chunks >= 2 && parallel_skin_enabled()) {
+        if (!skin_workers) skin_workers.emplace();
+        auto& chunks = skin_workers->chunks;
+        chunks.clear();
+        chunks.reserve(last_skin_chunks);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& job = prepared[i];
+            if (!job.packed) continue;
+            const auto& offsets = job.packed->chunk_offsets;
+            for (size_t j = 1; j < offsets.size(); ++j)
+                chunks.push_back({&job, offsets[j - 1], offsets[j]});
+        }
+        skin_workers->dispatch();
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& job = prepared[i];
+            if (job.packed) job.execute(job, 0, uint32_t(job.packed->runs.size()));
+        }
+    }
+    for (size_t i = 0; i < count; ++i) prepared[i].packed.reset();
+}
+
+template <typename OutVertex>
+static bool skin_vertices_core(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* out_v) {
+    static profile::Counter* const counter = profile::counter("skin: cpu_skin_vertices");
+    std::optional<profile::Scope> scope;
+    if (profile::enabled()) scope.emplace(counter);
+    static PreparedSkin serial;
+    if (!prepare_vertices(mesh, poses, out_v, serial)) return false;
+    if (serial.packed) {
+        serial.execute(serial, 0, uint32_t(serial.packed->runs.size()));
+        serial.packed.reset();
+    }
+    return true;
+}
+
 bool skin_vertices_packed(const Mesh& mesh, const SkinBonePoses& poses,
                           std::vector<uint8_t>& out_bytes, uint32_t& out_stride) {
     const size_t nv = size_t(std::max(0, mesh.vertex_count()));
     if (!nv || poses.poses.empty()) return false;
-    const MeshBlob* tangents = mesh.channel(2);
-    const bool has_tangents = (tangents && tangents->size > 0);
-    if (has_tangents) {
-        out_stride = sizeof(SkinnedVertex);
-        out_bytes.resize(nv * sizeof(SkinnedVertex));
+    out_stride = detail::skin_stride(mesh);
+    out_bytes.resize(nv * out_stride);
+    if (out_stride == sizeof(SkinnedVertex)) {
         return skin_vertices_core<SkinnedVertex>(mesh, poses, reinterpret_cast<SkinnedVertex*>(out_bytes.data()));
     }
-    out_stride = sizeof(SkinnedPosNormal);
-    out_bytes.resize(nv * sizeof(SkinnedPosNormal));
     return skin_vertices_core<SkinnedPosNormal>(mesh, poses, reinterpret_cast<SkinnedPosNormal*>(out_bytes.data()));
 }
 

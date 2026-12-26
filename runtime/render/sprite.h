@@ -507,6 +507,7 @@ public:
     void release_skin_cache() const;
 
     struct SkinStreamCache {
+        uint64_t preskin_pass = 0;
         const gfx::Device* dev = nullptr;
         const Mesh* mesh = nullptr;
         uint64_t mesh_rev = 0;

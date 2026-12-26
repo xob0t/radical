@@ -1,6 +1,15 @@
 #include "render/ring_space.h"
 
+#include <algorithm>
+
 namespace radical::render {
+
+size_t RingSpace::contiguous_free() const {
+    if (!live_) return cap_;  // place() resets the head on an empty ring.
+    const size_t free = cap_ - live_;
+    const size_t tail = std::min(free, cap_ - head_);
+    return std::max(tail, free - tail);
+}
 
 size_t RingSpace::place(size_t bytes, RingFences& fences) {
     if (bytes == 0 || bytes > cap_) return kNoRoom;
