@@ -57,6 +57,7 @@ inline void sleep_ms(unsigned ms) {
 }  // namespace
 #include "gfx/d3d11/state_keys.h"
 #include "gfx/device.h"
+#include "gfx/instance_inputs.h"
 #include "gfx/gpu_cost.h"
 
 namespace radical::gfx {
@@ -1777,7 +1778,7 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
             default_slot = 15;
             fmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
             slot = 15;
-            offset = default_vertex_attrib_offset(in.semantic);
+            offset = default_vertex_attrib_offset(*vs, in.semantic, in.index);
         }
         const bool per_instance = slot < 15 && (rates & (1u << slot));
         const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) |

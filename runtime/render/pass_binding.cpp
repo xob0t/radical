@@ -7460,7 +7460,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
         if (pslot.has_unsupported_override) return false;
     }
 
-    flush_legacy_prepass();
+    flush_legacy_prepass_fast();
     const bool has_overrides = (override_props && !override_props->all().empty());
     bool defer_lm_add = false;
     Material::PassCache* lm_add_entries[int(AddKind::Count)] = {};
@@ -7949,7 +7949,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
     scratch.tcache = tcache;
     scratch.world_idx = world_idx;
     if (pc && pc->valid_single_pass) {
-        flush_legacy_prepass();
+        flush_legacy_prepass_fast();
         if (pc->grab_pass_index >= 0) grab(sub.passes[size_t(pc->grab_pass_index)]);
         if (pc->lit_base) {
             const bool want_defer = opaque_forward_add_can_defer();
@@ -8168,7 +8168,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
     }
     if (!mp.valid) return false;
     flush_opaque_forward_add_fast();
-    flush_legacy_prepass();
+    flush_legacy_prepass_fast();
     for (uint8_t pi = 0; pi < mp.count; ++pi) {
         Material::PassCache& epc = mp.passes[pi];
         const ShaderPass& pass = sub.passes[size_t(mp.pass_idx[pi])];

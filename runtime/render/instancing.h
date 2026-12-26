@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/env_switch.h"
-#include "gfx/device.h"
+#include "gfx/instance_inputs.h"
 #include "render/matrix.h"
 
 namespace radical::render {
@@ -33,20 +33,10 @@ struct ParticleInstance {
 };
 static_assert(sizeof(InstanceRows) == 48 && sizeof(ParticleInstance) == 52);
 
-// Reserved reflected inputs. All three rows must be present on every pass sharing the draw.
-constexpr uint8_t kInstanceRows = 1u << 3;
-constexpr uint8_t kInstanceColor = 1u << 4;
+using gfx::instance_inputs;
+using gfx::kInstanceColor;
+using gfx::kInstanceRows;
 uint8_t material_dynamic_batch_3d_flags(Material* material);
-
-inline uint8_t instance_inputs(const gfx::Program& vs) {
-    unsigned mask = 0;
-    for (const auto& a : vs.inputs) {
-        if (a.semantic != gfx::Semantic::TexCoord || a.index < 4 || a.index > 7) continue;
-        if (a.components != 4) return 0;
-        mask |= 1u << (a.index - 4);
-    }
-    return mask == 15 ? kInstanceRows | kInstanceColor : mask == 7 ? kInstanceRows : 0;
-}
 
 // Geometry can point at the mesh cache. Never mutate that array.
 inline void bind_instances(gfx::DrawCall& c, gfx::VertexAttrib (&attrs)[16], gfx::Buffer* vb, uint32_t offset,

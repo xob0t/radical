@@ -392,6 +392,34 @@ void test_d3d11_gpu_behavior() {
                 if (pass == 0) reference = pixels;
                 else check(pixels == reference, "GPU: indexed instancing matches separate draws byte for byte");
             }
+
+            const InstanceRows rigid[] = {transforms[0].rows, transforms[1].rows};
+            const ParticleInstance faded[] = {{rigid[0], 0}, {rigid[1], 0}};
+            auto rigid_vb = dev->create_buffer(BufferKind::Vertex, sizeof rigid, rigid, BufferUsage::Static);
+            auto faded_vb = dev->create_buffer(BufferKind::Vertex, sizeof faded, faded, BufferUsage::Static);
+            auto ordinary = compile_test_shader(dev, d3d_compile, Stage::Vertex, "vs_uv7",
+                "struct O { float4 p:SV_Position; float4 color:COLOR0; };"
+                "O main(float3 p:POSITION, float4 uv:TEXCOORD7) {"
+                "  O o; o.p=float4(p,1); o.color=uv; return o; }");
+            check(rigid_vb && faded_vb && ordinary, "instance default resources");
+            auto check_rgba = [&](int x, uint8_t value, const char* label) {
+                std::vector<uint8_t> rgba;
+                dev->clear(true, red, false, 0, false, 0);
+                dev->draw(c);
+                check(dev->read_pixels(color.get(), x, 32, 1, 1, rgba) &&
+                      rgba == std::vector<uint8_t>(4, value), label);
+            };
+            if (rigid_vb && faded_vb && ordinary) {
+                for (bool particle : {false, true, false}) {
+                    c.attrib_count = c.stream_count = 1;
+                    bind_instances(c, attrs, particle ? faded_vb.get() : rigid_vb.get(), 0, 2, particle);
+                    check_rgba(48, particle ? 0 : 255, particle ? "GPU: explicit transparent black tint"
+                                                              : "GPU: missing instance tint is white");
+                }
+                c.vs = ordinary.get();
+                c.attrib_count = c.stream_count = c.instance_count = 1;
+                check_rgba(32, 0, "GPU: missing ordinary TEXCOORD7 is zero");
+            }
         }
     }
 

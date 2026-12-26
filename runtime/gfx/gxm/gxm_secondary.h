@@ -61,13 +61,17 @@ inline std::vector<CameraCopy> camera_copies(const UniformBufferLayout& b, const
 // camera block when the same source CB also contains a different object matrix.
 struct SecondaryUpload {
     std::vector<uint8_t> bytes;
-    bool camera_layout = false;
+    // Program serials identify immutable copy plans. Only camera uploads
+    // allocate source keys, one per distinct contributing constant slot.
+    struct Source { uint32_t slot; uint64_t key; };
+    uint64_t camera_program = 0;
+    std::vector<Source> sources;
     uint64_t epoch = 0;
     const void* address = nullptr;
 
     bool assign(const void* data, size_t size) {
         if (bytes.size() == size && !std::memcmp(bytes.data(), data, size)) return false;
-        camera_layout = false;
+        camera_program = 0;
         last_copies.clear();
         bytes.resize(size);
         std::memcpy(bytes.data(), data, size);
@@ -76,15 +80,34 @@ struct SecondaryUpload {
     }
 
     template<class Constants>
-    void camera(size_t size, const std::vector<CameraCopy>& copies, const Constants& constants) {
-        // A different layout can leave different holes, so remember the written spans.
-        if (!camera_layout || bytes.size() != size ||
-            !std::equal(last_copies.begin(), last_copies.end(), copies.begin(), copies.end(),
-                        [](const CameraCopy& a, const CameraCopy& b) { return a.same_destination(b); })) {
-            camera_layout = true;
-            bytes.assign(size, 0);
-            last_copies = copies;
-            address = nullptr;
+    void camera(uint64_t program, size_t size, const std::vector<CameraCopy>& copies, const Constants& constants) {
+        if (camera_program == program) {
+            bool unchanged = true;
+            for (auto& source : sources) {
+                const uint64_t key = constants[source.slot].cache_key;
+                if (source.key == key) continue;
+                source.key = key;
+                unchanged = false;
+            }
+            if (unchanged) return;
+        } else {
+            // Another program may source the same destination spans from different slots.
+            if (!camera_program || bytes.size() != size ||
+                !std::equal(last_copies.begin(), last_copies.end(), copies.begin(), copies.end(),
+                            [](const CameraCopy& a, const CameraCopy& b) { return a.same_destination(b); })) {
+                bytes.assign(size, 0);
+                last_copies = copies;
+                address = nullptr;
+            }
+            camera_program = program;
+            sources.clear();
+            uint32_t seen = 0;
+            for (const auto& copy : copies) {
+                const uint32_t bit = 1u << copy.slot;
+                if (seen & bit) continue;
+                seen |= bit;
+                sources.push_back({copy.slot, constants[copy.slot].cache_key});
+            }
         }
         for (const auto& copy : copies) {
             const auto& cb = constants[copy.slot];

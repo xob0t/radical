@@ -681,6 +681,71 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
     flush_graveyard();
 }
 
+void test_vertex_program_cache() {
+    using Cache = gfx::gxm::VertexProgramCache<int>;
+    gfx::VertexAttrib attrs[17]{};
+    gfx::DrawCall c;
+    c.attribs = attrs;
+    for (int i = 0; i < 16; ++i) {
+        attrs[i] = {gfx::Semantic::TexCoord, uint8_t(i), gfx::AttribFormat::Float32, 4,
+                    uint8_t(i), uint16_t(65535 - i)};
+        c.streams[i].stride = 16;
+    }
+    int programs[8]{};
+    for (int n = 9; n <= 16; ++n) {
+        Cache cache;
+        c.attrib_count = c.stream_count = n;
+        for (int i = 0; i < 8; ++i) {
+            c.streams[n - 1].instanced = (i & 1) != 0;
+            const bool wide = i & 2, identity = i & 4;
+            expect(!cache.find(c, wide, identity), "step rate, index width and identity select distinct programs");
+            const uint8_t map[] = {uint8_t(i), uint8_t(n - 1)};
+            cache.remember(c, wide, identity, &programs[i], map, 2);
+            const auto* hit = cache.find(c, wide, identity);
+            expect(hit && hit->vp == &programs[i], "wide layout MRU hit");
+        }
+        for (int i : {2, 6, 3, 7, 4, 1, 5, 0}) {
+            c.streams[n - 1].instanced = (i & 1) != 0;
+            c.streams[0].offset += 64;
+            const auto* hit = cache.find(c, i & 2, i & 4);
+            expect(hit && hit->vp == &programs[i] && hit->gxm_stream_count == 2 &&
+                   hit->stream_of[0] == i && hit->stream_of[1] == n - 1, "mixed layouts retain their stream maps");
+        }
+        // Padding differences must not turn a repeated layout into a miss.
+        reinterpret_cast<uint8_t*>(&attrs[n - 1])[5] = 0xa5;
+        expect(cache.find(c, false, false) != nullptr, "attribute padding is ignored");
+        attrs[n - 1].offset ^= 0x8000;
+        expect(!cache.find(c, false, false), "last attribute high offset bit matters");
+        attrs[n - 1].offset ^= 0x8000;
+        c.streams[n - 1].stride++;
+        expect(!cache.find(c, false, false), "last stream stride matters");
+        cache.remember(c, false, false, nullptr, nullptr, 0);
+        c.streams[n - 1].stride--;
+        expect(cache.find(c, false, false) != nullptr, "ring replacement protects MRU");
+        c.streams[n - 1].instanced = true;
+        expect(!cache.find(c, false, false), "ring replacement evicts the next entry");
+        c.streams[n - 1].instanced = false;
+    }
+    Cache cache;
+    c.attrib_count = 17;
+    cache.remember(c, false, false, programs, nullptr, 0);
+    expect(!cache.find(c, false, false), "oversized layouts bypass the cache");
+
+    gfx::Program vs;
+    using gfx::Semantic;
+    vs.inputs = {{Semantic::TexCoord, 7}};
+    auto tint = [&] {
+        const auto offset = gfx::default_vertex_attrib_offset(vs, Semantic::TexCoord, 7);
+        return gfx::kDefaultVertexAttribs + offset / sizeof(float);
+    };
+    expect(tint()[0] == 0 && tint()[3] == 0, "ordinary missing UV7 defaults to zero");
+    for (uint8_t i = 4; i <= 6; ++i) vs.inputs.push_back({Semantic::TexCoord, i});
+    expect(tint()[0] == 1 && tint()[1] == 1 && tint()[2] == 1 && tint()[3] == 1,
+           "complete instance signature defaults to white");
+    vs.inputs.back().components = 3;
+    expect(tint()[0] == 0 && tint()[3] == 0, "partial instance row keeps ordinary UV defaults");
+}
+
 void test_gpu_instancing(SpyDevice& dev, Camera* cam, bool enabled) {
     struct Stream { uint16_t stride, indexSource; };
     gfx::gxm::VertexProgramKey<uint64_t, Stream> key;
@@ -941,6 +1006,7 @@ int main(int argc, char** argv) {
     detail::g_current = cam;
 
     if (argc > 1) {
+        test_vertex_program_cache();
         const bool enabled = std::string(argv[1]) == "instanced";
         test_gpu_instancing(dev, cam, enabled);
         if (enabled) {
