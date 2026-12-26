@@ -105,7 +105,8 @@ inline uint32_t sce_err_to_win32(int rc) {
         case 36:
         case 91: return kErrInvalidName;      // ENAMETOOLONG
         case 39:
-        case 66: return kErrDirNotEmpty;      // ENOTEMPTY
+        case 66:
+        case 90: return kErrDirNotEmpty;      // ENOTEMPTY (newlib uses 90)
         case 78:
         case 88: return kErrNotSupported;     // ENOSYS
         default: return kErrAccessDenied;
@@ -196,7 +197,7 @@ inline bool wildcard_match_ci(const char* pat, const char* str) {
 
 // Splits a FindFirstFile argument into the directory to open and the pattern.
 // "ux0:data/*.sav" -> ("ux0:data", "*.sav"); "ux0:*" -> ("ux0:/", "*"); "/foo" -> ("/", "foo");
-// "foo" -> ("app0:/", "foo").
+// "foo" opens the console's default directory.
 inline void split_find_path(const std::string& full, std::string& dir, std::string& pat) {
     size_t slash = full.find_last_of('/');
     if (slash == std::string::npos) {
@@ -205,7 +206,11 @@ inline void split_find_path(const std::string& full, std::string& dir, std::stri
             dir = full.substr(0, colon + 1) + "/";
             pat = full.substr(colon + 1);
         } else {
+#ifdef __SWITCH__
+            dir = ".";
+#else
             dir = "app0:/";
+#endif
             pat = full;
         }
     } else if (slash == 0) {
@@ -930,8 +935,8 @@ public:
     static constexpr size_t kDefaultMaxEntries = 512;
     static constexpr size_t kMaxDirSeedEntries = 128;
 
-    explicit StatCache(size_t max_entries = kDefaultMaxEntries)
-        : max_entries_(max_entries ? max_entries : kDefaultMaxEntries) {}
+    // A zero capacity disables both stat entries and complete-directory snapshots.
+    explicit StatCache(size_t max_entries = kDefaultMaxEntries) : max_entries_(max_entries) {}
 
     uint64_t generation() const { return generation_; }
     size_t size() const { return entries_.size(); }
@@ -966,7 +971,7 @@ public:
 
     // Stores a read-only probe result if no mutation happened since `expected_gen`.
     bool put_stat_if_unchanged(uint64_t expected_gen, const std::string& path, const CachedStat& st) {
-        if (path.empty() || expected_gen != generation_) return false;
+        if (!max_entries_ || path.empty() || expected_gen != generation_) return false;
         insert_bounded(normalize_path_key(path), st);
         return true;
     }
@@ -976,7 +981,7 @@ public:
     // recorded in `complete_dirs_` so negative lookups of absent direct children resolve in O(1) without syscalls.
     bool seed_dir_listing(uint64_t expected_gen, const std::string& dir, const std::vector<DirEntry>& entries,
                           bool mark_complete = true) {
-        if (dir.empty() || expected_gen != generation_) return false;
+        if (!max_entries_ || dir.empty() || expected_gen != generation_) return false;
         const std::string dir_key = normalize_dir_key(dir);
         const size_t needed = entries.size() + 1;
         if (entries.size() > kMaxDirSeedEntries || needed > max_entries_) {
@@ -1068,7 +1073,7 @@ public:
     // only populating `kind` when `expected_gen` still matches (never leaving a stale entry
     // on token mismatch).
     bool commit_kind(uint64_t expected_gen, const std::string& path, CachedPathKind kind) {
-        if (path.empty()) return false;
+        if (!max_entries_ || path.empty()) return false;
         const bool match = (expected_gen == generation_);
         ++generation_;
         std::string key = normalize_path_key(path);

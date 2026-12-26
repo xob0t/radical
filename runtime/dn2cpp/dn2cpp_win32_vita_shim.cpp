@@ -37,10 +37,10 @@ extern "C" int radical_profile_is_enabled() __attribute__((weak));
 extern "C" void* radical_profile_get_counter(const char* name) __attribute__((weak));
 extern "C" void radical_profile_scope_enter(void* counter, void* token, size_t token_size) __attribute__((weak));
 extern "C" void radical_profile_scope_leave(void* token) __attribute__((weak));
-extern "C" const uint16_t* radical_dn2cpp_get_command_line_utf16() __attribute__((weak));
 #endif
 
 #if defined(__vita__) || defined(__SWITCH__)
+extern "C" const uint16_t* radical_dn2cpp_get_command_line_utf16() __attribute__((weak));
 #include "win32_file_io.h"
 #define RADICAL_CONSOLE_IO 1
 #endif
@@ -93,7 +93,13 @@ std::unordered_map<int, std::shared_ptr<FdEntry>> g_fd_entries;
 
 // Leaf lock guarding g_stat_cache: never calls sceIo* or acquires any other lock while held.
 radical::platform::Mutex g_stat_cache_mu;
+#ifdef __SWITCH__
+// The PAL and dn2cpp's stdio intrinsics also write through newlib. Never
+// reuse a positive or negative result across these independent paths.
+StatCache g_stat_cache{0};
+#else
 StatCache g_stat_cache;
+#endif
 
 uint64_t stat_cache_generation() {
     std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
@@ -2211,7 +2217,7 @@ uint32_t BCryptHash(uintptr_t algorithm, void* secret, int32_t secret_len, void*
 }
 
 void* GetCommandLineW() {
-#ifdef __vita__
+#ifdef RADICAL_CONSOLE_IO
     if (radical_dn2cpp_get_command_line_utf16) {
         const uint16_t* cmd = radical_dn2cpp_get_command_line_utf16();
         if (cmd && cmd[0] != 0) return const_cast<uint16_t*>(cmd);

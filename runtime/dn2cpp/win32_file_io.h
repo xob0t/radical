@@ -59,7 +59,28 @@ inline int fstat(int fd, Stat* st) { return result(::fstat(fd, st)); }
 inline int remove(const char* path) { return result(::unlink(path)); }
 inline int rename(const char* from, const char* to) { return result(::rename(from, to)); }
 inline int mkdir(const char* path, int mode) { return result(::mkdir(path, mode)); }
-inline int rmdir(const char* path) { return result(::rmdir(path)); }
+inline int rmdir(const char* path) {
+    // Some emulator filesystems recursively delete a nonempty directory
+    // or terminate the process instead of returning ENOTEMPTY.
+    DIR* dir = ::opendir(path);
+    if (!dir) return result(-1);
+    int rc;
+    for (;;) {
+        errno = 0;
+        dirent* entry = ::readdir(dir);
+        if (!entry) {
+            rc = errno ? result(-1) : 0;
+            break;
+        }
+        if (std::strcmp(entry->d_name, ".") && std::strcmp(entry->d_name, "..")) {
+            errno = ENOTEMPTY;
+            rc = result(-1);
+            break;
+        }
+    }
+    if (::closedir(dir) < 0 && !rc) return result(-1);
+    return rc ? rc : result(::rmdir(path));
+}
 inline int sync(int fd) { return result(::fsync(fd)); }
 inline int truncate(int fd, int64_t size) { return result(::ftruncate(fd, size)); }
 inline int64_t filetime(time_t time) { return (int64_t(time) + 11644473600LL) * 10000000LL; }
