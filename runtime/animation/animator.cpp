@@ -217,6 +217,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->ival.clear();
             rt->bval.clear();
             rt->param_version = 1;
+            rt->paused.valid = false;
             rt->fired_triggers.clear();
             rt->layer_len_cache.clear();
             rt->bound = false;
@@ -3205,15 +3206,48 @@ void cache_multi(AnimatorRuntime* rt, const RuntimeAnimatorController* ctrl_ptr,
     }
 }
 
+// Capture eligibility on the real commit only. A transition may take several
+// zero steps (including instantaneous transitions), and a curve can write a
+// parameter that drives the *next* step. Neither is a fixed pose yet.
+bool settled_pose(const Animator& a, const AnimatorRuntime& rt, const HumanRig* human) {
+    if (!rt.written_valid || rt.root_motion || rt.has_on_animator_move || a.apply_root_motion ||
+        !rt.bound || rt.revalidate || rt.pending_timeline_release || !rt.compiled_plan ||
+        rt.compiled_plan->has_material_bindings ||
+        (rt.data->needs_hold_tracking && rt.written_base_wd < 1)) return false;
+    for (const auto& m : rt.machines)
+        if (m.in_transition || m.entry_pending || m.cur.hold_entry || !m.dropped.empty() ||
+            m.cur.time != m.cur.prev) return false;
+    for (size_t i = 0; i < rt.bval.size(); ++i)
+        if (rt.bval[i] && rt.data->parameters[i].type == kParamTrigger) return false;
+    // These slots are local to the Animator. All other unversioned writes
+    // (including managed setters and aliased fields) must run every step.
+    for (int32_t i : rt.non_skippable_slots) {
+        const auto kind = rt.slots[size_t(i)].kind;
+        if (kind != Kind::AnimatorFloat && !(kind == Kind::Human && human)) return false;
+    }
+    for (auto* c : a.game_object->components) {
+        if (!c || c->class_id != ClassID::MonoBehaviour) continue;
+        auto* klass = c->managed_class.load();
+        if (klass && (cached_on_animator_move(klass) || cached_on_animator_ik(klass))) return false;
+    }
+    if (human) {
+        if (human->dirty) return false;
+        for (const auto& layer : rt.data->layers)
+            if (layer.ik_pass) return false;
+    }
+    return true;
+}
+
 // The sole scene-writing path, including all callbacks, re-entrancy and destruction checks.
 bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float dt, float time_scale, bool unscaled,
                  uint64_t flush_epoch, bool cull_visual, HumanRig* human, Vector3 root_delta, Vector3 human_delta,
                  uint32_t out_stamp, float base_wd, bool same_pose, const std::vector<PendingEvent>& events,
-                 const HumanOutput* sampled = nullptr, const OutputSlotWrite* sampled_writes = nullptr,
-                 uint32_t sampled_ws_stamp = 0, bool sampled_has_pptr = false,
-                 const uint32_t* dirty_slots = nullptr, uint32_t dirty_slot_count = 0,
-                 uint32_t worker_skipped_slots = 0, uint16_t dirty_clean_domains = 0,
-                 float dirty_write_eps = -1.0f) {
+                 uint64_t initial_params, const HumanOutput* sampled = nullptr,
+                 const OutputSlotWrite* sampled_writes = nullptr, uint32_t sampled_ws_stamp = 0,
+                 bool sampled_has_pptr = false, const uint32_t* dirty_slots = nullptr,
+                 uint32_t dirty_slot_count = 0, uint32_t worker_skipped_slots = 0,
+                 uint16_t dirty_clean_domains = 0, float dirty_write_eps = -1.0f) {
+    rt->paused.valid = false;
     const bool track_hold = rt->data->needs_hold_tracking;
     const size_t nlayers = rt->data->layers.size();
     bool ran_scripts = false;
@@ -3774,6 +3808,13 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
         }
     }
 
+    if (!ran_scripts && !cull_visual && events.empty() && dt * a->speed == 0 &&
+        initial_params == rt->param_version && settled_pose(*a, *rt, human)) {
+        rt->paused = {rt->param_version, anim_asset_retire_epoch(), clip_data_mutation_epoch(),
+                      instance_id_change_epoch(), object_retire_epoch(), a->controller->overrides.version(),
+                      managed_class_epoch(), human ? human_avatar_solve_sig(*human) : 0, true};
+    }
+
     for (MachineRuntime& m : rt->machines) {
         m.cur.fresh = false;
         m.next.fresh = false;
@@ -3802,6 +3843,38 @@ bool rig_ready(const Animator* a, uint64_t flush_epoch) {
            rig->names == compact_name_any_write_epoch();
 }
 
+// Gather leaves a hit as a serial fallback. Recheck at the Animator's turn:
+// earlier callbacks or Timeline writes may have invalidated the snapshot.
+// Only the bounded set of write domains is inspected on a hit.
+bool paused_pose_clean(Animator* a, AnimatorRuntime& rt, CullingCache* culling,
+                       uint64_t flush_epoch, uint64_t asset_epoch) {
+    const auto& p = rt.paused;
+    if (!p.valid || !rt.bound || rt.revalidate || rt.prebound_only || rt.pending_timeline_release ||
+        !rt.written_valid || !skip_unchanged_enabled() || rt.root_motion || rt.has_on_animator_move ||
+        a->apply_root_motion || p.params != rt.param_version || p.assets != asset_epoch ||
+        p.mutation != clip_data_mutation_epoch() || p.ids != instance_id_change_epoch() ||
+        p.objects != object_retire_epoch() || p.classes != managed_class_epoch() ||
+        rt.written_retire_epoch != anim_retire_epoch() || p.overrides != a->controller->overrides.version() ||
+        a->avatar_id != rt.bound_avatar_id) return false;
+    const auto* root = a->game_object->transform();
+    if (!root || root->instance_id != rt.bound_root_id || root->subtree_structure_version != rt.bound_root_version)
+        return false;
+    if (!a->controller->data && !compiled_plan_fast_valid(a->controller, rt.compiled_plan.get(),
+                                                         rt.data.get(), asset_epoch, p.mutation)) return false;
+    if (a->avatar_id && !rig_ready(a, flush_epoch)) return false;
+    if (a->human) {
+        if (a->human->dirty || a->human->write_epoch != anim_write_epoch(AnimWriteDomain::Transform) ||
+            p.avatar_sig != human_avatar_solve_sig(*a->human)) return false;
+    } else if (p.avatar_sig != 0) {
+        return false;
+    }
+    for (uint16_t mask = rt.skippable_domain_mask; mask; mask &= uint16_t(mask - 1u)) {
+        const unsigned bit = unsigned(__builtin_ctz(mask));
+        if (anim_write_epoch(AnimWriteDomain(bit)) != rt.written_epochs[bit]) return false;
+    }
+    return !a->culling_mode || animator_visible(rt, culling, flush_epoch);
+}
+
 // One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
 // Returns true if any managed script or registered property setter may have executed (so callers invalidate caches).
 //
@@ -3819,6 +3892,16 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
     if (!rt || rt->evaluating) return false;
+    const float step = dt * a->speed;
+    if (step == 0 && paused_pose_clean(a, *rt, culling, flush_epoch, asset_epoch)) {
+        if (!job) {
+            ++g_skip_stats.paused_animators;
+            ++g_skip_stats.whole_skipped_animators;
+            g_skip_stats.whole_skipped_slots += rt->slots.size();
+        }
+        return false;
+    }
+    if (!job) rt->paused.valid = false;
     // Revalidation, releasing curve control and mapping bones all change state
     // visible to earlier callbacks. Leave them to this Animator's serial turn.
     if (job && (!rt->bound || rt->revalidate || (a->avatar_id && !rig_ready(a, flush_epoch)))) return false;
@@ -3828,7 +3911,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     }
     EvaluatingScope scope(rt);
     bool ran_scripts = false;
-    const float step = dt * a->speed;
+    const uint64_t initial_params = rt->param_version;
     if (!job) {
         ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
         rt->prebound_only = false;
@@ -4201,7 +4284,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     if (!used_single_fast_path && !skip_multi_eval)
         cache_multi(rt, ctrl_ptr, cur_ov_ver, asset_epoch, base_wd, out_stamp, multi_pptr_kind, has_active_upper_layer);
     return commit_pose(a, rt, *scope.scratch, dt, time_scale, unscaled, flush_epoch, cull_visual, human,
-                       root_delta, human_delta, out_stamp, base_wd, same_pose, events);
+                       root_delta, human_delta, out_stamp, base_wd, same_pose, events, initial_params);
 }
 
 // ---- animation events: SendMessage to the GameObject's scripts ----
@@ -4752,7 +4835,7 @@ bool commit_job(FrameArena& frame, FrameJob& job, Animator* a, float dt, float t
     if (job.cached_stamp) {
         if (human) human->begin_pose();
         return commit_pose(a, rt, *scope.scratch, dt, time_scale, unscaled, job.flush, false, human,
-                           {}, {}, job.cached_stamp, job.base_wd, true, job.events);
+                           {}, {}, job.cached_stamp, job.base_wd, true, job.events, job.params);
     }
     ++last_parallel_commits;
     const uint32_t out_stamp = ++rt->stamp;
@@ -4792,7 +4875,7 @@ bool commit_job(FrameArena& frame, FrameJob& job, Animator* a, float dt, float t
         }
     }
     return commit_pose(a, rt, *scope.scratch, dt, time_scale, unscaled, job.flush, false, human,
-                       job.root_delta, job.human_delta, out_stamp, job.base_wd, false, job.events,
+                       job.root_delta, job.human_delta, out_stamp, job.base_wd, false, job.events, job.params,
                        human ? job.human.get() : nullptr, writes_ptr, job.write_stamp, job.has_pptr_writes,
                        dirty_ptr, job.dirty_slot_count, job.worker_skipped_slots,
                        job.worker_clean_domains, job.worker_write_eps);
@@ -5217,6 +5300,7 @@ static void begin_script_state(Animator* a, AnimatorRuntime* rt, MachineRuntime*
     m->entry_pending = false;
     m->no_trans_state = -1;
     rt->multi_pose.valid = false;
+    rt->paused.valid = false;
 }
 
 void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed_time) {
@@ -5363,6 +5447,7 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
         // parameters carry over, as in Unity. The new controller's clips bind as they first play.
         a->controller = c;
         rt->controller_id = c->instance_id;
+        rt->paused.valid = false;
         rt->cached_controller = nullptr;
         rt->cached_data_owner = nullptr;
         rt->cached_controller_epoch = 0;
@@ -5535,6 +5620,7 @@ float layer_weight(Animator* a, int32_t layer) {
 void set_layer_weight(Animator* a, int32_t layer, float weight) {
     AnimatorRuntime* rt = runtime(a);
     if (!rt || layer <= 0 || size_t(layer) >= rt->layer_weights.size()) return;  // the base layer stays at 1
+    if (rt->layer_weights[size_t(layer)] != weight) rt->paused.valid = false;
     rt->layer_weights[size_t(layer)] = weight;
 }
 

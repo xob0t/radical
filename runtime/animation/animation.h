@@ -244,6 +244,7 @@ uint64_t parallel_anim_arena_reallocs_for_test();
 
 // Test/diagnostic hooks for RADICAL_ANIM_SKIP_UNCHANGED (-1: read env, 0: force off, 1: force on).
 struct SkipWriteStats {
+    uint64_t paused_animators = 0;
     uint64_t whole_skipped_animators = 0;
     uint64_t whole_skipped_slots = 0;
     uint64_t slot_skipped = 0;

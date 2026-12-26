@@ -646,6 +646,14 @@ struct AnimatorRuntime {
         std::vector<float> layer_weights;
     } multi_pose;
 
+    // Armed only after a settled zero step commits. Scene writes are covered by
+    // written_epochs below and, for mapped joints, HumanRig::write_epoch.
+    struct PausedPose {
+        uint64_t params = 0, assets = 0, mutation = 0, ids = 0, objects = 0;
+        uint64_t overrides = 0, classes = 0, avatar_sig = 0;
+        bool valid = false;
+    } paused;
+
     // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
