@@ -600,9 +600,30 @@ void SceneCull::cull_meshes() {
     uint64_t skin_rt_cgen = 0;
     uint64_t skin_bb_epoch = 0;
     int skin_cur_frame = 0;
-    constexpr size_t kAheadObj = 6, kAheadRef = 3;
+    auto emit_rigid = [&](MeshRenderer* rigid, uint32_t slot) {
+        auto& cc = rigid->cull_cache;
+        Material* mat = rigid->active_material_0();
+        const int q = mat ? mat->queue() : 2000;
+        const bool transparent = q > 2500;
+        // Opaque keys ignore both sorting-layer fields, including in the unpacked comparator.
+        int32_t sl_order = 0;
+        if (transparent) {
+            if (cc.sl_gen != sl_gen || cc.sl_id != rigid->sorting_layer_id) {
+                cc.sl_order = sorting_layer_order_cached(uint32_t(rigid->sorting_layer_id));
+                cc.sl_id = rigid->sorting_layer_id;
+                cc.sl_gen = sl_gen;
+            }
+            sl_order = cc.sl_order;
+        } else if (rigid->batch_count) {
+            has_opaque_static_batch = true;
+        }
+        push_drawable(Drawable::MeshR, rigid, slot, uint32_t(q), transparent, sl_order, rigid->sorting_order, q,
+                      distance_of(cc.wc, transparent), rigid->creation, mat, cc.mesh_creation);
+    };
+    // Fetch the type before branching on it to locate the renderer-specific bounds cache.
+    constexpr size_t kAheadType = 9, kAheadObj = 6, kAheadRef = 3;
     auto prefetch_mesh_r = [](const Renderer* r) {
-        __builtin_prefetch(r, 0, 0);
+        __builtin_prefetch(&r->enabled, 0, 0);
         if (r->class_id == ClassID::MeshRenderer) {
             const auto* rigid = static_cast<const MeshRenderer*>(r);
             __builtin_prefetch(&rigid->cull_cache, 0, 0);
@@ -614,10 +635,12 @@ void SceneCull::cull_meshes() {
         }
     };
     if (prefetch) {
+        for (size_t k = 0; k < std::min(n_mr, kAheadType); ++k) __builtin_prefetch(mr_data[k], 0, 0);
         for (size_t k = 0; k < std::min(n_mr, kAheadObj); ++k) prefetch_mesh_r(mr_data[k]);
     }
     for (size_t mi = 0; mi < n_mr; ++mi) {
         if (prefetch) {
+            if (mi + kAheadType < n_mr) __builtin_prefetch(mr_data[mi + kAheadType], 0, 0);
             if (mi + kAheadObj < n_mr) prefetch_mesh_r(mr_data[mi + kAheadObj]);
             if (mi + kAheadRef < n_mr && mr_data[mi + kAheadRef]->class_id == ClassID::MeshRenderer) {
                 const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + kAheadRef]);
@@ -626,7 +649,9 @@ void SceneCull::cull_meshes() {
                 }
                 if (!rigid->cull_cache.tf_is_null &&
                     (!validation || rigid->cull_cache.validated_pass_stamp != validation)) {
-                    if (const Transform* pt = rigid->cull_cache.render_tf) __builtin_prefetch(pt, 0, 0);
+                    if (const Transform* pt = rigid->cull_cache.render_tf;
+                        pt && rigid->cull_cache.graveyard_epoch == gy_epoch)
+                        __builtin_prefetch(&pt->render_world_slot, 0, 0);
                 }
                 if (const Material* pm = rigid->primary_shared_material_) __builtin_prefetch(pm, 0, 0);
             }
@@ -818,32 +843,37 @@ void SceneCull::cull_meshes() {
                                   cc.cached_first_submesh == rigid->first_submesh &&
                                   cc.cached_batch_count == bcount;
         const bool mesh_epoch_ok = mesh_topo_ok && !cc.mesh_is_dynamic;
-        if (mesh_epoch_ok && bcount != 0 && broot == 0 && cc.tf_is_null) {
+        if (mesh_epoch_ok && bcount != 0 && broot == 0 && cc.tf_is_null && cc.has_local) {
             if (!cc.has_bounds) continue;
             if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
-            Material* mat = rigid->active_material_0();
-            const int q = mat ? mat->queue() : 2000;
-            int32_t sl_order;
-            if (cc.sl_gen == sl_gen && cc.sl_id == rigid->sorting_layer_id) {
-                sl_order = cc.sl_order;
-            } else {
-                sl_order = sorting_layer_order_cached(uint32_t(rigid->sorting_layer_id));
-                cc.sl_id = rigid->sorting_layer_id;
-                cc.sl_gen = sl_gen;
-                cc.sl_order = sl_order;
-            }
-            if (q <= 2500) has_opaque_static_batch = true;
-            push_drawable(Drawable::MeshR, rigid, TransformWorldCache::kInvalid, uint32_t(q), q > 2500, sl_order,
-                          rigid->sorting_order, q, distance_of(cc.wc, q > 2500), rigid->creation, mat,
-                          cc.mesh_creation);
+            emit_rigid(rigid, TransformWorldCache::kInvalid);
             continue;
         }
         const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
-        // Later cameras can reject an ordinary static mesh entirely from the hot AABB.
-        // Nested culls publish zero, so overwriting this entry always revokes the shortcut.
-        const bool validated = bcount == 0 && mesh_epoch_ok && fast_epoch && validation &&
-                               cc.validated_pass_stamp == validation;
-        if (validated && cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+        // Only ordinary meshes without custom bounds publish a nonzero shared token.
+        // A matching token still owns its slot (sweeps advance the stamp), so reject
+        // before touching the transform and skip the hot-entry lookup on a visible hit.
+        if (mesh_epoch_ok && !bcount && fast_epoch && validation && cc.validated_pass_stamp) {
+            if (cc.validated_pass_stamp == validation) {
+                if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
+                if (cc.render_tf->render_world_epoch == tcache.tcache_epoch) {
+                    emit_rigid(rigid, cc.render_tf->render_world_slot);
+                    continue;
+                }
+            } else {
+                // Validate even rejected meshes once per pass. This keeps live slots
+                // stamped and handles parent motion and slots recycled while inactive.
+                const uint32_t slot = tcache.resolve_idx(cc.render_tf);
+                const uint32_t ver = tcache.world_ver_at(slot);
+                if (cc.world_ver != ver) {
+                    transform_aabb(tcache.world_at(slot), cc.lc, cc.le, cc.wc, cc.we);
+                    cc.world_ver = ver;
+                }
+                cc.validated_pass_stamp = validation;
+                if (!cc.has_extents || frustum.intersects_aabb(cc.wc, cc.we)) emit_rigid(rigid, slot);
+                continue;
+            }
+        }
         GameObject* go = rigid->game_object;
         if (!go) continue;
         Transform* t = nullptr;
@@ -891,7 +921,8 @@ void SceneCull::cull_meshes() {
         cc.validated_pass_stamp = bcount == 0 && !rigid->has_custom_bounds ? validation : 0;
         Vector3 wc, we;
         bool has_extents = false;
-        if (!rigid->has_custom_bounds && cc.valid && tf_same && mesh_same) {
+        // After ResetLocalBounds the last world box can still describe the custom bounds.
+        if (!rigid->has_custom_bounds && cc.has_local && cc.valid && tf_same && mesh_same) {
             if (cc.graveyard_epoch != gy_epoch) cc.graveyard_epoch = gy_epoch;
             if (cc.mesh_cull_epoch != mc_epoch) cc.mesh_cull_epoch = mc_epoch;
             if (!mesh_epoch_ok) cc.mesh_is_dynamic = mesh && mesh->is_cull_dynamic();
@@ -956,11 +987,11 @@ void SceneCull::cull_meshes() {
                 cc.wc = wc;
                 cc.we = we;
                 cc.has_extents = has_extents;
-                if (rigid->has_custom_bounds) {
-                    cc.has_local = false;
-                    cc.lc = lc;
-                    cc.le = le;
-                }
+            }
+            if (rigid->has_custom_bounds) {
+                cc.has_local = false;
+                cc.lc = lc;
+                cc.le = le;
             }
             cc.valid = true;
             cc.has_bounds = true;
@@ -980,21 +1011,8 @@ void SceneCull::cull_meshes() {
             cc.cached_first_submesh = rigid->first_submesh;
             cc.cached_batch_count = bcount;
         }
-        if (!validated && has_extents && !frustum.intersects_aabb(wc, we)) continue;
-        Material* mat = rigid->active_material_0();
-        const int q = mat ? mat->queue() : 2000;
-        int32_t sl_order;
-        if (cc.sl_gen == sl_gen && cc.sl_id == rigid->sorting_layer_id) {
-            sl_order = cc.sl_order;
-        } else {
-            sl_order = sorting_layer_order_cached(uint32_t(rigid->sorting_layer_id));
-            cc.sl_id = rigid->sorting_layer_id;
-            cc.sl_gen = sl_gen;
-            cc.sl_order = sl_order;
-        }
-        if (q <= 2500 && bcount != 0) has_opaque_static_batch = true;
-        push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q,
-                      distance_of(wc, q > 2500), rigid->creation, mat, cc.mesh_creation);
+        if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+        emit_rigid(rigid, tslot);
     }
 }
 
@@ -1179,9 +1197,8 @@ void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>
         perm_ptr->resize(n);
         for (size_t k = 0; k < n; k++) (*perm_ptr)[k] = full_sort[k].idx;
     }
-    list.resize(n);
-    const std::vector<uint32_t>& perm = *perm_ptr;
-    for (size_t k = 0; k < n; k++) list[k] = raw_items[perm[k]];
+    list.reserve(n);
+    for (uint32_t index : *perm_ptr) list.push_back(raw_items[index]);
 }
 
 }  // namespace

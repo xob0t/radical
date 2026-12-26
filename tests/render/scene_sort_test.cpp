@@ -10,11 +10,14 @@
 //   and Individual modes, and ParticleSystemRenderer), plus no-mask, custom sorting range (exclusive back,
 //   inclusive front, cross-layer), SortingGroup isolation, and camera culling_mask isolation.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -35,6 +38,8 @@
 #include "render/sprite.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "render/visibility.h"
+#include "scripting/icalls.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -428,10 +433,195 @@ bool render_and_sample_lr(Camera* cam, render::RenderTexture* rt, uint8_t left[4
     return read_rt_px(rt, 16, 32, left) && read_rt_px(rt, 48, 32, right);
 }
 
+GameObject* make_room(SceneScope& scene, bool active) {
+    auto* room = scene.track(new GameObject());
+    room->add_component(new Transform());
+    room->set_active_self(active);
+    return room;
+}
+
+render::MeshRenderer* room_mesh(GameObject* room, render::Mesh* mesh, render::Material* mat, int layer,
+                                Vector3 position) {
+    auto* go = new GameObject();
+    go->layer = layer;
+    auto* t = new Transform();
+    go->add_component(t);
+    t->set_parent(room->transform(), false);
+    t->set_local_position(position);
+    auto* filter = new render::MeshFilter();
+    filter->shared_mesh = mesh;
+    go->add_component(filter);
+    auto* mr = new render::MeshRenderer();
+    mr->set_shared_material(0, mat);
+    go->add_component(mr);
+    go->set_active_self(true);
+    return mr;
+}
+
+// Inspect the same ordered draws and world slots in both RADICAL_CULL_CACHE modes, without a device.
+void test_room_cameras() {
+    using namespace render::detail;
+    auto set_layer = reinterpret_cast<void (*)(intptr_t, int32_t)>(
+        icalls::registered_for_test("UnityEngine.GameObject::set_layer_Injected(System.IntPtr,System.Int32)"));
+    auto copy_from = reinterpret_cast<void (*)(Il2CppObject*, Il2CppObject*)>(
+        icalls::registered_for_test("UnityEngine.Camera::CopyFrom(UnityEngine.Camera)"));
+    expect(set_layer && copy_from, "room camera bindings registered");
+    if (!set_layer || !copy_from) return;
+
+    render::Mesh mesh;
+    mesh.extents = {0.25f, 0.25f, 0.25f};
+    render::Material mat;
+    SceneScope scene;
+    auto* room = make_room(scene, true);
+    auto* other = make_room(scene, false);
+    auto* front = room_mesh(room, &mesh, &mat, 3, {0, 0, 0});
+    auto* back = room_mesh(room, &mesh, &mat, 31, {0, 0, 2});
+    auto* next = room_mesh(other, &mesh, &mat, 3, {0, 0, 1});
+    auto* a = make_camera(nullptr);
+    auto* b = make_camera(nullptr);
+    scene.track(a->game_object);
+    scene.track(b->game_object);
+    a->aspect = b->aspect = 1;
+    b->culling_mask = 1u << 31;
+    int64_t frame = 40;
+    auto matches = [&](Camera* cam, std::initializer_list<render::MeshRenderer*> expected) {
+        bool ok = false;
+        const std::function<bool()> inspect = [&] {
+            if (g_cull_visible_cam != cam || g_cull_visible_list->size() != expected.size()) return false;
+            size_t i = 0;
+            for (auto* mr : expected) {
+                const auto& d = (*g_cull_visible_list)[i++];
+                if (d.obj != mr || d.kind != Drawable::MeshR || d.sub != uint32_t(mat.queue()) ||
+                    d.transparent != (mat.queue() > 2500) || d.world_idx >= g_cull_visible_tcache->hot.size() ||
+                    g_cull_visible_tcache->hot[d.world_idx].key != mr->game_object->transform())
+                    return false;
+                const auto& w = g_cull_visible_tcache->world_at(d.world_idx);
+                const auto pos = mr->game_object->transform()->position();
+                if (w.m[12] != pos.x || w.m[13] != pos.y || w.m[14] != pos.z) return false;
+            }
+            ok = true;
+            return false;
+        };
+        render::render_camera_scene_components(cam, frame, &inspect);
+        return ok;
+    };
+    expect(matches(a, {front, back}) && matches(b, {back}), "room masks include layer 31 and skip inactive children");
+    ++frame;
+    expect(matches(a, {front, back}) && matches(b, {back}), "warm cameras retain separate ordered draws and slots");
+    {
+        TransformWorldCache foreign(true);
+        foreign.begin_pass(true, frame);
+        foreign.resolve_idx(back->game_object->transform());
+        expect(matches(b, {back}), "a foreign inline slot cannot replace the validated camera slot");
+    }
+    front->set_custom_bounds({50, 0, 0}, mesh.extents);
+    expect(matches(a, {back}), "custom bounds override a validated ordinary mesh");
+    front->reset_custom_bounds();
+    expect(matches(a, {front, back}), "reset restores the mesh bounds without a transform change");
+    render::set_renderer_enabled(back, false);
+    expect(matches(b, {}) && matches(a, {front}), "disabled renderer leaves both cameras");
+    render::set_renderer_enabled(back, true);
+    set_layer(reinterpret_cast<intptr_t>(front->game_object), 31);
+    expect(matches(b, {front, back}), "enabled and relayered meshes join a warm camera");
+    mat.render_queue = 3000;
+    expect(matches(a, {back, front}), "same-frame material change reverses transparent distance order");
+    mat.render_queue = 2000;
+    b->game_object->transform()->set_local_position({50, 0, -10});
+    expect(matches(a, {front, back}) && matches(b, {}), "different frusta test shared bounds independently");
+    a->culling_mask = 1u << 3;
+    intptr_t dst = reinterpret_cast<intptr_t>(b), src = reinterpret_cast<intptr_t>(a);
+    copy_from(reinterpret_cast<Il2CppObject*>(&dst), reinterpret_cast<Il2CppObject*>(&src));
+    expect(b->culling_mask == a->culling_mask && matches(b, {}), "CopyFrom replaces the warm camera mask");
+    room->set_active_self(false);
+    other->set_active_self(true);
+    expect(matches(b, {next}) && matches(a, {next}), "CopyFrom pose and parent activity expose the new room");
+
+    // Mutate at the OnPreRender boundary and nest a camera before returning to the outer pass.
+    bool isolated = false;
+    const std::function<bool()> mutate = [&] {
+        const auto* outer = g_cull_visible_list;
+        if (outer->size() != 1 || outer->front().obj != next) return false;
+        next->game_object->transform()->set_local_position({2, 0, 1});
+        std::vector<ShadowMesh> shadows;
+        collect_shadow_meshes(a, ~0u, ~0u, shadows);
+        expect(shadows.size() == 1 && shadows.front().renderer == next && shadows.front().world.m[12] == 2 &&
+                   g_cull_visible_tcache->world_at(outer->front().world_idx).m[12] == 0,
+               "OnPreRender shadow query sees motion without replacing the color world matrix");
+        other->set_active_self(false);
+        room->set_active_self(true);
+        set_layer(reinterpret_cast<intptr_t>(front->game_object), 3);
+        set_layer(reinterpret_cast<intptr_t>(back->game_object), 3);
+        front->game_object->transform()->set_local_position({50, 0, 0});
+        isolated = matches(b, {back}) && g_cull_visible_list == outer && g_cull_visible_cam == a &&
+                   outer->size() == 1 && outer->front().obj == next && !clean_visible_tcache(a);
+        return false;
+    };
+    render::render_camera_scene_components(a, frame, &mutate);
+    expect(isolated && matches(b, {back}), "OnPreRender move, room and layer changes isolate nested and later cameras");
+    room->transform()->set_local_position({-50, 0, 0});
+    expect(matches(a, {front}) && matches(b, {front}), "parent movement refreshes previously rejected mesh bounds");
+}
+
+// Run with --bench-rooms. Stop at the after-cull callback so timing excludes draw submission and GPU work.
+int bench_rooms() {
+    render::Mesh mesh;
+    mesh.extents = {0.2f, 0.2f, 0.2f};
+    render::Shader shader;
+    render::Material materials[8];
+    for (auto& mat : materials) mat.shader = &shader;
+    materials[7].render_queue = 3000;
+    SceneScope scene;
+    for (int room = 0; room < 11; ++room) {
+        auto* parent = make_room(scene, room == 0);
+        for (int i = 0; i < 300; ++i) {
+            const Vector3 pos{float(i % 30) - 14.5f, float(i / 30) - 4.5f, float(i % 3)};
+            room_mesh(parent, &mesh, &materials[(i / 8) % 8], i % 8, pos);
+        }
+    }
+    Camera* cameras[] = {make_camera(nullptr, false), make_camera(nullptr), make_camera(nullptr)};
+    for (auto* cam : cameras) {
+        scene.track(cam->game_object);
+        cam->aspect = 1.0f;
+    }
+    cameras[1]->culling_mask = 0x0f;
+    cameras[2]->culling_mask = 0x33;
+    cameras[2]->game_object->transform()->set_local_position({3, 0, -10});
+    render::detail::set_tbdr_opaque_sort_for_test(1);
+    int64_t stamp = 0;
+    size_t visible = 0;
+    const std::function<bool()> stop = [&] {
+        visible += render::detail::g_cull_visible_list->size();
+        return false;
+    };
+    auto frame = [&] {
+        ++stamp;
+        visible = 0;
+        for (auto* cam : cameras) render::render_camera_scene_components(cam, stamp, &stop);
+    };
+    for (int i = 0; i < 100; ++i) frame();
+    std::vector<double> samples(3001);
+    for (double& us : samples) {
+        const auto start = std::chrono::steady_clock::now();
+        frame();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        us = std::chrono::duration<double, std::micro>(elapsed).count();
+    }
+    std::sort(samples.begin(), samples.end());
+    std::printf("rooms: 3000 inactive, 300 active, 8 layers, 3 cameras, %zu visible, median %.3f us/frame\n",
+                visible, samples[samples.size() / 2]);
+    return visible == 232 ? 0 : 1;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     radical::test::set_env("RADICAL_WINDOW", "hidden");
+
+    if (argc == 2 && std::strcmp(argv[1], "--bench-rooms") == 0) return bench_rooms();
+
+    test_room_cameras();
+    if (g_failures) return 1;
+    if (argc == 2 && std::strcmp(argv[1], "--test-rooms") == 0) return 0;
 
     gfx::Device* dev = render::device();
     if (!dev) {
