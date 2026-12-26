@@ -227,9 +227,14 @@ def make_param_sfo(
         raise ExportError(f'param.sfo: invalid title_id {title_id!r}')
     if not isinstance(title, str) or not title or '\x00' in title:
         raise ExportError('param.sfo: title must be a non-empty string without NUL bytes')
-    stitle = title if short_title is None or short_title == '' else short_title
+    explicit_short = short_title is not None and short_title != ''
+    if short_title is not None and not isinstance(short_title, str):
+        raise ExportError('param.sfo: short_title must be a string or None')
+    stitle = short_title if explicit_short else title
     if not isinstance(stitle, str) or not stitle or '\x00' in stitle:
         raise ExportError('param.sfo: short_title must be a string without NUL bytes')
+    if not isinstance(extended_memory, bool):
+        raise ExportError(f'param.sfo: extended_memory must be a bool, got {extended_memory!r}')
     if not isinstance(app_ver, str) or not app_ver or '\x00' in app_ver:
         raise ExportError(f'param.sfo: invalid app_ver {app_ver!r}')
     if not isinstance(category, str) or not category or '\x00' in category:
@@ -263,7 +268,7 @@ def make_param_sfo(
     keys_buf = bytearray()
     data_buf = bytearray()
     index_buf = bytearray()
-    for key, fmt, max_len in _SFO_SCHEMA:
+    for key, fmt, schema_max_len in _SFO_SCHEMA:
         val = values[key]
         k_off = len(keys_buf)
         keys_buf += key.encode('ascii') + b'\x00'
@@ -271,14 +276,18 @@ def make_param_sfo(
         if fmt == 0x0404:
             raw = struct.pack('<I', val)
             used_len = 4
+            max_len = schema_max_len
             data_buf += raw
         else:
             raw = val.encode('utf-8') + b'\x00'
-            if len(raw) > max_len:
+            if len(raw) > schema_max_len:
                 raise ExportError(
-                    f'param.sfo: {key} is {len(raw) - 1} UTF-8 bytes; at most {max_len - 1} fit'
+                    f'param.sfo: {key} is {len(raw) - 1} UTF-8 bytes; at most {schema_max_len - 1} fit'
                 )
             used_len = len(raw)
+            # vita-mksfoex -s STITLE=... sets max_len to the 4-byte-aligned used length,
+            # whereas default STITLE (copied from positional <title>) keeps the 52-byte slot.
+            max_len = (used_len + 3) & ~3 if (key == 'STITLE' and explicit_short) else schema_max_len
             data_buf += raw.ljust(max_len, b'\x00')
         index_buf += struct.pack('<HHIII', k_off, fmt, used_len, max_len, d_off)
 
