@@ -424,7 +424,7 @@ class Builder:
         return found
 
     def conditions(self, condition: fb.Condition, slots):
-        params, lows, highs, stopping = [], [], [], False
+        params, lows, highs, inverts, stopping = [], [], [], [], False
         for op in condition.ops:
             if op[0] == "parameter":
                 if op[1] not in slots:
@@ -433,9 +433,10 @@ class Builder:
                 params.append(slots[op[1]])
                 lows.append(op[3])
                 highs.append(op[4])
+                inverts.append(bool(op[2] & fb.COND_INVERT))
             elif op[0] == "unknown" and op[1] & 0xFF == fb.OP_UNKNOWN_3:
                 stopping = True
-        return params, lows, highs, stopping
+        return params, lows, highs, inverts, stopping
 
     def event(self, guid):
         if guid in self.event_index:
@@ -554,8 +555,8 @@ class Builder:
                     )
                     sends += [self.mixer_bus(target), level_db - after_db]
             track_dyn = track_bus(dyn_track, sends) if dyn_track is not None or sends else -1
-            cparams, lows, highs, _ = self.conditions(inst.trigger, slots)
-            placements.append({
+            cparams, lows, highs, inverts, _ = self.conditions(inst.trigger, slots)
+            placement_entry = {
                 "instrument": self.instrument(inst_guid),
                 "start": start,
                 "length": length,
@@ -567,7 +568,10 @@ class Builder:
                 "parameters": cparams,
                 "minimum": lows,
                 "maximum": highs,
-            })
+            }
+            if any(inverts):
+                placement_entry["invert"] = inverts
+            placements.append(placement_entry)
             controllers_for[len(placements) - 1] = {inst_guid, *tracks, e.master_bus, e.input_bus}
 
         markers, marker_at = [], {}
@@ -584,9 +588,9 @@ class Builder:
             if t.destination not in marker_at:
                 self.notes["transition to no marker left out"] += 1
                 continue
-            cparams, lows, highs, stopping = self.conditions(t.condition, slots)
+            cparams, lows, highs, inverts, stopping = self.conditions(t.condition, slots)
             unit, count = t.quantization
-            transitions.append({
+            transition_entry = {
                 "start": t.start,
                 "end": t.end,
                 "destination": marker_at[t.destination],
@@ -599,7 +603,10 @@ class Builder:
                 "chance": t.chance,
                 "fadeOut": t.timeline.fade_out if t.timeline else 0,
                 "fadeIn": t.timeline.fade_in if t.timeline else 0,
-            })
+            }
+            if any(inverts):
+                transition_entry["invert"] = inverts
+            transitions.append(transition_entry)
             if t.timeline and t.timeline.placements:
                 self.notes["transition timeline instruments left out"] += 1
 

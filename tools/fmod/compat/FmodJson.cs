@@ -148,6 +148,7 @@ namespace Radical.Fmod
         public int[] parameters;
         public float[] minimum;
         public float[] maximum;
+        public bool[] invert;
     }
 
     [Serializable] public class FmodMarkerData { public string name; public int position; public bool region; }
@@ -160,6 +161,7 @@ namespace Radical.Fmod
         public int[] parameters;
         public float[] minimum;
         public float[] maximum;
+        public bool[] invert;
         public bool stopping;
         public int quantization;
         public int quantizationCount;
@@ -239,7 +241,7 @@ namespace Radical.Fmod
                 "ceiling", "chance", "channels", "children", "clip", "clips", "cooldown", "defaultValue",
                 "delayMax", "delayMin", "destination", "discrete", "distance", "dynamics", "end", "event",
                 "events", "fadeIn", "fadeOut", "fader", "global", "guid", "instrument", "instruments", "intensity",
-                "intervalMax", "intervalMin", "is3D", "kind", "labeled", "labels", "length", "linked", "loopCount",
+                "intervalMax", "intervalMin", "invert", "is3D", "kind", "labeled", "labels", "length", "linked", "loopCount",
                 "lower", "makeup", "markers", "maxDistance", "maxInstances", "maxVoices", "maximum", "minDistance",
                 "minimum", "name", "oneshot", "order", "parameter", "parameters", "parent", "path", "pitch",
                 "pitchRandom", "placements", "position", "preFader", "priority", "probability", "properties",
@@ -346,6 +348,7 @@ namespace Radical.Fmod
                     if (pl.parameters == null) pl.parameters = EmptyInt;
                     if (pl.minimum == null) pl.minimum = EmptyFloat;
                     if (pl.maximum == null) pl.maximum = EmptyFloat;
+                    if (pl.invert == null) pl.invert = EmptyBool;
                 }
                 if (e.markers == null) e.markers = EmptyMarkers;
                 for (int j = 0; j < e.markers.Length; j++)
@@ -360,6 +363,7 @@ namespace Radical.Fmod
                     if (tr.parameters == null) tr.parameters = EmptyInt;
                     if (tr.minimum == null) tr.minimum = EmptyFloat;
                     if (tr.maximum == null) tr.maximum = EmptyFloat;
+                    if (tr.invert == null) tr.invert = EmptyBool;
                 }
                 if (e.tempos == null) e.tempos = EmptyTempos;
                 for (int j = 0; j < e.tempos.Length; j++)
@@ -930,6 +934,7 @@ namespace Radical.Fmod
                     case "parameters": p.parameters = ReadIntArray(ref r); break;
                     case "minimum": p.minimum = ReadFloatArray(ref r); break;
                     case "maximum": p.maximum = ReadFloatArray(ref r); break;
+                    case "invert": p.invert = ReadBoolArray(ref r); break;
                     default: r.SkipValue(); break;
                 }
             }
@@ -1009,6 +1014,7 @@ namespace Radical.Fmod
                     case "parameters": t.parameters = ReadIntArray(ref r); break;
                     case "minimum": t.minimum = ReadFloatArray(ref r); break;
                     case "maximum": t.maximum = ReadFloatArray(ref r); break;
+                    case "invert": t.invert = ReadBoolArray(ref r); break;
                     case "stopping": t.stopping = r.ReadBool(); break;
                     case "quantization": t.quantization = r.ReadInt(); break;
                     case "quantizationCount": t.quantizationCount = r.ReadInt(); break;
