@@ -165,6 +165,51 @@ class WebBuilderEngineTests(unittest.TestCase):
         with self.assertRaises(export_base.ExportError):
             export_base.read_sfo_title_id(_make_sfo([('TITLE', 'NoId')]))
 
+    def test_make_param_sfo_roundtrip_layout_and_validation(self):
+        sfo = export_base.make_param_sfo('Synthetic Game', 'TEST00001')
+        self.assertEqual(len(sfo), 912)
+        self.assertEqual(export_base.read_sfo_title_id(sfo), 'TEST00001')
+        magic, ver, key_off, data_off, count = struct.unpack_from('<4sIIII', sfo, 0)
+        self.assertEqual((magic, ver, key_off, data_off, count), (b'\x00PSF', 0x00000101, 324, 560, 19))
+
+        entries = {}
+        for i in range(count):
+            k_rel, fmt, used, maxl, d_rel = struct.unpack_from('<HHIII', sfo, 20 + i * 16)
+            k_end = sfo.index(b'\x00', key_off + k_rel)
+            key = sfo[key_off + k_rel:k_end].decode('ascii')
+            raw = sfo[data_off + d_rel:data_off + d_rel + used]
+            entries[key] = struct.unpack('<I', raw)[0] if fmt == 0x0404 else raw.rstrip(b'\x00').decode('utf-8')
+        self.assertEqual(entries['TITLE'], 'Synthetic Game')
+        self.assertEqual(entries['STITLE'], 'Synthetic Game')
+        self.assertEqual(entries['TITLE_ID'], 'TEST00001')
+        self.assertEqual(entries['APP_VER'], '01.00')
+        self.assertEqual(entries['CATEGORY'], 'gd')
+        self.assertEqual(entries['ATTRIBUTE'], 0x8000)
+        self.assertEqual(entries['ATTRIBUTE2'], 12)
+        self.assertEqual(entries['ATTRIBUTE_MINOR'], 0x10)
+
+        # Separate short_title + extended_memory=False
+        sfo2 = export_base.make_param_sfo('A Very Long Title Exceeding Fifty-One Bytes Easily Here!', 'TEST00002',
+                                          short_title='Short Title', extended_memory=False)
+        self.assertEqual(len(sfo2), 912)
+        self.assertEqual(export_base.read_sfo_title_id(sfo2), 'TEST00002')
+        self.assertIn(b'Short Title\x00', sfo2)
+        self.assertIn(b'A Very Long Title Exceeding Fifty-One Bytes Easily Here!\x00', sfo2)
+
+        # Validation failures
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'BAD')
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('A' * 52, 'TEST00001')  # exceeds STITLE without short_title
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', short_title='B' * 52)
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game\x00Bad', 'TEST00001')
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', attribute=True)
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', app_ver='12345678')
+
     def test_strict_inside_work_and_overlap_checks(self):
         work = self.tmp / 'work'
         work.mkdir()

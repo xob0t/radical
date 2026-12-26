@@ -182,6 +182,114 @@ def read_sfo_title_id(sfo_bytes):
     raise ExportError('param.sfo: missing TITLE_ID entry')
 
 
+# Exact VitaSDK vita-mksfoex default schema (keys sorted in ASCII order, fixed max field sizes).
+_SFO_SCHEMA = (
+    ('APP_VER', 0x0204, 8),
+    ('ATTRIBUTE', 0x0404, 4),
+    ('ATTRIBUTE2', 0x0404, 4),
+    ('ATTRIBUTE_MINOR', 0x0404, 4),
+    ('BOOT_FILE', 0x0204, 32),
+    ('CATEGORY', 0x0204, 4),
+    ('CONTENT_ID', 0x0204, 48),
+    ('EBOOT_APP_MEMSIZE', 0x0404, 4),
+    ('EBOOT_ATTRIBUTE', 0x0404, 4),
+    ('EBOOT_PHY_MEMSIZE', 0x0404, 4),
+    ('LAREA_TYPE', 0x0404, 4),
+    ('NP_COMMUNICATION_ID', 0x0204, 16),
+    ('PARENTAL_LEVEL', 0x0404, 4),
+    ('PSP2_DISP_VER', 0x0204, 8),
+    ('PSP2_SYSTEM_VER', 0x0404, 4),
+    ('STITLE', 0x0204, 52),
+    ('TITLE', 0x0204, 128),
+    ('TITLE_ID', 0x0204, 12),
+    ('VERSION', 0x0204, 8),
+)
+
+
+def make_param_sfo(
+    title,
+    title_id,
+    *,
+    short_title=None,
+    app_ver='01.00',
+    extended_memory=True,
+    attribute=0x00008000,
+    attribute_minor=0x00000010,
+    category='gd',
+):
+    """Generates a deterministic PS Vita `param.sfo` matching `vita-mksfoex` byte-for-byte.
+
+    Matches `hosts/vita/game.cmake`:
+      `vita-mksfoex [-d ATTRIBUTE2=12] -s APP_VER=01.00 -s TITLE_ID=<id> [-s STITLE=<short>] <title>`
+    so open-source browser builders can stage `param.sfo` without requiring a VitaSDK installation.
+    """
+    if not isinstance(title_id, str) or not pack_mod.TITLE_ID.fullmatch(title_id):
+        raise ExportError(f'param.sfo: invalid title_id {title_id!r}')
+    if not isinstance(title, str) or not title or '\x00' in title:
+        raise ExportError('param.sfo: title must be a non-empty string without NUL bytes')
+    stitle = title if short_title is None or short_title == '' else short_title
+    if not isinstance(stitle, str) or not stitle or '\x00' in stitle:
+        raise ExportError('param.sfo: short_title must be a string without NUL bytes')
+    if not isinstance(app_ver, str) or not app_ver or '\x00' in app_ver:
+        raise ExportError(f'param.sfo: invalid app_ver {app_ver!r}')
+    if not isinstance(category, str) or not category or '\x00' in category:
+        raise ExportError(f'param.sfo: invalid category {category!r}')
+    for name, val in (('attribute', attribute), ('attribute_minor', attribute_minor)):
+        if not isinstance(val, int) or isinstance(val, bool) or not 0 <= val <= 0xFFFFFFFF:
+            raise ExportError(f'param.sfo: invalid {name} {val!r}')
+
+    values = {
+        'APP_VER': app_ver,
+        'ATTRIBUTE': attribute,
+        'ATTRIBUTE2': 12 if extended_memory else 0,
+        'ATTRIBUTE_MINOR': attribute_minor,
+        'BOOT_FILE': '',
+        'CATEGORY': category,
+        'CONTENT_ID': '',
+        'EBOOT_APP_MEMSIZE': 0,
+        'EBOOT_ATTRIBUTE': 0,
+        'EBOOT_PHY_MEMSIZE': 0,
+        'LAREA_TYPE': 0,
+        'NP_COMMUNICATION_ID': '',
+        'PARENTAL_LEVEL': 0,
+        'PSP2_DISP_VER': '00.000',
+        'PSP2_SYSTEM_VER': 0,
+        'STITLE': stitle,
+        'TITLE': title,
+        'TITLE_ID': title_id,
+        'VERSION': '00.00',
+    }
+
+    keys_buf = bytearray()
+    data_buf = bytearray()
+    index_buf = bytearray()
+    for key, fmt, max_len in _SFO_SCHEMA:
+        val = values[key]
+        k_off = len(keys_buf)
+        keys_buf += key.encode('ascii') + b'\x00'
+        d_off = len(data_buf)
+        if fmt == 0x0404:
+            raw = struct.pack('<I', val)
+            used_len = 4
+            data_buf += raw
+        else:
+            raw = val.encode('utf-8') + b'\x00'
+            if len(raw) > max_len:
+                raise ExportError(
+                    f'param.sfo: {key} is {len(raw) - 1} UTF-8 bytes; at most {max_len - 1} fit'
+                )
+            used_len = len(raw)
+            data_buf += raw.ljust(max_len, b'\x00')
+        index_buf += struct.pack('<HHIII', k_off, fmt, used_len, max_len, d_off)
+
+    while len(keys_buf) & 3:
+        keys_buf += b'\x00'
+    key_table_off = 20 + len(index_buf)
+    data_table_off = key_table_off + len(keys_buf)
+    header = struct.pack('<4sIIII', SFO_MAGIC, 0x00000101, key_table_off, data_table_off, len(_SFO_SCHEMA))
+    return bytes(header + index_buf + keys_buf + data_buf)
+
+
 def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None, shader_cache=None):
     """Generates `radical-game.txt` for a self-contained VPK (`layout="app0"`).
 
