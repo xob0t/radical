@@ -46,6 +46,7 @@ namespace Radical.Fmod
             public double EndDsp;
             public bool Triggered;
             public bool MidTailStolen;
+            public bool WasActiveBeforePause;
         }
 
         struct PausedAsyncVoice
@@ -1799,6 +1800,7 @@ namespace Radical.Fmod
             double pauseDelta = Math.Max(0.0, now - pausedAtDsp);
             for (int i = 0; i < placementState.Length; i++)
             {
+                placementState[i].WasActiveBeforePause = active[i];
                 if (!active[i])
                     spawnAt[i] = double.PositiveInfinity;
                 else if (pauseDelta > 0.0 && !double.IsPositiveInfinity(spawnAt[i]))
@@ -2842,7 +2844,7 @@ namespace Radical.Fmod
                     placementState[i].FadeInEnd = 0;
                 }
                 bool loops = Instrument(i).loopCount != 0 || (placementState[i].Leaf >= 0 && FmodRuntime.Data.instruments[placementState[i].Leaf].loopCount != 0);
-                bool newlyEligibleScatter = resuming && Instrument(i).kind == 2 && double.IsPositiveInfinity(spawnAt[i]);
+                bool newlyEligibleScatter = resuming && Instrument(i).kind == 2 && !placementState[i].WasActiveBeforePause;
                 if (!(resuming && !loops) || newlyEligibleScatter) Trigger(i, now, 0);
             }
         }
