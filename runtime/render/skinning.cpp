@@ -773,6 +773,8 @@ struct PackedSkin {
     std::vector<Vector4> t2;
     std::vector<Vector4> t3;
     std::vector<Vector4> t4;
+
+    bool uses_bone(size_t i) const { return i < bone_used.size() && bone_used[i]; }
 };
 
 struct PackedSkinCache {
@@ -2662,11 +2664,32 @@ struct LocalRig {
     };
     const Transform* root = nullptr;
     uint64_t reparent = 0;
+    // Refreshing existing nodes cannot tell whether an external bone has joined
+    // the hierarchy. Keep its original generation for parts that need a new plan.
+    uint64_t missing_slots_generation = 0;
     std::vector<Node> nodes;
     std::vector<uint32_t> slots;
     std::vector<Matrix4> local;
     uint64_t batch = 0, transform_gen = 0;
     size_t group = 0;
+
+    bool slots_current(uint64_t generation) const {
+        return !missing_slots_generation || missing_slots_generation == generation;
+    }
+
+    bool node_valid(const Node& node) const {
+        const auto* t = node.transform;
+        return t && !t->is_destroyed() && t->class_id == ClassID::Transform &&
+               t->parent == nodes[node.parent].transform;
+    }
+
+    bool refresh(uint64_t generation) {
+        // local_root already validated node zero and its ancestors.
+        for (size_t n = 1; n < nodes.size(); ++n)
+            if (!node_valid(nodes[n])) return false;
+        reparent = generation;
+        return true;
+    }
 };
 
 struct LocalPlan {
@@ -3097,14 +3120,13 @@ const Transform* local_root(const SkinnedMeshRenderer& skin, const detail::Trans
     return root;
 }
 
-std::shared_ptr<LocalRig> build_rig(const CachedBonePtrs& cached, const Transform* root) {
+std::shared_ptr<LocalRig> build_rig(const CachedBonePtrs& cached, const Transform* root, uint64_t reparent) {
     // Only the cold path searches for siblings. Shared parts always run on the
     // same worker and use one contiguous array of root-relative matrices.
-    const uint64_t reparent = transform_reparent_generation();
     for (const auto& entry : bone_resolve_cache().entries) {
         const auto& other = entry.second;
         const auto& rig = other.plan.rig;
-        if (&other != &cached && rig && rig->root == root && rig->reparent == reparent &&
+        if (&other != &cached && rig && rig->root == root && rig->reparent == reparent && rig->slots_current(reparent) &&
             other.graveyard_epoch == cached.graveyard_epoch && other.bone_hash == cached.bone_hash &&
             other.ptrs == cached.ptrs) return rig;
     }
@@ -3132,6 +3154,8 @@ std::shared_ptr<LocalRig> build_rig(const CachedBonePtrs& cached, const Transfor
                 parent = uint32_t(rig->nodes.size() - 1);
                 indices.emplace(*it, parent);
             }
+        } else {
+            rig->missing_slots_generation = reparent;
         }
         rig->slots.push_back(parent);
     }
@@ -3144,20 +3168,23 @@ bool local_nodes_valid(const LocalPlan& plan, const SkinBoneWorldStamp* stamp = 
     const auto& nodes = plan.rig->nodes;
     for (size_t i = 0; i < plan.order.size(); ++i) {
         const auto& node = nodes[plan.order[i]];
-        const auto* t = node.transform;
-        if (t->is_destroyed() || t->parent != nodes[node.parent].transform ||
-            (stamp && stamp->local_versions[i] != t->transform_version)) return false;
+        if (!plan.rig->node_valid(node) ||
+            (stamp && stamp->local_versions[i] != node.transform->transform_version)) return false;
     }
     return true;
 }
 
 LocalPlan* local_plan(CachedBonePtrs& cached, const Transform* root, const Mesh& mesh, size_t count) {
     auto& plan = cached.plan;
-    if (!plan.rig || plan.rig->root != root || plan.rig->reparent != transform_reparent_generation()) {
-        plan.rig = build_rig(cached, root);
-        plan.mesh = nullptr;
+    const uint64_t reparent = transform_reparent_generation();
+    bool same_mesh = plan.mesh == &mesh && plan.revision == mesh.revision() && plan.creation == mesh.creation;
+    if (!plan.rig || plan.rig->root != root ||
+        ((!plan.id || !same_mesh) && !plan.rig->slots_current(reparent)) ||
+        (plan.rig->reparent != reparent && (!plan.id || !plan.rig->refresh(reparent)))) {
+        plan.rig = build_rig(cached, root, reparent);
+        same_mesh = false;
     }
-    if (plan.mesh != &mesh || plan.revision != mesh.revision() || plan.creation != mesh.creation) {
+    if (!same_mesh) {
         plan.mesh = &mesh;
         plan.revision = mesh.revision();
         plan.creation = mesh.creation;
@@ -3168,7 +3195,7 @@ LocalPlan* local_plan(CachedBonePtrs& cached, const Transform* root, const Mesh&
         const auto packed = packed_skin_cache().get_or_build(mesh);
         std::vector<uint8_t> needed(rig.nodes.size());
         for (uint32_t i = 0; i < count; ++i) {
-            if (packed && (i >= packed->bone_used.size() || !packed->bone_used[i])) continue;
+            if (packed && !packed->uses_bone(i)) continue;
             uint32_t n = rig.slots[i];
             if (n == UINT32_MAX) return nullptr;
             plan.outputs.push_back(i);
@@ -3407,15 +3434,18 @@ bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& ski
     if (stamp.local_plan) {
         const LocalPlan& plan = cached.plan;
         return plan.id == stamp.local_plan && plan.mesh == &mesh && plan.revision == mesh.revision() &&
-               plan.creation == mesh.creation && plan.rig->reparent == transform_reparent_generation() &&
+               plan.creation == mesh.creation &&
                plan.rig->root == local_root(skin, tcache, root_world_ver, nullptr) &&
                stamp.local_versions.size() == plan.order.size() && local_nodes_valid(plan, &stamp);
     }
     if (stamp.root_world_ver != root_world_ver || stamp.bone_world_vers.size() != count) return false;
+    const auto packed = stamp.sparse ? packed_skin_cache().get_or_build(mesh) : nullptr;
+    if (stamp.sparse && !packed) return false;
     const uint32_t* prev_vers = stamp.bone_world_vers.data();
     Transform* const* ptrs = cached.ptrs.data();
     const int32_t* bids = skin.bone_ids.data();
     for (size_t i = 0; i < count; ++i) {
+        if (packed && !packed->uses_bone(i)) continue;
         Transform* t = ptrs[i];
         const int32_t want_id = bids[i];
         if (want_id == 0) {
@@ -3461,6 +3491,7 @@ bool prepare_pose(PoseWork& work, const Mesh& mesh, const SkinnedMeshRenderer& s
     const bool record_stamp = out_stamp && tcache && root_world_ver;
     if (out_stamp) {
         out_stamp->valid = record_stamp;
+        out_stamp->sparse = false;
         out_stamp->local_plan = 0;
         out_stamp->tcache_epoch = tcache ? tcache->tcache_epoch : 0;
         out_stamp->root_world_ver = root_world_ver;
@@ -3489,6 +3520,7 @@ bool prepare_pose(PoseWork& work, const Mesh& mesh, const SkinnedMeshRenderer& s
         }
     }
     if (record_stamp) out_stamp->bone_world_vers.resize(count);
+    const auto packed = packed_skin_cache().get_or_build(mesh);
 
     // Bind poses map mesh space into each joint's space. Cancel the object matrix that the
     // material will apply, so a moving root (even one outside the renderer) is applied once.
@@ -3498,6 +3530,12 @@ bool prepare_pose(PoseWork& work, const Mesh& mesh, const SkinnedMeshRenderer& s
     const bool use_bone_cache = (tcache != nullptr && root_world_ver != 0u);
     const uint32_t bone_gen = use_bone_cache ? fcache.sync_bone_epoch(tcache, g_epoch) : 0u;
     for (size_t i = 0; i < count; ++i) {
+        if (packed && !packed->uses_bone(i)) {
+            out.sparse = true;
+            out.valid[i] = 0;
+            if (record_stamp) out_stamp->bone_world_vers[i] = 0u;
+            continue;
+        }
         Transform* t = resolve_bone_at(cached, skin, i);
         if (!t) {
             out.poses[i] = Matrix4{};
@@ -3529,6 +3567,7 @@ bool prepare_pose(PoseWork& work, const Mesh& mesh, const SkinnedMeshRenderer& s
         out.all_affine_row3 &= affine_row3(out.poses[i]);
         out.valid[i] = 1;
     }
+    if (record_stamp) out_stamp->sparse = out.sparse;
     return true;
 }
 

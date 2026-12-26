@@ -62,7 +62,12 @@ struct SkinBonePoses {
             const float* a = poses[i].m;
             const float* b = other.poses[i].m;
             if (eps <= 0.0f) {
-                if (std::memcmp(a, b, sizeof(Matrix4))) return false;
+                // Inverting even an identity root can introduce negative zero
+                // in the world path. Accept only exact values across paths.
+                if (std::memcmp(a, b, sizeof(Matrix4))) {
+                    for (size_t j = 0; j < 16; ++j)
+                        if (a[j] != b[j]) return false;
+                }
                 continue;
             }
             if (!(std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps && std::fabs(a[2] - b[2]) <= eps &&
@@ -83,9 +88,10 @@ struct SkinBoneWorldStamp {
     uint32_t tcache_epoch = 0;
     uint32_t root_world_ver = 0;
     uint64_t graveyard_epoch = 0;
-    std::vector<uint32_t> bone_world_vers;  // 0 = null/destroyed bone
+    std::vector<uint32_t> bone_world_vers;  // 0 = unused, null or destroyed bone
     uint64_t local_plan = 0;
     std::vector<uint64_t> local_versions;
+    bool sparse = false;  // World versions cover only slots used by the packed mesh.
     bool valid = false;
 
     void clear() {
@@ -93,13 +99,14 @@ struct SkinBoneWorldStamp {
         root_world_ver = 0;
         graveyard_epoch = 0;
         bone_world_vers.clear();
+        sparse = false;
         local_plan = 0;
         local_versions.clear();
         valid = false;
     }
 };
 
-// Opt-in pose-change tolerance from RADICAL_SKIN_POSE_EPS (default 0.0f = exact memcmp).
+// Opt-in pose-change tolerance from RADICAL_SKIN_POSE_EPS (default 0.0f = exact).
 float skin_pose_epsilon();
 // Test hook: non-negative sets an explicit override; negative restores RADICAL_SKIN_POSE_EPS.
 void set_skin_pose_epsilon_for_test(float eps);

@@ -1287,6 +1287,11 @@ void test_pose_epsilon_tolerance() {
         a.valid[1] = 0;
         b.poses[1].m[12] = 999.0f;
         expect(a.matches(b, 0.002f), "invalid bone pose ignored with eps>0");
+        a.sparse = b.sparse = true;
+        b.poses[0].m[1] = -0.0f;
+        expect(a.matches(b), "exact sparse match ignores unused slots and the sign of zero");
+        b.poses[0].m[1] = 1e-7f;
+        expect(!a.matches(b), "exact sparse match rejects nonzero drift");
     }
 
     // 2. End-to-end SkinnedVBCache behavior with eps=0 vs eps=0.002 (promotion, hits, cumulative drift).
@@ -1549,6 +1554,18 @@ void test_local_bone_chain() {
     expect(cache.hot.size() == 2 && stamp.local_versions.size() == 32, "no world lookups for internal bones");
     expect(poses.all_affine_row3 && poses.valid == std::vector<uint8_t>({1, 0, 0, 1, 1, 0}),
            "skip unused outputs including required ancestors");
+    const auto original_plan = stamp.local_plan;
+    auto* unrelated = new Transform();
+    unrelated->set_parent(&external, false);
+    expect(hit(), "unrelated reparent preserves local stamp");
+    evaluate(true);
+    expect_eq(stamp.local_plan, original_plan, "unrelated reparent reuses the rig and plan");
+    const auto before_retire = transform_reparent_generation();
+    retire_object(unrelated);
+    expect(transform_reparent_generation() != before_retire, "retirement detached an unrelated child");
+    expect(hit(), "unrelated retirement preserves local stamp");
+    evaluate(true);
+    expect_eq(stamp.local_plan, original_plan, "unrelated retirement reuses the rig and plan");
     const auto original = poses;
     root.set_local_position({-4, 2, -1});
     root.set_local_rotation(quat_axis_angle({0, 0, 1}, -0.4f));
@@ -1574,6 +1591,12 @@ void test_local_bone_chain() {
     chain[20].set_parent(&rect, false);
     evaluate(false);
     chain[20].set_parent(&root, false);
+    evaluate(true);
+    rect.set_parent(nullptr, false);
+    root.set_parent(&rect, false);
+    expect(!hit(), "layout-driven ancestor prevents root cancellation");
+    evaluate(false);
+    root.set_parent(&parent, false);
     evaluate(true);
     root.local_scale = {1, 0, 1};
     root.mark_transform_changed();
@@ -1689,6 +1712,95 @@ void test_local_pose_batch() {
     shutdown_skin_workers();
     detail::set_parallel_skin_for_test(-1);
     set_device_for_test(nullptr);
+    expect_eq(dev.live_buffers, 0, "local pose batch releases GPU buffers");
+}
+
+void test_sparse_pose_transitions() {
+    SpyDevice dev;
+    set_device_for_test(&dev);
+    {
+        GameObject owner;
+        Transform root, bone, external, unused;
+        owner.add_component(&root);
+        bone.set_parent(&root, false);
+        bone.set_local_position({1, 2, 0});
+        external.set_local_position({0, 3, 0});
+        unused.set_parent(&root, false);
+        Mesh meshes[2];
+        SkinnedMeshRenderer parts[2];
+        std::vector<Matrix4> binds(4, Matrix4::identity());
+        binds[2].m[12] = 4;
+        const uint8_t ids[2][4] = {{0, 2, 0, 2}, {0, 1, 0, 1}};
+        detail::TransformWorldCache cache(false);
+        cache.begin_pass(true, 1);
+        const auto slot = cache.resolve_idx(&root);
+        std::vector<detail::Drawable> list;
+        for (int i = 0; i < 2; ++i) {
+            init_basic_mesh(meshes[i], 4, true, false, binds);
+            meshes[i].set_channel(13, gfx::AttribFormat::UInt8, 1, ids[i], 4);
+            parts[i].game_object = &owner;
+            parts[i].mesh_id = meshes[i].instance_id;
+            parts[i].bone_ids = {bone.instance_id, external.instance_id, bone.instance_id, unused.instance_id};
+            list.push_back({detail::Drawable::MeshR, false, &parts[i], slot});
+        }
+        detail::preskin_visible_skinned_meshes(list, cache);
+        const auto& local = parts[0].skin_cache_;
+        const auto& fallback = parts[1].skin_cache_;
+        const auto plan = local.world_stamp.local_plan;
+        expect(plan && local.world_stamp.local_versions.size() == 1, "duplicate slots share one local node");
+        expect(fallback.world_stamp.valid && !fallback.world_stamp.local_plan, "external bone uses world path");
+        expect_eq(detail::skin_pose_groups_for_test(), size_t(1), "mixed batch has one local group");
+        expect(cache.lookup_slot(&unused) == cache.kInvalid, "fallback skips unused world lookups");
+        const std::vector<uint8_t> masks[] = {{1, 0, 1, 0}, {1, 1, 0, 0}};
+        for (int i = 0; i < 2; ++i) {
+            const auto& c = parts[i].skin_cache_;
+            expect(c.poses.sparse && c.poses.valid == masks[i], "each part evaluates only its own slots");
+            const auto ref = reference_skin(meshes[i], parts[i], Matrix4::identity());
+            const auto* buf = static_cast<const TrackingBuffer*>(c.stream.buffer);
+            expect(buf != nullptr, "mixed batch publishes each stream");
+            if (!buf) continue;
+            const auto* vertices = reinterpret_cast<const SkinnedPosNormal*>(buf->data.data() + c.stream.offset);
+            for (size_t v = 0; v < ref.size(); ++v)
+                expect(near_v3(vertices[v].position, ref[v].position), "mixed batch applies each slot's bind pose");
+        }
+        expect(check_skin_bones_unchanged(meshes[1], parts[1], 0, cache.world_ver_at(slot), &cache,
+                                          fallback.world_stamp), "sparse world stamp skips unused bones");
+
+        // The successful part refreshes the shared rig first. The other part must still retry its missing slot.
+        present_frame();
+        external.set_parent(&root, false);
+        cache.begin_pass(true, 2);
+        cache.resolve_idx(&root);
+        detail::preskin_visible_skinned_meshes(list, cache);
+        expect_eq(local.world_stamp.local_plan, plan, "adding a sibling bone preserves the first plan");
+        expect(fallback.world_stamp.local_plan != 0, "formerly external bone joins the local path");
+        const auto* persistent = local.persistent_buf.get();
+        expect(persistent && fallback.persistent_buf, "both unchanged parts promote across the path change");
+        const int writes = dev.write_buffer_calls;
+        gfx::VertexStream stream{};
+        std::unique_ptr<gfx::Buffer> large;
+        for (int frame = 0; frame < 8; ++frame) {
+            present_frame();
+            // Force a fresh stamp on the return from an invalidated pass.
+            if (frame % 4 == 3) cache.reset_all();
+            cache.begin_pass(true, frame + 3);
+            const auto root_slot = cache.resolve_idx(&root);
+            if (frame % 4 == 2) {
+                unused.set_local_position({float(frame), 0, 0});
+                cache.invalidate_checked_stamp();
+            }
+            auto* tcache = frame % 4 == 0 ? nullptr : &cache;
+            expect(detail::skin_mesh_renderer_once(&parts[0], Matrix4::identity(), stream, large, tcache, root_slot),
+                   "sparse draw across local and fallback paths");
+            expect(local.world_stamp.valid == bool(tcache) && local.world_stamp.local_plan == (frame % 2 ? plan : 0),
+                   "draw alternates between fallback and the original local plan");
+            expect(stream.buffer == persistent && local.persistent_buf.get() == persistent && !local.consecutive_changes,
+                   "path changes keep the persistent stream without counting motion");
+            expect_eq(dev.write_buffer_calls, writes, "path changes do not re-skin or upload");
+        }
+    }
+    set_device_for_test(nullptr);
+    expect_eq(dev.live_buffers, 0, "sparse draws release GPU buffers");
 }
 
 void test_skin_bone_world_stamp() {
@@ -2167,6 +2279,7 @@ int main() {
     test_skin_bone_world_stamp();
     test_local_bone_chain();
     test_local_pose_batch();
+    test_sparse_pose_transitions();
     test_bone_ids_hash_cache();
     test_pose_bounds_cache_and_invalidation();
     test_pose_bounds_tcache_and_invalidation();
