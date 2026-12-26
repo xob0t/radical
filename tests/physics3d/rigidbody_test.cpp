@@ -2165,6 +2165,157 @@ void in_place_review_regressions() {
         physics3d::shutdown();
     }
 
+    // 1b. Simultaneous parent + child movement under incremental sync: moving platform parent to X=-10
+    //     and child to local X=20.25 must compute old wake bounds from pre-sync actor pose and wake
+    //     the settled sleeping box so it drops instead of remaining suspended at Y=base+0.5.
+    {
+        settings().auto_sync_transforms = true;
+        constexpr float base_y = 50.f;
+        auto* plat_root = player::create_game_object("SimulPlatRoot");
+        plat_root->transform()->set_position({0.f, base_y, 0.f});
+        auto* plat_rb = component<Rigidbody>(plat_root);
+        plat_rb->dynamics.kinematic = true;
+        auto* plat_child = player::create_game_object("SimulPlatChild");
+        player::set_parent(plat_child->transform(), plat_root->transform(), false);
+        plat_child->transform()->set_local_position({0.f, -0.5f, 0.f});
+        auto* plat_box = component<BoxCollider>(plat_child);
+        plat_box->size = {4.f, 1.f, 4.f};
+
+        auto* box_go = player::create_game_object("SimulRestingBox");
+        box_go->transform()->set_position({0.f, base_y + 0.55f, 0.f});
+        auto* box_rb = component<Rigidbody>(box_go);
+        component<BoxCollider>(box_go);
+
+        sync_transforms();
+        for (int i = 0; i < 180 && !box_rb->sleeping; ++i) fixed_update(dt);
+        expect(box_rb->sleeping, "simultaneous parent+child incremental: box settles asleep on platform");
+        expect_near(box_go->transform()->position().y, base_y + 0.5f, 0.03,
+                    "simultaneous parent+child incremental: settled box rests at Y=base+0.5");
+
+        plat_root->transform()->set_position({-10.f, base_y, 0.f});
+        plat_child->transform()->set_local_position({20.25f, -0.5f, 0.f});
+        for (int i = 0; i < 10; ++i) fixed_update(dt);
+        expect(!box_rb->sleeping && box_go->transform()->position().y < base_y + 0.35f,
+               "simultaneous parent+child incremental: moving parent to X=-10 and child to X=20.25 wakes and drops box");
+
+        player::destroy_immediate(box_go);
+        player::destroy_immediate(plat_root);
+        physics3d::shutdown();
+    }
+
+    // 1c. Reverse penetration under explicit sync_transforms(): moving platform parent to X=-10 and
+    //     child to local X=20.25 (new world X=10.25) into a sleeping box must compute new wake bounds
+    //     with the post-sync actor pose so the box wakes and resolves penetration.
+    {
+        settings().auto_sync_transforms = false;
+        constexpr float base_y = 50.f;
+        auto* floor_go = player::create_game_object("RevFloor");
+        floor_go->transform()->set_position({0.f, base_y - 0.5f, 0.f});
+        auto* floor_box = component<BoxCollider>(floor_go);
+        floor_box->size = {40.f, 1.f, 40.f};
+
+        auto* box_go = player::create_game_object("RevSleepingBox");
+        box_go->transform()->set_position({10.25f, base_y + 0.55f, 0.f});
+        auto* box_rb = component<Rigidbody>(box_go);
+        component<BoxCollider>(box_go);
+
+        auto* plat_root = player::create_game_object("RevPlatRoot");
+        plat_root->transform()->set_position({0.f, base_y, 0.f});
+        auto* plat_rb = component<Rigidbody>(plat_root);
+        plat_rb->dynamics.kinematic = true;
+        auto* plat_child = player::create_game_object("RevPlatChild");
+        player::set_parent(plat_child->transform(), plat_root->transform(), false);
+        plat_child->transform()->set_local_position({0.f, 0.5f, 0.f});
+        component<BoxCollider>(plat_child);
+
+        sync_transforms();
+        for (int i = 0; i < 180 && !box_rb->sleeping; ++i) fixed_update(dt);
+        expect(box_rb->sleeping, "simultaneous parent+child explicit: target box settles asleep on floor");
+
+        plat_root->transform()->set_position({-10.f, base_y, 0.f});
+        plat_child->transform()->set_local_position({20.25f, 0.5f, 0.f});
+        sync_transforms();
+        fixed_update(dt);
+        expect(!box_rb->sleeping, "simultaneous parent+child explicit: reverse penetration wakes sleeping box");
+        for (int i = 0; i < 9; ++i) fixed_update(dt);
+        const Vector3 bp = box_go->transform()->position();
+        expect(std::abs(bp.x - 10.25f) > 0.25f || std::abs(bp.z) > 0.25f || bp.y > base_y + 0.9f,
+               "simultaneous parent+child explicit: reverse penetration resolves overlap");
+
+        player::destroy_immediate(plat_root);
+        player::destroy_immediate(box_go);
+        player::destroy_immediate(floor_go);
+        physics3d::shutdown();
+    }
+
+    // 2. Wake-up collision eligibility end-to-end: excluded layer, ignored collider pair,
+    //    detectCollisions=false, and trigger-only sleeping bodies stay asleep while an eligible
+    //    overlapping sleeping body wakes.
+    {
+        settings().auto_sync_transforms = true;
+        constexpr float base_y = 100.f;
+        const uint32_t saved_l0 = settings().layers[0];
+        const uint32_t saved_l2 = settings().layers[2];
+        settings().layers[0] &= ~(1u << 2);
+        settings().layers[2] &= ~(1u << 0);
+
+        auto* mover_root = player::create_game_object("EligMoverRoot");
+        mover_root->transform()->set_position({0.f, base_y, 0.f});
+        auto* mover_rb = component<Rigidbody>(mover_root);
+        mover_rb->dynamics.kinematic = true;
+        auto* mover_child = player::create_game_object("EligMoverChild");
+        player::set_parent(mover_child->transform(), mover_root->transform(), false);
+        mover_child->transform()->set_local_position({10.f, 0.5f, 0.f});
+        auto* mover_box = component<BoxCollider>(mover_child);
+        mover_box->size = {1.f, 1.f, 12.f};
+
+        auto make_sleeper = [&](const char* name, float z, int layer, bool trigger) {
+            auto* go = player::create_game_object(name);
+            go->layer = layer;
+            go->transform()->set_position({0.f, base_y + 0.5f, z});
+            auto* rb = component<Rigidbody>(go);
+            rb->dynamics.use_gravity = false;
+            auto* bc = component<BoxCollider>(go);
+            bc->is_trigger = trigger;
+            return std::tuple{go, rb, bc};
+        };
+        auto [excl_go, excl_rb, excl_bc] = make_sleeper("EligExclLayer", -4.f, 2, false);
+        auto [ign_go, ign_rb, ign_bc] = make_sleeper("EligIgnoredPair", -2.f, 0, false);
+        auto [nodet_go, nodet_rb, nodet_bc] = make_sleeper("EligNoDetect", 0.f, 0, false);
+        auto [trig_go, trig_rb, trig_bc] = make_sleeper("EligTrigOnly", 2.f, 0, true);
+        auto [elig_go, elig_rb, elig_bc] = make_sleeper("EligControl", 4.f, 0, false);
+        (void)excl_bc;
+        (void)nodet_bc;
+        (void)trig_bc;
+        (void)elig_bc;
+
+        sync_transforms();
+        set_ignore_collision(mover_box, ign_bc, true);
+        nodet_rb->set_detect_collisions(false);
+        for (Rigidbody* r : {excl_rb, ign_rb, nodet_rb, trig_rb, elig_rb}) r->set_sleeping(true);
+        fixed_update(dt);
+        expect(excl_rb->sleeping && ign_rb->sleeping && nodet_rb->sleeping && trig_rb->sleeping && elig_rb->sleeping,
+               "wakeup eligibility: all 5 bodies start asleep");
+
+        mover_child->transform()->set_local_position({0.25f, 0.5f, 0.f});
+        fixed_update(dt);
+        expect(excl_rb->sleeping, "wakeup eligibility: excluded layer body stays asleep");
+        expect(ign_rb->sleeping, "wakeup eligibility: ignored collider pair body stays asleep");
+        expect(nodet_rb->sleeping, "wakeup eligibility: detectCollisions=false body stays asleep");
+        expect(trig_rb->sleeping, "wakeup eligibility: trigger-only body stays asleep");
+        expect(!elig_rb->sleeping, "wakeup eligibility: eligible overlapping sleeping body wakes");
+
+        settings().layers[0] = saved_l0;
+        settings().layers[2] = saved_l2;
+        player::destroy_immediate(elig_go);
+        player::destroy_immediate(trig_go);
+        player::destroy_immediate(nodet_go);
+        player::destroy_immediate(ign_go);
+        player::destroy_immediate(excl_go);
+        player::destroy_immediate(mover_root);
+        physics3d::shutdown();
+    }
+
     // 4. Direct retirement of one of two convex MeshColliders attached to one Rigidbody must prune
     //    its unused convex hull immediately and stay pruned across subsequent child movements.
     {

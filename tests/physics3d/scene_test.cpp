@@ -1729,6 +1729,137 @@ void in_place_kinematic_wakeup_mass_and_layer_cache() {
         CHECK(bp.x < -0.4f || bp.y > 1.0f);
     }
 
+    // 1c. Simultaneous parent + child movement: both orders (set_pose before set_shape_local_poses
+    //     and set_shape_local_poses with next_actor_pose before set_pose) must use true pre-sync
+    //     and post-sync world bounds.
+    {
+        auto s = Scene::create({0, -9.81f, 0});
+        CHECK(s);
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> plat_shapes{
+            {Box{{2.f, 0.5f, 2.f}}, {{0, -0.5f, 0}}, 0, ~0u, 10, false},
+        };
+        const BodyId plat = s->add_moving({{0, 0, 0}}, kin, plat_shapes);
+        const BodyId box = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0.55f, 0}}, Motion::Dynamic, 1.f, 0, ~0u, 11});
+        CHECK(plat && box);
+        for (int i = 0; i < 180 && !s->sleeping(box); ++i) CHECK(s->step(dt));
+        CHECK(s->sleeping(box));
+        CHECK(near(s->pose(box)->position.y, 0.5f, 0.03f));
+
+        // Incremental order: parent actor pose updates first with autowake=false, then child local pose updates.
+        const DynamicHandle plat_h = s->dynamic_handle(plat);
+        CHECK(s->set_pose_fast(plat_h, {{-10.f, 0.f, 0.f}}, false));
+        plat_shapes[0].local.position = {20.25f, -0.5f, 0.f};
+        bool solid_changed = false;
+        CHECK(s->set_shape_local_poses(plat, plat_shapes, kin, &solid_changed));
+        CHECK(solid_changed);
+        CHECK(!s->sleeping(box));
+        for (int i = 0; i < 10; ++i) CHECK(s->step(0.02f));
+        CHECK(!s->sleeping(box));
+        CHECK(s->pose(box)->position.y < 0.35f);
+    }
+    {
+        // Explicit order: child local pose updates first (passing next_actor_pose), then parent actor pose updates.
+        auto s = Scene::create({0, -9.81f, 0});
+        CHECK(s);
+        CHECK(s->add({Box{{30.f, 0.5f, 30.f}}, {{0, -0.5f, 0}}, Motion::Static, 1.f, 0, ~0u, 1}));
+        const BodyId box = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{10.25f, 0.55f, 0}}, Motion::Dynamic, 1.f, 0, ~0u, 2});
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> pusher_shapes{
+            {Box{{0.5f, 0.5f, 0.5f}}, {{0.f, 0.5f, 0.f}}, 0, ~0u, 3, false},
+        };
+        const BodyId pusher = s->add_moving({{0, 0, 0}}, kin, pusher_shapes);
+        CHECK(box && pusher);
+        for (int i = 0; i < 180 && !s->sleeping(box); ++i) CHECK(s->step(dt));
+        CHECK(s->sleeping(box));
+
+        const Pose next_pose{{-10.f, 0.f, 0.f}};
+        pusher_shapes[0].local.position = {20.25f, 0.5f, 0.f};
+        bool solid_changed = false;
+        CHECK(s->set_shape_local_poses(pusher, pusher_shapes, kin, &solid_changed, nullptr, &next_pose));
+        CHECK(solid_changed);
+        CHECK(s->set_pose_fast(s->dynamic_handle(pusher), next_pose, false));
+        CHECK(!s->sleeping(box));
+        for (int i = 0; i < 10; ++i) CHECK(s->step(dt));
+        const auto bp = s->pose(box)->position;
+        CHECK(std::abs(bp.x - 10.25f) > 0.25f || bp.y > 0.9f);
+    }
+
+    // 1d. Wake-up collision eligibility: excluded layer, ignored collider pair, detectCollisions=false,
+    //     trigger-only body, and mixed compound overlapping only on its trigger must ALL stay asleep
+    //     while an eligible overlapping sleeping body wakes (both entering and leaving overlap).
+    {
+        auto s = Scene::create({0, 0, 0});
+        CHECK(s);
+        const uint32_t mask_no_l2 = ~(1u << 2);
+        const uint32_t mask_no_l0 = ~(1u << 0);
+        Dynamics dyn;
+        dyn.use_gravity = false;
+
+        // 1. Excluded layer (layer 2 vs moved shape on layer 0).
+        const BodyId excl_layer =
+            s->add_moving({{0, 0, -5.f}}, dyn, {{Box{{0.5f, 0.5f, 0.5f}}, {}, 2, mask_no_l0, 101, false}});
+        // 2. Ignored collider pair (100 vs 102).
+        const BodyId ignored_body =
+            s->add_moving({{0, 0, -3.f}}, dyn, {{Box{{0.5f, 0.5f, 0.5f}}, {}, 0, ~0u, 102, false}});
+        // 3. detectCollisions = false.
+        const BodyId no_detect =
+            s->add_moving({{0, 0, -1.f}}, dyn, {{Box{{0.5f, 0.5f, 0.5f}}, {}, 0, ~0u, 103, false}});
+        // 4. Trigger-only sleeping body (no solid eSIMULATION_SHAPE).
+        const BodyId trig_only =
+            s->add_moving({{0, 0, 1.f}}, dyn, {{Box{{0.5f, 0.5f, 0.5f}}, {}, 0, ~0u, 104, true}});
+        // 5. Compound sleeping body whose trigger overlaps the mover while its solid shape is far away.
+        const BodyId compound_trig = s->add_moving(
+            {{0, 0, 3.f}}, dyn,
+            {{Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, 0, ~0u, 105, true},
+             {Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 20.f}}, 0, ~0u, 106, false}});
+        // 6. Eligible overlapping sleeping body (control).
+        const BodyId eligible =
+            s->add_moving({{0, 0, 5.f}}, dyn, {{Box{{0.5f, 0.5f, 0.5f}}, {}, 0, ~0u, 107, false}});
+
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> mover_shapes{
+            {Box{{0.5f, 0.5f, 6.f}}, {{10.f, 0, 0}}, 0, mask_no_l2, 100, false},
+        };
+        const BodyId mover = s->add_moving({{0, 0, 0}}, kin, mover_shapes);
+        CHECK(excl_layer && ignored_body && no_detect && trig_only && compound_trig && eligible && mover);
+
+        s->set_ignore_collision(100, 102, true);
+        s->set_detect_collisions(no_detect, false);
+        for (BodyId b : {excl_layer, ignored_body, no_detect, trig_only, compound_trig, eligible}) {
+            s->set_sleeping(b, true);
+            CHECK(s->sleeping(b));
+        }
+
+        // Move solid shape into overlap with all 6 bodies at origin.
+        mover_shapes[0].local.position = {0.f, 0.f, 0.f};
+        bool solid_changed = false;
+        CHECK(s->set_shape_local_poses(mover, mover_shapes, kin, &solid_changed));
+        CHECK(solid_changed);
+        CHECK(s->sleeping(excl_layer));
+        CHECK(s->sleeping(ignored_body));
+        CHECK(s->sleeping(no_detect));
+        CHECK(s->sleeping(trig_only));
+        CHECK(s->sleeping(compound_trig));
+        CHECK(!s->sleeping(eligible));
+
+        // Put eligible back to sleep and move solid shape away -> same eligibility rules apply on old bounds.
+        s->set_sleeping(eligible, true);
+        CHECK(s->sleeping(eligible));
+        mover_shapes[0].local.position = {10.f, 0.f, 0.f};
+        CHECK(s->set_shape_local_poses(mover, mover_shapes, kin, &solid_changed));
+        CHECK(solid_changed);
+        CHECK(s->sleeping(excl_layer));
+        CHECK(s->sleeping(ignored_body));
+        CHECK(s->sleeping(no_detect));
+        CHECK(s->sleeping(trig_only));
+        CHECK(s->sleeping(compound_trig));
+        CHECK(!s->sleeping(eligible));
+    }
+
     // 2. Stale kinematic mass properties must be refreshed before move_kinematic()
     //    so simulation velocity does not depend on whether mass_properties() was queried.
     {

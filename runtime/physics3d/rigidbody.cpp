@@ -757,6 +757,9 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         entry.update_query_layer_mask();
         filter_changed = false;
     }
+    const bool will_skip_kinematic_pose =
+        !body_changed && edited && !was_teleport && !entry.displayed && d.kinematic &&
+        kinematic_pose_near(current, entry.fixed);
     if (can_keep_actor && local_pose_changed && !filter_changed) {
         // Preserve the previous local pose for attachments whose canonical relative pose is
         // unchanged so world-space float32 round-trip noise never marks unchanged solid shapes dirty.
@@ -766,7 +769,21 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
                 entry.pending_relative[i] = entry.relative_poses[i];
             }
         }
-        if (scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place)) {
+        Pose next_actor_pose = (edited && !will_skip_kinematic_pose) ? current : entry.fixed;
+        if (!d.kinematic && (rb->move_position || rb->move_rotation)) {
+            const Pose target{rb->move_position.value_or(current.position),
+                              rb->move_rotation.value_or(current.rotation)};
+            if (std::isfinite(target.position.x) && std::isfinite(target.position.y) &&
+                std::isfinite(target.position.z) && std::isfinite(target.rotation.x) &&
+                std::isfinite(target.rotation.y) && std::isfinite(target.rotation.z) &&
+                std::isfinite(target.rotation.w) &&
+                (target.rotation.x * target.rotation.x + target.rotation.y * target.rotation.y +
+                 target.rotation.z * target.rotation.z + target.rotation.w * target.rotation.w) > 0.f) {
+                next_actor_pose = target;
+            }
+        }
+        if (scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place,
+                                        nullptr, &next_actor_pose)) {
             for (size_t i = 0; i < entry.shapes.size(); ++i) {
                 entry.shapes[i].local = entry.pending[i].local;
             }
@@ -819,8 +836,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         }
         entry.dynamics = d;
     } else if (edited) {
-        skipped_kinematic_pose = !was_teleport && !entry.displayed && d.kinematic &&
-                                 kinematic_pose_near(current, entry.fixed);
+        skipped_kinematic_pose = will_skip_kinematic_pose;
         if (!skipped_kinematic_pose) {
             if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
             else scene.set_pose(entry.id, current);
