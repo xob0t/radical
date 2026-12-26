@@ -133,7 +133,14 @@ static class AssemblyRefs
         {
             string owner = type.FullName;
             yield return Provider(owner, type);
-            foreach (GenericParameter g in type.GenericParameters) yield return Provider(owner + " <" + g.Name + ">", g);
+            foreach (GenericParameter g in type.GenericParameters)
+            {
+                yield return Provider(owner + " <" + g.Name + ">", g);
+#if CECIL_0_11
+                foreach (GenericParameterConstraint c in g.Constraints)
+                    yield return Provider(owner + " <" + g.Name + "> : " + c.ConstraintType.FullName, c);
+#endif
+            }
             foreach (InterfaceImplementation i in type.Interfaces) yield return Provider(owner + " : " + i.InterfaceType.FullName, i);
             foreach (FieldDefinition field in type.Fields) yield return Provider(owner + "::" + field.Name, field);
             foreach (PropertyDefinition property in type.Properties) yield return Provider(owner + "::" + property.Name, property);
@@ -142,7 +149,14 @@ static class AssemblyRefs
             {
                 string user = Repairs.Engine.Name(method);
                 yield return Provider(user, method);
-                foreach (GenericParameter g in method.GenericParameters) yield return Provider(user + " <" + g.Name + ">", g);
+                foreach (GenericParameter g in method.GenericParameters)
+                {
+                    yield return Provider(user + " <" + g.Name + ">", g);
+#if CECIL_0_11
+                    foreach (GenericParameterConstraint c in g.Constraints)
+                        yield return Provider(user + " <" + g.Name + "> : " + c.ConstraintType.FullName, c);
+#endif
+                }
                 foreach (ParameterDefinition p in method.Parameters) yield return Provider(user + " parameter " + p.Name, p);
                 yield return Provider(user + " return", method.MethodReturnType);
             }
@@ -204,8 +218,13 @@ static class AssemblyRefs
             foreach (InterfaceImplementation i in type.Interfaces)
                 if (Names(i.InterfaceType, assembly)) r.Other.Add("interface\t" + owner + " : " + i.InterfaceType.FullName);
             foreach (GenericParameter g in type.GenericParameters)
+#if CECIL_0_11
+                foreach (GenericParameterConstraint c in g.Constraints)
+                    if (Names(c.ConstraintType, assembly)) r.Other.Add("constraint\t" + owner);
+#else
                 foreach (TypeReference c in g.Constraints)
                     if (Names(c, assembly)) r.Other.Add("constraint\t" + owner);
+#endif
             foreach (FieldDefinition field in type.Fields)
                 if (Names(field.FieldType, assembly)) r.Other.Add("field\t" + owner + "::" + field.Name + " : " + field.FieldType.FullName);
             foreach (PropertyDefinition property in type.Properties)
@@ -216,8 +235,13 @@ static class AssemblyRefs
             {
                 string user = Repairs.Engine.Name(method);
                 foreach (GenericParameter g in method.GenericParameters)
+#if CECIL_0_11
+                    foreach (GenericParameterConstraint c in g.Constraints)
+                        if (Names(c.ConstraintType, assembly)) r.Other.Add("constraint\t" + user);
+#else
                     foreach (TypeReference c in g.Constraints)
                         if (Names(c, assembly)) r.Other.Add("constraint\t" + user);
+#endif
                 if (Names(method.ReturnType, assembly) || method.Parameters.Any(p => Names(p.ParameterType, assembly)))
                     r.Other.Add("signature\t" + user);
                 foreach (MethodReference o in method.Overrides)
