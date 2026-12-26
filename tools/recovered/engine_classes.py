@@ -149,9 +149,10 @@ def scan(data_dir):
         try:
             with unityfs.UnityFS(bundle) as fs:
                 for entry in fs.serialized_entries():
-                    if entry.name in seen:
+                    norm = unityfs.normalize_path(entry.path)
+                    if norm in seen:
                         continue
-                    seen.add(entry.name)
+                    seen.add(norm)
                     try:
                         ids.update(_class_ids_from_reader(
                             entry.path, lambda off, size, _e=entry: fs.read_slice(_e, off, size)))

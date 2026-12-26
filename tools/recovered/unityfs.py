@@ -310,9 +310,15 @@ class UnityFS:
         return self._by_base.get(base) if base else None
 
     def serialized_entries(self):
-        """Canonical sorted list of serialized entries (one per unique basename, resolved via find_entry)."""
-        bases = sorted({e.name for e in self.entries if is_serialized_name(e.name)})
-        return [self.find_entry(b) for b in bases if self.find_entry(b) is not None]
+        """Canonical sorted list of all serialized entries (deduped by normalized full path)."""
+        seen = set()
+        out = []
+        for entry in sorted(self.entries, key=lambda e: normalize_path(e.path)):
+            norm = normalize_path(entry.path)
+            if is_serialized_name(entry.name) and norm not in seen:
+                seen.add(norm)
+                out.append(entry)
+        return out
 
     def _load_block(self, idx):
         cached = self._cache.get(idx)

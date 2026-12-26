@@ -231,24 +231,51 @@ class UnityFSTests(unittest.TestCase):
             self.assertEqual(targets, {})
             self.assertEqual([u[0] for u in unresolved], ["sharedassets0.assets"])
 
-    def test_duplicate_basename_resolution_consistent(self):
+    def test_duplicate_basename_entries_all_scanned_and_nested_not_shadowed(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            cab_lvl = serialized_file([(1, 108, b"\0" * 8)])  # Light
-            root_lvl = serialized_file([
-                (1, 198, b"\0" * 8),  # ParticleSystem
-                (10, pc.MONO_SCRIPT, monoscript("Room", "", "Assembly-CSharp.dll")),
+            cab_shared = serialized_file([
+                (1, 108, b"\0" * 8),  # Light
+                (10, pc.MONO_SCRIPT, monoscript("NestedScript", "", "Assembly-CSharp.dll")),
                 (20, pc.MONO_BEHAVIOUR, monobehaviour(
-                    (0, 10), struct.pack("<i", 1) + call((0, 20), "Room, Assembly-CSharp", "Ping"))),
+                    (0, 10), struct.pack("<i", 1) + call((0, 20), "NestedScript, Assembly-CSharp", "NestedCall"))),
             ])
-            (d / "data.unity3d").write_bytes(make_unityfs([("CAB-A/level0", cab_lvl), ("level0", root_lvl)]))
+            root_shared = serialized_file([
+                (1, 198, b"\0" * 8),  # ParticleSystem
+                (10, pc.MONO_SCRIPT, monoscript("RootScript", "", "Assembly-CSharp.dll")),
+            ])
+            loose_shared = serialized_file([
+                (10, pc.MONO_SCRIPT, monoscript("LooseScript", "", "Assembly-CSharp.dll")),
+            ])
+            level0 = serialized_file([
+                # Explicit nested path must resolve to CAB-A/sharedassets0.assets, NOT shadowed by loose root file.
+                (30, pc.MONO_BEHAVIOUR, monobehaviour(
+                    (1, 10), struct.pack("<i", 1) + call((0, 30), "", "FromNested"))),
+                # archive:/... external uses basename (matching AssetDatabase::external_name) -> hits loose root file.
+                (31, pc.MONO_BEHAVIOUR, monobehaviour(
+                    (2, 10), struct.pack("<i", 1) + call((0, 31), "", "FromArchive"))),
+            ], externals=["CAB-A/sharedassets0.assets", "archive:/CAB-B/sharedassets0.assets"])
+            (d / "data.unity3d").write_bytes(make_unityfs([
+                ("CAB-A/sharedassets0.assets", cab_shared),
+                ("sharedassets0.assets", root_shared),
+                ("level0", level0),
+            ]))
+            (d / "sharedassets0.assets").write_bytes(loose_shared)
+
             names, unreadable = ec.scan(d)
             self.assertEqual(unreadable, [])
-            self.assertIn("UnityEngine.ParticleSystem", names)
-            self.assertNotIn("UnityEngine.Light", names)
+            # Both nested CAB-A/sharedassets0.assets (Light) and loose root sharedassets0.assets are scanned;
+            # bundled root sharedassets0.assets (ParticleSystem) is overridden by the loose root file.
+            self.assertIn("UnityEngine.Light", names)
+            self.assertNotIn("UnityEngine.ParticleSystem", names)
+
             targets, unresolved = pc.scan(d)
             self.assertEqual(unresolved, [])
-            self.assertEqual(sorted(targets), [("Assembly-CSharp", "Room", "Ping")])
+            self.assertEqual(sorted(targets), [
+                ("Assembly-CSharp", "LooseScript", "FromArchive"),
+                ("Assembly-CSharp", "NestedScript", "FromNested"),
+                ("Assembly-CSharp", "NestedScript", "NestedCall"),
+            ])
 
     def test_case_insensitive_loose_precedence(self):
         with tempfile.TemporaryDirectory() as td:

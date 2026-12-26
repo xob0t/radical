@@ -115,9 +115,12 @@ class SerializedFile:
             self._cstr()
             self.p += 20  # guid, type
             ext = self._cstr().replace("\\", "/")
-            if ext.lower().startswith("archive:/"):
-                ext = ext[len("archive:/"):]
-            self.externals.append(ext.lstrip("/"))
+            low = ext.lower()
+            if low.startswith("archive:/"):
+                ext = ext.rsplit("/", 1)[-1]
+            else:
+                ext = ext.lstrip("/")
+            self.externals.append(ext)
         self.p = 0
 
     def _u8(self):
@@ -177,7 +180,7 @@ class Files:
         self.cache.clear()
 
     def names(self):
-        """Sorted serialized file names across loose files and data.unity3d (loose files take precedence)."""
+        """Sorted serialized file names across loose files and data.unity3d (loose files override matching path)."""
         out = []
         seen = set()
         for p in serialized_files(self.dir):
@@ -185,16 +188,18 @@ class Files:
             seen.add(p.name.lower())
         if self._bundle is not None:
             for entry in self._bundle.serialized_entries():
-                if entry.name not in seen:
-                    out.append(entry.name)
-                    seen.add(entry.name)
+                norm = unityfs.normalize_path(entry.path)
+                if norm not in seen:
+                    out.append(entry.path)
+                    seen.add(norm)
         return out
 
     def get(self, name):
         norm = unityfs.normalize_path(name)
-        base = norm.rsplit("/", 1)[-1]
-        loose = self._loose.get(base)
-        cache_key = ("loose", base) if loose is not None else ("bundle", norm)
+        # Match runtime AssetDatabase::open_member: exact loose path in data_dir first (no basename fallback
+        # for nested paths, so a loose root file never shadows an explicit nested bundle member), then bundle.
+        loose = self._loose.get(norm)
+        cache_key = ("loose", norm) if loose is not None else ("bundle", norm)
         if cache_key not in self.cache:
             sf = None
             if loose is not None:
@@ -206,7 +211,7 @@ class Files:
                 entry = self._bundle.find_entry(name)
                 if entry is not None:
                     try:
-                        sf = SerializedFile(entry.name, data=self._bundle.read_entry(entry))
+                        sf = SerializedFile(entry.path, data=self._bundle.read_entry(entry))
                     except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
                         self.errors.append((entry.path, str(e)))
                         sf = None
