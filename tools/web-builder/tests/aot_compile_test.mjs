@@ -275,6 +275,7 @@ test('aot_compile helpers validate VFS paths, prevent escapes/collisions, and bu
   });
   assert.equal(linkArgs[0], 'ld.lld');
   assert.ok(linkArgs.includes('--emit-relocs'));
+  assert.ok(linkArgs.includes('--target2=rel'));
   assert.ok(linkArgs.includes('/sdk/lib/radical_engine_prelowered.o'));
   assert.ok(linkArgs.includes('/sdk/lib/libradical_physics3d.a'));
   for (const sym of VITA_DEFAULT_WRAPS) {

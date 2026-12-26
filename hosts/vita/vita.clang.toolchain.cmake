@@ -149,8 +149,12 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG"            CACHE STRING "C++ Release 
 set(CMAKE_C_FLAGS_DEBUG     "-O0 -g -DDEBUG -D_DEBUG" CACHE STRING "C Debug flags")
 set(CMAKE_CXX_FLAGS_DEBUG   "-O0 -g -DDEBUG -D_DEBUG" CACHE STRING "C++ Debug flags")
 
+# VitaSDK's libstdc++ (__gxx_personality_v0) decodes R_ARM_TARGET2 entries in .ARM.extab
+# as direct PC-relative pointers (matching GCC/GNU ld's arm-vita-eabi default). lld
+# defaults to --target2=got-rel, which indirects through .got and crashes __cxa_type_match
+# on the first thrown C++/managed exception.
 set(CMAKE_EXE_LINKER_FLAGS_INIT
-  "-fuse-ld=${_VITA_LLD} -nostdlib -Qunused-arguments -Wl,-T,${_VITA_LLD_SCRIPT} -Wl,-mllvm,-emulated-tls -Wl,--emit-relocs -Wl,--pic-veneer -Wl,-z,nocopyreloc -Wl,-z,norelro -Wl,-z,nostart-stop-gc -L${_VITA_GCC_LIB} -L${_VITA_SYSROOT}/lib"
+  "-fuse-ld=${_VITA_LLD} -nostdlib -Qunused-arguments -Wl,-T,${_VITA_LLD_SCRIPT} -Wl,-mllvm,-emulated-tls -Wl,--emit-relocs -Wl,--pic-veneer -Wl,--target2=rel -Wl,-z,nocopyreloc -Wl,-z,norelro -Wl,-z,nostart-stop-gc -L${_VITA_GCC_LIB} -L${_VITA_SYSROOT}/lib"
 )
 
 # Link executable rules mirroring arm-vita-eabi-gcc/g++ CRT start/end and default stub group.
