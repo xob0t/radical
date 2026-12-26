@@ -1109,7 +1109,18 @@ void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
         extents = le;
         return;
     }
-    transform_aabb(transform_local_to_world(t), lc, le, center, extents);
+    // Light selection falls back here on a cull-cache miss. Match the root-first
+    // TransformWorldCache used for culling and batch eligibility exactly. The transform's
+    // leaf-first cached basis can round to the opposite side of a light's range.
+    if (t->parent && (class_id == ClassID::MeshRenderer || class_id == ClassID::SpriteRenderer)) {
+        Matrix4 world;
+        walk_ancestors_root_first(t, [&](const Transform* node) {
+            world = node->parent ? compose_transform_local(world, node) : transform_local_matrix(node);
+        });
+        transform_aabb(world, lc, le, center, extents);
+    } else {
+        transform_aabb(transform_local_to_world(t), lc, le, center, extents);
+    }
 }
 
 // --- SpriteRenderer / MeshFilter / MeshRenderer / SpriteMask --------------------------------
@@ -5511,8 +5522,9 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
     if ((mflags & kDynBatch3dForwardLit) != 0) {
         const int layer = rigid->game_object->layer;
         if (layer_has_local_lights(layer)) {
-            Vector3 wc, we;
-            transform_aabb(world, mesh->center, mesh->extents, wc, we);
+            Vector3 wc, we, lc = mesh->center, le = mesh->extents;
+            if (rigid->has_custom_bounds) rigid->get_custom_bounds(lc, le);
+            transform_aabb(world, lc, le, wc, we);
             if (bounds_hit_local_light(layer, rigid->rendering_layer_mask, wc, we)) return false;
         }
     }

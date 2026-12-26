@@ -594,6 +594,11 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         expect_eq(dev.draws.size(), size_t(3),
                   "Forward-lit meshes outside point light batch (1 draw), inside point light stay unbatched (2 draws)");
         expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 2u : 1u, "far pair uses expected path");
+        objs[0].mr->set_custom_bounds({-50, 0, 0}, {1, 1, 1});
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 161);
+        expect_eq(dev.draws.size(), size_t(4), "custom bounds reaching the light exclude the far renderer");
+        objs[0].mr->reset_custom_bounds();
         ltr->set_local_position({100, 0, 0});
         note_light_changed(pt);
         begin_camera_lighting();
@@ -749,7 +754,23 @@ void test_gpu_instancing(SpyDevice& dev, Camera* cam, bool enabled) {
     dev.reset();
     run_draw_list(cam, objs, cache, 206);
     expect_eq(dev.draws.size(), size_t(enabled ? 2 : 4), "each submesh keeps its own indexed draw");
+    // A light at the AABB boundary must select the same objects with or without the cull cache.
+    auto* parent_go = new GameObject();
+    auto* parent = new Transform();
+    parent_go->add_component(parent);
+    parent->local_rotation = axis_angle({0,0,1}, 0.61f);
+    parent->local_scale = {1.5f,-0.75f,1};
+    parent->mark_transform_changed();
+    objs[0].tr->set_parent(parent);
+    objs[0].mr->set_custom_bounds({1,-1,0}, {2,2,0.1f});
+    cache.begin_pass(true, 211);
+    Vector3 c, e, expected_c, expected_e;
+    detail::transform_aabb(cache.world_of(objs[0].tr), {1,-1,0}, {2,2,0.1f}, expected_c, expected_e);
+    objs[0].mr->compute_world_bounds(c, e);
+    expect(!std::memcmp(&c, &expected_c, sizeof c) && !std::memcmp(&e, &expected_e, sizeof e),
+           "mesh local-light bounds match the draw transform exactly");
     for (auto& o : objs) destroy_mesh_obj(o);
+    retire_object(parent_go);
     retire_object(mesh);
     retire_object(mat);
     retire_object(sh);
