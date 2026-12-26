@@ -1,4 +1,4 @@
-"""Tests for PC dn2cpp --arch x64 packaging/manifest/provenance, Mono link without --unity,
+"""Tests for dn2cpp packaging/manifest/provenance, Mono link without --unity,
 and RadicalBackend multi-assembly + Unity message / interface / attribute / --preserve-list rooting.
 
     python -I -m unittest discover -s tools/recovered/tests -v
@@ -54,7 +54,7 @@ def row_invoker(line):
 
 
 class PcDn2CppPackageAndLink(unittest.TestCase):
-    """PC --arch x64 --backend dn2cpp packaging, manifest, CLI guards, and Mono link without --unity."""
+    """dn2cpp packages, manifests, CLI guards, and Mono link without --unity."""
 
     def setUp(self):
         self.dir = fresh(f"dn2cpp-pc-{self.id().rsplit('.', 1)[-1]}")
@@ -93,6 +93,26 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
                     self.assertNotEqual(build.toolchain(p, ("dn2cpp_runtime",)), original)
                 path.write_bytes(b"original")
 
+    def _record_link(self, p, a):
+        (p.rewind_out / "assemblies").mkdir(parents=True)
+        (p.rewind_out / "assemblies" / "Game.dll").write_bytes(b"game")
+        (p.rewind_out / "assemblies" / "Second.dll").write_bytes(b"second")
+        after = build.write_record(
+            p, a, "recover", None, ["assemblies/Game.dll", "assemblies/Second.dll"],
+            extra={"game": {"build": "v1", "files": {
+                "Demo_Data/Managed/Game.dll": sha(b"game"),
+                "Demo_Data/Managed/Second.dll": sha(b"second"),
+            }}, "scripting": "mono"},
+        )
+        p.il.mkdir(parents=True)
+        (p.il / "Game.dll").write_bytes(b"game")
+        (p.il / "Second.dll").write_bytes(b"second")
+        after = build.write_record(p, a, "repair", after, ["Game.dll", "Second.dll"])
+        p.linked.mkdir(parents=True)
+        (p.linked / "Game.dll").write_bytes(b"game")
+        (p.linked / "Second.dll").write_bytes(b"second")
+        return build.write_record(p, a, "link", after, ["linked/Game.dll", "linked/Second.dll"])
+
     def test_pc_dn2cpp_package_manifest_and_provenance(self):
         work = self.dir / "work"
         tc = {
@@ -112,24 +132,7 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             self.assertEqual(build.stage_toolchain(p, "il2cpp"), ("dn2cpp_transpiler", "dn2cpp_runtime"))
             self.assertEqual(build.stage_toolchain(p, "package"), ())
 
-            (p.rewind_out / "assemblies").mkdir(parents=True)
-            (p.rewind_out / "assemblies" / "Game.dll").write_bytes(b"game")
-            (p.rewind_out / "assemblies" / "Second.dll").write_bytes(b"second")
-            after = build.write_record(
-                p, a, "recover", None, ["assemblies/Game.dll", "assemblies/Second.dll"],
-                extra={"game": {"build": "v1", "files": {
-                    "Demo_Data/Managed/Game.dll": sha(b"game"),
-                    "Demo_Data/Managed/Second.dll": sha(b"second"),
-                }}, "scripting": "mono"},
-            )
-            p.il.mkdir(parents=True)
-            (p.il / "Game.dll").write_bytes(b"game")
-            (p.il / "Second.dll").write_bytes(b"second")
-            after = build.write_record(p, a, "repair", after, ["Game.dll", "Second.dll"])
-            p.linked.mkdir(parents=True)
-            (p.linked / "Game.dll").write_bytes(b"game")
-            (p.linked / "Second.dll").write_bytes(b"second")
-            after = build.write_record(p, a, "link", after, ["linked/Game.dll", "linked/Second.dll"])
+            after = self._record_link(p, a)
             (p.il2cpp_out / "build").mkdir(parents=True)
             dll_bytes = b"MZ-dn2cpp-x64-gameassembly"
             (p.il2cpp_out / "build" / "GameAssembly.dll").write_bytes(dll_bytes)
@@ -165,6 +168,55 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
         self.assertIn(build.LINUX_ARCH, str(e.exception))
         self.assertIn("dn2cpp", str(e.exception))
 
+    def test_switch_dn2cpp_source_package(self):
+        args = ["--arch", "switch-arm64", "--pack", str(self.pack_dir), "--dn2cpp-float-semantics", "mono"]
+        sources = {"cpp/generated.cpp": b'#include "generated.h"\n',
+                   "cpp/generated.h": b"#pragma once\n", "cpp/invokers.cpp": b"void invoke() {}\n"}
+
+        def transpile(p, a):
+            (p.il2cpp_out / "cpp").mkdir(parents=True)
+            for name, data in sources.items():
+                (p.il2cpp_out / name).write_bytes(data)
+            (p.il2cpp_out / "cpp/extra.cpp").write_bytes(b"unrecorded")
+            return sorted(sources), []
+
+        with mock.patch.object(build, "WORK", self.dir / "work"), \
+             mock.patch.object(build, "toolchain", lambda p, keys: {k: k for k in keys}), \
+             mock.patch.object(build, "dn2cpp_transpile", transpile), \
+             mock.patch.object(build, "lower_priority"), mock.patch.dict(os.environ):
+            a = build.parser().parse_args(args)
+            p = build.Paths(a, self.pack)
+            self.assertEqual(p.backend, "dn2cpp")
+            self.assertEqual(build.stage_toolchain(p, "il2cpp"), ("dn2cpp_transpiler",))
+            self._record_link(p, a)
+            with mock.patch.object(build, "stage_recover"), mock.patch.object(build, "stage_repair"), \
+                 mock.patch.object(build, "stage_link"), mock.patch.object(build, "stage_vpk") as vpk:
+                build.main(args)
+                vpk.assert_not_called()
+            pkg = p.package
+            self.assertEqual(pkg.name, "switch-arm64-dn2cpp")
+            files = {f.relative_to(pkg).as_posix() for f in pkg.rglob("*") if f.is_file()}
+            self.assertEqual(files, set(sources) | {"build-info.json", "radical-manifest.txt", build.PROVENANCE})
+            digest = sha("".join(f"{k}\0{sha(v)}\n" for k, v in sorted(sources.items())).encode())
+            info = json.loads((pkg / "build-info.json").read_text(encoding="utf-8"))
+            self.assertEqual((info["arch"], info["backend"], info["cpp"]), ("switch-arm64", "dn2cpp", digest))
+            self.assertNotIn("vita", info)
+            self.assertEqual((pkg / "radical-manifest.txt").read_text(encoding="utf-8"),
+                             f"cpp {digest}\nbackend dn2cpp\n")
+            rec = json.loads((pkg / build.PROVENANCE).read_text(encoding="utf-8"))
+            for rel, data in sources.items():
+                self.assertEqual(rec["outputs"][rel], sha(data))
+            (p.il2cpp_out / "cpp/generated.h").write_bytes(b"changed")
+            with self.assertRaisesRegex(SystemExit, "generated.h"):
+                build.stage_package(p, a)
+
+    def test_switch_rejects_il2cpp_and_vpk(self):
+        args = ["--arch", "switch-arm64", "--pack", str(self.pack_dir)]
+        with self.assertRaisesRegex(SystemExit, "switch-arm64.*dn2cpp"):
+            build.main(args + ["--backend", "il2cpp"])
+        with self.assertRaisesRegex(SystemExit, "vpk.*armv7"):
+            build.main(args + ["vpk"])
+
     def test_linux_dn2cpp_package_manifest_and_provenance(self):
         work = self.dir / "work-linux"
         tc = {
@@ -184,24 +236,7 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             self.assertEqual(p.package.name, "linux-x64-dn2cpp")
             self.assertEqual(build.stage_toolchain(p, "il2cpp"), ("dn2cpp_transpiler", "dn2cpp_runtime"))
 
-            (p.rewind_out / "assemblies").mkdir(parents=True)
-            (p.rewind_out / "assemblies" / "Game.dll").write_bytes(b"game")
-            (p.rewind_out / "assemblies" / "Second.dll").write_bytes(b"second")
-            after = build.write_record(
-                p, a, "recover", None, ["assemblies/Game.dll", "assemblies/Second.dll"],
-                extra={"game": {"build": "v1", "files": {
-                    "Demo_Data/Managed/Game.dll": sha(b"game"),
-                    "Demo_Data/Managed/Second.dll": sha(b"second"),
-                }}, "scripting": "mono"},
-            )
-            p.il.mkdir(parents=True)
-            (p.il / "Game.dll").write_bytes(b"game")
-            (p.il / "Second.dll").write_bytes(b"second")
-            after = build.write_record(p, a, "repair", after, ["Game.dll", "Second.dll"])
-            p.linked.mkdir(parents=True)
-            (p.linked / "Game.dll").write_bytes(b"game")
-            (p.linked / "Second.dll").write_bytes(b"second")
-            after = build.write_record(p, a, "link", after, ["linked/Game.dll", "linked/Second.dll"])
+            after = self._record_link(p, a)
             (p.il2cpp_out / "build").mkdir(parents=True)
             so_bytes = b"\x7fELF-dn2cpp-linux-x64-gameassembly"
             (p.il2cpp_out / "build" / "GameAssembly.so").write_bytes(so_bytes)

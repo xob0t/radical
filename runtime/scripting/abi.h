@@ -24,6 +24,12 @@ struct Leaf {
 // per offset. Returns true for memory.
 bool aapcs_vfp_returns_in_memory(int32_t size, const std::vector<Leaf>& leaves);
 
+// AAPCS64 returns up to 16 bytes in x0/x1, and up to four homogeneous floating-point
+// members in v0-v3 regardless of size. Other large results use the pointer in x8.
+inline bool aapcs64_returns_in_memory(int32_t size, const std::vector<Leaf>& leaves) {
+    return size > 16 && aapcs_vfp_returns_in_memory(size, leaves);
+}
+
 // Win64: a struct of 1, 2, 4 or 8 bytes comes back in RAX, any other through the pointer the caller passes in RCX.
 bool win64_returns_in_memory(int32_t size);
 

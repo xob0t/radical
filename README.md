@@ -8,6 +8,8 @@
 
 Radical plays Unity games on the PS Vita and PC without Unity. It takes the files a game already ships with (its levels, art, sound and compiled code) and runs them on its own open-source engine.
 
+An [experimental Nintendo Switch homebrew target](docs/switch.md) cross-compiles game packs to ARM64 with devkitPro and libnx.
+
 ## Why not just use Unity?
 
 - **Unity can't build for the Vita any more.** The last version that can is Unity 2018.2. Games made with newer Unity, such as Unity 6, can't be exported to the Vita at all. Porting one the usual way means downgrading the whole project to 2018 and rebuilding it with Unity's closed Vita engine and Sony's SDK.

@@ -18,7 +18,11 @@ std::string g_title = "Radical";
 }  // namespace
 
 Device* device() {
+#ifdef __SWITCH__
+    RERROR_ONCE("gfx", "null graphics backend: set RADICAL_SWITCH_DXVK_DIR at configure time for graphics");
+#else
     RERROR_ONCE("gfx", "null graphics backend: no GPU device (configure with -DRADICAL_DXVK_NATIVE_DIR for DXVK-native)");
+#endif
     return nullptr;
 }
 

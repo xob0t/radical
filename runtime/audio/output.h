@@ -29,7 +29,7 @@ public:
     virtual const char* name() const = 0;
 };
 
-// A device a pull loop feeds: WASAPI on Windows, fakes in tests. Lost means the device is gone
+// A device a pull loop feeds: WASAPI on Windows, audout on Switch, fakes in tests. Lost means the device is gone
 // (invalidated, removed, the service stopped); Retry means try again next period.
 class DevicePort {
 public:
@@ -172,7 +172,7 @@ std::unique_ptr<Output> make_null_output();
 std::unique_ptr<Output> make_wav_output(const std::string& path);
 // Windows: WASAPI shared mode on the default render device. `silent` (a test mode) mutes the
 // session before it starts and writes zeros, so nothing can be heard. PS Vita: sceAudioOut, in grains of
-// `block` frames (the mixer's DSP block, output_vita.cpp). Null elsewhere.
+// `block` frames (the mixer's DSP block, output_vita.cpp). Switch: libnx audout. Null elsewhere.
 std::unique_ptr<Output> make_device_output(bool silent, int block);
 
 }  // namespace radical::audio

@@ -6,13 +6,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(RADICAL_LINUX_X64 FALSE)
-if(NOT WIN32 AND NOT VITA)
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  set(RADICAL_SWITCH TRUE)
+  add_compile_options(-fPIC)
+  set(CMAKE_CXX_EXTENSIONS ON)  # newlib POSIX declarations including strdup
+  enable_language(ASM)
+elseif(NOT WIN32 AND NOT VITA)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     set(RADICAL_LINUX_X64 TRUE)
   else()
     message(FATAL_ERROR
       "Unsupported target platform: system='${CMAKE_SYSTEM_NAME}' processor='${CMAKE_SYSTEM_PROCESSOR}'. "
-      "Radical supports Windows x64, PS Vita (vitasdk), and Linux x86_64.")
+      "Radical supports Windows x64, PS Vita (vitasdk), Nintendo Switch (devkitPro), and Linux x86_64.")
   endif()
 endif()
 
@@ -382,6 +387,9 @@ elseif(VITA)
     list(APPEND _RADICAL_KERNEL_OBJECT_WRAPS "-Wl,--wrap=${fn}")
   endforeach()
   target_link_options(radical_runtime INTERFACE ${_RADICAL_KERNEL_OBJECT_WRAPS})
+elseif(RADICAL_SWITCH)
+  target_sources(radical_runtime PRIVATE runtime/core/platform_switch.cpp runtime/core/trophy_win32.cpp
+                 runtime/scripting/stubs_aarch64.cpp runtime/scripting/thunks_aarch64.S)
 elseif(RADICAL_LINUX_X64)
   # Linux x86-64: POSIX platform layer, PC trophy stub, and System V AMD64 icall thunks.
   target_sources(radical_runtime PRIVATE runtime/core/platform_posix.cpp runtime/core/trophy_win32.cpp
@@ -935,6 +943,20 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_test(NAME audio_async_lazy_wav
            COMMAND radical_audio_async_lazy_test wav
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Run the real mixer against simulated audout on the host. Give this test's device factory
+  # its own name so it can link alongside the host's factory in radical_audio.
+  radical_add_test(switch_audio
+    SOURCES runtime/audio/tests/switch_audio_test.cpp runtime/audio/output_switch.cpp
+    INCLUDES runtime/audio/tests LIBS radical_audio DEFINES make_device_output=make_switch_test_output
+    COMPILE_OPTIONS -Wno-unused-parameter)
+
+  radical_add_test(switch_input
+    SOURCES runtime/input/tests/switch_input_test.cpp runtime/input/input_switch.cpp
+            runtime/input/input.cpp runtime/input/script.cpp
+    INCLUDES runtime/input/tests LIBS radical_log)
+  add_test(NAME switch_input_hidden COMMAND radical_switch_input_test hidden)
+  add_test(NAME switch_input_script COMMAND radical_switch_input_test script)
+
   # Legacy Input manager: axis smoothing/snap/deadzone, key transitions, input-script parsing and touch-to-mouse.
   radical_add_test(input SOURCES tests/input/input_test.cpp RUNTIME BUILD_DIR)
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).
@@ -1156,6 +1178,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
       DEPENDS ${_radical_all_exes} VERBATIM)
     add_custom_target(radical_build_times ALL DEPENDS ${CMAKE_BINARY_DIR}/build-times.stamp)
   endif()
+elseif(RADICAL_SWITCH)
+  include(hosts/switch/switch.cmake)
 elseif(VITA AND RADICAL_VITA_ENGINE_SDK)
   include(hosts/vita/engine_sdk.cmake)
 elseif(VITA AND RADICAL_VITA_GAME)

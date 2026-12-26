@@ -1,4 +1,4 @@
-// PS Vita Platform Abstraction Layer for dn2cpp (MIT License).
+// Console Platform Abstraction Layer for dn2cpp (MIT License).
 // Implements all 26 functions declared in dn2cpp/runtime/core/platform/dn2cpp_pal.h
 // over vitasdk (sceIo, sceClibPrintf, newlib) for PS Vita ARMv7 builds.
 #include "dn2cpp_core.h"
@@ -170,16 +170,22 @@ int32_t utf8_to_utf16_impl(const char* bytes, int32_t byteLen, char16_t* out, in
     return written;
 }
 
+#ifndef __SWITCH__
 char g_cwd[512] = "app0:/";
+#endif
 
 }  // namespace
 
 char* dn2cpp_pal_getcwd(char* buf, size_t size) {
     if (!buf || size == 0) return nullptr;
+#ifdef __SWITCH__
+    return ::getcwd(buf, size);
+#else
     size_t n = std::strlen(g_cwd);
     if (n + 1 > size) return nullptr;
     std::memcpy(buf, g_cwd, n + 1);
     return buf;
+#endif
 }
 
 int dn2cpp_pal_unlink(const char* path) {
@@ -207,10 +213,14 @@ int dn2cpp_pal_unlink(const char* path) {
 
 int dn2cpp_pal_chdir(const char* path) {
     if (!path) return -1;
+#ifdef __SWITCH__
+    return ::chdir(path);
+#else
     size_t n = std::strlen(path);
     if (n + 1 > sizeof(g_cwd)) return -1;
     std::memcpy(g_cwd, path, n + 1);
     return 0;
+#endif
 }
 
 int dn2cpp_pal_path_kind(const char* path) {
@@ -474,9 +484,16 @@ bool dn2cpp_pal_locale_number_overrides(const char16_t* name, int32_t length,
 }
 
 int dn2cpp_pal_executable_path(char* buf, size_t size) {
+#ifdef __SWITCH__
+    // libnx exposes argv but no authoritative path for the current NRO.
+    (void)buf;
+    (void)size;
+    return -1;
+#else
     if (!buf || size < 16) return -1;
     std::snprintf(buf, size, "app0:/eboot.bin");
     return 0;
+#endif
 }
 
 extern void dn2cpp_throw_platform_not_supported(const char* message);
@@ -484,7 +501,7 @@ extern void dn2cpp_throw_platform_not_supported(const char* message);
 void dn2cpp_pal_membarrier_processwide(void) {
     // PS Vita SceKernel has no cross-core IPI / membarrier syscall to force other cores to execute a barrier.
     // A local-only fence would silently violate dn2cpp's asymmetric-fence contract on multicore ARMv7.
-    dn2cpp_throw_platform_not_supported("Interlocked.MemoryBarrierProcessWide is not supported on PS Vita");
+    dn2cpp_throw_platform_not_supported("Interlocked.MemoryBarrierProcessWide is not supported on this platform");
 }
 
 void dn2cpp_pal_localtime(int64_t unixSeconds, std::tm* out) {
@@ -502,7 +519,7 @@ int64_t dn2cpp_pal_mktime_local(std::tm* localTm) {
 
 size_t dn2cpp_pal_malloc_usable_size(void* ptr) {
     if (!ptr) return 0;
-#ifdef __vita__
+#if defined(__vita__) || defined(__SWITCH__)
     return malloc_usable_size(ptr);
 #else
     return 0;
@@ -567,14 +584,14 @@ int32_t dn2cpp_pal_run_process(const char* executable, const char* const* argv, 
 
 // PS Vita has no POSIX mmap; stub MemoryMappedFile platform hooks cleanly.
 Dn2CppMappedFile* dn2cpp_mmap_create_from_file(Dn2CppString*, Dn2CppString*, int32_t, int32_t, int64_t) {
-    dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on PS Vita.");
+    dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on this platform.");
 }
 Dn2CppMappedFile* dn2cpp_mmap_create_from_handle(intptr_t, Dn2CppString*, int32_t, int64_t, int32_t, int64_t, int32_t) {
-    dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on PS Vita.");
+    dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on this platform.");
 }
 void dn2cpp_mmap_file_dispose(Dn2CppMappedFile*) {}
 Dn2CppMappedView dn2cpp_mmap_create_view(Dn2CppMappedFile*, int64_t, int64_t, int32_t) {
-    dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on PS Vita.");
+    dn2cpp_throw_platform_not_supported("MemoryMappedFile is not supported on this platform.");
 }
 void dn2cpp_mmap_view_flush(Dn2CppMappedView) {}
 void dn2cpp_mmap_view_dispose(Dn2CppMappedView) {}

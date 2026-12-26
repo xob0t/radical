@@ -1,0 +1,20 @@
+# devkitPro Switch.cmake provides libnx, elf2nro, and the NACP generator.
+set(RADICAL_SWITCH_GAME "" CACHE PATH "dn2cpp package containing cpp/ (omit to build the platform test)")
+set(RADICAL_SWITCH_ID "radical" CACHE STRING "Directory under sdmc:/switch for this build")
+if(NOT RADICAL_SWITCH_ID MATCHES "^[a-zA-Z0-9_-]+$")
+  message(FATAL_ERROR "RADICAL_SWITCH_ID must be a single directory name (letters, digits, _ or -)")
+endif()
+
+if(RADICAL_SWITCH_GAME)
+  include(runtime/dn2cpp/dn2cpp_switch.cmake)
+  radical_dn2cpp_generated(radical_game_code "${RADICAL_SWITCH_GAME}/cpp")
+  add_executable(radical_switch hosts/switch/main.cpp hosts/vita/il2cpp_static.cpp)
+  target_link_libraries(radical_switch PRIVATE radical_runtime
+    -Wl,--start-group radical_game_code dn2cpp_switch_runtime dn2cpp_switch_gc -Wl,--end-group)
+  target_compile_definitions(radical_switch PRIVATE RADICAL_SWITCH_ID="${RADICAL_SWITCH_ID}")
+else()
+  add_executable(radical_switch tests/switch/platform.cpp)
+  target_link_libraries(radical_switch PRIVATE radical_runtime)
+  target_link_options(radical_switch PRIVATE -Wl,--wrap=radical_a64_count,--wrap=radical_a64_stub)
+endif()
+nx_create_nro(radical_switch)

@@ -60,7 +60,7 @@ bool fixed_display();
 // UI language (GetUserDefaultUILanguage). Vita: the system language (sceAppUtilSystemParamGetInt).
 int32_t system_language();
 
-// Which host Radical is built for: "pc" on PC, "vita" on the PS Vita (Radical.Runtime.Target).
+// Which host Radical is built for: "pc", "vita" or "switch" (Radical.Runtime.Target).
 const char* target();
 
 }  // namespace radical::platform

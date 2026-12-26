@@ -18,6 +18,8 @@ if(WIN32)
   target_link_libraries(radical_runtime PUBLIC winmm)
 elseif(VITA)
   target_sources(radical_runtime PRIVATE runtime/input/input_vita.cpp)  # sceCtrl and sceTouch
+elseif(RADICAL_SWITCH)
+  target_sources(radical_runtime PRIVATE runtime/input/input_switch.cpp)
 elseif(RADICAL_LINUX_X64)
   target_sources(radical_runtime PRIVATE runtime/input/input_headless.cpp)  # null devices + RADICAL_INPUT_SCRIPT
 endif()

@@ -52,7 +52,7 @@ target_include_directories(radical_vorbis SYSTEM PUBLIC
 target_include_directories(radical_vorbis PRIVATE ${V})
 target_compile_options(radical_vorbis PRIVATE -w)
 
-# The portable core: no engine objects, no platform APIs outside output_wasapi.cpp.
+# The portable core and the platform's device output.
 add_library(radical_audio STATIC
   runtime/audio/fsb5.cpp
   runtime/audio/bank_io.cpp
@@ -68,6 +68,8 @@ if(WIN32)
 elseif(VITA)
   target_sources(radical_audio PRIVATE runtime/audio/output_vita.cpp)  # sceAudioOut
   target_link_libraries(radical_audio PUBLIC SceAudio_stub)
+elseif(RADICAL_SWITCH)
+  target_sources(radical_audio PRIVATE runtime/audio/output_switch.cpp)
 endif()
 target_include_directories(radical_audio PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
 target_link_libraries(radical_audio PUBLIC radical_vorbis radical_serialize radical_log radical_native_thread)
@@ -83,7 +85,7 @@ target_sources(radical_runtime PRIVATE
 )
 target_link_libraries(radical_runtime PUBLIC radical_audio)
 
-if(VITA)
+if(VITA OR RADICAL_SWITCH)
   return()  # radical-audio is a PC tool
 endif()
 

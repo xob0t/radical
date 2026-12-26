@@ -17,7 +17,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif !defined(__vita__)
+#elif !defined(__vita__) && !defined(__SWITCH__)
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -37,13 +37,7 @@ bool fail(std::string* error, const char* what) {
     return false;
 }
 
-std::string normalize_slashes(std::string s) {
-    for (char& ch : s) {
-        if (ch == '\\') ch = '/';
-    }
-    return s;
-}
-
+#if !defined(__vita__) && !defined(__SWITCH__)
 // Exact case-sensitive containment check on canonicalized paths (preserving NTFS per-directory
 // case sensitivity on Windows and literal backslashes in filenames on POSIX).
 bool canonical_path_within_dir(const std::string& path, const std::string& dir) {
@@ -60,6 +54,13 @@ bool canonical_path_within_dir(const std::string& path, const std::string& dir) 
 }
 
 #ifdef _WIN32
+
+std::string normalize_slashes(std::string s) {
+    for (char& ch : s) {
+        if (ch == '\\') ch = '/';
+    }
+    return s;
+}
 
 bool utf8_to_wide(const std::string& s, std::wstring& out) {
     out.clear();
@@ -194,7 +195,7 @@ bool verify_win32_handle(HANDLE h, const std::string& canon_sa, const std::strin
     return true;
 }
 
-#elif !defined(__vita__)
+#else
 
 class PosixFdFile final : public ser::IFile {
 public:
@@ -236,7 +237,8 @@ bool canonicalize_posix_dir(const std::string& dir, std::string& out) {
     return true;
 }
 
-#endif
+#endif  // _WIN32
+#endif  // desktop filesystems
 
 }  // namespace
 
@@ -292,7 +294,7 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     }
     return fail(error, "cannot open bank file");
 
-#elif !defined(__vita__)
+#elif !defined(__vita__) && !defined(__SWITCH__)
     struct ScopedFd {
         int fd = -1;
         explicit ScopedFd(int descriptor) : fd(descriptor) {}
@@ -355,7 +357,7 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     return fail(error, "cannot open bank file");
 
 #else
-    // PS Vita (ux0:/app0:): FAT/PFS filesystems have no symlinks or junctions; resolve_bank_path
+    // Vita (ux0:/app0:) and Switch (sdmc:/romfs:) have no symlinks or junctions; resolve_bank_path
     // enforces lexical containment and strict StreamingAssets -> data_dir precedence.
     for (const std::string& cand : candidates) {
         std::unique_ptr<ser::IFile> f = ser::default_file_system().open(cand);

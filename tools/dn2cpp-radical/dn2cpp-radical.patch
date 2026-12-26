@@ -2120,14 +2120,14 @@ index 2d4cccd..8769cc6 100644
 -#if defined(_WIN32)
 +//
 +// The policy follows the CoreLib that was transpiled, not the C++ target. The PS
-+// Vita runs a transpile of the Windows CoreLib (emitted on a Windows host), whose
++// Vita and Switch run a transpile of the Windows CoreLib (emitted on a Windows host), whose
 +// own Path members, Path.DirectorySeparatorChar ('\') and directory enumeration
 +// compose paths with '\'. Splitting only on '/' there made
 +// Path.GetFileName("saves\\slot0.sav") return the whole string. So the Vita takes
 +// the Windows policy too, with its device root ("ux0:", "app0:/") in the place of
 +// a drive. Linux, macOS and wasm keep the POSIX policy: they run the Unix CoreLib,
 +// where '\' is an ordinary file-name character.
-+#if defined(_WIN32) || defined(__vita__)
++#if defined(_WIN32) || defined(__vita__) || defined(__SWITCH__)
 +#define DN2CPP_WINDOWS_PATH_SYNTAX 1
 +#else
 +#define DN2CPP_WINDOWS_PATH_SYNTAX 0
@@ -2142,8 +2142,8 @@ index 2d4cccd..8769cc6 100644
  #endif
  
 -int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
-+#if defined(__vita__)
-+// PS Vita device paths ("ux0:data/...", "app0:/...", "ur0:...", "uma0:..."):
++#if defined(__vita__) || defined(__SWITCH__)
++// Console device paths ("ux0:data/...", "app0:/...", "sdmc:/..."):
 +// returns the length of "<device>:" (plus an optional following slash), or 0 if none.
 +static int32_t dn2cpp_vita_device_prefix_len(const char16_t* s, int32_t len)
  {
@@ -2178,7 +2178,7 @@ index 2d4cccd..8769cc6 100644
 -    if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':') return 1;
 +    if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
 +        return (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
-+#elif defined(__vita__)
++#elif defined(__vita__) || defined(__SWITCH__)
 +    return dn2cpp_vita_device_prefix_len(p->chars, p->length);
  #endif
      return 0;
@@ -2246,7 +2246,7 @@ index 2d4cccd..8769cc6 100644
      dn2cpp_path_check_resolvable(p);
      // Lexical normalization preserves managed code units; only the OS cwd is decoded.
      std::u16string combined;
-+#if defined(__vita__)
++#if defined(__vita__) || defined(__SWITCH__)
 +    int32_t devLen = dn2cpp_vita_device_prefix_len(p->chars, p->length);
 +    if (devLen > 0 || p->chars[0] == u'/' || p->chars[0] == u'\\')
 +    {
