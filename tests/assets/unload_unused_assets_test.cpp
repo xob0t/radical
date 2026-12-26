@@ -807,6 +807,7 @@ int main() {
                         {100, 28, make_texture2d_payload("ReloadableTex", 4, 4, rgba)},
                         {101, 28, make_texture2d_payload("ReadableTex", 4, 4, rgba, true)},
                         {200, 49, make_text_payload("ReloadableTxt", text_body)},
+                        {221, 221, {}},  // AnimatorOverrideController PPtr target
                         {300, 1, {}},    // serialized prefab GameObject handle for Test 7
                         {301, 114, {}},  // serialized prefab MonoBehaviour handle for Test 7
                         {302, 114, {}},  // serialized MonoBehaviour handle for kLoadingSentinel test
@@ -1770,6 +1771,43 @@ int main() {
         auto put_i32 = [](Il2CppObject* o, size_t off, int32_t v) {
             std::memcpy(reinterpret_cast<uint8_t*>(o) + off, &v, sizeof v);
         };
+
+        // A metadata-only class can have a reflected parent even though its generated
+        // type info has no base. Resolve the serialized PPtr through the real asset cache.
+        {
+            static FCls controller{"UnityEngine", "RuntimeAnimatorController", &c_u_obj, nullptr, 0, 24};
+            static FCls over{"UnityEngine", "AnimatorOverrideController", &controller, nullptr, 0, 24};
+            static FCls holder{"Test", "ControllerHolder", &c_u_mb, nullptr, 0, 40};
+            for (auto* cls : {&controller, &over, &holder}) reg_cls(*cls, IL2CPP_TYPE_CLASS);
+            holder.fields = {{"controller", &controller.type, 24}, {"texture", &c_u_tex.type, 32}};
+            auto* file = assets::db().file("sharedassets0.assets");
+            auto* asset = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            asset->name = "Override";
+            assets::adopt(assets::db().find(file, 221), asset);
+            il2cpp::il2cpp_gc_wbarrier_set_field = mock_wbarrier;
+            auto* wrapper = make_obj(&over, 24);
+            managed::bind_wrapper(asset, wrapper);
+            auto* instance = make_obj(&holder, 40);
+            static auto subclass = il2cpp::il2cpp_class_is_subclass_of;
+            il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) {
+                if (k == reinterpret_cast<Il2CppClass*>(&over)) return false;
+                return subclass(k, base, true);
+            };
+            std::vector<uint8_t> data;
+            for (int i = 0; i < 2; ++i) {
+                push_le32(data, 0);
+                push_le64(data, 221);
+            }
+            auto result = assets::read_managed_fields(instance, reinterpret_cast<Il2CppClass*>(&holder),
+                                                      data.data(), data.size(), file, "ControllerHolder");
+            il2cpp::il2cpp_class_is_subclass_of = subclass;
+            auto** fields = reinterpret_cast<Il2CppObject**>(reinterpret_cast<uint8_t*>(instance) + 24);
+            expect(result.complete && fields[0] == wrapper && !fields[1],
+                   "override PPtr accepted as RuntimeAnimatorController and rejected as Texture2D");
+            retire_object(asset);
+            flush_graveyard();
+            il2cpp::il2cpp_gc_wbarrier_set_field = nullptr;
+        }
 
         // Create native Texture2D targets.
         std::vector<render::Texture2D*> texs;
