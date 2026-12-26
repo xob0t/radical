@@ -8604,6 +8604,82 @@ int main() {
                    "cull54c: all-constant clip hits time-invariant whole-Animator O(1) skip as t advances");
         }
 
+        // 54d: MeshRenderer watched-mesh second mutation invalidates RendererBoundCache, and late override
+        //      adding both root + new non-root slots refreshes rt->slots.data() without UAF.
+        {
+            GameObject* p54d = make_go("cull54d-parent", nullptr);
+            p54d->transform()->set_local_position({500.0f, 0.0f, 0.0f});
+            GameObject* r54d = make_go("cull54d-root", p54d->transform());
+            GameObject* m54d = make_go("meshchild", r54d->transform());
+            GameObject* extra54d = make_go("extrabone", r54d->transform());
+            auto* mesh54d = new render::Mesh();
+            mesh54d->center = {0.0f, 0.0f, 0.0f};
+            mesh54d->extents = {1.0f, 1.0f, 1.0f};
+            mesh54d->changed();
+            auto* mf54d = new render::MeshFilter();
+            mf54d->shared_mesh = mesh54d;
+            auto* mr54d = new render::MeshRenderer();
+            m54d->add_component(mf54d);
+            m54d->add_component(mr54d);
+
+            auto d_m_base = std::make_shared<anim::ClipData>();
+            d_m_base->bindings = {pos_binding("meshchild")};
+            d_m_base->constants = {3.0f, 0.0f, 0.0f};
+            auto* c_m_base = make_clip("Cull54dBase", 1.0f, true, d_m_base);
+
+            // Override clip adds both Kind::Root and a brand-new child slot (forces rt->slots reallocation).
+            auto d_m_ov = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_m_ov, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+            add_streamed_curve(*d_m_ov, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+            add_streamed_curve(*d_m_ov, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+            d_m_ov->bindings = {pos_binding(""), pos_binding("extrabone")};
+            d_m_ov->bindings[0].first_curve = 0;
+            d_m_ov->bindings[1].first_curve = 3;
+            d_m_ov->constants = {7.0f, 8.0f, 9.0f};
+            auto* c_m_ov = make_clip("Cull54dOv", 1.0f, true, d_m_ov);
+
+            auto* ctrl54d = make_ctrl({c_m_base}, {}, {sm54}, {anim::Layer{}});
+            finalize_ctrl(ctrl54d);
+            auto* ov54d = new RuntimeAnimatorController();
+            ov54d->base_controller = ctrl54d;
+
+            auto* a54d = new Animator();
+            a54d->controller = ov54d;
+            a54d->culling_mode = 1;
+            a54d->apply_root_motion = true;
+            r54d->add_component(a54d);
+            a54d->ensure_initialized();
+
+            // Off-screen initially; populate cache, do a 1st mesh mutation (still off-screen),
+            // then a 2nd mutation expanding bounds into the camera frustum.
+            anim::update_one(a54d, 0.1f);
+            expect(near(m54d->transform()->local_position.x, 0.0f), "cull54d: off-screen before mesh edit");
+            mesh54d->extents = {2.0f, 2.0f, 2.0f};
+            mesh54d->changed();  // 1st mutation sets cull_dynamic_ = true
+            anim::update_one(a54d, 0.1f);
+            expect(near(m54d->transform()->local_position.x, 0.0f), "cull54d: still off-screen after 1st edit");
+            mesh54d->center = {-500.0f, 0.0f, 0.0f};
+            mesh54d->extents = {5.0f, 5.0f, 5.0f};
+            mesh54d->changed();  // 2nd mutation must invalidate via mesh->revision()
+            anim::update_one(a54d, 0.1f);
+            expect(near(m54d->transform()->local_position.x, 3.0f),
+                   "cull54d: RendererBoundCache detects 2nd mutation on dynamic Mesh");
+
+            // Late override with both root + new non-root slot writes extrabone cleanly and applies root motion.
+            ov54d->overrides.set_override(c_m_base, c_m_ov);
+            anim::update_one(a54d, 0.25f);
+            expect(anim::delta_position(a54d).x > 1.0f && near(extra54d->transform()->local_position.x, 7.0f),
+                   "cull54d: late override adding root + new non-root slot succeeds without stale slot_data");
+
+            player::destroy_immediate(p54d);
+            retire_object(ov54d);
+            retire_object(ctrl54d);
+            retire_object(c_m_ov);
+            retire_object(c_m_base);
+            retire_object(mesh54d);
+            flush_graveyard();
+        }
+
         player::destroy_immediate(r54c);
         player::destroy_immediate(p54);
         player::destroy_immediate(cam_go);

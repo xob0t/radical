@@ -2833,6 +2833,10 @@ void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents
     Renderer::compute_world_bounds(center, extents);
 }
 
+bool SkinnedMeshRenderer::has_active_dynamic_world_bounds() const noexcept {
+    return dynamic_world_frame_ == frame_number();
+}
+
 int32_t Mesh::rigid_single_bone_index() const {
     if (vertex_count_ <= 0) return -1;
     ensure_loaded();

@@ -920,7 +920,7 @@ bool canvas_renderer_visible(const render::CanvasRenderer* cr, const std::vector
 bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                       AnimatorRuntime::RendererBoundCache* bc = nullptr, uint64_t flush_epoch = 0,
                       uint64_t cur_tgen = 0, uint64_t cur_ui_tgen = 0, uint64_t cur_mc_epoch = 0,
-                      int cur_frame = -1) {
+                      uint64_t cur_mf_cgen = 0) {
     if (o->class_id == ClassID::CanvasRenderer)
         return canvas_renderer_visible(static_cast<const render::CanvasRenderer*>(o), cams);
     if (cams.empty()) return false;
@@ -932,10 +932,13 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
         if (o->class_id == ClassID::MeshRenderer) {
             auto* mr = static_cast<const render::MeshRenderer*>(o);
             if (!mr->has_custom_bounds) {
-                if (bc->valid && bc->obj == o && bc->flush_epoch == flush_epoch &&
-                    bc->mesh_cull_epoch == cur_mc_epoch && !bc->has_custom_bounds &&
-                    bc->first_submesh == mr->first_submesh && bc->batch_count == mr->batch_count &&
-                    bc->aux_id == mr->batch_root_id) {
+                const bool mesh_ok =
+                    bc->mesh_cull_epoch == cur_mc_epoch && bc->mf_class_gen == cur_mf_cgen &&
+                    (!bc->mesh_is_dynamic ||
+                     (bc->mesh && !bc->mesh->is_destroyed() && bc->mesh->revision() == bc->mesh_rev));
+                if (bc->valid && bc->obj == o && bc->flush_epoch == flush_epoch && mesh_ok &&
+                    !bc->has_custom_bounds && bc->first_submesh == mr->first_submesh &&
+                    bc->batch_count == mr->batch_count && bc->aux_id == mr->batch_root_id) {
                     if (!bc->tf) {
                         if (mr->batch_count != 0 || !mr->game_object->transform()) {
                             c = bc->c;
@@ -958,15 +961,23 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
                     }
                 }
                 if (!bounds_cached) {
+                    const render::MeshFilter* mf = mr->cached_mesh_filter();
+                    if (mf) mf->watch_cull();
+                    render::Mesh* mesh = mf ? mf->active_mesh() : nullptr;
+                    if (mesh) mesh->watch_cull();
                     r->compute_world_bounds(c, e);
                     Transform* tf = r->render_transform();
                     bc->obj = o;
                     bc->tf = tf;
+                    bc->mesh = mesh;
                     bc->flush_epoch = flush_epoch;
                     bc->tgen = cur_tgen;
                     bc->ui_tgen = cur_ui_tgen;
                     bc->tf_chain_hash = tf ? cam_chain_transform_version(tf) : 0;
                     bc->mesh_cull_epoch = cur_mc_epoch;
+                    bc->mf_class_gen = cur_mf_cgen;
+                    bc->mesh_rev = mesh ? mesh->revision() : 0;
+                    bc->mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
                     bc->tf_creation = tf ? tf->creation : 0;
                     bc->aux_id = mr->batch_root_id;
                     bc->first_submesh = mr->first_submesh;
@@ -982,7 +993,7 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
             }
         } else if (o->class_id == ClassID::SkinnedMeshRenderer) {
             auto* smr = static_cast<const render::SkinnedMeshRenderer*>(o);
-            if (!smr->update_when_offscreen && smr->dynamic_world_bounds_frame() != cur_frame) {
+            if (!smr->update_when_offscreen && !smr->has_active_dynamic_world_bounds()) {
                 const bool has_cb = smr->has_custom_bounds;
                 Vector3 lc{0, 0, 0}, le{0, 0, 0};
                 if (has_cb) smr->get_custom_bounds(lc, le);
@@ -1185,7 +1196,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
         if (rt.renderer_bounds.size() != rends.size())
             rt.renderer_bounds.assign(rends.size(), AnimatorRuntime::RendererBoundCache{});
         const uint64_t cur_mc_epoch = mesh_cull_epoch();
-        const int cur_frame = player::state.frame_count;
+        const uint64_t cur_mf_cgen = class_generation(ClassID::MeshFilter);
         const size_t n = rends.size();
         auto check_at = [&](size_t i) -> bool {
             Object* o = rt.renderer_ptrs[i];
@@ -1203,7 +1214,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             auto* r = static_cast<render::Renderer*>(o);
             if (!r->enabled || !r->game_object || !r->game_object->active_in_hierarchy()) return false;
             return renderer_visible(o, *active_cams, &rt.renderer_bounds[i], flush_epoch, cur_tgen, cur_ui_tgen,
-                                    cur_mc_epoch, cur_frame);
+                                    cur_mc_epoch, cur_mf_cgen);
         };
         const size_t hint = rt.last_visible_renderer < n ? size_t(rt.last_visible_renderer) : 0;
         if (n > 0 && check_at(hint)) return true;
@@ -1604,12 +1615,14 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         const std::vector<int32_t>* map_ptr = compiled_map ? compiled_map : direct_slots;
         if (!map_ptr || d.bindings.size() > 0xffffu) return nullptr;
         const int32_t cid = clip->instance_id;
+        const uint64_t cver = clip->data_version;
         if (cid == rt->last_fast_clip_id && rt->last_fast_clip && rt->last_fast_clip->data == &d &&
-            rt->last_fast_clip->map_ptr == map_ptr) {
+            rt->last_fast_clip->map_ptr == map_ptr && rt->last_fast_clip->data_version == cver) {
             return rt->last_fast_clip;
         }
         auto it = rt->fast_clip_maps.find(cid);
-        if (it != rt->fast_clip_maps.end() && it->second.data == &d && it->second.map_ptr == map_ptr) {
+        if (it != rt->fast_clip_maps.end() && it->second.data == &d && it->second.map_ptr == map_ptr &&
+            it->second.data_version == cver) {
             rt->last_fast_clip_id = cid;
             rt->last_fast_clip = &it->second;
             return &it->second;
@@ -1617,6 +1630,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         AnimatorRuntime::FastClipMap fcm;
         fcm.data = &d;
         fcm.map_ptr = map_ptr;
+        fcm.data_version = cver;
         const size_t nbind = std::min(d.bindings.size(), map_ptr->size());
         const int32_t* const unique_slots = compiled_map ? rt->compiled_unique_slots.data() : nullptr;
         const int32_t* const map_data = map_ptr->data();
@@ -1673,6 +1687,18 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             const uint32_t motion_set = rt->data->layers[0].motion_set;
             const BlendTree* tree = cur_st ? cur_st->tree(motion_set) : nullptr;
             if (!tree || tree->nodes.empty() || tree->nodes[0].children.empty()) {
+                AnimationClip* pre_clip = nullptr;
+                const ClipData* pre_clip_d = nullptr;
+                bool dup_slots = false;
+                if (tree && !tree->nodes.empty()) {
+                    pre_clip = resolve_clip_fast(a->controller, rt, tree->nodes[0].clip_index, asset_epoch);
+                    pre_clip_d = pre_clip ? pre_clip->ensure_bindings().get() : nullptr;
+                    if (pre_clip_d && !pre_clip_d->bindings.empty()) {
+                        if (!pre_clip_d->meta_ready) pre_clip_d->ensure_meta();
+                        dup_slots = pre_clip_d->has_duplicate_slot_keys;
+                    }
+                }
+                if (!dup_slots) {
                 used_single_fast_path = true;
                 base_wd = (cur_st ? cur_st->write_defaults : true) ? 1.0f : 0.0f;
                 if (a->fire_events && !mr->dropped.empty()) {
@@ -1740,6 +1766,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                                     : std::clamp(nt + total_offset, 0.0f, 1.0f) * clip->length;
                     bool cache_hit = false;
                     if (rt->last_single_clip == clip && rt->last_single_data == &d &&
+                        rt->last_single_data_version == clip->data_version &&
                         (rt->last_single_t == t || rt->last_single_time_invariant) &&
                         rt->last_single_wd == base_wd && rt->last_single_out_stamp == rt->stamp) {
                         if (rt->last_single_pptr_kind == AnimatorRuntime::kSinglePptrNone) {
@@ -1887,6 +1914,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         }
                         rt->last_single_clip = clip;
                         rt->last_single_data = &d;
+                        rt->last_single_data_version = clip->data_version;
                         rt->last_single_t = t;
                         rt->last_single_wd = base_wd;
                         rt->last_single_out_stamp = out_stamp;
@@ -1911,6 +1939,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                     out_stamp = ++rt->stamp;
                     invalidate_single_cache(*rt);
+                }
                 }
             }
         }
@@ -1993,8 +2022,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         const auto& mask = rt->data->layers[l].skeleton_mask;
         const bool has_mask = bool(mask);
         const bool has_root = rt->root_motion;
-        Slot* const slot_data = rt->slots.data();
-        SlotBlend* const blend_data = rt->slot_blends.data();
+        Slot* slot_data = rt->slots.data();
+        SlotBlend* blend_data = rt->slot_blends.data();
 
         // Count active pose-contributing clips in this layer to unlock the zero-accumulation
         // direct-to-sb.out fast path for any single-clip full-override layer (base or masked upper).
@@ -2022,6 +2051,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 const std::vector<int32_t>* compiled_map = nullptr;
                 const std::vector<int32_t>* direct_slots = nullptr;
                 lookup_clip_slots(c.clip, d, c.clip_index, compiled_map, direct_slots);
+                slot_data = rt->slots.data();
+                blend_data = rt->slot_blends.data();
                 const uint32_t const_base = d.streamed_count + d.dense_count;
                 const float* const const_data = d.constants.data();
                 const float t = clip_time(c, c.nt);
@@ -2472,6 +2503,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             const std::vector<int32_t>* compiled_map = nullptr;
             const std::vector<int32_t>* direct_slots = nullptr;
             lookup_clip_slots(c.clip, d, c.clip_index, compiled_map, direct_slots);
+            slot_data = rt->slots.data();
+            blend_data = rt->slot_blends.data();
             if (!d.meta_ready) d.ensure_meta();
             ++active_clips_in_layer;
             const MaskClipEntry* mask_entry =

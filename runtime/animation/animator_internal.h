@@ -21,6 +21,10 @@
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 
+namespace radical::render {
+class Mesh;
+}
+
 namespace radical::anim {
 
 // ---- the runtime an Animator holds ----------------------------------------------------------------------------
@@ -499,6 +503,7 @@ struct AnimatorRuntime {
     struct FastClipMap {
         const ClipData* data = nullptr;
         const std::vector<int32_t>* map_ptr = nullptr;
+        uint64_t data_version = 0;
         bool has_root = false;
         bool has_dynamic = false;
         std::vector<uint32_t> root_first_curves;
@@ -531,16 +536,20 @@ struct AnimatorRuntime {
     struct RendererBoundCache {
         Object* obj = nullptr;
         const Transform* tf = nullptr;
+        const render::Mesh* mesh = nullptr;
         uint64_t flush_epoch = 0;
         uint64_t tgen = 0;
         uint64_t ui_tgen = 0;
         uint64_t tf_chain_hash = 0;
         uint64_t mesh_cull_epoch = 0;
+        uint64_t mf_class_gen = 0;
+        uint64_t mesh_rev = 0;
         uint32_t tf_creation = 0;
         int32_t aux_id = 0;  // batch_root_id for MeshRenderer, root_bone_id for SkinnedMeshRenderer
         uint16_t first_submesh = 0;
         uint16_t batch_count = 0;
         bool has_custom_bounds = false;
+        bool mesh_is_dynamic = false;
         bool valid = false;
         Vector3 lc{0, 0, 0};
         Vector3 le{0, 0, 0};
@@ -560,6 +569,7 @@ struct AnimatorRuntime {
     static constexpr uint8_t kSinglePptrAny = 2;
     const AnimationClip* last_single_clip = nullptr;
     const ClipData* last_single_data = nullptr;
+    uint64_t last_single_data_version = 0;
     float last_single_t = -1e30f;
     float last_single_wd = -1.0f;
     uint32_t last_single_out_stamp = 0;
