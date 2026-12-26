@@ -76,8 +76,9 @@ struct Sampler {
     Wrap wrap_u = Wrap::Repeat;
     Wrap wrap_v = Wrap::Repeat;
     uint8_t aniso = 1;
+    Wrap wrap_w = Wrap::Clamp;
     bool operator==(const Sampler& o) const {
-        return filter == o.filter && wrap_u == o.wrap_u && wrap_v == o.wrap_v && aniso == o.aniso;
+        return filter == o.filter && wrap_u == o.wrap_u && wrap_v == o.wrap_v && aniso == o.aniso && wrap_w == o.wrap_w;
     }
 };
 
@@ -397,6 +398,10 @@ public:
     // +X, -X, +Y, -Y, +Z, -Z order. Unsupported devices leave the texture absent.
     using CubeReader = std::function<bool(int face, int mip, std::vector<uint8_t>& pixels)>;
     virtual std::unique_ptr<Texture> create_cubemap(const TextureDesc&, const CubeReader&) { return nullptr; }
+    // Immutable, single-level sampled volume. Rows run along X, slices along Z.
+    virtual std::unique_ptr<Texture> create_volume(const TextureDesc&, int, const std::vector<uint8_t>&) {
+        return nullptr;
+    }
     // A texture's whole mip chain as the device's memory holds it, made ahead of its upload (sceGxm: the swizzled
     // levels, laid out as create_texture lays them out), so the upload is a plain copy. A device whose layout is the
     // data's own, or that has no such layout for this description, has no function or returns null.

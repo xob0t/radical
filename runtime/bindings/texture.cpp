@@ -157,7 +157,7 @@ RADICAL_ICALL("UnityEngine.Texture::get_texelSize_Injected(System.IntPtr,UnityEn
 }
 
 RADICAL_ICALL("UnityEngine.Texture::get_isReadable_Injected(System.IntPtr)", bool, texture_get_is_readable, (intptr_t self)) {
-    auto* t = object_cast<Texture2D>(self);
+    auto* t = object_cast<Texture>(self);
     return t && t->is_readable();
 }
 
@@ -697,17 +697,16 @@ uint8_t color_byte(float f) {
     return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
 }
 
-void write_colors(uint8_t* dst, const Texture2D* t, size_t stride, const Color* src, size_t count) {
+void write_colors(uint8_t* dst, gfx::Format format, bool opaque, size_t stride, const Color* src, size_t count) {
     if (stride == 8) {
         for (size_t i = 0; i < count; ++i) write_half_color(dst + i * 8, src[i]);
         return;
     }
     if (stride == 1) {
-        const bool alpha = t->pixel_format == gfx::Format::A8;
+        const bool alpha = format == gfx::Format::A8;
         for (size_t i = 0; i < count; ++i) dst[i] = color_byte(alpha ? src[i].a : src[i].r);
         return;
     }
-    const bool opaque = t->texture_format == fmt::tex::RGB24;
 #if defined(__ARM_NEON) && defined(__ARMEL__)
     // ARMv7 VCVT truncates and maps NaN to zero. Keep the scalar multiply and
     // add rounding (non-fused on Cortex-A9), then narrow in RGBA order.
@@ -730,6 +729,10 @@ void write_colors(uint8_t* dst, const Texture2D* t, size_t stride, const Color* 
         dst[4 * i + 2] = color_byte(src[i].b);
         dst[4 * i + 3] = opaque ? 255 : color_byte(src[i].a);
     }
+}
+
+void write_colors(uint8_t* dst, const Texture2D* t, size_t stride, const Color* src, size_t count) {
+    write_colors(dst, t->pixel_format, t->texture_format == fmt::tex::RGB24, stride, src, count);
 }
 
 void write_rgba8_pixel(uint8_t* dst, const Texture2D* t, size_t stride, const uint8_t* src) {
@@ -1419,13 +1422,54 @@ public:
     void on_retire() override {
         bump_texture_state_generation();
         forget_texture(this);
+        volume.reset();
+        std::vector<uint8_t>().swap(pixels);
     }
-    gfx::Texture* gpu() override { return nullptr; }
+    gfx::Texture* gpu() override { return volume.get(); }
+    gfx::Texture* resident_gpu() const override { return volume.get(); }
     int32_t texture_dimension() const override { return dimension_; }
+    bool is_readable() override { return readable; }
+
+    // SetPixels edits the CPU copy. Only Apply replaces the volume seen by draws.
+    void write_volume(size_t first, const Color* colors, size_t count) {
+        if (!readable || !colors || dimension_ != 3 || !count) return;
+        const size_t stride = gfx::format_bytes(pixel_format);
+        const uint64_t n = uint64_t(width) * height * depth_or_slices;
+        if (!stride || first >= n || count > n - first || n > pixels.max_size() / stride) return;
+        pixels.resize(size_t(n) * stride);
+        write_colors(pixels.data() + first * stride, pixel_format, graphics_format == fmt::R8G8B8_UNorm, stride,
+                     colors, count);
+    }
+
+    void apply_volume(bool discard) {
+        if (!readable || dimension_ != 3) return;
+        if (!pixels.empty()) {
+            gfx::TextureDesc desc;
+            desc.width = width;
+            desc.height = height;
+            desc.format = pixel_format;
+            auto* dev = device();
+            auto tex = dev ? dev->create_volume(desc, depth_or_slices, pixels) : nullptr;
+            if (!tex) {
+                RWARN("render", "failed to upload %dx%dx%d Texture3D (format %d)", width, height, depth_or_slices,
+                      graphics_format);
+                return;
+            }
+            bump_texture_state_generation();
+            volume = std::move(tex);
+        }
+        if (discard) {
+            readable = false;
+            std::vector<uint8_t>().swap(pixels);
+        }
+    }
 
     int32_t dimension_ = 2;
     int32_t depth_or_slices = 1;
     bool readable = true;
+    gfx::Format pixel_format = gfx::Format::Unknown;
+    std::vector<uint8_t> pixels;
+    std::unique_ptr<gfx::Texture> volume;
 };
 
 ScriptTexture* script_texture_cast(Il2CppObject* self) {
@@ -1475,14 +1519,26 @@ RADICAL_ICALL("UnityEngine.Texture3D::Internal_CreateImpl(UnityEngine.Texture3D,
               bool, texture3d_create_direct,
               (Il2CppObject* self, int32_t w, int32_t h, int32_t d, int32_t mip_count, int32_t format, int32_t flags,
                intptr_t native_tex)) {
-    (void)flags;
-    (void)native_tex;
+    // Script uploads of single-level volumes. Mip chains and external handles
+    // need different storage and must not silently turn into mip-zero copies.
+    if (native_tex || (mip_count != 1 && (flags & 1)) || w <= 0 || h <= 0 || d <= 0 ||
+        w > 2048 || h > 2048 || d > 2048) return false;
+    gfx::Format pixels;
+    switch (format) {
+        case fmt::A8_UNorm: pixels = gfx::Format::A8; break;
+        case fmt::R8_UNorm: pixels = gfx::Format::R8; break;
+        case fmt::R8G8B8_UNorm:
+        case fmt::R8G8B8A8_UNorm: pixels = gfx::Format::RGBA8; break;
+        case fmt::R8G8B8A8_SRGB: pixels = gfx::Format::RGBA8_SRGB; break;
+        case fmt::R16G16B16A16_SFloat: pixels = gfx::Format::RGBA16F; break;
+        default: return false;
+    }
     auto* t = new ScriptTexture(3);  // TextureDimension.Tex3D
     managed::bind_wrapper(t, self);
     t->width = w;
     t->height = h;
     t->depth_or_slices = d;
-    t->mip_count = std::max(1, int(mip_count));
+    t->pixel_format = pixels;
     t->graphics_format = format;
     t->readable = true;
     return true;
@@ -1496,25 +1552,24 @@ RADICAL_ICALL("UnityEngine.Texture3D::get_isReadable()", bool, texture3d_get_is_
 RADICAL_ICALL("UnityEngine.Texture3D::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
               void, texture3d_set_pixel_direct,
               (Il2CppObject* self, int32_t mip, int32_t x, int32_t y, int32_t z, const Color* color)) {
-    (void)self;
-    (void)mip;
-    (void)x;
-    (void)y;
-    (void)z;
-    (void)color;
+    auto* t = script_texture_cast(self);
+    if (!t || mip || x < 0 || y < 0 || z < 0 || x >= t->width || y >= t->height || z >= t->depth_or_slices) return;
+    t->write_volume((size_t(z) * t->height + y) * t->width + x, color, 1);
 }
 
 RADICAL_ICALL("UnityEngine.Texture3D::SetPixels(UnityEngine.Color[],System.Int32)", void, texture3d_set_pixels_direct,
               (Il2CppObject* self, Il2CppArray* colors, int32_t miplevel)) {
-    (void)self;
-    (void)colors;
-    (void)miplevel;
+    auto* t = script_texture_cast(self);
+    if (!t || miplevel || !colors) return;
+    const size_t n = il2cpp::il2cpp_array_length(colors);
+    if (uint64_t(t->width) * t->height * t->depth_or_slices == n)
+        t->write_volume(0, static_cast<const Color*>(managed::array_data(colors)), n);
 }
 
 RADICAL_ICALL("UnityEngine.Texture3D::ApplyImpl(System.Boolean,System.Boolean)", void, texture3d_apply_direct,
               (Il2CppObject* self, bool update_mipmaps, bool make_no_longer_readable)) {
     (void)update_mipmaps;
-    if (auto* t = script_texture_cast(self); t && make_no_longer_readable) t->readable = false;
+    if (auto* t = script_texture_cast(self)) t->apply_volume(make_no_longer_readable);
 }
 
 RADICAL_ICALL("UnityEngine.Texture2DArray::Internal_CreateImpl(UnityEngine.Texture2DArray,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags)",

@@ -15,6 +15,7 @@
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "gfx/d3d11/hlsl.h"
 
 namespace {
 std::atomic<bool> g_count_allocs{false};
@@ -138,6 +139,77 @@ void install_runtime() {
         handle_target = obj;
         return &handle_target;
     };
+}
+
+void volume_pixels() {
+    intptr_t ptr = 0;
+    auto* wrapper = reinterpret_cast<Il2CppObject*>(&ptr);
+    auto create = icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, intptr_t)>(
+        "UnityEngine.Texture3D::Internal_CreateImpl(UnityEngine.Texture3D,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)");
+    auto readable = icall<bool (*)(Il2CppObject*)>("UnityEngine.Texture::get_isReadable()");
+    auto volume_readable = icall<bool (*)(Il2CppObject*)>("UnityEngine.Texture3D::get_isReadable()");
+    auto set = icall<void (*)(Il2CppObject*, Il2CppArray*, int32_t)>("UnityEngine.Texture3D::SetPixels(UnityEngine.Color[],System.Int32)");
+    auto pixel = icall<void (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, const Color*)>(
+        "UnityEngine.Texture3D::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+    auto apply = icall<void (*)(Il2CppObject*, bool, bool)>("UnityEngine.Texture3D::ApplyImpl(System.Boolean,System.Boolean)");
+    check(!create(wrapper, -1, 2, 2, 1, fmt::A8_UNorm, 0, 0) && !ptr, "reject invalid volume width");
+    check(create(wrapper, 2, 2, 2, 1, fmt::A8_UNorm, 0, 0) && ptr, "create 2x2x2 Alpha8 volume");
+    if (!ptr) return;
+    std::unique_ptr<Texture> volume(object_cast<Texture>(ptr));
+    check(readable(wrapper) && volume_readable(wrapper), "Texture and Texture3D report readable");
+    Color colors[8]{};
+    for (int i = 0; i < 8; ++i) colors[i] = Color{1, 0, 0, float(16 + 30 * i) / 255};
+    SyntheticArray array{8, reinterpret_cast<uint8_t*>(colors)};
+    set(wrapper, reinterpret_cast<Il2CppArray*>(&array), 0);
+    check(!volume->gpu(), "SetPixels stages CPU data");
+    apply(wrapper, true, false);
+    auto* tex = volume->gpu();
+    check(tex && tex == volume->resident_gpu() && readable(wrapper), "Apply publishes a readable volume");
+    if (!tex) return;
+    const auto id = tex->alloc_id;
+    const Color new_pixel{0, 0, 0, 1};
+    pixel(wrapper, 0, 0, 1, 1, &new_pixel);
+    check(volume->gpu()->alloc_id == id, "single voxel edit waits for Apply");
+    apply(wrapper, false, true);
+    check(!readable(wrapper) && !volume_readable(wrapper) && volume->gpu() && volume->gpu()->alloc_id != id,
+          "discard removes CPU access and retains updated volume");
+#ifdef _WIN32
+    auto* dev = device();
+    auto vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex,
+        "float4 main(uint id:SV_VertexID):SV_Position {"
+        "return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1);}");
+    auto ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment,
+        "Texture3D tex:register(t0); SamplerState samp:register(s0);"
+        "float4 main():SV_Target {return float4("
+        "tex.SampleLevel(samp, float3(.75,.25,.25),0).a,"
+        "tex.SampleLevel(samp, float3(.25,.75,.75),0).a,"
+        "tex.SampleLevel(samp, float3(.75,.75,1.25),0).a, 1);}");
+    auto target = dev->create_texture({4, 4, 1, gfx::Format::RGBA8, true});
+    check(vs && ps && target, "compile 3D sampler and make target");
+    if (!vs || !ps || !target) return;
+    dev->set_render_target(target.get(), nullptr);
+    dev->set_viewport({0, 0, 4, 4});
+    dev->set_texture(gfx::Stage::Fragment, 0, volume->gpu());
+    gfx::DrawCall draw;
+    draw.vs = vs.get();
+    draw.ps = ps.get();
+    draw.index_count = 3;
+    draw.state.ztest = 8;
+    draw.state.zwrite = false;
+    draw.state.cull = 0;
+    auto sample = [&](int blue) {
+        dev->set_sampler(gfx::Stage::Fragment, 0, volume->sampler());
+        dev->draw(draw);
+        std::vector<uint8_t> px;
+        return dev->read_pixels(target.get(), 2, 2, 1, 1, px) && px.size() == 4 &&
+               px[0] == 46 && px[1] == 255 && px[2] == blue;
+    };
+    check(sample(106), "Alpha8 sampling preserves XYZ ordering, voxel edit and default W repeat");
+    icall<void (*)(Il2CppObject*, int)>("UnityEngine.Texture::set_wrapModeW(UnityEngine.TextureWrapMode)")(wrapper, 1);
+    check(sample(226), "W clamp selects final slice and invalidates the sampler cache");
+    dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
+    dev->set_render_target(nullptr, nullptr);
+#endif
 }
 
 void formats() {
@@ -935,5 +1007,6 @@ int main(int argc, char**) {
     targets();
     render_buffers();
     u2020_texture_and_image_conversion();
+    volume_pixels();
     return failures ? 1 : 0;
 }

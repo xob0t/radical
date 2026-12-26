@@ -858,6 +858,7 @@ inline gfx::Sampler decode_inline_sampler(uint32_t flags) {
     s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
     s.wrap_u = gfx::Wrap((flags >> 2) & 3);
     s.wrap_v = gfx::Wrap((flags >> 4) & 3);
+    s.wrap_w = gfx::Wrap((flags >> 6) & 3);
     return s;
 }
 

@@ -474,6 +474,7 @@ public:
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
     std::unique_ptr<Texture> create_cubemap(const TextureDesc& desc, const CubeReader& read) override;
+    std::unique_ptr<Texture> create_volume(const TextureDesc& desc, int depth, const std::vector<uint8_t>& pixels) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
@@ -1190,6 +1191,37 @@ std::unique_ptr<Texture> D3D11Device::create_cubemap(const TextureDesc& desc, co
     return t;
 }
 
+std::unique_ptr<Texture> D3D11Device::create_volume(const TextureDesc& desc, int depth,
+                                                   const std::vector<uint8_t>& pixels) {
+    constexpr int limit = D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
+    if (desc.width <= 0 || desc.height <= 0 || depth <= 0 || desc.width > limit || desc.height > limit ||
+        depth > limit || desc.mips != 1 || desc.render_target || is_depth(desc.format) || is_block(desc.format) ||
+        dxgi_format(desc.format) == DXGI_FORMAT_UNKNOWN) return nullptr;
+    const size_t row = row_pitch(desc.format, desc.width);
+    const size_t slice = row * desc.height;
+    if (!row || uint64_t(slice) * depth != pixels.size()) return nullptr;
+
+    D3D11_TEXTURE3D_DESC td{};
+    td.Width = UINT(desc.width);
+    td.Height = UINT(desc.height);
+    td.Depth = UINT(depth);
+    td.MipLevels = 1;
+    td.Format = dxgi_format(desc.format);
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA data{pixels.data(), UINT(row), UINT(slice)};
+    ID3D11Texture3D* volume = nullptr;
+    auto t = std::make_unique<D3DTexture>();
+    if (FAILED(dev_->CreateTexture3D(&td, &data, &volume))) return nullptr;
+    // This texture is sample-only. The SRV owns the resource once creation succeeds.
+    const HRESULT hr = dev_->CreateShaderResourceView(volume, nullptr, &t->srv);
+    release(volume);
+    if (FAILED(hr)) return nullptr;
+    t->owner = this;
+    t->desc = desc;
+    return t;
+}
+
 void D3D11Device::update_texture(Texture* t, int mip, const void* data, size_t pitch) {
     auto* dt = static_cast<D3DTexture*>(t);
     if (!dt || !dt->tex || !data) return;
@@ -1639,7 +1671,8 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
     if (slot < 0 || slot >= 16) return;
     const int st = stage == Stage::Vertex ? 0 : 1;
     const uint32_t key =
-        uint32_t(s.filter) | uint32_t(s.wrap_u) << 4 | uint32_t(s.wrap_v) << 8 | uint32_t(s.aniso) << 12;
+        uint32_t(s.filter) | uint32_t(s.wrap_u) << 4 | uint32_t(s.wrap_v) << 8 | uint32_t(s.aniso) << 12 |
+        uint32_t(s.wrap_w) << 20;
     if (bound_sampler_set_[st][slot] && bound_sampler_key_[st][slot] == key) return;
     ID3D11SamplerState*& ss = samplers_[key];
     if (!ss) {
@@ -1651,7 +1684,7 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
                                                    : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = address(s.wrap_u);
         sd.AddressV = address(s.wrap_v);
-        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = address(s.wrap_w);
         sd.MaxAnisotropy = aniso ? s.aniso : 1;
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         if (s.filter == Filter::CompareBilinear) {

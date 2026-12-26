@@ -58,6 +58,7 @@ public:
     }
     // UnityEngine.Rendering.TextureDimension: 2=Tex2D, 3=Tex3D, 4=Cube, 5=Tex2DArray, 6=CubeArray.
     virtual int32_t texture_dimension() const { return 2; }
+    virtual bool is_readable() { return false; }
 
 protected:
     Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
@@ -177,7 +178,7 @@ public:
     bool read_pixel_color(int x, int y, Color& out);
     // isReadable. An asset a substitution pack lists as approved readable is loaded first, so the answer is the one the
     // texture keeps: not readable once its stored texels are in, readable if the pack refused them.
-    bool is_readable();
+    bool is_readable() override;
     gfx::Texture* upload_stored(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false,
                                 bool allow_staged_retry = true);
     // Resizes the CPU copy to w x h RGBA8 or RGBA16F (mips as asked), filled with `fill`.
@@ -205,6 +206,7 @@ public:
     gfx::Texture* gpu() override;
     gfx::Texture* resident_gpu() const override { return tex.get(); }
     int32_t texture_dimension() const override { return 4; }
+    bool is_readable() override { return readable; }
     bool readable = true;
     serialize::ObjectRef source;
 

@@ -59,6 +59,7 @@ gfx::Sampler Texture::sampler() const {
     s.filter = filter == 0 ? gfx::Filter::Point : filter == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
     s.wrap_u = gfx::Wrap(std::clamp(wrap_u, 0, 3));
     s.wrap_v = gfx::Wrap(std::clamp(wrap_v, 0, 3));
+    if (texture_dimension() == 3) s.wrap_w = gfx::Wrap(std::clamp(wrap_w, 0, 3));
     s.aniso = uint8_t(std::clamp(aniso, 1, 16));
 #ifndef __vita__
     // The quality override changes sampling without changing Texture.anisoLevel.
