@@ -480,6 +480,8 @@ struct World {
     std::unordered_set<uint64_t> ignored_pairs;
     std::unordered_map<uint32_t, uint32_t> ignored_counts;
     std::vector<TriggerPair> overlaps;
+    std::vector<TriggerPair> trigger_scratch, previous_scratch;
+    std::vector<ContactReport> contact_scratch;
     std::map<ColliderPair, Touch> touching;
     ActiveList<MeshCollider> active_meshes;
     ActiveList<BoxCollider> active_boxes;
@@ -1754,7 +1756,8 @@ void dispatch_collisions() {
         const uint64_t key = a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a;
         return world.ignored_pairs.find(key) != world.ignored_pairs.end();
     };
-    for (auto& r : world.scene->take_contacts()) {
+    world.scene->take_contacts(world.contact_scratch);
+    for (auto& r : world.contact_scratch) {
         const ColliderPair key = std::minmax(r.first, r.second);
         auto a = participant(r.first), b = participant(r.second);
         if (!solid_pair(a, b)) continue;
@@ -1858,9 +1861,6 @@ static bool collider_wants_trigger_stay(uint32_t serial, uint64_t meta_epoch) {
 }
 
 void dispatch_triggers(const std::vector<TriggerPair>& current) {
-    std::vector<TriggerPair> previous;
-    previous.swap(world.overlaps);
-    world.overlaps = current;
     const uint64_t str0 = g_structure_epoch.load(std::memory_order_relaxed);
     const uint64_t act0 = g_activity_epoch.load(std::memory_order_relaxed);
     const uint64_t rep0 = physics3d_reparent_generation();
@@ -1899,10 +1899,13 @@ void dispatch_triggers(const std::vector<TriggerPair>& current) {
             }
         }
     };
-    // Both `previous` and `current` are sorted unique vectors; linear merge finds Exits and Enters
-    // in O(N + M) instead of two O(N log M) binary-search passes while preserving Unity order
-    // (all Exits in previous order, then all Enters in current order, then all Stays in current order).
-    {
+    // Compare against live overlaps even on a cached sample. Collision callbacks can remove
+    // pairs. Only changes require a snapshot and the two sorted passes (Exits before Enters).
+    if (world.overlaps != current) {
+        std::vector<TriggerPair> previous;
+        previous.swap(world.previous_scratch);
+        previous.swap(world.overlaps);
+        world.overlaps = current;
         size_t pi = 0, ci = 0;
         const size_t pn = previous.size(), cn = current.size();
         while (pi < pn) {
@@ -1914,10 +1917,7 @@ void dispatch_triggers(const std::vector<TriggerPair>& current) {
                 send(previous[pi++], player::Physics3DMessage::TriggerExit);
             }
         }
-    }
-    {
-        size_t pi = 0, ci = 0;
-        const size_t pn = previous.size(), cn = current.size();
+        pi = ci = 0;
         while (ci < cn) {
             while (pi < pn && previous[pi] < current[ci]) ++pi;
             if (pi < pn && previous[pi] == current[ci]) {
@@ -1927,6 +1927,7 @@ void dispatch_triggers(const std::vector<TriggerPair>& current) {
                 send(current[ci++], player::Physics3DMessage::TriggerEnter);
             }
         }
+        previous.swap(world.previous_scratch);
     }
     // Unity also sends Stay on the entering step (physics3d-trigger probe).
     for (auto pair : current) {
@@ -2057,6 +2058,7 @@ void note_state_changed(const Component* c) {
 
 void note_body_dirty(Rigidbody* rb) {
     if (!rb) return;
+    world.bodies.queue_step(*rb);
     if (!world.scene || world.dirty_state_bodies.size() >= 1024) {
         mark_dirty();
         return;
@@ -2101,7 +2103,8 @@ void mark_dirty() {
     world.force_full_struct_sync = true;
 }
 
-void mark_body_state_dirty(bool dynamic_move) {
+void mark_body_state_dirty(const Rigidbody& rb, bool dynamic_move) {
+    world.bodies.queue_step(rb);
     if (dynamic_move) world.has_pending_dynamic_move = true;
 }
 
@@ -3879,20 +3882,11 @@ void sync_transforms_if_needed() {
 static const Scene* query_scene_for_layers(uint64_t query_layers) {
     // Track writes while disabled. The first query after enabling publishes
     // earlier edits, even when no Transform has changed since the flag was set.
-    if (query_structural_sync_needed() && !try_sync_structural_incremental()) {
-        sync_world(false);
-        return world.scene.get();
-    }
+    // The auto-sync path already checks structural epochs before flushing edits.
     if (settings().auto_sync_transforms) {
-        if (query_full_sync_needed() && !try_sync_structural_incremental()) {
-            sync_world(false);
-            return world.scene.get();
-        }
-        if (!world.dirty_state_bodies.empty() && !flush_dirty_state_bodies()) {
-            sync_world(false);
-            return world.scene.get();
-        }
-        if (pending_auto_sync(query_layers)) sync_incremental_or_full(query_layers);
+        sync_incremental_or_full(query_layers);
+    } else if (query_structural_sync_needed() && !try_sync_structural_incremental()) {
+        sync_world(false);
     }
     if (world.has_pending_dynamic_move && world.scene) {
         world.bodies.flush_dynamic_moves(*world.scene);
@@ -3966,7 +3960,6 @@ void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const V
     }
     if (scene && scene->accumulate(id, forces, mode, force, torque, position)) {
         set_sleeping(false);
-        mark_body_state_dirty(false);
     }
 }
 
@@ -3990,7 +3983,6 @@ void Rigidbody::add_explosion_force(float explosion_force, Vector3 explosion_pos
     if (scene && scene->accumulate_explosion(id, forces, explosion_force, explosion_position, explosion_radius,
                                              upwards_modifier, mode)) {
         set_sleeping(false);
-        mark_body_state_dirty(false);
     }
 }
 
@@ -4112,7 +4104,7 @@ void Rigidbody::set_detect_collisions(bool enabled) {
 
 void Rigidbody::prepare_teleport() {
     world.bodies.prepare_teleport(*this);
-    mark_body_state_dirty(false);
+    mark_body_state_dirty(*this);
 }
 
 void reset_interpolation() { world.bodies.reset_interpolation(); }
@@ -4173,7 +4165,7 @@ static void sync_for_fixed_step() {
             return;
         }
     }
-    if (!world.bodies.sync_step(*world.scene)) {
+    if (!world.bodies.sync_step(*world.scene, g_sync_stats.step_body_visits)) {
         sync_world(true);
         return;
     }
@@ -4227,12 +4219,16 @@ void fixed_update(float seconds) {
     // (static/static pairs never generate trigger messages).
     const bool can_have_triggers = world.has_triggers && world.scene->actor_count() >= 2 &&
                                    world.scene->has_moving_actors();
+    // Keep the snapshot independent of both the scene and the live overlap list. Callbacks
+    // can resynchronize or destroy actors between collision and trigger dispatch.
     std::vector<TriggerPair> triggers;
+    triggers.swap(world.trigger_scratch);
+    triggers.clear();
     if (can_have_triggers) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_triggers);
         ++g_sync_stats.trigger_evals;
-        triggers = world.scene->trigger_pairs();
+        triggers = world.scene->sample_trigger_pairs();
     }
     if (run_step || !triggers.empty() || !world.overlaps.empty()) {
         std::optional<profile::Scope> sc;
@@ -4240,6 +4236,7 @@ void fixed_update(float seconds) {
         if (run_step) dispatch_collisions();
         if (!triggers.empty() || !world.overlaps.empty()) dispatch_triggers(triggers);
     }
+    triggers.swap(world.trigger_scratch);
     ++world.fixed_step_count;
     world.bodies.note_fixed_step();
 }

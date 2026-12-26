@@ -733,6 +733,69 @@ void interpolation_flat_and_nested() {
     physics3d::shutdown();
 }
 
+void queued_fixed_inputs() {
+    physics3d::shutdown();
+    auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)");
+    auto velocity = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)");
+    auto kinematic = test_icall<void (*)(Il2CppObject*, bool)>(
+        "UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
+    if (!move || !velocity || !kinematic) return;
+    Dynamics d;
+    d.kinematic = true;
+    d.use_gravity = false;
+    auto* root = player::create_game_object("Parent");
+    Rigidbody* bodies[32];
+    for (int i = 0; i < 32; ++i) {
+        auto* go = player::create_game_object("Body");
+        go->transform()->set_parent(root->transform(), false);
+        go->transform()->set_position({float(i * 3), 0, 0});
+        go->add_component(bodies[i] = Rigidbody::create_managed(d));
+        component<BoxCollider>(go);
+    }
+    fixed_update(dt);
+    fixed_update(dt);
+    reset_sync_stats_for_test();
+    fixed_update(dt);
+    expect(!sync_stats_for_test().step_body_visits && !sync_stats_for_test().full_syncs,
+           "idle managed bodies skip the fixed input walk");
+    auto* self = reinterpret_cast<Il2CppObject*>(&bodies[0]);
+    auto* last = reinterpret_cast<Il2CppObject*>(&bodies[31]);
+    Vector3 target{0, 2, 0}, other{93, 3, 0};
+    move(last, &other);
+    move(self, &other);
+    move(self, &target);
+    fixed_update(dt);
+    expect(sync_stats_for_test().step_body_visits == 2 && bodies[0]->transform()->position().y == 2 &&
+               bodies[31]->transform()->position().y == 3, "out-of-order repeated moves visit each body once");
+    fixed_update(dt);
+    expect(bodies[0]->velocity.linear.y == 0, "stationary kinematic velocity clears after a queued move");
+    kinematic(self, false);
+    fixed_update(dt);
+    bodies[0]->set_sleeping(true);
+    fixed_update(dt);
+    expect(bodies[0]->sleeping && !bodies[0]->sleep_changed, "queued sleep reaches the actor");
+    Vector3 speed{1, 0, 0};
+    velocity(self, &speed);
+    fixed_update(dt);
+    expect_near(bodies[0]->transform()->position().x, dt, 1e-4, "velocity wakes a sleeping managed body");
+    bodies[0]->add_force(ForceMode::VelocityChange, speed);
+    fixed_update(dt);
+    expect_near(bodies[0]->velocity.linear.x, 2, 1e-4, "queued velocity change is applied exactly once");
+    target = {1, 2, 0};
+    move(self, &target);
+    auto hit = query_scene()->raycast({1, 2, -2}, {0, 0, 1}, 4);
+    expect(hit && !bodies[0]->dynamics.kinematic, "a query publishes a queued dynamic move before stepping");
+    move(last, &other);
+    player::destroy_immediate(bodies[31]->game_object);
+    fixed_update(dt);
+    expect_near(bodies[0]->transform()->position().x, 1 + 2 * dt, 1e-4,
+                "retiring a queued body preserves the surviving move");
+    player::destroy_immediate(root);
+    physics3d::shutdown();
+}
+
 void simulate() {
     using SetVec = void (*)(Il2CppObject*, const Vector3*);
     using GetVec = void (*)(Il2CppObject*, Vector3*);
@@ -765,7 +828,8 @@ void simulate() {
     auto* t = go->transform();
     t->set_parent(parent, true);
     t->set_position({0, 5, 0});
-    auto* rb = component<Rigidbody>(go);
+    auto* rb = Rigidbody::create_managed();
+    go->add_component(rb);
     auto* self = reinterpret_cast<Il2CppObject*>(&rb);
     mass(self, 3);
     drag(self, 0.5f);
@@ -2460,6 +2524,7 @@ void in_place_review_regressions() {
 }  // namespace
 
 int main() {
+    queued_fixed_inputs();
     removal_order(Removal::Destroy, 6, 0);
     removal_order(Removal::Destroy, 64, 0);
     removal_order(Removal::DestroyParent, 64, 0);

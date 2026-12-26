@@ -33,6 +33,77 @@ TriangleMesh walkway() {
             {0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7}};
 }
 
+void repeated_spatial_queries() {
+    auto s = Scene::create({});
+    const Vector3 dir{1, 0, 0};
+    auto cast = [&](QueryMask mask = {1, 0}, InitialOverlap overlap = InitialOverlap::Exclude) {
+        return s->sweep(unit, {}, dir, 12, mask, overlap);
+    };
+    auto body = [&](QueryMask mask = {1, 0}, InitialOverlap overlap = InitialOverlap::Exclude) {
+        const auto hit = cast(mask, overlap);
+        return hit ? hit->body : no_body;
+    };
+    const auto zone = s->add({unit, {{4, 0, 0}}, Motion::Static, 1, 0, ~0u, 1, true});
+    const auto far = s->add({unit, {{9, 0, 0}}, Motion::Static, 1, 0, ~0u, 2});
+    CHECK(zone && far && body() == far && body() == far);
+    CHECK(body({0, 1}) == zone);
+    CHECK(body() == far);
+    CHECK(s->set_static_pose_fast(s->static_handle(far), far, {{9, 4, 0}}, false));
+    CHECK(!cast() && !cast());
+    CHECK(s->set_static_pose(far, {{9, 0, 0}}));
+    CHECK(body() == far);
+
+    Dynamics kin;
+    kin.kinematic = true;
+    Attachment solid{unit, {}, 0, ~0u, 3};
+    const auto actor = s->add_moving({{4, 0, 0}}, kin, {solid});
+    const std::vector<TriggerPair> expected{{1, 3}};
+    const auto first_hit = cast();
+    CHECK(actor && first_hit && first_hit->body == actor && near(first_hit->distance, 3, 0.005f));
+    CHECK(s->sample_trigger_pairs() == expected);
+    CHECK(s->sample_trigger_pairs() == expected);
+    s->set_ignore_collision(1, 3, true);
+    CHECK(s->sample_trigger_pairs().empty());
+    s->clear_ignored_collisions(3);
+    CHECK(s->sample_trigger_pairs() == expected);
+    s->set_detect_collisions(actor, false);
+    CHECK(body() == far && s->sample_trigger_pairs().empty());
+    s->set_detect_collisions(actor, true);
+    CHECK(body() == actor && s->sample_trigger_pairs() == expected);
+    solid.layer = 2;
+    CHECK(s->set_layers(actor, {solid}, true));
+    CHECK(body() == far);
+    solid.layer = 0;
+    CHECK(s->set_layers(actor, {solid}, true));
+    CHECK(body() == actor);
+    solid.local.position = {2, 0, 0};
+    CHECK(s->set_shape_local_poses(actor, {solid}, kin));
+    CHECK(cast() && near(cast()->distance, 5, 0.005f) && s->sample_trigger_pairs().empty());
+    CHECK(s->set_pose_fast(s->dynamic_handle(actor), {{-2, 0, 0}}, false));
+    CHECK(body() == far && body({1, 0}, InitialOverlap::Include) == actor);
+    CHECK(body() == far);
+    CHECK(s->move_kinematic(actor, {{2, 0, 0}}));
+    CHECK(body() == far && s->sample_trigger_pairs().empty());
+    CHECK(s->step(dt));
+    CHECK(body() == actor && s->sample_trigger_pairs() == expected);
+    CHECK(s->remove(actor));
+    CHECK(body() == far && s->sample_trigger_pairs().empty());
+    CHECK(s->remove(far) && !cast());
+
+    // Remove the first paired actor. The last actor moves into its slot, then
+    // only the middle actor moves, so the fast collection path must find both.
+    const auto first = s->add_moving({{4, 0, 0}}, kin, {{unit, {}, 0, ~0u, 4}});
+    const auto middle = s->add_moving({{4, 0, 0}}, kin, {{unit, {}, 0, ~0u, 5}});
+    const auto last = s->add_moving({{4, 0, 0}}, kin, {{unit, {}, 0, ~0u, 6}});
+    CHECK(first && middle && last && s->sample_trigger_pairs().size() == 3);
+    CHECK(s->remove(first));
+    CHECK(s->set_pose(middle, {{4.1f, 0, 0}}));
+    CHECK(s->sample_trigger_pairs() == (std::vector<TriggerPair>{{1, 5}, {1, 6}}));
+    CHECK(s->set_pose(last, {{8, 0, 0}}));
+    CHECK(s->sample_trigger_pairs() == (std::vector<TriggerPair>{{1, 5}}));
+    CHECK(s->remove(middle) && s->sample_trigger_pairs().empty());
+}
+
 void material_contacts() {
     auto s = Scene::create({});
     // The mesh takes maximum restitution and minimum friction against a moving sphere.
@@ -1932,6 +2003,7 @@ void in_place_kinematic_wakeup_mass_and_layer_cache() {
 }  // namespace
 
 int main() {
+    repeated_spatial_queries();
     mesh_validation();
     material_contacts();
     mesh_queries();
