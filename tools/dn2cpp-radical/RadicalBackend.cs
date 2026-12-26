@@ -1564,15 +1564,23 @@ internal sealed class RadicalBackend : IEmitBackend
         int metaCount = split ? UnitCount(classTotal, ClassesPerMetadataUnit) : 1;
         var metaUnits = new List<StringBuilder>();
         for (int u = 0; u < metaCount; u++) metaUnits.Add(split ? new StringBuilder() : sb);
-        string ParentTi(ClassInfo cls)
+        (string Expr, ClassInfo? StubAncestor) ParentTi(ClassInfo cls)
         {
-            if (cls.BaseClass is not null && !IsOpenGenericClass(cls.BaseClass))
+            var seen = new HashSet<ClassInfo> { cls };
+            for (var b = cls.BaseClass; b is not null && seen.Add(b); b = b.BaseClass)
             {
-                if (tiByClass.TryGetValue(cls.BaseClass, out string? pti)) return pti;
-                try { return emitter.TypeInfoRef(cls.BaseClass, "radical parent ti"); }
-                catch { return "nullptr"; }
+                if (IsOpenGenericClass(b)) continue;
+                if (tiByClass.TryGetValue(b, out string? pti))
+                    return (pti, stubDefs.ContainsKey(b) ? b : null);
+                // Reflection trimming can remove an intermediate base.
+                try
+                {
+                    string expr = emitter.TypeInfoRef(b, "radical parent ti");
+                    if (expr != "nullptr") return (expr, null);
+                }
+                catch (InvalidOperationException) { continue; }
             }
-            return !cls.IsInterface && cls.FullName != "System.Object" ? "&dn2cpp_object_type" : "nullptr";
+            return (!cls.IsInterface && cls.FullName != "System.Object" ? "&dn2cpp_object_type" : "nullptr", null);
         }
 
         // Emit parents first for single-unit builds. Split units already generate
@@ -1583,8 +1591,8 @@ internal sealed class RadicalBackend : IEmitBackend
         {
             if (emittedStubs.Contains(cls)) return;
             activeStubs.Add(cls);
-            string parent = ParentTi(cls);
-            if (cls.BaseClass is { } b && stubDefs.ContainsKey(b))
+            var (parent, b) = ParentTi(cls);
+            if (b is not null)
             {
                 if (activeStubs.Contains(b)) parent = "nullptr";
                 else EmitStub(b);
@@ -1938,7 +1946,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     cu.AppendLine("};");
                 }
 
-                string parentTiExpr = ParentTi(cls);
+                string parentTiExpr = ParentTi(cls).Expr;
 
                 // il2cpp_class_get_declaring_type: what finds nested classes (RuntimeInitializeOnLoads.json's
                 // Outer/Inner, the PlayerLoop system types) and names them Outer/Inner.
@@ -2013,27 +2021,20 @@ internal sealed class RadicalBackend : IEmitBackend
                     valSizeExpr = $"static_cast<int32_t>(sizeof({primCpp}))";
                     valAlignExpr = $"static_cast<uint32_t>(alignof({primCpp}))";
                 }
-                else if (emitter.HasEmittedStruct(cls))
+                else if (cls.IsValueType && emitter.HasEmittedStruct(cls))
                 {
-                    if (cls.IsValueType)
-                    {
-                        instSizeExpr = $"static_cast<int32_t>(sizeof(Dn2CppObject) + sizeof({cls.CppStructName}))";
-                        valSizeExpr = $"static_cast<int32_t>(sizeof({cls.CppStructName}))";
-                        valAlignExpr = $"static_cast<uint32_t>(alignof({cls.CppStructName}))";
-                    }
-                    else
-                    {
-                        instSizeExpr = $"static_cast<int32_t>(sizeof({cls.CppStructName}))";
-                    }
+                    instSizeExpr = $"static_cast<int32_t>(sizeof(Dn2CppObject) + sizeof({cls.CppStructName}))";
+                    valSizeExpr = $"static_cast<int32_t>(sizeof({cls.CppStructName}))";
+                    valAlignExpr = $"static_cast<uint32_t>(alignof({cls.CppStructName}))";
                 }
-
                 else if (!cls.IsValueType)
                 {
-                    // Metadata-only wrappers still store inherited fields such as m_CachedPtr.
-                    var seen = new HashSet<ClassInfo> { cls };
-                    for (var b = cls.BaseClass; b is not null && seen.Add(b); b = b.BaseClass)
+                    // Opaque reference shells omit inherited fields such as m_CachedPtr.
+                    var seen = new HashSet<ClassInfo>();
+                    for (var b = cls; b is not null && seen.Add(b); b = b.BaseClass)
                     {
-                        if (!emitter.HasEmittedStruct(b)) continue;
+                        if (b.FullName == "System.Object") break;
+                        if (!emitter.HasEmittedLayout(b) && !(b.IsDelegate && emitter.HasEmittedStruct(b))) continue;
                         instSizeExpr = $"static_cast<int32_t>(sizeof({b.CppStructName}))";
                         break;
                     }
