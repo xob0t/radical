@@ -959,7 +959,9 @@ struct ClassDeltaBatch {
     std::vector<std::pair<Object*, bool>> events;
     ObjectSnapshot snapshot;
 };
-ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag = nullptr);
+ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag);
+// Start at the current generation when the caller has already rebuilt its own index.
+uint64_t reset_class_delta(ClassID id, const void* reader_tag);
 // Notify tracked class-delta caches when an already-registered object's managed_class changes.
 void note_object_reclassified(Object* o) noexcept;
 // Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.

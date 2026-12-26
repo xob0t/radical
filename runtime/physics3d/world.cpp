@@ -577,7 +577,6 @@ struct World {
     uint64_t forget_pass_epoch = 0;
     uint64_t fixed_step_count = 0;
     uint64_t mb_listen_gen = 0;
-    uint32_t last_mb_creation = 0;
     std::array<uint32_t, 32> synced_layers{};
 };
 World world;
@@ -852,39 +851,36 @@ void refresh_listeners_for_go(GameObject* go) {
     }
 }
 
+int listener_reader;
+
 void refresh_new_monobehaviour_listeners() {
     if (class_generation(ClassID::MonoBehaviour) == world.mb_listen_gen) return;
     if (!world.scene) return;  // Initial scene sync discovers all existing listeners.
 
-    static int reader;
-    const auto changes = drain_class_delta(ClassID::MonoBehaviour, &reader);
+    const auto changes = drain_class_delta(ClassID::MonoBehaviour, &listener_reader);
     world.mb_listen_gen = changes.generation;
     g_sync_stats.listener_events += changes.events.size();
-    // The queue can contain freed addresses. Cancel additions followed by
-    // removal before dereferencing any pointer, including same-address reuse
-    // and remove/add pairs issued when a managed class is bound.
-    std::unordered_set<Object*> removed;
-    const uint32_t cutoff = world.last_mb_creation;
-    uint32_t next_cutoff = cutoff;
+    // A removal can invalidate earlier addresses. Validate those additions
+    // against the live registry before dereferencing. Repeated visits after
+    // address reuse or managed reclassification are idempotent.
+    bool saw_removal = false;
     constexpr uint8_t kAnyTrig = player::kPhysicsTriggerEnter3D | player::kPhysicsTriggerStay3D |
                                  player::kPhysicsTriggerExit3D;
     for (auto it = changes.events.rbegin(); it != changes.events.rend(); ++it) {
         const auto [obj, added] = *it;
         if (!added) {
-            removed.insert(obj);
+            saw_removal = true;
             continue;
         }
-        if (!removed.empty() && removed.count(obj)) continue;
-        auto* mb = static_cast<MonoBehaviour*>(obj);
-        if (!mb || mb->destroying || mb->persistent_asset || mb->creation < cutoff) continue;
-        if (mb->creation >= next_cutoff) next_cutoff = mb->creation + 1;
+        Object* live = saw_removal ? object_from_ptr(reinterpret_cast<intptr_t>(obj)) : obj;
+        auto* mb = fast_object_cast<MonoBehaviour>(live);
+        if (!mb || mb->destroying || mb->persistent_asset) continue;
         GameObject* go = mb->game_object;
         if (!go || !go->has_activity_observer(GameObject::kObserverPhysics3D)) continue;
         if (player::physics3d_message_mask(go) & kAnyTrig) {
             refresh_listeners_for_go(go);
         }
     }
-    world.last_mb_creation = next_cutoff;
 }
 
 void on_component_attach(Component* c) {
@@ -2361,8 +2357,7 @@ static void sync_world(bool simulate, bool force_all = false) {
     world.removals.collect(world.controllers);
     world.removals.flush(*world.scene);
     world.has_pending_dynamic_move = false;
-    world.mb_listen_gen = class_generation(ClassID::MonoBehaviour);
-    world.last_mb_creation = next_object_creation();
+    world.mb_listen_gen = reset_class_delta(ClassID::MonoBehaviour, &listener_reader);
     forget_inactive_pairs();
 }
 

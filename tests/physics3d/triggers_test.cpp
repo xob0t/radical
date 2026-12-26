@@ -553,6 +553,37 @@ void exercise_incremental_static_triggers() {
     shutdown();
 }
 
+void exercise_listener_churn() {
+    auto* zone = player::create_game_object("Zone");
+    add<BoxCollider>(zone)->is_trigger = true;
+    auto* pending = new MonoBehaviour();
+    zone->add_component(pending);
+    auto* other = player::create_game_object("Kinematic");
+    add<Rigidbody>(other)->dynamics.kinematic = true;
+    auto* box = add<BoxCollider>(other);
+    auto churn = [] {
+        for (int i = 0; i < 2100; ++i) delete new MonoBehaviour();
+    };
+    sync_transforms();
+    churn();
+    sync_transforms();
+    reset_sync_stats_for_test();
+    delete new MonoBehaviour();
+    expect(step() == 0 && sync_stats_for_test().listener_events == 2,
+           "world sync consumes the pending overflow before the first fixed step");
+    pending->managed_class = reinterpret_cast<Il2CppClass*>(&listener);
+    pending->did_awake = true;
+    note_object_reclassified(pending);
+    expect(step() == 1 && received(pending, "OnTriggerStay", box),
+           "late binding on an existing script seeds Stay for an established overlap");
+    other->transform()->set_position({10, 0, 0});
+    expect(step() == 1 && received(pending, "OnTriggerExit", box),
+           "late-bound listener observes separation");
+    retire_object(zone);
+    retire_object(other);
+    shutdown();
+}
+
 void exercise_listener_aware_trigger_filtering() {
     shutdown();
     settings().auto_sync_transforms = true;
@@ -572,6 +603,7 @@ void exercise_listener_aware_trigger_filtering() {
     // Sync before first fixed step, then attach a listener BEFORE the first step:
     // must still receive OnTriggerEnter on the first step (not misclassified as pre-existing overlap).
     sync_transforms();
+    for (int i = 0; i < 2100; ++i) delete new MonoBehaviour();  // exceed the lifecycle queue
     auto* pre_script = listen(trig_go);
     expect(step() == 2 && received(pre_script, "OnTriggerEnter", dyn_col) &&
                received(pre_script, "OnTriggerStay", dyn_col),
@@ -1209,6 +1241,7 @@ int main(int argc, char** argv) {
     exercise_dirty_rig();
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
+    exercise_listener_churn();
     exercise_listener_aware_trigger_filtering();
     exercise_stationary_controller_static_trigger_lifecycle();
     exercise_in_place_child_collider_triggers();
