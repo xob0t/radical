@@ -17,6 +17,9 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import unityfs  # noqa: E402
+
 # class ID -> managed full name, as runtime/assets/assets.cpp's engine_class_spec.
 ENGINE_CLASSES = {
     1: "UnityEngine.GameObject", 2: "UnityEngine.Component", 4: "UnityEngine.Transform", 8: "UnityEngine.Behaviour",
@@ -55,32 +58,28 @@ ENGINE_CLASSES = {
     483693784: "UnityEngine.Tilemaps.TilemapRenderer", 1839735485: "UnityEngine.Tilemaps.Tilemap",
 }
 
-_SKIP = (".resS", ".resource", ".dll", ".json", ".txt", ".config", ".info", ".bank", ".mp4", ".bytes", ".bin")
-
 
 class Unreadable(Exception):
     pass
 
 
-def class_ids(path):
-    """The class IDs in a serialized file's type table, from its metadata alone."""
-    with open(path, "rb") as f:
-        head = f.read(48)
-        if len(head) < 20:
-            raise Unreadable(f"{path}: too small")
-        version = struct.unpack_from(">I", head, 8)[0]
-        if not 14 <= version <= 23:
-            raise Unreadable(f"{path}: format {version}")
-        if version >= 22:
-            meta_size = struct.unpack_from(">I", head, 20)[0]
-            start = 48
-        else:
-            meta_size = struct.unpack_from(">I", head, 0)[0]
-            start = 20
-        if head[16] != 0:
-            raise Unreadable(f"{path}: big-endian metadata")
-        f.seek(start)
-        d = f.read(meta_size + 64)
+def _class_ids_from_reader(name, read_slice):
+    """The class IDs in a serialized file's type table, reading only the header and metadata."""
+    head = read_slice(0, 48)
+    if len(head) < 20:
+        raise Unreadable(f"{name}: too small")
+    version = struct.unpack_from(">I", head, 8)[0]
+    if not 14 <= version <= 23:
+        raise Unreadable(f"{name}: format {version}")
+    if version >= 22:
+        meta_size = struct.unpack_from(">I", head, 20)[0]
+        start = 48
+    else:
+        meta_size = struct.unpack_from(">I", head, 0)[0]
+        start = 20
+    if head[16] != 0:
+        raise Unreadable(f"{name}: big-endian metadata")
+    d = read_slice(start, meta_size + 64)
     p = d.index(b"\0") + 1 + 4  # Unity version, platform
     type_trees = d[p] != 0
     p += 1
@@ -91,6 +90,15 @@ def class_ids(path):
         cid, p = type_entry(d, p, version, type_trees)
         out.append(cid)
     return out
+
+
+def class_ids(path):
+    """The class IDs in a serialized file's type table, from its metadata alone."""
+    with open(path, "rb") as f:
+        def _read(off, size):
+            f.seek(off)
+            return f.read(size)
+        return _class_ids_from_reader(path, _read)
 
 
 def type_entry(d, p, version, type_trees):
@@ -118,22 +126,44 @@ def type_entry(d, p, version, type_trees):
 def serialized_files(data_dir):
     out = []
     for p in sorted(Path(data_dir).iterdir()):
-        if not p.is_file() or p.name.endswith(_SKIP):
+        if not p.is_file():
             continue
-        if p.name.startswith(("level", "sharedassets", "resources.assets")) or p.name in (
-                "globalgamemanagers", "globalgamemanagers.assets"):
+        if unityfs.is_serialized_name(p.name):
             out.append(p)
     return out
 
 
 def scan(data_dir):
     """(sorted managed names of the engine classes in the data, [(file, why) for files that couldn't be read])."""
+    data_dir = Path(data_dir)
     ids, unreadable = set(), []
+    seen = set()
     for f in serialized_files(data_dir):
+        seen.add(f.name.lower())
         try:
             ids.update(class_ids(f))
-        except (Unreadable, struct.error, ValueError) as e:
+        except (Unreadable, struct.error, ValueError, IndexError) as e:
             unreadable.append((f.name, str(e)))
+    bundle = data_dir / "data.unity3d"
+    if bundle.is_file():
+        try:
+            with unityfs.UnityFS(bundle) as fs:
+                for entry in fs.serialized_entries():
+                    norm = unityfs.normalize_path(entry.path)
+                    if norm in seen:
+                        continue
+                    seen.add(norm)
+                    loose = unityfs.find_loose_file(data_dir, entry.path)
+                    try:
+                        if loose is not None:
+                            ids.update(class_ids(loose))
+                        else:
+                            ids.update(_class_ids_from_reader(
+                                entry.path, lambda off, size, _e=entry: fs.read_slice(_e, off, size)))
+                    except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
+                        unreadable.append((entry.path, str(e)))
+        except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:
+            unreadable.append((bundle.name, str(e)))
     return sorted(ENGINE_CLASSES[i] for i in ids if i in ENGINE_CLASSES), unreadable
 
 
