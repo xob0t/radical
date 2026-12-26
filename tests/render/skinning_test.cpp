@@ -367,6 +367,25 @@ void test_secondary_buffers() {
     expect(upload.assign(slots[0].data(), 48) && !upload.assign(slots[0].data(), 48), "palette byte dedup");
     slots[0][47]++;
     expect(upload.assign(slots[0].data(), 48), "palette change invalidates upload");
+    // Non-struct u_PerCamera member names (no dot) must not match constants via npos+1 wraparound.
+    gfx::Program bare_cam;
+    expect(add_secondary_buffer(bare_cam, 1, 16, "u_PerCamera") &&
+           add_secondary_member(bare_cam, 1, "u_PerCamera", 0, 4, 1, true), "bare u_PerCamera member");
+    gfx::ProgramLayout bare_layout;
+    bare_layout.constants = {{"u_PerCamera", 0, 0, 16}};
+    expect(camera_copies(*bare_cam.uniform_buffer(1), bare_layout).empty(), "non-struct u_PerCamera ignored");
+    // Secondary ring-tail bounds: short uploads (e.g. 48B identity in 3072B u_SkinBones) must wrap
+    // early so the full declared buffer size stays inside the mapped transient ring.
+    uint8_t fake_ring[4096]{};
+    expect(secondary_span_fits(fake_ring + 1024, fake_ring, sizeof fake_ring, 3072), "exact ring-tail fit");
+    expect(!secondary_span_fits(fake_ring + 1025, fake_ring, sizeof fake_ring, 3072), "1B past ring end rejected");
+    expect(!secondary_span_fits(nullptr, fake_ring, sizeof fake_ring, 64), "null address rejected");
+    expect(secondary_transient_request(0, 1u << 20, 64, 3072, 192, 3200) == 112,
+           "normal allocation reserves only uploaded bytes plus alignment");
+    expect(secondary_transient_request((1u << 20) - 512, 1u << 20, 64, 3072, 192, 3200) == 3248,
+           "ring tail wraps so full reflected buffer bytes stay in-bounds");
+    expect(secondary_transient_request((1u << 20) - 64, 1u << 20, 0, 0, 64, 3072) == 0,
+           "zero need requests nothing");
 }
 
 void test_rigid_single_bone_any_k() {

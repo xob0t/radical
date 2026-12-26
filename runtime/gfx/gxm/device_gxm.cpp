@@ -4282,7 +4282,7 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
 // the previous scene. Reserve one contiguous span so a wrap cannot overwrite
 // another buffer of this draw. Explicit bindings override automatic camera data.
 bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram* ps) {
-    size_t need = 0, all = 0;
+    size_t need = 0, need_span = 0, all = 0, all_span = 0;
     for (int s = 0; s < 2; ++s) {
         auto* p = s ? ps : vs;
         for (const auto& b : p->uniform_buffers) {
@@ -4302,13 +4302,22 @@ bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram*
             } else {
                 return false;  // never read a previous draw's binding
             }
-            all += align_up(upload.bytes.size(), 64);
-            if (!upload.current(transient_wrap_epoch_)) need += align_up(upload.bytes.size(), 64);
+            if (upload.current(transient_wrap_epoch_) &&
+                !gxm::secondary_span_fits(upload.address, transient_mem_.ptr, transient_mem_.size, b.bytes))
+                upload.address = nullptr;
+            const size_t step = align_up(upload.bytes.size(), 64);
+            all_span = std::max(all_span, all + b.bytes);
+            all += step;
+            if (!upload.current(transient_wrap_epoch_)) {
+                need_span = std::max(need_span, need + b.bytes);
+                need += step;
+            }
         }
     }
-    if (!need) return true;
-    if (transient_head_ + need + 48 > transient_mem_.size) need = all;
-    auto* ptr = transient(need + 48);  // ring allocations are already 16-byte aligned
+    const size_t req = gxm::secondary_transient_request(transient_head_, transient_mem_.size, need, need_span, all,
+                                                        all_span);
+    if (!req) return true;
+    auto* ptr = transient(req);  // ring allocations are already 16-byte aligned
     if (!ptr) return false;
     ptr += (64 - (uintptr_t(ptr) & 63)) & 63;
     for (int s = 0; s < 2; ++s) {
@@ -4316,7 +4325,8 @@ bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram*
             auto& upload = secondary_[s][b.slot];
             if (upload.current(transient_wrap_epoch_)) continue;
             auto& other = secondary_[0][b.slot];
-            if (s && other.current(transient_wrap_epoch_) && other.bytes == upload.bytes) {
+            if (s && other.current(transient_wrap_epoch_) && other.bytes == upload.bytes &&
+                gxm::secondary_span_fits(other.address, transient_mem_.ptr, transient_mem_.size, b.bytes)) {
                 upload.address = other.address;
             } else {
                 std::memcpy(ptr, upload.bytes.data(), upload.bytes.size());

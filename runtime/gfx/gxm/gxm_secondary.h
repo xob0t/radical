@@ -44,7 +44,9 @@ inline std::vector<CameraCopy> camera_copies(const UniformBufferLayout& b, const
     for (const auto& m : b.members) {
         if (!m.f32 || !m.components || m.components > 4 || (m.elements > 1 && m.components != 4) ||
             m.offset >= b.bytes || m.elements > (b.bytes - m.offset) / (4 * m.components)) continue;
-        const auto field = m.name.substr(m.name.find('.') + 1);
+        const auto dot = m.name.find('.');
+        if (dot == std::string::npos) continue;
+        const auto field = m.name.substr(dot + 1);
         for (const auto& c : layout.constants) {
             if (c.name != field || c.slot < 0 || c.slot >= 16 || c.offset < 0 || c.bytes <= 0) continue;
             out.push_back({uint32_t(c.slot), uint32_t(c.offset), m.offset,
@@ -102,5 +104,26 @@ struct SecondaryUpload {
     bool current(uint64_t ring_epoch) const { return address && epoch == ring_epoch; }
     std::vector<CameraCopy> last_copies;
 };
+
+// Ensures [address, address + declared_bytes) lies inside [ring_base, ring_base + ring_size).
+inline bool secondary_span_fits(const void* address, const uint8_t* ring_base, size_t ring_size,
+                                size_t declared_bytes) {
+    if (!address || !ring_base) return false;
+    const auto* p = static_cast<const uint8_t*>(address);
+    if (p < ring_base) return false;
+    const size_t off = size_t(p - ring_base);
+    return off <= ring_size && declared_bytes <= ring_size - off;
+}
+
+// Reserves transient ring bytes so every newly uploaded secondary buffer (and on wrap, every active
+// buffer of the draw) keeps its full reflected byte size inside the mapped transient ring.
+// Includes 48 bytes for 64-byte alignment from a 16-byte-aligned ring allocation.
+inline size_t secondary_transient_request(size_t head, size_t ring_size, size_t need, size_t need_span,
+                                          size_t all, size_t all_span) {
+    if (!need) return 0;
+    const size_t cur_req = std::max(need, need_span);
+    if (head <= ring_size && cur_req + 48 <= ring_size - head) return need + 48;
+    return std::max(all, all_span) + 48;
+}
 
 }  // namespace radical::gfx::gxm
