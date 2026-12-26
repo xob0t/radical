@@ -306,12 +306,24 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
     auto still_ours = [&]() { return find_object(id) == a && (legacy || pose.get() == tl); };
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root) return;
-    if (!rt.bound) {
+    const auto* av = a->class_id == ClassID::Animator ? live_avatar(static_cast<Animator*>(a)) : nullptr;
+    const int32_t avatar_id = av ? av->instance_id : 0;
+    const uint32_t avatar_creation = av ? av->creation : 0;
+    if (!rt.bound || rt.bound_avatar_id != avatar_id || rt.bound_avatar_creation != avatar_creation) {
+        rt.bound_avatar_id = avatar_id;
+        rt.bound_avatar_creation = avatar_creation;
+        rt.clip_slots.clear();
+        rt.slots.clear();
+        rt.slot_blends.clear();
+        rt.slot_keys.clear();
+        rt.root_clips.clear();
+        rt.root_pos_slot = rt.root_rot_slot = -2;
         rt.bound = true;
         rt.root_motion = false;
         rt.slot_keys_built = true;
         rt.paths.clear();
         collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
+        if (av) rt.paths.merge(generic_model_paths(av, root));
         rt.paths_full = true;
     }
 
