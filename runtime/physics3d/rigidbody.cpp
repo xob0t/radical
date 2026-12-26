@@ -368,8 +368,10 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
         GameObject* go = rb->game_object;
         if (!go || !go->active_in_hierarchy() || go->persistent_asset || go->destroying) continue;
         active_cache_.push_back(rb);
-        if (!has_nested_active_) {
-            if (Transform* t = rb->transform(); t && t->parent && attached_rigidbody(t->parent) != nullptr)
+        if (Transform* t = rb->transform()) {
+            // Interpolation can cache this hierarchy before sync_one watches its ancestors.
+            if (!t->physics3d_watched) t->watch_physics3d();
+            if (!has_nested_active_ && t->parent && attached_rigidbody(t->parent) != nullptr)
                 has_nested_active_ = true;
         }
     }

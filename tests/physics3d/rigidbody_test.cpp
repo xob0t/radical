@@ -734,24 +734,9 @@ void interpolation_flat_and_nested() {
     physics3d::shutdown();
 }
 
-void reparent_active_bodies(bool intermediate) {
-    physics3d::shutdown();
-    // Warm the flat cache in child-first order, then change only the hierarchy.
-    auto* child = player::create_game_object("Child");
-    auto* child_rb = component<Rigidbody>(child);
-    auto* moved = child->transform();
-    if (intermediate) {
-        moved = player::create_game_object("Intermediate")->transform();
-        child->transform()->set_parent(moved, false);
-    }
-    auto* parent = player::create_game_object("Parent");
-    auto* parent_rb = component<Rigidbody>(parent);
-    child_rb->dynamics.kinematic = parent_rb->dynamics.kinematic = true;
-    parent_rb->interpolation = 1;
-    fixed_update(dt);
-    fixed_update(dt);
-
-    moved->set_parent(parent->transform(), true);
+void check_reparented_poses(Rigidbody* parent_rb, Rigidbody* child_rb) {
+    auto* parent = parent_rb->game_object;
+    auto* child = child_rb->game_object;
     child_rb->move_position = {8, 2, 3};
     child_rb->move_rotation = {1, 0, 0, 0};
     parent_rb->move_position = {4, 0, 0};
@@ -771,6 +756,55 @@ void reparent_active_bodies(bool intermediate) {
     reset_interpolation();
     expect_near(parent->transform()->position().x, 4, 1e-4, "parent returns to its fixed pose");
     check_child();
+}
+
+void reparent_active_bodies(bool intermediate) {
+    physics3d::shutdown();
+    // Warm the flat cache in child-first order, then change only the hierarchy.
+    auto* child = player::create_game_object("Child");
+    auto* child_rb = component<Rigidbody>(child);
+    auto* moved = child->transform();
+    if (intermediate) {
+        moved = player::create_game_object("Intermediate")->transform();
+        child->transform()->set_parent(moved, false);
+    }
+    auto* parent = player::create_game_object("Parent");
+    auto* parent_rb = component<Rigidbody>(parent);
+    child_rb->dynamics.kinematic = parent_rb->dynamics.kinematic = true;
+    parent_rb->interpolation = 1;
+    fixed_update(dt);
+    fixed_update(dt);
+
+    moved->set_parent(parent->transform(), true);
+    check_reparented_poses(parent_rb, child_rb);
+    player::destroy_immediate(parent);
+    physics3d::shutdown();
+}
+
+void reparent_before_full_sync() {
+    physics3d::shutdown();
+    auto* parent = player::create_game_object("Parent");
+    parent->transform()->set_position({-4, 0, 0});
+    auto* parent_rb = component<Rigidbody>(parent);
+    parent_rb->dynamics.kinematic = true;
+    parent_rb->interpolation = 1;
+    fixed_update(dt);
+    parent_rb->move_position = {0, 0, 0};
+    fixed_update(dt);
+
+    mark_dirty();
+    auto* moved = player::create_game_object("Intermediate")->transform();
+    auto* child = player::create_game_object("Child");
+    child->transform()->set_parent(moved, false);
+    auto* child_rb = component<Rigidbody>(child);
+    child_rb->dynamics.kinematic = true;
+
+    // Interpolation caches the flat hierarchy before the new body has synced.
+    interpolate(0.5f);
+    expect_near(parent->transform()->position().x, -2, 1e-4, "parent interpolates before full sync");
+    reset_interpolation();
+    moved->set_parent(parent->transform(), true);
+    check_reparented_poses(parent_rb, child_rb);
     player::destroy_immediate(parent);
     physics3d::shutdown();
 }
@@ -2665,6 +2699,7 @@ int main() {
     rejected_fixed_steps();
     reparent_active_bodies(false);
     reparent_active_bodies(true);
+    reparent_before_full_sync();
     removal_order(Removal::Destroy, 6, 0);
     removal_order(Removal::Destroy, 64, 0);
     removal_order(Removal::DestroyParent, 64, 0);
