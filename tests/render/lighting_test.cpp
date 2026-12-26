@@ -2785,7 +2785,7 @@ int main() {
                 c.add0_color[1] = ol.add[0]->light_color[1];
                 c.add0_color[2] = ol.add[0]->light_color[2];
                 c.add0_kind = ol.add_kind[0];
-                c.add0_tex0 = ol.add[0]->tex0;
+                c.add0_tex0 = ol.add[0]->texture0(nullptr, 0);
                 c.add0_tex0_alloc_id = ol.add[0]->tex0_alloc_id;
             }
             return c;
@@ -3341,6 +3341,13 @@ int main() {
                     expect(bound != nullptr && bound == live_gpu && dev.is_live(bound, bound->alloc_id) &&
                                bound->alloc_id != before_alloc,
                            "post-gather eviction: LightBlock::texture0() restores live GPU cookie at bind time");
+
+                    // Resident bind-time sampling must also refresh last_used_frame so cold-LRU
+                    // eviction cannot reclaim the cookie between binding and draw submission.
+                    explicit_cookie->last_used_frame = 0;
+                    gfx::Texture* resident_bound = lb->texture0(nullptr, 0);
+                    expect(resident_bound == live_gpu && explicit_cookie->last_used_frame != 0,
+                           "resident spot cookie: LightBlock::texture0() refreshes last_used_frame");
                 }
 
                 // (b) RenderSettings default spot cookie (Light::cookie == nullptr): reinitialize & evict.

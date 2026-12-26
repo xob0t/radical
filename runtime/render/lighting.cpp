@@ -2188,7 +2188,9 @@ float dist2_point_aabb(const Vector3& p, const Vector3& c, const Vector3& e) {
 void LightBlock::resolve_cookie() const {
     // A later pass can still need the cookie even if the first program did not sample it,
     // and cold-LRU eviction or Texture2D::reinitialize() can release the GPU allocation
-    // between gather() and draw-time binding in the same frame.
+    // between gather() and draw-time binding in the same frame. Calling cookie->gpu()
+    // uses the resident fast path while also refreshing last_used_frame so LRU eviction
+    // cannot reclaim the cookie between binding and draw submission.
     const bool had_pending = pending_cookie != 0;
     const int32_t cid = had_pending ? pending_cookie : cookie_id;
     pending_cookie = 0;
@@ -2200,12 +2202,6 @@ void LightBlock::resolve_cookie() const {
             tex0 = g_tex.spot.get();
             tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
         }
-        return;
-    }
-    if (gfx::Texture* res = cookie->resident_gpu()) {
-        if (res == tex0 && res->alloc_id == tex0_alloc_id) return;
-        tex0 = res;
-        tex0_alloc_id = res->alloc_id;
         return;
     }
     if (gfx::Texture* g = cookie->gpu()) {
