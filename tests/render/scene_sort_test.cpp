@@ -1040,7 +1040,7 @@ int main() {
             t->local_position = local_pos;
             auto* cr = new render::CanvasRenderer();
             go->add_component(cr);
-            cr->color = tint;
+            cr->set_color(tint);
             cr->set_mesh(m);
             cr->ensure_data().materials.push_back(mat);
             cr->ensure_data().texture = tex;
@@ -1065,7 +1065,7 @@ int main() {
             cgo->set_active_self(true);
             sc.track(cgo);
 
-            // Child 1: left half [-5, 0] RED (UNorm8 vertex colors * cr->color).
+            // Child 1: left half [-5, 0] RED (UNorm8 vertex colors * cr->color()).
             add_cr_child(ct, {-2.5f, 0.0f, 0.0f}, m_half, kRed, mat_trans, tex_a);
             // Child 2: right half [0, 5] GREEN (drawn before child 3).
             add_cr_child(ct, {2.5f, 0.0f, 0.0f}, m_half, kGreen, mat_trans, tex_a);

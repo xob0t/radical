@@ -56,6 +56,8 @@ struct DummyProg : gfx::Program {};
 class FastPathTrackingDevice final : public gfx::Device {
 public:
     int draw_calls = 0;
+    int buffer_writes = 0;
+    int screen_width = 960, screen_height = 544;
     uint32_t total_indices = 0;
     uint64_t last_vs_cb_version = 0;
     int vs_cb_version_changes = 0;
@@ -83,12 +85,14 @@ public:
         return b;
     }
     bool update_buffer(gfx::Buffer* b, const void* data, size_t sz) override {
+        ++buffer_writes;
         auto* db = static_cast<DummyBuf*>(b);
         if (!db || sz > db->bytes.size()) return false;
         if (data && sz) std::memcpy(db->bytes.data(), data, sz);
         return true;
     }
     bool write_buffer(gfx::Buffer* b, size_t off, const void* data, size_t sz) override {
+        ++buffer_writes;
         auto* db = static_cast<DummyBuf*>(b);
         if (!db || off + sz > db->bytes.size()) return false;
         if (data && sz) std::memcpy(db->bytes.data() + off, data, sz);
@@ -102,8 +106,8 @@ public:
     }
     void set_render_target(gfx::Texture*, gfx::Texture*) override {}
     void target_size(int& w, int& h) const override {
-        w = 960;
-        h = 544;
+        w = screen_width;
+        h = screen_height;
     }
     void set_viewport(const gfx::Viewport&) override {}
     void set_scissor(const gfx::Viewport&) override {}
@@ -145,8 +149,8 @@ public:
         }
     }
     void backbuffer_size(int& w, int& h) const override {
-        w = 960;
-        h = 544;
+        w = screen_width;
+        h = screen_height;
     }
     void resize(int, int) override {}
     void present(int) override {}
@@ -643,6 +647,184 @@ void test_prepare_canvases_skip_and_invalidation(FastPathTrackingDevice& dev) {
     flush_graveyard();
 }
 
+void test_renderer_edits(FastPathTrackingDevice& dev) {
+    using SetFlag = void (*)(intptr_t, bool);
+    using SetCount = void (*)(intptr_t, int32_t);
+    using SetMaterial = void (*)(intptr_t, intptr_t, int32_t);
+    auto clip = get_icall<void (*)(intptr_t, const Rect*)>(
+        "UnityEngine.CanvasRenderer::EnableRectClipping_Injected(System.IntPtr,UnityEngine.Rect&)");
+    auto disable = get_icall<void (*)(intptr_t)>(
+        "UnityEngine.CanvasRenderer::DisableRectClipping_Injected(System.IntPtr)");
+    auto softness = get_icall<void (*)(intptr_t, const Vector2*)>(
+        "UnityEngine.CanvasRenderer::set_clippingSoftness_Injected(System.IntPtr,UnityEngine.Vector2&)");
+    auto color = get_icall<void (*)(intptr_t, const Color*)>(
+        "UnityEngine.CanvasRenderer::SetColor_Injected(System.IntPtr,UnityEngine.Color&)");
+    auto cull = get_icall<SetFlag>("UnityEngine.CanvasRenderer::set_cull_Injected(System.IntPtr,System.Boolean)");
+    auto transparent = get_icall<SetFlag>(
+        "UnityEngine.CanvasRenderer::set_cullTransparentMesh_Injected(System.IntPtr,System.Boolean)");
+    auto pop = get_icall<SetFlag>(
+        "UnityEngine.CanvasRenderer::set_hasPopInstruction_Injected(System.IntPtr,System.Boolean)");
+    auto count = get_icall<SetCount>(
+        "UnityEngine.CanvasRenderer::set_materialCount_Injected(System.IntPtr,System.Int32)");
+    auto pop_count = get_icall<SetCount>(
+        "UnityEngine.CanvasRenderer::set_popMaterialCount_Injected(System.IntPtr,System.Int32)");
+    auto material = get_icall<SetMaterial>(
+        "UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)");
+    auto pop_material = get_icall<SetMaterial>(
+        "UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)");
+    auto texture = get_icall<SetPtrIcall>(
+        "UnityEngine.CanvasRenderer::SetTexture_Injected(System.IntPtr,System.IntPtr)");
+    auto alpha = get_icall<SetPtrIcall>(
+        "UnityEngine.CanvasRenderer::SetAlphaTexture_Injected(System.IntPtr,System.IntPtr)");
+    auto mesh = get_icall<SetPtrIcall>("UnityEngine.CanvasRenderer::SetMesh_Injected(System.IntPtr,System.IntPtr)");
+    if (!clip || !disable || !softness || !color || !cull || !transparent || !pop || !count || !pop_count ||
+        !material || !pop_material || !texture || !alpha || !mesh) return;
+
+    auto* root = new GameObject();
+    auto* rt = new RectTransform();
+    root->add_component(rt, false);
+    auto* cv = new Canvas();
+    root->add_component(cv, false);
+    auto* mat = make_mat_with_matrix(dev, "unity_ObjectToWorld");
+    auto* alt = make_mat_with_matrix(dev, "unity_ObjectToWorld");
+    auto* tex = new Texture2D();
+    auto* quad = make_quad_mesh(-4, -4, 4, 4);
+    auto* big = make_quad_mesh(-8, -8, 8, 8);
+    auto n = make_ui_node(rt, "Graphic", quad, mat);
+    const intptr_t id = reinterpret_cast<intptr_t>(n.cr);
+    auto draw = [&] {
+        dev.total_indices = 0;
+        draw_canvas_tree(cv, cv->render_mode == 0, ~0u);
+    };
+    prepare_canvases();
+    draw();
+    draw();
+    // Settle after each real change (including layout-incompatible rebuilds). Repeating
+    // the exact same setter must take the scan-free path without writing new geometry.
+    auto edit = [&](const char* name, auto change, int expected_indices = 6) {
+        const auto before = cv->renderer_gen;
+        change();
+        expect(cv->renderer_gen != before, name);
+        reset_canvas_cache_stats_for_test();
+        draw();
+        auto st = canvas_cache_stats_for_test();
+        expect(!st.renderer_scan_skips && dev.total_indices == uint32_t(expected_indices), name);
+        draw();
+        draw();
+        const auto after = cv->renderer_gen;
+        const auto writes = dev.buffer_writes;
+        reset_canvas_cache_stats_for_test();
+        change();
+        draw();
+        st = canvas_cache_stats_for_test();
+        expect(cv->renderer_gen == after && st.hits == 1 && st.renderer_scan_skips == 1 &&
+                   dev.buffer_writes == writes && dev.total_indices == uint32_t(expected_indices), name);
+    };
+    const Rect a{0, 0, 40, 30}, b{0, 0, 35, 32};
+    const Vector2 v{3, 4};
+    const Color tint{0.2f, 0.3f, 0.4f, 1}, fade{0.2f, 0.3f, 0.4f, 0.5f};
+    edit("enable clipping", [&] { clip(id, &a); });
+    edit("change clipping rectangle", [&] { clip(id, &b); });
+    edit("clipping softness", [&] { softness(id, &v); });
+    edit("disable clipping", [&] { disable(id); });
+    edit("restore retained clipping rectangle", [&] { clip(id, &b); });
+    edit("tint", [&] { color(id, &tint); });
+    edit("alpha only", [&] { color(id, &fade); });
+    edit("mesh", [&] { mesh(id, reinterpret_cast<intptr_t>(big)); });
+    expect(read_f32(dev.last_vb_bytes, 0) == -8.0f, "replacement mesh reached the GPU");
+    edit("material", [&] { material(id, reinterpret_cast<intptr_t>(alt), 0); });
+    edit("texture", [&] { texture(id, reinterpret_cast<intptr_t>(tex)); });
+    edit("alpha texture", [&] { alpha(id, reinterpret_cast<intptr_t>(tex)); });
+    edit("cull transparent", [&] { transparent(id, false); });
+    edit("cull", [&] { cull(id, true); }, 0);
+    edit("uncull", [&] { cull(id, false); });
+    edit("pop material", [&] { pop_material(id, reinterpret_cast<intptr_t>(mat), 0); });
+    edit("enable pop", [&] { pop(id, true); }, 12);
+    edit("disable pop", [&] { pop(id, false); });
+    edit("clear pop material count", [&] { pop_count(id, 0); });
+    edit("clear material count", [&] { count(id, 0); }, 0);
+    edit("restore material", [&] { material(id, reinterpret_cast<intptr_t>(mat), 0); });
+
+    auto pixel_perfect = get_icall<SetFlag>("UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,System.Boolean)");
+    if (pixel_perfect) {
+        prepare_canvases();
+        prepare_canvases();
+        expect(!cv->pp_watching, "ordinary overlay needs no pixel-perfect watch");
+        pixel_perfect(reinterpret_cast<intptr_t>(cv), true);
+        prepare_canvases();
+        expect(cv->pp_watching, "enabling pixel-perfect after a static frame establishes watches");
+        pixel_perfect(reinterpret_cast<intptr_t>(cv), false);
+        prepare_canvases();
+        expect(!cv->pp_watching, "disabling pixel-perfect drops watches");
+    }
+    reset_canvas_cache_stats_for_test();
+    dev.total_indices = 0;
+    draw_canvas_tree(cv, false, 0);
+    expect(dev.total_indices == 0 && canvas_cache_stats_for_test().misses == 0, "masked camera skips draw");
+    // Headless preparation takes its backbuffer dimensions from player state.
+    const auto old_width = player::state.screen_width;
+    dev.screen_width = player::state.screen_width = 1024;
+    prepare_canvases();
+    draw();
+    expect(rt->size_delta.x == 1024 && canvas_cache_stats_for_test().misses == 1,
+           "backbuffer resize re-drives root and invalidates draw cache");
+    dev.screen_width = player::state.screen_width = old_width;
+    auto* cam_go = new GameObject();
+    auto* cam_t = new Transform();
+    cam_go->add_component(cam_t, false);
+    auto* cam = new Camera();
+    cam_go->add_component(cam, false);
+    auto* target = new RenderTexture();
+    target->width = 400;
+    target->height = 300;
+    cam->target_texture = target;
+    cv->render_mode = 1;
+    cv->world_camera = cam;
+    bump_canvas_drive_generation();
+    auto width = get_icall<SetCount>("UnityEngine.RenderTexture::set_width_Injected(System.IntPtr,System.Int32)");
+    prepare_canvases();
+    draw();
+    draw();
+    reset_canvas_cache_stats_for_test();
+    prepare_canvases();
+    expect(canvas_cache_stats_for_test().prepare_root_skips == 1 && rt->size_delta.x == 400,
+           "unchanged camera target skips first drive pass");
+    if (width) width(reinterpret_cast<intptr_t>(target), 640);
+    prepare_canvases();
+    draw();
+    expect(rt->size_delta.x == 640 && canvas_cache_stats_for_test().misses == 1,
+           "camera target resize invalidates drive and draw cache");
+
+    draw();
+    draw();
+    n.go->set_active_self(false);
+    draw();
+    expect(dev.total_indices == 0, "deactivation hides a previously cached renderer");
+    n.go->set_active_self(true);
+    draw();
+    expect(dev.total_indices == 6, "reactivation draws immediately");
+    draw();
+    n.rt->set_parent(nullptr, false);
+    draw();
+    expect(dev.total_indices == 0, "reparenting removes the renderer from the cache");
+    n.rt->set_parent(rt, false);
+    draw();
+    expect(dev.total_indices == 6, "reparenting back restores the renderer");
+    for (int i = 0; i < 6; ++i) draw();  // settle the cache after consecutive structural edits
+    reset_canvas_cache_stats_for_test();
+    draw();
+    expect(canvas_cache_stats_for_test().renderer_scan_skips == 1, "static before renderer retirement");
+    retire_object(n.cr);
+    flush_graveyard();
+    draw();
+    expect(dev.total_indices == 0, "retired renderer absent after graveyard flush");
+
+    for (Object* o : std::vector<Object*>{n.go, n.rt, root, rt, cv, cam_go, cam_t, cam, target, mat,
+                                          mat->shader, alt, alt->shader, tex, quad, big})
+        retire_object(o);
+    flush_graveyard();
+}
+
 void test_screenspace_camera_mvp_invariance_and_sparse_xforms(FastPathTrackingDevice& dev) {
     auto set_ortho = get_icall<SetFloatIcall>("UnityEngine.Camera::set_orthographicSize_Injected(System.IntPtr,System.Single)");
     auto set_fov = get_icall<SetFloatIcall>("UnityEngine.Camera::set_fieldOfView_Injected(System.IntPtr,System.Single)");
@@ -1050,7 +1232,7 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
     n1.rt->mark_transform_changed();
     n2.rt->anchored_position = {70.0f, 80.0f};
     n2.rt->mark_transform_changed();
-    n2.cr->color = {0.5f, 0.25f, 1.0f, 0.5f};
+    n2.cr->set_color({0.5f, 0.25f, 1.0f, 0.5f});
     cv->structure_gen++;
     draw_ov();
     expect(dev.draw_calls == 1 && dev.total_indices == 18,
@@ -1090,7 +1272,7 @@ void test_ui_unorm8_vertex_color_packing(FastPathTrackingDevice& dev) {
 
     // 3. Restoring unit tint returns to 24-byte UNorm8x4 on rebuild, and switching mesh color channel to
     //    Float32x4 cleanly invalidates and falls back to 36-byte Float32x4.
-    n2.cr->color = {1.0f, 1.0f, 1.0f, 1.0f};
+    n2.cr->set_color({1.0f, 1.0f, 1.0f, 1.0f});
     cv->structure_gen++;
     draw_ov();
     expect(dev.last_stride == 24 && dev.last_color_format == gfx::AttribFormat::UNorm8,
@@ -1144,6 +1326,7 @@ int main() {
     test_prepare_canvases_skip_and_invalidation(dev);
     test_screenspace_camera_mvp_invariance_and_sparse_xforms(dev);
     test_ui_unorm8_vertex_color_packing(dev);
+    test_renderer_edits(dev);
 
     set_canvas_cache_for_test(-1);
     set_device_for_test(nullptr);

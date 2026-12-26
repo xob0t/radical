@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/object.h"
+#include "core/profile.h"
 #include "gfx/device.h"
 #include "player/player.h"
 #include "render/camera.h"
@@ -18,6 +19,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/ui.h"
+#include "scripting/icalls.h"
 
 namespace {
 
@@ -189,6 +191,81 @@ float read_f32(const std::vector<uint8_t>& buf, size_t byte_off) {
     return v;
 }
 
+// Model the native side of RectMask2D.PerformClipping. A steady mask still sends
+// clippingSoftness to every target in willRenderCanvases.
+std::vector<intptr_t> mask_targets;
+using SetSoftness = void (*)(intptr_t, const Vector2*);
+SetSoftness set_softness = nullptr;
+
+void repeat_mask_softness(int stage) {
+    if (stage != 1) return;
+    const Vector2 softness{2, 3};
+    for (intptr_t target : mask_targets) set_softness(target, &softness);
+}
+
+int run_mask_benchmark() {
+    profile::set_main_thread();
+    UiTrackingDevice dev;
+    set_device_for_test(&dev);
+    set_canvas_cache_for_test(1);
+    using SetClip = void (*)(intptr_t, const Rect*);
+    using SetMaterial = void (*)(intptr_t, intptr_t, int32_t);
+    auto clip = reinterpret_cast<SetClip>(icalls::registered_for_test(
+        "UnityEngine.CanvasRenderer::EnableRectClipping_Injected(System.IntPtr,UnityEngine.Rect&)"));
+    auto material = reinterpret_cast<SetMaterial>(icalls::registered_for_test(
+        "UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)"));
+    set_softness = reinterpret_cast<SetSoftness>(icalls::registered_for_test(
+        "UnityEngine.CanvasRenderer::set_clippingSoftness_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+    if (!clip || !material || !set_softness) return 1;
+    auto* root = new GameObject();
+    auto* rt = new RectTransform();
+    root->add_component(rt, false);
+    auto* cv = new Canvas();
+    root->add_component(cv, false);
+    Material* mat = make_ui_material(dev);
+    Mesh* quad = make_quad_mesh(-10, -10, 10, 10);
+    std::vector<Object*> cleanup{root, rt, cv, mat, mat->shader, quad};
+    const Rect bounds{-200, -200, 400, 400};
+    for (int i = 0; i < 100; ++i) {
+        UiNode n = make_ui_node(rt, "Image", quad, nullptr);
+        n.rt->anchored_position = {float(i % 10 * 24 - 108), float(i / 10 * 24 - 108)};
+        n.rt->mark_transform_changed();
+        const intptr_t id = reinterpret_cast<intptr_t>(n.cr);
+        material(id, reinterpret_cast<intptr_t>(mat), 0);
+        clip(id, &bounds);
+        mask_targets.push_back(id);
+        cleanup.insert(cleanup.end(), {n.go, n.rt, n.cr});
+    }
+    set_prepare_canvas_callback_for_test(repeat_mask_softness);
+    auto draw = [&] { draw_canvas_tree(cv, true, ~0u); };
+    for (int i = 0; i < 64; ++i) {
+        prepare_canvases();
+        draw();
+    }
+    reset_canvas_cache_stats_for_test();
+    dev.total_indices = 0;
+    constexpr int frames = 20000;
+    auto measure = [&](auto fn) {
+        auto t = std::chrono::steady_clock::now();
+        for (int i = 0; i < frames; ++i) fn();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / frames;
+    };
+    const double prep = measure(prepare_canvases);
+    const double replay = measure(draw);
+    const double combined = measure([&] { prepare_canvases(); draw(); });
+    const auto stats = canvas_cache_stats_for_test();
+    std::printf("100 clipped quads: prepare %.3f us, draw %.3f us, combined %.3f us (%llu hits, %llu misses)\n",
+                prep, replay, combined, (unsigned long long)stats.hits, (unsigned long long)stats.misses);
+    expect(stats.hits == 2 * frames && !stats.misses, "all steady frames hit");
+    expect(dev.total_indices == 2 * frames * 600, "all clipped quads submitted");
+    set_prepare_canvas_callback_for_test(nullptr);
+    for (Object* o : cleanup) retire_object(o);
+    flush_graveyard();
+    set_canvas_cache_for_test(-1);
+    set_device_for_test(nullptr);
+    return g_failures ? 1 : 0;
+}
+
 int run_synthetic_benchmark() {
     UiTrackingDevice dev;
     set_device_for_test(&dev);
@@ -336,6 +413,7 @@ int run_synthetic_benchmark() {
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-mask") == 0) return run_mask_benchmark();
         if (std::strcmp(argv[i], "--bench") == 0) return run_synthetic_benchmark();
     }
     UiTrackingDevice dev;
@@ -382,9 +460,9 @@ int main(int argc, char** argv) {
     fade_rt->set_parent(root_rt, false);
     UiNode fade_child = make_ui_node(fade_rt, "FadeIcon", quad, mat1);
 
-    // Renderer with cr->cull == true (Culled).
+    // Renderer with cr->cull() == true (Culled).
     UiNode culled_node = make_ui_node(root_rt, "CulledIcon", quad, mat1);
-    culled_node.cr->cull = true;
+    culled_node.cr->set_cull(true);
 
     // Renderer with no data_ at all (NoData).
     UiNode nodata_node = make_ui_node(root_rt, "EmptyContainer", nullptr, nullptr);
@@ -394,7 +472,7 @@ int main(int argc, char** argv) {
 
     // Renderer with color.a == 0 (SelfAlphaZero).
     UiNode self_zero_node = make_ui_node(root_rt, "InvisibleGraphic", quad, mat1);
-    self_zero_node.cr->color = {1.0f, 1.0f, 1.0f, 0.0f};
+    self_zero_node.cr->set_color({1.0f, 1.0f, 1.0f, 0.0f});
 
     // Unrelated world object whose transform moves during gameplay.
     auto* enemy_go = new GameObject();
@@ -473,27 +551,27 @@ int main(int argc, char** argv) {
     draw_once();
     expect(dev.total_indices == 6, "re-enabling alpha=0 CanvasGroup hides child again");
 
-    fade_child.cr->cull_transparent_mesh = false;
+    fade_child.cr->set_cull_transparent_mesh(false);
     draw_once();
     expect(dev.total_indices == 12,
            "clearing cull_transparent_mesh under alpha=0 CanvasGroup invalidates ParentAlphaZero skip");
-    fade_child.cr->cull_transparent_mesh = true;
+    fade_child.cr->set_cull_transparent_mesh(true);
     draw_once();
     expect(dev.total_indices == 6, "restoring cull_transparent_mesh hides child again");
 
     // 7. CanvasRenderer.cull true->false invalidates Culled skip immediately.
-    culled_node.cr->cull = false;
+    culled_node.cr->set_cull(false);
     draw_once();
     expect(dev.total_indices == 12, "clearing CanvasRenderer.cull invalidates Culled skip and draws quad");
-    culled_node.cr->cull = true;
+    culled_node.cr->set_cull(true);
     draw_once();
     expect(dev.total_indices == 6, "re-setting CanvasRenderer.cull hides quad");
 
     // 8. CanvasRenderer.color.a 0->1 invalidates SelfAlphaZero skip immediately.
-    self_zero_node.cr->color.a = 1.0f;
+    self_zero_node.cr->set_color({1, 1, 1, 1.0f});
     draw_once();
     expect(dev.total_indices == 12, "CanvasRenderer.color.a 0->1 invalidates SelfAlphaZero skip and draws quad");
-    self_zero_node.cr->color.a = 0.0f;
+    self_zero_node.cr->set_color({1, 1, 1, 0.0f});
     draw_once();
     expect(dev.total_indices == 6, "CanvasRenderer.color.a 1->0 hides quad");
 
@@ -547,7 +625,7 @@ int main(int argc, char** argv) {
            "following frame after Animator write returns to O(1) transform skip on unrelated world move");
 
     // 11. CanvasRenderer color mutation, mesh mutation, material swap, and SetActive invalidation.
-    drawn.cr->color = {0.25f, 0.5f, 0.75f, 1.0f};
+    drawn.cr->set_color({0.25f, 0.5f, 0.75f, 1.0f});
     draw_once();
     expect(std::fabs(read_f32(dev.last_vb_bytes, 12) - 0.25f) < 1e-3f,
            "CanvasRenderer color change updates vertex color");
@@ -635,6 +713,18 @@ int main(int argc, char** argv) {
         st = canvas_cache_stats_for_test();
         expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
                "transform change in canvas 1 does not force transform walk in unrelated canvas 2");
+
+        // A renderer edit must wake just its owner, independently of the transform watches.
+        c1_a.cr->enable_rect_clipping({0, 0, 50, 50});
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv2, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.renderer_scan_skips == 1,
+               "clip change in canvas 1 leaves canvas 2 on the renderer fast path");
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && st.renderer_scan_skips == 1,
+               "canvas 1 rebuilds its changed clip in the same frame");
 
         // 13b. Same-frame repeated rendering: 1st draw updates, 2nd draw skips in O(1), mid-frame move wakes 3rd draw.
         c2_b.rt->anchored_position.x = 33.0f;
@@ -948,7 +1038,7 @@ int main(int argc, char** argv) {
                "visible sibling and branch nodes start watched after initial cache build");
 
         // Cull the branch: rebuild prunes p3_branch_rt and p3_leaf.rt from p3_cv's watched set.
-        p3_leaf.cr->cull = true;
+        p3_leaf.cr->set_cull(true);
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(p3_cv, true);
         st = canvas_cache_stats_for_test();
@@ -970,7 +1060,7 @@ int main(int argc, char** argv) {
                "animating culled branch nodes does not wake owning canvas transform validation");
 
         // Un-cull the branch: cache rebuilds with the animated position (+50) and re-watches the branch.
-        p3_leaf.cr->cull = false;
+        p3_leaf.cr->set_cull(false);
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(p3_cv, true);
         st = canvas_cache_stats_for_test();
@@ -1031,14 +1121,14 @@ int main(int argc, char** argv) {
         const float sub_vx_before = read_f32(dev.last_vb_bytes, 0);
         expect(sub_child.rt->ui_transform_watched, "parent_cv caches and watches sub_child");
         sub_cv->override_sorting = true;
-        sub_child.cr->cull = true;
+        sub_child.cr->set_cull(true);
         // Build sub_cv while parent_cv's cache is still live and references sub_child.rt.
         draw_canvas_only(sub_cv, true);
         expect(sub_child.rt->ui_transform_watched,
                "pruning culled branch in sub_cv does not clear watch still held by parent_cv cache");
         // Flip back to parent_cv in the same frame and move sub_child: parent_cv must still observe the move.
         sub_cv->override_sorting = false;
-        sub_child.cr->cull = false;
+        sub_child.cr->set_cull(false);
         sub_child.rt->anchored_position.x += 17.0f;
         sub_child.rt->mark_transform_changed();
         expect(sub_child.rt->ui_transform_watched,
