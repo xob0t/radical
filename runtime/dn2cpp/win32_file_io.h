@@ -8,8 +8,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+extern "C" {
 #include <switch/arm/counter.h>
 #include <switch/kernel/random.h>
+}
 #endif
 
 namespace radical::win32shim::io {

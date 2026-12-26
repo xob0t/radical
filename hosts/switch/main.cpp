@@ -84,19 +84,34 @@ void run_game(void* arg) {
 
 // Homebrew loaders can pass arguments. Emulators can supply the same flag in run.txt.
 bool parse_run(int argc, char** argv, Run& run) {
-    char flag[32] = {}, value[32] = {}, extra;
+    char flag[32] = {}, value[32] = {}, option[32] = {}, list[256] = {}, extra;
     const char* count;
+    const char* shots = nullptr;
     if (argc > 1) {
-        if (argc != 3 || std::strcmp(argv[1], "--frames")) return false;
+        if ((argc != 3 && argc != 5) || std::strcmp(argv[1], "--frames")) return false;
         count = argv[2];
+        if (argc == 5) {
+            if (std::strcmp(argv[3], "--shot")) return false;
+            shots = argv[4];
+        }
     } else {
         FILE* f = std::fopen("run.txt", "r");
         if (!f) return errno == ENOENT;
-        int n = std::fscanf(f, "%31s %31s %c", flag, value, &extra);
+        int n = std::fscanf(f, "%31s %31s %31s %255s %c", flag, value, option, list, &extra);
         std::fclose(f);
-        if (n != 2 || std::strcmp(flag, "--frames")) return false;
+        if ((n != 2 && n != 4) || std::strcmp(flag, "--frames")) return false;
         count = value;
+        if (n == 4) {
+            if (std::strcmp(option, "--shot")) return false;
+            shots = list;
+        }
     }
+    if (shots) {
+        if (!*shots || shots[std::strspn(shots, "0123456789,")]) return false;
+        setenv("RADICAL_RENDER_SHOT", shots, 1);
+        setenv("RADICAL_RENDER_PROBE_DIR", "run/render", 1);
+    }
+    if (access("input.txt", R_OK) == 0) setenv("RADICAL_INPUT_SCRIPT", "input.txt", 1);
     char* end;
     long frames = std::strtol(count, &end, 10);
     if (*end || frames < 1 || frames > INT_MAX) return false;
@@ -116,7 +131,7 @@ int main(int argc, char** argv) {
     const bool valid = parse_run(argc, argv, run);
     log_open("run/radical.log");
     if (!valid) {
-        RERROR("switch", "Expected --frames followed by a positive integer");
+        RERROR("switch", "Expected --frames N [--shot F,...]");
     } else {
         // The loader's stack is small. Keep managed initialization and the player on one thread.
         Thread thread;

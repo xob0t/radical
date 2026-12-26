@@ -449,3 +449,14 @@ vitasdk's runtime libraries (Vita builds only)
   (libshacccg.suprx) is not part of any build: it is loaded from the device's
   ur0:data at run time.
 ==============================================================================
+
+Nintendo Switch builds
+  devkitPro devkitA64, libnx and portlibs supply the compiler runtime,
+  system interfaces and libraries. Licenses accompany the SDK.
+  https://github.com/switchbrew/libnx
+  DXVK 2.6.1 (zlib/libpng) is adapted for static linking in tools/switch/dxvk.
+  See tools/switch/dxvk/DXVK-LICENSE for the copyright and license text.
+  Mesa Switch 26.2.4 (MIT and component licenses) supplies NVK. The optional
+  build retrieves the archive separately. See docs/switch-dxvk.md for the
+  exact revision, source links and redistribution considerations.
+==============================================================================

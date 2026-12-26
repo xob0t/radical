@@ -36,7 +36,7 @@ bool check() {
     const auto hfa = reinterpret_cast<Triple (*)()>(icalls::make_stub_thunk(0))();
     if (hfa.a || hfa.b || hfa.c) return false;
     const auto fn = reinterpret_cast<decltype(&combine)>(icalls::make_counting_thunk(16383, nullptr));
-    const auto result = fn(1,2,3,4,5,6,7,8,9,{10,11,12});
+    const auto result = fn(1, 2, 3, 4, 5, 6, 7, 8, 9, {10, 11, 12});
     return result.a == 36 && result.b == 9 && result.c == 33;
 }
 }

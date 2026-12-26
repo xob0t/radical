@@ -1,5 +1,5 @@
-# Static AArch64 runtime for the libnx host. DN2CPP_ROOT is staged by the
-# recovered build with the same Radical patch as PC and Vita.
+# Static AArch64 runtime for the libnx host. DN2CPP_ROOT points to the
+# dn2cpp checkout with the same Radical patch used for source generation.
 set(DN2CPP_ROOT "" CACHE PATH "Patched dn2cpp source tree")
 set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "Optimization options for dn2cpp runtime and generated code")
 if(NOT EXISTS "${DN2CPP_ROOT}/runtime/core/dn2cpp.h")
@@ -39,7 +39,7 @@ set_target_properties(dn2cpp_switch_runtime PROPERTIES CXX_STANDARD 17 CXX_EXTEN
 target_link_libraries(dn2cpp_switch_runtime PUBLIC dn2cpp_switch_gc)
 
 function(radical_dn2cpp_generated target dir)
-  file(GLOB _generated CONFIGURE_DEPENDS "${dir}/generated*.cpp")
+  file(GLOB _generated CONFIGURE_DEPENDS "${dir}/*.cpp")
   if(NOT _generated)
     message(FATAL_ERROR "No dn2cpp output (generated*.cpp) in ${dir}")
   endif()
