@@ -19,8 +19,11 @@ if git -C dxvk apply --unidiff-zero --check --reverse "$here/switch.patch" 2>/de
 else
     git -C dxvk apply --unidiff-zero "$here/switch.patch"
 fi
-cp "$here/wsi_nx.cpp" dxvk/src/wsi/
-meson setup --cross-file "$here/horizon.ini" --buildtype release \
+cmp -s "$here/wsi_nx.cpp" dxvk/src/wsi/wsi_nx.cpp || cp "$here/wsi_nx.cpp" dxvk/src/wsi/
+# Meson 1.0 ignores setup options in a configured tree without --reconfigure.
+setup_args=()
+if [[ -f build/meson-private/coredata.dat ]]; then setup_args+=(--reconfigure); fi
+meson setup "${setup_args[@]}" --cross-file "$here/horizon.ini" --buildtype release -Db_staticpic=true \
     -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false build dxvk
 ninja -C build -j "${JOBS:-4}"
 mkdir -p prefix/lib prefix/include
@@ -34,7 +37,7 @@ cp dxvk/include/native/directx/*.h prefix/include/directx/
     for file in build/src/*/*.a; do echo "ADDLIB $file"; done
     echo SAVE
     echo END
-} | aarch64-none-elf-ar -M
+} | aarch64-none-elf-ar -DM
 if [[ ! -f prefix/lib/libvulkan.a ]] || ! echo '24861aa45e0da2055bed041b4d779b2759e3c131952e52501950d059af9f5ba0  prefix/lib/libvulkan.a' | sha256sum --check --status; then
     python3 "$here/fetch_nvk.py" prefix
 fi

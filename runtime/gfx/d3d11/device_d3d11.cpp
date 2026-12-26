@@ -569,6 +569,7 @@ private:
     IDXGISwapChain1* swap_ = nullptr;
 #elif defined(__SWITCH__)
     IDXGISwapChain* swap_ = nullptr;
+    bool present_failed_ = false;
 #else
     // DXVK ends a frame only in a swap chain's Present (D3D11ImmediateContext::EndFrame). Until then a context keeps
     // every descriptor set it allocated and recycles none of them, so a run that only flushes grows its sets for
@@ -2001,7 +2002,11 @@ void D3D11Device::present(int vsync) {
     }
 #if defined(_WIN32) || defined(__SWITCH__)
     if (!swap_) return;
-    swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
+    [[maybe_unused]] const HRESULT hr = swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
+#ifdef __SWITCH__
+    if (FAILED(hr) && !present_failed_) RERROR("d3d11", "Present failed: 0x%08x", unsigned(hr));
+    present_failed_ = FAILED(hr);
+#endif
     // The flip model unbinds the back buffer.
     targets_dirty_ = true;
     start_backbuffer_frame();
