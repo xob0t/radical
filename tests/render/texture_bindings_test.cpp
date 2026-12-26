@@ -297,6 +297,61 @@ void pixels() {
     delete tex;
 }
 
+void set_pixel_blocks() {
+    auto set = icall<void (*)(intptr_t, int, int, int, int, managed::ManagedSpanWrapper*, int, int)>(
+        "UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Int32)");
+    std::vector<Color> colors;
+    for (int i = 0; i < 255; ++i) {
+        const float split = (i + 0.5f) / 255.0f;
+        colors.push_back({std::nextafter(split, 0.0f), split, std::nextafter(split, 1.0f), 1.0f - split});
+    }
+    colors.push_back({-INFINITY, INFINITY, NAN, -0.0f});
+    colors.push_back({1.5f, -0.5f, 0.5f, NAN});
+    managed::ManagedSpanWrapper span{colors.data(), int32_t(colors.size())};
+    auto byte = [](float f) -> uint8_t {
+        if (!(f > 0)) return 0;
+        return f >= 1 ? 255 : uint8_t(f * 255.0f + 0.5f);
+    };
+    for (int format : {fmt::tex::RGBA32, fmt::tex::RGB24, fmt::tex::R8, fmt::tex::Alpha8}) {
+        Texture2D tex;
+        tex.width = span.length;
+        tex.height = 1;
+        tex.texture_format = format;
+        set(reinterpret_cast<intptr_t>(&tex), 0, 0, tex.width, 1, &span, 0, 0);
+        std::vector<uint8_t> expected;
+        for (const auto& c : colors) {
+            if (format == fmt::tex::Alpha8) expected.push_back(byte(c.a));
+            else if (format == fmt::tex::R8) expected.push_back(byte(c.r));
+            else expected.insert(expected.end(), {byte(c.r), byte(c.g), byte(c.b),
+                                                  format == fmt::tex::RGB24 ? uint8_t(255) : byte(c.a)});
+        }
+        check(tex.pixels == expected, "SetPixels byte boundaries, channel selection, NaN and saturation");
+    }
+
+    Texture2D tex;
+    tex.reinitialize(7, 4, false, 0);
+    auto ptr = reinterpret_cast<intptr_t>(&tex);
+    const auto before = tex.pixels;
+    tex.dirty = false;
+    span.length = 25;
+    set(ptr, -2, -1, 10, 4, &span, 1, 0);
+    check(!tex.dirty && tex.pixels == before, "SetPixels ignores nonzero mips");
+    {
+        ScopedZeroAllocCheck no_alloc("SetPixels on existing RGBA8 storage");
+        set(ptr, -2, -1, 10, 4, &span, 0, 0);
+    }
+    auto expected = before;
+    // Source row 0 is below the texture. Row 1 covers all 7 columns, row 2 ends after 3.
+    size_t offset = 0;
+    for (int index : {12, 13, 14, 15, 16, 17, 18, 22, 23, 24}) {
+        const auto& c = colors[index];
+        const uint8_t rgba[] = {byte(c.r), byte(c.g), byte(c.b), byte(c.a)};
+        std::memcpy(expected.data() + offset, rgba, 4);
+        offset += 4;
+    }
+    check(tex.dirty && tex.pixels == expected, "SetPixels clips with source pitch and stops mid-row at span end");
+}
+
 void pixel_fast_paths() {
     auto get_pixel = icall<void (*)(intptr_t, int32_t, int32_t, int32_t, int32_t, Color*)>(
         "UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
@@ -875,6 +930,7 @@ int main(int argc, char**) {
     anisotropy();
     sampling_state_generation();
     pixels();
+    set_pixel_blocks();
     pixel_fast_paths();
     targets();
     render_buffers();

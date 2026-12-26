@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(__ARM_NEON) && defined(__ARMEL__)
+#include <arm_neon.h>
+#endif
 
 #include "assets/settings.h"
 #include "bindings/direct.h"
@@ -689,20 +692,44 @@ size_t prepare_pixels(Texture2D* t) {
     return 4;
 }
 
-void write_color(uint8_t* dst, const Texture2D* t, size_t stride, Color c) {
-    if (stride == 8) return write_half_color(dst, c);
-    auto u8 = [](float f) -> uint8_t {
-        if (std::isnan(f)) return 0;
-        return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
-    };
-    if (stride == 1) {
-        dst[0] = (t->pixel_format == gfx::Format::A8) ? u8(c.a) : u8(c.r);
+uint8_t color_byte(float f) {
+    if (std::isnan(f)) return 0;
+    return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+void write_colors(uint8_t* dst, const Texture2D* t, size_t stride, const Color* src, size_t count) {
+    if (stride == 8) {
+        for (size_t i = 0; i < count; ++i) write_half_color(dst + i * 8, src[i]);
         return;
     }
-    dst[0] = u8(c.r);
-    dst[1] = u8(c.g);
-    dst[2] = u8(c.b);
-    dst[3] = (t->texture_format == fmt::tex::RGB24) ? 255 : u8(c.a);
+    if (stride == 1) {
+        const bool alpha = t->pixel_format == gfx::Format::A8;
+        for (size_t i = 0; i < count; ++i) dst[i] = color_byte(alpha ? src[i].a : src[i].r);
+        return;
+    }
+    const bool opaque = t->texture_format == fmt::tex::RGB24;
+#if defined(__ARM_NEON) && defined(__ARMEL__)
+    // ARMv7 VCVT truncates and maps NaN to zero. Keep the scalar multiply and
+    // add rounding (non-fused on Cortex-A9), then narrow in RGBA order.
+    static_assert(sizeof(Color) == 4 * sizeof(float));
+    auto pack = [](const Color& c) {
+        const auto v = vminq_f32(vmaxq_f32(vld1q_f32(&c.r), vdupq_n_f32(0)), vdupq_n_f32(1));
+        const auto scaled = vmulq_f32(v, vdupq_n_f32(255.0f));
+        return vmovn_u32(vcvtq_u32_f32(vaddq_f32(scaled, vdupq_n_f32(0.5f))));
+    };
+    const auto alpha = vreinterpretq_u8_u32(vdupq_n_u32(opaque ? 0xff000000u : 0));
+    for (; count >= 4; count -= 4, src += 4, dst += 16) {
+        const auto lo = vmovn_u16(vcombine_u16(pack(src[0]), pack(src[1])));
+        const auto hi = vmovn_u16(vcombine_u16(pack(src[2]), pack(src[3])));
+        vst1q_u8(dst, vorrq_u8(vcombine_u8(lo, hi), alpha));
+    }
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        dst[4 * i] = color_byte(src[i].r);
+        dst[4 * i + 1] = color_byte(src[i].g);
+        dst[4 * i + 2] = color_byte(src[i].b);
+        dst[4 * i + 3] = opaque ? 255 : color_byte(src[i].a);
+    }
 }
 
 void write_rgba8_pixel(uint8_t* dst, const Texture2D* t, size_t stride, const uint8_t* src) {
@@ -766,16 +793,17 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,Syste
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || w <= 0 || h <= 0) return;
     const size_t stride = prepare_pixels(t);
     const auto* src = static_cast<const Color*>(colors->begin);
-    for (int32_t row = 0; row < h; row++) {
-        int32_t dy = y + row;
-        if (dy < 0 || dy >= t->height) continue;
-        for (int32_t col = 0; col < w; col++) {
-            int32_t dx = x + col;
-            if (dx < 0 || dx >= t->width) continue;
-            size_t si = size_t(row) * size_t(w) + size_t(col);
-            if (si >= size_t(colors->length)) break;
-            write_color(t->pixels.data() + (size_t(dy) * t->width + dx) * stride, t, stride, src[si]);
-        }
+    // Clip once in destination coordinates. The source still has the original
+    // row pitch, even if the left edge is clipped or the final row is short.
+    const int left = std::max(0, x), bottom = std::max(0, y);
+    const int right = int(std::min<int64_t>(t->width, int64_t(x) + w));
+    const int top = int(std::min<int64_t>(t->height, int64_t(y) + h));
+    if (left >= right || bottom >= top) return;
+    int64_t si = int64_t(bottom - y) * w + (left - x);
+    for (int dy = bottom; dy < top && si < colors->length; ++dy, si += w) {
+        const size_t count = std::min(size_t(right - left), size_t(colors->length - si));
+        auto* dst = t->pixels.data() + (size_t(dy) * t->width + left) * stride;
+        write_colors(dst, t, stride, src + si, count);
     }
 }
 
@@ -787,7 +815,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System
     x = wrap_texel_coord(x, t->width, t->wrap_u);
     y = wrap_texel_coord(y, t->height, t->wrap_v);
     const size_t stride = prepare_pixels(t);
-    write_color(t->pixels.data() + (size_t(y) * t->width + x) * stride, t, stride, *c);
+    write_colors(t->pixels.data() + (size_t(y) * t->width + x) * stride, t, stride, c, 1);
 }
 
 RADICAL_DIRECT_GET("UnityEngine.Texture2D::get_isReadable()", bool, texture2d_readable_direct, texture2d_get_is_readable)
