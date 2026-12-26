@@ -693,16 +693,63 @@ def _lz4_block_decompress_pure(src: bytes, uncompressed_size: int) -> bytes:
     return bytes(out)
 
 
-def _lz4_block_decompress_native(data: bytes, uncompressed_size: int) -> bytes:
-    """Native `lz4.block` decompressor enforcing exact output size and normalizing errors to `CgJobsError`."""
-    import lz4.block
-
+def _validate_lz4_block(src: bytes, uncompressed_size: int) -> None:
+    """Validates raw LZ4 block framing identically to `serialize::lz4_decompress` (`bundle.cpp`),
+    including non-zero in-bounds match offsets that some `lz4.block` builds fail to reject."""
     if uncompressed_size < 0:
         raise CgJobsError(f"negative LZ4 uncompressed size: {uncompressed_size}")
+    out_len = 0
+    i = 0
+    n = len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if i >= n:
+                    raise CgJobsError("truncated LZ4 literal length")
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        if lit_len > n - i or lit_len > uncompressed_size - out_len:
+            raise CgJobsError("LZ4 literal runs past end of input or output")
+        i += lit_len
+        out_len += lit_len
+        if i >= n:
+            break
+        if n - i < 2:
+            raise CgJobsError("truncated LZ4 match offset")
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset == 0 or offset > out_len:
+            raise CgJobsError("corrupt LZ4 block offset")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                if i >= n:
+                    raise CgJobsError("truncated LZ4 match length")
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        if match_len > uncompressed_size - out_len:
+            raise CgJobsError("LZ4 match runs past end of output")
+        out_len += match_len
+    if out_len != uncompressed_size:
+        raise CgJobsError(f"LZ4 block size mismatch: got {out_len}, expected {uncompressed_size}")
+
+
+def _lz4_block_decompress_native(data: bytes, uncompressed_size: int) -> bytes:
+    """Native `lz4.block` decompressor enforcing `bundle.cpp` offset/bounds checks and exact output size."""
+    import lz4.block
+
+    _validate_lz4_block(data, uncompressed_size)
     if uncompressed_size == 0:
-        if data in (b"", b"\x00"):
-            return b""
-        raise CgJobsError("corrupt LZ4 block for zero uncompressed size")
+        return b""
     try:
         out = lz4.block.decompress(data, uncompressed_size=uncompressed_size)
     except Exception as exc:  # noqa: BLE001 - normalize lz4.block.LZ4BlockError / ValueError
