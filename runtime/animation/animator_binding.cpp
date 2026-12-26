@@ -1351,7 +1351,8 @@ std::shared_ptr<const ParameterCurvePlan> parameter_curve_plan(const RuntimeAnim
                 }
                 if (now_live) {
                     const bool hashes_loaded = raw->param_curve_hashes_loaded;
-                    if (hashes_loaded != sig.hashes_loaded || raw->data_version != sig.data_version) {
+                    if (raw->instance_id != sig.instance_id || hashes_loaded != sig.hashes_loaded ||
+                        raw->data_version != sig.data_version) {
                         match = false;
                         break;
                     }
@@ -1400,19 +1401,20 @@ std::shared_ptr<const ParameterCurvePlan> parameter_curve_plan(const RuntimeAnim
         AnimationClip* raw = apply_overrides(base_raw);
         const bool live = raw && object_from_ptr(reinterpret_cast<intptr_t>(raw)) != nullptr;
         if (!live) {
-            plan->clip_sigs.push_back({base_raw, raw, false, nullptr, 0, 0, false});
+            plan->clip_sigs.push_back({base_raw, raw, false, 0, nullptr, 0, 0, false});
             continue;
         }
         if (raw->param_curve_hashes_loaded) {
-            plan->clip_sigs.push_back({base_raw, raw, true, nullptr, raw->data_version, 0, true});
-            if (!raw->param_curve_hashes.empty() && (!raw->data || !raw->data->bindings.empty())) {
+            plan->clip_sigs.push_back({base_raw, raw, true, raw->instance_id, nullptr, raw->data_version, 0, true});
+            if (!raw->param_curve_hashes.empty() &&
+                (!raw->bindings_loaded() || (raw->data && !raw->data->bindings.empty()))) {
                 for (uint32_t h : raw->param_curve_hashes) mark_param_hash(h);
             }
         } else {
             const ClipData* cd = raw->data.get();
             if (!cd && raw->source) cd = raw->ensure_bindings().get();
             plan->clip_sigs.push_back(
-                {base_raw, raw, true, cd, raw->data_version, cd ? cd->bindings.size() : 0, false});
+                {base_raw, raw, true, raw->instance_id, cd, raw->data_version, cd ? cd->bindings.size() : 0, false});
             if (cd) {
                 for (const Binding& b : cd->bindings) {
                     if (int32_t idx = float_parameter(plan->data, b); idx >= 0) {

@@ -874,6 +874,108 @@ int main() {
         expect(near(anim::get_float(animator, int32_t(h_curve)), 5.0f),
                "7d: re-enabled curve drives parameter again on subsequent evaluation");
 
+        // 7e. Bound Animator whose base controller had NO parameter curves gains one via override.
+        {
+            auto* plain_base = new RuntimeAnimatorController(ClassID::AnimatorController);
+            plain_base->clips = {c_plain_a};
+            auto pdata = std::make_shared<anim::ControllerData>();
+            pdata->parameters = {{h_curve, anim::kParamFloat, 2.0f, 0, false}};
+            anim::StateMachine psm;
+            psm.states = {make_state("Plain", 0)};
+            pdata->state_machines.push_back(std::move(psm));
+            pdata->layers.push_back(anim::Layer{});
+            pdata->finalize();
+            plain_base->data = pdata;
+
+            auto* ov_add = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            ov_add->base_controller = plain_base;
+
+            auto* go_add = new GameObject();
+            go_add->name = "OverrideAddCurveHost";
+            go_add->add_component(new Transform());
+            auto* a_add = new Animator();
+            a_add->controller = ov_add;
+            go_add->add_component(a_add);
+
+            anim::update_one(a_add, 0.0f);
+            expect(!anim::parameter_controlled_by_curve(a_add, int32_t(h_curve)) &&
+                       anim::set_float(a_add, int32_t(h_curve), 13.0f),
+                   "7e: bound Animator with no base curves accepts SetFloat");
+            ov_add->overrides.set_override(c_plain_a, c_driven);
+            expect(anim::parameter_controlled_by_curve(a_add, int32_t(h_curve)) &&
+                       !anim::set_float(a_add, int32_t(h_curve), 99.0f),
+                   "7e: override adding curve blocks SetFloat and rebinds bound Animator");
+            anim::update_one(a_add, 0.0f);
+            expect(near(anim::get_float(a_add, int32_t(h_curve)), 5.0f),
+                   "7e: newly added curve drives bound Animator parameter on next evaluation");
+
+            // Mutating base_controller: swap, null, and 2-node cycle must not crash or return stale plan.
+            auto* ov_cyc = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            ov_add->base_controller = ov_cyc;
+            ov_cyc->base_controller = ov_add;
+            expect(!anim::parameter_controlled_by_curve(a_add, int32_t(h_curve)),
+                   "7e: 2-node override cycle terminates cleanly without controlling parameter");
+            ov_cyc->base_controller = nullptr;
+            ov_add->base_controller = nullptr;
+            expect(!anim::parameter_controlled_by_curve(a_add, int32_t(h_curve)),
+                   "7e: nulling base_controller terminates cleanly");
+            ov_add->base_controller = base_ctrl;
+            expect(anim::parameter_controlled_by_curve(a_add, int32_t(h_curve)),
+                   "7e: swapping base_controller to curve-bearing base updates plan");
+
+            player::destroy_immediate(go_add);
+            retire_object(ov_cyc);
+            retire_object(ov_add);
+            retire_object(plain_base);
+            flush_graveyard();
+        }
+
+        // 7f. Corrupt Tier-1 clip: if Tier-2a ensure_bindings() fails / clears bindings after Tier-1
+        //     ParameterCurvePlan cached param_curve_hashes, param_curve_hashes must be cleared and
+        //     clip_data_mutation_epoch bumped so ParameterCurvePlan reconciles and stops rejecting SetFloat.
+        {
+            auto* c_corrupt = new AnimationClip();
+            c_corrupt->name = "CorruptTier1Clip";
+            c_corrupt->source = serialize::ObjectRef{level0, 999999};  // missing path_id -> load_bindings_slow returns null
+            c_corrupt->param_curve_hashes = {h_curve};
+            c_corrupt->param_curve_hashes_loaded = true;
+
+            auto* corrupt_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+            corrupt_ctrl->clips = {c_corrupt};
+            auto ccd = std::make_shared<anim::ControllerData>();
+            ccd->parameters = {{h_curve, anim::kParamFloat, 2.0f, 0, false}};
+            anim::StateMachine csm;
+            csm.states = {make_state("Corrupt", 0)};
+            ccd->state_machines.push_back(std::move(csm));
+            ccd->layers.push_back(anim::Layer{});
+            ccd->finalize();
+            corrupt_ctrl->data = ccd;
+
+            auto* go_c = new GameObject();
+            go_c->name = "CorruptTier1Host";
+            go_c->add_component(new Transform());
+            auto* a_c = new Animator();
+            a_c->controller = corrupt_ctrl;
+            go_c->add_component(a_c);
+
+            expect(anim::parameter_controlled_by_curve(a_c, int32_t(h_curve)),
+                   "7f: before Tier-2a load, Tier-1 hash reports curve control");
+            const uint64_t mut_before = anim::clip_data_mutation_epoch();
+            (void)c_corrupt->ensure_bindings();
+            expect(c_corrupt->bindings_loaded() && c_corrupt->param_curve_hashes.empty() &&
+                       anim::clip_data_mutation_epoch() != mut_before,
+                   "7f: failed Tier-2a load clears stale param_curve_hashes and bumps mutation epoch");
+            expect(!anim::parameter_controlled_by_curve(a_c, int32_t(h_curve)) &&
+                       anim::set_float(a_c, int32_t(h_curve), 17.0f) &&
+                       near(anim::get_float(a_c, int32_t(h_curve)), 17.0f),
+                   "7f: ParameterCurvePlan reconciles and allows SetFloat after failed Tier-2a load");
+
+            player::destroy_immediate(go_c);
+            retire_object(corrupt_ctrl);
+            retire_object(c_corrupt);
+            flush_graveyard();
+        }
+
         player::destroy_immediate(go);
         retire_object(ov3);
         retire_object(ov2);

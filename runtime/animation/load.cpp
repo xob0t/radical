@@ -15,6 +15,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "animation/animator_internal.h"
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
@@ -2179,6 +2180,10 @@ const std::shared_ptr<const anim::ClipData>& AnimationClip::load_bindings_slow()
     bool curves_ready = true;
     auto d = anim::decode_clip_bindings_from_source(source, name.c_str(), curves_ready);
     if (d) data = std::move(d);
+    if (!param_curve_hashes.empty() && (!data || data->bindings.empty())) {
+        param_curve_hashes.clear();
+        data_version = anim::bump_clip_data_mutation_epoch();
+    }
     if (curves_ready) curves_loaded_.store(true, std::memory_order_release);
     bindings_loaded_.store(true, std::memory_order_release);
     return data;
@@ -2190,12 +2195,20 @@ const std::shared_ptr<const anim::ClipData>& AnimationClip::load_curves_slow() c
     if (!bindings_loaded_.load(std::memory_order_acquire)) {
         auto d = anim::decode_clip_full_from_source(source, name.c_str());
         if (d) data = std::move(d);
+        if (!param_curve_hashes.empty() && (!data || data->bindings.empty())) {
+            param_curve_hashes.clear();
+            data_version = anim::bump_clip_data_mutation_epoch();
+        }
         bindings_loaded_.store(true, std::memory_order_release);
         curves_loaded_.store(true, std::memory_order_release);
         return data;
     }
     if (data && !data->bindings.empty() && !data->curves_loaded.load(std::memory_order_acquire)) {
         anim::decode_clip_curves_into(*const_cast<anim::ClipData*>(data.get()), source, name.c_str());
+        if (!param_curve_hashes.empty() && data->bindings.empty()) {
+            param_curve_hashes.clear();
+            data_version = anim::bump_clip_data_mutation_epoch();
+        }
     }
     curves_loaded_.store(true, std::memory_order_release);
     return data;

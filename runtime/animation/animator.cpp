@@ -345,7 +345,8 @@ static bool parameter_curve_plan_fast_valid(const RuntimeAnimatorController* ctr
         plan->clip_mutation_epoch != cur_mut_epoch)
         return false;
     if (!plan->is_override) {
-        return plan->owner == ctrl && ctrl->overrides.empty() && plan->clip_sigs.size() == ctrl->clips.size();
+        return plan->owner == ctrl && ctrl->data.get() == rt_data && ctrl->overrides.empty() &&
+               plan->clip_sigs.size() == ctrl->clips.size();
     }
     const size_t n = plan->chain_sigs.size();
     if (n == 0) return false;
@@ -359,7 +360,7 @@ static bool parameter_curve_plan_fast_valid(const RuntimeAnimatorController* ctr
             if (!cur) return false;
         }
     }
-    return cur == plan->owner && plan->clip_sigs.size() == cur->clips.size();
+    return cur == plan->owner && cur->data.get() == rt_data && plan->clip_sigs.size() == cur->clips.size();
 }
 
 // Parameter control covers the effective clips of the entire controller, even

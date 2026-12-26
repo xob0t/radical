@@ -331,6 +331,7 @@ struct ParameterCurvePlan {
         AnimationClip* base_raw_clip = nullptr;  // pre-override slot in owner->clips
         AnimationClip* raw_clip = nullptr;       // resolved clip pointer (post-override)
         bool live = false;
+        int32_t instance_id = 0;
         const ClipData* data = nullptr;          // tracked when !hashes_loaded && data != nullptr
         uint64_t data_version = 0;
         size_t binding_count = 0;                // tracked when !hashes_loaded && data != nullptr
@@ -656,6 +657,7 @@ int32_t find_bound_slot(Component* a, const AnimatorRuntime& rt, const ClipData&
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 std::shared_ptr<const ParameterCurvePlan> parameter_curve_plan(const RuntimeAnimatorController* ctrl);
 uint64_t clip_data_mutation_epoch() noexcept;
+uint64_t bump_clip_data_mutation_epoch() noexcept;
 void bind(Animator* a, AnimatorRuntime& rt);
 void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
 

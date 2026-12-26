@@ -1716,5 +1716,8 @@ void anim::update_legacy_fixed(float fixed_delta_time) { update_legacy_pass(fixe
 uint64_t anim::clip_data_mutation_epoch() noexcept {
     return g_clip_data_version.load(std::memory_order_acquire);
 }
+uint64_t anim::bump_clip_data_mutation_epoch() noexcept {
+    return next_clip_data_version();
+}
 
 }  // namespace radical

@@ -56,13 +56,13 @@ public:
     // Shared once loaded; curve arrays inside ClipData are populated on demand by ensure_curves().
     mutable std::shared_ptr<const anim::ClipData> data;
     // Monotonic version bumped whenever `data` is replaced at runtime (prevents raw ClipData* ABA reuse in caches).
-    uint64_t data_version = 0;
+    mutable uint64_t data_version = 0;
     // Runtime-authored curves (AnimationClip.SetCurve / ClearCurves / EnsureQuaternionContinuity).
     std::shared_ptr<anim::RuntimeClipCurves> runtime_curves;
     // Tier-1 Animator float parameter curve attribute hashes (typeID == ClassID::Animator, path == 0,
     // customType == 0, !isPPtr, !isInt), populated at header load without decoding ClipData bindings/curves.
-    std::vector<uint32_t> param_curve_hashes;
-    bool param_curve_hashes_loaded = false;
+    mutable std::vector<uint32_t> param_curve_hashes;
+    mutable bool param_curve_hashes_loaded = false;
 
     bool bindings_loaded() const noexcept { return bindings_loaded_.load(std::memory_order_acquire); }
     bool curves_loaded() const noexcept { return curves_loaded_.load(std::memory_order_acquire); }
