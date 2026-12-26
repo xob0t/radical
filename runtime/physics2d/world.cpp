@@ -141,8 +141,8 @@ struct StepCol {
     uint8_t layer = 0;
     // The physics messages its GameObject (and its Rigidbody2D's) can receive (player::physics_message_mask), read
     // when make_events first needs it (step_msg_mask): nothing between the snapshot and make_events runs scripts.
+    uint32_t msg_epoch = 0;
     uint8_t msg_mask = 0;
-    bool msg_ready = false;
     bool own_body = false;
     bool moving = false;
     bool is_trigger = false;
@@ -152,6 +152,7 @@ struct StepCol {
     bool is_aa_box = false;
     bool aabb_ready = false;
     bool trigger_dirty = true;
+    bool static_dirty_queued = false;
 };
 std::vector<StepCol> g_step_cols;
 
@@ -188,6 +189,7 @@ uint64_t g_write_pose_calls_for_test = 0;
 uint64_t g_step_saved_bodies_for_test = 0;
 uint64_t g_trigger_bucket_builds_for_test = 0;
 uint64_t g_b2_step_calls_for_test = 0;
+uint64_t g_step_cols_full_rebuilds_for_test = 0;
 std::vector<Transform*> g_pose_dirty_buf;
 std::vector<Transform*> g_pose_root_buf;
 std::vector<Transform*> g_pose_walk_stack;
@@ -218,6 +220,63 @@ std::vector<FlatAabb> g_layer_all_buf;
 std::vector<FlatAabb> g_layer_ct_buf;
 std::vector<FlatAabb> g_override_all_buf;
 std::vector<FlatAabb> g_override_ct_buf;
+// Persistent g_step_cols state: static baseline aggregates + cached per-layer static AABB buckets so steady-state
+// steps touch only dynamic colliders and any explicitly dirtied static colliders.
+bool g_step_cols_valid = false;
+uint64_t g_step_cols_live_gen = 0;
+uint64_t g_step_cols_layer_gen = 0;
+uint32_t g_step_msg_epoch = 1;
+std::vector<int32_t> g_dynamic_step_indices;
+std::vector<int32_t> g_step_dirty_static_indices;
+std::vector<int32_t> g_step_dirty_static_scratch;
+size_t g_static_clean_trigger_count = 0;
+uint32_t g_static_normal_layers = 0;
+uint32_t g_static_clean_trig_layers = 0;
+uint32_t g_static_layer_all_count[32] = {};
+uint32_t g_static_layer_ct_count[32] = {};
+uint32_t g_static_layer_all_start[32] = {};
+uint32_t g_static_layer_ct_start[32] = {};
+uint32_t g_static_override_all_count = 0;
+uint32_t g_static_override_ct_count = 0;
+std::vector<int32_t> g_static_layer_all_idx;
+std::vector<int32_t> g_static_layer_ct_idx;
+std::vector<int32_t> g_static_override_all_idx;
+std::vector<int32_t> g_static_override_ct_idx;
+std::vector<FlatAabb> g_static_layer_all_aabbs;
+std::vector<FlatAabb> g_static_layer_ct_aabbs;
+std::vector<FlatAabb> g_static_override_all_aabbs;
+std::vector<FlatAabb> g_static_override_ct_aabbs;
+uint32_t g_static_all_aabb_valid_mask = 0;
+uint32_t g_static_ct_aabb_valid_mask = 0;
+bool g_static_ovr_all_aabb_valid = false;
+bool g_static_ovr_ct_aabb_valid = false;
+uint32_t g_step_dirty_static_trig_layers = 0;
+bool g_step_dirty_static_ovr_trig = false;
+
+void invalidate_step_cols() {
+    g_step_cols_valid = false;
+    g_step_dirty_static_indices.clear();
+    g_static_all_aabb_valid_mask = 0;
+    g_static_ct_aabb_valid_mask = 0;
+    g_static_ovr_all_aabb_valid = false;
+    g_static_ovr_ct_aabb_valid = false;
+}
+
+void mark_step_col_dirty(Collider2D* c) {
+    if (!g_step_cols_valid || !c || c->step_idx < 0 || size_t(c->step_idx) >= g_step_cols.size()) return;
+    StepCol& sc = g_step_cols[size_t(c->step_idx)];
+    if (sc.col != c || sc.moving || sc.static_dirty_queued) return;
+    sc.static_dirty_queued = true;
+    g_step_dirty_static_indices.push_back(c->step_idx);
+}
+
+void mark_body_step_cols_dirty(b2Body* b) {
+    if (!g_step_cols_valid || !b || b->GetType() != b2_staticBody) return;
+    for (b2Fixture* f = b->GetFixtureList(); f; f = f->GetNext()) {
+        mark_step_col_dirty(detail::collider_of(f));
+    }
+}
+
 struct DirtyTriggerTodo {
     int32_t idx;
     uint32_t compat;
@@ -335,14 +394,28 @@ float wrap_angle(float a) {
     return a - kPi;
 }
 
-bool pose_differs(const Pose& p, const Pose& q) {
-    const float tol = 1e-5f;
-    return std::fabs(p.x - q.x) > tol * (1 + std::fabs(p.x)) || std::fabs(p.y - q.y) > tol * (1 + std::fabs(p.y)) ||
-           std::fabs(wrap_angle(p.angle - q.angle)) > 1e-5f;
+inline bool pose_is_finite(const Pose& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.angle);
+}
+
+inline bool affine_is_finite(const Affine& m) {
+    return std::isfinite(m.a) && std::isfinite(m.b) && std::isfinite(m.c) && std::isfinite(m.d) &&
+           std::isfinite(m.tx) && std::isfinite(m.ty);
+}
+
+// Exact position comparison (and tight 1e-6 rad wrapped angle comparison) against the last observed
+// transform_pose(t): detects any genuine external Transform move at any world coordinate while staying
+// bit-for-bit stable when Transform was untouched (including parented round-trip poses).
+inline bool transform_pose_changed(const Pose& p, const Pose& expected) {
+    if (!pose_is_finite(p) || !pose_is_finite(expected)) return true;
+    return p.x != expected.x || p.y != expected.y || !(std::fabs(wrap_angle(p.angle - expected.angle)) <= 1e-6f);
 }
 
 bool affine_differs(const Affine& p, const Affine& q) {
-    auto d = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
+    auto d = [](float u, float v) {
+        if (!std::isfinite(u) || !std::isfinite(v)) return true;
+        return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u));
+    };
     return d(p.a, q.a) || d(p.b, q.b) || d(p.c, q.c) || d(p.d, q.d) || d(p.tx, q.tx) || d(p.ty, q.ty);
 }
 
@@ -806,6 +879,32 @@ Affine collider_world_affine(Collider2D* c, const Transform* t, const Transform*
     return affine_walk_finish({k.p, k.ex, k.ey}, body_t);
 }
 
+// True when rotating `t` around world Z (and translating in world XY) keeps every attached collider's
+// relative_to(body_pose, world_affine(c)) invariant without shear or 3D tilt:
+// - Ancestors with no 3D rotation need uniform XY scale (s.x == s.y).
+// - If `t` or any ancestor has a 3D X/Y local rotation, ancestors must have uniform positive 3D scale (so their
+//   composed linear transform is s * R_parent and commutes with world-Z rotations without mixing Z scale or
+//   reflection into XY), and `t`'s composed world rotation must be a pure upright Z rotation (allowing cancelling
+//   3D rotations like parent -90 deg X + child +90 deg X while rejecting genuine 3D tilts and 180 deg X/Y flips).
+bool body_chain_rigid_2d(const Transform* t, uint64_t& max_version) {
+    max_version = t->transform_version;
+    bool any_3d_rot = (t->local_rotation.x != 0.0f || t->local_rotation.y != 0.0f);
+    bool rigid_2d_ancestors = true;
+    bool uniform_pos_3d_ancestors = true;
+    for (const Transform* cur = t->parent; cur; cur = cur->parent) {
+        if (cur->transform_version > max_version) max_version = cur->transform_version;
+        const Vector3& s = cur->local_scale;
+        if (s.x != s.y) rigid_2d_ancestors = false;
+        if (s.x != s.y || s.x != s.z || !(s.x > 0.0f)) uniform_pos_3d_ancestors = false;
+        if (cur->local_rotation.x != 0.0f || cur->local_rotation.y != 0.0f) any_3d_rot = true;
+    }
+    if (!any_3d_rot) return rigid_2d_ancestors;
+    if (!uniform_pos_3d_ancestors) return false;
+    const Quaternion q = t->rotation();
+    return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w) &&
+           std::fabs(q.x) <= 1e-5f && std::fabs(q.y) <= 1e-5f && (q.z * q.z + q.w * q.w) > 0.5f;
+}
+
 // A body's pose to its Transform, compared with where the Transform actually is (a parent body written before may
 // have moved it). The written pose becomes the synced one. Returns `t` when Transform position or rotation was
 // actually modified (so child bodies know an ancestor moved).
@@ -815,57 +914,69 @@ Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     g_write_pose_calls_for_test++;
     // Whether this write may count as the body's own (pose_sync): nothing else changed its Transform chain since
     // pose_sync accounted for it (or since the body's last own write), and a turn of the body keeps where its colliders
-    // sit on it (no non-uniform or mirrored scale or tilt above it, no tilt of its own).
+    // sit on it (no non-uniform or mirrored scale above it, and composed upright 2D rotation).
     uint64_t before = 0;
-    bool rigid = t->local_rotation.x == 0.0f && t->local_rotation.y == 0.0f;
-    for (const Transform* cur = t; cur; cur = cur->parent) {
-        if (cur->transform_version > before) before = cur->transform_version;
-        if (cur != t && (cur->local_scale.x != cur->local_scale.y ||
-                         cur->local_rotation.x != 0.0f || cur->local_rotation.y != 0.0f))
-            rigid = false;
-    }
-    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
+    const bool rigid = body_chain_rigid_2d(t, before);
     const Pose now = transform_pose(t);
-    const bool write_pos =
-        std::fabs(p.x - now.x) > 1e-6f * (1 + std::fabs(p.x)) || std::fabs(p.y - now.y) > 1e-6f * (1 + std::fabs(p.y));
+    const bool write_pos = !(std::fabs(p.x - now.x) <= 1e-6f) || !(std::fabs(p.y - now.y) <= 1e-6f);
     if (write_pos) {
-        const float z = t->position().z;
+        const float raw_z = t->position().z;
+        const float z = std::isfinite(raw_z) ? raw_z : 0.0f;
         t->set_position({p.x, p.y, z});
     }
     const float delta = wrap_angle(angle - now.angle);
-    const bool write_rot = std::fabs(delta) > 1e-6f;
+    const bool write_rot = !(std::fabs(delta) <= 1e-6f);
     if (write_rot) {
-        const detmath::SinCos h = detmath::sincos(delta * 0.5f);
-        const Quaternion q{0, 0, h.s, h.c};
-        t->set_rotation(q * t->rotation());
+        if (std::isfinite(now.angle)) {
+            const detmath::SinCos h = detmath::sincos(delta * 0.5f);
+            const Quaternion q{0, 0, h.s, h.c};
+            t->set_rotation(q * t->rotation());
+        } else {
+            const detmath::SinCos h = detmath::sincos(wrap_angle(angle) * 0.5f);
+            t->set_rotation({0, 0, h.s, h.c});
+        }
     }
     const Pose next_synced{p.x, p.y, wrap_angle(angle)};
+    const Pose after_pose = (!write_pos && !write_rot)
+                                ? now
+                                : (!t->parent && t->class_id == ClassID::Transform && !write_rot)
+                                      ? Pose{p.x, p.y, now.angle}
+                                      : transform_pose(t);
+    // An own write requires that before the write Transform matched rb->synced (so snapping an already-diverged
+    // Transform back to b2Body cannot mask stale collider offsets), and after the write Transform's XY stays within
+    // affine_differs's 1e-5 threshold of next_synced (keeping cached and uncached collider checks identical).
+    const bool pre_aligned =
+        !rb->has_synced || (!write_pos && !write_rot) ||
+        (pose_is_finite(now) && pose_is_finite(rb->synced) && now.x == rb->synced.x && now.y == rb->synced.y &&
+         std::fabs(wrap_angle(now.angle - rb->synced.angle)) <= 1e-6f);
+    const bool post_aligned = pose_is_finite(after_pose) && pose_is_finite(next_synced) &&
+                              std::fabs(after_pose.x - next_synced.x) <= 1e-5f &&
+                              std::fabs(after_pose.y - next_synced.y) <= 1e-5f;
+    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version && pre_aligned && post_aligned;
     // Clear the rigid-body basis cache whenever Transform's pose or unrotated linear basis may no longer
     // exactly match next_synced / synced_body_basis (e.g. a sub-tolerance skip leaving rb->synced !=
     // transform_pose(t), a rotation write, a non-rigid/external-edit write, or parent/RectTransform position
     // rounding). Unparented plain Transforms translating without rotating pay zero extra work.
     if (rb->has_synced_body_basis) {
-        if (!own || write_rot || next_synced.angle != now.angle) {
+        if (!own || write_rot || after_pose.x != next_synced.x || after_pose.y != next_synced.y ||
+            after_pose.angle != next_synced.angle) {
             rb->has_synced_body_basis = false;
-        } else if (!write_pos) {
-            if (next_synced.x != now.x || next_synced.y != now.y) rb->has_synced_body_basis = false;
-        } else if (t->parent || t->class_id != ClassID::Transform) {
-            const Vector3 after_pos = t->position();
-            if (after_pos.x != next_synced.x || after_pos.y != next_synced.y) rb->has_synced_body_basis = false;
         }
     }
     const bool synced_changed = !rb->has_synced || next_synced.x != rb->synced.x || next_synced.y != rb->synced.y ||
                                 next_synced.angle != rb->synced.angle;
     rb->synced = next_synced;
     rb->has_synced = true;
+    rb->synced_transform_pose = after_pose;
+    rb->has_synced_transform_pose = pose_is_finite(after_pose);
     if (synced_changed) {
         rb->synced_transform_version = 0;
         rb->synced_pose_seq++;
     }
-    // The Transform now shows the synced pose (to within write tolerance, well inside pose_differs'). If nothing but
-    // this write changed its chain since pose_sync looked, the chain's version after it is the body's own: while it
-    // stays, the next pose_sync has nothing to compare. Otherwise an edit pose_sync hasn't seen (a scale set between a
-    // step and the interpolation's write, say) would pass as the body's own, so the next pose_sync checks it all.
+    // The Transform now shows the synced pose (to within write tolerance). If nothing but this write changed its
+    // chain since pose_sync looked, the chain's version after it is the body's own: while it stays, the next
+    // pose_sync has nothing to compare. Otherwise an edit pose_sync hasn't seen (a scale set between a step and the
+    // interpolation's write, say) would pass as the body's own, so the next pose_sync checks it all.
     const uint64_t after = std::max(before, t->transform_version);
     rb->written_version = own ? after : 0;
     rb->accounted_version = own ? after : 0;
@@ -895,31 +1006,41 @@ Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     Transform* t = transform_of(rb);
     if (!t) return nullptr;
     uint64_t before = 0;
-    bool rigid = t->local_rotation.x == 0.0f && t->local_rotation.y == 0.0f;
-    for (const Transform* cur = t; cur; cur = cur->parent) {
-        if (cur->transform_version > before) before = cur->transform_version;
-        if (cur != t && (cur->local_scale.x != cur->local_scale.y ||
-                         cur->local_rotation.x != 0.0f || cur->local_rotation.y != 0.0f))
-            rigid = false;
-    }
-    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
+    const bool rigid = body_chain_rigid_2d(t, before);
     const Pose now = transform_pose(t);
-    const bool write_pos =
-        std::fabs(p.x - now.x) > 1e-6f * (1 + std::fabs(p.x)) || std::fabs(p.y - now.y) > 1e-6f * (1 + std::fabs(p.y));
+    const bool write_pos = !(std::fabs(p.x - now.x) <= 1e-6f) || !(std::fabs(p.y - now.y) <= 1e-6f);
     if (write_pos) {
-        const float z = t->position().z;
+        const float raw_z = t->position().z;
+        const float z = std::isfinite(raw_z) ? raw_z : 0.0f;
         t->set_position({p.x, p.y, z});
     }
     const float delta = wrap_angle(angle - now.angle);
-    const bool write_rot = std::fabs(delta) > 1e-6f;
+    const bool write_rot = !(std::fabs(delta) <= 1e-6f);
     if (write_rot) {
-        const detmath::SinCos h = detmath::sincos(delta * 0.5f);
-        const Quaternion q{0, 0, h.s, h.c};
-        t->set_rotation(q * t->rotation());
+        if (std::isfinite(now.angle)) {
+            const detmath::SinCos h = detmath::sincos(delta * 0.5f);
+            const Quaternion q{0, 0, h.s, h.c};
+            t->set_rotation(q * t->rotation());
+        } else {
+            const detmath::SinCos h = detmath::sincos(wrap_angle(angle) * 0.5f);
+            t->set_rotation({0, 0, h.s, h.c});
+        }
     }
     const uint64_t after = std::max(before, t->transform_version);
+    const Pose next_visual{p.x, p.y, wrap_angle(angle)};
+    const Pose after_pose = (!write_pos && !write_rot)
+                                ? now
+                                : (!t->parent && t->class_id == ClassID::Transform && !write_rot)
+                                      ? Pose{p.x, p.y, now.angle}
+                                      : transform_pose(t);
+    const bool post_aligned = pose_is_finite(after_pose) && pose_is_finite(next_visual) &&
+                              std::fabs(after_pose.x - next_visual.x) <= 1e-5f &&
+                              std::fabs(after_pose.y - next_visual.y) <= 1e-5f;
+    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version && post_aligned;
     rb->interp_displayed = true;
-    rb->interp_displayed_pose = {p.x, p.y, wrap_angle(angle)};
+    rb->interp_displayed_pose = next_visual;
+    rb->synced_transform_pose = after_pose;
+    rb->has_synced_transform_pose = pose_is_finite(after_pose);
     rb->interp_written_version = own ? after : 0;
     g_any_interp_displayed = true;
     if (own) {
@@ -931,6 +1052,24 @@ Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
         t->mark_physics_dirty();
     }
     return (write_pos || write_rot) ? t : nullptr;
+}
+
+// Clears displayed interpolation state without writing the physical pose back to Transform.
+// Invalidates synced_transform_pose and version caches and dirties Transform so the next pose_sync()
+// reconciles Transform and b2Body (moving b2Body to Transform's pose instead of baking a stale collider offset).
+void clear_interp_display(Rigidbody2D* rb) {
+    const bool was_displayed = rb->interp_displayed;
+    rb->interp_valid = false;
+    rb->interp_displayed = false;
+    rb->interp_written_version = 0;
+    if (was_displayed) {
+        rb->has_synced_transform_pose = false;
+        rb->synced_transform_version = 0;
+        rb->written_version = 0;
+        rb->accounted_version = 0;
+        rb->has_synced_body_basis = false;
+        if (Transform* t = transform_of(rb)) t->mark_physics_dirty();
+    }
 }
 
 // How deep a Transform sits (parents are written before their children's bodies).
@@ -1134,8 +1273,10 @@ void apply_mass(Rigidbody2D* rb) {
 }
 
 void destroy_fixtures(Collider2D* c) {
+    if (c->step_idx >= 0) invalidate_step_cols();
     c->step_idx = -1;
     c->error_state = ColliderErrorState::None;
+    c->built_pose_valid = false;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
     c->synced_go_id = 0;
@@ -1150,6 +1291,7 @@ void destroy_fixtures(Collider2D* c) {
         return;
     }
     g_live_dirty = true;
+    invalidate_step_cols();
     b2Body* host = c->host;
     for (b2Fixture* f : c->fixtures) host->DestroyFixture(f);
     c->fixtures.clear();
@@ -1217,7 +1359,10 @@ void validate_host_body_basis(Rigidbody2D* rb, const Pose& host_pose) {
 }
 
 void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Pose& host_pose) {
-    c->built_relative = relative_to(host_pose, w);
+    const bool pose_valid = pose_is_finite(host_pose) && affine_is_finite(w);
+    const Affine rel = pose_valid ? relative_to(host_pose, w) : Affine{};
+    const bool rel_valid = pose_valid && affine_is_finite(rel);
+    c->built_relative = rel;
     c->built_version = c->shape_version;
     c->built_layer = c->game_object->layer;
     c->attached_id = rb ? rb->instance_id : 0;
@@ -1229,19 +1374,26 @@ void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Po
     c->trigger_cache.aabb_valid = false;
     resolve_material(c, rb);
     bool any_dropped = false;
+    bool any_aabb_invalid = false;
     std::vector<Shape> shapes;
-    make_shapes(c, c->built_relative, shapes, &any_dropped);
-    if (c->class_id == ClassID::CompositeCollider2D) {
-        c->error_state = ColliderErrorState::None;
-    } else if (shapes.empty()) {
-        c->error_state = ColliderErrorState::NoShapes;
-    } else if (any_dropped) {
-        c->error_state = ColliderErrorState::RemovedShapes;
-    } else {
-        c->error_state = ColliderErrorState::None;
-    }
+    if (rel_valid) make_shapes(c, c->built_relative, shapes, &any_dropped);
     const bool dynamic = c->host->GetType() == b2_dynamicBody;
+    const b2Transform& host_xf = c->host->GetTransform();
     for (const Shape& s : shapes) {
+        bool aabbs_valid = true;
+        for (int32 ci = 0; ci < s.shape->GetChildCount(); ci++) {
+            b2AABB aabb;
+            s.shape->ComputeAABB(&aabb, host_xf, ci);
+            if (!aabb.IsValid()) {
+                aabbs_valid = false;
+                break;
+            }
+        }
+        if (!aabbs_valid) {
+            any_dropped = true;
+            any_aabb_invalid = true;
+            continue;
+        }
         b2FixtureDef fd;
         fd.shape = s.shape.get();
         fd.isSensor = c->is_trigger;
@@ -1256,6 +1408,16 @@ void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Po
         fd.userData.pointer = reinterpret_cast<uintptr_t>(c);
         c->fixtures.push_back(c->host->CreateFixture(&fd));
     }
+    c->built_pose_valid = rel_valid && !any_aabb_invalid;
+    if (c->class_id == ClassID::CompositeCollider2D) {
+        c->error_state = ColliderErrorState::None;
+    } else if (c->fixtures.empty()) {
+        c->error_state = ColliderErrorState::NoShapes;
+    } else if (any_dropped) {
+        c->error_state = ColliderErrorState::RemovedShapes;
+    } else {
+        c->error_state = ColliderErrorState::None;
+    }
     c->multi_fixture =
         c->fixtures.size() > 1 || (c->fixtures.size() == 1 && c->fixtures[0]->GetShape()->GetChildCount() > 1);
     c->reach = collider_reach(c);
@@ -1269,6 +1431,7 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     Transform* t = transform_of(c);
     if (!t) return;
     g_live_dirty = true;
+    invalidate_step_cols();
     const Affine w = known ? known->world : world_affine(t);
     Pose host_pose;
     if (rb && rb->body) {
@@ -1278,10 +1441,11 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
         validate_host_body_basis(rb, host_pose);
     } else {
         host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
+        const bool valid_pose = pose_is_finite(host_pose);
         b2BodyDef bd;
         bd.type = b2_staticBody;
-        bd.position = {host_pose.x, host_pose.y};
-        bd.angle = host_pose.angle;
+        bd.position = valid_pose ? b2Vec2{host_pose.x, host_pose.y} : b2Vec2{0.0f, 0.0f};
+        bd.angle = valid_pose ? host_pose.angle : 0.0f;
         c->host = g_world->CreateBody(&bd);
         c->own_body = true;
     }
@@ -1308,6 +1472,7 @@ void rebuild_fixtures_in_place(Collider2D* c, Rigidbody2D* rb, const KnownPose* 
     } else {
         host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
     }
+    const int32_t old_step_idx = c->step_idx;
     c->step_idx = -1;
     c->error_state = ColliderErrorState::None;
     c->multi_fixture = false;
@@ -1315,8 +1480,30 @@ void rebuild_fixtures_in_place(Collider2D* c, Rigidbody2D* rb, const KnownPose* 
     c->all_polygons = false;
     for (b2Fixture* f : c->fixtures) c->host->DestroyFixture(f);
     c->fixtures.clear();
-    if (c->own_body) c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+    if (c->own_body && pose_is_finite(host_pose)) c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
     populate_fixtures(c, rb, w, host_pose);
+    if (g_step_cols_valid) {
+        if (old_step_idx >= 0 && size_t(old_step_idx) < g_step_cols.size() && !c->fixtures.empty() &&
+            c->host->IsEnabled()) {
+            StepCol& sc = g_step_cols[size_t(old_step_idx)];
+            GameObject* go = c->game_object;
+            const uint8_t layer = uint8_t((go ? go->layer : 0) & 31);
+            const uint32_t inc = c->include_layers | (rb ? rb->include_layers : 0u);
+            const uint32_t exc = c->exclude_layers | (rb ? rb->exclude_layers : 0u);
+            if (sc.col == c && sc.host == c->host && sc.own_body == c->own_body && sc.layer == layer &&
+                sc.is_trigger == c->is_trigger && sc.priority == c->layer_override_priority &&
+                sc.include_layers == inc && sc.exclude_layers == exc) {
+                c->step_idx = old_step_idx;
+                sc.multi_fixture = c->multi_fixture;
+                sc.aabb_ready = false;
+                if (!sc.moving) mark_step_col_dirty(c);
+            } else {
+                invalidate_step_cols();
+            }
+        } else {
+            invalidate_step_cols();
+        }
+    }
 }
 
 // --- Bodies -----------------------------------------------------------------------------------------------------
@@ -1324,14 +1511,20 @@ void rebuild_fixtures_in_place(Collider2D* c, Rigidbody2D* rb, const KnownPose* 
 void apply_body_settings(Rigidbody2D* rb) {
     b2Body* b = rb->body;
     if (!b) return;
-    if (b->GetType() != box2d_type(rb)) b->SetType(box2d_type(rb));
+    if (b->GetType() != box2d_type(rb)) {
+        b->SetType(box2d_type(rb));
+        invalidate_step_cols();
+    }
     b->SetLinearDamping(rb->linear_damping);
     b->SetAngularDamping(rb->angular_damping);
     b->SetGravityScale(rb->gravity_scale);
     b->SetFixedRotation((rb->constraints & 4) != 0);
     b->SetBullet(rb->collision_detection == 1);
     b->SetSleepingAllowed(rb->sleep_mode != 0);
-    if (b->IsEnabled() != rb->simulated) b->SetEnabled(rb->simulated);
+    if (b->IsEnabled() != rb->simulated) {
+        b->SetEnabled(rb->simulated);
+        invalidate_step_cols();
+    }
     apply_mass(rb);
 }
 
@@ -1339,10 +1532,11 @@ void create_body(Rigidbody2D* rb) {
     Transform* t = transform_of(rb);
     if (!t) return;
     const Pose p = transform_pose(t);
+    const bool valid_p = pose_is_finite(p);
     b2BodyDef bd;
     bd.type = box2d_type(rb);
-    bd.position = {p.x, p.y};
-    bd.angle = p.angle;
+    bd.position = valid_p ? b2Vec2{p.x, p.y} : b2Vec2{0.0f, 0.0f};
+    bd.angle = valid_p ? p.angle : 0.0f;
     bd.linearVelocity = to_b2(rb->velocity);
     bd.angularVelocity = rb->angular_velocity * kDeg;
     bd.linearDamping = rb->linear_damping;
@@ -1356,10 +1550,13 @@ void create_body(Rigidbody2D* rb) {
     bd.userData.pointer = reinterpret_cast<uintptr_t>(rb);
     rb->body = g_world->CreateBody(&bd);
     g_live_dirty = true;
+    invalidate_step_cols();
     g_joints_dirty = true;
     rb->synced = p;
     rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
     rb->has_synced = true;
+    rb->synced_transform_pose = p;
+    rb->has_synced_transform_pose = valid_p;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
@@ -1397,12 +1594,14 @@ void destroy_body(Rigidbody2D* rb) {
     rb->has_synced_body_basis = false;
     rb->synced_go_id = 0;
     g_live_dirty = true;
+    invalidate_step_cols();
     g_joints_dirty = true;
     rb->interp_valid = false;  // as write_pose leaves a body out of the world
     rb->interp_displayed = false;
     rb->interp_written_version = 0;
     rb->body_pose_dirty = false;
     rb->has_synced = false;
+    rb->has_synced_transform_pose = false;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
@@ -1996,24 +2195,59 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         }
     }
     const bool was_synced = rb->has_synced;
-    // While Transform displays an interpolated visual pose, only a pose differing from `interp_displayed_pose` is an
-    // external script edit (e.g. teleport + SyncTransforms); unchanged visual poses must not drag the b2Body back.
-    const bool moved_body = rb->interp_displayed ? pose_differs(p, rb->interp_displayed_pose)
-                                                 : (!was_synced || pose_differs(p, rb->synced));
+    if (!pose_is_finite(p)) {
+        if (!was_synced || pose_is_finite(rb->synced)) {
+            rb->synced = p;
+            rb->has_synced = true;
+            rb->has_synced_transform_pose = false;
+            rb->has_synced_body_basis = false;
+            rb->synced_pose_seq++;
+            rb->collider_pose_seq++;
+            rb->collider_version = wv;
+            rb->interp_valid = false;
+            rb->interp_displayed = false;
+            rb->interp_written_version = 0;
+            rb->pose_written_version = 0;
+            rb->body_pose_dirty = false;
+        }
+        if (cache_on) {
+            rb->synced_transform_version = wv;
+            rb->accounted_version = wv;
+        }
+        rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
+        return;
+    }
+    // Compare against the last observed transform_pose(t) (synced_transform_pose) so genuine external Transform
+    // edits of any size — even tiny moves at x=32768 — move the body via SetTransform instead of being swallowed
+    // by a loose coordinate tolerance, while unchanged parented/visual/skipped-write Transforms stay bit-exact.
+    // When synced_transform_pose was invalidated (e.g. displayed interpolation cleared without restoring the
+    // physical pose), fall back to comparing against rb->synced so b2Body reconciles to Transform cleanly.
+    const bool moved_body =
+        !was_synced || !pose_is_finite(rb->synced) ||
+        transform_pose_changed(p, rb->has_synced_transform_pose ? rb->synced_transform_pose : rb->synced);
     if (moved_body) {
         const bool is_static = rb->body->GetType() == b2_staticBody;
         if (is_static) wake_body_overlapping(rb->body);
         rb->body->SetTransform({p.x, p.y}, p.angle);
-        if (is_static) wake_body_overlapping(rb->body);
-        else rb->body->SetAwake(true);
+        if (is_static) {
+            wake_body_overlapping(rb->body);
+            mark_body_step_cols_dirty(rb->body);
+        } else {
+            rb->body->SetAwake(true);
+        }
         rb->synced = p;
         rb->has_synced = true;
+        rb->synced_transform_pose = p;
+        rb->has_synced_transform_pose = true;
         rb->synced_pose_seq++;
         rb->interp_valid = false;
         rb->interp_displayed = false;
         rb->interp_written_version = 0;
         rb->pose_written_version = 0;
         rb->body_pose_dirty = false;
+    } else if (!rb->has_synced_transform_pose) {
+        rb->synced_transform_pose = p;
+        rb->has_synced_transform_pose = true;
     }
     if (cache_on) {
         // Only skip collider pose rechecks when the body pose exactly matches Transform's world pose
@@ -2192,34 +2426,53 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
     Pose host_pose;
     if (c->own_body) {
         host_pose = transform_pose(t);
-        const b2Vec2 bp = c->host->GetPosition();
-        if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()})) {
-            wake_overlapping(c);
-            c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
-            wake_overlapping(c);
-        }
     } else {
         host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
     }
     const bool reshaped = c->built_version != c->shape_version;
-    const Affine rel = relative_to(host_pose, w);
-    if (reshaped || (affine_differs(rel, c->built_relative) && !shape_pose_equivalent(c, rel, c->built_relative))) {
-        // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
-        static profile::Counter* p_rebuild = nullptr;
-        profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
-        if (reshaped) {
-            rebuild_shape(c);
-        } else {
-            // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+    const bool pose_valid = pose_is_finite(host_pose) && affine_is_finite(w);
+    if (!pose_valid) {
+        if (c->built_pose_valid || !c->fixtures.empty()) {
             wake_overlapping(c);
             const KnownPose known{w, host_pose, c->own_body};
             rebuild_fixtures_in_place(c, rb, &known);
-            wake_overlapping(c);
+        } else {
+            c->built_version = c->shape_version;
+            c->built_layer = c->game_object->layer;
         }
-    } else if (c->game_object->layer != c->built_layer) {
-        c->built_layer = c->game_object->layer;
-        for (b2Fixture* f : c->fixtures) f->Refilter();
-        wake_overlapping(c);
+    } else {
+        if (c->own_body && c->built_pose_valid) {
+            const b2Vec2 bp = c->host->GetPosition();
+            if (host_pose.x != bp.x || host_pose.y != bp.y ||
+                !(std::fabs(wrap_angle(host_pose.angle - c->host->GetAngle())) <= 1e-6f)) {
+                wake_overlapping(c);
+                c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+                wake_overlapping(c);
+                mark_step_col_dirty(c);
+            }
+        }
+        const Affine rel = relative_to(host_pose, w);
+        const bool rel_valid = affine_is_finite(rel);
+        if (!c->built_pose_valid || !rel_valid || reshaped ||
+            (affine_differs(rel, c->built_relative) && !shape_pose_equivalent(c, rel, c->built_relative))) {
+            // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
+            static profile::Counter* p_rebuild = nullptr;
+            profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
+            if (reshaped) {
+                rebuild_shape(c);
+            } else {
+                // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+                wake_overlapping(c);
+                const KnownPose known{w, host_pose, c->own_body};
+                rebuild_fixtures_in_place(c, rb, &known);
+                wake_overlapping(c);
+            }
+        } else if (c->game_object->layer != c->built_layer) {
+            c->built_layer = c->game_object->layer;
+            for (b2Fixture* f : c->fixtures) f->Refilter();
+            wake_overlapping(c);
+            invalidate_step_cols();
+        }
     }
     if (cache_on && c->host) {
         c->synced_transform_version = wv;
@@ -2329,6 +2582,7 @@ void sync(bool poses, bool for_step) {
     const uint64_t cmgen = physics_component_move_generation();
     if (cmgen != g_last_component_move_gen) {
         g_last_component_move_gen = cmgen;
+        invalidate_step_cols();
         for (Collider2D* c : g_colliders) {
             const int32_t go_id = c->game_object ? c->game_object->instance_id : 0;
             if ((c->host || collider_wanted(c)) && c->synced_go_id != go_id) {
@@ -2345,6 +2599,7 @@ void sync(bool poses, bool for_step) {
                 rb->written_version = 0;
                 rb->pose_written_version = 0;
                 rb->has_synced = false;
+                rb->has_synced_transform_pose = false;
                 rb->has_synced_joint_basis = false;
                 rb->has_synced_body_basis = false;
                 rb->interp_valid = false;
@@ -2593,8 +2848,170 @@ void build_step_cols() {
     static profile::Counter* p_cols = nullptr;
     profile::Scope timed(physics_counter(p_cols, "physics2d: step colliders"));
     refresh_layer_matrix_cache();
+    const bool cache_on = substep_cache_enabled();
+    refresh_live();
+    const uint64_t layer_gen = layer_generation();
+    if (++g_step_msg_epoch == 0) {
+        g_step_msg_epoch = 1;
+        for (StepCol& sc : g_step_cols) sc.msg_epoch = 0;
+    }
+
+    auto refresh_trigger_cache = [](StepCol& sc, Collider2D* c, bool allow_clean) -> bool {
+        const b2Transform& xf = sc.host->GetTransform();
+        Collider2D::TriggerCache& tc = c->trigger_cache;
+        const bool unchanged =
+            allow_clean && tc.valid && tc.host == sc.host && tc.px == xf.p.x && tc.py == xf.p.y &&
+            tc.s == xf.q.s && tc.c == xf.q.c && tc.build_seq == c->build_seq && tc.epoch == sc.epoch &&
+            tc.include_layers == sc.include_layers && tc.exclude_layers == sc.exclude_layers &&
+            tc.priority == sc.priority && tc.layer == sc.layer && tc.own_body == sc.own_body &&
+            tc.moving == sc.moving && tc.is_trigger == sc.is_trigger;
+        sc.trigger_dirty = !unchanged;
+        if (unchanged) {
+            if (tc.aabb_valid && !sc.aabb_ready) {
+                sc.min_x = tc.min_x;
+                sc.min_y = tc.min_y;
+                sc.max_x = tc.max_x;
+                sc.max_y = tc.max_y;
+                sc.is_aa_box = tc.is_aa_box;
+                sc.aa_min_x = tc.aa_min_x;
+                sc.aa_min_y = tc.aa_min_y;
+                sc.aa_max_x = tc.aa_max_x;
+                sc.aa_max_y = tc.aa_max_y;
+                sc.aa_radius = tc.aa_radius;
+                sc.aabb_ready = true;
+            }
+        } else {
+            sc.aabb_ready = false;
+            tc.host = sc.host;
+            tc.px = xf.p.x;
+            tc.py = xf.p.y;
+            tc.s = xf.q.s;
+            tc.c = xf.q.c;
+            tc.build_seq = c->build_seq;
+            tc.epoch = sc.epoch;
+            tc.include_layers = sc.include_layers;
+            tc.exclude_layers = sc.exclude_layers;
+            tc.priority = sc.priority;
+            tc.layer = sc.layer;
+            tc.own_body = sc.own_body;
+            tc.moving = sc.moving;
+            tc.is_trigger = sc.is_trigger;
+            tc.aabb_valid = false;
+            tc.valid = true;
+        }
+        return unchanged;
+    };
+
+    if (cache_on && !g_trigger_cache_dirty && g_step_cols_valid &&
+        g_step_cols_live_gen == g_live_gen && g_step_cols_layer_gen == layer_gen) {
+        // Steady-state incremental path: start from static baseline aggregates and touch only dirtied static
+        // colliders plus moving (dynamic/kinematic) colliders.
+        g_step_dirty_indices.clear();
+        g_step_dirty_count = 0;
+        g_step_clean_trigger_count = g_static_clean_trigger_count;
+        g_step_clean_moving_trigger_count = 0;
+        g_step_normal_layers = g_static_normal_layers;
+        g_step_normal_moving_layers = 0;
+        g_step_clean_trig_layers = g_static_clean_trig_layers;
+        g_step_clean_mov_trig_layers = 0;
+        std::memcpy(g_layer_all_count, g_static_layer_all_count, sizeof(g_layer_all_count));
+        std::memcpy(g_layer_ct_count, g_static_layer_ct_count, sizeof(g_layer_ct_count));
+        g_override_all_count = g_static_override_all_count;
+        g_override_ct_count = g_static_override_ct_count;
+        g_override_ct_moving_count = 0;
+        g_step_dirty_static_trig_layers = 0;
+        g_step_dirty_static_ovr_trig = false;
+
+        if (!g_step_dirty_static_indices.empty()) {
+            g_step_dirty_static_scratch.swap(g_step_dirty_static_indices);
+            for (int32_t idx : g_step_dirty_static_scratch) {
+                StepCol& sc = g_step_cols[size_t(idx)];
+                sc.static_dirty_queued = false;
+                Collider2D* c = sc.col;
+                sc.epoch = c->epoch;
+                sc.multi_fixture = c->multi_fixture;
+                if (!refresh_trigger_cache(sc, c, true)) {
+                    g_step_dirty_count++;
+                    g_step_dirty_indices.push_back(idx);
+                    sc.static_dirty_queued = true;
+                    g_step_dirty_static_indices.push_back(idx);
+                    if (sc.has_override) {
+                        g_static_ovr_all_aabb_valid = false;
+                        if (sc.is_trigger) {
+                            g_static_ovr_ct_aabb_valid = false;
+                            g_step_clean_trigger_count--;
+                            g_override_ct_count--;
+                            g_step_dirty_static_ovr_trig = true;
+                        }
+                    } else {
+                        const uint32_t lbit = 1u << sc.layer;
+                        g_static_all_aabb_valid_mask &= ~lbit;
+                        if (sc.is_trigger) {
+                            g_static_ct_aabb_valid_mask &= ~lbit;
+                            g_step_clean_trigger_count--;
+                            g_layer_ct_count[sc.layer]--;
+                            if (g_layer_ct_count[sc.layer] == 0) g_step_clean_trig_layers &= ~lbit;
+                            g_step_dirty_static_trig_layers |= lbit;
+                        }
+                    }
+                }
+            }
+            g_step_dirty_static_scratch.clear();
+        }
+
+        for (int32_t idx : g_dynamic_step_indices) {
+            StepCol& sc = g_step_cols[size_t(idx)];
+            Collider2D* c = sc.col;
+            Rigidbody2D* rb = sc.rb;
+            GameObject* go = c->game_object;
+            const uint32_t inc = c->include_layers | (rb ? rb->include_layers : 0u);
+            const uint32_t exc = c->exclude_layers | (rb ? rb->exclude_layers : 0u);
+            sc.epoch = c->epoch;
+            sc.include_layers = inc;
+            sc.exclude_layers = exc;
+            sc.priority = c->layer_override_priority;
+            sc.layer = uint8_t((go ? go->layer : 0) & 31);
+            sc.is_trigger = c->is_trigger;
+            sc.has_override = (inc | exc) != 0;
+            sc.asleep = !sc.host->IsAwake();
+            sc.multi_fixture = c->multi_fixture;
+            refresh_trigger_cache(sc, c, true);
+
+            const uint32_t lbit = 1u << sc.layer;
+            if (sc.has_override) {
+                g_override_all_count++;
+            } else {
+                g_step_normal_layers |= lbit;
+                g_step_normal_moving_layers |= lbit;
+                g_layer_all_count[sc.layer]++;
+            }
+            if (sc.trigger_dirty) {
+                g_step_dirty_count++;
+                g_step_dirty_indices.push_back(idx);
+            } else if (sc.is_trigger) {
+                g_step_clean_trigger_count++;
+                g_step_clean_moving_trigger_count++;
+                if (sc.has_override) {
+                    g_override_ct_count++;
+                    g_override_ct_moving_count++;
+                } else {
+                    g_step_clean_trig_layers |= lbit;
+                    g_step_clean_mov_trig_layers |= lbit;
+                    g_layer_ct_count[sc.layer]++;
+                }
+            }
+        }
+        return;
+    }
+
+    // Full rebuild path: runs on first step, structural/layer/matrix changes, or when substep cache is disabled.
+    g_step_cols_full_rebuilds_for_test++;
     g_step_cols.clear();
     g_step_dirty_indices.clear();
+    g_dynamic_step_indices.clear();
+    g_step_dirty_static_indices.clear();
+    g_static_override_all_idx.clear();
+    g_static_override_ct_idx.clear();
     g_step_dirty_count = 0;
     g_step_clean_trigger_count = 0;
     g_step_clean_moving_trigger_count = 0;
@@ -2607,11 +3024,22 @@ void build_step_cols() {
     g_override_all_count = 0;
     g_override_ct_count = 0;
     g_override_ct_moving_count = 0;
-    const bool cache_on = substep_cache_enabled();
-    const bool check_msgs = !g_sink && g_default_sink != nullptr;
+    g_static_clean_trigger_count = 0;
+    g_static_normal_layers = 0;
+    g_static_clean_trig_layers = 0;
+    std::memset(g_static_layer_all_count, 0, sizeof(g_static_layer_all_count));
+    std::memset(g_static_layer_ct_count, 0, sizeof(g_static_layer_ct_count));
+    g_static_override_all_count = 0;
+    g_static_override_ct_count = 0;
+    g_static_all_aabb_valid_mask = 0;
+    g_static_ct_aabb_valid_mask = 0;
+    g_static_ovr_all_aabb_valid = false;
+    g_static_ovr_ct_aabb_valid = false;
+    g_step_dirty_static_trig_layers = 0;
+    g_step_dirty_static_ovr_trig = false;
+    const bool allow_clean = cache_on && !g_trigger_cache_dirty;
     // A collider out of the world was left with step_idx -1 and its trigger cache invalid when its fixtures went
     // (destroy_fixtures): only the ones in it are walked.
-    refresh_live();
     for (Collider2D* c : g_live_colliders) {
         if (!c || !c->host || c->fixtures.empty() || !c->host->IsEnabled()) {
             if (c) {
@@ -2639,57 +3067,14 @@ void build_step_cols() {
         sc.exclude_layers = exc;
         sc.priority = c->layer_override_priority;
         sc.layer = uint8_t((go ? go->layer : 0) & 31);
-        if (!check_msgs) {
-            sc.msg_mask = 0xffu;
-            sc.msg_ready = true;
-        }
         sc.own_body = c->own_body;
         sc.moving = !c->own_body && bt != b2_staticBody;
         sc.is_trigger = c->is_trigger;
         sc.has_override = (inc | exc) != 0;
         sc.asleep = !c->host->IsAwake() || bt == b2_staticBody;
         sc.multi_fixture = c->multi_fixture;
-        const b2Transform& xf = sc.host->GetTransform();
-        Collider2D::TriggerCache& tc = c->trigger_cache;
-        const bool unchanged =
-            cache_on && !g_trigger_cache_dirty && tc.valid && tc.host == sc.host && tc.px == xf.p.x &&
-            tc.py == xf.p.y && tc.s == xf.q.s && tc.c == xf.q.c && tc.build_seq == c->build_seq &&
-            tc.epoch == sc.epoch && tc.include_layers == sc.include_layers && tc.exclude_layers == sc.exclude_layers &&
-            tc.priority == sc.priority && tc.layer == sc.layer && tc.own_body == sc.own_body &&
-            tc.moving == sc.moving && tc.is_trigger == sc.is_trigger;
-        sc.trigger_dirty = !unchanged;
-        if (unchanged) {
-            if (tc.aabb_valid) {
-                sc.min_x = tc.min_x;
-                sc.min_y = tc.min_y;
-                sc.max_x = tc.max_x;
-                sc.max_y = tc.max_y;
-                sc.is_aa_box = tc.is_aa_box;
-                sc.aa_min_x = tc.aa_min_x;
-                sc.aa_min_y = tc.aa_min_y;
-                sc.aa_max_x = tc.aa_max_x;
-                sc.aa_max_y = tc.aa_max_y;
-                sc.aa_radius = tc.aa_radius;
-                sc.aabb_ready = true;
-            }
-        } else {
-            tc.host = sc.host;
-            tc.px = xf.p.x;
-            tc.py = xf.p.y;
-            tc.s = xf.q.s;
-            tc.c = xf.q.c;
-            tc.build_seq = c->build_seq;
-            tc.epoch = sc.epoch;
-            tc.include_layers = sc.include_layers;
-            tc.exclude_layers = sc.exclude_layers;
-            tc.priority = sc.priority;
-            tc.layer = sc.layer;
-            tc.own_body = sc.own_body;
-            tc.moving = sc.moving;
-            tc.is_trigger = sc.is_trigger;
-            tc.aabb_valid = false;
-            tc.valid = true;
-        }
+        refresh_trigger_cache(sc, c, allow_clean);
+
         const uint32_t lbit = 1u << sc.layer;
         if (sc.has_override) {
             g_override_all_count++;
@@ -2713,7 +3098,66 @@ void build_step_cols() {
                 g_layer_ct_count[sc.layer]++;
             }
         }
+        if (cache_on) {
+            if (sc.moving) {
+                g_dynamic_step_indices.push_back(idx);
+            } else {
+                if (sc.has_override) {
+                    g_static_override_all_count++;
+                    g_static_override_all_idx.push_back(idx);
+                    if (sc.is_trigger) {
+                        g_static_clean_trigger_count++;
+                        g_static_override_ct_count++;
+                        g_static_override_ct_idx.push_back(idx);
+                        if (sc.trigger_dirty) g_step_dirty_static_ovr_trig = true;
+                    }
+                } else {
+                    g_static_normal_layers |= lbit;
+                    g_static_layer_all_count[sc.layer]++;
+                    if (sc.is_trigger) {
+                        g_static_clean_trigger_count++;
+                        g_static_clean_trig_layers |= lbit;
+                        g_static_layer_ct_count[sc.layer]++;
+                        if (sc.trigger_dirty) g_step_dirty_static_trig_layers |= lbit;
+                    }
+                }
+                if (sc.trigger_dirty) {
+                    sc.static_dirty_queued = true;
+                    g_step_dirty_static_indices.push_back(idx);
+                }
+            }
+        }
         g_step_cols.push_back(sc);
+    }
+
+    if (cache_on) {
+        uint32_t all_off = 0, ct_off = 0;
+        uint32_t all_cur[32] = {}, ct_cur[32] = {};
+        for (int lay = 0; lay < 32; lay++) {
+            g_static_layer_all_start[lay] = all_off;
+            all_cur[lay] = all_off;
+            all_off += g_static_layer_all_count[lay];
+            g_static_layer_ct_start[lay] = ct_off;
+            ct_cur[lay] = ct_off;
+            ct_off += g_static_layer_ct_count[lay];
+        }
+        g_static_layer_all_idx.resize(all_off);
+        g_static_layer_ct_idx.resize(ct_off);
+        g_static_layer_all_aabbs.resize(all_off);
+        g_static_layer_ct_aabbs.resize(ct_off);
+        g_static_override_all_aabbs.resize(g_static_override_all_idx.size());
+        g_static_override_ct_aabbs.resize(g_static_override_ct_idx.size());
+        for (size_t si = 0; si < g_step_cols.size(); si++) {
+            const StepCol& sc = g_step_cols[si];
+            if (sc.moving || sc.has_override) continue;
+            g_static_layer_all_idx[all_cur[sc.layer]++] = int32_t(si);
+            if (sc.is_trigger) g_static_layer_ct_idx[ct_cur[sc.layer]++] = int32_t(si);
+        }
+        g_step_cols_valid = true;
+        g_step_cols_live_gen = g_live_gen;
+        g_step_cols_layer_gen = layer_gen;
+    } else {
+        invalidate_step_cols();
     }
 }
 
@@ -3400,26 +3844,132 @@ void find_trigger_pairs(std::vector<Pair>& out) {
     const uint32_t any_needed = needed_all_layers | needed_ct_layers;
     if (any_needed || need_override_all || need_override_ct) {
         g_trigger_bucket_builds_for_test++;
-        for (size_t si = 0; si < g_step_cols.size(); si++) {
-            StepCol& sc = g_step_cols[si];
-            if (sc.has_override) {
-                const bool put_all = need_override_all;
-                const bool put_ct = need_override_ct && !sc.trigger_dirty && sc.is_trigger;
-                if (!put_all && !put_ct) continue;
-                ensure_step_aabb(sc);
-                const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
-                if (put_all) g_override_all_buf.push_back(fa);
-                if (put_ct) g_override_ct_buf.push_back(fa);
-            } else {
-                const uint32_t lbit = 1u << sc.layer;
-                if ((any_needed & lbit) == 0) continue;
-                const bool put_all = (needed_all_layers & lbit) != 0;
-                const bool put_ct = (needed_ct_layers & lbit) != 0 && !sc.trigger_dirty && sc.is_trigger;
-                if (!put_all && !put_ct) continue;
-                ensure_step_aabb(sc);
-                const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
-                if (put_all) g_layer_all_buf[all_cursor[sc.layer]++] = fa;
-                if (put_ct) g_layer_ct_buf[ct_cursor[sc.layer]++] = fa;
+        if (g_step_cols_valid) {
+            for (uint32_t m = needed_all_layers; m; m &= m - 1) {
+                const uint32_t lay = ctz32(m);
+                const uint32_t scnt = g_static_layer_all_count[lay];
+                if (scnt == 0) continue;
+                const uint32_t start = g_static_layer_all_start[lay];
+                const uint32_t lbit = 1u << lay;
+                if ((g_static_all_aabb_valid_mask & lbit) == 0) {
+                    for (uint32_t k = 0; k < scnt; k++) {
+                        const int32_t si = g_static_layer_all_idx[start + k];
+                        StepCol& sc = g_step_cols[size_t(si)];
+                        ensure_step_aabb(sc);
+                        g_static_layer_all_aabbs[start + k] = {sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                    }
+                    g_static_all_aabb_valid_mask |= lbit;
+                }
+                std::memcpy(g_layer_all_buf.data() + all_cursor[lay], g_static_layer_all_aabbs.data() + start,
+                            scnt * sizeof(FlatAabb));
+                all_cursor[lay] += scnt;
+            }
+            for (uint32_t m = needed_ct_layers; m; m &= m - 1) {
+                const uint32_t lay = ctz32(m);
+                const uint32_t scnt = g_static_layer_ct_count[lay];
+                if (scnt == 0) continue;
+                const uint32_t start = g_static_layer_ct_start[lay];
+                const uint32_t lbit = 1u << lay;
+                if ((g_step_dirty_static_trig_layers & lbit) == 0) {
+                    if ((g_static_ct_aabb_valid_mask & lbit) == 0) {
+                        for (uint32_t k = 0; k < scnt; k++) {
+                            const int32_t si = g_static_layer_ct_idx[start + k];
+                            StepCol& sc = g_step_cols[size_t(si)];
+                            ensure_step_aabb(sc);
+                            g_static_layer_ct_aabbs[start + k] = {sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                        }
+                        g_static_ct_aabb_valid_mask |= lbit;
+                    }
+                    std::memcpy(g_layer_ct_buf.data() + ct_cursor[lay], g_static_layer_ct_aabbs.data() + start,
+                                scnt * sizeof(FlatAabb));
+                    ct_cursor[lay] += scnt;
+                } else {
+                    for (uint32_t k = 0; k < scnt; k++) {
+                        const int32_t si = g_static_layer_ct_idx[start + k];
+                        StepCol& sc = g_step_cols[size_t(si)];
+                        if (sc.trigger_dirty) continue;
+                        ensure_step_aabb(sc);
+                        g_layer_ct_buf[ct_cursor[lay]++] = {sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                    }
+                }
+            }
+            if (need_override_all && g_static_override_all_count > 0) {
+                if (!g_static_ovr_all_aabb_valid) {
+                    for (size_t k = 0; k < g_static_override_all_idx.size(); k++) {
+                        const int32_t si = g_static_override_all_idx[k];
+                        StepCol& sc = g_step_cols[size_t(si)];
+                        ensure_step_aabb(sc);
+                        g_static_override_all_aabbs[k] = {sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                    }
+                    g_static_ovr_all_aabb_valid = true;
+                }
+                g_override_all_buf.assign(g_static_override_all_aabbs.begin(), g_static_override_all_aabbs.end());
+            }
+            if (need_override_ct && g_static_override_ct_count > 0) {
+                if (!g_step_dirty_static_ovr_trig) {
+                    if (!g_static_ovr_ct_aabb_valid) {
+                        for (size_t k = 0; k < g_static_override_ct_idx.size(); k++) {
+                            const int32_t si = g_static_override_ct_idx[k];
+                            StepCol& sc = g_step_cols[size_t(si)];
+                            ensure_step_aabb(sc);
+                            g_static_override_ct_aabbs[k] = {sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                        }
+                        g_static_ovr_ct_aabb_valid = true;
+                    }
+                    g_override_ct_buf.assign(g_static_override_ct_aabbs.begin(), g_static_override_ct_aabbs.end());
+                } else {
+                    for (int32_t si : g_static_override_ct_idx) {
+                        StepCol& sc = g_step_cols[size_t(si)];
+                        if (sc.trigger_dirty) continue;
+                        ensure_step_aabb(sc);
+                        g_override_ct_buf.push_back({sc.min_x, sc.min_y, sc.max_x, sc.max_y, si});
+                    }
+                }
+            }
+            for (int32_t si : g_dynamic_step_indices) {
+                StepCol& sc = g_step_cols[size_t(si)];
+                if (sc.has_override) {
+                    const bool put_all = need_override_all;
+                    const bool put_ct = need_override_ct && !sc.trigger_dirty && sc.is_trigger;
+                    if (!put_all && !put_ct) continue;
+                    ensure_step_aabb(sc);
+                    const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                    if (put_all) g_override_all_buf.push_back(fa);
+                    if (put_ct) g_override_ct_buf.push_back(fa);
+                } else {
+                    const uint32_t lbit = 1u << sc.layer;
+                    if ((any_needed & lbit) == 0) continue;
+                    const bool put_all = (needed_all_layers & lbit) != 0;
+                    const bool put_ct = (needed_ct_layers & lbit) != 0 && !sc.trigger_dirty && sc.is_trigger;
+                    if (!put_all && !put_ct) continue;
+                    ensure_step_aabb(sc);
+                    const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, si};
+                    if (put_all) g_layer_all_buf[all_cursor[sc.layer]++] = fa;
+                    if (put_ct) g_layer_ct_buf[ct_cursor[sc.layer]++] = fa;
+                }
+            }
+        } else {
+            for (size_t si = 0; si < g_step_cols.size(); si++) {
+                StepCol& sc = g_step_cols[si];
+                if (sc.has_override) {
+                    const bool put_all = need_override_all;
+                    const bool put_ct = need_override_ct && !sc.trigger_dirty && sc.is_trigger;
+                    if (!put_all && !put_ct) continue;
+                    ensure_step_aabb(sc);
+                    const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
+                    if (put_all) g_override_all_buf.push_back(fa);
+                    if (put_ct) g_override_ct_buf.push_back(fa);
+                } else {
+                    const uint32_t lbit = 1u << sc.layer;
+                    if ((any_needed & lbit) == 0) continue;
+                    const bool put_all = (needed_all_layers & lbit) != 0;
+                    const bool put_ct = (needed_ct_layers & lbit) != 0 && !sc.trigger_dirty && sc.is_trigger;
+                    if (!put_all && !put_ct) continue;
+                    ensure_step_aabb(sc);
+                    const FlatAabb fa{sc.min_x, sc.min_y, sc.max_x, sc.max_y, int32_t(si)};
+                    if (put_all) g_layer_all_buf[all_cursor[sc.layer]++] = fa;
+                    if (put_ct) g_layer_ct_buf[ct_cursor[sc.layer]++] = fa;
+                }
             }
         }
     }
@@ -3647,11 +4197,16 @@ void append_contact_event(const Pair& p, const StepCol* sa, const StepCol* sb, E
 // A snapshot entry's physics messages (StepCol::msg_mask), read on first use: what build_step_cols read for every
 // collider, only for the colliders of the pairs make_events asks about.
 uint8_t step_msg_mask(StepCol& sc) {
-    if (!sc.msg_ready) {
-        GameObject* go = sc.col->game_object;
-        GameObject* rb_go = (sc.rb && sc.rb->game_object != go) ? sc.rb->game_object : nullptr;
-        sc.msg_mask = uint8_t(player::physics_message_mask(go) | (rb_go ? player::physics_message_mask(rb_go) : 0u));
-        sc.msg_ready = true;
+    if (sc.msg_epoch != g_step_msg_epoch) {
+        if (!g_sink && g_default_sink != nullptr) {
+            GameObject* go = sc.col->game_object;
+            GameObject* rb_go = (sc.rb && sc.rb->game_object != go) ? sc.rb->game_object : nullptr;
+            sc.msg_mask = uint8_t(player::physics_message_mask(go) |
+                                  (rb_go ? player::physics_message_mask(rb_go) : 0u));
+        } else {
+            sc.msg_mask = 0xffu;
+        }
+        sc.msg_epoch = g_step_msg_epoch;
     }
     return sc.msg_mask;
 }
@@ -4238,12 +4793,14 @@ void step(float dt, uint32_t layers) {
                 b->SetLinearDamping(0);
                 s.move_target = {rb->move_target.x, rb->move_target.y};
                 s.restore_vel = true;
+                if (std::isfinite(rb->move_target.x) && std::isfinite(rb->move_target.y)) rb->body_pose_dirty = true;
             }
             if (do_move_rot) {
                 b->SetAngularVelocity(wrap_angle(rb->move_angle - s.angle) / dt);
                 b->SetAngularDamping(0);
                 s.move_angle = rb->move_angle;
                 s.restore_ang = true;
+                if (std::isfinite(rb->move_angle)) rb->body_pose_dirty = true;
             }
             if (s.restore_vel || s.restore_ang) b->SetUnclampedMove(s.restore_vel, s.restore_ang);
             rb->move_position = rb->move_rotation = false;
@@ -4327,13 +4884,16 @@ void step(float dt, uint32_t layers) {
         for (const auto& [depth, rb] : g_write_order) {
             b2Body* b = rb->body;
             if (!b || !b->IsEnabled() || (b->GetType() == b2_staticBody && !rb->body_pose_dirty)) {
-                rb->interp_valid = false;
-                rb->interp_displayed = false;
-                rb->interp_written_version = 0;
+                clear_interp_display(rb);
                 continue;
             }
             const b2Vec2 p = b->GetPosition();
             const float ang = b->GetAngle();
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(ang) ||
+                (!rb->body_pose_dirty && (!rb->has_synced || !pose_is_finite(rb->synced)))) {
+                clear_interp_display(rb);
+                continue;
+            }
             if (cache_on && !b->IsAwake() && !rb->body_pose_dirty && !rb->interp_displayed && rb->has_synced &&
                 p.x == rb->synced.x && p.y == rb->synced.y &&
                 (ang == rb->synced.angle || wrap_angle(ang) == rb->synced.angle) &&
@@ -4386,6 +4946,7 @@ bool simulate(float dt, uint32_t layers) {
         !event_hash_mode()) {
         g_events.clear();
         g_step_cols.clear();
+        invalidate_step_cols();
         g_any_interp_displayed = false;
         g_prep_serial++;
         g_stepping = false;
@@ -4420,27 +4981,20 @@ void interpolate(double time) {
         if (!rb->interp_valid) continue;
         if (rb->interpolation == 0 || !rb->body || !rb->body->IsEnabled() ||
             rb->body->GetType() == b2_staticBody || !body_wanted(rb)) {
-            rb->interp_valid = false;
-            rb->interp_displayed = false;
-            rb->interp_written_version = 0;
+            clear_interp_display(rb);
             continue;
         }
         Transform* tr = transform_of(rb);
         if (!tr) {
-            rb->interp_valid = false;
-            rb->interp_displayed = false;
-            rb->interp_written_version = 0;
+            clear_interp_display(rb);
             continue;
         }
         if (epoch == 0) epoch = ++g_world_version_epoch;
         const uint64_t wv = effective_world_version(tr, epoch);
         const uint64_t expected_ver = rb->interp_displayed ? rb->interp_written_version : rb->written_version;
         if (expected_ver == 0 || expected_ver != wv) {
-            const Pose& expected_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
-            if ((!rb->interp_displayed && !rb->has_synced) || pose_differs(transform_pose(tr), expected_pose)) {
-                rb->interp_valid = false;
-                rb->interp_displayed = false;
-                rb->interp_written_version = 0;
+            if (!rb->has_synced_transform_pose || transform_pose_changed(transform_pose(tr), rb->synced_transform_pose)) {
+                clear_interp_display(rb);
                 continue;
             }
         }
@@ -4488,23 +5042,21 @@ void reset_interpolation() {
     bool any_nested = false;
     for (Rigidbody2D* rb : g_live_bodies) {
         if (!rb->interp_displayed) continue;
-        rb->interp_displayed = false;
         Transform* tr = transform_of(rb);
         if (!tr || !rb->body || !rb->body->IsEnabled() || rb->body->GetType() == b2_staticBody || !body_wanted(rb)) {
-            rb->interp_valid = false;
-            rb->interp_written_version = 0;
+            clear_interp_display(rb);
             continue;
         }
         if (epoch == 0) epoch = ++g_world_version_epoch;
         const uint64_t wv = effective_world_version(tr, epoch);
         if (rb->interp_written_version == 0 || rb->interp_written_version != wv) {
-            if (pose_differs(transform_pose(tr), rb->interp_displayed_pose)) {
+            if (!rb->has_synced_transform_pose || transform_pose_changed(transform_pose(tr), rb->synced_transform_pose)) {
                 // Script externally edited Transform between interpolate() and EarlyUpdate: keep the edit.
-                rb->interp_valid = false;
-                rb->interp_written_version = 0;
+                clear_interp_display(rb);
                 continue;
             }
         }
+        rb->interp_displayed = false;
         if (tr->parent) any_nested = true;
         g_interp_todo.push_back(rb);
     }
@@ -4567,6 +5119,7 @@ void behaviour_enabled_changed(Behaviour* b) {
     if (!is_collider(b->class_id)) return;
     auto* c = static_cast<Collider2D*>(b);
     c->epoch++;  // disabled and enabled again between two steps: still an Exit and a new Enter
+    mark_step_col_dirty(c);
     g_pending.insert(c);
     if (!c->enabled) colliders_leaving(c, false);
 }
@@ -4662,6 +5215,7 @@ void settings_changed() {
 void layer_matrix_changed() {
     g_layer_matrix_cached = false;
     g_trigger_cache_dirty = true;
+    invalidate_step_cols();
     for (Collider2D* c : g_colliders)
         for (b2Fixture* f : c->fixtures) f->Refilter();
     for (Rigidbody2D* rb : g_bodies)
@@ -4679,6 +5233,8 @@ void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
     }
     a->trigger_cache.valid = false;
     b->trigger_cache.valid = false;
+    mark_step_col_dirty(a);
+    mark_step_col_dirty(b);
     for (b2Fixture* f : a->fixtures) f->Refilter();
     for (b2Fixture* f : b->fixtures) f->Refilter();
     if (a->host && a->host->GetType() != b2_staticBody) a->host->SetAwake(true);
@@ -4701,24 +5257,31 @@ Pose body_pose(Rigidbody2D* rb) {
 void set_body_position(Rigidbody2D* rb, Vector2 p) {
     if (!rb || !std::isfinite(p.x) || !std::isfinite(p.y)) return;
     prepare_query();
-    rb->interp_valid = false;
-    rb->interp_displayed = false;
-    rb->interp_written_version = 0;
+    clear_interp_display(rb);
     if (!rb->body) {
-        if (Transform* t = transform_of(rb)) t->set_position({p.x, p.y, t->position().z});
+        if (Transform* t = transform_of(rb)) {
+            const float raw_z = t->position().z;
+            t->set_position({p.x, p.y, std::isfinite(raw_z) ? raw_z : 0.0f});
+        }
         return;
     }
     const bool is_static = rb->body->GetType() == b2_staticBody;
     if (is_static) wake_body_overlapping(rb->body);
     rb->body->SetTransform({p.x, p.y}, rb->body->GetAngle());
-    if (is_static) wake_body_overlapping(rb->body);
-    else rb->body->SetAwake(true);
+    if (is_static) {
+        wake_body_overlapping(rb->body);
+        mark_body_step_cols_dirty(rb->body);
+    } else {
+        rb->body->SetAwake(true);
+    }
     // Snapshot Transform's current 2D pose into rb->synced so subsequent non-pose Transform edits (scale, Z) do not
     // cause sync_body_pose to overwrite rb->body back to the stale Transform, while an explicit later Transform move
     // still wins. body_pose_dirty ensures Static bodies also write back to Transform at the end of the next step.
     if (Transform* t = transform_of(rb)) {
         rb->synced = transform_pose(t);
         rb->has_synced = true;
+        rb->synced_transform_pose = rb->synced;
+        rb->has_synced_transform_pose = pose_is_finite(rb->synced);
         rb->synced_transform_version = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
@@ -4731,25 +5294,35 @@ void set_body_position(Rigidbody2D* rb, Vector2 p) {
 void set_body_angle(Rigidbody2D* rb, float radians) {
     if (!rb || !std::isfinite(radians)) return;
     prepare_query();
-    rb->interp_valid = false;
-    rb->interp_displayed = false;
-    rb->interp_written_version = 0;
+    clear_interp_display(rb);
     if (!rb->body) {
         if (Transform* t = transform_of(rb)) {
-            const float d = wrap_angle(radians - transform_pose(t).angle);
-            const detmath::SinCos h = detmath::sincos(d * 0.5f);
-            t->set_rotation(Quaternion{0, 0, h.s, h.c} * t->rotation());
+            const float cur_angle = transform_pose(t).angle;
+            if (std::isfinite(cur_angle)) {
+                const float d = wrap_angle(radians - cur_angle);
+                const detmath::SinCos h = detmath::sincos(d * 0.5f);
+                t->set_rotation(Quaternion{0, 0, h.s, h.c} * t->rotation());
+            } else {
+                const detmath::SinCos h = detmath::sincos(wrap_angle(radians) * 0.5f);
+                t->set_rotation({0, 0, h.s, h.c});
+            }
         }
         return;
     }
     const bool is_static = rb->body->GetType() == b2_staticBody;
     if (is_static) wake_body_overlapping(rb->body);
     rb->body->SetTransform(rb->body->GetPosition(), radians);
-    if (is_static) wake_body_overlapping(rb->body);
-    else rb->body->SetAwake(true);
+    if (is_static) {
+        wake_body_overlapping(rb->body);
+        mark_body_step_cols_dirty(rb->body);
+    } else {
+        rb->body->SetAwake(true);
+    }
     if (Transform* t = transform_of(rb)) {
         rb->synced = transform_pose(t);
         rb->has_synced = true;
+        rb->synced_transform_pose = rb->synced;
+        rb->has_synced_transform_pose = pose_is_finite(rb->synced);
         rb->synced_transform_version = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
@@ -4792,9 +5365,7 @@ void note_move(Rigidbody2D* rb, bool position, bool rotation) {
 void body_changed(Rigidbody2D* rb, bool material) {
     if (!rb) return;
     if (rb->interpolation == 0 || !rb->simulated || box2d_type(rb) == b2_staticBody) {
-        rb->interp_valid = false;
-        rb->interp_displayed = false;
-        rb->interp_written_version = 0;
+        clear_interp_display(rb);
     }
     if (rb->body) {
         const b2BodyType before = rb->body->GetType();
@@ -4903,6 +5474,7 @@ void set_substep_cache_enabled_for_test(bool enabled) {
     g_pose_full_dirty = true;
     g_last_pose_reparent_gen = 0;
     g_trigger_cache_dirty = true;
+    invalidate_step_cols();
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
     for (Rigidbody2D* rb : g_bodies) {
         rb->has_synced_body_basis = false;
@@ -4928,6 +5500,8 @@ uint64_t live_refresh_count_for_test() { return g_live_gen; }
 
 uint64_t b2_step_calls_for_test() { return g_b2_step_calls_for_test; }
 
+uint64_t step_cols_full_rebuilds_for_test() { return g_step_cols_full_rebuilds_for_test; }
+
 size_t ignored_pair_count_for_test() { return g_ignored.size(); }
 
 void reset_for_test() {
@@ -4939,6 +5513,7 @@ void reset_for_test() {
     g_step_saved_bodies_for_test = 0;
     g_trigger_bucket_builds_for_test = 0;
     g_b2_step_calls_for_test = 0;
+    g_step_cols_full_rebuilds_for_test = 0;
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
     g_cum_events_hash = 14695981039346656037ULL;
@@ -5046,6 +5621,32 @@ void reset_for_test() {
     g_now_continued.clear();
     g_step_cols.clear();
     g_step_dirty_indices.clear();
+    invalidate_step_cols();
+    g_step_cols_live_gen = 0;
+    g_step_cols_layer_gen = 0;
+    g_step_msg_epoch = 1;
+    g_dynamic_step_indices.clear();
+    g_step_dirty_static_indices.clear();
+    g_step_dirty_static_scratch.clear();
+    g_static_clean_trigger_count = 0;
+    g_static_normal_layers = 0;
+    g_static_clean_trig_layers = 0;
+    std::memset(g_static_layer_all_count, 0, sizeof(g_static_layer_all_count));
+    std::memset(g_static_layer_ct_count, 0, sizeof(g_static_layer_ct_count));
+    std::memset(g_static_layer_all_start, 0, sizeof(g_static_layer_all_start));
+    std::memset(g_static_layer_ct_start, 0, sizeof(g_static_layer_ct_start));
+    g_static_override_all_count = 0;
+    g_static_override_ct_count = 0;
+    g_static_layer_all_idx.clear();
+    g_static_layer_ct_idx.clear();
+    g_static_override_all_idx.clear();
+    g_static_override_ct_idx.clear();
+    g_static_layer_all_aabbs.clear();
+    g_static_layer_ct_aabbs.clear();
+    g_static_override_all_aabbs.clear();
+    g_static_override_ct_aabbs.clear();
+    g_step_dirty_static_trig_layers = 0;
+    g_step_dirty_static_ovr_trig = false;
     g_layer_all_buf.clear();
     g_layer_ct_buf.clear();
     g_override_all_buf.clear();
@@ -5113,6 +5714,17 @@ HeapBytes step_cache_memory() {
     h.add(vector_heap_bytes(g_skipped_stays));
     h.add(vector_heap_bytes(g_skipped_contacts));
     h.add(vector_heap_bytes(g_written_parent_transforms));
+    h.add(vector_heap_bytes(g_dynamic_step_indices));
+    h.add(vector_heap_bytes(g_step_dirty_static_indices));
+    h.add(vector_heap_bytes(g_step_dirty_static_scratch));
+    h.add(vector_heap_bytes(g_static_layer_all_idx));
+    h.add(vector_heap_bytes(g_static_layer_ct_idx));
+    h.add(vector_heap_bytes(g_static_override_all_idx));
+    h.add(vector_heap_bytes(g_static_override_ct_idx));
+    h.add(vector_heap_bytes(g_static_layer_all_aabbs));
+    h.add(vector_heap_bytes(g_static_layer_ct_aabbs));
+    h.add(vector_heap_bytes(g_static_override_all_aabbs));
+    h.add(vector_heap_bytes(g_static_override_ct_aabbs));
     return h;
 }
 

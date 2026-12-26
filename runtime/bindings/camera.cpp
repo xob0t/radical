@@ -778,7 +778,10 @@ RADICAL_ICALL("UnityEngine.Camera::CopyFrom(UnityEngine.Camera)", void, camera_c
     dst->geo_cache.view_valid = false;
     dst->geo_cache.proj_valid = false;
     if (dst->game_object && src->game_object) {
-        dst->game_object->layer = src->game_object->layer;
+        if (dst->game_object->layer != src->game_object->layer) {
+            dst->game_object->layer = src->game_object->layer;
+            bump_layer_generation_for(dst->game_object);
+        }
         Transform* dt = dst->game_object->transform();
         Transform* st = src->game_object->transform();
         if (dt && st) {

@@ -106,6 +106,11 @@ public:
     // The Transform's pose at the last sync, or as the last step wrote it.
     Pose synced;
     bool has_synced = false;
+    // The exact transform_pose(t) observed after our last sync / write_pose / write_visual_pose /
+    // set_body_position / set_body_angle: separates genuine external Transform edits (at any magnitude)
+    // from float32 parent-chain round-trip noise or write_pose() sub-tolerance skips.
+    Pose synced_transform_pose;
+    bool has_synced_transform_pose = false;
     uint64_t synced_transform_version = 0;
     uint32_t synced_pose_seq = 0;
     // The body's own writes (write_pose) as pose_sync sees them: the world version of its Transform chain that
@@ -201,6 +206,7 @@ public:
     float reach = -1.0f;
     bool all_polygons = false;
     Affine built_relative;           // collider space to host body space when the fixtures were made
+    bool built_pose_valid = false;   // false when last build had a non-finite pose/affine or invalid AABB
     uint32_t built_version = 0;      // shape_version when the fixtures were made
     uint32_t shape_version = 1;      // bumped by every shape or material change
     // Bumped when the collider leaves the world or is enabled or disabled: a pair seen before and after such a change
@@ -638,6 +644,7 @@ uint64_t step_saved_bodies_for_test();
 uint64_t trigger_bucket_builds_for_test();
 uint64_t live_refresh_count_for_test();
 uint64_t b2_step_calls_for_test();
+uint64_t step_cols_full_rebuilds_for_test();
 // TEST-ONLY: number of active IgnoreCollision pairs in g_ignored (tests/physics2d/physics2d_test.cpp).
 size_t ignored_pair_count_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
