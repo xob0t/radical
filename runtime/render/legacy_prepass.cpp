@@ -270,6 +270,7 @@ struct QueuedCB {
 };
 
 struct FinalDraw {
+    std::unique_ptr<SavedUniformBuffer> uniforms;
     gfx::Program* vs = nullptr;
     gfx::Program* ps = nullptr;
     gfx::PipelineState state{};
@@ -477,6 +478,7 @@ void Prepass::resolve() {
             const PreparedPass::Samp& s = samplers[draw.smp_first + i];
             dev->set_sampler(s.stage, s.slot, s.sampler);
         }
+        call.uniform_buffers = draw.uniforms ? &draw.uniforms->binding : nullptr;
         call.vs = draw.vs;
         call.ps = draw.ps;
         call.state = draw.state;
@@ -908,7 +910,14 @@ void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::D
 
 void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry,
                                        const gfx::DrawIndexRange* ranges, size_t range_count) {
+    gfx::DrawCall resolved;
+    if (geometry.vertex_source) {
+        resolved = geometry;
+        if (!resolved.resolve_vertices(sub.vs)) return;
+    }
+    const auto& vertices = geometry.vertex_source ? resolved : geometry;
     FinalDraw& draw = batch.finals.emplace_back();
+    if (vertices.uniform_buffers) draw.uniforms = std::make_unique<SavedUniformBuffer>(*vertices.uniform_buffers);
     g_legacy_prepass_has_finals = true;
     draw.vs = sub.vs;
     draw.ps = sub.ps;
@@ -975,14 +984,14 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
     draw.range_first = uint32_t(batch.ranges.size());
     draw.range_count = uint32_t(range_count);
     if (range_count > 0 && ranges) batch.ranges.insert(batch.ranges.end(), ranges, ranges + range_count);
-    const uint32_t sc = uint32_t(std::clamp(geometry.stream_count, 0, 16));
-    const uint32_t ac = uint32_t(std::clamp(geometry.attrib_count, 0, 16));
+    const uint32_t sc = uint32_t(std::clamp(vertices.stream_count, 0, 16));
+    const uint32_t ac = uint32_t(std::clamp(vertices.attrib_count, 0, 16));
     draw.stream_first = uint32_t(batch.streams.size());
     draw.stream_count = sc;
-    if (sc > 0) batch.streams.insert(batch.streams.end(), geometry.streams, geometry.streams + sc);
+    if (sc > 0) batch.streams.insert(batch.streams.end(), vertices.streams, vertices.streams + sc);
     draw.attrib_first = uint32_t(batch.attribs.size());
     draw.attrib_count = ac;
-    if (ac > 0 && geometry.attribs) batch.attribs.insert(batch.attribs.end(), geometry.attribs, geometry.attribs + ac);
+    if (ac > 0 && vertices.attribs) batch.attribs.insert(batch.attribs.end(), vertices.attribs, vertices.attribs + ac);
     draw.index_buffer = geometry.index_buffer;
     draw.index32 = geometry.index32;
     draw.topology = geometry.topology;
@@ -995,7 +1004,14 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
     legacy_prepass_begin_depth();
     submit_pass(base, geometry);
     batch.reset_dedup();
+    gfx::DrawCall resolved;
+    if (geometry.vertex_source) {
+        resolved = geometry;
+        if (!resolved.resolve_vertices(final.programs.vs)) return;
+    }
+    const auto& vertices = geometry.vertex_source ? resolved : geometry;
     FinalDraw& draw = batch.finals.emplace_back();
+    if (vertices.uniform_buffers) draw.uniforms = std::make_unique<SavedUniformBuffer>(*vertices.uniform_buffers);
     g_legacy_prepass_has_finals = true;
     draw.vs = final.programs.vs;
     draw.ps = final.programs.ps;
@@ -1015,14 +1031,14 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
     draw.smp_first = uint32_t(batch.samplers.size());
     draw.smp_count = uint32_t(final.samplers.size());
     if (!final.samplers.empty()) batch.samplers.insert(batch.samplers.end(), final.samplers.begin(), final.samplers.end());
-    const uint32_t sc = uint32_t(std::clamp(geometry.stream_count, 0, 16));
-    const uint32_t ac = uint32_t(std::clamp(geometry.attrib_count, 0, 16));
+    const uint32_t sc = uint32_t(std::clamp(vertices.stream_count, 0, 16));
+    const uint32_t ac = uint32_t(std::clamp(vertices.attrib_count, 0, 16));
     draw.stream_first = uint32_t(batch.streams.size());
     draw.stream_count = sc;
-    if (sc > 0) batch.streams.insert(batch.streams.end(), geometry.streams, geometry.streams + sc);
+    if (sc > 0) batch.streams.insert(batch.streams.end(), vertices.streams, vertices.streams + sc);
     draw.attrib_first = uint32_t(batch.attribs.size());
     draw.attrib_count = ac;
-    if (ac > 0 && geometry.attribs) batch.attribs.insert(batch.attribs.end(), geometry.attribs, geometry.attribs + ac);
+    if (ac > 0 && vertices.attribs) batch.attribs.insert(batch.attribs.end(), vertices.attribs, vertices.attribs + ac);
     draw.index_buffer = geometry.index_buffer;
     draw.index32 = geometry.index32;
     draw.topology = geometry.topology;

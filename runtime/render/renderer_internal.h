@@ -340,6 +340,22 @@ bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
                    const gfx::DrawIndexRange* ranges = nullptr, size_t range_count = 0);
 bool pass_drawn_by_camera(const ShaderPass& p);
 
+// Queued forward lights and prepass finals outlive the submitting renderer.
+// Own the secondary bytes like the queued default constant buffers.
+struct SavedUniformBuffer {
+    gfx::UniformBufferBinding binding;
+    std::vector<uint8_t> bytes;
+    std::unique_ptr<SavedUniformBuffer> next;
+    explicit SavedUniformBuffer(const gfx::UniformBufferBinding& src) : binding(src), bytes(src.size) {
+        std::memcpy(bytes.data(), src.data, src.size);
+        binding.data = bytes.data();
+        if (src.next) {
+            next = std::make_unique<SavedUniformBuffer>(*src.next);
+            binding.next = &next->binding;
+        }
+    }
+};
+
 // A mesh draw call and the attribute list it points at.
 struct MeshCall {
     gfx::DrawCall call;
@@ -396,7 +412,9 @@ void submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, const gfx
 // `unity_WorldToObject` reuse the lazily cached world inverse for static transforms.
 void submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                              const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
-                             const gfx::VertexStream* skinned, TransformWorldCache* tcache, uint32_t world_idx);
+                             const gfx::VertexStream* skinned, TransformWorldCache* tcache, uint32_t world_idx,
+                             gfx::VertexSource* source = nullptr);
+bool material_may_skin(const Material* mat, size_t bones);
 // Draws a single-pass Unlit skybox using the material's PassDrawPlan cache. Returns false if the
 // skybox requires a non-2D texture or cannot use the plan path (caller skips or falls back).
 bool submit_skybox_draw(Material* mat, const CamEnv& sky, const gfx::DrawCall& call);

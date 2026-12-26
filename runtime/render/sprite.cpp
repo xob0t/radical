@@ -3652,6 +3652,64 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     return pending.skin && submit_skins(&pending, 1, out_stream, &out_large_buffer);
 }
 
+namespace {
+
+bool gpu_skin_candidate(const SkinnedMeshRenderer& skin, Mesh& mesh) {
+    const auto bones = mesh.bind_poses().size();
+    if (!gpu_skin_enabled() || !bones || bones > 256 || skin.bone_ids.size() < bones ||
+        !device() || !device()->supports_uniform_buffers()) return false;
+    for (size_t i = 0; i < skin.shared_material_count(); ++i)
+        if (material_may_skin(skin.active_material(i), bones)) return mesh.prepare_gpu_skin();
+    return false;
+}
+
+// One per renderer submission. Bind the compact stream only for actual palette
+// programs. A mixed-pass material can request the CPU stream lazily, once.
+struct SkinDraw final : gfx::VertexSource {
+    const SkinnedMeshRenderer* renderer = nullptr;
+    const Matrix4* world = nullptr;
+    TransformWorldCache* cache = nullptr;
+    uint32_t world_idx = TransformWorldCache::kInvalid;
+    gfx::VertexStream cpu;
+    std::unique_ptr<gfx::Buffer>* large = nullptr;
+    gfx::VertexAttrib attributes[18];
+    gfx::UniformBufferBinding palette{};
+
+    bool resolve(gfx::Program* vs, gfx::DrawCall& call) override {
+        if (supports_gpu_skin(vs, palette.size / 48, true)) {
+            call.uniform_buffers = &palette;
+            return true;
+        }
+        if (!cpu.buffer && !skin_mesh_renderer_once(renderer, *world, cpu, *large, cache, world_idx)) return false;
+        // Replace the compact stream with deformed position/normal/tangent.
+        // Keep the other channels, including the lighting pass's stride-zero defaults.
+        int stream = -1;
+        for (int i = 0; i < call.attrib_count; ++i)
+            if (call.attribs[i].semantic == gfx::Semantic::BlendIndices) stream = call.attribs[i].stream;
+        if (stream < 0 || stream >= call.stream_count || call.attrib_count > 18) return false;
+        call.streams[stream] = cpu;
+        int n = 0;
+        for (int i = 0; i < call.attrib_count; ++i) {
+            auto a = call.attribs[i];
+            if (a.semantic == gfx::Semantic::BlendWeight || a.semantic == gfx::Semantic::BlendIndices) continue;
+            if (a.semantic <= gfx::Semantic::Tangent && call.streams[a.stream].stride) {
+                constexpr uint16_t offsets[] = {offsetof(SkinnedVertex, position), offsetof(SkinnedVertex, normal),
+                                                offsetof(SkinnedVertex, tangent)};
+                a.stream = uint8_t(stream);
+                a.format = gfx::AttribFormat::Float32;
+                a.dim = a.semantic == gfx::Semantic::Tangent ? 4 : 3;
+                a.offset = offsets[int(a.semantic)];
+            }
+            attributes[n++] = a;
+        }
+        call.attribs = attributes;
+        call.attrib_count = n;
+        return true;
+    }
+};
+
+}  // namespace
+
 void detail::preskin_visible_skinned_meshes(const std::vector<Drawable>& list, TransformWorldCache& tcache) {
     if (tcache.invalidated_in_pass) return;
     static std::vector<PendingSkin> pending;
@@ -3665,11 +3723,12 @@ void detail::preskin_visible_skinned_meshes(const std::vector<Drawable>& list, T
         if (!skin || skin->is_destroyed() || !skin->enabled || skin->force_rendering_off || !skin->game_object ||
             skin->skin_cache_.preskin_pass == pass) continue;
         skin->skin_cache_.preskin_pass = pass;
-        const Mesh* mesh = skin->active_mesh();
+        Mesh* mesh = skin->active_mesh();
         if (!mesh || mesh->bind_poses().empty() || mesh->submesh_count() <= 0) continue;
         const Matrix4 world = tcache.mesh_world_at(d.world_idx);
         Matrix4 rigid_world;
         if (try_rigid_single_bone_world(*mesh, *skin, world, rigid_world, &tcache)) continue;
+        if (gpu_skin_candidate(*skin, *mesh)) continue;
         if (count == pending.size()) pending.emplace_back();
         prepare_skin(skin, world, ignored, &tcache, d.world_idx, pending[count]);
         if (pending[count].skin) ++count;
@@ -3784,6 +3843,7 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
     std::unique_ptr<gfx::Buffer> large_buffer;
     Matrix4 effective_world = world;
     bool used_rigid_bone_world = false;
+    std::optional<SkinDraw> gpu;
     const uint32_t pre_skin_wver =
         (tcache && world_idx != TransformWorldCache::kInvalid) ? tcache->world_ver_at(world_idx) : 0u;
     if (skin && !mesh->bind_poses().empty()) {
@@ -3792,8 +3852,26 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         if (try_rigid_single_bone_world(*mesh, *skin, effective_world, effective_world, skin_tcache)) {
             used_rigid_bone_world = true;
         } else {
-            if (!skin_mesh_renderer_once(skin, effective_world, deformed, large_buffer, skin_tcache, skin_widx)) return;
-            stream = &deformed;
+            if (gpu_skin_candidate(*skin, *mesh)) {
+                // Render submissions are synchronous. Deferred lights/finals own
+                // snapshots before the next renderer reuses this scratch.
+                static SkinBonePoses poses;
+                static std::vector<Vector4> rows;
+                if (compute_skin_bone_poses(*mesh, *skin, effective_world, poses, skin_tcache) &&
+                    pack_skin_palette(poses, rows)) {
+                    auto& source = gpu.emplace();
+                    source.renderer = skin;
+                    source.world = &effective_world;
+                    source.cache = skin_tcache;
+                    source.world_idx = skin_widx;
+                    source.large = &large_buffer;
+                    source.palette = {gfx::Stage::Vertex, 0, rows.data(), rows.size() * sizeof(Vector4)};
+                }
+            }
+            if (!gpu) {
+                if (!skin_mesh_renderer_once(skin, effective_world, deformed, large_buffer, skin_tcache, skin_widx)) return;
+                stream = &deformed;
+            }
         }
     }
     const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
@@ -3811,7 +3889,7 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
         const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
         detail::submit_mesh_draw_cached(mesh, first + s, effective_world, mat, eff_mpb, nullptr, stream, inv_tcache,
-                                        inv_idx);
+                                        inv_idx, gpu ? &*gpu : nullptr);
     }
     // `large_buffer` is local to this draw; flush any pending deferred passes that reference it.
     if (large_buffer) {

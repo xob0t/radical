@@ -60,6 +60,7 @@
 #include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
+#include "gfx/gxm/gxm_secondary.h"
 
 namespace radical::gfx {
 
@@ -301,6 +302,8 @@ public:
 class GxmProgram : public Program {
 public:
     ~GxmProgram() override;
+    std::vector<gxm::CameraCopy> camera_copies;
+    bool skin_palette = false;
     uint64_t serial = 0;  // unique per program for the device's life: the patch caches' key
     std::vector<uint8_t> blob;
     const SceGxmProgram* gxp = nullptr;
@@ -718,6 +721,7 @@ void add_gpu_wait(double seconds) {
 
 class GxmDevice : public Device {
 public:
+    bool supports_uniform_buffers() const override { return true; }
     bool init(void (*clear_failed)(Device*));
     // Before any scenes or queued flips, the CPU owns the display ring. Wait for the new
     // front buffer to latch before handing back the previous one, including the last boot frame.
@@ -956,6 +960,8 @@ private:
     void set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFunc zfunc, bool zwrite, int bias_factor,
                      int bias_units, SceGxmPolygonMode mode);
     uint8_t* transient(size_t size);
+    bool prepare_secondary(const DrawCall& call, GxmProgram* vs, GxmProgram* ps);
+    gxm::SecondaryUpload secondary_[2][gxm::kSecondarySlots];
     SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool index32,
                                         uint8_t (&fallback_stream_of)[17], const uint8_t*& out_stream_of,
                                         uint8_t& out_stream_count);
@@ -1243,6 +1249,7 @@ private:
         SceGxmVertexProgram* vp = nullptr;
         SceGxmFragmentProgram* fp = nullptr;
         gxm::BoundUbState ub[2]{};
+        const void* secondary[2][gxm::kSecondarySlots]{};
         SceGxmCullMode cull = SCE_GXM_CULL_NONE;
         SceGxmDepthFunc zfunc = SCE_GXM_DEPTH_FUNC_ALWAYS;
         bool zwrite = false;
@@ -1281,6 +1288,7 @@ private:
         state_cache_.fp = nullptr;
         state_cache_.ub[0].clear();
         state_cache_.ub[1].clear();
+        std::memset(state_cache_.secondary, 0, sizeof state_cache_.secondary);
         state_cache_.cull_set = state_cache_.zfunc_set = state_cache_.zwrite_set = false;
         state_cache_.bias_set = state_cache_.poly_set = false;
         state_cache_.raster_valid = false;
@@ -1599,6 +1607,8 @@ bool GxmDevice::init(void (*clear_failed)(Device*)) {
     std::memcpy(clear_vertices_, quad, sizeof quad);
     default_attribs_ = clear_vertices_ + 12;
     std::memcpy(default_attribs_, kDefaultVertexAttribs, sizeof kDefaultVertexAttribs);
+    const float identity_weights[4] = {1, 0, 0, 0};
+    std::memcpy(default_attribs_ + 16, identity_weights, sizeof identity_weights);
 
     fence_word_ = sceGxmGetNotificationRegion();
     *fence_word_ = 1;  // the sentinel scene 1: complete
@@ -3021,7 +3031,17 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     p->serial = next_program_serial_++;
     p->writes_depth = !is_vertex && sceGxmProgramIsDepthReplaceUsed(p->gxp) != SCE_FALSE;
     p->default_uniform_bytes = sceGxmProgramGetDefaultUniformBufferSize(p->gxp);
+    static_assert(SCE_GXM_MAX_UNIFORM_BUFFERS == gxm::kSecondarySlots);
     unsigned n = sceGxmProgramGetParameterCount(p->gxp);
+    // Category 4 carries the byte size, not an element count. Members may
+    // precede it, so collect the containers before mapping any uniforms.
+    for (unsigned i = 0; i < n; ++i) {
+        const auto* param = sceGxmProgramGetParameter(p->gxp, i);
+        if (sceGxmProgramParameterGetCategory(param) == SCE_GXM_PARAMETER_CATEGORY_UNIFORM_BUFFER &&
+            !gxm::add_secondary_buffer(*p, sceGxmProgramParameterGetResourceIndex(param),
+                                       sceGxmProgramParameterGetArraySize(param), sceGxmProgramParameterGetName(param)))
+            return nullptr;
+    }
     for (unsigned i = 0; i < n; i++) {
         const SceGxmProgramParameter* param = sceGxmProgramGetParameter(p->gxp, i);
         const char* name = sceGxmProgramParameterGetName(param);
@@ -3040,6 +3060,16 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             in.components = uint8_t(std::min(4u, a.components));
             p->inputs.push_back(in);
             if (a.semantic == Semantic::Other) RWARN("gxm", "vertex input %s has no mesh channel", name);
+        } else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM &&
+                   sceGxmProgramParameterGetContainerIndex(param) < gxm::kSecondarySlots) {
+            // Never feed these offsets to DirectUniform, the cross-stage plan or
+            // sceGxmSetUniformDataF on the default buffer (container 14).
+            if (!gxm::add_secondary_member(*p, sceGxmProgramParameterGetContainerIndex(param), name,
+                                           sceGxmProgramParameterGetResourceIndex(param),
+                                           sceGxmProgramParameterGetComponentCount(param),
+                                           std::max(1u, sceGxmProgramParameterGetArraySize(param)),
+                                           sceGxmProgramParameterGetType(param) == SCE_GXM_PARAMETER_TYPE_F32))
+                return nullptr;
         } else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && layout) {
             const unsigned components = sceGxmProgramParameterGetComponentCount(param);
             const unsigned array = std::max(1u, sceGxmProgramParameterGetArraySize(param));
@@ -3118,6 +3148,10 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             p->samplers.push_back(s);
         }
     }
+    if (const auto* skin = p->uniform_buffer(0))
+        p->skin_palette = is_vertex && skin->name == "u_SkinBones" && skin->bytes >= 48;
+    if (const auto* camera = p->uniform_buffer(1); camera && layout)
+        p->camera_copies = gxm::camera_copies(*camera, *layout);
     gxm::coalesce_direct_uniforms(p->direct_uniforms);
     gxm::coalesce_direct_f16_uniforms(p->direct_f16_uniforms);
     if (stage == Stage::Fragment && layout) p->constants = layout->constants;
@@ -3141,7 +3175,14 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
 SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool index32,
                                                uint8_t (&fallback_stream_of)[17], const uint8_t*& out_stream_of,
                                                uint8_t& out_stream_count) {
-    const bool cacheable = c.attrib_count <= 8 && c.stream_count <= 8;
+    // A CPU-deformed draw may share a shader with a rigid or GPU-skinned
+    // one. Ignore any original blend channels unless a palette was supplied.
+    bool identity_skin = vs->skin_palette;
+    if (identity_skin) {
+        for (auto* b = c.uniform_buffers; b; b = b->next)
+            if (b->stage == Stage::Vertex && !b->slot) identity_skin = false;
+    }
+    const bool cacheable = !identity_skin && c.attrib_count <= 8 && c.stream_count <= 8;
     uint64_t cur_attribs[8];
     if (cacheable) {
         // Fast inline 1-entry MRU check without spilling cur_attribs[] to the stack on hits.
@@ -3211,6 +3252,7 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
                 a = &c.attribs[i];
                 break;
             }
+        if (identity_skin && (in.semantic == Semantic::BlendWeight || in.semantic == Semantic::BlendIndices)) a = nullptr;
         SceGxmVertexAttribute& ga = key.attrs[na++];
         ga.regIndex = uint16_t(in.reg);
         bool ok = false;
@@ -3223,7 +3265,8 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         if (!ok) {
             ga.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
             ga.componentCount = 4;
-            ga.offset = uint16_t(default_vertex_attrib_offset(in.semantic));
+            ga.offset = vs->skin_palette && in.semantic == Semantic::BlendWeight
+                            ? 64 : uint16_t(default_vertex_attrib_offset(in.semantic));
         }
         if (call_to_gxm[call_stream] < 0) {
             call_to_gxm[call_stream] = int(ns);
@@ -4255,6 +4298,57 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
     }
 }
 
+// All transient allocations must precede begin_scene(): ring pressure may end
+// the previous scene. Reserve one contiguous span so a wrap cannot overwrite
+// another buffer of this draw. Explicit bindings override automatic camera data.
+bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram* ps) {
+    size_t need = 0, all = 0;
+    for (int s = 0; s < 2; ++s) {
+        auto* p = s ? ps : vs;
+        for (const auto& b : p->uniform_buffers) {
+            auto& upload = secondary_[s][b.slot];
+            auto* src = c.uniform_buffers;
+            while (src && (src->stage != p->stage || src->slot != b.slot)) src = src->next;
+            if (src) {
+                if (!src->data || !src->size || src->size > b.bytes) return false;
+                upload.assign(src->data, src->size);
+            } else if (b.slot == 1 && b.name == "u_PerCamera") {
+                upload.camera(b.bytes, p->camera_copies, constants_[s]);
+            } else if (b.slot == 0 && p->skin_palette) {
+                // CPU-deformed and rigid draws use the same program, with a
+                // single identity influence supplied by the defaults stream.
+                static constexpr float identity[] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+                upload.assign(identity, sizeof identity);
+            } else {
+                return false;  // never read a previous draw's binding
+            }
+            all += align_up(upload.bytes.size(), 64);
+            if (!upload.current(transient_wrap_epoch_)) need += align_up(upload.bytes.size(), 64);
+        }
+    }
+    if (!need) return true;
+    if (transient_head_ + need + 48 > transient_mem_.size) need = all;
+    auto* ptr = transient(need + 48);  // ring allocations are already 16-byte aligned
+    if (!ptr) return false;
+    ptr += (64 - (uintptr_t(ptr) & 63)) & 63;
+    for (int s = 0; s < 2; ++s) {
+        for (const auto& b : (s ? ps : vs)->uniform_buffers) {
+            auto& upload = secondary_[s][b.slot];
+            if (upload.current(transient_wrap_epoch_)) continue;
+            auto& other = secondary_[0][b.slot];
+            if (s && other.current(transient_wrap_epoch_) && other.bytes == upload.bytes) {
+                upload.address = other.address;
+            } else {
+                std::memcpy(ptr, upload.bytes.data(), upload.bytes.size());
+                upload.address = ptr;
+                ptr += align_up(upload.bytes.size(), 64);
+            }
+            upload.epoch = transient_wrap_epoch_;
+        }
+    }
+    return true;
+}
+
 void GxmDevice::draw(const DrawCall& c) {
     struct BorrowedGuard {
         GxmDevice* dev;
@@ -4314,6 +4408,8 @@ void GxmDevice::draw(const DrawCall& c) {
     }
     const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
 
+    const bool secondary = !vs->uniform_buffers.empty() || !ps->uniform_buffers.empty();
+    if (secondary && !prepare_secondary(c, vs, ps)) return;
     if (stencil_writes(c.state.stencil)) keep_stencil();
     begin_scene();
     if (!in_scene_) return;
@@ -4364,6 +4460,21 @@ void GxmDevice::draw(const DrawCall& c) {
         state_cache_.ub[1].clear();
         state_calls++;
         if (prof) gxm_fp_sets_++;
+    }
+
+    if (secondary) {
+        for (int s = 0; s < 2; ++s) {
+            for (const auto& b : (s ? ps : vs)->uniform_buffers) {
+                const void* ptr = secondary_[s][b.slot].address;
+                auto& bound = state_cache_.secondary[s][b.slot];
+                if (bound == ptr) continue;
+                const int r = s ? sceGxmSetFragmentUniformBuffer(ctx_, b.slot, ptr)
+                                : sceGxmSetVertexUniformBuffer(ctx_, b.slot, ptr);
+                if (r < 0) return;
+                bound = ptr;
+                ++state_calls;
+            }
+        }
     }
 
     // Pipeline state (cached per scene, with a single-key fast path for unchanged non-stencil draws).

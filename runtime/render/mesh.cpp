@@ -656,6 +656,7 @@ const std::vector<Matrix4>& Mesh::bind_poses() const {
 void Mesh::set_bind_poses(const std::vector<Matrix4>& poses) {
     ensure_loaded();
     extra().bind_poses = poses;
+    if (poses.empty()) extra_->gpu_skin = {};
     changed();
 }
 
@@ -1258,6 +1259,7 @@ void Mesh::clear(bool keep_layout) {
     suppress_auto_drop_ = false;
     if (extra_) {
         extra_->source = {};
+        extra_->gpu_skin = {};
         extra_->submesh_bounds.clear();
         extra_->bind_poses.clear();
         extra_->bone_bounds.clear();
@@ -1516,15 +1518,62 @@ uint32_t Mesh::dynamic_batch_index_count() {
     return dynamic_batch_indices_;
 }
 
-bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
-                    const gfx::VertexStream* skinned) {
+bool pack_gpu_skin_stream(const Mesh& mesh, std::vector<GpuSkinVertex>& out) {
+    const size_t bones = mesh.bind_poses().size();
+    const auto* ids = mesh.channel(13);
+    const auto* weights = mesh.channel(12);
+    if (!bones || bones > 256 || !ids || !weights || !mesh.has_cpu_data() || mesh.vertex_count() <= 0 ||
+        !ids->dim || ids->dim > 4 || !weights->dim || weights->dim > 4 ||
+        ids->count() != uint32_t(mesh.vertex_count()) || weights->count() != uint32_t(mesh.vertex_count())) return false;
+    out.resize(mesh.vertex_count());
+    for (size_t v = 0; v < out.size(); ++v) {
+        float i[4], w[4];
+        ids->read_floats(v, i);
+        weights->read_floats(v, w);
+        float sum = 0;
+        auto& dst = out[v];
+        for (int k = 0; k < 4; ++k) {
+            if (!std::isfinite(w[k]) || w[k] < 0) return false;
+            // Even a zero-weight lane performs a palette load. Canonicalize its index.
+            if (w[k] && (k >= ids->dim || !(i[k] >= 0 && i[k] < bones) || i[k] != std::floor(i[k]))) return false;
+            dst.indices[k] = w[k] ? uint8_t(i[k]) : 0;
+            sum += w[k];
+        }
+        // CPU leaves unbound vertices at rest. No palette row is reserved for that case.
+        if (!(sum > 0) || !std::isfinite(sum)) return false;
+        for (int k = 0; k < 4; ++k) dst.weights[k] = unity_math::float_to_half(w[k] / sum);
+    }
+    return true;
+}
+
+bool Mesh::prepare_gpu_skin() {
     ensure_loaded();
+    auto* dev = device();
+    if (!dev || !extra_ || extra_->bind_poses.empty()) return false;
+    auto& stream = extra_->gpu_skin;
+    if (stream.device == dev && stream.revision == revision_) return bool(stream.buffer);
+    stream = {};
+    stream.device = dev;
+    stream.revision = revision_;
+    std::vector<GpuSkinVertex> packed;
+    if (!pack_gpu_skin_stream(*this, packed)) return false;
+    stream.buffer = dev->create_buffer(gfx::BufferKind::Vertex, packed.size() * sizeof(GpuSkinVertex),
+                                       packed.data(), gfx::BufferUsage::Static);
+    if (!stream.buffer) stream.device = nullptr;  // retry transient allocation failures
+    return bool(stream.buffer);
+}
+
+bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
+                    const gfx::VertexStream* skinned, bool gpu_skin) {
+    ensure_loaded();
+    if (gpu_skin && (skinned || !prepare_gpu_skin())) return false;
     gfx::Device* dev = device();
     if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
 
     if (extra_) {
         auto& gc = extra_->geo_cache;
-        if (gc.dev == dev && gc.rev == revision_ && gc.skinned == bool(skinned) && gc.attrib_count > 0) {
+        if (gc.dev == dev && gc.rev == revision_ && gc.skinned == bool(skinned) &&
+            gc.gpu_skin == gpu_skin && gc.attrib_count > 0) {
             if (submesh == 0 && gc.sub0_valid) {
                 c.index_buffer = gc.sub0_index_buffer;
                 c.index32 = gc.sub0_index32;
@@ -1574,7 +1623,7 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
         if (!slot) continue;
         MeshBlob* b = *slot;
         if (!b->size) continue;
-        if (skinned && ch >= 12) continue;  // bone indices and weights were consumed on the CPU
+        if ((skinned || gpu_skin) && ch >= 12) continue;
         gfx::VertexAttrib& a = attribs[n];
         a.semantic = channel_semantic(ch, a.index);
         if (a.semantic == gfx::Semantic::Normal) present_sem |= gfx::DrawCall::kSemanticNormal;
@@ -1596,6 +1645,12 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
         }
         n++;
     }
+    if (gpu_skin) {
+        const auto s = uint8_t(streams);
+        c.streams[streams++] = {extra_->gpu_skin.buffer.get(), sizeof(GpuSkinVertex), 0};
+        attribs[n++] = {gfx::Semantic::BlendIndices, 0, gfx::AttribFormat::UInt8, 4, s, 0};
+        attribs[n++] = {gfx::Semantic::BlendWeight, 0, gfx::AttribFormat::Float16, 4, s, offsetof(GpuSkinVertex, weights)};
+    }
     c.attribs = attribs;
     c.attrib_count = n;
     c.stream_count = streams;
@@ -1603,6 +1658,7 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     {
         auto& gc = extra().geo_cache;
         gc.skinned = skinned != nullptr;
+        gc.gpu_skin = gpu_skin;
         gc.dev = dev;
         gc.rev = revision_;
         gc.attrib_count = n;

@@ -2148,6 +2148,11 @@ void skin_packed_scalar(const PackedSkin& ps, uint32_t first, uint32_t last, Ort
 }
 #endif
 
+inline bool is_affine_row3(const float* m) {
+    return std::fabs(m[3]) <= 1e-6f && std::fabs(m[7]) <= 1e-6f && std::fabs(m[11]) <= 1e-6f &&
+           std::fabs(m[15] - 1.0f) <= 1e-5f;
+}
+
 // Checks whether every valid bone pose is affine + uniform-orthogonal with a shared positive scale.
 // If so, returns Orthonormal (ref_s2 ~= 1) or UniformOrtho (with `out_inv_scale = 1/sqrt(ref_s2)`)
 // without touching `norm_mats`. Otherwise computes inverse-transpose 3x3 normal matrices (with row 3
@@ -2157,10 +2162,6 @@ OrthoKind prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix
     float ref_s2 = 1.0f;
     bool has_ref = false;
     bool all_uniform_ortho = true;
-    auto is_affine_row3 = [](const float* m) {
-        return std::fabs(m[3]) <= 1e-6f && std::fabs(m[7]) <= 1e-6f && std::fabs(m[11]) <= 1e-6f &&
-               std::fabs(m[15] - 1.0f) <= 1e-5f;
-    };
     for (size_t i = 0; i < count; ++i) {
         if (!poses.valid[i]) continue;
         const float* m = poses.poses[i].m;
@@ -3174,6 +3175,44 @@ void reset_skin_frame_cache_stats_for_test() {
     c.bone_local_hits = 0;
     for (auto& r : c.roots) r.valid = false;
     c.epoch_tcache = nullptr;
+}
+
+bool gpu_skin_enabled() {
+    static const bool enabled = env_switch("RADICAL_GPU_SKIN", true);
+    return enabled;
+}
+
+bool supports_gpu_skin(const gfx::Program* vs, size_t bones, bool enabled) {
+    if (!enabled || !vs || vs->stage != gfx::Stage::Vertex || !bones || bones > 256) return false;
+    const auto* b = vs->uniform_buffer(0);
+    if (!b || b->name != "u_SkinBones" || b->members.size() != 1 || bones > b->bytes / 48) return false;
+    const auto& m = b->members.front();
+    if (!m.f32 || m.offset || m.components != 4 || bones > m.elements / 3) return false;
+    bool ids = false, weights = false;
+    for (const auto& in : vs->inputs) {
+        if (in.components != 4) continue;
+        ids |= in.semantic == gfx::Semantic::BlendIndices;
+        weights |= in.semantic == gfx::Semantic::BlendWeight;
+    }
+    return ids && weights;
+}
+
+bool pack_skin_palette(const SkinBonePoses& poses, std::vector<Vector4>& rows) {
+    const size_t n = poses.poses.size();
+    if (!n || n > 256 || n != poses.valid.size()) return false;
+    float scale2 = 1;
+    bool have_scale = false;
+    rows.resize(3 * n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& a = poses.poses[i];
+        if (!poses.valid[i]) return false;
+        for (float v : a.m) if (!std::isfinite(v)) return false;
+        // Same shared-scale condition as prepare_normal_matrices. A general pose
+        // would need a separate inverse-transpose palette for normals.
+        if (!is_affine_row3(a.m) || !is_uniform_orthogonal_3x3(a.m, scale2, have_scale)) return false;
+        for (int r = 0; r < 3; ++r) rows[i * 3 + r] = {a.at(r, 0), a.at(r, 1), a.at(r, 2), a.at(r, 3)};
+    }
+    return true;
 }
 
 float skin_pose_epsilon() {

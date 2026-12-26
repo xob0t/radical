@@ -62,6 +62,7 @@ struct TestBuffer final : gfx::Buffer {
 };
 
 struct RecordedDraw {
+    std::vector<Vector4> palette;
     gfx::Program* vs = nullptr;
     gfx::Program* ps = nullptr;
     gfx::PipelineState state{};
@@ -95,6 +96,7 @@ struct SpyDevice final : gfx::Device {
     std::vector<std::string> events;
     std::vector<RecordedDraw> draws;
     bool supports_grab = true;
+    bool supports_uniform_buffers() const override { return true; }
 
     void reset_recording() {
         cur_cbs.clear();
@@ -172,6 +174,12 @@ struct SpyDevice final : gfx::Device {
         RecordedDraw rd;
         rd.vs = c.vs;
         rd.ps = c.ps;
+        expect(!c.vertex_source, "vertex source resolved before draw");
+        if (auto* b = c.uniform_buffers) {
+            expect(b->stage == gfx::Stage::Vertex && b->slot == 0 && b->size == 96, "two-bone compact palette");
+            const auto* rows = static_cast<const Vector4*>(b->data);
+            rd.palette.assign(rows, rows + b->size / sizeof(Vector4));
+        }
         rd.state = c.state;
         rd.scissor = cur_scissor;
         rd.has_depth = cur_has_depth;
@@ -1537,13 +1545,21 @@ void test_static_batch_skip_and_coalesce(SpyDevice& spy) {
 }
 
 // 7. SkinnedMeshRenderer opaque lit draws preserve distinct transient/persistent VB slices across deferred ForwardAdd.
-void test_skinned_opaque_forward_add_batch(SpyDevice& spy) {
+void test_skinned_opaque_forward_add_batch(SpyDevice& spy, int gpu_passes = 0) {
     ObjectJanitor j;
     Camera* cam = make_ortho_camera(j, 10.0f);
     Shader* sh = make_test_shader(spy, j, make_spec("SkinnedLit", 2000));
     Material* mat = make_material(j, sh, {1, 1, 1, 1});
 
-    // 2-bone skinned mesh so skin_mesh_renderer_once runs full CPU skinning into the transient vertex ring.
+    for (int i = 0; i < gpu_passes; ++i) {
+        for (auto& v : sh->data->subshaders[0].passes[i].vs.variants) {
+            auto& p = *v.program;
+            p.inputs.push_back({gfx::Semantic::BlendIndices});
+            p.inputs.push_back({gfx::Semantic::BlendWeight});
+            p.uniform_buffers.push_back({0, 3072, "u_SkinBones", {{"u_SkinBones", 0, 4, 192, true}}});
+        }
+    }
+    // Two bones prevent the single-bone rigid shortcut.
     Mesh* smesh = make_mesh(j, true, true, 1);
     const float weights[12] = {0.7f, 0.3f, 0, 0,  0.4f, 0.6f, 0, 0,  0.5f, 0.5f, 0, 0};
     const uint32_t bidx[12] = {0, 1, 0, 0,  0, 1, 0, 0,  0, 1, 0, 0};
@@ -1574,7 +1590,7 @@ void test_skinned_opaque_forward_add_batch(SpyDevice& spy) {
         return smr;
     };
 
-    add_skinned({-0.5f, 0.0f, 1.0f}, {0.2f, 0.0f, 0.0f});
+    auto* first = add_skinned({-0.5f, 0.0f, 1.0f}, {0.2f, 0.0f, 0.0f});
     add_skinned({0.5f, 0.0f, 2.0f}, {-0.2f, 0.0f, 0.0f});
     add_light(j, Light::Point, {-3.0f, 0.0f, 1.5f}, 8.0f, {1, 0, 0, 1});
     add_light(j, Light::Point, {3.0f, 0.0f, 1.5f}, 8.0f, {0, 1, 0, 1});
@@ -1591,6 +1607,30 @@ void test_skinned_opaque_forward_add_batch(SpyDevice& spy) {
     expect(spy.draws[0].state.zwrite && spy.draws[1].state.zwrite && !spy.draws[2].state.zwrite &&
                !spy.draws[3].state.zwrite && !spy.draws[4].state.zwrite && !spy.draws[5].state.zwrite,
            "skinned batch: both skinned ForwardBase draws precede all 4 ForwardAdd draws");
+    if (gpu_passes && gpu_skin_enabled()) {
+        expect(first->skin_cache_.stream.buffer == nullptr || gpu_passes == 1, "GPU-only passes skip CPU skin ring");
+        for (size_t i = 0; i < 6; ++i) {
+            const auto& d = spy.draws[i];
+            if (i >= 2 && gpu_passes == 1) {
+                expect(d.palette.empty(), "unsupported add pass falls back to CPU");
+                continue;
+            }
+            expect(d.palette.size() == 6, "submitted palette survives deferred draw");
+            if (d.palette.size() == 6)
+                expect(std::fabs(d.palette[3].w - (i % 2 ? -0.2f : 0.2f)) < 1e-5f, "own renderer palette");
+            int indices = -1, weights = -1;
+            for (const auto& a : d.attribs) {
+                if (a.semantic == gfx::Semantic::BlendIndices && a.format == gfx::AttribFormat::UInt8 && !a.offset)
+                    indices = a.stream;
+                if (a.semantic == gfx::Semantic::BlendWeight && a.format == gfx::AttribFormat::Float16 && a.offset == 4)
+                    weights = a.stream;
+            }
+            expect(indices >= 0 && indices == weights && d.streams[indices].stride == 12 &&
+                   d.streams[indices].buffer->usage == gfx::BufferUsage::Static, "shared static skin stream");
+        }
+        return;
+    }
+    for (const auto& d : spy.draws) expect(d.palette.empty(), "CPU fallback has no palette");
     const gfx::VertexStream s0 = spy.draws[0].streams[0];
     const gfx::VertexStream s1 = spy.draws[1].streams[0];
     expect(s0.buffer != nullptr && s1.buffer != nullptr &&
@@ -1620,6 +1660,8 @@ int main() {
     test_with_default_normals_fast_path(spy);
     test_static_batch_skip_and_coalesce(spy);
     test_skinned_opaque_forward_add_batch(spy);
+    test_skinned_opaque_forward_add_batch(spy, 1);
+    test_skinned_opaque_forward_add_batch(spy, 2);
 
     set_device_for_test(nullptr);
     return radical::test::summary("opaque_forward_add_batch");

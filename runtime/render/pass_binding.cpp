@@ -36,6 +36,7 @@
 #include "render/material.h"
 #include "render/ring_space.h"
 #include "render/sprite.h"
+#include "render/skinning.h"
 #include "render/texture_pack.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
@@ -991,6 +992,7 @@ void submit_pass_ranges(const PreparedPass& pp, gfx::DrawCall geometry, const gf
         for (const auto& s : pp.samplers)
             if (s.stage == stage) dev->set_sampler(stage, s.slot, s.sampler);
     }
+    if (!geometry.resolve_vertices(pp.programs.vs)) return;
     geometry.vs = pp.programs.vs;
     geometry.ps = pp.programs.ps;
     geometry.state = pp.state;
@@ -1110,6 +1112,7 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
 
 bool draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
                         const PairPrograms& programs, const Props& props, const DrawEnv& env, gfx::DrawCall geometry) {
+    if (!geometry.resolve_vertices(programs.vs)) return false;
     bind_stage_direct(dev, gfx::Stage::Vertex, vs, programs.vs, env, props);
     bind_stage_direct(dev, gfx::Stage::Fragment, ps, programs.ps, env, props);
     geometry.vs = programs.vs;
@@ -3160,6 +3163,8 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     geometry.index_count = call.index_count;
     geometry.first_index = call.first_index;
     geometry.base_vertex = call.base_vertex;
+    geometry.uniform_buffers = call.uniform_buffers;
+    if (call.vertex_source && !call.vertex_source->resolve(geometry.vs, geometry)) return false;
     if (ranges && range_count > 0) {
         dev->draw_indexed_ranges(geometry, ranges, range_count);
         return true;
@@ -3432,6 +3437,8 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
     geometry.index_count = call.index_count;
     geometry.first_index = call.first_index;
     geometry.base_vertex = call.base_vertex;
+    geometry.uniform_buffers = call.uniform_buffers;
+    if (call.vertex_source && !call.vertex_source->resolve(geometry.vs, geometry)) return false;
     if (ranges && range_count > 0) {
         dev->draw_indexed_ranges(geometry, ranges, range_count);
         return true;
@@ -4754,6 +4761,7 @@ struct OpaqueForwardAddEntry {
     bool has_scissor = false;
     gfx::Viewport scissor{};
     gfx::DrawCall call{};
+    std::unique_ptr<SavedUniformBuffer> uniforms;
     uint32_t attrib_first = 0;
     uint8_t attrib_count = 0;
     uint32_t range_first = 0;
@@ -4824,11 +4832,15 @@ void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t li
     e.has_scissor = has_scissor;
     e.scissor = scissor;
     e.call = call;
-    e.call.attribs = nullptr;
+    if (!e.call.resolve_vertices(add_pc.programs.vs)) return;
+    if (e.call.uniform_buffers) {
+        e.uniforms = std::make_unique<SavedUniformBuffer>(*e.call.uniform_buffers);
+        e.call.uniform_buffers = &e.uniforms->binding;
+    }
     e.attrib_first = uint32_t(b.attribs.size());
-    e.attrib_count = uint8_t(std::clamp(call.attrib_count, 0, 18));
-    if (e.attrib_count > 0 && call.attribs) {
-        b.attribs.insert(b.attribs.end(), call.attribs, call.attribs + e.attrib_count);
+    e.attrib_count = uint8_t(std::clamp(e.call.attrib_count, 0, 18));
+    if (e.attrib_count > 0 && e.call.attribs) {
+        b.attribs.insert(b.attribs.end(), e.call.attribs, e.call.attribs + e.attrib_count);
     } else {
         e.attrib_count = 0;
     }
@@ -4837,7 +4849,8 @@ void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t li
     if (e.range_count > 0) {
         b.ranges.insert(b.ranges.end(), ranges, ranges + e.range_count);
     }
-    b.entries.push_back(e);
+    e.call.attribs = nullptr;
+    b.entries.push_back(std::move(e));
     b.pending_write_mask |= add_write_mask;
     detail::g_opaque_fwdadd_has_pending = true;
 }
@@ -6897,6 +6910,8 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         call.index_count = geometry.index_count;
         call.first_index = geometry.first_index;
         call.base_vertex = geometry.base_vertex;
+        call.uniform_buffers = geometry.uniform_buffers;
+        if (geometry.vertex_source && !geometry.vertex_source->resolve(call.vs, call)) return LegacyCachedResult::Handled;
         if (ranges && range_count > 0) {
             dev->draw_indexed_ranges(call, ranges, range_count);
         } else {
@@ -7791,6 +7806,11 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
             geometry.index_count = draw_geom.index_count;
             geometry.first_index = draw_geom.first_index;
             geometry.base_vertex = draw_geom.base_vertex;
+            geometry.uniform_buffers = draw_geom.uniform_buffers;
+            if (draw_geom.vertex_source && !draw_geom.vertex_source->resolve(geometry.vs, geometry)) {
+                g_lit_block = nullptr;
+                continue;
+            }
             if (ranges && range_count > 0) {
                 dev->draw_indexed_ranges(geometry, ranges, range_count);
             } else {
@@ -8477,10 +8497,41 @@ void detail::submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, c
     }
 }
 
+// Conservative pre-skin lookahead. The actual selected VS is checked again
+// at submission (including lit variants and separately queued final passes).
+bool detail::material_may_skin(const Material* mat, size_t bones) {
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data)
+        return false;
+    const auto& sd = *mat->shader->data;
+    const auto* sub = sd.active();
+    if (!sub) return false;
+    auto matches = [&](const ShaderPass& pass, const std::vector<std::string>& kw) {
+        const auto* vs = select_variant(sd, pass.vs, kw);
+        const auto* ps = select_variant(sd, pass.ps, kw);
+        return vs && ps && supports_gpu_skin(pair_programs(*vs, *ps).vs, bones, true);
+    };
+    for (const auto& pass : sub->passes) {
+        const auto mode = light_mode_of(pass);
+        if (pass.type || mode == LightMode::NotDrawn) continue;
+        if (matches(pass, mat->keywords)) return true;
+        if (mode == LightMode::PrePassFinal || mode == LightMode::ForwardBase) {
+            auto kw = mat->keywords;
+            if (mode == LightMode::PrePassFinal) {
+                kw.emplace_back("LIGHTPROBE_SH");
+                if (current_cam_env().want_hdr) kw.emplace_back("UNITY_HDR_ON");
+            } else {
+                add_base_keywords(kw, false);
+            }
+            if (matches(pass, kw)) return true;
+        }
+    }
+    return false;
+}
+
 void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                                      const PropertySheet* override_props,
                                      const std::vector<std::string>* extra_keywords, const gfx::VertexStream* skinned,
-                                     TransformWorldCache* tcache, uint32_t world_idx) {
+                                     TransformWorldCache* tcache, uint32_t world_idx, gfx::VertexSource* source) {
     if (!device() || !mesh || mesh->is_destroyed() || !material || material->is_destroyed() || !material->shader ||
         material->shader->is_destroyed() || !material->shader->data)
         return;
@@ -8489,12 +8540,13 @@ void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& wor
     if (!sub) return;
     // A triangle or quad submesh whose vertices all sit at one point covers no pixel, unless the vertex shader moves
     // them apart: nothing to draw, and no texture of the material needs to be on the device for it.
-    if (!skinned && mesh->positions_collapsed()) {
+    if (!skinned && !source && mesh->positions_collapsed()) {
         const int topo = mesh->topology(submesh);
         if ((topo == 0 || topo == 2) && !material_may_displace_ui_vertices(material, extra_keywords)) return;
     }
     MeshCall mc;
-    if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned)) return;
+    if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned, source != nullptr)) return;
+    mc.call.vertex_source = source;
 
     const LightTarget* target = light_target();
     if (target && target->casting) {
@@ -8502,6 +8554,7 @@ void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& wor
         if (material->queue() <= 2500) {
             const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
             Props props{override_props, &material->props, &sd, nullptr};
+            if (!mc.call.resolve_vertices(nullptr)) return;
             submit_shadow_caster(world, mc.call, target->casting, shadow_cutout(*sub, props, *kws));
         }
         return;

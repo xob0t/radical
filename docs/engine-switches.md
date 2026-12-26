@@ -9,6 +9,7 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | Variable | Read | Behavior (when off, or default if opt-in) | Reader |
 |---|---|---|---|
 | `RADICAL_BATCHING` | once | Disables frame/material batching, tilemap bucketing, and canvas overlay compositing. | `runtime/render/batching.cpp` |
+| `RADICAL_GPU_SKIN` | once | Default **on** for reflected Vita palette programs. `0` forces CPU deformation. See [GXM shader buffers](#gxm-shader-buffers). | `runtime/render/skinning.cpp` |
 | `RADICAL_PARALLEL_SKIN` | once (test hook) | Disables worker dispatch for CPU skinning. The main thread uses the same packed runs and ring writes. | `runtime/render/skinning.cpp` |
 | `RADICAL_DYNAMIC_BATCHING_3D` | once (test hook) | Disables Unity-style 3D dynamic mesh batching for contiguous small non-skinned `MeshRenderer` draws (`<= 300` verts, `<= 900` attributes; also off when `RADICAL_BATCHING=0`). | `runtime/render/batching.cpp` |
 | `RADICAL_DRAW_PLAN` | once | Disables per-material pass draw plans (`execute_pass_draw_plan`); falls back to `draw_pass_resolved`. | `runtime/render/pass_binding.cpp` |
@@ -76,3 +77,68 @@ On Vita, `RADICAL_SHADER_CACHE=<path|none>` overrides the precompiled GXP cache 
 - New switches default **on**, read via `env_switch`, log once when disabled, and are documented here in the same PR.
 - Verify equivalence under `RADICAL_FIXED_DT` + `RADICAL_STATE_HASH=1` + screenshots via `tools/state_diff.py` ([run-harness.md](run-harness.md#state-hash)).
 - Retire a switch in its own PR (after checking all ports' scripts/docs) with a full gate and performance evidence.
+
+## GXM shader buffers
+
+GXM reflects `BUFFER[0]` through `BUFFER[13]` independently of Unity constant-buffer slots.
+A draw may supply a linked list of `gfx::UniformBufferBinding` records in `DrawCall::uniform_buffers`.
+Each record specifies a stage, slot, pointer and byte size. The bytes must cover every shader read
+and remain valid until submission returns. Explicit bindings take precedence over automatic bindings.
+Missing required buffers reject the draw. Existing shaders using only the default buffer are unchanged.
+
+### Vertex skinning
+
+Declare these inputs on the vertex entry point and the array at global scope. The example uses
+64 bones. Each bone consumes three consecutive float4 rows (48 bytes). Capacity is the smaller of
+the reflected byte and element limits, capped at 256 bones.
+
+```cg
+uniform float4 u_SkinBones[192] : BUFFER[0];
+
+void deform(inout float3 p, inout float3 n, float4 indices, float4 weights) {
+    float4 w = weights / dot(weights, float4(1,1,1,1));
+    float4 a = 0, b = 0, c = 0;
+    for (int k = 0; k < 4; ++k) {
+        int j = 3 * (int)indices[k];
+        a += w[k] * u_SkinBones[j];
+        b += w[k] * u_SkinBones[j+1];
+        c += w[k] * u_SkinBones[j+2];
+    }
+    float4 v = float4(p, 1);
+    p = float3(dot(a,v), dot(b,v), dot(c,v));
+    n = float3(dot(a.xyz,n), dot(b.xyz,n), dot(c.xyz,n));
+    if (dot(n,n) > 0) n = normalize(n);
+}
+// main inputs include float4 indices : BLENDINDICES, float4 weights : BLENDWEIGHT
+```
+
+Call `deform` before the usual object-to-world transform. Transform tangent xyz like the normal
+and preserve tangent w. Rows represent `inverse(root_world) * bone_world * bind_pose`.
+The immutable 12-byte stream uses four U8 indices and four F16 weights. Renormalize in float as
+shown to account for half rounding. CPU arithmetic can differ slightly. Keep all four input lanes.
+Invalid or unbound vertices, missing joints, excessive bone counts, shear, nonuniform scale or
+different scales between bones select CPU deformation. Passes without the contract also use CPU
+deformation. Rigid and already-deformed draws using the palette shader receive identity bone zero
+and weights (1,0,0,0). BakeMesh and the standard depth and shadow programs retain their CPU paths.
+
+### Camera globals
+
+Opt in by reflection on either stage. Use the same struct in both stages to share identical bytes.
+Choose members from that stage's Unity reflection, using the original names and matrix ordering.
+
+```cg
+struct CameraGlobals {
+    float4 unity_MatrixVP[4];
+    float4 _WorldSpaceCameraPos;
+    float4 _Time;
+};
+uniform CameraGlobals u_PerCamera : BUFFER[1];
+```
+
+Access members as `u_PerCamera._Time`, etc. Remove their separate default uniform declarations.
+The automatic packer accepts float scalars, float vectors, and float4 arrays. It uses the existing
+pass bindings, so light, spherical harmonic, and custom global fields work the same way. Unmapped
+members and padding are zero. Keep draw-dependent data in the default buffer. The device uploads
+the block once while its layout and field bytes remain unchanged, even if object matrices elsewhere
+in the source constants change. Updated lights, camera state, or overrides refresh the block, as
+does a new frame or transient ring wrap. No camera environment switch is required.

@@ -416,10 +416,12 @@ public:
     // Index count after triangle/quad expansion, or zero if the mesh cannot join a CPU batch.
     uint32_t dynamic_batch_index_count();
 
+    // Prepare immutable interleaved indices/weights on first use, per mesh revision.
+    bool prepare_gpu_skin();
     // A draw of one submesh from the device copies (made now if needed). False if the mesh has
     // nothing to draw there. The call borrows attribs or the mesh layout until the next geometry() call.
     bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
-                  const gfx::VertexStream* skinned = nullptr);
+                  const gfx::VertexStream* skinned = nullptr, bool gpu_skin = false);
     // Returns the GPU index buffer slice for `submesh` (uploading if needed). False if empty or failed.
     bool submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
                             int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count);
@@ -470,6 +472,11 @@ private:
             std::vector<uint32_t> first_index;
             std::vector<uint32_t> index_count;
         } packed_ib;
+        struct SkinStream {
+            uint64_t revision = 0;
+            gfx::Device* device = nullptr;
+            std::unique_ptr<gfx::Buffer> buffer;
+        } gpu_skin;
         struct GeoCache {
             const gfx::Device* dev = nullptr;
             uint64_t rev = 0;
@@ -477,7 +484,7 @@ private:
             int stream_count = 0;
             gfx::VertexAttrib attribs[kChannels]{};
             gfx::VertexStream streams[kChannels]{};
-            bool skinned = false;
+            bool skinned = false, gpu_skin = false;
             bool sub0_valid = false;
             bool sub0_index32 = false;
             gfx::Topology sub0_topology = gfx::Topology::Triangles;

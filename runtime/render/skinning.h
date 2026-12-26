@@ -10,6 +10,8 @@
 
 #include "render/matrix.h"
 
+namespace radical::gfx { class Program; }
+
 namespace radical::render {
 
 class Mesh;
@@ -88,6 +90,18 @@ struct SkinBoneWorldStamp {
         valid = false;
     }
 };
+
+// Four unsigned indices and four normalized IEEE binary16 weights. Shader divides
+// by the decoded sum to remove the final half rounding error.
+struct GpuSkinVertex {
+    uint8_t indices[4];
+    uint16_t weights[4];
+};
+static_assert(sizeof(GpuSkinVertex) == 12);
+bool pack_gpu_skin_stream(const Mesh& mesh, std::vector<GpuSkinVertex>& out);
+bool pack_skin_palette(const SkinBonePoses& poses, std::vector<Vector4>& rows);
+bool gpu_skin_enabled();
+bool supports_gpu_skin(const gfx::Program* vs, size_t bones, bool enabled);
 
 // Opt-in pose-change tolerance from RADICAL_SKIN_POSE_EPS (default 0.0f = exact memcmp).
 float skin_pose_epsilon();

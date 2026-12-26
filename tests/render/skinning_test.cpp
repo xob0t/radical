@@ -23,7 +23,9 @@
 #include <vector>
 
 #include "core/object.h"
+#include "core/unity_math.h"
 #include "gfx/device.h"
+#include "gfx/gxm/gxm_secondary.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/scene_internal.h"
@@ -256,6 +258,109 @@ void init_basic_mesh(Mesh& mesh, size_t nv, bool with_normals, bool with_tangent
     if (nv) mesh.set_indices(0, 0, tri, 3, false, 0);
     else mesh.set_submesh_count(1);
     mesh.set_bind_poses(binds);
+}
+
+void test_gpu_skin() {
+    Mesh mesh;
+    init_basic_mesh(mesh, 4, true, false, std::vector<Matrix4>(4, Matrix4::identity()));
+    uint32_t ids[] = {2,999,999,999, 1,2,0,0, 3,2,1,0, 1,0,2,3};
+    float weights[] = {2,0,0,0, 2,3,0,0, 0.1f,0.2f,0.3f,0.4f, 1,2,3,4};
+    auto update = [&] {
+        mesh.set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<uint8_t*>(weights), 4);
+        mesh.set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<uint8_t*>(ids), 4);
+    };
+    update();
+    std::vector<GpuSkinVertex> stream;
+    expect(pack_gpu_skin_stream(mesh, stream), "pack one/two/four influences");
+    expect(stream.size() == 4 && stream[0].indices[0] == 2 && stream[0].indices[1] == 0 &&
+           stream[0].weights[0] == 0x3c00, "single influence normalized and unused lanes safe");
+    SkinBonePoses poses;
+    for (int i = 0; i < 4; ++i) {
+        poses.valid.push_back(1);
+        poses.poses.push_back(Matrix4::trs({float(i) * 0.2f, -0.3f, float(i) * -0.5f},
+            quat_axis_angle({1,2,3}, 0.4f * i), {1.5f, 1.5f, 1.5f}));
+    }
+    std::vector<Vector4> rows;
+    expect(pack_skin_palette(poses, rows) && rows.size() == 12, "three rows per pose");
+    std::vector<uint8_t> cpu;
+    uint32_t stride = 0;
+    expect(skin_vertices_packed(mesh, poses, cpu, stride), "CPU reference skin");
+    for (size_t v = 0; v < 4; ++v) {
+        float p[4], n[4];
+        mesh.channel(0)->read_floats(v, p);
+        mesh.channel(1)->read_floats(v, n);
+        float w[4], sum = 0, pos[3]{}, normal[3]{};
+        for (int j = 0; j < 4; ++j) sum += (w[j] = unity_math::half_to_float(stream[v].weights[j]));
+        expect(near_f(sum, 1, 0.0005f), "normalized within half precision");
+        for (int j = 0; j < 4; ++j) {
+            for (int r = 0; r < 3; ++r) {
+                const Vector4 row = rows[3 * stream[v].indices[j] + r];
+                pos[r] += w[j] / sum * (row.x*p[0] + row.y*p[1] + row.z*p[2] + row.w);
+                normal[r] += w[j] / sum * (row.x*n[0] + row.y*n[1] + row.z*n[2]);
+            }
+        }
+        SkinnedPosNormal expected;
+        std::memcpy(&expected, cpu.data() + stride * v, sizeof expected);
+        expect(near_v3({pos[0],pos[1],pos[2]}, expected.position, 0.001f), "GPU position parity");
+        expect(near_v3(ref_unit({normal[0],normal[1],normal[2]}), expected.normal, 0.001f), "GPU normal parity");
+    }
+    poses.valid[1] = 0;
+    expect(!pack_skin_palette(poses, rows), "missing joint falls back");
+    poses.valid[1] = 1;
+    poses.poses[1] = Matrix4::scale(2,2,2);
+    expect(!pack_skin_palette(poses, rows), "different uniform bone scales fall back");
+    poses.poses[1] = Matrix4::scale(1,2,3);
+    expect(!pack_skin_palette(poses, rows), "nonuniform bone falls back");
+    weights[0] = 0;
+    update();
+    expect(!pack_gpu_skin_stream(mesh, stream), "unbound vertex keeps CPU rest pose");
+    weights[0] = 1;
+    ids[0] = 255;
+    update();
+    mesh.set_bind_poses(std::vector<Matrix4>(256, Matrix4::identity()));
+    expect(pack_gpu_skin_stream(mesh, stream) && stream[0].indices[0] == 255, "last byte index legal");
+    ids[0] = 256;
+    update();
+    expect(!pack_gpu_skin_stream(mesh, stream), "out of range index cannot wrap");
+    mesh.set_bind_poses(std::vector<Matrix4>(257, Matrix4::identity()));
+    expect(!pack_gpu_skin_stream(mesh, stream), "oversize skeleton falls back");
+}
+
+void test_secondary_buffers() {
+    using namespace gfx::gxm;
+    gfx::Program vs;
+    vs.inputs = {{gfx::Semantic::BlendIndices}, {gfx::Semantic::BlendWeight}};
+    expect(!supports_gpu_skin(&vs, 64, true), "absence is opt-out");
+    expect(add_secondary_buffer(vs, 0, 3072, "") &&
+           add_secondary_member(vs, 0, "u_SkinBones", 0, 4, 192, true), "anonymous palette reflection");
+    expect(supports_gpu_skin(&vs, 64, true) && !supports_gpu_skin(&vs, 65, true) &&
+           !supports_gpu_skin(&vs, 64, false), "shader capacity and switch");
+    vs.inputs.pop_back();
+    expect(!supports_gpu_skin(&vs, 1, true), "requires both inputs");
+    expect(add_secondary_buffer(vs, 13, 16, "Custom") && !add_secondary_buffer(vs, 14, 16, "") &&
+           !add_secondary_buffer(vs, 13, 16, "Duplicate"), "secondary slot range and uniqueness");
+    expect(add_secondary_buffer(vs, 1, 96, "") &&
+           add_secondary_member(vs, 1, "u_PerCamera.unity_MatrixVP", 0, 4, 4, true) &&
+           add_secondary_member(vs, 1, "u_PerCamera._Time", 20, 4, 1, true), "camera word offsets");
+    gfx::ProgramLayout layout;
+    layout.constants = {{"unity_MatrixVP", 0, 64, 64}, {"_Time", 1, 0, 16}};
+    auto copies = camera_copies(*vs.uniform_buffer(1), layout);
+    std::vector<uint8_t> slots[2] = {std::vector<uint8_t>(128, 17), std::vector<uint8_t>(16, 29)};
+    SecondaryUpload upload;
+    upload.camera(96, copies, slots);
+    expect(upload.bytes[0] == 17 && upload.bytes[63] == 17 && upload.bytes[64] == 0 &&
+           upload.bytes[80] == 29, "camera fields and padding");
+    upload.epoch = 7;
+    upload.address = &vs;
+    slots[0][0]++;
+    upload.camera(96, copies, slots);
+    expect(upload.current(7) && !upload.current(8), "object change reuses camera until wrap");
+    slots[1][0]++;
+    upload.camera(96, copies, slots);
+    expect(!upload.current(7) && upload.bytes[80] == 30, "camera change requires upload");
+    expect(upload.assign(slots[0].data(), 48) && !upload.assign(slots[0].data(), 48), "palette byte dedup");
+    slots[0][47]++;
+    expect(upload.assign(slots[0].data(), 48), "palette change invalidates upload");
 }
 
 void test_rigid_single_bone_any_k() {
@@ -1959,6 +2064,8 @@ void test_shared_skeleton_frame_pose_cache() {
 }  // namespace
 
 int main() {
+    test_gpu_skin();
+    test_secondary_buffers();
     test_rigid_single_bone_any_k();
     test_skinning_math_parity();
     test_packed_skin_stream_parity();

@@ -214,6 +214,27 @@ struct BlendState {
     bool enabled() const { return !(src == 1 && dst == 0 && src_alpha == 1 && dst_alpha == 0 && op == 0 && op_alpha == 0); }
 };
 
+// Explicit shader buffers are independent of the Unity constant slots. GXP describes
+// the buffer and its named members in separate parameter records.
+struct UniformBufferLayout {
+    struct Member {
+        std::string name;
+        uint32_t offset, components, elements;
+        bool f32;
+    };
+    uint32_t slot, bytes;
+    std::string name;
+    std::vector<Member> members;
+};
+
+struct UniformBufferBinding {
+    Stage stage;
+    uint32_t slot;
+    const void* data;
+    size_t size;
+    const UniformBufferBinding* next = nullptr;
+};
+
 class Program {
 public:
     virtual ~Program() = default;
@@ -221,6 +242,12 @@ public:
     virtual bool reads_texture_slot(int) const { return true; }
     Stage stage = Stage::Vertex;
     std::string debug_name;
+    std::vector<UniformBufferLayout> uniform_buffers;
+    const UniformBufferLayout* uniform_buffer(uint32_t slot) const {
+        for (const auto& b : uniform_buffers)
+            if (b.slot == slot) return &b;
+        return nullptr;
+    }
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
     uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
     // Fragment programs: writes custom depth (DXBC OSGN SV_Depth* / GXM depth replace).
@@ -302,7 +329,22 @@ struct DrawIndexRange {
     uint32_t index_count = 0;
 };
 
+struct DrawCall;
+// A renderer may defer vertex selection until it knows the actual pass variant.
+// Resolve before submitting or queuing the draw. No backend retains this source.
+struct VertexSource {
+    virtual bool resolve(Program* vs, DrawCall& call) = 0;
+};
+
 struct DrawCall {
+    VertexSource* vertex_source = nullptr;
+    // Borrowed until draw returns. Backends without secondary reflection ignore these.
+    const UniformBufferBinding* uniform_buffers = nullptr;
+    bool resolve_vertices(Program* program) {
+        auto* source = vertex_source;
+        vertex_source = nullptr;
+        return !source || source->resolve(program, *this);
+    }
     Program* vs = nullptr;
     Program* ps = nullptr;
     PipelineState state;
@@ -327,6 +369,7 @@ struct DrawCall {
 class Device {
 public:
     virtual ~Device() = default;
+    virtual bool supports_uniform_buffers() const { return false; }
 
     // --- resources ---
     // data: mip 0 rows, tightly packed unless pitch is given (bytes per row). May be null.
