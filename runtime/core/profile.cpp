@@ -55,6 +55,8 @@ std::atomic<bool> g_scripts_timed{true};
 Scope* g_top = nullptr;      // the innermost timed scope on that thread
 uint64_t g_covered_ns = 0;   // the outermost scopes' time on it
 double g_started_ms = -1;    // the process's age when the main thread was set
+uint64_t g_started_ns = 0;   // now_ns() when the main thread was set
+uint64_t g_excluded_at_start_ns = 0;  // excluded time already accumulated before set_main_thread()
 // The current frame (frame_end): its serial, the counters it touched and its outermost scopes' time.
 uint64_t g_frame_serial = 1;
 std::vector<Counter*> g_frame_counters;
@@ -165,6 +167,10 @@ void set_main_thread() {
     g_main = std::this_thread::get_id();
 #endif
     g_started_ms = platform::process_age_ms();
+    g_started_ns = now_ns();
+    g_excluded_at_start_ns = g_excluded_ns;
+    if (g_excluding.load(std::memory_order_relaxed) > 0 && g_started_ns > g_excluded_open_ns)
+        g_excluded_at_start_ns += g_started_ns - g_excluded_open_ns;
     detail::g_enabled.store(on, std::memory_order_relaxed);
     const char* sv = std::getenv("RADICAL_PROFILE_SCRIPTS");
     g_scripts_timed.store(!(sv && std::strcmp(sv, "0") == 0), std::memory_order_relaxed);
@@ -219,7 +225,6 @@ void Scope::leave_slow() {
     c_->frame_self_ns += self_fdt;
     g_top = parent_;
     if (parent_) {
-        parent_->child_ns_ += fdt;
         parent_->child_frame_ns_ += fdt;
     } else {
         g_covered_ns += fdt;
@@ -345,7 +350,14 @@ void log(const char* when, int top) {
         if (c->calls.load()) all.push_back(c);
     std::sort(all.begin(), all.end(), [](Counter* a, Counter* b) { return a->self_ns.load() > b->self_ns.load(); });
     const double raw_wall = platform::process_age_ms() - g_started_ms;
-    const double excl_ms = double(g_excluded_ns) * 1e-6;
+    uint64_t excl_total = g_excluded_ns;
+    if (g_excluding.load(std::memory_order_relaxed) > 0) {
+        const uint64_t tnow = now_ns();
+        if (tnow > g_excluded_open_ns) excl_total += tnow - g_excluded_open_ns;
+    }
+    const uint64_t excl_since_start =
+        excl_total > g_excluded_at_start_ns ? excl_total - g_excluded_at_start_ns : 0;
+    const double excl_ms = double(excl_since_start) * 1e-6;
     const double wall = raw_wall > excl_ms ? raw_wall - excl_ms : 0.0;
     const double covered = double(g_covered_ns) * 1e-6;
     RLOG("profile", "%s: %.0f ms since the profile started; %.0f ms in timed scopes, %.0f ms outside them (the game's own "

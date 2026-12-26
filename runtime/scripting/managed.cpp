@@ -937,6 +937,7 @@ std::string exception_stack_trace(Il2CppException* exc) {
     char trace[8192];
     trace[0] = '\0';
     il2cpp::il2cpp_format_stack_trace(exc, trace, sizeof trace);
+    trace[sizeof trace - 1] = '\0';
     return trace;
 }
 
@@ -1028,11 +1029,14 @@ void deliver_worker_logs() {
     char message[4096];
     message[0] = '\0';
     il2cpp::il2cpp_format_exception(exc, message, sizeof message);
+    message[sizeof message - 1] = '\0';
     std::string stack = exception_stack_trace(exc);
     // Unity logs an exception a script call throws through Debug.LogException: logMessageReceived sees every one.
     if (g_log_callback_defined.load(std::memory_order_acquire) && !t_in_log_callback) {
         send_log_callback(exception_log_condition(message), stack, 4);
     }
+    constexpr size_t kMaxStoredTrace = 8191;
+    if (stack.size() > kMaxStoredTrace) stack.resize(kMaxStoredTrace);
     if (increment_existing_exception(method, what, message, stack)) return;
     std::string method_name;
     if (method) {
@@ -1055,6 +1059,7 @@ void deliver_worker_logs() {
         inner_message[0] = '\0';
         auto* ie = reinterpret_cast<Il2CppException*>(inner);
         il2cpp::il2cpp_format_exception(ie, inner_message, sizeof inner_message);
+        inner_message[sizeof inner_message - 1] = '\0';
         std::string inner_stack = exception_stack_trace(ie);
         RERROR("managed", "  inner exception %d: %s", depth, inner_message);
         RERROR("managed", "    managed stack:\n%s", inner_stack.empty() ? "  (empty)" : inner_stack.c_str());

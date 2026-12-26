@@ -57,9 +57,12 @@ public:
     bool increment_if_present(const void* method, const char* where, const char* text, const std::string& trace) {
         build_key(method, where ? where : "", text ? text : "", trace);
         auto it = index_.find(key_buf_);
-        if (it == index_.end()) return false;
-        records_[it->second].count++;
-        return true;
+        const bool hit = (it != index_.end());
+        if (hit) records_[it->second].count++;
+        if (key_buf_.capacity() > 16384) {
+            std::string().swap(key_buf_);
+        }
+        return hit;
     }
 
     const std::vector<ExceptionRecord>& records() const { return records_; }

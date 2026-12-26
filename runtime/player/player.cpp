@@ -1043,12 +1043,12 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
             if (!method) continue;
             slot = report::message_slot(m.full_name + "." + message);
             if constexpr (Profiled) {
-                if (!sc)
+                if (!sc && profile::scripts_timed())
                     sc = profile::script_counter(klass, class_assembly_name(klass), m.full_name.c_str(), message);
             }
             if (direct_lookup) direct_fn = direct_lookup(method);
         } else if constexpr (Profiled) {
-            if (!sc) [[unlikely]] {
+            if (!sc && profile::scripts_timed()) [[unlikely]] {
                 if (Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire)) {
                     sc = profile::script_counter(klass, class_assembly_name(klass),
                                                  messages_of(klass).full_name.c_str(), message);
@@ -5138,7 +5138,7 @@ int run(const Options& options) {
     const bool limited = options.frames > 0;
     const bool prof_on = profile::enabled();
     using SendAllFn = void (*)(const MethodInfo* Messages::*, const char*, const std::string&);
-    const SendAllFn send_all = prof_on ? &send_all_profiled : &send_all_plain;
+    const SendAllFn send_all = (prof_on && profile::scripts_timed()) ? &send_all_profiled : &send_all_plain;
     profile::Counter* const c_phys3d_interp = prof_on ? profile::counter("physics3d: interpolate") : nullptr;
     profile::Counter* const c_phys2d_frame = prof_on ? profile::counter("physics2d: frame_update") : nullptr;
     profile::Counter* const c_nav_update = prof_on ? profile::counter("navigation: update") : nullptr;

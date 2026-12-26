@@ -116,8 +116,8 @@ private:
     void leave_slow();
     Counter* c_;
     Scope* parent_;
-    uint64_t start_ns_ = 0, child_ns_ = 0;
-    // For the frame's share: the excluded time when it began, and its children's time less theirs.
+    uint64_t start_ns_ = 0;
+    // Excluded time when this scope began, and its children's time less theirs.
     uint64_t excluded_start_ns_ = 0, child_frame_ns_ = 0;
 };
 
