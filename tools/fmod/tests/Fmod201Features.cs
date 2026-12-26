@@ -879,7 +879,8 @@ namespace Radical.Fmod
                 ""instruments"":[
                     {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100},
                     {""kind"":2,""clip"":-1,""children"":[0],""loopCount"":0,""volume"":0,""pitch"":0,""spawnRate"":100,""intervalMin"":5.0,""intervalMax"":5.0,""probability"":100},
-                    {""kind"":2,""clip"":-1,""children"":[0],""loopCount"":0,""volume"":0,""pitch"":0,""spawnRate"":100,""intervalMin"":5.0,""intervalMax"":5.0,""probability"":50}
+                    {""kind"":2,""clip"":-1,""children"":[0],""loopCount"":0,""volume"":0,""pitch"":0,""spawnRate"":100,""intervalMin"":5.0,""intervalMax"":5.0,""probability"":50},
+                    {""kind"":2,""clip"":-1,""children"":[0],""loopCount"":-1,""volume"":0,""pitch"":0,""spawnRate"":100,""intervalMin"":5.0,""intervalMax"":5.0,""probability"":50}
                 ],
                 ""events"":[
                     {
@@ -896,6 +897,14 @@ namespace Radical.Fmod
                         ""parameters"":[0],
                         ""placements"":[
                             {""instrument"":2,""start"":0,""length"":0,""async"":true,""sheet"":true,""volume"":0,""parameters"":[0],""minimum"":[0],""maximum"":[0],""invert"":[true]}
+                        ]
+                    },
+                    {
+                        ""path"":""event:/SheetScatterProbLoop"",""guid"":[73,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":20,""oneshot"":false,
+                        ""parameters"":[0],
+                        ""placements"":[
+                            {""instrument"":3,""start"":0,""length"":0,""async"":true,""sheet"":true,""volume"":0,""parameters"":[0],""minimum"":[0],""maximum"":[0],""invert"":[true]}
                         ]
                     }
                 ]
@@ -988,43 +997,47 @@ namespace Radical.Fmod
             Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst2, 1) == 0, "Stop SheetScatterPause2");
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst2) == 0, "Release SheetScatterPause2");
 
-            // Third scenario: eligible sheet scatterer fails a 50% probability roll before pause;
-            // pausing and resuming without changing its condition must NOT reroll probability!
-            IntPtr descProb;
-            Assert(FmodNative.M_System_GetEvent(sys, "event:/SheetScatterProb", out descProb) == 0, "GetEvent SheetScatterProb");
-            int rejectedCount = 0;
-            for (int attempt = 0; attempt < 32; attempt++)
+            // Third scenario: eligible sheet scatterer (both loopCount=0 and loopCount=-1) fails a 50%
+            // probability roll before pause; pausing and resuming must NOT reroll probability!
+            string[] probEvents = new string[] { "event:/SheetScatterProb", "event:/SheetScatterProbLoop" };
+            for (int pe = 0; pe < probEvents.Length; pe++)
             {
-                IntPtr instP;
-                Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(descProb, out instP) == 0, "CreateInstance SheetScatterProb");
-                UnityEngine.AudioSettings.dspTime = 0.0;
-                UnityEngine.Time.frameCount++;
-                UnityEngine.AudioSource.TotalPlays = 0;
-                Assert(FmodNative.FMOD_Studio_EventInstance_Start(instP) == 0, "Start SheetScatterProb");
-                FmodRuntime.LateTick();
-                if (UnityEngine.AudioSource.TotalPlays == 0)
+                IntPtr descProb;
+                Assert(FmodNative.M_System_GetEvent(sys, probEvents[pe], out descProb) == 0, "GetEvent " + probEvents[pe]);
+                int rejectedCount = 0;
+                for (int attempt = 0; attempt < 32; attempt++)
                 {
-                    rejectedCount++;
-                    // Pause and resume 8 times — must never reroll probability and play a grain!
-                    for (int r = 0; r < 8; r++)
+                    IntPtr instP;
+                    Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(descProb, out instP) == 0, "CreateInstance " + probEvents[pe]);
+                    UnityEngine.AudioSettings.dspTime = 0.0;
+                    UnityEngine.Time.frameCount++;
+                    UnityEngine.AudioSource.TotalPlays = 0;
+                    Assert(FmodNative.FMOD_Studio_EventInstance_Start(instP) == 0, "Start " + probEvents[pe]);
+                    FmodRuntime.LateTick();
+                    if (UnityEngine.AudioSource.TotalPlays == 0)
                     {
-                        UnityEngine.Time.frameCount++;
-                        UnityEngine.AudioSettings.dspTime += 0.05;
-                        Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(instP, true) == 0, "Pause SheetScatterProb");
-                        FmodNative.FMOD_Studio_System_Update(sys);
-                        UnityEngine.Time.frameCount++;
-                        UnityEngine.AudioSettings.dspTime += 0.05;
-                        Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(instP, false) == 0, "Resume SheetScatterProb");
-                        FmodNative.FMOD_Studio_System_Update(sys);
+                        rejectedCount++;
+                        // Pause and resume 8 times — must never reroll probability and play a grain!
+                        for (int r = 0; r < 8; r++)
+                        {
+                            UnityEngine.Time.frameCount++;
+                            UnityEngine.AudioSettings.dspTime += 0.05;
+                            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(instP, true) == 0, "Pause " + probEvents[pe]);
+                            FmodNative.FMOD_Studio_System_Update(sys);
+                            UnityEngine.Time.frameCount++;
+                            UnityEngine.AudioSettings.dspTime += 0.05;
+                            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(instP, false) == 0, "Resume " + probEvents[pe]);
+                            FmodNative.FMOD_Studio_System_Update(sys);
+                        }
+                        Assert(UnityEngine.AudioSource.TotalPlays == 0,
+                            probEvents[pe] + " rejected by probability must stay silent across pause/resume, got " + UnityEngine.AudioSource.TotalPlays);
                     }
-                    Assert(UnityEngine.AudioSource.TotalPlays == 0,
-                        "Previously active sheet scatterer rejected by probability must stay silent across pause/resume, got " + UnityEngine.AudioSource.TotalPlays);
+                    Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instP, 1) == 0, "Stop " + probEvents[pe]);
+                    Assert(FmodNative.FMOD_Studio_EventInstance_Release(instP) == 0, "Release " + probEvents[pe]);
+                    if (rejectedCount >= 4) break;
                 }
-                Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instP, 1) == 0, "Stop SheetScatterProb");
-                Assert(FmodNative.FMOD_Studio_EventInstance_Release(instP) == 0, "Release SheetScatterProb");
-                if (rejectedCount >= 4) break;
+                Assert(rejectedCount >= 4, "Expected at least 4 probability-rejected 50% trials for " + probEvents[pe] + ", got " + rejectedCount);
             }
-            Assert(rejectedCount >= 4, "Expected at least 4 probability-rejected 50% trials, got " + rejectedCount);
         }
 
         static int Main()

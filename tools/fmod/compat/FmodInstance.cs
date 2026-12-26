@@ -2844,8 +2844,11 @@ namespace Radical.Fmod
                     placementState[i].FadeInEnd = 0;
                 }
                 bool loops = Instrument(i).loopCount != 0 || (placementState[i].Leaf >= 0 && FmodRuntime.Data.instruments[placementState[i].Leaf].loopCount != 0);
-                bool newlyEligibleScatter = resuming && Instrument(i).kind == 2 && !placementState[i].WasActiveBeforePause;
-                if (!(resuming && !loops) || newlyEligibleScatter) Trigger(i, now, 0);
+                bool isScatter = Instrument(i).kind == 2;
+                bool shouldTrigger = isScatter
+                    ? (!resuming || !placementState[i].WasActiveBeforePause)
+                    : !(resuming && !loops);
+                if (shouldTrigger) Trigger(i, now, 0);
             }
         }
 
