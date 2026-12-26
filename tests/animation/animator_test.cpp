@@ -1247,6 +1247,27 @@ int main() {
     step(10, 0.1f);  // across the loop: motion keeps accumulating
     expect(near(mover->transform()->position().x, 3.0f, 1e-2f), "root motion accumulates across loops");
 
+    {
+        auto* root = make_go("NestedMover", nullptr);
+        auto* model = make_go("Model", root->transform())->transform();
+        make_go("Rig", model);
+        auto* avatar = new Avatar();
+        avatar->data.skeleton.ids = {0, h("Rig")};
+        avatar->data.motion_index = 1;
+        auto* a = new Animator();
+        root->add_component(a);
+        a->set_avatar(avatar);
+        a->controller = move_ctrl;
+        a->apply_root_motion = true;
+        anim::update_one(a, 0);
+        anim::update_one(a, .1f);
+        expect(near(anim::delta_position(a).x, .2f, 1e-3f) && near(model->local_position.x, 0),
+               "nested avatar keeps root displacement on the animator");
+        player::destroy_immediate(root);
+        retire_object(avatar);
+        flush_graveyard();
+    }
+
     // 6. Two layers: an override layer at weight 0.5 blends its alpha over the base layer's default, the same every
     //    frame (each layer pass starts from a clean accumulation).
     GameObject* root2 = make_go("root2", nullptr);
@@ -3867,6 +3888,231 @@ int main() {
         auto finalize_ctrl = [](RuntimeAnimatorController* c) {
             std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
         };
+
+        // Generic Avatar paths are relative to the model, including extra children
+        // and component curves. Layer masks still use the original clip hashes.
+        for (int depth : {1, 2}) {
+            auto* root = make_go("AnimatorRoot", nullptr);
+            auto* decoy = make_go("BoneB", make_go("Decoy", root->transform())->transform())->transform();
+            auto* parent = depth == 1 ? root->transform() : make_go("Wrap", root->transform())->transform();
+            auto* model = make_go("Model", parent);
+            auto* rig = make_go("Rig", model->transform())->transform();
+            auto* bone = make_go("BoneA", rig);
+            auto* tip = make_go("BoneB", bone->transform())->transform();
+            auto* extra = make_go("Extra", model->transform());
+            auto* sprite = new render::SpriteRenderer();
+            extra->add_component(sprite);
+            auto* avatar = new Avatar();
+            avatar->data.skeleton.ids = {0, h("Rig"), h("Rig/BoneA"), h("Rig/BoneA/BoneB")};
+            avatar->data.motion_index = 1;
+
+            auto pose = [&](float x) {
+                auto data = std::make_shared<anim::ClipData>();
+                for (auto path : {"Rig/BoneA", "Rig/BoneA/BoneB", "Extra"}) {
+                    auto b = pos_binding(path);
+                    b.first_curve = data->constants.size();
+                    data->bindings.push_back(b);
+                    data->constants.insert(data->constants.end(), {x, 0, 0});
+                }
+                auto color = prop_binding("Extra", 212, "m_Color.a");
+                color.first_curve = data->constants.size();
+                data->bindings.push_back(color);
+                data->constants.push_back(.25f);
+                return make_clip("Pose", 1, true, data);
+            };
+            anim::StateMachine base, upper;
+            base.states = {state("Base", 0)};
+            upper.states = {state("Upper", 1)};
+            anim::Layer mask;
+            mask.state_machine = 1;
+            mask.skeleton_mask = std::vector<uint32_t>{h("Rig/BoneA")};
+            auto* a = new Animator();
+            auto* low = pose(3);
+            auto* high = pose(9);
+            auto* ctrl = make_ctrl({low, high}, {}, {base, upper}, {anim::Layer{}, mask});
+            a->controller = ctrl;
+            finalize_ctrl(a->controller);
+            root->add_component(a);
+            anim::update_one(a, 0);
+            expect(near(tip->local_position.x, 0), "null avatar ignores nested paths");
+            a->set_avatar(avatar);
+            anim::update_one(a, 0);
+            expect(near(bone->transform()->local_position.x, 9) && near(tip->local_position.x, 3) &&
+                       near(decoy->local_position.x, 0), "nested avatar respects masks and ignores decoys");
+            expect(near(extra->transform()->local_position.x, 3) && near(sprite->color.a, .25f),
+                   "nested model resolves extra transform and component curves");
+            auto cache = a->bind_cache;
+            player::set_active(root, false);
+            step(1, .05f);
+            tip->local_position.x = 7;
+            player::set_active(root, true);
+            anim::update_one(a, 0);
+            bool fresh = false;
+            for (const auto& slot : a->runtime->slots)
+                if (slot.target == tip->instance_id && near(slot.def[0], 7)) fresh = true;
+            expect(cache && a->bind_cache == cache && fresh && near(tip->local_position.x, 3),
+                   "pooled nested bindings capture fresh defaults on a cache hit");
+            player::set_active(root, false);
+            step(1, .05f);
+            model->name = "Renamed";
+            player::set_active(root, true);
+            anim::update_one(a, 0);
+            expect(cache && a->bind_cache != cache && near(tip->local_position.x, 3),
+                   "renaming a wrapper rebuilds nested bindings");
+            tip->set_parent(decoy);
+            anim::rebind(a);
+            tip->local_position = {};
+            anim::update_one(a, 0);
+            expect(near(tip->local_position.x, 0), "reparented bone loses its model path");
+            tip->set_parent(bone->transform());
+            bone->name = "Other";
+            anim::rebind(a);
+            tip->local_position = {};
+            anim::update_one(a, 0);
+            expect(near(tip->local_position.x, 0), "renamed chain no longer matches");
+            bone->name = "BoneA";
+            auto* direct = make_go("Extra", root->transform())->transform();
+            anim::rebind(a);
+            extra->transform()->local_position = {};
+            anim::update_one(a, 0);
+            expect(near(direct->local_position.x, 3) && near(extra->transform()->local_position.x, 0),
+                   "direct paths precede model aliases");
+            a->set_avatar(nullptr);
+            tip->local_position = {};
+            anim::update_one(a, 0);
+            expect(near(tip->local_position.x, 0), "clearing the avatar drops nested bindings");
+            a->set_avatar(avatar);
+            a->keep_state_on_disable = depth == 2;
+            anim::update_one(a, 0);
+            cache = a->bind_cache;
+            player::set_active(root, false);
+            step(1, .05f);
+            expect(bool(a->runtime) == a->keep_state_on_disable, "sleep respects keep state");
+            retire_object(avatar);
+            flush_graveyard();
+            tip->local_position.x = 8;
+            player::set_active(root, true);
+            anim::update_one(a, 0);
+            expect(cache && a->bind_cache != cache && near(tip->local_position.x, 8),
+                   "retiring a sleeping avatar invalidates pooled and retained bindings");
+            player::destroy_immediate(root);
+            retire_object(ctrl);
+            retire_object(low);
+            retire_object(high);
+            flush_graveyard();
+        }
+
+        {
+            auto* root = make_go("NestedTracks", nullptr);
+            auto* partial = make_go("Partial", root->transform())->transform();
+            make_go("Rig", partial);
+            auto add_model = [&](const char* name) {
+                auto* model = make_go(name, root->transform())->transform();
+                auto* rig = make_go("Rig", model)->transform();
+                auto* bone = make_go("BoneA", rig)->transform();
+                return make_go("BoneB", bone);
+            };
+            auto* first = add_model("Model");
+            auto* second = add_model("Other");
+            auto* avatar = new Avatar();
+            avatar->data.skeleton.ids = {0, h("Rig"), h("Rig/BoneA"), h("Rig/BoneA/BoneB")};
+            auto* a = new Animator();
+            root->add_component(a);
+            a->set_avatar(avatar);
+            auto* tip = first->transform();
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {pos_binding("Rig/BoneA/BoneB")};
+            data->constants = {5, 0, 0};
+            auto* clip = make_clip("Nested", 1, true, data);
+            PlayableDirector director;
+            auto sample = [&]() {
+                tip->local_position.x = 0;
+                anim::set_timeline_pose(a, director.instance_id, {{{clip->instance_id, 0, 1}}});
+                anim::apply_timeline_now(a);
+                return tip->local_position.x;
+            };
+            expect(near(sample(), 5) && near(second->transform()->local_position.x, 0),
+                   "Timeline prefers the first complete model over a partial match and a later tie");
+            a->set_avatar(nullptr);
+            expect(near(sample(), 0), "Timeline drops aliases when the avatar is cleared");
+            auto* human = new Avatar();
+            human->data.skeleton.ids = avatar->data.skeleton.ids;
+            human->data.human.nodes.resize(1);
+            human->data.body = {0};
+            a->set_avatar(human);
+            expect(human->data.is_human() && near(sample(), 0), "Humanoid paths remain root-relative");
+            a->set_avatar(avatar);
+            expect(near(sample(), 5), "Timeline rebinds an existing clip after avatar assignment");
+            retire_object(avatar);
+            flush_graveyard();
+            expect(near(sample(), 0), "Timeline drops aliases when the avatar retires between frames");
+            anim::release_timeline(a, director.instance_id);
+            player::destroy_immediate(root);
+            retire_object(human);
+            retire_object(clip);
+            flush_graveyard();
+        }
+
+        for (bool material : {false, true}) {
+            auto* root = make_go("NestedController", nullptr);
+            auto* model = make_go("Model", root->transform())->transform();
+            auto* rig = make_go("Rig", model);
+            auto* extra = make_go("Extra", model);
+            auto* avatar = new Avatar();
+            avatar->data.skeleton.ids = {0, h("Rig")};
+            auto* a = new Animator();
+            root->add_component(a);
+            a->set_avatar(avatar);
+            auto data = std::make_shared<anim::ClipData>();
+            data->bindings = {pos_binding("Rig")};
+            data->constants = {4, 0, 0};
+            auto* mat = new render::Material();
+            auto* sprite = new render::SpriteRenderer();
+            rig->add_component(sprite);
+            if (material) {
+                mat->props.set_float(render::property_id("_Fade"), .1f);
+                sprite->push_shared_material(mat);
+                auto b = prop_binding("Rig", 212, "_Fade");
+                b.custom_type = anim::kCustomRendererMaterial;
+                b.attribute = (8u << 28) | (h("_Fade") & 0x0fffffffu);
+                b.first_curve = 3;
+                data->bindings.push_back(b);
+                data->constants.push_back(.6f);
+            }
+            auto* clip = make_clip("Original", 1, true, data);
+            anim::StateMachine sm;
+            sm.states = {state("Base", 0)};
+            auto* ctrl = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(ctrl);
+            auto* swap = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            swap->base_controller = ctrl;
+            a->controller = material ? ctrl : swap;
+            anim::update_one(a, 0);
+            if (material) {
+                auto* block = sprite->property_block_if_any();
+                auto* value = block ? block->find(render::property_id("_Fade")) : nullptr;
+                expect(a->runtime->compiled_plan->has_material_bindings && !a->bind_cache &&
+                           near(rig->transform()->local_position.x, 4) && value && near(value->as_float(), .6f),
+                       "uncached material controller binds nested transforms and renderer properties");
+            } else {
+                auto late = std::make_shared<anim::ClipData>();
+                late->bindings = {pos_binding("Extra")};
+                late->constants = {7, 0, 0};
+                auto* replacement = make_clip("Late", 1, true, late);
+                swap->overrides.set_override(clip, replacement);
+                anim::update_one(a, 0);
+                expect(a->runtime->paths_full && near(extra->transform()->local_position.x, 7),
+                       "late override resolves a new nested path from the bind snapshot");
+                retire_object(replacement);
+            }
+            player::destroy_immediate(root);
+            retire_object(swap);
+            retire_object(ctrl);
+            retire_object(clip);
+            retire_object(mat);
+            retire_object(avatar);
+            flush_graveyard();
+        }
 
         // 27a & 27b: AnimatorBindCache hits across SetActive cycles, root reparent, and unrelated renames while
         // refreshing defaults, and invalidates on subtree structural mutations.

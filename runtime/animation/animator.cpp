@@ -1463,7 +1463,10 @@ bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t wri
 namespace {
 
 bool has_same_bound_plan(const Animator* a, const AnimatorRuntime& rt, const Transform* root) {
-    return rt.bound && root && root->instance_id == rt.bound_root_id &&
+    const auto* av = live_avatar(a);
+    return rt.bound_avatar_id == (av ? av->instance_id : 0) &&
+           rt.bound_avatar_creation == (av ? av->creation : 0) &&
+           rt.bound && root && root->instance_id == rt.bound_root_id &&
            a->apply_root_motion == rt.bound_apply_root_motion && rt.compiled_plan &&
            controller_live(a) && compiled_controller_bindings(a->controller) == rt.compiled_plan;
 }

@@ -134,23 +134,103 @@ void collect_renderers(Transform* t, std::vector<int32_t>& out, int depth) {
 
 }  // namespace
 
-void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
-                        std::unordered_map<uint32_t, int32_t>& out, int depth) {
+namespace {
+bool live_child(const Transform* c) {
+    return c && !c->destroyed && !c->destroying && c->game_object &&
+           !c->game_object->destroyed && !c->game_object->destroying;
+}
+
+template<class Visit>
+void walk_paths(Transform* t, uint32_t prefix_crc, bool prefix_nonempty, int depth, const Visit& visit) {
     if (!t || depth > 64) return;
     for (Transform* c : t->children) {
-        if (!c || c->destroyed || !c->game_object) continue;
-        const std::string_view name = c->game_object->name.view();
+        if (!live_child(c)) continue;
+        const auto name = c->game_object->name.view();
         uint32_t crc = prefix_crc;
         if (prefix_nonempty) crc = crc32_update(crc, "/", 1);
         if (!name.empty()) crc = crc32_update(crc, name.data(), name.size());
-        const bool next_nonempty = prefix_nonempty || !name.empty();
-        out.emplace(crc ^ 0xffffffffu, c->instance_id);  // the first of same-named siblings wins, as in Unity
-        collect_paths_full(c, crc, next_nonempty, out, depth + 1);
+        visit(crc ^ 0xffffffffu, c);
+        walk_paths(c, crc, prefix_nonempty || !name.empty(), depth + 1, visit);
     }
+}
+}  // namespace
+
+void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
+                        std::unordered_map<uint32_t, int32_t>& out, int depth) {
+    walk_paths(t, prefix_crc, prefix_nonempty, depth, [&](uint32_t hash, Transform* c) {
+        out.emplace(hash, c->instance_id);  // The first of same-named siblings wins.
+    });
+}
+
+Avatar* live_avatar(const Animator* a) {
+    auto* av = fast_object_cast<Avatar>(a->avatar());
+    return av && !av->destroyed && !av->destroying ? av : nullptr;
+}
+
+// Generic skeleton paths are relative to the imported model. Humanoid retargeting
+// has its own bone mapping. Whether Unity aliases additional non-muscle curves
+// under a nested Humanoid wrapper is unverified, so leave those paths root-relative.
+std::unordered_map<uint32_t, int32_t> generic_model_paths(
+    const Avatar* avatar, Transform* root, const std::vector<AnimatorRuntimePathEntry>* snapshot) {
+    if (!avatar || avatar->data.is_human()) return {};
+    const auto& ids = avatar->data.skeleton.ids;
+    // Keep a per-candidate visit stamp beside the sorted hashes in one allocation.
+    // Duplicate siblings must not inflate a partial match into a complete one.
+    std::vector<uint32_t> skeleton;
+    skeleton.reserve(ids.size() * 2);
+    for (auto id : ids)
+        if (id) skeleton.push_back(id);
+    std::sort(skeleton.begin(), skeleton.end());
+    skeleton.erase(std::unique(skeleton.begin(), skeleton.end()), skeleton.end());
+    const size_t count = skeleton.size();
+    if (!count) return {};
+    skeleton.resize(count * 2);
+    const auto end = skeleton.begin() + count;
+    uint32_t stamp = 0;
+    Transform* best_model = nullptr;
+    int best_depth = 0;
+    size_t best_score = 0;
+    auto visit = [&](auto&& self, Transform* t, int depth) -> void {
+        if (depth > 64 || best_score == count) return;
+        for (auto* c : t->children) {
+            if (!live_child(c)) continue;
+            const auto name = c->game_object->name.view();
+            if (!std::binary_search(skeleton.begin(), end, crc32(name.data(), name.size()))) continue;
+            ++stamp;
+            size_t score = 0;
+            auto match = [&](uint32_t hash, Transform*) {
+                auto it = std::lower_bound(skeleton.begin(), end, hash);
+                if (it == end || *it != hash) return;
+                auto& seen = skeleton[count + (it - skeleton.begin())];
+                if (seen != stamp) ++score;
+                seen = stamp;
+            };
+            if (t == root && snapshot) {
+                for (const auto& path : *snapshot) match(path.hash, nullptr);
+            } else {
+                walk_paths(t, 0xffffffffu, false, depth, match);
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_model = t;
+                best_depth = depth;
+            }
+            break;
+        }
+        for (auto* c : t->children) {
+            if (best_score == count) break;
+            if (live_child(c)) self(self, c, depth + 1);
+        }
+    };
+    visit(visit, root, 0);
+    if (!best_model || best_model == root) return {};
+    std::unordered_map<uint32_t, int32_t> model;
+    collect_paths_full(best_model, 0xffffffffu, false, model, best_depth);
+    model.erase(0);  // Empty paths always address the Animator root.
+    return model;
 }
 
 namespace {
-
 // Single-pass bind-time DFS: captures renderers, full bind-time path snapshot (for any late override clips),
 // child name references (for ABA-free bind-cache validation), and directly resolves the controller's wanted
 // Transform paths without building an unordered_map or std::strings.
@@ -165,7 +245,7 @@ void collect_bind_hierarchy(Transform* t, uint32_t prefix_crc, bool prefix_nonem
         if (comp && is_culling_renderer(comp)) renderers.push_back(comp->instance_id);
     for (Transform* c : t->children) {
         if (!c || !c->game_object) continue;
-        if (c->destroyed) {
+        if (!live_child(c)) {
             collect_renderers(c, renderers, depth + 1);
             continue;
         }
@@ -1621,6 +1701,9 @@ void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) 
 }
 
 void bind(Animator* a, AnimatorRuntime& rt) {
+    const auto* av = live_avatar(a);
+    rt.bound_avatar_id = av ? av->instance_id : 0;
+    rt.bound_avatar_creation = av ? av->creation : 0;
     rt.bound = true;
     rt.paths_full = false;
     rt.slot_keys_built = false;
@@ -1673,7 +1756,9 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     // when hierarchy structure, controller plan, and global epochs are unchanged.
     if (plan && !plan->has_material_bindings && a->bind_cache) {
         const AnimatorBindCache& bc = *a->bind_cache;
-        if (bc.controller_id == a->controller->instance_id && bc.plan.get() == plan.get() &&
+        if (bc.avatar_id == rt.bound_avatar_id && bc.avatar_creation == rt.bound_avatar_creation &&
+            bc.controller_id == a->controller->instance_id &&
+            bc.plan.get() == plan.get() &&
             bc.root_transform_id == root->instance_id && bc.root_subtree_version == root->subtree_structure_version &&
             bc.id_change_epoch == cur_id_ep && bc.managed_class_ep == cur_mc_ep &&
             bc.registered_props_ver == cur_props_ver && bc.apply_root_motion == a->apply_root_motion) {
@@ -1766,6 +1851,18 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         collect_bind_hierarchy(root, 0xffffffffu, false, plan->unique_paths, plan->path_bloom0,
                                plan->path_bloom1, resolved, rt.path_snapshot, rt.renderers, child_names,
                                has_empty_child_name, 0);
+        if (av) {
+            const auto model = generic_model_paths(av, root, &rt.path_snapshot);
+            // Append aliases after direct paths for late override clips in materialize_path_snapshot.
+            for (auto [hash, id] : model) rt.path_snapshot.push_back({hash, id});
+            if (!model.empty()) {
+                for (size_t i = 0; i < npaths; ++i) {
+                    if (resolved[i]) continue;
+                    auto it = model.find(plan->unique_paths[i]);
+                    if (it != model.end()) resolved[i] = fast_object_cast<Transform>(find_object(it->second));
+                }
+            }
+        }
         rt.compiled_unique_slots.reserve(plan->unique.size());
         for (const auto& ub : plan->unique) {
             Transform* t = ub.path_index < 0 ? root : resolved[size_t(ub.path_index)];
@@ -1777,6 +1874,8 @@ void bind(Animator* a, AnimatorRuntime& rt) {
 
         if (!plan->has_material_bindings) {
             auto bc = std::make_shared<AnimatorBindCache>();
+            bc->avatar_id = rt.bound_avatar_id;
+            bc->avatar_creation = rt.bound_avatar_creation;
             bc->controller_id = a->controller->instance_id;
             bc->plan = std::move(plan);
             bc->root_transform_id = root->instance_id;
@@ -1813,6 +1912,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         a->bind_cache.reset();
         collect_renderers(root, rt.renderers, 0);
         collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
+        if (av) rt.paths.merge(generic_model_paths(av, root));
         rt.paths_full = true;
         for (AnimationClip* c : a->controller->all_clips()) {
             if (!c) continue;
