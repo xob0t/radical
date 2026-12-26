@@ -1,7 +1,7 @@
-"""Builds a game's code from Rewind-recovered IL into a GameAssembly.dll (Windows) or GameAssembly.so (Linux)
-that Radical can run on PC, or into a PS Vita VPK under Radical's engine (--arch armv7, docs/vita-game.md).
+"""Builds a game's Mono or Rewind-recovered IL into GameAssembly.dll (Windows), GameAssembly.so (Linux),
+a PS Vita VPK (armv7), or C++ sources for a static libnx build (switch-arm64).
 
-    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|linux-x64|armv7]
+    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|linux-x64|armv7|switch-arm64]
                                        [--backend il2cpp|dn2cpp] [--config Release|Master]
                                        [--recovered <assembly>]... [stage ...]
     python -I tools/recovered/build.py tools [--pack <game pack> | [--engine <dir>] --cecil <dll>]
@@ -50,6 +50,14 @@ docs/aot-runtime.md). The armv7 target is the PS Vita, and it builds with dn2cpp
 libil2cpp Vita track is retired): link is the closure of the pack's assemblies (no UnityLinker), il2cpp transpiles
 them with dn2cpp, and the vpk stage compiles the C++. Its package holds cpp/ and radical-game.txt, the host's
 configuration from the pack's vita section (title ID, name, and where the port stages the game's data on the Vita).
+
+The switch-arm64 target uses the same dn2cpp link and transpile stages and stops after package. The default
+Release output is <work>/recovered-build/switch-arm64-dn2cpp/cpp/ plus build-info.json, radical-manifest.txt
+and provenance.json beside it. Compile all cpp/*.cpp (including the registration and invoker units) as part
+of the static libnx executable. The target C++ compiler supplies the 64-bit pointer size and structure layout.
+When generating on Windows, the native host must supply the Windows CoreLib imports in cpp/pinvoke-symbols.txt
+through its platform shim. Do not pass the corresponding Windows library names to the libnx linker.
+No vita section, native compiler or remote build host is needed to generate the sources.
 
 Each stage from recover on writes a provenance record beside its output (PROVENANCE): the pack's name and content
 digest, the digest of the record before it, the replacements, the toolchain files that made it and the SHA-256 of each
@@ -115,10 +123,12 @@ API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # w
 WORK = REPO / "work"  # --work replaces it
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
-AOT_BACKENDS = ("il2cpp", "dn2cpp")  # il2cpp: Windows PC only; dn2cpp: Windows PC, Linux x64, and PS Vita
+AOT_BACKENDS = ("il2cpp", "dn2cpp")  # il2cpp: Windows PC only
 DN2CPP_PC_OPT_DEFAULT = "-O1"  # x64 / linux-x64 dn2cpp dev builds; --dn2cpp-opt / RADICAL_DN2CPP_OPT override it (the Vita: --vita-opt, -O2)
 VITA_ARCH = "armv7"  # the PS Vita target: dn2cpp only
 LINUX_ARCH = "linux-x64"  # native Linux x86-64 ELF GameAssembly.so: dn2cpp only
+SWITCH_ARCH = "switch-arm64"  # C++ sources for a static libnx executable
+SOURCE_ARCHES = (VITA_ARCH, SWITCH_ARCH)
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
 ENGINE_FILES = ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")
@@ -368,6 +378,7 @@ class Paths:
         self.backend = getattr(a, "backend", None) or default_backend(a.arch)
         self.dn2cpp_backend = self.backend == "dn2cpp"
         self.vita = a.arch == VITA_ARCH
+        self.source_package = a.arch in SOURCE_ARCHES
         self.linux = a.arch == LINUX_ARCH
         self.ga_name = "GameAssembly.so" if self.linux else "GameAssembly.dll"
         self.root = WORK / "recovered"
@@ -554,7 +565,7 @@ TOOLCHAIN = {
     "il2cpp": ("il2cpp", "unity_libraries", "player"),
     "package": ("player",),
 }
-# dn2cpp on the PS Vita (armv7), its only backend there.
+# Static targets transpile locally. Only the Vita runs the additional vpk stage.
 DN2CPP_TOOLCHAIN = {
     "link": ("engine_managed",),
     "il2cpp": ("dn2cpp_transpiler", "engine_managed"),
@@ -572,15 +583,15 @@ UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_desc
 
 
 def default_backend(arch):
-    """The AOT backend a build uses when --backend isn't given: dn2cpp on PS Vita and Linux x64, il2cpp on Windows."""
-    return "dn2cpp" if arch in (VITA_ARCH, LINUX_ARCH) else "il2cpp"
+    """Use dn2cpp on static targets and Linux, il2cpp on Windows."""
+    return "dn2cpp" if arch in SOURCE_ARCHES or arch == LINUX_ARCH else "il2cpp"
 
 
 def stage_toolchain(p, stage):
     if stage == "recover" and p.pack and p.pack.is_mono:
         return ()
     if p.dn2cpp_backend:
-        table = DN2CPP_TOOLCHAIN if p.vita else DN2CPP_PC_TOOLCHAIN
+        table = DN2CPP_TOOLCHAIN if p.source_package else DN2CPP_PC_TOOLCHAIN
         if stage in table:
             keys = table[stage]
             if p.pack and (p.pack.is_mono or p.dn2cpp_backend) and p.try_tool("unity") is None:
@@ -1744,8 +1755,8 @@ def _pc_cxx_identity():
     return _pc_cxx_compiler()[2]
 
 
-def dn2cpp_convert_vita(p, a, after):
-    """armv7 + dn2cpp: transpiles linked assemblies to C++17; the vpk stage compiles them with vitasdk GCC."""
+def dn2cpp_convert_sources(p, a, after):
+    """Transpile linked assemblies to C++17 for a separate native build."""
     cpp, preserve_entries = dn2cpp_transpile(p, a)
     check_chain(p, a, "il2cpp")
     extra = {}
@@ -2075,8 +2086,8 @@ def stage_il2cpp(p, a):
     if p.dn2cpp_backend:
         after = check_chain(p, a, "il2cpp")
         invalidate(p, "il2cpp")
-        if p.vita:
-            return dn2cpp_convert_vita(p, a, after)
+        if p.source_package:
+            return dn2cpp_convert_sources(p, a, after)
         return dn2cpp_build_pc(p, a, after)
     p.need("unity")
     after = check_chain(p, a, "il2cpp")
@@ -2161,13 +2172,14 @@ def vita_config(p, has_shader_cache=False, data_stage_sha256=None, texture_subst
             + "".join(f"{line}\n" for line in packs.vita_env_lines(v.env)))
 
 
-def stage_package_vita(p, a, after):
-    if not p.pack.vita:
+def stage_package_sources(p, a, after):
+    """Package the transpiler's verified sources, adding host assets only for Vita."""
+    if p.vita and not p.pack.vita:
         sys.exit("package: the pack has no vita section (title_id, title, data), which the armv7 target needs "
                  "(docs/game-pack.md)")
     prev_shader_count = 0
     prev_info = p.package / "build-info.json"
-    if prev_info.is_file():
+    if p.vita and prev_info.is_file():
         try:
             prev_shader_count = int((json.loads(prev_info.read_text(encoding="utf-8")).get("vita") or {})
                                     .get("shader_cache_count") or 0)
@@ -2181,16 +2193,42 @@ def stage_package_vita(p, a, after):
     for rel, want in sorted(il2cpp_rec["outputs"].items()):
         if not rel.startswith("cpp/"):
             continue
-        local = rel
-        (dst / local).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p.il2cpp_out / rel, dst / local)
-        if sha256(dst / local) != want:
+        (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p.il2cpp_out / rel, dst / rel)
+        if sha256(dst / rel) != want:
             shutil.rmtree(dst)
             sys.exit(f"package: {rel} changed while it was copied")
-        copied[local] = want
+        copied[rel] = want
     if "cpp/generated.cpp" not in copied:
         shutil.rmtree(dst)
         sys.exit("package: the dn2cpp record lists no cpp/generated.cpp")
+    cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items())).encode("utf-8")).hexdigest()
+    recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
+    info = {
+        "pack": p.pack.name,
+        "pack_digest": p.pack.digest,
+        "game_build": recover["game"]["build"],
+        "arch": a.arch,
+        "config": a.config,
+        "backend": "dn2cpp",
+        "cpp": cpp_digest,
+        "replaced": replaced(p, a),
+        "provenance": {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]},
+        "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
+        if (p.root / "gaps-summary.txt").is_file() else [],
+    }
+    extra_rec = None
+    if p.vita:
+        info["vita"], extra_rec = _package_vita_assets(p, a, dst, copied, prev_shader_count)
+    manifest_text = f"cpp {cpp_digest}\nbackend dn2cpp\n"
+    (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
+    write_record(p, a, "package", after, sorted(copied) + ["build-info.json", "radical-manifest.txt"],
+                 extra=extra_rec)
+    log(f"package: {dst}")
+
+
+def _package_vita_assets(p, a, dst, copied, prev_shader_count):
     # The game's Cg programs (docs/vita-shaders.md): the manifest as cg/cg-programs.txt and the files it names beside
     # it, which the VPK carries as app0:cg/. Read once each: what is recorded is what was written, and the record's
     # fingerprint of them (packs.cg_digest) is what the vpk stage and the web exporter hold the pack's files to.
@@ -2353,9 +2391,7 @@ def stage_package_vita(p, a, after):
             texture_subst_sha256=subst_sha,
             texture_pack_sha256=pack_sha,
         ))
-    cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
-                                .encode("utf-8")).hexdigest()
-    recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
+    copied["radical-game.txt"] = sha256(dst / "radical-game.txt")
     vita_info = {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
                  "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack}
     if p.pack.vita.cg_programs:
@@ -2370,29 +2406,10 @@ def stage_package_vita(p, a, after):
         vita_info["short_title"] = p.pack.vita.short_title
     if p.pack.vita.env:
         vita_info["env"] = dict(sorted(p.pack.vita.env.items()))
-    info = {
-        "pack": p.pack.name,
-        "pack_digest": p.pack.digest,
-        "game_build": recover["game"]["build"],
-        "arch": a.arch,
-        "config": a.config,
-        "cpp": cpp_digest,
-        "vita": vita_info,
-        "replaced": replaced(p, a),
-        "provenance": {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]},
-        "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
-        if (p.root / "gaps-summary.txt").is_file() else [],
-    }
-    info["backend"] = "dn2cpp"
-    manifest_text = f"cpp {cpp_digest}\nbackend dn2cpp\n"
-    (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
     extra_rec = {"cg_programs": packs.cg_digest(cg_entries) if cg_entries else None}
     if shader_cache_sources is not None:
         extra_rec["shader_cache_sources"] = shader_cache_sources
-    write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"],
-                 extra=extra_rec)
-    log(f"package: {dst}")
+    return vita_info, extra_rec
 
 
 def stage_package_pc_dn2cpp(p, a, after):
@@ -2437,8 +2454,8 @@ def stage_package(p, a):
     if not p.dn2cpp_backend:
         p.need("unity")
     after = check_chain(p, a, "package")
-    if p.vita:
-        return stage_package_vita(p, a, after)
+    if p.source_package:
+        return stage_package_sources(p, a, after)
     if p.dn2cpp_backend:
         return stage_package_pc_dn2cpp(p, a, after)
     swap = replaced(p, a)
@@ -2703,12 +2720,14 @@ def parser():
     ap.add_argument("--api-version", action="store_true", help="print the pipeline and run-harness API versions")
     ap.add_argument("--pack", help="the game pack: a folder holding game-pack.json, or the file (docs/game-pack.md)")
     ap.add_argument("--work", help="where everything is written (default: this repo's work/)")
-    ap.add_argument("--arch", choices=["x64", "x86", LINUX_ARCH, VITA_ARCH], default="x64",
-                    help=f"{LINUX_ARCH} is native Linux x86-64 ELF (docs/linux.md); {VITA_ARCH} is the PS Vita (docs/vita-game.md)")
+    ap.add_argument("--arch", choices=["x64", "x86", LINUX_ARCH, *SOURCE_ARCHES], default="x64",
+                    help=f"{LINUX_ARCH} is native Linux x86-64 ELF (docs/linux.md), {VITA_ARCH} is the PS Vita "
+                         f"(docs/vita-game.md), {SWITCH_ARCH} emits cpp/ for static libnx builds")
     ap.add_argument("--config", choices=["Release", "Master"], default="Release")
     ap.add_argument("--backend", choices=AOT_BACKENDS, default=None,
                     help="AOT backend: il2cpp (Unity's il2cpp.exe; Windows PC only, the default there) or dn2cpp "
-                         f"(clean-room MIT IL-to-C++17 + bdwgc; x64, and {LINUX_ARCH}/{VITA_ARCH}'s only backend and default)")
+                         f"(clean-room MIT IL-to-C++17 + bdwgc, optional on x64 and required on "
+                         f"{LINUX_ARCH}, {VITA_ARCH} and {SWITCH_ARCH})")
     ap.add_argument("--dn2cpp", help="dn2cpp checkout root for --backend dn2cpp (default: work/dn2cpp)")
     ap.add_argument("--dotnet", help=".NET 11 dotnet executable for --backend dn2cpp (default: work/dotnet11/dotnet)")
     ap.add_argument("--preserve-list", action="append", default=[], metavar="FILE",
@@ -2803,16 +2822,17 @@ def main(argv=None):
     a.backend = a.backend or default_backend(a.arch)
     if a.arch == VITA_ARCH and a.backend != "dn2cpp":
         sys.exit(f"--arch {VITA_ARCH} builds with --backend dn2cpp only: the libil2cpp PS Vita track is retired")
-    if a.arch == LINUX_ARCH and a.backend != "dn2cpp":
-        sys.exit(f"--arch {LINUX_ARCH} builds with --backend dn2cpp only")
+    if a.arch in (LINUX_ARCH, SWITCH_ARCH) and a.backend != "dn2cpp":
+        sys.exit(f"--arch {a.arch} builds with --backend dn2cpp only")
     if a.dn2cpp_float_semantics != "ieee32" and a.backend != "dn2cpp":
         sys.exit("--dn2cpp-float-semantics is for --backend dn2cpp")
     if (a.dn2cpp_float_semantics != "ieee32" and a.arch == VITA_ARCH
             and os.environ.get("RADICAL_VITA_MONO_FLOATS_MEASURE") != "1"):
         sys.exit(f"--dn2cpp-float-semantics {a.dn2cpp_float_semantics} is for PC parity runs, not --arch {VITA_ARCH} "
                  "builds (RADICAL_VITA_MONO_FLOATS_MEASURE=1 allows one for a cost measurement)")
-    if a.backend == "dn2cpp" and a.arch not in ("x64", LINUX_ARCH, VITA_ARCH):
-        sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch x64, --arch {LINUX_ARCH}, and --arch {VITA_ARCH}")
+    if a.backend == "dn2cpp" and a.arch not in ("x64", LINUX_ARCH, *SOURCE_ARCHES):
+        sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch x64, --arch {LINUX_ARCH}, "
+                 f"--arch {VITA_ARCH}, and --arch {SWITCH_ARCH}")
     pack = None
     if a.pack:
         try:
