@@ -166,6 +166,35 @@ class VitaCodegenFlagsTest(unittest.TestCase):
             self.assertNotEqual(fp_base, fp_opt, "ABI fingerprint must capture RADICAL_DN2CPP_GAME_CODE_OPTIONS")
             self.assertNotEqual(fp_base, fp_dir, "ABI fingerprint must capture directory COMPILE_OPTIONS")
 
+    def test_vita_clang_toolchain_uses_target2_rel(self):
+        """VitaSDK libstdc++ expects PC-relative R_ARM_TARGET2 in .ARM.extab, not lld's default got-rel."""
+        if not shutil.which("cmake"):
+            self.skipTest("no cmake on PATH")
+        tc = (REPO / "hosts" / "vita" / "vita.clang.toolchain.cmake").as_posix()
+        with tempfile.TemporaryDirectory(prefix="radical-vita-clang-tc-") as td:
+            d = Path(td)
+            sdk = d / "vitasdk"
+            (sdk / "arm-vita-eabi" / "include" / "c++" / "15.2.0").mkdir(parents=True)
+            (sdk / "lib" / "gcc" / "arm-vita-eabi" / "15.2.0").mkdir(parents=True)
+            (sdk / "lib" / "gcc" / "arm-vita-eabi" / "15.2.0" / "crtbegin.o").write_bytes(b"")
+            script = d / "check.cmake"
+            script.write_text(
+                f'set(VITASDK "{sdk.as_posix()}")\n'
+                'set(CMAKE_C_COMPILER "clang")\n'
+                'set(CMAKE_CXX_COMPILER "clang++")\n'
+                'set(CMAKE_AR "llvm-ar")\n'
+                'set(CMAKE_RANLIB "llvm-ranlib")\n'
+                'set(CMAKE_LINKER "ld.lld")\n'
+                f'include("{tc}")\n'
+                'message(STATUS "EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS_INIT}")\n',
+                encoding="utf-8",
+            )
+            r = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            line = next(l for l in r.stdout.splitlines() if "EXE_LINKER_FLAGS=" in l)
+            self.assertIn("-Wl,--target2=rel", line)
+            self.assertNotIn("target2=got-rel", line)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -386,6 +386,7 @@ export function buildVitaLinkArgs({
     '-mllvm', '-emulated-tls',
     '--emit-relocs',
     '--pic-veneer',
+    '--target2=rel',
     '-z', 'nocopyreloc',
     '-z', 'norelro',
     '-z', 'nostart-stop-gc',
