@@ -1623,8 +1623,15 @@ bool ClipData::read_human_rotation(size_t bi, const float* dynamic, float phase,
 void ClipData::ensure_meta() const {
     std::fill_n(motion_curves, 7, -1);
     human_rotations.clear();
+    const uint32_t const_base = streamed_count + dense_count;
+    auto constant_euler = [&](const Binding& b) {
+        return !b.is_pptr && b.type_id == 4 && b.attribute == kTransformEuler && b.curves == 3 &&
+               b.first_curve >= const_base && constants.size() >= 3 && b.first_curve - const_base <= constants.size() - 3;
+    };
+    size_t euler_count = 0;
     for (size_t i = 0; i < bindings.size(); ++i) {
         const Binding& b = bindings[i];
+        if (constant_euler(b)) ++euler_count;
         if (b.type_id != int32_t(ClassID::Animator) || b.custom_type != kCustomAnimatorMuscle ||
             b.is_pptr || b.is_int || b.path) continue;
         if (b.attribute < 7) motion_curves[b.attribute] = int32_t(b.first_curve);
@@ -1636,20 +1643,29 @@ void ClipData::ensure_meta() const {
     }
     all_const_quats_unit = true;
     has_duplicate_slot_keys = false;
-    const uint32_t const_base = streamed_count + dense_count;
     const uint32_t total = const_base + uint32_t(constants.size());
     const float* cdata = constants.data();
     const size_t nbind = bindings.size();
+    constant_eulers.clear();
+    constant_eulers.reserve(euler_count);
+    euler_index.assign(euler_count ? nbind : 0, UINT32_MAX);
     for (size_t i = 0; i < nbind; ++i) {
         const Binding& b = bindings[i];
-        if (!b.is_pptr && b.type_id == 4 && b.attribute == kTransformRotation && b.curves == 4) {
+        if (b.is_pptr || b.type_id != 4) continue;
+        if (constant_euler(b)) {
+            const float* src = cdata + (b.first_curve - const_base);
+            const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
+            euler_index[i] = uint32_t(constant_eulers.size());
+            constant_eulers.push_back({{q.x, q.y, q.z, q.w}, {q.x, q.y, q.z, q.w}});
+            normalize_quat(constant_eulers.back().normalized);
+        }
+        if (all_const_quats_unit && b.attribute == kTransformRotation && b.curves == 4) {
             if (b.first_curve >= const_base && b.first_curve + 4u <= total) {
                 const uint32_t ci = b.first_curve - const_base;
                 const float x = cdata[ci], y = cdata[ci + 1], z = cdata[ci + 2], w = cdata[ci + 3];
                 const float len2 = x * x + y * y + z * z + w * w;
                 if (!(std::fabs(len2 - 1.0f) <= 2e-6f)) {
                     all_const_quats_unit = false;
-                    break;
                 }
             }
         }

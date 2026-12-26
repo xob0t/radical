@@ -171,6 +171,14 @@ struct ClipData {
     mutable bool meta_ready = false;
     mutable bool all_const_quats_unit = false;
     mutable bool has_duplicate_slot_keys = false;
+    // Single-layer writes and weighted accumulation use the Euler product as-is. Direct
+    // multi-layer writes normalize it first. Keep both to preserve the rounding of each path.
+    struct ConstantEuler {
+        float product[4], normalized[4];
+    };
+    mutable std::vector<ConstantEuler> constant_eulers;
+    mutable std::vector<uint32_t> euler_index;  // binding -> constant_eulers, absent on clips without constant Euler
+    void read_euler(size_t bi, uint8_t order, const float* src, float* out, bool normalize = false) const;
     void ensure_meta() const;
 
     // pptrCurveMapping: PPtr curve values are indices into it. Resolved on first use (instance ids, 0 = none).
