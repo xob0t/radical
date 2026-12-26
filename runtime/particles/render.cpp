@@ -243,10 +243,46 @@ struct PreparedGradient {
 constexpr size_t kMaxBatchQuads = 16383;  // 16-bit indices: 4 vertices per quad (65,532 <= 65,535)
 
 struct SortKey {
-    float first;
+    uint32_t first;
     uint32_t second;
     bool operator<(const SortKey& o) const { return first != o.first ? first < o.first : second < o.second; }
+
+    // Order IEEE floats as unsigned integers. Both signed zeros tie, invalid keys sort last.
+    static uint32_t ordered(float key) {
+        uint32_t bits;
+        std::memcpy(&bits, &key, sizeof(bits));
+        if ((bits << 1) == 0) bits = 0;
+        if ((bits & 0x7fffffffu) > 0x7f800000u) return UINT32_MAX;
+        return bits ^ ((bits >> 31) ? UINT32_MAX : 0x80000000u);
+    }
 };
+
+// Input indices increase strictly, so a stable sort on the primary key preserves the tie break.
+// Use byte passes for large disordered bursts and keep small draws off the extra scratch buffer.
+void sort_particles(SortKey* keys, size_t count) {
+    size_t i = 1;
+    while (i < count && keys[i - 1].first <= keys[i].first) ++i;
+    if (i >= count) return;
+    if (count < 512) {
+        std::sort(keys, keys + count);
+        return;
+    }
+    static ScratchBuf<SortKey> scratch;
+    scratch.ensure(count);
+    SortKey* dst = scratch.data();
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        uint32_t offsets[256]{};
+        for (size_t j = 0; j < count; ++j) ++offsets[(keys[j].first >> shift) & 255u];
+        uint32_t sum = 0;
+        for (auto& offset : offsets) {
+            const uint32_t n = offset;
+            offset = sum;
+            sum += n;
+        }
+        for (size_t j = 0; j < count; ++j) dst[offsets[(keys[j].first >> shift) & 255u]++] = keys[j];
+        std::swap(keys, dst);  // Four passes finish in the original buffer.
+    }
+}
 
 struct SortedParticlePrep {
     uint32_t idx;
@@ -260,7 +296,7 @@ struct SortedParticlePrep {
 
 // Reused across draws: no allocation once warm.
 std::vector<uint16_t> g_indices;
-ScratchBuf<SortKey> g_keys;  // (sort key, particle or prep index): sorted in place, no zero-init
+ScratchBuf<SortKey> g_keys;  // (sort key, particle or prep index)
 ScratchBuf<SortedParticlePrep> g_sorted_prep;
 ScratchBuf<ParticleVert> g_verts;
 ScratchBuf<ParticleVert24> g_verts24;
@@ -506,6 +542,50 @@ float speed_fraction(float speed, Vector2 range) {
     const float span = range.y - range.x;
     return span > 0 ? std::clamp((speed - range.x) / span, 0.0f, 1.0f) : 0.0f;
 }
+
+// Shared by bounds, the sorted cull pass and vertex expansion. Keep the two multiplies in
+// module order: folding them into a single scale changes rounding at frustum edges.
+struct PreparedSize {
+    const MinMaxCurve& x;
+    const MinMaxCurve& y;
+    bool separate, varies, random_x, random_y, constant;
+
+    template <typename Module>
+    explicit PreparedSize(const Module& m)
+        : x(m.x), y(m.y), separate(m.separate_axes),
+          varies(m.enabled && (x.varies() || (separate && y.varies()))),
+          random_x(x.needs_random()), random_y(separate && y.needs_random()),
+          constant(x.mode == kConstant && (!separate || y.mode == kConstant)) {}
+
+    template <DrawSalt X, DrawSalt Y>
+    [[gnu::always_inline]] void apply(float t, uint32_t seed, float& sx, float& sy) const {
+        if (constant) {
+            sx *= x.scalar;
+            sy *= separate ? y.scalar : x.scalar;
+            return;
+        }
+        const float mx = x.eval(t, random_x ? rand01(seed, X) : 0.0f);
+        sx *= mx;
+        sy *= separate ? y.eval(t, random_y ? rand01(seed, Y) : 0.0f) : mx;
+    }
+};
+
+struct ParticleSize {
+    const SizeModule& life;
+    const SizeBySpeedModule& speed;
+    PreparedSize by_life, by_speed;
+
+    ParticleSize(const SizeModule& l, const SizeBySpeedModule& s)
+        : life(l), speed(s), by_life(l), by_speed(s) {}
+
+    [[gnu::always_inline]] void apply(float t, float velocity, uint32_t seed, float& sx, float& sy) const {
+        if (life.enabled) by_life.apply<kSaltSizeX, kSaltSizeY>(t, seed, sx, sy);
+        if (speed.enabled) {
+            const float fr = by_speed.varies ? speed_fraction(velocity, speed.range) : 0.0f;
+            by_speed.apply<kSaltSizeSpeedX, kSaltSizeSpeedY>(fr, seed, sx, sy);
+        }
+    }
+};
 
 inline const render::Sprite* live_sprite(int32_t id) {
     if (!id) return nullptr;
@@ -1134,12 +1214,9 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
                                  (scx * reach_z) * (scx * reach_z)) *
                            1.001f
                      : 0.0f;
-    const bool need_t = size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()));
-    const bool need_speed = size_speed.enabled || stretched;
-    const bool smx_rand = size_mod.enabled && size_mod.x.needs_random();
-    const bool smy_rand = size_mod.enabled && size_mod.separate_axes && size_mod.y.needs_random();
-    const bool ssx_rand = size_speed.enabled && size_speed.x.needs_random();
-    const bool ssy_rand = size_speed.enabled && size_speed.separate_axes && size_speed.y.needs_random();
+    const ParticleSize size(size_mod, size_speed);
+    const bool need_t = size.by_life.varies;
+    const bool need_speed = size.by_speed.varies || (stretched && r->velocity_scale != 0.0f);
     const float abs_len_scale = std::fabs(r->length_scale);
     const float abs_vel_scale = std::fabs(r->velocity_scale);
 
@@ -1296,28 +1373,12 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
         float sx = p.start_size.x;
         float speed = 0.0f;
         if (need_speed) speed = length(f.vector_to_world(p.velocity + p.animated_velocity));
+        float sy = c.main.size3d ? p.start_size.y : sx;
+        size.apply(t, speed, p.seed, sx, sy);
         float rad;
         if (uniform_size) {
-            if (size_mod.enabled) sx *= size_mod.x.eval(t, smx_rand ? rand01(p.seed, kSaltSizeX) : 0.0f);
-            if (size_speed.enabled) {
-                const float fr = speed_fraction(speed, size_speed.range);
-                sx *= size_speed.x.eval(fr, ssx_rand ? rand01(p.seed, kSaltSizeSpeedX) : 0.0f);
-            }
             rad = std::fabs(sx) * diag_factor;
         } else {
-            float sy = c.main.size3d ? p.start_size.y : p.start_size.x;
-            if (size_mod.enabled) {
-                const float mx = size_mod.x.eval(t, smx_rand ? rand01(p.seed, kSaltSizeX) : 0.0f);
-                sx *= mx;
-                sy *= size_mod.separate_axes ? size_mod.y.eval(t, smy_rand ? rand01(p.seed, kSaltSizeY) : 0.0f) : mx;
-            }
-            if (size_speed.enabled) {
-                const float fr = speed_fraction(speed, size_speed.range);
-                const float mx = size_speed.x.eval(fr, ssx_rand ? rand01(p.seed, kSaltSizeSpeedX) : 0.0f);
-                sx *= mx;
-                sy *= size_speed.separate_axes ? size_speed.y.eval(fr, ssy_rand ? rand01(p.seed, kSaltSizeSpeedY) : 0.0f)
-                                               : mx;
-            }
             sx = std::fabs(sx) * scx;
             sy = std::fabs(sy) * scy;
             float hx, hy, hz = 0.0f;
@@ -1515,10 +1576,25 @@ inline void billboard_sincos(float a, float& s, float& c, bool exact = false) {
     c = std::cos(a);
 }
 
+// Particles in a burst often share their Z angle. Only nonzero Z-only rotations use this cache.
+struct ZRotation {
+    float angle = 0, sine = 0, cosine = 1;
+
+    void eval(float a, float& s, float& c, bool exact) {
+        if (a != angle) {
+            billboard_sincos(a, sine, cosine, exact);
+            angle = a;
+        }
+        s = sine;
+        c = cosine;
+    }
+};
+
 // Applies Unity's ZXY Euler particle rotation (Ry * Rx * Rz) inside the alignment basis [right, up, fwd].
 // Billboards negate Euler angles (positive Z turns clockwise as seen by the camera); Mesh mode uses positive angles.
 inline void apply_particle_rotation(const Vector3& right, const Vector3& up, const Vector3& fwd, const Vector3& rot,
-                                    bool is_mesh, Vector3& rr, Vector3& uu, Vector3& ff, bool exact_trig = false) {
+                                    bool is_mesh, Vector3& rr, Vector3& uu, Vector3& ff, ZRotation& z_rotation,
+                                    bool exact_trig) {
     if (rot.x == 0.0f && rot.y == 0.0f) {
         ff = fwd;
         if (rot.z == 0.0f) {
@@ -1528,7 +1604,7 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
         }
         const float a = is_mesh ? rot.z : -rot.z;
         float sa, ca;
-        billboard_sincos(a, sa, ca, exact_trig);
+        z_rotation.eval(a, sa, ca, exact_trig);
         rr = right * ca + up * sa;
         uu = up * ca - right * sa;
         return;
@@ -1625,20 +1701,26 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     if (col_mod_grad) col_mod_pg.init(col_mod.gradient.max_gradient());
 
     const bool col_speed_rand = col_speed.enabled && col_speed.gradient.needs_random();
-    const bool size_mod_x_rand = size_mod.enabled && size_mod.x.needs_random();
-    const bool size_mod_y_rand = size_mod.enabled && size_mod.separate_axes && size_mod.y.needs_random();
-    const bool size_speed_x_rand = size_speed.enabled && size_speed.x.needs_random();
-    const bool size_speed_y_rand = size_speed.enabled && size_speed.separate_axes && size_speed.y.needs_random();
+    const ParticleSize size(size_mod, size_speed);
+    const bool col_speed_varies = col_speed.enabled &&
+        (col_speed.gradient.mode == kGradient || col_speed.gradient.mode == kTwoGradients);
+    const bool col_speed_const = col_speed.gradient.mode == kColor;
+    auto speed_color = [&](float speed, uint32_t seed) {
+        if (col_speed_const) return col_speed.gradient.max_color;
+        return col_speed.gradient.eval(col_speed_varies ? speed_fraction(speed, col_speed.range) : 0.0f,
+                                       col_speed_rand ? rand01(seed, kSaltColorSpeed) : 0.0f);
+    };
 
     const bool stretched = (r->render_mode == 1);
     const bool velocity_aligned = (!stretched && r->render_mode != 2 && r->render_mode != 3 && r->render_alignment == 4);
     const bool need_wvel = stretched || velocity_aligned;
-    const bool need_speed = col_speed.enabled || size_speed.enabled || (cull && stretched) ||
-                            (sheet && frames > 1 && ts.time_mode == 1);
+    const bool need_speed = col_speed_varies || size.by_speed.varies ||
+                            (cull && stretched && r->velocity_scale != 0.0f) ||
+                            (sheet && frames > 1 && ts.time_mode == 1 && ts.frame_over_time.varies());
     const bool need_t =
         (col_mod.enabled && (col_mod.gradient.mode == kGradient || col_mod.gradient.mode == kTwoGradients)) ||
-        (size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()))) ||
-        (sheet && frames > 1 && ts.time_mode != 1 && ts.time_mode != 2);
+        size.by_life.varies ||
+        (sheet && frames > 1 && ts.time_mode != 1 && ts.time_mode != 2 && ts.frame_over_time.varies());
 
     // Min and max particle size apply to billboards only (Unity: not in Mesh mode).
     const bool has_minmax = !mt && (r->max_particle_size > 0.0f || r->min_particle_size > 0.0f);
@@ -1698,7 +1780,9 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         size_t kept = 0;
         for (size_t i = 0; i < n; i++) {
             const Particle& p = particles[i];
-            const Vector3 wp = f.to_world(p.position);
+            // Age sorting without culling needs no position until vertex expansion.
+            const bool by_age = r->sort_mode == 2 || r->sort_mode == 3;
+            const Vector3 wp = sorted_prepped || !by_age ? f.to_world(p.position) : Vector3{};
             if (sorted_prepped) {
                 const float pt = (need_t && p.start_lifetime > 0.0f)
                                      ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f)
@@ -1711,22 +1795,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                     if (need_speed) speed = length(wvel);
                 }
                 float sx = p.start_size.x, sy = c.main.size3d ? p.start_size.y : p.start_size.x;
-                if (size_mod.enabled) {
-                    const float mx = size_mod.x.eval(pt, size_mod_x_rand ? rand01(ps_seed, kSaltSizeX) : 0.0f);
-                    sx *= mx;
-                    sy *= size_mod.separate_axes
-                              ? size_mod.y.eval(pt, size_mod_y_rand ? rand01(ps_seed, kSaltSizeY) : 0.0f)
-                              : mx;
-                }
-                if (size_speed.enabled) {
-                    const float fr = speed_fraction(speed, size_speed.range);
-                    const float mx =
-                        size_speed.x.eval(fr, size_speed_x_rand ? rand01(ps_seed, kSaltSizeSpeedX) : 0.0f);
-                    sx *= mx;
-                    sy *= size_speed.separate_axes
-                              ? size_speed.y.eval(fr, size_speed_y_rand ? rand01(ps_seed, kSaltSizeSpeedY) : 0.0f)
-                              : mx;
-                }
+                size.apply(pt, speed, ps_seed, sx, sy);
                 sx *= abs_scx;
                 sy *= abs_scy;
                 if (!(sx > 0.0f) && !(sy > 0.0f)) continue;
@@ -1782,54 +1851,29 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                     if (raw_m < min_raw_size) min_raw_size = raw_m;
                     if (raw_m > max_raw_size) max_raw_size = raw_m;
                 }
-                float key = 0.0f;
-                switch (r->sort_mode) {
-                    case 1: {  // Distance: far first (-dist^2 has exact same order as -length without sqrt)
-                        const Vector3 d = wp - cam.pos;
-                        key = -(d.x * d.x + d.y * d.y + d.z * d.z);
-                        break;
-                    }
-                    case 2:  // OldestInFront: oldest last
-                        key = p.start_lifetime - p.lifetime;
-                        break;
-                    case 3:  // YoungestInFront: youngest last
-                        key = p.lifetime - p.start_lifetime;
-                        break;
-                    default:  // Depth: far first
-                        key = -dot(wp - cam.pos, cam.forward);
-                        break;
-                }
                 g_sorted_prep[kept] = {uint32_t(i), pt, sx, sy, wp, wvel, speed};
-                g_keys[kept] = {key, uint32_t(kept)};
-                ++kept;
-            } else {
-                float key = 0.0f;
-                switch (r->sort_mode) {
-                    case 1: {  // Distance: far first (-dist^2 has exact same order as -length without sqrt)
-                        const Vector3 d = wp - cam.pos;
-                        key = -(d.x * d.x + d.y * d.y + d.z * d.z);
-                        break;
-                    }
-                    case 2:  // OldestInFront: oldest last
-                        key = p.start_lifetime - p.lifetime;
-                        break;
-                    case 3:  // YoungestInFront: youngest last
-                        key = p.lifetime - p.start_lifetime;
-                        break;
-                    default:  // Depth: far first
-                        key = -dot(wp - cam.pos, cam.forward);
-                        break;
-                }
-                g_keys[kept++] = {key, uint32_t(i)};
             }
+            float key = 0.0f;
+            switch (r->sort_mode) {
+                case 1: {  // Distance: far first (-dist^2 has exact same order as -length without sqrt)
+                    const Vector3 d = wp - cam.pos;
+                    key = -(d.x * d.x + d.y * d.y + d.z * d.z);
+                    break;
+                }
+                case 2:  // OldestInFront: oldest last
+                    key = p.start_lifetime - p.lifetime;
+                    break;
+                case 3:  // YoungestInFront: youngest last
+                    key = p.lifetime - p.start_lifetime;
+                    break;
+                default:  // Depth: far first
+                    key = -dot(wp - cam.pos, cam.forward);
+                    break;
+            }
+            g_keys[kept] = {SortKey::ordered(key), uint32_t(sorted_prepped ? kept : i)};
+            ++kept;
         }
-        // Both paths append strictly increasing indices, so ties are already in draw order.
-        // Equal-age bursts are common. Fall back to the full sort on the first inversion or NaN.
-        for (size_t i = 1; i < kept; ++i) {
-            if (g_keys[i - 1].first <= g_keys[i].first) continue;
-            std::sort(g_keys.data(), g_keys.data() + kept);
-            break;
-        }
+        sort_particles(g_keys.data(), kept);
         loop_count = kept;
         if (loop_count == 0) {
             if (cull_tested) {
@@ -1896,6 +1940,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         dst = out_verts.data() + base_verts;
     }
 
+    ZRotation z_rotation;
     const bool cull_in_loop = cull && !sorted;
     if constexpr (kPackedColor) {
         const bool fast_space = f.space_is_identity || (f.space_rot_is_identity && f.space_scale_is_one);
@@ -1973,13 +2018,13 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                         dst[3] = {{x1, y0, z}, out_col, {1.0f, 0.0f}};
                     } else {
                         float sa, ca;
-                        billboard_sincos(-p.rotation.z, sa, ca, exact_trig);
+                        z_rotation.eval(-p.rotation.z, sa, ca, exact_trig);
                         emit_xy_rotated_quad(dst, wp.x, wp.y, z, ca, sa, hx, hy, out_col, 0.0f, 0.0f, 1.0f, 1.0f);
                     }
                 } else {
                     Vector3 rr, uu, ff_rot;
                     apply_particle_rotation(base_right, base_up, base_fwd, p.rotation, false, rr, uu, ff_rot,
-                                            exact_trig);
+                                            z_rotation, exact_trig);
                     const Vector3 ax = rr * hx, ay = uu * hy;
                     const Vector3 c_m_ax = wp - ax, c_p_ax = wp + ax;
                     dst[0] = {c_m_ax - ay, out_col, {0.0f, 0.0f}};
@@ -2030,19 +2075,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             // Size first so degenerate zero-size particles skip color/UV work.
             sx = p.start_size.x;
             sy = c.main.size3d ? p.start_size.y : p.start_size.x;
-            if (size_mod.enabled) {
-                const float mx = size_mod.x.eval(t, size_mod_x_rand ? rand01(s, kSaltSizeX) : 0.0f);
-                sx *= mx;
-                sy *= size_mod.separate_axes ? size_mod.y.eval(t, size_mod_y_rand ? rand01(s, kSaltSizeY) : 0.0f) : mx;
-            }
-            if (size_speed.enabled) {
-                const float fr = speed_fraction(speed, size_speed.range);
-                const float mx = size_speed.x.eval(fr, size_speed_x_rand ? rand01(s, kSaltSizeSpeedX) : 0.0f);
-                sx *= mx;
-                sy *= size_speed.separate_axes
-                          ? size_speed.y.eval(fr, size_speed_y_rand ? rand01(s, kSaltSizeSpeedY) : 0.0f)
-                          : mx;
-            }
+            size.apply(t, speed, s, sx, sy);
             // The emitter's scale (Hierarchy or Local scaling) stretches the quad on each axis, 3D start size or not: a
             // system on a transform scaled (3.8, 1.7) draws its round sprite as a flat ellipse.
             sx *= abs_scx;
@@ -2120,8 +2153,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                     }
                 }
                 if (col_speed.enabled) {
-                    const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range),
-                                                            col_speed_rand ? rand01(s, kSaltColorSpeed) : 0.0f);
+                    const Color m = speed_color(speed, s);
                     color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
                 }
                 out_col = pack_unorm8_color(color);
@@ -2140,8 +2172,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 }
             }
             if (col_speed.enabled) {
-                const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range),
-                                                        col_speed_rand ? rand01(s, kSaltColorSpeed) : 0.0f);
+                const Color m = speed_color(speed, s);
                 color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
             }
             out_col = color;
@@ -2241,7 +2272,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             } else {
                 const float a = -p.rotation.z;
                 float sa, ca;
-                billboard_sincos(a, sa, ca, exact_trig);
+                z_rotation.eval(a, sa, ca, exact_trig);
                 float cx = wp.x, cy = wp.y;
                 if (off_x != 0.0f) {
                     cx += ca * off_x;
@@ -2261,7 +2292,10 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         Vector3 ff_rot = base_fwd;
         Vector3 center = wp;
         if (stretched) {  // Stretched billboard: along the velocity on screen
-            const Vector3 v = wvel * r->velocity_scale;
+            // With unit stretch the cull pass already computed this exact length.
+            const float stretch = abs_vel_scale == 0.0f ? 0.0f
+                                  : need_speed && abs_vel_scale == 1.0f ? speed
+                                                                       : length(wvel * r->velocity_scale);
             Vector3 dir = wvel - cam.forward * dot(wvel, cam.forward);
             float dl = length(dir);
             if (dl < 1e-6f) {
@@ -2269,7 +2303,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 dl = 1.0f;
             }
             dir = dir * (1.0f / dl);
-            const float len = sx * r->length_scale + length(v);
+            const float len = sx * r->length_scale + stretch;
             const Vector3 side = cross(cam.forward, dir);
             ax = dir * (len * 0.5f);  // u along the velocity, centred on the particle
             ay = side * (sy * 0.5f);
@@ -2285,7 +2319,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 velocity_alignment_basis(wvel, mt != nullptr, right, up, fwd);
             }
             Vector3 rr, uu;
-            apply_particle_rotation(right, up, fwd, p.rotation, mt != nullptr, rr, uu, ff_rot, exact_trig);
+            apply_particle_rotation(right, up, fwd, p.rotation, mt != nullptr, rr, uu, ff_rot, z_rotation, exact_trig);
             ax = rr * (sx * 0.5f);
             ay = uu * (sy * 0.5f);
             // Sprite pivot (post-aspect) and renderer pivot (pre-aspect).

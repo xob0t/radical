@@ -1078,11 +1078,35 @@ struct PreparedUpdate {
     Vector3 rot_span{0.0f, 0.0f, 0.0f};
     bool rot_rx = false, rot_ry = false, rot_rz = false;
     float rbs_span = 0.0f;
+    bool rbs_const = false;
+    Vector3 rbs_value{};
 
     float flip_rotation = 0.0f;
     bool has_av = false;
     bool need_t = false;
     bool fast_ballistic = false;
+
+    // Both update loops have already written the current animated velocity. Speed rotation
+    // replaces the stored spin only when there is no rotation-over-lifetime module.
+    Vector3 with_speed_rotation(Particle& p) const {
+        Vector3 spin = rbs_value;
+        if (!rbs_const) {
+            float fr = 0;
+            if (rbs_span > 0) {
+                const float speed = has_av ? length(p.velocity + p.animated_velocity) : length(p.velocity);
+                fr = std::clamp((speed - rbs->range.x) / rbs_span, 0.0f, 1.0f);
+            }
+            const uint32_t s = p.seed;
+            spin.z = rbs->z.eval(fr, rbs->z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f);
+            if (rbs->separate_axes) {
+                spin.x = rbs->x.eval(fr, rbs->x.needs_random() ? rand01(s, kSaltRotSpeedX) : 0.0f);
+                spin.y = rbs->y.eval(fr, rbs->y.needs_random() ? rand01(s, kSaltRotSpeedY) : 0.0f);
+            }
+        }
+        if (rot) return p.angular_velocity + spin;
+        p.angular_velocity = spin;
+        return spin;
+    }
 };
 
 void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate& pu,
@@ -1279,7 +1303,15 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
         }
     }
     if (pu.rbs) {
-        pu.rbs_span = pu.rbs->range.y - pu.rbs->range.x;
+        const RotationBySpeedModule& rbs = *pu.rbs;
+        const bool varies = rbs.z.varies() || (rbs.separate_axes && (rbs.x.varies() || rbs.y.varies()));
+        pu.rbs_span = varies ? rbs.range.y - rbs.range.x : 0.0f;
+        pu.rbs_const = rbs.z.mode == kConstant &&
+                       (!rbs.separate_axes || (rbs.x.mode == kConstant && rbs.y.mode == kConstant));
+        if (pu.rbs_const) {
+            pu.rbs_value = {rbs.separate_axes ? rbs.x.scalar : 0.0f,
+                            rbs.separate_axes ? rbs.y.scalar : 0.0f, rbs.z.scalar};
+        }
     }
 
     pu.flip_rotation = c.main.flip_rotation;
@@ -1305,7 +1337,9 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
                                      (!pu.vel_has_lin || pu.vel_lin_const) &&
                                      (!pu.vel_has_spd || pu.vel_spd_const))) &&
                         !pu.lim && !pu.noise_active &&
-                        (!pu.rot || pu.rot_const || pu.rot_two_const) && !pu.rbs &&
+                        (!pu.rot || pu.rot_const || pu.rot_two_const) &&
+                        // Keep randomized force on its general path (different rounding in the X-only shortcut).
+                        (!pu.rbs || !pu.force || pu.force_const) &&
                         pu.n_birth == 0 && pu.n_death == 0;
 }
 
@@ -1434,7 +1468,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 }
                 p.angular_velocity.z = r_rz ? (r_lo.z + r_span.z * rand01(s, kSaltRot)) : r_lo.z;
             }
-            const Vector3 angular = p.angular_velocity;
+            const Vector3 angular = pu.rbs ? pu.with_speed_rotation(p) : p.angular_velocity;
             if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
                 const float dir = (flip_on && flipped(p, flip_rot)) ? -dt : dt;
                 p.rotation = p.rotation + angular * dir;
@@ -1699,23 +1733,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 p.angular_velocity.z = pu.rot->z.eval(t, pu.rot->z.needs_random() ? rand01(s, kSaltRot) : 0.0f);
             }
         }
-        Vector3 angular = p.angular_velocity;
-        if (pu.rbs) {
-            const RotationBySpeedModule& rbs = *pu.rbs;
-            const float speed = has_av ? length(p.velocity + av) : length(p.velocity);
-            const float fr = pu.rbs_span > 0 ? std::clamp((speed - rbs.range.x) / pu.rbs_span, 0.0f, 1.0f) : 0;
-            Vector3 rbs_v{0.0f, 0.0f, rbs.z.eval(fr, rbs.z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f)};
-            if (rbs.separate_axes) {
-                rbs_v.x = rbs.x.eval(fr, rbs.x.needs_random() ? rand01(s, kSaltRotSpeedX) : 0.0f);
-                rbs_v.y = rbs.y.eval(fr, rbs.y.needs_random() ? rand01(s, kSaltRotSpeedY) : 0.0f);
-            }
-            if (pu.rot) {
-                angular = angular + rbs_v;
-            } else {
-                p.angular_velocity = rbs_v;
-                angular = rbs_v;
-            }
-        }
+        const Vector3 angular = pu.rbs ? pu.with_speed_rotation(p) : p.angular_velocity;
         if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
             const float dir = flipped(p, flip_rotation) ? -dt : dt;
             p.rotation = p.rotation + angular * dir;

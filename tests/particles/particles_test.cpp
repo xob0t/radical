@@ -13,7 +13,10 @@
 //   update() looks only at systems on active GameObjects;
 // - BakeMesh: a disabled renderer's quads, in world or local space as the options say; Mesh render mode's mesh per
 //   particle.
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -4094,6 +4097,107 @@ int main() {
         dcam2->culling_mask = 1u << 0;
         dcam2_go->add_component(dcam2);
 
+        // Compare both constant and curve modules against the general update, including sorted draw bytes.
+        set_particle_frustum_cull_for_test(1);
+        for (int mode : {0, 1, 4}) {
+            const int space = mode == 1 ? 1 : 0;
+            auto [go, ps, pr] = make_pvb_ps("particle crowd", 1024, fwd_mat, mode, 0, space);
+            go->transform()->set_local_position({0.25f, -0.125f, 0});
+            pr->sort_mode = mode == 1 ? 1 : 0;
+            pr->velocity_scale = 1;
+            auto& cfg = ps->edit();
+            cfg.main.max_particles = 1024;
+            auto& velocity = cfg.velocity.ensure();
+            velocity.enabled = true;
+            velocity.y = MinMaxCurve(0.125f);
+            auto& spin = cfg.rotation_by_speed.ensure();
+            spin.enabled = true;
+            spin.z = MinMaxCurve(0.25f);
+            auto& size = cfg.size.ensure();
+            size.enabled = true;
+            size.x = MinMaxCurve(0.75f);
+            auto& by_speed = cfg.size_by_speed.ensure();
+            by_speed.enabled = by_speed.separate_axes = true;
+            by_speed.x = MinMaxCurve(0.5f);
+            by_speed.y = MinMaxCurve(0.875f);
+            auto& tint = cfg.color_by_speed.ensure();
+            tint.enabled = true;
+            tint.gradient.min_color = tint.gradient.max_color = {0.5f, 1, 0.25f, 1};
+            for (size_t i = 0; i < ps->particles.size(); ++i) {
+                Particle& p = ps->particles[i];
+                p.position = {float(i % 32) / 8 - 2, float(i / 32) / 8 - 2, 0};
+                p.velocity.x = float(i % 16) / 32;
+            }
+            const auto initial = ps->particles;
+            auto frame = [&] {
+                step(ps, 1.0f / 128);
+                render::present_frame();
+                dev.draws.clear();
+                render::render_camera_scene(dcam);
+            };
+            // Randomize-per-frame on a zero force selects the general loop without changing motion.
+            auto& force = cfg.force.ensure();
+            force.enabled = force.randomize_per_frame = true;
+            frame();
+            force.enabled = false;
+            const auto state = ps->particles;
+            const auto ref = dev.draws;
+            if (mode == 1) {
+                // Compare the large distance sort with an independently ordered draw, including tied distances.
+                const auto distance2 = [](const Particle& p) {
+                    const auto& v = p.position;
+                    return v.x * v.x + v.y * v.y + (v.z + 10) * (v.z + 10);
+                };
+                std::stable_sort(ps->particles.begin(), ps->particles.end(), [&](const Particle& a, const Particle& b) {
+                    return distance2(a) > distance2(b);
+                });
+                pr->sort_mode = 0;
+                ++ps->geometry_version;
+                render::present_frame();
+                dev.draws.clear();
+                render::render_camera_scene(dcam);
+                expect(ref.size() == 1 && dev.draws.size() == 1 && dev.draws[0].vert_bytes == ref[0].vert_bytes,
+                       "1024 distance-sorted particles match stable far-to-near vertex order");
+                pr->sort_mode = 1;
+            }
+            expect(ref.size() == 1 && !ref[0].vert_bytes.empty() &&
+                       ref[0].index_count == 1024u * (mode == 4 ? 3u : 6u),
+                   "all 1024 particles submitted");
+            for (int curves : {0, 1}) {
+                if (curves) {
+                    for (auto* cv : {&spin.z, &size.x, &by_speed.x, &by_speed.y}) {
+                        cv->mode = kCurve;
+                        cv->edit_max_curve().set_keys({{0, 1}, {1, 1}});
+                    }
+                    tint.gradient.mode = kTwoColors;
+                }
+                ps->particles = initial;
+                frame();
+                bool same = state.size() == 1024 && ps->particles.size() == state.size();
+                for (size_t i = 0; same && i < state.size(); ++i) {
+                    const Particle& a = state[i];
+                    const Particle& b = ps->particles[i];
+                    same = !std::memcmp(&a, &b, offsetof(Particle, fresh)) && a.fresh == b.fresh &&
+                           a.angular_velocity.z == 0.25f && a.rotation.z == 0.25f / 128;
+                }
+                expect(same && ref.size() == 1 && dev.draws.size() == 1 &&
+                           dev.draws[0].vert_bytes == ref[0].vert_bytes && dev.draws[0].indices == ref[0].indices,
+                       "constant and curve particle states, vertices and indices match exactly");
+                if (std::getenv("RADICAL_HOTPATH_BENCH")) {
+                    using Clock = std::chrono::steady_clock;
+                    constexpr int frames = 128;
+                    const auto start = Clock::now();
+                    for (int i = 0; i < frames; ++i) frame();
+                    const auto us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+                    std::printf("BENCH particles mode=%d space=%d curves=%d %.2f us/frame\n",
+                                mode, space, curves, us / frames);
+                }
+            }
+            for (Component* c : go->components) retire_object(c);
+            retire_object(go);
+        }
+        set_particle_frustum_cull_for_test(-1);
+
         // 1. LitParticleVert (48B) Mesh particles: steady-state promotion, 0-upload hits across frames,
         //    camera rotation resilience (Local alignment => cam_deps == 0), and same-frame multicam cache!
         {
@@ -4747,6 +4851,15 @@ int main() {
             expect(ps->particle_count() == 1 && near(ps->particles[0].rotation.x, 2.0f) &&
                        near(ps->particles[0].rotation.y, 3.0f) && near(ps->particles[0].rotation.z, 4.0f),
                    "RotationBySpeed separateAxes integrates x, y, z rotations");
+
+            rol.enabled = true;
+            ps->particles[0].rotation = {0, 0, 0};
+            step(ps, 0.25f);
+            const Particle* both = ps->particles.empty() ? nullptr : &ps->particles[0];
+            expect(both && both->angular_velocity.x == 1 && both->angular_velocity.y == 2 &&
+                       both->angular_velocity.z == 3 && both->rotation.x == 1.25f &&
+                       both->rotation.y == 2 && both->rotation.z == 2.75f,
+                   "speed rotation adds to integrated spin without replacing lifetime angular velocity");
 
             retire_object(mesh);
             for (Component* c : cam_go->components) retire_object(c);

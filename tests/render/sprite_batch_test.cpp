@@ -5,7 +5,9 @@
 // - non-axis-aligned transforms and non-empty MaterialPropertyBlocks reject batching;
 // - single-axis flip (flipX XOR flipY) swaps triangle winding indices (i0, i2, i1) and negates the flipped axis,
 //   while dual-axis flip (flipX && flipY) keeps the original winding and negates both axes.
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +17,7 @@
 #include <tuple>
 #include <vector>
 
+#include "assets/settings.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
@@ -122,6 +125,8 @@ struct CountingDevice final : gfx::Device {
     uint32_t last_stream0_stride = 0;
     gfx::Buffer* last_stream0_buf = nullptr;
     uint32_t last_stream0_offset = 0;
+    gfx::Buffer* last_ib = nullptr;
+    uint32_t last_first_index = 0;
     uint32_t last_index_count = 0;
     std::vector<gfx::ProgramInput> next_vs_inputs;
 
@@ -243,6 +248,8 @@ struct CountingDevice final : gfx::Device {
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
     void draw(const gfx::DrawCall& c) override {
         ++draw_calls;
+        last_ib = c.index_buffer;
+        last_first_index = c.first_index;
         last_index_count = c.index_count;
         last_state = c.state;
         last_stream_count = c.stream_count;
@@ -4066,6 +4073,101 @@ int main() {
                 expect_eq(dev.last_index_count, 18u, "16c: 3 masked sprites batched into 18 indices");
                 expect(dev.last_state.stencil.enabled, "16c: batched masked draw has stencil enabled");
                 expect_eq(int(dev.last_state.stencil.front.comp), 6, "16c: VisibleInsideMask uses NotEqual (6)");
+
+                // Reverse creation order within two layers, then compare the full draw with scalar expansion.
+                {
+                    auto& layers = const_cast<assets::Settings&>(assets::settings()).sorting_layers;
+                    auto saved = layers;
+                    layers = {{"Back", 42, 0}, {"Front", 17, 1}};
+                    srm0->enabled = srm1->enabled = srm2->enabled = false;
+                    auto* sp = make_quad_sprite(tex16);
+                    sp->rect = sp->texture_rect = {0, 0, 1, 1};
+                    sp->pixels_per_unit = 1;
+                    sp->recompute_bounds();
+                    std::vector<SpriteRenderer*> crowd(256);
+                    for (int i = 255; i >= 0; --i) {
+                        auto [go, sr] = make_masked_sr(float(i % 16) - 8, 1, i % 128, i & 1);
+                        sr->sprite = sp;
+                        sr->sorting_layer_id = i < 128 ? 42 : 17;
+                        sr->flip_y = (i & 2) != 0;
+                        sr->size = {2, 2};
+                        sr->draw_mode = i % 8 == 0 ? 1 : i % 8 == 1 ? 2 : 0;
+                        sr->color.r = float(i) / 256;
+                        if (i % 3 == 0) go->transform()->local_rotation = {0, 0, 0.6f, 0.8f};
+                        crowd[i] = sr;
+                    }
+                    const int saved_frame = player::state.frame_count;
+                    int frame_id = 1000;
+                    for (int stage = 0; stage < 3; ++stage) {
+                        const bool moving = stage != 0;
+                        if (stage == 2) {
+                            // Invalidate a subset of repeated generated meshes within one draw.
+                            crowd[8]->size = {3, 1};
+                            for (int i : {9, 17, 25}) {
+                                crowd[i]->size = {2.5f, 2};
+                                crowd[i]->tile_mode = i == 25 ? 0 : 1;
+                                crowd[i]->adaptive_mode_threshold = i == 9 ? 0.25f : 0.75f;
+                            }
+                        }
+                        auto frame = [&] {
+                            if (moving) {
+                                for (auto* sr : crowd) {
+                                    auto* t = sr->game_object->transform();
+                                    t->set_local_position({t->local_position.x, float(frame_id % 8) - 4, 0});
+                                }
+                            }
+                            dev.draw_calls = dev.write_buffer_calls = 0;
+                            player::state.frame_count = ++frame_id;
+                            render_camera_scene_components(cam16, frame_id);
+                        };
+                        for (int i = 0; i < 5; ++i) frame();
+                        bool ok = dev.draw_calls == 1 && dev.last_state.stencil.enabled &&
+                                  dev.last_stream0_stride == 36 && dev.last_stream0_buf && dev.last_ib;
+                        std::vector<Vector3> pos;
+                        std::vector<Vector2> uv;
+                        std::vector<Color> col;
+                        std::vector<uint16_t> idx;
+                        detail::TransformWorldCache cache;
+                        cache.begin_pass(true, frame_id);
+                        for (auto* sr : crowd) {
+                            const auto slot = cache.resolve_idx(sr->game_object->transform());
+                            ok &= append_sprite_to_batch(sr, cache.world_at(slot), pos, uv, col, idx);
+                        }
+                        if (ok) {
+                            auto& vb = static_cast<CountingBuffer*>(dev.last_stream0_buf)->data;
+                            auto& ib = static_cast<CountingBuffer*>(dev.last_ib)->data;
+                            const size_t off = size_t(dev.last_first_index) * 2;
+                            ok = dev.last_index_count == idx.size() && off + idx.size() * 2 <= ib.size() &&
+                                 !std::memcmp(ib.data() + off, idx.data(), idx.size() * 2) &&
+                                 dev.last_stream0_offset + pos.size() * 36 <= vb.size();
+                            for (size_t i = 0; ok && i < pos.size(); ++i) {
+                                const auto* v = vb.data() + dev.last_stream0_offset + i * 36;
+                                ok = !std::memcmp(v, &pos[i], 12) && !std::memcmp(v + 12, &uv[i], 8) &&
+                                     !std::memcmp(v + 20, &col[i], 16);
+                            }
+                        }
+                        expect(ok, "256 masked sprites match scalar positions, UVs, tints and winding in layer order");
+                        expect((dev.write_buffer_calls > 0) == moving, "only moving crowd uploads after warmup");
+                        if (stage < 2 && std::getenv("RADICAL_HOTPATH_BENCH")) {
+                            using Clock = std::chrono::steady_clock;
+                            const auto start = Clock::now();
+                            for (int i = 0; i < 256; ++i) frame();
+                            const auto us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+                            std::printf("BENCH sprites moving=%d %.2f us/frame\n", moving, us / 256);
+                        }
+                    }
+                    clear_static_sprite_batches();
+                    for (auto* sr : crowd) {
+                        auto* go = sr->game_object;
+                        for (auto* c : go->components) retire_object(c);
+                        retire_object(go);
+                    }
+                    retire_object(sp);
+                    flush_graveyard();
+                    srm0->enabled = srm1->enabled = srm2->enabled = true;
+                    player::state.frame_count = saved_frame;
+                    layers = std::move(saved);
+                }
 
                 // Changing the 3rd sprite to VisibleOutsideMask (2) splits the batch (+1 draw with Equal (3)).
                 srm2->mask_interaction = 2;

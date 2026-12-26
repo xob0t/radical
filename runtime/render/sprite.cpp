@@ -71,13 +71,16 @@ float read_vcomp(uint8_t fmt, const uint8_t* p) {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
+// All upload paths fill every field. Skip value-initializing the scratch vector on every resize.
 struct SpritePosUv {
+    SpritePosUv() noexcept {}
     Vector3 pos;
     Vector2 uv;
 };
 static_assert(sizeof(SpritePosUv) == 20, "SpritePosUv must be tightly packed");
 
 struct SpriteBatchVert {
+    SpriteBatchVert() noexcept {}
     Vector3 pos;
     Vector2 uv;
     Color col;
@@ -1502,6 +1505,7 @@ struct ActiveSpriteMaskState {
     uint64_t stencil_epoch = 0;  // last observed device()->stencil_discard_epoch()
     bool dynamic = false;
     bool static_valid = true;
+    bool has_custom_range = false;
 
     void reset_dynamic_cache() {
         bit_cache.reset();
@@ -1518,6 +1522,7 @@ struct ActiveSpriteMaskState {
         stencil_epoch = 0;
         dynamic = false;
         static_valid = true;
+        has_custom_range = false;
     }
 };
 
@@ -1861,11 +1866,13 @@ void prepare_sprite_masks(Camera* cam, TransformWorldCache& tcache, const std::v
     for (SeenSpriteMask& m : seen) {
         int64_t back = INT64_MIN, front = INT64_MAX;
         if (m.mask->is_custom_range_active) {
+            g_masks.has_custom_range = true;
             back = sorting_key(m.mask->back_sorting_layer_id, m.mask->back_sorting_order);
             front = sorting_key(m.mask->front_sorting_layer_id, m.mask->front_sorting_order);
         }
-        m.range_idx = sprite_mask_range_add(g_masks.ranges, back, front, sorting_group_of(m.mask->game_object),
-                                            m.mask->game_object->instance_id);
+        // Owner IDs only disambiguate ties at a custom range's lower boundary.
+        const int32_t owner = m.mask->is_custom_range_active ? m.mask->game_object->instance_id : 0;
+        m.range_idx = sprite_mask_range_add(g_masks.ranges, back, front, sorting_group_of(m.mask->game_object), owner);
     }
 
     g_masks.cam = cam;
@@ -1924,9 +1931,16 @@ bool plan_mask_test(const Renderer* r, MaskPlan& out) {
         out.visible = (r->mask_interaction == 2);
         return out.visible;
     }
-    const int64_t key = sorting_key(r->sorting_layer_id, r->sorting_order);
+    const int64_t key = g_masks.has_custom_range ? sorting_key(r->sorting_layer_id, r->sorting_order) : 0;
     const int32_t group = sorting_group_of(r->game_object);
     const int32_t go_id = r->game_object ? r->game_object->instance_id : 0;
+    if (!g_masks.has_custom_range && g_masks.ranges.size() == 1) {
+        const auto& range = g_masks.ranges.front();
+        out.tested = group == range.group;
+        out.static_bits = out.tested ? range.bit : 0;
+        out.visible = out.tested || r->mask_interaction == 2;
+        return out.visible;
+    }
     if (!g_masks.dynamic) {
         gfx::StencilState st;
         out.visible = sprite_mask_stencil(r->mask_interaction, key, group, g_masks.ranges, &st, go_id);
@@ -2602,7 +2616,7 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, BatchTransform tr
     Material* mat = resolved_mat ? resolved_mat : sr->active_material_0();
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
-    if (sprite_is_zero_alpha_noop(sr, mat)) return k;
+    if (sr->color.a == 0.0f && sprite_is_zero_alpha_noop(sr, mat)) return k;
     k.mat = mat;
     k.main_tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
                                                               : static_cast<Texture*>(white_texture());
@@ -2738,70 +2752,91 @@ inline bool is_white_color(const Color& c) {
 
 enum class SpriteBatchVertexLayout : uint8_t { WhitePosUv, UniformColorPosUv, PerVertColor };
 
-bool resolve_sprite_mesh(const SpriteRenderer* sr, std::vector<Vector3>& tmp_pos, std::vector<Vector2>& tmp_uv,
-                         std::vector<uint16_t>& tmp_idx, const Vector3*& src_pos, const Vector2*& src_uv,
-                         const uint16_t*& src_idx, size_t& vcount, size_t& icount, bool& finite_ok) {
-    const Sprite* sp = sr->sprite;
-    if (sr->draw_mode == 2) {
-        build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, tmp_pos, tmp_uv, tmp_idx);
-        src_pos = tmp_pos.data();
-        src_uv = tmp_uv.data();
-        src_idx = tmp_idx.data();
-        vcount = tmp_pos.size();
-        icount = tmp_idx.size();
-        finite_ok = true;
-        for (size_t k = 0; k < vcount; ++k) {
-            if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) {
-                finite_ok = false;
-                break;
-            }
+// A moving batch may contain many copies of the same tiled or sliced sprite. Keep one mesh
+// per mode while building the batch. Only vector capacity survives the next batch boundary.
+struct GeneratedSpriteMesh {
+    std::vector<Vector3> pos;
+    std::vector<Vector2> uv;
+    std::vector<uint16_t> idx;
+    const Sprite* sprite = nullptr;
+    Vector2 size{};
+    bool adaptive = false;
+    float threshold = 0;
+    bool finite = false;
+
+    Sprite::MeshView resolve(const SpriteRenderer* sr) {
+        const bool tiled = sr->draw_mode == 2;
+        const bool adapt = tiled && sr->tile_mode == 1;
+        if (sprite != sr->sprite || !float_bits_equal(size.x, sr->size.x) || !float_bits_equal(size.y, sr->size.y) ||
+            adaptive != adapt || (adapt && !float_bits_equal(threshold, sr->adaptive_mode_threshold))) {
+            sprite = sr->sprite;
+            size = sr->size;
+            adaptive = adapt;
+            threshold = sr->adaptive_mode_threshold;
+            if (tiled) build_tiled_mesh(sprite, size, adaptive, threshold, pos, uv, idx);
+            else build_sliced_mesh(sprite, size, pos, uv, idx);
+            finite = std::all_of(pos.begin(), pos.end(), [](Vector3 p) {
+                return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+            });
         }
-    } else if (sr->draw_mode != 0) {
-        build_sliced_mesh(sp, sr->size, tmp_pos, tmp_uv, tmp_idx);
-        src_pos = tmp_pos.data();
-        src_uv = tmp_uv.data();
-        src_idx = tmp_idx.data();
-        vcount = tmp_pos.size();
-        icount = tmp_idx.size();
-        finite_ok = true;
-        for (size_t k = 0; k < vcount; ++k) {
-            if (!std::isfinite(src_pos[k].x) || !std::isfinite(src_pos[k].y) || !std::isfinite(src_pos[k].z)) {
-                finite_ok = false;
-                break;
-            }
-        }
-    } else {
-        const Sprite::MeshView dm = sp->draw_mesh();
-        if (dm.vertex_count == 0 || dm.index_count == 0) {
-            vcount = 0;
-            icount = 0;
-            finite_ok = true;
-            return true;
-        }
-        src_pos = dm.positions;
-        src_uv = dm.uvs;
-        src_idx = dm.indices;
-        vcount = dm.vertex_count;
-        icount = dm.index_count;
-        finite_ok = sprite_positions_finite(sp);
+        return {pos.data(), uv.data(), idx.data(), uint32_t(pos.size()), uint32_t(idx.size())};
     }
-    return true;
+};
+
+#if defined(__arm__) && defined(__ARM_NEON)
+// Four arbitrary corners, including tight quads. Preserve the shader's multiply/add order
+// and write XYZ directly into the interleaved stream without a temporary position array.
+template <typename VertT>
+inline void transform_sprite_quad(VertT* dst, const Vector3* src, const Matrix4& m, bool exact,
+                                  const uint8_t order[3], bool fx, bool fy) {
+    float32x4x3_t p = vld3q_f32(&src[0].x);
+    if (fx) p.val[0] = vnegq_f32(p.val[0]);
+    if (fy) p.val[1] = vnegq_f32(p.val[1]);
+    float32x4_t x, y, z;
+    if (exact) {
+        x = vaddq_f32(vmulq_n_f32(p.val[0], m.at(0, 0)), vdupq_n_f32(m.at(0, 3)));
+        y = vaddq_f32(vmulq_n_f32(p.val[1], m.at(1, 1)), vdupq_n_f32(m.at(1, 3)));
+        z = vaddq_f32(vmulq_n_f32(p.val[2], m.at(2, 2)), vdupq_n_f32(m.at(2, 3)));
+    } else {
+        const int a = order[0], b = order[1], c = order[2];
+        const auto pa = p.val[a], pb = p.val[b], pc = p.val[c];
+        auto row = [&](int r) {
+            const auto ab = vaddq_f32(vmulq_n_f32(pa, m.at(r, a)), vmulq_n_f32(pb, m.at(r, b)));
+            return vaddq_f32(vaddq_f32(ab, vmulq_n_f32(pc, m.at(r, c))), vdupq_n_f32(m.at(r, 3)));
+        };
+        x = row(0);
+        y = row(1);
+        z = row(2);
+    }
+    const float32x2x3_t lo = {{vget_low_f32(x), vget_low_f32(y), vget_low_f32(z)}};
+    const float32x2x3_t hi = {{vget_high_f32(x), vget_high_f32(y), vget_high_f32(z)}};
+    vst3_lane_f32(&dst[0].pos.x, lo, 0);
+    vst3_lane_f32(&dst[1].pos.x, lo, 1);
+    vst3_lane_f32(&dst[2].pos.x, hi, 0);
+    vst3_lane_f32(&dst[3].pos.x, hi, 1);
 }
+#endif
 
 template <typename VertT, typename WriteColorFn>
 bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, BatchTransform transform, const uint8_t order[3],
                                         size_t max_verts_per_sprite, std::vector<VertT>& out_verts,
                                         std::vector<uint16_t>& out_idx, WriteColorFn&& write_col) {
-    static std::vector<Vector3> tmp_pos;
-    static std::vector<Vector2> tmp_uv;
-    static std::vector<uint16_t> tmp_idx;
-    const Vector3* src_pos = nullptr;
-    const Vector2* src_uv = nullptr;
-    const uint16_t* src_idx = nullptr;
-    size_t vcount = 0;
-    size_t icount = 0;
-    bool finite_ok = true;
-    resolve_sprite_mesh(sr, tmp_pos, tmp_uv, tmp_idx, src_pos, src_uv, src_idx, vcount, icount, finite_ok);
+    static GeneratedSpriteMesh sliced, tiled;
+    if (out_verts.empty()) sliced.sprite = tiled.sprite = nullptr;
+    Sprite::MeshView mesh;
+    bool finite_ok;
+    if (sr->draw_mode == 0) {
+        mesh = sr->sprite->draw_mesh();
+        finite_ok = sprite_positions_finite(sr->sprite);
+    } else {
+        auto& scratch = sr->draw_mode == 2 ? tiled : sliced;
+        mesh = scratch.resolve(sr);
+        finite_ok = scratch.finite;
+    }
+    const Vector3* src_pos = mesh.positions;
+    const Vector2* src_uv = mesh.uvs;
+    const uint16_t* src_idx = mesh.indices;
+    const size_t vcount = mesh.vertex_count, icount = mesh.index_count;
     if (vcount == 0 || icount == 0) return true;
     if (vcount > max_verts_per_sprite) return false;
     if (out_verts.size() + vcount > 65535u) return false;
@@ -2812,7 +2847,19 @@ bool append_sprite_vertices_and_indices(const SpriteRenderer* sr, BatchTransform
     out_verts.resize(base + vcount);
     VertT* dst = out_verts.data() + base;
     const Matrix4& world = transform.world;
-    if (transform.exact()) {
+    const bool exact = transform.exact();
+#if defined(__arm__) && defined(__ARM_NEON)
+    if ((vcount & 3u) == 0) {
+        for (size_t k = 0; k < vcount; k += 4) {
+            transform_sprite_quad(dst + k, src_pos + k, world, exact, order, fx, fy);
+            for (size_t j = k; j < k + 4; ++j) {
+                dst[j].uv = src_uv[j];
+                write_col(dst[j], sr->color);
+            }
+        }
+    } else
+#endif
+    if (exact) {
         const float sx = world.at(0, 0), sy = world.at(1, 1), sz = world.at(2, 2);
         const float tx = world.at(0, 3), ty = world.at(1, 3), tz = world.at(2, 3);
         const float esx = fx ? -sx : sx;
@@ -4490,11 +4537,13 @@ struct SceneDraw {
 
     SpriteBatchVertexLayout classify_run_layout(size_t lo, size_t hi, Color& out_color);
     void draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t lo, size_t hi,
-                                 const StencilOverride* stencil_ovr);
+                                 const StencilOverride* stencil_ovr, bool has_high_vertices = false,
+                                 std::optional<bool> uniform = std::nullopt);
     // Draws sprites [i, end) from their cached static batch when it is promoted, promoting it once it held still;
     // false when the caller draws them (dynamic batching).
     bool draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i, size_t end,
-                                bool run_non_simple, bool run_has_high_vert, const StencilOverride* stencil_ovr);
+                                bool run_non_simple, bool run_has_high_vert, uint64_t member_hash,
+                                const StencilOverride* stencil_ovr);
     bool promote_static_sprite_run(StaticSpriteBatchCache::Entry* entry, const SpriteBatchKey& k0,
                                    const uint8_t xform_order[3], size_t i, size_t end,
                                    const StencilOverride* stencil_ovr);
@@ -4525,15 +4574,17 @@ SpriteBatchVertexLayout SceneDraw::classify_run_layout(size_t lo, size_t hi, Col
 }
 
 void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t lo, size_t hi,
-                                        const StencilOverride* stencil_ovr) {
+                                        const StencilOverride* stencil_ovr, bool has_high_vertices,
+                                        std::optional<bool> uniform) {
     for (size_t p = lo; p < hi;) {
         auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
-        if (srp->draw_mode == 0 && srp->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) {
+        if (has_high_vertices && srp->draw_mode == 0 &&
+            srp->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) {
             draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr);
             ++p;
             continue;
         }
-        size_t sub_end = p + 1;
+        size_t sub_end = has_high_vertices ? p + 1 : hi;
         while (sub_end < hi) {
             auto* srn = static_cast<SpriteRenderer*>(list[sub_end].obj);
             if (srn->draw_mode == 0 && srn->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) break;
@@ -4544,8 +4595,17 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
             ++p;
             continue;
         }
-        Color uniform_col{1, 1, 1, 1};
-        const SpriteBatchVertexLayout layout = classify_run_layout(p, sub_end, uniform_col);
+        // The compatibility scan already classified the whole run. Reclassify only split runs
+        // (high vertex count, failed append) and lit batches that did not inspect tint.
+        Color uniform_col = srp->color;
+        SpriteBatchVertexLayout layout;
+        if (uniform && p == lo && sub_end == hi) {
+            layout = !*uniform ? SpriteBatchVertexLayout::PerVertColor
+                     : is_white_color(uniform_col) ? SpriteBatchVertexLayout::WhitePosUv
+                                                   : SpriteBatchVertexLayout::UniformColorPosUv;
+        } else {
+            layout = classify_run_layout(p, sub_end, uniform_col);
+        }
         size_t built_end = p;
         if (layout != SpriteBatchVertexLayout::PerVertColor) {
             batch_pos_uv.clear();
@@ -4584,10 +4644,9 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
 }
 
 bool SceneDraw::draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i, size_t end,
-                                       bool run_non_simple, bool run_has_high_vert,
+                                       bool run_non_simple, bool run_has_high_vert, uint64_t h,
                                        const StencilOverride* stencil_ovr) {
     bool handled = false;
-    uint64_t h = 14695981039346656037ull;
     h = StaticSpriteBatchCache::hash_mix(
         h, uint64_t(uint32_t(k0.mat->instance_id)));
     h = StaticSpriteBatchCache::hash_mix(
@@ -4599,11 +4658,6 @@ bool SceneDraw::draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t x
                (uint64_t(xform_order[2]) << 16));
     const size_t rcount = end - i;
     h = StaticSpriteBatchCache::hash_mix(h, uint64_t(rcount));
-    for (size_t r = i; r < end; ++r) {
-        auto* sr = static_cast<SpriteRenderer*>(list[r].obj);
-        h = StaticSpriteBatchCache::hash_mix(
-            h, uint64_t(uint32_t(sr->instance_id)));
-    }
 
     StaticSpriteBatchCache::Entry* entry = nullptr;
     size_t slot = size_t(h) & (StaticSpriteBatchCache::kHashSlots - 1);
@@ -4912,9 +4966,13 @@ void SceneDraw::draw_sprite_item(size_t& i) {
         Material* mat1 = sr1_vis ? sr1->active_material_0() : nullptr;
         if (sr1_vis && !mat1) mat1 = default_sprite_material();
         const bool mat01_same_ptr = (mat1 == mat0);
-        const uint32_t mat0_equiv = (sr1_vis && !mat01_same_ptr) ? material_draw_equiv_id(mat0) : 0u;
+        std::optional<uint32_t> equiv;
+        auto first_equiv = [&] {
+            if (!equiv) equiv = material_draw_equiv_id(mat0);
+            return *equiv;
+        };
         const bool mat01_equiv =
-            sr1_vis && (mat01_same_ptr || (mat0_equiv != 0u && mat0_equiv == material_draw_equiv_id(mat1)));
+            sr1_vis && (mat01_same_ptr || (first_equiv() != 0u && first_equiv() == material_draw_equiv_id(mat1)));
         uint8_t xform_order[3] = {1, 0, 2};
         if (mat01_equiv && mask_plans_batch_compatible(plan0, plan1) &&
             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
@@ -4951,6 +5009,12 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                         (run_verts * pair_stride > StaticSpriteBatchCache::kMaxChunkVbBytes ||
                          run_indices * sizeof(uint16_t) > StaticSpriteBatchCache::kMaxChunkVbBytes);
                     if (!pair_too_large && run_verts <= 65535u) {
+                        // Hash IDs while each renderer is hot. Lookup still verifies every ID and creation.
+                        uint64_t member_hash = 14695981039346656037ull;
+                        if (allow_static_pair) {
+                            member_hash = StaticSpriteBatchCache::hash_mix(member_hash, uint32_t(sr0->instance_id));
+                            member_hash = StaticSpriteBatchCache::hash_mix(member_hash, uint32_t(sr1->instance_id));
+                        }
                         size_t end = i + 2;
                         MaskPlan plann;
                         while (end < list.size() && list[end].kind == Drawable::SpriteR) {
@@ -4963,7 +5027,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             if (matn != k0.mat) {
                                 // Keep high-vertex static runs strictly pointer-equal so StaticSpriteBatchCache
                                 // remains eligible for them rather than demoting to unbatched dynamic draws.
-                                const uint32_t k0_eq = mat0_equiv ? mat0_equiv : material_draw_equiv_id(k0.mat);
+                                const uint32_t k0_eq = first_equiv();
                                 if (run_has_high_vert || k0_eq == 0u || material_draw_equiv_id(matn) != k0_eq) break;
                             }
                             const bool allow_static_next = allow_static_batch && next_same_mat_ptr;
@@ -4990,6 +5054,8 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             run_indices += si;
                             run_uniform_color = next_uniform;
                             run_same_mat_ptr = next_same_mat_ptr;
+                            if (allow_static_next)
+                                member_hash = StaticSpriteBatchCache::hash_mix(member_hash, uint32_t(sr->instance_id));
                             if (sv > kMaxSpriteBatchVertices) run_has_high_vert = true;
                             if (sr->draw_mode != 0) run_non_simple = true;
                             ++end;
@@ -5005,11 +5071,12 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                         bool handled = false;
                         if (allow_static_batch && run_same_mat_ptr && run_verts <= 65535u) {
                             handled = draw_static_sprite_run(k0, xform_order, i, end, run_non_simple,
-                                                             run_has_high_vert, stencil_ovr);
+                                                             run_has_high_vert, member_hash, stencil_ovr);
                         }
 
                         if (!handled) {
-                            draw_dynamic_sprite_run(k0, xform_order, i, end, stencil_ovr);
+                            draw_dynamic_sprite_run(k0, xform_order, i, end, stencil_ovr,
+                                                    run_has_high_vert, run_uniform_color);
                         }
                         i = end - 1;
                         return;
@@ -5056,7 +5123,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                         Material* matn = sr->active_material_0();
                                         if (!matn) matn = default_sprite_material();
                                         if (matn != k0.mat) {
-                                            const uint32_t k0_eq = mat0_equiv ? mat0_equiv : material_draw_equiv_id(k0.mat);
+                                            const uint32_t k0_eq = first_equiv();
                                             if (k0_eq == 0u || material_draw_equiv_id(matn) != k0_eq) break;
                                         }
                                         const BatchTransform wn = batch_transform(end);
