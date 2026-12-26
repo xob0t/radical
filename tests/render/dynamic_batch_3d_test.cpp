@@ -19,7 +19,11 @@
 #include <vector>
 
 #include "core/object.h"
+#include "core/unity_math.h"
 #include "gfx/device.h"
+#include "gfx/gxm/gxm_vertex_key.h"
+#include "particles/particles.h"
+#include "render/instancing.h"
 #include "render/camera.h"
 #include "render/lighting.h"
 #include "render/material.h"
@@ -47,6 +51,7 @@ struct TestBuffer final : gfx::Buffer {
 
 struct RecordedDraw {
     Matrix4 vs_world = Matrix4::identity();
+    uint32_t instance_count = 1;
     uint32_t index_count = 0;
     uint32_t first_index = 0;
     bool index32 = false;
@@ -58,6 +63,9 @@ struct RecordedDraw {
 };
 
 struct SpyDevice final : gfx::Device {
+    bool instanced_shader = false;
+    bool capable = true;
+    bool supports_instancing() const override { return capable; }
     std::vector<RecordedDraw> draws;
     Matrix4 last_vs_world = Matrix4::identity();
 
@@ -117,6 +125,7 @@ struct SpyDevice final : gfx::Device {
         RecordedDraw rec;
         rec.vs_world = last_vs_world;
         rec.index_count = c.index_count;
+        rec.instance_count = c.instance_count;
         rec.first_index = c.first_index;
         rec.index32 = c.index32;
         rec.attrib_count = c.attrib_count;
@@ -148,6 +157,8 @@ Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool for
             ProgramVariant vs;
             vs.materialized = true;
             vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            if (dev.instanced_shader)
+                for (uint8_t i = 4; i <= 6; ++i) vs.program->inputs.push_back({gfx::Semantic::TexCoord, i, i, 4});
             CBLayout cb0;
             cb0.slot = 0;
             cb0.size = forward_lit ? 80 : 64;
@@ -486,10 +497,11 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         dev.reset();
         run_draw_list(cam, objs, tcache, 10);
         expect_eq(dev.draws.size(), size_t(3), "negative-scale mesh excluded and splits run into 3 draws");
-        expect_eq(dev.draws[0].index_count, uint32_t(6), "first pair batched");
+        expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 2u : 1u, "first pair uses expected path");
+        expect_eq(dev.draws[0].index_count, dev.instanced_shader ? 3u : 6u, "first pair batched");
         expect_eq(dev.draws[1].index_count, uint32_t(3), "negative-scale mesh drawn alone");
         expect(dev.draws[1].vs_world.m[0] < 0.0f, "negative-scale mesh retains its own transform matrix");
-        expect_eq(dev.draws[2].index_count, uint32_t(6), "trailing pair batched");
+        expect_eq(dev.draws[2].index_count, dev.instanced_shader ? 3u : 6u, "trailing pair batched");
         for (auto& o : objs) destroy_mesh_obj(o);
     }
 
@@ -537,7 +549,7 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         objs.push_back(spawn_mesh_obj(big_mesh, mat, {1, 0, 0}));
         dev.reset();
         run_draw_list(cam, objs, tcache, 14);
-        expect_eq(dev.draws.size(), size_t(2), ">300-vertex meshes are not dynamically batched");
+        expect_eq(dev.draws.size(), size_t(dev.instanced_shader ? 1 : 2), "only instancing accepts >300 vertices");
         for (auto& o : objs) destroy_mesh_obj(o);
     }
 
@@ -581,6 +593,7 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         run_draw_list(cam, objs, tcache, 16);
         expect_eq(dev.draws.size(), size_t(3),
                   "Forward-lit meshes outside point light batch (1 draw), inside point light stay unbatched (2 draws)");
+        expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 2u : 1u, "far pair uses expected path");
         ltr->set_local_position({100, 0, 0});
         note_light_changed(pt);
         begin_camera_lighting();
@@ -644,9 +657,197 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
     flush_graveyard();
 }
 
+void test_gpu_instancing(SpyDevice& dev, Camera* cam, bool enabled) {
+    struct Stream { uint16_t stride, indexSource; };
+    gfx::gxm::VertexProgramKey<uint64_t, Stream> key;
+    key.ns = 1;
+    key.streams[0] = {48, 0};
+    auto instanced = key;
+    instanced.streams[0].indexSource = 2;
+    gfx::gxm::VertexProgramKeyHash hash;
+    expect(!(key == instanced) && hash(key) != hash(instanced), "GXM patcher key includes instance source");
+    expect(gfx::gxm::stream_key({nullptr, 48, 0, true}) != gfx::gxm::stream_key({nullptr, 48, 0, false}),
+           "GXM per-program stream key includes step rate");
+    expect(gfx::max_instances(3) == 65535 && gfx::max_instances(100000) == 42949, "GXM instance and product caps");
+
+    dev.instanced_shader = true;
+    auto* sh = make_test_shader(dev);
+    auto* mat = new Material();
+    mat->shader = sh;
+    auto* mesh = make_box_tri_mesh(true, false, true, 301);
+    const Quaternion rot = axis_angle({1, 2, 3}, 0.7f);
+    const Matrix4 world = Matrix4::trs({2,-1,4}, rot, {2,3,0.5f});
+    std::vector<MeshObj> objs{spawn_mesh_obj(mesh, mat, {2,-1,4}, rot, {2,3,0.5f}),
+                              spawn_mesh_obj(mesh, mat, {3,4,5})};
+    detail::TransformWorldCache cache(false);
+    detail::set_dynamic_batching_3d_for_test(0);
+    dev.reset();
+    run_draw_list(cam, objs, cache, 201);
+    expect_eq(dev.draws.size(), size_t(enabled ? 1 : 2), "RADICAL_GPU_INSTANCING controls large-mesh grouping");
+    if (enabled && dev.draws.size() == 1) {
+        const auto& draw = dev.draws.front();
+        const auto& s = draw.streams.back();
+        expect(draw.instance_count == 2 && draw.index_count == 3 && s.instanced && s.stride == 48 &&
+               draw.vs_world.bit_equals(Matrix4::identity()), "two instances, one template and identity object matrix");
+        detail::InstanceRows rows[2];
+        std::memcpy(rows, static_cast<TestBuffer*>(s.buffer)->data.data() + s.offset, sizeof rows);
+        const auto& a = rows[0];
+        expect_near(rows[1].x.w, 3, 1e-5f, "second instance translation");
+        const Vector3 v{0.4f, 0.2f, -0.3f};
+        auto project = [&](Vector4 r) { return r.x*v.x + r.y*v.y + r.z*v.z + r.w; };
+        const Vector3 expected = world.point(v);
+        expect_near(project(a.x), expected.x, 1e-5f, "row dot position x");
+        expect_near(project(a.y), expected.y, 1e-5f, "row dot position y");
+        expect_near(project(a.z), expected.z, 1e-5f, "row dot position z");
+        const Vector3 x{a.x.x,a.y.x,a.z.x}, y{a.x.y,a.y.y,a.z.y}, z{a.x.z,a.y.z,a.z.z};
+        using namespace unity_math;
+        const Vector3 normal = unit3(add(add(scale(cross(y,z), v.x), scale(cross(z,x), v.y)), scale(cross(x,y), v.z)));
+        const Matrix4 inv = world.inverse();
+        const Vector3 ref = unit3({dot(inv.vector({1,0,0}), v), dot(inv.vector({0,1,0}), v),
+                                   dot(inv.vector({0,0,1}), v)});
+        expect_near(dot(normal, ref), 1, 1e-5f, "normal matches inverse transpose");
+    }
+    auto split = [&](int stamp, const char* why) {
+        dev.reset();
+        run_draw_list(cam, objs, cache, stamp);
+        expect_eq(dev.draws.size(), size_t(2), why);
+    };
+    dev.capable = false;
+    split(202, "unsupported device falls back");
+    dev.capable = true;
+    objs[1].go->layer = 1;
+    split(203, "layer mismatch");
+    objs[1].go->layer = 0;
+    objs[1].mr->receive_shadows = !objs[0].mr->receive_shadows;
+    split(204, "receiver mismatch");
+    objs[1].mr->receive_shadows = objs[0].mr->receive_shadows;
+    objs[1].mr->rendering_layer_mask ^= 1;
+    split(205, "rendering layer mismatch");
+    objs[1].mr->rendering_layer_mask ^= 1;
+    auto* clone = new Material();
+    clone->shader = sh;
+    objs[1].mr->set_shared_materials({clone});
+    dev.reset();
+    run_draw_list(cam, objs, cache, 207);
+    expect_eq(dev.draws.size(), size_t(enabled ? 1 : 2), "draw-equivalent material can instance");
+    clone->props.set_float(property_id("_Test"), 4);
+    split(208, "different material properties");
+    objs[1].mr->set_shared_materials({mat});
+    retire_object(clone);
+    auto* second = make_box_tri_mesh(true, false, true, 301);
+    objs[1].mf->shared_mesh = second;
+    split(209, "separate meshes with identical layout");
+    objs[1].mf->shared_mesh = mesh;
+    retire_object(second);
+    objs[1].tr->local_scale = {1,0,1};
+    objs[1].tr->mark_transform_changed();
+    split(210, "singular matrix");
+    objs[1].tr->local_scale = {1,1,1};
+    objs[1].tr->mark_transform_changed();
+    const uint32_t idx[] = {1,2,3};
+    mesh->set_indices(1, 0, idx, 3, true, 0);
+    dev.reset();
+    run_draw_list(cam, objs, cache, 206);
+    expect_eq(dev.draws.size(), size_t(enabled ? 2 : 4), "each submesh keeps its own indexed draw");
+    for (auto& o : objs) destroy_mesh_obj(o);
+    retire_object(mesh);
+    retire_object(mat);
+    retire_object(sh);
+    flush_graveyard();
+}
+
+void test_pass_contract(SpyDevice& dev, Camera* cam) {
+    cam->rendering_path = Camera::DeferredLighting;
+    for (int mode = 0; mode < 3; ++mode) {
+        auto* sh = make_test_shader(dev, false, false, true);
+        auto& passes = sh->data->subshaders[0].passes;
+        passes[0].tags["LightMode"] = "PrePassBase";
+        passes[1].tags["LightMode"] = "PrePassFinal";
+        if (mode == 1) passes[1].vs.variants[0].program->inputs.pop_back();
+        if (mode == 2) passes.emplace_back().type = 2;
+        auto* mat = new Material();
+        mat->shader = sh;
+        const auto flags = detail::material_dynamic_batch_3d_flags(mat);
+        expect(bool(flags & detail::kInstanceRows) == (mode == 0),
+               "both legacy passes must opt in and GrabPass must be absent");
+        retire_object(mat);
+        retire_object(sh);
+    }
+    cam->rendering_path = 1;
+    flush_graveyard();
+}
+
+void test_particle_instances(SpyDevice& dev, bool enabled) {
+    using namespace radical::particles;
+    auto* mesh = make_box_tri_mesh();
+    auto* sh = make_test_shader(dev);
+    auto& vs = sh->data->subshaders[0].passes[0].vs.variants[0].program;
+    vs->inputs.push_back({gfx::Semantic::TexCoord, 7, 7, 4});
+    auto* mat = new Material();
+    mat->shader = sh;
+    auto* go = new GameObject();
+    go->add_component(new Transform());
+    auto* ps = new ParticleSystem();
+    auto* pr = new ParticleSystemRenderer();
+    go->add_component(ps);
+    go->add_component(pr);
+    ps->edit().main.simulation_space = 1;
+    ps->edit().main.size3d = true;
+    reconcile(ps);
+    pr->set_shared_material(0, mat);
+    pr->render_mode = 4;
+    pr->render_alignment = 1;
+    pr->mesh_id = mesh->instance_id;
+    for (int i = 0; i < 2; ++i) {
+        Particle p{};
+        p.position = {float(i), 0, 6};
+        p.start_size = {2,3,4};
+        p.start_color = 0xffbb7733u + i;
+        p.start_lifetime = p.lifetime = 2;
+        ps->particles.push_back(p);
+    }
+    sync_nonempty(ps);
+    dev.reset();
+    draw_renderer(pr);
+    expect_eq(dev.draws.size(), size_t(1), "one mesh particle draw");
+    if (!dev.draws.empty()) {
+        const auto& d = dev.draws[0];
+        expect_eq(d.instance_count, enabled ? 2u : 1u, "particle instance count");
+        expect_eq(d.index_count, enabled ? 3u : 6u, "particle template indices vs CPU expansion");
+        if (enabled && d.streams.back().instanced) {
+            const auto& stream = d.streams.back();
+            expect(stream.stride == 52 && d.attribs.back().format == gfx::AttribFormat::UNorm8 &&
+                   d.attribs.back().offset == 48, "packed particle tint");
+            detail::ParticleInstance data[2];
+            std::memcpy(data, static_cast<TestBuffer*>(stream.buffer)->data.data() + stream.offset, sizeof data);
+            expect(data[0].color == 0xffbb7733u && data[1].color == 0xffbb7734u, "particle RGBA order");
+            expect(data[1].rows.x.w == 1 && data[1].rows.z.w == 6 && data[1].rows.x.x == 2 &&
+                   data[1].rows.y.y == 3 && data[1].rows.z.z == 4, "particle world position and 3D size");
+            const auto* vb = d.streams.front().buffer;
+            dev.reset();
+            draw_renderer(pr);
+            expect(dev.draws.size() == 1 && dev.draws.front().streams.front().buffer == vb, "template VB reused");
+            pr->enable_gpu_instancing = false;
+            dev.reset();
+            draw_renderer(pr);
+            expect(dev.draws.size() == 1 && dev.draws.front().index_count == 6, "renderer opt-out selects CPU expansion");
+            pr->enable_gpu_instancing = true;
+            pr->flip.x = 1;
+            dev.reset();
+            draw_renderer(pr);
+            expect(dev.draws.size() == 1 && dev.draws.front().index_count == 6, "UV flips select CPU expansion");
+        }
+    }
+    retire_object(go);
+    retire_object(mesh);
+    retire_object(mat);
+    retire_object(sh);
+    flush_graveyard();
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     SpyDevice dev;
     set_device_for_test(&dev);
 
@@ -658,9 +859,19 @@ int main() {
     cam_go->add_component(cam);
     detail::g_current = cam;
 
-    test_draw_count_reduction_and_geometry_equivalence(dev, cam);
-    test_exclusions(dev, cam);
-    test_mesh_caches();
+    if (argc > 1) {
+        const bool enabled = std::string(argv[1]) == "instanced";
+        test_gpu_instancing(dev, cam, enabled);
+        if (enabled) {
+            test_exclusions(dev, cam);
+            test_pass_contract(dev, cam);
+        }
+        test_particle_instances(dev, enabled);
+    } else {
+        test_draw_count_reduction_and_geometry_equivalence(dev, cam);
+        test_exclusions(dev, cam);
+        test_mesh_caches();
+    }
 
     detail::g_current = nullptr;
     detail::set_dynamic_batching_3d_for_test(-1);

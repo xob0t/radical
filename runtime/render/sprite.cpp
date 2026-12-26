@@ -25,6 +25,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/draw_log.h"
+#include "render/instancing.h"
 #include "render/lighting.h"
 #include "render/material.h"
 #include "render/renderer.h"
@@ -5466,7 +5467,8 @@ bool dynamic_mesh_same_layout(const Mesh* a, const Mesh* b) {
 
 bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tcache, bool use_fast,
                                 const MeshRenderer*& out_mr, const Mesh*& out_mesh, Material*& out_mat,
-                                uint8_t& out_mat_flags, uint32_t& out_vc, uint32_t& out_ic, Matrix4& out_world) {
+                                uint8_t& out_mat_flags, uint32_t& out_vc, uint32_t& out_ic, Matrix4& out_world,
+                                bool instancing = false) {
     if (d.kind != Drawable::MeshR) return false;
     const auto* rigid = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
     if (!rigid || rigid->batch_count != 0 || rigid->is_destroyed() || !rigid->enabled ||
@@ -5482,12 +5484,24 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
                      ? const_cast<Mesh*>(rigid->cull_cache.mesh)
                      : rigid->active_mesh();
     if (!mesh || mesh->is_destroyed()) return false;
-    const uint32_t ic = mesh->dynamic_batch_index_count();
-    if (!ic) return false;
+    const uint32_t ic = instancing ? 0 : mesh->dynamic_batch_index_count();
+    if (!instancing && !ic) return false;
     Material* mat = rigid->active_material_0();
     if (!mat) return false;
-    const uint8_t mflags = material_dynamic_batch_3d_flags(mat);
+    uint8_t mflags = material_dynamic_batch_3d_flags(mat);
     if ((mflags & kDynBatch3dAllowed) == 0) return false;
+    if (instancing) {
+        if (!(mflags & kInstanceRows) || !material_is_opaque_coalesceable(mat) || mesh->submesh_count() < 1)
+            return false;
+        // A drawable owns all its submeshes. Preflight every pass before changing submission order.
+        for (int s = 1; s < mesh->submesh_count(); ++s) {
+            Material* other = rigid->active_material(size_t(s));
+            if (!other || other == mat) continue;  // Missing slots use material 0.
+            const uint8_t flags = material_dynamic_batch_3d_flags(other);
+            if (!(flags & kInstanceRows) || !material_is_opaque_coalesceable(other)) return false;
+            mflags |= flags;
+        }
+    }
     if (tcache.neg_det_at(d.world_idx)) return false;
     const Matrix4& world = tcache.mesh_world_at(d.world_idx);
     if (!cpu_affine_matrix(world)) return false;
@@ -5510,6 +5524,99 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
     out_ic = ic;
     out_world = world;
     return true;
+}
+
+// Preserve the sorted list and legacy depth boundaries. Unlike CPU dynamic batching this
+// path reuses the mesh GPU buffers and has no vertex/attribute budget or CPU-data requirement.
+size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start, size_t opaque_end,
+                                 const std::vector<uint32_t>& groups, const StaticMeshRunTable& static_runs,
+                                 bool has_static_runs, const TransformWorldCache& tcache, bool use_fast,
+                                 bool use_shared, int cur_frame) {
+    if (start + 1 >= opaque_end || list[start + 1].kind != Drawable::MeshR) return 0;
+    const auto& first = list[start];
+    const auto& next = list[start + 1];
+    if (next.sub != first.sub || (has_static_runs && static_runs.find(start + 1))) return 0;
+    // Reject unlike neighbours before resolving any shader variants on a cold material.
+    const auto* r0 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(first.obj));
+    const auto* r1 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(next.obj));
+    if (!r0 || !r1 || r0->batch_count || r1->batch_count || r0->active_mesh() != r1->active_mesh()) return 0;
+    const auto group = [&](size_t i) { return i < groups.size() ? groups[i] : UINT32_MAX; };
+    auto compatible_slot = [](Material* a, Material* b) {
+        if (a == b) return true;
+        const uint32_t id = material_draw_equiv_id(a);
+        return id && id == material_draw_equiv_id(b);
+    };
+    const MeshRenderer* rep = nullptr;
+    const Mesh* mesh = nullptr;
+    Material* mat = nullptr;
+    static std::vector<InstanceRows> shared_rows;
+    std::vector<InstanceRows> own_rows;
+    auto& rows = use_shared ? shared_rows : own_rows;
+    rows.clear();
+    for (size_t i = start; i < opaque_end && rows.size() < 65535; ++i) {
+        const Drawable& item = list[i];
+        if (item.kind != Drawable::MeshR || item.sub != first.sub || group(i) != group(start) ||
+            (has_static_runs && static_runs.find(i))) break;
+        const MeshRenderer* mr;
+        const Mesh* m;
+        Material* material;
+        Matrix4 world;
+        uint8_t flags;
+        uint32_t vc, ic;
+        if (!dynamic_mesh_item_eligible(item, tcache, use_fast, mr, m, material, flags, vc, ic, world, true)) break;
+        if (!rep) {
+            rep = mr;
+            mesh = m;
+            mat = material;
+        } else {
+            if (m != mesh || rep->game_object->layer != mr->game_object->layer ||
+                rep->rendering_layer_mask != mr->rendering_layer_mask || rep->receive_shadows != mr->receive_shadows ||
+                !compatible_slot(mat, material)) break;
+            bool match = true;
+            for (int s = 1; s < mesh->submesh_count(); ++s) {
+                Material* a = rep->active_material(size_t(s));
+                Material* b = mr->active_material(size_t(s));
+                if (!compatible_slot(a ? a : mat, b ? b : material)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) break;
+        }
+        rows.push_back(InstanceRows::from_world(world));
+    }
+    if (rows.size() < 2 || mesh->positions_collapsed()) return 0;
+    MeshCall single;
+    std::vector<MeshCall> multiple;
+    const int n = mesh->submesh_count();
+    if (n > 1) multiple.resize(size_t(n));
+    MeshCall* calls = n == 1 ? &single : multiple.data();
+    size_t count = rows.size();
+    for (int s = 0; s < n; ++s) {
+        auto& c = calls[s].call;
+        if (!const_cast<Mesh*>(mesh)->geometry(s, c, calls[s].attribs, nullptr) ||
+            c.topology != gfx::Topology::Triangles || !c.index_count || c.index_count % 3 ||
+            c.attrib_count > 13 || c.stream_count >= 14) return 0;
+        for (int i = 0; i < c.attrib_count; ++i)
+            if (c.attribs[i].semantic == gfx::Semantic::TexCoord && c.attribs[i].index >= 4) return 0;
+        count = std::min<size_t>(count, gfx::max_instances(c.index_count));
+    }
+    gfx::Buffer* vb;
+    uint32_t offset;
+    if (count < 2 || !upload_transient_bytes(gfx::BufferKind::Vertex, rows.data(), count * sizeof(InstanceRows),
+                                             vb, offset)) return 0;
+    for (int s = 0; s < n; ++s) {
+        auto& c = calls[s].call;
+        gfx::VertexAttrib attrs[16];
+        bind_instances(c, attrs, vb, offset, uint32_t(count), false);
+        Material* pass_mat = s ? rep->active_material(size_t(s)) : mat;
+        submit_mesh_draw_call(c, Matrix4::identity(), pass_mat ? pass_mat : mat);
+    }
+    render_counters().batches += n;
+    render_counters().batched_draws += count * n;
+    if (draw_log::g_on)
+        for (size_t i = 1; i < count; ++i) draw_log::note("mesh", list[start + i].obj, false, cur_frame);
+    return count;
 }
 
 size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t start, size_t opaque_end,
@@ -5868,6 +5975,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     std::vector<gfx::DrawIndexRange> own_mesh_runs;
     auto& mesh_runs = use_shared ? shared_mesh_runs : own_mesh_runs;
     const bool has_static_runs = !static_runs.groups.empty();
+    const bool allow_instances = opaque_end > 1 && gpu_instancing_enabled(device()) && !light_target.casting;
     const bool allow_dynamic_batch_3d = dynamic_batching_3d_enabled();
     ScopedOpaqueForwardAddBatch opaque_fwdadd(false);
 
@@ -5958,6 +6066,15 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                         i = j - 1;
                         break;
                     }
+                    }
+                    if (allow_instances) {
+                        const size_t count = try_draw_instanced_meshes(list, i, opaque_end, opaque_groups, static_runs,
+                                                                      has_static_runs, tcache, use_fast, use_shared,
+                                                                      cur_frame);
+                        if (count > 1) {
+                            i += count - 1;
+                            break;
+                        }
                     }
                     if (allow_dynamic_batch_3d) {
                         const size_t batched = try_draw_dynamic_mesh_batch_3d(

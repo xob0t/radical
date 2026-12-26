@@ -23,6 +23,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/geometry_pool.h"
+#include "render/instancing.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -279,6 +280,8 @@ struct MeshTemplate {
     std::vector<Vector3> normals;
     std::vector<Vector2> uv;
     std::vector<uint16_t> indices;
+    gfx::Device* vb_dev = nullptr;
+    std::unique_ptr<gfx::Buffer> vb;  // One local-space template, shared by every instance.
     // Cached static GPU index buffer holding repeated submesh-0 indices for `ib_cap_instances` particles.
     gfx::Device* ib_dev = nullptr;
     std::unique_ptr<gfx::Buffer> ib;
@@ -311,7 +314,7 @@ MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     if (same_mesh_slot < kMeshTemplates) slot = same_mesh_slot;
     g_mesh_template_use[slot] = ++g_mesh_template_clock;
     MeshTemplate& t = g_mesh_templates[slot];
-    if (t.ib) render::flush_legacy_prepass();
+    if (t.ib || t.vb) render::flush_legacy_prepass();
     t = MeshTemplate{};
     t.mesh_id = m->instance_id;
     t.revision = m->revision();
@@ -444,7 +447,7 @@ bool get_mesh_index_buffer(MeshTemplate& mt, size_t instances, gfx::Buffer*& out
     const size_t nv = mt.nv();
     const size_t ni = mt.indices.size();
     if (!dev || instances == 0 || nv == 0 || ni == 0) return false;
-    const size_t max_instances = kMaxBatchQuads * 4 / nv;
+    const size_t max_instances = 65535u / nv;
     if (instances > max_instances) return false;
 
     if (mt.ib && mt.ib_dev == dev && mt.ib_cap_instances >= instances) {
@@ -460,7 +463,7 @@ bool get_mesh_index_buffer(MeshTemplate& mt, size_t instances, gfx::Buffer*& out
         mt.ib_cap_instances = 0;
     }
 
-    size_t want_instances = std::max<size_t>(16, mt.ib_cap_instances);
+    size_t want_instances = instances == 1 ? 1 : std::max<size_t>(16, mt.ib_cap_instances);
     while (want_instances < instances && want_instances < max_instances) want_instances *= 2;
     want_instances = std::min(want_instances, max_instances);
 
@@ -1566,7 +1569,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                                         const CameraBasis& cam, size_t max_count, ScratchBuf<VertT>& out_verts,
                                         const MeshTemplate* mt = nullptr, OrthoSizeBounds* out_ortho_bounds = nullptr,
                                         const ParticleFrustum* frustum = nullptr, bool* out_culled_any = nullptr,
-                                        bool exact_trig = false) {
+                                        bool exact_trig = false,
+                                        ScratchBuf<render::detail::ParticleInstance>* instances = nullptr) {
     constexpr bool kPackedColor = std::is_same_v<VertT, ParticleVert24>;
     constexpr bool kLit = std::is_same_v<VertT, LitParticleVert>;
     const SystemConfig& c = ps->cfg();
@@ -1884,8 +1888,13 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
 
     const size_t base_verts = out_verts.size();
     const size_t verts_per = mt ? mt->nv() : 4;
-    out_verts.set_size_uninit(base_verts + loop_count * verts_per);
-    VertT* dst = out_verts.data() + base_verts;
+    VertT* dst = nullptr;
+    if (instances) {
+        instances->ensure(loop_count);
+    } else {
+        out_verts.set_size_uninit(base_verts + loop_count * verts_per);
+        dst = out_verts.data() + base_verts;
+    }
 
     const bool cull_in_loop = cull && !sorted;
     if constexpr (kPackedColor) {
@@ -2290,9 +2299,17 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             // billboard's right edge would.
             const float du = u1 - u0, dv = v1 - v0;
             Vector3 az{0, 0, 0};
-            if (mt->has_z || kLit) {
+            if (mt->has_z || kLit || instances) {
                 const float sz = c.main.size3d ? p.start_size.z * abs_scz : sx;
                 az = ff_rot * sz;
+            }
+            if constexpr (kPackedColor) {
+                if (instances) {
+                    // Use exactly the CPU path's sorted, culled, pivoted basis and evaluated RGBA.
+                    (*instances)[instances->count++] = {
+                        render::detail::InstanceRows::from_columns(ax * 2.0f, ay * 2.0f, az, center), out_col};
+                    continue;
+                }
             }
             // Inverse transpose of the three orthogonal (scaled) particle basis columns.
             Vector3 nx{}, ny{}, nz{};
@@ -2347,7 +2364,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         out_ortho_bounds->min_raw_size = min_raw_size;
         out_ortho_bounds->max_raw_size = max_raw_size;
     }
-    out_verts.set_size_uninit(size_t(dst - out_verts.data()));
+    if (!instances) out_verts.set_size_uninit(size_t(dst - out_verts.data()));
     return first_sprite;
 }
 
@@ -2355,7 +2372,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
 // indices. Used by both fresh uploads and same-frame multi-camera cache hits.
 void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_tex, const render::PropertySheet* pb,
                               gfx::Buffer* vb, uint32_t vb_off, size_t vert_stride, bool packed_color, gfx::Buffer* ib,
-                              uint32_t first_index, uint32_t index_count) {
+                              uint32_t first_index, uint32_t index_count,
+                              const gfx::VertexStream* instance_stream = nullptr, uint32_t instance_count = 1) {
     if (!mat || !vb || !ib || index_count == 0) return;
 
     static const gfx::VertexAttrib kParticleAttribsF32[3] = {
@@ -2379,7 +2397,19 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
     call.index_count = index_count;
     call.topology = gfx::Topology::Triangles;
 
-    const bool lit = vert_stride == sizeof(LitParticleVert);
+    const bool normals = vert_stride == sizeof(LitParticleVert);
+    const bool lit = normals && (!instance_stream || render::particle_uses_legacy_prepass(mat));
+    if (normals) {
+        static const gfx::VertexAttrib attribs[] = {
+            kParticleAttribsF32[0], kParticleAttribsF32[1], kParticleAttribsF32[2],
+            {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, 0, offsetof(LitParticleVert, normal)},
+        };
+        call.attribs = attribs;
+        call.attrib_count = 4;
+    }
+    gfx::VertexAttrib attrs[16];
+    if (instance_stream)
+        render::detail::bind_instances(call, attrs, instance_stream->buffer, instance_stream->offset, instance_count, true);
     const bool has_pb = pb && !pb->all().empty();
     if (!lit && !has_pb) {
         render::submit_plain_particle_draw(mat, override_tex, call);
@@ -2395,15 +2425,7 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
     const float one[4] = {1, 1, 1, 1};
     if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
     if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
-    if (lit) {
-        static const gfx::VertexAttrib attribs[] = {
-            kParticleAttribsF32[0], kParticleAttribsF32[1], kParticleAttribsF32[2],
-            {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, 0, offsetof(LitParticleVert, normal)},
-        };
-        call.attribs = attribs;
-        call.attrib_count = 4;
-        if (render::submit_legacy_particle_draw(mat, overrides, call)) return;
-    }
+    if (lit && render::submit_legacy_particle_draw(mat, overrides, call)) return;
     render::submit_draw_call(mat, &overrides, nullptr, render::Matrix4::identity(), true, call);
 }
 
@@ -3023,7 +3045,48 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
     e.override_tex = override_tex;
 }
 
-// Mesh mode caps the input at 65,532 vertices per renderer before culling and sorting, as BakeMesh does.
+// The template has a white COLOR0 so the same shader can use COLOR0 on expanded fallback draws.
+// Sheet animation/UV flips and HDR colors need data outside the 52-byte contract.
+bool try_instanced_particles(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
+                             const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
+                             MeshTemplate& mt, gfx::Device* dev) {
+    using namespace render::detail;
+    const auto& cfg = ps->cfg();
+    if (!r->enable_gpu_instancing || ps->particles.size() < 2 ||
+        ps->particles.size() > gfx::max_instances(uint32_t(mt.indices.size())) ||
+        cfg.texture_sheet.get().enabled || r->flip.x > 0 || r->flip.y > 0 || !system_uses_unorm8_color(cfg) ||
+        !(material_dynamic_batch_3d_flags(mat) & kInstanceColor)) return false;
+
+    static ScratchBuf<ParticleInstance> instances;
+    instances.clear();
+    ScratchBuf<ParticleVert24> unused;
+    append_quads_impl(r, ps, f, cam, ps->particles.size(), unused, &mt, nullptr, &frustum, nullptr, false, &instances);
+    if (instances.empty()) return true;
+    if (instances.size() == 1) return false;
+    if (!mt.vb || mt.vb_dev != dev) {
+        if (mt.vb) render::flush_legacy_prepass();
+        ensure_mesh_normals(mt);
+        std::vector<LitParticleVert> data(mt.nv());
+        for (size_t i = 0; i < mt.nv(); ++i)
+            data[i] = {mt.pos[i], {1, 1, 1, 1}, mt.uv[i], mt.normals[i]};
+        mt.vb = dev->create_buffer(gfx::BufferKind::Vertex, data.size() * sizeof(LitParticleVert), data.data(),
+                                   gfx::BufferUsage::Static);
+        if (!mt.vb) return false;
+        mt.vb_dev = dev;
+    }
+    gfx::Buffer* ib;
+    uint32_t first;
+    bool transient;
+    gfx::VertexStream stream;
+    if (!get_mesh_index_buffer(mt, 1, ib, first, transient) ||
+        !render::upload_transient_bytes(gfx::BufferKind::Vertex, instances.data(),
+                                        instances.size() * sizeof(ParticleInstance), stream.buffer, stream.offset))
+        return false;
+    submit_particle_gpu_draw(mat, nullptr, r->property_block_if_any(), mt.vb.get(), 0, sizeof(LitParticleVert),
+                             false, ib, first, uint32_t(mt.indices.size()), &stream, uint32_t(instances.size()));
+    return true;
+}
+
 template <typename VertT>
 void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
                               const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
@@ -3031,10 +3094,13 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
     constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
     constexpr uint8_t kLayout = vert_layout_of<VertT>();
     const size_t nv = mt.nv();
+    gfx::Device* dev = render::device();
+    if (render::detail::gpu_instancing_enabled(dev) &&
+        try_instanced_particles(r, ps, mat, f, cam, frustum, mt, dev)) return;
+    // Expanded CPU geometry retains the BakeMesh limit.
     const size_t max_particles = std::min<size_t>(kMaxBatchQuads * 4 / nv, ps->particles.size());
     if (max_particles == 0) return;
 
-    gfx::Device* dev = render::device();
     const bool use_pvb = particle_vb_cache_enabled() && dev != nullptr;
     const bool use_mc = multicam_cache_enabled() && dev != nullptr;
     const int cur_frame = render::frame_number();
@@ -3685,7 +3751,7 @@ void forget_mesh(const render::Mesh* m) {
     g_pvb_cache.detach_by_mesh(id);
     for (size_t i = 0; i < kMeshTemplates; ++i) {
         if (g_mesh_templates[i].mesh_id == id) {
-            if (g_mesh_templates[i].ib) render::flush_legacy_prepass();
+            if (g_mesh_templates[i].ib || g_mesh_templates[i].vb) render::flush_legacy_prepass();
             g_mesh_templates[i] = MeshTemplate{};
             g_mesh_template_use[i] = 0;
         }
@@ -3695,6 +3761,8 @@ void forget_mesh(const render::Mesh* m) {
 void release_gpu_resources() {
     g_pvb_cache.clear(false);
     for (size_t i = 0; i < kMeshTemplates; ++i) {
+        g_mesh_templates[i].vb.reset();
+        g_mesh_templates[i].vb_dev = nullptr;
         g_mesh_templates[i].ib.reset();
         g_mesh_templates[i].ib_dev = nullptr;
         g_mesh_templates[i].ib_cap_instances = 0;

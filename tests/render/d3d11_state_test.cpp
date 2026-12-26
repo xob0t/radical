@@ -11,6 +11,7 @@
 
 #include "gfx/d3d11/state_keys.h"
 #include "gfx/device.h"
+#include "render/instancing.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -331,6 +332,68 @@ void test_d3d11_gpu_behavior() {
     dev->set_render_target(color.get(), depth.get());
     dev->set_viewport(Viewport{0, 0, 64, 64});
     const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+
+    // Identical shader and attributes, switching slot 1 from per-vertex (stride zero)
+    // to per-instance and back. Covers both layout caches and nonzero base vertex.
+    {
+        auto vs = compile_test_shader(dev, d3d_compile, Stage::Vertex, "vs_instance",
+            "struct O { float4 p:SV_Position; float4 color:COLOR0; };"
+            "O main(float3 p:POSITION, float4 a:TEXCOORD4, float4 b:TEXCOORD5,"
+            "       float4 c:TEXCOORD6, float4 tint:TEXCOORD7) {"
+            "  O o; float4 v=float4(p,1); o.p=float4(dot(a,v),dot(b,v),dot(c,v),1);"
+            "  o.color=tint; return o; }");
+        auto ps = compile_test_shader(dev, d3d_compile, Stage::Fragment, "ps_instance",
+            "float4 main(float4 p:SV_Position, float4 color:COLOR0):SV_Target { return color; }");
+        using namespace radical::render::detail;
+        const float vertices[] = {0,0,0, -0.4f,-0.6f,0, 0.4f,-0.6f,0.1f, 0,0.6f,0.3f};
+        const uint32_t indices[] = {0,1,2};
+        const ParticleInstance transforms[] = {
+            {{{1,0,0,-0.5f}, {0,1,0,0}, {0,0,1,0.2f}}, 0xff00ff00u},
+            {{{1,0,0, 0.5f}, {0,1,0,0}, {0,0,1,0.2f}}, 0xffff0000u}};
+        auto vb = dev->create_buffer(BufferKind::Vertex, sizeof vertices, vertices, BufferUsage::Static);
+        auto ib = dev->create_buffer(BufferKind::Index, sizeof indices, indices, BufferUsage::Static);
+        auto rows = dev->create_buffer(BufferKind::Vertex, sizeof transforms, transforms, BufferUsage::Static);
+        check(dev->supports_instancing() && vs && ps && vb && ib && rows, "D3D11 instance resources");
+        if (vs && ps && vb && ib && rows) {
+            check(instance_inputs(*vs) == (kInstanceRows | kInstanceColor), "DXBC reflects four instance inputs");
+            DrawCall c;
+            c.vs = vs.get();
+            c.ps = ps.get();
+            c.state.cull = 0;
+            c.state.ztest = 8;
+            c.state.zwrite = false;
+            VertexAttrib pos{Semantic::Position, 0, AttribFormat::Float32, 3, 0, 0}, attrs[16];
+            c.attribs = &pos;
+            c.attrib_count = c.stream_count = 1;
+            c.streams[0] = {vb.get(), 12, 0};
+            c.index_buffer = ib.get();
+            c.index32 = true;
+            c.index_count = 3;
+            c.base_vertex = 1;
+            bind_instances(c, attrs, rows.get(), 0, 2, true);
+            std::vector<uint8_t> reference, pixels;
+            for (int pass = 0; pass < 3; ++pass) {
+                dev->clear(true, red, false, 0, false, 0);
+                if (pass == 1) {
+                    c.instance_count = 2;
+                    c.streams[1] = {rows.get(), 52, 0, true};
+                    dev->draw(c);
+                } else {
+                    c.instance_count = 1;
+                    for (uint32_t i = 0; i < 2; ++i) {
+                        c.streams[1] = {rows.get(), 0, i * 52};
+                        dev->draw(c);
+                    }
+                }
+                check(dev->read_pixels(color.get(), 0, 0, 64, 64, pixels) && pixels.size() == 64 * 64 * 4,
+                      "GPU: full RGBA8 readback");
+                check(pixel_is(dev, color.get(), 16, 32, 0, 255, 0), "GPU: green left instance");
+                check(pixel_is(dev, color.get(), 48, 32, 0, 0, 255), "GPU: blue right instance");
+                if (pass == 0) reference = pixels;
+                else check(pixels == reference, "GPU: indexed instancing matches separate draws byte for byte");
+            }
+        }
+    }
 
     // GPU Test 1: Depth-bias states that collided under the legacy lossy raster key.
     {

@@ -44,6 +44,6 @@ Radical stays generic; game-specific rules, compat replacements, shaders, input 
 
 - **Unity fidelity:** Matching exact Physics2D/3D, Animator, ParticleSystem, and uGUI/TMP semantics across multiple games without game-specific hacks.
 - **Vita memory & VRAM budgets:** Fitting code, GC/C heaps, CDRAM textures/RTs, and audio inside extended-memory limits.
-- **GXM gaps:** Linear mip chains, runtime `GenerateMips`, MSAA, 3D textures, non-square BC swizzle validation, hardware instancing.
+- **GXM gaps:** Linear mip chains, runtime `GenerateMips`, MSAA, 3D textures, non-square BC swizzle validation.
 - **DXBC-to-Cg long tail:** Hand-porting custom Cg shaders per port does not scale to shader-heavy games.
 - **Licence:** Radical code is MIT; no game files, shader blobs, or Unity/Sony proprietary files live in this repository.

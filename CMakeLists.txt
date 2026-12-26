@@ -980,6 +980,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_coalesce_opt SOURCES tests/render/mesh_coalesce_opt_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(dynamic_batch_3d SOURCES tests/render/dynamic_batch_3d_test.cpp RUNTIME BUILD_DIR)
+  add_test(NAME gpu_instancing COMMAND radical_dynamic_batch_3d_test instanced)
+  add_test(NAME gpu_instancing_off COMMAND radical_dynamic_batch_3d_test off)
   radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_hotpath SOURCES tests/render/render_hotpath_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(opaque_forward_add_batch SOURCES tests/render/opaque_forward_add_batch_test.cpp RUNTIME BUILD_DIR)
@@ -1148,6 +1150,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   endforeach()
   get_property(radical_tests DIRECTORY PROPERTY TESTS)
   set_tests_properties(${radical_tests} PROPERTIES ENVIRONMENT "RADICAL_WINDOW=hidden")
+  set_property(TEST gpu_instancing_off APPEND PROPERTY ENVIRONMENT "RADICAL_GPU_INSTANCING=0")
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 
