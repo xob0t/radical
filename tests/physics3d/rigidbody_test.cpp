@@ -1156,6 +1156,63 @@ void membership_churn(bool benchmark) {
     physics3d::shutdown();
 }
 
+void query_during_membership_change() {
+    physics3d::shutdown();
+    auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)");
+    if (!move) return;
+    const bool saved = settings().auto_sync_transforms;
+    settings().auto_sync_transforms = false;
+    Dynamics d;
+    d.kinematic = true;
+    d.use_gravity = false;
+    auto* a = player::create_game_object("Toggled");
+    auto* rb = Rigidbody::create_managed(d);
+    a->add_component(rb);
+    auto* b = player::create_game_object("Queried");
+    d.kinematic = false;
+    auto* dynamic = Rigidbody::create_managed(d);
+    b->add_component(dynamic);
+    auto* box = component<BoxCollider>(b);
+    fixed_update(dt);
+    fixed_update(dt);
+    auto move_and_query = [&](float x) {
+        Vector3 target{x, 0, 0};
+        move(reinterpret_cast<Il2CppObject*>(&dynamic), &target);
+        auto hit = query_scene()->raycast({x, 0, -3}, {0, 0, 1}, 6);
+        expect(hit && hit->collider == box->creation, "query publishes dynamic move despite partial membership");
+    };
+    player::set_active(a, false);
+    move_and_query(5);
+    player::set_active(a, true);
+    Vector3 pos{0, 2, 0};
+    move(reinterpret_cast<Il2CppObject*>(&rb), &pos);
+    fixed_update(dt);
+    expect_near(a->transform()->position().y, 2, 1e-5, "reactivation after query keeps the surviving actor bound");
+    expect(!rb->move_position && rb->velocity.linear.y > 0, "surviving kinematic target consumed once");
+    player::set_active(a, false);
+    fixed_update(dt);
+    player::set_active(a, true);
+    move_and_query(10);
+    fixed_update(dt);
+    reset_sync_stats_for_test();
+    fixed_update(dt);
+    expect(!sync_stats_for_test().full_syncs, "partial query slots recover without repeated full sync");
+    pos.y = 4;
+    move(reinterpret_cast<Il2CppObject*>(&rb), &pos);
+    fixed_update(dt);
+    expect(rb->velocity.linear.y > 0, "moving before deactivation");
+    player::set_active(a, false);
+    fixed_update(dt);
+    player::set_active(a, true);
+    fixed_update(dt);
+    expect_near(rb->velocity.linear.y, 0, 1e-5, "fresh kinematic actor clears velocity after reactivation");
+    player::destroy_immediate(b);
+    player::destroy_immediate(a);
+    settings().auto_sync_transforms = saved;
+    physics3d::shutdown();
+}
+
 void queued_fixed_inputs() {
     physics3d::shutdown();
     auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
@@ -2954,6 +3011,7 @@ int main(int argc, char** argv) {
     }
     nested_layer_changes();
     membership_churn(false);
+    query_during_membership_change();
     queued_fixed_inputs();
     queued_pose_inputs();
     rejected_fixed_steps();

@@ -280,18 +280,12 @@ void Rigidbodies::queue_step(const Rigidbody& rb) {
 
 // Slots follow class snapshot order, leaving holes for inactive bodies. Changes
 // to activity and replacement PhysX actors do not move unrelated queue entries.
-void Rigidbodies::bind_step_slot(Rigidbody& rb, Entry& entry) {
+bool Rigidbodies::bind_step_slot(Rigidbody& rb, Entry& entry) {
     const uint32_t idx = rb.registry_slot_;
-    if (idx == ~0u || !entry.id) {
-        invalidate_step_slots();
-        return;
-    }
+    if (idx == ~0u || !entry.id) return false;
     if (idx >= step_slots_.size()) step_slots_.resize(size_t(idx) + 1);
     auto& slot = step_slots_[idx];
-    if (slot.entry && slot.entry != &entry) {
-        invalidate_step_slots();
-        return;
-    }
+    if (slot.entry && slot.entry != &entry) return false;
     if (!slot.entry) {
         ++occupied_slots_;
         entry.slot_idx = idx;
@@ -303,6 +297,7 @@ void Rigidbodies::bind_step_slot(Rigidbody& rb, Entry& entry) {
     slot = {&rb, &entry, entry.id};
     if (entry.id >= body_id_to_slot_.size()) body_id_to_slot_.resize(size_t(entry.id) + 64, ~0u);
     body_id_to_slot_[entry.id] = idx;
+    return true;
 }
 
 void Rigidbodies::release_step_slot(Entry& entry) {
@@ -332,22 +327,26 @@ void Rigidbodies::ensure_step_slots() {
     step_work_.reserve(active.size());
     step_work_unsorted_ = false;
     wb_slots_.clear();
+    // With auto-sync off a query can see a partially changed hierarchy
+    // before actors are added or removed. Flush all surviving moves now,
+    // but never reuse that partial snapshot on the next simulation step.
+    bool complete = true;
     step_slots_valid_ = true;
     for (Rigidbody* rb : active) {
         Entry* ep = find_entry(*rb);
-        if (!ep || !ep->id) {
-            invalidate_step_slots();
+        // A rejected simulation dequeues inputs but leaves move targets for retry.
+        const bool pending = (ep && ep->step_queued) || !rb->notified_writes_ || rb->move_position || rb->move_rotation;
+        if (!ep || !bind_step_slot(*rb, *ep)) {
+            complete = false;
             continue;
         }
-        // A rejected simulation dequeues inputs but leaves move targets for retry.
-        const bool pending = ep->step_queued || !rb->notified_writes_ || rb->move_position || rb->move_rotation;
-        bind_step_slot(*rb, *ep);
         if (pending) queue_step_entry(*ep);
         if ((!rb->dynamics.kinematic && !rb->sleeping) || rb->move_position || rb->move_rotation ||
             ep->displayed || ep->previous ||
             (rb->dynamics.kinematic && (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {}))))
             mark_wb_slot(ep->slot_idx);
     }
+    step_slots_valid_ = complete && occupied_slots_ == actors_.size();
     slot_class_gen_ = gen;
     slot_activity_ = activity;
     slot_reparent_ = rep;
@@ -909,11 +908,9 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             entry.velocity = {};
             entry.update_query_layer_mask();
             if (step_slots_valid_) {
-                if (slot_class_gen_ != class_generation(ClassID::Rigidbody)) invalidate_step_slots();
-                else {
-                    bind_step_slot(*rb, entry);
-                    queue_step_entry(entry);
-                }
+                if (slot_class_gen_ != class_generation(ClassID::Rigidbody) || !bind_step_slot(*rb, entry))
+                    invalidate_step_slots();
+                else queue_step_entry(entry);
             }
         }
         entry.dynamics = d;
@@ -988,7 +985,8 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         }
     }
     if ((!d.kinematic && !rb->sleeping) || rb->move_position || rb->move_rotation ||
-        entry.previous.has_value() || entry.displayed) {
+        entry.previous.has_value() || entry.displayed ||
+        (d.kinematic && (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {})))) {
         mark_wb_entry(entry);
     }
     return entry.id != prev_id || !near(entry.lossy_scale, prev_scale);
@@ -1043,7 +1041,10 @@ inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
 bool Rigidbodies::sync_step(Scene& scene, uint64_t& visits) {
     any_interpolated_ = false;
     ensure_step_slots();
-    if (!step_slots_valid_ || occupied_slots_ != actors_.size()) return false;
+    if (!step_slots_valid_ || occupied_slots_ != actors_.size()) {
+        invalidate_step_slots();
+        return false;
+    }
     // Visit only pending inputs and native bodies with unobservable field writes.
     // Preserve actor order for simultaneous edits.
     order_step_work();

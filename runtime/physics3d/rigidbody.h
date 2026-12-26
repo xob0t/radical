@@ -243,7 +243,7 @@ private:
     std::vector<BodyRef> displayed_bodies_;
     const std::vector<Rigidbody*>& active_bodies();
     void ensure_step_slots();
-    void bind_step_slot(Rigidbody& rb, Entry& entry);
+    bool bind_step_slot(Rigidbody& rb, Entry& entry);
     void release_step_slot(Entry& entry);
     void order_step_work();
     void mark_wb_slot(uint32_t idx);
