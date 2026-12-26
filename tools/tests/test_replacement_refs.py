@@ -52,7 +52,7 @@ class ReplacementReferences(unittest.TestCase):
 
     def paths(self):
         pack = SimpleNamespace(is_mono=True, assemblies=self.pack)
-        return SimpleNamespace(unity=None, pack=pack, rewind_out=self.shipped.parent, il=self.il)
+        return SimpleNamespace(try_tool=lambda name: None, pack=pack, rewind_out=self.shipped.parent, il=self.il)
 
     def produce(self, *names):
         produced = {}
@@ -94,7 +94,9 @@ class ReplacementReferences(unittest.TestCase):
             self.resolve(selfref)
 
     def test_record_and_check_agree(self):
-        produced = self.produce("Middleware", "Addon")
+        # The finished repair has outputs for every pack assembly, including
+        # Game, whose repaired bytes can differ from the shipped copy.
+        produced = self.produce("Middleware", "Addon", "Game")
         record = build.replacement_reference_record(self.resolve(self.compat, produced=produced))
         # A later stage checks against the repair stage's outputs in il.
         for n, f in produced.items():
@@ -102,6 +104,7 @@ class ReplacementReferences(unittest.TestCase):
         check = build.replacement_reference_record(
             self.resolve(self.compat, produced=build.repair_outputs(self.paths(), self.selected)))
         self.assertEqual(record, check)
+        self.assertEqual(record["Game.dll"], build.sha256(produced["Game"]))
         (self.il / "Addon.dll").write_bytes(b"rebuilt differently")
         changed = build.replacement_reference_record(
             self.resolve(self.compat, produced=build.repair_outputs(self.paths(), self.selected)))
