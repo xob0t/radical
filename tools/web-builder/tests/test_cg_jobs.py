@@ -7,7 +7,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -129,7 +131,11 @@ class BuiltinCgExportTests(unittest.TestCase):
         self.assertEqual(len(doc["internal_jobs"]["legacy_prepass"]), 8)
 
         cat = cg_jobs.load_builtin_cg(doc)
-        self.assertGreaterEqual(len(cat.programs), 35)
+        self.assertEqual(len(cat.programs), 38)
+        self.assertEqual(
+            len(cat.clear_jobs) + len(cat.sprite_grid_jobs) + len(cat.legacy_prepass_jobs),
+            13,
+        )
         by_key = {(p.shader, p.pass_index): p for p in cat.programs}
 
         self.assertTrue(by_key[("Sprites/Default", 0)].zero_alpha_sprite_cull)
@@ -173,7 +179,102 @@ class BuiltinCgExportTests(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 0, r.stderr)
             cat = cg_jobs.load_builtin_cg(out)
-            self.assertGreater(len(cat.programs), 30)
+            self.assertEqual(len(cat.programs), 38)
+
+    def test_commented_out_declarations_do_not_overwrite_live_constants(self):
+        src = (
+            'const char* const kLive = R"(// keep comment inside raw\n/* keep block */\nvoid main(){})";\n'
+            '// const char* const kLive = R"(overwritten by line comment)";\n'
+            '/* const char* const kLive = R"(overwritten by block comment)"; */\n'
+            '/*\n'
+            'const std::string kLive = "still commented";\n'
+            '*/\n'
+        )
+        consts = export_builtin_cg._extract_named_string_consts(src)
+        self.assertEqual(consts["kLive"], "// keep comment inside raw\n/* keep block */\nvoid main(){}")
+
+    def test_adjacent_string_literals_in_consts_and_job_funcs(self):
+        src = (
+            '#define PART_A R"(half4 helper() { return 1; }\n)"\n'
+            'const char* const kCombined = PART_A R"(void a(){})" " // tail\\n";\n'
+            'const CgCompileJob& sample_job() {\n'
+            '    static const CgCompileJob job = [] {\n'
+            '        CgCompileJob j;\n'
+            '        j.stage = Stage::Fragment;\n'
+            '        j.label = "<sample>" " fragment";\n'
+            '        j.source = R"(part1;)" " part2;" R"( part3;)";\n'
+            '        j.key = cache_key(j.stage, j.source, j.defines);\n'
+            '        return j;\n'
+            '    }();\n'
+            '    return job;\n'
+            '}\n'
+            'const CgCompileJob& macro_job() {\n'
+            '    static const CgCompileJob job = [] {\n'
+            '        CgCompileJob j;\n'
+            '        j.stage = Stage::Vertex;\n'
+            '        j.label = "<macro> vertex";\n'
+            '        j.source = PART_A R"(void main(){})";\n'
+            '        j.key = cache_key(j.stage, j.source, j.defines);\n'
+            '        return j;\n'
+            '    }();\n'
+            '    return job;\n'
+            '}\n'
+        )
+        consts, macros = export_builtin_cg._extract_consts_and_macros(src)
+        self.assertEqual(consts["kCombined"], "half4 helper() { return 1; }\nvoid a(){} // tail\n")
+        j1 = export_builtin_cg._extract_job_func(src, "sample_job", consts, macros)
+        self.assertEqual(j1["stage"], 1)
+        self.assertEqual(j1["label"], "<sample> fragment")
+        self.assertEqual(j1["source"], "part1; part2; part3;")
+        self.assertEqual(j1["defines"], [])
+        j2 = export_builtin_cg._extract_job_func(src, "macro_job", consts, macros)
+        self.assertEqual(j2["stage"], 0)
+        self.assertEqual(j2["source"], "half4 helper() { return 1; }\nvoid main(){}")
+
+    def test_extract_job_func_defines_and_rejects_unsupported_mutations(self):
+        with_defines = (
+            'const CgCompileJob& def_job() {\n'
+            '    static const CgCompileJob job = [] {\n'
+            '        CgCompileJob j;\n'
+            '        j.stage = Stage::Fragment;\n'
+            '        // j.label = "ignored comment";\n'
+            '        j.label = "<def> fragment";\n'
+            '        j.source = R"(float4 main():COLOR{return 1;})";\n'
+            '        j.defines = {"FOO", "BAR"};\n'
+            '        j.defines.push_back("BAZ");\n'
+            '        j.defines.emplace_back("QUX");\n'
+            '        j.key = cache_key(j.stage, j.source, j.defines);\n'
+            '        return j;\n'
+            '    }();\n'
+            '    return job;\n'
+            '}\n'
+        )
+        j = export_builtin_cg._extract_job_func(with_defines, "def_job", {})
+        self.assertEqual(j["label"], "<def> fragment")
+        self.assertEqual(j["defines"], ["FOO", "BAR", "BAZ", "QUX"])
+
+        for bad_stmt in (
+            'j.source += "extra";',
+            'j.defines.insert(j.defines.begin(), "X");',
+            'j.other = 42;',
+            'if (true) { j.defines.push_back("X"); }',
+        ):
+            bad_src = (
+                'const CgCompileJob& bad_job() {\n'
+                '    static const CgCompileJob job = [] {\n'
+                '        CgCompileJob j;\n'
+                '        j.stage = Stage::Vertex;\n'
+                '        j.label = "<bad> vertex";\n'
+                '        j.source = R"(void main(){})";\n'
+                f'        {bad_stmt}\n'
+                '        j.key = cache_key(j.stage, j.source, j.defines);\n'
+                '        return j;\n'
+                '    }();\n'
+                '    return job;\n'
+                '}\n'
+            )
+            with self.subTest(bad_stmt=bad_stmt), self.assertRaises(export_builtin_cg.ExportBuiltinCgError):
+                export_builtin_cg._extract_job_func(bad_src, "bad_job", {})
 
 
 class CgJobsTests(unittest.TestCase):
@@ -501,6 +602,424 @@ class CgJobsTests(unittest.TestCase):
         vs20_job = next(j for j in jobs20 if j.label == "Sprites/Default pass 0 vs [PIXELSNAP_ON]")
         self.assertEqual(vs20_job.defines, ["PIXELSNAP_ON", "HAS__Flip"])
 
+    def test_prepass_final_respects_unbound_light_params(self):
+        # Match runtime/render/shader.cpp:686-701: _LightColor0 in an UNBOUND CB suppresses synthetic
+        # injection of _LightColor0, while missing _WorldSpaceLightPos0 is still injected.
+        frag_src = "uniform float4 _WorldSpaceLightPos0; uniform float4 _LightColor0; float4 main():COLOR{return 1;}\n"
+        prepass_game = cg_jobs.parse_cg_programs(
+            "radical-cg-programs 1\n"
+            "program\tGame/PrePassUnbound\t3\t-\tpp.vert.cg\tpp.frag.cg\n",
+            lambda name: {
+                "pp.vert.cg": "void main() {}\n",
+                "pp.frag.cg": frag_src,
+            }.get(name),
+        )
+        vs_prog = _make_program_entry([])
+        vs_param = _make_param_entry(cbs=[], binds=[])
+        ps_prog = _make_program_entry([])
+        ps_param = _make_param_entry(
+            cbs=[
+                ("$Globals", 16, ["_MainTex_ST"], []),
+                ("$Unused", 16, ["_LightColor0"], []),  # NOT in binds -> slot == -1
+            ],
+            binds=[("$Globals", 1, 0, 0)],
+        )
+        comp, dlen = _pack_blob_segment([vs_prog, vs_param, ps_prog, ps_param])
+        shader_dict = {
+            "m_ParsedForm": {
+                "m_Name": "Game/PrePassUnbound",
+                "m_KeywordNames": [],
+                "m_SubShaders": [{
+                    "m_Passes": [
+                        {"m_Type": 0, "m_State": {}},
+                        {"m_Type": 0, "m_State": {}},
+                        {"m_Type": 0, "m_State": {}},
+                        {
+                            "m_Type": 0,
+                            "m_NameIndices": [],
+                            "m_State": {
+                                "m_Tags": {"tags": [("LIGHTMODE", "PrePassFinal")]},
+                                "rtBlend0": {"srcBlend": {"val": 1.0, "name": "<noninit>"}},
+                            },
+                            "progVertex": {
+                                "m_PlayerSubPrograms": [[{"m_BlobIndex": 0, "m_KeywordIndices": [], "m_GpuProgramType": 15}]],
+                                "m_ParameterBlobIndices": [[1]],
+                                "m_CommonParameters": {},
+                            },
+                            "progFragment": {
+                                "m_PlayerSubPrograms": [[{"m_BlobIndex": 2, "m_KeywordIndices": [], "m_GpuProgramType": 17}]],
+                                "m_ParameterBlobIndices": [[3]],
+                                "m_CommonParameters": {},
+                            },
+                        },
+                    ],
+                }],
+            },
+            "platforms": [4],
+            "offsets": [[0]],
+            "compressedLengths": [[len(comp)]],
+            "decompressedLengths": [[dlen]],
+            "compressedBlob": comp,
+        }
+        spec = cg_jobs.parse_shader_object(shader_dict)
+        jobs = cg_jobs.generate_cg_jobs([spec], game_programs=prepass_game, builtin_cg=self.builtin)
+        fs_job = next(j for j in jobs if j.label == "Game/PrePassUnbound pass 3 fs")
+        self.assertEqual(fs_job.defines, ["HAS__MainTex_ST", "HAS__WorldSpaceLightPos0"])
+        self.assertNotIn("HAS__LightColor0", fs_job.defines)
+        expected_key = cg_jobs.cache_key(
+            cg_jobs.STAGE_FRAGMENT, frag_src, ["HAS__MainTex_ST", "HAS__WorldSpaceLightPos0"]
+        )
+        buggy_key = cg_jobs.cache_key(
+            cg_jobs.STAGE_FRAGMENT, frag_src, ["HAS__MainTex_ST", "HAS__WorldSpaceLightPos0", "HAS__LightColor0"]
+        )
+        self.assertEqual(fs_job.key, expected_key)
+        self.assertNotEqual(fs_job.key, buggy_key)
+
+    def test_failed_deferred_variant_stays_skipped_on_repeated_generation(self):
+        # Build a valid VS/PS entry and a broken VS entry with no DXBC magic.
+        good_vs = _make_program_entry([])
+        bad_vs_buf = bytearray(struct.pack("<6i", 202012090, 15, 1, 0, 0, 0))
+        bad_vs_buf.extend(struct.pack("<i", 0))  # 0 keywords
+        bad_code = b"NO_SHADER_MAGIC_BYTES_AT_ALL_0000"
+        bad_vs_buf.extend(struct.pack("<i", len(bad_code)))
+        bad_vs_buf.extend(bad_code)
+        _pad4(bad_vs_buf)
+        bad_vs = bytes(bad_vs_buf)
+        good_ps = _make_program_entry([])
+        empty_param = _make_param_entry(cbs=[], binds=[])
+        comp, dlen = _pack_blob_segment([good_vs, bad_vs, good_ps, empty_param])
+
+        shader_dict = {
+            "m_ParsedForm": {
+                "m_Name": "Sprites/Default",
+                "m_KeywordNames": ["PIXELSNAP_ON"],
+                "m_SubShaders": [{
+                    "m_Passes": [{
+                        "m_Type": 0,
+                        "m_NameIndices": [],
+                        "m_State": {
+                            "m_Tags": {"tags": []},
+                            "rtBlend0": {"srcBlend": {"val": 1.0, "name": "<noninit>"}},
+                        },
+                        "progVertex": {
+                            "m_PlayerSubPrograms": [[
+                                {"m_BlobIndex": 0, "m_KeywordIndices": [], "m_GpuProgramType": 15},
+                                {"m_BlobIndex": 1, "m_KeywordIndices": [0], "m_GpuProgramType": 15},
+                            ]],
+                            "m_ParameterBlobIndices": [[3, 3]],
+                            "m_CommonParameters": {},
+                        },
+                        "progFragment": {
+                            "m_PlayerSubPrograms": [[{"m_BlobIndex": 2, "m_KeywordIndices": [], "m_GpuProgramType": 17}]],
+                            "m_ParameterBlobIndices": [[3]],
+                            "m_CommonParameters": {},
+                        },
+                    }],
+                }],
+            },
+            "platforms": [4],
+            "offsets": [[0]],
+            "compressedLengths": [[len(comp)]],
+            "decompressedLengths": [[dlen]],
+            "compressedBlob": comp,
+        }
+        spec = cg_jobs.parse_shader_object(shader_dict)
+        jobs1 = cg_jobs.generate_cg_jobs([spec], builtin_cg=self.builtin)
+        jobs2 = cg_jobs.generate_cg_jobs([spec], builtin_cg=self.builtin)
+        self.assertEqual(len(jobs1), len(jobs2))
+        self.assertEqual(jobs1, jobs2)
+        self.assertFalse(any("PIXELSNAP_ON" in j.defines for j in jobs2))
+
+    def test_lz4_bounds_and_length_verification_both_paths(self):
+        decompressors = [("pure", cg_jobs._lz4_block_decompress_pure)]
+        try:
+            import lz4.block  # noqa: F401
+            decompressors.append(("native", cg_jobs._lz4_block_decompress_native))
+        except ImportError:
+            pass
+
+        malformed_cases = [
+            ("negative_size", b"", -1),
+            ("zero_size_garbage_lit", b"\x10a", 0),
+            ("zero_size_trailing_byte", b"\x00\x01", 0),
+            ("truncated_lit_ext", b"\xf0", 20),
+            ("truncated_literals", b"\x20a", 2),
+            ("truncated_offset", b"\x20ab\x01", 6),
+            ("zero_offset", b"\x20ab\x00\x00", 6),
+            ("oob_offset", b"\x20ab\x05\x00", 6),
+            ("truncated_match_ext", b"\x2fab\x01\x00", 25),
+            ("lit_output_overflow", b"\x40abcd", 2),
+            ("match_output_overflow", b"\x20ab\x01\x00", 4),
+            ("short_output", b"\x20ab", 10),
+            ("trailing_garbage_after_lit", b"\x20ab\x00\x00", 2),
+            ("trailing_garbage_after_match", b"\x20ab\x01\x00\x99", 6),
+        ]
+        for impl_name, fn in decompressors:
+            self.assertEqual(fn(b"", 0), b"")
+            self.assertEqual(fn(b"\x00", 0), b"")
+            self.assertEqual(fn(b"\x20ab", 2), b"ab")
+            for case_name, raw, size in malformed_cases:
+                with self.subTest(impl=impl_name, case=case_name):
+                    with self.assertRaises(cg_jobs.CgJobsError):
+                        fn(raw, size)
+
+    def test_utf8_byte_shader_name_limit_and_constant_sanitization(self):
+        files = {
+            "a.vert.cg": b"void main() {}\n",
+            "a.frag.cg": b"float4 main() : COLOR { return 1; }\n",
+        }
+        # 128 two-byte UTF-8 chars == 256 bytes (allowed)
+        name_256b = "é" * 128
+        self.assertEqual(len(name_256b.encode("utf-8")), 256)
+        ok_manifest = f"radical-cg-programs 1\nprogram\t{name_256b}\t0\t-\ta.vert.cg\ta.frag.cg\n"
+        progs = cg_jobs.parse_cg_programs(ok_manifest, lambda n: files.get(n))
+        self.assertEqual(progs[0].shader, name_256b)
+
+        # 129 chars (257 UTF-8 bytes) and 200 chars (400 UTF-8 bytes) must be rejected
+        for bad_name in ("é" * 128 + "a", "é" * 200):
+            self.assertLess(len(bad_name), 256)
+            self.assertGreater(len(bad_name.encode("utf-8")), 256)
+            bad_manifest = f"radical-cg-programs 1\nprogram\t{bad_name}\t0\t-\ta.vert.cg\ta.frag.cg\n"
+            with self.assertRaisesRegex(cg_jobs.CgJobsError, "bad shader name"):
+                cg_jobs.parse_cg_programs(bad_manifest, lambda n: files.get(n))
+
+        # Byte-wise constant sanitization matching runtime/render/program_source.cpp:378-382:
+        # 2-byte 'é' -> "__", 3-byte '日' -> "___", 4-byte '😀' -> "____"
+        prog = cg_jobs.CgProgram(shader="Test", vertex="void main(){}", fragment="float4 main():COLOR{return 1;}")
+        defs = cg_jobs.cg_defines(prog, cg_jobs.STAGE_VERTEX, [], ["_é", "_日", "_😀", "_A.b"])
+        self.assertEqual(defs, ["HAS____", "HAS_____", "HAS______", "HAS__A_b"])
+
+    def test_load_cg_programs_containment_and_regular_file_checks(self):
+        with tempfile.TemporaryDirectory(prefix="radical-cg-contain-") as td:
+            root = Path(td)
+            cg_dir = root / "cg"
+            cg_dir.mkdir()
+            outside_dir = root / "outside"
+            outside_dir.mkdir()
+            outside_cg = outside_dir / "secret.cg"
+            outside_cg.write_bytes(b"void main() {}\n")
+            (cg_dir / "ok.vert.cg").write_bytes(b"void main() {}\n")
+            (cg_dir / "ok.frag.cg").write_bytes(b"float4 main() : COLOR { return 1; }\n")
+
+            # Valid manifest loads cleanly
+            manifest = cg_dir / "cg-programs.txt"
+            manifest.write_text(
+                "radical-cg-programs 1\nprogram\tGame/Ok\t0\t-\tok.vert.cg\tok.frag.cg\n",
+                encoding="utf-8",
+            )
+            loaded = cg_jobs.load_cg_programs(manifest)
+            self.assertEqual(len(loaded), 1)
+
+            # Directory instead of regular manifest file -> rejected
+            with self.assertRaises(cg_jobs.CgJobsError):
+                cg_jobs.load_cg_programs(cg_dir)
+
+            # Directory named like a .cg file -> rejected
+            (cg_dir / "dir.cg").mkdir()
+            manifest.write_text(
+                "radical-cg-programs 1\nprogram\tGame/Dir\t0\t-\tdir.cg\tok.frag.cg\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cg_jobs.CgJobsError, "not a file inside"):
+                cg_jobs.load_cg_programs(manifest)
+
+            # Path traversal -> rejected
+            manifest.write_text(
+                "radical-cg-programs 1\nprogram\tGame/Trav\t0\t-\t../outside/secret.cg\tok.frag.cg\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cg_jobs.CgJobsError, "plain relative"):
+                cg_jobs.load_cg_programs(manifest)
+
+            # Symlink / directory junction escaping manifest folder -> rejected
+            link_sub = cg_dir / "escape_dir"
+            created_link = False
+            if sys.platform == "win32":
+                r = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_sub), str(outside_dir)],
+                    capture_output=True, text=True, check=False,
+                )
+                created_link = r.returncode == 0
+            else:
+                link_sub.symlink_to(outside_dir, target_is_directory=True)
+                created_link = True
+            self.assertTrue(created_link, "failed to create test symlink/junction")
+            try:
+                manifest.write_text(
+                    "radical-cg-programs 1\nprogram\tGame/Esc\t0\t-\tescape_dir/secret.cg\tok.frag.cg\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(cg_jobs.CgJobsError, "not a file inside"):
+                    cg_jobs.load_cg_programs(manifest)
+            finally:
+                if link_sub.exists() or link_sub.is_symlink():
+                    link_sub.rmdir() if link_sub.is_dir() and not link_sub.is_symlink() else link_sub.unlink()
+
+    def test_collect_shaders_discovery_order_and_failure_propagation(self):
+        from UnityPy.files.BundleFile import BundleFile
+        from UnityPy.files.SerializedFile import SerializedFile
+
+        class FakeType:
+            def __init__(self, value: int):
+                self.value = value
+
+        class FakeObj:
+            def __init__(self, path_id: int, class_id: int, data=None, error=None):
+                self.path_id = path_id
+                self.type = FakeType(class_id)
+                self._data = data
+                self._error = error
+
+            def read_typetree(self):
+                if self._error is not None:
+                    raise self._error
+                return self._data
+
+        class FakeExternal:
+            def __init__(self, path: str):
+                self.path = path
+
+        class FakeSerializedFile(SerializedFile):
+            def __init__(self, objects, externals=()):
+                self.objects = {o.path_id: o for o in objects}
+                self.externals = [FakeExternal(p) for p in externals]
+                self.reader = types.SimpleNamespace(dispose=lambda: None)
+
+        class FakeBundleFile(BundleFile):
+            def __init__(self, members):
+                self.files = members
+                self.reader = types.SimpleNamespace(dispose=lambda: None)
+
+        def make_shader_tt(name: str) -> dict:
+            return {"m_ParsedForm": {"m_Name": name, "m_SubShaders": []}}
+
+        with tempfile.TemporaryDirectory(prefix="radical-discover-") as td:
+            root = Path(td)
+            (root / "Resources").mkdir()
+            (root / "sub").mkdir()
+            for rel in (
+                "globalgamemanagers",
+                "level0",
+                "sharedassets0.assets",
+                "Resources/unity default resources",
+                "Resources/unity_builtin_extra",
+                "sub/deep.assets",
+                "unreferenced.assets",
+                "sharedassets0.assets.resS",
+                "readme.txt",
+            ):
+                (root / rel).write_bytes(b"placeholder")
+
+            fake_files = {
+                (root / "globalgamemanagers").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(1, 141, {"scenes": ["Assets/Scene0.unity"]})],
+                    externals=["Library/unity default resources", "Resources/unity_builtin_extra"],
+                ),
+                (root / "level0").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(2, 48, make_shader_tt("Shader/FromLevel0"))],
+                    externals=["sharedassets0.assets", "sharedassets0.assets.resS"],
+                ),
+                (root / "Resources/unity default resources").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(3, 48, make_shader_tt("Shader/FromDefaultResources"))],
+                ),
+                (root / "Resources/unity_builtin_extra").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(4, 48, make_shader_tt("Shader/FromBuiltinExtra"))],
+                ),
+                (root / "sharedassets0.assets").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(5, 48, make_shader_tt("Shader/FromShared0"))],
+                    externals=["sub\\deep.assets"],
+                ),
+                (root / "sub/deep.assets").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(6, 48, make_shader_tt("Shader/FromDeep"))],
+                ),
+                (root / "unreferenced.assets").resolve(): FakeSerializedFile(
+                    objects=[FakeObj(7, 48, make_shader_tt("Shader/Unreferenced"))],
+                ),
+            }
+            load_order: list[str] = []
+
+            def fake_load(path_str: str):
+                p = Path(path_str).resolve()
+                load_order.append(p.relative_to(root.resolve()).as_posix())
+                return types.SimpleNamespace(files={path_str: fake_files[p]})
+
+            with mock.patch("UnityPy.load", side_effect=fake_load):
+                specs = cg_jobs.collect_shaders_from_data_dir(root)
+
+            # Exact AssetDatabase::discover() order: ggm -> level0 -> ggm externals -> level0 externals -> transitive
+            self.assertEqual(load_order, [
+                "globalgamemanagers",
+                "level0",
+                "Resources/unity default resources",
+                "Resources/unity_builtin_extra",
+                "sharedassets0.assets",
+                "sub/deep.assets",
+            ])
+            self.assertEqual([s.name for s in specs], [
+                "Shader/FromLevel0",
+                "Shader/FromDefaultResources",
+                "Shader/FromBuiltinExtra",
+                "Shader/FromShared0",
+                "Shader/FromDeep",
+            ])
+
+            # 1. Corrupt serialized file where UnityPy.load raises -> CgJobsError (not swallowed)
+            def load_raises(path_str: str):
+                if Path(path_str).name == "sharedassets0.assets":
+                    raise RuntimeError("corrupt serialized header")
+                return fake_load(path_str)
+
+            with mock.patch("UnityPy.load", side_effect=load_raises):
+                with self.assertRaisesRegex(cg_jobs.CgJobsError, "sharedassets0.assets"):
+                    cg_jobs.collect_shaders_from_data_dir(root)
+
+            # 2. Corrupt serialized file where UnityPy.load falls back to non-SerializedFile reader -> CgJobsError
+            def load_non_sf(path_str: str):
+                if Path(path_str).name == "sharedassets0.assets":
+                    return types.SimpleNamespace(files={path_str: types.SimpleNamespace(dispose=lambda: None)})
+                return fake_load(path_str)
+
+            with mock.patch("UnityPy.load", side_effect=load_non_sf):
+                with self.assertRaisesRegex(cg_jobs.CgJobsError, "not a valid Unity serialized file"):
+                    cg_jobs.collect_shaders_from_data_dir(root)
+
+            # 3. Failed Shader read_typetree() -> CgJobsError (not swallowed)
+            fake_files[(root / "sub/deep.assets").resolve()] = FakeSerializedFile(
+                objects=[FakeObj(99, 48, error=ValueError("broken shader typetree"))]
+            )
+            with mock.patch("UnityPy.load", side_effect=fake_load):
+                with self.assertRaisesRegex(cg_jobs.CgJobsError, "failed to read Shader object 99"):
+                    cg_jobs.collect_shaders_from_data_dir(root)
+
+            # 4. data.unity3d bundle discovery fallback works cleanly
+            bundle_dir = root / "bundle_game"
+            bundle_dir.mkdir()
+            (bundle_dir / "data.unity3d").write_bytes(b"UnityFS")
+            bundle_obj = FakeBundleFile({
+                "globalgamemanagers": FakeSerializedFile(
+                    objects=[FakeObj(1, 141, {"scenes": ["s0"]})],
+                    externals=["Resources/unity_builtin_extra"],
+                ),
+                "level0": FakeSerializedFile(
+                    objects=[FakeObj(2, 48, make_shader_tt("Shader/InBundle"))],
+                ),
+                "Resources/unity_builtin_extra": FakeSerializedFile(
+                    objects=[FakeObj(3, 48, make_shader_tt("Shader/BundleExtra"))],
+                ),
+            })
+            with mock.patch(
+                "UnityPy.load",
+                return_value=types.SimpleNamespace(files={"data.unity3d": bundle_obj}),
+            ):
+                bspecs = cg_jobs.collect_shaders_from_data_dir(bundle_dir)
+            self.assertEqual([s.name for s in bspecs], ["Shader/InBundle", "Shader/BundleExtra"])
+
+            # 5. Missing globalgamemanagers and mainData -> CgJobsError
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            with self.assertRaisesRegex(cg_jobs.CgJobsError, "no globalgamemanagers"):
+                cg_jobs.collect_shaders_from_data_dir(empty_dir)
+
 
 class ExportBaseClientCgJobsTests(unittest.TestCase):
     def setUp(self):
@@ -509,8 +1028,7 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_export_web_base_client_cg_jobs_emits_builtin_cg_and_omits_cg_jobs_bin(self):
-        # Minimal valid param.sfo
+    def _make_vpk_fixture(self, extra_members: dict[str, bytes]):
         keys = b"TITLE_ID\x00\x00\x00\x00"
         val = b"TEST00001\x00\x00\x00"
         sfo = (
@@ -520,7 +1038,7 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
             + val
         )
         pack_dir = self.tmp / "pack"
-        pack_dir.mkdir()
+        pack_dir.mkdir(exist_ok=True)
         gp = {
             "format": 1,
             "name": "synth",
@@ -542,7 +1060,7 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
 
         pkg_dir = self.tmp / "work" / "recovered-build" / "armv7-dn2cpp"
         vpk_dir = pkg_dir / "vpk"
-        vpk_dir.mkdir(parents=True)
+        vpk_dir.mkdir(parents=True, exist_ok=True)
         bi = {
             "pack": loaded.name,
             "pack_digest": loaded.digest,
@@ -572,7 +1090,8 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
         with zipfile.ZipFile(vpk_path, "w") as zf:
             zf.writestr("eboot.bin", b"ELF-EBOOT")
             zf.writestr("sce_sys/param.sfo", sfo)
-            zf.writestr("cg-jobs.bin", b"RCGJ\x01\x00\x00\x00\x00\x00\x00\x00")
+            for name, payload in extra_members.items():
+                zf.writestr(name, payload)
         vpk_rec = {
             "format": 1,
             "stage": "vpk",
@@ -588,9 +1107,14 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
         (vpk_dir / "provenance.json").write_text(json.dumps(vpk_rec), encoding="utf-8")
 
         schemas_dir = self.tmp / "schemas"
-        schemas_dir.mkdir()
+        schemas_dir.mkdir(exist_ok=True)
         (schemas_dir / "6000.3.23f1.bin").write_bytes(b"SCHEMA")
+        return pack_dir, vpk_path, schemas_dir
 
+    def test_export_web_base_client_cg_jobs_emits_builtin_cg_and_omits_cg_jobs_bin(self):
+        pack_dir, vpk_path, schemas_dir = self._make_vpk_fixture(
+            {"cg-jobs.bin": b"RCGJ\x01\x00\x00\x00\x00\x00\x00\x00"}
+        )
         out_base = self.tmp / "out" / "base"
         manifest = export_base.export_web_base(
             pack_dir, vpk_path, "Build 1", schemas_dir, ("6000.3.23f1",),
@@ -600,8 +1124,26 @@ class ExportBaseClientCgJobsTests(unittest.TestCase):
         self.assertIn("builtin-cg.json", paths)
         self.assertNotIn("cg-jobs.bin", paths)
         self.assertFalse((out_base / "cg-jobs.bin").exists())
+        cfg = (out_base / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertNotIn("shader_cache", cfg)
         cat = cg_jobs.load_builtin_cg(out_base / "builtin-cg.json")
-        self.assertGreater(len(cat.programs), 30)
+        self.assertEqual(len(cat.programs), 38)
+
+    def test_export_web_base_client_cg_jobs_refuses_both_precompiled_cache_layouts(self):
+        for label, members in (
+            ("shader-cache.bin", {"shader-cache.bin": b"RGXP"}),
+            ("shader-cache dir file", {"shader-cache/0123456789abcdef.gxp": b"RGXC"}),
+            ("shader-cache empty dir", {"shader-cache/": b""}),
+        ):
+            with self.subTest(layout=label):
+                pack_dir, vpk_path, schemas_dir = self._make_vpk_fixture(members)
+                out_base = self.tmp / f"out-{label.replace(' ', '-')}" / "base"
+                with self.assertRaisesRegex(export_base.ExportError, "pre-compiled GXP shader cache"):
+                    export_base.export_web_base(
+                        pack_dir, vpk_path, "Build 1", schemas_dir, ("6000.3.23f1",),
+                        out_base, radical_root=REPO, require_current_radical=False, client_cg_jobs=True,
+                    )
+                self.assertFalse(out_base.exists())
 
 
 if __name__ == "__main__":

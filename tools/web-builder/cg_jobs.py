@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import stat
 import struct
 
 STAGE_VERTEX = 0
@@ -49,7 +50,10 @@ _BLEND_OPS = frozenset(("Add", "Subtract", "ReverseSubtract", "Min", "Max"))
 _LIGHT_KEYWORDS = ("DIRECTIONAL", "POINT", "SPOT", "POINT_COOKIE", "DIRECTIONAL_COOKIE")
 _WORD_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+_IDENT_BYTE_TABLE = bytes(
+    b if (65 <= b <= 90 or 97 <= b <= 122 or 48 <= b <= 57 or b == 95) else 95
+    for b in range(256)
+)
 
 _SKIP_DATA_SUFFIXES = frozenset((
     ".ress", ".resource", ".txt", ".json", ".info", ".config", ".dll",
@@ -110,11 +114,15 @@ class VariantSpec:
     """One compiled stage variant of a ShaderPass."""
     keywords: list[str] = field(default_factory=list)
     constants: list[str] = field(default_factory=list)
+    # Optional set of all reflected constant parameter names across BOTH bound and unbound CBs (mirrors
+    # `inject_cg_prepass_final_light_params` in `shader.cpp:686-701`). When None, falls back to `constants`.
+    all_param_names: set[str] | None = None
     # Optional CB slot bitmask (slots 0..31) already occupied by this variant's bound CBs, used only when
     # `pass_is_prepass_final` synthesizes a free CB slot for `_WorldSpaceLightPos0`/`_LightColor0`.
     used_cb_slots: int = 0
     # Deferred raw extraction fields (populated by `parse_shader_object` when skipping unported variants lazily).
     _raw_deferred: object = field(default=None, repr=False, compare=False)
+    _materialize_failed: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass
@@ -393,7 +401,7 @@ def parse_cg_programs(text_in: str, read_file) -> list[CgProgram]:
                 f"{at}expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file[<TAB>blend]"
             )
         shader = fields[1]
-        if not shader or len(shader) > 256 or shader[0] == " " or shader[-1] == " ":
+        if not shader or len(shader.encode("utf-8")) > 256 or shader[0] == " " or shader[-1] == " ":
             raise CgJobsError(f"{at}bad shader name {shader!r}")
         pass_str = fields[2]
         if (not pass_str or len(pass_str) > 3 or not pass_str.isascii() or not pass_str.isdigit()
@@ -432,7 +440,10 @@ def parse_cg_programs(text_in: str, read_file) -> list[CgProgram]:
                     raise CgJobsError(f"{at}{fname} is over {MAX_SOURCE_BYTES >> 10} KiB")
                 if b"\x00" in raw_bytes:
                     raise CgJobsError(f"{at}{fname} holds a NUL byte")
-                src = raw_bytes.decode("utf-8")
+                try:
+                    src = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise CgJobsError(f"{at}{fname} is not valid UTF-8") from None
             elif isinstance(raw, str):
                 if len(raw.encode("utf-8")) > MAX_SOURCE_BYTES:
                     raise CgJobsError(f"{at}{fname} is over {MAX_SOURCE_BYTES >> 10} KiB")
@@ -473,22 +484,49 @@ def load_cg_programs(manifest_path: str | Path) -> list[CgProgram]:
     """Loads a port's `cg/cg-programs.txt` and its referenced `.cg` files from disk."""
     mp = Path(manifest_path)
     try:
+        mp_st = mp.stat()
+    except OSError as exc:
+        raise CgJobsError(f"{mp}: {exc}") from None
+    if not stat.S_ISREG(mp_st.st_mode):
+        raise CgJobsError(f"{mp}: not a regular file")
+    if mp_st.st_size > MAX_MANIFEST_BYTES:
+        raise CgJobsError(f"{mp}: over {MAX_MANIFEST_BYTES >> 20} MiB")
+    try:
         raw = mp.read_bytes()
     except OSError as exc:
         raise CgJobsError(f"{mp}: {exc}") from None
     if len(raw) > MAX_MANIFEST_BYTES:
         raise CgJobsError(f"{mp}: over {MAX_MANIFEST_BYTES >> 20} MiB")
-    folder = mp.parent
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CgJobsError(f"{mp}: not valid UTF-8") from None
+    folder = mp.parent.resolve()
 
-    def _read(rel: str) -> bytes | None:
-        target = folder / rel
+    def _read(rel: str) -> bytes:
+        try:
+            target = (folder / rel).resolve()
+        except OSError as exc:
+            raise CgJobsError(f"{rel}: {exc}") from None
+        if folder not in target.parents or not target.is_file():
+            raise CgJobsError(f"{rel} is not a file inside {folder}")
+        try:
+            st = target.stat()
+        except OSError as exc:
+            raise CgJobsError(f"{rel}: {exc}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise CgJobsError(f"{rel} is not a regular file inside {folder}")
+        if st.st_size > MAX_SOURCE_BYTES:
+            raise CgJobsError(f"{rel} is over {MAX_SOURCE_BYTES >> 10} KiB")
         try:
             data = target.read_bytes()
-        except OSError:
-            return None
-        return data if len(data) <= MAX_SOURCE_BYTES else None
+        except OSError as exc:
+            raise CgJobsError(f"{rel}: {exc}") from None
+        if len(data) > MAX_SOURCE_BYTES:
+            raise CgJobsError(f"{rel} is over {MAX_SOURCE_BYTES >> 10} KiB")
+        return data
 
-    return parse_cg_programs(raw.decode("utf-8"), _read)
+    return parse_cg_programs(text, _read)
 
 
 # ---- Program matching and defines (program_source.cpp) ---------------------------------------------------------
@@ -571,7 +609,7 @@ def cg_defines(
     defines = list(keywords)
     seen = set(defines)
     for cname in constants:
-        d = "HAS_" + _NON_IDENT_RE.sub("_", cname)
+        d = "HAS_" + cname.encode("utf-8").translate(_IDENT_BYTE_TABLE).decode("ascii")
         if d not in seen:
             seen.add(d)
             defines.append(d)
@@ -600,7 +638,9 @@ def forward_add_vs_extra_defines(
 # ---- LZ4 block decompression (with pure-Python fallback) -------------------------------------------------------
 
 def _lz4_block_decompress_pure(src: bytes, uncompressed_size: int) -> bytes:
-    """Pure-Python LZ4 raw block decompressor (fallback when `lz4.block` is unavailable)."""
+    """Pure-Python LZ4 raw block decompressor matching `serialize::lz4_decompress` (`bundle.cpp`)."""
+    if uncompressed_size < 0:
+        raise CgJobsError(f"negative LZ4 uncompressed size: {uncompressed_size}")
     out = bytearray()
     i = 0
     n = len(src)
@@ -610,16 +650,22 @@ def _lz4_block_decompress_pure(src: bytes, uncompressed_size: int) -> bytes:
         lit_len = token >> 4
         if lit_len == 15:
             while True:
+                if i >= n:
+                    raise CgJobsError("truncated LZ4 literal length")
                 b = src[i]
                 i += 1
                 lit_len += b
                 if b != 255:
                     break
+        if lit_len > n - i or lit_len > uncompressed_size - len(out):
+            raise CgJobsError("LZ4 literal runs past end of input or output")
         if lit_len:
             out.extend(src[i:i + lit_len])
             i += lit_len
         if i >= n:
-            break
+            break  # final sequence has literals only
+        if n - i < 2:
+            raise CgJobsError("truncated LZ4 match offset")
         offset = src[i] | (src[i + 1] << 8)
         i += 2
         if offset == 0 or offset > len(out):
@@ -627,11 +673,15 @@ def _lz4_block_decompress_pure(src: bytes, uncompressed_size: int) -> bytes:
         match_len = (token & 0x0F) + 4
         if (token & 0x0F) == 15:
             while True:
+                if i >= n:
+                    raise CgJobsError("truncated LZ4 match length")
                 b = src[i]
                 i += 1
                 match_len += b
                 if b != 255:
                     break
+        if match_len > uncompressed_size - len(out):
+            raise CgJobsError("LZ4 match runs past end of output")
         start = len(out) - offset
         if match_len <= offset:
             out.extend(out[start:start + match_len])
@@ -643,14 +693,33 @@ def _lz4_block_decompress_pure(src: bytes, uncompressed_size: int) -> bytes:
     return bytes(out)
 
 
-def _lz4_decompress(data: bytes, uncompressed_size: int) -> bytes:
+def _lz4_block_decompress_native(data: bytes, uncompressed_size: int) -> bytes:
+    """Native `lz4.block` decompressor enforcing exact output size and normalizing errors to `CgJobsError`."""
+    import lz4.block
+
+    if uncompressed_size < 0:
+        raise CgJobsError(f"negative LZ4 uncompressed size: {uncompressed_size}")
     if uncompressed_size == 0:
-        return b""
+        if data in (b"", b"\x00"):
+            return b""
+        raise CgJobsError("corrupt LZ4 block for zero uncompressed size")
     try:
-        import lz4.block
-        return lz4.block.decompress(data, uncompressed_size=uncompressed_size)
+        out = lz4.block.decompress(data, uncompressed_size=uncompressed_size)
+    except Exception as exc:  # noqa: BLE001 - normalize lz4.block.LZ4BlockError / ValueError
+        raise CgJobsError(f"LZ4 block decompression failed: {exc}") from None
+    if len(out) != uncompressed_size:
+        raise CgJobsError(f"LZ4 block size mismatch: got {len(out)}, expected {uncompressed_size}")
+    return out
+
+
+def _lz4_decompress(data: bytes, uncompressed_size: int) -> bytes:
+    if uncompressed_size < 0:
+        raise CgJobsError(f"negative LZ4 uncompressed size: {uncompressed_size}")
+    try:
+        import lz4.block  # noqa: F401
     except ImportError:
         return _lz4_block_decompress_pure(data, uncompressed_size)
+    return _lz4_block_decompress_native(data, uncompressed_size)
 
 
 # ---- Unity serialized Shader (ClassID 48) reader ---------------------------------------------------------------
@@ -895,7 +964,7 @@ def _merge_cbs(
     base_cbs: list[tuple[str, int, list[str]]],
     common_cbs: list[tuple[str, list[str]]],
     common_binds: list[tuple[str, int]],
-) -> tuple[list[str], int]:
+) -> tuple[list[str], set[str], int]:
     cbs = [[name, slot, list(params)] for name, slot, params in base_cbs]
     for cname, cparams in common_cbs:
         target = None
@@ -912,25 +981,30 @@ def _merge_cbs(
             if cb[0] == bname:
                 cb[1] = bslot
     constants: list[str] = []
+    all_param_names: set[str] = set()
     used_slots = 0
     for _name, slot, params in cbs:
+        all_param_names.update(params)
         if slot < 0:
             continue
         if slot < 32:
             used_slots |= 1 << slot
         constants.extend(params)
-    return constants, used_slots
+    return constants, all_param_names, used_slots
 
 
 def _materialize_deferred_variant(v: VariantSpec) -> bool:
     """Materializes a deferred `VariantSpec` parsed from a serialized Shader blob. Returns False if DXBC missing."""
+    if v._materialize_failed:
+        return False
     d = v._raw_deferred
     if d is None:
         return True
-    v._raw_deferred = None
     blob, blob_idx, param_idx, inline_params, common_cbs, common_binds = d
     prog_entry = blob.entry(blob_idx)
     if prog_entry is None or not _has_dxbc_code(prog_entry, inline_params):
+        v._materialize_failed = True
+        v._raw_deferred = None
         return False
     base_cbs: list[tuple[str, int, list[str]]] = []
     if inline_params:
@@ -939,7 +1013,8 @@ def _materialize_deferred_variant(v: VariantSpec) -> bool:
         param_entry = blob.entry(param_idx)
         if param_entry is not None:
             base_cbs = _parse_param_blob(param_entry, False)
-    v.constants, v.used_cb_slots = _merge_cbs(base_cbs, common_cbs, common_binds)
+    v.constants, v.all_param_names, v.used_cb_slots = _merge_cbs(base_cbs, common_cbs, common_binds)
+    v._raw_deferred = None
     return True
 
 
@@ -1070,46 +1145,208 @@ def parse_shader_object(
     return ShaderSpec(name=name, subshaders=subshaders)
 
 
+def _external_name(path: str) -> str:
+    """Mirrors `AssetDatabase::external_name()` in `runtime/serialize/asset_db.cpp`."""
+    norm = path.replace("\\", "/")
+    low = norm.lower()
+    if low.startswith("library/"):
+        return "Resources/" + norm[8:]
+    if low.startswith("resources/"):
+        return "Resources/" + norm[10:]
+    if low.startswith("archive:/"):
+        return norm.rsplit("/", 1)[-1]
+    return norm
+
+
+def _close_unitypy_env(env) -> None:
+    """Releases any underlying file handles held by a loaded UnityPy environment."""
+    files = getattr(env, "files", None)
+    if not isinstance(files, dict):
+        return
+    for item in files.values():
+        reader = getattr(item, "reader", item)
+        dispose = getattr(reader, "dispose", None)
+        if callable(dispose):
+            try:
+                dispose()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+        else:
+            stream = getattr(reader, "stream", None)
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+
+
 def collect_shaders_from_data_dir(
     data_dir: str | Path,
     *,
     cg_shader_names: set[str] | frozenset[str] | None = None,
 ) -> list[ShaderSpec]:
-    """Scans a Unity `*_Data` directory with `UnityPy` and parses all ClassID 48 (`Shader`) objects."""
-    import UnityPy
+    """Discovers serialized Unity files in `data_dir` following `AssetDatabase::discover()` order
+    (`runtime/serialize/asset_db.cpp`) and parses all ClassID 48 (`Shader`) objects.
 
-    root = Path(data_dir)
+    Starts from `globalgamemanagers` (falling back to `mainData` for older builds), opens `level0..levelN`
+    listed in `BuildSettings` (ClassID 141), and follows `m_Externals` transitively (supporting both loose
+    files and `data.unity3d` bundles). Raises `CgJobsError` if a discovered serialized file fails to load
+    or any `BuildSettings`/`Shader` object fails `read_typetree()`.
+    """
+    import UnityPy
+    from UnityPy.files.BundleFile import BundleFile
+    from UnityPy.files.SerializedFile import SerializedFile
+
+    root = Path(data_dir).resolve()
     if not root.is_dir():
         raise CgJobsError(f"data directory not found: {root}")
 
-    candidates: list[Path] = [
-        f for f in sorted(root.iterdir(), key=lambda p: p.name.lower())
-        if f.is_file() and f.suffix.lower() not in _SKIP_DATA_SUFFIXES
-    ]
-    res_dir = root / "Resources"
-    if res_dir.is_dir():
-        candidates.extend(
-            f for f in sorted(res_dir.iterdir(), key=lambda p: p.name.lower())
-            if f.is_file() and f.suffix.lower() not in _SKIP_DATA_SUFFIXES
-        )
+    opened_envs: list = []
+    disk_index: dict[str, Path] | None = None
+    bundle_probed = False
+    bundle_members: dict[str, object] = {}
 
-    shaders: list[ShaderSpec] = []
-    for path in candidates:
+    def _get_disk_index() -> dict[str, Path]:
+        nonlocal disk_index
+        if disk_index is None:
+            idx: dict[str, Path] = {}
+            for p in root.rglob("*"):
+                if not p.is_file():
+                    continue
+                try:
+                    resolved = p.resolve()
+                except OSError:
+                    continue
+                if root not in resolved.parents:
+                    continue
+                rel = p.relative_to(root).as_posix().lower()
+                idx.setdefault(rel, resolved)
+            disk_index = idx
+        return disk_index
+
+    def _resolve_disk_file(rel_name: str) -> Path | None:
+        norm = rel_name.replace("\\", "/")
+        if not norm or norm.startswith("/"):
+            return None
+        parts = [p for p in norm.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts) or ":" in parts[0]:
+            return None
+        cand = root.joinpath(*parts)
         try:
-            env = UnityPy.load(str(path))
-        except Exception:  # noqa: BLE001 - non-Unity files in data dir are ignored
-            continue
-        for obj in env.objects:
-            if obj.type.value != 48:
+            resolved = cand.resolve()
+        except OSError:
+            return None
+        if root in resolved.parents and resolved.is_file():
+            return resolved
+        return _get_disk_index().get("/".join(parts).lower())
+
+    def _ensure_data_bundle() -> dict[str, object]:
+        nonlocal bundle_probed, bundle_members
+        if bundle_probed:
+            return bundle_members
+        bundle_probed = True
+        bundle_path = _resolve_disk_file("data.unity3d")
+        if bundle_path is None:
+            return bundle_members
+        try:
+            env = UnityPy.load(str(bundle_path))
+        except Exception as exc:  # noqa: BLE001
+            raise CgJobsError(f"failed to load data.unity3d: {exc}") from None
+        opened_envs.append(env)
+        found_bundle = False
+        for item in env.files.values():
+            if isinstance(item, BundleFile):
+                found_bundle = True
+                for member_name, member_obj in item.files.items():
+                    key = member_name.replace("\\", "/").lower()
+                    bundle_members.setdefault(key, member_obj)
+        if not found_bundle:
+            raise CgJobsError("failed to load data.unity3d: not a valid UnityFS bundle")
+        return bundle_members
+
+    order: list[tuple[str, object]] = []
+    seen: set[str] = set()
+
+    def _open_serialized(name: str):
+        norm = name.replace("\\", "/")
+        key = norm.lower()
+        if key in seen:
+            return None
+        seen.add(key)
+        if Path(norm).suffix.lower() in _SKIP_DATA_SUFFIXES:
+            return None
+
+        disk_path = _resolve_disk_file(norm)
+        if disk_path is not None:
+            try:
+                env = UnityPy.load(str(disk_path))
+            except Exception as exc:  # noqa: BLE001
+                raise CgJobsError(f"failed to load serialized file {norm}: {exc}") from None
+            opened_envs.append(env)
+            sfs = [f for f in env.files.values() if isinstance(f, SerializedFile)]
+            if not sfs:
+                raise CgJobsError(f"failed to load serialized file {norm}: not a valid Unity serialized file")
+            for sf in sfs:
+                order.append((norm, sf))
+            return sfs[0]
+
+        members = _ensure_data_bundle()
+        if key in members:
+            member = members[key]
+            if not isinstance(member, SerializedFile):
+                raise CgJobsError(f"failed to load serialized file {norm} from data.unity3d: not a valid Unity serialized file")
+            order.append((norm, member))
+            return member
+
+        return None
+
+    try:
+        root_name = "globalgamemanagers"
+        ggm = _open_serialized(root_name)
+        if ggm is None:
+            root_name = "mainData"
+            ggm = _open_serialized(root_name)
+        if ggm is None:
+            raise CgJobsError(f"no globalgamemanagers (or mainData) found in {root}")
+
+        for obj in ggm.objects.values():
+            if obj.type.value != 141:  # BuildSettings
                 continue
             try:
-                tt = obj.read_typetree()
-            except Exception:  # noqa: BLE001
-                continue
-            spec = parse_shader_object(tt, cg_shader_names=cg_shader_names)
-            if spec is not None:
-                shaders.append(spec)
-    return shaders
+                bs = obj.read_typetree()
+            except Exception as exc:  # noqa: BLE001
+                raise CgJobsError(f"{root_name}: failed to read BuildSettings object {obj.path_id}: {exc}") from None
+            for i in range(len(bs.get("scenes") or ())):
+                _open_serialized(f"level{i}")
+
+        # Follow externals until nothing new opens (matching AssetDatabase::discover()).
+        idx = 0
+        while idx < len(order):
+            _, sf = order[idx]
+            idx += 1
+            for ext in getattr(sf, "externals", ()):
+                ext_path = getattr(ext, "path", "")
+                if not ext_path:
+                    continue
+                _open_serialized(_external_name(str(ext_path)))
+
+        shaders: list[ShaderSpec] = []
+        for file_name, sf in order:
+            for obj in sf.objects.values():
+                if obj.type.value != 48:  # Shader
+                    continue
+                try:
+                    tt = obj.read_typetree()
+                except Exception as exc:  # noqa: BLE001
+                    raise CgJobsError(f"{file_name}: failed to read Shader object {obj.path_id}: {exc}") from None
+                spec = parse_shader_object(tt, cg_shader_names=cg_shader_names)
+                if spec is not None:
+                    shaders.append(spec)
+        return shaders
+    finally:
+        for env in opened_envs:
+            _close_unitypy_env(env)
 
 
 # ---- Main job enumerator (matching hosts/common/host_common.cpp::export_cg_jobs) -------------------------------
@@ -1133,6 +1370,7 @@ def _inject_prepass_final_light_constants(
     used_cb_slots: int,
     program: CgProgram,
     stage: int,
+    all_param_names: set[str] | None = None,
 ) -> list[str]:
     """Mirrors `inject_cg_prepass_final_light_params()` in `runtime/render/shader.cpp`."""
     src = program.vertex if stage == STAGE_VERTEX else program.fragment
@@ -1140,8 +1378,9 @@ def _inject_prepass_final_light_constants(
     src_col = "_LightColor0" in src
     if not src_pos and not src_col:
         return constants
-    add_pos = src_pos and ("_WorldSpaceLightPos0" not in constants)
-    add_col = src_col and ("_LightColor0" not in constants)
+    present = all_param_names if all_param_names is not None else set(constants)
+    add_pos = src_pos and ("_WorldSpaceLightPos0" not in present)
+    add_col = src_col and ("_LightColor0" not in present)
     if not add_pos and not add_col:
         return constants
     free_slot = -1
@@ -1269,7 +1508,9 @@ def generate_cg_jobs(
                         continue
                     own_cg = find_cg_program(game_list, builtin_list, sd.name, pi, vs.keywords)
                     consts = (
-                        _inject_prepass_final_light_constants(vs.constants, vs.used_cb_slots, own_cg, STAGE_VERTEX)
+                        _inject_prepass_final_light_constants(
+                            vs.constants, vs.used_cb_slots, own_cg, STAGE_VERTEX, vs.all_param_names
+                        )
                         if (is_prepass_final and own_cg is not None)
                         else vs.constants
                     )
@@ -1284,7 +1525,9 @@ def generate_cg_jobs(
                         continue
                     own_cg = find_cg_program(game_list, builtin_list, sd.name, pi, ps.keywords)
                     consts = (
-                        _inject_prepass_final_light_constants(ps.constants, ps.used_cb_slots, own_cg, STAGE_FRAGMENT)
+                        _inject_prepass_final_light_constants(
+                            ps.constants, ps.used_cb_slots, own_cg, STAGE_FRAGMENT, ps.all_param_names
+                        )
                         if (is_prepass_final and own_cg is not None)
                         else ps.constants
                     )

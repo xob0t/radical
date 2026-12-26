@@ -442,7 +442,8 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
       cg/... (the game's Cg programs, when the VPK has them)
       cg-jobs.bin (first-launch Cg shader jobs, when present and `client_cg_jobs` is False)
       builtin-cg.json (Radical's plain built-in Cg manifest, when `client_cg_jobs` is True)
-      shader-cache.bin or shader-cache/... (the pre-compiled GXP shader cache, when the VPK has it)
+      shader-cache.bin or shader-cache/... (the pre-compiled GXP shader cache, when the VPK has it and
+        `client_cg_jobs` is False; refused when `client_cg_jobs` is True)
       typetrees/<ver>.bin (for each ver in schema_versions)
       radical-game.txt (self-contained app0:/ config)
       version.txt
@@ -460,10 +461,18 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
     )
     with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
         names = set(zf.namelist())
-    shader_cache = ('shader-cache.bin' if 'shader-cache.bin' in names
-                    else 'shader-cache' if any(n.startswith('shader-cache/') for n in names) else None)
-    cfg_bytes = make_packaged_game_txt(game_pack, layout=layout, texture_pack_rel=texture_pack_rel,
-                                       shader_cache=shader_cache)
+    has_cache_bin = 'shader-cache.bin' in names
+    has_cache_dir = any(n == 'shader-cache' or n.startswith('shader-cache/') for n in names)
+    shader_cache = 'shader-cache.bin' if has_cache_bin else ('shader-cache' if has_cache_dir else None)
+    if client_cg_jobs and shader_cache is not None:
+        raise ExportError(
+            f'{vpk_path}: client_cg_jobs=True refuses VPKs containing a pre-compiled GXP shader cache '
+            f'({shader_cache}); rebuild the VPK without --precompile-shaders / --vita-shader-cache'
+        )
+    cfg_bytes = make_packaged_game_txt(
+        game_pack, layout=layout, texture_pack_rel=texture_pack_rel,
+        shader_cache=None if client_cg_jobs else shader_cache,
+    )
 
     builtin_cg_bytes = None
     if client_cg_jobs:
@@ -500,7 +509,12 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
             for info in sorted(zf.infolist(), key=lambda x: x.filename):
                 if info.is_dir():
                     continue
-                if client_cg_jobs and info.filename == 'cg-jobs.bin':
+                if client_cg_jobs and (
+                    info.filename == 'cg-jobs.bin'
+                    or info.filename == 'shader-cache.bin'
+                    or info.filename == 'shader-cache'
+                    or info.filename.startswith('shader-cache/')
+                ):
                     continue
                 if not (info.filename.startswith(('il2cpp_data/', 'cg/', 'shader-cache/'))
                         or info.filename in ('shader-cache.bin', 'cg-jobs.bin')):
