@@ -285,6 +285,7 @@ struct VertexStream {
     Buffer* buffer = nullptr;
     uint32_t stride = 0;  // 0: every vertex reads the same element (constant attribute)
     uint32_t offset = 0;
+    bool instanced = false;  // Step once per instance, independent of base_vertex.
 };
 
 // Pass state, in ShaderLab's values.
@@ -364,12 +365,19 @@ struct DrawCall {
     uint32_t index_count = 0;
     uint32_t first_index = 0;
     int32_t base_vertex = 0;
+    uint32_t instance_count = 1;
 };
+
+// The portable limit uses a 16-bit instance stream and a 32-bit total index count.
+inline constexpr uint32_t max_instances(uint32_t index_count) {
+    return index_count > 65535u ? UINT32_MAX / index_count : 65535u;
+}
 
 class Device {
 public:
     virtual ~Device() = default;
     virtual bool supports_uniform_buffers() const { return false; }
+    virtual bool supports_instancing() const { return false; }
 
     // --- resources ---
     // data: mip 0 rows, tightly packed unless pitch is given (bytes per row). May be null.

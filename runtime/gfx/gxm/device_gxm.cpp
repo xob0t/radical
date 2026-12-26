@@ -61,6 +61,7 @@
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
 #include "gfx/gxm/gxm_secondary.h"
+#include "gfx/gxm/gxm_vertex_key.h"
 
 namespace radical::gfx {
 
@@ -385,7 +386,7 @@ public:
             uint8_t attrib_count = 0;
             uint8_t stream_count = 0;
             uint8_t gxm_stream_count = 0;
-            uint16_t strides[8]{};
+            uint32_t stream_keys[8]{};
             uint64_t attrib_keys[8]{};
             SceGxmVertexProgram* vp = nullptr;
             uint8_t stream_of[17]{};
@@ -833,6 +834,7 @@ public:
                                 uint64_t content_version) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
+    bool supports_instancing() const override { return true; }
     void draw(const DrawCall& call) override;
     void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
     bool draw_checked(const DrawCall& call) override {
@@ -1189,32 +1191,8 @@ private:
     uint32_t sampler_keys_[2][kSlots] = {};
 
     // Programs.
-    struct VertexProgramKey {
-        uint64_t vs_serial = 0;
-        uint8_t na = 0, ns = 0;
-        SceGxmVertexAttribute attrs[16]{};
-        SceGxmVertexStream streams[17]{};
-        bool operator==(const VertexProgramKey& o) const {
-            return vs_serial == o.vs_serial && na == o.na && ns == o.ns &&
-                   std::memcmp(attrs, o.attrs, na * sizeof(SceGxmVertexAttribute)) == 0 &&
-                   std::memcmp(streams, o.streams, ns * sizeof(SceGxmVertexStream)) == 0;
-        }
-    };
-    struct VertexProgramKeyHash {
-        size_t operator()(const VertexProgramKey& k) const noexcept {
-            uint64_t h = 14695981039346656037ull;
-            auto mix = [&](const void* p, size_t n) {
-                const auto* b = static_cast<const uint8_t*>(p);
-                for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
-            };
-            mix(&k.vs_serial, sizeof k.vs_serial);
-            h = (h ^ k.na) * 1099511628211ull;
-            h = (h ^ k.ns) * 1099511628211ull;
-            mix(k.attrs, k.na * sizeof(SceGxmVertexAttribute));
-            mix(k.streams, k.ns * sizeof(SceGxmVertexStream));
-            return size_t(h ^ (h >> 32));
-        }
-    };
+    using VertexProgramKey = gxm::VertexProgramKey<SceGxmVertexAttribute, SceGxmVertexStream>;
+    using VertexProgramKeyHash = gxm::VertexProgramKeyHash;
     struct FragmentProgramKey {
         uint64_t ps_serial = 0;
         uint64_t vs_serial = 0;
@@ -3190,7 +3168,7 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         if (lv.valid && lv.index32 == index32 && lv.attrib_count == c.attrib_count && lv.stream_count == c.stream_count) {
             bool hit = true;
             for (int i = 0; i < c.stream_count; i++) {
-                if (lv.strides[i] != uint16_t(c.streams[i].stride)) {
+                if (lv.stream_keys[i] != gxm::stream_key(c.streams[i])) {
                     hit = false;
                     break;
                 }
@@ -3215,7 +3193,7 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
                 e.stream_count != c.stream_count)
                 return false;
             for (int i = 0; i < c.stream_count; i++) {
-                if (e.strides[i] != uint16_t(c.streams[i].stride)) return false;
+                if (e.stream_keys[i] != gxm::stream_key(c.streams[i])) return false;
             }
             for (int i = 0; i < c.attrib_count; i++) {
                 if (e.attrib_keys[i] != cur_attribs[i]) return false;
@@ -3272,7 +3250,9 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
             call_to_gxm[call_stream] = int(ns);
             fallback_stream_of[ns] = uint8_t(call_stream);
             key.streams[ns].stride = uint16_t(call_stream == 16 ? 0 : c.streams[call_stream].stride);
-            key.streams[ns].indexSource = uint16_t(index_source);
+            key.streams[ns].indexSource = call_stream != 16 && c.streams[call_stream].instanced
+                                              ? uint16_t(SCE_GXM_INDEX_SOURCE_INSTANCE_16BIT)
+                                              : uint16_t(index_source);
             ns++;
         }
         ga.streamIndex = uint16_t(call_to_gxm[call_stream]);
@@ -3307,7 +3287,7 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         e.stream_count = uint8_t(c.stream_count);
         e.gxm_stream_count = uint8_t(ns);
         for (int i = 0; i < c.attrib_count; i++) e.attrib_keys[i] = cur_attribs[i];
-        for (int i = 0; i < c.stream_count; i++) e.strides[i] = uint16_t(c.streams[i].stride);
+        for (int i = 0; i < c.stream_count; i++) e.stream_keys[i] = gxm::stream_key(c.streams[i]);
         e.vp = vp;
         if (ns > 0) std::memcpy(e.stream_of, fallback_stream_of, ns);
         vs->last_vp = e;
@@ -4406,6 +4386,7 @@ void GxmDevice::draw(const DrawCall& c) {
         indices = p;
         count = uint32_t(n);
     }
+    if (!c.instance_count || c.instance_count > max_instances(count)) return;
     const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
 
     const bool secondary = !vs->uniform_buffers.empty() || !ps->uniform_buffers.empty();
@@ -4883,7 +4864,8 @@ void GxmDevice::draw(const DrawCall& c) {
             if (!b || !b->base) return;
             if (b->last_use != scene_number_) b->last_use = scene_number_;
             const ptrdiff_t off =
-                ptrdiff_t(c.streams[cs].offset) + ptrdiff_t(c.base_vertex) * ptrdiff_t(c.streams[cs].stride);
+                ptrdiff_t(c.streams[cs].offset) +
+                (c.streams[cs].instanced ? 0 : ptrdiff_t(c.base_vertex) * ptrdiff_t(c.streams[cs].stride));
             ptr = b->base + off;
         }
         if (state_cache_.vstreams[g] != ptr) {
@@ -4894,7 +4876,9 @@ void GxmDevice::draw(const DrawCall& c) {
         }
     }
     if (ib && ib->last_use != scene_number_) ib->last_use = scene_number_;
-    int r = sceGxmDraw(ctx_, prim, ifmt, indices, count);
+    const uint32_t total = count * c.instance_count;
+    int r = c.instance_count > 1 ? sceGxmDrawInstanced(ctx_, prim, ifmt, indices, total, count)
+                                 : sceGxmDraw(ctx_, prim, ifmt, indices, count);
     if (prof) {
         const double t5 = platform::now();
         gxm_t_draw_ += t5 - t4;
@@ -4911,7 +4895,7 @@ void GxmDevice::draw(const DrawCall& c) {
         if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
             scene_prof_passes_.push_back(gpu_pass_label_);
         scene_prof_draws_++;
-        const uint32_t tris = (prim == SCE_GXM_PRIMITIVE_TRIANGLES) ? (count / 3) : 0;
+        const uint32_t tris = (prim == SCE_GXM_PRIMITIVE_TRIANGLES) ? (total / 3) : 0;
         scene_prof_tris_ += tris;
         if (st.stencil.enabled) scene_prof_stencil_draws_++;
         if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
@@ -4965,7 +4949,7 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
     if (!ranges || !range_count || lost_) return;
     const bool dumping = scene_prof_active_ && gpu_dump_frame_ >= 0 &&
                          (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1);
-    if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || dumping) {
+    if (range_count == 1 || c.instance_count != 1 || !c.index_buffer || c.topology == Topology::LineStrip || dumping) {
         if (range_count > 1 && (borrowed_mask_[0] | borrowed_mask_[1])) materialize_borrowed_constants();
         Device::draw_indexed_ranges(c, ranges, range_count);
         return;

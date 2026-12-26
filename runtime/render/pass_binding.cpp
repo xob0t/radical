@@ -2,6 +2,7 @@
 // properties), the textures and state it binds, the pass prepared and sent (prepare_pass, draw_pass), a texture
 // pack's per-draw substitution, and the compiled per-material draw plans and cached bindings behind
 // submit_draw_call and friends.
+#include "render/instancing.h"
 #include "render/renderer.h"
 #include "render/visibility.h"
 
@@ -3181,6 +3182,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     geometry.index32 = call.index32;
     geometry.topology = call.topology;
     geometry.index_count = call.index_count;
+    geometry.instance_count = call.instance_count;
     geometry.first_index = call.first_index;
     geometry.base_vertex = call.base_vertex;
     geometry.uniform_buffers = call.uniform_buffers;
@@ -3455,6 +3457,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
     geometry.index32 = call.index32;
     geometry.topology = call.topology;
     geometry.index_count = call.index_count;
+    geometry.instance_count = call.instance_count;
     geometry.first_index = call.first_index;
     geometry.base_vertex = call.base_vertex;
     geometry.uniform_buffers = call.uniform_buffers;
@@ -3785,6 +3788,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
     geometry.index32 = call.index32;
     geometry.topology = call.topology;
     geometry.index_count = call.index_count;
+    geometry.instance_count = call.instance_count;
     geometry.first_index = call.first_index;
     geometry.base_vertex = call.base_vertex;
     dev->draw(geometry);
@@ -6937,6 +6941,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         call.index32 = geometry.index32;
         call.topology = geometry.topology;
         call.index_count = geometry.index_count;
+        call.instance_count = geometry.instance_count;
         call.first_index = geometry.first_index;
         call.base_vertex = geometry.base_vertex;
         call.uniform_buffers = geometry.uniform_buffers;
@@ -7833,6 +7838,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
             geometry.index32 = draw_geom.index32;
             geometry.topology = draw_geom.topology;
             geometry.index_count = draw_geom.index_count;
+            geometry.instance_count = draw_geom.instance_count;
             geometry.first_index = draw_geom.first_index;
             geometry.base_vertex = draw_geom.base_vertex;
             geometry.uniform_buffers = draw_geom.uniform_buffers;
@@ -8284,10 +8290,11 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     const size_t kw_count = material->keywords.size();
     if (!material->pass_cache_) material->pass_cache_ = std::make_unique<Material::PassCaches>();
     auto& pc = *material->pass_cache_;
+    const bool hdr = is_deferred && camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm;
     if (pc.dyn_batch3d_shader_id == material->shader->instance_id && pc.dyn_batch3d_sd == &sd &&
         pc.dyn_batch3d_sub == sub && pc.dyn_batch3d_dev == dev && pc.dyn_batch3d_kw_ver == kw_ver &&
         pc.dyn_batch3d_global_kw_gen == ggen && pc.dyn_batch3d_kw_count == kw_count && pc.dyn_batch3d_queue == q &&
-        pc.dyn_batch3d_deferred == is_deferred) {
+        pc.dyn_batch3d_deferred == is_deferred && pc.dyn_batch3d_hdr == hdr) {
         return pc.dyn_batch3d_flags;
     }
     pc.dyn_batch3d_shader_id = material->shader->instance_id;
@@ -8299,6 +8306,7 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     pc.dyn_batch3d_kw_count = kw_count;
     pc.dyn_batch3d_queue = q;
     pc.dyn_batch3d_deferred = is_deferred;
+    pc.dyn_batch3d_hdr = hdr;
     pc.dyn_batch3d_flags = 0;
 
     if (subshader_disables_batching(*sub)) return 0;
@@ -8321,6 +8329,9 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
             }
         return false;
     };
+    uint8_t instance_flags = kInstanceRows | kInstanceColor;
+    for (const auto& pass : sub->passes)
+        if (pass.type == 2) instance_flags = 0;  // Also guard legacy prepass shaders with a GrabPass.
     auto check_pass_kw = [&](const ShaderPass& p, const std::vector<std::string>& kws, bool& out_drew,
                              bool& out_reads_light) -> bool {
         const ProgramVariant *vs = nullptr, *ps = nullptr;
@@ -8331,6 +8342,7 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
         out_drew = true;
         const PairPrograms pp = pair_programs(*vs, *ps);
         if (!programs_allow_batching(pp.vs, pp.ps)) return false;
+        instance_flags &= instance_inputs(*pp.vs);
         if (vs_reads_flip(vs)) return false;
         if (ps_reads_object_matrix(ps)) return false;
         if (light_reads_of(vs, ps) != 0) out_reads_light = true;
@@ -8342,10 +8354,11 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
         bool d0 = false, d1 = false, rl = false;
         std::vector<std::string> final_kw = material->keywords;
         final_kw.emplace_back("LIGHTPROBE_SH");
+        if (hdr) final_kw.emplace_back("UNITY_HDR_ON");
         if (!check_pass_kw(*base, material->keywords, d0, rl) || !check_pass_kw(*final, final_kw, d1, rl) || !d0 ||
             !d1)
             return 0;
-        pc.dyn_batch3d_flags = kDynBatch3dAllowed | kDynBatch3dLegacy;
+        pc.dyn_batch3d_flags = kDynBatch3dAllowed | kDynBatch3dLegacy | instance_flags;
         return pc.dyn_batch3d_flags;
     }
 
@@ -8361,6 +8374,14 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
             bool drew = false, rl = false;
             if (!check_pass_kw(p, material->keywords, drew, rl)) return 0;
             if (drew) has_fwd_add = true;
+            // Directional adds can run without local lights. A mesh particle system may
+            // also receive point/spot adds since it keeps its own per-renderer lighting.
+            for (AddKind kind : {AddKind::Directional, AddKind::Point, AddKind::Spot}) {
+                if (!instance_flags || (kind != AddKind::Directional && !(instance_flags & kInstanceColor))) break;
+                lit_kw = material->keywords;
+                lit_kw.emplace_back(add_kind_keyword(kind));
+                if (!check_pass_kw(p, lit_kw, drew, rl)) instance_flags = 0;
+            }
             continue;
         }
         if (!pass_drawn_by_camera(p)) continue;
@@ -8388,7 +8409,7 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     // objects; multi-pass Forward shaders (e.g. outline or 2-pass transparent) depend on per-object
     // pass interleaving.
     if (drawable_passes != 1) return 0;
-    uint8_t flags = kDynBatch3dAllowed;
+    uint8_t flags = kDynBatch3dAllowed | instance_flags;
     if (has_fwd_base && (reads_light || has_fwd_add)) flags |= kDynBatch3dForwardLit;
     pc.dyn_batch3d_flags = flags;
     return flags;

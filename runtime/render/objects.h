@@ -665,7 +665,7 @@ public:
         uint64_t dyn_batch3d_global_kw_gen = ~uint64_t(0);
         size_t dyn_batch3d_kw_count = 0;
         int dyn_batch3d_queue = -1;
-        bool dyn_batch3d_deferred = false;
+        bool dyn_batch3d_deferred = false, dyn_batch3d_hdr = false;
         uint8_t dyn_batch3d_flags = 0;
         // Cached canonical draw-equivalence ID (material.cpp: material_draw_equiv_id).
         uint64_t equiv_props_ver = ~uint64_t(0);

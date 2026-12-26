@@ -505,6 +505,7 @@ public:
                                  uint64_t content_version) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
+    bool supports_instancing() const override { return true; }
     void draw(const DrawCall& call) override;
     void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
     bool draw_checked(const DrawCall& call) override {
@@ -562,7 +563,7 @@ private:
     ID3D11BlendState* blend_state(const BlendState& b);
     ID3D11RasterizerState* raster_state(const PipelineState& s);
     ID3D11DepthStencilState* depth_state(const PipelineState& s);
-    ID3D11InputLayout* input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot);
+    ID3D11InputLayout* input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, uint16_t rates, int& default_slot);
 
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
@@ -644,6 +645,7 @@ private:
     bool bound_sampler_set_[2][16] = {};
     ID3D11InputLayout* cur_layout_ = nullptr;
     uint64_t last_layout_vs_id_ = 0;
+    uint16_t last_layout_rates_ = 0;
     int last_layout_attrib_count_ = -1;
     int last_layout_default_slot_ = -1;
     ID3D11InputLayout* last_layout_ptr_ = nullptr;
@@ -1743,9 +1745,9 @@ ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
     return s;
 }
 
-ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot) {
+ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, uint16_t rates, int& default_slot) {
     if (count >= 0 && count <= 16 && vs->id == last_layout_vs_id_ && count == last_layout_attrib_count_ &&
-        last_layout_ptr_ &&
+        last_layout_ptr_ && rates == last_layout_rates_ &&
         (count == 0 || std::memcmp(attribs, last_layout_attribs_, size_t(count) * sizeof(VertexAttrib)) == 0)) {
         default_slot = last_layout_default_slot_;
         return last_layout_ptr_;
@@ -1777,7 +1779,9 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
             slot = 15;
             offset = default_vertex_attrib_offset(in.semantic);
         }
-        const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) | (uint64_t(offset) << 24);
+        const bool per_instance = slot < 15 && (rates & (1u << slot));
+        const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) |
+                                (uint64_t(offset) << 24) | (uint64_t(per_instance) << 63);
         key.elems[n++] = packed;
         h = (h ^ packed) * 1099511628211ull;
     }
@@ -1794,8 +1798,8 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
             e.SemanticName = semantic_name(in.semantic);
             if (!*e.SemanticName) e.SemanticName = "TEXCOORD";
             e.SemanticIndex = in.index;
-            e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
-            e.InstanceDataStepRate = 0;
+            e.InstanceDataStepRate = UINT(packed >> 63);
+            e.InputSlotClass = e.InstanceDataStepRate ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA;
             e.Format = DXGI_FORMAT(packed & 0xffffu);
             e.InputSlot = UINT((packed >> 16) & 0xffu);
             e.AlignedByteOffset = UINT(packed >> 24);
@@ -1806,6 +1810,7 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
                    (void*)vs, n);
     }
     if (layout && count >= 0 && count <= 16) {
+        last_layout_rates_ = rates;
         last_layout_vs_id_ = vs->id;
         last_layout_attrib_count_ = count;
         last_layout_default_slot_ = default_slot;
@@ -1818,10 +1823,12 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
 void D3D11Device::draw(const DrawCall& c) {
     auto* vs = static_cast<D3DProgram*>(c.vs);
     auto* ps = static_cast<D3DProgram*>(c.ps);
-    if (!vs || !vs->vs || !c.index_count) return;
+    if (!vs || !vs->vs || !c.index_count || !c.instance_count) return;
     bind_targets();
     int default_slot = -1;
-    ID3D11InputLayout* layout = input_layout(vs, c.attribs, c.attrib_count, default_slot);
+    uint16_t rates = 0;
+    for (int i = 0; i < c.stream_count && i < 15; ++i) rates |= uint16_t(c.streams[i].instanced) << i;
+    ID3D11InputLayout* layout = input_layout(vs, c.attribs, c.attrib_count, rates, default_slot);
     if (!layout) return;
     if (cur_layout_ != layout) {
         ctx_->IASetInputLayout(layout);
@@ -1911,7 +1918,12 @@ void D3D11Device::draw(const DrawCall& c) {
             cur_ib_fmt_ = fmt;
             counters().state_changes++;
         }
-        ctx_->DrawIndexed(c.index_count, c.first_index, c.base_vertex);
+        if (c.instance_count > 1)
+            ctx_->DrawIndexedInstanced(c.index_count, c.instance_count, c.first_index, c.base_vertex, 0);
+        else
+            ctx_->DrawIndexed(c.index_count, c.first_index, c.base_vertex);
+    } else if (c.instance_count > 1) {
+        ctx_->DrawInstanced(c.index_count, c.instance_count, c.first_index, 0);
     } else {
         ctx_->Draw(c.index_count, c.first_index);
     }
@@ -1924,7 +1936,7 @@ void D3D11Device::draw(const DrawCall& c) {
 
 void D3D11Device::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
     if (!ranges || !range_count) return;
-    if (range_count == 1 || !c.index_buffer || cost_enabled_) {
+    if (range_count == 1 || c.instance_count != 1 || !c.index_buffer || cost_enabled_) {
         Device::draw_indexed_ranges(c, ranges, range_count);
         return;
     }
@@ -1955,7 +1967,7 @@ void D3D11Device::cost_op(gpu_cost::OpKind kind, const DrawCall* c, uint64_t pix
         const BlendState blend = draw_blend(c->ps, c->state.blend);
         op.blend = blend.enabled();
         op.color = blend.write_mask != 0 && (color_ || !depth_);
-        op.vertices = c->index_count;
+        op.vertices = c->index_count * c->instance_count;
     }
     cost_cur_.ops.push_back(op);
     cost_cur_.queries.push_back(q);

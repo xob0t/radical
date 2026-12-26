@@ -277,7 +277,7 @@ struct FinalDraw {
     gfx::Buffer* index_buffer = nullptr;
     bool index32 = false;
     gfx::Topology topology = gfx::Topology::Triangles;
-    uint32_t index_count = 0;
+    uint32_t index_count = 0, instance_count = 1;
     uint32_t first_index = 0;
     int32_t base_vertex = 0;
     uint32_t stream_first = 0, stream_count = 0;
@@ -490,6 +490,7 @@ void Prepass::resolve() {
         call.index32 = draw.index32;
         call.topology = draw.topology;
         call.index_count = draw.index_count;
+        call.instance_count = draw.instance_count;
         call.first_index = draw.first_index;
         call.base_vertex = draw.base_vertex;
         if (draw.range_count > 0) {
@@ -996,6 +997,7 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
     draw.index32 = geometry.index32;
     draw.topology = geometry.topology;
     draw.index_count = geometry.index_count;
+    draw.instance_count = geometry.instance_count;
     draw.first_index = geometry.first_index;
     draw.base_vertex = geometry.base_vertex;
 }
@@ -1043,6 +1045,7 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
     draw.index32 = geometry.index32;
     draw.topology = geometry.topology;
     draw.index_count = geometry.index_count;
+    draw.instance_count = geometry.instance_count;
     draw.first_index = geometry.first_index;
     draw.base_vertex = geometry.base_vertex;
 }

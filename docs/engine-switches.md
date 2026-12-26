@@ -11,6 +11,7 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | `RADICAL_BATCHING` | once | Disables frame/material batching, tilemap bucketing, and canvas overlay compositing. | `runtime/render/batching.cpp` |
 | `RADICAL_GPU_SKIN` | once | Default **on** for reflected Vita palette programs. `0` forces CPU deformation. See [GXM shader buffers](#gxm-shader-buffers). | `runtime/render/skinning.cpp` |
 | `RADICAL_PARALLEL_SKIN` | once (test hook) | Disables worker dispatch for CPU skinning. The main thread uses the same packed runs and ring writes. | `runtime/render/skinning.cpp` |
+| `RADICAL_GPU_INSTANCING` | once | Disables [GPU instancing](#gpu-instancing) of adjacent opaque meshes and mesh particles on GXM and D3D11. CPU batching and particle VB caching remain available. | `runtime/render/instancing.h` |
 | `RADICAL_DYNAMIC_BATCHING_3D` | once (test hook) | Disables Unity-style 3D dynamic mesh batching for contiguous small non-skinned `MeshRenderer` draws (`<= 300` verts, `<= 900` attributes; also off when `RADICAL_BATCHING=0`). | `runtime/render/batching.cpp` |
 | `RADICAL_DRAW_PLAN` | once | Disables per-material pass draw plans (`execute_pass_draw_plan`); falls back to `draw_pass_resolved`. | `runtime/render/pass_binding.cpp` |
 | `RADICAL_FRUSTUM_CULL` | once | Disables camera frustum culling (`Frustum{}`); collects all visible-layer renderers. | `runtime/render/scene_collect.cpp`, `runtime/particles/render.cpp` |
@@ -142,3 +143,51 @@ members and padding are zero. Keep draw-dependent data in the default buffer. Th
 the block once while its layout and field bytes remain unchanged, even if object matrices elsewhere
 in the source constants change. Updated lights, camera state, or overrides refresh the block, as
 does a new frame or transient ring wrap. No camera environment switch is required.
+
+## GPU instancing
+
+`RADICAL_GPU_INSTANCING` defaults to on. A port can guard the following Cg vertex inputs with
+`#ifdef RADICAL_INSTANCED`. The port defines the macro when building its shader. The runtime
+uses reflection of the compiled inputs, so the shader must actually read them.
+
+```c
+float4 row0 : TEXCOORD4,
+float4 row1 : TEXCOORD5,
+float4 row2 : TEXCOORD6,
+// Mesh particles also require
+float4 tint : TEXCOORD7
+```
+
+The three float4 rows occupy bytes 0, 16 and 32 of a 48-byte affine object-to-world transform.
+Mesh particles add RGBA UNorm8 at byte 48 for a 52-byte stride. Each instance advances this
+stream once. The other streams hold the original local-space vertices. The engine binds identity
+for the object matrix. Reserve these semantics across every participating pass, including both
+legacy prepasses. A mesh with existing UV4 through UV7 data stays on the ordinary path.
+
+The same program must support single draws, CPU-expanded particles and CPU batching. Missing
+rows read as zero. Test the linear part before transforming a vertex. For example, with local
+position `p` and normal `n` a positive-determinant rigid mesh shader can use
+
+```c
+float3 a = float3(row0.x, row1.x, row2.x);
+float3 b = float3(row0.y, row1.y, row2.y);
+float3 c = float3(row0.z, row1.z, row2.z);
+if (dot(a,a) + dot(b,b) + dot(c,c) > 0) {
+    float4 v = float4(p, 1);
+    p = float3(dot(row0,v), dot(row1,v), dot(row2,v));
+    n = normalize(cross(b,c)*n.x + cross(c,a)*n.y + cross(a,b)*n.z);
+}
+```
+
+Then run the ordinary object-to-world path. For mesh particles, select `tint` inside that branch
+and use `COLOR0` otherwise. For particle normals, use the scaled orthogonal columns divided by
+their respective squared lengths (zero for a zero-length axis), then normalize. This also handles
+reflections. Disabling `ParticleSystemRenderer.enableGPUInstancing`, animated sheet UVs, UV
+flips and HDR colors each select CPU expansion.
+
+Only adjacent opaque rigid renderers with matching mesh, submesh materials, lighting, layer and
+shadow state can share a draw. Property blocks, static batches, mirrored or singular transforms,
+lightmaps, overlapping local lights on Forward-lit meshes, GrabPass and DisableBatching prevent
+grouping. Each submesh keeps its own index buffer range. The portable limit is 65,535 instances
+and the total index count must fit in 32 bits. Mesh vertex counts are independent of the CPU
+dynamic batching budget.
