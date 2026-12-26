@@ -1,11 +1,10 @@
 // Drive the fixed step and the real player dispatcher, substituting only the managed methods.
 #include <chrono>
 #include <functional>
-
-#include "core/profile.h"
 #include <string>
 
 #include "bindings/box_collider.h"
+#include "core/profile.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "listeners.h"

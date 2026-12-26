@@ -85,6 +85,7 @@ public:
     // Returns false if any active body requires a full structural sync_world(true).
     bool sync_step(Scene& scene, uint64_t& visits);
     void queue_step(const Rigidbody& rb);
+    void invalidate_step_slots();
     // Flushes pending non-kinematic MovePosition/MoveRotation targets before a scene query.
     void flush_dynamic_moves(Scene& scene);
     struct KnownAffine {
@@ -229,7 +230,6 @@ private:
     std::vector<BodyRef> interp_bodies_;
     std::vector<BodyRef> displayed_bodies_;
     const std::vector<Rigidbody*>& active_bodies();
-    void invalidate_step_slots();
     void ensure_step_slots();
     void order_step_work();
     void mark_wb_slot(uint32_t idx);

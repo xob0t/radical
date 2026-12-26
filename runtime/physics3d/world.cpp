@@ -986,11 +986,12 @@ void on_physics3d_reparent(Transform* t, Transform* old_parent) {
         if (Rigidbody* rb = attached_rigidbody(t->parent); rb && !rb->destroyed) enqueue_struct_dirty_one(rb);
     }
     // Single-pass subtree walk: bumps collider class epochs, enqueues structural items, and
-    // checks for CharacterControllers without per-call heap allocations.
+    // checks for controllers and changes to Rigidbody nesting without per-call heap allocations.
     static std::vector<const Transform*> reparent_stack;
     reparent_stack.clear();
     reparent_stack.push_back(t);
     bool ctrl_touched = false;
+    bool rb_touched = false;
     while (!reparent_stack.empty()) {
         const Transform* cur = reparent_stack.back();
         reparent_stack.pop_back();
@@ -1001,12 +1002,14 @@ void on_physics3d_reparent(Transform* t, Transform* old_parent) {
                 bump_collider_class_epoch(comp->class_id);
                 enqueue_struct_dirty_one(comp);
                 if (comp->class_id == ClassID::CharacterController) ctrl_touched = true;
+                if (comp->class_id == ClassID::Rigidbody) rb_touched = true;
             }
         }
         for (const Transform* ch : cur->children)
             if (ch) reparent_stack.push_back(ch);
     }
     if (ctrl_touched) g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (rb_touched) g_rigidbody_activity_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 void on_physics3d_layer_changed(GameObject* go) {
@@ -4197,6 +4200,8 @@ void fixed_update(float seconds) {
             if (prof) sc.emplace(c_step);
             ++g_sync_stats.sim_steps;
             if (!world.scene->step(seconds)) {
+                // sync_step dequeued managed inputs, but write_back won't consume their move targets.
+                world.bodies.invalidate_step_slots();
                 RWARN("physics3d", "PhysX step failed");
                 return;
             }

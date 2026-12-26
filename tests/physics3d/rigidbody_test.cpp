@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 #include "bindings/box_collider.h"
@@ -730,6 +731,141 @@ void interpolation_flat_and_nested() {
     player::destroy_immediate(flat_a);
     player::destroy_immediate(flat_b);
     player::destroy_immediate(flat_plain);
+    physics3d::shutdown();
+}
+
+void reparent_active_bodies(bool intermediate) {
+    physics3d::shutdown();
+    // Warm the flat cache in child-first order, then change only the hierarchy.
+    auto* child = player::create_game_object("Child");
+    auto* child_rb = component<Rigidbody>(child);
+    auto* moved = child->transform();
+    if (intermediate) {
+        moved = player::create_game_object("Intermediate")->transform();
+        child->transform()->set_parent(moved, false);
+    }
+    auto* parent = player::create_game_object("Parent");
+    auto* parent_rb = component<Rigidbody>(parent);
+    child_rb->dynamics.kinematic = parent_rb->dynamics.kinematic = true;
+    parent_rb->interpolation = 1;
+    fixed_update(dt);
+    fixed_update(dt);
+
+    moved->set_parent(parent->transform(), true);
+    child_rb->move_position = {8, 2, 3};
+    child_rb->move_rotation = {1, 0, 0, 0};
+    parent_rb->move_position = {4, 0, 0};
+    parent_rb->move_rotation = {0, 1, 0, 0};
+    fixed_update(dt);
+    auto check_child = [&] {
+        const auto p = child->transform()->position();
+        expect_near(p.x, 8, 1e-4, "reparented child world x");
+        expect_near(p.y, 2, 1e-4, "reparented child world y");
+        expect_near(p.z, 3, 1e-4, "reparented child world z");
+        expect_near(std::abs(child->transform()->rotation().x), 1, 1e-4, "reparented child world rotation");
+    };
+    check_child();
+    interpolate(0.5f);
+    expect_near(parent->transform()->position().x, 2, 1e-4, "reparented hierarchy interpolates the parent");
+    check_child();
+    reset_interpolation();
+    expect_near(parent->transform()->position().x, 4, 1e-4, "parent returns to its fixed pose");
+    check_child();
+    player::destroy_immediate(parent);
+    physics3d::shutdown();
+}
+
+void queued_pose_inputs() {
+    physics3d::shutdown();
+    using SetVec = void (*)(Il2CppObject*, const Vector3*);
+    using SetQuat = void (*)(Il2CppObject*, const Quaternion*);
+    auto position = test_icall<SetVec>("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)");
+    auto rotation = test_icall<SetQuat>("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaternion&)");
+    auto move = test_icall<SetVec>("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)");
+    auto set_interp = test_icall<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Rigidbody::set_interpolation(UnityEngine.RigidbodyInterpolation)");
+    if (!position || !rotation || !move || !set_interp) return;
+    Dynamics d;
+    d.kinematic = true;
+    auto* go = player::create_game_object("Body");
+    auto* rb = Rigidbody::create_managed(d);
+    go->add_component(rb);
+    component<BoxCollider>(go);
+    auto* self = reinterpret_cast<Il2CppObject*>(&rb);
+    fixed_update(dt);
+    fixed_update(dt);
+    auto check_idle = [] {
+        reset_sync_stats_for_test();
+        fixed_update(dt);
+        expect(!sync_stats_for_test().step_body_visits, "managed pose input queue drained");
+    };
+    check_idle();
+    Vector3 target{2, 0, 0};
+    position(self, &target);
+    fixed_update(dt);
+    expect(sync_stats_for_test().step_body_visits == 1, "position teleport queues an idle body");
+    expect_near(rb->query_pose().position.x, 2, 1e-4, "queued position reaches the fixed pose");
+    check_idle();
+    Quaternion q{0, 1, 0, 0};
+    rotation(self, &q);
+    fixed_update(dt);
+    expect(sync_stats_for_test().step_body_visits == 1, "rotation teleport queues an idle body");
+    expect_near(std::abs(rb->query_pose().rotation.y), 1, 1e-4, "queued rotation reaches the fixed pose");
+    for (int mode : {1, 0}) {
+        check_idle();
+        set_interp(self, mode);
+        fixed_update(dt);
+        expect(sync_stats_for_test().step_body_visits == 1, "interpolation toggle queues an idle body");
+        target.x += 4;
+        move(self, &target);
+        fixed_update(dt);
+        interpolate(0.5f);
+        expect_near(go->transform()->position().x, target.x - 2 * mode, 1e-4, "queued interpolation mode");
+        reset_interpolation();
+        fixed_update(dt);
+    }
+
+    player::destroy_immediate(go);
+    physics3d::shutdown();
+}
+
+void rejected_fixed_steps() {
+    physics3d::shutdown();
+    auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)");
+    auto turn = test_icall<void (*)(Il2CppObject*, const Quaternion*)>(
+        "UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaternion&)");
+    if (!move || !turn) return;
+    Dynamics d;
+    d.use_gravity = false;
+    auto* go = player::create_game_object("Body");
+    auto* rb = Rigidbody::create_managed(d);
+    go->add_component(rb);
+    component<BoxCollider>(go);
+    auto* self = reinterpret_cast<Il2CppObject*>(&rb);
+    fixed_update(dt);
+    fixed_update(dt);
+    Vector3 target{};
+    const Quaternion q{0, 1, 0, 0};
+    for (float seconds : {0.f, -1.f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        reset_sync_stats_for_test();
+        target.x += 2;
+        move(self, &target);
+        turn(self, &q);
+        fixed_update(seconds);
+        expect(sync_stats_for_test().step_body_visits == 1 && rb->move_position && rb->move_rotation,
+               "rejected step synchronizes inputs without consuming targets");
+        // Overwrite the actor pose during transform sync so only a retried move can reach its target.
+        go->transform()->set_position({-target.x, 0, 0});
+        go->transform()->set_rotation({0, 0, 0, 1});
+        reset_sync_stats_for_test();
+        fixed_update(dt);
+        expect(sync_stats_for_test().step_body_visits == 1 && !rb->move_position && !rb->move_rotation,
+               "next valid step retries and consumes pending targets");
+        expect_near(go->transform()->position().x, target.x, 1e-4, "retried position");
+        expect_near(std::abs(unity_math::qdot(go->transform()->rotation(), q)), 1, 1e-4, "retried rotation");
+    }
+    player::destroy_immediate(go);
     physics3d::shutdown();
 }
 
@@ -2525,6 +2661,10 @@ void in_place_review_regressions() {
 
 int main() {
     queued_fixed_inputs();
+    queued_pose_inputs();
+    rejected_fixed_steps();
+    reparent_active_bodies(false);
+    reparent_active_bodies(true);
     removal_order(Removal::Destroy, 6, 0);
     removal_order(Removal::Destroy, 64, 0);
     removal_order(Removal::DestroyParent, 64, 0);
