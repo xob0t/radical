@@ -169,28 +169,66 @@ function(_radical_dn2cpp_collect_abi_header_entries out_var)
   set(${out_var} "${_abi_entries}" PARENT_SCOPE)
 endfunction()
 
+# Strips only explicitly non-ABI flags (optimization level, debug info, warnings/diagnostics,
+# and include/sysroot/prefix paths) from a compiler flag string so any ABI-affecting flag or
+# macro (-mfloat-abi=*, -mfpu=*, -mcpu=*, -fshort-enums, -D*, -U*, -std=*, etc.) is hashed.
+function(_radical_dn2cpp_filter_compat_flags out_var raw_flags)
+  set(_kept)
+  separate_arguments(_tokens UNIX_COMMAND "${raw_flags}")
+  set(_skip_next FALSE)
+  foreach(_tok IN LISTS _tokens)
+    if(_skip_next)
+      set(_skip_next FALSE)
+      continue()
+    endif()
+    if(_tok MATCHES "^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot)$")
+      set(_skip_next TRUE)
+      continue()
+    endif()
+    if(_tok MATCHES "^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot=|-ffile-prefix-map=|-fdebug-prefix-map=|-fmacro-prefix-map=)"
+       OR _tok MATCHES "^-O([0-3szg]|fast)?$"
+       OR _tok MATCHES "^-g([0-3]|gdb[0-3]?|dwarf(-[0-9])?|z(=.*)?|split-dwarf)?$"
+       OR _tok MATCHES "^(-W|-w$|-f(no-)?(color-diagnostics|diagnostics-)|-Qunused-arguments$|-pipe$)")
+      continue()
+    endif()
+    list(APPEND _kept "${_tok}")
+  endforeach()
+  set(${out_var} "${_kept}" PARENT_SCOPE)
+endfunction()
+
 # Computes a strict binary-compatibility ABI fingerprint for matching a prebuilt Radical Vita
 # Engine SDK against a game build. Hashes everything affecting binary ABI (system, processor,
-# ISA/tune/FPU modes, compiler ID & major version, target triple, ABI-relevant compiler flags,
-# dn2cpp defines and non-opt ABI flags, LTO mode, C++ standard, and all Radical/dn2cpp/bdwgc/
+# ISA/tune/FPU modes, compiler ID & major version, target triple, effective C/C++ global and
+# per-configuration ABI flags & definitions, directory compile options/definitions, dn2cpp
+# defines and non-opt ABI flags, LTO mode, C++ standard, and all Radical/dn2cpp/bdwgc/
 # il2cpp_api.h headers) while excluding only explicitly permitted per-TU optimization knobs
-# (RADICAL_DN2CPP_OPT, RADICAL_DN2CPP_COLD_OPT) and sysroot include paths.
+# (RADICAL_DN2CPP_OPT, RADICAL_DN2CPP_COLD_OPT), debug/warning flags, and sysroot include paths.
 function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt_upper)
   get_directory_property(_dir_defs COMPILE_DEFINITIONS)
+  get_directory_property(_dir_opts COMPILE_OPTIONS)
   if(RADICAL_VITA_LTO)
     set(_vita_lto_norm "1")
   else()
     set(_vita_lto_norm "0")
   endif()
   string(REGEX REPLACE "^([0-9]+).*$" "\\1" _compiler_major "${CMAKE_CXX_COMPILER_VERSION}")
-  set(_abi_cxx_flags)
-  separate_arguments(_cxx_flags_list UNIX_COMMAND "${CMAKE_CXX_FLAGS}")
-  foreach(_flag IN LISTS _cxx_flags_list)
-    if(_flag MATCHES "^(-m(cpu|arch|tune|fpu|float-abi|thumb|arm)|-f(no-)?(short-enums|signed-char|unsigned-char|emulated-tls|exceptions|rtti|abi-version|pack-struct))")
-      list(APPEND _abi_cxx_flags "${_flag}")
+  set(_c_all "${CMAKE_C_FLAGS}")
+  set(_cxx_all "${CMAKE_CXX_FLAGS}")
+  if(_bt_upper)
+    string(APPEND _c_all " ${CMAKE_C_FLAGS_${_bt_upper}}")
+    string(APPEND _cxx_all " ${CMAKE_CXX_FLAGS_${_bt_upper}}")
+  endif()
+  _radical_dn2cpp_filter_compat_flags(_abi_c_flags "${_c_all}")
+  _radical_dn2cpp_filter_compat_flags(_abi_cxx_flags "${_cxx_all}")
+  set(_abi_dir_opts)
+  foreach(_opt IN LISTS _dir_opts)
+    _radical_dn2cpp_filter_compat_flags(_opt_kept "${_opt}")
+    if(_opt_kept)
+      list(APPEND _abi_dir_opts "${_opt_kept}")
     endif()
   endforeach()
-  set(_fp "radical_vita_sdk_compat_abi_v1\n")
+  set(_fp "radical_vita_sdk_compat_abi_v2\n")
   string(APPEND _fp
     "system=${CMAKE_SYSTEM_NAME}\n"
     "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
@@ -200,7 +238,9 @@ function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
     "compiler_id=${CMAKE_CXX_COMPILER_ID}\n"
     "compiler_major=${_compiler_major}\n"
     "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
+    "abi_c_flags=${_abi_c_flags}\n"
     "abi_cxx_flags=${_abi_cxx_flags}\n"
+    "abi_dir_opts=${_abi_dir_opts}\n"
     "dir_defs=${_dir_defs}\n"
     "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
     "dn2cpp_abi_flags=${RADICAL_DN2CPP_ABI_FLAGS}\n"

@@ -27,7 +27,7 @@ if(NOT DEFINED VITASDK OR "${VITASDK}" STREQUAL "")
   endif()
 endif()
 set(VITASDK "${VITASDK}" CACHE PATH "Path to Vita SDK root")
-list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES VITASDK)
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES VITASDK CMAKE_LINKER)
 
 if(NOT EXISTS "${VITASDK}/arm-vita-eabi/include")
   message(FATAL_ERROR "Cannot find Vita SDK sysroot at ${VITASDK}/arm-vita-eabi")
