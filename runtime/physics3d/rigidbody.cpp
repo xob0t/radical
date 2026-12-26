@@ -144,6 +144,12 @@ auto properties(const Dynamics& d) {
                     d.iterations, d.velocity_iterations, d.constraints, d.collision_mode, d.use_gravity, d.kinematic);
 }
 
+unsigned hierarchy_depth(const Transform* t) {
+    unsigned depth = 0;
+    for (auto* p = t->parent; p; p = p->parent) ++depth;
+    return depth;
+}
+
 uint64_t chain_transform_version(const Transform* t) {
     uint64_t v = t->transform_version;
     for (const Transform* p = t->parent; p; p = p->parent)
@@ -358,7 +364,7 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     const uint64_t rgen = physics3d_reparent_generation();
     if (cgen == active_class_gen_ && aep == active_epoch_ && rgen == active_reparent_gen_) return active_cache_;
     active_cache_.clear();
-    has_nested_active_ = false;
+    nested_active_.clear();
     ObjectSnapshot snap = objects_of_class_raw(ClassID::Rigidbody);
     const auto& raw = snap.objects();
     active_cache_.reserve(raw.size());
@@ -371,10 +377,16 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
         if (Transform* t = rb->transform()) {
             // Interpolation can cache this hierarchy before sync_one watches its ancestors.
             if (!t->physics3d_watched) t->watch_physics3d();
-            if (!has_nested_active_ && t->parent && attached_rigidbody(t->parent) != nullptr)
-                has_nested_active_ = true;
+            rb->active_depth_ = hierarchy_depth(t);
+            if (auto* parent = attached_rigidbody(t->parent))
+                nested_active_.push_back({rb, parent});
         }
     }
+    // Keep actor registration/step order intact. Only the dependency pass needs
+    // parent-first links, rebuilt on the same membership and reparent changes.
+    std::sort(nested_active_.begin(), nested_active_.end(), [](const NestedBody& a, const NestedBody& b) {
+        return a.rb->active_depth_ < b.rb->active_depth_;
+    });
     active_class_gen_ = cgen;
     active_epoch_ = aep;
     active_reparent_gen_ = rgen;
@@ -1110,14 +1122,6 @@ void Rigidbodies::flush_dynamic_moves(Scene& scene) {
     }
 }
 
-namespace {
-unsigned hierarchy_depth(Transform* t) {
-    unsigned depth = 0;
-    for (auto* p = t->parent; p; p = p->parent) ++depth;
-    return depth;
-}
-}  // namespace
-
 bool Rigidbodies::needs_write_back_without_step() const {
     return has_history_ || presenting_ || any_interpolated_;
 }
@@ -1170,13 +1174,10 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
             rb->move_rotation.reset();
             continue;
         }
-        // The active list checks nesting on membership and reparent changes. A shared
-        // non-physics ancestor imposes no ordering constraint between independent actors.
-        const unsigned d = has_nested_active_ ? hierarchy_depth(rb->transform()) : 0;
-        wb_order_.push_back({d, rb, ep});
+        wb_order_.push_back({rb->active_depth_, rb, ep});
     }
     if (!wb_order_.empty()) {
-        if (has_nested_active_ && wb_order_.size() > 1) {
+        if (!nested_active_.empty() && wb_order_.size() > 1) {
             std::sort(wb_order_.begin(), wb_order_.end(),
                       [](const WriteBackItem& a, const WriteBackItem& b) { return a.depth < b.depth; });
         }
@@ -1224,7 +1225,8 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
                 if (write_pos) t->set_position(pose.position);
                 if (write_rot) t->set_rotation(pose.rotation);
                 entry.transform = {t->position(), t->rotation()};
-                entry.transform_ver = chain_transform_version(t);
+                // Only this Transform was written since sampling its ancestor chain.
+                entry.transform_ver = std::max(cur_tver, t->transform_version);
             }
             entry.fixed = pose;
             entry.displayed = false;
@@ -1300,7 +1302,12 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
             Entry* ep = find_entry(*rb);
             if (!ep || !ep->id || !ep->displayed || ep->pose_dirty) continue;
             Entry& e = *ep;
-            const uint64_t tver = chain_transform_version(t);
+            uint64_t tver = t->transform_version;
+            unsigned depth = 0;
+            for (auto* p = t->parent; p; p = p->parent) {
+                tver = std::max(tver, p->transform_version);
+                ++depth;
+            }
             Pose target;
             bool edited = false;
             if (e.transform_ver != ~uint64_t(0) && e.transform_ver == tver) {
@@ -1315,13 +1322,13 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 }
                 target = e.simulation_pose(current);
             }
-            const unsigned depth = hierarchy_depth(t);
             any_nested |= (depth > 0);
             pose_targets_.push_back({depth, rb, t, &e, target, !edited});
         }
         displayed_bodies_.clear();
     } else {
         if (interp_bodies_.empty()) return;
+        active_bodies();
         for (const BodyRef& ref : interp_bodies_) {
             Rigidbody* rb = resolve_ref(ref);
             if (!rb || rb->interpolation != 1) continue;
@@ -1357,36 +1364,23 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                     : unity_math::slerp_unclamped(a.rotation, b, fraction);
             }
             if (same(target, current)) continue;
-            const unsigned depth = hierarchy_depth(t);
-            any_nested |= (depth > 0);
-            pose_targets_.push_back({depth, rb, t, &e, target, true});
+            pose_targets_.push_back({rb->active_depth_, rb, t, &e, target, true});
         }
         if (pose_targets_.empty()) return;
-        const auto& active = active_bodies();
-        if (has_nested_active_) {
+        if (!nested_active_.empty()) {
+            any_nested = true;
+            // Seed exactly the moved bodies, then propagate down one link per nested
+            // actor. Even a dirty or unsynced intermediate passes the mark through.
             const size_t moved_count = pose_targets_.size();
-            for (auto* rb : active) {
-                if (!rb || rb->destroying) continue;
+            for (const auto& item : pose_targets_) item.rb->pose_affected_ = true;
+            for (auto [rb, parent] : nested_active_) {
+                if (rb->pose_affected_ || !parent->pose_affected_) continue;
+                rb->pose_affected_ = true;
+                if (rb->destroying) continue;
                 Transform* t = rb->transform();
-                if (!t || !t->parent) continue;
+                if (!t) continue;
                 Entry* ep = find_entry(*rb);
                 if (!ep || !ep->id || ep->pose_dirty) continue;
-                bool already = false;
-                for (size_t i = 0; i < moved_count; ++i) {
-                    if (pose_targets_[i].rb == rb) {
-                        already = true;
-                        break;
-                    }
-                }
-                if (already) continue;
-                bool under_moved = false;
-                for (size_t i = 0; i < moved_count; ++i) {
-                    if (t->is_child_of(pose_targets_[i].t)) {
-                        under_moved = true;
-                        break;
-                    }
-                }
-                if (!under_moved) continue;
                 Pose current{t->position(), t->rotation()};
                 if (!same(current, ep->transform)) {
                     ep->previous.reset();
@@ -1394,24 +1388,29 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 }
                 Pose target = ep->simulation_pose(current);
                 ep->fixed = target;
-                const unsigned depth = hierarchy_depth(t);
-                any_nested |= (depth > 0);
-                pose_targets_.push_back({depth, rb, t, ep, target, true});
+                pose_targets_.push_back({rb->active_depth_, rb, t, ep, target, true});
             }
+            for (const auto& link : nested_active_) link.rb->pose_affected_ = false;
+            for (size_t i = 0; i < moved_count; ++i) pose_targets_[i].rb->pose_affected_ = false;
         }
         displayed_bodies_.clear();
     }
     if (pose_targets_.empty()) return;
     if (any_nested && pose_targets_.size() > 1) {
-        std::sort(pose_targets_.begin(), pose_targets_.end(),
-                  [](const PoseTarget& a, const PoseTarget& b) { return a.depth < b.depth; });
+        // Restore normally consumes the already ordered display list. A script can
+        // change the hierarchy (even deactivate a displayed body) between calls.
+        auto shallower = [](const PoseTarget& a, const PoseTarget& b) { return a.depth < b.depth; };
+        if (!std::is_sorted(pose_targets_.begin(), pose_targets_.end(), shallower))
+            std::sort(pose_targets_.begin(), pose_targets_.end(), shallower);
     }
-    auto can_keep_tver = [](const Transform* t) -> bool {
+    auto presentation_version = [](const Transform* t) {
+        uint64_t version = t->transform_version;
         for (const Transform* p = t->parent; p; p = p->parent) {
             const Vector3& s = p->local_scale;
-            if (s.x != s.y || s.y != s.z) return false;
+            if (s.x != s.y || s.y != s.z) return ~uint64_t(0);
+            version = std::max(version, p->transform_version);
         }
-        return true;
+        return version;
     };
     for (auto& item : pose_targets_) {
         Transform* t = item.t;
@@ -1440,7 +1439,7 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 if (rot_diff) t->set_rotation(target.rotation);
             }
             entry->transform = {t->position(), t->rotation()};
-            entry->transform_ver = can_keep_tver(t) ? chain_transform_version(t) : ~uint64_t(0);
+            entry->transform_ver = presentation_version(t);
         }
         entry->displayed = !restore;
         if (!restore) {

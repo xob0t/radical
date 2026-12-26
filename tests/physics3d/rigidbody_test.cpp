@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -731,6 +733,117 @@ void interpolation_flat_and_nested() {
     player::destroy_immediate(flat_a);
     player::destroy_immediate(flat_b);
     player::destroy_immediate(flat_plain);
+    physics3d::shutdown();
+}
+
+// Three moving rigs present 42 independent poses. Each also has two non-interpolated
+// actors. The remaining rigs share the same root but must not be touched.
+void interpolation_rigs(int count, bool benchmark) {
+    physics3d::shutdown();
+    auto* root = player::create_game_object("Rig group");
+    constexpr int moving = 3, bones = 14, stride = bones + 2;
+    std::vector<Rigidbody*> actors;
+    for (int r = 0; r < count; ++r) {
+        Rigidbody* rig[stride];
+        for (int i = stride - 1; i >= 0; --i) {
+            auto* rb = rig[i] = component<Rigidbody>(player::create_game_object("Bone"));
+            rb->dynamics.kinematic = true;
+            rb->interpolation = i < bones;
+        }
+        for (int i = 0; i < stride; ++i) {
+            // Branching tree, built leaf-first, with plain Transforms between actors.
+            auto* link = player::create_game_object("Link")->transform();
+            const int parent = i == bones + 1 ? bones : (i - 1) / 2;
+            link->set_parent(i ? rig[parent]->transform() : root->transform(), false);
+            rig[i]->transform()->set_parent(link, false);
+            rig[i]->transform()->set_position({float(stride * r), float(i), 0});
+            actors.push_back(rig[i]);
+        }
+    }
+    auto move = [&](bool forward) {
+        for (int r = 0; r < moving; ++r) {
+            for (int i = 0; i < stride; ++i) {
+                auto* rb = actors[r * stride + i];
+                rb->move_position = {float(stride * r + (forward ? 4 : 0)), float(i), 0};
+                rb->move_rotation = forward && i % 2 == 0 ? Quaternion{0, 0, 1, 0} : Quaternion{0, 0, 0, 1};
+            }
+        }
+    };
+    move(true);
+    fixed_update(dt);
+    auto check = [&](float fraction) {
+        for (int r = 0; r < count; ++r) {
+            for (int i = 0; i < stride; ++i) {
+                auto* t = actors[r * stride + i]->transform();
+                const float f = r >= moving ? 0 : (i < bones ? fraction : 1);
+                expect_near(t->position().x, stride * r + 4 * f, 1e-4, "rig world x");
+                expect_near(t->position().y, i, 1e-4, "rig world y");
+                expect_near(std::abs(t->rotation().z), i % 2 ? 0 : std::sin(f * 1.57079633f),
+                            1e-4, "rig independent world rotation");
+            }
+        }
+    };
+    check(1);
+    for (float fraction : {.25f, .5f, .75f}) {
+        interpolate(fraction);
+        check(fraction);
+        reset_interpolation();
+        check(1);
+    }
+    if (benchmark) {
+        using Clock = std::chrono::steady_clock;
+        Clock::duration step{}, display{}, restore{};
+        constexpr int n = 2000;
+        for (int i = -100; i < n; ++i) {
+            move(i % 2 != 0);
+            auto start = Clock::now();
+            fixed_update(dt);
+            auto fixed = Clock::now();
+            interpolate(.5f);
+            auto shown = Clock::now();
+            reset_interpolation();
+            auto end = Clock::now();
+            if (i < 0) continue;
+            step += fixed - start;
+            display += shown - fixed;
+            restore += end - shown;
+        }
+        auto us = [](Clock::duration d) { return std::chrono::duration<double, std::micro>(d).count() / n; };
+        std::printf("%zu active, %d interpolated: fixed %.3f us, interpolate %.3f us, reset %.3f us\n",
+                    actors.size(), moving * bones, us(step), us(display), us(restore));
+        check(1);
+    }
+    player::destroy_immediate(root);
+    physics3d::shutdown();
+}
+
+void interpolation_reparent_after_step() {
+    physics3d::shutdown();
+    auto* leaf = component<Rigidbody>(player::create_game_object("Leaf"));
+    auto* middle = component<Rigidbody>(player::create_game_object("Middle"));
+    auto* root = component<Rigidbody>(player::create_game_object("Root"));
+    for (auto* rb : {leaf, middle, root}) rb->dynamics.kinematic = true;
+    auto* link = player::create_game_object("Link")->transform();
+    middle->transform()->set_parent(link, false);
+    leaf->transform()->set_parent(middle->transform(), false);
+    leaf->transform()->set_position({12, 0, 0});
+    root->interpolation = 1;
+    root->move_position = {4, 0, 0};
+    fixed_update(dt);
+
+    // Only the plain link is reparented. A pending teleport excludes the middle
+    // actor from presentation, but the leaf still needs its own world target.
+    link->set_parent(root->transform(), true);
+    middle->prepare_teleport();
+    interpolate(.5f);
+    expect_near(root->transform()->position().x, 2, 1e-5, "root interpolates after hierarchy edit");
+    expect_near(middle->transform()->position().x, -2, 1e-5, "dirty middle follows its link");
+    expect_near(leaf->transform()->position().x, 12, 1e-5, "leaf stays independent across skipped body");
+    leaf->transform()->set_position({15, 0, 0});
+    reset_interpolation();
+    expect_near(root->transform()->position().x, 4, 1e-5, "root restores after hierarchy edit");
+    expect_near(leaf->transform()->position().x, 15, 1e-5, "leaf edit survives parent restoration");
+    player::destroy_immediate(root->game_object);
     physics3d::shutdown();
 }
 
@@ -2693,7 +2806,11 @@ void in_place_review_regressions() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--benchmark") {
+        for (int count : {6, 10, 13}) interpolation_rigs(count, true);
+        return summary("physics3d_rigidbody_benchmark");
+    }
     queued_fixed_inputs();
     queued_pose_inputs();
     rejected_fixed_steps();
@@ -2732,6 +2849,8 @@ int main() {
     constant_forces();
     interpolation();
     interpolation_flat_and_nested();
+    interpolation_rigs(4, false);
+    interpolation_reparent_after_step();
     simulate();
     capsule_contacts();
     sphere_contacts();
