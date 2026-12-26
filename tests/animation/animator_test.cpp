@@ -979,6 +979,107 @@ bool same_rotation(Quaternion q, Quaternion r) {
     return near(q.x, r.x) && near(q.y, r.y) && near(q.z, r.z) && near(q.w, r.w);
 }
 
+void test_constant_euler() {
+    using Pose = std::vector<Quaternion>;
+    auto sample = [](bool constant, bool loop, bool correct, bool layered, bool additive) {
+        auto data = std::make_shared<anim::ClipData>();
+        auto base = std::make_shared<anim::ClipData>();
+        auto* root = make_go("Rig", nullptr);
+        std::vector<Transform*> joints;
+        std::vector<anim::CurveEndpoints> endpoints;
+        for (uint8_t order = 0; order < 6; ++order) {
+            const std::string name = "Joint" + std::to_string(order);
+            joints.push_back(make_go(name.c_str(), root->transform())->transform());
+            anim::Binding b;
+            b.path = h(name.c_str());
+            b.type_id = 4;
+            b.attribute = anim::kTransformEuler;
+            b.custom_type = order;
+            b.curves = 3;
+            b.first_curve = 3 * order;
+            data->bindings.push_back(b);
+            base->bindings.push_back(b);
+            base->constants.insert(base->constants.end(), {35.f, -42.f, 11.f});
+            for (float angle : {-15.93f, 79.484f, 165.927f}) {
+                if (constant) data->constants.push_back(angle);
+                else add_streamed_curve(*data, {{0, angle}, {1, angle}}, true);
+                endpoints.push_back({angle, correct ? angle + 15.f : angle});
+            }
+        }
+        auto* clip = make_clip("Rotate", 1, true, data);
+        auto* rest = make_clip("Rest", 1, true, base);
+        if (loop) {
+            data->loop_blend = true;
+            data->prepare_loop_pose(endpoints);
+        }
+        data->ensure_meta();
+        expect(data->constant_eulers.size() == (constant ? 6u : 0u), "cache only complete constant Euler triples");
+        anim::StateMachine lower, upper;
+        lower.states = {state("Lower", layered ? 1 : 0)};
+        upper.states = {state("Upper", 0)};
+        anim::Layer over;
+        over.state_machine = 1;
+        over.default_weight = .375f;
+        if (additive) over.blending = anim::kLayerAdditive;
+        auto* ctrl = layered ? make_ctrl({clip, rest}, {}, {lower, upper}, {anim::Layer{}, over})
+                             : make_ctrl({clip}, {}, {lower}, {anim::Layer{}});
+        std::const_pointer_cast<anim::ControllerData>(ctrl->data)->finalize();
+        auto* a = new Animator();
+        root->add_component(a);
+        a->controller = ctrl;
+        Pose pose;
+        auto record = [&] {
+            for (auto* joint : joints) pose.push_back(joint->local_rotation);
+        };
+        anim::update_one(a, 0);
+        anim::update_one(a, .375f);
+        record();
+        if (!layered) {
+            for (auto* joint : joints) joint->set_local_rotation({0, 0, 0, 1});
+            clip->sample_animation(root, .375f, 1);
+            record();
+            for (auto* joint : joints) joint->set_local_rotation({0, 0, 0, 1});
+            PlayableDirector director;
+            anim::set_timeline_pose(a, director.instance_id, {{{clip->instance_id, .375f, 1}}});
+            anim::apply_timeline_now(a);
+            record();
+            anim::release_timeline(a, director.instance_id);
+        } else {
+            anim::set_layer_weight(a, 1, 1);
+            anim::update_one(a, .125f);
+            record();
+        }
+        player::destroy_immediate(root);
+        delete ctrl;
+        delete rest;
+        delete clip;
+        return pose;
+    };
+    for (int mode = 0; mode < 3; ++mode) {
+        for (int loop = 0; loop < 3; ++loop) {
+            const Pose cached = sample(true, loop != 0, loop == 2, mode != 0, mode == 2);
+            const Pose streamed = sample(false, loop != 0, loop == 2, mode != 0, mode == 2);
+            expect(cached.size() == streamed.size() &&
+                       !std::memcmp(cached.data(), streamed.data(), cached.size() * sizeof(Quaternion)),
+                   mode == 0 ? "constant and streamed Euler match in Animator, SampleAnimation and Timeline"
+                   : mode == 1 ? "constant and streamed Euler match for partial and full overrides"
+                               : "constant and streamed Euler match for partial and full additive layers");
+        }
+    }
+    anim::ClipData d;
+    anim::Binding b;
+    b.type_id = 4;
+    b.attribute = anim::kTransformEuler;
+    b.curves = 3;
+    d.bindings = {b};
+    d.constants = {10, 20, 30};
+    d.ensure_meta();
+    d.constants = {20, 30};
+    add_streamed_curve(d, {{0, 5}, {1, 10}}, true);
+    d.ensure_meta();
+    expect(d.constant_eulers.empty() && d.euler_index.empty(), "metadata rebuild clears a now mixed Euler triple");
+}
+
 void test_euler_layers() {
     anim::Binding b;
     b.type_id = 4;
@@ -1097,6 +1198,7 @@ void test_euler_layers() {
 }  // namespace
 
 int main() {
+    test_constant_euler();
     test_euler_layers();
     // Unity player samples for the six serialized Transform Euler orders, rounded to 1e-5.
     const Quaternion orders[] = {

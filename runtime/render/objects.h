@@ -402,6 +402,7 @@ public:
             bump = true;
         }
         revision_ = next_revision(physics3d_watched_, bump);
+        dynamic_batch_indices_ = UINT32_MAX;
     }
     bool dynamic = false;  // MarkDynamic: a hint only (every span is written once anyway)
     bool readable = true;
@@ -412,8 +413,11 @@ public:
     // UploadMeshData: makes device copies now. Drop CPU data unless needed for deformation.
     void upload_mesh_data(bool no_longer_readable);
 
+    // Index count after triangle/quad expansion, or zero if the mesh cannot join a CPU batch.
+    uint32_t dynamic_batch_index_count();
+
     // A draw of one submesh from the device copies (made now if needed). False if the mesh has
-    // nothing to draw there. attribs is where the call's attribute list is stored.
+    // nothing to draw there. The call borrows attribs or the mesh layout until the next geometry() call.
     bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
                   const gfx::VertexStream* skinned = nullptr);
     // Returns the GPU index buffer slice for `submesh` (uploading if needed). False if empty or failed.
@@ -473,6 +477,7 @@ private:
             int stream_count = 0;
             gfx::VertexAttrib attribs[kChannels]{};
             gfx::VertexStream streams[kChannels]{};
+            bool skinned = false;
             bool sub0_valid = false;
             bool sub0_index32 = false;
             gfx::Topology sub0_topology = gfx::Topology::Triangles;
@@ -508,6 +513,7 @@ private:
     static uint64_t next_revision(bool physics3d = false, bool bump_cull = false);
     uint64_t revision_ = next_revision(false, false);
     uint32_t index_revision_ = 1;  // bumped only when submeshes/indices change (not on bounds-only changed())
+    uint32_t dynamic_batch_indices_ = UINT32_MAX;  // unknown until first eligibility check
     mutable uint64_t collapsed_revision_ = 0;  // revision positions_collapsed() last looked at (0: never)
     mutable bool collapsed_ = false;
     uint16_t channel_mask_ = 0;

@@ -684,6 +684,17 @@ inline void normalize_quat_inline(float* q) {
 
 void normalize_quat(float* q) { normalize_quat_inline(q); }
 
+void ClipData::read_euler(size_t bi, uint8_t order, const float* src, float* out, bool normalize) const {
+    if (!euler_index.empty() && euler_index[bi] != UINT32_MAX) {
+        const ConstantEuler& e = constant_eulers[euler_index[bi]];
+        std::memcpy(out, normalize ? e.normalized : e.product, sizeof(e.product));
+        return;
+    }
+    const Quaternion q = euler_to_quat(order, src[0], src[1], src[2]);
+    out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+    if (normalize) normalize_quat_inline(out);
+}
+
 namespace {
 
 // Cached active binding indices for an immutable (AvatarMask, ClipData) pair so masked layers
@@ -1900,9 +1911,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (s.human_rotation()) {
                                     if (!d.read_human_rotation(bi, vals, phase, sb.out)) return;
                                 } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                                    const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
-                                    sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
-                                    if (nlayers > 1) normalize_quat_inline(sb.out);
+                                    d.read_euler(bi, b.custom_type, src, sb.out, nlayers > 1);
                                 } else {
                                     sb.out[0] = src[0];
                                     if (b.curves == 3) {
@@ -1937,9 +1946,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                                 switch (e.mode) {
                                     case AnimatorRuntime::FastBind::kRotEuler: {
-                                        const Quaternion q = euler_to_quat(e.euler_order(), src[0], src[1], src[2]);
-                                        sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
-                                        if (nlayers > 1) normalize_quat_inline(sb.out);
+                                        d.read_euler(e.bind_idx, e.euler_order(), src, sb.out, nlayers > 1);
                                         sb.out_obj = 0;
                                         slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
                                         break;
@@ -2210,9 +2217,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (s.human_rotation()) {
                                     if (!d.read_human_rotation(bi, vals, phase, qv)) return;
                                 } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                                    const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
-                                    qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
-                                    normalize_quat_inline(qv);
+                                    d.read_euler(bi, b.custom_type, src, qv, true);
                                 } else {
                                     qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
                                     if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
@@ -2296,9 +2301,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                             switch (e.mode) {
                                 case AnimatorRuntime::FastBind::kRotEuler: {
-                                    const Quaternion q = euler_to_quat(e.euler_order(), src[0], src[1], src[2]);
-                                    sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
-                                    normalize_quat_inline(sb.out);
+                                    d.read_euler(e.bind_idx, e.euler_order(), src, sb.out, true);
                                     sb.out_obj = 0;
                                     slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
                                     break;
@@ -2412,8 +2415,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (s.human_rotation()) {
                                 if (!d.read_human_rotation(bi, vals, phase, qv)) return;
                             } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                                const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
-                                qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
+                                d.read_euler(bi, b.custom_type, src, qv);
                             } else {
                                 qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
                                 if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
@@ -2541,10 +2543,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (!d.read_human_rotation(bi, vals, phase, v)) return;
                             d.read_human_rotation(bi, rvals, 0, ref);
                         } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                            const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
-                            const Quaternion rq = euler_to_quat(b.custom_type, rsrc[0], rsrc[1], rsrc[2]);
-                            v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
-                            ref[0] = rq.x, ref[1] = rq.y, ref[2] = rq.z, ref[3] = rq.w;
+                            d.read_euler(bi, b.custom_type, src, v);
+                            d.read_euler(bi, b.custom_type, rsrc, ref);
                         } else {
                             v[0] = src[0], v[1] = src[1], v[2] = src[2], v[3] = src[3];
                             ref[0] = rsrc[0], ref[1] = rsrc[1], ref[2] = rsrc[2], ref[3] = rsrc[3];
@@ -2689,8 +2689,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             if (s.human_rotation()) {
                                 if (!d.read_human_rotation(bi, vals, phase, qv)) return;
                             } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
-                                const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
-                                qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
+                                d.read_euler(bi, b.custom_type, src, qv);
                             } else {
                                 qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
                                 if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
@@ -2829,8 +2828,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
                                 float qv[4];
                                 if (e.mode == AnimatorRuntime::FastBind::kRotEuler) {
-                                    const Quaternion q = euler_to_quat(e.euler_order(), src[0], src[1], src[2]);
-                                    qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
+                                    d.read_euler(e.bind_idx, e.euler_order(), src, qv);
                                 } else {
                                     qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
                                     if (e.mode == AnimatorRuntime::FastBind::kRotQuat) normalize_quat_inline(qv);
@@ -2931,8 +2929,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 auto value_of = [&](const float* base_ptr, float* out) {
                     const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (base_ptr + fc);
                     if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                        const Quaternion q = euler_to_quat(b.custom_type, src[0], src[1], src[2]);
-                        out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+                        d.read_euler(bi, b.custom_type, src, out);
                     } else {
                         for (int k = 0; k < b.curves && k < 4; k++) out[k] = src[k];
                         if (s.kind == Kind::Rotation && !(unit_const_q && fc >= const_base))

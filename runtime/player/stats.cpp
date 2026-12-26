@@ -430,6 +430,8 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
                 h.add(d.segs.capacity() * sizeof(anim::Segment));
                 h.add(d.dense.capacity() * sizeof(float));
                 h.add(d.constants.capacity() * sizeof(float));
+                h.add(d.constant_eulers.capacity() * sizeof(anim::ClipData::ConstantEuler));
+                h.add(d.euler_index.capacity() * sizeof(uint32_t));
                 h.add(d.bindings.capacity() * sizeof(anim::Binding));
                 h.add(d.events.capacity() * sizeof(anim::Event));
                 for (const auto& e : d.events) {

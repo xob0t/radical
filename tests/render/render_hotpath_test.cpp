@@ -415,6 +415,51 @@ RecordedDraw run_slow_unlit_ref(SpyDevice& spy, const ShaderData& sd, const Shad
     return spy.draws[0];
 }
 
+void test_draw_matrix_scratch(SpyDevice& spy) {
+    Shader sh;
+    sh.data = std::make_shared<ShaderData>();
+    sh.data->ok = true;
+    auto& pass = sh.data->subshaders.emplace_back().passes.emplace_back();
+    auto& vv = pass.vs.variants.emplace_back();
+    vv.program = std::make_shared<SlotProg>();
+    vv.program->stage = gfx::Stage::Vertex;
+    auto& pv = pass.ps.variants.emplace_back();
+    pv.program = std::make_shared<SlotProg>();
+    pv.program->stage = gfx::Stage::Fragment;
+    vv.cbs.push_back({-1, "", 0, 256,
+                      {{property_id("unity_ObjectToWorld"), "unity_ObjectToWorld", 0, 0, 4, 4, true},
+                       {property_id("unity_WorldToObject"), "unity_WorldToObject", 64, 0, 4, 4, true},
+                       {property_id("unity_MatrixMV"), "unity_MatrixMV", 128, 0, 4, 4, true},
+                       {property_id("unity_MatrixMVP"), "unity_MatrixMVP", 192, 0, 4, 4, true}}});
+    pv.cbs = vv.cbs;
+    Material mat;
+    mat.shader = &sh;
+    Mesh mesh;
+    init_mesh(mesh);
+    gfx::DrawCall mc_call;
+    gfx::VertexAttrib attrs[Mesh::kChannels]{};
+    expect(mesh.geometry(0, mc_call, attrs), "matrix test geometry");
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+    const auto identity = spy.draws.at(0);
+
+    // Scratch matrices must be filled on demand even when the previous draw used identity.
+    for (float x : {1.f, -2.f, 3.f}) {
+        const Matrix4 world = Matrix4::trs({x, 2, 3}, {0, 0, 0, 1}, {x, .5f, 2});
+        const auto ref = run_slow_unlit_ref(spy, *sh.data, pass, mat, nullptr, {}, world, mc_call);
+        spy.reset_recording();
+        submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+        expect(spy.draws.size() == 1 && same_recorded_draw(spy.draws[0], ref, "draw matrices"),
+               "world inverse, MV, MVP and winding follow each transform on a warm plan");
+    }
+
+    // The identity shortcut preserves positive zeros, including the inverse translation.
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+    expect(spy.draws.size() == 1 && same_recorded_draw(spy.draws[0], identity, "restored identity"),
+           "identity after a non-identity transform restores both stages");
+}
+
 // 2. MaterialPropertyBlock overrides on PassDrawPlan fast path vs slow path.
 void test_mpb_pass_draw_plan_parity(SpyDevice& spy) {
     const int32_t p_col = property_id("_Color");
@@ -1462,6 +1507,7 @@ int main() {
     set_device_for_test(&spy);
 
     test_property_sheet_texture_version(spy);
+    test_draw_matrix_scratch(spy);
     test_mpb_pass_draw_plan_parity(spy);
     test_clone_draw_plan_remaps_tex_version(spy);
     test_lightmapped_forward_pass_draw_plan(spy);

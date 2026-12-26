@@ -5308,8 +5308,6 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
 // collapses adjacent small meshes (pickups, shattered shards, projectiles, props; <= 300 vertices,
 // <= 900 vertex attributes) sharing the same material, vertex layout, and lighting/deferred state
 // into a single world-space ring draw with Matrix4::identity().
-constexpr uint32_t kMaxDynamicBatch3DItemVerts = 300;
-constexpr uint32_t kMaxDynamicBatch3DItemAttribs = 900;
 constexpr uint32_t kMaxDynamicBatch3DBatchVerts = 8192;
 constexpr uint32_t kMaxDynamicBatch3DBatchIndices = 65535;
 
@@ -5341,27 +5339,9 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
                   rigid->cull_cache.mesh_cull_epoch == mesh_cull_epoch())
                      ? const_cast<Mesh*>(rigid->cull_cache.mesh)
                      : rigid->active_mesh();
-    if (!mesh || mesh->is_destroyed() || mesh->submesh_count() != 1 || !mesh->has_cpu_data()) return false;
-    const int vc_i = mesh->vertex_count();
-    if (vc_i <= 0 || uint32_t(vc_i) > kMaxDynamicBatch3DItemVerts) return false;
-    const MeshBlob* pos = mesh->channel(0);
-    if (!pos || !pos->size || pos->format != gfx::AttribFormat::Float32 || pos->dim != 3) return false;
-    const MeshBlob* nrm = mesh->channel(1);
-    if (nrm && nrm->size > 0 && (nrm->format != gfx::AttribFormat::Float32 || nrm->dim != 3)) return false;
-    const MeshBlob* tan = mesh->channel(2);
-    if (tan && tan->size > 0 && (tan->format != gfx::AttribFormat::Float32 || tan->dim != 4)) return false;
-    uint32_t active_channels = 0;
-    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
-        const MeshBlob* b = mesh->channel(ch);
-        if (b && b->size > 0) ++active_channels;
-    }
-    if (uint32_t(vc_i) * active_channels > kMaxDynamicBatch3DItemAttribs) return false;
-    const MeshBlob* ib = mesh->indices(0);
-    const int topo = mesh->topology(0);
-    if (!ib || (topo != 0 && topo != 2)) return false;
-    const uint32_t ic = (topo == 2) ? uint32_t(ib->count() / 4 * 6) : uint32_t(ib->count() / 3 * 3);
-    if (ic == 0) return false;
-    if (mesh->positions_collapsed()) return false;
+    if (!mesh || mesh->is_destroyed()) return false;
+    const uint32_t ic = mesh->dynamic_batch_index_count();
+    if (!ic) return false;
     Material* mat = rigid->active_material_0();
     if (!mat) return false;
     const uint8_t mflags = material_dynamic_batch_3d_flags(mat);
@@ -5384,7 +5364,7 @@ bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tc
     out_mesh = mesh;
     out_mat = mat;
     out_mat_flags = mflags;
-    out_vc = uint32_t(vc_i);
+    out_vc = uint32_t(mesh->vertex_count());
     out_ic = ic;
     out_world = world;
     return true;
@@ -5397,6 +5377,14 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
     if (start + 1 >= list.size() || list[start + 1].kind != Drawable::MeshR) return 0;
     if (has_static_runs && static_runs.find(start + 1) != nullptr) return 0;
 
+    const bool transp0 = list[start].transparent;
+    const uint32_t queue0 = list[start].sub;
+    const uint32_t grp0 = (!transp0 && start < opaque_groups.size()) ? opaque_groups[start] : UINT32_MAX;
+    // Quick check on item start+1 before populating the batch vector.
+    const Drawable& d1 = list[start + 1];
+    if (d1.transparent != transp0 || d1.sub != queue0) return 0;
+    if (!transp0 && (start + 1 < opaque_groups.size() ? opaque_groups[start + 1] : UINT32_MAX) != grp0) return 0;
+
     const MeshRenderer* mr0 = nullptr;
     const Mesh* mesh0 = nullptr;
     Material* mat0 = nullptr;
@@ -5406,9 +5394,6 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
     if (!dynamic_mesh_item_eligible(list[start], tcache, use_fast, mr0, mesh0, mat0, flags0, vc0, ic0, world0))
         return 0;
 
-    const bool transp0 = list[start].transparent;
-    const uint32_t queue0 = list[start].sub;
-    const uint32_t grp0 = (!transp0 && start < opaque_groups.size()) ? opaque_groups[start] : UINT32_MAX;
     const int layer0 = mr0->game_object->layer;
     const uint32_t rmask0 = mr0->rendering_layer_mask;
     const bool recv0 = mr0->receive_shadows;
@@ -5424,10 +5409,6 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
         return mat0_equiv != 0u && material_draw_equiv_id(m) == mat0_equiv;
     };
 
-    // Quick check on item start+1 before populating the batch vector.
-    const Drawable& d1 = list[start + 1];
-    if (d1.transparent != transp0 || d1.sub != queue0) return 0;
-    if (!transp0 && (start + 1 < opaque_groups.size() ? opaque_groups[start + 1] : UINT32_MAX) != grp0) return 0;
     const MeshRenderer* mr1 = nullptr;
     const Mesh* mesh1 = nullptr;
     Material* mat1 = nullptr;
