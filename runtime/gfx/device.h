@@ -217,6 +217,8 @@ public:
     std::string debug_name;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
     uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
+    // Fragment programs: writes custom depth (DXBC OSGN SV_Depth* / GXM depth replace).
+    bool writes_depth = false;
     // Fragment programs: draw with `blend`'s factors and ops instead of the draw state's (its write mask stays). Set
     // for a port's Cg program that draws a GrabPass blend mode with the blend unit (render/program_source.h).
     bool blend_override = false;
@@ -305,6 +307,12 @@ struct DrawCall {
     Buffer* index_buffer = nullptr;  // null: non-indexed draw of index_count vertices
     bool index32 = false;
     Topology topology = Topology::Triangles;
+    // Optional precomputed presence bitmask of vertex attribute semantics (set by Mesh::geometry
+    // so hot lit paths skip scanning `attribs[0..attrib_count)`). Zero means unknown / scan attribs.
+    static constexpr uint8_t kSemanticMaskValid = 0x80u;
+    static constexpr uint8_t kSemanticNormal = 0x02u;
+    static constexpr uint8_t kSemanticTangent = 0x04u;
+    uint8_t present_semantics = 0;
     uint32_t index_count = 0;
     uint32_t first_index = 0;
     int32_t base_vertex = 0;

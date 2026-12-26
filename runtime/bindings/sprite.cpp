@@ -898,9 +898,7 @@ RADICAL_ICALL("UnityEngine.Renderer::SetStaticBatchInfo(System.Int32,System.Int3
               renderer_set_static_batch_info_direct,
               (Il2CppObject* self, int32_t first_submesh, int32_t submesh_count)) {
     if (auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self))) {
-        mr->first_submesh = uint16_t(std::clamp(first_submesh, 0, 65535));
-        mr->batch_count = uint16_t(std::clamp(submesh_count, 0, 65535));
-        mr->cull_cache.valid = false;
+        mr->set_static_batch_info(first_submesh, submesh_count);
     }
 }
 

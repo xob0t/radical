@@ -1511,6 +1511,7 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
             c.attribs = gc.attribs;
             c.attrib_count = gc.attrib_count;
             c.stream_count = gc.stream_count;
+            c.present_semantics = gc.present_semantics;
             return true;
         }
     }
@@ -1535,6 +1536,7 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
         return false;
 
     int n = 0, streams = 0;
+    uint8_t present_sem = gfx::DrawCall::kSemanticMaskValid;
     if (skinned) c.streams[streams++] = *skinned;
     for (uint16_t mask = channel_mask_; mask != 0; mask &= uint16_t(mask - 1u)) {
         const int ch = __builtin_ctz(mask);
@@ -1545,6 +1547,8 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
         if (skinned && ch >= 12) continue;  // bone indices and weights were consumed on the CPU
         gfx::VertexAttrib& a = attribs[n];
         a.semantic = channel_semantic(ch, a.index);
+        if (a.semantic == gfx::Semantic::Normal) present_sem |= gfx::DrawCall::kSemanticNormal;
+        else if (a.semantic == gfx::Semantic::Tangent) present_sem |= gfx::DrawCall::kSemanticTangent;
         if (skinned && ch < 3) {
             constexpr uint32_t offsets[] = {offsetof(SkinnedVertex, position), offsetof(SkinnedVertex, normal),
                                             offsetof(SkinnedVertex, tangent)};
@@ -1565,12 +1569,14 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     c.attribs = attribs;
     c.attrib_count = n;
     c.stream_count = streams;
+    c.present_semantics = present_sem;
     if (!skinned) {
         auto& gc = extra().geo_cache;
         gc.dev = dev;
         gc.rev = revision_;
         gc.attrib_count = n;
         gc.stream_count = streams;
+        gc.present_semantics = present_sem;
         if (n > 0) std::memcpy(gc.attribs, attribs, size_t(n) * sizeof(gfx::VertexAttrib));
         if (streams > 0) std::memcpy(gc.streams, c.streams, size_t(streams) * sizeof(gfx::VertexStream));
         if (submesh == 0) {

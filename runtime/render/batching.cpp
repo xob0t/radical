@@ -221,7 +221,8 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     const size_t want = (bytes + 15) & ~size_t(15);
     size_t off = r.buf ? r.space.place(want, fences) : RingSpace::kNoRoom;
     if (off == RingSpace::kNoRoom) {
-        // Pending legacy deferred finals may reference the current transient ring buffer.
+        // Pending deferred passes may reference the current transient ring buffer.
+        flush_opaque_forward_add_fast();
         flush_legacy_prepass();
         // A new buffer (the first, or the old one is full of what draws in flight read: the device frees it once they
         // are done).

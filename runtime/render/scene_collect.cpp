@@ -303,6 +303,7 @@ struct SceneCull {
     const uint64_t gy_epoch = graveyard_flush_epoch();
     const uint64_t sb_epoch = g_sprite_bounds_epoch.load(std::memory_order_relaxed);
     bool all_keys_packed = use_fast;
+    bool has_opaque_static_batch = false;
     uint32_t last_sl_id = 0;
     int32_t last_sl_order = assets::sorting_layer_order(0);
 
@@ -574,6 +575,7 @@ void SceneCull::cull_meshes() {
         Material* mat = mr->active_material_0();
         const int q = mat ? mat->queue() : 2000;
         const Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
+        if (q <= 2500 && rigid && rigid->batch_count > 0) has_opaque_static_batch = true;
         push_drawable(Drawable::MeshR, mr, tslot, uint32_t(q), q > 2500,
                       sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)), mr->sorting_order, q,
                       distance_of(wc, q > 2500), mr->creation, mat, mesh ? mesh->creation : 0u);
@@ -830,6 +832,7 @@ void SceneCull::cull_meshes() {
                 cc.sl_gen = sl_gen;
                 cc.sl_order = sl_order;
             }
+            if (q <= 2500) has_opaque_static_batch = true;
             push_drawable(Drawable::MeshR, rigid, TransformWorldCache::kInvalid, uint32_t(q), q > 2500, sl_order,
                           rigid->sorting_order, q, distance_of(cc.wc, q > 2500), rigid->creation, mat,
                           cc.mesh_creation);
@@ -979,6 +982,7 @@ void SceneCull::cull_meshes() {
             cc.sl_gen = sl_gen;
             cc.sl_order = sl_order;
         }
+        if (q <= 2500 && bcount != 0) has_opaque_static_batch = true;
         push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q,
                       distance_of(wc, q > 2500), rigid->creation, mat, mesh ? mesh->creation : 0u);
     }
@@ -1557,7 +1561,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     sc_cull.reset();
 
     // OnBecameVisible and OnWillRenderObject precede OnPreRender and material binding. Any of them
-    // can disable or destroy an object on the list.
+    // can disable or destroy an object on the list, or attach static-batch metadata via SetStaticBatchInfo.
+    const uint64_t sb_before = static_batch_change_generation();
     {
         const uint64_t off_before = visibility_off_events();
         {
@@ -1592,8 +1597,10 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
     detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
+    const bool has_opaque_static_batch =
+        cull.has_opaque_static_batch || (static_batch_change_generation() != sb_before);
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared,
-                    need_prepass_ptr ? *need_prepass_ptr : true);
+                    need_prepass_ptr ? *need_prepass_ptr : true, has_opaque_static_batch);
 }
 
 }  // namespace radical::render

@@ -393,7 +393,14 @@ public:
     Mesh* active_mesh() const;
     bool mesh_bounds(Vector3& center, Vector3& extents) const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+    void set_static_batch_info(int32_t first_submesh_in, int32_t submesh_count_in);
 };
+
+// Monotonic counter bumped whenever static-batch metadata becomes active on a MeshRenderer
+// (e.g. Renderer.SetStaticBatchInfo during OnPreRender/visibility callbacks), so draw_scene_list
+// never misses a newly static-batched mesh on a stale cull-time hint.
+void note_static_batch_changed();
+uint64_t static_batch_change_generation();
 
 // Store instance IDs so a destroyed bone leaves a null slot without shifting vertex bone indices.
 class SkinnedMeshRenderer final : public Renderer {

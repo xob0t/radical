@@ -487,6 +487,7 @@ void trim_temporary_pool() {
 }
 
 void bind_device_target(RenderTexture* rt) {
+    detail::flush_opaque_forward_add_fast();
     if (!g_flushing_deferred_blit && rt && g_deferred_blit.dst == rt) flush_deferred_blit();
     g_device_target_dirty = false;
     update_deferred_dirty_flag();
