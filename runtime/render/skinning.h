@@ -45,13 +45,15 @@ static_assert(offsetof(SkinnedPosNormal, normal) == offsetof(SkinnedVertex, norm
 // skinning and reuse a cached GPU vertex buffer whenever every bone's local-space pose is unchanged.
 struct SkinBonePoses {
     std::vector<Matrix4> poses;
-    std::vector<uint8_t> valid;  // 1 if bone[i] resolved and alive, 0 otherwise (poses[i] zeroed)
+    std::vector<uint8_t> valid;  // 1 for live, evaluated slots. Unused slots may be skipped.
+    bool all_affine_row3 = false;  // Exact (0,0,0,1) for every valid pose.
+    bool sparse = false;  // Ignore unevaluated slots even for exact comparisons.
 
     bool matches(const SkinBonePoses& other, float eps = 0.0f) const {
         if (poses.size() != other.poses.size() || valid.size() != other.valid.size()) return false;
         if (!valid.empty() && std::memcmp(valid.data(), other.valid.data(), valid.size()) != 0) return false;
         if (poses.empty()) return true;
-        if (eps <= 0.0f) {
+        if (eps <= 0.0f && !sparse && !other.sparse) {
             return std::memcmp(poses.data(), other.poses.data(), poses.size() * sizeof(Matrix4)) == 0;
         }
         const size_t n = poses.size();
@@ -59,6 +61,10 @@ struct SkinBonePoses {
             if (!valid[i]) continue;
             const float* a = poses[i].m;
             const float* b = other.poses[i].m;
+            if (eps <= 0.0f) {
+                if (std::memcmp(a, b, sizeof(Matrix4))) return false;
+                continue;
+            }
             if (!(std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps && std::fabs(a[2] - b[2]) <= eps &&
                   std::fabs(a[4] - b[4]) <= eps && std::fabs(a[5] - b[5]) <= eps && std::fabs(a[6] - b[6]) <= eps &&
                   std::fabs(a[8] - b[8]) <= eps && std::fabs(a[9] - b[9]) <= eps && std::fabs(a[10] - b[10]) <= eps &&
@@ -71,13 +77,15 @@ struct SkinBonePoses {
     }
 };
 
-// Per-bone TransformWorldCache version stamp so unchanged skeletons skip bone matrix inversion,
-// 2*N affine matrix multiplies, and N*16 pose float comparisons on cross-frame pose hits.
+// A nonzero plan identifies the exact ordered set of local transforms that contributed
+// to this pose. World-space fallback stamps instead record TransformWorldCache versions.
 struct SkinBoneWorldStamp {
     uint32_t tcache_epoch = 0;
     uint32_t root_world_ver = 0;
     uint64_t graveyard_epoch = 0;
     std::vector<uint32_t> bone_world_vers;  // 0 = null/destroyed bone
+    uint64_t local_plan = 0;
+    std::vector<uint64_t> local_versions;
     bool valid = false;
 
     void clear() {
@@ -85,6 +93,8 @@ struct SkinBoneWorldStamp {
         root_world_ver = 0;
         graveyard_epoch = 0;
         bone_world_vers.clear();
+        local_plan = 0;
+        local_versions.clear();
         valid = false;
     }
 };
@@ -108,11 +118,35 @@ void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin);
 
 namespace detail {
 struct TransformWorldCache;
+enum class OrthoKind : uint8_t { Orthonormal, UniformOrtho, General };
+struct SkinNormals {
+    std::vector<Matrix4> matrices;
+    OrthoKind kind = OrthoKind::Orthonormal;
+    float inv_scale = 1;
+};
+
+struct SkinPoseJob {
+    const SkinnedMeshRenderer* skin = nullptr;
+    const Mesh* mesh = nullptr;
+    Matrix4 world{};
+    uint32_t root_world_ver = 0;
+    const SkinBonePoses* previous = nullptr;
+    SkinBonePoses poses;
+    SkinBoneWorldStamp stamp;
+    SkinNormals normals;
+    bool can_reuse = false;
+    bool unchanged = false;
+    bool success = false;
+};
+void prepare_skin_poses(SkinPoseJob** jobs, size_t count, TransformWorldCache* tcache);
+size_t skin_pose_groups_for_test();
+
 struct SkinJob {
     const Mesh* mesh;
     const SkinBonePoses* poses;
     uint8_t* output;
     bool success = false;
+    const SkinNormals* normals = nullptr;
 };
 // Synchronous. Outputs are disjoint, write-only ranges of vertex_count * skin_stride bytes.
 uint32_t skin_stride(const Mesh& mesh);
@@ -133,8 +167,7 @@ void shutdown_skin_workers();
 bool try_rigid_single_bone_world(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
                                  Matrix4& out_world, detail::TransformWorldCache* tcache = nullptr);
 
-// Fast O(bones) check using TransformWorldCache versions: returns true only when `root_world_ver`
-// and every bound bone's world_ver match `stamp` (guaranteeing bit-identical local-space bone poses).
+// Local plans tolerate rigid root motion. World-space fallback requires matching world versions.
 bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& skin, uint64_t bone_hash,
                                 uint32_t root_world_ver, detail::TransformWorldCache* tcache,
                                 const SkinBoneWorldStamp& stamp);

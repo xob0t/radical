@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -360,6 +361,7 @@ struct TransformWorldCache {
         SpriteMatrix sprite_matrix = SpriteMatrix::Unknown;  // classified lazily by the sprite batcher
         bool is_identity = false;
         bool neg_det = false;
+        bool invertible = false;
         uint64_t local_ver = 0;  // Transform::transform_version snapshot at last validation
     };
     static_assert(sizeof(HotEntry) <= 48, "HotEntry fits in a single 64B cache line");
@@ -562,7 +564,9 @@ struct TransformWorldCache {
                             new_world.m[3] == 0.0f && new_world.m[4] == 0.0f && new_world.m[6] == 0.0f &&
                             new_world.m[7] == 0.0f && new_world.m[8] == 0.0f && new_world.m[9] == 0.0f &&
                             new_world.m[11] == 0.0f;
-            e.neg_det = e.is_identity ? false : (matrix_det3(new_world) < 0.0f);
+            const float det = e.is_identity ? 1.0f : matrix_det3(new_world);
+            e.neg_det = det < 0.0f;
+            e.invertible = std::isfinite(det) && std::fabs(det) >= FLT_MIN;
             e.world_ver = bump_ver();
         }
         e.checked_stamp = pass_stamp;

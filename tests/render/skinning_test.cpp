@@ -1489,6 +1489,208 @@ void test_bake_skinned_mesh() {
            "in-place bake matches scaled deformed position");
 }
 
+void test_local_bone_chain() {
+    GameObject go;
+    Transform parent, root, chain[32], unused, external;
+    RectTransform rect;
+    go.add_component(&root);
+    root.set_parent(&parent, false);
+    parent.local_scale = {1.2f, 0.85f, 1.1f};
+    root.local_rotation = quat_axis_angle({0, 1, 0}, 0.63f);
+    root.local_scale = {-2, 1, 0.75f};
+    root.set_local_position({1, -2, 3});
+    for (int i = 0; i < 32; ++i) {
+        chain[i].set_parent(i ? &chain[i - 1] : &root, false);
+        chain[i].local_position = {0.01f * i, -0.025f, 0.015f};
+        chain[i].set_local_rotation(quat_axis_angle({1, 2, 3}, 0.015f * i));
+    }
+    unused.set_parent(&root, false);
+    Mesh mesh;
+    SkinnedMeshRenderer skin;
+    skin.game_object = &go;
+    skin.mesh_id = mesh.instance_id;
+    skin.bone_ids = {chain[31].instance_id, unused.instance_id, chain[5].instance_id, root.instance_id,
+                     chain[20].instance_id, chain[0].instance_id};
+    std::vector<Matrix4> binds(6, Matrix4::identity());
+    binds[0] = Matrix4::trs({-0.5f, 0.1f, 0}, quat_axis_angle({0, 1, 0}, 0.3f), {1, 1, 1});
+    init_basic_mesh(mesh, 4, true, false, binds);
+    const uint8_t ids[] = {0, 3, 4, 0};
+    mesh.set_channel(13, gfx::AttribFormat::UInt8, 1, ids, 4);
+    detail::TransformWorldCache cache(false);
+    SkinBonePoses poses;
+    SkinBoneWorldStamp stamp;
+    uint32_t version = 0;
+    Matrix4 world;
+    int pass = 0;
+    auto resolve = [&]() {
+        cache.begin_pass(true, ++pass);
+        const auto slot = cache.resolve_idx(skin.render_transform());
+        world = cache.world_at(slot);
+        version = cache.world_ver_at(slot);
+    };
+    auto hit = [&]() {
+        resolve();
+        return check_skin_bones_unchanged(mesh, skin, 0, version, &cache, stamp);
+    };
+    auto evaluate = [&](bool local) {
+        resolve();
+        expect(compute_skin_bone_poses(mesh, skin, world, poses, &cache, 0, version, &stamp), "chain evaluation");
+        expect((stamp.local_plan != 0) == local, "expected local or world path");
+        detail::TransformWorldCache reference(false);
+        reference.begin_pass(true, pass);
+        SkinBonePoses ref;
+        expect(compute_skin_bone_poses(mesh, skin, world, ref, &reference), "world reference");
+        for (uint8_t i : ids) {
+            expect(poses.valid[i] == ref.valid[i], "used slot validity");
+            if (ref.valid[i]) expect(near_m4(poses.poses[i], ref.poses[i], 1e-5f), "local/world matrix parity");
+        }
+    };
+    evaluate(true);
+    expect(cache.hot.size() == 2 && stamp.local_versions.size() == 32, "no world lookups for internal bones");
+    expect(poses.all_affine_row3 && poses.valid == std::vector<uint8_t>({1, 0, 0, 1, 1, 0}),
+           "skip unused outputs including required ancestors");
+    const auto original = poses;
+    root.set_local_position({-4, 2, -1});
+    root.set_local_rotation(quat_axis_angle({0, 0, 1}, -0.4f));
+    root.local_scale = {1, 2, 0.9f};
+    root.mark_transform_changed();
+    unused.set_local_position({1, 2, 3});
+    expect(hit(), "movement of root and unused branch leaves local versions unchanged");
+    evaluate(true);
+    expect(poses.matches(original), "local pose bit-stable through rigid motion and scale changes");
+    chain[5].set_local_position({0.75f, 0, 0});
+    expect(!hit(), "unused ancestor contributes to used child");
+    evaluate(true);
+    chain[10].set_local_position({-0.2f, 0, 0});
+    expect(!hit(), "non-bone intermediate contributes to stamp");
+    evaluate(true);
+    chain[20].set_parent(&chain[7], false);
+    expect(!hit(), "internal reparent invalidates topology");
+    evaluate(true);
+    chain[20].set_parent(&external, false);
+    expect(!hit(), "external reparent invalidates local stamp");
+    evaluate(false);
+    rect.set_parent(&root, false);
+    chain[20].set_parent(&rect, false);
+    evaluate(false);
+    chain[20].set_parent(&root, false);
+    evaluate(true);
+    root.local_scale = {1, 0, 1};
+    root.mark_transform_changed();
+    expect(!hit(), "singular root must not reuse cancelled transform");
+    evaluate(false);
+    root.local_scale = {1, 1, 1};
+    root.mark_transform_changed();
+    evaluate(true);
+    parent.local_scale = {0, 1, 1};
+    parent.mark_transform_changed();
+    expect(!hit(), "zero-scale ancestor prevents root cancellation");
+    evaluate(false);
+    parent.local_scale = {1, 1, 1};
+    parent.mark_transform_changed();
+    evaluate(true);
+    skin.root_bone_id = parent.instance_id;
+    expect(!hit(), "renderer root identity invalidates local plan");
+    evaluate(true);
+    binds[0].m[3] = 0.125f;
+    mesh.set_bind_poses(binds);
+    expect(!hit(), "mesh edit invalidates local plan");
+    evaluate(true);
+    expect(!poses.all_affine_row3, "projective bind needs masked NEON lanes");
+    auto* replacement = new Transform();
+    replacement->set_parent(&root, false);
+    skin.bone_ids[0] = replacement->instance_id;
+    expect(!hit(), "bone list edit invalidates stamp");
+    evaluate(true);
+    retire_object(replacement);
+    expect(!hit(), "retired bone invalidates stamp before graveyard flush");
+    evaluate(false);
+    expect(!poses.valid[0], "retired bone has no pose");
+    flush_graveyard();
+    expect(!hit(), "flush invalidates cached pointers");
+    evaluate(false);
+}
+
+void test_local_pose_batch() {
+    SpyDevice dev;
+    dev.direct = true;
+    set_device_for_test(&dev);
+    shutdown_skin_workers();
+    {
+        constexpr int rigs = 4, parts = rigs + 1, count = 51, vertices = 1025;
+        GameObject owners[rigs];
+        Transform roots[rigs], bones[rigs][count];
+        Mesh meshes[parts];
+        SkinnedMeshRenderer skins[parts];
+        for (int r = 0; r < rigs; ++r) {
+            owners[r].add_component(&roots[r]);
+            roots[r].set_local_position({float(r), -2, 1});
+            for (int j = 0; j < count; ++j) {
+                auto& b = bones[r][j];
+                b.set_parent(j ? &bones[r][(j - 1) / 2] : &roots[r], false);
+                b.set_local_position({0.05f * j, 0.125f, -0.05f});
+            }
+            if (r & 1) bones[r][0].local_scale = {0.7f, 1.5f, -1};
+        }
+        for (int p = 0; p < parts; ++p) {
+            auto& mesh = meshes[p];
+            auto& skin = skins[p];
+            const int r = p % rigs;
+            skin.game_object = &owners[r];
+            skin.mesh_id = mesh.instance_id;
+            for (auto& b : bones[r]) skin.bone_ids.push_back(b.instance_id);
+            init_basic_mesh(mesh, vertices, true, p & 1, std::vector<Matrix4>(count, Matrix4::identity()));
+            std::vector<uint8_t> ids(vertices * 2);
+            std::vector<float> weights(vertices * 2, 0.5f);
+            for (int i = 0; i < vertices * 2; ++i)
+                ids[i] = uint8_t(r ? i % count : (p ? 37 : 20) + i % 12);
+            mesh.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<uint8_t*>(weights.data()), vertices);
+            mesh.set_channel(13, gfx::AttribFormat::UInt8, 2, ids.data(), vertices);
+        }
+        detail::TransformWorldCache cache(false);
+        std::vector<uint8_t> expected[parts];
+        for (int frame = 0; frame < 20; ++frame) {
+            for (int r = 0; r < rigs; ++r)
+                bones[r][0].set_local_rotation(quat_axis_angle({1, 2, 1}, 0.05f * (frame + r)));
+            for (int parallel : {0, 1}) {
+                detail::set_parallel_skin_for_test(parallel);
+                // Force a fresh evaluation for both modes, even with identical input.
+                if (parallel) roots[0].mark_transform_changed();
+                cache.begin_pass(true, 2 * frame + parallel + 1);
+                std::vector<detail::Drawable> list;
+                for (int p = 0; p < parts; ++p) {
+                    if (parallel) skins[p].release_skin_cache();
+                    list.push_back({detail::Drawable::MeshR, false, &skins[p], cache.resolve_idx(&roots[p % rigs])});
+                }
+                detail::preskin_visible_skinned_meshes(list, cache);
+                expect_eq(detail::skin_pose_groups_for_test(), size_t(rigs), "one pose task per shared skeleton");
+                expect_eq(cache.hot.size(), size_t(rigs), "only roots use transform world cache");
+                for (int p = 0; p < parts; ++p) {
+                    const auto& c = skins[p].skin_cache_;
+                    expect(c.world_stamp.local_plan && c.stream.buffer, "local batch writes transient vertices");
+                    const auto* buf = static_cast<const TrackingBuffer*>(c.stream.buffer);
+                    const auto* bytes = buf->data.data() + c.stream.offset;
+                    const size_t size = vertices * c.stream.stride;
+                    if (!parallel) {
+                        expected[p].assign(bytes, bytes + size);
+                        std::vector<uint8_t> reference;
+                        uint32_t stride = 0;
+                        expect(skin_vertices_packed(meshes[p], c.poses, reference, stride) && reference == expected[p],
+                               "prepared normals agree with standalone preparation");
+                    } else {
+                        expect(expected[p].size() == size && !std::memcmp(expected[p].data(), bytes, size),
+                               "serial and parallel skin bytes match across frames");
+                    }
+                }
+                present_frame();
+            }
+        }
+    }
+    shutdown_skin_workers();
+    detail::set_parallel_skin_for_test(-1);
+    set_device_for_test(nullptr);
+}
+
 void test_skin_bone_world_stamp() {
     std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::trs({1, 0, 0}, {0, 0, 0, 1}, {1, 1, 1})};
     Mesh mesh;
@@ -1963,6 +2165,8 @@ int main() {
     test_skinning_math_parity();
     test_packed_skin_stream_parity();
     test_skin_bone_world_stamp();
+    test_local_bone_chain();
+    test_local_pose_batch();
     test_bone_ids_hash_cache();
     test_pose_bounds_cache_and_invalidation();
     test_pose_bounds_tcache_and_invalidation();

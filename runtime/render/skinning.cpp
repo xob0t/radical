@@ -702,7 +702,7 @@ void dispatch_fast_ortho(bool all_uniform_ortho, int dim, size_t nv, size_t coun
     }
 }
 
-enum class OrthoKind : uint8_t { Orthonormal, UniformOrtho, General };
+using detail::OrthoKind;
 
 // Pre-validate and normalize influences once per mesh revision. Preserve destination order
 // across all influence counts so a chunk can stream directly into write-combined memory.
@@ -2164,7 +2164,7 @@ OrthoKind prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix
     for (size_t i = 0; i < count; ++i) {
         if (!poses.valid[i]) continue;
         const float* m = poses.poses[i].m;
-        if (!(is_affine_row3(m) && is_uniform_orthogonal_3x3(m, ref_s2, has_ref))) {
+        if (!((poses.all_affine_row3 || is_affine_row3(m)) && is_uniform_orthogonal_3x3(m, ref_s2, has_ref))) {
             all_uniform_ortho = false;
             break;
         }
@@ -2179,12 +2179,13 @@ OrthoKind prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix
     }
 
     out_inv_scale = 1.0f;
-    norm_mats.assign(count, Matrix4{});
+    // Storage is sized on the render thread before dispatch.
     for (size_t i = 0; i < count; ++i) {
         if (!poses.valid[i]) continue;
         const float* m = poses.poses[i].m;
         Matrix4& nm = norm_mats[i];
-        if (is_affine_row3(m)) {
+        nm = {};
+        if (poses.all_affine_row3 || is_affine_row3(m)) {
             float bone_s2 = 1.0f;
             bool bone_has_ref = false;
             if (is_uniform_orthogonal_3x3(m, bone_s2, bone_has_ref)) {
@@ -2228,10 +2229,11 @@ OrthoKind prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix
 }
 
 // Retain the cache entry while later mesh preparation can evict it. Only the render
-// thread changes ownership, builds matrices or resizes these arrays.
+// thread changes ownership or resizes these arrays.
 struct PreparedSkin {
     std::shared_ptr<const PackedSkin> packed;
     std::vector<Matrix4> normals;
+    const Matrix4* normal_data;
 #if RADICAL_SKIN_NEON
     std::vector<Matrix4> affine;
 #endif
@@ -2246,7 +2248,7 @@ template <typename OutVertex, bool Uniform, bool Tangents>
 void skin_runs(const PreparedSkin& job, uint32_t first, uint32_t end) {
     const PackedSkin& ps = *job.packed;
     auto* dst = reinterpret_cast<OutVertex*>(job.output);
-    const Matrix4* normals = Uniform ? job.poses : job.normals.data();
+    const Matrix4* normals = Uniform ? job.poses : job.normal_data;
 #if RADICAL_SKIN_NEON
     skin_packed_neon<OutVertex, Uniform, Tangents>(ps, first, end, job.ortho, job.inv_scale, job.poses, normals, dst);
 #else
@@ -2274,12 +2276,15 @@ class SkinWorkers {
     bool stopping_ = false;  // Published by requested, only set between batches.
     unsigned count_ = 0;
 
+    size_t work_count_ = 0;
+    void (*execute_)(void*, size_t) = nullptr;
+    void* work_ = nullptr;
+
     void claim() {
         for (;;) {
             const uint32_t i = next_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= chunks.size()) return;
-            const auto& c = chunks[i];
-            c.job->execute(*c.job, c.first, c.end);
+            if (i >= work_count_) return;
+            execute_(work_, i);
         }
     }
 
@@ -2325,7 +2330,10 @@ public:
         for (unsigned i = 0; i < count_; ++i) workers_[i].thread.join();
     }
 
-    void dispatch() {
+    void dispatch(void* work, size_t count, void (*execute)(void*, size_t)) {
+        work_ = work;
+        work_count_ = count;
+        execute_ = execute;
         next_.store(0, std::memory_order_relaxed);
         remaining_.store(count_, std::memory_order_relaxed);
         wake_all();
@@ -2349,19 +2357,22 @@ bool parallel_skin_enabled() {
 }
 
 template <typename OutVertex>
-bool prepare_vertices(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* out_v, PreparedSkin& job) {
+bool prepare_vertices(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* out_v, PreparedSkin& job,
+                      const detail::SkinNormals* prepared = nullptr) {
     const size_t count = poses.poses.size();
     const MeshBlob *positions = mesh.channel(0), *normals = mesh.channel(1), *tangents = mesh.channel(2);
     const MeshBlob *weights = mesh.channel(12), *indices = mesh.channel(13);
     if (!positions || !indices || !count || !mesh.vertex_count() || !mesh.has_cpu_data()) return false;
 
     const bool has_tangents = (tangents && tangents->size > 0);
-    auto& norm_mats = job.normals;
-    float inv_scale = 1.0f;
-    const OrthoKind ortho = normals ? prepare_normal_matrices(poses, norm_mats, inv_scale) : OrthoKind::Orthonormal;
+    if (!prepared && normals) job.normals.resize(count);
+    float inv_scale = prepared ? prepared->inv_scale : 1.0f;
+    const OrthoKind ortho = prepared ? prepared->kind :
+        normals ? prepare_normal_matrices(poses, job.normals, inv_scale) : OrthoKind::Orthonormal;
     const bool all_uniform_ortho = (ortho != OrthoKind::General);
     const Matrix4* pose_m = poses.poses.data();
-    const Matrix4* norm_m = all_uniform_ortho ? pose_m : norm_mats.data();
+    const Matrix4* norm_m = all_uniform_ortho ? pose_m :
+        prepared ? prepared->matrices.data() : job.normals.data();
     const uint8_t* valid_b = poses.valid.data();
 
     const size_t nv = size_t(mesh.vertex_count());
@@ -2388,18 +2399,20 @@ bool prepare_vertices(const Mesh& mesh, const SkinBonePoses& poses, OutVertex* o
                 job.ortho = ortho;
                 job.inv_scale = inv_scale;
                 job.output = reinterpret_cast<uint8_t*>(out_v);
-#if RADICAL_SKIN_NEON
-                // Lane 3 must be zero for the four-wide normalizer, including rigs over 64 bones.
-                job.affine.resize(ps->max_bone_plus_one);
-                for (size_t i = 0; i < ps->max_bone_plus_one; ++i) {
-                    if (!ps->bone_used[i]) continue;
-                    Matrix4& m = job.affine[i];
-                    m = pose_m[i];
-                    m.m[3] = m.m[7] = m.m[11] = 0;
-                }
-                job.poses = job.affine.data();
-#else
                 job.poses = pose_m;
+                job.normal_data = norm_m;
+#if RADICAL_SKIN_NEON
+                // Only non-affine inputs need lane masking for the four-wide normalizer.
+                if (!poses.all_affine_row3) {
+                    job.affine.resize(ps->max_bone_plus_one);
+                    for (size_t i = 0; i < ps->max_bone_plus_one; ++i) {
+                        if (!ps->bone_used[i]) continue;
+                        Matrix4& m = job.affine[i];
+                        m = pose_m[i];
+                        m.m[3] = m.m[7] = m.m[11] = 0;
+                    }
+                    job.poses = job.affine.data();
+                }
 #endif
                 job.packed = std::move(ps);
                 job.execute = all_uniform_ortho ? skin_runs<OutVertex, true, false> : skin_runs<OutVertex, false, false>;
@@ -2639,11 +2652,38 @@ struct CachedPoseBounds {
     Vector3 extents{};
 };
 
+// One topological order for all parts of the rig, including intermediate non-bone
+// transforms. Node zero is the renderer's identity in its own space.
+struct LocalRig {
+    struct Node {
+        const Transform* transform;
+        uint32_t parent;
+        uint64_t evaluated = 0;
+    };
+    const Transform* root = nullptr;
+    uint64_t reparent = 0;
+    std::vector<Node> nodes;
+    std::vector<uint32_t> slots;
+    std::vector<Matrix4> local;
+    uint64_t batch = 0, transform_gen = 0;
+    size_t group = 0;
+};
+
+struct LocalPlan {
+    std::shared_ptr<LocalRig> rig;
+    uint64_t id = 0;
+    const Mesh* mesh = nullptr;
+    uint64_t revision = 0;
+    uint32_t creation = 0;
+    std::vector<uint32_t> order, outputs;
+};
+
 struct CachedBonePtrs {
     uint64_t graveyard_epoch = 0;
     size_t bone_count = 0;
     uint64_t bone_hash = 0;
     std::vector<Transform*> ptrs;
+    LocalPlan plan;
     CachedPoseBounds world_bounds;
     CachedPoseBounds local_bounds;
 };
@@ -2681,6 +2721,7 @@ inline void ensure_bone_ptrs(CachedBonePtrs& cached, const SkinnedMeshRenderer& 
         cached.bone_hash == bhash && cached.ptrs.size() >= need_count) {
         return;
     }
+    cached.plan = {};
     cached.graveyard_epoch = g_epoch;
     cached.bone_count = skin.bone_ids.size();
     cached.bone_hash = bhash;
@@ -2696,6 +2737,7 @@ inline Transform* resolve_bone_at(CachedBonePtrs& cached, const SkinnedMeshRende
     Transform* t = cached.ptrs[i];
     if (!t || t->is_destroyed() || t->instance_id != want_id) {
         t = fast_object_cast<Transform>(find_object(want_id));
+        if (cached.ptrs[i] != t) cached.plan = {};
         cached.ptrs[i] = t;
     }
     return (t && !t->is_destroyed()) ? t : nullptr;
@@ -3030,6 +3072,152 @@ Matrix4 invert_affine_or_general(const Matrix4& a) {
     return a.inverse();
 }
 
+bool affine_row3(const Matrix4& m) {
+    return m.m[3] == 0 && m.m[7] == 0 && m.m[11] == 0 && m.m[15] == 1;
+}
+
+// Detached renderers and arbitrary draw matrices (including scaled bakes) retain
+// the world-space contract. Only a validated cull slot can authorize cancellation.
+const Transform* local_root(const SkinnedMeshRenderer& skin, const detail::TransformWorldCache* cache,
+                            uint32_t version, const Matrix4* world) {
+    if (!cache || !version || !skin.game_object || cache->invalidated_in_pass) return nullptr;
+    const Transform* root = skin.render_transform();
+    if (!root || root->is_destroyed() || root->class_id != ClassID::Transform) return nullptr;
+    const uint32_t slot = cache->lookup_slot(root);
+    if (slot == cache->kInvalid) return nullptr;
+    const auto& entry = cache->hot[slot];
+    if (entry.world_ver != version || entry.checked_stamp != cache->pass_stamp ||
+        (world && std::memcmp(world, &cache->world_at(slot), sizeof(Matrix4)))) return nullptr;
+    // A zero-scale ancestor followed by rotations can give a nonzero rounded
+    // determinant at the root. Check the cached chain, without resolving bones.
+    for (uint32_t i = slot; i != cache->kInvalid; i = cache->hot[i].parent_slot) {
+        const auto& e = cache->hot[i];
+        if (!e.invertible || !e.key || e.key->class_id != ClassID::Transform) return nullptr;
+    }
+    return root;
+}
+
+std::shared_ptr<LocalRig> build_rig(const CachedBonePtrs& cached, const Transform* root) {
+    // Only the cold path searches for siblings. Shared parts always run on the
+    // same worker and use one contiguous array of root-relative matrices.
+    const uint64_t reparent = transform_reparent_generation();
+    for (const auto& entry : bone_resolve_cache().entries) {
+        const auto& other = entry.second;
+        const auto& rig = other.plan.rig;
+        if (&other != &cached && rig && rig->root == root && rig->reparent == reparent &&
+            other.graveyard_epoch == cached.graveyard_epoch && other.bone_hash == cached.bone_hash &&
+            other.ptrs == cached.ptrs) return rig;
+    }
+    auto rig = std::make_shared<LocalRig>();
+    rig->root = root;
+    rig->reparent = reparent;
+    rig->nodes.push_back({root, 0});
+    std::unordered_map<const Transform*, uint32_t> indices{{root, 0}};
+    std::vector<const Transform*> chain;
+    for (const Transform* bone : cached.ptrs) {
+        chain.clear();
+        uint32_t parent = UINT32_MAX;
+        for (auto* t = bone; t && !t->is_destroyed() && t->class_id == ClassID::Transform; t = t->parent) {
+            auto it = indices.find(t);
+            if (it != indices.end()) {
+                parent = it->second;
+                break;
+            }
+            chain.push_back(t);
+        }
+        // External, missing and layout-driven paths have no local slot.
+        if (parent != UINT32_MAX) {
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                rig->nodes.push_back({*it, parent});
+                parent = uint32_t(rig->nodes.size() - 1);
+                indices.emplace(*it, parent);
+            }
+        }
+        rig->slots.push_back(parent);
+    }
+    rig->local.resize(rig->nodes.size());
+    rig->local[0] = Matrix4::identity();
+    return rig;
+}
+
+bool local_nodes_valid(const LocalPlan& plan, const SkinBoneWorldStamp* stamp = nullptr) {
+    const auto& nodes = plan.rig->nodes;
+    for (size_t i = 0; i < plan.order.size(); ++i) {
+        const auto& node = nodes[plan.order[i]];
+        const auto* t = node.transform;
+        if (t->is_destroyed() || t->parent != nodes[node.parent].transform ||
+            (stamp && stamp->local_versions[i] != t->transform_version)) return false;
+    }
+    return true;
+}
+
+LocalPlan* local_plan(CachedBonePtrs& cached, const Transform* root, const Mesh& mesh, size_t count) {
+    auto& plan = cached.plan;
+    if (!plan.rig || plan.rig->root != root || plan.rig->reparent != transform_reparent_generation()) {
+        plan.rig = build_rig(cached, root);
+        plan.mesh = nullptr;
+    }
+    if (plan.mesh != &mesh || plan.revision != mesh.revision() || plan.creation != mesh.creation) {
+        plan.mesh = &mesh;
+        plan.revision = mesh.revision();
+        plan.creation = mesh.creation;
+        plan.order.clear();
+        plan.outputs.clear();
+        plan.id = 0;
+        const auto& rig = *plan.rig;
+        const auto packed = packed_skin_cache().get_or_build(mesh);
+        std::vector<uint8_t> needed(rig.nodes.size());
+        for (uint32_t i = 0; i < count; ++i) {
+            if (packed && (i >= packed->bone_used.size() || !packed->bone_used[i])) continue;
+            uint32_t n = rig.slots[i];
+            if (n == UINT32_MAX) return nullptr;
+            plan.outputs.push_back(i);
+            while (n && !needed[n]) {
+                needed[n] = 1;
+                n = rig.nodes[n].parent;
+            }
+        }
+        for (uint32_t n = 1; n < needed.size(); ++n)
+            if (needed[n]) plan.order.push_back(n);
+        static uint64_t next_plan = 0;
+        plan.id = ++next_plan;
+    }
+    if (!plan.id || !local_nodes_valid(plan)) return nullptr;
+    return &plan;
+}
+
+struct PoseWork {
+    LocalPlan* plan;
+    const Matrix4* binds;
+    SkinBonePoses* poses;
+    SkinBoneWorldStamp* stamp;
+    detail::SkinPoseJob* job;
+    PoseWork* next;
+    float epsilon;
+    bool normals;
+};
+
+void evaluate_local(const PoseWork& work) {
+    const LocalPlan& plan = *work.plan;
+    auto& rig = *plan.rig;
+    for (size_t i = 0; i < plan.order.size(); ++i) {
+        const uint32_t n = plan.order[i];
+        auto& node = rig.nodes[n];
+        if (work.stamp) work.stamp->local_versions[i] = node.transform->transform_version;
+        if (node.evaluated == rig.transform_gen) continue;
+        const Matrix4 local = transform_local_matrix(node.transform);
+        rig.local[n] = node.parent ? rig.local[node.parent].mul_affine(local) : local;
+        node.evaluated = rig.transform_gen;
+    }
+    auto& out = *work.poses;
+    for (uint32_t i : plan.outputs) {
+        out.poses[i] = rig.local[rig.slots[i]].mul_affine(work.binds[i]);
+        out.all_affine_row3 &= affine_row3(out.poses[i]);
+        out.valid[i] = 1;
+    }
+}
+
+// World-space fallback only. The common local path never touches this table.
 // Allocation-free per-frame shared-skeleton cache for compute_skin_bone_poses():
 // 1) Root-inverse cache (32-entry direct-mapped table keyed on exact 64-byte `world` matrix):
 //    pure mathematical memoization of `invert_affine_or_general(world)` so multi-part rigs sharing
@@ -3204,11 +3392,11 @@ void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin) {
 bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& skin, uint64_t bone_hash,
                                 uint32_t root_world_ver, detail::TransformWorldCache* tcache,
                                 const SkinBoneWorldStamp& stamp) {
-    if (!tcache || !stamp.valid || root_world_ver == 0u || stamp.root_world_ver != root_world_ver ||
+    if (!tcache || !stamp.valid || root_world_ver == 0u ||
         stamp.tcache_epoch != tcache->tcache_epoch)
         return false;
     const size_t count = std::min(mesh.bind_poses().size(), skin.bone_ids.size());
-    if (count == 0 || stamp.bone_world_vers.size() != count) return false;
+    if (count == 0) return false;
     const uint64_t g_epoch = graveyard_flush_epoch();
     if (stamp.graveyard_epoch != g_epoch) return false;
     if (bone_hash == 0) bone_hash = skin.bone_ids_hash();
@@ -3216,6 +3404,14 @@ bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& ski
     if (cached.graveyard_epoch != g_epoch || cached.bone_count != skin.bone_ids.size() ||
         cached.bone_hash != bone_hash || cached.ptrs.size() < count)
         return false;
+    if (stamp.local_plan) {
+        const LocalPlan& plan = cached.plan;
+        return plan.id == stamp.local_plan && plan.mesh == &mesh && plan.revision == mesh.revision() &&
+               plan.creation == mesh.creation && plan.rig->reparent == transform_reparent_generation() &&
+               plan.rig->root == local_root(skin, tcache, root_world_ver, nullptr) &&
+               stamp.local_versions.size() == plan.order.size() && local_nodes_valid(plan, &stamp);
+    }
+    if (stamp.root_world_ver != root_world_ver || stamp.bone_world_vers.size() != count) return false;
     const uint32_t* prev_vers = stamp.bone_world_vers.data();
     Transform* const* ptrs = cached.ptrs.data();
     const int32_t* bids = skin.bone_ids.data();
@@ -3229,6 +3425,7 @@ bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& ski
         if (!t || t->is_destroyed() || t->instance_id != want_id) {
             // Re-resolve lazily: if still missing and previously missing (0), unchanged; otherwise bail out.
             t = fast_object_cast<Transform>(find_object(want_id));
+            if (cached.ptrs[i] != t) cached.plan = {};
             cached.ptrs[i] = t;
             if (!t || t->is_destroyed()) {
                 if (prev_vers[i] != 0u) return false;
@@ -3242,10 +3439,15 @@ bool check_skin_bones_unchanged(const Mesh& mesh, const SkinnedMeshRenderer& ski
     return true;
 }
 
-bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
-                             SkinBonePoses& out, detail::TransformWorldCache* tcache,
-                             uint64_t precomputed_bone_hash, uint32_t root_world_ver,
-                             SkinBoneWorldStamp* out_stamp) {
+namespace {
+
+uint64_t pose_batch = 0;
+size_t last_pose_groups = 0;
+
+// Resolve caches, pre-size all destinations and handle fallback rigs on the render thread.
+bool prepare_pose(PoseWork& work, const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
+                  SkinBonePoses& out, detail::TransformWorldCache* tcache, uint64_t precomputed_bone_hash,
+                  uint32_t root_world_ver, SkinBoneWorldStamp* out_stamp) {
     const auto& binds = mesh.bind_poses();
     const size_t count = std::min(binds.size(), skin.bone_ids.size());
     const MeshBlob *positions = mesh.channel(0), *indices = mesh.channel(13);
@@ -3256,16 +3458,37 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
     CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
     ensure_bone_ptrs(cached, skin, count, bhash, g_epoch);
 
-    const bool record_stamp = (out_stamp != nullptr && tcache != nullptr && root_world_ver != 0u);
-    if (record_stamp) {
-        out_stamp->tcache_epoch = tcache->tcache_epoch;
+    const bool record_stamp = out_stamp && tcache && root_world_ver;
+    if (out_stamp) {
+        out_stamp->valid = record_stamp;
+        out_stamp->local_plan = 0;
+        out_stamp->tcache_epoch = tcache ? tcache->tcache_epoch : 0;
         out_stamp->root_world_ver = root_world_ver;
         out_stamp->graveyard_epoch = g_epoch;
-        out_stamp->bone_world_vers.resize(count);
-        out_stamp->valid = true;
-    } else if (out_stamp) {
-        out_stamp->valid = false;
     }
+    out.poses.resize(count);
+    out.valid.resize(count);
+    out.all_affine_row3 = true;
+    out.sparse = false;
+    if (const Transform* root = local_root(skin, tcache, root_world_ver, &world)) {
+        if (auto* plan = local_plan(cached, root, mesh, count)) {
+            // Parts submitted separately in the same transform generation can
+            // reuse these matrices too. No worker reads the global generation.
+            plan->rig->transform_gen = transform_change_generation();
+            out.sparse = plan->outputs.size() != count;
+            if (out.sparse) std::fill(out.valid.begin(), out.valid.end(), 0);
+            if (out_stamp) {
+                out_stamp->local_plan = plan->id;
+                out_stamp->local_versions.resize(plan->order.size());
+            }
+            work.plan = plan;
+            work.binds = binds.data();
+            work.poses = &out;
+            work.stamp = out_stamp;
+            return true;
+        }
+    }
+    if (record_stamp) out_stamp->bone_world_vers.resize(count);
 
     // Bind poses map mesh space into each joint's space. Cancel the object matrix that the
     // material will apply, so a moving root (even one outside the renderer) is applied once.
@@ -3274,18 +3497,9 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
     const Matrix4 local = fcache.get_root_inv(world, root_hash);
     const bool use_bone_cache = (tcache != nullptr && root_world_ver != 0u);
     const uint32_t bone_gen = use_bone_cache ? fcache.sync_bone_epoch(tcache, g_epoch) : 0u;
-    out.poses.resize(count);
-    out.valid.resize(count);
     for (size_t i = 0; i < count; ++i) {
-        Transform* t = cached.ptrs[i];
-        const int32_t want_id = skin.bone_ids[i];
-        if (want_id == 0) {
-            t = nullptr;
-        } else if (!t || t->is_destroyed() || t->instance_id != want_id) {
-            t = fast_object_cast<Transform>(find_object(want_id));
-            cached.ptrs[i] = t;
-        }
-        if (!t || t->is_destroyed()) {
+        Transform* t = resolve_bone_at(cached, skin, i);
+        if (!t) {
             out.poses[i] = Matrix4{};
             out.valid[i] = 0;
             if (record_stamp) out_stamp->bone_world_vers[i] = 0u;
@@ -3312,9 +3526,82 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
             const Matrix4 bw = transform_local_to_world(t);
             out.poses[i] = local.mul_affine(bw).mul_affine(binds[i]);
         }
+        out.all_affine_row3 &= affine_row3(out.poses[i]);
         out.valid[i] = 1;
     }
     return true;
+}
+
+void finish_pose(const PoseWork& work) {
+    auto& job = *work.job;
+    job.unchanged = job.previous && job.previous->matches(job.poses, work.epsilon);
+    if (job.unchanged && job.can_reuse) return;
+    job.normals.inv_scale = 1;
+    job.normals.kind = work.normals
+        ? prepare_normal_matrices(job.poses, job.normals.matrices, job.normals.inv_scale)
+        : OrthoKind::Orthonormal;
+}
+
+void evaluate_group(void* data, size_t index) {
+    for (auto* work = static_cast<PoseWork**>(data)[index]; work; work = work->next) {
+        evaluate_local(*work);
+        finish_pose(*work);
+    }
+}
+
+}  // namespace
+
+bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
+                             SkinBonePoses& out, detail::TransformWorldCache* tcache,
+                             uint64_t precomputed_bone_hash, uint32_t root_world_ver,
+                             SkinBoneWorldStamp* out_stamp) {
+    PoseWork work{};
+    if (!prepare_pose(work, mesh, skin, world, out, tcache, precomputed_bone_hash, root_world_ver, out_stamp))
+        return false;
+    if (work.plan) evaluate_local(work);
+    return true;
+}
+
+size_t detail::skin_pose_groups_for_test() { return last_pose_groups; }
+
+void detail::prepare_skin_poses(SkinPoseJob** jobs, size_t count, TransformWorldCache* tcache) {
+    static std::vector<PoseWork> work;
+    static std::vector<PoseWork*> groups;
+    work.resize(count);
+    groups.clear();
+    const uint64_t batch = ++pose_batch;
+    const float epsilon = skin_pose_epsilon();
+    for (size_t i = 0; i < count; ++i) {
+        auto& job = *jobs[i];
+        auto& w = work[i];
+        w = {};
+        job.success = prepare_pose(w, *job.mesh, *job.skin, job.world, job.poses, tcache,
+                                   job.skin->bone_ids_hash(), job.root_world_ver, &job.stamp);
+        if (!job.success) continue;
+        w.job = &job;
+        w.epsilon = epsilon;
+        w.normals = job.mesh->channel(1) != nullptr;
+        if (w.normals) job.normals.matrices.resize(job.poses.poses.size());
+        if (!w.plan) {
+            finish_pose(w);
+            continue;
+        }
+        auto& rig = *w.plan->rig;
+        if (rig.batch != batch) {
+            rig.batch = batch;
+            rig.group = groups.size();
+            groups.push_back(nullptr);
+        }
+        w.next = groups[rig.group];
+        groups[rig.group] = &w;
+    }
+    last_pose_groups = groups.size();
+    if (groups.size() > 1 && parallel_skin_enabled()) {
+        if (!skin_workers) skin_workers.emplace();
+        skin_workers->dispatch(groups.data(), groups.size(), evaluate_group);
+    } else {
+        for (size_t i = 0; i < groups.size(); ++i) evaluate_group(groups.data(), i);
+    }
 }
 
 void shutdown_skin_workers() { skin_workers.reset(); }
@@ -3338,8 +3625,8 @@ void detail::skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel) {
         auto& job = prepared[i];
         // Non-packed formats and missing joints use the existing serial fallback here.
         in.success = skin_stride(*in.mesh) == sizeof(SkinnedVertex)
-            ? prepare_vertices(*in.mesh, *in.poses, reinterpret_cast<SkinnedVertex*>(in.output), job)
-            : prepare_vertices(*in.mesh, *in.poses, reinterpret_cast<SkinnedPosNormal*>(in.output), job);
+            ? prepare_vertices(*in.mesh, *in.poses, reinterpret_cast<SkinnedVertex*>(in.output), job, in.normals)
+            : prepare_vertices(*in.mesh, *in.poses, reinterpret_cast<SkinnedPosNormal*>(in.output), job, in.normals);
         if (job.packed) {
             vertices += job.packed->nv;
             last_skin_chunks += job.packed->chunk_offsets.size() - 1;
@@ -3357,7 +3644,10 @@ void detail::skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel) {
             for (size_t j = 1; j < offsets.size(); ++j)
                 chunks.push_back({&job, offsets[j - 1], offsets[j]});
         }
-        skin_workers->dispatch();
+        skin_workers->dispatch(chunks.data(), chunks.size(), [](void* data, size_t i) {
+            const auto& c = static_cast<const SkinChunk*>(data)[i];
+            c.job->execute(*c.job, c.first, c.end);
+        });
     } else {
         for (size_t i = 0; i < count; ++i) {
             const auto& job = prepared[i];
