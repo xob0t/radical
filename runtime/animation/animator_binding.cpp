@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "animation/animation.h"
@@ -150,6 +151,44 @@ void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
 }
 
 namespace {
+// A Generic Avatar describes paths relative to the imported model. Find that
+// model by matching complete skeleton paths, never individual leaf names.
+// Wrappers may be renamed, and the model may contain extra animated objects.
+using TransformPaths = std::unordered_map<uint32_t, int32_t>;
+TransformPaths generic_model_paths(Animator* animator, Transform* root) {
+    auto* avatar = fast_object_cast<Avatar>(animator->avatar());
+    if (!avatar || avatar->destroyed || avatar->destroying || avatar->data.is_human()) return {};
+    const auto& ids = avatar->data.skeleton.ids;
+    if (ids.empty()) return {};
+    std::unordered_set<uint32_t> skeleton(ids.begin(), ids.end());
+    skeleton.erase(0);
+    TransformPaths best;
+    size_t best_score = 0;
+    // Only a parent of a top-level skeleton node can be the model root.
+    // Visit candidates in hierarchy order so equal scores prefer the first.
+    auto visit = [&](auto&& self, Transform* t, int depth) -> void {
+        if (depth > 64 || best_score == skeleton.size()) return;
+        for (auto* c : t->children) {
+            if (!c || c->destroyed || !c->game_object) continue;
+            auto name = c->game_object->name.view();
+            if (!skeleton.count(crc32(name.data(), name.size()))) continue;
+            TransformPaths paths;
+            collect_paths_full(t, 0xffffffffu, false, paths, depth);
+            size_t score = 0;
+            for (const auto& entry : paths) score += skeleton.count(entry.first);
+            if (score > best_score) {
+                best_score = score;
+                if (t != root) best = std::move(paths);
+            }
+            break;
+        }
+        for (auto* c : t->children)
+            if (c && !c->destroyed && c->game_object) self(self, c, depth + 1);
+    };
+    visit(visit, root, 0);
+    return best;
+}
+
 
 // Single-pass bind-time DFS: captures renderers, full bind-time path snapshot (for any late override clips),
 // child name references (for ABA-free bind-cache validation), and directly resolves the controller's wanted
@@ -1673,7 +1712,8 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     // when hierarchy structure, controller plan, and global epochs are unchanged.
     if (plan && !plan->has_material_bindings && a->bind_cache) {
         const AnimatorBindCache& bc = *a->bind_cache;
-        if (bc.controller_id == a->controller->instance_id && bc.plan.get() == plan.get() &&
+        if (bc.avatar_id == a->avatar_id && bc.controller_id == a->controller->instance_id &&
+            bc.plan.get() == plan.get() &&
             bc.root_transform_id == root->instance_id && bc.root_subtree_version == root->subtree_structure_version &&
             bc.id_change_epoch == cur_id_ep && bc.managed_class_ep == cur_mc_ep &&
             bc.registered_props_ver == cur_props_ver && bc.apply_root_motion == a->apply_root_motion) {
@@ -1766,6 +1806,18 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         collect_bind_hierarchy(root, 0xffffffffu, false, plan->unique_paths, plan->path_bloom0,
                                plan->path_bloom1, resolved, rt.path_snapshot, rt.renderers, child_names,
                                has_empty_child_name, 0);
+        if (a->avatar_id) {
+            const auto model = generic_model_paths(a, root);
+            // Append aliases after direct paths for lazy Timeline binding too.
+            for (auto [hash, id] : model) rt.path_snapshot.push_back({hash, id});
+            if (!model.empty()) {
+                for (size_t i = 0; i < npaths; ++i) {
+                    if (resolved[i]) continue;
+                    auto it = model.find(plan->unique_paths[i]);
+                    if (it != model.end()) resolved[i] = fast_object_cast<Transform>(find_object(it->second));
+                }
+            }
+        }
         rt.compiled_unique_slots.reserve(plan->unique.size());
         for (const auto& ub : plan->unique) {
             Transform* t = ub.path_index < 0 ? root : resolved[size_t(ub.path_index)];
@@ -1777,6 +1829,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
 
         if (!plan->has_material_bindings) {
             auto bc = std::make_shared<AnimatorBindCache>();
+            bc->avatar_id = a->avatar_id;
             bc->controller_id = a->controller->instance_id;
             bc->plan = std::move(plan);
             bc->root_transform_id = root->instance_id;
@@ -1813,6 +1866,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         a->bind_cache.reset();
         collect_renderers(root, rt.renderers, 0);
         collect_paths_full(root, 0xffffffffu, false, rt.paths, 0);
+        if (a->avatar_id) rt.paths.merge(generic_model_paths(a, root));
         rt.paths_full = true;
         for (AnimationClip* c : a->controller->all_clips()) {
             if (!c) continue;

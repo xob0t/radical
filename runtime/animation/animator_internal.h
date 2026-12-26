@@ -388,6 +388,7 @@ struct AnimatorBindCache {
         uint8_t write_domain = kAnimWriteDomainNone;
         bool culled_offscreen = false;
     };
+    int32_t avatar_id = 0;
     int32_t controller_id = 0;
     std::shared_ptr<const CompiledControllerBindings> plan;
     int32_t root_transform_id = 0;
