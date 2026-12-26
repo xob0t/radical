@@ -2421,7 +2421,7 @@ static Rigidbody* own_rigidbody(GameObject* go) {
     return nullptr;
 }
 
-static bool sync_body_subtree_shapes(Rigidbody* rb) {
+static bool sync_body_subtree_shapes(Rigidbody* rb, bool transforms_only = false) {
     Transform* root = rb->transform();
     if (!root) return false;
     world.dirty_meshes.clear();
@@ -2465,8 +2465,10 @@ static bool sync_body_subtree_shapes(Rigidbody* rb) {
                 }
             }
         }
+        // Structural sync discovers new attachments and watches their entire ancestor chain.
+        // A later pose/scale edit only needs the branches that can already own a collider.
         for (Transform* ch : node->children)
-            if (ch) world.subtree_stack.push_back(ch);
+            if (ch && (!transforms_only || ch->physics3d_watched)) world.subtree_stack.push_back(ch);
     }
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
     if (world.dirty_meshes.size() > 1) std::sort(world.dirty_meshes.begin(), world.dirty_meshes.end(), by_creation);
@@ -2500,9 +2502,10 @@ struct BodyStructuralChange {
     bool convex_rebuilt = false;
 };
 
-static BodyStructuralChange sync_body_subtree_and_actor(Rigidbody* rb, BodyId prev_id) {
+static BodyStructuralChange sync_body_subtree_and_actor(Rigidbody* rb, BodyId prev_id,
+                                                         bool transforms_only = false) {
     const bool had_joint = prev_id && !world.joints.empty() && world.scene->has_joint(prev_id);
-    const bool convex_rebuilt = sync_body_subtree_shapes(rb);
+    const bool convex_rebuilt = sync_body_subtree_shapes(rb, transforms_only);
     bool convex_dropped = false;
     const bool changed = world.bodies.sync_one(*world.scene, rb, false, false, &convex_dropped);
     return {changed, changed && had_joint, convex_rebuilt || convex_dropped};
@@ -2742,7 +2745,8 @@ static uint64_t cached_subtree_layers(Transform* root) {
 // candidates remain in world.dirty_candidates for immediate consumption by flush_pending_dirty()
 // without computing cached_subtree_layers or staging through world.pending_roots.
 // Returns true if an overflow forced a full sync_world(false).
-static bool drain_dirty_transforms(bool direct_all = false) {
+static bool drain_dirty_transforms(uint64_t query_layers) {
+    const bool direct_all = query_layers == kAllSyncLayers;
     const uint64_t gen = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     if (take_physics3d_dirty_transforms(world.dirty_buf)) {
         clear_physics3d_dirty_flags(world.dirty_buf);
@@ -2754,6 +2758,28 @@ static bool drain_dirty_transforms(bool direct_all = false) {
     if (world.dirty_buf.empty()) {
         world.transform_epoch = gen;
         return false;
+    }
+    // A single root body between casts has no ancestor or child work to defer.
+    // Keep pending edits, controller proxies and scale changes on the general path.
+    if (world.dirty_buf.size() == 1 && !world.pending_dirty_layers) {
+        Transform* t = world.dirty_buf.front();
+        if (t && !t->parent && t->children.empty() && t->physics3d_watched &&
+            !t->destroyed && !t->destroying && t->class_id == ClassID::Transform) {
+            auto* go = t->game_object;
+            auto* rb = own_rigidbody(go);
+            if (rb && !rb->persistent_asset && !go->destroying && !go->persistent_asset &&
+                go->active_in_hierarchy() && (body_dirty_layers(*rb) & query_layers) &&
+                std::none_of(go->components.begin(), go->components.end(), [](const Component* c) {
+                    return c && c->class_id == ClassID::CharacterController;
+                }) &&
+                world.bodies.sync_pose(*world.scene, rb, false, nullptr, 0, nullptr, nullptr, !direct_all)) {
+                clear_physics3d_dirty_flags(world.dirty_buf);
+                world.transform_epoch = gen;
+                ++g_sync_stats.dirty_syncs;
+                ++g_sync_stats.dirty_visits;
+                return false;
+            }
+        }
     }
     const uint64_t cur_flush = graveyard_flush_epoch();
     // Deduplicate dirty Transforms while physics3d_dirty() flags are still set.
@@ -3604,7 +3630,7 @@ static void flush_pending_dirty(uint64_t query_layers, bool consume_candidates =
         bool replaced_jointed = false;
         for (auto* rb : world.dirty_body_shapes) {
             const BodyId prev_id = !world.joints.empty() ? world.bodies.id(rb) : no_body;
-            const auto res = sync_body_subtree_and_actor(rb, prev_id);
+            const auto res = sync_body_subtree_and_actor(rb, prev_id, true);
             if (res.structural) {
                 body_structural = true;
                 world.changed_body_creations.push_back(rb->creation);
@@ -3627,7 +3653,7 @@ static bool sync_dirty_transforms(uint64_t query_layers) {
     bool did_work = false;
     const bool direct_all = (query_layers == kAllSyncLayers);
     if (world.transform_epoch != Transform::physics3d_change_generation.load(std::memory_order_relaxed)) {
-        if (drain_dirty_transforms(direct_all)) return true;
+        if (drain_dirty_transforms(query_layers)) return true;
         did_work = true;
     }
     const bool has_direct = direct_all && !world.dirty_candidates.empty();

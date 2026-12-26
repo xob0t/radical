@@ -674,6 +674,38 @@ void dirty_transform_sync() {
     stats = physics3d::sync_stats_for_test();
     expect(stats.full_syncs == 0, "controller moves and subsequent raycasts perform zero full scans");
 
+    auto* single = box(4.f, layer);
+    auto* single_t = single->game_object->transform();
+    single_t->set_position({4, 30, 0});
+    auto* single_rb = new physics3d::Rigidbody();
+    single_rb->dynamics.kinematic = true;
+    single->game_object->add_component(single_rb);
+    physics3d::sync_transforms();
+    physics3d::reset_sync_stats_for_test();
+    const Ray leaf{{0, 30, 0}, {1, 0, 0}};
+    auto at = [&](float distance) {
+        return raycast(&scene, &leaf, 20, &hit, mask, 1) && hit.collider == single->instance_id &&
+               std::abs(hit.distance - distance) < 0.001f;
+    };
+    expect(at(3.5f), "single root ray is primed");
+    single_t->set_position({6, 30, 0});
+    expect(at(5.5f) && at(5.5f), "single root edit invalidates the previous hit exactly once");
+    single_t->set_position({8, 30, 0});
+    physics3d::query_scene(1 << 25);
+    expect(physics3d::sync_stats_for_test().dirty_visits == 1 && at(7.5f),
+           "a disjoint mask defers the root pose until its layer is queried");
+    single_t->local_scale = {2, 1, 1};
+    single_t->mark_transform_changed();
+    expect(at(7), "root scale change falls back to shape synchronization");
+    set_auto(false);
+    single_t->set_position({3, 30, 0});
+    expect(at(7), "disabled auto sync retains the last synchronized single root hit");
+    set_auto(true);
+    expect(at(2) && !physics3d::sync_stats_for_test().full_syncs,
+           "reenabling auto sync publishes the deferred pose without scanning statics");
+    retire_object(single);
+    retire_object(single_rb);
+
     set_auto(false);
     retire_object(unrelated_mesh);
     retire_object(cc);

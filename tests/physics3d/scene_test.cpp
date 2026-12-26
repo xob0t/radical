@@ -33,6 +33,94 @@ TriangleMesh walkway() {
             {0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7}};
 }
 
+void repeated_rays() {
+    auto scene = Scene::create({});
+    auto ray = [&](QueryMask mask = {1, 0}, InitialOverlap overlap = InitialOverlap::Exclude) {
+        auto h = scene->raycast({}, {1, 0, 0}, 10, mask, overlap);
+        return h ? h->body : no_body;
+    };
+    CHECK(!ray() && !ray());
+    auto far = scene->add({unit, {{8, 0, 0}}, Motion::Static, 1, 0, ~0u, 1});
+    CHECK(far && ray() == far && ray() == far);
+    auto trigger = scene->add({unit, {{2, 0, 0}}, Motion::Static, 1, 0, ~0u, 2, true});
+    CHECK(trigger && ray({1, 1}) == trigger && ray() == far);
+    CHECK(!scene->raycast({}, {1, 0, 0}, 7, {1, 0}));
+    CHECK(ray() == far && !scene->raycast({}, {-1, 0, 0}, 10, {1, 0}));
+    CHECK(ray() == far && !scene->raycast({0, 0.501f, 0}, {1, 0, 0}, 10, {1, 0}));
+    CHECK(scene->raycast({0, 0.499f, 0}, {1, 0, 0}, 10, {1, 0}));
+    CHECK(ray() == far && scene->set_static_pose(far, {{8, 3, 0}}) && !ray());
+    Dynamics d;
+    d.kinematic = true;
+    Attachment shape{unit, {}, 0, ~0u, 3};
+    auto id = scene->add_moving({}, d, {shape});
+    CHECK(id && !ray() && ray({1, 0}, InitialOverlap::Include) == id && !ray());
+    CHECK(scene->move_kinematic(id, {{4, 0, 0}}) && !ray() && scene->step(dt) && ray() == id);
+    shape.layer = 31;
+    CHECK(scene->set_layers(id, {shape}, true) && !ray() && ray({high_bit, 0}) == id);
+    scene->set_detect_collisions(id, false);
+    CHECK(!ray({high_bit, 0}));
+    scene->set_detect_collisions(id, true);
+    CHECK(ray({high_bit, 0}) == id);
+    shape.local.position.y = 3;
+    CHECK(scene->set_shape_local_poses(id, {shape}, d) && !ray({high_bit, 0}));
+    CHECK(scene->set_pose(id, {{4, -3, 0}}) && ray({high_bit, 0}) == id);
+    CHECK(scene->remove(id) && !ray({high_bit, 0}));
+}
+
+void mixed_trigger_pruners() {
+    auto scene = Scene::create({});
+    const auto trigger = scene->add({unit, {}, Motion::Kinematic, 1, 0, ~0u, 1, true});
+    std::vector<TriggerPair> expected;
+    std::vector<BodyId> actors;
+    // More than one callback buffer, with hits in both pruners.
+    for (unsigned i = 0; i < 38; ++i) {
+        actors.push_back(scene->add({unit, {}, i % 2 ? Motion::Kinematic : Motion::Static, 1, 0, ~0u, 2 + i}));
+        expected.emplace_back(1, 2 + i);
+    }
+    CHECK(scene->trigger_pairs() == expected);
+    CHECK(scene->set_static_pose(actors[0], {{5, 0, 0}}));
+    expected.erase(expected.begin());
+    CHECK(scene->trigger_pairs() == expected);
+    CHECK(scene->set_pose(actors[1], {{5, 0, 0}}));
+    expected.erase(expected.begin());
+    CHECK(scene->trigger_pairs() == expected);
+    CHECK(scene->set_pose(trigger, {{5, 0, 0}}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 2}, {1, 3}}));
+    scene->set_ignore_collision(1, 3, true);
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 2}}));
+    CHECK(scene->remove(actors[0]) && scene->trigger_pairs().empty());
+}
+
+void sparse_static_triggers() {
+    auto scene = Scene::create({});
+    std::vector<BodyId> zones;
+    for (unsigned i = 0; i < 67; ++i) {
+        Body b{unit, {{float(i * 5), 0, 0}}, Motion::Static, 1, 0, ~0u, i + 100, true};
+        b.trigger_listen = i % 2 == 0;
+        zones.push_back(scene->add(b));
+        CHECK(zones.back());
+    }
+    CapsuleController cc;
+    cc.collider = 1;
+    cc.trigger_listen = false;
+    cc.position = {330, 0, 0};
+    CHECK(scene->add_controller(cc) != no_controller);
+    Body solid{unit, {{5, 0, 0}}, Motion::Kinematic, 1, 0, ~0u, 2};
+    auto id = scene->add(solid);
+    CHECK(id && scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 166}, {2, 101}}));
+    CHECK(scene->controller_static_trigger_tests_for_test() < 34);
+    CHECK(scene->remove(zones[0]) && scene->set_pose(id, {{330, 0, 0}}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 166}, {2, 166}}));
+    CHECK(scene->set_static_pose(zones.back(), {{10, 0, 0}}));
+    CHECK(scene->trigger_pairs().empty());
+    CHECK(scene->set_pose(id, {{10, 0, 0}}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{2, 102}, {2, 166}}));
+    scene->set_trigger_listen(id, false);
+    CHECK(scene->set_pose(id, {{15, 0, 0}}) && scene->trigger_pairs().empty());
+    scene->set_trigger_listen(zones[3], true);
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{2, 103}}));
+}
+
 void repeated_spatial_queries() {
     auto s = Scene::create({});
     const Vector3 dir{1, 0, 0};
@@ -1929,6 +2017,15 @@ void in_place_kinematic_wakeup_mass_and_layer_cache() {
         CHECK(s->sleeping(trig_only));
         CHECK(s->sleeping(compound_trig));
         CHECK(!s->sleeping(eligible));
+
+        // Refresh membership even if the number of simulated bodies stays the same.
+        const BodyId replacement = s->add_moving({{0, 0, 5}}, kin, {{unit, {}, 0, ~0u, 108}});
+        CHECK(s->remove(eligible) && s->set_motion(replacement, dyn));
+        s->set_sleeping(replacement, true);
+        CHECK(s->sleeping(replacement));
+        mover_shapes[0].local.position = {};
+        CHECK(s->set_shape_local_poses(mover, mover_shapes, kin));
+        CHECK(!s->sleeping(replacement));
     }
 
     // 2. Stale kinematic mass properties must be refreshed before move_kinematic()
@@ -2003,6 +2100,9 @@ void in_place_kinematic_wakeup_mass_and_layer_cache() {
 }  // namespace
 
 int main() {
+    repeated_rays();
+    sparse_static_triggers();
+    mixed_trigger_pruners();
     repeated_spatial_queries();
     mesh_validation();
     material_contacts();

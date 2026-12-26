@@ -918,8 +918,100 @@ void exercise_simultaneous_child_pose_and_layer_exit() {
     shutdown();
 }
 
+void exercise_dirty_rig() {
+    shutdown();
+    settings().auto_sync_transforms = true;
+    auto* root = player::create_game_object("Root");
+    add<Rigidbody>(root)->dynamics.kinematic = true;
+    auto* script = listen(root);
+    auto* spare = player::create_game_object("Branch");
+    spare->transform()->set_parent(root->transform(), false);
+    auto* bone = player::create_game_object("Bone");
+    bone->transform()->set_parent(root->transform(), false);
+    auto* shape = add<BoxCollider>(bone);
+    std::vector<BoxCollider*> zones;
+    for (int i = 0; i < 41; ++i) {
+        auto* go = player::create_game_object("Zone");
+        go->transform()->set_position({float(i * 3), 0, 0});
+        auto* zone = add<BoxCollider>(go);
+        zone->is_trigger = true;
+        zones.push_back(zone);
+    }
+    sync_transforms();
+    expect(!spare->transform()->physics3d_watched, "non-physical rig branch starts unwatched");
+    expect(step() == 2 && calls[0].message == "OnTriggerEnter" && calls[1].message == "OnTriggerStay",
+           "enter precedes stay on the initial step");
+    reset_sync_stats_for_test();
+    bone->transform()->set_local_position({120, 0, 0});
+    expect(step() == 3 && calls[0].message == "OnTriggerExit" && calls[0].other == zones.front() &&
+           calls[1].message == "OnTriggerEnter" && calls[1].other == zones.back() &&
+           calls[2].message == "OnTriggerStay" && calls[2].other == zones.back(),
+           "crossing trigger groups exits before enter and stay");
+    expect(!sync_stats_for_test().full_syncs, "moving a child stays incremental");
+    auto* added = add<BoxCollider>(spare);
+    expect(step() == 3 && received(script, "OnTriggerEnter", zones.front()) &&
+           spare->transform()->physics3d_watched, "adding a sibling discovers a previously unwatched branch");
+    auto ray = [](float x) {
+        const auto hit = query_scene(1)->raycast({x, 3, 0}, {0, -1, 0}, 6, {1, 0});
+        return hit ? hit->collider : 0u;
+    };
+    spare->transform()->set_local_position({6, 0, 0});
+    expect(ray(6) == added->creation && ray(120) == shape->creation, "both attachments survive dirty sync");
+    spare->transform()->set_parent(nullptr, true);
+    root->transform()->set_position({3, 0, 0});
+    expect(ray(6) == added->creation && ray(123) == shape->creation && !ray(9),
+           "detached sibling remains static when former parent moves");
+    retire_object(added);
+    expect(!ray(6), "removed sibling no longer appears in cached rays");
+    retire_object(spare);
+    retire_object(root);
+    for (auto* zone : zones) retire_object(zone->game_object);
+    shutdown();
+}
+
+void benchmark_mixed_motion() {
+    auto scene = Scene::create({}, kDefaultContactOffset, kDefaultBounceThreshold, 1);
+    const Box unit{{0.5f, 0.5f, 0.5f}};
+    std::vector<BodyId> moving;
+    for (unsigned i = 0; i < 256; ++i) {
+        const Pose pose{{float(i * 3), 0, 0}};
+        auto id = scene->add({unit, pose, Motion::Kinematic, 1, 0, ~0u, i + 1, i < 20});
+        if (i < 10) moving.push_back(id);
+        if (i < 20) scene->add({unit, pose, Motion::Static, 1, 0, ~0u, i + 300});
+    }
+    for (unsigned i = 0; i < 20; ++i) {
+        auto id = scene->add({unit, {{float(i * 3), 10, 0}}, Motion::Dynamic, 1, 0, ~0u, i + 400});
+        scene->set_sleeping(id, true);
+    }
+    using Clock = std::chrono::steady_clock;
+    Clock::duration simulation{}, sampling{};
+    constexpr int n = 4000;
+    size_t overlaps = 0;
+    for (int i = 0; i < n + 100; ++i) {
+        for (size_t j = 0; j < moving.size(); ++j)
+            scene->set_pose(moving[j], {{float(j * 3) + (i & 1) * 0.125f, 0, 0}});
+        const auto start = Clock::now();
+        if (!scene->step(0.02f)) {
+            expect(false, "mixed scene step failed");
+            return;
+        }
+        const auto after_step = Clock::now();
+        const auto count = scene->sample_trigger_pairs().size();
+        const auto end = Clock::now();
+        if (i >= 100) {
+            simulation += after_step - start;
+            sampling += end - after_step;
+            overlaps += count;
+        }
+    }
+    expect(overlaps == 20 * n, "ten moving and ten stationary triggers retain their pairs");
+    std::printf("mixed us/step simulation %.3f trigger_pairs %.3f\n",
+                std::chrono::duration<double, std::micro>(simulation).count() / n,
+                std::chrono::duration<double, std::micro>(sampling).count() / n);
+}
+
 // Run with RADICAL_PROFILE=1 and --benchmark. No wall-clock thresholds in CTest.
-void benchmark() {
+void benchmark(bool sync_cases) {
     profile::set_main_thread();
     expect(profile::enabled(), "benchmark requires RADICAL_PROFILE=1");
     if (!profile::enabled()) return;
@@ -951,6 +1043,95 @@ void benchmark() {
         go->transform()->set_position(position);
         return go;
     };
+    if (sync_cases) {
+        benchmark_mixed_motion();
+        struct Ray { Vector3 origin, direction; };
+        auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, CastHit*, int32_t, int32_t)>(
+            "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+        if (!raycast) return;
+        constexpr int n = 10000;
+        for (int i = 0; i < 500; ++i)
+            add<BoxCollider>(create({float(i * 3), 0, 0}))->is_trigger = true;
+        std::vector<Transform*> bones;
+        for (int i = 0; i < 20; ++i) {
+            auto* root = create({float(i * 3), 0, 0});
+            add<Rigidbody>(root)->dynamics.kinematic = true;
+            listen(root);
+            auto* bone = create({});
+            bone->transform()->set_parent(root->transform(), false);
+            add<BoxCollider>(bone);
+            bones.push_back(bone->transform());
+            // Non-physical branches on the same rig.
+            for (int j = 0; j < 8; ++j) {
+                auto* branch = root->transform();
+                for (int k = 0; k < 5; ++k) {
+                    auto* node = create({})->transform();
+                    node->set_parent(branch, false);
+                    branch = node;
+                }
+            }
+        }
+        sync_transforms();
+        for (int i = 0; i < 32; ++i) step();
+        auto* sync = profile::counter("physics3d: fixed_sync");
+        auto* pairs = profile::counter("physics3d: trigger_pairs");
+        const auto s = sync->total_ns.load(), p = pairs->total_ns.load();
+        reset_sync_stats_for_test();
+        size_t callbacks = 0;
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < 10; ++j)
+                bones[j]->set_position({float(j * 3) + (i & 1) * 0.125f, 0, 0});
+            callbacks += step();
+        }
+        std::printf("us/step fixed_sync %.3f trigger_pairs %.3f full_syncs %llu\n",
+                    double(sync->total_ns - s) / (1000 * n), double(pairs->total_ns - p) / (1000 * n),
+                    static_cast<unsigned long long>(sync_stats_for_test().full_syncs));
+        expect(callbacks == 20 * n && !sync_stats_for_test().full_syncs, "20 stays per incremental step");
+        for (auto* go : objects) retire_object(go);
+        objects.clear();
+        shutdown();
+        settings().auto_sync_transforms = true;
+        BoxCollider* wall = nullptr;
+        for (int i = 0; i < 500; ++i) {
+            auto* box = add<BoxCollider>(create({4.f, float(i * 3), 0}));
+            if (!i) wall = box;
+        }
+        std::vector<Transform*> movers;
+        for (int i = 0; i < 20; ++i) {
+            auto* go = create({1.f, float(i * 3 + 3), 0});
+            add<BoxCollider>(go);
+            add<Rigidbody>(go)->dynamics.use_gravity = false;
+            movers.push_back(go->transform());
+        }
+        const int32_t scene = 0;
+        const Vector3 half{0.25f, 0.25f, 0.25f};
+        const Quaternion rotation{0, 0, 0, 1};
+        sync_transforms();
+        reset_sync_stats_for_test();
+        for (bool box : {false, true}) {
+            for (bool moving : {false, true}) {
+                constexpr int casts = n * 4;
+                int hits = 0;
+                std::chrono::steady_clock::time_point start;
+                for (int i = 0; i < casts + 200; ++i) {
+                    if (i == 200) start = std::chrono::steady_clock::now();
+                    const Ray ray{{moving ? (i & 1) * 0.125f : 0.f, 0, 0}, {1, 0, 0}};
+                    if (moving) movers[i % 20]->set_position({1.f + ((i / 20) & 1) * 0.25f, float(i % 20 * 3 + 3), 0});
+                    CastHit hit{};
+                    const bool ok = box ? cast(&scene, &ray.origin, &half, &ray.direction, &rotation, 8, &hit, 1, 1)
+                                        : raycast(&scene, &ray, 8, &hit, 1, 1);
+                    if (i >= 200) hits += ok && hit.collider == wall->instance_id;
+                }
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                std::printf("%s us/%s %.3f\n", moving ? "moving" : "repeat", box ? "BoxCast" : "Raycast",
+                            std::chrono::duration<double, std::micro>(elapsed).count() / casts);
+                expect(hits == casts && !sync_stats_for_test().full_syncs, "incremental queries hit the wall");
+            }
+        }
+        for (auto* go : objects) retire_object(go);
+        shutdown();
+        return;
+    }
     for (int i = 0; i < 512; ++i) {
         auto* zone = create({float(i * 3), 0, 0});
         add<BoxCollider>(zone)->is_trigger = true;
@@ -1009,10 +1190,11 @@ void benchmark() {
 
 int main(int argc, char** argv) {
     install_methods();
-    if (argc == 2 && std::string(argv[1]) == "--benchmark") {
-        benchmark();
+    if (argc == 2 && (std::string(argv[1]) == "--benchmark" || std::string(argv[1]) == "--benchmark-sync")) {
+        benchmark(std::string(argv[1]) == "--benchmark-sync");
         return summary("physics3d_benchmark");
     }
+    exercise_dirty_rig();
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
     exercise_listener_aware_trigger_filtering();
