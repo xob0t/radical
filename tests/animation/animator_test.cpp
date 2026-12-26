@@ -55,6 +55,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "player/player.h"
 #include "player/player_test_hooks.h"
 #include "render/camera.h"
+#include "render/objects.h"
 #include "render/line.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
@@ -496,6 +497,7 @@ void test_humanoid_ortho_culling() {
     expect(near(first, std::sin(.125f)) && near(spine->local_rotation.z, std::sin(.25f)),
            "tilted orthographic camera sees animated Humanoid behind a model wrapper");
     const float visible = spine->local_rotation.z;
+    cam->far_clip = cam->near_clip;  // Side planes remain valid even for a tilted view.
     a->game_object->transform()->set_local_position({0, -20, 10});
     anim::update_one(a, .25f);
     expect(near(spine->local_rotation.z, visible),
@@ -8885,6 +8887,43 @@ int main() {
         expect(ch2->local_position.x > ch2_before_det,
                "CullingCache: detached Camera attached later is picked up on next verify");
 
+        // Coplanar sprites still animate. Changing the render target must update
+        // the cached horizontal extent even when the camera stays stationary.
+        auto* target = new render::RenderTexture();
+        target->width = 400;
+        target->height = 100;
+        a_c2->game_object->transform()->set_local_position({25, 0, 0});
+        auto check_visible = [&](bool visible, const char* message) {
+            const float before = ch2->local_position.x;
+            anim::update(0.1f, 0.1f, 1.0f);
+            expect(!near(before, ch2->local_position.x) == visible, message);
+        };
+        check_visible(false, "ortho: outside screen");
+        detached_cam->aspect = 4;
+        check_visible(true, "ortho: explicit aspect widens view");
+        detached_cam->aspect = 0;
+        check_visible(false, "ortho: restore screen aspect");
+        detached_cam->target_texture = target;
+        check_visible(true, "ortho: attach wide target");
+        target->width = 100;
+        check_visible(false, "ortho: resize target");
+        target->height = 25;
+        check_visible(true, "ortho: resize height");
+        detached_cam->target_texture = nullptr;
+        check_visible(false, "ortho: detach target");
+        detached_cam->orthographic_size = 0;
+        check_visible(true, "ortho: zero size fails open");
+        detached_cam->orthographic_size = -1;
+        check_visible(true, "ortho: negative size fails open");
+        detached_cam->orthographic_size = 10;
+        detached_cam->far_clip = detached_cam->near_clip;
+        check_visible(false, "ortho: coincident depth planes preserve side culling");
+        detached_cam->target_texture = target;
+        check_visible(true, "ortho: reattach wide target");
+        retire_object(target);
+        check_visible(false, "ortho: retired target restores screen aspect");
+        detached_cam->target_texture = nullptr;
+
         anim::set_event_observer_for_test(on_event);
         player::state.screen_width = prev_sw;
         player::state.screen_height = prev_sh;
@@ -9102,6 +9141,20 @@ int main() {
         anim::update_one(a54, 0.1f);
         expect(bone54->transform()->local_position.x > 0.5f,
                "cull54b: RendererBoundCache detects SkinnedMeshRenderer custom_bounds change");
+
+        for (auto* renderer : {static_cast<render::Renderer*>(smr54),
+                               static_cast<render::Renderer*>(new render::MeshRenderer())}) {
+            if (renderer != smr54) {
+                smr54->enabled = false;
+                bone54->add_component(renderer);
+                anim::rebind(a54);
+            }
+            renderer->set_custom_bounds({}, {});
+            bone54->transform()->set_local_position({});
+            anim::update_one(a54, 0.1f);
+            expect(bone54->transform()->local_position.x > 0.5f,
+                   "ortho: zero-extent mesh bounds cannot reject an Animator");
+        }
 
         // 54c: All-constant clip hits time-invariant same_pose / whole_skip across advancing t.
         auto d_const = std::make_shared<anim::ClipData>();

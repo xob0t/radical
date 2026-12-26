@@ -99,12 +99,14 @@ const Il2CppImage* find_image(const char* name) {
 
 bool is_subclass(Il2CppClass* klass, Il2CppClass* base) {
     if (!klass || !base) return false;
-    if (klass == base || il2cpp::il2cpp_class_is_subclass_of(klass, base, true)) return true;
-    // A metadata-only dn2cpp type can have a name-only TypeInfo. Its ClassDesc still
-    // carries the parent, even when the runtime's TypeInfo-based subclass check fails.
+    if (klass == base) return true;
+    if (il2cpp::il2cpp_class_is_subclass_of)
+        return il2cpp::il2cpp_class_is_subclass_of(klass, base, true);
     if (il2cpp::il2cpp_class_get_parent) {
-        for (auto* k = il2cpp::il2cpp_class_get_parent(klass); k; k = il2cpp::il2cpp_class_get_parent(k))
-            if (k == base) return true;
+        for (int depth = 0; klass && depth < 128; ++depth) {
+            klass = il2cpp::il2cpp_class_get_parent(klass);
+            if (klass == base) return true;
+        }
     }
     return false;
 }

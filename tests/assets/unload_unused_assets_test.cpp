@@ -1772,8 +1772,7 @@ int main() {
             std::memcpy(reinterpret_cast<uint8_t*>(o) + off, &v, sizeof v);
         };
 
-        // A metadata-only class can have a reflected parent even though its generated
-        // type info has no base. Resolve the serialized PPtr through the real asset cache.
+        // Exercise the parent-only backend through the real asset cache.
         {
             static FCls controller{"UnityEngine", "RuntimeAnimatorController", &c_u_obj, nullptr, 0, 24};
             static FCls over{"UnityEngine", "AnimatorOverrideController", &controller, nullptr, 0, 24};
@@ -1788,11 +1787,8 @@ int main() {
             auto* wrapper = make_obj(&over, 24);
             managed::bind_wrapper(asset, wrapper);
             auto* instance = make_obj(&holder, 40);
-            static auto subclass = il2cpp::il2cpp_class_is_subclass_of;
-            il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) {
-                if (k == reinterpret_cast<Il2CppClass*>(&over)) return false;
-                return subclass(k, base, true);
-            };
+            const auto subclass = il2cpp::il2cpp_class_is_subclass_of;
+            il2cpp::il2cpp_class_is_subclass_of = nullptr;
             std::vector<uint8_t> data;
             for (int i = 0; i < 2; ++i) {
                 push_le32(data, 0);
@@ -1804,6 +1800,7 @@ int main() {
             auto** fields = reinterpret_cast<Il2CppObject**>(reinterpret_cast<uint8_t*>(instance) + 24);
             expect(result.complete && fields[0] == wrapper && !fields[1],
                    "override PPtr accepted as RuntimeAnimatorController and rejected as Texture2D");
+            assets::forget_object(asset);
             retire_object(asset);
             flush_graveyard();
             il2cpp::il2cpp_gc_wbarrier_set_field = nullptr;

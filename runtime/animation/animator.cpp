@@ -753,6 +753,8 @@ struct CullingCam {
     bool orthographic = false;
     bool use_physical_properties = false;
     bool frustum_valid = false;
+    bool ortho_axis_aligned = false;
+    float left = 0, right = 0, bottom = 0, top = 0;
     bool target_tex_alive = false;
     Object* target_texture = nullptr;
     int32_t target_tex_w = 0;
@@ -807,9 +809,6 @@ inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool ch
     if (cc.rect.x != cam->rect.x || cc.rect.y != cam->rect.y || cc.rect.width != cam->rect.width ||
         cc.rect.height != cam->rect.height)
         return false;
-    if (cc.orthographic) {
-        return cc.orthographic_size == cam->orthographic_size;
-    }
     if (cc.target_texture != cam->target_texture) return false;
     if (cam->target_texture) {
         const bool alive = !cam->target_texture->is_destroyed();
@@ -820,8 +819,10 @@ inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool ch
             }
         }
     }
-    if (cc.field_of_view != cam->field_of_view || cc.near_clip != cam->near_clip || cc.far_clip != cam->far_clip ||
-        cc.aspect != cam->aspect || cc.use_physical_properties != cam->use_physical_properties)
+    if (cc.aspect != cam->aspect) return false;
+    if (cc.orthographic) return cc.orthographic_size == cam->orthographic_size;
+    if (cc.near_clip != cam->near_clip || cc.far_clip != cam->far_clip ||
+        cc.field_of_view != cam->field_of_view || cc.use_physical_properties != cam->use_physical_properties)
         return false;
     if (cc.use_physical_properties && (cc.lens_shift.x != cam->lens_shift.x || cc.lens_shift.y != cam->lens_shift.y))
         return false;
@@ -853,6 +854,8 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
         }
     }
     out.frustum_valid = false;
+    out.ortho_axis_aligned = false;
+    if (out.orthographic && !cam->has_custom_projection && !(out.orthographic_size > 0)) return;
     Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
     out.transform = ct;
     out.transform_ver = ct ? cam_chain_transform_version(ct) : 0;
@@ -875,7 +878,10 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     out.planes[4] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);
     out.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]);
     bool ok = true;
-    for (const CullingPlane& p : out.planes) {
+    // 2D Animators can share the camera's Z. Validate only the planes we test,
+    // so even coincident clip distances leave orthographic XY culling usable.
+    for (int i = out.orthographic ? 1 : 0; i < (out.orthographic ? 5 : 6); ++i) {
+        const CullingPlane& p = out.planes[i];
         if (!std::isfinite(p.a) || !std::isfinite(p.b) || !std::isfinite(p.c) || !std::isfinite(p.d) ||
             (p.ax == 0.0f && p.ay == 0.0f && p.az == 0.0f && p.d == 0.0f)) {
             ok = false;
@@ -883,6 +889,17 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
         }
     }
     out.frustum_valid = ok;
+    if (ok && out.orthographic && !out.custom_matrices && r0[1] == 0 && r0[2] == 0 &&
+        r1[0] == 0 && r1[2] == 0 && r0[0] != 0 && r1[1] != 0) {
+        // Convert clip edges once per camera, including flipped axes.
+        out.left = (-1 - r0[3]) / r0[0];
+        out.right = (1 - r0[3]) / r0[0];
+        out.bottom = (-1 - r1[3]) / r1[1];
+        out.top = (1 - r1[3]) / r1[1];
+        if (out.left > out.right) std::swap(out.left, out.right);
+        if (out.bottom > out.top) std::swap(out.bottom, out.top);
+        out.ortho_axis_aligned = true;
+    }
 }
 
 bool canvas_renderer_visible(const render::CanvasRenderer* cr, const std::vector<CullingCam>& cams) {
@@ -1050,16 +1067,15 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
         if (Transform* tr = r->game_object->transform()) c = tr->position();
     }
     const bool zero_bounds_uncullable =
-        !has_extents && o->class_id != ClassID::SpriteRenderer && o->class_id != ClassID::MeshRenderer &&
-        o->class_id != ClassID::SkinnedMeshRenderer && o->class_id != ClassID::ParticleSystemRenderer;
+        !has_extents && o->class_id != ClassID::SpriteRenderer && o->class_id != ClassID::ParticleSystemRenderer;
     const uint32_t layer_bit = 1u << (r->game_object->layer & 31);
     for (const CullingCam& cc : cams) {
         if (!(cc.culling_mask & layer_bit)) continue;
-        if (!cc.frustum_valid) return true;
-        if (!cc.orthographic) {
-            if (zero_bounds_uncullable) return true;
-            if (!has_extents && (o->class_id == ClassID::MeshRenderer || o->class_id == ClassID::SkinnedMeshRenderer))
-                return true;
+        if (!cc.frustum_valid || zero_bounds_uncullable) return true;
+        if (cc.ortho_axis_aligned) {
+            if (c.x + e.x < cc.left || c.x - e.x > cc.right ||
+                c.y + e.y < cc.bottom || c.y - e.y > cc.top) continue;
+            return true;
         }
         // Orthographic cameras can be tilted. Test the four projected edges against the
         // world AABB, keeping the existing depth-independent cull for 2D Animators.

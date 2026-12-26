@@ -658,7 +658,9 @@ class RadicalBackendRooting(unittest.TestCase):
         ue_core_cs.write_text(
             """using System;
 namespace UnityEngine {
-    public class Object {}
+    public class Object { public IntPtr m_CachedPtr; }
+    public class MetadataLeaf : MetadataParent {}
+    public class MetadataParent : Object {}
     public class Component : Object {}
     public class Behaviour : Component {}
     public class MonoBehaviour : Behaviour {}
@@ -875,6 +877,12 @@ namespace Shared {
         self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
 
         gen_text = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir.glob("generated*.cpp")))
+        # Unreferenced wrappers need the parent chain and storage for inherited fields.
+        parent = re.search(r'Dn2CppTypeInfo (_rad_sti_\w+) = \{ "UnityEngine.MetadataParent", &ti_UnityEngine_Object \};', gen_text)
+        self.assertIsNotNone(parent)
+        self.assertIn(f'{{ "UnityEngine.MetadataLeaf", &{parent.group(1)} }};', gen_text)
+        self.assertRegex(gen_text, r'"MetadataLeaf", "UnityEngine.MetadataLeaf", [^\n]*\n[^\n]*\n'
+                                   r'\s*static_cast<int32_t>\(sizeof\(t_UnityEngine_Object\)\)')
         # The method's receiver can be more specific than its type as a regular argument.
         receiver = re.search(r"\bException_GetObjectData_m\d+\(reinterpret_cast<([^>]+)>\(_self\)", gen_text)
         self.assertIsNotNone(receiver, "no invoker for the receiver probe")

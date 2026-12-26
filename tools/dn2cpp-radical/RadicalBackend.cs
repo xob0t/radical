@@ -1439,7 +1439,7 @@ internal sealed class RadicalBackend : IEmitBackend
         bool split = _invokerUnitDir is not null;
         // Symbols other units refer to: external linkage when the tables are split, internal otherwise.
         string shared = split ? "extern const" : "static const";
-        var stubDefs = new List<(string Name, string Text)>();
+        var stubDefs = new Dictionary<ClassInfo, string>();
         var usedIds = new Dictionary<string, string>(StringComparer.Ordinal);
         // A name from a key: its stable id, made unique (in emission order) if two keys ever share one.
         string NameFor(string prefix, string key)
@@ -1513,7 +1513,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 }
                 if (!keep) continue;
                 string stubName = NameFor("_rad_sti_", "stub|" + asmName + "|" + Il2CppNameOf(cls));
-                stubDefs.Add((stubName, $"{shared} Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))} }};"));
+                stubDefs.Add(cls, stubName);
                 tiExpr = "&" + stubName;
             }
 
@@ -1539,7 +1539,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 if (tiExpr == "nullptr")
                 {
                     string stubName = NameFor("_rad_sti_", "stub|" + (outer.Module.AssemblyName ?? "unknown") + "|" + Il2CppNameOf(outer));
-                    stubDefs.Add((stubName, $"{shared} Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(outer))} }};"));
+                    stubDefs.Add(outer, stubName);
                     tiExpr = "&" + stubName;
                 }
                 AddClass(outer, outer.Module.AssemblyName ?? "unknown", tiExpr);
@@ -1564,7 +1564,38 @@ internal sealed class RadicalBackend : IEmitBackend
         int metaCount = split ? UnitCount(classTotal, ClassesPerMetadataUnit) : 1;
         var metaUnits = new List<StringBuilder>();
         for (int u = 0; u < metaCount; u++) metaUnits.Add(split ? new StringBuilder() : sb);
-        foreach (var (name, text) in stubDefs) metaUnits[Bucket(name, metaCount)].AppendLine(text);
+        string ParentTi(ClassInfo cls)
+        {
+            if (cls.BaseClass is not null && !IsOpenGenericClass(cls.BaseClass))
+            {
+                if (tiByClass.TryGetValue(cls.BaseClass, out string? pti)) return pti;
+                try { return emitter.TypeInfoRef(cls.BaseClass, "radical parent ti"); }
+                catch { return "nullptr"; }
+            }
+            return !cls.IsInterface && cls.FullName != "System.Object" ? "&dn2cpp_object_type" : "nullptr";
+        }
+
+        // Emit parents first for single-unit builds. Split units already generate
+        // extern declarations for _rad_sti_ references across buckets.
+        var emittedStubs = new HashSet<ClassInfo>();
+        var activeStubs = new HashSet<ClassInfo>();
+        void EmitStub(ClassInfo cls)
+        {
+            if (emittedStubs.Contains(cls)) return;
+            activeStubs.Add(cls);
+            string parent = ParentTi(cls);
+            if (cls.BaseClass is { } b && stubDefs.ContainsKey(b))
+            {
+                if (activeStubs.Contains(b)) parent = "nullptr";
+                else EmitStub(b);
+            }
+            string name = stubDefs[cls];
+            string label = RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls));
+            metaUnits[Bucket(name, metaCount)].AppendLine($"{shared} Dn2CppTypeInfo {name} = {{ {label}, {parent} }};");
+            activeStubs.Remove(cls);
+            emittedStubs.Add(cls);
+        }
+        foreach (var cls in stubDefs.Keys) EmitStub(cls);
 
         // Emit one shared global BSS slot per distinct Unity/Radical InternalCall name, in
         // deterministic sorted order and stably bucketed across metadata units.
@@ -1907,20 +1938,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     cu.AppendLine("};");
                 }
 
-                string parentTiExpr = "nullptr";
-                if (cls.BaseClass is not null && !IsOpenGenericClass(cls.BaseClass))
-                {
-                    if (tiByClass.TryGetValue(cls.BaseClass, out string? pti)) parentTiExpr = pti;
-                    else
-                    {
-                        try { parentTiExpr = emitter.TypeInfoRef(cls.BaseClass, "radical parent ti"); }
-                        catch { parentTiExpr = "nullptr"; }
-                    }
-                }
-                else if (!cls.IsInterface && cls.FullName != "System.Object")
-                {
-                    parentTiExpr = "&dn2cpp_object_type";
-                }
+                string parentTiExpr = ParentTi(cls);
 
                 // il2cpp_class_get_declaring_type: what finds nested classes (RuntimeInitializeOnLoads.json's
                 // Outer/Inner, the PlayerLoop system types) and names them Outer/Inner.
@@ -2006,6 +2024,18 @@ internal sealed class RadicalBackend : IEmitBackend
                     else
                     {
                         instSizeExpr = $"static_cast<int32_t>(sizeof({cls.CppStructName}))";
+                    }
+                }
+
+                else if (!cls.IsValueType)
+                {
+                    // Metadata-only wrappers still store inherited fields such as m_CachedPtr.
+                    var seen = new HashSet<ClassInfo> { cls };
+                    for (var b = cls.BaseClass; b is not null && seen.Add(b); b = b.BaseClass)
+                    {
+                        if (!emitter.HasEmittedStruct(b)) continue;
+                        instSizeExpr = $"static_cast<int32_t>(sizeof({b.CppStructName}))";
+                        break;
                     }
                 }
 
