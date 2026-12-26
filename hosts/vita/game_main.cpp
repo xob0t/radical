@@ -657,8 +657,17 @@ double quantile_of_sorted(const std::vector<float>& v, double q) {
     return double(v[size_t(q * double(v.size() - 1) + 0.5)]);
 }
 
+gc::SliceFigures drain_gc_slices() {
+    const gc::SliceFigures slices = gc::take_slices();
+    g_gc_slice_ms += slices.seconds * 1000.0;
+    g_gc_busy_slices += slices.busy_slices;
+    g_gc_disabled_slices += slices.disabled_slices;
+    return slices;
+}
+
 void log_gc() {
     if (!g_gc_timed) return;
+    drain_gc_slices();
     GcCopy c;
     c.ms.reserve(kGcKept);
     c.pause_ms.reserve(kGcKept);
@@ -945,7 +954,18 @@ void stop_resume_watch() {
 uint64_t g_disp_flips = 0, g_disp_vblanks = 0, g_disp_missed = 0, g_disp_lost = 0;
 double g_disp_max_ms = 0;
 
+gfx::gxm::DisplayFigures drain_display_figures() {
+    const gfx::gxm::DisplayFigures disp = gfx::gxm::take_display_figures();
+    g_disp_flips += disp.flips;
+    g_disp_vblanks += disp.vblanks;
+    g_disp_missed += disp.missed_vblanks;
+    g_disp_lost += disp.flips_lost;
+    g_disp_max_ms = std::max(g_disp_max_ms, disp.max_interval_ms);
+    return disp;
+}
+
 void log_display() {
+    drain_display_figures();
     if (!g_disp_flips) return;
     const double minutes = double(g_disp_vblanks) / 59.94 / 60.0;
     RLOG("host", "display: %llu flips over %llu vblanks; %llu vblanks repeated a frame (%.1f dropped frames a minute); "
@@ -964,10 +984,19 @@ void add_heap_columns() {
     player::stats::set_host_frame_begin([](int frame) {
         note_frame_begun(frame);  // the stall watchdog's clock
         gfx::gxm::take_frame_figures();  // the GXM columns cover the frame's work, as work_ms does
-        if (frame != 0) return;
-        g_gc_row = take_gc_totals();
-        g_gc_alloc_row = g_gc_row.allocated;
-        gc::take_slices();
+        if (frame == 0) {
+            g_gc_row = take_gc_totals();
+            g_gc_alloc_row = g_gc_row.allocated;
+            gc::take_slices();
+            return;
+        }
+        // When frames.tsv is disabled, g_host_values doesn't run; drain the lightweight flip ring
+        // (256 entries) and GC slice accumulators once per frame so end-of-run summaries stay exact
+        // without paying for mallinfo(), kernel memory queries, or taking the GC alloc lock.
+        if (!player::stats::frames_enabled()) {
+            drain_gc_slices();
+            drain_display_figures();
+        }
     });
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
@@ -993,10 +1022,7 @@ void add_heap_columns() {
             out.push_back(float(t.pauses - g_gc_row.pauses));
             out.push_back(float(double(t.row_pause_max_us) / 1000.0));
             g_gc_row = t;
-            const gc::SliceFigures slices = gc::take_slices();
-            g_gc_slice_ms += slices.seconds * 1000.0;
-            g_gc_busy_slices += slices.busy_slices;
-            g_gc_disabled_slices += slices.disabled_slices;
+            const gc::SliceFigures slices = drain_gc_slices();
             out.push_back(float(slices.seconds * 1000.0));
             out.push_back(float(double(gc::counter_advance(g_gc_alloc_row, t.allocated)) / 1024.0));
             const gfx::gxm::FrameFigures gx = gfx::gxm::take_frame_figures();
@@ -1005,16 +1031,11 @@ void add_heap_columns() {
             out.push_back(float(gx.blocks_released));
             out.push_back(float(gx.block_seconds * 1000.0));
             out.push_back(float(gx.clear_seconds * 1000.0));
-            const gfx::gxm::DisplayFigures disp = gfx::gxm::take_display_figures();
+            const gfx::gxm::DisplayFigures disp = drain_display_figures();
             out.push_back(float(disp.flips));
             out.push_back(float(disp.vblanks));
             out.push_back(float(disp.missed_vblanks));
             out.push_back(float(disp.max_interval_ms));
-            g_disp_flips += disp.flips;
-            g_disp_vblanks += disp.vblanks;
-            g_disp_missed += disp.missed_vblanks;
-            g_disp_lost += disp.flips_lost;
-            g_disp_max_ms = std::max(g_disp_max_ms, disp.max_interval_ms);
         });
 }
 

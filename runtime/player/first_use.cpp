@@ -784,8 +784,8 @@ void scene_unloaded(int32_t handle) {
 }
 
 bool keep_complement_texture(bool in_load, const render::Texture2D* t) {
-    // Already uploaded, script-mutated, or backed by a texture pack: no stored texel read needed.
-    if (t && (t->source_loaded || t->tex || t->pack_source >= 0)) return false;
+    // Destroyed, already uploaded, script-mutated, or backed by a texture pack: no stored texel read needed.
+    if (t && (t->is_destroyed() || t->source_loaded || t->tex || t->pack_source >= 0)) return false;
     // P (`in_load`) textures are skipped only when the Texture2D asset itself was never loaded by
     // this scene (e.g. another route). Any already-loaded but unuploaded Texture2D — whether
     // deferred by the prewarm budget or referenced only by an inactive object/MonoBehaviour that

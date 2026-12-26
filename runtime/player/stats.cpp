@@ -1350,6 +1350,7 @@ void set_frames_file(const std::string& path) {
 }
 
 void set_frames_enabled(bool enabled) { g_frames_enabled = enabled; }
+bool frames_enabled() { return g_frames_enabled; }
 
 void set_host_frame_begin(std::function<void(int)> begin) { g_host_frame_begin = std::move(begin); }
 

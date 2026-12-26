@@ -78,6 +78,14 @@ int main() {
         pack_backed.pack_source = 3;
         expect(!keep_complement_texture(/*in_load=*/true, &pack_backed),
                "in_load texture backed by texture_pack is skipped");
+
+        Texture2D destroyed;
+        destroyed.source_loaded = false;
+        destroyed.destroyed = true;
+        expect(!keep_complement_texture(/*in_load=*/true, &destroyed),
+               "in_load destroyed texture is skipped");
+        expect(!keep_complement_texture(/*in_load=*/false, &destroyed),
+               "non-P destroyed texture is skipped");
     }
 
     // 5. Non-P (`in_load == false`) first-use texture: kept when not yet loaded or loaded-but-unuploaded,
