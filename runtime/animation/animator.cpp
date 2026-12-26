@@ -336,22 +336,48 @@ AnimatorRuntime* runtime_fast(Animator* a, uint64_t asset_epoch) {
 
 AnimatorRuntime* runtime(Animator* a) { return runtime_fast(a, anim_asset_retire_epoch()); }
 
+// Fast-path validation for a cached Tier-1 ParameterCurvePlan across base controllers and
+// arbitrary-depth AnimatorOverrideController chains without calling ensure_bindings().
+static bool parameter_curve_plan_fast_valid(const RuntimeAnimatorController* ctrl, const ParameterCurvePlan* plan,
+                                            const ControllerData* rt_data, uint64_t cur_asset_epoch,
+                                            uint64_t cur_mut_epoch) {
+    if (!plan || plan->data != rt_data || plan->anim_asset_epoch != cur_asset_epoch ||
+        plan->clip_mutation_epoch != cur_mut_epoch)
+        return false;
+    if (!plan->is_override) {
+        return plan->owner == ctrl && ctrl->data.get() == rt_data && ctrl->overrides.empty() &&
+               plan->clip_sigs.size() == ctrl->clips.size();
+    }
+    const size_t n = plan->chain_sigs.size();
+    if (n == 0) return false;
+    const RuntimeAnimatorController* cur = ctrl;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& sig = plan->chain_sigs[i];
+        if (cur != sig.ctrl || cur->overrides.version() != sig.override_version) return false;
+        if (i + 1 < n) {
+            if (cur->data) return false;
+            cur = cur->base_controller;
+            if (!cur) return false;
+        }
+    }
+    return cur == plan->owner && cur->data.get() == rt_data && plan->clip_sigs.size() == cur->clips.size();
+}
+
 // Parameter control covers the effective clips of the entire controller, even
 // before the first evaluation or while playing a state with no keyed floats.
-static const CompiledControllerBindings* parameter_plan(Animator* a, AnimatorRuntime& rt) {
+static const ParameterCurvePlan* parameter_plan(Animator* a, AnimatorRuntime& rt) {
     auto* ctrl = a->controller;
-    const auto* plan = ctrl->binding_plan.get();
-    if (!plan || plan->data != rt.data.get() || plan->anim_asset_epoch != anim_asset_retire_epoch() ||
-        (plan->is_override ? (plan->chain_sigs.size() != 2 || plan->owner != ctrl->base_controller ||
-                              plan->chain_sigs.front().override_version != ctrl->overrides.version())
-                           : (plan->owner != ctrl || !ctrl->overrides.empty())))
-        plan = compiled_controller_bindings(ctrl).get();  // held by the controller
+    if (!ctrl) return nullptr;
+    const uint64_t cur_asset_epoch = anim_asset_retire_epoch();
+    const uint64_t cur_mut_epoch = clip_data_mutation_epoch();
+    const ParameterCurvePlan* plan = ctrl->param_curve_plan.get();
+    if (!parameter_curve_plan_fast_valid(ctrl, plan, rt.data.get(), cur_asset_epoch, cur_mut_epoch))
+        plan = parameter_curve_plan(ctrl).get();  // held by the controller
 
     // An override can remove the last clip driving a parameter. Release it at
     // its authored default and remove the stale slot before the next script write.
     const auto* previous = rt.compiled_plan.get();
-    if (previous && plan && previous != plan && !rt.evaluating &&
-        previous->curve_parameters != plan->curve_parameters) {
+    if (previous && plan && !rt.evaluating && previous->curve_parameters != plan->curve_parameters) {
         for (size_t i = 0; i < previous->curve_parameters.size(); ++i) {
             if (!previous->curve_parameters[i] || plan->controls(i)) continue;
             rt.fval[i] = rt.data->parameters[i].default_float;
@@ -359,7 +385,6 @@ static const CompiledControllerBindings* parameter_plan(Animator* a, AnimatorRun
         }
         std::vector<Slot> old_slots;
         rebind_kept(a, rt, old_slots);
-        return rt.compiled_plan.get();
     }
     return plan;
 }

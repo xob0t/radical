@@ -318,6 +318,38 @@ struct CompiledControllerBindings {
     std::unordered_map<int32_t, std::vector<int32_t>> clip_to_unique;  // clip instance_id -> index into unique
 };
 
+// Lightweight Tier-1 parameter-curve plan shared by all Animators using a RuntimeAnimatorController
+// (including arbitrary-depth AnimatorOverrideController chains). Built purely from AnimationClip's
+// Tier-1 param_curve_hashes (or already-resident ClipData::bindings for synthetic/runtime clips)
+// without ever triggering Tier-2a AnimationClip::ensure_bindings() on unplayed clips.
+struct ParameterCurvePlan {
+    struct OverrideChainSig {
+        const RuntimeAnimatorController* ctrl = nullptr;
+        uint64_t override_version = 0;
+    };
+    struct ClipSig {
+        AnimationClip* base_raw_clip = nullptr;  // pre-override slot in owner->clips
+        AnimationClip* raw_clip = nullptr;       // resolved clip pointer (post-override)
+        bool live = false;
+        int32_t instance_id = 0;
+        const ClipData* data = nullptr;          // tracked when !hashes_loaded && data != nullptr
+        uint64_t data_version = 0;
+        size_t binding_count = 0;                // tracked when !hashes_loaded && data != nullptr
+        bool hashes_loaded = false;
+    };
+
+    const ControllerData* data = nullptr;
+    const RuntimeAnimatorController* owner = nullptr;
+    bool is_override = false;
+    uint64_t clip_gen = 0;
+    uint64_t anim_asset_epoch = 0;
+    uint64_t clip_mutation_epoch = 0;
+    std::vector<OverrideChainSig> chain_sigs;
+    std::vector<ClipSig> clip_sigs;
+    std::vector<uint8_t> curve_parameters;  // indexed like ControllerData::parameters, empty if none
+    bool controls(size_t i) const { return i < curve_parameters.size() && curve_parameters[i]; }
+};
+
 struct AnimatorRuntimePathEntry {
     uint32_t hash = 0;
     int32_t transform_id = 0;
@@ -623,6 +655,9 @@ int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t
 int32_t find_bound_slot(Component* a, const AnimatorRuntime& rt, const ClipData& clip, size_t binding_index,
                         const Binding& b, uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
+std::shared_ptr<const ParameterCurvePlan> parameter_curve_plan(const RuntimeAnimatorController* ctrl);
+uint64_t clip_data_mutation_epoch() noexcept;
+uint64_t bump_clip_data_mutation_epoch() noexcept;
 void bind(Animator* a, AnimatorRuntime& rt);
 void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
 

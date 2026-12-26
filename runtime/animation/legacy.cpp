@@ -62,7 +62,7 @@ FieldInfo* tracked_pointer() {
 }
 
 std::atomic<uint64_t> g_clip_data_version{1};
-uint64_t next_clip_data_version() { return g_clip_data_version.fetch_add(1, std::memory_order_relaxed); }
+uint64_t next_clip_data_version() { return g_clip_data_version.fetch_add(1, std::memory_order_acq_rel); }
 
 void on_legacy_game_object_activity_changed(GameObject* go) {
     if (!go || go->destroying || go->persistent_asset ||
@@ -308,6 +308,7 @@ void rebuild_clip_data(AnimationClip* clip) {
     d->ensure_meta();
     clip->mark_mutated();
     clip->data = std::move(d);
+    clip->sync_param_curve_hashes_from_data();
     clip->data_version = next_clip_data_version();
 }
 
@@ -926,6 +927,7 @@ void AnimationClip::add_event(anim::Event ev) {
     } else {
         mark_mutated();
         data = clone_clip_data_with_events(*cur, runtime_curves->events);
+        sync_param_curve_hashes_from_data();
         data_version = next_clip_data_version();
     }
 }
@@ -942,6 +944,7 @@ void AnimationClip::set_events(std::vector<anim::Event> events) {
     } else {
         mark_mutated();
         data = clone_clip_data_with_events(*cur, runtime_curves->events);
+        sync_param_curve_hashes_from_data();
         data_version = next_clip_data_version();
     }
 }
@@ -968,6 +971,7 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
         c->has_pptr_curves = has_pptr_curves;
         c->has_events = has_events;
         c->data = src_data;
+        c->sync_param_curve_hashes_from_data();
         if (runtime_curves) c->runtime_curves = std::make_shared<anim::RuntimeClipCurves>(*runtime_curves);
         return c;
     }
@@ -1083,9 +1087,11 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
         c->has_pptr_curves = !d->pptrs.empty();
         c->has_events = !d->events.empty();
         c->data = std::move(d);
+        c->sync_param_curve_hashes_from_data();
         c->data_version = next_clip_data_version();
     } else {
         c->length = dur + (add_loop_frame ? loop_dt : 0.0f);
+        c->param_curve_hashes_loaded = true;
     }
     return c;
 }
@@ -1707,5 +1713,11 @@ static void update_legacy_pass(float delta_time, bool physics_pass) {
 
 void anim::update_legacy(float delta_time) { update_legacy_pass(delta_time, false); }
 void anim::update_legacy_fixed(float fixed_delta_time) { update_legacy_pass(fixed_delta_time, true); }
+uint64_t anim::clip_data_mutation_epoch() noexcept {
+    return g_clip_data_version.load(std::memory_order_acquire);
+}
+uint64_t anim::bump_clip_data_mutation_epoch() noexcept {
+    return next_clip_data_version();
+}
 
 }  // namespace radical

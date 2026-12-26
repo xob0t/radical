@@ -26,6 +26,7 @@ struct RuntimeClipCurves;
 struct Event;
 struct ControllerData;
 struct CompiledControllerBindings;
+struct ParameterCurvePlan;
 struct AnimatorBindCache;
 struct AnimatorRuntime;
 struct TimelineRuntime;
@@ -55,9 +56,17 @@ public:
     // Shared once loaded; curve arrays inside ClipData are populated on demand by ensure_curves().
     mutable std::shared_ptr<const anim::ClipData> data;
     // Monotonic version bumped whenever `data` is replaced at runtime (prevents raw ClipData* ABA reuse in caches).
-    uint64_t data_version = 0;
+    mutable uint64_t data_version = 0;
     // Runtime-authored curves (AnimationClip.SetCurve / ClearCurves / EnsureQuaternionContinuity).
     std::shared_ptr<anim::RuntimeClipCurves> runtime_curves;
+    // Tier-1 Animator float parameter curve attribute hashes (typeID == ClassID::Animator, path == 0,
+    // customType == 0, !isPPtr, !isInt), populated at header load without decoding ClipData bindings/curves.
+    mutable std::vector<uint32_t> param_curve_hashes;
+    mutable bool param_curve_hashes_loaded = false;
+
+    bool bindings_loaded() const noexcept { return bindings_loaded_.load(std::memory_order_acquire); }
+    bool curves_loaded() const noexcept { return curves_loaded_.load(std::memory_order_acquire); }
+    void sync_param_curve_hashes_from_data();
 
     // Ensures ClipData bindings, events, and PPtr tables are decoded (Tier 2a; curve arrays remain unloaded).
     const std::shared_ptr<const anim::ClipData>& ensure_bindings() const {
@@ -106,6 +115,8 @@ public:
     std::vector<AnimationClip*> clips;
     // Cached deduplicated binding plan built on demand by animation/animator_binding.cpp; cleared on retire.
     mutable std::shared_ptr<anim::CompiledControllerBindings> binding_plan;
+    // Lightweight Tier-1 parameter-curve plan built without triggering Tier-2a ensure_bindings(); cleared on retire.
+    mutable std::shared_ptr<anim::ParameterCurvePlan> param_curve_plan;
 
     // For AnimatorOverrideController (ClassID 221):
     // Versioned override list so O(1) version checks replace O(N) vector comparisons whenever

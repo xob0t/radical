@@ -15,6 +15,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "animation/animator_internal.h"
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
@@ -148,6 +149,26 @@ const ser::FieldTable kBindingTable = {"GenericBinding", kBindingFields, sizeof 
 const ser::ArrayOps kBindingVec = {&kBindingTable, ser::vec_resize<std::vector<BindingData>>,
                                    ser::vec_at<std::vector<BindingData>>};
 
+// Lightweight binding subset decoded at Tier 1 to extract Animator parameter curve hashes without
+// retaining GenericBinding arrays or decoding script PPtrs / ClipData.
+struct HeaderBindingData {
+    uint32_t path = 0, attribute = 0;
+    int32_t type_id = 0;
+    uint8_t custom_type = 0, is_pptr = 0, is_int = 0;
+};
+const ser::Field kHeaderBindingFields[] = {
+    {"path", ser::FieldKind::U32, RADICAL_SER_OFF(HeaderBindingData, path)},
+    {"attribute", ser::FieldKind::U32, RADICAL_SER_OFF(HeaderBindingData, attribute)},
+    {"typeID", ser::FieldKind::I32, RADICAL_SER_OFF(HeaderBindingData, type_id)},
+    {"customType", ser::FieldKind::U8, RADICAL_SER_OFF(HeaderBindingData, custom_type)},
+    {"isPPtrCurve", ser::FieldKind::U8, RADICAL_SER_OFF(HeaderBindingData, is_pptr)},
+    {"isIntCurve", ser::FieldKind::U8, RADICAL_SER_OFF(HeaderBindingData, is_int), nullptr, nullptr, true},
+};
+const ser::FieldTable kHeaderBindingTable = {"GenericBinding.Header", kHeaderBindingFields,
+                                             uint32_t(std::size(kHeaderBindingFields))};
+const ser::ArrayOps kHeaderBindingVec = {&kHeaderBindingTable, ser::vec_resize<std::vector<HeaderBindingData>>,
+                                         ser::vec_at<std::vector<HeaderBindingData>>};
+
 struct EventData {
     float time = 0;
     std::string function, data;
@@ -228,6 +249,7 @@ struct ClipHeaderRaw {
     float sample_rate = 60.0f;
     float start_time = 0.0f, stop_time = 0.0f;
     bool loop_time = false;
+    std::vector<HeaderBindingData> bindings;
     ser::BlobRef pptrs_span;
     ser::BlobRef events_span;
 };
@@ -239,6 +261,8 @@ const ser::Field kClipHeaderFields[] = {
     {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipHeaderRaw, start_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipHeaderRaw, stop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipHeaderRaw, loop_time), nullptr, nullptr, true},
+    {"m_ClipBindingConstant.genericBindings", ser::FieldKind::Array, RADICAL_SER_OFF(ClipHeaderRaw, bindings), nullptr,
+     &kHeaderBindingVec, true},
     {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipHeaderRaw, pptrs_span), nullptr,
      nullptr, true},
     {"m_Events", ser::FieldKind::RawSpan, RADICAL_SER_OFF(ClipHeaderRaw, events_span), nullptr, nullptr, true},
@@ -662,6 +686,16 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         c->loop_time = hdr.loop_time;
         c->has_pptr_curves = hdr.pptrs_span.size > 4;
         c->has_events = hdr.events_span.size > 4;
+        for (const HeaderBindingData& b : hdr.bindings) {
+            if (b.type_id == int32_t(ClassID::Animator) && b.path == 0 && b.custom_type == 0 && !b.is_pptr && !b.is_int)
+                c->param_curve_hashes.push_back(b.attribute);
+        }
+        if (c->param_curve_hashes.size() > 1) {
+            std::sort(c->param_curve_hashes.begin(), c->param_curve_hashes.end());
+            c->param_curve_hashes.erase(std::unique(c->param_curve_hashes.begin(), c->param_curve_hashes.end()),
+                                        c->param_curve_hashes.end());
+        }
+        c->param_curve_hashes_loaded = true;
         c->source = ser::ObjectRef::from(h);
         return c;
     }
@@ -721,6 +755,7 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     d->curves_loaded.store(true, std::memory_order_relaxed);
     d->ensure_meta();
     c->data = std::move(d);
+    c->sync_param_curve_hashes_from_data();
     return c;
 }
 
@@ -2123,12 +2158,32 @@ void ClipData::sample_subset(float t, float* out, const CurveSubset& subset, Str
 
 namespace radical {
 
+void AnimationClip::sync_param_curve_hashes_from_data() {
+    param_curve_hashes.clear();
+    if (data) {
+        for (const anim::Binding& b : data->bindings) {
+            if (b.type_id == int32_t(ClassID::Animator) && b.path == 0 && b.custom_type == 0 && !b.is_pptr && !b.is_int)
+                param_curve_hashes.push_back(b.attribute);
+        }
+        if (param_curve_hashes.size() > 1) {
+            std::sort(param_curve_hashes.begin(), param_curve_hashes.end());
+            param_curve_hashes.erase(std::unique(param_curve_hashes.begin(), param_curve_hashes.end()),
+                                     param_curve_hashes.end());
+        }
+    }
+    param_curve_hashes_loaded = true;
+}
+
 const std::shared_ptr<const anim::ClipData>& AnimationClip::load_bindings_slow() const {
     std::lock_guard<platform::Mutex> lock(anim::g_clip_load_mutex);
     if (!source || destroyed || destroying || bindings_loaded_.load(std::memory_order_acquire)) return data;
     bool curves_ready = true;
     auto d = anim::decode_clip_bindings_from_source(source, name.c_str(), curves_ready);
     if (d) data = std::move(d);
+    if (!param_curve_hashes.empty() && (!data || data->bindings.empty())) {
+        param_curve_hashes.clear();
+        data_version = anim::bump_clip_data_mutation_epoch();
+    }
     if (curves_ready) curves_loaded_.store(true, std::memory_order_release);
     bindings_loaded_.store(true, std::memory_order_release);
     return data;
@@ -2140,12 +2195,20 @@ const std::shared_ptr<const anim::ClipData>& AnimationClip::load_curves_slow() c
     if (!bindings_loaded_.load(std::memory_order_acquire)) {
         auto d = anim::decode_clip_full_from_source(source, name.c_str());
         if (d) data = std::move(d);
+        if (!param_curve_hashes.empty() && (!data || data->bindings.empty())) {
+            param_curve_hashes.clear();
+            data_version = anim::bump_clip_data_mutation_epoch();
+        }
         bindings_loaded_.store(true, std::memory_order_release);
         curves_loaded_.store(true, std::memory_order_release);
         return data;
     }
     if (data && !data->bindings.empty() && !data->curves_loaded.load(std::memory_order_acquire)) {
         anim::decode_clip_curves_into(*const_cast<anim::ClipData*>(data.get()), source, name.c_str());
+        if (!param_curve_hashes.empty() && data->bindings.empty()) {
+            param_curve_hashes.clear();
+            data_version = anim::bump_clip_data_mutation_epoch();
+        }
     }
     curves_loaded_.store(true, std::memory_order_release);
     return data;

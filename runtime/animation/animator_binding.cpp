@@ -1279,6 +1279,158 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
     return plan;
 }
 
+std::shared_ptr<const ParameterCurvePlan> parameter_curve_plan(const RuntimeAnimatorController* ctrl) {
+    if (!ctrl) return nullptr;
+    const RuntimeAnimatorController* chain[8];
+    int chain_len = 0;
+    const RuntimeAnimatorController* cur = ctrl;
+    const RuntimeAnimatorController* owner = nullptr;
+    while (cur && chain_len < 8) {
+        chain[chain_len++] = cur;
+        if (cur->data) {
+            owner = cur;
+            break;
+        }
+        cur = (cur->base_controller && object_from_ptr(reinterpret_cast<intptr_t>(cur->base_controller)))
+                  ? cur->base_controller
+                  : nullptr;
+    }
+    if (!owner || !owner->data) {
+        ctrl->param_curve_plan.reset();
+        return nullptr;
+    }
+    const bool is_override = (owner != ctrl) || !ctrl->overrides.empty();
+    const uint64_t cur_clip_gen = class_generation(ClassID::AnimationClip);
+    const uint64_t cur_anim_asset_epoch = anim_asset_retire_epoch();
+    const uint64_t cur_mut_epoch = clip_data_mutation_epoch();
+
+    auto apply_overrides = [&](AnimationClip* raw) -> AnimationClip* {
+        if (!raw || !is_override) return raw;
+        for (int ci = chain_len - 1; ci >= 0; ci--) {
+            for (const auto& ov : chain[ci]->overrides) {
+                if (ov.first == raw && ov.second) {
+                    raw = ov.second;
+                    break;
+                }
+            }
+        }
+        return raw;
+    };
+
+    if (ParameterCurvePlan* cached = ctrl->param_curve_plan.get()) {
+        bool match = cached->data == owner->data.get() && cached->owner == owner &&
+                     cached->is_override == is_override && cached->clip_sigs.size() == owner->clips.size();
+        if (match && is_override) {
+            if (int(cached->chain_sigs.size()) != chain_len) {
+                match = false;
+            } else {
+                for (int i = 0; i < chain_len; i++) {
+                    if (cached->chain_sigs[size_t(i)].ctrl != chain[i] ||
+                        cached->chain_sigs[size_t(i)].override_version != chain[i]->overrides.version()) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (match) {
+            const bool gen_changed = cached->clip_gen != cur_clip_gen;
+            for (size_t i = 0; i < owner->clips.size(); i++) {
+                AnimationClip* base_raw = owner->clips[i];
+                AnimationClip* raw = apply_overrides(base_raw);
+                const auto& sig = cached->clip_sigs[i];
+                if (base_raw != sig.base_raw_clip || raw != sig.raw_clip) {
+                    match = false;
+                    break;
+                }
+                const bool now_live = gen_changed ? (raw && object_from_ptr(reinterpret_cast<intptr_t>(raw)) != nullptr)
+                                                  : sig.live;
+                if (now_live != sig.live) {
+                    match = false;
+                    break;
+                }
+                if (now_live) {
+                    const bool hashes_loaded = raw->param_curve_hashes_loaded;
+                    if (raw->instance_id != sig.instance_id || hashes_loaded != sig.hashes_loaded ||
+                        raw->data_version != sig.data_version) {
+                        match = false;
+                        break;
+                    }
+                    if (!hashes_loaded) {
+                        const ClipData* cd = raw->data.get();
+                        if (cd != sig.data || (cd && cd->bindings.size() != sig.binding_count)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (match) {
+                if (gen_changed) cached->clip_gen = cur_clip_gen;
+                cached->anim_asset_epoch = cur_anim_asset_epoch;
+                cached->clip_mutation_epoch = cur_mut_epoch;
+                return ctrl->param_curve_plan;
+            }
+        }
+    }
+
+    auto plan = std::make_shared<ParameterCurvePlan>();
+    plan->data = owner->data.get();
+    plan->owner = owner;
+    plan->is_override = is_override;
+    plan->clip_gen = cur_clip_gen;
+    plan->anim_asset_epoch = cur_anim_asset_epoch;
+    plan->clip_mutation_epoch = cur_mut_epoch;
+    if (is_override) {
+        plan->chain_sigs.reserve(size_t(chain_len));
+        for (int i = 0; i < chain_len; i++) plan->chain_sigs.push_back({chain[i], chain[i]->overrides.version()});
+    }
+    const size_t nclips = owner->clips.size();
+    plan->clip_sigs.reserve(nclips);
+
+    auto mark_param_hash = [&](uint32_t attr) {
+        const int32_t idx = plan->data->parameter_index(attr);
+        if (idx >= 0 && plan->data->parameters[size_t(idx)].type == kParamFloat) {
+            if (plan->curve_parameters.empty()) plan->curve_parameters.resize(plan->data->parameters.size(), 0);
+            plan->curve_parameters[size_t(idx)] = 1;
+        }
+    };
+
+    for (size_t ci = 0; ci < nclips; ci++) {
+        AnimationClip* base_raw = owner->clips[ci];
+        AnimationClip* raw = apply_overrides(base_raw);
+        const bool live = raw && object_from_ptr(reinterpret_cast<intptr_t>(raw)) != nullptr;
+        if (!live) {
+            plan->clip_sigs.push_back({base_raw, raw, false, 0, nullptr, 0, 0, false});
+            continue;
+        }
+        if (raw->param_curve_hashes_loaded) {
+            plan->clip_sigs.push_back({base_raw, raw, true, raw->instance_id, nullptr, raw->data_version, 0, true});
+            if (!raw->param_curve_hashes.empty() &&
+                (!raw->bindings_loaded() || (raw->data && !raw->data->bindings.empty()))) {
+                for (uint32_t h : raw->param_curve_hashes) mark_param_hash(h);
+            }
+        } else {
+            const ClipData* cd = raw->data.get();
+            if (!cd && raw->source) cd = raw->ensure_bindings().get();
+            plan->clip_sigs.push_back(
+                {base_raw, raw, true, raw->instance_id, cd, raw->data_version, cd ? cd->bindings.size() : 0, false});
+            if (cd) {
+                for (const Binding& b : cd->bindings) {
+                    if (int32_t idx = float_parameter(plan->data, b); idx >= 0) {
+                        if (plan->curve_parameters.empty())
+                            plan->curve_parameters.resize(plan->data->parameters.size(), 0);
+                        plan->curve_parameters[size_t(idx)] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    ctrl->param_curve_plan = plan;
+    return plan;
+}
+
 
 // A new child or material can require resolving paths again while the controller is kept.
 // Retain defaults only for the same property on the same object. Material properties depend
