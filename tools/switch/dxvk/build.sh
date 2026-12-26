@@ -43,6 +43,6 @@ aarch64-none-elf-g++ -O2 -fPIC -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=
     -I prefix/include/windows -I prefix/include/directx "$here/smoke.cpp" \
     -specs="$DEVKITPRO/libnx/switch.specs" -L"$DEVKITPRO/libnx/lib" \
     -L"$DEVKITPRO/portlibs/switch/lib" -Lprefix/lib \
-    "$here/cache_bind.cpp" -Wl,--wrap=nouveau_horizon_gm20b_build_cache_acquire \
     -lradical_dxvk -lvulkan -lexpat -lz -lzstd -lnx -o smoke.elf
-elf2nro smoke.elf smoke.nro
+nacptool --create "Radical DXVK Test" "Radical" "1.0" smoke.nacp
+elf2nro smoke.elf smoke.nro --icon="$DEVKITPRO/libnx/default_icon.jpg" --nacp=smoke.nacp

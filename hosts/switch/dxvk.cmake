@@ -7,10 +7,6 @@ foreach(_file IN ITEMS lib/libradical_dxvk.a lib/libvulkan.a include/directx/d3d
   endif()
 endforeach()
 target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
-# Link the command preamble directly into consumers so ld sees its definition
-# before processing the static Vulkan archive.
-target_sources(radical_runtime INTERFACE "${CMAKE_CURRENT_LIST_DIR}/../../tools/switch/dxvk/cache_bind.cpp")
-target_link_options(radical_runtime INTERFACE "-Wl,--wrap=nouveau_horizon_gm20b_build_cache_acquire")
 target_include_directories(radical_runtime SYSTEM PRIVATE
   "${_switch_dxvk}/include/directx" "${_switch_dxvk}/include/windows")
 target_compile_definitions(radical_runtime PRIVATE RADICAL_DXVK_NATIVE=1)

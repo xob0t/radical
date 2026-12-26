@@ -21,7 +21,7 @@ docker run --rm -e JOBS=4 \
 ```
 
 The standalone `work/switch-dxvk/smoke.nro` needs no game files. It creates a
-1280×720 flip-model swap chain, clears it green, checks a GPU readback and
+1280Р“вЂ”720 flip-model swap chain, clears it green, checks a GPU readback and
 presents once. It replaces `sdmc:/radical-dxvk.log`. A pass requires
 `pixel ff00ff00`, `green 00000000`, `present 00000000` and `done 00000000`.
 A zero pixel or missing final record is a failed check.
@@ -47,11 +47,11 @@ physical display mode.
   uses MIT and component-specific licenses. The build extracts only
   `libvulkan.a` from a SHA-256-pinned public `autorunhq/switch-dev` image
   layer. Review upstream license notices before distributing a linked NRO.
-  The [channel preamble](../tools/switch/dxvk/cache_bind.cpp) is specific to
-  that archive. Its first cache acquire uses the 3D subchannel before the
-  first draw. An explicit Maxwell 3D class bind makes that initialization
-  order work on Eden. Recheck the wrapper on any driver update.
-* Eden can reach device and resource creation. Its OpenGL renderer reports
-  an unimplemented Maxwell `IMUL (cbuf)` while copying back the clear,
-  yielding a zero pixel. This is an experimental backend. Neither complete
-  rendering in Eden nor real hardware performance is verified.
+* The smoke check passed on a local build of Ryujinx 1.4.0
+  (`a2b812725bc48c27f7bab7cf45b3c41a127f1019`) with a fix to record fixed
+  GPU virtual address reservations at the requested offset. The unmodified
+  emulator recorded the start of the free range instead, so NVK failed to
+  map the first buffer. The NRO includes the default libnx icon and NACP
+  metadata for this emulator. Eden failed on the first NVK channel
+  submission. This backend is experimental. A successful device check
+  does not establish game compatibility or console performance.
