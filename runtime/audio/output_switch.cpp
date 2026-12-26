@@ -33,6 +33,7 @@ public:
             return false;
         }
         for (unsigned i = 0; i < 2; ++i) {
+            pages_[i] = {};
             pages_[i].buffer = samples_[i];
             pages_[i].buffer_size = pages_[i].data_size = sizeof samples_[i];
         }
@@ -66,6 +67,8 @@ private:
         }
         next_ = nullptr;
         uint32_t count = 0;
+        // libnx gives GetReleasedAudioOutBuffer one pointer-sized output slot.
+        // It checks for another ready page before waiting on the next call.
         const Result rc = audoutWaitPlayFinish(&next_, &count, uint64_t(timeout_ms) * 1000000);
         if (rc == KERNELRESULT(TimedOut)) return false;
         if (R_FAILED(rc)) {

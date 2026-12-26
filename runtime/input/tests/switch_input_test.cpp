@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     pads_by_id[3]->connected = true;
     pads_by_id[3]->buttons = HidNpadButton_Plus;
     pad.sticks[0] = {-JOYSTICK_MAX, JOYSTICK_MAX};
-    pad.sticks[1] = {JOYSTICK_MAX, -JOYSTICK_MAX};
+    pad.sticks[1] = {JOYSTICK_MAX, -32768};
     const int masks[] = {HidNpadButton_B, HidNpadButton_A, HidNpadButton_Y, HidNpadButton_X, HidNpadButton_L,
                          HidNpadButton_R, HidNpadButton_Minus, HidNpadButton_Plus, HidNpadButton_StickL, HidNpadButton_StickR};
     for (int i = 0; i < 10; ++i) {

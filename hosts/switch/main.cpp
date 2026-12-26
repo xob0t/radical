@@ -107,7 +107,8 @@ bool parse_run(int argc, char** argv, Run& run) {
         }
     }
     if (shots) {
-        if (!*shots || shots[std::strspn(shots, "0123456789,")]) return false;
+        if (!*shots || *shots == ',' || shots[std::strlen(shots) - 1] == ',' ||
+            std::strstr(shots, ",,") || shots[std::strspn(shots, "0123456789,")]) return false;
         setenv("RADICAL_RENDER_SHOT", shots, 1);
         setenv("RADICAL_RENDER_PROBE_DIR", "run/render", 1);
     }
@@ -127,6 +128,7 @@ bool parse_run(int argc, char** argv, Run& run) {
 int main(int argc, char** argv) {
     using namespace radical;
     if (chdir("sdmc:/switch/" RADICAL_SWITCH_ID) != 0 || !platform::make_dir("run")) return 1;
+    setenv("DXVK_LOG_PATH", "run", 1);
     Run run;
     const bool valid = parse_run(argc, argv, run);
     log_open("run/radical.log");
@@ -144,5 +146,7 @@ int main(int argc, char** argv) {
         if (R_FAILED(rc)) RERROR("switch", "Game thread failed (0x%x)", unsigned(rc));
     }
     RLOG("switch", "RESULT exit %d", run.result);
-    return log_close() ? run.result : 1;
+    // Skip static destructors while process-lifetime DXVK and managed workers
+    // may still use their globals. Keep libnx's normal return to the loader.
+    std::_Exit(log_close() ? run.result : 1);
 }

@@ -21,7 +21,7 @@ docker run --rm -e JOBS=4 \
 ```
 
 The standalone `work/switch-dxvk/smoke.nro` needs no game files. It creates a
-1280Р“вЂ”720 flip-model swap chain, clears it green, checks a GPU readback and
+1280x720 flip-model swap chain, clears it green, checks a GPU readback and
 presents once. It replaces `sdmc:/radical-dxvk.log`. A pass requires
 `pixel ff00ff00`, `green 00000000`, `present 00000000` and `done 00000000`.
 A zero pixel or missing final record is a failed check.
@@ -47,11 +47,17 @@ physical display mode.
   uses MIT and component-specific licenses. The build extracts only
   `libvulkan.a` from a SHA-256-pinned public `autorunhq/switch-dev` image
   layer. Review upstream license notices before distributing a linked NRO.
-* The smoke check passed on a local build of Ryujinx 1.4.0
-  (`a2b812725bc48c27f7bab7cf45b3c41a127f1019`) with a fix to record fixed
-  GPU virtual address reservations at the requested offset. The unmodified
-  emulator recorded the start of the free range instead, so NVK failed to
-  map the first buffer. The NRO includes the default libnx icon and NACP
-  metadata for this emulator. Eden failed on the first NVK channel
-  submission. This backend is experimental. A successful device check
-  does not establish game compatibility or console performance.
+* Tests used a modified [Ryujinx 1.4.0](https://github.com/Ryubing/Ryujinx)
+  (`a2b812725bc48c27f7bab7cf45b3c41a127f1019`) with software Vulkan.
+  Stock builds failed to reserve NVK's fixed GPU addresses correctly.
+  Running complete games also needed fixes for adjacent free ranges,
+  NVK buffer spans, indirect vertex uniforms, Maxwell PRMT instructions
+  and ARM64 instruction translation. Use a fresh emulator profile with an
+  empty Mesa shader cache for each test. A reused cache caused a compute
+  shader decoding failure. Eden failed at the first NVK channel submission.
+* The standalone check exercises device creation, clearing, readback and
+  presentation. For a game, capture multiple frames with the
+  [bounded diagnostic options](switch.md#bounded-diagnostics).
+  Check the images and both guest and emulator logs. A clear can pass
+  while vertex shader constants are read incorrectly and draws disappear.
+  Software emulation cannot establish console performance or compatibility.

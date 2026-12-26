@@ -2,6 +2,7 @@
 // position: Switch B/A/Y/X are Xbox A/B/X/Y. ZL and ZR are digital triggers.
 #include <switch.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -17,6 +18,7 @@ bool connected[kPads]{};
 bool ready = false;
 
 void start_pads() {
+    if (ready) return;
     const char* window = std::getenv("RADICAL_WINDOW");
     if (window && std::strcmp(window, "hidden") == 0) return;
 
@@ -37,12 +39,13 @@ void apply(int number, const PadState& pad) {
     for (auto mask : buttons) joystick_button(number, button++, held(mask));
 
     const auto left = padGetStickPos(&pad, 0), right = padGetStickPos(&pad, 1);
+    const auto axis = [](int v) { return std::clamp(float(v) / JOYSTICK_MAX, -1.0f, 1.0f); };
     const float lt = held(HidNpadButton_ZL), rt = held(HidNpadButton_ZR);
-    joystick_axis(number, 0, float(left.x) / JOYSTICK_MAX);
-    joystick_axis(number, 1, -float(left.y) / JOYSTICK_MAX);
+    joystick_axis(number, 0, axis(left.x));
+    joystick_axis(number, 1, -axis(left.y));
     joystick_axis(number, 2, lt - rt);
-    joystick_axis(number, 3, float(right.x) / JOYSTICK_MAX);
-    joystick_axis(number, 4, -float(right.y) / JOYSTICK_MAX);
+    joystick_axis(number, 3, axis(right.x));
+    joystick_axis(number, 4, -axis(right.y));
     joystick_axis(number, 5, held(HidNpadButton_Right) - held(HidNpadButton_Left));
     joystick_axis(number, 6, held(HidNpadButton_Up) - held(HidNpadButton_Down));
     joystick_axis(number, 8, lt);

@@ -943,6 +943,20 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_test(NAME audio_async_lazy_wav
            COMMAND radical_audio_async_lazy_test wav
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Run the real mixer against simulated audout on the host. Give this test's device factory
+  # its own name so it can link alongside the host's factory in radical_audio.
+  radical_add_test(switch_audio
+    SOURCES runtime/audio/tests/switch_audio_test.cpp runtime/audio/output_switch.cpp
+    INCLUDES runtime/audio/tests LIBS radical_audio DEFINES make_device_output=make_switch_test_output
+    COMPILE_OPTIONS -Wno-unused-parameter)
+
+  radical_add_test(switch_input
+    SOURCES runtime/input/tests/switch_input_test.cpp runtime/input/input_switch.cpp
+            runtime/input/input.cpp runtime/input/script.cpp
+    INCLUDES runtime/input/tests LIBS radical_log)
+  add_test(NAME switch_input_hidden COMMAND radical_switch_input_test hidden)
+  add_test(NAME switch_input_script COMMAND radical_switch_input_test script)
+
   # Legacy Input manager: axis smoothing/snap/deadzone, key transitions, input-script parsing and touch-to-mouse.
   radical_add_test(input SOURCES tests/input/input_test.cpp RUNTIME BUILD_DIR)
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).

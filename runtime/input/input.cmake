@@ -23,13 +23,3 @@ elseif(RADICAL_SWITCH)
 elseif(RADICAL_LINUX_X64)
   target_sources(radical_runtime PRIVATE runtime/input/input_headless.cpp)  # null devices + RADICAL_INPUT_SCRIPT
 endif()
-
-if(WIN32 OR RADICAL_LINUX_X64)
-  # The root defines radical_add_test after including the runtime modules.
-  cmake_language(DEFER CALL radical_add_test switch_input
-    SOURCES runtime/input/tests/switch_input_test.cpp runtime/input/input_switch.cpp
-            runtime/input/input.cpp runtime/input/script.cpp
-    INCLUDES runtime/input/tests LIBS radical_log)
-  cmake_language(DEFER CALL add_test NAME switch_input_hidden COMMAND radical_switch_input_test hidden)
-  cmake_language(DEFER CALL add_test NAME switch_input_script COMMAND radical_switch_input_test script)
-endif()

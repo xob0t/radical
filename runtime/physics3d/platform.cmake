@@ -74,9 +74,11 @@ elseif(VITA OR RADICAL_SWITCH)
   if(RADICAL_SWITCH)
     set(thread_header "switch.h")
     set(thread_yield "svcSleepThread(0)")
+    set(thread_id "int(threadGetCurHandle())")
   else()
     set(thread_header "psp2/kernel/threadmgr.h")
     set(thread_yield "sceKernelDelayThread(1)")
+    set(thread_id "int(uintptr_t(pthread_self()))")
   endif()
   # Adapt PsUnixThread.cpp for newlib: no <bits/local_lim.h> or Linux syscalls, and Vita's
   # sched_yield() does not yield equal-priority FIFO threads on Core 2 (use sceKernelDelayThread(1)
@@ -85,7 +87,7 @@ elseif(VITA OR RADICAL_SWITCH)
     "#include <bits/local_lim.h>" ""
     "#include <unistd.h>" "#include <unistd.h>\n#include <${thread_header}>"
     "#if !PX_PS4\n#include <sys/syscall.h>" "#if 0"
-    "syscall(__NR_gettid)" "int(uintptr_t(pthread_self()))"
+    "syscall(__NR_gettid)" "${thread_id}"
     "sched_yield();" "${thread_yield};"
     "#elif !PX_APPLE_FAMILY // Apple" "#elif 0 // Apple"
     "#if !PX_APPLE_FAMILY" "#if !PX_APPLE_FAMILY && !defined(__SWITCH__)")

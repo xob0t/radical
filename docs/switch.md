@@ -10,7 +10,7 @@ Run these commands from Radical's root on a Linux Docker host. The first build f
 
 ```sh
 mkdir -p work
-docker run --rm -v "$PWD:/src" -w /src devkitpro/devkita64 \
+docker run --rm -v "$PWD:/src" -w /src devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282 \
   bash -ec 'cmake -G Ninja -B work/switch-test -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"
   cmake --build work/switch-test --target radical_switch_nro -j 6'

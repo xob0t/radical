@@ -3,7 +3,9 @@
 .p2align 4
 .macro table name, handler
 .global \name
+.type \name, %function
 \name:
+    .cfi_startproc
 .set idx, 0
 .rept 16384
     mov x16, #idx
@@ -15,6 +17,9 @@
 table radical_a64_stubs, .Lstub
 .Lstub:
     stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
     mov x29, sp
     mov x3, x8
     mov x2, x30
@@ -27,12 +32,20 @@ table radical_a64_stubs, .Lstub
     movi v2.16b, #0
     movi v3.16b, #0
     ldp x29, x30, [sp], #16
+    .cfi_restore x29
+    .cfi_restore x30
+    .cfi_def_cfa_offset 0
     ret
+    .cfi_endproc
+.size radical_a64_stubs, .-radical_a64_stubs
 
 table radical_a64_counters, .Lcount
 .Lcount:
     // Preserve all argument registers, the indirect result address and the original stack arguments.
     stp x29, x30, [sp, #-224]!
+    .cfi_def_cfa_offset 224
+    .cfi_offset x29, -224
+    .cfi_offset x30, -216
     mov x29, sp
     stp x0, x1, [sp, #16]
     stp x2, x3, [sp, #32]
@@ -57,4 +70,9 @@ table radical_a64_counters, .Lcount
     ldp x2, x3, [sp, #32]
     ldp x0, x1, [sp, #16]
     ldp x29, x30, [sp], #224
+    .cfi_restore x29
+    .cfi_restore x30
+    .cfi_def_cfa_offset 0
     br x16
+    .cfi_endproc
+.size radical_a64_counters, .-radical_a64_counters
