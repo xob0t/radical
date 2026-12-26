@@ -168,6 +168,7 @@ struct ClipData {
     // Precomputed evaluation hints (populated at load time, or lazily on first evaluate for synthetic clips):
     // - all_const_quats_unit: every constant Transform rotation quaternion is already unit-length (skips sqrt+div).
     // - has_duplicate_slot_keys: true if two bindings could target the same (path, type_id, canonical attribute).
+    mutable uint32_t pptr_count = 0;
     mutable bool meta_ready = false;
     mutable bool all_const_quats_unit = false;
     mutable bool has_duplicate_slot_keys = false;

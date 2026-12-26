@@ -185,14 +185,17 @@ struct Leaf {
     float duration_scale;
 };
 
-struct LayerMotions {
-    std::vector<Contribution> list;
+struct LayerWeights {
     // The weights of the layer's current (0) and next (1) states, and whether each writes defaults.
     float state_weight[2] = {1, 0};
     bool state_wd[2] = {true, true};
     // The part of the layer's weight whose state writes defaults: what properties no state of the layer animates
     // get of their default.
     float wd_weight = 1;
+};
+
+struct LayerMotions : LayerWeights {
+    std::vector<Contribution> list;
 };
 
 struct PendingEvent {
@@ -649,6 +652,7 @@ struct EvalScratch {
     std::vector<PendingEvent> events;
     std::vector<int32_t> touched;
     std::vector<int32_t> applied_scripts;
+    std::vector<int32_t> receivers;
     std::vector<Slot> previous_slots;
 };
 
@@ -879,9 +883,7 @@ struct EvaluatingScope {
     AnimatorRuntime* rt;
     std::unique_ptr<EvalScratch> scratch;
     explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) {
-        // The scratch pool is a plain global: Animators evaluate on the main thread only. A worker that
-        // evaluated them (parked #313) would need its own pool; thread_local is emulated TLS on MinGW
-        // and vitasdk, too slow here.
+        // Only preparation and commit borrow from this pool. Frame workers use their own scratch.
         assert(!profile::detail::g_main_set.load(std::memory_order_relaxed) || profile::on_main());
         rt->evaluating = true;
         auto& pool = eval_scratch_pool();

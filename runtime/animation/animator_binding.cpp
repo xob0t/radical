@@ -877,22 +877,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
         case Kind::Human: {
             auto& rig = static_cast<Animator*>(o)->human;
             if (!rig) return false;
-            rig->has_pose = true;
-            bool changed = false;
-            for (int k = 0; k < s.width; ++k) {
-                const auto i = s.index + k;
-                const float value = std::isfinite(v[k]) ? v[k] : human_default(i);
-                changed |= rig->values[i] != value;
-                rig->present[i] = animated;
-                rig->values[i] = value;
-            }
-            if (s.index >= 137) {
-                bool& translated = rig->translated[(s.index-137)/3];
-                changed |= !translated;
-                translated = true;
-            }
-            if (changed && s.index >= 7) rig->dirty = true;
-            return changed;
+            return rig->write(s.index, s.width, v, animated);
         }
         case Kind::Root: return false;
     }

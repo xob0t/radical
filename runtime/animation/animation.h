@@ -233,6 +233,12 @@ void register_float_field(int32_t class_id, const char* attribute, uint32_t byte
 // property setters like Collider2D to distinguish controller writes from external/Timeline/write_defaults writes).
 bool in_controller_write() noexcept;
 
+// RADICAL_PARALLEL_ANIM defaults on. Counts exclude stationary cache hits.
+bool parallel_anim_enabled();
+void set_parallel_anim_for_test(int mode);  // -1 restores the environment setting.
+size_t parallel_anim_jobs_for_test();
+size_t parallel_anim_commits_for_test();
+
 // Test/diagnostic hooks for RADICAL_ANIM_SKIP_UNCHANGED (-1: read env, 0: force off, 1: force on).
 struct SkipWriteStats {
     uint64_t whole_skipped_animators = 0;

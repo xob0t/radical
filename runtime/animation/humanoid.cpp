@@ -348,7 +348,56 @@ Vector3 track_position(const float* v) { return {v[0], v[1], v[2]}; }
 Quaternion track_rotation(const float* v) { return normalized({v[3], v[4], v[5], v[6]}); }
 } // namespace
 
-void apply_human(Animator* a, HumanRig& r, float epsilon) {
+bool HumanPose::write(uint32_t index, uint8_t width, const float* v, bool animated) {
+    has_pose = true;
+    bool changed = false;
+    for (int k = 0; k < width; ++k) {
+        const auto i = index + k;
+        const float value = std::isfinite(v[k]) ? v[k] : human_default(i);
+        changed |= values[i] != value;
+        present[i] = animated;
+        values[i] = value;
+    }
+    if (index >= 137) {
+        bool& flag = translated[(index-137)/3];
+        changed |= !flag;
+        flag = true;
+    }
+    if (changed && index >= 7) dirty = true;
+    return changed;
+}
+
+static constexpr int translated_joints[] = {7,8,54,9,10, 1,3,5,19, 2,4,6,20, 11,13,15,17, 12,14,16,18};
+
+void sample_joints(const HumanRig& r, const HumanPose& pose, HumanJoints& out) {
+    const auto& d = r.avatar->data;
+    const auto& joints = r.joints;
+    if (d.tdof) {
+        for (int i = 0; i < 21; ++i) {
+            const auto& j = joints[translated_joints[i]];
+            if (!j.transform || size_t(j.node) >= d.human_pose.size() || !pose.translated[i]) continue;
+            auto offset = mul(track_position(pose.values + 137 + 3*i), d.scale);
+            out.position[i] = add(d.human_pose[j.node].t, rotate(j.axes.pre, offset));
+        }
+    }
+    Quaternion carry[55];
+    std::fill_n(carry, 55, identity);
+    for (int i = 1; i < 55; ++i) {
+        const auto& j = joints[i];
+        if (!j.transform || size_t(j.node) >= d.human.nodes.size() ||
+            size_t(d.human.nodes[j.node].axes) >= d.human.axes.size()) continue;
+        float twist = 1;
+        if (i <= 2) twist = d.upper_leg_twist;
+        else if (i <= 4) twist = d.leg_twist;
+        else if (i == 13 || i == 14) twist = d.arm_twist;
+        else if (i == 15 || i == 16) twist = d.forearm_twist;
+        Quaternion q = muscle_rotation(j, pose.values, twist, carry[i]);
+        if (twist != 1) carry[i+2] = carry[i];
+        out.rotation[i] = q;
+    }
+}
+
+void apply_human(Animator* a, HumanRig& r, float epsilon, const HumanJoints* sampled) {
     const auto& d = r.avatar->data;
     auto& joints = r.joints;
     Transform* root = a->game_object->transform();
@@ -363,32 +412,24 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
         shared = true;
         return allow_controller_transform_write(t, kind, depth, true);
     };
+    HumanJoints local;
+    if (!sampled) {
+        sample_joints(r, r, local);
+        sampled = &local;
+    }
     if (d.tdof) {
-        constexpr int translated[] = {7,8,54,9,10, 1,3,5,19, 2,4,6,20, 11,13,15,17, 12,14,16,18};
         for (int i = 0; i < 21; ++i) {
-            auto& j = joints[translated[i]];
-            int attr = 137 + 3*i;
+            const auto& j = joints[translated_joints[i]];
             if (!j.transform || size_t(j.node) >= d.human_pose.size() ||
                 !r.translated[i] || !writable(j.transform, Kind::Position)) continue;
-            auto offset = mul(track_position(r.values + attr), d.scale);
-            local_position(writes, j.transform, add(d.human_pose[j.node].t, rotate(j.axes.pre, offset)), epsilon);
+            local_position(writes, j.transform, sampled->position[i], epsilon);
         }
     }
-
-    Quaternion carry[55];
-    std::fill_n(carry, 55, identity);
     for (int i = 1; i < 55; ++i) {
         const auto& j = joints[i];
         if (!j.transform || size_t(j.node) >= d.human.nodes.size() ||
             size_t(d.human.nodes[j.node].axes) >= d.human.axes.size()) continue;
-        float twist = 1;
-        if (i <= 2) twist = d.upper_leg_twist;
-        else if (i <= 4) twist = d.leg_twist;
-        else if (i == 13 || i == 14) twist = d.arm_twist;
-        else if (i == 15 || i == 16) twist = d.forearm_twist;
-        Quaternion q = muscle_rotation(j, r.values, twist, carry[i]);
-        if (twist != 1) carry[i+2] = carry[i];
-        if (writable(j.transform, Kind::Rotation)) local_rotation(writes, j.transform, q, epsilon);
+        if (writable(j.transform, Kind::Rotation)) local_rotation(writes, j.transform, sampled->rotation[i], epsilon);
     }
 
     // Measure in hips space so this frame never feeds the previous hips transform back into the pose.

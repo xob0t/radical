@@ -17,7 +17,7 @@
 
 #include "core/env_switch.h"
 #include "core/log.h"
-#include "core/native_thread.h"
+#include "core/frame_workers.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
 #include "render/objects.h"
@@ -2264,88 +2264,7 @@ struct SkinChunk {
     uint32_t first, end;
 };
 
-class SkinWorkers {
-    using Thread = platform::NativeThread;
-    struct Worker {
-        platform::WakeSignal wake;
-        std::atomic<bool> requested{false};
-        Thread thread;
-    };
-    Worker workers_[2];
-    platform::WakeSignal done_;
-    std::atomic<unsigned> remaining_{0};
-    static_assert(std::atomic<uint32_t>::is_always_lock_free);
-    std::atomic<uint32_t> next_{0};
-    bool stopping_ = false;  // Published by requested, only set between batches.
-    unsigned count_ = 0;
-
-    size_t work_count_ = 0;
-    void (*execute_)(void*, size_t) = nullptr;
-    void* work_ = nullptr;
-
-    void claim() {
-        for (;;) {
-            const uint32_t i = next_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= work_count_) return;
-            execute_(work_, i);
-        }
-    }
-
-    void run(Worker& worker) {
-        for (;;) {
-            while (!worker.requested.exchange(false, std::memory_order_acquire)) worker.wake.wait();
-            if (stopping_) return;
-            claim();
-            // The last worker publishes every worker's stores before the render thread unmaps.
-            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) done_.notify();
-        }
-    }
-
-    void wake_all() {
-        for (unsigned i = 0; i < count_; ++i) {
-            workers_[i].requested.store(true, std::memory_order_release);
-            workers_[i].wake.notify();
-        }
-    }
-
-public:
-    std::vector<SkinChunk> chunks;
-    unsigned count() const { return count_; }
-
-    SkinWorkers() {
-        unsigned limit = 2;
-#ifndef __vita__
-        const unsigned cores = std::thread::hardware_concurrency();
-        limit = cores > 1 ? std::min(2u, cores - 1) : 0;
-#endif
-        for (unsigned i = 0; i < limit; ++i) {
-            Worker& w = workers_[i];
-            if (!w.thread.start(i ? "radical_skin2" : "radical_skin1", [this, &w] { run(w); },
-                                Thread::kDefaultStack, Thread::Priority::Normal,
-                                i ? Thread::Affinity::Core2 : Thread::Affinity::Core1)) break;
-            ++count_;
-        }
-    }
-
-    ~SkinWorkers() {
-        stopping_ = true;
-        wake_all();
-        for (unsigned i = 0; i < count_; ++i) workers_[i].thread.join();
-    }
-
-    void dispatch(void* work, size_t count, void (*execute)(void*, size_t)) {
-        work_ = work;
-        work_count_ = count;
-        execute_ = execute;
-        next_.store(0, std::memory_order_relaxed);
-        remaining_.store(count_, std::memory_order_relaxed);
-        wake_all();
-        claim();
-        while (remaining_.load(std::memory_order_acquire)) done_.wait();
-    }
-};
-
-std::optional<SkinWorkers> skin_workers;
+std::vector<SkinChunk> chunks;
 size_t last_skin_chunks = 0;
 int parallel_skin_override = -1;
 
@@ -3627,7 +3546,7 @@ void finish_pose(const PoseWork& work) {
         : OrthoKind::Orthonormal;
 }
 
-void evaluate_group(void* data, size_t index) {
+void evaluate_group(void* data, size_t index, uint32_t) {
     for (auto* work = static_cast<PoseWork**>(data)[index]; work; work = work->next) {
         evaluate_local(*work);
         finish_pose(*work);
@@ -3682,17 +3601,19 @@ void detail::prepare_skin_poses(SkinPoseJob** jobs, size_t count, TransformWorld
     }
     last_pose_groups = groups.size();
     if (groups.size() > 1 && parallel_skin_enabled()) {
-        if (!skin_workers) skin_workers.emplace();
-        skin_workers->dispatch(groups.data(), groups.size(), evaluate_group);
+        FrameWorkers::dispatch(groups.data(), groups.size(), evaluate_group);
     } else {
-        for (size_t i = 0; i < groups.size(); ++i) evaluate_group(groups.data(), i);
+        for (size_t i = 0; i < groups.size(); ++i) evaluate_group(groups.data(), i, 0);
     }
 }
 
-void shutdown_skin_workers() { skin_workers.reset(); }
+void shutdown_skin_workers() {
+    FrameWorkers::shutdown();
+    std::vector<SkinChunk>().swap(chunks);
+}
 
 void detail::set_parallel_skin_for_test(int mode) { parallel_skin_override = mode; }
-size_t detail::skin_worker_count_for_test() { return skin_workers ? skin_workers->count() : 0; }
+size_t detail::skin_worker_count_for_test() { return FrameWorkers::count(); }
 size_t detail::skin_chunk_count_for_test() { return last_skin_chunks; }
 
 uint32_t detail::skin_stride(const Mesh& mesh) {
@@ -3718,8 +3639,6 @@ void detail::skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel) {
         }
     }
     if (parallel && vertices >= 1024 && last_skin_chunks >= 2 && parallel_skin_enabled()) {
-        if (!skin_workers) skin_workers.emplace();
-        auto& chunks = skin_workers->chunks;
         chunks.clear();
         chunks.reserve(last_skin_chunks);
         for (size_t i = 0; i < count; ++i) {
@@ -3729,7 +3648,7 @@ void detail::skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel) {
             for (size_t j = 1; j < offsets.size(); ++j)
                 chunks.push_back({&job, offsets[j - 1], offsets[j]});
         }
-        skin_workers->dispatch(chunks.data(), chunks.size(), [](void* data, size_t i) {
+        FrameWorkers::dispatch(chunks.data(), chunks.size(), [](void* data, size_t i, uint32_t) {
             const auto& c = static_cast<const SkinChunk*>(data)[i];
             c.job->execute(*c.job, c.first, c.end);
         });

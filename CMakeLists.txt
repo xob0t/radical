@@ -331,6 +331,7 @@ include(runtime/serialize/serialize.cmake OPTIONAL)
 # else references still get linked.
 add_library(radical_runtime OBJECT
   runtime/core/language.cpp
+  runtime/core/frame_workers.cpp
   runtime/core/object.cpp
   runtime/core/sha256.cpp
   runtime/core/data_pack_check.cpp
@@ -999,6 +1000,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   endif()
   # The Animator's state machines, clip evaluation, events and root motion, headless (no managed runtime).
   radical_add_test(animator SOURCES tests/animation/animator_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(parallel_animator SOURCES tests/animation/parallel_animator_test.cpp RUNTIME BUILD_DIR)
+  set_tests_properties(parallel_animator PROPERTIES SKIP_RETURN_CODE 77)
   # Serialized demand-load of AnimationClip (Tier 1 header -> Tier 2a bindings -> Tier 2b curves) and GC reachability.
   radical_add_test(clip_demand_load SOURCES tests/animation/clip_demand_load_test.cpp RUNTIME BUILD_DIR)
   # Crunch decoder against untrusted input. MinGW ships no libasan/libubsan, so UBSan runs in trap mode and

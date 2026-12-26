@@ -1628,9 +1628,11 @@ void ClipData::ensure_meta() const {
         return !b.is_pptr && b.type_id == 4 && b.attribute == kTransformEuler && b.curves == 3 &&
                b.first_curve >= const_base && constants.size() >= 3 && b.first_curve - const_base <= constants.size() - 3;
     };
+    pptr_count = 0;
     size_t euler_count = 0;
     for (size_t i = 0; i < bindings.size(); ++i) {
         const Binding& b = bindings[i];
+        if (b.is_pptr) ++pptr_count;
         if (constant_euler(b)) ++euler_count;
         if (b.type_id != int32_t(ClassID::Animator) || b.custom_type != kCustomAnimatorMuscle ||
             b.is_pptr || b.is_int || b.path) continue;

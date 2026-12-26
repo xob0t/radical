@@ -87,7 +87,25 @@ struct LookAt {
     Vector3 position{};
     float weight = 0, body = 0, head = 1, eyes = 0, clamp = .5f;
 };
-struct HumanRig {
+struct HumanPose {
+    bool has_pose = false, dirty = true;
+    static constexpr int channels = 137 + 3 * 21;
+    float values[channels]{};
+    bool present[channels]{};  // Authored this evaluation, excluding Write Defaults and held values.
+    bool translated[21]{};     // A default write also restores a translation DOF.
+    void begin_pose() {
+        has_pose = false;
+        std::fill_n(present, channels, false);
+    }
+    bool write(uint32_t index, uint8_t width, const float* v, bool animated);
+};
+
+struct HumanJoints {
+    Quaternion rotation[55];
+    Vector3 position[21];
+};
+
+struct HumanRig : HumanPose {
     struct Joint {
         Transform* transform = nullptr;
         int32_t id = 0;
@@ -102,16 +120,7 @@ struct HumanRig {
     int32_t root_id = 0;
     uint32_t hierarchy = 0;
     uint64_t names = 0, id_epoch = 0, retire_epoch = 0;
-    bool has_pose = false, dirty = true;
     uint64_t write_epoch = 0;
-    static constexpr int channels = 137 + 3 * 21;
-    float values[channels]{};
-    bool present[channels]{};  // Authored this evaluation, excluding Write Defaults and held values.
-    bool translated[21]{};     // A default write also restores a translation DOF.
-    void begin_pose() {
-        has_pose = false;
-        std::fill_n(present, channels, false);
-    }
     IKGoal goals[4];
     LookAt look;
     bool in_ik = false;
@@ -127,7 +136,8 @@ void human_motion(const Contribution& c, float weight, float scale, Vector3& del
 bool human_active(const Layer& layer, uint32_t attr);
 float human_default(uint32_t attr);
 inline bool human_quaternion(uint32_t attr) { return attr >= 10 && attr < 42 && attr % 7 >= 3; }
-void apply_human(Animator* a, HumanRig& rig, float epsilon = 0);
+void sample_joints(const HumanRig& rig, const HumanPose& pose, HumanJoints& out);
+void apply_human(Animator* a, HumanRig& rig, float epsilon = 0, const HumanJoints* sampled = nullptr);
 void begin_ik(Animator* a, HumanRig& rig);
 void solve_ik(HumanRig& rig);
 
