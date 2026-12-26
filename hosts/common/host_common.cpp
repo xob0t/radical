@@ -213,6 +213,19 @@ bool absolutize_env(const Platform& os, const char* name, const char* prefix = "
     return true;
 }
 
+void add_cg_job(std::map<uint64_t, gfx::gxm::CgCompileJob>& jobs, gfx::Stage stage, const std::string& label,
+                const std::string& source, const std::vector<std::string>& defines) {
+    const uint64_t key = gfx::gxm::cache_key(stage, source, defines);
+    if (jobs.count(key)) return;
+    gfx::gxm::CgCompileJob j;
+    j.key = key;
+    j.stage = stage;
+    j.label = label;
+    j.source = source;
+    j.defines = defines;
+    jobs.emplace(key, std::move(j));
+}
+
 // Exports every Vita Cg -> GXP compile job needed by the game's serialized shaders (all variants of every
 // shader that matches a built-in or game Cg program, all vertex/fragment cross-variant pair alternates, plus
 // GXM's internal programs) without loading GameAssembly or creating a GPU device.
@@ -223,22 +236,10 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
     db.discover();
 
     std::map<uint64_t, gfx::gxm::CgCompileJob> jobs;
-    auto add_job = [&](gfx::Stage stage, const std::string& label, const std::string& source,
-                       const std::vector<std::string>& defines) {
-        const uint64_t key = gfx::gxm::cache_key(stage, source, defines);
-        if (jobs.count(key)) return;
-        gfx::gxm::CgCompileJob j;
-        j.key = key;
-        j.stage = stage;
-        j.label = label;
-        j.source = source;
-        j.defines = defines;
-        jobs.emplace(key, std::move(j));
-    };
 
     // Always include GXM's two internal clear programs so runtime never needs SceShaccCg on device init.
-    add_job(gfx::Stage::Vertex, "<gxm-clear> vertex", gfx::gxm::kClearVertexCg, {});
-    add_job(gfx::Stage::Fragment, "<gxm-clear> fragment", gfx::gxm::kClearFragmentCg, {});
+    add_cg_job(jobs, gfx::Stage::Vertex, "<gxm-clear> vertex", gfx::gxm::kClearVertexCg, {});
+    add_cg_job(jobs, gfx::Stage::Fragment, "<gxm-clear> fragment", gfx::gxm::kClearFragmentCg, {});
 
     size_t shaders_seen = 0, shaders_with_cg = 0;
     bool any_legacy_prepass = false;
@@ -248,131 +249,7 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
             auto sd = render::load_shader(db, serialize::ObjectHandle{f, &info});
             if (!sd) continue;
             shaders_seen++;
-            bool had_cg = false;
-            for (const render::SubShader& sub : sd->subshaders) {
-                for (size_t pi = 0; pi < sub.passes.size(); pi++) {
-                    const render::ShaderPass& pass = sub.passes[pi];
-                    // Only materialize variants for passes with a built-in or game Cg program;
-                    // unported shaders have no Vita Cg jobs to export, and passes whose programs
-                    // restrict allowed_keywords skip disallowed variants without decompressing them.
-                    auto has_pass_cg = [&](const std::vector<render::CgProgram>& list) {
-                        for (const render::CgProgram& p : list)
-                            if (p.pass == int(pi) && p.shader == sd->name) return true;
-                        return false;
-                    };
-                    if (!has_pass_cg(render::game_cg_programs()) && !has_pass_cg(render::builtin_cg_programs()))
-                        continue;
-                    if (!any_legacy_prepass && pass.type == 0) {
-                        for (const auto& [tk, tv] : pass.tags) {
-                            if (strcasecmp(tk.c_str(), "LIGHTMODE") == 0 &&
-                                (strcasecmp(tv.c_str(), "PrePassBase") == 0 || strcasecmp(tv.c_str(), "PrePassFinal") == 0)) {
-                                any_legacy_prepass = true;
-                                break;
-                            }
-                        }
-                    }
-                    auto variant_kws = [](const render::ProgramVariant& v) -> const std::vector<std::string>& {
-                        static const std::vector<std::string> empty;
-                        if (v.materialized) return v.key.keywords;
-                        return v.deferred ? v.deferred->keyword_names : empty;
-                    };
-                    auto variant_allowed = [&](const std::vector<std::string>& kws) {
-                        auto check = [&](const std::vector<render::CgProgram>& list) {
-                            for (const render::CgProgram& p : list) {
-                                if (p.pass != int(pi) || p.shader != sd->name) continue;
-                                if (p.allowed_keywords.empty()) return true;
-                                bool ok = true;
-                                for (const std::string& k : kws)
-                                    if (std::find(p.allowed_keywords.begin(), p.allowed_keywords.end(), k) ==
-                                        p.allowed_keywords.end()) {
-                                        ok = false;
-                                        break;
-                                    }
-                                if (ok) return true;
-                            }
-                            return false;
-                        };
-                        return check(render::game_cg_programs()) || check(render::builtin_cg_programs());
-                    };
-                    auto emit_variant = [&](const render::ProgramVariant& v, const render::CgProgram* cg,
-                                            const std::vector<std::string>& extra = {}) {
-                        if (!cg) return;
-                        had_cg = true;
-                        if (cg->sprite_spot_scissor && !cg->game && cg->pass == 0) {
-                            const auto& grid = gfx::gxm::sprite_grid_job();
-                            jobs.try_emplace(grid.key, grid);
-                            const auto& grid_base = gfx::gxm::sprite_grid_base_job();
-                            jobs.try_emplace(grid_base.key, grid_base);
-                            const auto& replay = gfx::gxm::sprite_alpha_job();
-                            jobs.try_emplace(replay.key, replay);
-                            if (v.key.stage == gfx::Stage::Vertex && extra.empty()) {
-                                const std::vector<std::string> gdefs =
-                                    render::cg_defines(*cg, v.key, v.layout, {"RADICAL_SPRITE_GRID"});
-                                std::string glabel = sd->name + " pass " + std::to_string(pi) + " vs [";
-                                for (const std::string& kw : v.key.keywords) glabel += kw + " ";
-                                glabel += "RADICAL_SPRITE_GRID]";
-                                add_job(gfx::Stage::Vertex, glabel, cg->vertex, gdefs);
-                            }
-                        }
-                        const bool vert = v.key.stage == gfx::Stage::Vertex;
-                        const std::vector<std::string> defs = render::cg_defines(*cg, v.key, v.layout, extra);
-                        std::string label = sd->name + " pass " + std::to_string(pi) + (vert ? " vs" : " fs");
-                        const bool auto_straight = !vert && cg->match_pass_alpha_mode && v.key.pass_straight_alpha;
-                        if (!v.key.keywords.empty() || !extra.empty() || auto_straight) {
-                            label += " [";
-                            bool first = true;
-                            for (const std::string& kw : v.key.keywords) {
-                                label += (first ? "" : " ") + kw;
-                                first = false;
-                            }
-                            for (const std::string& kw : extra) {
-                                label += (first ? "" : " ") + kw;
-                                first = false;
-                            }
-                            if (auto_straight) label += (first ? "" : " ") + std::string("RADICAL_UI_STRAIGHT");
-                            label += "]";
-                        }
-                        add_job(v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
-                    };
-                    auto maybe_emit_spot_cookie = [&](const render::ProgramVariant& ps, const render::CgProgram* cg) {
-                        if (!cg || !cg->has_spot_cookie_variant) return;
-                        if (std::find(ps.key.keywords.begin(), ps.key.keywords.end(), "SPOT") != ps.key.keywords.end()) {
-                            emit_variant(ps, cg, {"RADICAL_SPOT_COOKIE"});
-                        }
-                    };
-                    std::vector<const render::ProgramVariant*> active_vs, active_ps;
-                    for (const render::ProgramVariant& vs : pass.vs.variants) {
-                        if (!variant_allowed(variant_kws(vs))) continue;
-                        render::ensure_variant_ready(vs);
-                        active_vs.push_back(&vs);
-                        emit_variant(vs, vs.cg);
-                    }
-                    for (const render::ProgramVariant& ps : pass.ps.variants) {
-                        if (!variant_allowed(variant_kws(ps))) continue;
-                        render::ensure_variant_ready(ps);
-                        active_ps.push_back(&ps);
-                        emit_variant(ps, ps.cg);
-                        maybe_emit_spot_cookie(ps, ps.cg);
-                    }
-                    for (const render::ProgramVariant* vs : active_vs) {
-                        for (const render::ProgramVariant* ps : active_ps) {
-                            const render::CgProgram* pair_cg = render::pick_cg_pair_program(
-                                vs->cg, ps->cg, vs->key.shader, vs->key.pass, vs->key.keywords, ps->key.keywords);
-                            if (!pair_cg) continue;
-                            std::vector<std::string> vs_extra;
-                            if (pair_cg->cross_stage_light_defines) {
-                                vs_extra = render::forward_add_vs_extra_defines(vs->key, vs->layout, ps->key, ps->layout);
-                            }
-                            if (pair_cg != vs->cg || !vs_extra.empty()) emit_variant(*vs, pair_cg, vs_extra);
-                            if (pair_cg != ps->cg) {
-                                emit_variant(*ps, pair_cg);
-                                maybe_emit_spot_cookie(*ps, pair_cg);
-                            }
-                        }
-                    }
-                }
-            }
-            if (had_cg) shaders_with_cg++;
+            if (collect_shader_cg_jobs(*sd, jobs, any_legacy_prepass)) shaders_with_cg++;
         }
     }
 
@@ -508,6 +385,138 @@ int parse_cli(const std::vector<std::string>& args, const Platform& os, CliOptio
 }
 
 }  // namespace
+
+bool collect_shader_cg_jobs(const render::ShaderData& sd, std::map<uint64_t, gfx::gxm::CgCompileJob>& jobs,
+                            bool& any_legacy_prepass) {
+    bool had_cg = false;
+    for (const render::SubShader& sub : sd.subshaders) {
+        for (size_t pi = 0; pi < sub.passes.size(); pi++) {
+            const render::ShaderPass& pass = sub.passes[pi];
+            // Only materialize variants for passes with a built-in or game Cg program;
+            // unported shaders have no Vita Cg jobs to export, and passes whose programs
+            // restrict allowed_keywords skip disallowed variants without decompressing them.
+            auto has_pass_cg = [&](const std::vector<render::CgProgram>& list) {
+                for (const render::CgProgram& p : list)
+                    if (p.pass == int(pi) && p.shader == sd.name) return true;
+                return false;
+            };
+            if (!has_pass_cg(render::game_cg_programs()) && !has_pass_cg(render::builtin_cg_programs())) continue;
+            if (!any_legacy_prepass && pass.type == 0) {
+                for (const auto& [tk, tv] : pass.tags) {
+                    if (strcasecmp(tk.c_str(), "LIGHTMODE") == 0 &&
+                        (strcasecmp(tv.c_str(), "PrePassBase") == 0 || strcasecmp(tv.c_str(), "PrePassFinal") == 0)) {
+                        any_legacy_prepass = true;
+                        break;
+                    }
+                }
+            }
+            auto variant_kws = [](const render::ProgramVariant& v) -> const std::vector<std::string>& {
+                static const std::vector<std::string> empty;
+                if (v.materialized) return v.key.keywords;
+                return v.deferred ? v.deferred->keyword_names : empty;
+            };
+            auto variant_allowed = [&](const std::vector<std::string>& kws) {
+                auto check = [&](const std::vector<render::CgProgram>& list) {
+                    for (const render::CgProgram& p : list) {
+                        if (p.pass != int(pi) || p.shader != sd.name) continue;
+                        if (p.allowed_keywords.empty()) return true;
+                        bool ok = true;
+                        for (const std::string& k : kws)
+                            if (std::find(p.allowed_keywords.begin(), p.allowed_keywords.end(), k) ==
+                                p.allowed_keywords.end()) {
+                                ok = false;
+                                break;
+                            }
+                        if (ok) return true;
+                    }
+                    return false;
+                };
+                return check(render::game_cg_programs()) || check(render::builtin_cg_programs());
+            };
+            auto emit_variant = [&](const render::ProgramVariant& v, const render::CgProgram* cg,
+                                    const std::vector<std::string>& extra = {}) {
+                if (!cg) return;
+                had_cg = true;
+                if (cg->sprite_spot_scissor && !cg->game && cg->pass == 0) {
+                    const auto& grid = gfx::gxm::sprite_grid_job();
+                    jobs.try_emplace(grid.key, grid);
+                    const auto& grid_base = gfx::gxm::sprite_grid_base_job();
+                    jobs.try_emplace(grid_base.key, grid_base);
+                    const auto& replay = gfx::gxm::sprite_alpha_job();
+                    jobs.try_emplace(replay.key, replay);
+                    if (v.key.stage == gfx::Stage::Vertex && extra.empty()) {
+                        const std::vector<std::string> gdefs =
+                            render::cg_defines(*cg, v.key, v.layout, {"RADICAL_SPRITE_GRID"});
+                        std::string glabel = sd.name + " pass " + std::to_string(pi) + " vs [";
+                        for (const std::string& kw : v.key.keywords) glabel += kw + " ";
+                        glabel += "RADICAL_SPRITE_GRID]";
+                        add_cg_job(jobs, gfx::Stage::Vertex, glabel, cg->vertex, gdefs);
+                    }
+                }
+                const bool vert = v.key.stage == gfx::Stage::Vertex;
+                const std::vector<std::string> defs = render::cg_defines(*cg, v.key, v.layout, extra);
+                std::string label = sd.name + " pass " + std::to_string(pi) + (vert ? " vs" : " fs");
+                const bool auto_straight = !vert && cg->match_pass_alpha_mode && v.key.pass_straight_alpha;
+                if (!v.key.keywords.empty() || !extra.empty() || auto_straight) {
+                    label += " [";
+                    bool first = true;
+                    for (const std::string& kw : v.key.keywords) {
+                        label += (first ? "" : " ") + kw;
+                        first = false;
+                    }
+                    for (const std::string& kw : extra) {
+                        label += (first ? "" : " ") + kw;
+                        first = false;
+                    }
+                    if (auto_straight) label += (first ? "" : " ") + std::string("RADICAL_UI_STRAIGHT");
+                    label += "]";
+                }
+                add_cg_job(jobs, v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
+            };
+            auto maybe_emit_spot_cookie = [&](const render::ProgramVariant& ps, const render::CgProgram* cg) {
+                if (!cg || !cg->has_spot_cookie_variant) return;
+                if (std::find(ps.key.keywords.begin(), ps.key.keywords.end(), "SPOT") != ps.key.keywords.end()) {
+                    emit_variant(ps, cg, {"RADICAL_SPOT_COOKIE"});
+                }
+            };
+            // Expand compact/raw lazy subprogram tables (Unity 2019.3/2020.x and Vita lazy loads)
+            // before enumerating pass variants.
+            render::expand_lazy_variants(sd, pass.vs);
+            render::expand_lazy_variants(sd, pass.ps);
+            std::vector<const render::ProgramVariant*> active_vs, active_ps;
+            for (const render::ProgramVariant& vs : pass.vs.variants) {
+                if (!variant_allowed(variant_kws(vs))) continue;
+                render::ensure_variant_ready(vs);
+                active_vs.push_back(&vs);
+                emit_variant(vs, vs.cg);
+            }
+            for (const render::ProgramVariant& ps : pass.ps.variants) {
+                if (!variant_allowed(variant_kws(ps))) continue;
+                render::ensure_variant_ready(ps);
+                active_ps.push_back(&ps);
+                emit_variant(ps, ps.cg);
+                maybe_emit_spot_cookie(ps, ps.cg);
+            }
+            for (const render::ProgramVariant* vs : active_vs) {
+                for (const render::ProgramVariant* ps : active_ps) {
+                    const render::CgProgram* pair_cg = render::pick_cg_pair_program(
+                        vs->cg, ps->cg, vs->key.shader, vs->key.pass, vs->key.keywords, ps->key.keywords);
+                    if (!pair_cg) continue;
+                    std::vector<std::string> vs_extra;
+                    if (pair_cg->cross_stage_light_defines) {
+                        vs_extra = render::forward_add_vs_extra_defines(vs->key, vs->layout, ps->key, ps->layout);
+                    }
+                    if (pair_cg != vs->cg || !vs_extra.empty()) emit_variant(*vs, pair_cg, vs_extra);
+                    if (pair_cg != ps->cg) {
+                        emit_variant(*ps, pair_cg);
+                        maybe_emit_spot_cookie(*ps, pair_cg);
+                    }
+                }
+            }
+        }
+    }
+    return had_cg;
+}
 
 std::string sha256_file_software(const std::string& path, const Platform& os) {
     std::FILE* f = os.fopen_rb(path);
