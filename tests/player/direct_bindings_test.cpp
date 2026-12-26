@@ -5,14 +5,17 @@
 #include <cstring>
 
 #include "animation/data.h"
+#include "animation/legacy.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "bindings/box_collider.h"
 #include "bindings/marshal.h"
 #include "core/animation_curve.h"
+#include "core/gradient.h"
 #include "core/unity_math.h"
 #include "gfx/caps.h"
 #include "particles/particles.h"
+#include "player/director.h"
 #include "player/player.h"
 #include "player/player_internal.h"
 #include "player/screen.h"
@@ -1172,7 +1175,9 @@ void unity2020_direct_sweep() {
         first_sib(bw);
         expect(parent->transform()->children[0] == b->transform(), "Transform direct SetAsFirstSibling");
         set_changed(bw, false);
-        expect(get_changed(bw), "Transform direct hasChanged");
+        expect(!get_changed(bw), "Transform direct hasChanged cleared");
+        set_changed(bw, true);
+        expect(get_changed(bw), "Transform direct hasChanged set");
 
         auto* gow = wrap(a);
         go_set_active(gow, false);
@@ -1977,6 +1982,423 @@ void game_object_scene_and_siblings() {
     expect(destroyed_handle == 0, "GameObject::get_scene_Injected direct returns 0 for destroyed GameObject");
 }
 
+void animation_clip_and_legacy_u2020() {
+    auto create_clip = test_icall<void (*)(Il2CppObject*)>(
+        "UnityEngine.AnimationClip::Internal_CreateAnimationClip(UnityEngine.AnimationClip)");
+    auto get_empty = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_empty()");
+    auto get_fps = test_icall<float (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_frameRate()");
+    auto set_fps = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.AnimationClip::set_frameRate(System.Single)");
+    auto get_legacy = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_legacy()");
+    auto set_legacy = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.AnimationClip::set_legacy(System.Boolean)");
+    auto set_wrap = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.AnimationClip::set_wrapMode(UnityEngine.WrapMode)");
+    auto has_gen_root = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasGenericRootTransform()");
+    auto has_motion = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasMotionCurves()");
+    auto has_root_curves = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasRootCurves()");
+    auto has_root_motion = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AnimationClip::get_hasRootMotion()");
+    auto is_looping = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Motion::get_isLooping()");
+    auto set_curve = test_icall<void (*)(Il2CppObject*, Il2CppString*, Il2CppReflectionType*, Il2CppString*, Il2CppObject*)>(
+        "UnityEngine.AnimationClip::SetCurve(System.String,System.Type,System.String,UnityEngine.AnimationCurve)");
+    auto add_clip = test_icall<void (*)(Il2CppObject*, Il2CppObject*, Il2CppString*, int32_t, int32_t, bool)>(
+        "UnityEngine.Animation::AddClip(UnityEngine.AnimationClip,System.String,System.Int32,System.Int32,System.Boolean)");
+    auto cross_fade = test_icall<void (*)(Il2CppObject*, Il2CppString*, float, int32_t)>(
+        "UnityEngine.Animation::CrossFade(System.String,System.Single,UnityEngine.PlayMode)");
+    auto get_anim_phys = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Animation::get_animatePhysics()");
+    auto bone_xform = test_icall<Il2CppObject* (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetBoneTransformInternal(System.Int32)");
+    auto in_ik = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Animator::IsInIKPass()");
+    auto pivot_pos = test_icall<void (*)(Il2CppObject*, Vector3*)>("UnityEngine.Animator::get_pivotPosition_Injected(UnityEngine.Vector3&)");
+    auto bone_idx = test_icall<int32_t (*)(int32_t)>("UnityEngine.HumanTrait::GetBoneIndexFromMono(System.Int32)");
+    auto mask_count = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.AvatarMask::get_transformCount()");
+    auto mask_path = test_icall<Il2CppString* (*)(Il2CppObject*, int32_t)>("UnityEngine.AvatarMask::GetTransformPath(System.Int32)");
+    auto mask_weight = test_icall<float (*)(Il2CppObject*, int32_t)>("UnityEngine.AvatarMask::GetTransformWeight(System.Int32)");
+    auto mask_part = test_icall<bool (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.AvatarMask::GetHumanoidBodyPartActive(UnityEngine.AvatarMaskBodyPart)");
+    struct HumanDesc {
+        Il2CppArray* human;
+        Il2CppArray* skeleton;
+        float arm_twist, forearm_twist, upper_leg_twist, leg_twist, arm_stretch, leg_stretch, feet_spacing, global_scale;
+        Il2CppString* root_motion_bone_name;
+        uint8_t has_translation_dof, has_extra_root, skeleton_has_parents;
+    };
+    auto get_human_desc = test_icall<void (*)(Il2CppObject*, HumanDesc*)>(
+        "UnityEngine.Avatar::get_humanDescription_Injected(UnityEngine.HumanDescription&)");
+    if (g_failures) return;
+
+    Wrapper clip_wrapper{0, klass(object_type), 0};
+    auto* clip_obj = reinterpret_cast<Il2CppObject*>(&clip_wrapper);
+    create_clip(clip_obj);
+    auto* native_clip = object_cast<AnimationClip>(managed::cached_ptr(clip_obj));
+    expect(native_clip != nullptr && get_empty(clip_obj), "Internal_CreateAnimationClip binds a new empty clip");
+    if (!native_clip) return;
+
+    set_fps(clip_obj, 30.0f);
+    set_legacy(clip_obj, true);
+    set_wrap(clip_obj, 2);
+    expect(get_fps(clip_obj) == 30.0f && get_legacy(clip_obj) && native_clip->wrap_mode == 2,
+           "AnimationClip direct frameRate, legacy, wrapMode round-trip");
+    expect(!has_gen_root(clip_obj) && !has_motion(clip_obj) && !has_root_curves(clip_obj) && !has_root_motion(clip_obj),
+           "empty clip reports no root/motion curves");
+    native_clip->loop_time = true;
+    expect(is_looping(clip_obj), "Motion.get_isLooping reads AnimationClip.loop_time");
+
+    // SetCurve populates ClipData with Hermite segments and updates clip length.
+    static int material_type_tok, curve_type_tok;
+    auto prev_class_name = il2cpp::il2cpp_class_get_name;
+    auto prev_get_field = il2cpp::il2cpp_class_get_field_from_name;
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) {
+        return k == klass(material_type_tok) ? "Material" : "Object";
+    };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        if (k == klass(curve_type_tok) && std::strcmp(name, "m_Ptr") == 0)
+            return reinterpret_cast<FieldInfo*>(&ptr_field);
+        return nullptr;
+    };
+    const NativeKeyframe keys[2] = {
+        {0.0f, 0.0f, 0.0f, 1.0f, 0, 0.0f, 0.0f},
+        {2.0f, 2.0f, 1.0f, 0.0f, 0, 0.0f, 0.0f},
+    };
+    const intptr_t curve_h = create_animation_curve(keys, 2);
+    Wrapper curve_wrapper{0, klass(curve_type_tok), curve_h};
+    auto* mat_type = reinterpret_cast<Il2CppReflectionType*>(&material_type_tok);
+    Il2CppChar empty_s[] = {0};
+    Il2CppChar prop_s[] = {'_', 'C', 'o', 'l', 'o', 'r', '.', 'a', 0};
+    auto* empty_str = reinterpret_cast<Il2CppString*>(empty_s);
+    auto* prop_str = reinterpret_cast<Il2CppString*>(prop_s);
+    set_curve(clip_obj, empty_str, mat_type, prop_str, reinterpret_cast<Il2CppObject*>(&curve_wrapper));
+    expect(!get_empty(clip_obj) && native_clip->length == 2.0f && native_clip->data &&
+               native_clip->data->bindings.size() == 1 &&
+               native_clip->data->bindings[0].custom_type == anim::kCustomRendererMaterial,
+           "AnimationClip.SetCurve builds a material curve binding and updates length");
+    if (native_clip->data) {
+        float sampled = 0.0f;
+        native_clip->data->sample(1.0f, &sampled);
+        expect_near(sampled, 1.0, 1e-4, "AnimationClip.SetCurve Hermite sample at midpoint");
+    }
+    set_curve(clip_obj, empty_str, mat_type, prop_str, nullptr);
+    expect(get_empty(clip_obj), "AnimationClip.SetCurve(null) removes the curve");
+    destroy_animation_curve(curve_h);
+    il2cpp::il2cpp_class_get_name = prev_class_name;
+    il2cpp::il2cpp_class_get_field_from_name = prev_get_field;
+
+    // Legacy Animation AddClip, CrossFade, animatePhysics.
+    auto* go = player::create_game_object("LegacyAnim");
+    auto* anim_comp = new Animation();
+    go->add_component(anim_comp);
+    auto* anim_w = wrap(anim_comp);
+    expect(!get_anim_phys(anim_w), "Animation.animatePhysics defaults false");
+    anim_comp->animate_physics = true;
+    expect(get_anim_phys(anim_w), "Animation.get_animatePhysics reads native field");
+    add_clip(anim_w, clip_obj, il2cpp::il2cpp_string_new("FadeIn"), 0, 10, false);
+    expect(anim_comp->state("FadeIn") != nullptr && anim_comp->state("FadeIn")->clip_id == native_clip->instance_id,
+           "Animation.AddClip registers named clip state");
+    cross_fade(anim_w, il2cpp::il2cpp_string_new("FadeIn"), 0.25f, 0);
+    expect(anim_comp->state("FadeIn") && anim_comp->state("FadeIn")->enabled,
+           "Animation.CrossFade enables the target state");
+
+    // Animator IK/pivot/bone + HumanTrait + Avatar + AvatarMask.
+    auto* animator_comp = new Animator();
+    go->add_component(animator_comp);
+    go->transform()->set_position({3.0f, 4.0f, 5.0f});
+    auto* animator_w = wrap(animator_comp);
+    Vector3 pivot{};
+    pivot_pos(animator_w, &pivot);
+    expect(!bone_xform(animator_w, 0) && !in_ik(animator_w) && pivot.x == 3.0f && pivot.y == 4.0f && pivot.z == 5.0f,
+           "Animator bone/IK/pivot direct icalls");
+    expect(bone_idx(0) == 0 && bone_idx(54) == 54 && bone_idx(-1) == -1 && bone_idx(55) == -1,
+           "HumanTrait.GetBoneIndexFromMono bounds");
+    expect(mask_count(nullptr) == 0 && managed::to_utf8(mask_path(nullptr, 0)).empty() &&
+               mask_weight(nullptr, 0) == 0.0f && mask_part(nullptr, 0) && !mask_part(nullptr, 13),
+           "AvatarMask direct icalls");
+    HumanDesc desc{};
+    get_human_desc(nullptr, &desc);
+    expect(desc.global_scale == 1.0f && desc.arm_twist == 0.5f, "Avatar.get_humanDescription_Injected defaults");
+
+    managed::release_wrapper(native_clip);
+    player::destroy_immediate(native_clip);
+    player::destroy_immediate(go);
+}
+
+void playables_u2020() {
+    struct Handle {
+        intptr_t handle = 0;
+        uint32_t version = 0;
+    };
+    auto get_graph = test_icall<void (*)(intptr_t, Handle*)>(
+        "UnityEngine.Playables.PlayableDirector::GetGraphHandle_Injected(System.IntPtr,UnityEngine.Playables.PlayableGraph&)");
+    auto graph_valid = test_icall<bool (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableGraph::IsValid_Injected(UnityEngine.Playables.PlayableGraph&)");
+    auto graph_count = test_icall<int32_t (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableGraph::GetPlayableCount_Injected(UnityEngine.Playables.PlayableGraph&)");
+    auto create_node = test_icall<void (*)(Handle*, Handle*)>(
+        "UnityEngine.Playables.PlayableGraph::CreatePlayableHandle_Injected(UnityEngine.Playables.PlayableGraph&,UnityEngine.Playables.PlayableHandle&)");
+    auto create_clip_node = test_icall<bool (*)(Handle*, Il2CppObject*, Handle*)>(
+        "UnityEngine.Animations.AnimationClipPlayable::CreateHandleInternal_Injected(UnityEngine.Playables.PlayableGraph&,UnityEngine.AnimationClip,UnityEngine.Playables.PlayableHandle&)");
+    auto create_mixer = test_icall<bool (*)(Handle*, bool, Handle*)>(
+        "UnityEngine.Animations.AnimationMixerPlayable::CreateHandleInternal_Injected(UnityEngine.Playables.PlayableGraph&,System.Boolean,UnityEngine.Playables.PlayableHandle&)");
+    auto connect = test_icall<bool (*)(Handle*, Handle*, int32_t, Handle*, int32_t)>(
+        "UnityEngine.Playables.PlayableGraph::ConnectInternal_Injected(UnityEngine.Playables.PlayableGraph&,UnityEngine.Playables.PlayableHandle&,System.Int32,UnityEngine.Playables.PlayableHandle&,System.Int32)");
+    auto create_anim_out = test_icall<bool (*)(Handle*, Il2CppString*, Handle*)>(
+        "UnityEngine.Animations.AnimationPlayableGraphExtensions::InternalCreateAnimationOutput(UnityEngine.Playables.PlayableGraph&,System.String,UnityEngine.Playables.PlayableOutputHandle&)");
+    auto h_valid = test_icall<bool (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::IsValid_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_set_inputs = test_icall<void (*)(Handle*, int32_t)>(
+        "UnityEngine.Playables.PlayableHandle::SetInputCount_Injected(UnityEngine.Playables.PlayableHandle&,System.Int32)");
+    auto h_get_inputs = test_icall<int32_t (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetInputCount_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_get_input = test_icall<void (*)(Handle*, int32_t, Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetInputHandle_Injected(UnityEngine.Playables.PlayableHandle&,System.Int32,UnityEngine.Playables.PlayableHandle&)");
+    auto h_set_weight_idx = test_icall<void (*)(Handle*, int32_t, float)>(
+        "UnityEngine.Playables.PlayableHandle::SetInputWeightFromIndex_Injected(UnityEngine.Playables.PlayableHandle&,System.Int32,System.Single)");
+    auto h_get_weight_idx = test_icall<float (*)(Handle*, int32_t)>(
+        "UnityEngine.Playables.PlayableHandle::GetInputWeightFromIndex_Injected(UnityEngine.Playables.PlayableHandle&,System.Int32)");
+    auto h_set_weight_handle = test_icall<void (*)(Handle*, Handle*, float)>(
+        "UnityEngine.Playables.PlayableHandle::SetInputWeight_Injected(UnityEngine.Playables.PlayableHandle&,UnityEngine.Playables.PlayableHandle&,System.Single)");
+    auto h_set_time = test_icall<void (*)(Handle*, double)>(
+        "UnityEngine.Playables.PlayableHandle::SetTime_Injected(UnityEngine.Playables.PlayableHandle&,System.Double)");
+    auto h_get_time = test_icall<double (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetTime_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_set_dur = test_icall<void (*)(Handle*, double)>(
+        "UnityEngine.Playables.PlayableHandle::SetDuration_Injected(UnityEngine.Playables.PlayableHandle&,System.Double)");
+    auto h_get_dur = test_icall<double (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetDuration_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_is_done = test_icall<bool (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::IsDone_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_pause = test_icall<void (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::Pause_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_play = test_icall<void (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::Play_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_state = test_icall<int32_t (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetPlayState_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_set_wrap = test_icall<void (*)(Handle*, int32_t)>(
+        "UnityEngine.Playables.PlayableHandle::SetTimeWrapMode_Injected(UnityEngine.Playables.PlayableHandle&,UnityEngine.Playables.DirectorWrapMode)");
+    auto h_get_wrap = test_icall<int32_t (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetTimeWrapMode_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto h_set_script = test_icall<void (*)(Handle*, Il2CppObject*)>(
+        "UnityEngine.Playables.PlayableHandle::SetScriptInstance_Injected(UnityEngine.Playables.PlayableHandle&,System.Object)");
+    auto h_get_script = test_icall<Il2CppObject* (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableHandle::GetScriptInstance_Injected(UnityEngine.Playables.PlayableHandle&)");
+    auto out_valid = test_icall<bool (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableOutputHandle::IsValid_Injected(UnityEngine.Playables.PlayableOutputHandle&)");
+    auto out_set_src = test_icall<void (*)(Handle*, Handle*, int32_t)>(
+        "UnityEngine.Playables.PlayableOutputHandle::SetSourcePlayable_Injected(UnityEngine.Playables.PlayableOutputHandle&,UnityEngine.Playables.PlayableHandle&,System.Int32)");
+    auto out_get_src = test_icall<void (*)(Handle*, Handle*)>(
+        "UnityEngine.Playables.PlayableOutputHandle::GetSourcePlayable_Injected(UnityEngine.Playables.PlayableOutputHandle&,UnityEngine.Playables.PlayableHandle&)");
+    auto out_get_port = test_icall<int32_t (*)(Handle*)>(
+        "UnityEngine.Playables.PlayableOutputHandle::GetSourceOutputPort_Injected(UnityEngine.Playables.PlayableOutputHandle&)");
+    if (g_failures) return;
+
+    auto* go = player::create_game_object("Cutscene");
+    auto* pd = new PlayableDirector();
+    pd->duration = 5.0;
+    go->add_component(pd);
+    player::director_play(pd);
+
+    Handle g{};
+    get_graph(reinterpret_cast<intptr_t>(pd), &g);
+    expect(graph_valid(&g) && graph_count(&g) == 1, "active director graph starts with 1 playable");
+
+    auto* ac = new AnimationClip();
+    ac->length = 3.5f;
+    Handle n_script{}, n_clip{}, n_mixer{}, out_anim{};
+    create_node(&g, &n_script);
+    expect(h_valid(&n_script), "CreatePlayableHandle_Injected creates a valid node");
+    expect(create_clip_node(&g, wrap(ac), &n_clip) && h_valid(&n_clip) && h_get_dur(&n_clip) == 3.5,
+           "AnimationClipPlayable initializes duration from clip");
+    expect(create_mixer(&g, true, &n_mixer) && h_valid(&n_mixer), "AnimationMixerPlayable creates a valid node");
+    expect(graph_count(&g) == 4, "PlayableGraph.GetPlayableCount_Injected counts root + created nodes");
+
+    Wrapper script_inst{0, klass(object_type), 0};
+    auto* script_obj = reinterpret_cast<Il2CppObject*>(&script_inst);
+    h_set_script(&n_script, script_obj);
+    expect(h_get_script(&n_script) == script_obj, "PlayableHandle script instance round-trip");
+
+    h_set_inputs(&n_mixer, 2);
+    expect(h_get_inputs(&n_mixer) == 2, "SetInputCount_Injected resizes input ports");
+    expect(connect(&g, &n_clip, 0, &n_mixer, 0) && connect(&g, &n_script, 0, &n_mixer, 1),
+           "ConnectInternal_Injected wires playable inputs");
+    Handle got{};
+    h_get_input(&n_mixer, 0, &got);
+    expect(got.handle == n_clip.handle && got.version == n_clip.version, "GetInputHandle_Injected returns connected input");
+    h_set_weight_idx(&n_mixer, 0, 0.25f);
+    h_set_weight_handle(&n_mixer, &n_script, 0.75f);
+    expect(h_get_weight_idx(&n_mixer, 0) == 0.25f && h_get_weight_idx(&n_mixer, 1) == 0.75f,
+           "SetInputWeight by index and by handle");
+
+    h_set_dur(&n_mixer, 4.0);
+    h_set_wrap(&n_mixer, 0);
+    h_set_time(&n_mixer, 1.5);
+    expect(h_get_dur(&n_mixer) == 4.0 && h_get_wrap(&n_mixer) == 0 && h_get_time(&n_mixer) == 1.5 &&
+               h_get_time(&n_clip) == 1.5 && !h_is_done(&n_mixer),
+           "SetTime propagates to connected inputs and tracks duration/done");
+    h_set_time(&n_mixer, 4.0);
+    expect(h_is_done(&n_mixer), "IsDone_Injected turns true at duration");
+    h_pause(&n_mixer);
+    expect(h_state(&n_mixer) == 0, "Pause_Injected sets Paused state");
+    h_play(&n_mixer);
+    expect(h_state(&n_mixer) == 1, "Play_Injected sets Playing state");
+
+    expect(create_anim_out(&g, il2cpp::il2cpp_string_new("AnimOut"), &out_anim) && out_valid(&out_anim),
+           "InternalCreateAnimationOutput creates a valid PlayableOutputHandle");
+    out_set_src(&out_anim, &n_mixer, 2);
+    Handle src{};
+    out_get_src(&out_anim, &src);
+    expect(src.handle == n_mixer.handle && src.version == n_mixer.version && out_get_port(&out_anim) == 2,
+           "PlayableOutputHandle source playable and port round-trip");
+
+    player::director_stop(pd);
+    expect(!graph_valid(&g) && !h_valid(&n_clip) && !h_valid(&n_mixer) && !out_valid(&out_anim),
+           "stopping director invalidates all created playable nodes and outputs");
+
+    player::destroy_immediate(ac);
+    player::destroy_immediate(go);
+}
+
+void particles_u2020_minmax() {
+    struct ManagedMinMaxCurve {
+        int32_t mode;
+        float curve_multiplier;
+        Il2CppObject* curve_min;
+        Il2CppObject* curve_max;
+        float constant_min;
+        float constant_max;
+    };
+    struct ManagedMinMaxGradient {
+        int32_t mode;
+        Il2CppObject* gradient_min;
+        Il2CppObject* gradient_max;
+        Color color_min;
+        Color color_max;
+    };
+    auto emit = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.ParticleSystem::Emit_Internal(System.Int32)");
+    auto set_prewarm = test_icall<void (*)(Il2CppObject**, bool)>(
+        "UnityEngine.ParticleSystem/MainModule::set_prewarm_Injected(UnityEngine.ParticleSystem/MainModule&,System.Boolean)");
+    auto get_life = test_icall<void (*)(Il2CppObject**, ManagedMinMaxCurve*)>(
+        "UnityEngine.ParticleSystem/MainModule::get_startLifetime_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxCurve&)");
+    auto set_life = test_icall<void (*)(Il2CppObject**, ManagedMinMaxCurve*)>(
+        "UnityEngine.ParticleSystem/MainModule::set_startLifetime_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxCurve&)");
+    auto get_color = test_icall<void (*)(Il2CppObject**, ManagedMinMaxGradient*)>(
+        "UnityEngine.ParticleSystem/MainModule::get_startColor_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradient&)");
+    auto set_color = test_icall<void (*)(Il2CppObject**, ManagedMinMaxGradient*)>(
+        "UnityEngine.ParticleSystem/MainModule::set_startColor_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradient&)");
+    auto set_emit_en = test_icall<void (*)(Il2CppObject**, bool)>(
+        "UnityEngine.ParticleSystem/EmissionModule::set_enabled_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Boolean)");
+    auto set_rate_mul = test_icall<void (*)(Il2CppObject**, float)>(
+        "UnityEngine.ParticleSystem/EmissionModule::set_rateOverTimeMultiplier_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Single)");
+    auto get_rate = test_icall<void (*)(Il2CppObject**, ManagedMinMaxCurve*)>(
+        "UnityEngine.ParticleSystem/EmissionModule::get_rateOverTime_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurve&)");
+    auto set_rate = test_icall<void (*)(Il2CppObject**, ManagedMinMaxCurve*)>(
+        "UnityEngine.ParticleSystem/EmissionModule::set_rateOverTime_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurve&)");
+    auto set_shape_len = test_icall<void (*)(Il2CppObject**, float)>(
+        "UnityEngine.ParticleSystem/ShapeModule::set_length_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)");
+    auto set_shape_rad = test_icall<void (*)(Il2CppObject**, float)>(
+        "UnityEngine.ParticleSystem/ShapeModule::set_radius_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.Single)");
+    auto get_col_en = test_icall<bool (*)(Il2CppObject**)>(
+        "UnityEngine.ParticleSystem/CollisionModule::get_enabled_Injected(UnityEngine.ParticleSystem/CollisionModule&)");
+    auto set_col_en = test_icall<void (*)(Il2CppObject**, bool)>(
+        "UnityEngine.ParticleSystem/CollisionModule::set_enabled_Injected(UnityEngine.ParticleSystem/CollisionModule&,System.Boolean)");
+    auto get_col_msg = test_icall<bool (*)(Il2CppObject**)>(
+        "UnityEngine.ParticleSystem/CollisionModule::get_sendCollisionMessages_Injected(UnityEngine.ParticleSystem/CollisionModule&)");
+    auto get_col_events = test_icall<int32_t (*)(Il2CppObject*, Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents(UnityEngine.ParticleSystem,UnityEngine.GameObject,System.Collections.Generic.List_UnityEngine_ParticleCollisionEvent)");
+    if (g_failures) return;
+
+    auto* go = player::create_game_object("Particles2020");
+    auto* ps = new particles::ParticleSystem();
+    go->add_component(ps);
+    Il2CppObject* ps_w = wrap(ps);
+
+    set_prewarm(&ps_w, true);
+    set_emit_en(&ps_w, false);
+    set_rate_mul(&ps_w, 25.0f);
+    set_shape_len(&ps_w, 7.5f);
+    set_shape_rad(&ps_w, 3.25f);
+    expect(ps->cfg().main.prewarm && !ps->cfg().emission.enabled &&
+               ps->cfg().emission.rate_over_time.scalar == 25.0f &&
+               ps->cfg().shape.length == 7.5f && ps->cfg().shape.radius.value == 3.25f,
+           "Unity 2020 module setters update ParticleSystem config");
+
+    // Constant & Curve MinMaxCurve round-trip with managed AnimationCurve pointers.
+    static int anim_curve_tok, grad_tok;
+    auto prev_from_name = il2cpp::il2cpp_class_from_name;
+    auto prev_get_field = il2cpp::il2cpp_class_get_field_from_name;
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+        if (std::strcmp(ns, "UnityEngine") == 0) {
+            if (std::strcmp(name, "AnimationCurve") == 0) return klass(anim_curve_tok);
+            if (std::strcmp(name, "Gradient") == 0) return klass(grad_tok);
+        }
+        return nullptr;
+    };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+        if ((k == klass(anim_curve_tok) || k == klass(grad_tok)) && std::strcmp(name, "m_Ptr") == 0)
+            return reinterpret_cast<FieldInfo*>(&ptr_field);
+        return nullptr;
+    };
+
+    const NativeKeyframe keys[2] = {
+        {0.0f, 0.25f, 0.0f, 0.0f, 0, 0.0f, 0.0f},
+        {1.0f, 1.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f},
+    };
+    const intptr_t curve_h = create_animation_curve(keys, 2);
+    Wrapper curve_w{0, klass(anim_curve_tok), curve_h};
+    ManagedMinMaxCurve in_curve{particles::kCurve, 4.0f, nullptr, reinterpret_cast<Il2CppObject*>(&curve_w), 0.0f, 0.0f};
+    set_life(&ps_w, &in_curve);
+    ManagedMinMaxCurve out_curve{};
+    get_life(&ps_w, &out_curve);
+    expect(out_curve.mode == particles::kCurve && out_curve.curve_multiplier == 4.0f && out_curve.curve_max != nullptr,
+           "MainModule.startLifetime MinMaxCurve curve mode round-trip");
+    if (out_curve.curve_max) {
+        auto* got_w = reinterpret_cast<Wrapper*>(out_curve.curve_max);
+        expect_near(evaluate_animation_curve(got_w->operation, 0.0f), 0.25, 1e-4, "returned AnimationCurve start key");
+        expect_near(evaluate_animation_curve(got_w->operation, 1.0f), 1.0, 1e-4, "returned AnimationCurve end key");
+        destroy_animation_curve(got_w->operation);
+        delete got_w;
+    }
+    destroy_animation_curve(curve_h);
+
+    ManagedMinMaxCurve in_const{particles::kTwoConstants, 0.0f, nullptr, nullptr, 5.0f, 15.0f};
+    set_rate(&ps_w, &in_const);
+    ManagedMinMaxCurve out_const{};
+    get_rate(&ps_w, &out_const);
+    expect(out_const.mode == particles::kTwoConstants && out_const.constant_min == 5.0f && out_const.constant_max == 15.0f,
+           "EmissionModule.rateOverTime TwoConstants round-trip");
+
+    // Gradient MinMaxGradient round-trip with managed Gradient pointers.
+    NativeGradient ng;
+    const GradientColorKey ckeys[2] = {{{1.0f, 0.0f, 0.0f, 1.0f}, 0.0f}, {{0.0f, 0.0f, 1.0f, 1.0f}, 1.0f}};
+    ng.set_color_keys(ckeys, 2);
+    const intptr_t grad_h = create_gradient(ng);
+    Wrapper grad_w{0, klass(grad_tok), grad_h};
+    ManagedMinMaxGradient in_grad{particles::kGradient, nullptr, reinterpret_cast<Il2CppObject*>(&grad_w),
+                                  {1, 1, 1, 1}, {1, 1, 1, 1}};
+    set_color(&ps_w, &in_grad);
+    ManagedMinMaxGradient out_grad{};
+    get_color(&ps_w, &out_grad);
+    expect(out_grad.mode == particles::kGradient && out_grad.gradient_max != nullptr,
+           "MainModule.startColor MinMaxGradient gradient mode round-trip");
+    if (out_grad.gradient_max) {
+        auto* got_w = reinterpret_cast<Wrapper*>(out_grad.gradient_max);
+        const Color c0 = evaluate_gradient(got_w->operation, 0.0f);
+        const Color c1 = evaluate_gradient(got_w->operation, 1.0f);
+        expect_near(c0.r, 1.0, 1e-4, "returned Gradient start color r");
+        expect_near(c1.b, 1.0, 1e-4, "returned Gradient end color b");
+        destroy_gradient(got_w->operation);
+        delete got_w;
+    }
+    destroy_gradient(grad_h);
+
+    il2cpp::il2cpp_class_from_name = prev_from_name;
+    il2cpp::il2cpp_class_get_field_from_name = prev_get_field;
+
+    // CollisionModule + Emit_Internal + GetCollisionEvents.
+    expect(!get_col_en(&ps_w) && !get_col_msg(&ps_w), "CollisionModule defaults disabled");
+    set_col_en(&ps_w, true);
+    expect(get_col_en(&ps_w), "CollisionModule.set_enabled_Injected updates config");
+    emit(ps_w, 3);
+    expect(ps->particle_count() == 3, "ParticleSystem.Emit_Internal emits particles");
+    expect(get_col_events(ps_w, wrap(go), nullptr) == 0, "GetCollisionEvents returns 0 safely");
+
+    player::destroy_immediate(go);
+}
+
 }  // namespace
 
 int main() {
@@ -2003,5 +2425,8 @@ int main() {
     unity2020_direct_sweep();
     primitives_tags_and_mathf();
     game_object_scene_and_siblings();
+    animation_clip_and_legacy_u2020();
+    playables_u2020();
+    particles_u2020_minmax();
     return summary("direct bindings");
 }

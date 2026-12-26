@@ -408,6 +408,8 @@ struct SystemConfig {
     OptionalBox<TextureSheetModule> texture_sheet;
     OptionalBox<SubEmittersModule> sub_emitters;
     bool trails_enabled = false;  // read for TrailModule.enabled; trails are not drawn
+    bool collision_enabled = false;
+    bool collision_send_messages = false;
 };
 
 // --- Particles and systems --------------------------------------------------------------------------------------

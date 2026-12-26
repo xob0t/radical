@@ -68,6 +68,7 @@ RADICAL_ICALL("UnityEngine.Material::CreateWithMaterial_Injected(UnityEngine.Mat
         m->keywords = src->keywords;
         m->keywords_version = src->keywords_version;
         m->render_queue = src->render_queue;
+        m->enable_instancing = src->enable_instancing;
         m->name = src->name;
         clone_material_pass_caches(*src, *m);
     }
@@ -487,8 +488,147 @@ RADICAL_DIRECT_GET("UnityEngine.Material::get_passCount()", int32_t, material_ge
                    material_get_pass_count)
 RADICAL_DIRECT_PROP("UnityEngine.Material", renderQueue, int32_t, "System.Int32", material_get_render_queue,
                     material_set_render_queue)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected(System.Int32,UnityEngine.Vector4&)",
+                     material_get_tex_st_direct, material_get_tex_st, int32_t, Vector4*)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::SetTextureOffsetImpl_Injected(System.Int32,UnityEngine.Vector2&)",
+                     material_set_tex_offset_direct, material_set_tex_offset, int32_t, const Vector2*)
 RADICAL_DIRECT_VOID2("UnityEngine.Material::SetTextureScaleImpl_Injected(System.Int32,UnityEngine.Vector2&)",
                      material_set_tex_scale_direct, material_set_tex_scale, int32_t, const Vector2*)
+
+RADICAL_ICALL("UnityEngine.Material::set_enableInstancing(System.Boolean)", void, material_set_enable_instancing_direct,
+              (Il2CppObject* self, bool value)) {
+    if (auto* m = object_cast<Material>(managed::cached_ptr(self))) m->enable_instancing = value;
+}
+
+namespace {
+
+int32_t material_vec4_array_count(Il2CppObject* self, int32_t name) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    return (v && v->type() == PropValue::Type::Array) ? int32_t(v->array_size() / 4) : 0;
+}
+
+void material_set_vec4_array(Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    if (!m || !values || count <= 0) return;
+    const int32_t len = int32_t(il2cpp::il2cpp_array_length(values));
+    const int32_t n = std::min(count, len);
+    if (n <= 0) return;
+    m->props.set_array(name, static_cast<const float*>(managed::array_data(values)), size_t(n) * 4);
+    note_anim_target_write(m, AnimWriteDomain::Material, false);
+}
+
+Il2CppArray* material_get_vec4_array(Il2CppObject* self, int32_t name, Il2CppClass* elem_cls) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    if (!v || v->type() != PropValue::Type::Array || !elem_cls) return nullptr;
+    const size_t n = v->array_size() / 4;
+    if (n == 0) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem_cls, n);
+    if (arr) std::memcpy(managed::array_data(arr), v->array_data(), n * 4 * sizeof(float));
+    return arr;
+}
+
+}  // namespace
+
+// Float arrays are stored padded to 4 floats per element ([f, 0, 0, 0]) in PropValue::Type::Array so
+// shader constant-buffer packing (pack_param, which strides scalar/vector array elements by 4 floats)
+// and managed GetFloatArrayImpl both observe the exact elements.
+RADICAL_ICALL("UnityEngine.Material::SetFloatArrayImpl(System.Int32,System.Single[],System.Int32)", void,
+              material_set_float_array_direct,
+              (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    if (!m || !values || count <= 0) return;
+    const int32_t len = int32_t(il2cpp::il2cpp_array_length(values));
+    const int32_t n = std::min(count, len);
+    if (n <= 0) return;
+    const auto* src = static_cast<const float*>(managed::array_data(values));
+    float stack_buf[64 * 4];
+    std::vector<float> heap_buf;
+    float* dst = n <= 64 ? stack_buf : (heap_buf.resize(size_t(n) * 4), heap_buf.data());
+    for (int32_t i = 0; i < n; ++i) {
+        dst[i * 4 + 0] = src[i];
+        dst[i * 4 + 1] = 0.0f;
+        dst[i * 4 + 2] = 0.0f;
+        dst[i * 4 + 3] = 0.0f;
+    }
+    m->props.set_array(name, dst, size_t(n) * 4);
+    note_anim_target_write(m, AnimWriteDomain::Material, false);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetFloatArrayCountImpl(System.Int32)", int32_t,
+              material_get_float_array_count_direct, (Il2CppObject* self, int32_t name)) {
+    return material_vec4_array_count(self, name);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetFloatArrayImpl(System.Int32)", Il2CppArray*,
+              material_get_float_array_direct, (Il2CppObject* self, int32_t name)) {
+    static Il2CppClass* f32_cls = managed::find_class("System", "Single");
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    if (!v || v->type() != PropValue::Type::Array || !f32_cls) return nullptr;
+    const size_t n = v->array_size() / 4;
+    if (n == 0) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(f32_cls, n);
+    if (!arr) return nullptr;
+    const float* src = v->array_data();
+    auto* dst = static_cast<float*>(managed::array_data(arr));
+    for (size_t i = 0; i < n; ++i) dst[i] = src[i * 4];
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetVectorArrayImpl(System.Int32,UnityEngine.Vector4[],System.Int32)", void,
+              material_set_vector_array_direct,
+              (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
+    material_set_vec4_array(self, name, values, count);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetVectorArrayCountImpl(System.Int32)", int32_t,
+              material_get_vector_array_count_direct, (Il2CppObject* self, int32_t name)) {
+    return material_vec4_array_count(self, name);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetVectorArrayImpl(System.Int32)", Il2CppArray*,
+              material_get_vector_array_direct, (Il2CppObject* self, int32_t name)) {
+    static Il2CppClass* v4_cls = managed::find_class("UnityEngine", "Vector4");
+    return material_get_vec4_array(self, name, v4_cls);
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetColorArrayImpl(System.Int32,UnityEngine.Color[],System.Int32)", void,
+              material_set_color_array_direct,
+              (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
+    material_set_vec4_array(self, name, values, count);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetColorArrayCountImpl(System.Int32)", int32_t,
+              material_get_color_array_count_direct, (Il2CppObject* self, int32_t name)) {
+    return material_vec4_array_count(self, name);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetColorArrayImpl(System.Int32)", Il2CppArray*,
+              material_get_color_array_direct, (Il2CppObject* self, int32_t name)) {
+    static Il2CppClass* col_cls = managed::find_class("UnityEngine", "Color");
+    return material_get_vec4_array(self, name, col_cls);
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetMatrixArrayImpl(System.Int32,UnityEngine.Matrix4x4[],System.Int32)", void,
+              material_set_matrix_array_direct,
+              (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    if (!m || !values || count <= 0) return;
+    const int32_t len = int32_t(il2cpp::il2cpp_array_length(values));
+    const int32_t n = std::min(count, len);
+    if (n <= 0) return;
+    m->props.set_array(name, static_cast<const float*>(managed::array_data(values)), size_t(n) * 16);
+    note_anim_target_write(m, AnimWriteDomain::Material, false);
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetBufferImpl(System.Int32,UnityEngine.ComputeBuffer)", void,
+              material_set_buffer_direct, (Il2CppObject* /*self*/, int32_t /*name*/, Il2CppObject* /*value*/)) {}
+
+RADICAL_ICALL("UnityEngine.Material::SetConstantBufferImpl(System.Int32,UnityEngine.ComputeBuffer,System.Int32,System.Int32)",
+              void, material_set_constant_buffer_direct,
+              (Il2CppObject* /*self*/, int32_t /*name*/, Il2CppObject* /*value*/, int32_t /*offset*/, int32_t /*size*/)) {}
 
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 
@@ -721,7 +861,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorArrayImpl(System.Int3
               void, mpb_set_vector_array_direct,
               (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
     if (!values) return;
-    ManagedSpanWrapper span{il2cpp::il2cpp_array_data_ptr(values), int32_t(il2cpp::il2cpp_array_length(values))};
+    ManagedSpanWrapper span{managed::array_data(values), int32_t(il2cpp::il2cpp_array_length(values))};
     mpb_set_vector_array(mpb_m_ptr(self), name, &span, count);
 }
 

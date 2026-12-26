@@ -1924,6 +1924,96 @@ void kinematic_epsilon_skip_and_incremental_writeback() {
     physics3d::shutdown();
 }
 
+void point_velocity_and_simple_move() {
+    auto get_point_vel = test_icall<void (*)(Il2CppObject*, const Vector3*, Vector3*)>(
+        "UnityEngine.Rigidbody::GetPointVelocity_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
+    auto get_point_vel_native = test_icall<void (*)(intptr_t, const Vector3*, Vector3*)>(
+        "UnityEngine.Rigidbody::GetPointVelocity_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)");
+    auto simple_move = test_icall<bool (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.CharacterController::SimpleMove_Injected(UnityEngine.Vector3&)");
+    if (g_failures) return;
+
+    physics3d::shutdown();
+
+    // 1. Rigidbody::GetPointVelocity: v + cross(w, point - worldCenterOfMass).
+    auto* rb_go = player::create_game_object("SpinBox");
+    rb_go->transform()->set_position({10.f, 0.f, 0.f});
+    auto* box = component<BoxCollider>(rb_go);
+    box->center = {1.f, 0.f, 0.f};  // worldCenterOfMass = (11, 0, 0)
+    auto* rb = component<Rigidbody>(rb_go);
+    rb->dynamics.use_gravity = false;
+    rb->velocity.linear = {1.f, 0.f, 0.f};
+    rb->velocity.angular = {0.f, 0.f, 3.f};
+    sync_transforms();
+
+    auto* rb_self = reinterpret_cast<Il2CppObject*>(&rb);
+    Vector3 out{};
+    const Vector3 at_com{11.f, 0.f, 0.f};
+    get_point_vel(rb_self, &at_com, &out);
+    expect_near(out.x, 1.f, 1e-4, "GetPointVelocity at COM returns linear x");
+    expect_near(out.y, 0.f, 1e-4, "GetPointVelocity at COM returns linear y");
+    expect_near(out.z, 0.f, 1e-4, "GetPointVelocity at COM returns linear z");
+
+    // Lever arm r = (13, 0, 0) - (11, 0, 0) = (2, 0, 0); cross((0,0,3), (2,0,0)) = (0, 6, 0).
+    const Vector3 arm{13.f, 0.f, 0.f};
+    get_point_vel(rb_self, &arm, &out);
+    expect_near(out.x, 1.f, 1e-4, "GetPointVelocity lever arm x");
+    expect_near(out.y, 6.f, 1e-4, "GetPointVelocity lever arm y");
+    expect_near(out.z, 0.f, 1e-4, "GetPointVelocity lever arm z");
+
+    Vector3 out_native{};
+    get_point_vel_native(reinterpret_cast<intptr_t>(rb), &arm, &out_native);
+    expect_near(out_native.y, 6.f, 1e-4, "GetPointVelocity native overload matches direct");
+
+    // 2. CharacterController::SimpleMove: ignores speed.y, applies gravity, returns isGrounded.
+    auto* floor_go = player::create_game_object("Floor");
+    floor_go->transform()->set_position({0.f, -0.5f, 0.f});
+    component<BoxCollider>(floor_go)->size = {40.f, 1.f, 40.f};
+
+    auto* cc_go = player::create_game_object("Walker");
+    cc_go->transform()->set_position({0.f, 2.f, 0.f});  // bottom of height=2 capsule starts at y=1.0, above floor y=0
+    auto* cc = component<CharacterController>(cc_go);
+    auto* cc_self = reinterpret_cast<Il2CppObject*>(&cc);
+    sync_transforms();
+
+    const float saved_dt = player::state.delta_time;
+    const bool saved_fixed = player::state.in_fixed_update;
+    player::state.in_fixed_update = false;
+    player::state.delta_time = 0.05f;
+
+    // Passing huge positive speed.y must be ignored; controller moves +X and falls under gravity.
+    const Vector3 move_cmd{4.f, 50.f, 0.f};
+    const bool g0 = simple_move(cc_self, &move_cmd);
+    expect(!g0, "SimpleMove returns false while airborne");
+    expect_near(cc_go->transform()->position().x, 0.2f, 1e-3, "SimpleMove moves horizontally by speed * dt");
+    expect(cc_go->transform()->position().y < 2.f, "SimpleMove ignores positive speed.y and applies gravity");
+
+    // Step until grounded on floor.
+    bool landed = false;
+    for (int i = 0; i < 40; ++i) {
+        if (simple_move(cc_self, &move_cmd)) {
+            landed = true;
+            break;
+        }
+    }
+    expect(landed, "SimpleMove eventually lands and returns isGrounded=true");
+    const Vector3 zero_speed{0.f, 0.f, 0.f};
+    expect(simple_move(cc_self, &zero_speed), "SimpleMove stays grounded on floor with zero horizontal speed");
+
+    // Zero dt preserves grounded state without moving.
+    const float x_before = cc_go->transform()->position().x;
+    player::state.delta_time = 0.f;
+    expect(simple_move(cc_self, &move_cmd) && std::abs(cc_go->transform()->position().x - x_before) < 1e-6f,
+           "SimpleMove with dt=0 preserves grounded flag without moving");
+
+    player::state.delta_time = saved_dt;
+    player::state.in_fixed_update = saved_fixed;
+    player::destroy_immediate(cc_go);
+    player::destroy_immediate(floor_go);
+    player::destroy_immediate(rb_go);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1974,6 +2064,7 @@ int main() {
     nonuniform_affine_sync_and_kinematic_interp();
     has_child_colliders_and_incremental_joints();
     kinematic_epsilon_skip_and_incremental_writeback();
+    point_velocity_and_simple_move();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

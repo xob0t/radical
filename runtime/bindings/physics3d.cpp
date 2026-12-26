@@ -461,6 +461,27 @@ RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(System.IntPtr,Unit
 RADICAL_DIRECT_CALL1("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)", int32_t, cc_move,
                      cc_move_native, const Vector3*)
 
+RADICAL_ICALL("UnityEngine.CharacterController::SimpleMove_Injected(System.IntPtr,UnityEngine.Vector3&)", bool,
+              cc_simple_move_native, (intptr_t self, const Vector3* speed)) {
+    auto* c = object_cast<CharacterController>(self);
+    if (!c || !speed) return false;
+    const auto& time = player::state;
+    const float dt = time.in_fixed_update ? time.fixed_step_delta_time : time.delta_time;
+    if (!(dt > 0.f) || !std::isfinite(dt)) return (c->collision_flags & ControllerMove::Below) != 0;
+    const bool was_grounded = (c->collision_flags & ControllerMove::Below) != 0;
+    const Vector3 g = settings().gravity;
+    const Vector3 vel{
+        speed->x + g.x * dt,
+        (was_grounded ? 0.f : c->velocity.y) + g.y * dt,
+        speed->z + g.z * dt,
+    };
+    const int32_t flags = move(c, {vel.x * dt, vel.y * dt, vel.z * dt});
+    return (flags & ControllerMove::Below) != 0;
+}
+
+RADICAL_DIRECT_CALL1("UnityEngine.CharacterController::SimpleMove_Injected(UnityEngine.Vector3&)", bool,
+                     cc_simple_move, cc_simple_move_native, const Vector3*)
+
 RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               cc_get_velocity_native, (intptr_t self, Vector3* ret)) {
     auto* c = object_cast<CharacterController>(self);
@@ -505,7 +526,7 @@ RADICAL_ICALL("UnityEngine.Physics::get_bounceThreshold()", float, physics_get_b
 
 RADICAL_ICALL("UnityEngine.Physics::set_bounceThreshold(System.Single)", void, physics_set_bounce_threshold,
               (float value)) {
-    set_bounce_threshold(std::max(0.f, value));
+    if (std::isfinite(value)) set_bounce_threshold(std::max(0.f, value));
 }
 
 RADICAL_ICALL("UnityEngine.Physics::get_sleepThreshold()", float, physics_get_sleep_threshold, ()) {

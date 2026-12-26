@@ -58,7 +58,108 @@ struct Ray {
     Vector3 origin, direction;
 };
 
+struct CameraRenderBuffer {
+    int32_t instance_id;
+    uintptr_t token;
+};
+
 Vector3 screen_to_world(Camera* c, const Vector3& p) { return render::camera_screen_to_world(c, p); }
+
+Matrix4 camera_effective_w2c(const Camera* c) {
+    if (!c) return Matrix4::identity();
+    return c->has_custom_world_to_camera ? c->custom_world_to_camera : render::camera_world_to_camera(c);
+}
+
+Matrix4 camera_effective_proj(const Camera* c) {
+    if (!c) return Matrix4::identity();
+    return c->has_custom_projection ? c->custom_projection : render::camera_projection(c);
+}
+
+float sgn_zero(float x) {
+    if (x > 0.0f) return 1.0f;
+    if (x < 0.0f) return -1.0f;
+    return 0.0f;
+}
+
+Matrix4 compute_oblique_matrix(const Matrix4& proj, const Vector4& clip_plane) {
+    Matrix4 out = proj;
+    const Matrix4 inv = proj.inverse();
+    const float vx = sgn_zero(clip_plane.x);
+    const float vy = sgn_zero(clip_plane.y);
+    const float vz = 1.0f;
+    const float vw = 1.0f;
+    const float qx = inv.at(0, 0) * vx + inv.at(0, 1) * vy + inv.at(0, 2) * vz + inv.at(0, 3) * vw;
+    const float qy = inv.at(1, 0) * vx + inv.at(1, 1) * vy + inv.at(1, 2) * vz + inv.at(1, 3) * vw;
+    const float qz = inv.at(2, 0) * vx + inv.at(2, 1) * vy + inv.at(2, 2) * vz + inv.at(2, 3) * vw;
+    const float qw = inv.at(3, 0) * vx + inv.at(3, 1) * vy + inv.at(3, 2) * vz + inv.at(3, 3) * vw;
+    const float denom = clip_plane.x * qx + clip_plane.y * qy + clip_plane.z * qz + clip_plane.w * qw;
+    if (std::fabs(denom) <= 1e-12f || !std::isfinite(denom)) return out;
+    const float scale = 2.0f / denom;
+    out.at(2, 0) = clip_plane.x * scale - proj.at(3, 0);
+    out.at(2, 1) = clip_plane.y * scale - proj.at(3, 1);
+    out.at(2, 2) = clip_plane.z * scale - proj.at(3, 2);
+    out.at(2, 3) = clip_plane.w * scale - proj.at(3, 3);
+    return out;
+}
+
+Vector3 unproject_ndc(const Matrix4& inv_proj, float nx, float ny, float nz) {
+    const float x = inv_proj.at(0, 0) * nx + inv_proj.at(0, 1) * ny + inv_proj.at(0, 2) * nz + inv_proj.at(0, 3);
+    const float y = inv_proj.at(1, 0) * nx + inv_proj.at(1, 1) * ny + inv_proj.at(1, 2) * nz + inv_proj.at(1, 3);
+    const float z = inv_proj.at(2, 0) * nx + inv_proj.at(2, 1) * ny + inv_proj.at(2, 2) * nz + inv_proj.at(2, 3);
+    const float w = inv_proj.at(3, 0) * nx + inv_proj.at(3, 1) * ny + inv_proj.at(3, 2) * nz + inv_proj.at(3, 3);
+    if (std::fabs(w) > 1e-12f) return {x / w, y / w, z / w};
+    return {x, y, z};
+}
+
+void compute_frustum_corners(const Camera* c, const Rect& viewport, float z, Vector3 out[4]) {
+    const float xs[4] = {viewport.x, viewport.x, viewport.x + viewport.width, viewport.x + viewport.width};
+    const float ys[4] = {viewport.y, viewport.y + viewport.height, viewport.y + viewport.height, viewport.y};
+    if (!c) {
+        for (int i = 0; i < 4; ++i) out[i] = {xs[i] * 2.0f - 1.0f, ys[i] * 2.0f - 1.0f, z};
+        return;
+    }
+    if (!c->has_custom_projection && c->orthographic) {
+        const float half_h = c->orthographic_size;
+        const float half_w = half_h * render::camera_aspect(c);
+        for (int i = 0; i < 4; ++i) {
+            const float nx = xs[i] * 2.0f - 1.0f;
+            const float ny = ys[i] * 2.0f - 1.0f;
+            out[i] = {nx * half_w, ny * half_h, z};
+        }
+        return;
+    }
+    const Matrix4 inv = camera_effective_proj(c).inverse();
+    for (int i = 0; i < 4; ++i) {
+        const float nx = xs[i] * 2.0f - 1.0f;
+        const float ny = ys[i] * 2.0f - 1.0f;
+        const Vector3 p0 = unproject_ndc(inv, nx, ny, -1.0f);
+        const Vector3 p1 = unproject_ndc(inv, nx, ny, 1.0f);
+        const float dz = p1.z - p0.z;
+        if (std::fabs(dz) > 1e-12f) {
+            const float t = (-z - p0.z) / dz;
+            out[i] = {p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y), z};
+        } else {
+            out[i] = {p0.x, p0.y, z};
+        }
+    }
+}
+
+void release_camera_command_buffers(Camera* c) {
+    if (!c) return;
+    for (auto& ref : c->command_buffers) {
+        if (ref.gc_handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(ref.gc_handle);
+        ref.gc_handle = nullptr;
+        ref.fallback_obj = nullptr;
+    }
+}
+
+const bool g_camera_cmdbuf_hook_installed = (Camera::retire_command_buffers_hook = release_camera_command_buffers, true);
+
+intptr_t command_buffer_ptr_of(Il2CppObject* obj) {
+    intptr_t ptr = 0;
+    if (obj) managed::instance_field(obj, "m_Ptr", &ptr);
+    return ptr;
+}
 
 }  // namespace
 
@@ -264,19 +365,19 @@ RADICAL_ICALL("UnityEngine.Camera::get_focusDistance_Injected(System.IntPtr)", f
 RADICAL_ICALL("UnityEngine.Camera::get_cameraToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               camera_get_c2w, (intptr_t self, Matrix4* ret)) {
     Camera* c = object_cast<Camera>(self);
-    if (ret) *ret = c ? render::camera_world_to_camera(c).inverse() : Matrix4::identity();
+    if (ret) *ret = c ? camera_effective_w2c(c).inverse() : Matrix4::identity();
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_worldToCameraMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               camera_get_w2c, (intptr_t self, Matrix4* ret)) {
     Camera* c = object_cast<Camera>(self);
-    if (ret) *ret = c ? render::camera_world_to_camera(c) : Matrix4::identity();
+    if (ret) *ret = c ? camera_effective_w2c(c) : Matrix4::identity();
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_projectionMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               camera_get_proj, (intptr_t self, Matrix4* ret)) {
     Camera* c = object_cast<Camera>(self);
-    if (ret) *ret = c ? render::camera_projection(c) : Matrix4::identity();
+    if (ret) *ret = c ? camera_effective_proj(c) : Matrix4::identity();
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_scaledPixelWidth_Injected(System.IntPtr)", int32_t, camera_get_scaled_pw, (intptr_t self)) {
@@ -386,6 +487,8 @@ RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_rect_Injected(UnityEngine.Rect&)",
                      camera_get_rect, Rect*)
 RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)", camera_set_rect_direct,
                      camera_set_rect, Rect*)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_cameraToWorldMatrix_Injected(UnityEngine.Matrix4x4&)",
+                     camera_get_c2w_direct, camera_get_c2w, Matrix4*)
 RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_projectionMatrix_Injected(UnityEngine.Matrix4x4&)",
                      camera_get_proj_direct, camera_get_proj, Matrix4*)
 RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_worldToCameraMatrix_Injected(UnityEngine.Matrix4x4&)",
@@ -447,12 +550,14 @@ RADICAL_ICALL("UnityEngine.Camera::get_currentInternal_Injected()", intptr_t, ca
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_eventMask_Injected(System.IntPtr)", int32_t, camera_get_event_mask, (intptr_t self)) {
-    return -1;  // Camera.eventMask defaults to every layer
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->event_mask : -1;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_targetDisplay_Injected(System.IntPtr)", int32_t, camera_get_target_display,
               (intptr_t self)) {
-    return 0;
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->target_display : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::ScreenToWorldPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
@@ -572,3 +677,281 @@ RADICAL_DIRECT_VOID3(
 RADICAL_DIRECT_VOID3(
     "UnityEngine.Camera::WorldToViewportPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
     camera_world_to_viewport_direct, camera_world_to_viewport, const Vector3*, int32_t, Vector3*)
+
+// --- Unity 2020 Camera matrices, stereo, rendering path, CopyFrom, and CommandBuffers --------
+
+RADICAL_ICALL("UnityEngine.Camera::set_projectionMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              camera_set_proj_direct, (Il2CppObject* self, const Matrix4* m)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self)); c && m) {
+        c->has_custom_projection = true;
+        c->custom_projection = *m;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ResetProjectionMatrix()", void, camera_reset_proj_direct, (Il2CppObject* self)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) {
+        c->has_custom_projection = false;
+        c->has_non_jittered_projection = false;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_nonJitteredProjectionMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              camera_set_non_jittered_proj_direct, (Il2CppObject* self, const Matrix4* m)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self)); c && m) {
+        c->has_non_jittered_projection = true;
+        c->non_jittered_projection = *m;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_useJitteredProjectionMatrixForTransparentRendering(System.Boolean)", void,
+              camera_set_use_jittered_transparent_direct, (Il2CppObject* self, bool v)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->use_jittered_proj_for_transparent = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_worldToCameraMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              camera_set_w2c_direct, (Il2CppObject* self, const Matrix4* m)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self)); c && m) {
+        c->has_custom_world_to_camera = true;
+        c->custom_world_to_camera = *m;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ResetWorldToCameraMatrix()", void, camera_reset_w2c_direct, (Il2CppObject* self)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->has_custom_world_to_camera = false;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::CalculateObliqueMatrix_Injected(UnityEngine.Vector4&,UnityEngine.Matrix4x4&)", void,
+              camera_calculate_oblique_matrix_direct, (Il2CppObject* self, const Vector4* clip_plane, Matrix4* ret)) {
+    if (!ret) return;
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    const Matrix4 proj = camera_effective_proj(c);
+    *ret = clip_plane ? compute_oblique_matrix(proj, *clip_plane) : proj;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::CalculateFrustumCornersInternal_Injected(UnityEngine.Rect&,System.Single,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3[])",
+              void, camera_calculate_frustum_corners_direct,
+              (Il2CppObject* self, const Rect* viewport, float z, int32_t eye, Il2CppArray* out_corners)) {
+    (void)eye;
+    if (!viewport || !out_corners || il2cpp::il2cpp_array_length(out_corners) < 4) return;
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    auto* dst = static_cast<Vector3*>(managed::array_data(out_corners));
+    compute_frustum_corners(c, *viewport, z, dst);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::CopyFrom(UnityEngine.Camera)", void, camera_copy_from_direct,
+              (Il2CppObject* self, Il2CppObject* other)) {
+    Camera* dst = object_cast<Camera>(managed::cached_ptr(self));
+    Camera* src = object_cast<Camera>(managed::cached_ptr(other));
+    if (!dst || !src || dst == src) return;
+    dst->depth = src->depth;
+    dst->field_of_view = src->field_of_view;
+    dst->orthographic_size = src->orthographic_size;
+    dst->orthographic = src->orthographic;
+    dst->near_clip = src->near_clip;
+    dst->far_clip = src->far_clip;
+    dst->clear_flags = src->clear_flags;
+    dst->culling_mask = src->culling_mask;
+    dst->background = src->background;
+    dst->rect = src->rect;
+    dst->target_texture = src->target_texture;
+    dst->aspect = src->aspect;
+    dst->allow_hdr = src->allow_hdr;
+    dst->rendering_path = src->rendering_path;
+    dst->use_physical_properties = src->use_physical_properties;
+    dst->depth_texture_mode = src->depth_texture_mode;
+    dst->lens_shift = src->lens_shift;
+    dst->allow_msaa = src->allow_msaa;
+    dst->use_occlusion_culling = src->use_occlusion_culling;
+    dst->use_jittered_proj_for_transparent = src->use_jittered_proj_for_transparent;
+    dst->camera_type = src->camera_type;
+    dst->event_mask = src->event_mask;
+    dst->target_display = src->target_display;
+    dst->stereo_target_eye = src->stereo_target_eye;
+    dst->has_custom_projection = src->has_custom_projection;
+    dst->custom_projection = src->custom_projection;
+    dst->has_custom_world_to_camera = src->has_custom_world_to_camera;
+    dst->custom_world_to_camera = src->custom_world_to_camera;
+    dst->has_non_jittered_projection = src->has_non_jittered_projection;
+    dst->non_jittered_projection = src->non_jittered_projection;
+    dst->replacement_shader_id = src->replacement_shader_id;
+    dst->replacement_tag = src->replacement_tag;
+    dst->geo_cache.view_valid = false;
+    dst->geo_cache.proj_valid = false;
+    if (dst->game_object && src->game_object) {
+        dst->game_object->layer = src->game_object->layer;
+        Transform* dt = dst->game_object->transform();
+        Transform* st = src->game_object->transform();
+        if (dt && st) {
+            dt->set_position(st->position());
+            dt->set_rotation(st->rotation());
+        }
+    }
+    restamp_camera_enable_order(dst);
+    bump_canvas_drive_generation();
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_actualRenderingPath()", int32_t, camera_get_actual_rendering_path_direct,
+              (Il2CppObject* self)) {
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    if (!c) return 1;  // RenderingPath.Forward
+    // RenderingPath: -1 UsePlayerSettings, 0 VertexLit, 1 Forward, 2 DeferredLighting, 3 DeferredShading.
+    // G-buffer DeferredShading (3) is unsupported and falls back to Forward (1).
+    if (c->rendering_path < 0 || c->rendering_path == 3) return 1;
+    return c->rendering_path;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_cameraType()", int32_t, camera_get_camera_type_direct, (Il2CppObject* self)) {
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    return c ? c->camera_type : 1;  // CameraType.Game
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_stereoEnabled()", bool, camera_get_stereo_enabled_direct, (Il2CppObject* self)) {
+    (void)self;
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_stereoActiveEye()", int32_t, camera_get_stereo_active_eye_direct,
+              (Il2CppObject* self)) {
+    (void)self;
+    return 2;  // MonoOrStereoscopicEye.Mono
+}
+
+RADICAL_ICALL("UnityEngine.Camera::GetStereoProjectionMatrix_Injected(UnityEngine.Camera/StereoscopicEye,UnityEngine.Matrix4x4&)",
+              void, camera_get_stereo_proj_direct, (Il2CppObject* self, int32_t eye, Matrix4* ret)) {
+    (void)eye;
+    camera_get_proj(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::GetStereoViewMatrix_Injected(UnityEngine.Camera/StereoscopicEye,UnityEngine.Matrix4x4&)",
+              void, camera_get_stereo_view_direct, (Il2CppObject* self, int32_t eye, Matrix4* ret)) {
+    (void)eye;
+    camera_get_w2c(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_stereoTargetEye(UnityEngine.StereoTargetEyeMask)", void,
+              camera_set_stereo_target_eye_direct, (Il2CppObject* self, int32_t mask)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->stereo_target_eye = mask;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_allowMSAA(System.Boolean)", void, camera_set_allow_msaa_direct,
+              (Il2CppObject* self, bool v)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->allow_msaa = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_useOcclusionCulling(System.Boolean)", void,
+              camera_set_use_occlusion_culling_direct, (Il2CppObject* self, bool v)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->use_occlusion_culling = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_eventMask(System.Int32)", void, camera_set_event_mask_direct,
+              (Il2CppObject* self, int32_t mask)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->event_mask = mask;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_targetDisplay(System.Int32)", void, camera_set_target_display_direct,
+              (Il2CppObject* self, int32_t display)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) c->target_display = display;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::SetReplacementShader(UnityEngine.Shader,System.String)", void,
+              camera_set_replacement_shader_direct,
+              (Il2CppObject* self, Il2CppObject* shader, Il2CppString* replacement_tag)) {
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) {
+        Object* s = object_from_ptr(managed::cached_ptr(shader));
+        c->replacement_shader_id = s ? s->instance_id : 0;
+        c->replacement_tag = managed::to_utf8(replacement_tag);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::RenderWithShader(UnityEngine.Shader,System.String)", void,
+              camera_render_with_shader_direct,
+              (Il2CppObject* self, Il2CppObject* shader, Il2CppString* replacement_tag)) {
+    (void)shader;
+    (void)replacement_tag;
+    if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) render::render_camera_scene(c);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::SetTargetBuffersMRTImpl_Injected(UnityEngine.RenderBuffer[],UnityEngine.RenderBuffer&)",
+              void, camera_set_target_buffers_mrt_direct,
+              (Il2CppObject* self, Il2CppArray* color_buffers, const CameraRenderBuffer* depth_buffer)) {
+    (void)depth_buffer;
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    if (!c) return;
+    Object* next = nullptr;
+    if (color_buffers && il2cpp::il2cpp_array_length(color_buffers) > 0) {
+        const auto* bufs = static_cast<const CameraRenderBuffer*>(managed::array_data(color_buffers));
+        if (bufs && bufs[0].instance_id != 0) {
+            auto* rt = fast_object_cast<render::RenderTexture>(find_object(bufs[0].instance_id));
+            if (rt && !rt->is_destroyed() && bufs[0].token == rt->buffer_token) next = rt;
+        }
+    }
+    if (c->target_texture != next) {
+        c->target_texture = next;
+        bump_canvas_drive_generation();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::AddCommandBufferImpl(UnityEngine.Rendering.CameraEvent,UnityEngine.Rendering.CommandBuffer)",
+              void, camera_add_command_buffer_direct, (Il2CppObject* self, int32_t evt, Il2CppObject* buffer)) {
+    (void)g_camera_cmdbuf_hook_installed;
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    if (!c || !buffer) return;
+    const intptr_t handle = command_buffer_ptr_of(buffer);
+    Camera::CommandBufferRef ref{};
+    ref.event = evt;
+    ref.handle = handle;
+    if (il2cpp::il2cpp_gchandle_new) ref.gc_handle = il2cpp::il2cpp_gchandle_new(buffer, false);
+    else ref.fallback_obj = buffer;
+    c->command_buffers.push_back(ref);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::RemoveCommandBufferImpl(UnityEngine.Rendering.CameraEvent,UnityEngine.Rendering.CommandBuffer)",
+              void, camera_remove_command_buffer_direct, (Il2CppObject* self, int32_t evt, Il2CppObject* buffer)) {
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    if (!c || !buffer) return;
+    const intptr_t handle = command_buffer_ptr_of(buffer);
+    auto& list = c->command_buffers;
+    auto it = list.begin();
+    while (it != list.end()) {
+        const bool same_event = it->event == evt;
+        bool same_buf = false;
+        if (handle != 0 && it->handle != 0) {
+            same_buf = (it->handle == handle);
+        } else {
+            Il2CppObject* existing = (it->gc_handle && il2cpp::il2cpp_gchandle_get_target)
+                                         ? il2cpp::il2cpp_gchandle_get_target(it->gc_handle)
+                                         : it->fallback_obj;
+            same_buf = (existing == buffer);
+        }
+        if (same_event && same_buf) {
+            if (it->gc_handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(it->gc_handle);
+            it = list.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::GetCommandBuffers(UnityEngine.Rendering.CameraEvent)", Il2CppArray*,
+              camera_get_command_buffers_direct, (Il2CppObject* self, int32_t evt)) {
+    static Il2CppClass* cmdbuf_class = managed::find_class("UnityEngine.Rendering", "CommandBuffer");
+    Il2CppClass* elem_class = cmdbuf_class ? cmdbuf_class : managed::classes.object;
+    Camera* c = object_cast<Camera>(managed::cached_ptr(self));
+    std::vector<Il2CppObject*> matches;
+    if (c) {
+        for (const auto& ref : c->command_buffers) {
+            if (ref.event != evt) continue;
+            Il2CppObject* obj = (ref.gc_handle && il2cpp::il2cpp_gchandle_get_target)
+                                    ? il2cpp::il2cpp_gchandle_get_target(ref.gc_handle)
+                                    : ref.fallback_obj;
+            if (obj) matches.push_back(obj);
+        }
+    }
+    if (!elem_class) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem_class, matches.size());
+    if (!arr) return nullptr;
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < matches.size(); ++i)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], matches[i]);
+    return arr;
+}

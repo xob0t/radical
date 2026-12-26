@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "bindings/direct.h"
 #include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "box2d/box2d.h"
@@ -137,6 +138,40 @@ std::vector<Vector2> list_points(const BlittableListWrapper* w) {
         out.assign(p, p + std::min(w->list_size, w->array.size));
     }
     return out;
+}
+
+std::vector<Vector2> array_points(Il2CppArray* arr) {
+    std::vector<Vector2> out;
+    if (!arr) return out;
+    const size_t n = il2cpp::il2cpp_array_length(arr);
+    if (n > 0) {
+        const auto* p = static_cast<const Vector2*>(managed::array_data(arr));
+        if (p) out.assign(p, p + n);
+    }
+    return out;
+}
+
+Il2CppArray* new_vector2_array(const std::vector<Vector2>& pts) {
+    Il2CppClass* vec2_class = managed::find_class("UnityEngine", "Vector2");
+    if (!vec2_class) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(vec2_class, pts.size());
+    if (arr && !pts.empty()) std::memcpy(managed::array_data(arr), pts.data(), pts.size() * sizeof(Vector2));
+    return arr;
+}
+
+Il2CppArray* new_hit_array(const SmallBuf<Hit, 32>& hits) {
+    Il2CppClass* hit_class = managed::find_class("UnityEngine", "RaycastHit2D");
+    if (!hit_class) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(hit_class, hits.size());
+    if (!arr) return nullptr;
+    auto* dst = static_cast<RaycastHit2D*>(managed::array_data(arr));
+    for (size_t i = 0; i < hits.size(); i++) dst[i] = to_managed(hits[i]);
+    return arr;
+}
+
+PhysicsMaterial2D* collider2d_shared_material(intptr_t self) {
+    Collider2D* c = col(self);
+    return c ? material(c->material_id) : nullptr;
 }
 
 Il2CppClass* collider2d_class() {
@@ -716,6 +751,14 @@ RADICAL_ICALL("UnityEngine.Physics2D::RaycastAll_Internal_Injected(UnityEngine.P
     if (origin && dir) raycast(*origin, *dir, distance, legacy_filter(f), hits);
     fill_hit_array(ret, hits);
 }
+RADICAL_ICALL("UnityEngine.Physics2D::RaycastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&)",
+              Il2CppArray*, physics2d_raycast_all_direct,
+              (int32_t * scene, Vector2* origin, Vector2* dir, float distance, ContactFilter* f)) {
+    (void)scene;
+    SmallBuf<Hit, 32> hits;
+    if (origin && dir) raycast(*origin, *dir, distance, legacy_filter(f), hits);
+    return new_hit_array(hits);
+}
 
 // Linecasts: a raycast from start to end (single hypot, single BVH walk, stack buffer).
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::Linecast_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D&)",
@@ -1197,6 +1240,8 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::MovePosition_Injected(System.IntPtr,Unit
     rb->move_target = *p;
     note_move(rb, true, false);
 }
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody2D::MovePosition_Injected(UnityEngine.Vector2&)",
+                     rigidbody2d_move_position_direct, rigidbody2d_move_position, Vector2*)
 RADICAL_ICALL("UnityEngine.Rigidbody2D::MoveRotation_Angle_Injected(System.IntPtr,System.Single)", void,
               rigidbody2d_move_rotation_angle, (intptr_t self, float deg)) {
     if (Rigidbody2D* rb = body(self); rb && std::isfinite(deg)) {
@@ -1205,6 +1250,8 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::MoveRotation_Angle_Injected(System.IntPt
         note_move(rb, false, true);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody2D::MoveRotation_Angle(System.Single)",
+                     rigidbody2d_move_rotation_angle_direct, rigidbody2d_move_rotation_angle, float)
 RADICAL_ICALL("UnityEngine.Rigidbody2D::MoveRotation_Quaternion_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               rigidbody2d_move_rotation_quaternion, (intptr_t self, Quaternion* q)) {
     if (Rigidbody2D* rb = body(self); rb && q) {
@@ -1241,6 +1288,10 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::set_linearVelocity_Injected(System.IntPt
               rigidbody2d_set_velocity, (intptr_t self, Vector2* v)) {
     if (v) set_body_velocity(body(self), *v);
 }
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody2D::get_velocity_Injected(UnityEngine.Vector2&)",
+                     rigidbody2d_get_velocity_direct, rigidbody2d_get_velocity, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody2D::set_velocity_Injected(UnityEngine.Vector2&)",
+                     rigidbody2d_set_velocity_direct, rigidbody2d_set_velocity, Vector2*)
 RADICAL_ICALL("UnityEngine.Rigidbody2D::get_linearVelocityX_Injected(System.IntPtr)", float, rigidbody2d_get_velocity_x,
               (intptr_t self)) {
     return body_velocity(body(self)).x;
@@ -1293,6 +1344,14 @@ RB_FIELD(int32_t, "UnityEngine.RigidbodyInterpolation2D", interpolation, interpo
 RB_FIELD(int32_t, "UnityEngine.RigidbodySleepMode2D", sleepMode, sleep_mode)
 RB_FIELD(int32_t, "UnityEngine.CollisionDetectionMode2D", collisionDetectionMode, collision_detection)
 #undef RB_FIELD
+RADICAL_DIRECT_GET("UnityEngine.Rigidbody2D::get_gravityScale()", float, rigidbody2d_get_gravityScale_direct,
+                   rigidbody2d_get_gravityScale)
+RADICAL_DIRECT_SET("UnityEngine.Rigidbody2D::set_gravityScale(System.Single)", rigidbody2d_set_gravityScale_direct,
+                   rigidbody2d_set_gravityScale, float)
+RADICAL_DIRECT_GET("UnityEngine.Rigidbody2D::get_bodyType()", int32_t, rigidbody2d_get_bodyType_direct,
+                   rigidbody2d_get_bodyType)
+RADICAL_DIRECT_SET("UnityEngine.Rigidbody2D::set_bodyType(UnityEngine.RigidbodyType2D)",
+                   rigidbody2d_set_bodyType_direct, rigidbody2d_set_bodyType, int32_t)
 
 RADICAL_ICALL("UnityEngine.Rigidbody2D::get_mass_Injected(System.IntPtr)", float, rigidbody2d_get_mass, (intptr_t self)) {
     Rigidbody2D* rb = body(self);
@@ -1457,6 +1516,8 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::AddForce_Internal_Injected(System.IntPtr
     if (mode == 1) b->ApplyLinearImpulseToCenter({f->x, f->y}, true);
     else b->ApplyForceToCenter({f->x, f->y}, true);
 }
+RADICAL_DIRECT_VOID2("UnityEngine.Rigidbody2D::AddForce_Injected(UnityEngine.Vector2&,UnityEngine.ForceMode2D)",
+                     rigidbody2d_add_force_direct, rigidbody2d_add_force, Vector2*, int32_t)
 RADICAL_ICALL("UnityEngine.Rigidbody2D::AddRelativeForce_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,UnityEngine.ForceMode2D)",
               void, rigidbody2d_add_relative_force, (intptr_t self, Vector2* f, int32_t mode)) {
     b2Body* b = awake_dynamic(self);
@@ -1633,6 +1694,10 @@ COLLIDER_PROP(int32_t, "UnityEngine.Collider2D/CompositeOperation", compositeOpe
 COLLIDER_PROP(int32_t, "System.Int32", compositeOrder, composite_order)
 COLLIDER_PROP(int32_t, "System.Int32", layerOverridePriority, layer_override_priority)
 #undef COLLIDER_PROP
+RADICAL_DIRECT_GET("UnityEngine.Collider2D::get_isTrigger()", bool, collider2d_get_isTrigger_direct,
+                   collider2d_get_isTrigger)
+RADICAL_DIRECT_SET("UnityEngine.Collider2D::set_isTrigger(System.Boolean)", collider2d_set_isTrigger_direct,
+                   collider2d_set_isTrigger, bool)
 
 #define COLLIDER_MASK(name, member)                                                                                  \
     RADICAL_ICALL("UnityEngine.Collider2D::get_" #name "_Injected(System.IntPtr,UnityEngine.LayerMask&)", void,     \
@@ -1667,6 +1732,10 @@ RADICAL_ICALL("UnityEngine.Collider2D::set_offset_Injected(System.IntPtr,UnityEn
         collider_changed(c);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.Collider2D::get_offset_Injected(UnityEngine.Vector2&)",
+                     collider2d_get_offset_direct, collider2d_get_offset, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.Collider2D::set_offset_Injected(UnityEngine.Vector2&)",
+                     collider2d_set_offset_direct, collider2d_set_offset, Vector2*)
 RADICAL_ICALL("UnityEngine.Collider2D::get_attachedRigidbody_Injected(System.IntPtr)", intptr_t,
               collider2d_get_attached_rigidbody, (intptr_t self)) {
     Collider2D* c = col(self);
@@ -1714,6 +1783,8 @@ RADICAL_ICALL("UnityEngine.Collider2D::get_bounds_Injected(System.IntPtr,UnityEn
     ret->center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, z};
     ret->extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, 0};
 }
+RADICAL_DIRECT_VOID1("UnityEngine.Collider2D::get_bounds_Injected(UnityEngine.Bounds&)",
+                     collider2d_get_bounds_direct, collider2d_get_bounds, Bounds*)
 RADICAL_ICALL("UnityEngine.Collider2D::get_sharedMaterial_Injected(System.IntPtr)", intptr_t,
               collider2d_get_material, (intptr_t self)) {
     Collider2D* c = col(self);
@@ -1727,6 +1798,10 @@ RADICAL_ICALL("UnityEngine.Collider2D::set_sharedMaterial_Injected(System.IntPtr
         collider_changed(c);
     }
 }
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Collider2D::get_sharedMaterial()", collider2d_get_material_direct,
+                       collider2d_shared_material)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Collider2D::set_sharedMaterial(UnityEngine.PhysicsMaterial2D)",
+                       collider2d_set_material_direct, collider2d_set_material)
 RADICAL_ICALL("UnityEngine.Collider2D::get_friction_Injected(System.IntPtr)", float, collider2d_get_friction,
               (intptr_t self)) {
     Collider2D* c = col(self);
@@ -1868,6 +1943,10 @@ RADICAL_ICALL("UnityEngine.BoxCollider2D::set_size_Injected(System.IntPtr,UnityE
         collider_changed(c);
     }
 }
+RADICAL_DIRECT_VOID1("UnityEngine.BoxCollider2D::get_size_Injected(UnityEngine.Vector2&)",
+                     box_collider2d_get_size_direct, box_collider2d_get_size, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.BoxCollider2D::set_size_Injected(UnityEngine.Vector2&)",
+                     box_collider2d_set_size_direct, box_collider2d_set_size, Vector2*)
 RADICAL_ICALL("UnityEngine.BoxCollider2D::get_edgeRadius_Injected(System.IntPtr)", float, box_collider2d_get_edge_radius,
               (intptr_t self)) {
     Collider2D* c = col(self);
@@ -1901,6 +1980,10 @@ RADICAL_ICALL("UnityEngine.CircleCollider2D::set_radius_Injected(System.IntPtr,S
         collider_changed(c);
     }
 }
+RADICAL_DIRECT_GET("UnityEngine.CircleCollider2D::get_radius()", float, circle_collider2d_get_radius_direct,
+                   circle_collider2d_get_radius)
+RADICAL_DIRECT_SET("UnityEngine.CircleCollider2D::set_radius(System.Single)", circle_collider2d_set_radius_direct,
+                   circle_collider2d_set_radius, float)
 RADICAL_ICALL("UnityEngine.CapsuleCollider2D::get_size_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               capsule_collider2d_get_size, (intptr_t self, Vector2* ret)) {
     Collider2D* c = col(self);
@@ -1939,6 +2022,10 @@ RADICAL_ICALL("UnityEngine.PolygonCollider2D::set_pathCount_Injected(System.IntP
         collider_changed(c);
     }
 }
+RADICAL_DIRECT_GET("UnityEngine.PolygonCollider2D::get_pathCount()", int32_t,
+                   polygon_collider2d_get_path_count_direct, polygon_collider2d_get_path_count)
+RADICAL_DIRECT_SET("UnityEngine.PolygonCollider2D::set_pathCount(System.Int32)",
+                   polygon_collider2d_set_path_count_direct, polygon_collider2d_set_path_count, int32_t)
 RADICAL_ICALL("UnityEngine.PolygonCollider2D::GetTotalPointCount_Injected(System.IntPtr)", int32_t,
               polygon_collider2d_total_points, (intptr_t self)) {
     Collider2D* c = col(self);
@@ -1959,6 +2046,18 @@ RADICAL_ICALL("UnityEngine.PolygonCollider2D::set_points_Injected(System.IntPtr,
         collider_changed(c);
     }
 }
+RADICAL_ICALL("UnityEngine.PolygonCollider2D::get_points()", Il2CppArray*, polygon_collider2d_get_points_direct,
+              (Il2CppObject * self)) {
+    Collider2D* c = col(managed::cached_ptr(self));
+    return new_vector2_array(c && !c->paths.empty() ? c->paths[0] : std::vector<Vector2>());
+}
+RADICAL_ICALL("UnityEngine.PolygonCollider2D::set_points(UnityEngine.Vector2[])", void,
+              polygon_collider2d_set_points_direct, (Il2CppObject * self, Il2CppArray* points)) {
+    if (Collider2D* c = col(managed::cached_ptr(self))) {
+        c->paths = {array_points(points)};
+        collider_changed(c);
+    }
+}
 RADICAL_ICALL("UnityEngine.PolygonCollider2D::GetPath_Internal_Injected(System.IntPtr,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, polygon_collider2d_get_path, (intptr_t self, int32_t i, BlittableArrayWrapper* ret)) {
     Collider2D* c = col(self);
@@ -1969,6 +2068,19 @@ RADICAL_ICALL("UnityEngine.PolygonCollider2D::SetPath_Internal_Injected(System.I
     if (Collider2D* c = col(self); c && i >= 0) {
         if (size_t(i) >= c->paths.size()) c->paths.resize(size_t(i) + 1);
         c->paths[size_t(i)] = span_points(span);
+        collider_changed(c);
+    }
+}
+RADICAL_ICALL("UnityEngine.PolygonCollider2D::GetPath_Internal(System.Int32)", Il2CppArray*,
+              polygon_collider2d_get_path_direct, (Il2CppObject * self, int32_t i)) {
+    Collider2D* c = col(managed::cached_ptr(self));
+    return new_vector2_array(c && i >= 0 && size_t(i) < c->paths.size() ? c->paths[size_t(i)] : std::vector<Vector2>());
+}
+RADICAL_ICALL("UnityEngine.PolygonCollider2D::SetPath_Internal(System.Int32,UnityEngine.Vector2[])", void,
+              polygon_collider2d_set_path_direct, (Il2CppObject * self, int32_t i, Il2CppArray* points)) {
+    if (Collider2D* c = col(managed::cached_ptr(self)); c && i >= 0) {
+        if (size_t(i) >= c->paths.size()) c->paths.resize(size_t(i) + 1);
+        c->paths[size_t(i)] = array_points(points);
         collider_changed(c);
     }
 }

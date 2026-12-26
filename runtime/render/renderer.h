@@ -153,6 +153,7 @@ void gl_vertex(float x, float y, float z);
 void gl_texcoord(float x, float y, float z);
 void gl_color(const Color& c);
 void gl_end();
+void gl_viewport(const Rect& pixel_rect);
 
 // --- textures ------------------------------------------------------------------------------
 

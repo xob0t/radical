@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "render/formats.h"
@@ -38,6 +40,21 @@ Obj wrapper(Object* native = nullptr) {
 
 using Text = std::vector<Il2CppChar>;
 Il2CppString* text(Text& value) { return reinterpret_cast<Il2CppString*>(&value); }
+
+struct FakeClass {
+    size_t elem_size;
+};
+
+struct FakeArray {
+    void* data;
+    uint32_t length;
+    Il2CppArray* managed() { return reinterpret_cast<Il2CppArray*>(this); }
+};
+
+FakeClass g_cls_single{sizeof(float)};
+FakeClass g_cls_vec4{sizeof(Vector4)};
+FakeClass g_cls_color{sizeof(Color)};
+Il2CppAssembly* g_fake_asm_ptr = reinterpret_cast<Il2CppAssembly*>(1);
 }  // namespace
 
 int main() {
@@ -51,6 +68,31 @@ int main() {
         result.assign(s, s + n);
         return text(result);
     };
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return reinterpret_cast<Il2CppDomain*>(1); };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* size) -> const Il2CppAssembly** {
+        *size = 1;
+        return const_cast<const Il2CppAssembly**>(&g_fake_asm_ptr);
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* {
+        return reinterpret_cast<const Il2CppImage*>(1);
+    };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) -> const char* { return "UnityEngine.CoreModule.dll"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+        if (std::strcmp(ns, "System") == 0 && std::strcmp(name, "Single") == 0)
+            return reinterpret_cast<Il2CppClass*>(&g_cls_single);
+        if (std::strcmp(ns, "UnityEngine") == 0 && std::strcmp(name, "Vector4") == 0)
+            return reinterpret_cast<Il2CppClass*>(&g_cls_vec4);
+        if (std::strcmp(ns, "UnityEngine") == 0 && std::strcmp(name, "Color") == 0)
+            return reinterpret_cast<Il2CppClass*>(&g_cls_color);
+        return nullptr;
+    };
+    il2cpp::il2cpp_array_new = [](Il2CppClass* cls, uintptr_t len) -> Il2CppArray* {
+        auto* fc = reinterpret_cast<FakeClass*>(cls);
+        auto* a = new FakeArray{len ? std::calloc(len, fc ? fc->elem_size : sizeof(void*)) : nullptr, uint32_t(len)};
+        return a->managed();
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) { return reinterpret_cast<FakeArray*>(a)->data; };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<FakeArray*>(a)->length; };
 
     Text gain{'_', 'G', 'a', 'i', 'n'}, tex{'_', 'T', 'e', 'x'}, unicode{'_', 0x3b1};
     auto id = icall<int32_t (*)(Il2CppString*)>("UnityEngine.Shader::PropertyToID(System.String)");
@@ -238,6 +280,124 @@ int main() {
 
     icall<void (*)(Obj, Obj)>("UnityEngine.Material::set_shader(UnityEngine.Shader)")(copy, nullptr);
     expect(!get_shader(copy) && get_shader(m) == s, "a copy has independent shader state");
+
+    // Unity 2020 Material texture ST, enableInstancing, and float/vector/color/matrix array properties.
+    {
+        auto set_off = icall<void (*)(Obj, int32_t, const Vector2*)>(
+            "UnityEngine.Material::SetTextureOffsetImpl_Injected(System.Int32,UnityEngine.Vector2&)");
+        auto set_scale = icall<void (*)(Obj, int32_t, const Vector2*)>(
+            "UnityEngine.Material::SetTextureScaleImpl_Injected(System.Int32,UnityEngine.Vector2&)");
+        auto get_st = icall<void (*)(Obj, int32_t, Vector4*)>(
+            "UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected(System.Int32,UnityEngine.Vector4&)");
+        Vector2 sc{2.0f, 3.0f}, off{0.25f, -0.5f};
+        Vector4 st{};
+        set_scale(m, t, &sc);
+        set_off(m, t, &off);
+        get_st(m, t, &st);
+        expect(st.x == 2.0f && st.y == 3.0f && st.z == 0.25f && st.w == -0.5f,
+               "direct Material texture scale and offset round-trip through GetTextureScaleAndOffsetImpl_Injected");
+
+        auto set_inst = icall<void (*)(Obj, bool)>("UnityEngine.Material::set_enableInstancing(System.Boolean)");
+        set_inst(m, true);
+        auto* native_m = object_cast<Material>(managed::cached_ptr(m));
+        expect(native_m && native_m->enable_instancing, "set_enableInstancing updates Material");
+
+        auto set_fa = icall<void (*)(Obj, int32_t, Il2CppArray*, int32_t)>(
+            "UnityEngine.Material::SetFloatArrayImpl(System.Int32,System.Single[],System.Int32)");
+        auto get_fa_cnt = icall<int32_t (*)(Obj, int32_t)>("UnityEngine.Material::GetFloatArrayCountImpl(System.Int32)");
+        auto get_fa = icall<Il2CppArray* (*)(Obj, int32_t)>("UnityEngine.Material::GetFloatArrayImpl(System.Int32)");
+        const int32_t p_floats = property_id("_Weights");
+        float fin[3] = {1.5f, -2.0f, 4.25f};
+        FakeArray fa_in{fin, 3};
+        expect(get_fa_cnt(m, p_floats) == 0 && !get_fa(m, p_floats), "unset float array has count 0 and returns null");
+        set_fa(m, p_floats, fa_in.managed(), 3);
+        Il2CppArray* fa_out = get_fa(m, p_floats);
+        const float* fout = fa_out ? static_cast<const float*>(managed::array_data(fa_out)) : nullptr;
+        const PropValue* pv_f = native_m->props.find(p_floats);
+        expect(get_fa_cnt(m, p_floats) == 3 && fa_out && il2cpp::il2cpp_array_length(fa_out) == 3 && fout &&
+                   fout[0] == 1.5f && fout[1] == -2.0f && fout[2] == 4.25f && pv_f && pv_f->array_size() == 12 &&
+                   pv_f->array_data()[4] == -2.0f,
+               "Material float array stores 4-float-strided CB data and round-trips");
+
+        auto set_va = icall<void (*)(Obj, int32_t, Il2CppArray*, int32_t)>(
+            "UnityEngine.Material::SetVectorArrayImpl(System.Int32,UnityEngine.Vector4[],System.Int32)");
+        auto get_va_cnt = icall<int32_t (*)(Obj, int32_t)>("UnityEngine.Material::GetVectorArrayCountImpl(System.Int32)");
+        auto get_va = icall<Il2CppArray* (*)(Obj, int32_t)>("UnityEngine.Material::GetVectorArrayImpl(System.Int32)");
+        const int32_t p_vecs = property_id("_Offsets");
+        Vector4 vin[2] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
+        FakeArray va_in{vin, 2};
+        set_va(m, p_vecs, va_in.managed(), 2);
+        Il2CppArray* va_out = get_va(m, p_vecs);
+        const auto* vout = va_out ? static_cast<const Vector4*>(managed::array_data(va_out)) : nullptr;
+        expect(get_va_cnt(m, p_vecs) == 2 && va_out && il2cpp::il2cpp_array_length(va_out) == 2 && vout &&
+                   std::memcmp(vin, vout, sizeof(vin)) == 0,
+               "Material vector array round-trips");
+
+        auto set_ca = icall<void (*)(Obj, int32_t, Il2CppArray*, int32_t)>(
+            "UnityEngine.Material::SetColorArrayImpl(System.Int32,UnityEngine.Color[],System.Int32)");
+        auto get_ca_cnt = icall<int32_t (*)(Obj, int32_t)>("UnityEngine.Material::GetColorArrayCountImpl(System.Int32)");
+        auto get_ca = icall<Il2CppArray* (*)(Obj, int32_t)>("UnityEngine.Material::GetColorArrayImpl(System.Int32)");
+        const int32_t p_cols = property_id("_Palette");
+        Color cin[2] = {{0.1f, 0.2f, 0.3f, 0.4f}, {0.5f, 0.6f, 0.7f, 0.8f}};
+        FakeArray ca_in{cin, 2};
+        set_ca(m, p_cols, ca_in.managed(), 2);
+        Il2CppArray* ca_out = get_ca(m, p_cols);
+        const auto* cout = ca_out ? static_cast<const Color*>(managed::array_data(ca_out)) : nullptr;
+        expect(get_ca_cnt(m, p_cols) == 2 && ca_out && il2cpp::il2cpp_array_length(ca_out) == 2 && cout &&
+                   std::memcmp(cin, cout, sizeof(cin)) == 0,
+               "Material color array round-trips");
+
+        auto set_ma = icall<void (*)(Obj, int32_t, Il2CppArray*, int32_t)>(
+            "UnityEngine.Material::SetMatrixArrayImpl(System.Int32,UnityEngine.Matrix4x4[],System.Int32)");
+        const int32_t p_mats = property_id("_Bones");
+        Matrix4 min[2] = {Matrix4::identity(), matrix};
+        FakeArray ma_in{min, 2};
+        set_ma(m, p_mats, ma_in.managed(), 2);
+        const PropValue* pv_m = native_m->props.find(p_mats);
+        expect(pv_m && pv_m->type() == PropValue::Type::Array && pv_m->array_size() == 32 &&
+                   std::memcmp(pv_m->array_data() + 16, matrix.m, sizeof(matrix.m)) == 0,
+               "Material matrix array stores 16 floats per element");
+
+        // ComputeBuffer stubs are callable and safe no-ops.
+        icall<void (*)(Obj, int32_t, Obj)>("UnityEngine.Material::SetBufferImpl(System.Int32,UnityEngine.ComputeBuffer)")(
+            m, p_floats, nullptr);
+        icall<void (*)(Obj, int32_t, Obj, int32_t, int32_t)>(
+            "UnityEngine.Material::SetConstantBufferImpl(System.Int32,UnityEngine.ComputeBuffer,System.Int32,System.Int32)")(
+            m, p_floats, nullptr, 0, 64);
+    }
+
+    // Unity 2020 Shader & ShaderKeyword icalls.
+    {
+        auto tag_direct = icall<int32_t (*)(Il2CppString*)>("UnityEngine.Shader::TagToID(System.String)");
+        auto tag_injected = icall<int32_t (*)(managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Shader::TagToID_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)");
+        Text rtype{'R', 'e', 'n', 'd', 'e', 'r', 'T', 'y', 'p', 'e'};
+        managed::ManagedSpanWrapper span{rtype.data(), int32_t(rtype.size())};
+        expect(tag_direct(text(rtype)) == tag_injected(&span) && tag_direct(text(rtype)) > 0,
+               "Shader.TagToID shares the native TagToID table");
+
+        auto set_lod = icall<void (*)(Obj, int32_t)>("UnityEngine.Shader::set_maximumLOD(System.Int32)");
+        set_lod(s, 300);
+        expect(shader->maximum_lod == 300, "Shader.set_maximumLOD updates native shader");
+
+        auto disable_batch = icall<int32_t (*)(Obj)>("UnityEngine.Shader::get_disableBatching()");
+        expect(disable_batch(s) == 0, "default shader disableBatching is False (0)");
+        shader->data->subshaders[0].tags["DisableBatching"] = "True";
+        expect(disable_batch(s) == 1, "DisableBatching=True returns 1");
+        shader->data->subshaders[0].tags["DisableBatching"] = "LODFading";
+        expect(disable_batch(s) == 2, "DisableBatching=LODFading returns 2");
+
+        icall<void (*)(int32_t, Obj, int32_t, int32_t)>(
+            "UnityEngine.Shader::SetGlobalConstantBufferImpl(System.Int32,UnityEngine.ComputeBuffer,System.Int32,System.Int32)")(
+            g, nullptr, 0, 64);
+
+        auto kw_idx =
+            icall<int32_t (*)(Il2CppString*)>("UnityEngine.Rendering.ShaderKeyword::GetGlobalKeywordIndex(System.String)");
+        Text kw_a{'F', 'O', 'G', '_', 'E', 'X', 'P'}, kw_b{'S', 'H', 'A', 'D', 'O', 'W', 'S'};
+        const int32_t ia = kw_idx(text(kw_a)), ib = kw_idx(text(kw_b));
+        expect(ia >= 0 && ib >= 0 && ia != ib && kw_idx(text(kw_a)) == ia && kw_idx(nullptr) == -1,
+               "ShaderKeyword.GetGlobalKeywordIndex assigns stable distinct indices");
+    }
 
     if (device()) {
         auto* rt = new RenderTexture();

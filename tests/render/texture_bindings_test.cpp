@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "render/formats.h"
+#include "render/image.h"
 #include "render/objects.h"
+#include "render/properties.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -744,6 +746,126 @@ void render_buffers() {
     set(&reused.color, &reused.depth, 0, -1, 0);
     check(!active_target(), "instance ID reuse cannot revive stale buffers");
 }
+
+void u2020_texture_and_image_conversion() {
+    // GraphicsFormatUtility::IsCompressedTextureFormat
+    auto is_comp = icall<bool (*)(int32_t)>(
+        "UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsCompressedTextureFormat(UnityEngine.TextureFormat)");
+    check(!is_comp(fmt::tex::RGBA32) && !is_comp(fmt::tex::RGB24) && !is_comp(fmt::tex::Alpha8),
+          "uncompressed TextureFormats report false");
+    check(is_comp(fmt::tex::DXT1) && is_comp(fmt::tex::DXT5) && is_comp(fmt::tex::BC7) && is_comp(48),
+          "compressed TextureFormats (DXT1/DXT5/BC7/ASTC) report true");
+
+    // Texture2D::GetRawTextureData / LoadRawTextureDataImplArray & ImageConversion::EncodeToPNG / EncodeToJPG
+    auto get_raw = icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Texture2D::GetRawTextureData()");
+    auto load_raw = icall<bool (*)(Il2CppObject*, Il2CppArray*)>(
+        "UnityEngine.Texture2D::LoadRawTextureDataImplArray(System.Byte[])");
+    auto encode_png = icall<Il2CppArray* (*)(Il2CppObject*)>(
+        "UnityEngine.ImageConversion::EncodeToPNG(UnityEngine.Texture2D)");
+    auto encode_jpg = icall<Il2CppArray* (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.ImageConversion::EncodeToJPG(UnityEngine.Texture2D,System.Int32)");
+
+    Texture2D src;
+    src.reinitialize(4, 4, false, 0);
+    // Distinct bottom row (y=0: red) vs top row (y=3: blue) in Unity bottom-first layout.
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            uint8_t* p = src.pixels.data() + (size_t(y) * 4 + x) * 4;
+            p[0] = y < 2 ? 255 : 0;
+            p[1] = uint8_t(x * 60);
+            p[2] = y >= 2 ? 255 : 0;
+            p[3] = 255;
+        }
+    }
+    intptr_t src_ptr = reinterpret_cast<intptr_t>(&src);
+    auto* src_obj = reinterpret_cast<Il2CppObject*>(&src_ptr);
+
+    auto* raw_arr = reinterpret_cast<SyntheticArray*>(get_raw(src_obj));
+    check(raw_arr && raw_arr->length == 64 && std::memcmp(raw_arr->data, src.pixels.data(), 64) == 0,
+          "GetRawTextureData returns exact RGBA32 bytes");
+    std::vector<uint8_t> saved_raw(raw_arr->data, raw_arr->data + raw_arr->length);
+
+    Texture2D loaded;
+    loaded.reinitialize(4, 4, false, 0);
+    intptr_t loaded_ptr = reinterpret_cast<intptr_t>(&loaded);
+    SyntheticArray raw_in{uint32_t(saved_raw.size()), saved_raw.data()};
+    check(load_raw(reinterpret_cast<Il2CppObject*>(&loaded_ptr), reinterpret_cast<Il2CppArray*>(&raw_in)) &&
+              loaded.pixels == src.pixels,
+          "LoadRawTextureDataImplArray round-trips RGBA32 pixels");
+
+    auto* png_arr = reinterpret_cast<SyntheticArray*>(encode_png(src_obj));
+    const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    check(png_arr && png_arr->length > 32 && std::memcmp(png_arr->data, png_sig, 8) == 0,
+          "EncodeToPNG produces valid PNG signature");
+    std::vector<uint8_t> decoded_png;
+    int dw = 0, dh = 0;
+    check(image::decode(png_arr->data, png_arr->length, decoded_png, dw, dh, true) && dw == 4 && dh == 4 &&
+              decoded_png == src.pixels,
+          "EncodeToPNG decodes back to bit-exact bottom-first pixels");
+
+    auto* jpg_arr = reinterpret_cast<SyntheticArray*>(encode_jpg(src_obj, 95));
+    check(jpg_arr && jpg_arr->length > 32 && jpg_arr->data[0] == 0xff && jpg_arr->data[1] == 0xd8 &&
+              jpg_arr->data[2] == 0xff,
+          "EncodeToJPG produces valid JPEG SOI header");
+    std::vector<uint8_t> decoded_jpg;
+    dw = dh = 0;
+    check(image::decode(jpg_arr->data, jpg_arr->length, decoded_jpg, dw, dh, true) && dw == 4 && dh == 4 &&
+              decoded_jpg[0] > 180 && decoded_jpg[2] < 80 && decoded_jpg[12 * 4 + 2] > 180 &&
+              decoded_jpg[12 * 4 + 0] < 80,
+          "EncodeToJPG decodes back with correct orientation and colors");
+
+    // RenderTexture Unity 2020 properties & Texture::GetDimension / mipMapBias
+    RenderTexture rt;
+    intptr_t rt_ptr = reinterpret_cast<intptr_t>(&rt);
+    auto* rt_obj = reinterpret_cast<Il2CppObject*>(&rt_ptr);
+    icall<void (*)(Il2CppObject*, bool)>("UnityEngine.RenderTexture::set_useMipMap(System.Boolean)")(rt_obj, true);
+    check(icall<bool (*)(Il2CppObject*)>("UnityEngine.RenderTexture::get_useMipMap()")(rt_obj), "RT useMipMap");
+    icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RenderTexture::set_antiAliasing(System.Int32)")(rt_obj, 4);
+    check(icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RenderTexture::get_antiAliasing()")(rt_obj) == 4, "RT aa");
+    icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RenderTexture::set_volumeDepth(System.Int32)")(rt_obj, 8);
+    check(icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RenderTexture::get_volumeDepth()")(rt_obj) == 8, "RT volumeDepth");
+    icall<void (*)(Il2CppObject*, bool)>("UnityEngine.RenderTexture::set_useDynamicScale(System.Boolean)")(rt_obj, true);
+    check(icall<bool (*)(Il2CppObject*)>("UnityEngine.RenderTexture::get_useDynamicScale()")(rt_obj), "RT dynamicScale");
+    icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.RenderTexture::set_dimension(UnityEngine.Rendering.TextureDimension)")(rt_obj, 3);
+    check(icall<int32_t (*)(Il2CppObject*)>("UnityEngine.RenderTexture::get_dimension()")(rt_obj) == 3 &&
+              icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Texture::GetDimension()")(rt_obj) == 3,
+          "RT dimension matches Texture::GetDimension");
+    icall<void (*)(Il2CppObject*, float)>("UnityEngine.Texture::set_mipMapBias(System.Single)")(src_obj, -0.5f);
+    check(nearf(src.mip_bias, -0.5f), "Texture::set_mipMapBias stores bias");
+
+    // Cubemap / Texture3D / Texture2DArray / CubemapArray creation & dimensions
+    auto get_dim = icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Texture::GetDimension()");
+    intptr_t p_t3d = 0, p_t2a = 0, p_cube = 0, p_ca = 0;
+    auto* o_t3d = reinterpret_cast<Il2CppObject*>(&p_t3d);
+    auto* o_t2a = reinterpret_cast<Il2CppObject*>(&p_t2a);
+    auto* o_cube = reinterpret_cast<Il2CppObject*>(&p_cube);
+    auto* o_ca = reinterpret_cast<Il2CppObject*>(&p_ca);
+    check(icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, intptr_t)>(
+              "UnityEngine.Texture3D::Internal_CreateImpl(UnityEngine.Texture3D,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)")(
+              o_t3d, 8, 8, 8, 1, fmt::R8G8B8A8_UNorm, 0, 0) &&
+              get_dim(o_t3d) == 3,
+          "Texture3D created with Tex3D dimension");
+    check(icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+              "UnityEngine.Texture2DArray::Internal_CreateImpl(UnityEngine.Texture2DArray,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags)")(
+              o_t2a, 8, 8, 4, 1, fmt::R8G8B8A8_UNorm, 0) &&
+              get_dim(o_t2a) == 5 &&
+              icall<int32_t (*)()>("UnityEngine.Texture2DArray::get_allSlices()")() == -1,
+          "Texture2DArray created with Tex2DArray dimension and allSlices == -1");
+    check(icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, intptr_t)>(
+              "UnityEngine.Cubemap::Internal_CreateImpl(UnityEngine.Cubemap,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)")(
+              o_cube, 16, 1, fmt::R8G8B8A8_UNorm, 0, 0) &&
+              get_dim(o_cube) == 4,
+          "Cubemap created with Cube dimension");
+    check(icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t)>(
+              "UnityEngine.CubemapArray::Internal_CreateImpl(UnityEngine.CubemapArray,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags)")(
+              o_ca, 16, 2, 1, fmt::R8G8B8A8_UNorm, 0) &&
+              get_dim(o_ca) == 6,
+          "CubemapArray created with CubeArray dimension");
+    delete object_from_ptr(p_t3d);
+    delete object_from_ptr(p_t2a);
+    delete object_from_ptr(p_cube);
+    delete object_from_ptr(p_ca);
+}
 }  // namespace
 
 int main(int argc, char**) {
@@ -756,5 +878,6 @@ int main(int argc, char**) {
     pixel_fast_paths();
     targets();
     render_buffers();
+    u2020_texture_and_image_conversion();
     return failures ? 1 : 0;
 }

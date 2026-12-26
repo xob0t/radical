@@ -1,5 +1,6 @@
 // Exercise the Unity 2020 injected signatures without loading a managed runtime.
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -1263,6 +1264,220 @@ void triangle_mesh_cache_reuse_transforms_and_invalidation() {
     physics3d::shutdown();
 }
 
+void u2020_query_icalls() {
+    auto get_scene = test_icall<void (*)(int32_t*)>(
+        "UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto get_backfaces = test_icall<bool (*)()>("UnityEngine.Physics::get_queriesHitBackfaces()");
+    auto set_backfaces = test_icall<void (*)(bool)>("UnityEngine.Physics::set_queriesHitBackfaces(System.Boolean)");
+    auto check_box = test_icall<bool (*)(const int32_t*, const Vector3*, const Vector3*, const Quaternion*, int32_t, int32_t)>(
+        "UnityEngine.Physics::CheckBox_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto check_sphere = test_icall<bool (*)(const int32_t*, const Vector3*, float, int32_t, int32_t)>(
+        "UnityEngine.Physics::CheckSphere_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto check_capsule = test_icall<bool (*)(const int32_t*, const Vector3*, const Vector3*, float, int32_t, int32_t)>(
+        "UnityEngine.Physics::CheckCapsule_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto overlap_box = test_icall<Il2CppArray* (*)(const int32_t*, const Vector3*, const Vector3*, const Quaternion*, int32_t, int32_t)>(
+        "UnityEngine.Physics::OverlapBox_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto overlap_box_nonalloc = test_icall<int32_t (*)(const int32_t*, const Vector3*, const Vector3*, Il2CppArray*, const Quaternion*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::OverlapBoxNonAlloc_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Collider[],UnityEngine.Quaternion&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto raycast_nonalloc = test_icall<int32_t (*)(const int32_t*, const Ray*, Il2CppArray*, float, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_RaycastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,UnityEngine.RaycastHit[],System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto raycast_nonalloc_span = test_icall<int32_t (*)(const int32_t*, const Ray*, managed::ManagedSpanWrapper*, float, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_RaycastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,UnityEngine.Bindings.ManagedSpanWrapper&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto box_cast = test_icall<bool (*)(const int32_t*, const Vector3*, const Vector3*, const Vector3*, const Quaternion*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Query_BoxCast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto collider_raycast = test_icall<void (*)(Il2CppObject*, const Ray*, float, bool*, Hit*)>(
+        "UnityEngine.Collider::Raycast_Injected(UnityEngine.Ray&,System.Single,System.Boolean&,UnityEngine.RaycastHit&)");
+    if (g_failures) return;
+
+    physics3d::shutdown();
+    int32_t scene = 0;
+    get_scene(&scene);
+
+    // 1. queriesHitBackfaces round-trip.
+    expect(!get_backfaces(), "queriesHitBackfaces defaults false");
+    set_backfaces(true);
+    expect(get_backfaces(), "queriesHitBackfaces sets true");
+    set_backfaces(false);
+    expect(!get_backfaces(), "queriesHitBackfaces resets false");
+
+    // Scene setup on isolated layer 14 (and layer 15 for mask tests).
+    constexpr int layer_a = 14, layer_b = 15;
+    constexpr int32_t mask_a = 1 << layer_a, mask_b = 1 << layer_b;
+    auto* near_solid = box(4.f, layer_a);  // x in [3.5, 4.5]
+    auto* far_solid = box(8.f, layer_a);   // x in [7.5, 8.5]
+    auto* trig = box(2.f, layer_a);        // x in [1.5, 2.5]
+    trig->is_trigger = true;
+    auto* other_layer = box(4.f, layer_b);
+    other_layer->game_object->transform()->set_position({4.f, 0.f, 5.f});
+    physics3d::sync_transforms();
+
+    // 2. CheckBox / CheckSphere / CheckCapsule.
+    const Quaternion id_q{0, 0, 0, 1};
+    const Vector3 half{0.5f, 0.5f, 0.5f}, zero_ext{0, 0.5f, 0.5f};
+    const Vector3 at_near{4.f, 0, 0}, at_trig{2.f, 0, 0}, at_empty{0, 10.f, 0};
+    expect(check_box(&scene, &at_near, &half, &id_q, mask_a, 1), "CheckBox hits solid box");
+    expect(!check_box(&scene, &at_empty, &half, &id_q, mask_a, 1), "CheckBox misses empty space");
+    expect(!check_box(&scene, &at_trig, &half, &id_q, mask_a, 1), "CheckBox ignores trigger with Ignore");
+    expect(check_box(&scene, &at_trig, &half, &id_q, mask_a, 2), "CheckBox hits trigger with Collide");
+    expect(!check_box(&scene, &at_near, &half, &id_q, mask_b, 2), "CheckBox honors layer mask");
+    expect(!check_box(&scene, &at_near, &zero_ext, &id_q, mask_a, 2), "CheckBox rejects zero half-extent");
+    // Rotated 45 deg around Y: a thin box along X reaches the corner at (4.5, 0, 0) from (5.3, 0, 0) only when rotated.
+    const Vector3 thin{1.0f, 0.25f, 0.1f};
+    const Vector3 corner_pos{5.2f, 0, 0.8f};
+    const Quaternion rot45{0, -0.38268343f, 0, 0.92387953f};
+    expect(!check_box(&scene, &corner_pos, &thin, &id_q, mask_a, 1), "unrotated thin box misses corner");
+    expect(check_box(&scene, &corner_pos, &thin, &rot45, mask_a, 1), "rotated CheckBox hits corner");
+
+    expect(check_sphere(&scene, &at_near, 0.4f, mask_a, 1), "CheckSphere hits solid box");
+    expect(!check_sphere(&scene, &at_empty, 0.4f, mask_a, 1), "CheckSphere misses empty space");
+    expect(!check_sphere(&scene, &at_trig, 0.4f, mask_a, 1) && check_sphere(&scene, &at_trig, 0.4f, mask_a, 2),
+           "CheckSphere honors QueryTriggerInteraction");
+    expect(!check_sphere(&scene, &at_near, 0.f, mask_a, 2), "CheckSphere rejects non-positive radius");
+
+    const Vector3 cap_a{4.f, -2.f, 0}, cap_b{4.f, 2.f, 0}, cap_miss{0, -2.f, 0}, cap_miss_b{0, 2.f, 0};
+    expect(check_capsule(&scene, &cap_a, &cap_b, 0.25f, mask_a, 1), "CheckCapsule hits box along segment");
+    expect(!check_capsule(&scene, &cap_miss, &cap_miss_b, 0.25f, mask_a, 1), "CheckCapsule misses empty space");
+    expect(check_capsule(&scene, &at_near, &at_near, 0.25f, mask_a, 1), "CheckCapsule degenerate p1==p2 hits");
+    expect(!check_capsule(&scene, &at_trig, &at_trig, 0.25f, mask_a, 1) &&
+               check_capsule(&scene, &at_trig, &at_trig, 0.25f, mask_a, 2),
+           "CheckCapsule honors QueryTriggerInteraction");
+
+    // 3. OverlapBox & OverlapBoxNonAlloc & RaycastNonAlloc.
+    struct HitArr { uint32_t capacity; Hit data[4]; };
+    struct ColArr { uint32_t capacity; Il2CppObject* data[4]; };
+    static HitArr hit_arr;
+    static ColArr col_arr;
+    static int ray_type_tag, col_type_tag;
+    struct FakeWrapper { Object* native; };
+    FakeWrapper w_near{near_solid}, w_far{far_solid}, w_trig{trig};
+
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t size) { return std::calloc(1, size); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** slot, void* value) { *slot = value; };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject*) -> Il2CppClass* { return nullptr; };
+    managed::bind_wrapper(near_solid, reinterpret_cast<Il2CppObject*>(&w_near));
+    managed::bind_wrapper(far_solid, reinterpret_cast<Il2CppObject*>(&w_far));
+    managed::bind_wrapper(trig, reinterpret_cast<Il2CppObject*>(&w_trig));
+
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) -> const Il2CppAssembly** {
+        static const Il2CppAssembly* assembly = nullptr;
+        *n = 1;
+        return &assembly;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* { return nullptr; };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) { return "Physics"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char* name) -> Il2CppClass* {
+        if (!std::strcmp(name, "RaycastHit")) return reinterpret_cast<Il2CppClass*>(&ray_type_tag);
+        if (!std::strcmp(name, "Collider")) return reinterpret_cast<Il2CppClass*>(&col_type_tag);
+        return nullptr;
+    };
+    il2cpp::il2cpp_array_new = [](Il2CppClass* k, uintptr_t n) -> Il2CppArray* {
+        if (k == reinterpret_cast<Il2CppClass*>(&col_type_tag) && n <= 4) {
+            col_arr.capacity = uint32_t(n);
+            return reinterpret_cast<Il2CppArray*>(&col_arr);
+        }
+        if (k == reinterpret_cast<Il2CppClass*>(&ray_type_tag) && n <= 4) {
+            hit_arr.capacity = uint32_t(n);
+            return reinterpret_cast<Il2CppArray*>(&hit_arr);
+        }
+        return nullptr;
+    };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t {
+        return *reinterpret_cast<uint32_t*>(a);
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
+        if (a == reinterpret_cast<Il2CppArray*>(&col_arr)) return col_arr.data;
+        return hit_arr.data;
+    };
+
+    const Vector3 wide_center{3.f, 0, 0}, wide_half{2.f, 1.f, 1.f};
+    auto* ov = overlap_box(&scene, &wide_center, &wide_half, &id_q, mask_a, 2);
+    expect(ov == reinterpret_cast<Il2CppArray*>(&col_arr) && col_arr.capacity == 2 &&
+               ((col_arr.data[0] == reinterpret_cast<Il2CppObject*>(&w_near) &&
+                 col_arr.data[1] == reinterpret_cast<Il2CppObject*>(&w_trig)) ||
+                (col_arr.data[1] == reinterpret_cast<Il2CppObject*>(&w_near) &&
+                 col_arr.data[0] == reinterpret_cast<Il2CppObject*>(&w_trig))),
+           "OverlapBox returns both trigger and solid wrappers");
+    ov = overlap_box(&scene, &at_empty, &half, &id_q, mask_a, 2);
+    expect(ov == reinterpret_cast<Il2CppArray*>(&col_arr) && col_arr.capacity == 0,
+           "OverlapBox miss returns typed empty array");
+
+    auto* sentinel = reinterpret_cast<Il2CppObject*>(uintptr_t(0x1234));
+    col_arr.capacity = 1;
+    col_arr.data[0] = nullptr;
+    col_arr.data[1] = sentinel;
+    expect(overlap_box_nonalloc(&scene, &wide_center, &wide_half, reinterpret_cast<Il2CppArray*>(&col_arr),
+                                &id_q, mask_a, 2) == 1 &&
+               col_arr.data[1] == sentinel,
+           "OverlapBoxNonAlloc caps at array capacity without overwriting trailing elements");
+    col_arr.capacity = 4;
+    col_arr.data[2] = sentinel;
+    expect(overlap_box_nonalloc(&scene, &wide_center, &wide_half, reinterpret_cast<Il2CppArray*>(&col_arr),
+                                &id_q, mask_a, 1) == 1 &&
+               col_arr.data[0] == reinterpret_cast<Il2CppObject*>(&w_near) && col_arr.data[2] == sentinel,
+           "OverlapBoxNonAlloc ignores trigger with Ignore and returns solid");
+
+    const Ray ray{{0, 0, 0}, {1, 0, 0}};
+    hit_arr.capacity = 1;
+    hit_arr.data[1].collider = 999;
+    expect(raycast_nonalloc(&scene, &ray, reinterpret_cast<Il2CppArray*>(&hit_arr), 20.f, mask_a, 2) == 1 &&
+               hit_arr.data[1].collider == 999,
+           "RaycastNonAlloc caps at array capacity");
+    hit_arr.capacity = 4;
+    hit_arr.data[3].collider = 999;
+    expect(raycast_nonalloc(&scene, &ray, reinterpret_cast<Il2CppArray*>(&hit_arr), 20.f, mask_a, 2) == 3 &&
+               hit_arr.data[3].collider == 999,
+           "RaycastNonAlloc returns all 3 hits (trigger + near + far)");
+    Hit span_hits[4]{};
+    managed::ManagedSpanWrapper hit_span{span_hits, 4};
+    expect(raycast_nonalloc_span(&scene, &ray, &hit_span, 20.f, mask_a, 1) == 2,
+           "RaycastNonAlloc ManagedSpanWrapper returns both solid hits");
+
+    // 4. Query_BoxCast_Injected.
+    const Vector3 cast_origin{0, 0, 0}, cast_half{0.5f, 0.5f, 0.5f}, cast_dir{1, 0, 0};
+    Hit hit{};
+    expect(box_cast(&scene, &cast_origin, &cast_half, &cast_dir, &id_q, 20.f, &hit, mask_a, 1) &&
+               hit.collider == near_solid->instance_id && std::abs(hit.distance - 3.0f) < 5e-3f &&
+               hit.normal.x < -0.99f,
+           "BoxCast hits solid box at expected sweep distance");
+    expect(box_cast(&scene, &cast_origin, &cast_half, &cast_dir, &id_q, 20.f, &hit, mask_a, 2) &&
+               hit.collider == trig->instance_id && std::abs(hit.distance - 1.0f) < 5e-3f,
+           "BoxCast hits trigger with Collide");
+    // Starting overlapped with near_solid excludes it and sweeps on to far_solid (distance = 3.0 from x=4 to x=7).
+    expect(box_cast(&scene, &at_near, &cast_half, &cast_dir, &id_q, 20.f, &hit, mask_a, 1) &&
+               hit.collider == far_solid->instance_id && std::abs(hit.distance - 3.0f) < 5e-3f,
+           "BoxCast excludes initial overlap and hits farther box");
+    expect(!box_cast(&scene, &cast_origin, &cast_half, &cast_dir, &id_q, 2.f, &hit, mask_a, 1) &&
+               hit.collider == 0 && hit.distance == 0.f,
+           "BoxCast miss clears RaycastHit");
+
+    // 5. Collider::Raycast_Injected: must hit ONLY this collider, ignoring occluders in front.
+    bool has_hit = false;
+    collider_raycast(reinterpret_cast<Il2CppObject*>(&w_far), &ray, 20.f, &has_hit, &hit);
+    expect(has_hit && hit.collider == far_solid->instance_id && std::abs(hit.distance - 7.5f) < 1e-3f &&
+               hit.normal.x < -0.99f,
+           "Collider::Raycast hits target collider behind closer occluders");
+    collider_raycast(reinterpret_cast<Il2CppObject*>(&w_trig), &ray, 20.f, &has_hit, &hit);
+    expect(has_hit && hit.collider == trig->instance_id && std::abs(hit.distance - 1.5f) < 1e-3f,
+           "Collider::Raycast hits trigger collider");
+    const Ray inside_far{{8.f, 0, 0}, {1, 0, 0}};
+    collider_raycast(reinterpret_cast<Il2CppObject*>(&w_far), &inside_far, 20.f, &has_hit, &hit);
+    expect(!has_hit && hit.collider == 0 && hit.distance == 0.f,
+           "Collider::Raycast excludes ray starting inside collider and clears hit");
+    collider_raycast(reinterpret_cast<Il2CppObject*>(&w_far), &ray, 5.f, &has_hit, &hit);
+    expect(!has_hit && hit.collider == 0, "Collider::Raycast respects maxDistance");
+    far_solid->enabled = false;
+    physics3d::sync_transforms();
+    collider_raycast(reinterpret_cast<Il2CppObject*>(&w_far), &ray, 20.f, &has_hit, &hit);
+    expect(!has_hit && hit.collider == 0, "Collider::Raycast misses disabled collider");
+
+    retire_object(other_layer);
+    retire_object(trig);
+    retire_object(far_solid);
+    retire_object(near_solid);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1275,6 +1490,7 @@ int main() {
     layer_filtered_dirty_sync();
     capsule_cast_icalls();
     triangle_mesh_cache_reuse_transforms_and_invalidation();
+    u2020_query_icalls();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }

@@ -1,6 +1,7 @@
 // Icalls of Sprite, SortingLayer, Renderer, SpriteRenderer, MeshFilter, and SpriteMask.
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 #include "assets/settings.h"
@@ -289,10 +290,9 @@ RADICAL_ICALL("UnityEngine.Sprite::OverrideGeometry(UnityEngine.Vector2[],System
                          static_cast<const uint16_t*>(managed::array_data(triangles)), icount);
 }
 
-RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean,UnityEngine.SecondarySpriteTexture[])",
-              intptr_t, sprite_create,
-              (intptr_t tex, const Rect* rect, const Vector2* pivot, float ppu, uint32_t extrude, int32_t mesh_type,
-               const Vector4* border, bool fallback_physics, Il2CppArray* secondary_tex)) {
+static Sprite* create_sprite_native(intptr_t tex, const Rect* rect, const Vector2* pivot, float ppu, uint32_t extrude,
+                                    int32_t /*mesh_type*/, const Vector4* border, bool fallback_physics,
+                                    Il2CppArray* /*secondary_tex*/) {
     auto* sp = new Sprite();
     sp->managed_class = render_classes().sprite;
     sp->texture = object_cast<Texture2D>(tex);
@@ -311,7 +311,23 @@ RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngi
                                       {sp->positions[2].x, sp->positions[2].y},
                                       {sp->positions[3].x, sp->positions[3].y}});
     }
-    return managed::return_object(sp);
+    return sp;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean,UnityEngine.SecondarySpriteTexture[])",
+              intptr_t, sprite_create,
+              (intptr_t tex, const Rect* rect, const Vector2* pivot, float ppu, uint32_t extrude, int32_t mesh_type,
+               const Vector4* border, bool fallback_physics, Il2CppArray* secondary_tex)) {
+    return managed::return_object(
+        create_sprite_native(tex, rect, pivot, ppu, extrude, mesh_type, border, fallback_physics, secondary_tex));
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(UnityEngine.Texture2D,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean)",
+              Il2CppObject*, sprite_create_direct,
+              (Il2CppObject* tex, const Rect* rect, const Vector2* pivot, float ppu, uint32_t extrude,
+               int32_t mesh_type, const Vector4* border, bool fallback_physics)) {
+    return managed::wrapper_of(create_sprite_native(managed::cached_ptr(tex), rect, pivot, ppu, extrude, mesh_type,
+                                                    border, fallback_physics, nullptr));
 }
 
 RADICAL_ICALL("UnityEngine.Sprite::CreateSpriteWithoutTextureScripting_Injected(UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.IntPtr)",
@@ -362,6 +378,11 @@ RADICAL_ICALL("UnityEngine.SortingLayer::NameToID_Injected(UnityEngine.Bindings.
     return assets::sorting_layer_id(managed::to_utf8(name));
 }
 
+RADICAL_ICALL("UnityEngine.SortingLayer::NameToID(System.String)", int32_t, sorting_layer_name_to_id_direct,
+              (Il2CppString* name)) {
+    return assets::sorting_layer_id(managed::to_utf8(name));
+}
+
 RADICAL_ICALL("UnityEngine.SortingLayer::GetLayerValueFromName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
               sorting_layer_get_value_from_name, (ManagedSpanWrapper* name)) {
     return assets::sorting_layer_order_from_name(managed::to_utf8(name));
@@ -370,6 +391,12 @@ RADICAL_ICALL("UnityEngine.SortingLayer::GetLayerValueFromName_Injected(UnityEng
 RADICAL_ICALL("UnityEngine.SortingLayer::IDToName_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               sorting_layer_id_to_name, (int32_t id, ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, assets::sorting_layer_name(id, id == 0 ? "Default" : ""));
+}
+
+RADICAL_ICALL("UnityEngine.SortingLayer::IDToName(System.Int32)", Il2CppString*, sorting_layer_id_to_name_direct,
+              (int32_t id)) {
+    const std::string name = assets::sorting_layer_name(id, id == 0 ? "Default" : "");
+    return il2cpp::il2cpp_string_new_len(name.data(), uint32_t(name.size()));
 }
 
 // --- Renderer -------------------------------------------------------------------------------
@@ -717,6 +744,25 @@ RADICAL_DIRECT_PROP("UnityEngine.Renderer", sortingLayerID, int32_t, "System.Int
 RADICAL_DIRECT_PROP("UnityEngine.Renderer", sortingOrder, int32_t, "System.Int32", renderer_get_sorting_order,
                     renderer_set_sorting_order)
 
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerName()", Il2CppString*, renderer_get_sorting_layer_name_direct,
+              (Il2CppObject* self)) {
+    auto* r = object_cast<Renderer>(managed::cached_ptr(self));
+    const int32_t id = r ? r->sorting_layer_id : 0;
+    const std::string name = assets::sorting_layer_name(id, id == 0 ? "Default" : "");
+    return il2cpp::il2cpp_string_new_len(name.data(), uint32_t(name.size()));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_sortingLayerName(System.String)", void, renderer_set_sorting_layer_name_direct,
+              (Il2CppObject* self, Il2CppString* name)) {
+    if (auto* r = object_cast<Renderer>(managed::cached_ptr(self))) {
+        const int32_t next = assets::sorting_layer_id(managed::to_utf8(name));
+        if (r->sorting_layer_id != next) {
+            r->sorting_layer_id = next;
+            note_anim_target_write(r, AnimWriteDomain::RenderProp);
+        }
+    }
+}
+
 RADICAL_ICALL("UnityEngine.Renderer::get_rendererPriority_Injected(System.IntPtr)", int32_t, renderer_get_priority,
               (intptr_t self)) {
     auto* r = object_cast<Renderer>(self);
@@ -797,11 +843,114 @@ RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntP
     if (ret) *ret = t ? transform_local_to_world(t) : Matrix4::identity();
 }
 
+RADICAL_DIRECT_VOID1("UnityEngine.Renderer::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)",
+                     renderer_get_l2w_direct, renderer_get_l2w, Matrix4*)
+
 RADICAL_ICALL("UnityEngine.Renderer::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               renderer_get_w2l, (intptr_t self, Matrix4* ret)) {
     auto* r = object_cast<Renderer>(self);
     Transform* t = r ? r->render_transform() : nullptr;
     if (ret) *ret = t ? transform_world_to_local(t) : Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_lightProbeUsage()", int32_t, renderer_get_light_probe_usage_direct,
+              (Il2CppObject* self)) {
+    auto* r = object_cast<Renderer>(managed::cached_ptr(self));
+    return r ? int32_t(r->light_probe_usage) : 1;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_lightProbeUsage(UnityEngine.Rendering.LightProbeUsage)", void,
+              renderer_set_light_probe_usage_direct, (Il2CppObject* self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(managed::cached_ptr(self))) r->light_probe_usage = int8_t(v);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_reflectionProbeUsage()", int32_t, renderer_get_reflection_probe_usage_direct,
+              (Il2CppObject* self)) {
+    auto* r = object_cast<Renderer>(managed::cached_ptr(self));
+    return r ? int32_t(r->reflection_probe_usage) : 1;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_reflectionProbeUsage(UnityEngine.Rendering.ReflectionProbeUsage)", void,
+              renderer_set_reflection_probe_usage_direct, (Il2CppObject* self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(managed::cached_ptr(self))) r->reflection_probe_usage = int8_t(v);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_motionVectorGenerationMode()", int32_t,
+              renderer_get_motion_vector_mode_direct, (Il2CppObject* self)) {
+    auto* r = object_cast<Renderer>(managed::cached_ptr(self));
+    return r ? int32_t(r->motion_vector_mode) : 1;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_motionVectorGenerationMode(UnityEngine.MotionVectorGenerationMode)", void,
+              renderer_set_motion_vector_mode_direct, (Il2CppObject* self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(managed::cached_ptr(self))) r->motion_vector_mode = int8_t(v);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_probeAnchor()", Il2CppObject*, renderer_get_probe_anchor_direct,
+              (Il2CppObject* self)) {
+    auto* r = object_cast<Renderer>(managed::cached_ptr(self));
+    if (!r || !r->rare_ || !r->rare_->probe_anchor_id) return nullptr;
+    auto* tf = fast_object_cast<Transform>(find_object(r->rare_->probe_anchor_id));
+    return managed::wrapper_of(tf && !tf->is_destroyed() ? tf : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::SetStaticBatchInfo(System.Int32,System.Int32)", void,
+              renderer_set_static_batch_info_direct,
+              (Il2CppObject* self, int32_t first_submesh, int32_t submesh_count)) {
+    if (auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self))) {
+        mr->first_submesh = uint16_t(std::clamp(first_submesh, 0, 65535));
+        mr->batch_count = uint16_t(std::clamp(submesh_count, 0, 65535));
+        mr->cull_cache.valid = false;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_staticBatchIndex()", int32_t, renderer_get_static_batch_index_direct,
+              (Il2CppObject* self)) {
+    auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self));
+    return (mr && mr->batch_count != 0) ? (int32_t(mr->first_submesh) + 1) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_staticBatchRootTransform(UnityEngine.Transform)", void,
+              renderer_set_static_batch_root_direct, (Il2CppObject* self, Il2CppObject* root)) {
+    if (auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self))) {
+        auto* tf = object_cast<Transform>(managed::cached_ptr(root));
+        mr->batch_root_id = (tf && !tf->is_destroyed()) ? tf->instance_id : 0;
+        mr->cull_cache.valid = false;
+    }
+}
+
+// --- MeshRenderer ---------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.MeshRenderer::get_additionalVertexStreams()", Il2CppObject*,
+              mesh_renderer_get_additional_vertex_streams_direct, (Il2CppObject* self)) {
+    auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self));
+    if (!mr || !mr->additional_vertex_streams_id) return nullptr;
+    auto* m = fast_object_cast<Mesh>(find_object(mr->additional_vertex_streams_id));
+    return managed::wrapper_of(m && !m->is_destroyed() ? m : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.MeshRenderer::set_additionalVertexStreams(UnityEngine.Mesh)", void,
+              mesh_renderer_set_additional_vertex_streams_direct, (Il2CppObject* self, Il2CppObject* value)) {
+    if (auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self))) {
+        auto* m = object_cast<Mesh>(managed::cached_ptr(value));
+        mr->additional_vertex_streams_id = (m && !m->is_destroyed()) ? m->instance_id : 0;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.MeshRenderer::get_enlightenVertexStream()", Il2CppObject*,
+              mesh_renderer_get_enlighten_vertex_stream_direct, (Il2CppObject* self)) {
+    auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self));
+    if (!mr || !mr->enlighten_vertex_stream_id) return nullptr;
+    auto* m = fast_object_cast<Mesh>(find_object(mr->enlighten_vertex_stream_id));
+    return managed::wrapper_of(m && !m->is_destroyed() ? m : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.MeshRenderer::set_enlightenVertexStream(UnityEngine.Mesh)", void,
+              mesh_renderer_set_enlighten_vertex_stream_direct, (Il2CppObject* self, Il2CppObject* value)) {
+    if (auto* mr = object_cast<MeshRenderer>(managed::cached_ptr(self))) {
+        auto* m = object_cast<Mesh>(managed::cached_ptr(value));
+        mr->enlighten_vertex_stream_id = (m && !m->is_destroyed()) ? m->instance_id : 0;
+    }
 }
 
 // --- SpriteRenderer -------------------------------------------------------------------------
@@ -880,6 +1029,11 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipY_Injected(System.IntPtr,Syst
     }
 }
 
+RADICAL_DIRECT_PROP("UnityEngine.SpriteRenderer", flipX, bool, "System.Boolean", sprite_renderer_get_flip_x,
+                    sprite_renderer_set_flip_x)
+RADICAL_DIRECT_PROP("UnityEngine.SpriteRenderer", flipY, bool, "System.Boolean", sprite_renderer_get_flip_y,
+                    sprite_renderer_set_flip_y)
+
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_drawMode_Injected(System.IntPtr)", int32_t, sprite_renderer_get_draw_mode,
               (intptr_t self)) {
     auto* sr = object_cast<SpriteRenderer>(self);
@@ -909,6 +1063,11 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::set_size_Injected(System.IntPtr,Unity
         }
     }
 }
+
+RADICAL_DIRECT_VOID1("UnityEngine.SpriteRenderer::get_size_Injected(UnityEngine.Vector2&)",
+                     sprite_renderer_get_size_direct, sprite_renderer_get_size, Vector2*)
+RADICAL_DIRECT_VOID1("UnityEngine.SpriteRenderer::set_size_Injected(UnityEngine.Vector2&)",
+                     sprite_renderer_set_size_direct, sprite_renderer_set_size, const Vector2*)
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_tileMode_Injected(System.IntPtr)", int32_t, sprite_renderer_get_tile_mode,
               (intptr_t self)) {
@@ -1090,6 +1249,11 @@ RADICAL_DIRECT_SET_OBJ("UnityEngine.SkinnedMeshRenderer::set_rootBone(UnityEngin
                        skinned_set_root)
 RADICAL_DIRECT_PROP("UnityEngine.SkinnedMeshRenderer", bones, Il2CppArray*, "UnityEngine.Transform[]",
                     skinned_get_bones, skinned_set_bones)
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_quality(UnityEngine.SkinQuality)", void,
+              skinned_set_quality_direct, (Il2CppObject* self, int32_t value)) {
+    if (auto* skin = object_cast<SkinnedMeshRenderer>(managed::cached_ptr(self))) skin->quality = value;
+}
 
 // --- MeshFilter -----------------------------------------------------------------------------
 
@@ -1408,4 +1572,205 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::Internal_GetShaderUserValueU
               sprite_shape_get_user_value, (intptr_t self)) {
     auto* r = object_cast<SpriteShapeRenderer>(self);
     return r ? r->shader_user_value : 0u;
+}
+
+// --- StaticBatchingHelper -------------------------------------------------------------------
+
+// Returning false from IsMeshBatchable causes Unity's StaticBatchingUtility.Combine to skip runtime
+// vertex merging while leaving every original MeshFilter/MeshRenderer intact and drawable.
+RADICAL_ICALL("UnityEngine.StaticBatchingHelper::IsMeshBatchable(UnityEngine.Mesh)", bool,
+              static_batching_is_mesh_batchable, (Il2CppObject* /*mesh*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.StaticBatchingHelper::InternalCombineVertices(UnityEngine.MeshSubsetCombineUtility/MeshInstance[],System.String)",
+              Il2CppObject*, static_batching_combine_vertices, (Il2CppArray* /*meshes*/, Il2CppString* mesh_name)) {
+    auto* m = new Mesh();
+    m->managed_class = render_classes().mesh;
+    if (mesh_name) m->name = managed::to_utf8(mesh_name);
+    return managed::wrapper_of(m);
+}
+
+RADICAL_ICALL("UnityEngine.StaticBatchingHelper::InternalCombineIndices(UnityEngine.MeshSubsetCombineUtility/SubMeshInstance[],UnityEngine.Mesh)",
+              void, static_batching_combine_indices, (Il2CppArray* /*submeshes*/, Il2CppObject* /*combined_mesh*/)) {}
+
+// --- SpriteAtlas / SpriteAtlasManager -------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteAtlas::CanBindTo(UnityEngine.Sprite)", bool, sprite_atlas_can_bind_to,
+              (Il2CppObject* /*self*/, Il2CppObject* /*sprite*/)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteAtlasManager::Register(UnityEngine.U2D.SpriteAtlas)", void,
+              sprite_atlas_manager_register, (Il2CppObject* /*atlas*/)) {}
+
+// --- LODGroup -------------------------------------------------------------------------------
+
+namespace {
+
+// UnityEngine.LOD managed struct layout (16 bytes on 64-bit, 12 bytes on 32-bit).
+struct ManagedLOD {
+    float screen_relative_transition_height;
+    float fade_transition_width;
+    Il2CppArray* renderers;
+};
+
+struct LodEntry {
+    float screen_relative_transition_height = 0.0f;
+    float fade_transition_width = 0.0f;
+    std::vector<int32_t> renderer_ids;
+};
+
+struct LodGroupState {
+    std::vector<LodEntry> lods;
+    Vector3 local_reference_point{0.0f, 0.0f, 0.0f};
+    float size = 1.0f;
+    int32_t fade_mode = 0;
+    bool animate_cross_fading = false;
+    bool enabled = true;
+};
+
+std::unordered_map<int32_t, LodGroupState>& lod_groups() {
+    static std::unordered_map<int32_t, LodGroupState> map;
+    return map;
+}
+
+void prune_destroyed_lod_groups() {
+    auto& map = lod_groups();
+    for (auto it = map.begin(); it != map.end();) {
+        Object* obj = find_object(it->first);
+        if (!obj || obj->is_destroyed()) it = map.erase(it);
+        else ++it;
+    }
+}
+
+Il2CppClass* lod_class() {
+    static Il2CppClass* k = managed::find_class("UnityEngine", "LOD");
+    return k;
+}
+
+Il2CppClass* renderer_class() {
+    static Il2CppClass* k = managed::find_class("UnityEngine", "Renderer");
+    return k;
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.LODGroup::GetLODs()", Il2CppArray*, lod_group_get_lods, (Il2CppObject* self)) {
+    Il2CppClass* lod_cls = lod_class();
+    if (!lod_cls) return nullptr;
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    const LodGroupState* st = nullptr;
+    if (obj) {
+        auto& map = lod_groups();
+        auto it = map.find(obj->instance_id);
+        if (it != map.end()) st = &it->second;
+    }
+    const size_t n = st ? st->lods.size() : 0;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(lod_cls, n);
+    if (!arr || n == 0) return arr;
+    Il2CppClass* rend_cls = renderer_class();
+    auto* dst = static_cast<ManagedLOD*>(managed::array_data(arr));
+    for (size_t i = 0; i < n; ++i) {
+        const LodEntry& src = st->lods[i];
+        dst[i].screen_relative_transition_height = src.screen_relative_transition_height;
+        dst[i].fade_transition_width = src.fade_transition_width;
+        Il2CppArray* rend_arr = rend_cls ? il2cpp::il2cpp_array_new(rend_cls, src.renderer_ids.size()) : nullptr;
+        if (rend_arr && !src.renderer_ids.empty()) {
+            auto** slots = static_cast<Il2CppObject**>(managed::array_data(rend_arr));
+            for (size_t j = 0; j < src.renderer_ids.size(); ++j) {
+                auto* r = fast_object_cast<Renderer>(find_object(src.renderer_ids[j]));
+                managed::store_ref(reinterpret_cast<Il2CppObject*>(rend_arr), &slots[j],
+                                   managed::wrapper_of(r && !r->is_destroyed() ? r : nullptr));
+            }
+        }
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &dst[i].renderers,
+                           reinterpret_cast<Il2CppObject*>(rend_arr));
+    }
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::SetLODs(UnityEngine.LOD[])", void, lod_group_set_lods,
+              (Il2CppObject* self, Il2CppArray* lods)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return;
+    prune_destroyed_lod_groups();
+    LodGroupState& st = lod_groups()[obj->instance_id];
+    st.lods.clear();
+    if (!lods) return;
+    const uint32_t n = il2cpp::il2cpp_array_length(lods);
+    const auto* src = static_cast<const ManagedLOD*>(managed::array_data(lods));
+    st.lods.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        LodEntry entry;
+        entry.screen_relative_transition_height = src[i].screen_relative_transition_height;
+        entry.fade_transition_width = src[i].fade_transition_width;
+        if (src[i].renderers) {
+            const uint32_t rcount = il2cpp::il2cpp_array_length(src[i].renderers);
+            auto** rslots = static_cast<Il2CppObject**>(managed::array_data(src[i].renderers));
+            entry.renderer_ids.reserve(rcount);
+            for (uint32_t j = 0; j < rcount; ++j) {
+                auto* r = object_cast<Renderer>(managed::cached_ptr(rslots[j]));
+                entry.renderer_ids.push_back((r && !r->is_destroyed()) ? r->instance_id : 0);
+            }
+        }
+        st.lods.push_back(std::move(entry));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::get_animateCrossFading()", bool, lod_group_get_animate_cross_fading,
+              (Il2CppObject* self)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return false;
+    auto& map = lod_groups();
+    auto it = map.find(obj->instance_id);
+    return it != map.end() && it->second.animate_cross_fading;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::set_animateCrossFading(System.Boolean)", void, lod_group_set_animate_cross_fading,
+              (Il2CppObject* self, bool value)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return;
+    prune_destroyed_lod_groups();
+    lod_groups()[obj->instance_id].animate_cross_fading = value;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::get_fadeMode()", int32_t, lod_group_get_fade_mode, (Il2CppObject* self)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return 0;
+    auto& map = lod_groups();
+    auto it = map.find(obj->instance_id);
+    return it != map.end() ? it->second.fade_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::set_fadeMode(UnityEngine.LODFadeMode)", void, lod_group_set_fade_mode,
+              (Il2CppObject* self, int32_t value)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return;
+    prune_destroyed_lod_groups();
+    lod_groups()[obj->instance_id].fade_mode = value;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::set_size(System.Single)", void, lod_group_set_size,
+              (Il2CppObject* self, float value)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return;
+    prune_destroyed_lod_groups();
+    lod_groups()[obj->instance_id].size = value;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::set_enabled(System.Boolean)", void, lod_group_set_enabled,
+              (Il2CppObject* self, bool value)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj) return;
+    prune_destroyed_lod_groups();
+    lod_groups()[obj->instance_id].enabled = value;
+}
+
+RADICAL_ICALL("UnityEngine.LODGroup::set_localReferencePoint_Injected(UnityEngine.Vector3&)", void,
+              lod_group_set_local_reference_point, (Il2CppObject* self, const Vector3* value)) {
+    Object* obj = object_from_ptr(managed::cached_ptr(self));
+    if (!obj || !value) return;
+    prune_destroyed_lod_groups();
+    lod_groups()[obj->instance_id].local_reference_point = *value;
 }

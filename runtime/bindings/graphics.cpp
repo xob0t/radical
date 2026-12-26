@@ -1,10 +1,19 @@
-// Icalls of Graphics (DrawMesh, DrawMeshNow, Blit) and the built-in pipeline's settings.
+// Icalls of Graphics (DrawMesh, DrawMeshNow, Blit), GraphicsSettings, CommandBuffer,
+// GraphicsFence, ComputeShader, and ComputeBuffer.
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <string>
+#include <vector>
+
 #include "bindings/direct.h"
 #include "core/log.h"
+#include "core/native_handle_table.h"
 #include "render/camera.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -14,6 +23,7 @@ using managed::ManagedSpanWrapper;
 
 namespace radical::render {
 MaterialPropertyBlock* property_block(intptr_t p);  // bindings/material.cpp
+intptr_t property_block_m_ptr(Il2CppObject* self);  // bindings/material.cpp
 }
 
 // Matrix4x4.TRS: native in Unity 6. Here because every sprite T2D draws is placed with it.
@@ -89,6 +99,14 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_SetNullRT()", void, graphics_set_n
     set_active_target(nullptr);
 }
 
+RADICAL_ICALL("UnityEngine.Graphics::Internal_SetMRTSimple_Injected(UnityEngine.RenderBuffer[],UnityEngine.RenderBuffer&,System.Int32,UnityEngine.CubemapFace,System.Int32)",
+              void, graphics_set_mrt_simple,
+              (Il2CppArray* color_buffers, const RenderBuffer* depth, int32_t mip, int32_t face, int32_t slice)) {
+    if (!color_buffers || !depth || il2cpp::il2cpp_array_length(color_buffers) == 0) return;
+    const auto* colors = static_cast<const RenderBuffer*>(managed::array_data(color_buffers));
+    if (colors) graphics_set_rt_simple(&colors[0], depth, mip, face, slice);
+}
+
 RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMesh_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&,System.IntPtr,System.Int32,System.IntPtr,System.IntPtr,UnityEngine.Rendering.ShadowCastingMode,System.Boolean,System.IntPtr,UnityEngine.Rendering.LightProbeUsage,System.IntPtr)",
               void, graphics_draw_mesh,
               (intptr_t mesh, int32_t submesh, const Matrix4* matrix, intptr_t material, int32_t layer, intptr_t camera,
@@ -96,6 +114,147 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMesh_Injected(System.IntPtr,Sy
                intptr_t lppv)) {
     queue_mesh(object_cast<Mesh>(mesh), submesh, *matrix, object_cast<Material>(material), layer, object_cast<Camera>(camera),
                property_block(props), cast_shadows, receive_shadows);
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMesh_Injected(UnityEngine.Mesh,System.Int32,UnityEngine.Matrix4x4&,UnityEngine.Material,System.Int32,UnityEngine.Camera,UnityEngine.MaterialPropertyBlock,UnityEngine.Rendering.ShadowCastingMode,System.Boolean,UnityEngine.Transform,UnityEngine.Rendering.LightProbeUsage,UnityEngine.LightProbeProxyVolume)",
+              void, graphics_draw_mesh_direct,
+              (Il2CppObject* mesh, int32_t submesh, const Matrix4* matrix, Il2CppObject* material, int32_t layer,
+               Il2CppObject* camera, Il2CppObject* props, int32_t cast_shadows, bool receive_shadows,
+               Il2CppObject* probe_anchor, int32_t light_probe_usage, Il2CppObject* lppv)) {
+    if (!matrix) return;
+    graphics_draw_mesh(managed::cached_ptr(mesh), submesh, matrix, managed::cached_ptr(material), layer,
+                       managed::cached_ptr(camera), property_block_m_ptr(props), cast_shadows, receive_shadows,
+                       managed::cached_ptr(probe_anchor), light_probe_usage, managed::cached_ptr(lppv));
+}
+
+namespace {
+struct InternalDrawTextureArgs {
+    Rect screen_rect;
+    Rect source_rect;
+    int32_t left_border;
+    int32_t right_border;
+    int32_t top_border;
+    int32_t bottom_border;
+    Color left_border_color;
+    Color right_border_color;
+    Color top_border_color;
+    Color bottom_border_color;
+    Color color;
+    Vector4 border_widths;
+    Vector4 corner_radiuses;
+    uint8_t smooth_corners;
+    int32_t pass;
+    Il2CppObject* texture;
+    Il2CppObject* mat;
+};
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawTexture(UnityEngine.Internal_DrawTextureArguments&)", void,
+              graphics_draw_texture, (const InternalDrawTextureArgs* args)) {
+    if (!args || !args->texture || !args->mat) return;
+    Material* mat = object_cast<Material>(managed::cached_ptr(args->mat));
+    Texture* tex = object_cast<Texture>(managed::cached_ptr(args->texture));
+    if (!mat || !tex) return;
+    static const int32_t main_tex_id = property_id("_MainTex");
+    bool had_prev = false;
+    PropValue prev_val{};
+    if (const PropValue* v = mat->props.find(main_tex_id)) {
+        had_prev = true;
+        prev_val = *v;
+    }
+    mat->props.set_texture(main_tex_id, tex);
+    int32_t first_pass = 0;
+    int32_t last_pass = 1;
+    if (args->pass >= 0) {
+        first_pass = args->pass;
+        last_pass = args->pass + 1;
+    } else if (mat->shader && mat->shader->data) {
+        if (const SubShader* sub = mat->shader->data->active(); sub && !sub->passes.empty())
+            last_pass = int32_t(sub->passes.size());
+    }
+    const Rect& sr = args->screen_rect;
+    const Rect& uv = args->source_rect;
+    for (int32_t p = first_pass; p < last_pass; ++p) {
+        if (!set_pass(mat, p)) continue;
+        gl_begin(7);  // GL.QUADS
+        gl_color(args->color);
+        gl_texcoord(uv.x, uv.y + uv.height, 0.0f);
+        gl_vertex(sr.x, sr.y, 0.0f);
+        gl_texcoord(uv.x + uv.width, uv.y + uv.height, 0.0f);
+        gl_vertex(sr.x + sr.width, sr.y, 0.0f);
+        gl_texcoord(uv.x + uv.width, uv.y, 0.0f);
+        gl_vertex(sr.x + sr.width, sr.y + sr.height, 0.0f);
+        gl_texcoord(uv.x, uv.y, 0.0f);
+        gl_vertex(sr.x, sr.y + sr.height, 0.0f);
+        gl_end();
+    }
+    if (had_prev) mat->props.set_value(main_tex_id, prev_val);
+    else mat->props.erase(main_tex_id);
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::CopyTexture_Slice(UnityEngine.Texture,System.Int32,System.Int32,UnityEngine.Texture,System.Int32,System.Int32)",
+              void, graphics_copy_texture_slice,
+              (Il2CppObject* src, int32_t src_element, int32_t src_mip, Il2CppObject* dst, int32_t dst_element,
+               int32_t dst_mip)) {
+    if (src_element != 0 || src_mip != 0 || dst_element != 0 || dst_mip != 0) return;
+    Texture* s = object_cast<Texture>(managed::cached_ptr(src));
+    Texture* d = object_cast<Texture>(managed::cached_ptr(dst));
+    if (!s || !d || s == d) return;
+    if (auto* d_rt = fast_object_cast<RenderTexture>(d)) {
+        RenderTexture* prev_rt = active_target();
+        blit(s, d_rt, nullptr, -1);
+        set_active_target(prev_rt);
+        return;
+    }
+    if (auto* s2 = fast_object_cast<Texture2D>(s); s2) {
+        if (auto* d2 = fast_object_cast<Texture2D>(d); d2 && s2->width == d2->width && s2->height == d2->height) {
+            if (s2->is_readable() && d2->readable) {
+                std::vector<uint8_t> rgba;
+                if (s2->read_rgba8(0, 0, s2->width, s2->height, rgba)) {
+                    if (d2->pack_source >= 0) {
+                        texture_pack::stand_in_gone(d2);
+                        d2->pack_source = -1;
+                    }
+                    d2->revoke_prewarm_eviction();
+                    d2->clear_stored();
+                    d2->texture_format = fmt::tex::RGBA32;
+                    d2->pixel_format = gfx::Format::RGBA8;
+                    d2->pixels = std::move(rgba);
+                    d2->pixels_level = 0;
+                    d2->pixels_have_mips = false;
+                    d2->dirty = true;
+                    bump_texture_state_generation();
+                    return;
+                }
+            }
+        }
+    }
+    if (gfx::Device* dev = device()) {
+        gfx::Texture* sg = s->gpu();
+        gfx::Texture* dg = d->gpu();
+        if (sg && dg && sg->desc.width == dg->desc.width && sg->desc.height == dg->desc.height &&
+            sg->desc.format == dg->desc.format) {
+            dev->copy_texture(sg, dg);
+        }
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::ClearRandomWriteTargets()", void, graphics_clear_random_write_targets, ()) {}
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_SetRandomWriteTargetBuffer(System.Int32,UnityEngine.ComputeBuffer,System.Boolean)",
+              void, graphics_set_random_write_target_buffer,
+              (int32_t index, Il2CppObject* uav, bool preserve_counter_value)) {
+    (void)index;
+    (void)uav;
+    (void)preserve_counter_value;
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawProceduralIndirectNow(UnityEngine.MeshTopology,UnityEngine.ComputeBuffer,System.Int32)",
+              void, graphics_draw_procedural_indirect_now,
+              (int32_t topology, Il2CppObject* buffer_with_args, int32_t args_offset)) {
+    (void)topology;
+    (void)buffer_with_args;
+    (void)args_offset;
 }
 
 RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMeshNow1_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
@@ -184,3 +343,726 @@ RADICAL_ICALL("UnityEngine.Experimental.Rendering.BuiltinRuntimeReflectionSystem
 
 RADICAL_ICALL("UnityEngine.Experimental.Rendering.ScriptableRuntimeReflectionSystemSettings::ScriptingDirtyReflectionSystemInstance()",
               void, reflection_dirty_instance, ()) {}
+
+namespace {
+int32_t g_default_render_pipeline_id = 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_defaultRenderPipeline()", Il2CppObject*,
+              graphics_settings_get_default_pipeline, ()) {
+    Object* o = g_default_render_pipeline_id ? find_object(g_default_render_pipeline_id) : nullptr;
+    return managed::wrapper_of(o);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsSettings::set_INTERNAL_defaultRenderPipeline(UnityEngine.ScriptableObject)",
+              void, graphics_settings_set_default_pipeline, (Il2CppObject* value)) {
+    Object* o = object_from_ptr(managed::cached_ptr(value));
+    g_default_render_pipeline_id = o ? o->instance_id : 0;
+}
+
+// --- ComputeBuffer & ComputeShader (CPU-backed storage; supportsComputeShaders == false) -----
+
+namespace {
+
+struct ComputeBufferData {
+    int32_t count = 0;
+    int32_t stride = 0;
+    int32_t type = 0;
+    int32_t mode = 0;
+    std::string name;
+    std::vector<uint8_t> data;
+};
+
+NativeHandleTable<ComputeBufferData>& compute_buffer_table() {
+    return NativeHandleTable<ComputeBufferData>::global();
+}
+
+intptr_t compute_buffer_m_ptr(Il2CppObject* self) {
+    intptr_t ptr = 0;
+    if (self) managed::instance_field(self, "m_Ptr", &ptr);
+    return ptr;
+}
+
+ComputeBufferData* lookup_compute_buffer(Il2CppObject* self) {
+    return compute_buffer_table().lookup(compute_buffer_m_ptr(self));
+}
+
+void copy_to_compute_buffer(ComputeBufferData* cb, Il2CppArray* data, int32_t managed_start, int32_t compute_start,
+                            int32_t count, int32_t elem_size) {
+    if (!cb || !data || managed_start < 0 || compute_start < 0 || count <= 0 || elem_size <= 0) return;
+    const uint32_t arr_len = il2cpp::il2cpp_array_length(data);
+    if (uint64_t(managed_start) + uint64_t(count) > uint64_t(arr_len)) return;
+    const uint64_t byte_count = uint64_t(count) * uint64_t(elem_size);
+    const uint64_t dst_off = uint64_t(compute_start) * uint64_t(elem_size);
+    if (dst_off > cb->data.size() || byte_count > cb->data.size() - dst_off) return;
+    const auto* src = static_cast<const uint8_t*>(managed::array_data(data));
+    if (!src) return;
+    std::memcpy(cb->data.data() + dst_off, src + uint64_t(managed_start) * uint64_t(elem_size), size_t(byte_count));
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::InitBuffer(System.Int32,System.Int32,UnityEngine.ComputeBufferType,UnityEngine.ComputeBufferMode)",
+              intptr_t, compute_buffer_init, (int32_t count, int32_t stride, int32_t type, int32_t mode)) {
+    const int32_t safe_count = std::max<int32_t>(0, count);
+    const int32_t safe_stride = std::max<int32_t>(0, stride);
+    constexpr uint64_t kMaxBytes = 64ull * 1024ull * 1024ull;
+    const uint64_t total = uint64_t(safe_count) * uint64_t(safe_stride);
+    ComputeBufferData init{};
+    init.count = safe_count;
+    init.stride = safe_stride;
+    init.type = type;
+    init.mode = mode;
+    if (total > 0 && total <= kMaxBytes) init.data.resize(size_t(total), 0);
+    return compute_buffer_table().create(std::move(init));
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::DestroyBuffer(UnityEngine.ComputeBuffer)", void, compute_buffer_destroy,
+              (Il2CppObject* buf)) {
+    compute_buffer_table().destroy(compute_buffer_m_ptr(buf));
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::get_count()", int32_t, compute_buffer_get_count, (Il2CppObject* self)) {
+    auto* cb = lookup_compute_buffer(self);
+    return cb ? cb->count : 0;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::get_stride()", int32_t, compute_buffer_get_stride, (Il2CppObject* self)) {
+    auto* cb = lookup_compute_buffer(self);
+    return cb ? cb->stride : 0;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::SetName(System.String)", void, compute_buffer_set_name,
+              (Il2CppObject* self, Il2CppString* name)) {
+    if (auto* cb = lookup_compute_buffer(self)) cb->name = managed::to_utf8(name);
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::InternalSetData(System.Array,System.Int32,System.Int32,System.Int32,System.Int32)",
+              void, compute_buffer_set_data,
+              (Il2CppObject* self, Il2CppArray* data, int32_t managed_start, int32_t compute_start, int32_t count,
+               int32_t elem_size)) {
+    copy_to_compute_buffer(lookup_compute_buffer(self), data, managed_start, compute_start, count, elem_size);
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::InternalGetData(System.Array,System.Int32,System.Int32,System.Int32,System.Int32)",
+              void, compute_buffer_get_data,
+              (Il2CppObject* self, Il2CppArray* data, int32_t managed_start, int32_t compute_start, int32_t count,
+               int32_t elem_size)) {
+    auto* cb = lookup_compute_buffer(self);
+    if (!cb || !data || managed_start < 0 || compute_start < 0 || count <= 0 || elem_size <= 0) return;
+    const uint32_t arr_len = il2cpp::il2cpp_array_length(data);
+    if (uint64_t(managed_start) + uint64_t(count) > uint64_t(arr_len)) return;
+    const uint64_t byte_count = uint64_t(count) * uint64_t(elem_size);
+    const uint64_t src_off = uint64_t(compute_start) * uint64_t(elem_size);
+    if (src_off > cb->data.size() || byte_count > cb->data.size() - src_off) return;
+    auto* dst = static_cast<uint8_t*>(managed::array_data(data));
+    if (!dst) return;
+    std::memcpy(dst + uint64_t(managed_start) * uint64_t(elem_size), cb->data.data() + src_off, size_t(byte_count));
+}
+
+RADICAL_ICALL("UnityEngine.ComputeBuffer::CopyCount(UnityEngine.ComputeBuffer,UnityEngine.ComputeBuffer,System.Int32)",
+              void, compute_buffer_copy_count, (Il2CppObject* src, Il2CppObject* dst, int32_t dst_offset_bytes)) {
+    (void)src;
+    auto* d = lookup_compute_buffer(dst);
+    if (!d || dst_offset_bytes < 0 || size_t(dst_offset_bytes) + 4 > d->data.size()) return;
+    const uint32_t zero = 0;
+    std::memcpy(d->data.data() + dst_offset_bytes, &zero, 4);
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::FindKernel(System.String)", int32_t, compute_shader_find_kernel,
+              (Il2CppObject* self, Il2CppString* name)) {
+    (void)self;
+    (void)name;
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::Dispatch(System.Int32,System.Int32,System.Int32,System.Int32)", void,
+              compute_shader_dispatch, (Il2CppObject* self, int32_t kernel, int32_t gx, int32_t gy, int32_t gz)) {
+    (void)self;
+    (void)kernel;
+    (void)gx;
+    (void)gy;
+    (void)gz;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::EnableKeyword(System.String)", void, compute_shader_enable_keyword,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    (void)self;
+    (void)kw;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::DisableKeyword(System.String)", void, compute_shader_disable_keyword,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    (void)self;
+    (void)kw;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::Internal_SetBuffer(System.Int32,System.Int32,UnityEngine.ComputeBuffer)", void,
+              compute_shader_set_buffer, (Il2CppObject* self, int32_t kernel, int32_t name_id, Il2CppObject* buf)) {
+    (void)self;
+    (void)kernel;
+    (void)name_id;
+    (void)buf;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::SetFloat(System.Int32,System.Single)", void, compute_shader_set_float,
+              (Il2CppObject* self, int32_t name_id, float val)) {
+    (void)self;
+    (void)name_id;
+    (void)val;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::SetInt(System.Int32,System.Int32)", void, compute_shader_set_int,
+              (Il2CppObject* self, int32_t name_id, int32_t val)) {
+    (void)self;
+    (void)name_id;
+    (void)val;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::SetTexture(System.Int32,System.Int32,UnityEngine.Texture,System.Int32)", void,
+              compute_shader_set_texture,
+              (Il2CppObject* self, int32_t kernel, int32_t name_id, Il2CppObject* tex, int32_t mip)) {
+    (void)self;
+    (void)kernel;
+    (void)name_id;
+    (void)tex;
+    (void)mip;
+}
+
+RADICAL_ICALL("UnityEngine.ComputeShader::SetVector_Injected(System.Int32,UnityEngine.Vector4&)", void,
+              compute_shader_set_vector, (Il2CppObject* self, int32_t name_id, const Vector4* val)) {
+    (void)self;
+    (void)name_id;
+    (void)val;
+}
+
+// --- CommandBuffer, CommandBufferExtensions & GraphicsFence ----------------------------------
+
+namespace {
+
+struct RenderTargetIdentifier {
+    int32_t type;
+    int32_t name_id;
+    int32_t instance_id;
+    intptr_t buffer_pointer;
+    int32_t mip_level;
+    int32_t cube_face;
+    int32_t depth_slice;
+};
+
+struct RectInt {
+    int32_t x_min;
+    int32_t y_min;
+    int32_t width;
+    int32_t height;
+};
+
+struct CommandBufferData {
+    enum class CmdKind : uint8_t {
+        SetGlobalFloat,
+        SetGlobalVector,
+        SetGlobalTexture,
+        SetGlobalConstantBuffer,
+        EnableKeyword,
+        DisableKeyword,
+        GetTempRT,
+        ReleaseTempRT,
+        SetRenderTarget,
+        ClearRenderTarget,
+        SetViewport,
+        BlitTexture,
+        BlitIdentifier,
+        DrawMesh,
+        DrawRenderer,
+        DrawProcedural,
+        DrawOcclusionMesh,
+        DispatchCompute,
+        SetComputeParam,
+        BeginSample,
+        EndSample,
+        CreateFence,
+        WaitFence,
+    };
+    struct Cmd {
+        CmdKind kind = CmdKind::BeginSample;
+        int32_t id0 = 0;
+        int32_t id1 = 0;
+        float fval = 0.0f;
+        Vector4 vval{0, 0, 0, 0};
+        RenderTargetIdentifier rt0{};
+        RenderTargetIdentifier rt1{};
+        std::string text;
+    };
+
+    std::string name;
+    int32_t execution_flags = 0;
+    std::vector<Cmd> commands;
+};
+
+NativeHandleTable<CommandBufferData>& cmdbuf_table() {
+    return NativeHandleTable<CommandBufferData>::global();
+}
+
+intptr_t cmdbuf_m_ptr(Il2CppObject* self) {
+    intptr_t ptr = 0;
+    if (self) managed::instance_field(self, "m_Ptr", &ptr);
+    return ptr;
+}
+
+CommandBufferData* lookup_cmdbuf(Il2CppObject* self) { return cmdbuf_table().lookup(cmdbuf_m_ptr(self)); }
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::InitBuffer()", intptr_t, cmdbuf_init, ()) {
+    return cmdbuf_table().create();
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::ReleaseBuffer()", void, cmdbuf_release, (Il2CppObject* self)) {
+    cmdbuf_table().destroy(cmdbuf_m_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Clear()", void, cmdbuf_clear, (Il2CppObject* self)) {
+    if (auto* cb = lookup_cmdbuf(self)) cb->commands.clear();
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::get_name()", Il2CppString*, cmdbuf_get_name, (Il2CppObject* self)) {
+    auto* cb = lookup_cmdbuf(self);
+    if (!cb) return il2cpp::il2cpp_string_new("");
+    return il2cpp::il2cpp_string_new_len(cb->name.data(), uint32_t(cb->name.size()));
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::set_name(System.String)", void, cmdbuf_set_name,
+              (Il2CppObject* self, Il2CppString* name)) {
+    if (auto* cb = lookup_cmdbuf(self)) cb->name = managed::to_utf8(name);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetExecutionFlags(UnityEngine.Rendering.CommandBufferExecutionFlags)",
+              void, cmdbuf_set_execution_flags, (Il2CppObject* self, int32_t flags)) {
+    if (auto* cb = lookup_cmdbuf(self)) cb->execution_flags = flags;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::ValidateAgainstExecutionFlags(UnityEngine.Rendering.CommandBufferExecutionFlags,UnityEngine.Rendering.CommandBufferExecutionFlags)",
+              bool, cmdbuf_validate_execution_flags, (Il2CppObject* self, int32_t required, int32_t invalid)) {
+    auto* cb = lookup_cmdbuf(self);
+    const int32_t flags = cb ? cb->execution_flags : 0;
+    return ((flags & required) == required) && ((flags & invalid) == 0);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::BeginSample(System.String)", void, cmdbuf_begin_sample,
+              (Il2CppObject* self, Il2CppString* name)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::BeginSample;
+        c.text = managed::to_utf8(name);
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::EndSample(System.String)", void, cmdbuf_end_sample,
+              (Il2CppObject* self, Il2CppString* name)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::EndSample;
+        c.text = managed::to_utf8(name);
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::BeginSample_CustomSampler(UnityEngine.Profiling.CustomSampler)",
+              void, cmdbuf_begin_sample_custom, (Il2CppObject* self, Il2CppObject* sampler)) {
+    (void)sampler;
+    if (auto* cb = lookup_cmdbuf(self)) cb->commands.push_back({CommandBufferData::CmdKind::BeginSample});
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::EndSample_CustomSampler(UnityEngine.Profiling.CustomSampler)",
+              void, cmdbuf_end_sample_custom, (Il2CppObject* self, Il2CppObject* sampler)) {
+    (void)sampler;
+    if (auto* cb = lookup_cmdbuf(self)) cb->commands.push_back({CommandBufferData::CmdKind::EndSample});
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::EnableShaderKeyword(System.String)", void, cmdbuf_enable_keyword,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::EnableKeyword;
+        c.text = managed::to_utf8(kw);
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::DisableShaderKeyword(System.String)", void, cmdbuf_disable_keyword,
+              (Il2CppObject* self, Il2CppString* kw)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::DisableKeyword;
+        c.text = managed::to_utf8(kw);
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetGlobalFloat(System.Int32,System.Single)", void,
+              cmdbuf_set_global_float, (Il2CppObject* self, int32_t name_id, float value)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetGlobalFloat;
+        c.id0 = name_id;
+        c.fval = value;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetGlobalVector_Injected(System.Int32,UnityEngine.Vector4&)", void,
+              cmdbuf_set_global_vector, (Il2CppObject* self, int32_t name_id, const Vector4* value)) {
+    if (auto* cb = lookup_cmdbuf(self); cb && value) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetGlobalVector;
+        c.id0 = name_id;
+        c.vval = *value;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetGlobalTexture_Impl(System.Int32,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderTextureSubElement)",
+              void, cmdbuf_set_global_texture,
+              (Il2CppObject* self, int32_t name_id, const RenderTargetIdentifier* rt, int32_t element)) {
+    if (auto* cb = lookup_cmdbuf(self); cb && rt) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetGlobalTexture;
+        c.id0 = name_id;
+        c.id1 = element;
+        c.rt0 = *rt;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetGlobalConstantBufferInternal(UnityEngine.ComputeBuffer,System.Int32,System.Int32,System.Int32)",
+              void, cmdbuf_set_global_cbuf,
+              (Il2CppObject* self, Il2CppObject* buffer, int32_t name_id, int32_t offset, int32_t size)) {
+    (void)buffer;
+    (void)offset;
+    (void)size;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetGlobalConstantBuffer;
+        c.id0 = name_id;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::GetTemporaryRT(System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.FilterMode,UnityEngine.Experimental.Rendering.GraphicsFormat,System.Int32,System.Boolean,UnityEngine.RenderTextureMemoryless,System.Boolean)",
+              void, cmdbuf_get_temp_rt,
+              (Il2CppObject* self, int32_t name_id, int32_t width, int32_t height, int32_t depth_buffer, int32_t filter,
+               int32_t format, int32_t aa, bool enable_random_write, int32_t memoryless, bool use_dynamic_scale)) {
+    (void)depth_buffer;
+    (void)filter;
+    (void)format;
+    (void)aa;
+    (void)enable_random_write;
+    (void)memoryless;
+    (void)use_dynamic_scale;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::GetTempRT;
+        c.id0 = name_id;
+        c.vval = {float(width), float(height), 0.0f, 0.0f};
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::ReleaseTemporaryRT(System.Int32)", void, cmdbuf_release_temp_rt,
+              (Il2CppObject* self, int32_t name_id)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::ReleaseTempRT;
+        c.id0 = name_id;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Blit_Texture_Injected(UnityEngine.Texture,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Material,System.Int32,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Int32,System.Int32)",
+              void, cmdbuf_blit_texture,
+              (Il2CppObject* self, Il2CppObject* source, const RenderTargetIdentifier* dest, Il2CppObject* mat,
+               int32_t pass, const Vector2* scale, const Vector2* offset, int32_t src_depth_slice,
+               int32_t dst_depth_slice)) {
+    (void)source;
+    (void)mat;
+    (void)scale;
+    (void)offset;
+    (void)src_depth_slice;
+    (void)dst_depth_slice;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::BlitTexture;
+        c.id0 = pass;
+        if (dest) c.rt0 = *dest;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Blit_Identifier_Injected(UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Material,System.Int32,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Int32,System.Int32)",
+              void, cmdbuf_blit_identifier,
+              (Il2CppObject* self, const RenderTargetIdentifier* source, const RenderTargetIdentifier* dest,
+               Il2CppObject* mat, int32_t pass, const Vector2* scale, const Vector2* offset, int32_t src_depth_slice,
+               int32_t dst_depth_slice)) {
+    (void)mat;
+    (void)scale;
+    (void)offset;
+    (void)src_depth_slice;
+    (void)dst_depth_slice;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::BlitIdentifier;
+        c.id0 = pass;
+        if (source) c.rt0 = *source;
+        if (dest) c.rt1 = *dest;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::ClearRenderTarget_Injected(System.Boolean,System.Boolean,UnityEngine.Color&,System.Single)",
+              void, cmdbuf_clear_rt,
+              (Il2CppObject* self, bool clear_depth, bool clear_color, const Color* bg, float depth)) {
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::ClearRenderTarget;
+        c.id0 = (clear_depth ? 1 : 0) | (clear_color ? 2 : 0);
+        c.fval = depth;
+        if (bg) c.vval = {bg->r, bg->g, bg->b, bg->a};
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetRenderTargetSingle_Internal_Injected(UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction,UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction)",
+              void, cmdbuf_set_rt_single,
+              (Il2CppObject* self, const RenderTargetIdentifier* rt, int32_t color_load, int32_t color_store,
+               int32_t depth_load, int32_t depth_store)) {
+    (void)color_load;
+    (void)color_store;
+    (void)depth_load;
+    (void)depth_store;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetRenderTarget;
+        if (rt) c.rt0 = *rt;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetRenderTargetColorDepth_Internal_Injected(UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction,UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction,UnityEngine.Rendering.RenderTargetFlags)",
+              void, cmdbuf_set_rt_color_depth,
+              (Il2CppObject* self, const RenderTargetIdentifier* color, const RenderTargetIdentifier* depth,
+               int32_t color_load, int32_t color_store, int32_t depth_load, int32_t depth_store, int32_t flags)) {
+    (void)color_load;
+    (void)color_store;
+    (void)depth_load;
+    (void)depth_store;
+    (void)flags;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetRenderTarget;
+        if (color) c.rt0 = *color;
+        if (depth) c.rt1 = *depth;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetRenderTargetMulti_Internal_Injected(UnityEngine.Rendering.RenderTargetIdentifier[],UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderBufferLoadAction[],UnityEngine.Rendering.RenderBufferStoreAction[],UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction,UnityEngine.Rendering.RenderTargetFlags)",
+              void, cmdbuf_set_rt_multi,
+              (Il2CppObject* self, Il2CppArray* colors, const RenderTargetIdentifier* depth, Il2CppArray* color_loads,
+               Il2CppArray* color_stores, int32_t depth_load, int32_t depth_store, int32_t flags)) {
+    (void)colors;
+    (void)color_loads;
+    (void)color_stores;
+    (void)depth_load;
+    (void)depth_store;
+    (void)flags;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetRenderTarget;
+        if (depth) c.rt1 = *depth;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetRenderTargetMultiSubtarget_Injected(UnityEngine.Rendering.RenderTargetIdentifier[],UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.RenderBufferLoadAction[],UnityEngine.Rendering.RenderBufferStoreAction[],UnityEngine.Rendering.RenderBufferLoadAction,UnityEngine.Rendering.RenderBufferStoreAction,System.Int32,UnityEngine.CubemapFace,System.Int32)",
+              void, cmdbuf_set_rt_multi_subtarget,
+              (Il2CppObject* self, Il2CppArray* colors, const RenderTargetIdentifier* depth, Il2CppArray* color_loads,
+               Il2CppArray* color_stores, int32_t depth_load, int32_t depth_store, int32_t mip, int32_t face,
+               int32_t slice)) {
+    (void)colors;
+    (void)color_loads;
+    (void)color_stores;
+    (void)depth_load;
+    (void)depth_store;
+    (void)mip;
+    (void)face;
+    (void)slice;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetRenderTarget;
+        if (depth) c.rt1 = *depth;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::SetViewport_Injected(UnityEngine.Rect&)", void, cmdbuf_set_viewport,
+              (Il2CppObject* self, const Rect* pixel_rect)) {
+    if (auto* cb = lookup_cmdbuf(self); cb && pixel_rect) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetViewport;
+        c.vval = {pixel_rect->x, pixel_rect->y, pixel_rect->width, pixel_rect->height};
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawMesh_Injected(UnityEngine.Mesh,UnityEngine.Matrix4x4&,UnityEngine.Material,System.Int32,System.Int32,UnityEngine.MaterialPropertyBlock)",
+              void, cmdbuf_draw_mesh,
+              (Il2CppObject* self, Il2CppObject* mesh, const Matrix4* matrix, Il2CppObject* mat, int32_t submesh,
+               int32_t pass, Il2CppObject* props)) {
+    (void)mesh;
+    (void)matrix;
+    (void)mat;
+    (void)props;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::DrawMesh;
+        c.id0 = submesh;
+        c.id1 = pass;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawRenderer(UnityEngine.Renderer,UnityEngine.Material,System.Int32,System.Int32)",
+              void, cmdbuf_draw_renderer,
+              (Il2CppObject* self, Il2CppObject* renderer, Il2CppObject* mat, int32_t submesh, int32_t pass)) {
+    (void)renderer;
+    (void)mat;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::DrawRenderer;
+        c.id0 = submesh;
+        c.id1 = pass;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawProcedural_Injected(UnityEngine.Matrix4x4&,UnityEngine.Material,System.Int32,UnityEngine.MeshTopology,System.Int32,System.Int32,UnityEngine.MaterialPropertyBlock)",
+              void, cmdbuf_draw_procedural,
+              (Il2CppObject* self, const Matrix4* matrix, Il2CppObject* mat, int32_t pass, int32_t topo,
+               int32_t vert_count, int32_t inst_count, Il2CppObject* props)) {
+    (void)matrix;
+    (void)mat;
+    (void)topo;
+    (void)inst_count;
+    (void)props;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::DrawProcedural;
+        c.id0 = pass;
+        c.id1 = vert_count;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DrawOcclusionMesh_Injected(UnityEngine.RectInt&)", void,
+              cmdbuf_draw_occlusion_mesh, (Il2CppObject* self, const RectInt* rect)) {
+    (void)rect;
+    if (auto* cb = lookup_cmdbuf(self)) cb->commands.push_back({CommandBufferData::CmdKind::DrawOcclusionMesh});
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_DispatchCompute(UnityEngine.ComputeShader,System.Int32,System.Int32,System.Int32,System.Int32)",
+              void, cmdbuf_dispatch_compute,
+              (Il2CppObject* self, Il2CppObject* shader, int32_t kernel, int32_t gx, int32_t gy, int32_t gz)) {
+    (void)shader;
+    (void)gx;
+    (void)gy;
+    (void)gz;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::DispatchCompute;
+        c.id0 = kernel;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_SetComputeConstantComputeBufferParam(UnityEngine.ComputeShader,System.Int32,UnityEngine.ComputeBuffer,System.Int32,System.Int32)",
+              void, cmdbuf_set_compute_cbuf_param,
+              (Il2CppObject* self, Il2CppObject* shader, int32_t name_id, Il2CppObject* buf, int32_t offset,
+               int32_t size)) {
+    (void)shader;
+    (void)buf;
+    (void)offset;
+    (void)size;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetComputeParam;
+        c.id0 = name_id;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::Internal_SetComputeTextureParam(UnityEngine.ComputeShader,System.Int32,System.Int32,UnityEngine.Rendering.RenderTargetIdentifier&,System.Int32,UnityEngine.Rendering.RenderTextureSubElement)",
+              void, cmdbuf_set_compute_tex_param,
+              (Il2CppObject* self, Il2CppObject* shader, int32_t kernel, int32_t name_id,
+               const RenderTargetIdentifier* rt, int32_t mip, int32_t element)) {
+    (void)shader;
+    (void)mip;
+    (void)element;
+    if (auto* cb = lookup_cmdbuf(self)) {
+        CommandBufferData::Cmd c{};
+        c.kind = CommandBufferData::CmdKind::SetComputeParam;
+        c.id0 = kernel;
+        c.id1 = name_id;
+        if (rt) c.rt0 = *rt;
+        cb->commands.push_back(std::move(c));
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::InternalSetComputeBufferData(UnityEngine.ComputeBuffer,System.Array,System.Int32,System.Int32,System.Int32,System.Int32)",
+              void, cmdbuf_set_compute_buffer_data,
+              (Il2CppObject* self, Il2CppObject* buf, Il2CppArray* data, int32_t managed_start, int32_t buf_start,
+               int32_t count, int32_t elem_size)) {
+    (void)self;
+    copy_to_compute_buffer(lookup_compute_buffer(buf), data, managed_start, buf_start, count, elem_size);
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::CreateGPUFence_Internal(UnityEngine.Rendering.GraphicsFenceType,UnityEngine.Rendering.SynchronisationStageFlags)",
+              intptr_t, cmdbuf_create_gpu_fence, (Il2CppObject* self, int32_t fence_type, int32_t stage)) {
+    (void)fence_type;
+    (void)stage;
+    if (auto* cb = lookup_cmdbuf(self)) cb->commands.push_back({CommandBufferData::CmdKind::CreateFence});
+    // SystemInfo.supportsGraphicsFence is false; returning 0 makes GraphicsFence.InitPostAllocation() use
+    // GetPlatformNotSupportedVersion() so GraphicsFence.passed is immediately true instead of hanging forever.
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::WaitOnGPUFence_Internal(System.IntPtr,UnityEngine.Rendering.SynchronisationStageFlags)",
+              void, cmdbuf_wait_gpu_fence, (Il2CppObject* self, intptr_t fence_ptr, int32_t stage)) {
+    (void)fence_ptr;
+    (void)stage;
+    if (auto* cb = lookup_cmdbuf(self)) cb->commands.push_back({CommandBufferData::CmdKind::WaitFence});
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBufferExtensions::Internal_SwitchIntoFastMemory(UnityEngine.Rendering.CommandBuffer,UnityEngine.Rendering.RenderTargetIdentifier&,UnityEngine.Rendering.FastMemoryFlags,System.Single,System.Boolean)",
+              void, cmdbuf_ext_switch_into_fast_memory,
+              (Il2CppObject* cmd, const RenderTargetIdentifier* rid, int32_t flags, float residency,
+               bool copy_contents)) {
+    (void)cmd;
+    (void)rid;
+    (void)flags;
+    (void)residency;
+    (void)copy_contents;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.CommandBufferExtensions::Internal_SwitchOutOfFastMemory(UnityEngine.Rendering.CommandBuffer,UnityEngine.Rendering.RenderTargetIdentifier&,System.Boolean)",
+              void, cmdbuf_ext_switch_out_of_fast_memory,
+              (Il2CppObject* cmd, const RenderTargetIdentifier* rid, bool copy_contents)) {
+    (void)cmd;
+    (void)rid;
+    (void)copy_contents;
+}
+
+RADICAL_ICALL("UnityEngine.Rendering.GraphicsFence::GetVersionNumber(System.IntPtr)", int32_t,
+              graphics_fence_get_version, (intptr_t fence_ptr)) {
+    return fence_ptr ? 1 : 0;
+}

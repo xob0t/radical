@@ -1,5 +1,6 @@
 // Unity 2020 direct icalls use managed receivers, including the injected struct accessors.
 #include "bindings/direct.h"
+#include "core/unity_math.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "scripting/icalls.h"
@@ -325,6 +326,18 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(System.IntP
     if (out) *out = rb ? rb->world_center_of_mass() : Vector3{};
 }
 
+RADICAL_ICALL("UnityEngine.Rigidbody::GetPointVelocity_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, rb_get_point_velocity_native, (intptr_t self, const Vector3* world_point, Vector3* out)) {
+    if (!out) return;
+    auto* rb = object_cast<Rigidbody>(self);
+    if (!rb || !world_point) {
+        *out = {};
+        return;
+    }
+    const Vector3 r = unity_math::sub(*world_point, rb->world_center_of_mass());
+    *out = unity_math::add(rb->velocity.linear, unity_math::cross(rb->velocity.angular, r));
+}
+
 RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensor_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               rb_inertia_tensor_native, (intptr_t self, Vector3* out)) {
     auto* rb = object_cast<Rigidbody>(self);
@@ -389,6 +402,8 @@ RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_centerOfMass_Injected(UnityEngi
                      rb_center_of_mass_native, Vector3*)
 RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(UnityEngine.Vector3&)",
                      rb_world_center_of_mass, rb_world_center_of_mass_native, Vector3*)
+RADICAL_DIRECT_VOID2("UnityEngine.Rigidbody::GetPointVelocity_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+                     rb_get_point_velocity, rb_get_point_velocity_native, const Vector3*, Vector3*)
 RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_inertiaTensor_Injected(UnityEngine.Vector3&)", rb_inertia_tensor,
                      rb_inertia_tensor_native, Vector3*)
 RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(UnityEngine.Quaternion&)",

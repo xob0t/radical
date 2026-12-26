@@ -1,5 +1,6 @@
 // Icalls of Shader: property and tag ids, Shader.Find.
 #include <cstring>
+#include <strings.h>
 #include <unordered_map>
 
 #include "bindings/direct.h"
@@ -33,6 +34,12 @@ RADICAL_ICALL("UnityEngine.Shader::TagToID_Injected(UnityEngine.Bindings.Managed
     static std::unordered_map<std::string, int32_t> ids;
     auto it = ids.emplace(managed::to_utf8(name), int32_t(ids.size() + 1)).first;
     return it->second;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::TagToID(System.String)", int32_t, shader_tag_to_id_direct, (Il2CppString* name)) {
+    ManagedSpanWrapper span = name ? ManagedSpanWrapper{il2cpp::il2cpp_string_chars(name), il2cpp::il2cpp_string_length(name)}
+                                   : ManagedSpanWrapper{nullptr, 0};
+    return shader_tag_to_id(&span);
 }
 
 RADICAL_ICALL("UnityEngine.Shader::set_globalRenderPipeline_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
@@ -93,6 +100,38 @@ RADICAL_ICALL("UnityEngine.Shader::get_maximumLOD_Injected(System.IntPtr)", int3
 RADICAL_ICALL("UnityEngine.Shader::set_maximumLOD_Injected(System.IntPtr,System.Int32)", void, shader_set_max_lod,
               (intptr_t self, int32_t lod)) {
     if (auto* s = object_cast<Shader>(self)) s->maximum_lod = lod;
+}
+
+RADICAL_DIRECT_SET("UnityEngine.Shader::set_maximumLOD(System.Int32)", shader_set_max_lod_direct, shader_set_max_lod,
+                   int32_t)
+
+// UnityEngine.DisableBatchingType: 0 False, 1 True, 2 LODFading.
+RADICAL_ICALL("UnityEngine.Shader::get_disableBatching()", int32_t, shader_get_disable_batching_direct,
+              (Il2CppObject* self)) {
+    auto* s = object_cast<Shader>(managed::cached_ptr(self));
+    const SubShader* sub = (s && s->data) ? s->data->active() : nullptr;
+    if (!sub) return 0;
+    for (const auto& t : sub->tags) {
+        if (strcasecmp(t.first.c_str(), "DisableBatching") == 0) {
+            if (strcasecmp(t.second.c_str(), "True") == 0) return 1;
+            if (strcasecmp(t.second.c_str(), "LODFading") == 0) return 2;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::SetGlobalConstantBufferImpl(System.Int32,UnityEngine.ComputeBuffer,System.Int32,System.Int32)",
+              void, shader_set_global_constant_buffer,
+              (int32_t /*name*/, Il2CppObject* /*value*/, int32_t /*offset*/, int32_t /*size*/)) {}
+
+RADICAL_ICALL("UnityEngine.Rendering.ShaderKeyword::GetGlobalKeywordIndex(System.String)", int32_t,
+              shader_keyword_get_global_index, (Il2CppString* keyword)) {
+    std::string k = managed::to_utf8(keyword);
+    if (k.empty()) return -1;
+    static std::unordered_map<std::string, int32_t> indices;
+    auto it = indices.emplace(std::move(k), int32_t(indices.size())).first;
+    return it->second;
 }
 
 RADICAL_ICALL("UnityEngine.Shader::get_passCount_Injected(System.IntPtr)", int32_t, shader_get_pass_count, (intptr_t self)) {

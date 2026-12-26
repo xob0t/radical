@@ -47,6 +47,21 @@ RADICAL_ICALL("UnityEngine.Screen::get_width()", int32_t, screen_get_width, ()) 
 
 RADICAL_ICALL("UnityEngine.Screen::get_height()", int32_t, screen_get_height, ()) { return state.screen_height; }
 
+RADICAL_ICALL("UnityEngine.Screen::get_dpi()", float, screen_get_dpi, ()) { return 96.0f; }
+
+namespace {
+int32_t g_screen_orientation = 3;  // ScreenOrientation.LandscapeLeft
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Screen::GetScreenOrientation()", int32_t, screen_get_orientation, ()) {
+    return g_screen_orientation;
+}
+
+RADICAL_ICALL("UnityEngine.Screen::RequestOrientation(UnityEngine.ScreenOrientation)", void, screen_request_orientation,
+              (int32_t orient)) {
+    if (orient >= 1 && orient <= 4) g_screen_orientation = orient;
+}
+
 RADICAL_ICALL("UnityEngine.Screen::get_fullScreen()", bool, screen_get_full_screen, ()) { return screen::full_screen(); }
 
 RADICAL_ICALL("UnityEngine.Screen::set_fullScreen(System.Boolean)", void, screen_set_full_screen, (bool value)) {
@@ -173,4 +188,65 @@ RADICAL_ICALL("UnityEngine.ScreenCapture::CaptureScreenshot(System.String,System
               (Il2CppString* filename, int32_t /*super_size*/, int32_t /*stereo*/)) {
     std::string path = managed::to_utf8(filename);
     if (!path.empty()) render::request_screenshot(path);
+}
+
+// --- ScalableBufferManager -----------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.ScalableBufferManager::get_widthScaleFactor()", float,
+              scalable_buffer_manager_width_scale, ()) {
+    return 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.ScalableBufferManager::get_heightScaleFactor()", float,
+              scalable_buffer_manager_height_scale, ()) {
+    return 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.ScalableBufferManager::ResizeBuffers(System.Single,System.Single)", void,
+              scalable_buffer_manager_resize_buffers, (float /*width_scale*/, float /*height_scale*/)) {}
+
+// --- XRSettings (no XR device) -------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_enabled()", bool, xr_settings_get_enabled, ()) { return false; }
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_isDeviceActive()", bool, xr_settings_get_is_device_active, ()) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_eyeTextureWidth()", int32_t, xr_settings_get_eye_width, ()) { return 0; }
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_eyeTextureHeight()", int32_t, xr_settings_get_eye_height, ()) {
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_eyeTextureResolutionScale()", float, xr_settings_get_eye_res_scale, ()) {
+    return 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::set_eyeTextureResolutionScale(System.Single)", void,
+              xr_settings_set_eye_res_scale, (float /*scale*/)) {}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_renderViewportScaleInternal()", float,
+              xr_settings_get_render_viewport_scale, ()) {
+    return 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_stereoRenderingMode()", int32_t, xr_settings_get_stereo_mode, ()) {
+    return 0;  // StereoRenderingMode.MultiPass
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_loadedDeviceName()", Il2CppString*, xr_settings_get_loaded_device, ()) {
+    return il2cpp::il2cpp_string_new("");
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_supportedDevices()", Il2CppArray*, xr_settings_get_supported_devices, ()) {
+    return bindings::string_array({});
+}
+
+RADICAL_ICALL("UnityEngine.XR.XRSettings::get_eyeTextureDesc_Injected(UnityEngine.RenderTextureDescriptor&)", void,
+              xr_settings_get_eye_texture_desc, (void* ret)) {
+    if (!ret) return;
+    Il2CppClass* k = managed::find_class("UnityEngine", "RenderTextureDescriptor");
+    const int32_t sz = (k && il2cpp::il2cpp_class_value_size) ? il2cpp::il2cpp_class_value_size(k, nullptr) : 52;
+    if (sz > 0) std::memset(ret, 0, size_t(sz));
 }

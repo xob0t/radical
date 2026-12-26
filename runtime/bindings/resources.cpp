@@ -601,6 +601,62 @@ RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets()", Il2CppObject*, reso
     return make_operation("AsyncOperation", resources_unload_unused);
 }
 
+namespace {
+
+bool iequals_ascii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+Object* load_builtin_resource(const std::string& raw_path, Il2CppClass* want) {
+    if (!assets::is_open() || raw_path.empty()) return nullptr;
+    const std::string path = normalize_resource_path(raw_path);
+    const size_t slash = path.find_last_of('/');
+    const std::string_view base =
+        (slash == std::string::npos) ? std::string_view(path) : std::string_view(path).substr(slash + 1);
+    const size_t dot = base.find_last_of('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? base : base.substr(0, dot);
+
+    auto matches_name = [&](std::string_view name) {
+        return !name.empty() &&
+               (iequals_ascii(name, path) || iequals_ascii(name, base) || iequals_ascii(name, stem));
+    };
+
+    auto& db = assets::db();
+    for (const char* file_name : {"Resources/unity default resources", "Resources/unity_builtin_extra"}) {
+        serialize::SerializedFile* f = db.file(file_name);
+        if (!f) continue;
+        for (const serialize::ObjectInfo& info : f->objects()) {
+            serialize::ObjectHandle h{f, &info};
+            if (want && !managed::is_subclass(assets::managed_class_of(h), want)) continue;
+            if (matches_name(db.object_name(h))) return assets::load(h);
+        }
+    }
+    RWARN_ONCE_KEY("resources", raw_path.c_str(), "Resources.GetBuiltinResource(%s, \"%s\"): not found",
+                   want ? managed::class_full_name(want).c_str() : "null", raw_path.c_str());
+    return nullptr;
+}
+
+const std::vector<std::string>* g_test_build_scenes = nullptr;
+
+}  // namespace
+
+namespace radical::bindings {
+void set_build_scenes_for_test(const std::vector<std::string>* scenes) { g_test_build_scenes = scenes; }
+}  // namespace radical::bindings
+
+RADICAL_ICALL("UnityEngine.Resources::GetBuiltinResource(System.Type,System.String)", Il2CppObject*,
+              resources_get_builtin_resource, (Il2CppReflectionType* type, Il2CppString* path)) {
+    return managed::wrapper_of(load_builtin_resource(managed::to_utf8(path), class_of(type)));
+}
+
 // --- AsyncOperation ------------------------------------------------------------------------------
 
 // Earlier bindings pass the managed AsyncOperation. Unlike UnityEngine.Object this wrapper
@@ -812,7 +868,19 @@ struct LoadSceneParameters {
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetNumScenesInBuildSettings()", int32_t,
               scene_api_num_build_scenes, ()) {
+    if (g_test_build_scenes) return int32_t(g_test_build_scenes->size());
     return assets::is_open() ? int32_t(assets::settings().scenes.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex(System.Int32)", Il2CppString*,
+              scene_utility_get_scene_path_by_build_index, (int32_t build_index)) {
+    const std::vector<std::string>* scenes =
+        g_test_build_scenes ? g_test_build_scenes : (assets::is_open() ? &assets::settings().scenes : nullptr);
+    if (scenes && build_index >= 0 && size_t(build_index) < scenes->size()) {
+        const std::string& p = (*scenes)[size_t(build_index)];
+        return il2cpp::il2cpp_string_new_len(p.data(), uint32_t(p.size()));
+    }
+    return il2cpp::il2cpp_string_new_len("", 0);
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetSceneByBuildIndex_Injected(System.Int32,UnityEngine.SceneManagement.Scene&)",

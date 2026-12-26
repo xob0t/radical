@@ -400,3 +400,36 @@ RADICAL_ICALL("UnityEngine.Input::get_compositionString_Injected(UnityEngine.Bin
 RADICAL_ICALL("UnityEngine.Input::get_compositionString()", Il2CppString*, input_get_composition_string_direct, ()) {
     return il2cpp::il2cpp_string_new("");
 }
+
+namespace {
+int32_t g_ime_composition_mode = 0;  // IMECompositionMode.Auto
+Vector2 g_composition_cursor_pos{0.0f, 0.0f};
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Input::get_imeCompositionMode()", int32_t, input_get_ime_composition_mode, ()) {
+    return g_ime_composition_mode;
+}
+
+RADICAL_ICALL("UnityEngine.Input::set_imeCompositionMode(UnityEngine.IMECompositionMode)", void,
+              input_set_ime_composition_mode, (int32_t mode)) {
+    g_ime_composition_mode = mode;
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_compositionCursorPos_Injected(UnityEngine.Vector2&)", void,
+              input_get_composition_cursor_pos, (Vector2* ret)) {
+    if (ret) *ret = g_composition_cursor_pos;
+}
+
+RADICAL_ICALL("UnityEngine.Input::set_compositionCursorPos_Injected(UnityEngine.Vector2&)", void,
+              input_set_composition_cursor_pos, (const Vector2* value)) {
+    if (value) g_composition_cursor_pos = *value;
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_acceleration_Injected(UnityEngine.Vector3&)", void, input_get_acceleration,
+              (Vector3* ret)) {
+    if (ret) *ret = {0.0f, 0.0f, 0.0f};
+}
+
+RADICAL_ICALL("UnityEngine.Input::get_touchPressureSupported()", bool, input_get_touch_pressure_supported, ()) {
+    return false;
+}

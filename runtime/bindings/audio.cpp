@@ -298,6 +298,22 @@ RADICAL_ICALL("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boole
     m->stop(s->source, stop_one_shots);
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::Pause_Injected(System.IntPtr)", void, audio_source_pause, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    audio::Mixer* m = audio::mixer();
+    if (!s || !m) return;
+    m->pause(s->source);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::UnPause_Injected(System.IntPtr)", void, audio_source_unpause, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    audio::Mixer* m = audio::mixer();
+    if (!s || !m) return;
+    m->unpause(s->source);
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::get_isPlaying_Injected(System.IntPtr)", bool, audio_source_is_playing,
               (intptr_t self)) {
     audio::MainCall timed;
@@ -677,6 +693,8 @@ RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::PlayHelper(UnityEngine.AudioSourc
                      audio_source_play_helper_direct, audio_source_play_helper, uint64_t)
 RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::Play(System.Double)", audio_source_play_direct, audio_source_play, double)
 RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::Stop(System.Boolean)", audio_source_stop_direct, audio_source_stop, bool)
+RADICAL_DIRECT_VOID0("UnityEngine.AudioSource::Pause()", audio_source_pause_direct, audio_source_pause)
+RADICAL_DIRECT_VOID0("UnityEngine.AudioSource::UnPause()", audio_source_unpause_direct, audio_source_unpause)
 RADICAL_DIRECT_GET("UnityEngine.AudioSource::get_isPlaying()", bool, audio_source_is_playing_direct,
                    audio_source_is_playing)
 RADICAL_DIRECT_PROP("UnityEngine.AudioSource", timeSamples, int32_t, "System.Int32", audio_source_get_time_samples,
@@ -696,6 +714,38 @@ RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings
     audio::MainCall timed;
     audio::Mixer* m = audio::mixer();
     return m ? m->dsp_time() : 0.0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSettings::GetSampleRate()", int32_t, audio_settings_get_sample_rate, ()) {
+    audio::MainCall timed;
+    audio::Mixer* m = audio::mixer();
+    return m ? m->rate() : 48000;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSettings::GetSpeakerMode()", int32_t, audio_settings_get_speaker_mode, ()) {
+    return 2;  // AudioSpeakerMode.Stereo
+}
+
+namespace {
+void clear_float_array(Il2CppArray* samples) {
+    if (!samples) return;
+    const uint32_t n = il2cpp::il2cpp_array_length(samples);
+    if (n == 0) return;
+    if (void* data = managed::array_data(samples)) std::memset(data, 0, size_t(n) * sizeof(float));
+}
+}  // namespace
+
+RADICAL_ICALL(
+    "UnityEngine.AudioSource::GetSpectrumDataHelper(UnityEngine.AudioSource,System.Single[],System.Int32,UnityEngine.FFTWindow)",
+    void, audio_source_get_spectrum_data,
+    (Il2CppObject* /*source*/, Il2CppArray* samples, int32_t /*channel*/, int32_t /*window*/)) {
+    clear_float_array(samples);
+}
+
+RADICAL_ICALL("UnityEngine.AudioListener::GetSpectrumDataHelper(System.Single[],System.Int32,UnityEngine.FFTWindow)",
+              void, audio_listener_get_spectrum_data,
+              (Il2CppArray* samples, int32_t /*channel*/, int32_t /*window*/)) {
+    clear_float_array(samples);
 }
 
 // AudioListener.volume / AudioListener.pause: master mixer gain and global pause.

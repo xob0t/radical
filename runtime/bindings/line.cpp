@@ -368,6 +368,24 @@ LINE_FIELD(TrailRenderer, trail, "emitting", bool, emitting, "System.Boolean", t
 
 RADICAL_DIRECT_PROP("UnityEngine.TrailRenderer", widthMultiplier, float, "System.Single", trail_get_width_multiplier,
                     trail_set_width_multiplier)
+RADICAL_DIRECT_SET("UnityEngine.TrailRenderer::set_time(System.Single)", trail_set_time_direct, trail_set_time, float)
+
+// Unity 2020 direct LineRenderer icalls (managed receiver).
+RADICAL_DIRECT_SET("UnityEngine.LineRenderer::set_positionCount(System.Int32)", line_set_position_count_direct,
+                   line_set_position_count, int32_t)
+RADICAL_DIRECT_SET("UnityEngine.LineRenderer::set_startWidth(System.Single)", line_set_start_width_direct,
+                   line_set_start_width, float)
+RADICAL_DIRECT_SET("UnityEngine.LineRenderer::set_endWidth(System.Single)", line_set_end_width_direct,
+                   line_set_end_width, float)
+RADICAL_DIRECT_VOID2("UnityEngine.LineRenderer::SetPosition_Injected(System.Int32,UnityEngine.Vector3&)",
+                     line_set_position_direct, line_set_position, int32_t, const Vector3*)
+
+RADICAL_ICALL("UnityEngine.LineRenderer::SetPositions(UnityEngine.Vector3[])", void, line_set_positions_direct,
+              (Il2CppObject* self, Il2CppArray* positions)) {
+    if (!positions) return;
+    ManagedSpanWrapper span{managed::array_data(positions), int32_t(il2cpp::il2cpp_array_length(positions))};
+    line_set_positions(managed::cached_ptr(self), &span);
+}
 
 // --- TrailRenderer's points ----------------------------------------------------------------------------------------
 
