@@ -439,7 +439,7 @@ class VitaPackage(Chain):
             vita.settings(kw.get("heap_mb"), kw.get("opt"), kw.get("gc_time_slice_ms"))
             raise AssertionError("built")
 
-        for gc, heap, opt in ((101, None, None), (-1, None, None), (None, 8, None), (None, None, "O2")):
+        for gc, heap, opt in ((101, None, None), (-1, None, None), (None, -1, None), (None, 8, None), (None, None, "O2")):
             a = type("A", (), dict(vars(self.a), vita_gc_time_slice_ms=gc, vita_heap_mb=heap, vita_opt=opt,
                                    vita_host="vita-host.example", vita_jobs=1))()
             with self.subTest(gc=gc, heap=heap, opt=opt),                     mock.patch.object(build, "check_chain", return_value=after),                     mock.patch.object(vita, "build", side_effect=real_checks) as built,                     self.assertRaises(SystemExit) as e:
@@ -515,7 +515,7 @@ class VitaPackage(Chain):
             Path(out).mkdir(parents=True, exist_ok=True)
             (Path(out) / "radical_vita_game.vpk").write_bytes(b"vpk-b")
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": dig_b, "package_record": rec_b,
-                    "title_id": tid_b, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
+                    "title_id": tid_b, "heap_mb": 0, "opt": "-O2", "gc_time_slice_ms": 3}
 
         with mock.patch.object(vita, "build", side_effect=build_after_wait_replace):
             build.stage_vpk(self.p, a)
@@ -538,7 +538,7 @@ class VitaPackage(Chain):
             build.write_record(self.p, self.a, "il2cpp", il2cpp_after, outs)
             build.stage_package(self.p, self.a)
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": dig_before, "package_record": rec_before,
-                    "title_id": tid_before, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
+                    "title_id": tid_before, "heap_mb": 0, "opt": "-O2", "gc_time_slice_ms": 3}
 
         with mock.patch.object(vita, "build", side_effect=build_then_mutate), \
                 self.assertRaises(SystemExit) as e:
@@ -558,7 +558,7 @@ class VitaPackage(Chain):
             Path(out).mkdir(parents=True, exist_ok=True)
             (Path(out) / "radical_vita_game.vpk").write_bytes(b"vpk")
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": dig,
-                    "package_record": rec, "title_id": tid, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3,
+                    "package_record": rec, "title_id": tid, "heap_mb": 0, "opt": "-O2", "gc_time_slice_ms": 3,
                     "physics3d": kw.get("physics3d"), "navmesh": kw.get("navmesh")}
 
         base_a = {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
@@ -702,7 +702,7 @@ class VitaPackage(Chain):
                 zf.writestr("eboot.bin", b"EBOOT")
                 zf.writestr("sce_sys/param.sfo", b"\x00PSF")
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": pkg_dig, "package_record": pkg_rec,
-                    "title_id": tid, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
+                    "title_id": tid, "heap_mb": 0, "opt": "-O2", "gc_time_slice_ms": 3}
 
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
@@ -1318,7 +1318,7 @@ class VitaBuild(unittest.TestCase):
                 (out / "radical_vita_game.vpk").write_bytes(b"vpk")
                 # The build host had dn-before; the checkout changed during the build.
                 return {"radical_sources": "src", "dn2cpp": "dn-before", "dn2cpp_source": dict(DN_SOURCE),
-                        "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "package": pkg_dig,
+                        "heap_mb": 0, "opt": "-O2", "gc_time_slice_ms": 3, "package": pkg_dig,
                         "package_record": pkg_rec, "title_id": "DEMO00001"}
 
             with mock.patch.object(build, "check_chain", return_value=pkg_rec), \
@@ -1834,8 +1834,10 @@ class VitaBuild(unittest.TestCase):
 
     def test_settings_explicit(self):
         self.assertEqual(vita.settings(),
-                         {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False, "lto": True,
+                         {"heap_mb": 0, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False, "lto": True,
                           "physics3d": False, "navmesh": False})
+        self.assertEqual(vita.settings(0)["heap_mb"], 0)
+        self.assertEqual(vita.settings(128)["heap_mb"], 128)
         self.assertEqual(vita.settings(160, "-Os", 0),
                          {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False, "lto": True,
                           "physics3d": False, "navmesh": False})
@@ -1855,7 +1857,9 @@ class VitaBuild(unittest.TestCase):
                 vita.settings(physics3d=bad)
             with self.subTest(navmesh=bad), self.assertRaises(vita.Failed):
                 vita.settings(navmesh=bad)
-        for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
+        for heap, opt, gc in ((-1, None, None), (-16, None, None), (1, None, None), (8, None, None), (15, None, None),
+                              (401, None, None), (True, None, None), (False, None, None),
+                              (None, "-O2; rm -rf /", None), (None, "O2", None),
                               (None, "-O2 $(x)", None), (None, None, -1), (None, None, 101),
                               (None, None, "3"), (None, None, True)):
             with self.subTest(heap=heap, opt=opt, gc=gc), self.assertRaises(vita.Failed):
@@ -1865,6 +1869,7 @@ class VitaBuild(unittest.TestCase):
         """The defaults go to CMake too, from a fresh cache, so a custom heap or -Os from the last build can't stay."""
         pkg = fresh("vita-cmake") / "pkg"
         commands = []
+        logs = []
 
         def run(cmd, desc="", **kw):
             commands.append(cmd[-1] if isinstance(cmd, list) else cmd)
@@ -1877,11 +1882,13 @@ class VitaBuild(unittest.TestCase):
                 mock.patch.object(vita, "remote_lock", lambda *a, **k: contextlib.nullcontext()), \
                 mock.patch.object(vita, "ssh", return_value=""), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
+                mock.patch.object(vita, "log", side_effect=logs.append), \
                 mock.patch.object(vita, "_run_remote", run):
             with self.assertRaises(vita.Failed):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out")
             docker = next(c for c in commands if "docker run" in c)
-            self.assertIn("-DRADICAL_VITA_HEAP_MB=192", docker)
+            self.assertIn("-DRADICAL_VITA_HEAP_MB=0", docker)
+            self.assertTrue(any("soft heap budget auto," in line for line in logs), logs)
             self.assertIn("-DRADICAL_DN2CPP_OPT=-O2", docker)
             self.assertIn("-DRADICAL_AOT_BACKEND=dn2cpp", docker)
             self.assertIn("-DDN2CPP_ROOT=/w/dn2cpp-v2-" + "u" * 16, docker)
@@ -1895,6 +1902,24 @@ class VitaBuild(unittest.TestCase):
             # 3D physics and NavMesh: OFF by default so 2D VPKs stay unchanged, always passed explicitly.
             self.assertIn("-DRADICAL_PHYSICS3D=OFF", docker)
             self.assertIn("-DRADICAL_NAVMESH=OFF", docker)
+            commands.clear()
+            logs.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", heap_mb=128)
+            docker_128 = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_VITA_HEAP_MB=128", docker_128)
+            self.assertTrue(any("soft heap budget 128 MiB," in line for line in logs), logs)
+            commands.clear()
+            logs.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", heap_mb=0)
+            docker_0 = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_VITA_HEAP_MB=0", docker_0)
+            self.assertTrue(any("soft heap budget auto," in line for line in logs), logs)
+            commands.clear()
+            with self.assertRaisesRegex(vita.Failed, "--heap-mb -1"):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", heap_mb=-1)
+            self.assertEqual(commands, [])
             commands.clear()
             with self.assertRaises(vita.Failed):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out", physics3d=True, navmesh=True)

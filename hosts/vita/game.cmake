@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 # RADICAL_AOT_BACKEND names the backend for scripts that still pass it; dn2cpp is the only one.
 set(RADICAL_AOT_BACKEND "dn2cpp" CACHE STRING "AOT runtime backend (dn2cpp only)")
-set(RADICAL_VITA_HEAP_MB "192" CACHE STRING "soft C heap budget for speculative work, MiB")
+set(RADICAL_VITA_HEAP_MB "0" CACHE STRING "optional soft C heap ceiling for speculative work, MiB (0 = automatic, reserve-driven)")
 option(RADICAL_VITA_EXTENDED_MEMORY "ask for the extended user memory mode in the SFO (ATTRIBUTE2=12)" ON)
 # TEST-ONLY controls in run.txt (the call harness, CDRAM ballast and cap; hosts/vita/game_main.cpp): OFF for every VPK a
 # player gets, ON only through tools/recovered/build.py --vita-test-controls.

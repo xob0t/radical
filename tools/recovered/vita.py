@@ -109,7 +109,7 @@ VERIFY_TREE = (
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 # The defaults of hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB), runtime/dn2cpp/dn2cpp_vita.cmake
 # (RADICAL_DN2CPP_OPT), and CMakeLists.txt (RADICAL_VITA_LTO). Every build passes its values, defaults too.
-DEFAULT_HEAP_MB = 192
+DEFAULT_HEAP_MB = 0
 DEFAULT_OPT = "-O2"
 DEFAULT_LTO = True
 DEFAULT_PHYSICS3D = False
@@ -428,9 +428,11 @@ def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False,
     """The build's effective settings, with the defaults filled in. test_controls: the host honours run.txt's TEST-ONLY
     controls (hosts/vita/game_main.cpp); off for every VPK a player gets. lto: engine-only LTO (RADICAL_VITA_LTO).
     physics3d/navmesh: opt-in 3D physics (PhysX) and NavMesh (Detour) subsystems (both off by default)."""
+    if isinstance(heap_mb, bool):
+        raise Failed(f"--heap-mb {heap_mb!r}: 0 (automatic) or between 16 and 400")
     heap = DEFAULT_HEAP_MB if heap_mb is None else int(heap_mb)
-    if not 16 <= heap <= 400:
-        raise Failed(f"--heap-mb {heap}: between 16 and 400")
+    if heap != 0 and not 16 <= heap <= 400:
+        raise Failed(f"--heap-mb {heap}: 0 (automatic) or between 16 and 400")
     opt = DEFAULT_OPT if opt is None else opt
     if not OPT.fullmatch(opt):
         raise Failed(f"--opt {opt!r}: compiler options, each - and letters, digits or _=.,+-")
@@ -1267,7 +1269,8 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             if lock is not None:
                 lock.check_alive()
             subsys = "".join([", physics3d" if eff["physics3d"] else "", ", navmesh" if eff["navmesh"] else ""])
-            log(f"building {tid} on {host} ({IMAGE}; soft heap budget {eff['heap_mb']} MiB, {eff['opt']}, "
+            heap_desc = f"{eff['heap_mb']} MiB" if eff["heap_mb"] > 0 else "auto"
+            log(f"building {tid} on {host} ({IMAGE}; soft heap budget {heap_desc}, {eff['opt']}, "
                 f"{'LTO' if eff['lto'] else 'no LTO'}, {gc_text(eff)}{subsys})")
             t = time.time()
             r = None
@@ -1440,7 +1443,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--host", help="the build host (an ssh destination); default: the local config's vita_host.ssh")
     ap.add_argument("--jobs", type=int, default=12)
-    ap.add_argument("--heap-mb", type=int)
+    ap.add_argument("--heap-mb", type=int,
+                    help="optional soft C heap ceiling for speculative work in MiB (0 = automatic, reserve-driven; default 0)")
     ap.add_argument("--opt")
     ap.add_argument("--gc-time-slice-ms", type=int, help="incremental GC time slice; 0: the GC stops the world (default 3)")
     ap.add_argument("--test-controls", action="store_true",

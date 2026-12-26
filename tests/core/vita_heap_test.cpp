@@ -916,6 +916,128 @@ void allocate_single_available_syscall() {
     check(FakeKernel::blocks.empty());
 }
 
+void auto_budget_size_max_headroom() {
+    NativeHeap h;
+    const size_t saved_remaining = FakeKernel::remaining;
+
+    // 1. Automatic budget (SIZE_MAX, corresponding to RADICAL_VITA_HEAP_MB=0) with live() > 192 MiB
+    //    and ample user RAM: speculative headroom is purely reserve-driven instead of collapsing to 0
+    //    at 192 MiB.
+    FakeKernel::remaining = 360 * MiB;
+    std::vector<void*> pins;
+    std::vector<void*> temps;
+    // 60 x 4 MiB buffers pools = 240 MiB committed: ~3.3 MiB pinned + ~0.5 MiB temporary per pool
+    // -> ~198 MiB live (> 192 MiB) and ~42 MiB idle inside pools, ~120 MiB kernel RAM free.
+    constexpr int kPools = 60;
+    for (int i = 0; i < kPools; ++i) {
+        void* p1 = h.allocate(1700 * 1024);
+        void* p2 = h.allocate(1700 * 1024);
+        void* t = h.allocate(500 * 1024);
+        check(p1 && p2 && t);
+        pins.push_back(p1);
+        pins.push_back(p2);
+        temps.push_back(t);
+    }
+    for (void* t : temps) h.free(t);
+    temps.clear();
+
+    const size_t live_over_192 = h.live();
+    const size_t reusable = h.reusable_pool_bytes();
+    check(live_over_192 > 192 * MiB && reusable >= 24 * MiB);
+    check(FakeKernel::remaining == 360 * MiB - kPools * 4 * MiB);
+    const size_t free_ample = FakeKernel::remaining;  // 120 MiB (> 48 MiB soft_reserve)
+
+    // Explicit 192 MiB cap reports 0 (live > 192 MiB), while automatic SIZE_MAX reports full
+    // kernel growth above soft_reserve plus reusable pool space.
+    check(h.headroom(192 * MiB) == 0 && h.soft_headroom(192 * MiB) == 0);
+    const size_t expected_ample = (free_ample - user_reserve) + reusable;
+    check(h.headroom(SIZE_MAX) == expected_ample);
+    check(h.soft_headroom(SIZE_MAX) == expected_ample);
+    // Explicit positive cap above live() still clamps headroom cleanly.
+    check(h.headroom(live_over_192 + 10 * MiB) == 10 * MiB);
+    check(h.soft_headroom(live_over_192 + 10 * MiB) == 10 * MiB);
+
+    // 2. Reserve-boundary behavior with budget == SIZE_MAX:
+    //    - Just above soft_reserve: both headroom and soft_headroom include growth + reusable.
+    FakeKernel::remaining = user_reserve + 1 * MiB;
+    check(h.headroom(SIZE_MAX) == 1 * MiB + reusable);
+    check(h.soft_headroom(SIZE_MAX) == 1 * MiB + reusable);
+
+    //    - Exactly at soft_reserve (free == soft_reserve): headroom drops to 0, while
+    //      soft_headroom still exposes reusable pool space.
+    FakeKernel::remaining = user_reserve;
+    check(h.headroom(SIZE_MAX) == 0);
+    check(h.soft_headroom(SIZE_MAX) == reusable && reusable > 0);
+
+    //    - Between hard_reserve and soft_reserve: headroom stays 0, soft_headroom stays reusable.
+    FakeKernel::remaining = emergency_reserve + 1 * MiB;
+    check(h.headroom(SIZE_MAX) == 0);
+    check(h.soft_headroom(SIZE_MAX) == reusable);
+
+    //    - Exactly at hard_reserve (free == hard_reserve) and below: both return 0.
+    FakeKernel::remaining = emergency_reserve;
+    check(h.headroom(SIZE_MAX) == 0 && h.soft_headroom(SIZE_MAX) == 0);
+    FakeKernel::remaining = emergency_reserve - 1 * MiB;
+    check(h.headroom(SIZE_MAX) == 0 && h.soft_headroom(SIZE_MAX) == 0);
+    FakeKernel::remaining = 0;
+    check(h.headroom(SIZE_MAX) == 0 && h.soft_headroom(SIZE_MAX) == 0);
+
+    // 3. Overflow-safety with SIZE_MAX budget and extreme available() value: returns SIZE_MAX - live().
+    FakeKernel::remaining = SIZE_MAX;
+    check(h.headroom(SIZE_MAX) == SIZE_MAX - live_over_192);
+    check(h.soft_headroom(SIZE_MAX) == SIZE_MAX - live_over_192);
+
+    // Clean up pools.
+    FakeKernel::remaining = free_ample;
+    for (void* p : pins) h.free(p);
+    pins.clear();
+    check(h.committed() == 0 && h.live() == 0 && FakeKernel::blocks.empty());
+
+    // 4. Non-pooled large allocations > 192 MiB (zero reusable pool space): both headroom(SIZE_MAX)
+    //    and soft_headroom(SIZE_MAX) drop to 0 once free <= soft_reserve.
+    FakeKernel::remaining = 360 * MiB;
+    std::vector<void*> bigs;
+    for (int i = 0; i < 40; ++i) {
+        void* b = h.allocate(5 * MiB);
+        check(b);
+        bigs.push_back(b);
+    }
+    check(h.live() > 192 * MiB && h.reusable_pool_bytes() == 0);
+    check(h.headroom(192 * MiB) == 0 && h.soft_headroom(192 * MiB) == 0);
+    check(h.headroom(SIZE_MAX) == FakeKernel::remaining - user_reserve);
+    check(h.soft_headroom(SIZE_MAX) == FakeKernel::remaining - user_reserve);
+    FakeKernel::remaining = user_reserve;
+    check(h.headroom(SIZE_MAX) == 0 && h.soft_headroom(SIZE_MAX) == 0);
+    FakeKernel::remaining = 160 * MiB;
+    for (void* b : bigs) h.free(b);
+    bigs.clear();
+    check(h.committed() == 0 && h.live() == 0 && FakeKernel::blocks.empty());
+
+    // 5. Fragmented pools with budget == SIZE_MAX below soft_reserve: soft_headroom(SIZE_MAX)
+    //    reports reusable pool space, headroom(SIZE_MAX) is 0, and allocate_soft(1 MiB) refuses
+    //    without touching the kernel emergency reserve.
+    FakeKernel::remaining = 360 * MiB;
+    std::vector<void*> frag_pins;
+    for (int i = 0; i < 12; ++i) {
+        void* a = h.allocate(1600 * 1024);
+        void* b = h.allocate(1600 * 1024);
+        check(a && b);
+        frag_pins.push_back(a);
+        frag_pins.push_back(b);
+    }
+    FakeKernel::remaining = user_reserve - 1 * MiB;
+    const size_t frag_blocks = FakeKernel::blocks.size();
+    check(h.headroom(SIZE_MAX) == 0);
+    check(h.soft_headroom(SIZE_MAX) == h.reusable_pool_bytes() && h.reusable_pool_bytes() > 5 * MiB);
+    check(!h.allocate_soft(1 * MiB));
+    check(FakeKernel::blocks.size() == frag_blocks && FakeKernel::remaining == user_reserve - 1 * MiB);
+    for (void* p : frag_pins) h.free(p);
+    frag_pins.clear();
+    check(h.committed() == 0 && h.live() == 0 && FakeKernel::blocks.empty());
+
+    FakeKernel::remaining = saved_remaining;
+}
+
 int main() {
     check(static_heap_check.committed() == 0 && static_heap_check.indexed_regions() == 0);
     growth();
@@ -923,6 +1045,7 @@ int main() {
     emergency_reserve_and_oom_recovery();
     headroom_reusable_pools_and_late_vita_state();
     soft_alloc_and_soft_headroom();
+    auto_budget_size_max_headroom();
     oldest_first_pool_packing_and_tail_rollback();
     min_failed_skip_and_single_available_read();
     region_index_and_overflow_fallback();

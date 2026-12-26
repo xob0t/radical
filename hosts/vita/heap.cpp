@@ -1,6 +1,7 @@
 // Replace the allocator at newlib's reentrant entry points. The SDK's public wrappers, libc
 // internals and libstdc++ then all use the same heap, including before main and in destructors.
 #include <cerrno>
+#include <cstdint>
 #include <malloc.h>
 #include <reent.h>
 #include <psp2/kernel/sysmem.h>
@@ -29,6 +30,12 @@ struct Kernel {
 };
 
 radical::vita::Heap<Kernel> heap;
+
+#if RADICAL_VITA_HEAP_MB < 0
+#error "RADICAL_VITA_HEAP_MB must be >= 0 (0 = automatic)"
+#endif
+constexpr size_t kHeapBudget =
+    RADICAL_VITA_HEAP_MB > 0 ? size_t(RADICAL_VITA_HEAP_MB) * radical::vita::MiB : SIZE_MAX;
 
 struct Lock {
     _reent* r;
@@ -118,11 +125,11 @@ void* radical_vita_alloc_soft(size_t bytes) {
 }
 
 size_t radical_vita_heap_headroom() {
-    return heap.headroom(RADICAL_VITA_HEAP_MB * radical::vita::MiB);
+    return heap.headroom(kHeapBudget);
 }
 
 size_t radical_vita_heap_soft_headroom() {
-    return heap.soft_headroom(RADICAL_VITA_HEAP_MB * radical::vita::MiB);
+    return heap.soft_headroom(kHeapBudget);
 }
 
 void radical_vita_heap_set_reserves(size_t soft_bytes, size_t hard_bytes) {
