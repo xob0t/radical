@@ -3386,6 +3386,8 @@ struct SkinGroups {
         }
         for (uint16_t i = 0; i < bones; ++i)
             if (group[i] != unused) group[i] = root(i);
+        // A single component covering every slot cannot improve on the first attempt.
+        if (std::all_of(group.begin(), group.end(), [](uint16_t g) { return g == 0; })) group.clear();
     }
 };
 
@@ -3395,11 +3397,12 @@ auto& skin_groups() {
 }
 
 bool try_pack_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows,
-                      const uint16_t* groups) {
+                      const uint16_t* groups, bool need_normals) {
     const size_t n = poses.poses.size();
     if (!n || n > 256 || n != poses.valid.size()) return false;
-    float scale2 = 1;
-    bool have_scale = false;
+    struct ScaleRange { float min, max; };
+    ScaleRange scales[256];
+    bool have_pose = false;
     const auto packed = poses.sparse && !groups ? packed_skin_cache().get_or_build(mesh) : nullptr;
     rows.resize(3 * n);
     for (size_t i = 0; i < n; ++i) {
@@ -3411,30 +3414,38 @@ bool try_pack_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<
         if (!poses.valid[i]) return false;
         const auto& a = poses.poses[i];
         for (float v : a.m) if (!std::isfinite(v)) return false;
-        if (groups) {
-            // The representative is the lowest index and has already passed
-            // the same finite, affine and uniform-orthogonal checks.
-            have_scale = groups[i] != i;
-            if (have_scale) {
-                const auto* m = poses.poses[groups[i]].m;
-                scale2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        if (!is_affine_row3(a.m)) return false;
+        if (need_normals) {
+            float scale2 = 0;
+            bool have_scale = false;
+            if (!is_uniform_orthogonal_3x3(a.m, scale2, have_scale)) return false;
+            // Each representative is the lowest index in its component. A shared
+            // position/normal palette approximates inverse-transpose blending when
+            // uniform scales differ. Limit the squared scale ratio across the whole group.
+            auto& range = scales[groups ? groups[i] : 0];
+            if (groups ? groups[i] == i : !have_pose) {
+                range = {scale2, scale2};
+            } else {
+                range.min = std::min(range.min, scale2);
+                range.max = std::max(range.max, scale2);
+                if (range.max > 2.5f * range.min) return false;
             }
         }
-        if (!is_affine_row3(a.m) || !is_uniform_orthogonal_3x3(a.m, scale2, have_scale)) return false;
+        have_pose = true;
         for (int r = 0; r < 3; ++r) rows[i * 3 + r] = {a.at(r, 0), a.at(r, 1), a.at(r, 2), a.at(r, 3)};
     }
-    return have_scale;
+    return have_pose;
 }
 }  // namespace
 
-bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows) {
-    if (try_pack_palette(mesh, poses, rows, nullptr)) return true;
+bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows, bool need_normals) {
+    if (try_pack_palette(mesh, poses, rows, nullptr, need_normals)) return true;
     const size_t n = poses.poses.size();
     if (!n || n > 256 || n != poses.valid.size() || n != mesh.bind_poses().size()) return false;
     auto [it, inserted] = skin_groups().try_emplace(&mesh);
     auto& plan = it->second;
     if (inserted || plan.revision != mesh.revision()) plan.build(mesh);
-    return plan.group.size() == n && try_pack_palette(mesh, poses, rows, plan.group.data());
+    return plan.group.size() == n && try_pack_palette(mesh, poses, rows, plan.group.data(), need_normals);
 }
 
 float skin_pose_epsilon() {

@@ -3746,12 +3746,30 @@ struct SkinDraw final : gfx::VertexSource {
     gfx::VertexStream cpu;
     std::unique_ptr<gfx::Buffer>* large = nullptr;
     gfx::VertexAttrib attributes[18];
-    gfx::UniformBufferBinding palette{};
+    const Mesh* mesh = nullptr;
+    const SkinBonePoses* poses = nullptr;
+    std::optional<gfx::UniformBufferBinding> palettes[2];
 
     bool resolve(gfx::Program* vs, gfx::DrawCall& call) override {
-        if (supports_gpu_skin(vs, palette.size / 48, true)) {
-            call.uniform_buffers = &palette;
-            return true;
+        if (supports_gpu_skin(vs, poses->poses.size(), true)) {
+            // A material may mix position-only and lit passes. Cache successes and
+            // failures per requirement so a rejected lit pass can still use the CPU.
+            const bool need_normals = std::any_of(vs->inputs.begin(), vs->inputs.end(),
+                [](const auto& input) { return input.semantic == gfx::Semantic::Normal; });
+            auto& palette = palettes[need_normals];
+            if (!palette) {
+                static std::vector<Vector4> scratch[2];
+                auto& rows = scratch[need_normals];
+                palette.emplace();
+                if (pack_skin_palette(*mesh, *poses, rows, need_normals)) {
+                    *palette = {gfx::Stage::Vertex, 0, rows.data(), rows.size() * sizeof(Vector4)};
+                    if (need_normals) palettes[0] = palette;
+                }
+            }
+            if (palette->data) {
+                call.uniform_buffers = &*palette;
+                return true;
+            }
         }
         if (!cpu.buffer && !skin_mesh_renderer_once(renderer, *world, cpu, *large, cache, world_idx)) return false;
         // Replace the compact stream with deformed position/normal/tangent.
@@ -3929,17 +3947,16 @@ static void draw_mesh_renderer(MeshCall& mc, const Renderer* mr, const Matrix4& 
                 // Render submissions are synchronous. Deferred lights/finals own
                 // snapshots before the next renderer reuses this scratch.
                 static SkinBonePoses poses;
-                static std::vector<Vector4> rows;
                 if (compute_skin_bone_poses(*mesh, *skin, effective_world, poses, skin_tcache, 0,
-                                            skin_tcache ? pre_skin_wver : 0) &&
-                    pack_skin_palette(*mesh, poses, rows)) {
+                                            skin_tcache ? pre_skin_wver : 0)) {
                     auto& source = gpu.emplace();
                     source.renderer = skin;
                     source.world = &effective_world;
                     source.cache = skin_tcache;
                     source.world_idx = skin_widx;
                     source.large = &large_buffer;
-                    source.palette = {gfx::Stage::Vertex, 0, rows.data(), rows.size() * sizeof(Vector4)};
+                    source.mesh = mesh;
+                    source.poses = &poses;
                 }
             }
             if (!gpu) {

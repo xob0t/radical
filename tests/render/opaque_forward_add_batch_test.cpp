@@ -1591,7 +1591,7 @@ void test_static_batch_skip_and_coalesce(SpyDevice& spy) {
 }
 
 // 7. SkinnedMeshRenderer opaque lit draws preserve distinct transient/persistent VB slices across deferred ForwardAdd.
-void test_skinned_opaque_forward_add_batch(SpyDevice& spy, int gpu_passes = 0) {
+void test_skinned_opaque_forward_add_batch(SpyDevice& spy, int gpu_passes = 0, int normal_pass = -1) {
     ObjectJanitor j;
     Camera* cam = make_ortho_camera(j, 10.0f);
     Shader* sh = make_test_shader(spy, j, make_spec("SkinnedLit", 2000));
@@ -1600,6 +1600,8 @@ void test_skinned_opaque_forward_add_batch(SpyDevice& spy, int gpu_passes = 0) {
     for (int i = 0; i < gpu_passes; ++i) {
         for (auto& v : sh->data->subshaders[0].passes[i].vs.variants) {
             auto& p = *v.program;
+            p.inputs.push_back({gfx::Semantic::Position, 0, 0, 3});
+            if (i == normal_pass) p.inputs.push_back({gfx::Semantic::Normal, 0, 1, 3});
             p.inputs.push_back({gfx::Semantic::BlendIndices});
             p.inputs.push_back({gfx::Semantic::BlendWeight});
             p.uniform_buffers.push_back({0, 3072, "u_SkinBones", {{"u_SkinBones", 0, 4, 192, true}}});
@@ -1622,6 +1624,8 @@ void test_skinned_opaque_forward_add_batch(SpyDevice& spy, int gpu_passes = 0) {
         auto* b1_go = j.track(new GameObject());
         auto* b1_tr = j.track(new Transform());
         b1_tr->local_position = {root_pos.x + bone1_off.x, root_pos.y + bone1_off.y, root_pos.z + bone1_off.z};
+        // Only the pass reading normals requires CPU deformation for this pose.
+        if (normal_pass >= 0) b1_tr->local_scale = {1,2,3};
         b1_go->add_component(b1_tr);
 
         auto* go = j.track(new GameObject());
@@ -1654,11 +1658,13 @@ void test_skinned_opaque_forward_add_batch(SpyDevice& spy, int gpu_passes = 0) {
                !spy.draws[3].state.zwrite && !spy.draws[4].state.zwrite && !spy.draws[5].state.zwrite,
            "skinned batch: both skinned ForwardBase draws precede all 4 ForwardAdd draws");
     if (gpu_passes && gpu_skin_enabled()) {
-        expect(first->skin_cache_.stream.buffer == nullptr || gpu_passes == 1, "GPU-only passes skip CPU skin ring");
+        if (gpu_passes == 2 && normal_pass < 0)
+            expect(first->skin_cache_.stream.buffer == nullptr, "GPU-only passes skip CPU skin ring");
         for (size_t i = 0; i < 6; ++i) {
             const auto& d = spy.draws[i];
-            if (i >= 2 && gpu_passes == 1) {
-                expect(d.palette.empty(), "unsupported add pass falls back to CPU");
+            const int pass = i < 2 ? 0 : 1;
+            if (pass >= gpu_passes || pass == normal_pass) {
+                expect(d.palette.empty(), "unsupported or inverse-transpose pass falls back to CPU");
                 continue;
             }
             expect(d.palette.size() == 6, "submitted palette survives deferred draw");
@@ -1709,6 +1715,8 @@ int main() {
     test_skinned_opaque_forward_add_batch(spy);
     test_skinned_opaque_forward_add_batch(spy, 1);
     test_skinned_opaque_forward_add_batch(spy, 2);
+    test_skinned_opaque_forward_add_batch(spy, 2, 0);
+    test_skinned_opaque_forward_add_batch(spy, 2, 1);
 
     set_device_for_test(nullptr);
     return radical::test::summary("opaque_forward_add_batch");

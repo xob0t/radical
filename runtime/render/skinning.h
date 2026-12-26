@@ -117,7 +117,9 @@ struct GpuSkinVertex {
 };
 static_assert(sizeof(GpuSkinVertex) == 12);
 bool pack_gpu_skin_stream(const Mesh& mesh, std::vector<GpuSkinVertex>& out);
-bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows);
+// Only passes reading NORMAL need restrictions on the linear part of each affine pose.
+bool pack_skin_palette(const Mesh& mesh, const SkinBonePoses& poses, std::vector<Vector4>& rows,
+                       bool need_normals = true);
 bool gpu_skin_enabled();
 bool supports_gpu_skin(const gfx::Program* vs, size_t bones, bool enabled);
 
