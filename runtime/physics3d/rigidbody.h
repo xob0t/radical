@@ -59,6 +59,7 @@ private:
     friend class Rigidbodies;
     bool notified_writes_ = false;
     bool pose_affected_ = false;  // scratch during interpolation target collection
+    uint32_t registry_slot_ = ~0u;  // position in the last Rigidbody class snapshot, including inactive bodies
     unsigned active_depth_ = 0;  // valid while in the current active_bodies() cache
 };
 
@@ -217,6 +218,11 @@ private:
     bool presenting_ = false;
     bool any_interpolated_ = false;
     bool step_slots_valid_ = false;
+    uint64_t synced_class_gen_ = ~uint64_t(0);
+    uint64_t slot_class_gen_ = 0;
+    uint64_t slot_activity_ = 0;
+    uint64_t slot_reparent_ = 0;
+    size_t occupied_slots_ = 0;
     uint64_t active_class_gen_ = ~uint64_t(0);
     uint64_t active_epoch_ = ~uint64_t(0);
     uint64_t active_reparent_gen_ = ~uint64_t(0);
@@ -237,6 +243,8 @@ private:
     std::vector<BodyRef> displayed_bodies_;
     const std::vector<Rigidbody*>& active_bodies();
     void ensure_step_slots();
+    void bind_step_slot(Rigidbody& rb, Entry& entry);
+    void release_step_slot(Entry& entry);
     void order_step_work();
     void mark_wb_slot(uint32_t idx);
     void mark_wb_entry(Entry& entry);

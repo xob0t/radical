@@ -242,7 +242,6 @@ Rigidbodies::~Rigidbodies() = default;
 
 void Rigidbodies::bump_entry_epoch() {
     entry_epoch_ = g_rigidbody_entry_epoch.fetch_add(1, std::memory_order_relaxed);
-    step_slots_valid_ = false;
 }
 
 void Rigidbodies::invalidate_step_slots() {
@@ -266,58 +265,92 @@ void Rigidbodies::mark_wb_entry(Entry& entry) {
 }
 
 void Rigidbodies::queue_step_entry(Entry& entry) {
-    if (!step_slots_valid_ || entry.step_queued) return;
+    if (entry.step_queued) return;
+    entry.step_queued = true;  // survives a rebuild between the write and the simulation
+    if (!step_slots_valid_) return;
     const uint32_t idx = entry.slot_idx;
     if (idx >= step_slots_.size() || step_slots_[idx].entry != &entry) return;
-    entry.step_queued = true;
     if (!step_work_.empty() && step_work_.back() > idx) step_work_unsorted_ = true;
     step_work_.push_back(idx);
 }
 
 void Rigidbodies::queue_step(const Rigidbody& rb) {
-    if (!step_slots_valid_) return;
     if (auto* ep = find_entry(rb)) queue_step_entry(*ep);
 }
 
+// Slots follow class snapshot order, leaving holes for inactive bodies. Changes
+// to activity and replacement PhysX actors do not move unrelated queue entries.
+void Rigidbodies::bind_step_slot(Rigidbody& rb, Entry& entry) {
+    const uint32_t idx = rb.registry_slot_;
+    if (idx == ~0u || !entry.id) {
+        invalidate_step_slots();
+        return;
+    }
+    if (idx >= step_slots_.size()) step_slots_.resize(size_t(idx) + 1);
+    auto& slot = step_slots_[idx];
+    if (slot.entry && slot.entry != &entry) {
+        invalidate_step_slots();
+        return;
+    }
+    if (!slot.entry) {
+        ++occupied_slots_;
+        entry.slot_idx = idx;
+        entry.step_queued = false;
+        entry.wb_queued = false;
+    } else if (slot.id != entry.id) {
+        body_id_to_slot_[slot.id] = ~0u;
+    }
+    slot = {&rb, &entry, entry.id};
+    if (entry.id >= body_id_to_slot_.size()) body_id_to_slot_.resize(size_t(entry.id) + 64, ~0u);
+    body_id_to_slot_[entry.id] = idx;
+}
+
+void Rigidbodies::release_step_slot(Entry& entry) {
+    const uint32_t idx = entry.slot_idx;
+    if (!step_slots_valid_ || idx >= step_slots_.size() || step_slots_[idx].entry != &entry) return;
+    auto remove = [idx](auto& q) { q.erase(std::remove(q.begin(), q.end(), idx), q.end()); };
+    if (entry.step_queued) remove(step_work_);
+    if (entry.wb_queued) remove(wb_slots_);
+    body_id_to_slot_[step_slots_[idx].id] = ~0u;
+    step_slots_[idx] = {};
+    --occupied_slots_;
+}
+
 void Rigidbodies::ensure_step_slots() {
+    const uint64_t gen = class_generation(ClassID::Rigidbody);
+    const uint64_t activity = rigidbody_activity_epoch();
+    const uint64_t rep = physics3d_reparent_generation();
+    if (step_slots_valid_ && slot_class_gen_ == gen && slot_activity_ == activity && slot_reparent_ == rep) return;
     const auto& active = active_bodies();
-    if (step_slots_valid_) return;
     for (const auto& s : step_slots_) {
         if (s.id < body_id_to_slot_.size()) body_id_to_slot_[s.id] = ~0u;
     }
     step_slots_.clear();
     step_slots_.reserve(active.size());
+    occupied_slots_ = 0;
     step_work_.clear();
     step_work_.reserve(active.size());
     step_work_unsorted_ = false;
     wb_slots_.clear();
+    step_slots_valid_ = true;
     for (Rigidbody* rb : active) {
         Entry* ep = find_entry(*rb);
-        const BodyId id = ep ? ep->id : no_body;
-        const uint32_t idx = uint32_t(step_slots_.size());
-        step_slots_.push_back({rb, ep, id});
-        step_work_.push_back(idx);
-        if (ep) {
-            ep->slot_idx = idx;
-            ep->step_queued = true;
-            ep->wb_queued = false;
-            if (id) {
-                if (id >= body_id_to_slot_.size()) body_id_to_slot_.resize(size_t(id) + 64, ~0u);
-                body_id_to_slot_[id] = idx;
-                const auto& d = rb->dynamics;
-                const bool need_wb =
-                    (!d.kinematic && !rb->sleeping) ||
-                    rb->move_position.has_value() || rb->move_rotation.has_value() ||
-                    ep->displayed || ep->previous.has_value() ||
-                    (d.kinematic && (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {})));
-                if (need_wb) {
-                    ep->wb_queued = true;
-                    wb_slots_.push_back(idx);
-                }
-            }
+        if (!ep || !ep->id) {
+            invalidate_step_slots();
+            continue;
         }
+        // A rejected simulation dequeues inputs but leaves move targets for retry.
+        const bool pending = ep->step_queued || !rb->notified_writes_ || rb->move_position || rb->move_rotation;
+        bind_step_slot(*rb, *ep);
+        if (pending) queue_step_entry(*ep);
+        if ((!rb->dynamics.kinematic && !rb->sleeping) || rb->move_position || rb->move_rotation ||
+            ep->displayed || ep->previous ||
+            (rb->dynamics.kinematic && (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {}))))
+            mark_wb_slot(ep->slot_idx);
     }
-    step_slots_valid_ = true;
+    slot_class_gen_ = gen;
+    slot_activity_ = activity;
+    slot_reparent_ = rep;
 }
 
 Rigidbodies::Entry* Rigidbodies::find_entry(const Rigidbody& rb) {
@@ -355,7 +388,7 @@ BodyId Rigidbodies::id(const Rigidbody* rb) const {
 bool Rigidbodies::empty() const { return bodies.view().empty(); }
 
 bool Rigidbodies::generation_changed() const {
-    return bodies.generation() != class_generation(ClassID::Rigidbody);
+    return synced_class_gen_ != class_generation(ClassID::Rigidbody);
 }
 
 const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
@@ -368,9 +401,11 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     ObjectSnapshot snap = objects_of_class_raw(ClassID::Rigidbody);
     const auto& raw = snap.objects();
     active_cache_.reserve(raw.size());
-    for (Object* obj : raw) {
-        auto* rb = static_cast<Rigidbody*>(obj);
-        if (!rb || rb->destroying || rb->persistent_asset) continue;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        auto* rb = static_cast<Rigidbody*>(raw[i]);
+        if (!rb) continue;
+        rb->registry_slot_ = uint32_t(i);
+        if (rb->destroying || rb->persistent_asset) continue;
         GameObject* go = rb->game_object;
         if (!go || !go->active_in_hierarchy() || go->persistent_asset || go->destroying) continue;
         active_cache_.push_back(rb);
@@ -390,7 +425,6 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     active_class_gen_ = cgen;
     active_epoch_ = aep;
     active_reparent_gen_ = rgen;
-    step_slots_valid_ = false;
     return active_cache_;
 }
 
@@ -874,7 +908,13 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             entry.contact_listen = listen_mask;
             entry.velocity = {};
             entry.update_query_layer_mask();
-            invalidate_step_slots();
+            if (step_slots_valid_) {
+                if (slot_class_gen_ != class_generation(ClassID::Rigidbody)) invalidate_step_slots();
+                else {
+                    bind_step_slot(*rb, entry);
+                    queue_step_entry(entry);
+                }
+            }
         }
         entry.dynamics = d;
     } else if (edited) {
@@ -957,30 +997,38 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
 void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     if (simulate) any_interpolated_ = false;
     for (auto* rb : active_bodies()) sync_one(scene, rb, simulate, true);
+    synced_class_gen_ = active_class_gen_;
     const size_t before = actors_.size();
     removals.collect(actors_);
-    if (actors_.size() != before) bump_entry_epoch();
+    if (actors_.size() != before) {
+        bump_entry_epoch();
+        invalidate_step_slots();
+    }
 }
 
 bool Rigidbodies::remove_one(uint32_t creation, RemovalBatch& removals, bool* convex_dropped) {
+    auto pos = actors_.find(creation);
+    if (convex_dropped) *convex_dropped = false;
+    if (pos == actors_.end()) return false;
     if (convex_dropped) {
-        *convex_dropped = false;
-        if (auto it = actors_.find(creation); it != actors_.end()) {
-            for (const auto& s : it->second.shapes) {
-                if (std::holds_alternative<Convex>(s.shape)) {
-                    *convex_dropped = true;
-                    break;
-                }
+        for (const auto& s : pos->second.shapes) {
+            if (std::holds_alternative<Convex>(s.shape)) {
+                *convex_dropped = true;
+                break;
             }
         }
     }
+    release_step_slot(pos->second);
     if (!removals.collect_one(actors_, creation)) return false;
     bump_entry_epoch();
     return true;
 }
 
 void Rigidbodies::refresh_generation() {
-    (void)bodies.view();
+    synced_class_gen_ = class_generation(ClassID::Rigidbody);
+    // The incremental structural pass has processed every affected subtree.
+    // A registry edit can reorder slots, so only acknowledge activity here.
+    slot_activity_ = rigidbody_activity_epoch();
 }
 
 inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
@@ -995,10 +1043,9 @@ inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
 bool Rigidbodies::sync_step(Scene& scene, uint64_t& visits) {
     any_interpolated_ = false;
     ensure_step_slots();
-    const size_t n = step_slots_.size();
-    if (n != actors_.size()) return false;
-    // Rebuilds enqueue every slot. Otherwise visit only pending inputs and native
-    // bodies with unobservable field writes. Preserve actor order for simultaneous edits.
+    if (!step_slots_valid_ || occupied_slots_ != actors_.size()) return false;
+    // Visit only pending inputs and native bodies with unobservable field writes.
+    // Preserve actor order for simultaneous edits.
     order_step_work();
     visits += step_work_.size();
     size_t keep = 0;
@@ -1174,10 +1221,13 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
             rb->move_rotation.reset();
             continue;
         }
-        wb_order_.push_back({rb->active_depth_, rb, ep});
+        // Activity-only updates can leave the interpolation hierarchy cache
+        // stale. Resolve depth for just the actors that actually moved.
+        wb_order_.push_back({active_epoch_ == slot_activity_ ? rb->active_depth_ : hierarchy_depth(rb->transform()),
+                             rb, ep});
     }
     if (!wb_order_.empty()) {
-        if (!nested_active_.empty() && wb_order_.size() > 1) {
+        if ((active_epoch_ != slot_activity_ || !nested_active_.empty()) && wb_order_.size() > 1) {
             std::sort(wb_order_.begin(), wb_order_.end(),
                       [](const WriteBackItem& a, const WriteBackItem& b) { return a.depth < b.depth; });
         }
