@@ -739,10 +739,12 @@ private:
     struct BusTap;
     struct Bus;
     struct Command;
+    struct EffectEdit;
     struct CommandBatch;
     void push(Command&& c);
     void push_now(Command&& c);
-    Command& staged(int bus_id);
+    EffectEdit& staged(int bus_id);
+    void flush_bus(int bus_id);
     bool send_reaches(int from, int to) const;   // main thread
     bool mixer_reaches(int from, int to) const;  // mixer thread
     void remove_send(Bus& b, int i);
@@ -816,8 +818,8 @@ private:
     int parent_shadow_[kMaxBuses] = {};
     float bus_pitch_shadow_[kMaxBuses];
     std::atomic<uint64_t> bus_pitch_gen_{0};
-    std::unique_ptr<Command> staged_[kMaxBuses];
-    int staged_count_ = 0;
+    std::unique_ptr<EffectEdit> staged_[kMaxBuses];
+    uint64_t staged_mask_ = 0;
     // Queue (intrusive lists so the mixer thread never allocates or drops shared_ptrs).
     platform::Mutex queue_mutex_;
     CommandBatch* pending_ = nullptr;        // guarded by queue_mutex_

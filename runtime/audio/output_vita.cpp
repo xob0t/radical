@@ -16,9 +16,7 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#endif
+#include "audio/sample_kernels.h"
 
 #include "audio/mixer.h"
 #include "audio/output.h"
@@ -36,36 +34,9 @@ int grain_for(int block) {
     return g / 64 * 64;
 }
 
-inline int16_t float_to_s16(float sample, uint64_t& clipped) {
-    const float raw = sample * 32767.0f;
-    // A clip is a sample that would round outside s16; the output limiter's ceiling (1.0 -> 32767) is not one.
-    if (raw > 32767.5f || raw < -32768.5f) clipped++;
-    const float v = std::min(32767.0f, std::max(-32768.0f, raw));
-    return int16_t(std::lrintf(v));
-}
-
+using samples::float_to_s16;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-// Converts 4 floats to clamped, rounded int16_t samples using ARMv7 NEON, accumulating per-lane clip
-// counts into clip_acc. ARMv7 NEON lacks vcvtnq_s32_f32, so adding copysign(0.5f, clamped) before
-// truncating vcvtq_s32_f32 rounds half-away-from-zero (vs std::lrintf's round-half-to-even, <=1 LSB
-// at exact half-integers). NaNs convert to 0 (safe silence) via ARMv7 VCVT.S32.F32, +/-inf and
-// out-of-range values clamp to [-32768, 32767], and vqmovn_s32 guarantees int16_t never wraps around.
-inline int16x4_t float4_to_s16x4(float32x4_t sample, uint32x4_t& clip_acc) {
-    const float32x4_t vscale = vdupq_n_f32(32767.0f);
-    const float32x4_t vclip_hi = vdupq_n_f32(32767.5f);
-    const float32x4_t vclip_lo = vdupq_n_f32(-32768.5f);
-    const float32x4_t vmax_val = vdupq_n_f32(32767.0f);
-    const float32x4_t vmin_val = vdupq_n_f32(-32768.0f);
-    const float32x4_t vhalf = vdupq_n_f32(0.5f);
-    const uint32x4_t vsign_mask = vdupq_n_u32(0x80000000u);
-
-    const float32x4_t raw = vmulq_f32(sample, vscale);
-    const uint32x4_t clipped = vorrq_u32(vcgtq_f32(raw, vclip_hi), vcltq_f32(raw, vclip_lo));
-    clip_acc = vsubq_u32(clip_acc, clipped);
-    const float32x4_t clamped = vminq_f32(vmax_val, vmaxq_f32(vmin_val, raw));
-    const float32x4_t rounded = vaddq_f32(clamped, vbslq_f32(vsign_mask, clamped, vhalf));
-    return vqmovn_s32(vcvtq_s32_f32(rounded));
-}
+using samples::float4_to_s16x4;
 #endif
 
 class VitaOutput : public Output {

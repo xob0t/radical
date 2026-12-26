@@ -1,6 +1,8 @@
 // AudioSource and AudioListener icalls (bindings/audio.cpp): timeSamples, spatial audio, filters, and
 // AudioListener.volume / AudioListener.pause scaling and muting the mixed output. Null frame-driven output.
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +34,138 @@ void expect(bool ok, const char* what) {
 template <class F>
 F icall(const char* name) {
     return reinterpret_cast<F>(icalls::registered_for_test(name));
+}
+
+// Opt in with the "bench" argument. Keep render outside the main-thread timer:
+// a zero-duration end_frame collects commands but doesn't synthesize PCM.
+void benchmark_audio(audio::Mixer& mixer) {
+    using Clock = std::chrono::steady_clock;
+    constexpr int active = 128;
+    struct Emitter {
+        GameObject go;
+        Transform t;
+        audio::AudioSourceComponent s;
+        Emitter() {
+            go.add_component(&t);
+            go.add_component(&s);
+        }
+    };
+    GameObject receiver;
+    Transform listener_position;
+    Behaviour listener(ClassID::AudioListener);
+    receiver.add_component(&listener_position);
+    receiver.add_component(&listener);
+    Transform parents[8], unrelated;
+    for (int i = 1; i < 8; ++i) parents[i].set_parent(&parents[i - 1], false);
+    auto emitters = std::make_unique<Emitter[]>(active + 256);
+    const int block = mixer.config().block;
+    std::vector<float> out(block * 2);
+    auto render = [&] { mixer.render(out.data(), block); };
+    auto start = [&](int voices, int channels, float pitch, bool spatial) {
+        auto clip = audio::ClipAudio::from_pcm16("bench", std::vector<int16_t>(channels * 48000, 64),
+                                                 channels, mixer.rate());
+        for (int i = 0; i < voices; ++i) {
+            auto& e = emitters[i];
+            e.t.set_parent(&parents[7], false);
+            e.t.set_local_position({float(i % 7), 0, 5});
+            e.s.spatial.blend = spatial ? 1.f : 0.f;
+            e.s.spatial.doppler_level = 0;
+            e.s.source.pitch = pitch;
+            mixer.set_clip(e.s.source, clip);
+            mixer.set_loop(e.s.source, true);
+            audio::route_source(&e.s);
+            mixer.play(e.s.source);
+        }
+        render();
+        render();
+    };
+    auto stop = [&](int voices) {
+        for (int i = 0; i < voices; ++i) audio::stop_source(&emitters[i].s);
+        render();
+        render();
+        mixer.collect();
+    };
+    start(active, 1, 1, true);
+    auto tick = [] {
+        audio::update_frame(1.f / 60, 1.f / 60);
+        audio::end_frame(0);
+    };
+    tick();
+    for (int mode = 0; mode < 3; ++mode) {
+        const int iterations = mode == 2 ? 256 : 8192;
+        double us = 0;
+        for (int i = 0; i < iterations; ++i) {
+            if (mode == 1) unrelated.set_position({float(i), 0, 0});
+            if (mode == 2) listener_position.set_position({float(i % 2), 0, 0});
+            const auto begin = Clock::now();
+            tick();
+            us += std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+            if (mode == 2) render();
+        }
+        std::printf("128 playing + 256 idle, %s: %.3f us/frame\n",
+                    mode == 0 ? "static" : mode == 1 ? "unrelated motion" : "moving listener", us / iterations);
+    }
+    stop(active);
+    for (int channels : {1, 2}) {
+        for (float pitch : {1.f, .91875f, 1.25f}) {
+            start(16, channels, pitch, true);
+            const auto begin = Clock::now();
+            for (int i = 0; i < 512; ++i) render();
+            double us = std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+            std::printf("16 spatial voices, ch=%d pitch=%g: %.3f us/%d frames\n", channels, pitch, us / 512, block);
+            stop(16);
+        }
+    }
+}
+
+void test_spatial_lifetime(audio::Mixer& mixer) {
+    GameObject receiver, a, b, c;
+    Transform ears, parent, first, second, third;
+    Behaviour listener(ClassID::AudioListener);
+    receiver.add_component(&ears);
+    receiver.add_component(&listener);
+    audio::AudioSourceComponent stopped, live;
+    auto removed = std::make_unique<audio::AudioSourceComponent>();
+    a.add_component(&first);
+    b.add_component(&second);
+    c.add_component(&third);
+    a.add_component(&stopped);
+    b.add_component(removed.get());
+    c.add_component(&live);
+    third.set_parent(&parent, false);
+    parent.set_position({0, 0, 2});
+    auto clip = audio::ClipAudio::from_pcm16("lifetime", std::vector<int16_t>(4096, 1024), 1, mixer.rate());
+    for (auto* s : {&stopped, removed.get(), &live}) {
+        s->spatial.blend = 1;
+        s->spatial.doppler_level = 0;
+        mixer.set_clip(s->source, clip);
+        mixer.set_loop(s->source, true);
+        audio::route_source(s);
+        mixer.play(s->source);
+    }
+    const int block = mixer.config().block;
+    std::vector<float> out(block * 2);
+    auto tick = [] { audio::update_frame(.02f, .02f); };
+    tick();
+    mixer.render(out.data(), block);
+    expect(live.source.attenuation == .5f, "parent pose seeds attenuation");
+    ears.set_position({0, 0, -2});
+    tick();
+    expect(live.source.attenuation == .25f, "listener motion reaches all active sources");
+    // Stop and destroy while their latest Params commands are still queued.
+    audio::stop_source(&stopped);
+    removed.reset();
+    parent.set_position({0, 0, 6});
+    tick();
+    expect(live.source.attenuation == .125f && stopped.active_list_slot == -1,
+           "parent motion reaches the survivor after active-list removals");
+    mixer.render(out.data(), block);
+    mixer.render(out.data(), block);
+    const float expected = (1024.f / 32768) * .125f * std::sqrt(.5f);
+    expect(std::fabs(out[0] - expected) < 1e-7f && out[0] == out[1], "only the surviving source is audible");
+    audio::stop_source(&live);
+    mixer.render(out.data(), block);
+    mixer.collect();
 }
 
 void test_spatial(audio::Mixer& mixer) {
@@ -872,6 +1006,12 @@ int main(int argc, char** argv) {
         expect(false, "the null mixer starts");
         return 1;
     }
+    if (argc == 2 && std::strcmp(argv[1], "bench") == 0) {
+        benchmark_audio(*m);
+        audio::shutdown();
+        return 0;
+    }
+    test_spatial_lifetime(*m);
     test_source_filters(*m);
     test_distortion(*m);
     test_zone(*m, argc, argv);

@@ -1,11 +1,13 @@
 #include "audio/mixer.h"
 #include "audio/fp_flush.h"
+#include "audio/sample_kernels.h"
 
 #include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -708,57 +710,6 @@ inline void mix_stereo_ramped(float* dst, const float* src, int frames, float fr
     }
 }
 
-inline void mix_1to1_stereo(float* __restrict dst, const float* __restrict src, int frames, float gll, float grr) {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    const float gain_arr[4] = {gll, grr, gll, grr};
-    const float32x4_t vgain = vld1q_f32(gain_arr);
-    int j = 0;
-    for (; j + 4 <= frames; j += 4) {
-        const float32x4_t d0 = vld1q_f32(dst + 2 * j);
-        const float32x4_t d1 = vld1q_f32(dst + 2 * j + 4);
-        const float32x4_t s0 = vld1q_f32(src + 2 * j);
-        const float32x4_t s1 = vld1q_f32(src + 2 * j + 4);
-        vst1q_f32(dst + 2 * j, vmlaq_f32(d0, s0, vgain));
-        vst1q_f32(dst + 2 * j + 4, vmlaq_f32(d1, s1, vgain));
-    }
-    for (; j + 2 <= frames; j += 2) {
-        vst1q_f32(dst + 2 * j, vmlaq_f32(vld1q_f32(dst + 2 * j), vld1q_f32(src + 2 * j), vgain));
-    }
-    for (; j < frames; j++) {
-        dst[2 * j] += src[2 * j] * gll;
-        dst[2 * j + 1] += src[2 * j + 1] * grr;
-    }
-#else
-    for (int j = 0; j < frames; j++) {
-        dst[2 * j] += src[2 * j] * gll;
-        dst[2 * j + 1] += src[2 * j + 1] * grr;
-    }
-#endif
-}
-
-inline void mix_1to1_mono(float* __restrict dst, const float* __restrict src, int frames, float gll, float grr) {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    int j = 0;
-    for (; j + 4 <= frames; j += 4) {
-        float32x4x2_t vd = vld2q_f32(dst + 2 * j);
-        const float32x4_t vs = vld1q_f32(src + j);
-        vd.val[0] = vmlaq_n_f32(vd.val[0], vs, gll);
-        vd.val[1] = vmlaq_n_f32(vd.val[1], vs, grr);
-        vst2q_f32(dst + 2 * j, vd);
-    }
-    for (; j < frames; j++) {
-        const float s = src[j];
-        dst[2 * j] += s * gll;
-        dst[2 * j + 1] += s * grr;
-    }
-#else
-    for (int j = 0; j < frames; j++) {
-        const float s = src[j];
-        dst[2 * j] += s * gll;
-        dst[2 * j + 1] += s * grr;
-    }
-#endif
-}
 constexpr float kMaxGain = 1024.0f;  // +60 dB: far above any real gain, keeps ramps and sums finite
 constexpr double kMaxPreMasterGain = 1e18;  // keeps intermediate voice mix finite before master_ scales it down
 inline float sanitize_nonneg(float v) { return (std::isfinite(v) && v > 0.0f) ? v : 0.0f; }
@@ -789,33 +740,11 @@ void Mixer::set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loade
 }
 
 namespace {
-// Two-pole state variable filter with trapezoidal integration. Changing cutoff keeps the two
-// integrators per channel, so frequent writes need no history reconstruction or restart.
-struct FilterStage {
-    float g = 0, damping = 0, scale = 0;
-    float band[2]{}, low[2]{};
-
-    void tune(float tangent, float q) {
-        g = tangent;
-        damping = 1.0f / q;
-        scale = 1.0f / (1.0f + g * (g + damping));
-    }
-
-    float tick(float x, int ch, bool highpass) {
-        const float high = (x - (damping + g) * band[ch] - low[ch]) * scale;
-        const float b = band[ch] + g * high;
-        const float l = low[ch] + g * b;
-        band[ch] = b + g * high;
-        low[ch] = l + g * b;
-        return highpass ? high : l;
-    }
-};
-
 // Unity 2020 AudioRenderer tone sweeps: a fourth-order Butterworth low-pass (resonance
 // multiplies both pole pairs' Q) and a second-order high-pass. Work at the output rate.
 struct VoiceFilters {
     SourceFilters params;
-    FilterStage low1, low2, high;
+    samples::FilterStage low1, low2, high;
 
     void configure(const SourceFilters& p, int rate) {
         auto tangent = [rate](float hz) {
@@ -839,20 +768,16 @@ struct VoiceFilters {
 
     void process(float& l, float& r, bool after = false) {
         if (params.low_hz && params.low_after == after) {
-            l = low2.tick(low1.tick(l, 0, false), 0, false);
-            r = low2.tick(low1.tick(r, 1, false), 1, false);
+            low1.process(l, r, false);
+            low2.process(l, r, false);
         }
         if (params.high_hz && params.high_after == after) {
-            l = high.tick(l, 0, true);
-            r = high.tick(r, 1, true);
+            high.process(l, r, true);
         }
     }
 };
 
-// Output rows, input columns. A mono clip has already been duplicated by pull().
-struct StereoGains {
-    float ll, lr, rl, rr;
-};
+using samples::StereoGains;
 
 StereoGains pan_gains(float pan, SpatialPan spatial, bool mono) {
     pan = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
@@ -929,17 +854,18 @@ struct Mixer::Voice {
     // Frames the cursor moved past while the stream had none (an underrun): the voice keeps time
     // with the DSP clock, plays silence for them, and drops them when they arrive.
     int64_t missing = 0;
-    float chunk[kChunk * kMaxChannels];
+    // Two stereo frames of prefix let a bulk run prepend cur/next across a refill.
+    float chunk[4 + kChunk * kMaxChannels];
     int chunk_pos = 0, chunk_len = 0;
     Voice* next_dead = nullptr;  // intrusive link for dead_ and graveyard_
 
     inline void refill_chunk() {
         if (missing > 0) missing -= int64_t(stream->skip(size_t(missing)));
-        chunk_len = missing > 0 ? 0 : int(stream->read(chunk, kChunk));
+        chunk_len = missing > 0 ? 0 : int(stream->read(chunk + 4, kChunk));
         chunk_pos = 0;
         // High pitch or a high clip rate can consume more than a full ring in one DSP block.
         // Only the decoder's owner may refill here. Worker streams still keep time through stalls.
-        if (!chunk_len && mixer_fills && stream->fill()) chunk_len = int(stream->read(chunk, kChunk));
+        if (!chunk_len && mixer_fills && stream->fill()) chunk_len = int(stream->read(chunk + 4, kChunk));
     }
     inline bool pull(float out[2], bool& ring_dry) {
         if (chunk_pos == chunk_len) {
@@ -956,7 +882,7 @@ struct Mixer::Voice {
                 return false;
             }
         }
-        const float* f = &chunk[chunk_pos++ * channels];
+        const float* f = &chunk[4 + chunk_pos++ * channels];
         // ITU-R BS.775 downmix to stereo from SMPTE/WAVE channel order (FL, FR, C, LFE, RL, RR, SL, SR).
         constexpr float kInvSqrt2 = 0.7071067811865475f;
         switch (channels) {
@@ -1287,6 +1213,19 @@ struct Mixer::Bus {
     float send_gain[kMaxBusSends] = {}, send_target_gain[kMaxBusSends] = {};
 };
 
+// Move the staged edit itself through the queue. Frequent voice commands
+// neither construct nor copy an entire bus chain, and collect owns disposal.
+struct Mixer::EffectEdit {
+    bool reset_state = true;
+    // BusEffects: a bus's effect chain edit as one command (clear_bus_effects and the add_bus_effect calls after it), so
+    // the mixer never mixes a block between the clear and the adds.
+    bool clears = false;
+    int effect_count = 0;
+    BusEffect effects[kMaxBusEffects]{};
+    std::unique_ptr<Reverb> reverbs[kMaxBusEffects];  // made on the main thread; replaced ones come back in them
+    std::unique_ptr<float[]> bus_buf;
+};
+
 struct Mixer::Command {
     enum Type {
         Play,
@@ -1323,13 +1262,9 @@ struct Mixer::Command {
     int priority = 128;
     int bus_id = 0, parent_bus_id = 0;
     float bus_gain = 1.0f, bus_post_gain = 1.0f, bus_input_scale = 1.0f;
-    bool reset_state = true;
-    // BusEffects: a bus's effect chain edit as one command (clear_bus_effects and the add_bus_effect calls after it), so
-    // the mixer never mixes a block between the clear and the adds.
-    bool clears = false;
-    int effect_count = 0;
-    BusEffect effects[kMaxBusEffects]{};
-    std::unique_ptr<Reverb> reverbs[kMaxBusEffects];  // made on the main thread; replaced ones come back in them
+    std::unique_ptr<EffectEdit> edit;
+    std::optional<ReverbParams> zone_params;
+    std::unique_ptr<Reverb> zone;
     std::unique_ptr<float[]> bus_buf;  // transferred to Bus::buf on mixer thread; spare freed on main thread
 };
 
@@ -1343,6 +1278,7 @@ struct Mixer::CommandBatch {
 Mixer::Mixer(const MixerConfig& config) : config_(config) {
     ring_pool_ = std::make_shared<RingBufferPool>();
     streams_.reserve(64);
+    batch_cmds_.reserve(256);
     collect_reports_scratch_.reserve(16);
     collect_dead_scratch_.reserve(32);
     std::fill(std::begin(bus_pitch_shadow_), std::end(bus_pitch_shadow_), 1.0f);
@@ -1507,6 +1443,10 @@ void Mixer::end_batch() {
             pending_ = new CommandBatch();
             pending_->cmds.reserve(256);
         }
+    }
+    if (pending_->cmds.empty()) {
+        pending_->cmds.swap(batch_cmds_);
+        return;
     }
     for (Command& c : batch_cmds_) pending_->cmds.push_back(std::move(c));
     batch_cmds_.clear();
@@ -1905,15 +1845,18 @@ size_t Mixer::capacity_for(const ClipAudio& clip, bool mixer_decodable) const {
 }
 
 void Mixer::collect() {
-    if (reseek_wake_mem_.exchange(false, std::memory_order_acq_rel)) {
+    if (reseek_wake_mem_.load(std::memory_order_relaxed) &&
+        reseek_wake_mem_.exchange(false, std::memory_order_acq_rel)) {
         mem_open_pending_.store(true, std::memory_order_release);
         mem_wake_.notify();
     }
-    if (reseek_wake_streamer_.exchange(false, std::memory_order_acq_rel)) {
+    if (reseek_wake_streamer_.load(std::memory_order_relaxed) &&
+        reseek_wake_streamer_.exchange(false, std::memory_order_acq_rel)) {
         open_pending_.store(true, std::memory_order_release);
         streamer_wake_.notify();
     }
-    const uint64_t cyc = bus_cycle_mask_.exchange(0, std::memory_order_relaxed);
+    const uint64_t cyc = bus_cycle_mask_.load(std::memory_order_relaxed)
+                             ? bus_cycle_mask_.exchange(0, std::memory_order_relaxed) : 0;
     if (cyc != 0) {
         RWARN_ONCE("audio", "audio bus routing cycle detected (bus_mask=0x%llx); breaking deterministically",
                    (unsigned long long)cyc);
@@ -1930,7 +1873,8 @@ void Mixer::collect() {
     }
     Voice* dead = nullptr;
     CommandBatch* retired = nullptr;
-    if (collect_pending_.exchange(false, std::memory_order_acq_rel)) {
+    if (collect_pending_.load(std::memory_order_relaxed) &&
+        collect_pending_.exchange(false, std::memory_order_acq_rel)) {
         std::lock_guard<platform::Mutex> lock(queue_mutex_);
         dead = graveyard_head_;
         graveyard_head_ = graveyard_tail_ = nullptr;
@@ -2401,7 +2345,8 @@ void Mixer::update_params(Source& s) {
             s.clip->note_play();
             if (want) queue_decode(s.clip);
         }
-        if (s.stream && s.stream->skip_prefill.exchange(false, std::memory_order_acq_rel)) {
+        if (s.stream && s.stream->skip_prefill.load(std::memory_order_relaxed) &&
+            s.stream->skip_prefill.exchange(false, std::memory_order_acq_rel)) {
             s.stream->virtual_paused.store(false, std::memory_order_release);
             if (!s.stream->settled()) {
                 if (s.stream->owner() == Stream::Owner::MemWorker) {
@@ -2538,11 +2483,10 @@ void Mixer::set_zone(const ReverbParams* params) {
     if (config_.reverbs_off || (!params && !zone_active_)) return;
     Command c(Command::Zone);
     if (params) {
-        c.effects[0].reverb = *params;
-        c.effect_count = 1;
+        c.zone_params = *params;
         if (!zone_active_) {
             // Independent levels reserve both delays' full range for subsequent live edits.
-            c.reverbs[0] = std::make_unique<Reverb>(config_.rate, *params);
+            c.zone = std::make_unique<Reverb>(config_.rate, *params);
             c.bus_buf = std::make_unique<float[]>(size_t(config_.block) * 2);
         }
     }
@@ -2572,33 +2516,34 @@ void Mixer::set_bus(int bus_id, int parent_bus_id, float gain, float post_gain) 
     push(std::move(c));
 }
 
-Mixer::Command& Mixer::staged(int bus_id) {
+Mixer::EffectEdit& Mixer::staged(int bus_id) {
+    static_assert(kMaxBuses <= 64);
     if (!staged_[bus_id]) {
-        staged_[bus_id] = std::make_unique<Command>(Command::BusEffects);
-        staged_[bus_id]->bus_id = bus_id;
-        staged_count_++;
+        staged_[bus_id] = std::make_unique<EffectEdit>();
+        staged_mask_ |= uint64_t(1) << bus_id;
     }
     return *staged_[bus_id];
 }
 
+void Mixer::flush_bus(int bus_id) {
+    Command c(Command::BusEffects);
+    c.bus_id = bus_id;
+    c.edit = std::move(staged_[bus_id]);
+    staged_mask_ &= ~(uint64_t(1) << bus_id);
+    push_now(std::move(c));
+}
+
 void Mixer::flush_staged() {
-    if (staged_count_ == 0) return;
-    staged_count_ = 0;
-    for (int i = 1; i < kMaxBuses; i++) {
-        if (!staged_[i]) continue;
-        std::unique_ptr<Command> c = std::move(staged_[i]);
-        push_now(std::move(*c));
-    }
+    if (!staged_mask_) return;
+    // Keep ascending bus order and publish the frame's edits under one lock.
+    begin_batch();
+    while (staged_mask_) flush_bus(__builtin_ctzll(staged_mask_));
+    end_batch();
 }
 
 void Mixer::clear_bus_effects(int bus_id, bool reset_state) {
     if (bus_id <= 0 || bus_id >= kMaxBuses) return;
-    if (staged_[bus_id]) {
-        // An edit of this bus is still open: it goes first, whole.
-        std::unique_ptr<Command> c = std::move(staged_[bus_id]);
-        staged_count_--;
-        push_now(std::move(*c));
-    }
+    if (staged_[bus_id]) flush_bus(bus_id);
     BusShadow& sh = bus_shadow_[bus_id];
     if (reset_state) {
         sh = BusShadow{};
@@ -2610,14 +2555,14 @@ void Mixer::clear_bus_effects(int bus_id, bool reset_state) {
         sh.count = 0;
         sh.preserve = true;
     }
-    Command& c = staged(bus_id);
+    EffectEdit& c = staged(bus_id);
     c.clears = true;
     c.reset_state = reset_state;
 }
 
 void Mixer::add_bus_effect(int bus_id, const BusEffect& fx) {
     if (bus_id <= 0 || bus_id >= kMaxBuses) return;
-    Command& c = staged(bus_id);
+    EffectEdit& c = staged(bus_id);
     if (!c.bus_buf) ensure_bus_buf(bus_id, c.bus_buf);
     BusShadow& sh = bus_shadow_[bus_id];
     if (sh.count >= kMaxBusEffects || c.effect_count >= kMaxBusEffects) return;
@@ -3069,11 +3014,11 @@ void Mixer::apply(Command& c) {
             }
             break;
         case Command::Zone:
-            if (c.effect_count && zone_) {
-                zone_->configure(c.effects[0].reverb);
+            if (c.zone_params && zone_) {
+                zone_->configure(*c.zone_params);
             } else {
                 // Return the removed zone's buffers to collect() with this command batch.
-                zone_.swap(c.reverbs[0]);
+                zone_.swap(c.zone);
                 zone_buf_.swap(c.bus_buf);
             }
             break;
@@ -3103,15 +3048,16 @@ void Mixer::apply(Command& c) {
         case Command::BusEffects:
             if (c.bus_id > 0 && c.bus_id < kMaxBuses) {
                 Bus& b = buses_[c.bus_id];
-                if (!b.buf && c.bus_buf) b.buf = c.bus_buf.release();
+                EffectEdit& edit = *c.edit;
+                if (!b.buf && edit.bus_buf) b.buf = edit.bus_buf.release();
                 int prev_count = 0;
-                if (c.clears) {
+                if (edit.clears) {
                     prev_count = b.effect_count;
                     if (prev_count > 0) {
                         b.effect_count = 0;
                         bus_order_dirty_ = true;
                     }
-                    if (c.reset_state) {
+                    if (edit.reset_state) {
                         b.preserve_effect_state = false;
                         b.gains_set = false;
                         for (int i = 0; i < kMaxBusEffects; i++) {
@@ -3126,15 +3072,15 @@ void Mixer::apply(Command& c) {
                         for (int i = prev_count; i < kMaxBusEffects; i++) b.effects[i].initialized = false;
                     }
                 }
-                if (c.effect_count > 0 && !b.configured) {
+                if (edit.effect_count > 0 && !b.configured) {
                     b.configured = true;
                     configured_bus_count_++;
                     bus_order_dirty_ = true;
                 }
-                for (int e = 0; e < c.effect_count && b.effect_count < kMaxBusEffects; e++) {
+                for (int e = 0; e < edit.effect_count && b.effect_count < kMaxBusEffects; e++) {
                     BusEffectState& st = b.effects[b.effect_count++];
-                    const BusEffect& fx = c.effects[e];
-                    std::unique_ptr<Reverb>& fresh = c.reverbs[e];
+                    const BusEffect& fx = edit.effects[e];
+                    std::unique_ptr<Reverb>& fresh = edit.reverbs[e];
                     if (fx.kind == BusEffect::Kind::Reverb) {
                         // Keep the reverb this slot had (and its tail) on a re-add that preserves state (the main
                         // thread then sent none, BusShadow); else take the new one and hand the old back to the main
@@ -3154,13 +3100,13 @@ void Mixer::apply(Command& c) {
                     st.configure(fx, config_.rate, config_.block, b.preserve_effect_state);
                     if (st.use_sidechain && st.sidechain_bus > 0) bus_order_dirty_ = true;
                 }
-                if (c.clears) {
-                    // Hand any retired slot reverbs back in the unused tail of c.reverbs[] (guaranteed null for
-                    // i >= b.effect_count == c.effect_count) so collect() frees them on the main thread.
-                    const int retire_from = c.reset_state ? b.effect_count : std::max(prev_count, b.effect_count);
+                if (edit.clears) {
+                    // Hand any retired slot reverbs back in the unused tail of edit.reverbs[] (guaranteed null for
+                    // i >= b.effect_count == edit.effect_count) so collect() frees them on the main thread.
+                    const int retire_from = edit.reset_state ? b.effect_count : std::max(prev_count, b.effect_count);
                     for (int i = retire_from; i < kMaxBusEffects; i++) {
                         if (b.effects[i].reverb) {
-                            c.reverbs[i].reset(b.effects[i].reverb);
+                            edit.reverbs[i].reset(b.effects[i].reverb);
                             b.effects[i].reverb = nullptr;
                         }
                     }
@@ -4040,6 +3986,7 @@ void Mixer::process_buses(float* out, int n) {
 
 void apply_output_limiter(float* stereo, int frames, float& attenuation, float release_coeff) {
     constexpr float kLimiterThreshold = 1.0f;  // 0 dBFS
+    if (attenuation == 0.f && samples::within_ceiling(stereo, frames * 2)) return;
     for (int i = 0; i < frames; i++) {
         const float a = std::fabs(stereo[2 * i]);
         const float b = std::fabs(stereo[2 * i + 1]);
@@ -4459,123 +4406,93 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
     }
     const bool has_filters = (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
                              (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
-    if (!has_filters && !ramp && !crossfeed) {
-        const float gll = target.ll, grr = target.rr;
-        if (step == (uint64_t(1) << 32) && v.frac == 0 && (v.channels == 1 || v.channels == 2)) {
-            // 1:1 bulk-chunk fast path: consumes contiguous decoded frames directly from Voice::chunk
-            // whenever at least two interior frames remain before the clip end/loop boundary, falling
-            // back to single-frame steps at boundaries or underruns for bit-exact parity.
-            const int ch = v.channels;
-            int i = s;
-            while (i < e) {
-                if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
-                    v.next[1] == 0.0f) {
-                    if (!v.advance_underrun_fast(uint64_t(e - i), loop_now)) finish_voice(v);
-                    break;
+    const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
+    const bool bulk = !has_filters && (v.channels == 1 || v.channels == 2);
+    for (int i = s; i < e; ++i) {
+        // Keep the general cursor for ramps, downmix, filter history, underruns
+        // and loop edges. Resume contiguous mixing immediately after a ramp.
+        if (bulk && i >= ramp_end && !ring_dry && !v.held_valid && !v.missing && e - i >= 4 &&
+            v.cur_index + 2 < v.length) {
+            if (v.chunk_pos == v.chunk_len) v.refill_chunk();
+            const int avail = int(std::min<int64_t>(v.chunk_len - v.chunk_pos, v.length - 2 - v.cur_index));
+            // Both endpoints must still be available AFTER advancing. Bound
+            // the phase before multiplying so even an extreme step is safe.
+            const uint64_t limit = (uint64_t(avail + 1) << 32) - 1 - v.frac;
+            // Capping the run at 2^16 bounds step * count below 2^57
+            // once step is known to fit this chunk (at most 256 frames).
+            int count = std::min(e - i, 65536);
+            if (step == (1ull << 32)) count = std::min(count, avail);
+            else if (step > limit) count = 0;
+            else if (step * uint64_t(count) > limit) count = int(limit / step);
+            if (count >= 4) {
+                const int ch = v.channels;
+                float* x = v.chunk + 4 + (v.chunk_pos - 2) * ch;
+                x[0] = v.cur[0];
+                x[ch] = v.next[0];
+                if (ch == 2) {
+                    x[1] = v.cur[1];
+                    x[3] = v.next[1];
                 }
-                const int64_t safe_len = v.length - 2 - v.cur_index;
-                if (!ring_dry && !v.held_valid && v.missing == 0 && safe_len >= 2 && e - i >= 2) {
-                    if (v.chunk_pos == v.chunk_len) v.refill_chunk();
-                    const int avail = v.chunk_len - v.chunk_pos;
-                    const int k = int(std::min<int64_t>({int64_t(e - i), int64_t(avail), safe_len}));
-                    if (k >= 2) {
-                        dst[2 * i] += v.cur[0] * gll;
-                        dst[2 * i + 1] += v.cur[1] * grr;
-                        dst[2 * (i + 1)] += v.next[0] * gll;
-                        dst[2 * (i + 1) + 1] += v.next[1] * grr;
-                        const int bulk = k - 2;
-                        if (bulk > 0) {
-                            if (ch == 2) mix_1to1_stereo(dst + 2 * (i + 2), v.chunk + v.chunk_pos * 2, bulk, gll, grr);
-                            else mix_1to1_mono(dst + 2 * (i + 2), v.chunk + v.chunk_pos, bulk, gll, grr);
-                        }
-                        const int end_pos = v.chunk_pos + k;
-                        if (ch == 2) {
-                            const float* tail = v.chunk + (end_pos - 2) * 2;
-                            v.cur[0] = tail[0];
-                            v.cur[1] = tail[1];
-                            v.next[0] = tail[2];
-                            v.next[1] = tail[3];
-                        } else {
-                            v.cur[0] = v.cur[1] = v.chunk[end_pos - 2];
-                            v.next[0] = v.next[1] = v.chunk[end_pos - 1];
-                        }
-                        v.chunk_pos = end_pos;
-                        v.cur_index += k;
-                        v.next_wrapped = false;
-                        i += k;
-                        continue;
-                    }
+                float* out = dst + 2 * i;
+                if (step == (1ull << 32) && !v.frac) {
+                    if (ch == 1) samples::mix_1to1_mono(out, x, count, target.ll, target.rr);
+                    else if (crossfeed) samples::mix_spatial_stereo(out, x, count, target);
+                    else samples::mix_1to1_stereo(out, x, count, target.ll, target.rr);
+                } else if (ch == 1) {
+                    samples::mix_linear<1, false>(out, x, count, v.frac, step, target);
+                } else if (crossfeed) {
+                    samples::mix_linear<2, true>(out, x, count, v.frac, step, target);
+                } else {
+                    samples::mix_linear<2, false>(out, x, count, v.frac, step, target);
                 }
-                dst[2 * i] += v.cur[0] * gll;
-                dst[2 * i + 1] += v.cur[1] * grr;
-                i++;
-                if (!v.advance(loop_now, ring_dry)) {
-                    finish_voice(v);
-                    break;
-                }
-            }
-        } else {
-            for (int i = s; i < e; i++) {
-                if (ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f && v.next[0] == 0.0f &&
-                    v.next[1] == 0.0f) {
-                    const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
-                    v.frac = uint32_t(total_acc);
-                    if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
-                    break;
-                }
-                const float f = float(v.frac) * (1.0f / 4294967296.0f);
-                const float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
-                const float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
-                dst[2 * i] += l * gll;
-                dst[2 * i + 1] += r * grr;
-                const uint64_t acc = uint64_t(v.frac) + step;
-                v.frac = uint32_t(acc);
-                for (uint64_t k = acc >> 32; k > 0; k--)
-                    if (!v.advance(loop_now, ring_dry)) {
-                        finish_voice(v);
-                        break;
-                    }
-                if (v.done) break;
+                const uint64_t phase = v.frac + step * uint64_t(count);
+                const int consumed = int(phase >> 32);
+                v.frac = uint32_t(phase);
+                v.cur_index += consumed;
+                v.chunk_pos += consumed;
+                const float* tail = x + ch * consumed;
+                v.cur[0] = tail[0];
+                v.cur[1] = tail[ch - 1];
+                v.next[0] = tail[ch];
+                v.next[1] = tail[2 * ch - 1];
+                i += count - 1;
+                continue;
             }
         }
-    } else {
-        const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
-        for (int i = s; i < e; i++) {
-            if (!has_filters && ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f &&
-                v.next[0] == 0.0f && v.next[1] == 0.0f) {
-                const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
-                v.frac = uint32_t(total_acc);
-                if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
+        if (!has_filters && ring_dry && !v.held_valid && v.cur[0] == 0.0f && v.cur[1] == 0.0f &&
+            v.next[0] == 0.0f && v.next[1] == 0.0f) {
+            const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - i);
+            v.frac = uint32_t(total_acc);
+            if (!v.advance_underrun_fast(total_acc >> 32, loop_now)) finish_voice(v);
+            break;
+        }
+        const float f = float(v.frac) * (1.0f / 4294967296.0f);
+        float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
+        float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
+        if (has_filters) v.filters.process(l, r);
+        StereoGains gains = target;
+        if (i < ramp_end) {
+            const float t = float(i - s + 1) / float(kRampFrames);
+            gains.ll = from.ll + (target.ll - from.ll) * t;
+            gains.lr = from.lr + (target.lr - from.lr) * t;
+            gains.rl = from.rl + (target.rl - from.rl) * t;
+            gains.rr = from.rr + (target.rr - from.rr) * t;
+        }
+        if (crossfeed) {
+            dst[2 * i] += l * gains.ll + r * gains.lr;
+            dst[2 * i + 1] += l * gains.rl + r * gains.rr;
+        } else {
+            dst[2 * i] += l * gains.ll;
+            dst[2 * i + 1] += r * gains.rr;
+        }
+        const uint64_t acc = uint64_t(v.frac) + step;
+        v.frac = uint32_t(acc);
+        for (uint64_t k = acc >> 32; k > 0; k--)
+            if (!v.advance(loop_now, ring_dry)) {
+                finish_voice(v);
                 break;
             }
-            const float f = float(v.frac) * (1.0f / 4294967296.0f);
-            float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
-            float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
-            if (has_filters) v.filters.process(l, r);
-            StereoGains gains = target;
-            if (i < ramp_end) {
-                const float t = float(i - s + 1) / float(kRampFrames);
-                gains.ll = from.ll + (target.ll - from.ll) * t;
-                gains.lr = from.lr + (target.lr - from.lr) * t;
-                gains.rl = from.rl + (target.rl - from.rl) * t;
-                gains.rr = from.rr + (target.rr - from.rr) * t;
-            }
-            if (crossfeed) {
-                dst[2 * i] += l * gains.ll + r * gains.lr;
-                dst[2 * i + 1] += l * gains.rl + r * gains.rr;
-            } else {
-                dst[2 * i] += l * gains.ll;
-                dst[2 * i + 1] += r * gains.rr;
-            }
-            const uint64_t acc = uint64_t(v.frac) + step;
-            v.frac = uint32_t(acc);
-            for (uint64_t k = acc >> 32; k > 0; k--)
-                if (!v.advance(loop_now, ring_dry)) {
-                    finish_voice(v);
-                    break;
-                }
-            if (v.done) break;
-        }
+        if (v.done) break;
     }
     if (v.missing > missing_before) {
         // Behind: an underrun, unless the stream will never give more (a read or decode error, or the end of a

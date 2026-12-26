@@ -114,11 +114,8 @@ struct SourceMotion {
     bool beyond_max_silent = false;
     bool just_started = false;
     uint64_t cached_global_tgen = 0;
-    uint64_t cached_chain_ver = 0;
+    uint64_t listener_pose_version = 0;
     Vector3 cached_src_pos{};
-    Vector3 cached_lis_pos{};
-    Vector3 cached_lis_right{};
-    Vector3 cached_lis_fwd{};
     size_t cached_comp_count = 0;
     float cached_blend = 0, cached_spread = 0, cached_doppler = 1, cached_zone_mix = 1;
     float cached_min_dist = 1, cached_max_dist = 500;

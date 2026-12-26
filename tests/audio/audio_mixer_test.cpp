@@ -3,6 +3,7 @@
 // mute, a mixer played into another's group, and Play On Awake. Null frame-driven output; the mix is read directly.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -461,12 +462,20 @@ void test_bus_tap_and_spectrum(audio::Mixer& m) {
                 if (n == 256) reader_ok.fetch_add(1, std::memory_order_relaxed);
             }
         });
-        for (int i = 0; i < 400; i++) m.render(mix_out.data(), block);
+        // A fast mixer can finish all 400 blocks before the reader gets its
+        // first time slice. Require a successful read between render calls.
+        m.render(mix_out.data(), block);
+        const int before = reader_ok.load();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (reader_ok.load() == before && !reader_bad.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        for (int i = 1; i < 400; i++) m.render(mix_out.data(), block);
         stop_flag.store(true, std::memory_order_relaxed);
         reader.join();
         m.stop(s, true);
         m.collect();
-        expect(!reader_bad.load() && reader_ok.load() > 0,
+        expect(reader_ok.load() > before, "bus tap: reader made progress during playback");
+        expect(!reader_bad.load(),
                "bus tap: concurrent render() + get_bus_spectrum() stress returns finite non-negative spectra");
         set_tap_icall(kTapBus, false);
     }

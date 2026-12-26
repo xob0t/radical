@@ -1100,6 +1100,8 @@ void sync_filters(AudioSourceComponent* s, SourceFilters next) {
 struct Listener {
     int32_t id = 0;
     Vector3 position{}, right{}, forward{};
+    uint64_t transform_generation = 0;
+    uint64_t pose_version = 0;
 };
 
 ClassCache<Behaviour> g_listeners(ClassID::AudioListener);
@@ -1110,18 +1112,33 @@ inline bool vec3_exact(const Vector3& a, const Vector3& b) {
 }
 
 Listener active_listener() {
-    Listener result;
+    // Select on every call (enable and hierarchy changes need no pose change).
+    // Share the pose comparison across emitters, including multiple plays in a frame.
+    static Listener last;
+    int32_t id = 0;
+    Transform* transform = nullptr;
     for (Behaviour* listener : g_listeners.view()) {
         auto* go = listener->game_object;
         if (!listener->enabled || listener->destroying || !go || go->persistent_asset || !go->active_in_hierarchy())
             continue;
-        if (result.id && result.id < listener->instance_id) continue;
+        if (id && id < listener->instance_id) continue;
         if (auto* t = go->transform()) {
-            const auto q = t->rotation();
-            result = {listener->instance_id, t->position(), rotate(q, {1, 0, 0}), rotate(q, {0, 0, 1})};
+            id = listener->instance_id;
+            transform = t;
         }
     }
-    return result;
+    if (!transform) return {};
+    const uint64_t generation = transform_change_generation();
+    if (id != last.id || generation != last.transform_generation) {
+        const auto q = transform->rotation();
+        Listener next{id, transform->position(), rotate(q, {1, 0, 0}), rotate(q, {0, 0, 1}),
+                      generation, last.pose_version};
+        if (id != last.id || !vec3_exact(next.position, last.position) ||
+            !vec3_exact(next.right, last.right) || !vec3_exact(next.forward, last.forward))
+            ++next.pose_version;
+        last = next;
+    }
+    return last;
 }
 
 // Approximation to the normalized Room and Generic impulse norms measured by ZoneProbe.cs.
@@ -1231,16 +1248,6 @@ SpatialPan spatial_pan(const Listener& listener, const Vector3& offset, float di
     return {blend, x - width, x + width, spread > 0};
 }
 
-inline uint64_t transform_chain_version(const Transform* t) {
-    uint64_t h = t->transform_version;
-    uint64_t depth = 1;
-    for (const Transform* p = t->parent; p; p = p->parent) {
-        h = (h * 1099511628211ull) ^ p->transform_version;
-        ++depth;
-    }
-    return h ^ (depth * 0x9e3779b97f4a7c15ull);
-}
-
 inline bool spatial_settings_unchanged(const SourceMotion& motion, const AudioSourceComponent& s) {
     const auto& p = s.spatial;
     return motion.cached_blend == p.blend && motion.cached_spread == p.spread &&
@@ -1294,60 +1301,29 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     auto& source = s.source;
     const auto& p = s.spatial;
     auto* t = s.game_object ? s.game_object->transform() : nullptr;
-    const uint64_t g_tgen = transform_change_generation();
-    uint64_t chain_ver = 0;
-    bool have_chain_ver = false;
-    bool have_pos = false;
-    Vector3 pos{};
-    const bool settings_same =
-        motion.spatial_cached && p.spatial() && listener.id && t && spatial_settings_unchanged(motion, s);
-
+    const bool spatial = p.spatial() && listener.id && t;
+    const bool settings_same = motion.spatial_cached && spatial && spatial_settings_unchanged(motion, s);
+    // Transform::position already caches the world pose and invalidates descendants
+    // on parent changes. Avoid re-hashing the entire chain when an unrelated object moves.
+    const uint64_t generation = listener.transform_generation;
+    const bool cached = motion.spatial_cached && generation == motion.cached_global_tgen;
+    const Vector3 pos = spatial && !cached ? t->position() : motion.cached_src_pos;
     if (!starting && !motion.just_started && settings_same && motion.listener_id == listener.id) {
-        // Resolve source position using ancestor-chain version hash (avoids parent quaternion walks for static sources).
-        if (g_tgen == motion.cached_global_tgen) {
-            pos = motion.cached_src_pos;
-            chain_ver = motion.cached_chain_ver;
-            have_chain_ver = true;
-            have_pos = true;
-        } else {
-            chain_ver = transform_chain_version(t);
-            have_chain_ver = true;
-            if (chain_ver == motion.cached_chain_ver) {
-                pos = motion.cached_src_pos;
-                have_pos = true;
-            }
-        }
-        const bool listener_same = vec3_exact(listener.position, motion.cached_lis_pos) &&
-                                   vec3_exact(listener.right, motion.cached_lis_right) &&
-                                   vec3_exact(listener.forward, motion.cached_lis_fwd);
-        if (listener_same && source.doppler == 1.0f &&
-            (!motion.fixed || (motion.velocity.x == 0.0f && motion.velocity.y == 0.0f && motion.velocity.z == 0.0f))) {
-            if (have_pos) {
-                motion.cached_global_tgen = g_tgen;
-                return;
-            }
-            pos = t->position();
-            have_pos = true;
-            if (vec3_exact(pos, motion.cached_src_pos)) {
-                motion.cached_global_tgen = g_tgen;
-                motion.cached_chain_ver = chain_ver;
-                return;
-            }
+        if (listener.pose_version == motion.listener_pose_version && source.doppler == 1.0f &&
+            (!motion.fixed || (motion.velocity.x == 0.0f && motion.velocity.y == 0.0f && motion.velocity.z == 0.0f)) &&
+            (cached || vec3_exact(pos, motion.cached_src_pos))) {
+            motion.cached_global_tgen = generation;
+            return;
         }
         // Fast silent-beyond-maxDistance cull: if attenuation is already 0 and remains 0 beyond
         // max_distance (Linear/Custom rolloff hitting 0 at normalized=1 with full 3D blend), skip
         // sqrt, curve evaluation, pan/sincos, Doppler, and mixer Command::Params until back in range.
         if (motion.cached_zero_beyond_max && source.attenuation == 0.0f && !g.mixer->has_active_oneshots(source)) {
-            if (!have_pos) {
-                pos = t->position();
-                have_pos = true;
-            }
             const Vector3 off = sub(pos, listener.position);
             const float d2 = dot(off, off);
             if (d2 >= p.max_distance * p.max_distance) {
                 motion.beyond_max_silent = true;
-                motion.cached_global_tgen = g_tgen;
-                motion.cached_chain_ver = chain_ver;
+                motion.cached_global_tgen = generation;
                 motion.cached_src_pos = pos;
                 return;
             }
@@ -1359,18 +1335,7 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     }
     float attenuation = 1, doppler = 1, mix = p.zone_mix;
     SpatialPan pan;
-    if (p.spatial() && listener.id && t) {
-        if (!have_chain_ver) {
-            chain_ver = (motion.spatial_cached && g_tgen == motion.cached_global_tgen) ? motion.cached_chain_ver
-                                                                                      : transform_chain_version(t);
-        }
-        if (!have_pos) {
-            if (motion.spatial_cached && (g_tgen == motion.cached_global_tgen || chain_ver == motion.cached_chain_ver)) {
-                pos = motion.cached_src_pos;
-            } else {
-                pos = t->position();
-            }
-        }
+    if (spatial) {
         const Vector3 offset = sub(pos, listener.position);
         const float distance = length(offset);
         const float normalized = p.max_distance > 0 ? std::min(distance / p.max_distance, 1.0f) : 1;
@@ -1432,12 +1397,9 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
         motion.cached_fixed_vel = fixed;
         motion.cached_zero_beyond_max = zero_beyond_max;
         motion.beyond_max_silent = false;
-        motion.cached_global_tgen = g_tgen;
-        motion.cached_chain_ver = chain_ver;
+        motion.cached_global_tgen = generation;
         motion.cached_src_pos = pos;
-        motion.cached_lis_pos = listener.position;
-        motion.cached_lis_right = listener.right;
-        motion.cached_lis_fwd = listener.forward;
+        motion.listener_pose_version = listener.pose_version;
         motion.cached_comp_count = comp_count;
         motion.cached_blend = p.blend;
         motion.cached_spread = p.spread;
@@ -1473,7 +1435,7 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     // updated above ensures any subsequent set_volume/set_mute/play_one_shot sends the current values.
     const bool audible_or_pitch_change =
         (old_doppler != doppler) || (!source.mute && source.volume > 0.0f) || g.mixer->has_active_oneshots(source);
-    if (audible_or_pitch_change && (source.paused || g.mixer->is_playing(source))) g.mixer->update_params(source);
+    if (audible_or_pitch_change && (!starting || source.paused || g.mixer->is_playing(source))) g.mixer->update_params(source);
 }
 
 }  // namespace
@@ -1857,12 +1819,15 @@ void update_frame(float delta_time, float unscaled_delta_time) {
                           s->game_object->active_in_hierarchy();
         s->awake_touched = false;
         if (!play) continue;
-        if (!m && !(m = mixer())) return;
+        if (!m && !(m = mixer())) continue;
         MainCall timed(true);
         route_source(s);
         source_clip(s);
         m->play(s->source);
     }
+    // Keep capacity for the next group of sources, preserving any newly queued entries.
+    wake.clear();
+    if (g_awake_queue.empty()) wake.swap(g_awake_queue);
 }
 
 // preloadAudioData: the clip's data loads with it.

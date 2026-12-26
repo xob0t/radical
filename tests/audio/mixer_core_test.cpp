@@ -1,5 +1,6 @@
 // Core audio mixer, playback, scheduling, FSB5 validation, Vorbis setup, and output recovery tests.
 #include "mixer_test_common.h"
+#include "sample_kernels_test.h"
 #include "audio/fp_flush.h"
 #include "audio/reverb.h"
 
@@ -1823,6 +1824,37 @@ void test_1to1_fast_path_parity() {
               (long long)diffs);
     }
 
+    // Spatial stereo sums the two input channels before accumulating into the destination.
+    // Exercise non-integral phase on both sides of short loop and chunk boundaries.
+    for (int len : {7, 255, 256, 257, 1027}) {
+        auto [fast_clip, ref_clip] = make_pair(2, len, 47);
+        Rig fast(kRate), ref(kRate);
+        Source x, y;
+        x.clip = fast_clip;
+        y.clip = ref_clip;
+        x.loop = y.loop = true;
+        x.volume = y.volume = 2.5f;
+        x.spatial_pan = y.spatial_pan = {.7f, -.8f, .3f, true};
+        fast.mixer.play(x);
+        ref.mixer.play(y);
+        fast.run(1024);
+        ref.run(1024);
+        for (float pitch : {.125f, .91875f, 1.33f, 2.75f, 1.f}) {
+            x.pitch = y.pitch = pitch;
+            x.pan = y.pan = pitch > 1 ? -.75f : .45f;
+            fast.mixer.update_params(x);
+            ref.mixer.update_params(y);
+            fast.run(1024);
+            ref.run(1024);
+        }
+        fast.mixer.set_loop(x, false);
+        ref.mixer.set_loop(y, false);
+        fast.run(2048);
+        ref.run(2048);
+        check(!fast.mixer.is_playing(x) && !ref.mixer.is_playing(y) && compare_buffers(fast.out, ref.out) == 0,
+              "spatial stereo crossfeed, ramps, clipping and pitch match scalar reference (length %d)", len);
+    }
+
     // 5. Mid-stream gain ramp and filter toggle (1:1 -> ramped/filtered -> 1:1).
     {
         int64_t diffs = 0;
@@ -2054,6 +2086,8 @@ void test_1to1_fast_path_parity() {
 
 int main() {
     test_bus_gain_and_silent_voice_ranking();
+    const int parity = audio_kernel_parity();
+    check(parity == 0, "sample kernel parity (failure code %d)", parity);
     test_1to1_fast_path_parity();
     test_play_scheduled_intro_loop();
     test_fast_resampling(true);
