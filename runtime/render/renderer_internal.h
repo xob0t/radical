@@ -513,6 +513,9 @@ inline void sync_deferred_blit_for_draw() {
     if (__builtin_expect(g_deferred_blit_or_target_dirty, 0)) flush_deferred_blit_and_sync_target();
 }
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
+#ifndef __vita__
+void render_forward_spot_shadows(Camera* cam, const std::vector<Item>& items);
+#endif
 bool material_has_opaque_shadow_caster(const Material* material);
 bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Texture* depth_target);
 struct ShadowCutout {

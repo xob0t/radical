@@ -67,10 +67,11 @@ namespace {
 // object (render/lighting.h). Outside those passes they are ordinary properties.
 struct LightIds {
     enum Kind : uint8_t {
-        None = 0, LightPos0, LightColor0, WorldToLight, OcclusionMaskSelector, PosX, PosY, PosZ, Atten4, VertexColors,
+        None = 0, LightPos0, LightColor0, WorldToLight, WorldToShadow, ShadowData,
+        OcclusionMaskSelector, PosX, PosY, PosZ, Atten4, VertexColors,
         SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC, AmbientSky, AmbientEquator, AmbientGround, LightModelAmbient,
     };
-    int32_t tex0, tex_b0;
+    int32_t tex0, tex_b0, shadow_map;
     std::vector<uint8_t> kinds;
     LightIds() {
         auto reg = [&](const char* name, Kind k) {
@@ -82,6 +83,9 @@ struct LightIds {
         reg("_WorldSpaceLightPos0", LightPos0);
         reg("_LightColor0", LightColor0);
         reg("unity_WorldToLight", WorldToLight);
+        reg("unity_WorldToShadow", WorldToShadow);
+        reg("_LightShadowData", ShadowData);
+        shadow_map = property_id("_ShadowMapTexture");
         reg("_LightMatrix0", WorldToLight);
         reg("unity_OcclusionMaskSelector", OcclusionMaskSelector);
         reg("unity_4LightPosX0", PosX);
@@ -130,6 +134,29 @@ gfx::Viewport active_device_viewport(const CamEnv& cam) {
     return v;
 }
 
+bool is_light_texture(int32_t prop) {
+    const auto& ids = light_ids();
+    return prop >= 0 && (prop == ids.tex0 || prop == ids.tex_b0 || prop == ids.shadow_map);
+}
+
+// Cached light assignments are shared by renderers with the same bounds.
+// Shadow reception belongs to the current renderer and camera.
+AddKind forward_kind(const ObjectLights& lights, uint32_t i) {
+#ifndef __vita__
+    if (lights.add[i]->spot_depth) {
+        const LightTarget* target = light_target();
+        if (target && (target->renderer ? target->renderer->receive_shadows : target->receive_shadows))
+            return AddKind::SpotShadow;
+    }
+#endif
+    return lights.add_kind[i];
+}
+
+void append_add_keywords(std::vector<std::string>& keywords, AddKind kind) {
+    keywords.emplace_back(add_kind_keyword(kind));
+    if (kind == AddKind::SpotShadow) keywords.emplace_back("SHADOWS_DEPTH");
+}
+
 // Computes whether one ForwardAdd light pass needs screen-space scissoring; returns false if the light
 // projects wholly outside the active viewport so the caller can skip the draw.
 bool compute_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam, bool& out_clipped,
@@ -175,6 +202,14 @@ bool light_texture(int32_t prop, const LightBlock& b, const gfx::Program* progra
         smp = b.sampler0;
         return true;
     }
+#ifndef __vita__
+    if (prop == ids.shadow_map && b.spot_depth) {
+        RLOG_ONCE("render", "binding forward spot depth to slot %d", slot);
+        tex = b.spot_depth;
+        smp = {gfx::Filter::CompareBilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
+        return true;
+    }
+#endif
     if (prop == ids.tex_b0) {
         tex = b.tex_b0;
         smp = b.sampler_b0;
@@ -338,7 +373,7 @@ void ensure_param_meta(const ProgramVariant& v) {
         }
     }
     for (const TexBinding& tb : v.textures)
-        if (tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) v.light_reads |= 4;
+        if (is_light_texture(tb.prop)) v.light_reads |= 4;
     v.param_meta_ready = true;
 }
 
@@ -638,6 +673,13 @@ void write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uin
     switch (kind) {
         case LightIds::LightPos0: write_fast_vec(cp, b.light_pos, buf, size); return;
         case LightIds::LightColor0: write_fast_vec(cp, b.light_color, buf, size); return;
+#ifndef __vita__
+        case LightIds::WorldToShadow:
+            RLOG_ONCE("render", "binding forward shadow matrix");
+            write_fast_mat(cp, b.world_to_shadow.m, buf, size);
+            return;
+        case LightIds::ShadowData: write_fast_vec(cp, b.shadow_data, buf, size); return;
+#endif
         case LightIds::WorldToLight: write_fast_mat(cp, b.world_to_light, buf, size); return;
         case LightIds::OcclusionMaskSelector: write_fast_vec(cp, b.occlusion_mask_selector, buf, size); return;
         case LightIds::PosX: write_fast_vec(cp, b.pos_x, buf, size); return;
@@ -1328,7 +1370,7 @@ bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
         for (uint32_t i = 0; i < ol.add_count; i++) {
             if (!begin_forward_add_scissor(ol, i, cam)) continue;
             kw.assign(keywords.begin(), keywords.end());
-            kw.emplace_back(add_kind_keyword(ol.add_kind[i]));
+            append_add_keywords(kw, forward_kind(ol, i));
             g_lit_block = ol.add[i];
             g_lit_spot_cookie = (ol.add_kind[i] == AddKind::SpotCookie);
             drew |= emit_pass(*add, kw, c);
@@ -2116,7 +2158,7 @@ struct Material::PassDrawPlan {
         const CBParam* cp = nullptr;
     };
     struct TexPlan {
-        enum Kind : uint8_t { SpriteMain, MatProp, Global, DefaultOnly, LightTex0, LightTexB0 } kind = DefaultOnly;
+        enum Kind : uint8_t { SpriteMain, MatProp, Global, DefaultOnly, LightTexture } kind = DefaultOnly;
         gfx::Stage stage = gfx::Stage::Fragment;
         int slot = 0;
         int sampler_slot = -1;
@@ -2713,9 +2755,8 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
 
         for (const TexBinding& tb : v.textures) {
             if (stage_prog && !stage_prog->reads_texture_slot(tb.slot)) continue;
-            if (lit && tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) {
-                const auto k = tb.prop == light_ids().tex0 ? Material::PassDrawPlan::TexPlan::LightTex0
-                                                           : Material::PassDrawPlan::TexPlan::LightTexB0;
+            if (lit && is_light_texture(tb.prop)) {
+                const auto k = Material::PassDrawPlan::TexPlan::LightTexture;
                 plan.textures.push_back({k, stage, tb.slot, tb.sampler_slot, -1, tb.prop, nullptr});
                 continue;
             }
@@ -2977,15 +3018,16 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
 void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp,
                              const PairPrograms& programs, gfx::Program* replay_ps = nullptr) {
     const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
-    const bool b0 = tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0;
     const auto* program = tp.stage == gfx::Stage::Vertex ? programs.vs : (replay_ps ? replay_ps : programs.ps);
-    gfx::Texture* g = b0 ? lb.tex_b0 : lb.texture0(program, tp.slot);
+    gfx::Texture* g = nullptr;
+    gfx::Sampler sampler;
+    light_texture(tp.prop, lb, program, tp.slot, g, sampler);
     if (!g) {
         if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
         g = tp.default_gpu;
     }
     dev->set_texture(tp.stage, tp.slot, g);
-    if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, b0 ? lb.sampler_b0 : lb.sampler0);
+    if (tp.sampler_slot >= 0) dev->set_sampler(tp.stage, tp.sampler_slot, sampler);
 }
 
 inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
@@ -3139,8 +3181,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
-            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
-                tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
                 bind_plan_light_texture(dev, sd, tp, pc.programs, replay_ps);
                 continue;
             }
@@ -3400,8 +3441,7 @@ bool submit_pass_draw_plan_with_overrides(gfx::Device* dev, Material* material, 
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
-            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
-                tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
                 bind_plan_light_texture(dev, sd, tp, pc.programs);
                 continue;
             }
@@ -3732,8 +3772,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
         }
         for (size_t i = tex_lo; i < tex_hi; ++i) {
             auto& tp = plan.textures[i];
-            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
-                tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
                 bind_plan_light_texture(dev, sd, tp, pc.programs);
                 continue;
             }
@@ -3878,7 +3917,7 @@ Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, cons
             if (entry < 2) {
                 add_base_keywords(kw, entry == 1);
             } else {
-                kw.emplace_back(add_kind_keyword(AddKind(entry - 2)));
+                append_add_keywords(kw, AddKind(entry - 2));
             }
             const ShaderPass& pass = sub->passes[size_t(pass_index)];
             const ProgramVariant* vs = select_variant(sd, pass.vs, kw);
@@ -4663,10 +4702,10 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
         if (ol.add_count && lp.add_index >= 0 && need_nt_mask != 3u) {
             uint8_t seen_kinds = 0u;
             for (uint32_t i = 0; i < ol.add_count; ++i) {
-                const uint8_t bit = uint8_t(1u << uint8_t(ol.add_kind[i]));
+                const uint8_t bit = uint8_t(1u << uint8_t(forward_kind(ol, i)));
                 if (seen_kinds & bit) continue;
                 seen_kinds |= bit;
-                if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
+                if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(forward_kind(ol, i)))) {
                     need_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
                     if (need_nt_mask == 3u) break;
                 }
@@ -4694,7 +4733,7 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
         for (uint32_t i = 0; i < ol.add_count; i++) {
             gfx::Viewport volume;
             if (!begin_forward_add_scissor(ol, i, cam, &volume)) continue;
-            if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
+            if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(forward_kind(ol, i)))) {
                 g_lit_block = ol.add[i];
                 if (sprite && b && b->plan_sprite && ol.add_kind[i] == AddKind::Spot &&
                     sprite->submit(material, sd, sub->passes[size_t(lp.add_index)], *b, *a,
@@ -6839,13 +6878,10 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
             }
         }
         if (!resolved) {
-            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
-                tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+            if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
                 const LightBlock& lb = ambient ? *ambient : kNoLights;
-                const bool b0 = tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0;
                 const auto* prog = tp.stage == gfx::Stage::Vertex ? fe.pc.programs.vs : fe.pc.programs.ps;
-                g = b0 ? lb.tex_b0 : lb.texture0(prog, tp.slot);
-                smp = b0 ? lb.sampler_b0 : lb.sampler0;
+                light_texture(tp.prop, lb, prog, tp.slot, g, smp);
             } else if (final_ovr_count > 0) {
                 if (const FinalActiveOvr* o = find_final_ovr(tp.prop)) {
                     Texture* bt = o->pv->texture();
@@ -6855,8 +6891,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                     resolved = true;
                 }
             }
-            if (!resolved && tp.kind != Material::PassDrawPlan::TexPlan::LightTex0 &&
-                tp.kind != Material::PassDrawPlan::TexPlan::LightTexB0) {
+            if (!resolved && tp.kind != Material::PassDrawPlan::TexPlan::LightTexture) {
                 resolve_cached_tex_plan(tp, sd, mall, final_mat_tex_ver, final_tex_gen, final_touch_stamp, nullptr, g,
                                         smp);
                 out_g = g;
@@ -7553,7 +7588,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                         uint8_t seen_kinds = 0u;
                         bool all_adds_safe = true;
                         for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
-                            const int ak = int(ol_ptr->add_kind[li]);
+                            const int ak = int(forward_kind(*ol_ptr, li));
                             const uint8_t bit = uint8_t(1u << ak);
                             if (seen_kinds & bit) continue;
                             seen_kinds |= bit;
@@ -7832,8 +7867,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                 }
                 for (size_t i = tex_lo; i < tex_hi; ++i) {
                     auto& tp = plan.textures[i];
-                    if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
-                        tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
+                    if (tp.kind == Material::PassDrawPlan::TexPlan::LightTexture) {
                         bind_plan_light_texture(dev, sd, tp, pslot.pc.programs);
                         continue;
                     }
@@ -7974,7 +8008,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                     bool clipped = false;
                     gfx::Viewport sc_rect{};
                     if (!compute_forward_add_scissor(*ol_ptr, li, cur_cam, clipped, sc_rect)) continue;
-                    const int ak = int(ol_ptr->add_kind[li]);
+                    const int ak = int(forward_kind(*ol_ptr, li));
                     Material::PassCache* a = lm_add_entries[ak];
                     if (!a || !a->programs.vs || !a->programs.ps) continue;
                     const uint32_t light_idx =
@@ -7988,7 +8022,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
             Material::LitPasses& lp = lit_passes(material, sd, &sub, flm.pass_idx[pi]);
             for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
                 if (!begin_forward_add_scissor(*ol_ptr, li, cur_cam)) continue;
-                Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + int(ol_ptr->add_kind[li]));
+                Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + int(forward_kind(*ol_ptr, li)));
                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                 g_lit_block = ol_ptr->add[li];
                 const CamEnv* add_cam_ptr = nullptr;
@@ -8013,7 +8047,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                     DrawEnv env = make_env(world);
                     if (ranges && range_count > 0) {
                         std::vector<std::string> add_kw = material->keywords;
-                        add_kw.emplace_back(add_kind_keyword(ol_ptr->add_kind[li]));
+                        append_add_keywords(add_kw, forward_kind(*ol_ptr, li));
                         PreparedPass pp;
                         if (prepare_pass(sd, add_pass, add_props, add_kw, env, pp)) {
                             submit_pass_ranges(pp, draw_geom, ranges, range_count);
@@ -8106,7 +8140,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                         const ShaderPass& add_pass = sub.passes[size_t(lp.add_index)];
                         uint8_t seen_kinds = 0u;
                         for (uint32_t i = 0; i < ol.add_count; ++i) {
-                            const int ak = int(ol.add_kind[i]);
+                            const int ak = int(forward_kind(ol, i));
                             const uint8_t bit = uint8_t(1u << ak);
                             if (seen_kinds & bit) continue;
                             seen_kinds |= bit;
@@ -8144,7 +8178,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                                 bool clipped = false;
                                 gfx::Viewport sc_rect{};
                                 if (!compute_forward_add_scissor(ol, i, cur_cam, clipped, sc_rect)) continue;
-                                const int ak = int(ol.add_kind[i]);
+                                const int ak = int(forward_kind(ol, i));
                                 Material::PassCache* a = add_entries[ak];
                                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                                 const uint32_t light_idx =
@@ -8157,7 +8191,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                         } else {
                             for (uint32_t i = 0; i < ol.add_count; ++i) {
                                 if (!begin_forward_add_scissor(ol, i, cur_cam)) continue;
-                                Material::PassCache* a = add_entries[int(ol.add_kind[i])];
+                                Material::PassCache* a = add_entries[int(forward_kind(ol, i))];
                                 if (!a || !a->programs.vs || !a->programs.ps) continue;
                                 g_lit_block = ol.add[i];
                                 execute_pass_draw_plan_runs(dev, material, sd, add_pass, *a, DrawPlanKind::Direct,

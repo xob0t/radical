@@ -347,6 +347,7 @@ const char* add_kind_keyword(AddKind k) {
         case AddKind::Directional: return "DIRECTIONAL";
         case AddKind::Point: return "POINT";
         case AddKind::Spot:
+        case AddKind::SpotShadow:
         case AddKind::SpotCookie: return "SPOT";
         default: return "";
     }
@@ -2229,7 +2230,27 @@ void LightBlock::resolve_cookie() const {
 
 void set_light_target(const LightTarget* t) { g_target = t; }
 
-void begin_camera_lighting() { g_camera_serial++; }
+void begin_camera_lighting() {
+    ++g_camera_serial;
+#ifndef __vita__
+    // The light assignment cache can survive a camera change. Shadow maps cannot.
+    for (auto& l : g_frame.lights) l.add.spot_depth = nullptr;
+#endif
+}
+
+#ifndef __vita__
+void forward_spot_lights(uint32_t camera_mask, std::vector<ForwardSpot>& out) {
+    out.clear();
+    FrameLights& f = frame_lights();
+    for (FrameLight& l : f.lights) {
+        if (l.type != Light::Spot || !l.light->shadows || !(l.light->shadow_strength > 0) ||
+            !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
+        add_block(f, l);
+        l.add.version = next_block_version();
+        out.push_back({l.light, l.world_to_local, &l.add});
+    }
+}
+#endif
 
 bool lighting_matters(uint8_t reads) {
     const FrameLights& f = frame_lights();

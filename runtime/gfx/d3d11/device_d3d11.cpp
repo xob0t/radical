@@ -1654,6 +1654,11 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
         sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxAnisotropy = aniso ? s.aniso : 1;
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        if (s.filter == Filter::CompareBilinear) {
+            // Unity shadow maps on this backend use reversed Z.
+            sd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+            sd.ComparisonFunc = D3D11_COMPARISON_GREATER_EQUAL;
+        }
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         dev_->CreateSamplerState(&sd, &ss);
     }

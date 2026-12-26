@@ -131,6 +131,11 @@ struct LightBlock {
     gfx::Sampler sampler0;
     gfx::Texture* tex_b0 = nullptr;  // _LightTextureB0: a spot light's attenuation
     gfx::Sampler sampler_b0;
+#ifndef __vita__
+    gfx::Texture* spot_depth = nullptr;
+    Matrix4 world_to_shadow{};
+    float shadow_data[4]{};
+#endif
 };
 
 // A pass's LightMode, as the camera draws it.
@@ -140,7 +145,15 @@ LightMode light_mode_of(const ShaderPass& pass);
 
 // The keyword a ForwardAdd pass is drawn with for one light. SpotCookie selects Unity's SPOT variant while
 // instructing built-in Cg ForwardAdd shaders to sample _LightTexture0 instead of the analytic default spot cone.
-enum class AddKind : uint8_t { Directional, Point, Spot, SpotCookie, Count };
+enum class AddKind : uint8_t { Directional, Point, Spot, SpotCookie, SpotShadow, Count };
+#ifndef __vita__
+struct ForwardSpot {
+    const Light* light;
+    Matrix4 view;
+    LightBlock* block;
+};
+void forward_spot_lights(uint32_t camera_mask, std::vector<ForwardSpot>& out);
+#endif
 const char* add_kind_keyword(AddKind k);
 
 // The lights one renderer is drawn with.

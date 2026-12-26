@@ -68,7 +68,7 @@ size_t image_size(Format f, int width, int height);
 enum class Stage : uint8_t { Vertex, Fragment, Count };
 enum class Topology : uint8_t { Triangles, Lines, LineStrip, Points };
 
-enum class Filter : uint8_t { Point, Bilinear, Trilinear };
+enum class Filter : uint8_t { Point, Bilinear, Trilinear, CompareBilinear };
 enum class Wrap : uint8_t { Repeat, Clamp, Mirror, MirrorOnce };  // UnityEngine.TextureWrapMode
 
 struct Sampler {

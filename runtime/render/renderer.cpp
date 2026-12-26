@@ -1740,6 +1740,9 @@ void render_camera_scene(Camera* cam) {
     if (need_prepass) {
         render_legacy_shadow(cam, items);
     } else {
+#ifndef __vita__
+        render_forward_spot_shadows(cam, items);
+#endif
         g_legacy_shadow = {};
         g_legacy_spot_shadow = {};
         g_legacy_point_shadows = {};
@@ -2052,6 +2055,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                 render_legacy_shadow(cam, items);
                 if (profile::enabled()) sc_setup.emplace(c_cam_setup);
             } else {
+#ifndef __vita__
+                if (dev) render_forward_spot_shadows(cam, items);
+#endif
                 g_legacy_shadow = {};
                 g_legacy_spot_shadow = {};
                 g_legacy_point_shadows = {};

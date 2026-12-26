@@ -1,5 +1,6 @@
 // Independent directional, spot, and point shadow maps for perspective legacy deferred cameras.
 #include "core/profile.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "assets/settings.h"
 #include "render/renderer_internal.h"
@@ -143,6 +144,7 @@ struct Resources {
     std::unique_ptr<gfx::Program> cutout_vs, cutout_ps;
     bool tried_cutout = false;
     std::unique_ptr<gfx::Texture> directional_map, spot_map, point_map;
+    std::vector<std::unique_ptr<gfx::Texture>> forward_maps;
     Matrix4 world_to_clip;
     Vector4 light_pos;
     Vector4 light_fwd;
@@ -171,9 +173,11 @@ struct Resources {
     }
 
     enum class MapKind { Directional, Spot, Point };
-    gfx::Texture* prepare(gfx::Device* device, MapKind kind, int width, int height) {
+    gfx::Texture* prepare(gfx::Device* device, MapKind kind, int width, int height, int slot = -1) {
         if (!ensure_programs(device)) return nullptr;
-        auto& map = kind == MapKind::Point ? point_map : (kind == MapKind::Spot ? spot_map : directional_map);
+        if (slot >= 0 && size_t(slot) >= forward_maps.size()) forward_maps.resize(size_t(slot) + 1);
+        auto& map = slot >= 0 ? forward_maps[slot] :
+                    kind == MapKind::Point ? point_map : (kind == MapKind::Spot ? spot_map : directional_map);
         if (!map || map->desc.width != width || map->desc.height != height) {
             gfx::TextureDesc desc{width, height, 1, gfx::Format::D32F, true};
             desc.no_reclaim = desc.sample_depth = true;
@@ -496,9 +500,9 @@ void draw_caster_fast(Caster& caster, std::vector<std::unique_ptr<gfx::Buffer>>&
 }
 
 void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, float distance,
-                Light::Type type, LegacyShadow& shadow) {
-    Matrix4 view;
-    const Light* light = prepass_shadow_light(cam->culling_mask, type, view);
+                Light::Type type, LegacyShadow& shadow, int slot = -1,
+                const Light* light = nullptr, Matrix4 view = {}) {
+    if (!light) light = prepass_shadow_light(cam->culling_mask, type, view);
     if (!light) return;
 
     const Transform* camera = cam->game_object ? cam->game_object->transform() : nullptr;
@@ -551,7 +555,11 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     Bounds slices[4], ranges[4];
     float spot_inv_cot[4] = {};
     float tile_near_z[4] = {};
-    const int max_side = shadow_max_side(dev, light);
+    int max_side = shadow_max_side(dev, light);
+    if (slot >= 0 && light->shadow_custom_resolution <= 0) {
+        const Rect r = camera_pixel_rect(cam);
+        max_side = next_power_of_two(int(std::max(r.width, r.height)), 128, max_side);
+    }
     const int size = spot ? spot_map_size(*light, max_side)
                           : split_directional(cam, *light, view, distance, max_side, shadow, slices);
     bool any = false;
@@ -563,7 +571,7 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     }
     if (!any) return;
     shadow.map = resources.prepare(dev, spot ? Resources::MapKind::Spot : Resources::MapKind::Directional,
-                                   size * (shadow.count > 1 ? 2 : 1), size * (shadow.count == 4 ? 2 : 1));
+                                   size * (shadow.count > 1 ? 2 : 1), size * (shadow.count == 4 ? 2 : 1), slot);
     if (!shadow.map) return;
     shadow.distance = distance;
     shadow.light = light;
@@ -875,6 +883,35 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
 }
 
 }  // namespace
+
+#ifndef __vita__
+void render_forward_spot_shadows(Camera* cam, const std::vector<Item>& items) {
+    static const bool enabled = env_switch("RADICAL_FORWARD_SPOT_SHADOWS", true);
+    const float distance = std::min(assets::settings().shadow_distance, cam->far_clip);
+    if (!enabled || !(distance > 0) || cam->rendering_path == Camera::DeferredLighting) return;
+    static std::vector<ForwardSpot> spots;
+    forward_spot_lights(cam->culling_mask, spots);
+    if (spots.empty()) return;
+    // Convert D3D clip space to texture coordinates without changing the
+    // reversed Z depth or performing the receiver's perspective divide.
+    Matrix4 clip_to_uv = Matrix4::scale(0.5f, -0.5f, 1.0f);
+    clip_to_uv.m[12] = clip_to_uv.m[13] = 0.5f;
+    int slot = 0;
+    for (const auto& spot : spots) {
+        LegacyShadow shadow;
+        render_map(cam, items, device(), distance, Light::Spot, shadow, slot, spot.light, spot.view);
+        if (!shadow.map) continue;
+        auto& b = *spot.block;
+        b.spot_depth = shadow.map;
+        b.world_to_shadow = clip_to_uv * shadow.tiles[0].world_to_clip;
+        b.shadow_data[0] = 1.0f - std::clamp(spot.light->shadow_strength, 0.0f, 1.0f);
+        b.shadow_data[2] = 10.0f / distance;
+        b.shadow_data[3] = -9.0f;
+        ++slot;
+    }
+    if (slot) RLOG_ONCE("render", "forward spot shadows: %d maps on first receiving camera", slot);
+}
+#endif
 
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     static profile::Counter* const c_shadow = profile::counter("render: legacy_shadow");
