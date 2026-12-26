@@ -874,15 +874,10 @@ public:
     size_t prewarm_lpddr(size_t target_bytes) { return heaps_[1] ? heaps_[1]->prewarm(target_bytes) : 0; }
     void collect_retired_now() { collect_retired(); }
     static constexpr size_t kCdramGranule = 256 * 1024;
-    // Shared CDRAM floors reserved for live gameplay textures, render targets, and fonts.
-    // On Vita, ~90 MiB of CDRAM remains after GXM init + 3 display buffers. Live shared allocations
-    // can step down below 16 MiB to use the remaining ~10 MiB kernel tail, but prewarm
-    // conservatively budgets against the 5x16 = 80 MiB whole-block capacity so the tail stays free
-    // for live gameplay bursts. Keeping 24 MiB usable free for active scene prewarm (<= 56 MiB
-    // used) and 32 MiB usable free for inactive-only speculative prewarm (<= 48 MiB used) prevents
-    // prewarm from filling CDRAM or forcing mid-fight LPDDR spills.
-    static constexpr size_t kPrewarmMinUsableCdramActive = size_t(24) << 20;
-    static constexpr size_t kPrewarmMinUsableCdramInactive = size_t(32) << 20;
+    // Shared CDRAM floors reserved for live gameplay textures, render targets, and fonts
+    // (defined in gxm_memory.h so device_gxm.cpp and gxm_memory_test stay in sync).
+    static constexpr size_t kPrewarmMinUsableCdramActive = gxm::kPrewarmMinUsableCdramActive;
+    static constexpr size_t kPrewarmMinUsableCdramInactive = gxm::kPrewarmMinUsableCdramInactive;
     // Two-tier proactive CDRAM headroom reclamation:
     //   - Tier 1 (16 MiB soft floor): reclaims zero-reupload-risk resources (never-drawn prewarmed
     //     textures + idle pooled temporary RTs) before growing below 16 MiB kernel CDRAM free.

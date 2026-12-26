@@ -35,6 +35,18 @@ inline size_t prewarm_target(size_t desired, size_t reserved, size_t kernel_free
     return reserved + std::min(need, headroom);
 }
 
+// Shared CDRAM usable-free floors preserved by optional prewarm (scene/first-use/tilemap).
+// On PS Vita, ~90 MiB of CDRAM remains after GXM init + 3 display buffers: 5x16 = 80 MiB of
+// whole shared blocks plus a ~10 MiB kernel tail. Optional prewarm conservatively ignores that
+// tail so live gameplay bursts and RenderTextures (which step down into 8/4 MiB blocks) always
+// keep it free, and two-tier proactive reclaim (16 MiB soft / 6 MiB emergency) reclaims unused
+// prewarmed textures before touching live working sets. Keeping 16 MiB usable whole-block free
+// for active prewarm (<= 64 MiB used, >= 26 MiB real free including the 10 MiB tail) and 24 MiB
+// for inactive/speculative prewarm (<= 56 MiB used, >= 34 MiB real free) avoids stalling reload
+// prewarm at ~58/80 MiB while never eating into the 10 MiB kernel tail.
+inline constexpr size_t kPrewarmMinUsableCdramActive = size_t(16) << 20;
+inline constexpr size_t kPrewarmMinUsableCdramInactive = size_t(24) << 20;
+
 // Decides whether an optional prewarm allocation of `next_bytes` fits in CDRAM while preserving at
 // least `min_usable_free` bytes of full-block shared CDRAM (`heap_free + (kernel_free / block_size)
 // * block_size`). Although live allocations can step down shared blocks into a `< block_size` kernel

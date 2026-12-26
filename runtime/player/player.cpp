@@ -5019,6 +5019,9 @@ int run(const Options& options) {
         const size_t slash = options.report_path.find_last_of("/\\");
         stats::set_frames_file((slash == std::string::npos ? std::string() : options.report_path.substr(0, slash + 1)) +
                                "frames.tsv");
+        const bool record_frames = env_switch("RADICAL_FRAMES", options.record_frames);
+        stats::set_frames_enabled(record_frames);
+        if (!record_frames) RLOG("stats", "per-frame record (frames.tsv) disabled (set RADICAL_FRAMES=1 to enable)");
         // state.tsv too, when RADICAL_STATE_HASH asks for it (state_hash.h).
         state_hash::init(slash == std::string::npos ? std::string(".") : options.report_path.substr(0, slash));
         // draw-log.tsv, when RADICAL_DRAW_LOG asks for it (render/draw_log.h).

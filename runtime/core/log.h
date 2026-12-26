@@ -71,6 +71,13 @@ bool log_close();
 bool log_had_failure();
 // Returns once every line logged before the call is written.
 void log_flush();
+// Sets the async writer's write-coalescing interval in milliseconds (0 = flush on each wake, the
+// default). RADICAL_LOG_COALESCE_MS overrides this at log_open(). When > 0, the writer buffers
+// Info/Warn lines up to `ms` milliseconds from the oldest un-flushed line before writing, unless
+// buffered bytes reach kLogBatchBytes (or half the queue), a caller waits for room, or an
+// immediate flush is needed (Error / RESULT line, log_flush(), log_close(), or emergency).
+void log_set_write_coalesce_ms(int ms);
+int log_write_coalesce_ms();
 // See above: crash, abort and stopped-world paths call it before they log.
 void log_enter_emergency();
 // Returns false when the line was dropped (a *_NOWAIT line that found no room), or when it is an

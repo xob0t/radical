@@ -67,9 +67,11 @@
 //                             barriers (vita.gc_time_slice_ms 0) refuses GC_ENABLE_INCREMENTAL, which turns Boehm's
 //                             incremental mode on whatever its value: the run fails before the engine starts.
 //
-// Output, in ux0:data/radical-game/<ID>/: radical.log, icall-report.txt, frames.tsv (one row a frame: work time,
-// draws, the texture pack's residency, loads and evictions, and the Vita's heaps; player/stats.h), and the
-// screenshots RADICAL_RENDER_SHOT asks for. Saves (persistentDataPath, PlayerPrefs) go to ux0:data/radical/<product>,
+// Output, in ux0:data/radical-game/<ID>/: radical.log (writes coalesced over 5 s by default on Vita; override with
+// RADICAL_LOG_COALESCE_MS), icall-report.txt, frames.tsv (one row a frame: work time, draws, the texture pack's
+// residency, loads and evictions, and the Vita's heaps; player/stats.h — disabled by default on interactive LiveArea
+// launches to avoid periodic ux0: SD write stalls, enabled on run.txt / --frames / test runs or with RADICAL_FRAMES=1),
+// and the screenshots RADICAL_RENDER_SHOT asks for. Saves (persistentDataPath, PlayerPrefs) go to ux0:data/radical/<product>,
 // as docs/plan.md says; a run with save_root / RADICAL_SAVE_ROOT saves to <save_root>/<product>, and a run with
 // RADICAL_TEST_CALLS saves to <out>/sandbox/<product>, the harness's sandbox.
 //
@@ -1856,6 +1858,9 @@ int run_game() {
         options.work_dir = g_out;
         options.sandbox_dir = base;
         options.report_path = g_report_path;
+        // Interactive LiveArea launches skip frames.tsv by default so periodic ux0: flushes don't
+        // collide with gameplay asset reads (RADICAL_FRAMES=1 opts in; automated runs stay on).
+        options.record_frames = !is_interactive_launch();
         rc = player::run(options);
         g_stall_frame.store(-1, std::memory_order_release);  // no more frames: shutting down is not a stall
     }
@@ -1948,6 +1953,11 @@ int main() {
     const char* screen_env = std::getenv("RADICAL_VITA_SCREEN");
     const bool screen_dropped = !g_has_run_txt && screen_env && *screen_env;
     if (screen_dropped) unsetenv("RADICAL_VITA_SCREEN");
+    // Coalesce async log writes on Vita (5 s default; RADICAL_LOG_COALESCE_MS overrides, 0 disables)
+    // so infrequent Info/Warn lines don't issue immediate ux0: writes that collide with concurrent
+    // sceIoPread asset reads. Errors, RESULT lines, power-suspend log_flush(), and log_close() still
+    // flush immediately.
+    log_set_write_coalesce_ms(5000);
     log_open((g_out + "/radical.log").c_str());
     if (screen_dropped) RWARN("host", "RADICAL_VITA_SCREEN ignored: it is honoured from run.txt only (test runs)");
     g_report_path = g_out + "/icall-report.txt";

@@ -26,6 +26,9 @@ struct Options {
     std::string work_dir;        // --work
     std::string sandbox_dir;     // <work>/sandbox: persistentDataPath, PlayerPrefs and the temp cache
     std::string report_path;
+    // Default for frames.tsv recording when RADICAL_FRAMES is unset (true on PC and automated
+    // runs; false on interactive PS Vita launches to avoid periodic memory-card write stalls).
+    bool record_frames = true;
 };
 
 // What Unity's player runs in managed code after il2cpp_init and before the first scene

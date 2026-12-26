@@ -32,6 +32,8 @@ Unattended runs must be hidden, silent, and bounded (`AGENTS.md`): `RADICAL_WIND
 | `RADICAL_ANIM_TRACE=1` | Logs Animator clip/property bindings | `runtime/animation/animator_binding.cpp`, `animator_timeline.cpp` |
 | `RADICAL_LOG_FIELDS=1`, `RADICAL_LOG_SCENE_DUMP=1` | Per-MonoBehaviour field dumps / per-GameObject scene dumps (verbose, off by default) | `runtime/assets/scene.cpp` |
 | `RADICAL_LOG_SYNC=1` | Synchronous log writes (only for chasing unhandled crashes) | `runtime/core/log.cpp` |
+| `RADICAL_LOG_COALESCE_MS=<ms>` | Coalesces async `radical.log` Info/Warn writes over `<ms>` ms (default `0` PC, `5000` Vita; `Error`/`RESULT`/`log_flush`/`log_close` still flush immediately) | `runtime/core/log.cpp`, `hosts/vita/game_main.cpp` |
+| `RADICAL_FRAMES=0\|1` | Enables/disables writing `frames.tsv` (default `1` on PC and automated Vita runs, `0` on interactive Vita LiveArea launches) | `runtime/player/player.cpp`, `hosts/vita/game_main.cpp` |
 | `RADICAL_MEM_LOG=1` | Full `I mem` object walk every 300 frames (default: O(1) periodic summary, full walk at shutdown) | `runtime/player/stats.cpp` |
 | `RADICAL_GPU_PROFILE=1\|gpu\|gpu-split` | `1`: writes `gpu-profile.tsv` (D3D11 timestamps on PC, GXM submit counters on Vita). Vita `gpu`/`gpu-split`: hardware scene times (`RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`) | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
 | `RADICAL_GPU_COST=1` | Estimates Vita GPU ms per frame into `gpu-cost.tsv` on D3D11 ([gpu-cost.md](gpu-cost.md)) | `runtime/gfx/gpu_cost.h`, `device_d3d11.cpp` |

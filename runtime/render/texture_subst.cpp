@@ -265,9 +265,11 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
         g->bound = true;
         // Never reuse a stamp across a close/reopen, even for the same manifest.
         static uint32_t generation = 0;
-        if (env_switch("RADICAL_TEXTURE_SUBST_REUSE_HEADER", false) && generation != UINT32_MAX) {
+        if (env_switch("RADICAL_TEXTURE_SUBST_REUSE_HEADER", true) && generation != UINT32_MAX) {
             g->header_generation = ++generation;
             RLOG("texture-subst", "reusing validated headers for non-readable textures in this bound pack");
+        } else {
+            RLOG("texture-subst", "bound pack header reuse disabled (RADICAL_TEXTURE_SUBST_REUSE_HEADER=0)");
         }
     }
     g->verify_stored = env_switch("RADICAL_TEXTURE_SUBST_VERIFY", !g->bound);
