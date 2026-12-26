@@ -1677,7 +1677,10 @@ void ClipData::ensure_meta() const {
                 (b.type_id == 4 && (b.attribute == kTransformRotation || b.attribute == kTransformEuler))
                     ? uint32_t(kTransformRotation)
                     : b.attribute;
-            keys.push_back({b.path, cattr, b.type_id, b.custom_type});
+            // Match resolve_binding_slot: rotation order affects sampling, not slot identity.
+            const bool trs = b.type_id == 4 && b.custom_type != kCustomRectTransform &&
+                             b.attribute >= kTransformPosition && b.attribute <= kTransformEuler;
+            keys.push_back({b.path, cattr, b.type_id, trs ? uint8_t(0) : b.custom_type});
         }
         std::sort(keys.begin(), keys.end());
         for (size_t i = 1; i < keys.size(); ++i) {

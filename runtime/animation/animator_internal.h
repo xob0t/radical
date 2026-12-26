@@ -508,8 +508,14 @@ struct AnimatorRuntime {
         uint32_t src_off;   // offset into vals (if !is_const) or const_data (if is_const)
         uint16_t bind_idx;  // index in ClipData::bindings (for loop_deltas / fallback)
         uint8_t mode;
-        uint8_t is_const;
+        uint8_t flags;
+        static uint8_t pack(bool constant, uint8_t order) {
+            return uint8_t(constant | ((order < 6 ? order : 4) << 1));
+        }
+        bool is_const() const { return flags & 1; }
+        uint8_t euler_order() const { return flags >> 1; }
     };
+    static_assert(sizeof(FastBind) == 12);
     struct FastClipMap {
         const ClipData* data = nullptr;
         const std::vector<int32_t>* map_ptr = nullptr;

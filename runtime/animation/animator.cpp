@@ -1716,7 +1716,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     mode = AnimatorRuntime::FastBind::kFloat1;
                 }
             }
-            fcm.binds.push_back({si, off, uint16_t(bi), mode, uint8_t(is_c ? 1 : 0)});
+            fcm.binds.push_back({si, off, uint16_t(bi), mode, AnimatorRuntime::FastBind::pack(is_c, b.custom_type)});
         }
         auto& ref = rt->fast_clip_maps[cid];
         ref = std::move(fcm);
@@ -1933,9 +1933,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             const size_t nfb = fcm->binds.size();
                             for (size_t k = 0; k < nfb; ++k) {
                                 const auto& e = fb[k];
-                                const float* const src = e.is_const ? (const_data + e.src_off) : (vals + e.src_off);
+                                const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
                                 SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                                 switch (e.mode) {
+                                    case AnimatorRuntime::FastBind::kRotEuler: {
+                                        const Quaternion q = euler_to_quat(e.euler_order(), src[0], src[1], src[2]);
+                                        sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
+                                        if (nlayers > 1) normalize_quat_inline(sb.out);
+                                        sb.out_obj = 0;
+                                        slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
+                                        break;
+                                    }
                                     case AnimatorRuntime::FastBind::kRotQuat:
                                         sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
                                         normalize_quat_inline(sb.out);
@@ -2284,9 +2292,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         const size_t nfb = fcm->binds.size();
                         for (size_t k = 0; k < nfb; ++k) {
                             const auto& e = fb[k];
-                            const float* const src = e.is_const ? (const_data + e.src_off) : (vals + e.src_off);
+                            const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
                             SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                             switch (e.mode) {
+                                case AnimatorRuntime::FastBind::kRotEuler: {
+                                    const Quaternion q = euler_to_quat(e.euler_order(), src[0], src[1], src[2]);
+                                    sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
+                                    normalize_quat_inline(sb.out);
+                                    sb.out_obj = 0;
+                                    slot_data[size_t(e.slot_idx)].out_stamp = out_stamp;
+                                    break;
+                                }
                                 case AnimatorRuntime::FastBind::kRotQuat: {
                                     sb.out[0] = src[0], sb.out[1] = src[1], sb.out[2] = src[2], sb.out[3] = src[3];
                                     normalize_quat_inline(sb.out);
@@ -2805,37 +2821,21 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float ws1 = (cstate == 1) ? cw : 0.0f;
                     for (size_t k = 0; k < nfb; ++k) {
                         const auto& e = fb[k];
-                        const float* const src = e.is_const ? (const_data + e.src_off) : (vals + e.src_off);
+                        const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
                         SlotBlend& sb = blend_data[size_t(e.slot_idx)];
                         switch (e.mode) {
-                            case AnimatorRuntime::FastBind::kRotQuat: {
-                                float qv[4] = {src[0], src[1], src[2], src[3]};
-                                normalize_quat_inline(qv);
-                                const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
-                                if (sb.layer_stamp != layer_stamp) {
-                                    touched.push_back(e.slot_idx);
-                                    sb.layer_stamp = layer_stamp;
-                                    sb.acc[0] = cw * v0;
-                                    sb.acc[1] = cw * v1;
-                                    sb.acc[2] = cw * v2;
-                                    sb.acc[3] = cw * v3;
-                                    sb.w = cw;
-                                    sb.w_state[0] = ws0;
-                                    sb.w_state[1] = ws1;
-                                } else {
-                                    const float dot = sb.acc[0] * v0 + sb.acc[1] * v1 + sb.acc[2] * v2 + sb.acc[3] * v3;
-                                    const float sw = (dot < 0.0f) ? -cw : cw;
-                                    sb.acc[0] += sw * v0;
-                                    sb.acc[1] += sw * v1;
-                                    sb.acc[2] += sw * v2;
-                                    sb.acc[3] += sw * v3;
-                                    sb.w += cw;
-                                    if (cstate < 2) sb.w_state[cstate] += cw;
-                                }
-                                break;
-                            }
+                            case AnimatorRuntime::FastBind::kRotEuler:
+                            case AnimatorRuntime::FastBind::kRotQuat:
                             case AnimatorRuntime::FastBind::kRotQuatUnitConst: {
-                                const float v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
+                                float qv[4];
+                                if (e.mode == AnimatorRuntime::FastBind::kRotEuler) {
+                                    const Quaternion q = euler_to_quat(e.euler_order(), src[0], src[1], src[2]);
+                                    qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
+                                } else {
+                                    qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
+                                    if (e.mode == AnimatorRuntime::FastBind::kRotQuat) normalize_quat_inline(qv);
+                                }
+                                const float v0 = qv[0], v1 = qv[1], v2 = qv[2], v3 = qv[3];
                                 if (sb.layer_stamp != layer_stamp) {
                                     touched.push_back(e.slot_idx);
                                     sb.layer_stamp = layer_stamp;

@@ -975,18 +975,144 @@ void probe_set(Component*, float v) {
     if (m) anim::set_controller(g_victim, g_other);
 }
 
+bool same_rotation(Quaternion q, Quaternion r) {
+    return near(q.x, r.x) && near(q.y, r.y) && near(q.z, r.z) && near(q.w, r.w);
+}
+
+void test_euler_layers() {
+    anim::Binding b;
+    b.type_id = 4;
+    b.path = h("Joint");
+    b.attribute = anim::kTransformEuler;
+    b.curves = 3;
+    for (bool quat : {false, true}) {
+        anim::ClipData d;
+        auto first = b, second = b;
+        if (quat) {
+            first.attribute = anim::kTransformRotation;
+            first.curves = 4;
+        }
+        second.first_curve = first.curves;
+        second.custom_type = 4;
+        d.bindings = {first, second};
+        d.constants.resize(first.curves + 3);
+        d.ensure_meta();
+        expect(d.has_duplicate_slot_keys, "rotation order does not distinguish Transform slots");
+    }
+
+    auto clip = [&](const char* name, uint8_t order, bool moving) {
+        auto d = std::make_shared<anim::ClipData>();
+        b.custom_type = order;
+        d->bindings = {b};
+        if (moving) {
+            for (float angle : {90.f, 0.f, 90.f})
+                add_streamed_curve(*d, {{0, 0}, {1, angle}}, true);
+        } else {
+            d->constants = {90, 0, 90};
+        }
+        return make_clip(name, 1, false, d);
+    };
+    auto* xyz = clip("XYZ", 0, false);
+    auto* zxy = clip("ZXY", 4, false);
+    auto* dx = clip("TurnXYZ", 0, true);
+    auto* dz = clip("TurnZXY", 4, true);
+    auto mix = [](uint32_t index) {
+        auto s = state("Mix", index);
+        anim::BlendNode node, left, right;
+        node.type = anim::kBlend1D;
+        node.param_x = h("Weight");
+        node.children = {1, 2};
+        node.thresholds = {0, 1};
+        left.clip_index = index;
+        right.clip_index = index + 1;
+        s.blend_trees[0].nodes = {node, left, right};
+        return s;
+    };
+    anim::StateMachine lower, upper, delta;
+    lower.states = {state("XYZ", 0), state("ZXY", 1), mix(0)};
+    upper.states = {state("Override", 1)};
+    delta.states = {state("Turn", 2), mix(2)};
+    anim::Layer over, add;
+    over.state_machine = 1;
+    add.state_machine = 2;
+    add.blending = anim::kLayerAdditive;
+    over.default_weight = add.default_weight = 0;
+    auto* ctrl = make_ctrl({xyz, zxy, dx, dz}, {{h("Weight"), anim::kParamFloat, .5f}},
+                           {lower, upper, delta}, {anim::Layer{}, over, add});
+    std::const_pointer_cast<anim::ControllerData>(ctrl->data)->finalize();
+    auto* root = make_go("Rig", nullptr);
+    auto* joint = make_go("Joint", root->transform())->transform();
+    const Quaternion x{.5f, .5f, .5f, .5f}, z{.5f, -.5f, .5f, .5f};
+    const float u = 1 / std::sqrt(3.f);
+    const Quaternion mid{u, 0, u, u};
+    xyz->sample_animation(root, .5f, 1);
+    expect(same_rotation(joint->local_rotation, x), "non-legacy SampleAnimation uses XYZ");
+    joint->set_local_rotation({0, 0, 0, 1});
+    auto* a = new Animator();
+    a->controller = ctrl;
+    root->add_component(a);
+    a->ensure_initialized();
+    auto check = [&](Quaternion expected, const char* label) {
+        anim::update_one(a, 0);
+        expect(same_rotation(joint->local_rotation, expected), label);
+    };
+    check(x, "XYZ entry");
+    anim::play(a, h("Mix"), 0, 0, false);
+    check(mid, "mixed-order blend tree");
+    auto fast_order = [&](AnimationClip* clip, uint8_t order) {
+        const auto& maps = a->runtime->fast_clip_maps;
+        auto it = maps.find(clip->instance_id);
+        if (it == maps.end() || it->second.binds.size() != 1) return false;
+        const auto& entry = it->second.binds.front();
+        return entry.mode == anim::AnimatorRuntime::FastBind::kRotEuler && entry.euler_order() == order;
+    };
+    expect(fast_order(xyz, 0) && fast_order(zxy, 4), "fast maps retain each clip's Euler order");
+    anim::play(a, h("ZXY"), 0, 0, false);
+    check(z, "ZXY state shares the XYZ slot");
+    auto cache = a->bind_cache;
+    player::set_active(root, false);
+    step(1, .05f);
+    expect(!a->runtime && cache && a->bind_cache == cache, "deactivation retains only the binding cache");
+    player::set_active(root, true);
+    check(x, "reactivation restores XYZ entry");
+    expect(cache && a->bind_cache == cache, "mixed orders reuse the binding cache");
+    anim::set_layer_weight(a, 1, 1);
+    check(z, "full ZXY override");
+    anim::set_layer_weight(a, 1, .5f);
+    check(mid, "partial ZXY override");
+    anim::set_layer_weight(a, 1, 0);
+    anim::set_layer_weight(a, 2, .5f);
+    anim::play(a, h("Turn"), 2, 1, false);
+    const float v = 1 / std::sqrt(7.f);
+    check(x * Quaternion{v, v, v, 2 * v}, "single additive XYZ delta");
+    anim::play(a, h("Mix"), 2, 1, false);
+    const float w = 1 / std::sqrt(6.f);
+    check(x * Quaternion{w, 0, w, 2 * w}, "mixed additive Euler delta");
+    player::destroy_immediate(root);
+    retire_object(ctrl);
+    for (auto* c : {xyz, zxy, dx, dz}) retire_object(c);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
+    test_euler_layers();
     // Unity player samples for the six serialized Transform Euler orders, rounded to 1e-5.
     const Quaternion orders[] = {
         {-.64145f, -.02818f, .76663f, .00536f}, {.61534f, -.02818f, .76663f, .18121f},
         {-.64145f, .18331f, .74493f, .00536f}, {-.64145f, -.02818f, .74493f, .18121f},
         {.61534f, .18331f, .76663f, .00536f},  {.61534f, .18331f, .74493f, .18121f},
     };
-    for (uint8_t order = 0; order < 6; ++order) {
+    for (int order : {0, 1, 2, 3, 4, 5, 6, 14, 255}) {
         const Quaternion q = anim::euler_to_quat(order, -15.93f, 79.484f, 165.927f);
-        const Quaternion r = orders[order];
+        const Quaternion r = orders[order < 6 ? order : 4];
+        for (bool constant : {false, true}) {
+            anim::AnimatorRuntime::FastBind bind{};
+            bind.flags = bind.pack(constant, order);
+            expect(bind.is_const() == constant && bind.euler_order() == (order < 6 ? order : 4),
+                   "packed Euler order clamps independently of constant flag");
+        }
         expect(near(q.x, r.x, 6e-6f) && near(q.y, r.y, 6e-6f) &&
                near(q.z, r.z, 6e-6f) && near(q.w, r.w, 6e-6f), "serialized Euler curve order");
     }
@@ -1827,7 +1953,12 @@ int main() {
         expect(near(spin_q.x, -.183013f) && near(spin_q.y, .5f) && near(spin_q.z, .5f) &&
                near(spin_q.w, .683013f), "timeline: root offset samples XYZ Euler curves");
         anim::release_timeline(sa, cdir->instance_id);
+        player::destroy_immediate(spinner);
+        player::destroy_immediate(cam);
+        retire_object(spin);
+        retire_object(path);
         retire_object(cdir);
+        flush_graveyard();
     }
 
     // Timeline: AnimationTrack poses (set_timeline_pose), applied in the animation update.
@@ -8334,6 +8465,30 @@ int main() {
         rc->runtime_created = true;
         rc->sample_rate = 8.0f;
         rc->wrap_mode = 2;  // Loop
+
+        {
+            auto* go = make_go("LegacyEuler", nullptr);
+            auto* legacy = new Animation();
+            legacy->play_automatically = false;
+            go->add_component(legacy);
+            auto* turn = new AnimationClip();
+            turn->legacy = turn->runtime_created = true;
+            auto angle = make_linear_curve(0, 0, 1, 90);
+            for (const char* prop : {"localEulerAnglesRaw.x", "localEulerAnglesRaw.z"})
+                expect(turn->set_curve("", int32_t(ClassID::Transform), nullptr, prop, angle.get()),
+                       "legacy SetCurve accepts raw Euler components");
+            legacy->add_clip(turn, "Turn");
+            auto* st = legacy->state("Turn");
+            st->enabled = true;
+            st->weight = 1;
+            st->time = .5f;
+            legacy->evaluate(0, true);
+            expect(same_rotation(go->transform()->local_rotation, anim::euler_degrees({45, 0, 45})),
+                   "legacy raw Euler curves default to ZXY");
+            player::destroy_immediate(go);
+            retire_object(turn);
+            flush_graveyard();
+        }
 
         auto px = make_linear_curve(0.0f, 0.0f, 1.0f, 8.0f);
         rc->set_curve("", int32_t(ClassID::Transform), nullptr, "localPosition.x", px.get());
