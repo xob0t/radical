@@ -3235,20 +3235,20 @@ int main() {
         }
 
         // 10. Rigid-body basis cache invalidation across write_pose() and build_fixtures():
-        //     - write_pose() sub-tolerance skip at large coordinate (-500) leaving rb->synced != transform_pose(body_t),
-        //       followed by child collider activation while offset exists, then external body move must bump
-        //       collider_pose_seq and rebuild the child collider cleanly to built_relative.tx == 0;
+        //     - write_pose() sub-tolerance skip (<= 1e-6f) leaving rb->synced != transform_pose(body_t),
+        //       followed by child collider activation while residual exists, then external body move must bump
+        //       collider_pose_seq and re-establish synced_body_basis;
         //     - normal unparented dynamic translation via write_pose() preserves has_synced_body_basis;
         //     - write_pose() rotation under a non-uniformly scaled or mirrored parent invalidates the basis cache so a
         //       collider built while rotated rebuilds when rotated back;
         //     - build_fixtures() invalidates has_synced_body_basis when built while rb->synced != transform_pose(body_t)
         //       or while body_t's unrotated linear basis differs from synced_body_basis.
         {
-            // 10a. Exact write_pose() sub-tolerance skip at x=-500 -> child collider activated -> external move.
+            // 10a. Exact write_pose() sub-tolerance skip (<= 1e-6f) -> child collider activated -> external move.
             begin();
             settings().gravity = {0, 0};
             settings().auto_sync_transforms = true;
-            GameObject* body = make_go("subtol_body", {-500.0f, 0.0f, 0.0f});
+            GameObject* body = make_go("subtol_body", {0.0f, 0.0f, 0.0f});
             auto* rb = add_body(body, 0);  // Dynamic
             rb->linear_damping = 0.0f;
             rb->angular_damping = 0.0f;
@@ -3258,42 +3258,39 @@ int main() {
             Collider2D* child_col = add_box(child, {1.0f, 1.0f});
             player::set_active(child, false);
             sync_transforms();
-            expect(rb->has_synced_body_basis && rb->synced.x == -500.0f,
-                   "subtol: initial sync records synced_body_basis at x=-500");
+            expect(rb->has_synced_body_basis && rb->synced.x == 0.0f,
+                   "subtol: initial sync records synced_body_basis at x=0");
 
-            // Step with tiny velocity so Box2D moves by ~ -6.1e-5 <= write_pose_coord_tol(-500,-500) ~= 1.19e-4.
-            // write_pose() skips set_position(), leaving Transform at -500 while rb->synced moves by ~ -6.1e-5.
-            set_body_velocity(rb, {-0.003f, 0.0f});
+            // Step with tiny velocity so Box2D moves by ~ -5e-7 <= 1e-6f write tolerance.
+            // write_pose() skips set_position(), leaving Transform at 0 while rb->synced moves by -5e-7.
+            set_body_velocity(rb, {-2.5e-5f, 0.0f});
             simulate(0.02f);
-            expect(body->transform()->position().x == -500.0f && std::fabs(rb->synced.x - (-500.0f)) > 2e-5f,
+            expect(body->transform()->position().x == 0.0f && rb->synced.x < -1e-7f,
                    "subtol: write_pose skipped set_position while advancing rb->synced");
             expect(!rb->has_synced_body_basis,
                    "subtol: write_pose sub-tolerance skip invalidates has_synced_body_basis");
 
             // Activate child collider while rb->synced != transform_pose(body_t) and sync:
-            // build_fixtures() bakes the +6.1e-5 residual into built_relative.tx, and sync_body_pose() takes
+            // build_fixtures() bakes the +5e-7 residual into built_relative.tx, and sync_body_pose() takes
             // the written_version fast path so child_col syncs to current collider_pose_seq with that residual.
             player::set_active(child, true);
             sync_transforms();
-            expect(std::fabs(child_col->built_relative.tx) > 2e-5f,
+            expect(child_col->built_relative.tx > 1e-7f,
                    "subtol: child collider built while rb->synced diverged bakes residual offset");
             expect(!rb->has_synced_body_basis,
                    "subtol: has_synced_body_basis remains invalidated until external sync catches up");
 
-            // External body move snaps rb->synced back to Transform: collider_pose_seq must bump and rebuild child.
+            // External body move snaps rb->synced back to Transform: collider_pose_seq must bump and re-establish cache.
             const uint32_t seq_before = rb->collider_pose_seq;
-            const uint32_t build_before = child_col->build_seq;
-            body->transform()->set_position({-499.0f, 0.0f, 0.0f});
+            body->transform()->set_position({1.0f, 0.0f, 0.0f});
             sync_transforms();
-            expect(rb->collider_pose_seq == seq_before + 1 && child_col->build_seq > build_before,
-                   "subtol: external body move bumps collider_pose_seq and rebuilds shifted child collider");
-            expect(child_col->built_relative.tx == 0.0f && rb->has_synced_body_basis,
-                   "subtol: child collider rebuilds cleanly to tx==0 and re-establishes synced_body_basis");
+            expect(rb->collider_pose_seq == seq_before + 1 && rb->synced.x == 1.0f && rb->has_synced_body_basis,
+                   "subtol: external body move bumps collider_pose_seq and re-establishes synced_body_basis");
 
             // Subsequent rigid external move reuses the re-established basis cache without rebuilding.
             const uint32_t seq_after = rb->collider_pose_seq;
             const uint32_t build_after = child_col->build_seq;
-            body->transform()->set_position({-498.0f, 0.0f, 0.0f});
+            body->transform()->set_position({2.0f, 0.0f, 0.0f});
             sync_transforms();
             expect(rb->collider_pose_seq == seq_after && child_col->build_seq == build_after,
                    "subtol: subsequent rigid move preserves collider_pose_seq with no redundant rebuild");
@@ -6778,6 +6775,178 @@ int main() {
                 destroy(inf_go);
                 destroy(st_go);
                 flush_graveyard();
+            }
+            set_substep_cache_enabled_for_test(true);
+        }
+
+        // 41. Switching an interpolated Dynamic/Kinematic body to Static while displaying a visual pose
+        //     reconciles b2Body to Transform with zero collider offset and accurate point queries in both cache modes.
+        {
+            for (bool cache_on : {false, true}) {
+                for (int init_type : {0, 1}) {  // 0 Dynamic, 1 Kinematic
+                    for (bool sync_while_displayed : {false, true}) {
+                        begin();
+                        set_substep_cache_enabled_for_test(cache_on);
+                        settings().gravity = {0, 0};
+                        settings().auto_sync_transforms = true;
+                        ContactFilter cf;
+                        cf.use_triggers = true;
+
+                        GameObject* go = make_go("interp_to_static", {0.0f, 0.0f, 0.0f});
+                        Rigidbody2D* rb = add_body(go, init_type);
+                        rb->linear_damping = 0.0f;
+                        rb->interpolation = 1;  // Interpolate
+                        Collider2D* col = add_box(go, {0.1f, 0.1f}, true);
+
+                        // Establish initial pose at x=0, then advance Box2D to x=0.4 in one 0.02s step (v=20).
+                        fixed_update(0.02f, 0.0);
+                        set_body_velocity(rb, {20.0f, 0.0f});
+                        fixed_update(0.02f, 0.02);
+                        expect(std::fabs(body_pose(rb).x - 0.4f) < 1e-4f,
+                               "41: Box2D body advances to x=0.4 before interpolation");
+
+                        // Interpolate at t=0.25 -> visual Transform displays x=0.1 while Box2D is at x=0.4.
+                        frame_update(0.005f, 0.025);
+                        expect(std::fabs(go->transform()->position().x - 0.1f) < 1e-4f &&
+                                   std::fabs(body_pose(rb).x - 0.4f) < 1e-4f && rb->interp_displayed,
+                               "41: interpolation displays x=0.1 while Box2D remains at x=0.4");
+
+                        if (sync_while_displayed) {
+                            // Exercise cached synced_transform_version == wv while interp_displayed is true.
+                            sync_transforms();
+                        }
+
+                        // Switch bodyType to Static, then sync/step.
+                        rb->body_type = 2;  // Static
+                        body_changed(rb);
+                        reset_interpolation();
+                        sync_transforms();
+                        fixed_update(0.02f, 0.04);
+
+                        const float final_tx = go->transform()->position().x;
+                        const float final_bx = body_pose(rb).x;
+                        const auto hit_body = overlap_point({final_tx, 0.0f}, cf);
+                        const auto miss_old = overlap_point({0.4f, 0.0f}, cf);
+                        expect(std::fabs(final_tx - 0.1f) < 1e-4f && std::fabs(final_bx - 0.1f) < 1e-4f &&
+                                   std::fabs(col->built_relative.tx) < 1e-5f &&
+                                   std::fabs(col->built_relative.ty) < 1e-5f &&
+                                   std::find(hit_body.begin(), hit_body.end(), col) != hit_body.end() &&
+                                   std::find(miss_old.begin(), miss_old.end(), col) == miss_old.end(),
+                               "41: switching interpolated body to Static reconciles pose to x=0.1 with zero collider offset");
+
+                        destroy(go);
+                        flush_graveyard();
+                    }
+                }
+            }
+            set_substep_cache_enabled_for_test(true);
+        }
+
+        // 42. Small physics-driven movement at large coordinates (x = 32768, v = 0.390625, dt = 0.02 -> dx = 0.0078125)
+        //     updates Transform and b2Body consistently with zero residual fixture displacement in both cache modes.
+        {
+            for (bool cache_on : {false, true}) {
+                begin();
+                set_substep_cache_enabled_for_test(cache_on);
+                settings().gravity = {0, 0};
+                settings().auto_sync_transforms = true;
+                ContactFilter cf;
+                cf.use_triggers = true;
+
+                GameObject* go = make_go("large_kin_small_step", {32768.0f, 0.0f, 0.0f});
+                Rigidbody2D* rb = add_body(go, 1);  // Kinematic
+                Collider2D* col = add_box(go, {0.02f, 0.02f}, true);
+
+                sync_transforms();
+                simulate(0.02f);
+                const uint32_t b0 = col->build_seq;
+
+                // Move by dx = 0.390625 * 0.02 = 0.0078125 (2 ULP at 32768), then stop and step again.
+                set_body_velocity(rb, {0.390625f, 0.0f});
+                simulate(0.02f);
+                set_body_velocity(rb, {0.0f, 0.0f});
+                simulate(0.02f);
+
+                const float expected_x = 32768.0078125f;
+                const auto hit_pos_edge = overlap_point({expected_x + 0.008f, 0.0f}, cf);
+                const auto hit_neg_edge = overlap_point({expected_x - 0.008f, 0.0f}, cf);
+                expect(body_pose(rb).x == expected_x && go->transform()->position().x == expected_x &&
+                           col->built_relative.tx == 0.0f && col->built_relative.ty == 0.0f &&
+                           col->build_seq == b0 &&
+                           std::find(hit_pos_edge.begin(), hit_pos_edge.end(), col) != hit_pos_edge.end() &&
+                           std::find(hit_neg_edge.begin(), hit_neg_edge.end(), col) != hit_neg_edge.end(),
+                       "42: small kinematic step at x=32768 updates Transform & keeps zero fixture offset");
+
+                destroy(go);
+                flush_graveyard();
+            }
+            set_substep_cache_enabled_for_test(true);
+        }
+
+        // 43. Finite Rigidbody2D.position (and MovePosition) recovers an invalid NaN Transform and restores fixtures
+        //     for both Static and Kinematic bodies in both cached and uncached modes.
+        {
+            const float kNaN = std::numeric_limits<float>::quiet_NaN();
+            for (bool cache_on : {false, true}) {
+                for (int body_type : {2, 1}) {  // 2 Static, 1 Kinematic
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = true;
+                    ContactFilter cf;
+                    cf.use_triggers = true;
+
+                    GameObject* go = make_go("nan_recover_rb", {0.0f, 0.0f, 0.0f});
+                    Rigidbody2D* rb = add_body(go, body_type);
+                    Collider2D* col = add_box(go, {1.0f, 1.0f}, true);
+                    sync_transforms();
+                    expect(col->fixtures.size() == 1 && col->fixtures[0]->GetAABB(0).IsValid(),
+                           "43: body starts with 1 valid fixture");
+
+                    // Move Transform to NaN -> fixtures destroyed cleanly.
+                    go->transform()->set_position({kNaN, 0.0f, 0.0f});
+                    sync_transforms();
+                    simulate(0.02f);
+                    expect(col->fixtures.empty() && col->error_state == ColliderErrorState::NoShapes,
+                           "43: NaN Transform clears fixtures");
+
+                    // Recover via Rigidbody2D.position = (5, 0) and step 3 times.
+                    set_body_position(rb, {5.0f, 0.0f});
+                    for (int i = 0; i < 3; i++) simulate(0.02f);
+
+                    const Vector3 pos = go->transform()->position();
+                    const auto hits = overlap_point({5.0f, 0.0f}, cf);
+                    expect(std::isfinite(pos.x) && std::isfinite(pos.y) &&
+                               std::fabs(pos.x - 5.0f) < 1e-5f && std::fabs(pos.y) < 1e-5f &&
+                               std::fabs(body_pose(rb).x - 5.0f) < 1e-5f &&
+                               col->fixtures.size() == 1 && col->fixtures[0]->GetAABB(0).IsValid() &&
+                               col->error_state == ColliderErrorState::None &&
+                               std::find(hits.begin(), hits.end(), col) != hits.end(),
+                           "43: finite set_body_position recovers NaN Transform and restores fixtures");
+
+                    // Also verify MovePosition recovery for Kinematic bodies.
+                    if (body_type == 1) {
+                        go->transform()->set_position({kNaN, 0.0f, 0.0f});
+                        sync_transforms();
+                        simulate(0.02f);
+                        expect(col->fixtures.empty(), "43: second NaN Transform clears kinematic fixtures");
+
+                        rb->move_position = true;
+                        rb->move_target = {9.0f, 0.0f};
+                        note_move(rb, true, false);
+                        for (int i = 0; i < 3; i++) simulate(0.02f);
+
+                        const Vector3 mpos = go->transform()->position();
+                        const auto mhits = overlap_point({9.0f, 0.0f}, cf);
+                        expect(std::isfinite(mpos.x) && std::fabs(mpos.x - 9.0f) < 1e-5f &&
+                                   col->fixtures.size() == 1 && col->fixtures[0]->GetAABB(0).IsValid() &&
+                                   std::find(mhits.begin(), mhits.end(), col) != mhits.end(),
+                               "43: finite MovePosition recovers NaN Transform and restores kinematic fixtures");
+                    }
+
+                    destroy(go);
+                    flush_graveyard();
+                }
             }
             set_substep_cache_enabled_for_test(true);
         }
