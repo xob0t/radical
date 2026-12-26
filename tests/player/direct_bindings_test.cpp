@@ -288,7 +288,13 @@ void parent_lookup() {
     middle->set_active_self(false);
     expect(far_camera && find(self, type, false) == far_camera, "skip an inactive parent and continue searching");
     expect(near_camera && find(self, type, true) == near_camera, "include the nearest inactive parent");
-    expect(find(wrap(middle), type, false) == near_camera, "parent lookup always includes the receiver");
+    // The hierarchy probe's gc-C2-par-act and gc-C2-par-all cover this exact inactive receiver.
+    auto* receiver = wrap(middle);
+    expect(find(receiver, type, false) == far_camera, "parent lookup skips the inactive receiver");
+    expect(find(receiver, type, true) == near_camera, "includeInactive checks the receiver first");
+    middle->set_active_self(true);
+    expect(find(receiver, type, false) == near_camera, "parent lookup checks an active receiver first");
+    middle->set_active_self(false);
 
     auto* top = wrap(root->transform());
     auto* branch = wrap(middle->transform());
@@ -2007,6 +2013,7 @@ void animation_clip_and_legacy_u2020() {
     auto in_ik = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Animator::IsInIKPass()");
     auto pivot_pos = test_icall<void (*)(Il2CppObject*, Vector3*)>("UnityEngine.Animator::get_pivotPosition_Injected(UnityEngine.Vector3&)");
     auto bone_idx = test_icall<int32_t (*)(int32_t)>("UnityEngine.HumanTrait::GetBoneIndexFromMono(System.Int32)");
+    auto create_mask = test_icall<void (*)(Il2CppObject*)>("UnityEngine.AvatarMask::Internal_Create(UnityEngine.AvatarMask)");
     auto mask_count = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.AvatarMask::get_transformCount()");
     auto mask_path = test_icall<Il2CppString* (*)(Il2CppObject*, int32_t)>("UnityEngine.AvatarMask::GetTransformPath(System.Int32)");
     auto mask_weight = test_icall<float (*)(Il2CppObject*, int32_t)>("UnityEngine.AvatarMask::GetTransformWeight(System.Int32)");
@@ -2041,11 +2048,11 @@ void animation_clip_and_legacy_u2020() {
     expect(is_looping(clip_obj), "Motion.get_isLooping reads AnimationClip.loop_time");
 
     // SetCurve populates ClipData with Hermite segments and updates clip length.
-    static int material_type_tok, curve_type_tok;
+    static int renderer_type_tok, curve_type_tok;
     auto prev_class_name = il2cpp::il2cpp_class_get_name;
     auto prev_get_field = il2cpp::il2cpp_class_get_field_from_name;
     il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) {
-        return k == klass(material_type_tok) ? "Material" : "Object";
+        return k == klass(renderer_type_tok) ? "MeshRenderer" : "Object";
     };
     il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
         if (k == klass(curve_type_tok) && std::strcmp(name, "m_Ptr") == 0)
@@ -2058,12 +2065,12 @@ void animation_clip_and_legacy_u2020() {
     };
     const intptr_t curve_h = create_animation_curve(keys, 2);
     Wrapper curve_wrapper{0, klass(curve_type_tok), curve_h};
-    auto* mat_type = reinterpret_cast<Il2CppReflectionType*>(&material_type_tok);
+    auto* renderer_type = reinterpret_cast<Il2CppReflectionType*>(&renderer_type_tok);
     Il2CppChar empty_s[] = {0};
-    Il2CppChar prop_s[] = {'_', 'C', 'o', 'l', 'o', 'r', '.', 'a', 0};
+    char16_t prop_s[] = u"material._Color.a";
     auto* empty_str = reinterpret_cast<Il2CppString*>(empty_s);
     auto* prop_str = reinterpret_cast<Il2CppString*>(prop_s);
-    set_curve(clip_obj, empty_str, mat_type, prop_str, reinterpret_cast<Il2CppObject*>(&curve_wrapper));
+    set_curve(clip_obj, empty_str, renderer_type, prop_str, reinterpret_cast<Il2CppObject*>(&curve_wrapper));
     expect(!get_empty(clip_obj) && native_clip->length == 2.0f && native_clip->data &&
                native_clip->data->bindings.size() == 1 &&
                native_clip->data->bindings[0].custom_type == anim::kCustomRendererMaterial,
@@ -2073,7 +2080,7 @@ void animation_clip_and_legacy_u2020() {
         native_clip->data->sample(1.0f, &sampled);
         expect_near(sampled, 1.0, 1e-4, "AnimationClip.SetCurve Hermite sample at midpoint");
     }
-    set_curve(clip_obj, empty_str, mat_type, prop_str, nullptr);
+    set_curve(clip_obj, empty_str, renderer_type, prop_str, nullptr);
     expect(get_empty(clip_obj), "AnimationClip.SetCurve(null) removes the curve");
     destroy_animation_curve(curve_h);
     il2cpp::il2cpp_class_get_name = prev_class_name;
@@ -2088,8 +2095,10 @@ void animation_clip_and_legacy_u2020() {
     anim_comp->animate_physics = true;
     expect(get_anim_phys(anim_w), "Animation.get_animatePhysics reads native field");
     add_clip(anim_w, clip_obj, il2cpp::il2cpp_string_new("FadeIn"), 0, 10, false);
-    expect(anim_comp->state("FadeIn") != nullptr && anim_comp->state("FadeIn")->clip_id == native_clip->instance_id,
-           "Animation.AddClip registers named clip state");
+    auto* fade = anim_comp->state("FadeIn");
+    auto* range = fade ? fade->clip() : nullptr;
+    expect(range && range != native_clip && range->name == "FadeIn" && range->legacy,
+           "Animation.AddClip registers the named frame range as a separate clip");
     cross_fade(anim_w, il2cpp::il2cpp_string_new("FadeIn"), 0.25f, 0);
     expect(anim_comp->state("FadeIn") && anim_comp->state("FadeIn")->enabled,
            "Animation.CrossFade enables the target state");
@@ -2103,11 +2112,17 @@ void animation_clip_and_legacy_u2020() {
     pivot_pos(animator_w, &pivot);
     expect(!bone_xform(animator_w, 0) && !in_ik(animator_w) && pivot.x == 3.0f && pivot.y == 4.0f && pivot.z == 5.0f,
            "Animator bone/IK/pivot direct icalls");
-    expect(bone_idx(0) == 0 && bone_idx(54) == 54 && bone_idx(-1) == -1 && bone_idx(55) == -1,
-           "HumanTrait.GetBoneIndexFromMono bounds");
-    expect(mask_count(nullptr) == 0 && managed::to_utf8(mask_path(nullptr, 0)).empty() &&
-               mask_weight(nullptr, 0) == 0.0f && mask_part(nullptr, 0) && !mask_part(nullptr, 13),
-           "AvatarMask direct icalls");
+    expect(bone_idx(0) == 0 && bone_idx(54) == 9 && bone_idx(9) == 10 && bone_idx(53) == 54 &&
+               bone_idx(-1) == -1 && bone_idx(55) == -1,
+           "HumanTrait inserts UpperChest after Chest and rejects invalid indices");
+    Wrapper mask_wrapper{0, klass(object_type), 0};
+    auto* mask = reinterpret_cast<Il2CppObject*>(&mask_wrapper);
+    create_mask(mask);
+    expect(mask_count(mask) == 0 && managed::to_utf8(mask_path(mask, 0)).empty() &&
+               mask_weight(mask, 0) == 0.0f && mask_part(mask, 0) && !mask_part(mask, 13) && !mask_part(nullptr, 0),
+           "AvatarMask defaults on a live mask and rejects null or out-of-bounds parts");
+    player::destroy_immediate(object_from_ptr(managed::cached_ptr(mask)));
+    if (range && range != native_clip) player::destroy_immediate(range);
     HumanDesc desc{};
     get_human_desc(nullptr, &desc);
     expect(desc.global_scale == 1.0f && desc.arm_twist == 0.5f, "Avatar.get_humanDescription_Injected defaults");

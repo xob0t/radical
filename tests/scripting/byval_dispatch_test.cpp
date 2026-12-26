@@ -121,6 +121,7 @@ void install_fake_runtime() {
             if (std::strcmp(f.name, name) == 0) return reinterpret_cast<FieldInfo*>(&f);
         return nullptr;
     };
+    il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) { return reinterpret_cast<FakeField*>(f)->offset; };
     il2cpp::il2cpp_field_get_value = [](Il2CppObject* obj, FieldInfo* f, void* out) {
         std::memcpy(out, reinterpret_cast<char*>(obj) + reinterpret_cast<FakeField*>(f)->offset, sizeof(intptr_t));
     };
