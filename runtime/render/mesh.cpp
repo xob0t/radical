@@ -1520,8 +1520,8 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     if (!req_sub || !req_sub->indices || !gpu_index_count(req_sub->indices)) return false;
 
     // Automatic post-upload CPU drop for non-readable, unmutated, non-skinned meshes above the
-    // CPU dynamic-batching vertex threshold (256), while preserving extra_->source and packed_ib.
-    const bool auto_drop = !skinned && !readable && !ever_mutated_ && !suppress_auto_drop_ && vertex_count_ > 256 &&
+    // CPU dynamic-batching vertex threshold (300), while preserving extra_->source and packed_ib.
+    const bool auto_drop = !skinned && !readable && !ever_mutated_ && !suppress_auto_drop_ && vertex_count_ > 300 &&
                            (!extra_ || extra_->bind_poses.empty()) && !has_channel(13) &&
                            !texture_pack::active() && has_cpu_data();
     if (auto_drop) {

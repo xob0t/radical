@@ -8240,6 +8240,7 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
 
     if (subshader_disables_batching(*sub)) return 0;
 
+    const Builtins& bi = builtins();
     auto vs_reads_flip = [](const ProgramVariant* vs) -> bool {
         const int32_t flip_id = prop_flip();
         for (const CBLayout& cb : vs->cbs)
@@ -8247,9 +8248,20 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
                 if (cp.prop == flip_id) return true;
         return false;
     };
-    auto check_pass = [&](const ShaderPass& p, bool& out_drew, bool& out_reads_light) -> bool {
+    auto ps_reads_object_matrix = [&](const ProgramVariant* ps) -> bool {
+        for (const CBLayout& cb : ps->cbs)
+            for (const CBParam& cp : cb.params) {
+                const uint8_t k = bi.kind_of(cp.prop);
+                if (k == Builtins::ObjectToWorld || k == Builtins::WorldToObject || k == Builtins::MatrixMVP ||
+                    k == Builtins::MatrixMV || k == Builtins::WorldTransformParams)
+                    return true;
+            }
+        return false;
+    };
+    auto check_pass_kw = [&](const ShaderPass& p, const std::vector<std::string>& kws, bool& out_drew,
+                             bool& out_reads_light) -> bool {
         const ProgramVariant *vs = nullptr, *ps = nullptr;
-        if (!drawable(p, sd, material->keywords, vs, ps)) {
+        if (!drawable(p, sd, kws, vs, ps)) {
             out_drew = false;
             return true;
         }
@@ -8257,42 +8269,62 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
         const PairPrograms pp = pair_programs(*vs, *ps);
         if (!programs_allow_batching(pp.vs, pp.ps)) return false;
         if (vs_reads_flip(vs)) return false;
-        if ((vs->light_reads | ps->light_reads) != 0) out_reads_light = true;
+        if (ps_reads_object_matrix(ps)) return false;
+        if (light_reads_of(vs, ps) != 0) out_reads_light = true;
         return true;
     };
 
     const ShaderPass *base = nullptr, *final = nullptr;
     if (is_deferred && legacy_passes(*sub, base, final)) {
         bool d0 = false, d1 = false, rl = false;
-        if (!check_pass(*base, d0, rl) || !check_pass(*final, d1, rl) || !d0 || !d1) return 0;
+        std::vector<std::string> final_kw = material->keywords;
+        final_kw.emplace_back("LIGHTPROBE_SH");
+        if (!check_pass_kw(*base, material->keywords, d0, rl) || !check_pass_kw(*final, final_kw, d1, rl) || !d0 ||
+            !d1)
+            return 0;
         pc.dyn_batch3d_flags = kDynBatch3dAllowed | kDynBatch3dLegacy;
         return pc.dyn_batch3d_flags;
     }
 
-    bool any_pass = false;
+    int drawable_passes = 0;
     bool has_fwd_base = false;
     bool has_fwd_add = false;
     bool reads_light = false;
+    std::vector<std::string> lit_kw;
     for (const ShaderPass& p : sub->passes) {
         if (p.type == 2) return 0;  // GrabPass
         const LightMode lm = light_mode_of(p);
         if (lm == LightMode::ForwardAdd) {
             bool drew = false, rl = false;
-            if (!check_pass(p, drew, rl)) return 0;
+            if (!check_pass_kw(p, material->keywords, drew, rl)) return 0;
             if (drew) has_fwd_add = true;
             continue;
         }
         if (!pass_drawn_by_camera(p)) continue;
         bool drew = false, rl = false;
-        if (!check_pass(p, drew, rl)) return 0;
-        if (!drew) continue;
-        any_pass = true;
+        if (!check_pass_kw(p, material->keywords, drew, rl)) return 0;
         if (lm == LightMode::ForwardBase) {
+            bool lit_drew = drew;
+            for (bool vl : {false, true}) {
+                lit_kw.assign(material->keywords.begin(), material->keywords.end());
+                add_base_keywords(lit_kw, vl);
+                bool d = false;
+                if (!check_pass_kw(p, lit_kw, d, rl)) return 0;
+                lit_drew = lit_drew || d;
+            }
+            if (!lit_drew) continue;
+            ++drawable_passes;
             has_fwd_base = true;
             if (rl) reads_light = true;
+        } else {
+            if (!drew) continue;
+            ++drawable_passes;
         }
     }
-    if (!any_pass) return 0;
+    // Only single-pass Forward (with optional ForwardAdd, handled above) is safe to batch across
+    // objects; multi-pass Forward shaders (e.g. outline or 2-pass transparent) depend on per-object
+    // pass interleaving.
+    if (drawable_passes != 1) return 0;
     uint8_t flags = kDynBatch3dAllowed;
     if (has_fwd_base && (reads_light || has_fwd_add)) flags |= kDynBatch3dForwardLit;
     pc.dyn_batch3d_flags = flags;

@@ -134,41 +134,68 @@ struct SpyDevice final : gfx::Device {
     void copy_texture(gfx::Texture*, gfx::Texture*) override {}
 };
 
-Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool forward_lit = false) {
+Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool forward_lit = false,
+                         bool extra_pass = false, bool ps_reads_o2w = false) {
     auto* sh = new Shader();
     sh->data = std::make_shared<ShaderData>();
     sh->data->render_queue = 2000;
     SubShader sub;
     if (disable_batching) sub.tags["DisableBatching"] = "True";
-    ShaderPass pass;
-    if (forward_lit) pass.tags["LightMode"] = "ForwardBase";
-    {
-        ProgramVariant vs;
-        vs.materialized = true;
-        vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
-        if (forward_lit) vs.light_reads = 1;
-        CBLayout cb0;
-        cb0.slot = 0;
-        cb0.size = 64;
-        CBParam o2w;
-        o2w.prop = property_id("unity_ObjectToWorld");
-        o2w.name = "unity_ObjectToWorld";
-        o2w.offset = 0;
-        o2w.matrix = true;
-        o2w.rows = 4;
-        o2w.columns = 4;
-        cb0.params.push_back(o2w);
-        vs.cbs.push_back(std::move(cb0));
-        pass.vs.variants.push_back(std::move(vs));
-    }
-    {
-        ProgramVariant ps;
-        ps.materialized = true;
-        ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
-        if (forward_lit) ps.light_reads = 1;
-        pass.ps.variants.push_back(std::move(ps));
-    }
-    sub.passes.push_back(std::move(pass));
+    auto make_pass = [&]() {
+        ShaderPass pass;
+        if (forward_lit) pass.tags["LightMode"] = "ForwardBase";
+        {
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            CBLayout cb0;
+            cb0.slot = 0;
+            cb0.size = forward_lit ? 80 : 64;
+            CBParam o2w;
+            o2w.prop = property_id("unity_ObjectToWorld");
+            o2w.name = "unity_ObjectToWorld";
+            o2w.offset = 0;
+            o2w.matrix = true;
+            o2w.rows = 4;
+            o2w.columns = 4;
+            cb0.params.push_back(o2w);
+            if (forward_lit) {
+                // Deliberately do NOT pre-set vs.light_reads: verify material_dynamic_batch_3d_flags()
+                // runs ensure_param_meta() via light_reads_of() on first use.
+                CBParam lpos;
+                lpos.prop = property_id("_WorldSpaceLightPos0");
+                lpos.name = "_WorldSpaceLightPos0";
+                lpos.offset = 64;
+                lpos.rows = 4;
+                cb0.params.push_back(lpos);
+            }
+            vs.cbs.push_back(std::move(cb0));
+            pass.vs.variants.push_back(std::move(vs));
+        }
+        {
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            if (ps_reads_o2w) {
+                CBLayout cb0;
+                cb0.slot = 0;
+                cb0.size = 64;
+                CBParam o2w;
+                o2w.prop = property_id("unity_ObjectToWorld");
+                o2w.name = "unity_ObjectToWorld";
+                o2w.offset = 0;
+                o2w.matrix = true;
+                o2w.rows = 4;
+                o2w.columns = 4;
+                cb0.params.push_back(o2w);
+                ps.cbs.push_back(std::move(cb0));
+            }
+            pass.ps.variants.push_back(std::move(ps));
+        }
+        return pass;
+    };
+    sub.passes.push_back(make_pass());
+    if (extra_pass) sub.passes.push_back(make_pass());
     sh->data->subshaders.push_back(std::move(sub));
     return sh;
 }
@@ -503,6 +530,38 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         retire_object(lgo);
         retire_object(mat_lit);
         retire_object(sh_lit);
+    }
+
+    // H) Multi-pass Forward shader exclusion (preserves per-object pass ordering).
+    {
+        Shader* sh_multi = make_test_shader(dev, false, false, /*extra_pass=*/true, false);
+        Material* mat_multi = new Material();
+        mat_multi->shader = sh_multi;
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_multi, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_multi, {1, 0, 0}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 17);
+        expect_eq(dev.draws.size(), size_t(4), "2-pass Forward shader stays unbatched (2 objects * 2 passes = 4 draws)");
+        for (auto& o : objs) destroy_mesh_obj(o);
+        retire_object(mat_multi);
+        retire_object(sh_multi);
+    }
+
+    // I) Fragment shader reading unity_ObjectToWorld is excluded from 3D dynamic batching.
+    {
+        Shader* sh_ps_mat = make_test_shader(dev, false, false, false, /*ps_reads_o2w=*/true);
+        Material* mat_ps_mat = new Material();
+        mat_ps_mat->shader = sh_ps_mat;
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_ps_mat, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_ps_mat, {1, 0, 0}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 18);
+        expect_eq(dev.draws.size(), size_t(2), "fragment shader reading unity_ObjectToWorld is not batched");
+        for (auto& o : objs) destroy_mesh_obj(o);
+        retire_object(mat_ps_mat);
+        retire_object(sh_ps_mat);
     }
 
     retire_object(no_uv_mesh);

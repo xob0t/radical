@@ -3127,16 +3127,18 @@ struct SkinPoseFrameCache {
         const uint64_t h = hash_matrix(world);
         out_hash = h;
         const size_t mask = kRootSlots - 1;
-        size_t idx = size_t(h) & mask;
+        const size_t idx0 = size_t(h) & mask;
+        const size_t idx1 = (idx0 + 1) & mask;
         // 2-way associative probe for collision tolerance with zero heap traffic.
-        for (size_t p = 0; p < 2; ++p) {
-            RootEntry& e = roots[(idx + p) & mask];
+        for (size_t slot : {idx0, idx1}) {
+            RootEntry& e = roots[slot];
             if (e.valid && e.hash == h && std::memcmp(e.world.m, world.m, sizeof(world.m)) == 0) {
                 ++root_inv_hits;
                 return e.inv;
             }
         }
-        RootEntry& dst = roots[idx];
+        if (roots[idx0].valid) roots[idx1] = roots[idx0];
+        RootEntry& dst = roots[idx0];
         dst.hash = h;
         dst.world = world;
         dst.inv = invert_affine_or_general(world);

@@ -521,7 +521,12 @@ void test_set_rotation_cached_parent_and_physics3d_short_circuit() {
             chain[i]->set_local_position({float(i) * 0.5f, -0.25f * float(i), 0.75f});
             chain[i]->set_local_rotation(axis_angle_deg({float((i % 3) == 0), float((i % 3) == 1), float((i % 3) == 2)},
                                                         17.0f * float(i + 1)));
-            chain[i]->local_scale = (i == 2 || i == 6) ? scales[sc] : Vector3{1.2f, 0.8f, 1.5f};
+            // Put scales[sc] at a single ancestor (i == 2) so cumulative negative-scale parity is
+            // non-zero on parent (unlike placing the same negative scale twice, which XORs to 0),
+            // plus test multi-ancestor XOR composition at i == 6 on the last scale config.
+            if (i == 2) chain[i]->local_scale = scales[sc];
+            else if (i == 6 && sc == 4) chain[i]->local_scale = {1.0f, -1.0f, 1.0f};
+            else chain[i]->local_scale = Vector3{1.2f, 0.8f, 1.5f};
             chain[i]->mark_transform_changed();
         }
         Transform* leaf = chain.back();

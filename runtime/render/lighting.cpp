@@ -2236,7 +2236,8 @@ bool layer_has_local_lights(int layer) {
     return (f.local_layer_mask & layer_bit) != 0u;
 }
 
-bool bounds_hit_local_light(int layer, uint32_t rendering_layer_mask, const Vector3& center, const Vector3& extents) {
+bool bounds_hit_local_light(int layer, uint32_t /*rendering_layer_mask*/, const Vector3& center,
+                            const Vector3& extents) {
     const FrameLights& f = frame_lights();
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     if ((f.local_layer_mask & layer_bit) == 0u) return false;
@@ -2245,7 +2246,6 @@ bool bounds_hit_local_light(int layer, uint32_t rendering_layer_mask, const Vect
     for (const FrameLight& l : f.lights) {
         if (l.type == Light::Directional) continue;
         if (!(l.mask & layer_bit)) continue;
-        if (l.light && !(l.light->rendering_layer_mask & rendering_layer_mask)) continue;
         if (bmax.x < l.aabb_min.x || bmin.x > l.aabb_max.x || bmax.y < l.aabb_min.y || bmin.y > l.aabb_max.y ||
             bmax.z < l.aabb_min.z || bmin.z > l.aabb_max.z)
             continue;
