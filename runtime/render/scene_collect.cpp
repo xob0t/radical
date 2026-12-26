@@ -860,7 +860,7 @@ void SceneCull::cull_meshes() {
                     emit_rigid(rigid, cc.render_tf->render_world_slot);
                     continue;
                 }
-            } else {
+            } else if (cc.render_tf->game_object == rigid->game_object) {
                 // Validate even rejected meshes once per pass. This keeps live slots
                 // stamped and handles parent motion and slots recycled while inactive.
                 const uint32_t slot = tcache.resolve_idx(cc.render_tf);

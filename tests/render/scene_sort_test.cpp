@@ -40,6 +40,7 @@
 #include "render/ui.h"
 #include "render/visibility.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -514,6 +515,32 @@ void test_room_cameras() {
         foreign.resolve_idx(back->game_object->transform());
         expect(matches(b, {back}), "a foreign inline slot cannot replace the validated camera slot");
     }
+
+    // Exercise AddComponent without a managed runtime. Keep the retired Transform alive until SceneScope clears.
+    static int component_class, rect_class;
+    const auto saved_classes = managed::classes;
+    const auto saved_parent = il2cpp::il2cpp_class_get_parent;
+    managed::classes.component = reinterpret_cast<Il2CppClass*>(&component_class);
+    managed::classes.rect_transform = reinterpret_cast<Il2CppClass*>(&rect_class);
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) {
+        return k == managed::classes.rect_transform ? managed::classes.component : nullptr;
+    };
+    auto* old = front->game_object->transform();
+    const auto epoch = graveyard_flush_epoch();
+    auto* rt = fast_object_cast<RectTransform>(
+        player::add_component(front->game_object, managed::classes.rect_transform));
+    il2cpp::il2cpp_class_get_parent = saved_parent;
+    managed::classes = saved_classes;
+    expect(rt && rt == front->game_object->transform() && graveyard_flush_epoch() == epoch && old->is_destroyed(),
+           "RectTransform replaces the primary Transform before the graveyard flush");
+    if (rt) {
+        rt->set_local_position({2, 0, 0});
+        expect(matches(a, {front, back}), "same-frame draw uses the replacement RectTransform slot and world matrix");
+        rt->set_local_position({50, 0, 0});
+        expect(matches(a, {back}), "same-frame culling follows the replacement RectTransform offscreen");
+        rt->set_local_position({0, 0, 0});
+    }
+
     front->set_custom_bounds({50, 0, 0}, mesh.extents);
     expect(matches(a, {back}), "custom bounds override a validated ordinary mesh");
     front->reset_custom_bounds();

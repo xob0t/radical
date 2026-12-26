@@ -2511,6 +2511,13 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
+            // The in-place swap bypasses unlink_component's primary Transform invalidation.
+            for (const Component* comp : go->components) {
+                if (comp && comp->class_id == ClassID::MeshRenderer) {
+                    bump_mesh_cull_epoch();
+                    break;
+                }
+            }
 #ifdef RADICAL_PHYSICS3D
             if (old->physics3d_watched || go->has_activity_observer(GameObject::kObserverPhysics3D))
                 notify_physics3d_reparent(rt);
