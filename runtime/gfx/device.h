@@ -217,6 +217,8 @@ public:
     std::string debug_name;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
     uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
+    // Fragment programs: writes custom depth (DXBC OSGN SV_Depth* / GXM depth replace).
+    bool writes_depth = false;
     // Fragment programs: draw with `blend`'s factors and ops instead of the draw state's (its write mask stays). Set
     // for a port's Cg program that draws a GrabPass blend mode with the blend unit (render/program_source.h).
     bool blend_override = false;

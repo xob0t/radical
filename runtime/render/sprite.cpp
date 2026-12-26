@@ -1220,6 +1220,20 @@ bool MeshRenderer::mesh_bounds(Vector3& center, Vector3& extents) const {
     return true;
 }
 
+namespace {
+std::atomic<uint64_t> g_static_batch_change_gen{0};
+}  // namespace
+
+void note_static_batch_changed() { g_static_batch_change_gen.fetch_add(1, std::memory_order_relaxed); }
+uint64_t static_batch_change_generation() { return g_static_batch_change_gen.load(std::memory_order_relaxed); }
+
+void MeshRenderer::set_static_batch_info(int32_t first_submesh_in, int32_t submesh_count_in) {
+    first_submesh = uint16_t(std::clamp(first_submesh_in, 0, 65535));
+    batch_count = uint16_t(std::clamp(submesh_count_in, 0, 65535));
+    cull_cache.valid = false;
+    if (batch_count != 0) note_static_batch_changed();
+}
+
 void MeshRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     if (!mesh_bounds(center, extents)) center = extents = {0, 0, 0};
 }

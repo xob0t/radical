@@ -1561,7 +1561,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     sc_cull.reset();
 
     // OnBecameVisible and OnWillRenderObject precede OnPreRender and material binding. Any of them
-    // can disable or destroy an object on the list.
+    // can disable or destroy an object on the list, or attach static-batch metadata via SetStaticBatchInfo.
+    const uint64_t sb_before = static_batch_change_generation();
     {
         const uint64_t off_before = visibility_off_events();
         {
@@ -1596,8 +1597,10 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
     detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
+    const bool has_opaque_static_batch =
+        cull.has_opaque_static_batch || (static_batch_change_generation() != sb_before);
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared,
-                    need_prepass_ptr ? *need_prepass_ptr : true, cull.has_opaque_static_batch);
+                    need_prepass_ptr ? *need_prepass_ptr : true, has_opaque_static_batch);
 }
 
 }  // namespace radical::render

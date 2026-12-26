@@ -367,6 +367,48 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage sta
     return out;
 }
 
+bool is_sv_depth_name(const char* name, size_t max_len) {
+    if (!std::memchr(name, 0, max_len)) return false;
+    return !_stricmp(name, "SV_Depth") || !_stricmp(name, "SV_DepthGreaterEqual") ||
+           !_stricmp(name, "SV_DepthLessEqual");
+}
+
+// DXBC output signature (OSGN / OSG5): true when a pixel shader outputs SV_Depth / SV_DepthGreaterEqual /
+// SV_DepthLessEqual (custom fragment depth replacement).
+bool parse_osgn_writes_depth(const uint8_t* blob, size_t size) {
+    if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return false;
+    uint32_t chunks = 0;
+    std::memcpy(&chunks, blob + 28, 4);
+    for (uint32_t c = 0; c < chunks && 32 + c * 4 + 4 <= size; c++) {
+        uint32_t off = 0;
+        std::memcpy(&off, blob + 32 + c * 4, 4);
+        if (off + 8 > size) continue;
+        const bool is_osgn = std::memcmp(blob + off, "OSGN", 4) == 0;
+        const bool is_osg5 = !is_osgn && std::memcmp(blob + off, "OSG5", 4) == 0;
+        if (!is_osgn && !is_osg5) continue;
+        const uint8_t* data = blob + off + 8;
+        uint32_t chunk_size = 0, count = 0;
+        std::memcpy(&chunk_size, blob + off + 4, 4);
+        if (off + 8 + chunk_size > size || chunk_size < 8) continue;
+        std::memcpy(&count, data, 4);
+        const size_t elem_size = is_osg5 ? 28 : 24;
+        const size_t entry_off = is_osg5 ? 4 : 0;  // OSG5 prepends a 4-byte stream index
+        for (uint32_t i = 0; i < count && 8 + (i + 1) * elem_size <= chunk_size; i++) {
+            const uint8_t* e = data + 8 + i * elem_size + entry_off;
+            uint32_t name_off = 0, sysval = 0;
+            std::memcpy(&name_off, e, 4);
+            std::memcpy(&sysval, e + 8, 4);
+            // D3D_NAME_DEPTH = 65, D3D_NAME_DEPTH_GREATER_EQUAL = 67, D3D_NAME_DEPTH_LESS_EQUAL = 68.
+            if (sysval == 65 || sysval == 67 || sysval == 68) return true;
+            if (name_off < chunk_size &&
+                is_sv_depth_name(reinterpret_cast<const char*>(data + name_off), chunk_size - name_off)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 class D3D11Device;
 
 std::atomic<uint64_t> g_next_res_id{1};
@@ -1269,6 +1311,7 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
     } else {
         hr = dev_->CreatePixelShader(blob, size, nullptr, &p->ps);
         parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
+        p->writes_depth = parse_osgn_writes_depth(static_cast<const uint8_t*>(blob), size);
     }
     if (FAILED(hr)) {
         RERROR("d3d11", "Create%sShader failed: 0x%08x", stage == Stage::Vertex ? "Vertex" : "Pixel",

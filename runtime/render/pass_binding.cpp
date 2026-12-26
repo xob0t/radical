@@ -4666,16 +4666,33 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     g_lit_block = nullptr;
 }
 
-// --- Deferred opaque ForwardAdd batching ---------------------------------------------------------------------------
+// --- Deferred opaque ForwardAdd batching (opt-in via RADICAL_OPAQUE_FWDADD_BATCH=1) --------------------------------
 //
-// In a contiguous run of opaque meshes (queue <= 2500) where ForwardBase overwrites depth and color
-// (zwrite=true, non-blended, ztest Less/LEqual, no stencil, no scissor) and ForwardAdd is pure additive
-// (zwrite=false, ztest Equal/LEqual, matching depth offset, additive blend One/SrcAlpha/Zero + One, no
-// stencil, write_mask subset of ForwardBase), drawing all ForwardBase passes before all ForwardAdd passes
-// grouped by (light_index, vs, ps, material) is pixel-equivalent and eliminates per-mesh program, blend,
-// depth, scissor, texture, and fragment constant-buffer ping-ponging.
+// Opt-in TBDR/Vita batching toggle (default OFF = 0). When enabled via RADICAL_OPAQUE_FWDADD_BATCH=1 on a
+// render target that has an active depth attachment, a contiguous run of opaque meshes (queue <= 2500)
+// where ForwardBase overwrites depth and color (zwrite=true, non-blended, ztest Less/LEqual, no stencil,
+// no scissor, no fragment depth output) and ForwardAdd is pure additive with matching rasterizer coverage
+// (zwrite=false, ztest Equal/LEqual, matching cull/depth_clip/depth_bias, additive blend One/SrcAlpha/Zero
+// + One, no stencil, no fragment depth output, write_mask subset of ForwardBase) defers ForwardAdd passes
+// after ForwardBase and groups them by (light_index, vs, ps, material) to eliminate per-mesh program,
+// blend, depth, scissor, texture, and fragment constant-buffer ping-ponging.
+//
+// Documented opt-in invariants (verified per game/port before enabling):
+// - No overlapping coplanar meshes that depend on strict interleaved ForwardAdd overwrite order.
+// - ForwardBase and ForwardAdd produce matching fragment depth/coverage (no divergent vertex displacement
+//   or discard masks between Base and Add passes).
+// - Additive light accumulation order is order-independent (acceptable FP16 rounding differences across
+//   lights when regrouped by camera light index).
+
+inline bool active_target_has_depth() {
+    // Backbuffer (g_target_rt == nullptr) owns a depth-stencil attachment on both D3D11 and GXM.
+    // Offscreen RenderTextures have depth storage only when depth_format != fmt::None and depth exists.
+    return !detail::g_target_rt ||
+           (detail::g_target_rt->depth_format != fmt::None && detail::g_target_rt->depth != nullptr);
+}
 
 bool is_safe_opaque_base_state(const gfx::PipelineState& st, const gfx::Program* ps) {
+    if (!ps || ps->writes_depth) return false;
     if (!st.zwrite || st.stencil.enabled || st.scissor) return false;
     // Reversed-Z: 5 = ShaderLab Less, 7 = ShaderLab LEqual.
     if (st.ztest != 5 && st.ztest != 7) return false;
@@ -4687,10 +4704,14 @@ bool is_safe_opaque_base_state(const gfx::PipelineState& st, const gfx::Program*
 
 bool is_safe_opaque_add_state(const gfx::PipelineState& add_st, const gfx::Program* add_ps,
                               const gfx::PipelineState& base_st, const gfx::Program* base_ps) {
+    if (!add_ps || !base_ps || add_ps->writes_depth || base_ps->writes_depth) return false;
     if (add_st.zwrite || add_st.stencil.enabled || add_st.scissor) return false;
-    // Reversed-Z: 3 = ShaderLab Equal, 7 = ShaderLab LEqual.
+    // Reversed-Z: 3 = ShaderLab Equal, 7 = ShaderLab LEqual (matching standard forward lighting).
     if (add_st.ztest != 3 && add_st.ztest != 7) return false;
-    if (add_st.offset_factor != base_st.offset_factor || add_st.offset_units != base_st.offset_units) return false;
+    // Require matching rasterizer depth/coverage state between ForwardBase and ForwardAdd.
+    if (add_st.cull != base_st.cull || add_st.depth_clip != base_st.depth_clip) return false;
+    if (!(add_st.offset_factor == base_st.offset_factor) || !(add_st.offset_units == base_st.offset_units))
+        return false;
     const gfx::BlendState ab = gfx::draw_blend(add_ps, add_st.blend);
     const gfx::BlendState bb = gfx::draw_blend(base_ps, base_st.blend);
     if ((ab.write_mask & ~bb.write_mask) != 0) return false;
@@ -4734,6 +4755,7 @@ struct OpaqueForwardAddBatch {
     std::vector<gfx::DrawIndexRange> ranges;
     std::vector<uint32_t> order;
     gfx::Device* dev = nullptr;
+    const RenderTexture* target_rt = nullptr;
     uint64_t cam_gl_ver = 0;
     uint8_t pending_write_mask = 0;
 
@@ -4742,6 +4764,7 @@ struct OpaqueForwardAddBatch {
         attribs.clear();
         ranges.clear();
         dev = nullptr;
+        target_rt = nullptr;
         cam_gl_ver = 0;
         pending_write_mask = 0;
     }
@@ -4751,6 +4774,10 @@ OpaqueForwardAddBatch g_opaque_fwdadd_batch;
 bool g_opaque_fwdadd_defer_active = false;
 int g_opaque_fwdadd_override = -1;
 
+inline bool opaque_forward_add_can_defer() {
+    return g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled() && active_target_has_depth();
+}
+
 void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t light_index,
                                 const LightBlock* light_block, bool has_scissor, const gfx::Viewport& scissor,
                                 Material* material, const ShaderData& sd, const ShaderPass& add_pass,
@@ -4759,11 +4786,13 @@ void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t li
                                 const gfx::DrawCall& call, const gfx::DrawIndexRange* ranges, size_t range_count) {
     auto& b = g_opaque_fwdadd_batch;
     if (detail::g_opaque_fwdadd_has_pending &&
-        (b.dev != dev || b.cam_gl_ver != cam.gl_ver || b.entries.size() >= OpaqueForwardAddBatch::kMaxEntries)) {
+        (b.dev != dev || b.target_rt != detail::g_target_rt || b.cam_gl_ver != cam.gl_ver ||
+         b.entries.size() >= OpaqueForwardAddBatch::kMaxEntries)) {
         detail::flush_opaque_forward_add();
     }
     if (!detail::g_opaque_fwdadd_has_pending) {
         b.dev = dev;
+        b.target_rt = detail::g_target_rt;
         b.cam_gl_ver = cam.gl_ver;
     }
     OpaqueForwardAddEntry e;
@@ -4809,7 +4838,7 @@ bool g_opaque_fwdadd_has_pending = false;
 
 bool opaque_forward_add_batch_enabled() {
     if (g_opaque_fwdadd_override >= 0) return g_opaque_fwdadd_override != 0;
-    static const bool on = env_switch("RADICAL_OPAQUE_FWDADD_BATCH", true);
+    static const bool on = env_switch("RADICAL_OPAQUE_FWDADD_BATCH", false);
     return on;
 }
 
@@ -7374,8 +7403,8 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
     bool defer_lm_add = false;
     Material::PassCache* lm_add_entries[int(AddKind::Count)] = {};
     uint8_t lm_add_write_masks[int(AddKind::Count)] = {};
-    const bool check_lm_defer =
-        (g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled()) || detail::g_opaque_fwdadd_has_pending;
+    const bool want_lm_defer = opaque_forward_add_can_defer();
+    const bool check_lm_defer = want_lm_defer || detail::g_opaque_fwdadd_has_pending;
     if (check_lm_defer) {
         bool safe_in_opaque_run = false;
         if (flm.count == 1 && flm.grab_pass_index < 0 && !has_overrides && material->queue() <= 2500 &&
@@ -7415,7 +7444,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                         }
                         if (!all_adds_safe) {
                             safe_in_opaque_run = false;
-                        } else if (g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled()) {
+                        } else if (want_lm_defer) {
                             defer_lm_add = true;
                         }
                     }
@@ -7854,7 +7883,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
         flush_legacy_prepass();
         if (pc->grab_pass_index >= 0) grab(sub.passes[size_t(pc->grab_pass_index)]);
         if (pc->lit_base) {
-            const bool want_defer = g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled();
+            const bool want_defer = opaque_forward_add_can_defer();
             if (!has_overrides && (!extra_keywords || extra_keywords->empty()) && pc->grab_pass_index < 0 &&
                 (want_defer || detail::g_opaque_fwdadd_has_pending)) {
                 const int base_index = pc->single_pass_index;

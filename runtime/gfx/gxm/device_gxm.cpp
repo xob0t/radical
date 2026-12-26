@@ -3003,6 +3003,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
         return nullptr;
     }
     p->serial = next_program_serial_++;
+    p->writes_depth = !is_vertex && sceGxmProgramIsDepthReplaceUsed(p->gxp) != SCE_FALSE;
     p->default_uniform_bytes = sceGxmProgramGetDefaultUniformBufferSize(p->gxp);
     unsigned n = sceGxmProgramGetParameterCount(p->gxp);
     for (unsigned i = 0; i < n; i++) {

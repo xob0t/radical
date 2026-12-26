@@ -1,24 +1,32 @@
-// Unit tests for opaque ForwardBase/ForwardAdd de-interleaving, with_default_normals fast path,
-// and opaque static-batch scan skipping:
-// 1. Opaque lit meshes sharing materials with 2 point lights (different scissor rects) emit all
+// Unit tests for opt-in opaque ForwardBase/ForwardAdd de-interleaving (RADICAL_OPAQUE_FWDADD_BATCH=1),
+// with_default_normals fast path, and opaque static-batch scan skipping:
+// 1. RADICAL_OPAQUE_FWDADD_BATCH defaults to OFF (interleaved) when unset.
+// 2. Opaque lit meshes sharing materials with 2 point lights (different scissor rects) emit all
 //    ForwardBase passes consecutively followed by ForwardAdd passes grouped by (light_index, vs, ps, material),
-//    with bit-identical CB bytes, textures, samplers, pipeline state, and scissor rects vs interleaved mode.
-// 2. Multiple lights with distinct scissor rects + a directional ForwardAdd light switch scissor rects
+//    with exact 4-lane vector uniforms (rows=4, cols=1) and bit-identical CB bytes, textures, samplers,
+//    pipeline state, and scissor rects vs interleaved mode.
+// 3. Multiple lights with distinct scissor rects + a directional ForwardAdd light switch scissor rects
 //    once per light group and cleanly disable scissor afterward.
-// 3. Non-deferrable draws (transparents, zwrite=false, stencil, GrabPass, MaterialPropertyBlock,
-//    non-additive ForwardAdd blend, ForwardAdd zwrite=true, ColorMask 0 depth-only) flush cleanly before
-//    drawing, while safe opaque unlit meshes do not split an opaque ForwardAdd batch.
-// 4. Lightmapped opaque lit meshes (LIGHTMAP_ON + realtime point lights) batch ForwardAdd cleanly
+// 4. Non-deferrable barriers & tightened depth/coverage compatibility guards (transparents, zwrite=false,
+//    stencil, GrabPass, MaterialPropertyBlock, non-additive ForwardAdd blend, ForwardAdd zwrite=true,
+//    ColorMask 0, mismatched cull/depth_clip/depth_bias, non-Equal/LEqual ForwardAdd ztest, and
+//    fragment writes_depth / SV_Depth on both ordinary and lightmapped paths) flush cleanly.
+// 5. Color-only RenderTexture (depth_format = fmt::None) never defers ForwardAdd even when
+//    RADICAL_OPAQUE_FWDADD_BATCH=1, preventing light bleed across overwritten pixels.
+// 6. Deterministic software reversed-Z depth/blend/scissor framebuffer parity across non-coplanar
+//    front-to-back & back-to-front opaque meshes, mixed color masks, and depthless target bypass.
+// 7. Lightmapped opaque lit meshes (LIGHTMAP_ON + realtime point lights) batch ForwardAdd cleanly
 //    alongside non-lightmapped opaque lit meshes.
-// 5. with_default_normals fast path: Mesh::geometry sets present_semantics so meshes with Normal+Tangent
-//    (or Normal-only meshes whose VS does not read Tangent) skip attrib scanning and constant stream injection,
-//    while meshes missing a required Normal or Tangent still receive default (0,0,-1) / (1,0,0,-1).
-// 6. Static-batch scan skip when batch_count == 0 and full static-batch coalescing + ForwardAdd batching
-//    when batch_count > 0.
+// 8. with_default_normals fast path: Mesh::geometry sets present_semantics accurately and skips
+//    unnecessary constant streams.
+// 9. Static-batch scan skip when batch_count == 0, full coalescing when batch_count > 0, and
+//    invalidation when SetStaticBatchInfo runs during OnPreRender callbacks.
+// 10. SkinnedMeshRenderer opaque lit draws preserve distinct transient VB slices across deferred Add.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -58,10 +66,17 @@ struct RecordedDraw {
     gfx::Program* ps = nullptr;
     gfx::PipelineState state{};
     gfx::Viewport scissor{};
+    bool has_depth = true;
     int stream_count = 0;
     gfx::VertexStream streams[16]{};
     int attrib_count = 0;
     std::vector<gfx::VertexAttrib> attribs;
+    gfx::Buffer* index_buffer = nullptr;
+    bool index32 = false;
+    uint32_t index_count = 0;
+    uint32_t first_index = 0;
+    int32_t base_vertex = 0;
+    std::vector<gfx::DrawIndexRange> ranges;
     std::map<std::pair<int, int>, std::vector<uint8_t>> cbs;
     std::map<std::pair<int, int>, gfx::Texture*> textures;
     std::map<std::pair<int, int>, gfx::Sampler> samplers;
@@ -74,6 +89,7 @@ struct SpyDevice final : gfx::Device {
     std::map<std::pair<int, int>, gfx::Texture*> cur_tex;
     std::map<std::pair<int, int>, gfx::Sampler> cur_smp;
     gfx::Viewport cur_scissor{};
+    bool cur_has_depth = true;
     int set_scissor_calls = 0;
     int grab_copies = 0;
     std::vector<std::string> events;
@@ -128,7 +144,10 @@ struct SpyDevice final : gfx::Device {
         p->stage = stage;
         return p;
     }
-    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+    void set_render_target(gfx::Texture* color, gfx::Texture* depth) override {
+        // Matches D3D11/GXM: backbuffer (both null) has a depth buffer; offscreen RT has depth iff depth != nullptr.
+        cur_has_depth = (!color && !depth) || (depth != nullptr);
+    }
     void target_size(int& w, int& h) const override { w = 128; h = 128; }
     void set_viewport(const gfx::Viewport&) override {}
     void set_scissor(const gfx::Viewport& v) override {
@@ -155,10 +174,17 @@ struct SpyDevice final : gfx::Device {
         rd.ps = c.ps;
         rd.state = c.state;
         rd.scissor = cur_scissor;
+        rd.has_depth = cur_has_depth;
         rd.stream_count = c.stream_count;
         for (int i = 0; i < std::clamp(c.stream_count, 0, 16); ++i) rd.streams[i] = c.streams[i];
         rd.attrib_count = c.attrib_count;
         if (c.attribs && c.attrib_count > 0) rd.attribs.assign(c.attribs, c.attribs + c.attrib_count);
+        rd.index_buffer = c.index_buffer;
+        rd.index32 = c.index32;
+        rd.index_count = c.index_count;
+        rd.first_index = c.first_index;
+        rd.base_vertex = c.base_vertex;
+        if (ranges && range_count > 0) rd.ranges.assign(ranges, ranges + range_count);
         rd.cbs = cur_cbs;
         rd.textures = cur_tex;
         rd.samplers = cur_smp;
@@ -222,8 +248,8 @@ CBParam make_vec4_param(const char* name, int offset) {
     p.prop = property_id(name);
     p.name = name;
     p.offset = offset;
-    p.rows = 1;
-    p.columns = 4;
+    p.rows = 4;
+    p.columns = 1;
     return p;
 }
 
@@ -232,6 +258,11 @@ struct LitShaderSpec {
     int render_queue = 2000;
     bool base_zwrite = true;
     uint8_t base_ztest = 4;   // ShaderLab LEqual -> reversed-Z 7
+    uint8_t base_cull = 2;    // Back
+    bool base_zclip = true;
+    float base_offset_factor = 0.0f;
+    float base_offset_units = 0.0f;
+    bool base_writes_depth = false;
     uint8_t base_src = 1;     // One
     uint8_t base_dst = 0;     // Zero
     uint8_t base_col_mask = 15;
@@ -239,6 +270,11 @@ struct LitShaderSpec {
     bool has_add_pass = true;
     bool add_zwrite = false;
     uint8_t add_ztest = 4;    // ShaderLab LEqual -> reversed-Z 7
+    uint8_t add_cull = 2;     // Back
+    bool add_zclip = true;
+    float add_offset_factor = 0.0f;
+    float add_offset_units = 0.0f;
+    bool add_writes_depth = false;
     uint8_t add_src = 1;      // One
     uint8_t add_dst = 1;      // One
     uint8_t add_col_mask = 15;
@@ -293,12 +329,14 @@ Shader* make_test_shader(SpyDevice& dev, ObjectJanitor& j, const LitShaderSpec& 
         return vs;
     };
 
-    auto make_ps = [&](const std::string& label, std::vector<uint16_t> kws, bool reads_light, bool reads_lm) {
+    auto make_ps = [&](const std::string& label, std::vector<uint16_t> kws, bool reads_light, bool reads_lm,
+                       bool writes_depth) {
         ProgramVariant ps;
         ps.materialized = true;
         ps.keywords = std::move(kws);
         ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
         ps.program->debug_name = label;
+        ps.program->writes_depth = writes_depth;
         CBLayout cb0;
         cb0.slot = 0;
         cb0.size = 64;
@@ -334,6 +372,10 @@ Shader* make_test_shader(SpyDevice& dev, ObjectJanitor& j, const LitShaderSpec& 
         if (is_lit) base.tags["LightMode"] = "ForwardBase";
         base.state.zwrite.value = spec.base_zwrite ? 1.0f : 0.0f;
         base.state.ztest.value = float(spec.base_ztest);
+        base.state.cull.value = float(spec.base_cull);
+        base.state.zclip.value = spec.base_zclip ? 1.0f : 0.0f;
+        base.state.offset_factor.value = spec.base_offset_factor;
+        base.state.offset_units.value = spec.base_offset_units;
         base.state.src.value = float(spec.base_src);
         base.state.dst.value = float(spec.base_dst);
         base.state.src_alpha.value = float(spec.base_src);
@@ -347,10 +389,10 @@ Shader* make_test_shader(SpyDevice& dev, ObjectJanitor& j, const LitShaderSpec& 
         }
         base.vs.variants.push_back(make_vs(spec.name + ":BaseVS", is_lit ? std::vector<uint16_t>{kDir} : std::vector<uint16_t>{}));
         base.ps.variants.push_back(make_ps(spec.name + ":Base", is_lit ? std::vector<uint16_t>{kDir} : std::vector<uint16_t>{},
-                                           is_lit, false));
+                                           is_lit, false, spec.base_writes_depth));
         if (spec.support_lightmap) {
             base.vs.variants.push_back(make_vs(spec.name + ":LmBaseVS", {kDir, kLm}));
-            base.ps.variants.push_back(make_ps(spec.name + ":LmBase", {kDir, kLm}, true, true));
+            base.ps.variants.push_back(make_ps(spec.name + ":LmBase", {kDir, kLm}, true, true, spec.base_writes_depth));
         }
         sub.passes.push_back(std::move(base));
     }
@@ -361,17 +403,21 @@ Shader* make_test_shader(SpyDevice& dev, ObjectJanitor& j, const LitShaderSpec& 
         add.tags["LightMode"] = "ForwardAdd";
         add.state.zwrite.value = spec.add_zwrite ? 1.0f : 0.0f;
         add.state.ztest.value = float(spec.add_ztest);
+        add.state.cull.value = float(spec.add_cull);
+        add.state.zclip.value = spec.add_zclip ? 1.0f : 0.0f;
+        add.state.offset_factor.value = spec.add_offset_factor;
+        add.state.offset_units.value = spec.add_offset_units;
         add.state.src.value = float(spec.add_src);
         add.state.dst.value = float(spec.add_dst);
         add.state.src_alpha.value = float(spec.add_src);
         add.state.dst_alpha.value = float(spec.add_dst);
         add.state.col_mask.value = float(spec.add_col_mask);
         add.vs.variants.push_back(make_vs(spec.name + ":AddPointVS", {kPoint}));
-        add.ps.variants.push_back(make_ps(spec.name + ":AddPoint", {kPoint}, true, false));
+        add.ps.variants.push_back(make_ps(spec.name + ":AddPoint", {kPoint}, true, false, spec.add_writes_depth));
         add.vs.variants.push_back(make_vs(spec.name + ":AddDirVS", {kDir}));
-        add.ps.variants.push_back(make_ps(spec.name + ":AddDir", {kDir}, true, false));
+        add.ps.variants.push_back(make_ps(spec.name + ":AddDir", {kDir}, true, false, spec.add_writes_depth));
         add.vs.variants.push_back(make_vs(spec.name + ":AddSpotVS", {kSpot}));
-        add.ps.variants.push_back(make_ps(spec.name + ":AddSpot", {kSpot}, true, false));
+        add.ps.variants.push_back(make_ps(spec.name + ":AddSpot", {kSpot}, true, false, spec.add_writes_depth));
         sub.passes.push_back(std::move(add));
     }
 
@@ -439,12 +485,13 @@ Light* add_light(ObjectJanitor& j, Light::Type type, Vector3 pos, float range, C
     return l;
 }
 
-Camera* make_ortho_camera(ObjectJanitor& j, float ortho_size = 10.0f) {
+Camera* make_ortho_camera(ObjectJanitor& j, float ortho_size = 10.0f,
+                          int32_t depth_format = fmt::D24_UNorm_S8_UInt) {
     auto* rt = j.track(new RenderTexture());
     rt->width = 128;
     rt->height = 128;
     rt->color_format = fmt::R8G8B8A8_UNorm;
-    rt->depth_format = fmt::D24_UNorm_S8_UInt;
+    rt->depth_format = depth_format;
     rt->create();
 
     auto* go = j.track(new GameObject());
@@ -506,6 +553,206 @@ void prepare_camera_render(Camera* cam) {
     note_light_changed();
     begin_camera_lighting();
     (void)cam;
+}
+
+// Deterministic software reversed-Z depth/blend/scissor framebuffer reference model over RecordedDraw.
+struct SoftwareFramebuffer {
+    static constexpr int kW = 128;
+    static constexpr int kH = 128;
+    std::vector<float> rgba;   // kW * kH * 4
+    std::vector<float> depth;  // kW * kH (reversed-Z: cleared to 0.0f)
+    int shaded_pixels = 0;
+
+    SoftwareFramebuffer() : rgba(size_t(kW * kH * 4), 0.0f), depth(size_t(kW * kH), 0.0f) {}
+
+    bool equals(const SoftwareFramebuffer& o) const { return rgba == o.rgba && depth == o.depth; }
+};
+
+bool depth_compare_pass(uint8_t func, float src_z, float dst_z) {
+    switch (func) {
+        case 1: return false;             // Never
+        case 2: return src_z < dst_z;     // Less
+        case 3: return src_z == dst_z;    // Equal
+        case 4: return src_z <= dst_z;    // LEqual
+        case 5: return src_z > dst_z;     // Greater
+        case 6: return src_z != dst_z;    // NotEqual
+        case 7: return src_z >= dst_z;    // GEqual
+        default: return true;             // Disabled (0) / Always (8)
+    }
+}
+
+float blend_factor_val(uint8_t mode, float sc, float sa, float dc, float da) {
+    switch (mode) {
+        case 0: return 0.0f;          // Zero
+        case 1: return 1.0f;          // One
+        case 2: return dc;            // DstColor
+        case 3: return sc;            // SrcColor
+        case 4: return 1.0f - dc;     // OneMinusDstColor
+        case 5: return sa;            // SrcAlpha
+        case 6: return 1.0f - sc;     // OneMinusSrcColor
+        case 7: return da;            // DstAlpha
+        case 8: return 1.0f - da;     // OneMinusDstAlpha
+        case 10: return 1.0f - sa;    // OneMinusSrcAlpha
+        default: return 1.0f;
+    }
+}
+
+float apply_blend_op(uint8_t op, float s, float d) {
+    switch (op) {
+        case 1: return s - d;                 // Subtract
+        case 2: return d - s;                 // ReverseSubtract
+        case 3: return std::min(s, d);        // Min
+        case 4: return std::max(s, d);        // Max
+        default: return s + d;                // Add
+    }
+}
+
+SoftwareFramebuffer rasterize_recorded_draws(const std::vector<RecordedDraw>& draws, float ortho_size = 10.0f,
+                                             float cam_z = -10.0f, float near_clip = 0.1f, float far_clip = 100.0f) {
+    SoftwareFramebuffer fb;
+    for (const RecordedDraw& d : draws) {
+        if (d.stream_count <= 0 || !d.streams[0].buffer || !d.index_buffer) continue;
+        const auto* vb = static_cast<const TestBuffer*>(d.streams[0].buffer);
+        const auto* ib = static_cast<const TestBuffer*>(d.index_buffer);
+        const uint32_t stride = d.streams[0].stride ? d.streams[0].stride : 12u;
+        const uint32_t vb_off = d.streams[0].offset;
+
+        Matrix4 world = Matrix4::identity();
+        if (auto it = d.cbs.find({int(gfx::Stage::Vertex), 0}); it != d.cbs.end() && it->second.size() >= 64) {
+            std::memcpy(world.m, it->second.data(), 64);
+        }
+        float col[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float lcol[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (auto it = d.cbs.find({int(gfx::Stage::Fragment), 0}); it != d.cbs.end()) {
+            for (int c = 0; c < 4; ++c) col[c] = read_f32(it->second, size_t(c * 4));
+            for (int c = 0; c < 4; ++c) lcol[c] = read_f32(it->second, 32u + size_t(c * 4));
+        }
+        const bool is_add = d.ps && d.ps->debug_name.find(":Add") != std::string::npos;
+        float frag[4];
+        for (int c = 0; c < 4; ++c) frag[c] = is_add ? (col[c] * lcol[c]) : col[c];
+
+        std::vector<gfx::DrawIndexRange> ranges = d.ranges;
+        if (ranges.empty()) ranges.push_back({d.first_index, d.index_count});
+
+        auto fetch_vertex = [&](uint32_t idx, float& sx, float& sy, float& sz) {
+            const int32_t vi = int32_t(idx) + d.base_vertex;
+            const size_t off = size_t(vb_off) + size_t(vi) * stride;
+            float p[3] = {0, 0, 0};
+            if (off + 12 <= vb->data.size()) std::memcpy(p, vb->data.data() + off, 12);
+            const Vector3 wp = world.point({p[0], p[1], p[2]});
+            const float x_ndc = wp.x / ortho_size;
+            const float y_ndc = wp.y / ortho_size;
+            const float z_cam = wp.z - cam_z;
+            sx = (0.5f + 0.5f * x_ndc) * float(SoftwareFramebuffer::kW);
+            sy = (0.5f + 0.5f * y_ndc) * float(SoftwareFramebuffer::kH);
+            sz = (far_clip - z_cam) / (far_clip - near_clip);  // reversed-Z in [0, 1]
+        };
+
+        const int clip_x0 = d.state.scissor ? std::max(0, d.scissor.x) : 0;
+        const int clip_y0 = d.state.scissor ? std::max(0, d.scissor.y) : 0;
+        const int clip_x1 = d.state.scissor ? std::min(SoftwareFramebuffer::kW, d.scissor.x + d.scissor.width)
+                                            : SoftwareFramebuffer::kW;
+        const int clip_y1 = d.state.scissor ? std::min(SoftwareFramebuffer::kH, d.scissor.y + d.scissor.height)
+                                            : SoftwareFramebuffer::kH;
+
+        for (const gfx::DrawIndexRange& r : ranges) {
+            for (uint32_t t = 0; t + 2 < r.index_count; t += 3) {
+                uint32_t idx[3] = {};
+                for (int k = 0; k < 3; ++k) {
+                    const uint32_t ii = r.first_index + t + uint32_t(k);
+                    if (d.index32) {
+                        std::memcpy(&idx[k], ib->data.data() + size_t(ii) * 4, 4);
+                    } else {
+                        uint16_t v16 = 0;
+                        std::memcpy(&v16, ib->data.data() + size_t(ii) * 2, 2);
+                        idx[k] = v16;
+                    }
+                }
+                float x0, y0, z0, x1, y1, z1, x2, y2, z2;
+                fetch_vertex(idx[0], x0, y0, z0);
+                fetch_vertex(idx[1], x1, y1, z1);
+                fetch_vertex(idx[2], x2, y2, z2);
+                const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if (area == 0.0f) continue;
+                const float sign = area > 0.0f ? 1.0f : -1.0f;
+                const float inv_area = 1.0f / area;
+
+                const int min_x = std::max(clip_x0, int(std::floor(std::min({x0, x1, x2}))));
+                const int max_x = std::min(clip_x1 - 1, int(std::ceil(std::max({x0, x1, x2}))));
+                const int min_y = std::max(clip_y0, int(std::floor(std::min({y0, y1, y2}))));
+                const int max_y = std::min(clip_y1 - 1, int(std::ceil(std::max({y0, y1, y2}))));
+
+                for (int py = min_y; py <= max_y; ++py) {
+                    const float cy = float(py) + 0.5f;
+                    for (int px = min_x; px <= max_x; ++px) {
+                        const float cx = float(px) + 0.5f;
+                        const float e0 = ((x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1)) * sign;
+                        const float e1 = ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sign;
+                        const float e2 = ((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sign;
+                        if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) continue;
+                        const float w0 = (e0 * sign) * inv_area;
+                        const float w1 = (e1 * sign) * inv_area;
+                        const float w2 = (e2 * sign) * inv_area;
+                        const float z = w0 * z0 + w1 * z1 + w2 * z2;
+
+                        const size_t pidx = size_t(py * SoftwareFramebuffer::kW + px);
+                        if (d.has_depth && !depth_compare_pass(d.state.ztest, z, fb.depth[pidx])) continue;
+                        if (d.has_depth && d.state.zwrite) fb.depth[pidx] = z;
+
+                        const gfx::BlendState& bs = d.state.blend;
+                        float* dst = &fb.rgba[pidx * 4];
+                        const float da = dst[3];
+                        const float sa = frag[3];
+                        const uint8_t chan_bits[4] = {8u, 4u, 2u, 1u};  // R, G, B, A
+                        for (int c = 0; c < 4; ++c) {
+                            if ((bs.write_mask & chan_bits[c]) == 0) continue;
+                            if (!bs.enabled()) {
+                                dst[c] = frag[c];
+                            } else {
+                                const uint8_t sf = (c == 3) ? bs.src_alpha : bs.src;
+                                const uint8_t df = (c == 3) ? bs.dst_alpha : bs.dst;
+                                const uint8_t op = (c == 3) ? bs.op_alpha : bs.op;
+                                const float s_term = frag[c] * blend_factor_val(sf, frag[c], sa, dst[c], da);
+                                const float d_term = dst[c] * blend_factor_val(df, frag[c], sa, dst[c], da);
+                                dst[c] = apply_blend_op(op, s_term, d_term);
+                            }
+                        }
+                        ++fb.shaded_pixels;
+                    }
+                }
+            }
+        }
+    }
+    return fb;
+}
+
+// 0. Default opt-in behavior: RADICAL_OPAQUE_FWDADD_BATCH defaults to OFF (interleaved) when unset.
+void test_default_opt_in_off(SpyDevice& spy) {
+    ObjectJanitor j;
+    Camera* cam = make_ortho_camera(j, 10.0f);
+    Shader* sh = make_test_shader(spy, j, make_spec("Test/DefaultOff", 2000));
+    Material* mat = make_material(j, sh, {0.8f, 0.4f, 0.2f, 1.0f});
+    Mesh* mesh = make_mesh(j, true, true);
+
+    add_mesh_object(j, mesh, mat, {0.0f, 0.0f, 1.0f});
+    add_mesh_object(j, mesh, mat, {0.5f, 0.0f, 2.0f});
+    add_light(j, Light::Point, {0.0f, 0.0f, 1.5f}, 10.0f, {0.0f, 1.0f, 0.0f, 1.0f});
+
+    detail::set_opaque_forward_add_batch_for_test(-1);
+    const char* env = std::getenv("RADICAL_OPAQUE_FWDADD_BATCH");
+    if (!env || !env[0]) {
+        expect(!detail::opaque_forward_add_batch_enabled(),
+               "default opt-in: RADICAL_OPAQUE_FWDADD_BATCH defaults to OFF when unset");
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        expect_eq(spy.events.size(), size_t(4), "default opt-in: 2 Base + 2 Add draws");
+        if (spy.events.size() == 4) {
+            expect(spy.events[0] == "Test/DefaultOff:Base" && spy.events[1] == "Test/DefaultOff:AddPoint" &&
+                       spy.events[2] == "Test/DefaultOff:Base" && spy.events[3] == "Test/DefaultOff:AddPoint",
+                   "default opt-in: unset env keeps opaque draws strictly interleaved");
+        }
+    }
 }
 
 // 1. Opaque ForwardBase/ForwardAdd de-interleaving & grouping by (light_index, vs, ps, material).
@@ -571,17 +818,48 @@ void test_opaque_forward_add_deinterleave_and_grouping(SpyDevice& spy) {
     expect(last8_add, "deinterleave: ON runs all 8 ForwardAdd draws after ForwardBase with additive blend + scissor");
 
     // Group 0 (draws 4..7): identical light uniforms & scissor rect, and grouped by shader/material (2+2 contiguous).
-    auto light_r = [](const RecordedDraw& d) { return read_f32(d.cbs.at({int(gfx::Stage::Fragment), 0}), 32); };
-    auto light_g = [](const RecordedDraw& d) { return read_f32(d.cbs.at({int(gfx::Stage::Fragment), 0}), 36); };
+    auto light_c = [](const RecordedDraw& d, int comp) {
+        return read_f32(d.cbs.at({int(gfx::Stage::Fragment), 0}), 32u + size_t(comp * 4));
+    };
+    auto mat_c = [](const RecordedDraw& d, int comp) {
+        return read_f32(d.cbs.at({int(gfx::Stage::Fragment), 0}), size_t(comp * 4));
+    };
+    // Verify exact 4-lane vector uniform packing independently of batching parity (Finding #6):
+    // red light = (1, 0, 0, 1), green light = (0, 1, 0, 1), material A = (1.0, 0.2, 0.1, 1.0), B = (0.2, 1.0, 0.3, 1.0).
+    auto check_exact_uniforms = [&](const std::vector<RecordedDraw>& draws, const char* tag) {
+        int red_add = 0, green_add = 0, matA_ok = 0, matB_ok = 0;
+        for (const auto& d : draws) {
+            if (d.ps && d.ps->debug_name.find(":AddPoint") != std::string::npos) {
+                const float r = light_c(d, 0), g = light_c(d, 1), b = light_c(d, 2), a = light_c(d, 3);
+                if (r == 1.0f && g == 0.0f && b == 0.0f && a == 1.0f) ++red_add;
+                if (r == 0.0f && g == 1.0f && b == 0.0f && a == 1.0f) ++green_add;
+            }
+            if (d.ps && d.ps->debug_name == "Test/OpaqueA:Base") {
+                if (mat_c(d, 0) == 1.0f && mat_c(d, 1) == 0.2f && mat_c(d, 2) == 0.1f && mat_c(d, 3) == 1.0f)
+                    ++matA_ok;
+            }
+            if (d.ps && d.ps->debug_name == "Test/OpaqueB:Base") {
+                if (mat_c(d, 0) == 0.2f && mat_c(d, 1) == 1.0f && mat_c(d, 2) == 0.3f && mat_c(d, 3) == 1.0f)
+                    ++matB_ok;
+            }
+        }
+        expect_eq(red_add, 4, (std::string(tag) + ": 4 exact (1,0,0,1) red light Add draws").c_str());
+        expect_eq(green_add, 4, (std::string(tag) + ": 4 exact (0,1,0,1) green light Add draws").c_str());
+        expect_eq(matA_ok, 2, (std::string(tag) + ": 2 exact 4-lane _Color draws for matA").c_str());
+        expect_eq(matB_ok, 2, (std::string(tag) + ": 2 exact 4-lane _Color draws for matB").c_str());
+    };
+    check_exact_uniforms(off_draws, "uniforms OFF");
+    check_exact_uniforms(on_draws, "uniforms ON");
+
     bool g0_same_light = true, g1_same_light = true;
     for (size_t i = 5; i < 8; ++i) {
-        g0_same_light = g0_same_light && light_r(on_draws[i]) == light_r(on_draws[4]) &&
-                        light_g(on_draws[i]) == light_g(on_draws[4]) &&
+        g0_same_light = g0_same_light && light_c(on_draws[i], 0) == light_c(on_draws[4], 0) &&
+                        light_c(on_draws[i], 1) == light_c(on_draws[4], 1) &&
                         same_viewport(on_draws[i].scissor, on_draws[4].scissor);
     }
     for (size_t i = 9; i < 12; ++i) {
-        g1_same_light = g1_same_light && light_r(on_draws[i]) == light_r(on_draws[8]) &&
-                        light_g(on_draws[i]) == light_g(on_draws[8]) &&
+        g1_same_light = g1_same_light && light_c(on_draws[i], 0) == light_c(on_draws[8], 0) &&
+                        light_c(on_draws[i], 1) == light_c(on_draws[8], 1) &&
                         same_viewport(on_draws[i].scissor, on_draws[8].scissor);
     }
     expect(g0_same_light && g1_same_light, "deinterleave: ForwardAdd draws grouped cleanly by light_index");
@@ -817,6 +1095,211 @@ void test_non_deferrable_barriers(SpyDevice& spy) {
         check_flush_barrier("barrier ForwardAdd zwrite=true: flushes before unsafe add pass", s, false,
                             "BadAddZWrite:Base");
     }
+    // 3d. Tightened depth/coverage compatibility guards (Finding #3): cull, depth_clip, depth_bias,
+    //     non-Equal/LEqual ForwardAdd ztest, and fragment writes_depth (SV_Depth / GXM depth replace).
+    {
+        LitShaderSpec s;
+        s.name = "CullMismatch";
+        s.base_cull = 2;  // Back
+        s.add_cull = 0;   // Off
+        check_flush_barrier("guard cull mismatch: flushes before mismatched cull ForwardAdd", s, false,
+                            "CullMismatch:Base");
+    }
+    {
+        LitShaderSpec s;
+        s.name = "DepthClipMismatch";
+        s.base_zclip = true;
+        s.add_zclip = false;
+        check_flush_barrier("guard depth_clip mismatch: flushes before mismatched depth_clip ForwardAdd", s, false,
+                            "DepthClipMismatch:Base");
+    }
+    {
+        LitShaderSpec s;
+        s.name = "BiasMismatch";
+        s.base_offset_factor = 0.0f;
+        s.add_offset_factor = -1.0f;
+        check_flush_barrier("guard depth_bias mismatch: flushes before mismatched offset_factor ForwardAdd", s, false,
+                            "BiasMismatch:Base");
+    }
+    {
+        LitShaderSpec s;
+        s.name = "AddZTestAlways";
+        s.add_ztest = 8;  // Always (not Equal/LEqual)
+        check_flush_barrier("guard ForwardAdd ztest=Always: flushes before non-Equal/LEqual ForwardAdd", s, false,
+                            "AddZTestAlways:Base");
+    }
+    {
+        LitShaderSpec s;
+        s.name = "AddZTestLess";
+        s.add_ztest = 2;  // Less -> reversed-Z Greater (5), not Equal/LEqual
+        check_flush_barrier("guard ForwardAdd ztest=Less: flushes before non-Equal/LEqual ForwardAdd", s, false,
+                            "AddZTestLess:Base");
+    }
+    {
+        LitShaderSpec s;
+        s.name = "BaseWritesDepth";
+        s.base_writes_depth = true;
+        check_flush_barrier("guard Base writes_depth (SV_Depth): flushes before depth-writing ForwardBase", s, false,
+                            "BaseWritesDepth:Base");
+    }
+    {
+        LitShaderSpec s;
+        s.name = "AddWritesDepth";
+        s.add_writes_depth = true;
+        check_flush_barrier("guard Add writes_depth (SV_Depth): flushes before depth-writing ForwardAdd", s, false,
+                            "AddWritesDepth:Base");
+    }
+}
+
+// 3b. Color-only RenderTexture (depth_format = fmt::None) never defers ForwardAdd even when opt-in is ON (Finding #2).
+void test_depthless_render_target_stays_interleaved(SpyDevice& spy) {
+    ObjectJanitor j;
+    Camera* cam = make_ortho_camera(j, 10.0f, fmt::None);  // Color-only RT: no depth attachment!
+    Shader* sh = make_test_shader(spy, j, make_spec("NoDepthLit", 2000));
+    Material* matA = make_material(j, sh, {1.0f, 0.1f, 0.1f, 1.0f});
+    Material* matB = make_material(j, sh, {0.1f, 0.2f, 1.0f, 1.0f});
+    Mesh* mesh = make_mesh(j, true, true);
+
+    // Two overlapping meshes at different depths (Z=1 and Z=2).
+    add_mesh_object(j, mesh, matA, {0.0f, 0.0f, 1.0f});
+    add_mesh_object(j, mesh, matB, {0.0f, 0.0f, 2.0f});
+    add_light(j, Light::Point, {0.0f, 0.0f, 1.5f}, 10.0f, {0.0f, 1.0f, 0.0f, 1.0f});
+
+    detail::set_opaque_forward_add_batch_for_test(0);
+    spy.reset_recording();
+    prepare_camera_render(cam);
+    render_camera_scene(cam);
+    const auto off_draws = spy.draws;
+
+    detail::set_opaque_forward_add_batch_for_test(1);
+    spy.reset_recording();
+    prepare_camera_render(cam);
+    render_camera_scene(cam);
+    const auto on_draws = spy.draws;
+    detail::set_opaque_forward_add_batch_for_test(-1);
+
+    expect_eq(on_draws.size(), size_t(4), "depthless RT: 2 Base + 2 Add draws");
+    if (on_draws.size() != 4) return;
+    expect(!on_draws[0].has_depth, "depthless RT: device target reports no depth attachment");
+    expect(on_draws[0].state.zwrite && !on_draws[1].state.zwrite && on_draws[2].state.zwrite &&
+               !on_draws[3].state.zwrite,
+           "depthless RT: stays strictly interleaved (A.Base -> A.Add -> B.Base -> B.Add) even with opt-in ON");
+
+    const SoftwareFramebuffer fb_off = rasterize_recorded_draws(off_draws);
+    const SoftwareFramebuffer fb_on = rasterize_recorded_draws(on_draws);
+    expect(fb_off.shaded_pixels > 0, "depthless RT: software framebuffer rasterized overlapping pixels");
+    expect(fb_off.equals(fb_on), "depthless RT: exact framebuffer parity (no light bleed onto overwritten mesh)");
+
+    // Sanity-check that our framebuffer model WOULD detect bleed if draws had been deferred without depth.
+    std::vector<RecordedDraw> bad_deferred = {off_draws[0], off_draws[2], off_draws[1], off_draws[3]};
+    const SoftwareFramebuffer fb_bad = rasterize_recorded_draws(bad_deferred);
+    expect(!fb_off.equals(fb_bad), "depthless RT: reference model detects bleed if ForwardAdd were deferred");
+}
+
+// 3c. Deterministic software depth/blend framebuffer parity for non-coplanar meshes (front-to-back &
+//     back-to-front) and mixed color write masks (Finding #5).
+void test_software_framebuffer_parity(SpyDevice& spy) {
+    // Front-to-back AND back-to-front overlapping non-coplanar opaque meshes with 2 scissored point lights.
+    for (int order = 0; order < 2; ++order) {
+        ObjectJanitor j;
+        Camera* cam = make_ortho_camera(j, 10.0f);
+        Shader* shA = make_test_shader(spy, j, make_spec("FbOpqA", 2000));
+        Shader* shB = make_test_shader(spy, j, make_spec("FbOpqB", 2000));
+        Material* matA = make_material(j, shA, {0.9f, 0.3f, 0.2f, 1.0f});
+        Material* matB = make_material(j, shB, {0.2f, 0.8f, 0.6f, 1.0f});
+        Mesh* mesh = make_mesh(j, true, true);
+
+        // Two overlapping non-coplanar meshes; reverse their depths on order == 1 to test both submission orders
+        // (using different queues 2000 vs 2001 so back-to-front draws the farther mesh first, then closer mesh).
+        if (order == 0) {
+            add_mesh_object(j, mesh, matA, {0.0f, 0.0f, 1.0f});
+            add_mesh_object(j, mesh, matB, {0.2f, 0.0f, 3.0f});
+        } else {
+            Material* matB_far_first = make_material(j, shB, {0.2f, 0.8f, 0.6f, 1.0f}, 2000);
+            Material* matA_near_second = make_material(j, shA, {0.9f, 0.3f, 0.2f, 1.0f}, 2001);
+            add_mesh_object(j, mesh, matB_far_first, {0.2f, 0.0f, 3.0f});
+            add_mesh_object(j, mesh, matA_near_second, {0.0f, 0.0f, 1.0f});
+        }
+        add_light(j, Light::Point, {-2.0f, 0.0f, 2.0f}, 8.0f, {1.0f, 0.0f, 0.0f, 1.0f});
+        add_light(j, Light::Point, {2.0f, 0.0f, 2.0f}, 8.0f, {0.0f, 1.0f, 0.0f, 1.0f});
+
+        detail::set_opaque_forward_add_batch_for_test(0);
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        const auto off_draws = spy.draws;
+
+        detail::set_opaque_forward_add_batch_for_test(1);
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        const auto on_draws = spy.draws;
+        detail::set_opaque_forward_add_batch_for_test(-1);
+
+        expect_eq(on_draws.size(), size_t(6),
+                  order == 0 ? "fb parity front-to-back: 6 draws" : "fb parity back-to-front: 6 draws");
+        expect(on_draws[0].state.zwrite && on_draws[1].state.zwrite && !on_draws[2].state.zwrite,
+               order == 0 ? "fb parity front-to-back: deferred batch active"
+                          : "fb parity back-to-front: deferred batch active");
+        const SoftwareFramebuffer fb_off = rasterize_recorded_draws(off_draws);
+        const SoftwareFramebuffer fb_on = rasterize_recorded_draws(on_draws);
+        expect(fb_off.shaded_pixels > 0,
+               order == 0 ? "fb parity front-to-back: rasterized non-empty pixels"
+                          : "fb parity back-to-front: rasterized non-empty pixels");
+        expect(fb_off.equals(fb_on),
+               order == 0 ? "fb parity front-to-back: OFF and ON framebuffers are bit-identical"
+                          : "fb parity back-to-front: OFF and ON framebuffers are bit-identical");
+    }
+
+    // Mixed color write masks:
+    // Mesh A writes RGBA (mask 15) in Base & Add; Mesh B writes RGB-only (mask 14) in Base (queue 2001, closer).
+    // Pending Add has alpha bit (1) set, which Mesh B does NOT overwrite -> Mesh B MUST flush A's Add first
+    // so Mesh B's untouched alpha channel matches interleaved execution exactly!
+    {
+        ObjectJanitor j;
+        Camera* cam = make_ortho_camera(j, 10.0f);
+        LitShaderSpec specA = make_spec("MaskRGBA", 2000);
+        specA.base_col_mask = 15;
+        specA.add_col_mask = 15;
+        LitShaderSpec specB = make_spec("MaskRGB", 2001);
+        specB.base_col_mask = 14;  // RGB only, does NOT overwrite Alpha!
+        specB.add_col_mask = 14;
+        Shader* shA = make_test_shader(spy, j, specA);
+        Shader* shB = make_test_shader(spy, j, specB);
+        Material* matA = make_material(j, shA, {0.4f, 0.5f, 0.6f, 0.25f});
+        Material* matB = make_material(j, shB, {0.9f, 0.2f, 0.1f, 0.75f});
+        Mesh* mesh = make_mesh(j, true, true);
+
+        // Farther Mesh A drawn first (queue 2000), nearer Mesh B drawn second (queue 2001).
+        add_mesh_object(j, mesh, matA, {0.0f, 0.0f, 3.0f});
+        add_mesh_object(j, mesh, matB, {0.0f, 0.0f, 1.0f});
+        add_light(j, Light::Point, {0.0f, 0.0f, 2.0f}, 10.0f, {0.5f, 0.5f, 0.5f, 0.5f});
+
+        detail::set_opaque_forward_add_batch_for_test(0);
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        const auto off_draws = spy.draws;
+
+        detail::set_opaque_forward_add_batch_for_test(1);
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        const auto on_draws = spy.draws;
+        detail::set_opaque_forward_add_batch_for_test(-1);
+
+        expect_eq(on_draws.size(), size_t(4), "fb parity mixed color mask: 4 draws");
+        if (on_draws.size() == 4) {
+            // A.Add MUST flush before B.Base because B's write_mask (14) does not cover A.Add's alpha bit (1).
+            expect(on_draws[0].state.zwrite && !on_draws[1].state.zwrite && on_draws[2].state.zwrite &&
+                       !on_draws[3].state.zwrite,
+                   "fb parity mixed color mask: RGB-only Base flushes pending RGBA Add first");
+        }
+        const SoftwareFramebuffer fb_off = rasterize_recorded_draws(off_draws);
+        const SoftwareFramebuffer fb_on = rasterize_recorded_draws(on_draws);
+        expect(fb_off.shaded_pixels > 0, "fb parity mixed color mask: rasterized non-empty pixels");
+        expect(fb_off.equals(fb_on), "fb parity mixed color mask: OFF and ON framebuffers are bit-identical");
+    }
 }
 
 // 4. Lightmapped opaque lit mesh batches ForwardAdd with non-lightmapped opaque lit mesh.
@@ -861,6 +1344,37 @@ void test_lightmapped_opaque_forward_add_batch(SpyDevice& spy) {
     expect(spy.events[0] == "LmLit:LmBase" && spy.events[1] == "LmLit:Base" && spy.events[2] == "LmLit:AddPoint" &&
                spy.events[3] == "LmLit:AddPoint",
            "lightmap batch: lightmapped and non-lightmapped ForwardBase run first, then both ForwardAdd");
+
+    // Lightmapped path also respects tightened depth/coverage guards (writes_depth & cull mismatch).
+    {
+        LitShaderSpec bad_lm;
+        bad_lm.name = "LmBadCull";
+        bad_lm.support_lightmap = true;
+        bad_lm.base_cull = 2;
+        bad_lm.add_cull = 0;
+        Shader* sh_bad = make_test_shader(spy, j, bad_lm);
+        Material* mat_bad = make_material(j, sh_bad, {1, 1, 1, 1});
+        mr_lm->set_shared_material(0, mat_bad);
+
+        const auto saved_lms2 = lightmaps();
+        std::vector<LightmapData> lms2(1);
+        lms2[0].color_id = lm_tex->instance_id;
+        set_lightmaps(std::move(lms2));
+
+        detail::set_opaque_forward_add_batch_for_test(1);
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        detail::set_opaque_forward_add_batch_for_test(-1);
+        set_lightmaps(saved_lms2);
+
+        expect_eq(spy.events.size(), size_t(4), "lightmap cull mismatch: 4 draws");
+        if (spy.events.size() == 4) {
+            expect(spy.events[0] == "LmBadCull:LmBase" && spy.events[1] == "LmBadCull:AddPoint" &&
+                       spy.events[2] == "LmLit:Base" && spy.events[3] == "LmLit:AddPoint",
+                   "lightmap cull mismatch: stays interleaved on mismatched Base/Add cull");
+        }
+    }
 }
 
 // 5. with_default_normals fast path (present_semantics bitmask + VS input reflection).
@@ -984,6 +1498,42 @@ void test_static_batch_skip_and_coalesce(SpyDevice& spy) {
                    spy.draws[3].range_count >= 1 && spy.draws[3].total_indices == 9u,
                "static coalesce + fwdadd: coalesced index ranges preserved across deferred ForwardAdd flush");
     }
+
+    // 6c. SetStaticBatchInfo called during OnPreRender (after culling!) invalidates has_opaque_static_batch
+    //     so draw_scene_list still discovers and coalesces the newly static-batched meshes (Finding #8).
+    {
+        ObjectJanitor j;
+        Camera* cam = make_ortho_camera(j, 10.0f);
+        LitShaderSpec unlit_spec = make_spec("PreRenderBatch", 2000);
+        unlit_spec.has_add_pass = false;
+        Shader* sh = make_test_shader(spy, j, unlit_spec);
+        Material* mat = make_material(j, sh, {1, 1, 1, 1});
+        Mesh* combined = make_mesh(j, true, true, 3);
+        MeshRenderer* mrs[3] = {};
+        for (int s = 0; s < 3; ++s) {
+            mrs[s] = add_mesh_object(j, combined, mat, {0, 0, 0});
+            // Initially batch_count == 0 during culling so cull.has_opaque_static_batch is false!
+            mrs[s]->first_submesh = 0;
+            mrs[s]->batch_count = 0;
+        }
+
+        CameraHooks hooks;
+        hooks.pre_render = [&](Camera*) {
+            for (int s = 0; s < 3; ++s) mrs[s]->set_static_batch_info(s, 1);
+        };
+
+        spy.reset_recording();
+        prepare_camera_render(cam);
+        render_frame_cameras({cam}, hooks, "test_sb_prerender");
+
+        // All 3 submeshes must be coalesced into 1 ranged draw of 9 indices (NOT 3 separate draws)!
+        expect_eq(spy.draws.size(), size_t(1),
+                  "static batch OnPreRender: 3 meshes coalesced into 1 draw after post-cull SetStaticBatchInfo");
+        if (spy.draws.size() == 1) {
+            expect(spy.draws[0].range_count >= 1 && spy.draws[0].total_indices == 9u,
+                   "static batch OnPreRender: coalesced ranged draw covers all 9 indices");
+        }
+    }
 }
 
 // 7. SkinnedMeshRenderer opaque lit draws preserve distinct transient/persistent VB slices across deferred ForwardAdd.
@@ -1060,9 +1610,12 @@ int main() {
     SpyDevice spy;
     set_device_for_test(&spy);
 
+    test_default_opt_in_off(spy);
     test_opaque_forward_add_deinterleave_and_grouping(spy);
     test_multiple_lights_scissor_and_directional_restore(spy);
     test_non_deferrable_barriers(spy);
+    test_depthless_render_target_stays_interleaved(spy);
+    test_software_framebuffer_parity(spy);
     test_lightmapped_opaque_forward_add_batch(spy);
     test_with_default_normals_fast_path(spy);
     test_static_batch_skip_and_coalesce(spy);
