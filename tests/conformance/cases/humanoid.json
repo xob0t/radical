@@ -1,0 +1,6 @@
+{
+  "probe": "humanoid",
+  "fps": 50,
+  "ulps": 1,
+  "pose": true
+}

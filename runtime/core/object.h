@@ -1033,6 +1033,8 @@ inline bool class_is_component_base(ClassID id) {
     switch (id) {
         case ClassID::Object:
         case ClassID::GameObject:
+        case ClassID::Avatar:
+        case ClassID::AvatarMask:
         case ClassID::AnimationClip:
         case ClassID::AudioClip:
         case ClassID::AnimatorController:

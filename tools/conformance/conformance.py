@@ -76,7 +76,7 @@ def main_checkout():
 
 # A case file's fields (docs/conformance.md, "How a run works"); its id is the file's name.
 CASE_FIELDS = {"probe": str, "case": str, "fps": int, "ulps": int, "build": str, "golden": str, "graphics": bool,
-               "xfail": str, "opt_in": bool}
+               "xfail": str, "opt_in": bool, "pose": bool}
 BUILDS = ("default", "mono")
 
 
@@ -502,14 +502,61 @@ def trajectory_summary(golden, got):
             for k, (d, t) in peak.items()]
 
 
-def differences(golden, got, ulps=0, limit=12):
+def joint_errors(left, right):
+    """Compare complete local/world joint records. Non-pose fields must still match exactly."""
+    a, b = left.split(), right.split()
+    if len(a) != 7 or len(b) != 7 or a[0] != "joint" or a[:3] != b[:3]:
+        return None
+    distance = angle = 0.0
+    for key, x, y in zip(("local", "rotation", "world", "orientation"), a[3:], b[3:]):
+        rotation = key in ("rotation", "orientation")
+        count = 4 if rotation else 3
+        values = []
+        for field in (x, y):
+            name, _, data = field.partition("=")
+            bits = data.split(",")
+            if name != key or len(bits) != count or any(not re.fullmatch(r"f:[0-9a-fA-F]{8}", v) for v in bits):
+                return None
+            vec = [float(decode(v)) for v in bits]
+            if not all(map(math.isfinite, vec)):
+                return None
+            if rotation:
+                norm = math.hypot(*vec)
+                if abs(norm - 1) > 1e-5:
+                    return None
+                vec = [v / norm for v in vec]
+            values.append(vec)
+        p, q = values
+        if rotation:
+            # Shortest arc, independent of quaternion sign. Use chord length near zero.
+            chord = min(math.dist(p, q), math.dist(p, [-v for v in q]))
+            angle = max(angle, math.degrees(4 * math.asin(chord / 2)))
+        else:
+            distance = max(distance, math.dist(p, q))
+    return distance, angle
+
+
+def differences(golden, got, ulps=0, limit=12, pose=False):
     g, r = golden.splitlines(), got.splitlines()
     diffs = []
+    joints = 0
+    max_distance = max_angle = 0.0
     for i in range(max(len(g), len(r))):
         gl = g[i] if i < len(g) else "(none)"
         rl = r[i] if i < len(r) else "(none)"
-        if not same_line(gl, rl, ulps):
+        if pose and gl.startswith("joint "):
+            errors = joint_errors(gl, rl)
+            if errors is not None:
+                joints += 1
+                max_distance = max(max_distance, errors[0])
+                max_angle = max(max_angle, errors[1])
+                if errors[0] <= 1e-5 and errors[1] <= 0.0002:
+                    continue
             diffs.append(i)
+        elif not same_line(gl, rl, ulps):
+            diffs.append(i)
+    if pose:
+        print(f"    {joints} joint samples, max distance {max_distance:.9g}, max angle {max_angle:.9g} degrees")
     lines = []
     for i in diffs[:limit]:
         gl = g[i] if i < len(g) else "(none)"
@@ -577,7 +624,8 @@ def cmd_test(a):
             print("\n".join(bad[:12]))
             results["fail"].append(rid)
             continue
-        n, lines = differences(golden, got, r.get("ulps", 0), limit=1 if "frame tick=" in golden else 12)
+        n, lines = differences(golden, got, r.get("ulps", 0), limit=1 if "frame tick=" in golden else 12,
+                               pose=r.get("pose", False))
         if n and "frame tick=" in golden:
             lines.extend(trajectory_summary(golden, got))
         if "xfail" in r:

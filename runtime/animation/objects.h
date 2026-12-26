@@ -29,6 +29,7 @@ struct CompiledControllerBindings;
 struct ParameterCurvePlan;
 struct AnimatorBindCache;
 struct AnimatorRuntime;
+struct HumanRig;
 struct TimelineRuntime;
 }  // namespace anim
 
@@ -228,6 +229,7 @@ public:
     // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
     // reads as null instead of dangling.
     int32_t avatar_id = 0;
+    std::shared_ptr<anim::HumanRig> human;
     Object* avatar() const;
     void set_avatar(Object* o);
     int32_t culling_mode = 0;  // AnimatorCullingMode: 0 AlwaysAnimate, 1 CullUpdateTransforms, 2 CullCompletely

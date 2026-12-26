@@ -133,6 +133,9 @@ struct ClipData {
     float start = 0, stop = 0;  // the muscle clip's time range (seconds)
     bool loop_time = false;
     bool loop_blend = false;
+    // Root Transform settings (Bake Into Pose). Motion and body tracks have independent bindings.
+    bool bake_xz = true, bake_y = true, bake_rotation = true;
+    mutable int32_t motion_curves[7] = {-1, -1, -1, -1, -1, -1, -1};
     bool streamed_branchless = false;  // true when all segments have finite times in (-1e30f, 1e30f]
     // False while only bindings/events/pptrs are loaded (Tier 2a); true once curve arrays are populated (Tier 2b)
     // or for synthetic/legacy/mutated clips.
@@ -342,6 +345,8 @@ struct Layer {
     bool synced_affects_timing = false;
     // Sorted active Transform path hashes. A mask can exclude every path.
     std::optional<std::vector<uint32_t>> skeleton_mask;
+    uint32_t body_mask[3] = {~0u, ~0u, ~0u};
+    bool ik_pass = false;
 };
 
 struct ControllerData {

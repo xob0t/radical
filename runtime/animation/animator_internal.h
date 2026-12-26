@@ -73,6 +73,7 @@ enum class Kind : uint8_t {
     Active,
     BehaviourEnabled,
     RendererEnabled,
+    Human,
     AnimatorFloat,  // clip-driven float parameter at `index`
     FloatField,  // direct float member at byte offset `offset` from Object*
     Registered,
@@ -616,6 +617,7 @@ struct AnimatorRuntime {
     uint32_t written_out_stamp = 0;
     float written_base_wd = -1.0f;
 
+    Quaternion delta_rotation{0, 0, 0, 1};
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
 };
@@ -677,6 +679,7 @@ void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
                         std::unordered_map<uint32_t, int32_t>& out, int depth);
 void materialize_path_snapshot(AnimatorRuntime& rt);
 const MethodInfo* cached_on_animator_move(Il2CppClass* k);
+const MethodInfo* cached_on_animator_ik(Il2CppClass* k);
 const MethodInfo* cached_on_did_apply(Il2CppClass* k);
 bool go_has_on_animator_move(GameObject* go);
 void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj);

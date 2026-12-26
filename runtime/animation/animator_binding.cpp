@@ -13,6 +13,7 @@
 
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
+#include "animation/humanoid.h"
 #include "animation/data.h"
 #include "core/env_switch.h"
 #include "core/log.h"
@@ -74,6 +75,7 @@ bool is_culling_renderer(const Object* o) {
 
 bool slot_culled_offscreen(Kind kind, const Object* target, const Property* prop) {
     switch (kind) {
+        case Kind::Human:
         case Kind::Position:
         case Kind::Rotation:
         case Kind::Scale:
@@ -298,6 +300,8 @@ const MethodInfo* find_method(Il2CppClass* klass, const char* name, int argc) {
 struct ClassAnimMethods {
     const MethodInfo* on_animator_move = nullptr;
     const MethodInfo* on_did_apply = nullptr;
+    const MethodInfo* ik = nullptr;
+    bool has_ik = false;
     bool has_move = false;
     bool has_did_apply = false;
 };
@@ -319,6 +323,16 @@ const MethodInfo* cached_on_animator_move(Il2CppClass* k) {
     return e.on_animator_move;
 }
 
+
+const MethodInfo* cached_on_animator_ik(Il2CppClass* k) {
+    if (!k) return nullptr;
+    auto& entry = anim_methods_of(k);
+    if (!entry.has_ik) {
+        entry.ik = find_method(k, "OnAnimatorIK", 1);
+        entry.has_ik = true;
+    }
+    return entry.ik;
+}
 
 const MethodInfo* cached_on_did_apply(Il2CppClass* k) {
     if (!k) return nullptr;
@@ -345,7 +359,8 @@ namespace {
 void capture_default(const AnimatorRuntime& rt, Slot& s, Object* target) {
     // A parameter's default belongs to the controller. Rebinding must never
     // turn a previous sample or a script value into the new default.
-    if (s.kind == Kind::AnimatorFloat) s.def[0] = rt.data->parameters[s.index].default_float;
+    if (s.kind == Kind::Human) s.def[0] = human_default(s.index);
+    else if (s.kind == Kind::AnimatorFloat) s.def[0] = rt.data->parameters[s.index].default_float;
     else read_slot(s, target, s.def, &s.def_obj);
 }
 
@@ -389,6 +404,11 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
         case Kind::Active: v[0] = static_cast<GameObject*>(o)->active_self() ? 1.0f : 0.0f; break;
         case Kind::BehaviourEnabled: v[0] = static_cast<Behaviour*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::RendererEnabled: v[0] = static_cast<render::Renderer*>(o)->enabled ? 1.0f : 0.0f; break;
+        case Kind::Human: {
+            const auto& rig = static_cast<Animator*>(o)->human;
+            v[0] = rig ? rig->values[s.index] : human_default(s.index);
+            break;
+        }
         case Kind::AnimatorFloat: {
             const auto* rt = static_cast<Animator*>(o)->runtime.get();
             if (rt && s.index < rt->fval.size()) v[0] = rt->fval[s.index];
@@ -761,6 +781,16 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             managed::store_ref(w, reinterpret_cast<uint8_t*>(w) + s.offset, ref);
             return true;
         }
+        case Kind::Human: {
+            auto& rig = static_cast<Animator*>(o)->human;
+            if (!rig) return false;
+            rig->has_pose = true;
+            const bool changed = !rig->present[s.index] || rig->values[s.index] != v[0];
+            if (changed && s.index >= 7) rig->dirty = true;
+            rig->present[s.index] = true;
+            rig->values[s.index] = v[0];
+            return changed;
+        }
         case Kind::Root: return false;
     }
     return false;
@@ -921,6 +951,10 @@ bool resolve_binding_slot(const AnimatorRuntime& rt, Transform* t, const Binding
         } else if (b.attribute == kEnabled && comp->class_id != ClassID::Placeholder &&
                    (fast_object_cast<Behaviour>(comp) || is_renderer(comp))) {
             s.kind = is_renderer(comp) ? Kind::RendererEnabled : Kind::BehaviourEnabled;
+        } else if (cid == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
+                   b.attribute < HumanRig::channels && !b.is_int && comp->creation == owner_anim_creation) {
+            s.kind = Kind::Human;
+            s.index = b.attribute;
         } else if (int32_t i = float_parameter(rt.data.get(), b); i >= 0 && comp->creation == owner_anim_creation) {
             s.kind = Kind::AnimatorFloat;
             s.index = uint32_t(i);
@@ -991,7 +1025,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     const int32_t index = int32_t(rt.slots.size() - 1);
     rt.slot_keys.emplace(key, index);
     if (s.kind != Kind::Root && !s.culled_offscreen) rt.has_unculled_slots = true;
-    if (s.kind == Kind::Root) rt.has_root_slots = true;
+    if (s.kind == Kind::Root || (s.kind == Kind::Human && s.index < 14)) rt.has_root_slots = true;
     if (s.write_domain < kAnimWriteDomainCount) {
         // Check for intra-Animator aliasing between distinct SlotKeys writing the same native field. Both
         // aliasing slots must stay non-skippable so they always execute in Unity slot order.

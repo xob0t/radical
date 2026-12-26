@@ -626,6 +626,8 @@ const char* class_id_name(ClassID id) {
         case ClassID::Transform: return "Transform";
         case ClassID::Behaviour: return "Behaviour";
         case ClassID::Camera: return "Camera";
+        case ClassID::Avatar: return "Avatar";
+        case ClassID::AvatarMask: return "AvatarMask";
         case ClassID::AnimationClip: return "AnimationClip";
         case ClassID::AudioListener: return "AudioListener";
         case ClassID::AudioSource: return "AudioSource";
@@ -1079,6 +1081,8 @@ bool Object::is_component() const {
             return static_cast<const Placeholder*>(this)->component;
         case ClassID::Object:
         case ClassID::GameObject:
+        case ClassID::Avatar:
+        case ClassID::AvatarMask:
         case ClassID::AnimationClip:
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
@@ -1601,8 +1605,6 @@ void PlayableDirector::set_playable_asset(Object* o) {
 }
 
 Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : nullptr; }
-
-void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
 
 void Animator::clear_behaviour_instances() {
     for (const auto& entry : behaviour_instances) retire_object(find_object(entry.second));

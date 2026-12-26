@@ -24,6 +24,7 @@
 #include "animation/animator_internal.h"
 #include "animation/data.h"
 #include "animation/legacy.h"
+#include "animation/humanoid.h"
 #include "assets/asset_objects.h"
 #include "core/det_math.h"
 #include "core/env_switch.h"
@@ -250,6 +251,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->multi_pose.layer_weights.clear();
             invalidate_single_cache(*rt);
             rt->delta_position = {0, 0, 0};
+            rt->delta_rotation = {0, 0, 0, 1};
             rt->velocity = {0, 0, 0};
             pool.push_back(std::move(rt));
             return;
@@ -665,7 +667,7 @@ namespace {
 // iterate only enabled curves (skipping per-binding std::binary_search and excluded bones) and
 // reuse the specialized non-additive hot loop. Weak-pointer validation prevents ABA aliasing.
 struct MaskClipKey {
-    const std::vector<uint32_t>* mask;
+    const Layer* mask;
     const ClipData* clip;
     bool operator==(const MaskClipKey& o) const { return mask == o.mask && clip == o.clip; }
 };
@@ -683,14 +685,14 @@ struct MaskClipEntry {
 };
 
 const MaskClipEntry& masked_clip_entry(const std::shared_ptr<const ControllerData>& data_owner,
-                                       const std::vector<uint32_t>& mask,
+                                       const Layer& mask,
                                        const std::shared_ptr<const ClipData>& clip_owner) {
     static std::unordered_map<MaskClipKey, MaskClipEntry, MaskClipKeyHash> cache;
-    static const std::vector<uint32_t>* last_mask = nullptr;
+    static const Layer* last_mask = nullptr;
     static const ClipData* last_clip = nullptr;
     static const MaskClipEntry* last_entry = nullptr;
 
-    const std::vector<uint32_t>* mp = &mask;
+    const Layer* mp = &mask;
     const ClipData* cp = clip_owner.get();
     if (last_entry && last_mask == mp && last_clip == cp && !last_entry->data_w.expired() &&
         !last_entry->clip_w.expired()) {
@@ -721,9 +723,11 @@ const MaskClipEntry& masked_clip_entry(const std::shared_ptr<const ControllerDat
     entry.active_bindings.reserve(binds.size());
     for (size_t bi = 0; bi < binds.size(); ++bi) {
         const Binding& b = binds[bi];
-        if (b.type_id != 4 || std::binary_search(mp->begin(), mp->end(), b.path)) {
-            entry.active_bindings.push_back(uint32_t(bi));
-        }
+        const auto& paths = mp->skeleton_mask;
+        if (b.type_id == 4 && paths && !std::binary_search(paths->begin(), paths->end(), b.path)) continue;
+        if (b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
+            !human_active(mask, b.attribute)) continue;
+        entry.active_bindings.push_back(uint32_t(bi));
     }
     cp->build_curve_subset(entry.active_bindings, entry.active_curves);
     auto [ins, _] = cache.emplace(key, std::move(entry));
@@ -1320,6 +1324,7 @@ void refresh_binding_defaults(AnimatorRuntime& rt) {
     }
     for (Slot& s : rt.slots) {
         if (s.kind == Kind::Root) continue;
+        if (s.kind == Kind::Human) continue;
         if (s.kind == Kind::AnimatorFloat) {
             s.def[0] = rt.data->parameters[s.index].default_float;
         } else if (Object* o = slot_target(s)) {
@@ -1493,6 +1498,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const float step = dt * a->speed;
     ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
     rt->prebound_only = false;
+    auto* human = a->avatar_id ? human_rig(a) : nullptr;
+    const auto keep_rig = a->human; // a callback may replace the Avatar mid-evaluation
+    if (human) human->has_pose = false;
+    rt->delta_rotation = {0, 0, 0, 1};
 
     bool cull_visual = false;
     if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
@@ -1678,7 +1687,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     bool used_single_fast_path = false;
     bool same_pose = false;
     // A masked base layer needs the same per-binding selection as upper layers.
-    const bool single_unmasked = nlayers >= 1 && !has_active_upper_layer && !rt->data->layers[0].skeleton_mask;
+    auto masked = [human](const Layer& layer) {
+        return layer.skeleton_mask || (human && (layer.body_mask[0] != ~0u || layer.body_mask[1] != ~0u ||
+                                                (layer.body_mask[2] & 0x7ffffu) != 0x7ffffu));
+    };
+    const bool single_unmasked = nlayers >= 1 && !has_active_upper_layer && !masked(rt->data->layers[0]);
     if (single_unmasked && !needs_root_motion) {
         const StateMachine* sm = machine_of(*rt, 0);
         const MachineRuntime* mr = machine_rt(*rt, 0);
@@ -2020,7 +2033,16 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
         const bool full_override = is_base_layer || (lw >= 1.0f && !additive);
         const auto& mask = rt->data->layers[l].skeleton_mask;
-        const bool has_mask = bool(mask);
+        const bool has_mask = masked(rt->data->layers[l]);
+        if (human && rt->root_motion && human_active(rt->data->layers[l], 0)) {
+            for (const Contribution& c : motions.list) {
+                if (c.events_only || !c.data) continue;
+                if (c.clip) c.clip->ensure_curves();
+                if (!c.data->meta_ready) c.data->ensure_meta();
+                human_motion(c, c.weight * (l == 0 ? 1.f : lw), human->avatar->data.scale,
+                             root_delta, rt->delta_rotation);
+            }
+        }
         const bool has_root = rt->root_motion;
         Slot* slot_data = rt->slots.data();
         SlotBlend* blend_data = rt->slot_blends.data();
@@ -2045,7 +2067,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (!d.meta_ready) d.ensure_meta();
             if (!d.has_duplicate_slot_keys) {
                 const MaskClipEntry* mask_entry =
-                    (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, *mask, c.clip->data) : nullptr;
+                    (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, rt->data->layers[l], c.clip->data) : nullptr;
                 const std::vector<uint32_t>* active_mask_binds = mask_entry ? &mask_entry->active_bindings : nullptr;
                 if (active_mask_binds && active_mask_binds->empty()) continue;
                 const std::vector<int32_t>* compiled_map = nullptr;
@@ -2508,7 +2530,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (!d.meta_ready) d.ensure_meta();
             ++active_clips_in_layer;
             const MaskClipEntry* mask_entry =
-                (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, *mask, c.clip->data) : nullptr;
+                (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, rt->data->layers[l], c.clip->data) : nullptr;
             const std::vector<uint32_t>* active_mask_binds = mask_entry ? &mask_entry->active_bindings : nullptr;
             if (active_mask_binds && active_mask_binds->empty()) continue;
             const uint32_t const_base = d.streamed_count + d.dense_count;
@@ -2820,7 +2842,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (si < 0) return;
                 const Slot& s = slot_data[size_t(si)];
                 const Binding& b = bind_data[bi];
-                if (has_mask && !active_mask_binds && b.type_id == 4 &&
+                if (mask && !active_mask_binds && b.type_id == 4 &&
                     !std::binary_search(mask->begin(), mask->end(), b.path))
                     return;
                 if (s.kind == Kind::Root) {
@@ -3473,6 +3495,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         rt->written_valid = false;
     }
 
+    if (!cull_visual && human && human_rig(a) == human && human->has_pose) {
+        const bool skip = skip_unchanged_enabled();
+        if (!skip || human->dirty || human->write_epoch != anim_write_epoch(AnimWriteDomain::Transform))
+            apply_human(a, *human, skip ? anim_write_eps() : 0.f);
+    }
+
     // OnAnimatorMove, or the motion applied to the Transform.
     if (rt->root_motion && a->game_object) {
         if (rt->has_on_animator_move) {
@@ -3497,7 +3525,38 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const Vector3 p = t->position();
                     t->set_position({p.x + rt->delta_position.x, p.y + rt->delta_position.y, p.z + rt->delta_position.z});
                 }
+                if (rt->delta_rotation.w != 1.f &&
+                    (!t->anim_shared || allow_controller_transform_write(t, Kind::Rotation, get_anim_depth(), true))) {
+                    t->set_rotation(t->rotation() * rt->delta_rotation);
+                }
             }
+        }
+    }
+
+    if (!cull_visual && human && human_rig(a) == human) {
+        // Callbacks can replace the avatar, destroy bones or retire the Animator itself.
+        for (size_t layer = 0; layer < nlayers; ++layer) {
+            if (!rt->data->layers[layer].ik_pass || (layer && rt->layer_weights[layer] <= 0)) continue;
+            begin_ik(a, *human);
+            auto& receivers = human->receivers;
+            receivers.clear();
+            for (Component* c : a->game_object->components)
+                if (c && c->class_id == ClassID::MonoBehaviour) receivers.push_back(c->instance_id);
+            for (int32_t sid : receivers) {
+                auto* mb = fast_object_cast<MonoBehaviour>(find_object(sid));
+                if (!mb || !mb->enabled || mb->destroying) continue;
+                auto* m = cached_on_animator_ik(mb->managed_class.load());
+                Il2CppObject* w = m ? managed::bound_wrapper(mb) : nullptr;
+                if (!w) continue;
+                int32_t index = int32_t(layer);
+                void* args[] = {&index};
+                ran_scripts = true;
+                human->in_ik = true;
+                managed::invoke(m, w, args, "OnAnimatorIK");
+                human->in_ik = false;
+                if (!still_ours() || human_rig(a) != human) return true;
+            }
+            solve_ik(*human);
         }
     }
 
@@ -4375,6 +4434,7 @@ void write_defaults(Animator* a) {
                 return;
         }
     }
+    if (auto* r = human_rig(a); r && r->has_pose) apply_human(a, *r);
 }
 
 void rebind(Animator* a) {
@@ -4726,6 +4786,11 @@ bool has_root_motion(Animator* a) {
     if (!rt) return false;
     if (!rt->bound) return a->apply_root_motion || go_has_on_animator_move(a->game_object);
     return rt->root_motion;
+}
+
+Quaternion delta_rotation(Animator* a) {
+    const AnimatorRuntime* rt = rt_of(a);
+    return rt ? rt->delta_rotation : Quaternion{0, 0, 0, 1};
 }
 
 Vector3 delta_position(Animator* a) {

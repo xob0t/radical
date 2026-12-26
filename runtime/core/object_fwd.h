@@ -25,6 +25,8 @@ enum class ClassID : int32_t {
     AudioReverbZone = 167,
     AudioLowPassFilter = 169,
     AudioDistortionFilter = 170,
+    Avatar = 90,
+    AvatarMask = 319,
     AnimatorController = 91,
     Animator = 95,
     Animation = 111,

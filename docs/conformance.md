@@ -32,6 +32,7 @@ Comparisons are strict (nonzero exit on diff; raw traces in `work/conformance-20
 | `case` | Sub-case passed via `Conf.Case` (default `default`) |
 | `fps` | Fixed frame rate (`Time.captureFramerate` / `RADICAL_FIXED_DT`) |
 | `ulps` | Allowed ULP tolerance on `f:` float bits (curves only, never times/counts) |
+| `pose` | Compare joint records by local/world distance (1e-5) and quaternion angle (0.0002 degrees). Joint identity and sample index remain exact. Other records use the normal comparison. |
 | `build` | `default` (`ieee32`) or `mono` (`--dn2cpp-float-semantics mono`) |
 | `golden` | Alternate golden ID (e.g. comparing another build against the same golden) |
 | `graphics` | Runs Unity player with a GPU on a hidden Windows desktop (`tools/conformance/hidden_launch.py`) |
