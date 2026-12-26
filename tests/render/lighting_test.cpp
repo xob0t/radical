@@ -2740,16 +2740,59 @@ int main() {
             return std::pair<GameObject*, Transform*>{go, tr};
         };
 
-        auto make_mesh_box = [&](Vector3 pos, Vector3 ext, int layer = 0) {
+        auto make_mesh_box = [&](Vector3 pos, Vector3 ext, int layer = 0, bool custom_bounds = false) {
             auto [go, tr] = make_node(pos, nullptr, true, layer);
             auto* mr = static_cast<MeshRenderer*>(track(new MeshRenderer()));
-            go->add_component(mr);
-            mr->set_custom_bounds({0, 0, 0}, ext);
+            if (custom_bounds) {
+                go->add_component(mr);
+                mr->set_custom_bounds({0, 0, 0}, ext);
+            } else {
+                auto* mesh = static_cast<Mesh*>(track(new Mesh()));
+                mesh->center = {0, 0, 0};
+                mesh->extents = ext;
+                auto* mf = static_cast<MeshFilter*>(track(new MeshFilter()));
+                mf->shared_mesh = mesh;
+                go->add_component(mf);
+                go->add_component(mr);
+            }
             return std::tuple<GameObject*, Transform*, MeshRenderer*>{go, tr, mr};
         };
 
+        struct CapturedLights {
+            uint64_t base_ver = 0;
+            bool vertex_lights = false;
+            uint32_t add_count = 0;
+            uint64_t add0_ver = 0;
+            float add0_pos_x = 0.0f;
+            float add0_color[3] = {};
+            AddKind add0_kind = AddKind::Point;
+            gfx::Texture* add0_tex0 = nullptr;
+            uint64_t add0_tex0_alloc_id = 0;
+        };
+        auto eval_mesh = [](const MeshRenderer* mr) {
+            LightTarget lt{};
+            lt.renderer = mr;
+            ScopedLightTarget scope(&lt);
+            const ObjectLights& ol = object_lights(OnePassLightMode::Off);
+            CapturedLights c{};
+            c.base_ver = ol.base ? ol.base->version : 0;
+            c.vertex_lights = ol.vertex_lights;
+            c.add_count = ol.add_count;
+            if (ol.add_count > 0 && ol.add && ol.add[0]) {
+                c.add0_ver = ol.add[0]->version;
+                c.add0_pos_x = ol.add[0]->light_pos[0];
+                c.add0_color[0] = ol.add[0]->light_color[0];
+                c.add0_color[1] = ol.add[0]->light_color[1];
+                c.add0_color[2] = ol.add[0]->light_color[2];
+                c.add0_kind = ol.add_kind[0];
+                c.add0_tex0 = ol.add[0]->tex0;
+                c.add0_tex0_alloc_id = ol.add[0]->tex0_alloc_id;
+            }
+            return c;
+        };
+
         // 1) ActiveLightTable tracks hierarchy activation/deactivation, reparenting, Light::enabled,
-        //    persistent_asset prefabs, and retirement/destruction in O(1) while matching full-scan lighting.
+        //    persistent_asset prefabs, retirement, and direct delete in O(1) while matching full-scan lighting.
         {
             auto [root_go, root_tr] = make_node({0, 0, 0}, nullptr, true);
             auto [mid_go, mid_tr] = make_node({0, 0, 0}, root_tr, true);
@@ -2803,7 +2846,7 @@ int main() {
             expect(active_light_count_for_test() == base_active + 1,
                    "ActiveLightTable: clearing persistent_asset restores Light");
 
-            // Large inactive pool (300 inactive lights under inactive parent) + 3 active lights.
+            // Large inactive pool (300 inactive lights under inactive parent) + 1 active light.
             auto [pool_go, pool_tr] = make_node({0, 0, 0}, nullptr, false);
             for (int i = 0; i < 300; ++i) {
                 auto [cg, ct] = make_node({float(i), 0, 0}, pool_tr, true);
@@ -2814,6 +2857,21 @@ int main() {
             }
             expect(active_light_count_for_test() == base_active + 1,
                    "ActiveLightTable: 300 inactive descendant lights stay excluded");
+
+            // Direct delete of an attached active Light unlinks while Light is still alive (no UB downcast).
+            auto* direct_light = new Light();
+            direct_light->type = Light::Point;
+            direct_light->range = 8.0f;
+            direct_light->intensity = 1.5f;
+            leaf_go->add_component(direct_light);
+            expect(active_light_count_for_test() == base_active + 2,
+                   "ActiveLightTable: attached Light for direct delete is indexed");
+            delete direct_light;
+            const bool detached_from_go =
+                std::find(leaf_go->components.begin(), leaf_go->components.end(),
+                          static_cast<Component*>(direct_light)) == leaf_go->components.end();
+            expect(active_light_count_for_test() == base_active + 1 && detached_from_go,
+                   "ActiveLightTable: direct delete of attached Light unlinks and removes cleanly");
 
             // Retiring an active Light removes it before graveyard flush.
             retire_object(l1);
@@ -2864,140 +2922,197 @@ int main() {
             dyn_spot->intensity = 2.5f;
             spot_go->add_component(dyn_spot);
 
-            auto [leave_go, leave_tr, mesh_leave] = make_mesh_box({-4.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
-            auto [stay_go, stay_tr, mesh_stay] = make_mesh_box({2.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
-            auto [enter_go, enter_tr, mesh_enter] = make_mesh_box({8.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
-            auto [sleave_go, sleave_tr, mesh_spot_leave] = make_mesh_box({35.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
-            auto [senter_go, senter_tr, mesh_spot_enter] = make_mesh_box({25.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
-            auto [far_go, far_tr, far_mesh] = make_mesh_box({100.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
-            auto [dormant_go, dormant_tr, dormant_mesh] = make_mesh_box({60.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            // Mix ordinary (has_custom_bounds == false) and custom-bounds meshes.
+            auto [leave_go, leave_tr, mesh_leave] = make_mesh_box({-4.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
+            auto [stay_go, stay_tr, mesh_stay] = make_mesh_box({2.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
+            auto [enter_go, enter_tr, mesh_enter] = make_mesh_box({8.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, true);
+            auto [sleave_go, sleave_tr, mesh_spot_leave] = make_mesh_box({35.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
+            auto [senter_go, senter_tr, mesh_spot_enter] = make_mesh_box({25.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, true);
+            auto [far_go, far_tr, far_mesh] = make_mesh_box({100.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
+            auto [dormant_go, dormant_tr, dormant_mesh] = make_mesh_box({60.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
             (void)leave_go; (void)leave_tr; (void)stay_go; (void)stay_tr; (void)enter_go; (void)enter_tr;
             (void)sleave_go; (void)sleave_tr; (void)senter_go; (void)senter_tr; (void)far_go; (void)far_tr;
             (void)dormant_go; (void)dormant_tr;
 
-            auto eval_mesh = [](const MeshRenderer* mr) {
-                LightTarget lt{};
-                lt.renderer = mr;
-                ScopedLightTarget scope(&lt);
-                return object_lights(OnePassLightMode::Off);
-            };
-
-            // Frame 1: prime all caches.
+            // Frame 1: prime all caches (CapturedLights copies scalars immediately before the next call).
             begin_camera_lighting();
-            const ObjectLights ol_leave_1 = eval_mesh(mesh_leave);
-            const ObjectLights ol_stay_1 = eval_mesh(mesh_stay);
-            const ObjectLights ol_enter_1 = eval_mesh(mesh_enter);
-            const ObjectLights ol_sleave_1 = eval_mesh(mesh_spot_leave);
-            const ObjectLights ol_senter_1 = eval_mesh(mesh_spot_enter);
-            const ObjectLights ol_far_1 = eval_mesh(far_mesh);
-            const ObjectLights ol_dormant_1 = eval_mesh(dormant_mesh);
+            const CapturedLights ol_leave_1 = eval_mesh(mesh_leave);
+            const CapturedLights ol_stay_1 = eval_mesh(mesh_stay);
+            const CapturedLights ol_enter_1 = eval_mesh(mesh_enter);
+            const CapturedLights ol_sleave_1 = eval_mesh(mesh_spot_leave);
+            const CapturedLights ol_senter_1 = eval_mesh(mesh_spot_enter);
+            const CapturedLights ol_far_1 = eval_mesh(far_mesh);
+            const CapturedLights ol_dormant_1 = eval_mesh(dormant_mesh);
 
             const uint64_t epoch_1 = lighting_global_epoch_for_test();
-            const uint64_t stay_add_ver_1 = ol_stay_1.add_count ? ol_stay_1.add[0]->version : 0;
-            const uint64_t far_base_ver_1 = ol_far_1.base ? ol_far_1.base->version : 0;
-            const uint64_t far_add_ver_1 = ol_far_1.add_count ? ol_far_1.add[0]->version : 0;
+            const uint64_t stay_add_ver_1 = ol_stay_1.add0_ver;
+            const uint64_t far_base_ver_1 = ol_far_1.base_ver;
+            const uint64_t far_add_ver_1 = ol_far_1.add0_ver;
             expect(ol_leave_1.add_count == 1 && ol_stay_1.add_count == 1 && ol_enter_1.add_count == 0 &&
                        ol_sleave_1.add_count == 1 && ol_senter_1.add_count == 0 &&
-                       ol_far_1.add_count == 1 && ol_dormant_1.add_count == 0,
-                   "decoupled lighting: initial local light ranges match geometry");
+                       ol_far_1.add_count == 1 && ol_dormant_1.add_count == 0 &&
+                       stay_add_ver_1 != 0 && far_add_ver_1 != 0 && stay_add_ver_1 != far_add_ver_1,
+                   "decoupled lighting: initial local light ranges match geometry with distinct add versions");
 
             // Frame 2: move dyn_pt from x=0 to x=+4 (mesh_leave exits old AABB, mesh_enter enters new AABB).
             dyn_tr->set_local_position({4.0f, 0.0f, 0.0f});
             begin_camera_lighting();
             const uint64_t hits_before_far = object_lights_cache_hits_for_test();
-            const ObjectLights ol_far_2 = eval_mesh(far_mesh);
+            const CapturedLights ol_far_2 = eval_mesh(far_mesh);
             const uint64_t hits_after_far = object_lights_cache_hits_for_test();
-            const ObjectLights ol_leave_2 = eval_mesh(mesh_leave);
-            const ObjectLights ol_stay_2 = eval_mesh(mesh_stay);
-            const ObjectLights ol_enter_2 = eval_mesh(mesh_enter);
+            const CapturedLights ol_leave_2 = eval_mesh(mesh_leave);
+            const CapturedLights ol_stay_2 = eval_mesh(mesh_stay);
+            const CapturedLights ol_enter_2 = eval_mesh(mesh_enter);
 
             expect(lighting_global_epoch_for_test() == epoch_1,
                    "decoupled lighting: moving point light does NOT bump global epoch");
             expect(hits_after_far == hits_before_far + 1 &&
-                       ol_far_2.base && ol_far_2.base->version == far_base_ver_1 &&
-                       ol_far_2.add_count == 1 && ol_far_2.add[0]->version == far_add_ver_1,
+                       ol_far_2.base_ver == far_base_ver_1 &&
+                       ol_far_2.add_count == 1 && ol_far_2.add0_ver == far_add_ver_1,
                    "decoupled lighting: unaffected distant mesh hits ol_cache and keeps base/static add versions");
             expect(ol_leave_2.add_count == 0 && ol_enter_2.add_count == 1 &&
-                       ol_stay_2.add_count == 1 && near(ol_stay_2.add[0]->light_pos[0], 4.0f) &&
-                       ol_stay_2.add[0]->version != stay_add_ver_1,
+                       ol_stay_2.add_count == 1 && near(ol_stay_2.add0_pos_x, 4.0f) &&
+                       ol_stay_2.add0_ver != stay_add_ver_1,
                    "decoupled lighting: objects leaving, entering, and staying in moved point light update immediately");
 
             // Frame 3: rotate dyn_spot 180 deg to point -X instead of +X.
             spot_tr->set_local_rotation({0.0f, -s45, 0.0f, s45});
             begin_camera_lighting();
             const uint64_t hits_before_far3 = object_lights_cache_hits_for_test();
-            const ObjectLights ol_far_3 = eval_mesh(far_mesh);
+            const CapturedLights ol_far_3 = eval_mesh(far_mesh);
             const uint64_t hits_after_far3 = object_lights_cache_hits_for_test();
-            const ObjectLights ol_sleave_3 = eval_mesh(mesh_spot_leave);
-            const ObjectLights ol_senter_3 = eval_mesh(mesh_spot_enter);
+            const CapturedLights ol_sleave_3 = eval_mesh(mesh_spot_leave);
+            const CapturedLights ol_senter_3 = eval_mesh(mesh_spot_enter);
             expect(lighting_global_epoch_for_test() == epoch_1 &&
                        hits_after_far3 == hits_before_far3 + 1 &&
-                       ol_far_3.add_count == 1 && ol_far_3.add[0]->version == far_add_ver_1 &&
+                       ol_far_3.add_count == 1 && ol_far_3.add0_ver == far_add_ver_1 &&
                        ol_sleave_3.add_count == 0 && ol_senter_3.add_count == 1,
                    "decoupled lighting: rotating spot light updates old/new cone objects while preserving distant ol_cache");
+
+            // Regression for LastObjectLights: mixed custom-bounds B (outside light) and ordinary A (inside light).
+            // Sequence B -> A -> B (ol_cache hit overwrites shared `out`) -> A must return add_count == 1 for BOTH A draws.
+            {
+                auto [ord_go, ord_tr, mesh_a] = make_mesh_box({100.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
+                auto [cb_go, cb_tr, mesh_b] = make_mesh_box({-80.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, true);
+                (void)ord_go; (void)ord_tr; (void)cb_go; (void)cb_tr;
+                expect(!mesh_a->has_custom_bounds && mesh_b->has_custom_bounds,
+                       "LastObjectLights regression: A is ordinary and B has custom bounds");
+                begin_camera_lighting();
+                const CapturedLights b1 = eval_mesh(mesh_b);
+                const CapturedLights a1 = eval_mesh(mesh_a);
+                const uint64_t hits_before_b2 = object_lights_cache_hits_for_test();
+                const CapturedLights b2 = eval_mesh(mesh_b);
+                const uint64_t hits_after_b2 = object_lights_cache_hits_for_test();
+                const CapturedLights a2 = eval_mesh(mesh_a);
+                expect(b1.add_count == 0 && a1.add_count == 1 &&
+                           b2.add_count == 0 && hits_after_b2 == hits_before_b2 + 1 &&
+                           a2.add_count == 1 && a2.add0_ver == a1.add0_ver,
+                       "LastObjectLights regression: B -> A -> B (ol_cache hit) -> A returns A's lights on both draws");
+
+                // Also verify dir_only_cache hit invalidates LastObjectLights when a non-cacheable renderer hits it.
+                auto [d_ord_go, d_ord_tr, d_mesh_a] = make_mesh_box({0.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 4, false);
+                auto [d_cb_go, d_cb_tr, d_mesh_b] = make_mesh_box({0.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 5, true);
+                (void)d_ord_go; (void)d_ord_tr; (void)d_cb_go; (void)d_cb_tr;
+                auto [l4_go, l4_tr] = make_node({0, 0, 0});
+                auto* dir_l4 = static_cast<Light*>(track(new Light()));
+                dir_l4->type = Light::Directional;
+                dir_l4->intensity = 0.7f;
+                dir_l4->culling_mask = (1u << 4);
+                l4_go->add_component(dir_l4);
+                // Exclude layers 4 and 5 from local lights so both layers use dir_only_cache.
+                const uint32_t saved_st_mask = static_pt->culling_mask;
+                const uint32_t saved_dyn_mask = dyn_pt->culling_mask;
+                const uint32_t saved_sp_mask = dyn_spot->culling_mask;
+                static_pt->culling_mask = (1u << 0);
+                dyn_pt->culling_mask = (1u << 0);
+                dyn_spot->culling_mask = (1u << 0);
+                note_light_changed();
+                begin_camera_lighting();
+                const CapturedLights db1 = eval_mesh(d_mesh_b);
+                const CapturedLights da1 = eval_mesh(d_mesh_a);
+                const CapturedLights db2 = eval_mesh(d_mesh_b);
+                const CapturedLights da2 = eval_mesh(d_mesh_a);
+                expect(db1.add_count == 0 && da1.add_count == 1 && db2.add_count == 0 && da2.add_count == 1,
+                       "LastObjectLights regression: dir_only_cache hit by custom-bounds B invalidates last_ol for A");
+                retire_object(dir_l4);
+                static_pt->culling_mask = saved_st_mask;
+                dyn_pt->culling_mask = saved_dyn_mask;
+                dyn_spot->culling_mask = saved_sp_mask;
+                note_light_changed();
+            }
+
+            // Re-establish epoch_after_last_ol and prime both far_mesh and dormant_mesh after the dir_only_cache subtest.
+            begin_camera_lighting();
+            const CapturedLights ol_dormant_reprime = eval_mesh(dormant_mesh);
+            const CapturedLights ol_far_reprime = eval_mesh(far_mesh);
+            const uint64_t epoch_after_last_ol = lighting_global_epoch_for_test();
+            const uint64_t far_add_ver_reprime = ol_far_reprime.add0_ver;
+            expect(ol_dormant_reprime.add_count == 0 && ol_far_reprime.add_count == 1,
+                   "decoupled lighting: re-primed dormant_mesh and far_mesh before 262-frame ring-wrap test");
 
             // Frame 4..265: move dyn_pt 262 times (> kDirtyLocalCap=256) while querying far_mesh each frame
             // (far_mesh cursor advances every frame -> 100% hits), while dormant_mesh is not queried until the end
             // (ring wrapped past dormant_mesh cursor -> cleanly misses and recomputes without staleness).
             uint64_t far_loop_hits = 0;
             for (int step = 0; step < 262; ++step) {
-                dyn_tr->set_local_position({4.0f + 0.01f * float(step & 7), 0.0f, 0.0f});
+                dyn_tr->set_local_position({4.0f + 0.01f * float((step & 7) + 1), 0.0f, 0.0f});
                 begin_camera_lighting();
                 const uint64_t hb = object_lights_cache_hits_for_test();
-                const ObjectLights olf = eval_mesh(far_mesh);
+                const CapturedLights olf = eval_mesh(far_mesh);
                 if (object_lights_cache_hits_for_test() == hb + 1 && olf.add_count == 1 &&
-                    olf.add[0]->version == far_add_ver_1) {
+                    olf.add0_ver == far_add_ver_reprime) {
                     ++far_loop_hits;
                 }
             }
-            expect(far_loop_hits == 262 && lighting_global_epoch_for_test() == epoch_1,
+            expect(far_loop_hits == 262 && lighting_global_epoch_for_test() == epoch_after_last_ol,
                    "decoupled lighting: cursor advancement sustains 100% ol_cache hits past 256 dirty frames");
             // Move dyn_pt right onto dormant_mesh (x=60) so if ring wrap had failed it would return stale add_count==0.
             dyn_tr->set_local_position({60.0f, 0.0f, 0.0f});
             begin_camera_lighting();
-            const ObjectLights ol_dormant_2 = eval_mesh(dormant_mesh);
-            expect(ol_dormant_2.add_count == 1 && near(ol_dormant_2.add[0]->light_pos[0], 60.0f),
+            const CapturedLights ol_dormant_2 = eval_mesh(dormant_mesh);
+            expect(ol_dormant_2.add_count == 1 && near(ol_dormant_2.add0_pos_x, 60.0f),
                    "decoupled lighting: ring-buffer wrap forces safe recompute on dormant renderer");
 
             // 3) Property changes on local light: color, intensity, range, spotAngle, renderMode, cullingMask, type.
             dyn_pt->color = {0.1f, 0.9f, 0.2f, 1.0f};
             dyn_pt->intensity = 3.0f;
             note_light_changed(dyn_pt);
-            const ObjectLights ol_col = eval_mesh(dormant_mesh);
-            expect(ol_col.add_count == 1 && ol_col.add[0]->light_color[1] > ol_col.add[0]->light_color[0] &&
-                       lighting_global_epoch_for_test() == epoch_1,
+            const CapturedLights ol_col = eval_mesh(dormant_mesh);
+            expect(ol_col.add_count == 1 && ol_col.add0_color[1] > ol_col.add0_color[0] &&
+                       lighting_global_epoch_for_test() == epoch_after_last_ol,
                    "decoupled lighting: local light color/intensity change updates affected object in-place");
 
             dyn_pt->render_mode = Light::ForceVertex;
             note_light_changed(dyn_pt);
-            const ObjectLights ol_vtx = eval_mesh(dormant_mesh);
-            expect(ol_vtx.add_count == 0 && ol_vtx.vertex_lights && lighting_global_epoch_for_test() == epoch_1,
+            const CapturedLights ol_vtx = eval_mesh(dormant_mesh);
+            expect(ol_vtx.add_count == 0 && ol_vtx.vertex_lights &&
+                       lighting_global_epoch_for_test() == epoch_after_last_ol,
                    "decoupled lighting: local light renderMode change to ForceVertex updates immediately");
             dyn_pt->render_mode = Light::Auto;
             note_light_changed(dyn_pt);
 
             dyn_pt->range = 0.1f;
             note_light_changed(dyn_pt);
-            const ObjectLights ol_shrunk = eval_mesh(dormant_mesh);
+            const CapturedLights ol_shrunk = eval_mesh(dormant_mesh);
             // dormant_mesh center is (60,0,0) with extents 0.5, so dist2=0 still hits; move dyn_pt to 61.5 first.
             dyn_tr->set_local_position({61.5f, 0.0f, 0.0f});
             begin_camera_lighting();
-            const ObjectLights ol_out_range = eval_mesh(dormant_mesh);
+            const CapturedLights ol_out_range = eval_mesh(dormant_mesh);
             dyn_pt->range = 5.0f;
             note_light_changed(dyn_pt);
-            const ObjectLights ol_in_range = eval_mesh(dormant_mesh);
+            const CapturedLights ol_in_range = eval_mesh(dormant_mesh);
             expect(ol_shrunk.add_count == 1 && ol_out_range.add_count == 0 && ol_in_range.add_count == 1,
                    "decoupled lighting: local light range shrink/grow updates immediately");
 
             // Culling mask switch: exclude layer 0 -> dormant_mesh (layer 0) drops dyn_pt; re-include -> restored.
             dyn_pt->culling_mask = (1u << 2);
             note_light_changed(dyn_pt);
-            const ObjectLights ol_masked = eval_mesh(dormant_mesh);
+            const CapturedLights ol_masked = eval_mesh(dormant_mesh);
             dyn_pt->culling_mask = 0xffffffffu;
             note_light_changed(dyn_pt);
-            const ObjectLights ol_unmasked = eval_mesh(dormant_mesh);
+            const CapturedLights ol_unmasked = eval_mesh(dormant_mesh);
             expect(ol_masked.add_count == 0 && ol_unmasked.add_count == 1 &&
-                       lighting_global_epoch_for_test() == epoch_1,
+                       lighting_global_epoch_for_test() == epoch_after_last_ol,
                    "decoupled lighting: local light cullingMask change updates immediately in-place");
 
             // Switching Point <-> Spot stays in-place and updates AddKind; switching to Directional bumps global epoch.
@@ -3007,25 +3122,27 @@ int main() {
             dyn_tr->set_local_rotation({0.0f, s45, 0.0f, s45});  // +X towards dormant_mesh at x=60
             note_light_changed(dyn_pt);
             begin_camera_lighting();
-            const ObjectLights ol_as_spot = eval_mesh(dormant_mesh);
-            expect(ol_as_spot.add_count == 1 && ol_as_spot.add_kind[0] == AddKind::Spot &&
-                       lighting_global_epoch_for_test() == epoch_1,
+            const CapturedLights ol_as_spot = eval_mesh(dormant_mesh);
+            expect(ol_as_spot.add_count == 1 && ol_as_spot.add0_kind == AddKind::Spot &&
+                       lighting_global_epoch_for_test() == epoch_after_last_ol,
                    "decoupled lighting: Point->Spot type switch updates AddKind in-place");
 
             // QualitySettings.pixelLightCount change immediately updates cached object without staleness.
             set_pixel_light_count(0);
-            const ObjectLights ol_plc0 = eval_mesh(dormant_mesh);
+            const CapturedLights ol_plc0 = eval_mesh(dormant_mesh);
             set_pixel_light_count(4);
-            const ObjectLights ol_plc4 = eval_mesh(dormant_mesh);
+            const CapturedLights ol_plc4 = eval_mesh(dormant_mesh);
             expect(ol_plc0.add_count == 0 && ol_plc4.add_count == 1,
                    "decoupled lighting: pixelLightCount change bypasses stale cache immediately");
 
             // Directional light change bumps global epoch and updates far_mesh base block.
+            const uint64_t far_base_before_sun = ol_far_reprime.base_ver;
             sun->intensity = 1.6f;
             note_light_changed(sun);
-            const ObjectLights ol_sun_mut = eval_mesh(far_mesh);
+            const CapturedLights ol_sun_mut = eval_mesh(far_mesh);
             const uint64_t epoch_after_sun = lighting_global_epoch_for_test();
-            expect(epoch_after_sun > epoch_1 && ol_sun_mut.base && ol_sun_mut.base->version != far_base_ver_1,
+            expect(epoch_after_sun > epoch_after_last_ol && ol_sun_mut.base_ver != 0 &&
+                       ol_sun_mut.base_ver != far_base_before_sun,
                    "decoupled lighting: directional light mutation bumps global epoch and updates base block");
 
             // Ambient / RenderSettings change bumps global epoch and updates base block.
@@ -3035,10 +3152,10 @@ int main() {
             rs.ambient_mode = 3;  // Flat
             rs.ambient_sky = {0.4f, 0.5f, 0.6f, 1.0f};
             rs.changed();
-            const ObjectLights ol_amb = eval_mesh(far_mesh);
+            const CapturedLights ol_amb = eval_mesh(far_mesh);
             const uint64_t epoch_after_amb = lighting_global_epoch_for_test();
-            expect(epoch_after_amb > epoch_after_sun && ol_amb.base &&
-                       ol_amb.base->version != ol_sun_mut.base->version,
+            expect(epoch_after_amb > epoch_after_sun && ol_amb.base_ver != 0 &&
+                       ol_amb.base_ver != ol_sun_mut.base_ver,
                    "decoupled lighting: RenderSettings ambient change bumps global epoch and updates base block");
             rs.ambient_mode = saved_amode;
             rs.ambient_sky = saved_asky;
@@ -3062,11 +3179,13 @@ int main() {
             expect(sh_a == sun && sh_b == sun2,
                    "decoupled lighting: per-camera cullingMask selects exact shadow light across same-frame camera switches");
 
-            // 4) 512-entry 2-way ol_cache sustains high hit rate for 200 visible static meshes when 1 local light moves.
+            // 4) 512-entry 2-way ol_cache sustains high hit rate for 200 visible static meshes (mixed ordinary + custom)
+            //    when 1 local light moves.
             std::vector<MeshRenderer*> static_meshes;
             static_meshes.reserve(200);
             for (int i = 0; i < 200; ++i) {
-                auto [mg, mt, mr] = make_mesh_box({200.0f + float(i) * 3.0f, 0.0f, 0.0f}, {0.4f, 0.4f, 0.4f});
+                auto [mg, mt, mr] =
+                    make_mesh_box({200.0f + float(i) * 3.0f, 0.0f, 0.0f}, {0.4f, 0.4f, 0.4f}, 0, (i & 3) == 0);
                 (void)mg; (void)mt;
                 static_meshes.push_back(mr);
             }
@@ -3079,6 +3198,180 @@ int main() {
             const uint64_t hits_200 = object_lights_cache_hits_for_test() - hits_200_before;
             expect(hits_200 >= 170,
                    "ol_cache 512-entry 2-way: 200 static meshes sustain >=85% cross-frame hit rate while local light moves");
+
+            // 5) Regression for stale GPU texture pointer in cached spotlight passes (both explicit Light::cookie
+            //    and RenderSettings default spot cookie across reinitialize/resize and eviction/recreation).
+            {
+                struct TrackedTex final : gfx::Texture {
+                    std::unordered_map<const gfx::Texture*, uint64_t>* live = nullptr;
+                    explicit TrackedTex(std::unordered_map<const gfx::Texture*, uint64_t>* l) : live(l) {
+                        (*live)[this] = alloc_id;
+                    }
+                    ~TrackedTex() override {
+                        if (live) live->erase(this);
+                    }
+                };
+                struct CookieTestDev final : gfx::Device {
+                    std::unordered_map<const gfx::Texture*, uint64_t> live_textures;
+                    bool is_live(const gfx::Texture* t, uint64_t expected_id) const {
+                        auto it = live_textures.find(t);
+                        return it != live_textures.end() && it->second == expected_id;
+                    }
+                    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                        auto t = std::make_unique<TrackedTex>(&live_textures);
+                        t->desc = d;
+                        return t;
+                    }
+                    void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+                    void generate_mips(gfx::Texture*) override {}
+                    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*,
+                                                               gfx::BufferUsage) override {
+                        return nullptr;
+                    }
+                    bool update_buffer(gfx::Buffer*, const void*, size_t) override { return true; }
+                    bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return true; }
+                    uint64_t insert_fence() override { return 1; }
+                    bool fence_done(uint64_t) override { return true; }
+                    std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t,
+                                                                 const gfx::ProgramLayout*) override {
+                        return nullptr;
+                    }
+                    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+                    void target_size(int& w, int& h) const override { w = 960; h = 544; }
+                    void set_viewport(const gfx::Viewport&) override {}
+                    void set_scissor(const gfx::Viewport&) override {}
+                    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+                    void set_constants(gfx::Stage, int, const void*, size_t) override {}
+                    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+                    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+                    void draw(const gfx::DrawCall&) override {}
+                    void backbuffer_size(int& w, int& h) const override { w = 960; h = 544; }
+                    void resize(int, int) override {}
+                    void present(int) override {}
+                    bool pump_events() override { return true; }
+                    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override {
+                        return false;
+                    }
+                    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+                };
+
+                CookieTestDev dev;
+                set_device_for_test(&dev);
+
+                auto [sp_go, sp_tr] = make_node({-200.0f, 0.0f, 0.0f});
+                sp_tr->set_local_rotation({0.0f, s45, 0.0f, s45});  // +X
+                auto* cookie_spot = static_cast<Light*>(track(new Light()));
+                cookie_spot->type = Light::Spot;
+                cookie_spot->range = 12.0f;
+                cookie_spot->spot_angle = 60.0f;
+                cookie_spot->intensity = 2.0f;
+                sp_go->add_component(cookie_spot);
+
+                auto [sm_go, sm_tr, spot_mesh] = make_mesh_box({-195.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 0, false);
+                (void)sm_go; (void)sm_tr;
+
+                auto* explicit_cookie = static_cast<Texture2D*>(track(new Texture2D()));
+                explicit_cookie->reinitialize(8, 8, false, 0xffffffffu);
+                cookie_spot->cookie_id = explicit_cookie->instance_id;
+                note_light_changed(cookie_spot);
+
+                // (a) Explicit Light::cookie: prime, reinitialize (without apply), reinitialize+apply, and evict.
+                begin_camera_lighting();
+                const CapturedLights sp1 = eval_mesh(spot_mesh);
+                gfx::Texture* gpu1 = explicit_cookie->resident_gpu();
+                expect(sp1.add_count == 1 && sp1.add0_kind == AddKind::SpotCookie && gpu1 != nullptr &&
+                           sp1.add0_tex0 == gpu1 && dev.is_live(sp1.add0_tex0, sp1.add0_tex0_alloc_id),
+                       "spotlight cookie GPU regression: initial explicit cookie uploads and binds live GPU texture");
+
+                // Reinitialize/resize cookie (releases GPU texture without calling apply) + move unrelated point light.
+                explicit_cookie->reinitialize(16, 16, false, 0xff00ffffu);
+                expect(explicit_cookie->resident_gpu() == nullptr,
+                       "spotlight cookie GPU regression: reinitialize releases GPU backing");
+                dyn_tr->set_local_position({-51.0f, 0.0f, 0.0f});
+                begin_camera_lighting();
+                const CapturedLights sp2 = eval_mesh(spot_mesh);
+                gfx::Texture* gpu2 = explicit_cookie->resident_gpu();
+                expect(sp2.add_count == 1 && gpu2 != nullptr && sp2.add0_tex0 == gpu2 &&
+                           dev.is_live(sp2.add0_tex0, sp2.add0_tex0_alloc_id) &&
+                           sp2.add0_tex0_alloc_id != sp1.add0_tex0_alloc_id && sp2.add0_ver != sp1.add0_ver,
+                       "spotlight cookie GPU regression: reinitialize restores GPU texture and refreshes add.version");
+
+                // Reinitialize + apply (recreates GPU allocation before next camera render) + move unrelated light.
+                explicit_cookie->reinitialize(32, 32, false, 0xffff00ffu);
+                explicit_cookie->apply(false, false);
+                dyn_tr->set_local_position({-52.0f, 0.0f, 0.0f});
+                begin_camera_lighting();
+                const CapturedLights sp3 = eval_mesh(spot_mesh);
+                gfx::Texture* gpu3 = explicit_cookie->resident_gpu();
+                expect(sp3.add_count == 1 && gpu3 != nullptr && sp3.add0_tex0 == gpu3 &&
+                           dev.is_live(sp3.add0_tex0, sp3.add0_tex0_alloc_id) &&
+                           sp3.add0_tex0_alloc_id != sp2.add0_tex0_alloc_id && sp3.add0_ver != sp2.add0_ver,
+                       "spotlight cookie GPU regression: reinitialize+apply refreshes add texture and add.version");
+
+                // Simulate cold-LRU eviction (releases GPU texture and marks cold_evicted + dirty) + move unrelated light.
+                explicit_cookie->tex.reset();
+                explicit_cookie->dirty = true;
+                explicit_cookie->cold_evicted = true;
+                bump_texture_state_generation();
+                dyn_tr->set_local_position({-53.0f, 0.0f, 0.0f});
+                begin_camera_lighting();
+                const CapturedLights sp4 = eval_mesh(spot_mesh);
+                gfx::Texture* gpu4 = explicit_cookie->resident_gpu();
+                expect(sp4.add_count == 1 && gpu4 != nullptr && sp4.add0_tex0 == gpu4 &&
+                           dev.is_live(sp4.add0_tex0, sp4.add0_tex0_alloc_id) &&
+                           sp4.add0_tex0_alloc_id != sp3.add0_tex0_alloc_id && sp4.add0_ver != sp3.add0_ver,
+                       "spotlight cookie GPU regression: eviction restores GPU texture and refreshes add.version");
+
+                // (b) RenderSettings default spot cookie (Light::cookie == nullptr): reinitialize & evict.
+                cookie_spot->cookie_id = 0;
+                auto* rs_cookie = static_cast<Texture2D*>(track(new Texture2D()));
+                rs_cookie->reinitialize(8, 8, false, 0xffffffffu);
+                const int32_t saved_sc = rs.spot_cookie_id;
+                const int32_t saved_def_sc = rs.default_spot_cookie_id;
+                rs.spot_cookie_id = rs_cookie->instance_id;
+                rs.default_spot_cookie_id = rs_cookie->instance_id;
+                rs.changed();
+                note_light_changed(cookie_spot);
+
+                begin_camera_lighting();
+                const CapturedLights rs1 = eval_mesh(spot_mesh);
+                gfx::Texture* rs_gpu1 = rs_cookie->resident_gpu();
+                expect(rs1.add_count == 1 && rs_gpu1 != nullptr && rs1.add0_tex0 == rs_gpu1 &&
+                           dev.is_live(rs1.add0_tex0, rs1.add0_tex0_alloc_id),
+                       "spotlight RenderSettings cookie GPU regression: initial default spot cookie binds live GPU texture");
+
+                rs_cookie->reinitialize(16, 16, false, 0x80ffffffu);
+                dyn_tr->set_local_position({-54.0f, 0.0f, 0.0f});
+                begin_camera_lighting();
+                const CapturedLights rs2 = eval_mesh(spot_mesh);
+                gfx::Texture* rs_gpu2 = rs_cookie->resident_gpu();
+                expect(rs2.add_count == 1 && rs_gpu2 != nullptr && rs2.add0_tex0 == rs_gpu2 &&
+                           dev.is_live(rs2.add0_tex0, rs2.add0_tex0_alloc_id) &&
+                           rs2.add0_tex0_alloc_id != rs1.add0_tex0_alloc_id && rs2.add0_ver != rs1.add0_ver,
+                       "spotlight RenderSettings cookie GPU regression: reinitialize restores GPU backing and refreshes add.version");
+
+                rs_cookie->tex.reset();
+                rs_cookie->dirty = true;
+                rs_cookie->cold_evicted = true;
+                bump_texture_state_generation();
+                dyn_tr->set_local_position({-55.0f, 0.0f, 0.0f});
+                begin_camera_lighting();
+                const CapturedLights rs3 = eval_mesh(spot_mesh);
+                gfx::Texture* rs_gpu3 = rs_cookie->resident_gpu();
+                expect(rs3.add_count == 1 && rs_gpu3 != nullptr && rs3.add0_tex0 == rs_gpu3 &&
+                           dev.is_live(rs3.add0_tex0, rs3.add0_tex0_alloc_id) &&
+                           rs3.add0_tex0_alloc_id != rs2.add0_tex0_alloc_id && rs3.add0_ver != rs2.add0_ver,
+                       "spotlight RenderSettings cookie GPU regression: eviction restores GPU backing and refreshes add.version");
+
+                rs.spot_cookie_id = saved_sc;
+                rs.default_spot_cookie_id = saved_def_sc;
+                rs.changed();
+                // Release GPU textures while `dev` is still alive before tearing down `CookieTestDev`.
+                explicit_cookie->tex.reset();
+                rs_cookie->tex.reset();
+                set_device_for_test(nullptr);
+                begin_camera_lighting();
+            }
 
             cleanup();
         }

@@ -46,6 +46,8 @@ public:
     float mip_bias = 0;
     // The device texture to sample, made or updated on demand. Null if there is none.
     virtual gfx::Texture* gpu() = 0;
+    // Current resident, up-to-date device texture without triggering an upload. Null if absent, dirty, or evicted.
+    virtual gfx::Texture* resident_gpu() const { return nullptr; }
     gfx::Sampler sampler() const;
     // The size shaders see (_TexelSize): the device texture's. width and height stay Unity's logical size, which
     // Texture.width, sprite rects and UVs use; the two differ only for a Texture2D over the device's size limit,
@@ -148,6 +150,10 @@ public:
     // pass being drawn holds.
     bool unload_asset_data();
     gfx::Texture* gpu() override;
+    gfx::Texture* resident_gpu() const override {
+        if (dirty || cold_evicted || pack_source >= 0 || (source && !source_loaded)) return nullptr;
+        return tex.get();
+    }
     // Optional prewarm upload: allocates strictly in fast texture memory (CDRAM) without invoking
     // reclaim handlers or falling back to slower memory (LPDDR). On failure, leaves the texture
     // cleanly unloaded (no upload_failed_frame poison, no leaked CPU pixels for non-readable assets).
@@ -197,6 +203,7 @@ public:
     ~Cubemap() override;
     void on_retire() override;
     gfx::Texture* gpu() override;
+    gfx::Texture* resident_gpu() const override { return tex.get(); }
     int32_t texture_dimension() const override { return 4; }
     bool readable = true;
     serialize::ObjectRef source;
@@ -261,6 +268,11 @@ public:
     bool create_on(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
     void release();
     gfx::Texture* gpu() override;
+    gfx::Texture* resident_gpu() const override {
+        if (released || !attachments_ready()) return nullptr;
+        if (color) return color.get();
+        return (depth && depth->desc.sample_depth) ? depth.get() : nullptr;
+    }
     int32_t texture_dimension() const override { return dimension; }
 };
 

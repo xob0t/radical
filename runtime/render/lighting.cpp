@@ -253,11 +253,14 @@ void Light::on_retire() {
 }
 
 Light::~Light() {
+    destroying = true;
+    destroyed = true;
+    begin_destroy();
+    if (!retired_) unlink_component();
     g_active_lights.remove(this);
     auto it = std::find(g_lights.begin(), g_lights.end(), this);
     if (it != g_lights.end()) g_lights.erase(it);
     g_lights_generation++;
-    begin_destroy();
 }
 
 Texture* Light::cookie() const {
@@ -1744,6 +1747,28 @@ void populate_frame_light(FrameLight& fl, const Light* l, const Vector3& pos, co
         fl.prepass_cotangent = 1.0f / spot_slope(fl.spot_angle);
 }
 
+bool spot_cookie_add_valid(const FrameLight& fl, const Texture* eff_cookie, gfx::Device* cur_dev) {
+    if (fl.type != Light::Spot || !fl.add_ready) return true;
+    if (!eff_cookie) {
+        gfx::Texture* def = g_tex.spot.get();
+        const uint64_t def_id = def ? def->alloc_id : 0;
+        return fl.add.pending_cookie == 0 && fl.add.tex0 == def && fl.add.tex0_alloc_id == def_id;
+    }
+    if (fl.add.pending_cookie != 0) {
+        gfx::Texture* def = g_tex.spot.get();
+        const uint64_t def_id = def ? def->alloc_id : 0;
+        return fl.add.pending_cookie == eff_cookie->instance_id && fl.add.tex0 == def &&
+               fl.add.tex0_alloc_id == def_id;
+    }
+    gfx::Texture* g = eff_cookie->resident_gpu();
+    if (!g) {
+        // No resident clean GPU backing (evicted, reinitialized, released, dirty, or not yet uploaded).
+        // Only reuse when there is no active device and we previously fell back to null.
+        return cur_dev == nullptr && fl.add.tex0 == nullptr && fl.add.tex0_alloc_id == 0;
+    }
+    return fl.add.tex0 == g && fl.add.tex0_alloc_id == g->alloc_id;
+}
+
 void gather(const Camera* cam) {
     if (g_active_lights_need_resync.exchange(false, std::memory_order_acq_rel)) {
         g_active_lights.resync_all(g_lights);
@@ -1803,13 +1828,16 @@ void gather(const Camera* cam) {
             if (idx < f.lights.size()) {
                 FrameLight& fl = f.lights[idx];
                 if (fl.light == l && fl.light_creation == l->creation) {
+                    const Texture* eff_cookie = (l->type == Light::Spot) ? (ck ? ck : cur_spot_cookie) : nullptr;
+                    const bool same_cookie_gpu =
+                        (fl.type != Light::Spot) || spot_cookie_add_valid(fl, eff_cookie, cur_dev);
                     const bool same_props =
                         fl.type == l->type && fl.render_mode == l->render_mode && fl.mask == l->culling_mask &&
                         fl.mask_channel == mask_channel && float_eq_bits(fl.range, l->range) &&
                         float_eq_bits(fl.spot_angle, l->spot_angle) &&
                         float_eq_bits(fl.raw_intensity, l->intensity) &&
                         std::memcmp(&fl.raw_color, &l->color, sizeof(Color)) == 0 && fl.cookie == ck &&
-                        (!ck || fl.cookie_creation == ck->creation);
+                        (!ck || fl.cookie_creation == ck->creation) && same_cookie_gpu;
                     const bool same_pose =
                         std::memcmp(&fl.pos, &pos, sizeof(Vector3)) == 0 &&
                         std::memcmp(&fl.rot, &rot, sizeof(Quaternion)) == 0;
@@ -2001,7 +2029,12 @@ inline void set_occlusion_mask_selector(LightBlock& b, const Light* light) {
 }
 
 const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
-    if (fl.add_ready) return fl.add;
+    if (fl.add_ready) {
+        if (fl.type != Light::Spot ||
+            spot_cookie_add_valid(fl, fl.cookie ? fl.cookie : f.spot_cookie, f.tex_dev))
+            return fl.add;
+        fl.add_ready = false;
+    }
     LightBlock& b = fl.add;
     b = LightBlock{};
     ensure_textures();
@@ -2022,11 +2055,15 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             Texture* cookie = fl.cookie ? fl.cookie : f.spot_cookie;
             static const bool defer = env_switch("RADICAL_DEFER_SPOT_COOKIE", false);
             b.tex0 = g_tex.spot.get();
+            b.tex0_alloc_id = b.tex0 ? b.tex0->alloc_id : 0;
             if (defer && cookie && !fl.cookie && !f.spot_cookie_custom) {
                 // Analytic spots and light grids can draw without ever sampling the scene's default cookie.
                 b.pending_cookie = cookie->instance_id;
             } else if (cookie) {
-                if (auto* g = cookie->gpu()) b.tex0 = g;
+                if (auto* g = cookie->gpu()) {
+                    b.tex0 = g;
+                    b.tex0_alloc_id = g->alloc_id;
+                }
             }
             b.sampler0 = clamp_bilinear();
             b.tex_b0 = g_tex.attenuation.get();
@@ -2036,6 +2073,7 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             const Matrix4 m = Matrix4::scale(s, s, s) * fl.world_to_local;
             std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
             b.tex0 = g_tex.attenuation.get();
+            b.tex0_alloc_id = b.tex0 ? b.tex0->alloc_id : 0;
             b.sampler0 = clamp_bilinear();
         }
     }
@@ -2146,7 +2184,10 @@ void LightBlock::resolve_cookie() const {
     auto* cookie = fast_object_cast<Texture>(find_object(pending_cookie));
     pending_cookie = 0;
     if (!cookie || cookie->is_destroyed()) return;
-    if (auto* g = cookie->gpu()) tex0 = g;
+    if (auto* g = cookie->gpu()) {
+        tex0 = g;
+        tex0_alloc_id = g->alloc_id;
+    }
 }
 
 void set_light_target(const LightTarget* t) { g_target = t; }
@@ -2528,6 +2569,15 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         (!out.base || out.base->version == last_ol.base_ver)) {
         return out;
     }
+    auto record_last_ol = [&](uint64_t base_ver, bool has_base) {
+        if (cacheable && has_base) {
+            last_ol = {f.content_epoch, cur_tgen, cur_ui_tgen, g_lights_generation, cur_mesh_epoch, r, r->creation,
+                       cur_sp, cur_sbv, layer, onepass, cur_flip_dm, cur_size, plc, base_ver};
+        } else {
+            last_ol.content_epoch = 0;
+            last_ol.r = nullptr;
+        }
+    };
 
     // Fast path for layers with no local (point/spot) lights and no bounds-dependent directional
     // folding: lighting depends solely on (epoch, plc, onepass, layer), independent of object bounds.
@@ -2568,10 +2618,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                 out.add_kind = nullptr;
                 out.add_light_index = nullptr;
             }
-            if (cacheable) {
-                last_ol = {f.content_epoch, cur_tgen, cur_ui_tgen, g_lights_generation, cur_mesh_epoch, r, r->creation,
-                           cur_sp, cur_sbv, layer, onepass, cur_flip_dm, cur_size, plc, de.base_ver};
-            }
+            record_last_ol(de.base_ver, true);
             return out;
         }
     }
@@ -2635,8 +2682,9 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                 const uint64_t pending = f.dirty_log_head - ce.dirty_cursor;
                 if (pending > FrameLights::kDirtyLocalCap) continue;
                 bool touched = false;
-                for (uint64_t c = ce.dirty_cursor; c < f.dirty_log_head; ++c) {
-                    const DirtyLocalRegion& dr = f.dirty_log[c & (FrameLights::kDirtyLocalCap - 1)];
+                for (uint64_t k = 0; k < pending; ++k) {
+                    const DirtyLocalRegion& dr =
+                        f.dirty_log[(ce.dirty_cursor + k) & (FrameLights::kDirtyLocalCap - 1)];
                     if (!(dr.layer_mask & layer_bit)) continue;
                     if (aabb_may_overlap(bmin, bmax, dr.old_min, dr.old_max) ||
                         aabb_may_overlap(bmin, bmax, dr.new_min, dr.new_max)) {
@@ -2664,10 +2712,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                 out.add_kind = nullptr;
                 out.add_light_index = nullptr;
             }
-            if (cacheable) {
-                last_ol = {f.content_epoch, cur_tgen, cur_ui_tgen, g_lights_generation, cur_mesh_epoch, r, r->creation,
-                           cur_sp, cur_sbv, layer, onepass, cur_flip_dm, cur_size, plc, ce.base_ver};
-            }
+            record_last_ol(ce.base_ver, true);
             return out;
         }
     }
@@ -2922,13 +2967,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             ce.add_idx[k] = out.add_light_index[k];
         }
     }
-    if (cacheable && out.base) {
-        last_ol = {f.content_epoch, cur_tgen, cur_ui_tgen, g_lights_generation, cur_mesh_epoch, r, r->creation, cur_sp,
-                   cur_sbv, layer, onepass, cur_flip_dm, cur_size, plc, out.base->version};
-    } else {
-        last_ol.content_epoch = 0;
-        last_ol.r = nullptr;
-    }
+    record_last_ol(out.base ? out.base->version : 0, out.base != nullptr);
     return out;
 }
 

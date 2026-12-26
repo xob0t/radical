@@ -120,6 +120,7 @@ struct LightBlock {
     float lightmodel_ambient[4] = {};                                            // glstate_lightmodel_ambient
     float occlusion_mask_selector[4] = {1, 0, 0, 0};                             // unity_OcclusionMaskSelector
     mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
+    mutable uint64_t tex0_alloc_id = 0;    // gfx::Texture::alloc_id matching tex0 (0 when null)
     mutable int32_t pending_cookie = 0;
     gfx::Texture* texture0(const gfx::Program* program, int slot) const {
         if (pending_cookie && (!program || program->reads_texture_slot(slot))) resolve_cookie();
