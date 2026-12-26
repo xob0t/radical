@@ -788,10 +788,28 @@ int32_t find_tag_id(std::string_view tag) {
     return -1;
 }
 
-const std::string& tag_from_id(uint16_t id) {
+// Interned names are immutable, and appending to the deque preserves references. Cache only
+// successful lookups on the main thread. A previously unknown id can become valid later.
+static const std::string* lookup_tag(uint16_t id) {
+    static const std::string* main_names[64]{};
+    const bool cache = id < std::size(main_names) && profile::on_main();
+    if (cache && main_names[id]) return main_names[id];
     TagTable& t = tag_table();
     std::lock_guard<platform::Mutex> lock(t.mu);
-    return id < t.names.size() ? t.names[id] : t.names[0];
+    if (id >= t.names.size()) return nullptr;
+    const auto* name = &t.names[id];
+    if (cache) main_names[id] = name;
+    return name;
+}
+
+const std::string& tag_from_id(uint16_t id) {
+    if (const auto* name = lookup_tag(id)) return *name;
+    return *lookup_tag(0);
+}
+
+bool tag_matches(uint16_t id, std::string_view name) {
+    const auto* tag = lookup_tag(id);
+    return tag && *tag == name;
 }
 
 void Object::register_object() {
@@ -2067,6 +2085,7 @@ Vector3 Transform::position() const {
 
 static Quaternion quat_normalize(const Quaternion& q) {
     const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (len2 == 1.0f) return q;
     if (len2 <= 0.0f) return {0.0f, 0.0f, 0.0f, 1.0f};
     const float inv = 1.0f / std::sqrt(len2);
     return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
@@ -2082,32 +2101,25 @@ static Vector3 divide_scale(const Vector3& v, const Vector3& s) {
     return {s.x != 0.0f ? v.x / s.x : 0.0f, s.y != 0.0f ? v.y / s.y : 0.0f, s.z != 0.0f ? v.z / s.z : 0.0f};
 }
 
-// World -> local of `t` for a direction (rotation and scale only). Iterative root-first.
-// Skips identity rotations and unit scales (exact IEEE-754 identity) so unrotated/unscaled
-// ancestor levels avoid quat_inverse's sqrt and 3 scale divisions while remaining bit-exact.
-static Vector3 inverse_transform_vector_impl(const Transform* t, Vector3 v) {
-    walk_ancestors_root_first(t, [&](const Transform* cur) {
-        const Quaternion& q = cur->local_rotation;
-        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) v = rotate(quat_inverse(q), v);
-        const Vector3& s = cur->local_scale;
-        if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) v = divide_scale(v, s);
-    });
+// Apply each inverse separately to preserve rounding and zero-scale axes. Roots and direct
+// children of roots need no ancestor stack. Both paths use the same per-level operations.
+template <bool Point>
+static Vector3 inverse_local(const Transform* t, Vector3 v) {
+    if constexpr (Point) {
+        const Vector3 lp = t->class_id == ClassID::Transform ? t->local_position : t->effective_local_position();
+        v = {v.x - lp.x, v.y - lp.y, v.z - lp.z};
+    }
+    const Quaternion& q = t->local_rotation;
+    if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) v = rotate(quat_inverse(q), v);
+    const Vector3& s = t->local_scale;
+    if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) v = divide_scale(v, s);
     return v;
 }
 
-// World -> local of `t` for a point. Iterative root-first.
-// Applying each ancestor's inverse separately preserves exact IEEE-754 rounding and Unity's
-// zero-scale axis preservation, while skipping virtual dispatch, identity rotations, and unit scales.
-static Vector3 inverse_transform_point_impl(const Transform* t, Vector3 p) {
-    walk_ancestors_root_first(t, [&](const Transform* cur) {
-        const Vector3 lp = (cur->class_id == ClassID::Transform) ? cur->local_position : cur->effective_local_position();
-        p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
-        const Quaternion& q = cur->local_rotation;
-        if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) p = rotate(quat_inverse(q), p);
-        const Vector3& s = cur->local_scale;
-        if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) p = divide_scale(p, s);
-    });
-    return p;
+template <bool Point>
+static Vector3 inverse_chain(const Transform* t, Vector3 v) {
+    walk_ancestors_root_first(t, [&](const Transform* cur) { v = inverse_local<Point>(cur, v); });
+    return v;
 }
 
 Vector3 Transform::transform_point(const Vector3& local_p) const {
@@ -2124,16 +2136,8 @@ Vector3 Transform::transform_point(const Vector3& local_p) const {
 }
 
 Vector3 Transform::inverse_transform_point(const Vector3& world_p) const {
-    if (!parent) {
-        const Vector3 lp = (class_id == ClassID::Transform) ? local_position : effective_local_position();
-        Vector3 p{world_p.x - lp.x, world_p.y - lp.y, world_p.z - lp.z};
-        if (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
-            p = rotate(quat_inverse(local_rotation), p);
-        if (local_scale.x != 1.0f || local_scale.y != 1.0f || local_scale.z != 1.0f)
-            p = divide_scale(p, local_scale);
-        return p;
-    }
-    return inverse_transform_point_impl(this, world_p);
+    if (parent && parent->parent) return inverse_chain<true>(this, world_p);
+    return inverse_local<true>(this, parent ? inverse_local<true>(parent, world_p) : world_p);
 }
 
 Vector3 Transform::transform_vector(const Vector3& local_v) const {
@@ -2150,15 +2154,8 @@ Vector3 Transform::transform_vector(const Vector3& local_v) const {
 }
 
 Vector3 Transform::inverse_transform_vector(const Vector3& world_v) const {
-    if (!parent) {
-        Vector3 v = (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
-                        ? rotate(quat_inverse(local_rotation), world_v)
-                        : world_v;
-        if (local_scale.x != 1.0f || local_scale.y != 1.0f || local_scale.z != 1.0f)
-            v = divide_scale(v, local_scale);
-        return v;
-    }
-    return inverse_transform_vector_impl(this, world_v);
+    if (parent && parent->parent) return inverse_chain<false>(this, world_v);
+    return inverse_local<false>(this, parent ? inverse_local<false>(parent, world_v) : world_v);
 }
 
 Vector3 Transform::transform_direction(const Vector3& local_d) const {

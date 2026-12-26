@@ -5,6 +5,8 @@
 // 3. Deferred Destroy + DestroyImmediate followed by end-of-frame flush prunes dead entries with no dangling pointers;
 // 4. Mutating the tick list during a running Update dispatch (disable, destroy_immediate, out-of-order re-enable,
 //    and new script activation) stays safe and converges to enable order on the next frame.
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 
 #include "assets/assets.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "test_env.h"
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
@@ -268,7 +271,75 @@ void log_phase(std::vector<std::string> (&arr)[kFrames], void* self) {
     if (f >= 0 && f < kFrames) arr[f].push_back(label_of(self));
 }
 
+// Each group runs the same sequence in a different list. The driver re-enters SendMessage
+// from OnEnable while the outer SendMessage and tick are still on the stack.
+struct MutationGroup {
+    FakeClass script;
+    MonoBehaviour *driver, *disabled, *inactive, *deferred, *immediate, *reenabled;
+    std::vector<std::string> events;
+    bool nested = false;
+    int passes = 0;
+
+    void install(const char* phase) {
+        register_class(script, "Test", phase, g_game_img.name, &g_ue_mono_behaviour);
+        add_method(script, phase, [this](void* self, void**) -> Il2CppObject* {
+            // More than one fixed step can run in a single rendered frame.
+            const bool first = self == managed::wrapper_of(driver);
+            if (first) ++passes;
+            if (passes > 2) return nullptr;
+            events.push_back(label_of(self));
+            if (first && passes == 1)
+                expect(player::send_message(driver->game_object, "Change", nullptr, 0), "driver receives Change");
+            return nullptr;
+        });
+        script.methods.back().direct_void0 = true;
+        add_method(script, "Change", [this](void*, void**) -> Il2CppObject* {
+            events.push_back("Change");
+            player::set_behaviour_enabled(disabled, false);
+            player::set_active(inactive->game_object, false);
+            player::destroy(deferred, 0);
+            player::destroy_immediate(immediate);
+            player::set_active(reenabled->game_object, false);
+            nested = true;
+            player::set_active(reenabled->game_object, true);
+            nested = false;
+            events.push_back("Return");
+            return nullptr;
+        });
+        add_method(script, "OnEnable", [this](void* self, void**) -> Il2CppObject* {
+            if (nested && self == managed::wrapper_of(reenabled)) {
+                events.push_back("Enable");
+                expect(player::send_message(driver->game_object, "Spawn", nullptr, 0), "nested Spawn delivered");
+            }
+            return nullptr;
+        });
+        add_method(script, "Spawn", [this](void*, void**) -> Il2CppObject* {
+            events.push_back("Spawn");
+            auto* added = player::add_component(make_go("Added"), as_il2cpp(&script));
+            expect(added != nullptr, "nested AddComponent succeeds");
+            if (added) g_wrapper_label[managed::wrapper_of(added)] = "Added";
+            return nullptr;
+        });
+        add_method(script, "Start", [this](void* self, void**) -> Il2CppObject* {
+            if (label_of(self) == "Added") events.push_back("Start");
+            return nullptr;
+        });
+    }
+
+    void load() {
+        driver = attach_ticker("Driver", script);
+        disabled = attach_ticker("Disabled", script);
+        inactive = attach_ticker("Inactive", script);
+        deferred = attach_ticker("Deferred", script);
+        immediate = attach_ticker("Immediate", script);
+        reenabled = attach_ticker("Reenabled", script);
+        attach_ticker("Survivor", script);
+    }
+};
+MutationGroup mutations[3];
+
 void on_scene_loaded(int32_t) {
+    for (auto& group : mutations) group.load();
     // Controller drives frame-by-frame mutations in FixedUpdate (before Update) and Update (mid-dispatch).
     GameObject* ctrl_go = make_go("Controller");
     MonoBehaviour* ctrl = player::create_script(ctrl_go, as_il2cpp(&g_controller_script));
@@ -382,6 +453,10 @@ void install_fake_runtime() {
     register_class(g_ue_scriptable_object, "UnityEngine", "ScriptableObject", "UnityEngine.CoreModule.dll", &g_ue_object);
     register_class(g_ue_camera, "UnityEngine", "Camera", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
     register_class(g_ue_audio_listener, "UnityEngine", "AudioListener", "UnityEngine.CoreModule.dll", &g_ue_behaviour);
+
+    mutations[0].install("FixedUpdate");
+    mutations[1].install("Update");
+    mutations[2].install("LateUpdate");
 
     g_ue_object.fields.push_back({"m_CachedPtr", 16});
 
@@ -614,9 +689,17 @@ void install_fake_runtime() {
     expect(managed::init(), "managed::init succeeds with fake IL2CPP table");
 }
 
+#include "tick_dispatch_bench.h"
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool bench = argc == 2;
+    if (bench) {
+        radical::test::set_env("RADICAL_PROFILE", "0");
+        profile::set_main_thread();
+        setup_benchmark(argv[1]);
+    }
     radical::test::set_env("RADICAL_FIXED_DT", "1");
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_WINDOW", "hidden");
@@ -629,9 +712,9 @@ int main() {
     expect(write_bytes((tmp.path() / "level0").string(), empty_sf), "wrote synthetic level0");
     expect(assets::open(tmp.string(), ""), "assets::open opens synthetic empty scene");
 
-    player::set_scene_loaded_observer_for_test(on_scene_loaded);
+    player::set_scene_loaded_observer_for_test(bench ? load_benchmark : on_scene_loaded);
     player::Options opts;
-    opts.frames = kFrames;
+    opts.frames = bench ? kBenchFrames : kFrames;
     opts.data_dir = tmp.string();
     opts.work_dir = tmp.string();
     opts.sandbox_dir = tmp.string();
@@ -639,7 +722,13 @@ int main() {
     player::state.prefs_path = (tmp.path() / "prefs.txt").string();
     const int rc = player::run(opts);
     player::set_scene_loaded_observer_for_test(nullptr);
-    expect_eq(rc, 0, "player::run completed 8 deterministic frames");
+    expect_eq(rc, 0, "player::run completed deterministic frames");
+    if (bench) return report_benchmark(argv[1]);
+
+    for (const auto& group : mutations)
+        expect_eq(join(group.events),
+                  std::string("Driver,Change,Enable,Spawn,Return,Survivor,Start,Driver,Survivor,Reenabled,Added"),
+                  group.script.name);
 
     // 1. Disable -> compact -> re-enable: the script goes to the end (both no-OnEnable fast path and with-OnEnable).
     expect_eq(join(filter_prefix(g_update_log[0], "NoEn")), std::string("NoEnA,NoEnB,NoEnC"),

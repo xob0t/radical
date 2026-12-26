@@ -74,7 +74,7 @@ struct CoroutineState {
 };
 
 struct CoroTickEntry {
-    intptr_t id = 0;
+    CoroutineState* coroutine = nullptr;
     double due_time = 0.0;
     uint64_t yield_seq = 0;
 };
@@ -82,7 +82,9 @@ struct CoroTickEntry {
 intptr_t g_next_coro_id = 1;
 uint64_t g_next_yield_seq = 1;
 std::unordered_map<intptr_t, std::unique_ptr<CoroutineState>> g_coroutines_by_id;
-std::vector<intptr_t> g_coroutine_order;
+// The map owns each state separately. Rehashing and appending leave pointers stable, and the
+// outermost TickGuard defers erasure until all nested tick snapshots have finished using them.
+std::vector<CoroutineState*> g_coroutine_order;
 int g_coro_tick_depth = 0;
 std::deque<std::vector<CoroTickEntry>> g_coro_snapshots;  // one scratch list per tick depth, reused (a deque: a nested
                                                           // tick adding one keeps the outer ticks' lists in place)
@@ -113,11 +115,9 @@ void prune_finished_coroutines() {
     if (g_coro_tick_depth > 0 || g_coro_finished_unpruned == 0) return;
     g_coro_finished_unpruned = 0;
     g_coroutine_order.erase(std::remove_if(g_coroutine_order.begin(), g_coroutine_order.end(),
-                                           [](intptr_t id) {
-                                               auto it = g_coroutines_by_id.find(id);
-                                               if (it == g_coroutines_by_id.end()) return true;
-                                               if (!it->second->done) return false;
-                                               g_coroutines_by_id.erase(it);
+                                           [](CoroutineState* c) {
+                                               if (!c->done) return false;
+                                               g_coroutines_by_id.erase(c->id);
                                                return true;
                                            }),
                             g_coroutine_order.end());
@@ -393,10 +393,9 @@ void step_coroutine(intptr_t coro_id);
 // Caller must hold managed::DispatchScope on the player thread.
 void resume_coroutine_waiters(intptr_t finished_id) {
     std::vector<std::pair<intptr_t, uint64_t>> waiters;
-    for (intptr_t id : g_coroutine_order) {
-        const CoroutineState* w = find_coroutine(id);
-        if (w && !w->done && w->wait_kind == WaitKind::Coroutine && w->wait_coroutine_id == finished_id) {
-            waiters.emplace_back(id, w->yield_seq);
+    for (const CoroutineState* w : g_coroutine_order) {
+        if (!w->done && w->wait_kind == WaitKind::Coroutine && w->wait_coroutine_id == finished_id) {
+            waiters.emplace_back(w->id, w->yield_seq);
         }
     }
     if (waiters.size() > 1) {
@@ -553,18 +552,27 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
     bool sorted = true;
     CoroTickEntry prev{};
     bool has_prev = false;
-    for (intptr_t id : g_coroutine_order) {
-        const CoroutineState* c = find_coroutine(id);
-        if (!c || c->done) continue;
-        CoroTickEntry e{id, c->due_time, c->yield_seq};
+    // Only snapshot candidates for this pass. Deactivation and destruction stop even sleeping
+    // coroutines synchronously (stop_all_coroutines). Leave any check that can run managed code
+    // or depend on a previous callback (custom yields, child completion) in dispatch order below.
+    for (CoroutineState* c : g_coroutine_order) {
+        if (c->done) continue;
+        if (phase == WaitKind::FixedUpdate || phase == WaitKind::EndOfFrame) {
+            if (c->wait_kind != phase) continue;
+        } else {
+            if (c->wait_kind == WaitKind::FixedUpdate || c->wait_kind == WaitKind::EndOfFrame ||
+                g_coro_frame < c->resume_frame) continue;
+            if (c->wait_kind == WaitKind::Time && !(state.time >= c->resume_at - 1e-9)) continue;
+        }
+        CoroTickEntry e{c, c->due_time, c->yield_seq};
         if (has_prev && entry_less(e, prev)) sorted = false;
         prev = e;
         has_prev = true;
         snap.push_back(e);
     }
-    if (!sorted) {
-        std::stable_sort(snap.begin(), snap.end(), entry_less);
-    }
+    if (snap.empty()) return;
+    // yield_seq breaks ties uniquely. No temporary stable_sort buffer on mixed waits.
+    if (!sorted) std::sort(snap.begin(), snap.end(), entry_less);
 
     // One DispatchScope for the whole tick pass (matches player.cpp's send_all_impl) and a hoisted
     // phase string restored only if a callback actually mutated the phase generation.
@@ -575,48 +583,24 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
     uint64_t phase_gen = 0;
 
     for (const auto& entry : snap) {
-        const intptr_t id = entry.id;
-        CoroutineState* c = find_coroutine(id);
-        if (!c || c->done || c->yield_seq != entry.yield_seq) continue;
+        CoroutineState* c = entry.coroutine;
+        if (c->done || c->yield_seq != entry.yield_seq) continue;
         MonoBehaviour* owner = live_mono_behaviour(c->owner_id);
         if (!owner || owner->destroying || !owner->game_object || owner->game_object->destroying ||
             !active_in_hierarchy(owner->game_object)) {
             finish_coroutine(c);
             continue;
         }
-        bool ready = false;
-        if (phase == WaitKind::FixedUpdate) {
-            ready = (c->wait_kind == WaitKind::FixedUpdate);
-        } else if (phase == WaitKind::EndOfFrame) {
-            ready = (c->wait_kind == WaitKind::EndOfFrame);
-        } else {
-            if (g_coro_frame < c->resume_frame) continue;
-            switch (c->wait_kind) {
-                case WaitKind::NextFrame:
-                    ready = true;
-                    break;
-                case WaitKind::Time:
-                    ready = state.time >= c->resume_at - 1e-9;
-                    break;
-                case WaitKind::AsyncOp:
-                    ready = async_op_wrapper_is_done(c->yielded);
-                    break;
-                case WaitKind::Coroutine: {
-                    CoroutineState* child = find_coroutine(c->wait_coroutine_id);
-                    ready = !child || child->done;
-                    break;
-                }
-                case WaitKind::CustomYield:
-                    ready = !c->yielded || !call_enumerator_move_next(c->yielded, c->yielded_methods);
-                    break;
-                case WaitKind::FixedUpdate:
-                case WaitKind::EndOfFrame:
-                    ready = false;
-                    break;
-            }
+        bool ready = true;
+        if (c->wait_kind == WaitKind::AsyncOp) {
+            ready = async_op_wrapper_is_done(c->yielded);
+        } else if (c->wait_kind == WaitKind::Coroutine) {
+            CoroutineState* child = find_coroutine(c->wait_coroutine_id);
+            ready = !child || child->done;
+        } else if (c->wait_kind == WaitKind::CustomYield) {
+            ready = !c->yielded || !call_enumerator_move_next(c->yielded, c->yielded_methods);
         }
-        c = find_coroutine(id);
-        if (ready && c && !c->done) {
+        if (ready && !c->done && c->yield_seq == entry.yield_seq) {
             if (!phase_set || icalls::phase_generation() != phase_gen) [[unlikely]] {
                 if (!phase_set) {
                     const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s Coroutine", where.c_str());
@@ -625,7 +609,7 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
                 }
                 phase_gen = icalls::set_phase(phase_buf, phase_len);
             }
-            step_coroutine(id);
+            step_coroutine(c->id);
         }
     }
 }
@@ -635,9 +619,8 @@ void tick_coroutines(WaitKind phase, const std::string& where) {
 void resume_coroutines_waiting_on(Il2CppObject* op_obj, const std::string& where) {
     if (!op_obj || g_coroutine_order.empty()) return;
     std::vector<intptr_t> waiting;
-    for (intptr_t id : g_coroutine_order) {
-        const CoroutineState* c = find_coroutine(id);
-        if (c && !c->done && c->wait_kind == WaitKind::AsyncOp && c->yielded == op_obj) waiting.push_back(id);
+    for (const CoroutineState* c : g_coroutine_order) {
+        if (!c->done && c->wait_kind == WaitKind::AsyncOp && c->yielded == op_obj) waiting.push_back(c->id);
     }
     if (waiting.empty()) return;
     icalls::PhaseScope guard;
@@ -775,8 +758,8 @@ Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, co
     c->method_name = method_name;
     EnumeratorMethods* em = enumerator_methods_for(il2cpp::il2cpp_object_get_class(enumerator));
     c->stack.push_back({enumerator, il2cpp::il2cpp_gchandle_new(enumerator, false), em});
-    g_coroutines_by_id[coro_id] = std::move(c);
-    g_coroutine_order.push_back(coro_id);
+    auto it = g_coroutines_by_id.emplace(coro_id, std::move(c)).first;
+    g_coroutine_order.push_back(it->second.get());
     owner->has_coroutines = true;
 
     // Unity runs the first MoveNext synchronously inside StartCoroutine.
@@ -871,9 +854,8 @@ void stop_coroutine_ptr(MonoBehaviour* owner, intptr_t coroutine_id) {
 void stop_coroutine_enumerator(MonoBehaviour* owner, Il2CppObject* enumerator) {
     if (!enumerator) return;
     const int32_t oid = owner ? owner->instance_id : 0;
-    for (intptr_t id : g_coroutine_order) {
-        CoroutineState* c = find_coroutine(id);
-        if (!c || c->done) continue;
+    for (CoroutineState* c : g_coroutine_order) {
+        if (c->done) continue;
         if (owner && c->owner_id != oid) continue;
         if (!c->stack.empty() && c->stack.front().enumerator == enumerator) finish_coroutine(c);
     }
@@ -883,9 +865,8 @@ void stop_coroutine_enumerator(MonoBehaviour* owner, Il2CppObject* enumerator) {
 void stop_coroutine_name(MonoBehaviour* owner, const std::string& method_name) {
     if (method_name.empty()) return;
     const int32_t oid = owner ? owner->instance_id : 0;
-    for (intptr_t id : g_coroutine_order) {
-        CoroutineState* c = find_coroutine(id);
-        if (!c || c->done) continue;
+    for (CoroutineState* c : g_coroutine_order) {
+        if (c->done) continue;
         if (owner && c->owner_id != oid) continue;
         if (c->method_name == method_name) finish_coroutine(c);
     }
@@ -896,9 +877,8 @@ void stop_all_coroutines(MonoBehaviour* owner) {
     if (!owner || !owner->has_coroutines) return;
     const int32_t oid = owner->instance_id;
     bool stopped_any = false;
-    for (intptr_t id : g_coroutine_order) {
-        CoroutineState* c = find_coroutine(id);
-        if (!c || c->done) continue;
+    for (CoroutineState* c : g_coroutine_order) {
+        if (c->done) continue;
         if (c->owner_id == oid) {
             finish_coroutine(c);
             stopped_any = true;

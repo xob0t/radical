@@ -13,6 +13,7 @@
 // - teardown: disabling a MonoBehaviour keeps coroutines alive, deactivating its GameObject stops coroutines
 //   immediately (even if reactivated same frame), StartCoroutine on inactive GameObject fails while on disabled
 //   MonoBehaviour on active GameObject succeeds, and Destroy/DestroyImmediate stop both coroutines and invokes.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -354,6 +355,7 @@ struct StepLog {
 std::vector<StepLog> g_log;
 std::vector<std::string> g_phase_order_frame1;
 std::vector<std::string> g_sched_order;
+std::vector<int> g_tied_waiters;
 
 void record(const std::string& tag) {
     g_log.push_back({player::state.frame_count - 1, player::state.time, player::state.in_fixed_update, tag});
@@ -555,6 +557,32 @@ void on_scene_loaded(int32_t) {
         return false;
     }));
 
+    // An earlier waiter cancels a later one and forces growth of both the order vector and
+    // the owning map while this tick holds its snapshot. The new waits must not join the pass.
+    auto* churn = attach_worker(make_go("Waiters"), true);
+    for (int i = 0; i < 3; ++i) {
+        player::start_coroutine(churn, make_enumerator([churn, i](FakeEnumerator& e) {
+            if (e.step++ == 0) {
+                e.current = make_wait_for_seconds(0.035f);
+                return true;
+            }
+            g_tied_waiters.push_back(i);
+            if (i == 0) {
+                player::stop_coroutine_name(churn, "Cancel");
+                for (int j = 0; j < 256; ++j)
+                    player::start_coroutine(churn, make_enumerator([](FakeEnumerator& child) {
+                        if (child.step++ == 0) {
+                            child.current = nullptr;
+                            return true;
+                        }
+                        if (player::state.frame_count != 3) g_tied_waiters.push_back(-1);
+                        return false;
+                    }));
+            }
+            return false;
+        }), i == 1 ? "Cancel" : "Keep");
+    }
+
     // 3. StopCoroutine tests: by handle, by enumerator, by name, plus StopAllCoroutines sibling isolation.
     const auto& api = direct();
     auto* self = managed::wrapper_of(g_owner_a);
@@ -647,7 +675,16 @@ void on_scene_loaded(int32_t) {
         e.current = nullptr;
         return true;
     }));
+    auto* sleeper = make_enumerator([](FakeEnumerator& e) {
+        e.current = make_wait_for_seconds(1000.f);
+        return true;
+    });
+    player::start_coroutine(g_deact_mb, sleeper);
+    expect(std::find(g_gc_handles.begin(), g_gc_handles.end(), sleeper) != g_gc_handles.end(),
+           "sleeping enumerator is rooted");
     player::set_active(g_deact_go, false);
+    expect(std::find(g_gc_handles.begin(), g_gc_handles.end(), sleeper) == g_gc_handles.end(),
+           "deactivation releases a sleeping enumerator immediately");
     player::set_active(g_deact_go, true);  // same-frame reactivation must NOT resurrect the stopped coroutine!
 
     // 5c. Inactive GameObject: StartCoroutine must fail and never call MoveNext.
@@ -1378,6 +1415,8 @@ int main() {
             expect(outer_after->time >= child_done->time - 1e-6,
                    "outer coroutine resumed only after child coroutine completed");
         }
+        expect(g_tied_waiters == std::vector<int>{0, 2},
+               "equal deadlines retain yield order across cancellation and reentrant scheduler growth");
         const std::vector<std::string> want_sched = {"null_f1", "w30", "w35"};
         expect(g_sched_order == want_sched,
                "coroutine scheduling order: yield return null before WaitForSeconds, then ascending due_time");

@@ -391,20 +391,29 @@ constexpr uint8_t kTickBitUpdate = 1u << 1;
 constexpr uint8_t kTickBitLateUpdate = 1u << 2;
 constexpr uint8_t kTickBitOnRenderObject = 1u << 3;
 
-// Active, started scripts for the per-frame tick messages (FixedUpdate, Update, LateUpdate, OnRenderObject),
-// maintained incrementally from lifecycle transitions (Start, OnEnable, OnDisable) and pruned before
-// flush_graveyard(). Avoids rescanning and sorting all live MonoBehaviours on every spawn/destroy and avoids
-// walking thousands of inactive or unstarted behaviours during every tick pass.
+// Keep one sorted list per tick message. A running pass pins that version. Disable and destroy
+// only mark it dirty; only writes during a pass (append or a nested rebuild) need a private copy.
 struct ActiveTickList {
-    explicit ActiveTickList(uint8_t b) : bit(b) {}
-    uint8_t bit = 0;
-    std::vector<DispatchEntry> entries;
-    std::shared_ptr<std::vector<DispatchEntry>> snapshot;
+    const uint8_t bit;
+    const MethodInfo* Messages::*const which;
+    const char* const message;
+    using Entries = std::vector<DispatchEntry>;
+    std::shared_ptr<Entries> current{};
     uint32_t entries_rebind_gen = 0;
-    uint32_t snapshot_rebind_gen = 0;
     bool dirty = false;
     bool needs_sort = false;
     uint64_t pruned_mb_gen = 0;
+
+    Entries& writable(bool appending = false) {
+        if (!current) current = std::make_shared<Entries>();
+        else if (current.use_count() > 1) {
+            auto copy = std::make_shared<Entries>();
+            copy->reserve(std::max(current->capacity(), current->size() + size_t(appending)));
+            copy->assign(current->begin(), current->end());
+            current = std::move(copy);
+        }
+        return *current;
+    }
 
     void add(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot,
              profile::Counter* prof_counter = nullptr) {
@@ -416,6 +425,7 @@ struct ActiveTickList {
             return;
         }
         mb->tick_mask |= bit;
+        Entries& entries = writable(true);
         if (!entries.empty() && script_order_less(mb, entries.back().mb)) needs_sort = true;
         const uint32_t cur_gen = managed::wrapper_rebind_generation();
         if (entries.empty()) entries_rebind_gen = cur_gen;
@@ -427,18 +437,14 @@ struct ActiveTickList {
     }
 
     void mark_dirty() {
-        if (entries.empty()) return;
-        dirty = true;
+        if (current && !current->empty()) dirty = true;
     }
 
     void prune_dead(uint64_t mb_gen) {
         if (pruned_mb_gen == mb_gen) return;
         pruned_mb_gen = mb_gen;
-        if (entries.empty()) {
-            if (snapshot && snapshot.use_count() == 1) snapshot->clear();
-            else snapshot.reset();
-            return;
-        }
+        if (!current || current->empty()) return;
+        Entries& entries = writable();
         size_t out = 0;
         for (size_t i = 0; i < entries.size(); ++i) {
             MonoBehaviour* mb = entries[i].mb;
@@ -449,26 +455,22 @@ struct ActiveTickList {
             if (out != i) entries[out] = entries[i];
             ++out;
         }
-        if (out != entries.size() || dirty) {
+        if (out != entries.size()) {
             entries.resize(out);
             dirty = true;
-            // Never leave a dead MonoBehaviour* inside snapshot across flush_graveyard().
-            if (snapshot && snapshot.use_count() == 1) snapshot->clear();
-            else snapshot.reset();
         }
     }
 
     DispatchList get_snapshot(uint32_t& out_rebind_gen) {
-        if (entries.empty()) {
+        if (!current || current->empty()) {
             dirty = false;
             out_rebind_gen = 0;
             return nullptr;
         }
         const uint32_t cur_gen = managed::wrapper_rebind_generation();
-        if (!dirty && snapshot && !snapshot->empty() && snapshot_rebind_gen == cur_gen) {
-            out_rebind_gen = snapshot_rebind_gen;
-            return snapshot;
-        }
+        out_rebind_gen = cur_gen;
+        if (!dirty && entries_rebind_gen == cur_gen) return current;
+        Entries& entries = writable();
         const bool refresh_wrappers = (entries_rebind_gen != cur_gen);
         auto direct_lookup = il2cpp::radical_method_direct_void0;
         size_t out = 0;
@@ -494,38 +496,17 @@ struct ActiveTickList {
         }
         dirty = false;
         entries_rebind_gen = cur_gen;
-        snapshot_rebind_gen = cur_gen;
         pruned_mb_gen = class_generation(ClassID::MonoBehaviour);
-        if (entries.empty()) {
-            if (snapshot && snapshot.use_count() == 1) snapshot->clear();
-            else snapshot.reset();
-            out_rebind_gen = cur_gen;
-            return nullptr;
-        }
-        if (snapshot && snapshot.use_count() == 1) {
-            *snapshot = entries;
-        } else {
-            snapshot = std::make_shared<std::vector<DispatchEntry>>(entries);
-        }
-        out_rebind_gen = snapshot_rebind_gen;
-        return snapshot;
+        return current;
     }
 };
 
 struct ActiveTickLists {
-    ActiveTickList fixed_update{kTickBitFixedUpdate};
-    ActiveTickList update{kTickBitUpdate};
-    ActiveTickList late_update{kTickBitLateUpdate};
-    ActiveTickList on_render_object{kTickBitOnRenderObject};
+    ActiveTickList fixed_update{kTickBitFixedUpdate, &Messages::fixed_update, "FixedUpdate"};
+    ActiveTickList update{kTickBitUpdate, &Messages::update, "Update"};
+    ActiveTickList late_update{kTickBitLateUpdate, &Messages::late_update, "LateUpdate"};
+    ActiveTickList on_render_object{kTickBitOnRenderObject, &Messages::on_render_object, "OnRenderObject"};
 } g_tick_lists;
-
-ActiveTickList* active_tick_list_for(const MethodInfo* Messages::*which) {
-    if (which == &Messages::fixed_update) return &g_tick_lists.fixed_update;
-    if (which == &Messages::update) return &g_tick_lists.update;
-    if (which == &Messages::late_update) return &g_tick_lists.late_update;
-    if (which == &Messages::on_render_object) return &g_tick_lists.on_render_object;
-    return nullptr;
-}
 
 // A script joins the FixedUpdate, Update and LateUpdate lists when it is enabled, started or not: as in Unity, a pass
 // that reaches one whose Start hasn't run yet starts it first (send_all_impl; tests/conformance fixed-start). The
@@ -966,7 +947,9 @@ void run_pending_starts(const std::string& where) {
 }
 
 template <bool Profiled>
-void send_all_impl(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
+void send_all_impl(ActiveTickList& tick, const std::string& where) {
+    const auto which = tick.which;
+    const char* message = tick.message;
     profile::Counter* dc = nullptr;
     if constexpr (Profiled) {
         static profile::Counter* const c_fixed = profile::counter("player: FixedUpdate dispatch");
@@ -979,9 +962,8 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
     std::optional<profile::Scope> dispatch_profile_scope;
     if constexpr (Profiled) dispatch_profile_scope.emplace(dc);
 
-    ActiveTickList* tick = active_tick_list_for(which);
     uint32_t snap_rebind_gen = 0;
-    DispatchList list = tick ? tick->get_snapshot(snap_rebind_gen) : scripts_with(which, message);
+    DispatchList list = tick.get_snapshot(snap_rebind_gen);
 #ifdef RADICAL_PHYSICS3D
     // Unity runs native ConstantForce after negative execution orders and before order zero.
     bool forces_pending = which == &Messages::fixed_update && physics3d::prepare_constant_forces();
@@ -1001,7 +983,6 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
 
     auto invoke_direct = il2cpp::radical_invoke_direct_void0;
     auto direct_lookup = il2cpp::radical_method_direct_void0;
-    const bool from_tick = (tick != nullptr);
     // A script enabled again during this pass (disabled and enabled, or its GameObject deactivated and activated)
     // waits for the next one, as in Unity: it left the list and joins it at the end.
     const uint32_t pass_enable_seq = g_enable_seq;
@@ -1014,20 +995,16 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
             forces_pending = false;
         }
 #endif
-        if (from_tick) {
-            if (!mb->enabled_active || mb->destroying || mb->destroyed || enable_seq_before(pass_enable_seq, mb->enable_seq))
-                [[unlikely]] continue;
-            // Enabled since the last Start pass (from a WaitForFixedUpdate coroutine, a coroutine after Update, a
-            // PlayerLoop system): Unity starts it here, just before its first message of this pass.
-            if (!mb->did_start) [[unlikely]] {
-                if (!mb->start_pending || !active_and_enabled(mb)) continue;
-                start_script(mb, where.c_str());
-                if (!mb->enabled_active || mb->destroying || mb->destroyed) continue;
-                phase_gen = icalls::set_phase(phase_buf, phase_len);
-                phase_set = true;
-            }
-        } else {
-            if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
+        if (!mb->enabled_active || mb->destroying || mb->destroyed || enable_seq_before(pass_enable_seq, mb->enable_seq))
+            [[unlikely]] continue;
+        // Enabled since the last Start pass (from a WaitForFixedUpdate coroutine, a coroutine after Update, a
+        // PlayerLoop system): Unity starts it here, just before its first message of this pass.
+        if (!mb->did_start) [[unlikely]] {
+            if (!mb->start_pending || !active_and_enabled(mb)) continue;
+            start_script(mb, where.c_str());
+            if (!mb->enabled_active || mb->destroying || mb->destroyed) continue;
+            phase_gen = icalls::set_phase(phase_buf, phase_len);
+            phase_set = true;
         }
 
         void* direct_fn = e.direct_fn;
@@ -1084,8 +1061,8 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
             } else {
                 il2cpp::il2cpp_runtime_invoke(method, self, nullptr, &exc);
             }
-            if (!exc && tick && direct_lookup && direct_lookup(method)) {
-                tick->mark_dirty();
+            if (!exc && direct_lookup && direct_lookup(method)) {
+                tick.mark_dirty();
             }
         }
         const bool ok = (exc == nullptr);
@@ -1100,14 +1077,6 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
 #ifdef RADICAL_PHYSICS3D
     if (forces_pending) physics3d::apply_constant_forces();  // only negative-order scripts
 #endif
-}
-
-void send_all_plain(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    send_all_impl<false>(which, message, where);
-}
-
-void send_all_profiled(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    send_all_impl<true>(which, message, where);
 }
 
 struct CameraCallbackCache {
@@ -5141,8 +5110,7 @@ int run(const Options& options) {
     // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
     const bool limited = options.frames > 0;
     const bool prof_on = profile::enabled();
-    using SendAllFn = void (*)(const MethodInfo* Messages::*, const char*, const std::string&);
-    const SendAllFn send_all = (prof_on && profile::scripts_timed()) ? &send_all_profiled : &send_all_plain;
+    const auto send_all = (prof_on && profile::scripts_timed()) ? &send_all_impl<true> : &send_all_impl<false>;
     profile::Counter* const c_phys3d_interp = prof_on ? profile::counter("physics3d: interpolate") : nullptr;
     profile::Counter* const c_phys2d_frame = prof_on ? profile::counter("physics2d: frame_update") : nullptr;
     profile::Counter* const c_nav_update = prof_on ? profile::counter("navigation: update") : nullptr;
@@ -5235,7 +5203,7 @@ int run(const Options& options) {
             profile::Scope timed(fixed_updates);
             player_loop::begin_fixed_step();
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);
-            send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
+            send_all(g_tick_lists.fixed_update, steps ? where + " step " + std::to_string(steps) : where);
             anim::update_fixed(step_dt, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
             render::flush_animated_rect_transforms();
 #ifdef RADICAL_PHYSICS3D
@@ -5292,7 +5260,7 @@ int run(const Options& options) {
             }
 #endif
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
-            send_all(&Messages::update, "Update", where);
+            send_all(g_tick_lists.update, where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
             // The Start of scripts enabled during Update come first in Unity's delayed calls after Update, so they
             // get this frame's LateUpdate; what was destroyed before the pass goes after its coroutines.
@@ -5343,7 +5311,7 @@ int run(const Options& options) {
                                   assets::settings().maximum_particle_delta_time);
             }
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
-            send_all(&Messages::late_update, "LateUpdate", where);
+            send_all(g_tick_lists.late_update, where);
             flush_director_post_playback();
             // Unity's last delayed-call pass of the frame, PostLateUpdate.ScriptRunDelayedDynamicFrameRate: what was
             // turned on after the Update pass (a director's activation track, an AnimationEvent, a LateUpdate) starts
@@ -5468,8 +5436,7 @@ TableMemory table_memory() {
         if (list) sc.add(vector_heap_bytes(*list));
     for (const ActiveTickList* t : {&g_tick_lists.fixed_update, &g_tick_lists.update, &g_tick_lists.late_update,
                                     &g_tick_lists.on_render_object}) {
-        sc.add(vector_heap_bytes(t->entries));
-        if (t->snapshot) sc.add(vector_heap_bytes(*t->snapshot));
+        if (t->current) sc.add(vector_heap_bytes(*t->current));
     }
     sc.add(vector_heap_bytes(g_pending_starts));
     sc.add(vector_heap_bytes(g_pending_destroys));

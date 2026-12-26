@@ -625,9 +625,7 @@ RADICAL_ICALL("UnityEngine.GameObject::set_tag_Injected(System.IntPtr,UnityEngin
 RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, game_object_compare_tag, (intptr_t self, ManagedSpanWrapper* tag)) {
     GameObject* go = object_cast<GameObject>(self);
-    if (!go) return false;
-    const int32_t id = find_tag_id(managed::SpanUtf8(tag).view());
-    return id >= 0 && int32_t(go->tag_id()) == id;
+    return go && tag_matches(go->tag_id(), managed::SpanUtf8(tag).view());
 }
 
 // TagHandle (Unity 6's CompareTag(TagHandle)): non-inserting lookup; unknown tags map to ~0u (never matches).
@@ -1224,7 +1222,7 @@ RADICAL_ICALL("UnityEngine.Transform::set_position_Injected(System.IntPtr,UnityE
 RADICAL_ICALL("UnityEngine.Transform::get_localPosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               transform_get_local_position, (intptr_t self, Vector3* ret)) {
     Transform* t = object_cast<Transform>(self);
-    *ret = t ? t->effective_local_position() : Vector3{0, 0, 0};
+    *ret = !t ? Vector3{} : t->class_id == ClassID::Transform ? t->local_position : t->effective_local_position();
 }
 
 RADICAL_ICALL("UnityEngine.Transform::set_localPosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,

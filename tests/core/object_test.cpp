@@ -631,7 +631,16 @@ int main() {
         expect(find_tag_id("UndefinedTagNeverSet") == -1,
                "repeated find_tag_id() on unknown tag still returns -1 (not inserted)");
         expect(find_tag_id("Player") == int32_t(player_id), "find_tag_id() finds an interned tag");
+        expect(tag_matches(player_id, "Player") && !tag_matches(player_id, "player") &&
+                   tag_matches(0, "Untagged") && !tag_matches(0, "") && !tag_matches(65535, "Untagged"),
+               "tag comparison is exact and unknown ids never alias Untagged");
+        const auto next = uint16_t(intern_tag("BeforeGrowth") + 1);
+        expect(!tag_matches(next, "AfterGrowth"), "missing tag id has no match");
+        expect(intern_tag("AfterGrowth") == next && tag_matches(next, "AfterGrowth"),
+               "a later intern becomes visible after an unsuccessful comparison");
         for (int i = 0; i < 200; i++) intern_tag("DynamicTag_" + std::to_string(i));
+        expect(tag_matches(player_id, "Player") && tag_matches(find_tag_id("DynamicTag_199"), "DynamicTag_199"),
+               "cached and high tag ids still match after table growth");
         expect(&go->tag() == stable_ptr && stable_ref == "Player",
                "GameObject::tag() reference stays valid after interning 200+ additional tags");
     }

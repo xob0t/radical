@@ -726,6 +726,7 @@ public:
 uint16_t intern_tag(std::string_view tag);
 int32_t find_tag_id(std::string_view tag);
 const std::string& tag_from_id(uint16_t id);
+bool tag_matches(uint16_t id, std::string_view name);
 
 // When GameObjects became active in hierarchy, in order (GameObject::activation_seq): one number per GameObject made,
 // and one per GameObject an activation activates (a subtree activated at once numbered in hierarchy order).
