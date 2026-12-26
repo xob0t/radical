@@ -1846,6 +1846,23 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
 }
 
+static uint8_t scale_sign_bits(const Vector3& s) noexcept {
+    if (s.x >= 0.0f && s.y >= 0.0f && s.z >= 0.0f) return 0u;
+    uint8_t bits = 0u;
+    if (s.x < 0.0f) bits |= Transform::kWorldNegScaleX;
+    if (s.y < 0.0f) bits |= Transform::kWorldNegScaleY;
+    if (s.z < 0.0f) bits |= Transform::kWorldNegScaleZ;
+    return bits;
+}
+
+static Quaternion conjugate_by_sign_bits(uint8_t neg_bits, const Quaternion& q) noexcept {
+    if (neg_bits == 0u) return q;
+    const float sx = (neg_bits & Transform::kWorldNegScaleX) ? -1.0f : 1.0f;
+    const float sy = (neg_bits & Transform::kWorldNegScaleY) ? -1.0f : 1.0f;
+    const float sz = (neg_bits & Transform::kWorldNegScaleZ) ? -1.0f : 1.0f;
+    return {sy * sz * q.x, sx * sz * q.y, sx * sy * q.z, q.w};
+}
+
 // Unity's Transform::GetRotation() / SetRotation() conjugates child rotations by
 // each ancestor's scale signs S = diag(sx, sy, sz) (sx = s.x < 0 ? -1 : +1, etc.):
 //   S * R(qx, qy, qz, qw) * S^-1 = (sy*sz*qx, sx*sz*qy, sx*sy*qz, qw)
@@ -1969,6 +1986,7 @@ void Transform::mark_world_pose_dirty_slow() noexcept {
 void Transform::ensure_world_pose_slow() const noexcept {
     Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
     Quaternion q = local_rotation;
+    uint8_t neg = scale_sign_bits(local_scale);
     for (const Transform* t = parent; t; t = t->parent) {
         t->world_cache_flags_ |= kSubtreeHasCache;
         const Vector3& ps = t->local_scale;
@@ -1982,15 +2000,17 @@ void Transform::ensure_world_pose_slow() const noexcept {
         p.y += lp.y;
         p.z += lp.z;
         q = compose_rotation(pq, conjugate_by_scale_signs(ps, q));
+        neg ^= scale_sign_bits(ps);
     }
     cached_world_pos_ = p;
     cached_world_rot_ = q;
-    world_cache_flags_ |= (kWorldPoseValid | kSubtreeHasCache);
+    world_cache_flags_ = uint8_t((world_cache_flags_ & ~kWorldNegScaleMask) | neg | kWorldPoseValid | kSubtreeHasCache);
 }
 
 void Transform::ensure_world_basis_slow() const noexcept {
     Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
     Quaternion q = local_rotation;
+    uint8_t neg = scale_sign_bits(local_scale);
     Vector3 wx = rotate(q, {local_scale.x, 0.0f, 0.0f});
     Vector3 wy = rotate(q, {0.0f, local_scale.y, 0.0f});
     Vector3 wz = rotate(q, {0.0f, 0.0f, local_scale.z});
@@ -2010,13 +2030,15 @@ void Transform::ensure_world_basis_slow() const noexcept {
         wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
         wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
         q = compose_rotation(pq, conjugate_by_scale_signs(ps, q));
+        neg ^= scale_sign_bits(ps);
     }
     cached_world_pos_ = p;
     cached_world_rot_ = q;
     cached_world_x_ = wx;
     cached_world_y_ = wy;
     cached_world_z_ = wz;
-    world_cache_flags_ |= (kWorldPoseValid | kWorldBasisValid | kSubtreeHasCache);
+    world_cache_flags_ =
+        uint8_t((world_cache_flags_ & ~kWorldNegScaleMask) | neg | kWorldPoseValid | kWorldBasisValid | kSubtreeHasCache);
 }
 
 static Vector3 transform_point_single(const Transform* t, Vector3 p) {
@@ -2176,9 +2198,19 @@ Quaternion Transform::local_rotation_from_world(const Quaternion& world_rot) con
         const Quaternion& p = parent->local_rotation;
         return conjugate_by_scale_signs(parent->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot));
     }
+    // O(1) cached-parent fast path: parent->cached_world_rot_ holds the composed ancestor rotation
+    // and kWorldNegScaleMask holds the cumulative product of ancestor scale signs. Since diagonal
+    // reflection conjugation is an involutive SU(2) automorphism that commutes across ancestors:
+    //   world_rot = parent_world_rot * C_total(local_rot)
+    //   => local_rot = C_total(conj(parent_world_rot) * world_rot).
+    const uint8_t pflags = parent->world_cache_flags_;
+    if (pflags & kWorldPoseValid) {
+        const Quaternion& pr = parent->cached_world_rot_;
+        const Quaternion rel = compose_rotation({-pr.x, -pr.y, -pr.z, pr.w}, world_rot);
+        return conjugate_by_sign_bits(pflags & kWorldNegScaleMask, rel);
+    }
     Quaternion local = world_rot;
-    // Apply each inverse separately, starting at the root. Flattening the
-    // parent chain first can change a child's angle by a float step.
+    // Apply each inverse separately, starting at the root.
     walk_ancestors_root_first(parent, [&](const Transform* t) {
         const Quaternion& p = t->local_rotation;
         local = conjugate_by_scale_signs(t->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, local));

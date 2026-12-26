@@ -1538,8 +1538,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { retur
             a4.init(&mesh, &lequal_mat, 0, 0);
             const auto before = gfx::counters().draws;
             render_camera_scene(&camera);
-            // 5 deferred meshes (10 base+final draws) + 2 resolves (1 for layer 0, 1 for layer 1) + 1 forward draw = 13.
-            expect(gfx::counters().draws == before + 13,
+            // With 3D dynamic batching: 2 deferred light groups batch to 4 base+final + 2 resolves + 1 forward = 7.
+            // Without 3D dynamic batching: 5 deferred meshes (10 base+final) + 2 resolves + 1 forward = 13.
+            const uint64_t expected_draws = detail::dynamic_batching_3d_enabled() ? 7u : 13u;
+            expect(gfx::counters().draws == before + expected_draws,
                    "interleaved scene light groups and forward opaque resolve once per light group");
             pixel(32, 32, 128, 127, 64, "nearest layer-0 mesh wins after deferred light-group batching");
             // Move the forward-only opaque mesh to the front: forward draws after deferred and wins via depth test.

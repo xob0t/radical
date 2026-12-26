@@ -643,6 +643,17 @@ public:
         int opaque_coalesce_queue = -1;
         bool opaque_coalesce_deferred = false;
         bool opaque_coalesce_ok = false;
+        // Cached eligibility for 3D dynamic mesh batching (pass_binding.cpp).
+        int32_t dyn_batch3d_shader_id = 0;
+        const ShaderData* dyn_batch3d_sd = nullptr;
+        const SubShader* dyn_batch3d_sub = nullptr;
+        const gfx::Device* dyn_batch3d_dev = nullptr;
+        uint64_t dyn_batch3d_kw_ver = ~uint64_t(0);
+        uint64_t dyn_batch3d_global_kw_gen = ~uint64_t(0);
+        size_t dyn_batch3d_kw_count = 0;
+        int dyn_batch3d_queue = -1;
+        bool dyn_batch3d_deferred = false;
+        uint8_t dyn_batch3d_flags = 0;
         // Cached canonical draw-equivalence ID (material.cpp: material_draw_equiv_id).
         uint64_t equiv_props_ver = ~uint64_t(0);
         uint64_t equiv_kw_ver = ~uint64_t(0);

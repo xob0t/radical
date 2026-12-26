@@ -8205,6 +8205,148 @@ bool detail::material_is_opaque_coalesceable(Material* material) {
     return any;
 }
 
+uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
+    if (!material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data)
+        return 0;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return 0;
+    const int q = material->queue();
+    const bool is_deferred =
+        g_current && g_current->rendering_path == Camera::DeferredLighting && !g_current->orthographic && q <= 2500;
+    const gfx::Device* dev = device();
+    const uint64_t ggen = global_keywords_generation();
+    const uint64_t kw_ver = material->keywords_version;
+    const size_t kw_count = material->keywords.size();
+    if (!material->pass_cache_) material->pass_cache_ = std::make_unique<Material::PassCaches>();
+    auto& pc = *material->pass_cache_;
+    if (pc.dyn_batch3d_shader_id == material->shader->instance_id && pc.dyn_batch3d_sd == &sd &&
+        pc.dyn_batch3d_sub == sub && pc.dyn_batch3d_dev == dev && pc.dyn_batch3d_kw_ver == kw_ver &&
+        pc.dyn_batch3d_global_kw_gen == ggen && pc.dyn_batch3d_kw_count == kw_count && pc.dyn_batch3d_queue == q &&
+        pc.dyn_batch3d_deferred == is_deferred) {
+        return pc.dyn_batch3d_flags;
+    }
+    pc.dyn_batch3d_shader_id = material->shader->instance_id;
+    pc.dyn_batch3d_sd = &sd;
+    pc.dyn_batch3d_sub = sub;
+    pc.dyn_batch3d_dev = dev;
+    pc.dyn_batch3d_kw_ver = kw_ver;
+    pc.dyn_batch3d_global_kw_gen = ggen;
+    pc.dyn_batch3d_kw_count = kw_count;
+    pc.dyn_batch3d_queue = q;
+    pc.dyn_batch3d_deferred = is_deferred;
+    pc.dyn_batch3d_flags = 0;
+
+    if (subshader_disables_batching(*sub)) return 0;
+
+    auto vs_reads_flip = [](const ProgramVariant* vs) -> bool {
+        const int32_t flip_id = prop_flip();
+        for (const CBLayout& cb : vs->cbs)
+            for (const CBParam& cp : cb.params)
+                if (cp.prop == flip_id) return true;
+        return false;
+    };
+    auto check_pass = [&](const ShaderPass& p, bool& out_drew, bool& out_reads_light) -> bool {
+        const ProgramVariant *vs = nullptr, *ps = nullptr;
+        if (!drawable(p, sd, material->keywords, vs, ps)) {
+            out_drew = false;
+            return true;
+        }
+        out_drew = true;
+        const PairPrograms pp = pair_programs(*vs, *ps);
+        if (!programs_allow_batching(pp.vs, pp.ps)) return false;
+        if (vs_reads_flip(vs)) return false;
+        if ((vs->light_reads | ps->light_reads) != 0) out_reads_light = true;
+        return true;
+    };
+
+    const ShaderPass *base = nullptr, *final = nullptr;
+    if (is_deferred && legacy_passes(*sub, base, final)) {
+        bool d0 = false, d1 = false, rl = false;
+        if (!check_pass(*base, d0, rl) || !check_pass(*final, d1, rl) || !d0 || !d1) return 0;
+        pc.dyn_batch3d_flags = kDynBatch3dAllowed | kDynBatch3dLegacy;
+        return pc.dyn_batch3d_flags;
+    }
+
+    bool any_pass = false;
+    bool has_fwd_base = false;
+    bool has_fwd_add = false;
+    bool reads_light = false;
+    for (const ShaderPass& p : sub->passes) {
+        if (p.type == 2) return 0;  // GrabPass
+        const LightMode lm = light_mode_of(p);
+        if (lm == LightMode::ForwardAdd) {
+            bool drew = false, rl = false;
+            if (!check_pass(p, drew, rl)) return 0;
+            if (drew) has_fwd_add = true;
+            continue;
+        }
+        if (!pass_drawn_by_camera(p)) continue;
+        bool drew = false, rl = false;
+        if (!check_pass(p, drew, rl)) return 0;
+        if (!drew) continue;
+        any_pass = true;
+        if (lm == LightMode::ForwardBase) {
+            has_fwd_base = true;
+            if (rl) reads_light = true;
+        }
+    }
+    if (!any_pass) return 0;
+    uint8_t flags = kDynBatch3dAllowed;
+    if (has_fwd_base && (reads_light || has_fwd_add)) flags |= kDynBatch3dForwardLit;
+    pc.dyn_batch3d_flags = flags;
+    return flags;
+}
+
+void detail::submit_mesh_draw_call(const gfx::DrawCall& call, const Matrix4& world, Material* material) {
+    if (!device() || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data)
+        return;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return;
+
+    const LightTarget* target = light_target();
+    if (target && target->casting) {
+        flush_opaque_forward_add_fast();
+        if (material->queue() <= 2500) {
+            const std::vector<std::string>* kws = merge_keywords(material->keywords, nullptr);
+            Props props{nullptr, &material->props, &sd, nullptr};
+            submit_shadow_caster(world, call, target->casting, shadow_cutout(*sub, props, *kws));
+        }
+        return;
+    }
+    const Renderer* renderer = target ? target->renderer : nullptr;
+    bool try_legacy_slow = (g_current && g_current->rendering_path == Camera::DeferredLighting &&
+                            !g_current->orthographic && material->queue() <= 2500);
+    if (try_legacy_slow && draw_plan_enabled()) {
+        const LegacyCachedResult r = draw_legacy_prepass_cached(material, sd, *sub, world, call, renderer, nullptr, 0,
+                                                                nullptr, nullptr, TransformWorldCache::kInvalid);
+        if (r == LegacyCachedResult::Handled) return;
+        if (r == LegacyCachedResult::NotLegacy) try_legacy_slow = false;
+    }
+    if (!try_legacy_slow) {
+        if (try_submit_mesh_pass_plan(material, sd, *sub, world, call, nullptr, nullptr, 0, nullptr,
+                                      TransformWorldCache::kInvalid, nullptr, renderer, nullptr))
+            return;
+    }
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, nullptr);
+    Props props{nullptr, &material->props, &sd, nullptr};
+    DrawEnv env = make_env(world);
+    if (try_legacy_slow && draw_legacy_prepass(sd, *sub, props, *kws, env, call, nullptr)) return;
+    flush_opaque_forward_add_fast();
+    flush_legacy_prepass_fast();
+    for (const ShaderPass& pass : sub->passes) {
+        if (!pass_drawn_by_camera(pass)) continue;
+        if (light_mode_of(pass) == LightMode::ForwardBase) {
+            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, call, nullptr);
+            continue;
+        }
+        draw_pass(sd, pass, props, *kws, env, call);
+    }
+}
+
 void detail::submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, const gfx::DrawIndexRange* ranges,
                                    size_t range_count, const Matrix4& world, Material* material,
                                    TransformWorldCache* tcache, uint32_t world_idx) {

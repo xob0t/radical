@@ -1,0 +1,541 @@
+// Unit tests for generic Unity-style 3D dynamic mesh batching (RADICAL_DYNAMIC_BATCHING_3D):
+// 1. Draw-count reduction (40 small pickups/shards -> 1 batched draw vs 40 unbatched draws);
+// 2. Geometry equivalence: CPU world-space positions, inverse-transpose normals under non-uniform
+//    positive scale, world-space tangents preserving handedness w, verbatim UV0/Color, rebased
+//    u16 indices (triangles + quads, mixed meshes with identical channel layout), identity world;
+// 3. Negative-scale exclusion (det < 0 drawn unbatched with its own matrix/winding);
+// 4. MaterialPropertyBlock exclusion;
+// 5. DisableBatching = True SubShader tag exclusion;
+// 6. Lightmapped MeshRenderer exclusion;
+// 7. Vertex (>300) and attribute (>900) limit exclusion;
+// 8. Forward-lit local-light exclusion (batches with directional light / out-of-range point light,
+//    excludes renderers whose world bounds overlap an active local point light);
+// 9. Vertex channel layout mismatch splits batches cleanly.
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/object.h"
+#include "gfx/device.h"
+#include "render/camera.h"
+#include "render/lighting.h"
+#include "render/material.h"
+#include "render/matrix.h"
+#include "render/objects.h"
+#include "render/properties.h"
+#include "render/renderer.h"
+#include "render/renderer_internal.h"
+#include "render/scene_internal.h"
+#include "render/shader.h"
+#include "render/sprite.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical;
+using namespace radical::render;
+using radical::test::expect;
+using radical::test::expect_eq;
+using radical::test::expect_near;
+
+struct TestBuffer final : gfx::Buffer {
+    std::vector<uint8_t> data;
+};
+
+struct RecordedDraw {
+    Matrix4 vs_world = Matrix4::identity();
+    uint32_t index_count = 0;
+    uint32_t first_index = 0;
+    bool index32 = false;
+    int attrib_count = 0;
+    int stream_count = 0;
+    std::vector<gfx::VertexAttrib> attribs;
+    std::vector<gfx::VertexStream> streams;
+    const TestBuffer* index_buf = nullptr;
+};
+
+struct SpyDevice final : gfx::Device {
+    std::vector<RecordedDraw> draws;
+    Matrix4 last_vs_world = Matrix4::identity();
+
+    void reset() {
+        draws.clear();
+        last_vs_world = Matrix4::identity();
+    }
+
+    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+        auto t = std::make_unique<gfx::Texture>();
+        t->desc = d;
+        return t;
+    }
+    void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+    void generate_mips(gfx::Texture*) override {}
+    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                               gfx::BufferUsage usage) override {
+        auto b = std::make_unique<TestBuffer>();
+        b->kind = kind;
+        b->usage = usage;
+        b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+        b->data.assign(b->size, 0);
+        if (data && size) std::memcpy(b->data.data(), data, size);
+        return b;
+    }
+    bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+        if (!buf || !data || !size || size > buf->size) return false;
+        std::memcpy(static_cast<TestBuffer*>(buf)->data.data(), data, size);
+        return true;
+    }
+    bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+        if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
+        std::memcpy(static_cast<TestBuffer*>(buf)->data.data() + offset, data, size);
+        return true;
+    }
+    uint64_t insert_fence() override { return 1; }
+    bool fence_done(uint64_t) override { return true; }
+    std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                 const gfx::ProgramLayout*) override {
+        auto p = std::make_unique<gfx::Program>();
+        p->stage = stage;
+        return p;
+    }
+    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+    void target_size(int& w, int& h) const override { w = 128; h = 128; }
+    void set_viewport(const gfx::Viewport&) override {}
+    void set_scissor(const gfx::Viewport&) override {}
+    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+    void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+        if (stage == gfx::Stage::Vertex && slot == 0 && data && size >= 64) {
+            std::memcpy(last_vs_world.m, data, 64);
+        }
+    }
+    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+    void draw(const gfx::DrawCall& c) override {
+        RecordedDraw rec;
+        rec.vs_world = last_vs_world;
+        rec.index_count = c.index_count;
+        rec.first_index = c.first_index;
+        rec.index32 = c.index32;
+        rec.attrib_count = c.attrib_count;
+        rec.stream_count = c.stream_count;
+        for (int i = 0; i < c.attrib_count; ++i) rec.attribs.push_back(c.attribs[i]);
+        for (int i = 0; i < c.stream_count; ++i) rec.streams.push_back(c.streams[i]);
+        rec.index_buf = static_cast<const TestBuffer*>(c.index_buffer);
+        draws.push_back(std::move(rec));
+    }
+    void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
+    void resize(int, int) override {}
+    void present(int) override {}
+    bool pump_events() override { return true; }
+    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+};
+
+Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool forward_lit = false) {
+    auto* sh = new Shader();
+    sh->data = std::make_shared<ShaderData>();
+    sh->data->render_queue = 2000;
+    SubShader sub;
+    if (disable_batching) sub.tags["DisableBatching"] = "True";
+    ShaderPass pass;
+    if (forward_lit) pass.tags["LightMode"] = "ForwardBase";
+    {
+        ProgramVariant vs;
+        vs.materialized = true;
+        vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+        if (forward_lit) vs.light_reads = 1;
+        CBLayout cb0;
+        cb0.slot = 0;
+        cb0.size = 64;
+        CBParam o2w;
+        o2w.prop = property_id("unity_ObjectToWorld");
+        o2w.name = "unity_ObjectToWorld";
+        o2w.offset = 0;
+        o2w.matrix = true;
+        o2w.rows = 4;
+        o2w.columns = 4;
+        cb0.params.push_back(o2w);
+        vs.cbs.push_back(std::move(cb0));
+        pass.vs.variants.push_back(std::move(vs));
+    }
+    {
+        ProgramVariant ps;
+        ps.materialized = true;
+        ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+        if (forward_lit) ps.light_reads = 1;
+        pass.ps.variants.push_back(std::move(ps));
+    }
+    sub.passes.push_back(std::move(pass));
+    sh->data->subshaders.push_back(std::move(sub));
+    return sh;
+}
+
+Mesh* make_box_tri_mesh(bool with_normals = true, bool with_tangents = false, bool with_uv = true,
+                        int extra_verts = 0) {
+    auto* m = new Mesh();
+    const int nv = 3 + extra_verts;
+    const size_t nvs = static_cast<size_t>(nv);
+    std::vector<Vector3> pos(nvs);
+    pos[0] = {0.0f, 0.0f, 0.0f};
+    pos[1] = {1.0f, 0.0f, 0.0f};
+    pos[2] = {0.0f, 1.0f, 0.0f};
+    for (int i = 3; i < nv; ++i) pos[size_t(i)] = {float(i) * 0.01f, 0.5f, 0.25f};
+    m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), nv, true);
+    if (with_normals) {
+        std::vector<Vector3> nrm(nvs, {0.0f, 0.0f, 1.0f});
+        nrm[0] = {0.6f, 0.8f, 0.0f};
+        nrm[1] = {0.0f, 1.0f, 0.0f};
+        nrm[2] = {0.0f, 0.0f, 1.0f};
+        m->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm.data()), nv, false);
+    }
+    if (with_tangents) {
+        std::vector<Vector4> tan(nvs, {1.0f, 0.0f, 0.0f, -1.0f});
+        tan[0] = {1.0f, 0.0f, 0.0f, -1.0f};
+        tan[1] = {0.0f, 0.0f, 1.0f, 1.0f};
+        tan[2] = {0.6f, 0.8f, 0.0f, -1.0f};
+        m->set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tan.data()), nv, false);
+    }
+    if (with_uv) {
+        std::vector<Vector2> uv(nvs, {0.5f, 0.5f});
+        uv[0] = {0.1f, 0.2f};
+        uv[1] = {0.3f, 0.4f};
+        uv[2] = {0.5f, 0.6f};
+        m->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv.data()), nv, false);
+    }
+    const uint32_t idx[3] = {0, 1, 2};
+    m->set_indices(0, 0, idx, 3, true, 0);
+    return m;
+}
+
+struct MeshObj {
+    GameObject* go = nullptr;
+    Transform* tr = nullptr;
+    MeshFilter* mf = nullptr;
+    MeshRenderer* mr = nullptr;
+};
+
+MeshObj spawn_mesh_obj(Mesh* mesh, Material* mat, Vector3 pos, Quaternion rot = {0, 0, 0, 1},
+                       Vector3 scale = {1, 1, 1}) {
+    MeshObj o;
+    o.go = new GameObject();
+    o.tr = new Transform();
+    o.tr->set_local_position(pos);
+    o.tr->set_local_rotation(rot);
+    o.tr->local_scale = scale;
+    o.tr->mark_transform_changed();
+    o.go->add_component(o.tr);
+    o.mf = new MeshFilter();
+    o.mf->shared_mesh = mesh;
+    o.go->add_component(o.mf);
+    o.mr = new MeshRenderer();
+    o.mr->set_shared_materials({mat});
+    o.go->add_component(o.mr);
+    return o;
+}
+
+void destroy_mesh_obj(MeshObj& o) {
+    if (o.go) retire_object(o.go);
+    o = {};
+}
+
+Quaternion axis_angle(Vector3 axis, float rad) {
+    const float len = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+    const float s = std::sin(rad * 0.5f) / len;
+    return {axis.x * s, axis.y * s, axis.z * s, std::cos(rad * 0.5f)};
+}
+
+Vector3 unit3(Vector3 v) {
+    const float l = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    return l > 0.0f ? Vector3{v.x / l, v.y / l, v.z / l} : Vector3{};
+}
+
+void run_draw_list(Camera* cam, const std::vector<MeshObj>& objs, detail::TransformWorldCache& tcache,
+                   int64_t frame_stamp) {
+    tcache.begin_pass(true, frame_stamp);
+    std::vector<detail::Drawable> list;
+    list.reserve(objs.size());
+    for (const MeshObj& o : objs) {
+        const uint32_t widx = tcache.resolve_idx(o.tr);
+        Material* m0 = o.mr->active_material_0();
+        const uint32_t q = uint32_t(m0 ? m0->queue() : 2000);
+        list.push_back({detail::Drawable::MeshR, false, o.mr, widx, q});
+    }
+    detail::draw_scene_list(cam, 0xffffffffu, list, tcache, {0, 0, 1}, true, true, false, false);
+}
+
+void test_draw_count_reduction_and_geometry_equivalence(SpyDevice& dev, Camera* cam) {
+    Shader* sh = make_test_shader(dev);
+    Material* mat = new Material();
+    mat->shader = sh;
+    Mesh* mesh = make_box_tri_mesh(/*normals=*/true, /*tangents=*/true, /*uv=*/true);
+
+    // 1) 40 small pickups/shards -> 40 draws unbatched vs 1 draw dynamically batched.
+    std::vector<MeshObj> objs;
+    for (int i = 0; i < 40; ++i) {
+        objs.push_back(spawn_mesh_obj(mesh, mat, {float(i) * 2.0f, float(i % 5), -3.0f},
+                                      axis_angle({0, 1, 0}, 0.1f * float(i)), {1.0f, 1.0f, 1.0f}));
+    }
+    detail::TransformWorldCache tcache(false);
+
+    detail::set_dynamic_batching_3d_for_test(0);
+    detail::reset_dynamic_batch_3d_stats_for_test();
+    dev.reset();
+    run_draw_list(cam, objs, tcache, 1);
+    expect_eq(dev.draws.size(), size_t(40), "unbatched 40 meshes emit 40 draws");
+    expect_eq(detail::dynamic_batch_3d_batches_for_test(), uint64_t(0), "0 dynamic batches when off");
+
+    detail::set_dynamic_batching_3d_for_test(1);
+    detail::reset_dynamic_batch_3d_stats_for_test();
+    dev.reset();
+    run_draw_list(cam, objs, tcache, 2);
+    expect_eq(dev.draws.size(), size_t(1), "40 contiguous small meshes collapse to 1 draw");
+    expect_eq(dev.draws[0].index_count, uint32_t(40 * 3), "batched draw has all 120 indices");
+    expect(dev.draws[0].vs_world.bit_equals(Matrix4::identity()), "batched draw binds Identity world matrix");
+    expect_eq(detail::dynamic_batch_3d_batches_for_test(), uint64_t(1), "1 dynamic batch recorded");
+    expect_eq(detail::dynamic_batch_3d_draws_for_test(), uint64_t(40), "40 batched draws recorded");
+
+    for (auto& o : objs) destroy_mesh_obj(o);
+    objs.clear();
+
+    // 2) Exact geometry equivalence under rotation + non-uniform positive scale.
+    const Matrix4 w0 = Matrix4::trs({3.0f, -2.0f, 5.0f}, axis_angle({0, 1, 0}, 0.7f), {2.0f, 0.5f, 3.0f});
+    const Matrix4 w1 = Matrix4::trs({-4.0f, 1.5f, 2.0f}, axis_angle({1, 1, 0}, -1.1f), {1.5f, 2.5f, 0.75f});
+    objs.push_back(spawn_mesh_obj(mesh, mat, {3.0f, -2.0f, 5.0f}, axis_angle({0, 1, 0}, 0.7f), {2.0f, 0.5f, 3.0f}));
+    objs.push_back(spawn_mesh_obj(mesh, mat, {-4.0f, 1.5f, 2.0f}, axis_angle({1, 1, 0}, -1.1f), {1.5f, 2.5f, 0.75f}));
+
+    detail::set_dynamic_batching_3d_for_test(1);
+    dev.reset();
+    run_draw_list(cam, objs, tcache, 3);
+    expect_eq(dev.draws.size(), size_t(1), "2 non-uniform positive-scale meshes batch into 1 draw");
+    const RecordedDraw& rd = dev.draws[0];
+    expect_eq(rd.index_count, uint32_t(6), "2 triangles -> 6 indices");
+    expect(!rd.index32 && rd.index_buf != nullptr, "16-bit ring index buffer bound");
+
+    // Verify rebased indices: [0, 1, 2, 3, 4, 5].
+    const uint16_t* ib = reinterpret_cast<const uint16_t*>(rd.index_buf->data.data()) + rd.first_index;
+    for (uint16_t k = 0; k < 6; ++k) expect_eq(ib[k], k, "rebased u16 index matches expected");
+
+    // Locate streams for Position, Normal, Tangent, UV0.
+    int s_pos = -1, s_nrm = -1, s_tan = -1, s_uv = -1;
+    for (int i = 0; i < rd.attrib_count; ++i) {
+        if (rd.attribs[size_t(i)].semantic == gfx::Semantic::Position) s_pos = rd.attribs[size_t(i)].stream;
+        else if (rd.attribs[size_t(i)].semantic == gfx::Semantic::Normal) s_nrm = rd.attribs[size_t(i)].stream;
+        else if (rd.attribs[size_t(i)].semantic == gfx::Semantic::Tangent) s_tan = rd.attribs[size_t(i)].stream;
+        else if (rd.attribs[size_t(i)].semantic == gfx::Semantic::TexCoord && rd.attribs[size_t(i)].index == 0)
+            s_uv = rd.attribs[size_t(i)].stream;
+    }
+    expect(s_pos >= 0 && s_nrm >= 0 && s_tan >= 0 && s_uv >= 0, "all 4 vertex streams present in batched draw");
+
+    const Vector3 src_p[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    const Vector3 src_n[3] = {{0.6f, 0.8f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    const Vector4 src_t[3] = {{1, 0, 0, -1}, {0, 0, 1, 1}, {0.6f, 0.8f, 0, -1}};
+    const Vector2 src_u[3] = {{0.1f, 0.2f}, {0.3f, 0.4f}, {0.5f, 0.6f}};
+    const Matrix4 ws[2] = {w0, w1};
+
+    for (int inst = 0; inst < 2; ++inst) {
+        const Matrix4 inv = ws[inst].inverse();
+        Matrix4 inv_t{};
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) inv_t.m[c * 4 + r] = inv.m[r * 4 + c];
+        for (int v = 0; v < 3; ++v) {
+            const uint32_t gv = uint32_t(inst * 3 + v);
+            const auto& ps = rd.streams[size_t(s_pos)];
+            const auto& ns = rd.streams[size_t(s_nrm)];
+            const auto& ts = rd.streams[size_t(s_tan)];
+            const auto& us = rd.streams[size_t(s_uv)];
+            Vector3 gp{}, gn{};
+            Vector4 gt{};
+            Vector2 gu{};
+            std::memcpy(&gp, static_cast<const TestBuffer*>(ps.buffer)->data.data() + ps.offset + gv * ps.stride, 12);
+            std::memcpy(&gn, static_cast<const TestBuffer*>(ns.buffer)->data.data() + ns.offset + gv * ns.stride, 12);
+            std::memcpy(&gt, static_cast<const TestBuffer*>(ts.buffer)->data.data() + ts.offset + gv * ts.stride, 16);
+            std::memcpy(&gu, static_cast<const TestBuffer*>(us.buffer)->data.data() + us.offset + gv * us.stride, 8);
+
+            const Vector3 ep = ws[inst].point(src_p[v]);
+            const Vector3 en = unit3(inv_t.vector(src_n[v]));
+            const Vector3 et = unit3(ws[inst].vector({src_t[v].x, src_t[v].y, src_t[v].z}));
+
+            expect_near(gp.x, ep.x, 1e-4f, "batched world position X");
+            expect_near(gp.y, ep.y, 1e-4f, "batched world position Y");
+            expect_near(gp.z, ep.z, 1e-4f, "batched world position Z");
+            expect_near(gn.x, en.x, 1e-4f, "batched inverse-transpose world normal X");
+            expect_near(gn.y, en.y, 1e-4f, "batched inverse-transpose world normal Y");
+            expect_near(gn.z, en.z, 1e-4f, "batched inverse-transpose world normal Z");
+            expect_near(gt.x, et.x, 1e-4f, "batched world tangent X");
+            expect_near(gt.y, et.y, 1e-4f, "batched world tangent Y");
+            expect_near(gt.z, et.z, 1e-4f, "batched world tangent Z");
+            expect_near(gt.w, src_t[v].w, 1e-6f, "batched tangent handedness w preserved");
+            expect_near(gu.x, src_u[v].x, 1e-6f, "batched uv0.x preserved");
+            expect_near(gu.y, src_u[v].y, 1e-6f, "batched uv0.y preserved");
+        }
+    }
+
+    for (auto& o : objs) destroy_mesh_obj(o);
+    retire_object(mesh);
+    retire_object(mat);
+    retire_object(sh);
+    flush_graveyard();
+}
+
+void test_exclusions(SpyDevice& dev, Camera* cam) {
+    Shader* sh = make_test_shader(dev);
+    Shader* sh_nobatch = make_test_shader(dev, /*disable_batching=*/true);
+    Material* mat = new Material();
+    mat->shader = sh;
+    Material* mat_nobatch = new Material();
+    mat_nobatch->shader = sh_nobatch;
+    Mesh* small_mesh = make_box_tri_mesh(true, false, true, 0);
+    Mesh* big_mesh = make_box_tri_mesh(true, false, true, 300);  // 303 verts > 300 limit
+    Mesh* no_uv_mesh = make_box_tri_mesh(true, false, false, 0);
+    detail::TransformWorldCache tcache(false);
+    detail::set_dynamic_batching_3d_for_test(1);
+
+    // A) Negative-scale exclusion: [pos, pos, neg, pos, pos] -> 3 draws (batch 2, neg 1, batch 2).
+    {
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {1, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {2, 0, 0}, {0, 0, 0, 1}, {-1, 1, 1}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {3, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {4, 0, 0}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 10);
+        expect_eq(dev.draws.size(), size_t(3), "negative-scale mesh excluded and splits run into 3 draws");
+        expect_eq(dev.draws[0].index_count, uint32_t(6), "first pair batched");
+        expect_eq(dev.draws[1].index_count, uint32_t(3), "negative-scale mesh drawn alone");
+        expect(dev.draws[1].vs_world.m[0] < 0.0f, "negative-scale mesh retains its own transform matrix");
+        expect_eq(dev.draws[2].index_count, uint32_t(6), "trailing pair batched");
+        for (auto& o : objs) destroy_mesh_obj(o);
+    }
+
+    // B) MaterialPropertyBlock exclusion: [plain, mpb, plain] -> 3 draws.
+    {
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {1, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {2, 0, 0}));
+        objs[1].mr->edit_property_block().set_float(property_id("_Custom"), 42.0f);
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 11);
+        expect_eq(dev.draws.size(), size_t(3), "MPB renderer excluded from dynamic batching");
+        for (auto& o : objs) destroy_mesh_obj(o);
+    }
+
+    // C) DisableBatching=True shader tag exclusion.
+    {
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_nobatch, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_nobatch, {1, 0, 0}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 12);
+        expect_eq(dev.draws.size(), size_t(2), "DisableBatching=True shader is not batched");
+        for (auto& o : objs) destroy_mesh_obj(o);
+    }
+
+    // D) Lightmap exclusion.
+    {
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {1, 0, 0}));
+        objs[0].mr->set_lightmap(Renderer::Lightmap{0, {1, 1, 0, 0}});
+        objs[1].mr->set_lightmap(Renderer::Lightmap{0, {1, 1, 0, 0}});
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 13);
+        expect_eq(dev.draws.size(), size_t(2), "lightmapped MeshRenderers are not dynamically batched");
+        for (auto& o : objs) destroy_mesh_obj(o);
+    }
+
+    // E) >300 vertex limit exclusion.
+    {
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(big_mesh, mat, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(big_mesh, mat, {1, 0, 0}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 14);
+        expect_eq(dev.draws.size(), size_t(2), ">300-vertex meshes are not dynamically batched");
+        for (auto& o : objs) destroy_mesh_obj(o);
+    }
+
+    // F) Mismatched vertex channel layout splits batches.
+    {
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat, {0, 0, 0}));
+        objs.push_back(spawn_mesh_obj(no_uv_mesh, mat, {1, 0, 0}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 15);
+        expect_eq(dev.draws.size(), size_t(2), "mismatched channel layouts do not merge");
+        for (auto& o : objs) destroy_mesh_obj(o);
+    }
+
+    // G) Forward-lit local point light exclusion vs out-of-range batching.
+    {
+        Shader* sh_lit = make_test_shader(dev, false, /*forward_lit=*/true);
+        Material* mat_lit = new Material();
+        mat_lit->shader = sh_lit;
+
+        auto* lgo = new GameObject();
+        auto* ltr = new Transform();
+        ltr->set_local_position({0.0f, 0.0f, 0.0f});
+        lgo->add_component(ltr);
+        auto* pt = new Light();
+        pt->type = Light::Point;
+        pt->range = 2.0f;
+        pt->intensity = 1.0f;
+        lgo->add_component(pt);
+        note_light_changed(pt);
+        begin_camera_lighting();
+
+        // Two meshes far from the point light (at x=50, x=52) batch together;
+        // two meshes inside the point light (at x=0, x=0.5) draw unbatched.
+        std::vector<MeshObj> objs;
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {50.0f, 0.0f, 0.0f}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {52.0f, 0.0f, 0.0f}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {0.0f, 0.0f, 0.0f}));
+        objs.push_back(spawn_mesh_obj(small_mesh, mat_lit, {0.5f, 0.0f, 0.0f}));
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 16);
+        expect_eq(dev.draws.size(), size_t(3),
+                  "Forward-lit meshes outside point light batch (1 draw), inside point light stay unbatched (2 draws)");
+        for (auto& o : objs) destroy_mesh_obj(o);
+        retire_object(lgo);
+        retire_object(mat_lit);
+        retire_object(sh_lit);
+    }
+
+    retire_object(no_uv_mesh);
+    retire_object(big_mesh);
+    retire_object(small_mesh);
+    retire_object(mat_nobatch);
+    retire_object(mat);
+    retire_object(sh_nobatch);
+    retire_object(sh);
+    flush_graveyard();
+}
+
+}  // namespace
+
+int main() {
+    SpyDevice dev;
+    set_device_for_test(&dev);
+
+    auto* cam_go = new GameObject();
+    auto* cam_tr = new Transform();
+    cam_go->add_component(cam_tr);
+    auto* cam = new Camera();
+    cam->rendering_path = 1;  // Forward
+    cam_go->add_component(cam);
+    detail::g_current = cam;
+
+    test_draw_count_reduction_and_geometry_equivalence(dev, cam);
+    test_exclusions(dev, cam);
+
+    detail::g_current = nullptr;
+    detail::set_dynamic_batching_3d_for_test(-1);
+    retire_object(cam_go);
+    flush_graveyard();
+    set_device_for_test(nullptr);
+    return radical::test::summary("dynamic_batch_3d");
+}

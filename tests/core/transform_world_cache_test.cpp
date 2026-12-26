@@ -495,6 +495,100 @@ void test_rect_transform_invalidation() {
     delete canvas_rt;
 }
 
+void test_set_rotation_cached_parent_and_physics3d_short_circuit() {
+    // Deep 10-level hierarchy with positive, non-uniform, and multi-axis negative scales.
+    // Verify set_rotation() produces matching world & local rotations whether parent's world
+    // pose cache is COLD (ancestor-walk path) or WARM (O(1) cached-parent fast path).
+    const Vector3 scales[5] = {
+        {1.0f, 1.0f, 1.0f},       // unit positive
+        {2.5f, 0.5f, 3.0f},       // non-uniform positive
+        {-1.0f, 1.0f, 1.0f},      // single negative axis
+        {-2.0f, -0.5f, 1.5f},     // two negative axes + non-uniform
+        {-1.5f, -2.0f, -0.75f},   // three negative axes + non-uniform
+    };
+    const Quaternion targets[4] = {
+        axis_angle_deg({0, 1, 0}, 47.0f),
+        axis_angle_deg({1, -2, 3}, -113.0f),
+        axis_angle_deg({-3, 1, 2}, 158.0f),
+        {0.0f, 0.0f, 0.0f, 1.0f},
+    };
+    for (int sc = 0; sc < 5; ++sc) {
+        constexpr int kDepth = 10;
+        std::vector<Transform*> chain(kDepth);
+        for (int i = 0; i < kDepth; ++i) {
+            chain[i] = new Transform();
+            if (i > 0) chain[i]->set_parent(chain[i - 1], false);
+            chain[i]->set_local_position({float(i) * 0.5f, -0.25f * float(i), 0.75f});
+            chain[i]->set_local_rotation(axis_angle_deg({float((i % 3) == 0), float((i % 3) == 1), float((i % 3) == 2)},
+                                                        17.0f * float(i + 1)));
+            chain[i]->local_scale = (i == 2 || i == 6) ? scales[sc] : Vector3{1.2f, 0.8f, 1.5f};
+            chain[i]->mark_transform_changed();
+        }
+        Transform* leaf = chain.back();
+        Transform* parent = chain[kDepth - 2];
+        for (int ti = 0; ti < 4; ++ti) {
+            // Cold parent path (walk_ancestors_root_first):
+            chain[0]->mark_world_pose_dirty();
+            expect(parent->world_pose_dirty(), "parent cold before cold set_rotation");
+            leaf->set_rotation(targets[ti]);
+            const Quaternion cold_local = leaf->local_rotation;
+            const Quaternion cold_world = leaf->rotation();
+            expect(near_q(cold_world, targets[ti], 1e-4f), "cold set_rotation reaches target world rotation");
+
+            // Warm parent path (O(1) cached-parent fast path):
+            (void)parent->rotation();
+            expect(!parent->world_pose_dirty(), "parent warm before cached set_rotation");
+            leaf->set_local_rotation({0, 0, 0, 1});
+            expect(!parent->world_pose_dirty(), "mutating child leaves parent world pose cached");
+            leaf->set_rotation(targets[ti]);
+            const Quaternion warm_local = leaf->local_rotation;
+            const Quaternion warm_world = leaf->rotation();
+            expect(near_q(warm_local, cold_local, 1e-4f),
+                   "O(1) cached-parent set_rotation local_rotation matches ancestor-walk path");
+            expect(near_q(warm_world, targets[ti], 1e-4f),
+                   "O(1) cached-parent set_rotation world rotation matches target");
+        }
+        for (int i = kDepth - 1; i >= 0; --i) delete chain[i];
+    }
+
+#ifdef RADICAL_PHYSICS3D
+    // Verify repeated writes to an already-dirty physics3d-watched Transform do not duplicate
+    // entries in g_physics3d_dirty_transforms or re-enqueue when already dirty.
+    clear_physics3d_dirty_transforms();
+    auto* p3d_root = new Transform();
+    auto* p3d_child = new Transform();
+    p3d_child->set_parent(p3d_root, false);
+    p3d_child->watch_physics3d();
+    clear_physics3d_dirty_transforms();
+
+    const uint64_t gen0 = Transform::physics3d_change_generation.load();
+    p3d_child->set_local_rotation(axis_angle_deg({0, 1, 0}, 15.0f));
+    expect(p3d_child->physics3d_dirty(), "first write marks physics3d-watched Transform dirty");
+    const uint64_t gen1 = Transform::physics3d_change_generation.load();
+    expect(gen1 == gen0 + 1, "first write increments physics3d_change_generation once");
+
+    // Repeated writes in the same dirty pass short-circuit cleanly without re-enqueuing or bumping gen.
+    p3d_child->set_local_rotation(axis_angle_deg({0, 1, 0}, 30.0f));
+    p3d_child->set_local_position({1.0f, 2.0f, 3.0f});
+    expect(Transform::physics3d_change_generation.load() == gen1,
+           "repeated writes while already physics3d_dirty short-circuit");
+    std::vector<Transform*> drained;
+    expect(!take_physics3d_dirty_transforms(drained), "no overflow on repeated physics3d dirty writes");
+    expect(drained.size() == 1 && drained[0] == p3d_child, "already-dirty Transform enqueued exactly once");
+    clear_physics3d_dirty_flags(drained);
+    expect(!p3d_child->physics3d_dirty(), "dirty flag cleared after drain");
+
+    // Next write after drain re-enqueues cleanly.
+    p3d_child->set_local_rotation(axis_angle_deg({0, 1, 0}, 45.0f));
+    expect(p3d_child->physics3d_dirty(), "write after drain marks physics3d dirty again");
+    expect(Transform::physics3d_change_generation.load() == gen1 + 1, "post-drain write bumps generation");
+    clear_physics3d_dirty_transforms();
+
+    delete p3d_child;
+    delete p3d_root;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -507,6 +601,7 @@ int main() {
     test_non_uniform_negative_sheared_and_singular_scales();
     test_reparenting_and_destroy_unlink();
     test_rect_transform_invalidation();
+    test_set_rotation_cached_parent_and_physics3d_short_circuit();
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

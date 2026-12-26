@@ -3070,7 +3070,149 @@ Matrix4 invert_affine_or_general(const Matrix4& a) {
     return a.inverse();
 }
 
+// Allocation-free per-frame shared-skeleton cache for compute_skin_bone_poses():
+// 1) Root-inverse cache (32-entry direct-mapped table keyed on exact 64-byte `world` matrix):
+//    pure mathematical memoization of `invert_affine_or_general(world)` so multi-part rigs sharing
+//    a root Transform invert `world` once across all body parts (and shadow/depth/color passes).
+// 2) Shared `(root, bone) -> local * bone_world` cache (1024-entry direct-mapped table, invalidated
+//    in O(1) via a monotonic generation stamp whenever TransformWorldCache epoch/pass_stamp or any
+//    transform/graveyard epoch advances): eliminates redundant `tcache->resolve_idx()` lookups and
+//    `local.mul_affine(bw)` 4x4 multiplies across SkinnedMeshRenderers sharing a skeleton.
+struct SkinPoseFrameCache {
+    static constexpr size_t kRootSlots = 32;
+    static constexpr size_t kBoneSlots = 1024;
+
+    struct RootEntry {
+        uint64_t hash = 0;
+        Matrix4 world{};
+        Matrix4 inv{};
+        bool valid = false;
+    };
+    struct BoneEntry {
+        uint32_t gen = 0;
+        uint32_t root_world_ver = 0;
+        uint32_t bone_creation = 0;
+        uint32_t bone_world_ver = 0;
+        const Transform* bone = nullptr;
+        uint64_t root_hash = 0;
+        Matrix4 local_bw{};
+    };
+
+    RootEntry roots[kRootSlots];
+    BoneEntry bones[kBoneSlots];
+
+    const detail::TransformWorldCache* epoch_tcache = nullptr;
+    uint32_t epoch_tcache_epoch = 0;
+    uint32_t epoch_pass_stamp = 0;
+    uint64_t epoch_tgen = 0;
+    uint64_t epoch_ui_tgen = 0;
+    uint64_t epoch_graveyard = 0;
+    uint32_t bone_gen = 1;
+
+    uint64_t root_inv_hits = 0;
+    uint64_t bone_local_hits = 0;
+
+    static uint64_t hash_matrix(const Matrix4& m) noexcept {
+        uint64_t h = 14695981039346656037ull;
+        uint64_t words[8];
+        std::memcpy(words, m.m, sizeof(words));
+        for (uint64_t w : words) {
+            h ^= w;
+            h *= 1099511628211ull;
+        }
+        return h ? h : 1ull;
+    }
+
+    const Matrix4& get_root_inv(const Matrix4& world, uint64_t& out_hash) noexcept {
+        const uint64_t h = hash_matrix(world);
+        out_hash = h;
+        const size_t mask = kRootSlots - 1;
+        size_t idx = size_t(h) & mask;
+        // 2-way associative probe for collision tolerance with zero heap traffic.
+        for (size_t p = 0; p < 2; ++p) {
+            RootEntry& e = roots[(idx + p) & mask];
+            if (e.valid && e.hash == h && std::memcmp(e.world.m, world.m, sizeof(world.m)) == 0) {
+                ++root_inv_hits;
+                return e.inv;
+            }
+        }
+        RootEntry& dst = roots[idx];
+        dst.hash = h;
+        dst.world = world;
+        dst.inv = invert_affine_or_general(world);
+        dst.valid = true;
+        return dst.inv;
+    }
+
+    uint32_t sync_bone_epoch(const detail::TransformWorldCache* tcache, uint64_t g_epoch) noexcept {
+        const uint64_t tgen = transform_change_generation();
+        const uint64_t ui_tgen = ui_transform_change_generation();
+        if (epoch_tcache != tcache || epoch_tcache_epoch != tcache->tcache_epoch ||
+            epoch_pass_stamp != tcache->pass_stamp || epoch_tgen != tgen || epoch_ui_tgen != ui_tgen ||
+            epoch_graveyard != g_epoch) {
+            epoch_tcache = tcache;
+            epoch_tcache_epoch = tcache->tcache_epoch;
+            epoch_pass_stamp = tcache->pass_stamp;
+            epoch_tgen = tgen;
+            epoch_ui_tgen = ui_tgen;
+            epoch_graveyard = g_epoch;
+            if (++bone_gen == 0u) {
+                for (BoneEntry& b : bones) b.gen = 0u;
+                bone_gen = 1u;
+            }
+        }
+        return bone_gen;
+    }
+
+    static size_t bone_slot_index(uint32_t root_world_ver, const Transform* bone) noexcept {
+        uint64_t h = (uintptr_t(bone) >> 4) * 11400714819323198485ull;
+        h ^= uint64_t(root_world_ver) * 2654435761ull;
+        h ^= h >> 33;
+        return size_t(h) & (kBoneSlots - 1);
+    }
+
+    const BoneEntry* find_bone(uint32_t gen, uint32_t root_world_ver, uint64_t root_hash,
+                               const Transform* bone) noexcept {
+        const size_t idx = bone_slot_index(root_world_ver, bone);
+        const BoneEntry& e = bones[idx];
+        if (e.gen == gen && e.root_world_ver == root_world_ver && e.root_hash == root_hash && e.bone == bone &&
+            e.bone_creation == bone->creation) {
+            ++bone_local_hits;
+            return &e;
+        }
+        return nullptr;
+    }
+
+    void store_bone(uint32_t gen, uint32_t root_world_ver, uint64_t root_hash, const Transform* bone,
+                    uint32_t bone_world_ver, const Matrix4& local_bw) noexcept {
+        const size_t idx = bone_slot_index(root_world_ver, bone);
+        BoneEntry& e = bones[idx];
+        e.gen = gen;
+        e.root_world_ver = root_world_ver;
+        e.bone_creation = bone->creation;
+        e.bone_world_ver = bone_world_ver;
+        e.bone = bone;
+        e.root_hash = root_hash;
+        e.local_bw = local_bw;
+    }
+};
+
+SkinPoseFrameCache& skin_pose_frame_cache() {
+    static SkinPoseFrameCache* c = new SkinPoseFrameCache();  // outlives static teardown
+    return *c;
+}
+
 }  // namespace
+
+uint64_t skin_root_inv_cache_hits_for_test() { return skin_pose_frame_cache().root_inv_hits; }
+uint64_t skin_bone_local_cache_hits_for_test() { return skin_pose_frame_cache().bone_local_hits; }
+void reset_skin_frame_cache_stats_for_test() {
+    auto& c = skin_pose_frame_cache();
+    c.root_inv_hits = 0;
+    c.bone_local_hits = 0;
+    for (auto& r : c.roots) r.valid = false;
+    c.epoch_tcache = nullptr;
+}
 
 float skin_pose_epsilon() {
     if (g_skin_pose_eps_override >= 0.0f) return g_skin_pose_eps_override;
@@ -3165,7 +3307,11 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
 
     // Bind poses map mesh space into each joint's space. Cancel the object matrix that the
     // material will apply, so a moving root (even one outside the renderer) is applied once.
-    const Matrix4 local = invert_affine_or_general(world);
+    SkinPoseFrameCache& fcache = skin_pose_frame_cache();
+    uint64_t root_hash = 0;
+    const Matrix4 local = fcache.get_root_inv(world, root_hash);
+    const bool use_bone_cache = (tcache != nullptr && root_world_ver != 0u);
+    const uint32_t bone_gen = use_bone_cache ? fcache.sync_bone_epoch(tcache, g_epoch) : 0u;
     out.poses.resize(count);
     out.valid.resize(count);
     for (size_t i = 0; i < count; ++i) {
@@ -3183,7 +3329,19 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
             if (record_stamp) out_stamp->bone_world_vers[i] = 0u;
             continue;
         }
-        if (tcache) {
+        if (use_bone_cache) {
+            if (const auto* hit = fcache.find_bone(bone_gen, root_world_ver, root_hash, t)) {
+                out.poses[i] = hit->local_bw.mul_affine(binds[i]);
+                if (record_stamp) out_stamp->bone_world_vers[i] = hit->bone_world_ver;
+            } else {
+                const uint32_t bslot = tcache->resolve_idx(t);
+                const Matrix4 local_bw = local.mul_affine(tcache->world_at(bslot));
+                const uint32_t bw_ver = tcache->world_ver_at(bslot);
+                fcache.store_bone(bone_gen, root_world_ver, root_hash, t, bw_ver, local_bw);
+                out.poses[i] = local_bw.mul_affine(binds[i]);
+                if (record_stamp) out_stamp->bone_world_vers[i] = bw_ver;
+            }
+        } else if (tcache) {
             const uint32_t bslot = tcache->resolve_idx(t);
             const Matrix4& bw = tcache->world_at(bslot);
             out.poses[i] = local.mul_affine(bw).mul_affine(binds[i]);
