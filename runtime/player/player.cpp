@@ -5136,7 +5136,6 @@ int run(const Options& options) {
     const bool prof_on = profile::enabled();
     using SendAllFn = void (*)(const MethodInfo* Messages::*, const char*, const std::string&);
     const SendAllFn send_all = prof_on ? &send_all_profiled : &send_all_plain;
-    profile::Counter* const c_phys2d_fixed = prof_on ? profile::counter("physics2d: fixed_update") : nullptr;
     profile::Counter* const c_phys3d_interp = prof_on ? profile::counter("physics3d: interpolate") : nullptr;
     profile::Counter* const c_phys2d_frame = prof_on ? profile::counter("physics2d: frame_update") : nullptr;
     profile::Counter* const c_nav_update = prof_on ? profile::counter("navigation: update") : nullptr;
@@ -5238,11 +5237,7 @@ int run(const Options& options) {
 #endif
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
-            {
-                std::optional<profile::Scope> sc;
-                if (c_phys2d_fixed) sc.emplace(c_phys2d_fixed);
-                physics2d::fixed_update(step_dt, state.fixed_time);
-            }
+            physics2d::fixed_update(step_dt, state.fixed_time);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             // Unity's delayed calls of this step: first the Start of scripts enabled since the last such pass (in
             // this step's FixedUpdate or physics callbacks), then the WaitForFixedUpdate coroutines, then what was

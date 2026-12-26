@@ -221,6 +221,7 @@ public:
     uint64_t triangle_mesh_cook_count_for_test() const;
     uint64_t inline_step_count_for_test() const;
     uint64_t parallel_step_count_for_test() const;
+    uint64_t controller_static_trigger_tests_for_test() const;
 
     bool empty() const;
     // True when PhysX simulate()+fetchResults() can have any observable effect (at least one

@@ -187,6 +187,7 @@ uint64_t g_joint_sync_calls_for_test = 0;
 uint64_t g_write_pose_calls_for_test = 0;
 uint64_t g_step_saved_bodies_for_test = 0;
 uint64_t g_trigger_bucket_builds_for_test = 0;
+uint64_t g_b2_step_calls_for_test = 0;
 std::vector<Transform*> g_pose_dirty_buf;
 std::vector<Transform*> g_pose_root_buf;
 std::vector<Transform*> g_pose_walk_stack;
@@ -1188,50 +1189,34 @@ struct KnownPose {
     bool has_own_pose = false;
 };
 
-void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nullptr) {
-    Transform* t = transform_of(c);
-    if (!t) return;
-    g_live_dirty = true;
-    const Affine w = known ? known->world : world_affine(t);
-    Pose host_pose;
-    if (rb && rb->body) {
-        c->host = rb->body;
-        c->own_body = false;
-        host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
-        // Fixtures bake relative_to(host_pose, w). If host_pose does not exactly match body_t's current
-        // pose or body_t's unrotated linear basis differs from synced_body_basis, invalidate the basis cache
-        // so the next sync_body_pose() bumps collider_pose_seq and rebuilds this collider once synced catches up.
-        if (rb->has_synced_body_basis) {
-            const Transform* body_t = transform_of(rb);
-            if (!rb->has_synced || !body_t) {
-                rb->has_synced_body_basis = false;
-            } else {
-                const Pose bp = transform_pose(body_t);
-                if (bp.x != host_pose.x || bp.y != host_pose.y || bp.angle != host_pose.angle) {
-                    rb->has_synced_body_basis = false;
-                } else {
-                    Affine bw;
-                    Vector2 col_z;
-                    world_affine_and_z(body_t, bw, col_z);
-                    float basis[6];
-                    unrotated_linear_basis(bw, col_z, bp.angle, basis);
-                    if (basis[0] != rb->synced_body_basis[0] || basis[1] != rb->synced_body_basis[1] ||
-                        basis[2] != rb->synced_body_basis[2] || basis[3] != rb->synced_body_basis[3] ||
-                        basis[4] != rb->synced_body_basis[4] || basis[5] != rb->synced_body_basis[5]) {
-                        rb->has_synced_body_basis = false;
-                    }
-                }
-            }
-        }
-    } else {
-        host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
-        b2BodyDef bd;
-        bd.type = b2_staticBody;
-        bd.position = {host_pose.x, host_pose.y};
-        bd.angle = host_pose.angle;
-        c->host = g_world->CreateBody(&bd);
-        c->own_body = true;
+void validate_host_body_basis(Rigidbody2D* rb, const Pose& host_pose) {
+    // Fixtures bake relative_to(host_pose, w). If host_pose does not exactly match body_t's current
+    // pose or body_t's unrotated linear basis differs from synced_body_basis, invalidate the basis cache
+    // so the next sync_body_pose() bumps collider_pose_seq and rebuilds this collider once synced catches up.
+    if (!rb->has_synced_body_basis) return;
+    const Transform* body_t = transform_of(rb);
+    if (!rb->has_synced || !body_t) {
+        rb->has_synced_body_basis = false;
+        return;
     }
+    const Pose bp = transform_pose(body_t);
+    if (bp.x != host_pose.x || bp.y != host_pose.y || bp.angle != host_pose.angle) {
+        rb->has_synced_body_basis = false;
+        return;
+    }
+    Affine bw;
+    Vector2 col_z;
+    world_affine_and_z(body_t, bw, col_z);
+    float basis[6];
+    unrotated_linear_basis(bw, col_z, bp.angle, basis);
+    if (basis[0] != rb->synced_body_basis[0] || basis[1] != rb->synced_body_basis[1] ||
+        basis[2] != rb->synced_body_basis[2] || basis[3] != rb->synced_body_basis[3] ||
+        basis[4] != rb->synced_body_basis[4] || basis[5] != rb->synced_body_basis[5]) {
+        rb->has_synced_body_basis = false;
+    }
+}
+
+void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Pose& host_pose) {
     c->built_relative = relative_to(host_pose, w);
     c->built_version = c->shape_version;
     c->built_layer = c->game_object->layer;
@@ -1241,7 +1226,7 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
     c->trigger_cache.valid = false;
-    g_pose_full_dirty = true;
+    c->trigger_cache.aabb_valid = false;
     resolve_material(c, rb);
     bool any_dropped = false;
     std::vector<Shape> shapes;
@@ -1278,6 +1263,60 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     for (const b2Fixture* f : c->fixtures)
         if (f->GetShape()->GetType() != b2Shape::e_polygon) c->all_polygons = false;
     if (dynamic && rb) apply_mass(rb);
+}
+
+void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nullptr) {
+    Transform* t = transform_of(c);
+    if (!t) return;
+    g_live_dirty = true;
+    const Affine w = known ? known->world : world_affine(t);
+    Pose host_pose;
+    if (rb && rb->body) {
+        c->host = rb->body;
+        c->own_body = false;
+        host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
+        validate_host_body_basis(rb, host_pose);
+    } else {
+        host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
+        b2BodyDef bd;
+        bd.type = b2_staticBody;
+        bd.position = {host_pose.x, host_pose.y};
+        bd.angle = host_pose.angle;
+        c->host = g_world->CreateBody(&bd);
+        c->own_body = true;
+    }
+    g_pose_full_dirty = true;
+    populate_fixtures(c, rb, w, host_pose);
+}
+
+// Rebuilds fixtures for a live collider staying on the same host b2Body without marking the world
+// structurally dirty (keeps g_live_dirty / g_pose_full_dirty untouched and reuses own_body).
+void rebuild_fixtures_in_place(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nullptr) {
+    Transform* t = transform_of(c);
+    const bool same_host =
+        t && c->host && ((c->own_body && !(rb && rb->body)) || (!c->own_body && rb && rb->body == c->host));
+    if (!same_host) {
+        destroy_fixtures(c);
+        build_fixtures(c, rb, known);
+        return;
+    }
+    const Affine w = known ? known->world : world_affine(t);
+    Pose host_pose;
+    if (rb && rb->body) {
+        host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
+        validate_host_body_basis(rb, host_pose);
+    } else {
+        host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
+    }
+    c->step_idx = -1;
+    c->error_state = ColliderErrorState::None;
+    c->multi_fixture = false;
+    c->reach = -1.0f;
+    c->all_polygons = false;
+    for (b2Fixture* f : c->fixtures) c->host->DestroyFixture(f);
+    c->fixtures.clear();
+    if (c->own_body) c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+    populate_fixtures(c, rb, w, host_pose);
 }
 
 // --- Bodies -----------------------------------------------------------------------------------------------------
@@ -1894,8 +1933,7 @@ void rebuild_shape(Collider2D* c) {
     profile::Scope timed(physics_counter(p_rebuild_shape, "physics2d: shape rebuild"));
     wake_overlapping(c);
     Rigidbody2D* rb = rigidbody_of(c);
-    destroy_fixtures(c);
-    build_fixtures(c, rb);
+    rebuild_fixtures_in_place(c, rb);
     wake_overlapping(c);
 }
 
@@ -2175,8 +2213,7 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
             // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
             wake_overlapping(c);
             const KnownPose known{w, host_pose, c->own_body};
-            destroy_fixtures(c);
-            build_fixtures(c, rb, &known);
+            rebuild_fixtures_in_place(c, rb, &known);
             wake_overlapping(c);
         }
     } else if (c->game_object->layer != c->built_layer) {
@@ -4225,6 +4262,7 @@ void step(float dt, uint32_t layers) {
     {
         static profile::Counter* p_b2 = nullptr;
         profile::Scope timed(physics_counter(p_b2, "physics2d: b2World::Step"));
+        g_b2_step_calls_for_test++;
         w->Step(dt, g_settings.velocity_iterations, g_settings.position_iterations);
     }
     find_joint_breaks(dt);
@@ -4343,6 +4381,16 @@ bool simulate(float dt, uint32_t layers) {
     ensure_world();
     g_stepping = true;
     sync(true, true);
+    refresh_live();
+    if (g_live_bodies.empty() && g_live_colliders.empty() && g_pairs.empty() && g_broken_joints.empty() &&
+        !event_hash_mode()) {
+        g_events.clear();
+        g_step_cols.clear();
+        g_any_interp_displayed = false;
+        g_prep_serial++;
+        g_stepping = false;
+        return true;
+    }
     step(dt, layers);
     dispatch();
     g_stepping = false;
@@ -4876,6 +4924,10 @@ uint64_t step_saved_bodies_for_test() { return g_step_saved_bodies_for_test; }
 
 uint64_t trigger_bucket_builds_for_test() { return g_trigger_bucket_builds_for_test; }
 
+uint64_t live_refresh_count_for_test() { return g_live_gen; }
+
+uint64_t b2_step_calls_for_test() { return g_b2_step_calls_for_test; }
+
 size_t ignored_pair_count_for_test() { return g_ignored.size(); }
 
 void reset_for_test() {
@@ -4886,6 +4938,7 @@ void reset_for_test() {
     g_write_pose_calls_for_test = 0;
     g_step_saved_bodies_for_test = 0;
     g_trigger_bucket_builds_for_test = 0;
+    g_b2_step_calls_for_test = 0;
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
     g_cum_events_hash = 14695981039346656037ULL;

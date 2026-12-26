@@ -668,6 +668,88 @@ void exercise_listener_aware_trigger_filtering() {
     shutdown();
 }
 
+void exercise_stationary_controller_static_trigger_lifecycle() {
+    shutdown();
+    settings().auto_sync_transforms = true;
+
+    auto* ctrl_go = player::create_game_object("StationaryCtrl");
+    ctrl_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* ctrl = add<CharacterController>(ctrl_go);
+    auto* ctrl_script = listen(ctrl_go);
+
+    auto* trig_a_go = player::create_game_object("StaticTrigA");
+    trig_a_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* trig_a = add<BoxCollider>(trig_a_go);
+    trig_a->is_trigger = true;
+    auto* trig_a_script = listen(trig_a_go);
+
+    // Initial step: stationary controller enters StaticTrigA.
+    expect(step() == 4 && received(ctrl_script, "OnTriggerEnter", trig_a) &&
+               received(ctrl_script, "OnTriggerStay", trig_a) &&
+               received(trig_a_script, "OnTriggerEnter", ctrl) &&
+               received(trig_a_script, "OnTriggerStay", ctrl),
+           "stationary controller: initial OnTriggerEnter + OnTriggerStay");
+
+    // Multiple stationary steps: cached static-trigger overlap keeps emitting OnTriggerStay.
+    for (int i = 0; i < 3; ++i) {
+        expect(step() == 2 && !received(ctrl_script, "OnTriggerEnter", trig_a) &&
+                   received(ctrl_script, "OnTriggerStay", trig_a) &&
+                   received(trig_a_script, "OnTriggerStay", ctrl),
+               "stationary controller: cached overlap emits OnTriggerStay across idle steps");
+    }
+
+    // Add a second static trigger overlapping the stationary controller -> Enter on B + Stay on A.
+    auto* trig_b_go = player::create_game_object("StaticTrigB");
+    trig_b_go->transform()->set_position({0.25f, 0.f, 0.f});
+    auto* trig_b = add<BoxCollider>(trig_b_go);
+    trig_b->is_trigger = true;
+    auto* trig_b_script = listen(trig_b_go);
+    expect(step() == 6 && received(ctrl_script, "OnTriggerEnter", trig_b) &&
+               received(trig_b_script, "OnTriggerEnter", ctrl) &&
+               received(ctrl_script, "OnTriggerStay", trig_a) &&
+               received(trig_a_script, "OnTriggerStay", ctrl),
+           "stationary controller: newly added static trigger fires Enter while existing stays");
+
+    // Move StaticTrigB away while controller stays stationary -> Exit on B + Stay on A.
+    trig_b_go->transform()->set_position({10.f, 0.f, 0.f});
+    expect(step() == 4 && received(ctrl_script, "OnTriggerExit", trig_b) &&
+               received(trig_b_script, "OnTriggerExit", ctrl) &&
+               received(ctrl_script, "OnTriggerStay", trig_a),
+           "stationary controller: moving static trigger away fires OnTriggerExit");
+
+    // Move StaticTrigB back onto stationary controller -> fresh Enter on B + Stay on A.
+    trig_b_go->transform()->set_position({0.f, 0.f, 0.f});
+    expect(step() == 6 && received(ctrl_script, "OnTriggerEnter", trig_b) &&
+               received(trig_b_script, "OnTriggerEnter", ctrl) &&
+               received(ctrl_script, "OnTriggerStay", trig_a),
+           "stationary controller: moving static trigger back fires OnTriggerEnter");
+
+    // Retire StaticTrigA while stationary -> A drops cleanly, B stays.
+    retire_object(trig_a_go);
+    expect(step() == 2 && !received(ctrl_script, "OnTriggerStay", trig_a) &&
+               received(ctrl_script, "OnTriggerStay", trig_b) &&
+               received(trig_b_script, "OnTriggerStay", ctrl),
+           "stationary controller: retiring overlapping static trigger leaves other cached trigger intact");
+
+    // Retire StaticTrigB (last static trigger in scene) -> 0 callbacks.
+    retire_object(trig_b_go);
+    expect(step() == 0, "stationary controller: retiring last static trigger drops all overlaps cleanly");
+
+    // Add StaticTrigC at stationary controller position -> enters cleanly after empty-trigger phase.
+    auto* trig_c_go = player::create_game_object("StaticTrigC");
+    trig_c_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* trig_c = add<BoxCollider>(trig_c_go);
+    trig_c->is_trigger = true;
+    auto* trig_c_script = listen(trig_c_go);
+    expect(step() == 4 && received(ctrl_script, "OnTriggerEnter", trig_c) &&
+               received(trig_c_script, "OnTriggerEnter", ctrl),
+           "stationary controller: static trigger added after empty state fires OnTriggerEnter");
+
+    retire_object(trig_c_go);
+    retire_object(ctrl_go);
+    shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -675,6 +757,7 @@ int main() {
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
     exercise_listener_aware_trigger_filtering();
+    exercise_stationary_controller_static_trigger_lifecycle();
     exercise();
     shutdown();
     return summary("physics3d_triggers");
