@@ -188,7 +188,8 @@ function(_radical_dn2cpp_filter_compat_flags out_var raw_flags)
     if(_tok MATCHES "^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot=|-ffile-prefix-map=|-fdebug-prefix-map=|-fmacro-prefix-map=)"
        OR _tok MATCHES "^-O([0-3szg]|fast)?$"
        OR _tok MATCHES "^-g([0-3]|gdb[0-3]?|dwarf(-[0-9])?|z(=.*)?|split-dwarf)?$"
-       OR _tok MATCHES "^(-W|-w$|-f(no-)?(color-diagnostics|diagnostics-)|-Qunused-arguments$|-pipe$)")
+       OR (_tok MATCHES "^-W" AND NOT _tok MATCHES "^-W[pal],")
+       OR _tok MATCHES "^(-w$|-f(no-)?(color-diagnostics|diagnostics-)|-Qunused-arguments$|-pipe$)")
       continue()
     endif()
     list(APPEND _kept "${_tok}")
@@ -200,9 +201,10 @@ endfunction()
 # Engine SDK against a game build. Hashes everything affecting binary ABI (system, processor,
 # ISA/tune/FPU modes, compiler ID & major version, target triple, effective C/C++ global and
 # per-configuration ABI flags & definitions, directory compile options/definitions, dn2cpp
-# defines and non-opt ABI flags, LTO mode, C++ standard, and all Radical/dn2cpp/bdwgc/
-# il2cpp_api.h headers) while excluding only explicitly permitted per-TU optimization knobs
-# (RADICAL_DN2CPP_OPT, RADICAL_DN2CPP_COLD_OPT), debug/warning flags, and sysroot include paths.
+# defines and non-opt ABI flags, any non-optimization flags injected via RADICAL_DN2CPP_OPT /
+# RADICAL_DN2CPP_COLD_OPT, LTO mode, C++ standard, and all Radical/dn2cpp/bdwgc/il2cpp_api.h
+# headers) while excluding only explicitly permitted optimization, debug/warning, and sysroot
+# include path flags.
 function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
   string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt_upper)
   get_directory_property(_dir_defs COMPILE_DEFINITIONS)
@@ -221,6 +223,8 @@ function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
   endif()
   _radical_dn2cpp_filter_compat_flags(_abi_c_flags "${_c_all}")
   _radical_dn2cpp_filter_compat_flags(_abi_cxx_flags "${_cxx_all}")
+  _radical_dn2cpp_filter_compat_flags(_abi_dn2cpp_opt "${RADICAL_DN2CPP_OPT}")
+  _radical_dn2cpp_filter_compat_flags(_abi_dn2cpp_cold_opt "${RADICAL_DN2CPP_COLD_OPT}")
   set(_abi_dir_opts)
   foreach(_opt IN LISTS _dir_opts)
     _radical_dn2cpp_filter_compat_flags(_opt_kept "${_opt}")
@@ -228,7 +232,7 @@ function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
       list(APPEND _abi_dir_opts "${_opt_kept}")
     endif()
   endforeach()
-  set(_fp "radical_vita_sdk_compat_abi_v2\n")
+  set(_fp "radical_vita_sdk_compat_abi_v3\n")
   string(APPEND _fp
     "system=${CMAKE_SYSTEM_NAME}\n"
     "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
@@ -240,6 +244,8 @@ function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
     "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
     "abi_c_flags=${_abi_c_flags}\n"
     "abi_cxx_flags=${_abi_cxx_flags}\n"
+    "abi_dn2cpp_opt=${_abi_dn2cpp_opt}\n"
+    "abi_dn2cpp_cold_opt=${_abi_dn2cpp_cold_opt}\n"
     "abi_dir_opts=${_abi_dir_opts}\n"
     "dir_defs=${_dir_defs}\n"
     "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
