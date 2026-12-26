@@ -29,13 +29,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import engine_classes  # noqa: E402  (the type table's layout per format)
+import unityfs  # noqa: E402
 
 MODES = ("EventDefined", "Void", "Object", "Int", "Float", "String", "Bool")
 MONO_BEHAVIOUR, MONO_SCRIPT = 114, 115
 _RUN = re.compile(rb"[\x20-\x7e]{3,}")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.`+<>\[\]=, ]*, [A-Za-z0-9_.\-]+\Z")
-_SKIP = (".resS", ".resource", ".dll", ".json", ".txt", ".config", ".info", ".bank", ".mp4", ".bytes", ".bin")
 
 
 class Unreadable(Exception):
@@ -43,13 +43,12 @@ class Unreadable(Exception):
 
 
 def serialized_files(data_dir):
-    """The data folder's serialized files: levels, shared assets, resources and the game managers."""
+    """The data folder's loose serialized files: levels, shared assets, resources and the game managers."""
     out = []
     for p in sorted(Path(data_dir).iterdir()):
-        if not p.is_file() or p.name.endswith(_SKIP):
+        if not p.is_file():
             continue
-        if p.name.startswith(("level", "sharedassets", "resources.assets")) or p.name in (
-                "globalgamemanagers", "globalgamemanagers.assets"):
+        if unityfs.is_serialized_name(p.name):
             out.append(p)
     return out
 
@@ -57,9 +56,9 @@ def serialized_files(data_dir):
 # ---- a serialized file's object table (format 14 and later, little-endian metadata) ----
 
 class SerializedFile:
-    def __init__(self, path):
-        self.name = Path(path).name
-        self.data = Path(path).read_bytes()
+    def __init__(self, path, data=None):
+        self.name = Path(path).name if data is None else str(path)
+        self.data = Path(path).read_bytes() if data is None else data
         d = self.data
         if len(d) < 20:
             raise Unreadable(f"{self.name}: too small")
@@ -143,20 +142,65 @@ class SerializedFile:
 
 
 class Files:
-    """The data folder's serialized files, read on first use, and how a PPtr resolves across them."""
+    """The data folder's serialized files (loose or inside data.unity3d), read on first use, and how a PPtr resolves."""
 
     def __init__(self, data_dir):
         self.dir = Path(data_dir)
         self.cache = {}
+        self._bundle = None
+        bundle = self.dir / "data.unity3d"
+        if bundle.is_file():
+            try:
+                self._bundle = unityfs.UnityFS(bundle)
+            except (unityfs.UnityFSError, OSError, struct.error, ValueError):
+                self._bundle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self._bundle is not None:
+            self._bundle.close()
+            self._bundle = None
+        self.cache.clear()
+
+    def names(self):
+        """Sorted serialized file names across loose files and data.unity3d (loose files take precedence)."""
+        out = []
+        seen = set()
+        for p in serialized_files(self.dir):
+            out.append(p.name)
+            seen.add(p.name.lower())
+        if self._bundle is not None:
+            for entry in sorted(self._bundle.entries, key=lambda e: e.name):
+                if unityfs.is_serialized_name(entry.name) and entry.name not in seen:
+                    out.append(entry.name)
+                    seen.add(entry.name)
+        return out
 
     def get(self, name):
-        if name not in self.cache:
+        key = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if key not in self.cache:
             path = self.dir / name
-            try:
-                self.cache[name] = SerializedFile(path) if path.is_file() else None
-            except (Unreadable, struct.error, ValueError, IndexError):
-                self.cache[name] = None
-        return self.cache[name]
+            sf = None
+            if path.is_file():
+                try:
+                    sf = SerializedFile(path)
+                except (Unreadable, struct.error, ValueError, IndexError):
+                    sf = None
+            elif self._bundle is not None:
+                entry = self._bundle.find_entry(name)
+                if entry is not None:
+                    try:
+                        sf = SerializedFile(entry.name, data=self._bundle.read_entry(entry))
+                    except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError):
+                        sf = None
+            self.cache[key] = sf
+        return self.cache[key]
 
     def resolve(self, f, file_id, path_id):
         """(file, object) a PPtr in file f names, or None."""
@@ -358,26 +402,26 @@ def uses_ui_toolkit(data_dir):
     WorldDocumentRaycaster) for every UGUI game even when nothing instantiates them, so we keep UI Toolkit if:
       1. any MonoScript names UnityEngine.UIElementsModule (e.g. UIDocument, PanelSettings), or
       2. any serialized MonoBehaviour actually references a UnityEngine.UIElements* MonoScript."""
-    files = Files(data_dir)
-    for path in serialized_files(data_dir):
-        f = files.get(path.name)
-        if f is None:
-            continue
-        for start, size, class_id in f.objects.values():
-            if class_id == MONO_SCRIPT:
-                hit = monoscript_type(f, start, size)
-                if hit and hit[1].lower() == "unityengine.uielementsmodule":
-                    return hit
-            elif class_id == MONO_BEHAVIOUR:
-                script = _pptr(f.data, start + 16)
-                if script is None:
-                    continue
-                sh = files.resolve(f, *script)
-                if sh is None or sh[1][2] != MONO_SCRIPT:
-                    continue
-                hit = monoscript_type(sh[0], sh[1][0], sh[1][1])
-                if hit and _is_ui_toolkit_script(hit[0], hit[1]):
-                    return hit
+    with Files(data_dir) as files:
+        for name in files.names():
+            f = files.get(name)
+            if f is None:
+                continue
+            for start, size, class_id in f.objects.values():
+                if class_id == MONO_SCRIPT:
+                    hit = monoscript_type(f, start, size)
+                    if hit and hit[1].lower() == "unityengine.uielementsmodule":
+                        return hit
+                elif class_id == MONO_BEHAVIOUR:
+                    script = _pptr(f.data, start + 16)
+                    if script is None:
+                        continue
+                    sh = files.resolve(f, *script)
+                    if sh is None or sh[1][2] != MONO_SCRIPT:
+                        continue
+                    hit = monoscript_type(sh[0], sh[1][0], sh[1][1])
+                    if hit and _is_ui_toolkit_script(hit[0], hit[1]):
+                        return hit
     return None
 
 
@@ -394,7 +438,6 @@ def scan(data_dir, class_names=None):
     A call keeps the type of the object it targets (Unity reflects over target.GetType()). One without a target is a
     static method on the type it names. The type a call names is kept too: it is where the editor found the method."""
     class_names = class_names or {}
-    files = Files(data_dir)
     targets, unresolved = {}, []
 
     def add(asm, type_name, call):
@@ -405,52 +448,53 @@ def scan(data_dir, class_names=None):
             e["arg_types"].add(call["arg_type"])
         e["count"] += 1
 
-    for path in serialized_files(data_dir):
-        f = files.get(path.name)
-        if f is None:
-            continue
-        calls = scan_bytes(f.data, f.data_offset)
-        by_offset = dict(calls)
-        for at, c in calls:
-            if not c["type"]:
-                # The editor writes the type name of every call it serializes (PersistentCall.OnBeforeSerialize), but
-                # data upgraded from a Unity older than the field (2020.2) keeps the calls it never reserialized
-                # without one. Such a call counts only when its target is an object whose type is read here; bytes of
-                # another structure that look like a call point at nothing (or at no object of a readable type), and
-                # aren't a whole m_Calls array (its count, then that many calls back to back): strings after a PPtr
-                # (an FMOD emitter's event name, PreloadData's asset list) can pass for one call, not for an array.
-                # An engine object's EventDefined (mode 0) call is still too weak a shape, and isn't taken.
-                if c["target"] == (0, 0) or not in_call_array(by_offset, at, f.data):
+    with Files(data_dir) as files:
+        for name in files.names():
+            f = files.get(name)
+            if f is None:
+                continue
+            calls = scan_bytes(f.data, f.data_offset)
+            by_offset = dict(calls)
+            for at, c in calls:
+                if not c["type"]:
+                    # The editor writes the type name of every call it serializes (PersistentCall.OnBeforeSerialize), but
+                    # data upgraded from a Unity older than the field (2020.2) keeps the calls it never reserialized
+                    # without one. Such a call counts only when its target is an object whose type is read here; bytes of
+                    # another structure that look like a call point at nothing (or at no object of a readable type), and
+                    # aren't a whole m_Calls array (its count, then that many calls back to back): strings after a PPtr
+                    # (an FMOD emitter's event name, PreloadData's asset list) can pass for one call, not for an array.
+                    # An engine object's EventDefined (mode 0) call is still too weak a shape, and isn't taken.
+                    if c["target"] == (0, 0) or not in_call_array(by_offset, at, f.data):
+                        continue
+                    t = target_type(files, f, c["target"], class_names)
+                    if not t or t[0].startswith("#") or (t[1] is None and c["mode"] == "EventDefined"):
+                        continue
+                    add(t[1] or "", t[0], c)
+                    continue
+                named = split_type(c["type"])
+                # A cut-short generic name ("Base`1[[Arg, mscorlib") names no type.
+                if "[[" in named[0] and not named[0].endswith("]]"):
+                    named = None
+                if c["target"] == (0, 0):
+                    if named:
+                        add(named[1], named[0], c)
+                    else:
+                        unresolved.append((name, at, c["method"], "no target, and a generic type name cut short"))
                     continue
                 t = target_type(files, f, c["target"], class_names)
-                if not t or t[0].startswith("#") or (t[1] is None and c["mode"] == "EventDefined"):
-                    continue
-                add(t[1] or "", t[0], c)
-                continue
-            named = split_type(c["type"])
-            # A cut-short generic name ("Base`1[[Arg, mscorlib") names no type.
-            if "[[" in named[0] and not named[0].endswith("]]"):
-                named = None
-            if c["target"] == (0, 0):
-                if named:
+                if t and not t[0].startswith("#"):
+                    add(t[1] or (named[1] if named else ""), t[0], c)
+                elif named:
                     add(named[1], named[0], c)
+                elif t:
+                    unresolved.append((name, at, c["method"], f"engine class {t[0][1:]}, and no schema names it"))
+                    continue
                 else:
-                    unresolved.append((path.name, at, c["method"], "no target, and a generic type name cut short"))
-                continue
-            t = target_type(files, f, c["target"], class_names)
-            if t and not t[0].startswith("#"):
-                add(t[1] or (named[1] if named else ""), t[0], c)
-            elif named:
-                add(named[1], named[0], c)
-            elif t:
-                unresolved.append((path.name, at, c["method"], f"engine class {t[0][1:]}, and no schema names it"))
-                continue
-            else:
-                # Neither a type name nor an object it points at: bytes of another structure that look like a call
-                # (or a call whose target is gone, which Unity can't make either).
-                continue
-            if named and t and not t[0].startswith("#") and named[0] != t[0]:
-                add(named[1], named[0], c)
+                    # Neither a type name nor an object it points at: bytes of another structure that look like a call
+                    # (or a call whose target is gone, which Unity can't make either).
+                    continue
+                if named and t and not t[0].startswith("#") and named[0] != t[0]:
+                    add(named[1], named[0], c)
     return targets, unresolved
 
 
