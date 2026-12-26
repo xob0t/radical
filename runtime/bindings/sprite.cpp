@@ -424,7 +424,7 @@ RADICAL_ICALL("UnityEngine.Renderer::get_forceRenderingOff_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.Renderer::set_forceRenderingOff_Injected(System.IntPtr,System.Boolean)", void,
               renderer_set_force_off, (intptr_t self, bool v)) {
-    if (auto* r = object_cast<Renderer>(self)) r->force_rendering_off = v;
+    if (auto* r = object_cast<Renderer>(self)) render::set_renderer_force_rendering_off(r, v);
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, renderer_get_bounds,

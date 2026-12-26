@@ -502,6 +502,7 @@ public:
     Mesh* active_mesh() const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
     void compute_world_bounds(Vector3& center, Vector3& extents) const override;
+    void compute_world_bounds(Vector3& center, Vector3& extents, detail::TransformWorldCache* tcache) const;
     bool has_active_dynamic_world_bounds() const noexcept;
     void release_skin_cache() const;
 
@@ -842,6 +843,8 @@ struct SpriteMaskBitCache {
 
 // Copies the fields every Renderer has (AddComponent and Instantiate copies).
 void copy_renderer_fields(const Renderer* src, Renderer* dst);
+// Synchronizes `r`'s membership in its ActiveRendererTable (called on enabled / force_rendering_off changes).
+void sync_active_renderer(Renderer* r);
 
 // Default sprite material (Sprites/Default).
 Material* default_sprite_material();

@@ -16,6 +16,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/tilemap.h"
+#include "render/visibility.h"
 
 namespace {
 
@@ -803,7 +804,7 @@ void test_gpu_cache_and_patch_invariants() {
         // Disabled and inactive renderers skipped by prewarm_scene_tilemaps().
         Scene sc_dis = make_scene();
         sc_dis.r->set_shared_material(0, mat);
-        sc_dis.r->enabled = false;
+        set_renderer_enabled(sc_dis.r, false);
         Scene sc_inact = make_scene();
         sc_inact.r->set_shared_material(0, mat);
         sc_inact.go->set_active_self(false);

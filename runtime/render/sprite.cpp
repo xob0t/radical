@@ -1067,6 +1067,14 @@ void ensure_renderer_hooks() {
 
 }  // namespace
 
+void sync_active_renderer(Renderer* r) {
+    if (!r) return;
+    if (ActiveRendererTable* tbl = active_table_for(r->class_id)) {
+        std::lock_guard<platform::Mutex> lock(tbl->mutex);
+        tbl->sync_locked(r);
+    }
+}
+
 namespace detail {
 
 CachedLayerList g_cache_meshes;
@@ -1799,7 +1807,7 @@ void prepare_sprite_masks(Camera* cam, TransformWorldCache& tcache, const std::v
         if (!sp || sp->positions.empty() || sp->indices.empty()) return;
         Transform* t = sm->game_object->transform();
         if (!t) return;
-        const Matrix4 world = tcache.world_of(t);
+        const Matrix4 world = tcache.invalidated_in_pass ? transform_local_to_world(t) : tcache.world_of(t);
         if (ortho_cull) {
             Vector3 lc, le, wc, we;
             sm->compute_local_bounds(lc, le);
@@ -3591,10 +3599,12 @@ void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, 
     Matrix4 effective_world = world;
     const Matrix4* draw_world = &world;
     if (skin && !mesh->bind_poses().empty()) {
-        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, tcache)) {
+        TransformWorldCache* skin_tcache = (tcache && !tcache->invalidated_in_pass) ? tcache : nullptr;
+        const uint32_t skin_widx = skin_tcache ? world_idx : TransformWorldCache::kInvalid;
+        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, skin_tcache)) {
             draw_world = &effective_world;
         } else {
-            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache, world_idx)) return;
+            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, skin_tcache, skin_widx)) return;
             stream = &deformed;
         }
     }
@@ -3630,27 +3640,34 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
     gfx::VertexStream deformed;
     std::unique_ptr<gfx::Buffer> large_buffer;
     Matrix4 effective_world = world;
-    const Matrix4* draw_world = &world;
+    bool used_rigid_bone_world = false;
+    const uint32_t pre_skin_wver =
+        (tcache && world_idx != TransformWorldCache::kInvalid) ? tcache->world_ver_at(world_idx) : 0u;
     if (skin && !mesh->bind_poses().empty()) {
-        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, tcache)) {
-            draw_world = &effective_world;
+        TransformWorldCache* skin_tcache = (tcache && !tcache->invalidated_in_pass) ? tcache : nullptr;
+        const uint32_t skin_widx = skin_tcache ? world_idx : TransformWorldCache::kInvalid;
+        if (try_rigid_single_bone_world(*mesh, *skin, effective_world, effective_world, skin_tcache)) {
+            used_rigid_bone_world = true;
         } else {
-            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache, world_idx)) return;
+            if (!skin_mesh_renderer_once(skin, effective_world, deformed, large_buffer, skin_tcache, skin_widx)) return;
             stream = &deformed;
         }
     }
     const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
     const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
-    TransformWorldCache* inv_tcache = (draw_world == &world) ? tcache : nullptr;
-    const uint32_t inv_idx = (draw_world == &world) ? world_idx : TransformWorldCache::kInvalid;
+    const bool inv_valid =
+        !used_rigid_bone_world &&
+        (!tcache || world_idx == TransformWorldCache::kInvalid || tcache->world_ver_at(world_idx) == pre_skin_wver);
+    TransformWorldCache* inv_tcache = inv_valid ? tcache : nullptr;
+    const uint32_t inv_idx = inv_valid ? world_idx : TransformWorldCache::kInvalid;
     for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
         const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
-        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat, eff_mpb, nullptr, stream, inv_tcache,
+        detail::submit_mesh_draw_cached(mesh, first + s, effective_world, mat, eff_mpb, nullptr, stream, inv_tcache,
                                         inv_idx);
     }
     // `large_buffer` is local to this draw; flush any pending deferred passes that reference it.
@@ -6534,6 +6551,7 @@ void copy_renderer_fields(const Renderer* src, Renderer* dst) {
     dst->shadow_casting_mode = src->shadow_casting_mode;
     dst->receive_shadows = src->receive_shadows;
     dst->copy_rare_from(*src);
+    if (dst->game_object) sync_active_renderer(dst);
 }
 
 namespace {

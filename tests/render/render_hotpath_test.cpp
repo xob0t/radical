@@ -15,10 +15,13 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
+#include "animation/objects.h"
 #include "assets/settings.h"
+#include "core/animation_curve.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "player/player.h"
@@ -31,9 +34,11 @@
 #include "render/properties.h"
 #include "render/renderer.h"
 #include "render/renderer_internal.h"
+#include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/visibility.h"
+#include "scripting/icalls.h"
 #include "test_assert.h"
 
 namespace {
@@ -1114,6 +1119,342 @@ void test_mpb_cb_version_cache_and_sintime(SpyDevice& spy) {
     player::state.level_load_time = saved_load;
 }
 
+// 6. ActiveRendererTable excludes disabled (!enabled) and force_rendering_off renderers across
+//    MeshRenderer, SpriteRenderer, and SkinnedMeshRenderer via C++ setters, icalls, animation,
+//    attach/copy, and GameObject activity toggles.
+void test_active_renderer_table_enabled_and_force_off() {
+    auto contains_r = [](detail::ActiveRendererTable& tbl, uint32_t mask, const Renderer* target) {
+        std::vector<Renderer*> out;
+        tbl.collect_in_mask(mask, out);
+        return std::find(out.begin(), out.end(), target) != out.end();
+    };
+
+    // Isolate onto a dedicated layer so unrelated test objects cannot pollute empty_in_mask checks.
+    constexpr int kTestLayer = 27;
+    constexpr uint32_t kTestMask = 1u << kTestLayer;
+
+    auto* go_mr = new GameObject();
+    go_mr->layer = kTestLayer;
+    auto* tf_mr = new Transform();
+    go_mr->add_component(tf_mr);
+    auto* mr = new MeshRenderer();
+    go_mr->add_component(mr);
+
+    auto* go_sr = new GameObject();
+    go_sr->layer = kTestLayer;
+    auto* tf_sr = new Transform();
+    go_sr->add_component(tf_sr);
+    auto* sr = new SpriteRenderer();
+    go_sr->add_component(sr);
+
+    auto* go_skin = new GameObject();
+    go_skin->layer = kTestLayer;
+    auto* tf_skin = new Transform();
+    go_skin->add_component(tf_skin);
+    auto* skin = new SkinnedMeshRenderer();
+    go_skin->add_component(skin);
+
+    expect(contains_r(detail::g_active_meshes, kTestMask, mr),
+           "active table: enabled MeshRenderer is listed");
+    expect(contains_r(detail::g_active_meshes, kTestMask, skin),
+           "active table: enabled SkinnedMeshRenderer is listed");
+    expect(contains_r(detail::g_active_sprites, kTestMask, sr),
+           "active table: enabled SpriteRenderer is listed");
+
+    // ShadowsOnly (shadow_casting_mode == 3) with enabled && !force_rendering_off stays listed.
+    mr->shadow_casting_mode = 3;
+    expect(contains_r(detail::g_active_meshes, kTestMask, mr),
+           "active table: ShadowsOnly MeshRenderer remains listed while enabled");
+
+    // set_renderer_enabled(false) excludes all three; empty_in_mask turns true on layer 27.
+    set_renderer_enabled(mr, false);
+    set_renderer_enabled(skin, false);
+    set_renderer_enabled(sr, false);
+    expect(!contains_r(detail::g_active_meshes, kTestMask, mr) &&
+               !contains_r(detail::g_active_meshes, kTestMask, skin) &&
+               detail::g_active_meshes.empty_in_mask(kTestMask),
+           "active table: disabled MeshRenderer and SkinnedMeshRenderer are excluded");
+    expect(!contains_r(detail::g_active_sprites, kTestMask, sr) &&
+               detail::g_active_sprites.empty_in_mask(kTestMask),
+           "active table: disabled SpriteRenderer is excluded");
+
+    // GameObject deactivate + reactivate while renderer is disabled must NOT re-insert it.
+    go_mr->set_active_self(false);
+    go_mr->set_active_self(true);
+    expect(!contains_r(detail::g_active_meshes, kTestMask, mr),
+           "active table: reactivating GameObject keeps disabled MeshRenderer excluded");
+
+    // Re-enabling while GameObject is inactive keeps it excluded until GameObject activates.
+    go_sr->set_active_self(false);
+    set_renderer_enabled(sr, true);
+    expect(!contains_r(detail::g_active_sprites, kTestMask, sr),
+           "active table: enabling SpriteRenderer on inactive GameObject keeps it excluded");
+    go_sr->set_active_self(true);
+    expect(contains_r(detail::g_active_sprites, kTestMask, sr),
+           "active table: activating GameObject re-inserts enabled SpriteRenderer");
+
+    // Re-enable mr and skin via C++ setter.
+    set_renderer_enabled(mr, true);
+    set_renderer_enabled(skin, true);
+    expect(contains_r(detail::g_active_meshes, kTestMask, mr) &&
+               contains_r(detail::g_active_meshes, kTestMask, skin),
+           "active table: re-enabling MeshRenderer and SkinnedMeshRenderer re-inserts them");
+
+    // force_rendering_off via icall path (UnityEngine.Renderer::set_forceRenderingOff_Injected) and
+    // enabled via icall path (UnityEngine.Renderer::set_enabled_Injected).
+    using SetBoolIcall = void (*)(intptr_t, bool);
+    auto set_enabled_icall = reinterpret_cast<SetBoolIcall>(
+        icalls::registered_for_test("UnityEngine.Renderer::set_enabled_Injected(System.IntPtr,System.Boolean)"));
+    auto set_force_off_icall = reinterpret_cast<SetBoolIcall>(icalls::registered_for_test(
+        "UnityEngine.Renderer::set_forceRenderingOff_Injected(System.IntPtr,System.Boolean)"));
+    expect(set_enabled_icall != nullptr && set_force_off_icall != nullptr,
+           "active table: Renderer enabled and forceRenderingOff icalls registered");
+    if (set_enabled_icall && set_force_off_icall) {
+        set_force_off_icall(reinterpret_cast<intptr_t>(mr), true);
+        set_force_off_icall(reinterpret_cast<intptr_t>(sr), true);
+        set_force_off_icall(reinterpret_cast<intptr_t>(skin), true);
+        expect(!contains_r(detail::g_active_meshes, kTestMask, mr) &&
+                   !contains_r(detail::g_active_meshes, kTestMask, skin) &&
+                   !contains_r(detail::g_active_sprites, kTestMask, sr),
+               "active table: forceRenderingOff=true icall excludes all renderers");
+
+        set_force_off_icall(reinterpret_cast<intptr_t>(mr), false);
+        set_force_off_icall(reinterpret_cast<intptr_t>(sr), false);
+        set_force_off_icall(reinterpret_cast<intptr_t>(skin), false);
+        expect(contains_r(detail::g_active_meshes, kTestMask, mr) &&
+                   contains_r(detail::g_active_meshes, kTestMask, skin) &&
+                   contains_r(detail::g_active_sprites, kTestMask, sr),
+               "active table: forceRenderingOff=false icall re-includes all renderers");
+
+        set_enabled_icall(reinterpret_cast<intptr_t>(mr), false);
+        expect(!contains_r(detail::g_active_meshes, kTestMask, mr),
+               "active table: set_enabled_Injected(false) excludes MeshRenderer");
+        set_enabled_icall(reinterpret_cast<intptr_t>(mr), true);
+        expect(contains_r(detail::g_active_meshes, kTestMask, mr),
+               "active table: set_enabled_Injected(true) re-includes MeshRenderer");
+    }
+
+    // AnimationClip::sample_animation driving m_Enabled (Kind::RendererEnabled -> set_renderer_enabled).
+    {
+        AnimationClip clip;
+        clip.legacy = true;
+        NativeAnimationCurve curve;
+        curve.keys = {{0.0f, 0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 0.0f}};
+        clip.length = 1.0f;
+        expect(clip.set_curve("", int32_t(ClassID::SpriteRenderer), nullptr, "m_Enabled", &curve),
+               "active table: AnimationClip m_Enabled curve created");
+        clip.sample_animation(go_sr, 0.0f, 8);
+        expect(!sr->enabled && !contains_r(detail::g_active_sprites, kTestMask, sr),
+               "active table: animation sampling m_Enabled=0 removes SpriteRenderer from active table");
+        clip.sample_animation(go_sr, 1.0f, 8);
+        expect(sr->enabled && contains_r(detail::g_active_sprites, kTestMask, sr),
+               "active table: animation sampling m_Enabled=1 re-inserts SpriteRenderer into active table");
+    }
+
+    // Attaching an already-disabled renderer or copy_renderer_fields from a disabled/force_off source.
+    {
+        auto* go_pre = new GameObject();
+        go_pre->layer = kTestLayer;
+        auto* tf_pre = new Transform();
+        go_pre->add_component(tf_pre);
+        auto* mr_pre = new MeshRenderer();
+        mr_pre->enabled = false;
+        go_pre->add_component(mr_pre);
+        expect(!contains_r(detail::g_active_meshes, kTestMask, mr_pre),
+               "active table: attaching pre-disabled MeshRenderer keeps it excluded");
+
+        auto* go_copy = new GameObject();
+        go_copy->layer = kTestLayer;
+        auto* tf_copy = new Transform();
+        go_copy->add_component(tf_copy);
+        auto* mr_copy = new MeshRenderer();
+        go_copy->add_component(mr_copy);
+        expect(contains_r(detail::g_active_meshes, kTestMask, mr_copy),
+               "active table: fresh attached MeshRenderer starts listed");
+        copy_renderer_fields(mr_pre, mr_copy);
+        expect(!contains_r(detail::g_active_meshes, kTestMask, mr_copy),
+               "active table: copy_renderer_fields syncs attached destination when disabled");
+
+        for (Object* o : std::initializer_list<Object*>{mr_pre, tf_pre, go_pre, mr_copy, tf_copy, go_copy})
+            retire_object(o);
+    }
+
+    for (Object* o : std::initializer_list<Object*>{mr, tf_mr, go_mr, sr, tf_sr, go_sr, skin, tf_skin, go_skin})
+        retire_object(o);
+    flush_graveyard();
+}
+
+// 7. TransformWorldCache per-Transform local_ver fast path, parent propagation, chain_unchanged_since_cull,
+//    and destroy/recreate pointer-reuse (ABA) safety in both inline-slot and fallback-slot modes.
+void test_transform_world_cache_local_ver_and_aba() {
+    auto near_f = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+
+    for (bool inline_slots : {true, false}) {
+        detail::TransformWorldCache tc(inline_slots);
+        auto* parent = new Transform();
+        auto* child = new Transform();
+        auto* unrelated = new Transform();
+        parent->set_local_position({2.0f, 3.0f, 4.0f});
+        child->set_parent(parent, false);
+        child->set_local_position({1.0f, 0.0f, 0.0f});
+
+        // Pass 1: initial population.
+        tc.begin_pass(true, 1);
+        const uint32_t pslot1 = tc.resolve_idx(parent);
+        const uint32_t cslot1 = tc.resolve_idx(child);
+        const uint32_t pver1 = tc.world_ver_at(pslot1);
+        const uint32_t cver1 = tc.world_ver_at(cslot1);
+        const Matrix4 cw1 = tc.world_at(cslot1);
+        expect(near_f(cw1.m[12], 3.0f) && near_f(cw1.m[13], 3.0f) && near_f(cw1.m[14], 4.0f),
+               "tcache local_ver: initial child world position matches parent + child");
+        expect(tc.hot[cslot1].local_ver == child->transform_version &&
+                   tc.hot[pslot1].local_ver == parent->transform_version,
+               "tcache local_ver: HotEntry records Transform::transform_version");
+        expect(tc.chain_unchanged_since_cull(child),
+               "tcache local_ver: chain_unchanged_since_cull true right after resolve");
+
+        // Pass 2: unrelated transform moves (bumping global transform_change_generation and pass_stamp);
+        // static parent & child must hit the local_ver fast path and keep identical world_ver.
+        unrelated->set_local_position({99.0f, 0.0f, 0.0f});
+        tc.begin_pass(true, 2);
+        const uint32_t cslot2 = tc.resolve_idx(child);
+        expect_eq(cslot2, cslot1, "tcache local_ver: static child keeps same slot");
+        expect_eq(tc.world_ver_at(cslot2), cver1, "tcache local_ver: static child skips recompute and keeps world_ver");
+        expect_eq(tc.world_ver_at(tc.lookup_slot(parent)), pver1,
+                  "tcache local_ver: static parent skips recompute and keeps world_ver");
+        expect(tc.chain_unchanged_since_cull(child),
+               "tcache local_ver: chain_unchanged_since_cull stays true on static hit");
+
+        // Mutating child local TRS immediately invalidates chain_unchanged_since_cull and updates world matrix.
+        child->set_local_position({5.0f, 1.0f, 0.0f});
+        expect(!tc.chain_unchanged_since_cull(child),
+               "tcache local_ver: child local move invalidates chain_unchanged_since_cull");
+        tc.begin_pass(true, 3);
+        const uint32_t cslot3 = tc.resolve_idx(child);
+        const uint32_t cver3 = tc.world_ver_at(cslot3);
+        const Matrix4 cw3 = tc.world_at(cslot3);
+        expect(cver3 != cver1 && near_f(cw3.m[12], 7.0f) && near_f(cw3.m[13], 4.0f) && near_f(cw3.m[14], 4.0f),
+               "tcache local_ver: child local move updates world matrix and bumps world_ver");
+
+        // Mutating child local_scale + mark_transform_changed updates world matrix.
+        child->local_scale = {2.0f, 3.0f, 4.0f};
+        child->mark_transform_changed();
+        tc.begin_pass(true, 4);
+        const uint32_t cslot4 = tc.resolve_idx(child);
+        expect(tc.world_ver_at(cslot4) != cver3 && near_f(tc.world_at(cslot4).m[0], 2.0f) &&
+                   near_f(tc.world_at(cslot4).m[5], 3.0f),
+               "tcache local_ver: child local scale change updates world matrix");
+
+        // Mutating parent moves both parent and child even while child's local_ver is unchanged.
+        const uint64_t child_lver_before = child->transform_version;
+        const uint32_t cver4 = tc.world_ver_at(cslot4);
+        parent->set_local_position({10.0f, 0.0f, 0.0f});
+        expect(!tc.chain_unchanged_since_cull(child),
+               "tcache local_ver: parent move invalidates child chain_unchanged_since_cull");
+        tc.begin_pass(true, 5);
+        const uint32_t cslot5 = tc.resolve_idx(child);
+        const Matrix4 cw5 = tc.world_at(cslot5);
+        expect_eq(child->transform_version, child_lver_before,
+                  "tcache local_ver: parent move leaves child local transform_version unchanged");
+        expect(tc.world_ver_at(cslot5) != cver4 && near_f(cw5.m[12], 15.0f) && near_f(cw5.m[13], 1.0f),
+               "tcache local_ver: parent move propagates through parent_ver to child world matrix");
+
+        // Destroy + recreate Transform at the EXACT same address via placement new so both inline-slot
+        // and fallback_slots modes deterministically exercise ABA collision and sweep_stale() preservation.
+        alignas(Transform) unsigned char aba_buf[sizeof(Transform)];
+        auto* ephemeral = new (aba_buf) Transform();
+        ephemeral->set_local_position({12.0f, -6.0f, 0.0f});
+        tc.begin_pass(true, 6);
+        const uint32_t eslot1 = tc.resolve_idx(ephemeral);
+        const uint32_t ever1 = tc.world_ver_at(eslot1);
+        const uint32_t ecreate1 = ephemeral->creation;
+        const uintptr_t ephemeral_addr = reinterpret_cast<uintptr_t>(ephemeral);
+        expect(near_f(tc.world_at(eslot1).m[12], 12.0f), "tcache ABA: initial ephemeral position cached");
+        ephemeral->~Transform();
+
+        // Construct replacement Transform at the exact freed address `aba_buf`.
+        auto* replacement = new (aba_buf) Transform();
+        replacement->set_local_position({-8.0f, 7.0f, 0.0f});
+        tc.begin_pass(true, 7);
+        const uint32_t rslot = tc.resolve_idx(replacement);
+        const uint32_t rver = tc.world_ver_at(rslot);
+        expect(reinterpret_cast<uintptr_t>(replacement) == ephemeral_addr && rslot != eslot1 &&
+                   replacement->creation != ecreate1 && rver != ever1 &&
+                   near_f(tc.world_at(rslot).m[12], -8.0f) && near_f(tc.world_at(rslot).m[13], 7.0f),
+               "tcache ABA: same-address replacement allocates distinct slot and never collides with stale HotEntry");
+
+        // Advance pass_stamp past the 256-pass stale threshold and refresh `replacement` BEFORE sweeping
+        // so `eslot1` is stale while `rslot` (and fallback_slots[replacement] -> rslot) is live.
+        // sweep_stale() must recycle `eslot1` WITHOUT erasing the live replacement mapping or slot!
+        tc.pass_stamp += 300u;
+        const uint32_t rslot_refreshed = tc.resolve_idx(replacement);
+        expect_eq(rslot_refreshed, rslot, "tcache ABA: refreshing replacement before sweep keeps original slot");
+        expect_eq(tc.world_ver_at(rslot_refreshed), rver,
+                  "tcache ABA: refreshing unmoved replacement preserves world_ver");
+
+        tc.sweep_stale();
+        expect(tc.hot[eslot1].key == nullptr && tc.hot[eslot1].local_ver == 0 &&
+                   std::find(tc.free_slots.begin(), tc.free_slots.end(), eslot1) != tc.free_slots.end(),
+               "tcache ABA: sweep_stale recycles stale same-address old slot and zeroes local_ver");
+        expect_eq(tc.lookup_slot(replacement), rslot,
+                  "tcache ABA: sweep_stale preserves live same-address replacement slot mapping");
+        expect_eq(tc.world_ver_at(rslot), rver,
+                  "tcache ABA: sweep_stale preserves live same-address replacement world_ver");
+
+        // Subsequent resolve after sweep reuses the preserved slot and world_ver with exact matrix.
+        tc.begin_pass(true, 8);
+        const uint32_t rslot2 = tc.resolve_idx(replacement);
+        expect_eq(rslot2, rslot, "tcache ABA: resolve after sweep_stale reuses preserved replacement slot");
+        expect_eq(tc.world_ver_at(rslot2), rver,
+                  "tcache ABA: resolve after sweep_stale keeps replacement world_ver without recompute");
+        expect(near_f(tc.world_at(rslot2).m[12], -8.0f) && near_f(tc.world_at(rslot2).m[13], 7.0f),
+               "tcache ABA: preserved replacement slot retains accurate matrix");
+
+        replacement->~Transform();
+        for (Object* o : std::initializer_list<Object*>{child, parent, unrelated}) retire_object(o);
+        flush_graveyard();
+    }
+}
+
+// 8. Mid-pass invalidate_checked_stamp() must not prevent TransformWorldCache::begin_pass() from
+//    periodically running sweep_stale() and reclaiming stale slots.
+void test_transform_world_cache_sweep_with_mid_pass_invalidation() {
+    for (bool inline_slots : {true, false}) {
+        for (int inv_per_frame : {1, 2}) {
+            detail::TransformWorldCache tc(inline_slots);
+            Transform churn;
+            tc.begin_pass(true, 1);
+            for (int j = 0; j < 4097; ++j) {
+                Transform tmp;
+                tc.resolve_idx(&tmp);
+            }
+            const size_t initial_slots = tc.hot.size();
+            expect(initial_slots == 4097, "tcache sweep: initial pass populated 4097 slots");
+
+            // Run 1024 frames (> 512) with 1 or 2 mid-pass invalidations per frame.
+            // Previously `(pass_stamp & 255u) == 0u` was skipped indefinitely when 1 mid-pass
+            // invalidation per frame kept begin_pass() landing on odd pass_stamp values.
+            for (int f = 2; f <= 1025; ++f) {
+                Transform tmp;
+                tc.begin_pass(true, f);
+                tc.resolve_idx(&tmp);
+                for (int k = 0; k < inv_per_frame; ++k) {
+                    churn.set_local_position({float(f * 4 + k), 0.0f, 0.0f});
+                    tc.invalidate_checked_stamp();
+                }
+            }
+            expect(!tc.free_slots.empty(),
+                   "tcache sweep: stale slots are reclaimed despite per-frame mid-pass invalidation");
+            expect(tc.hot.size() < initial_slots + 512u,
+                   "tcache sweep: hot slot table stays bounded under per-frame mid-pass invalidation");
+            if (!inline_slots) {
+                expect(tc.fallback_slots.size() < 512u,
+                       "tcache sweep: fallback_slots map shrinks as stale entries are reclaimed");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1125,6 +1466,9 @@ int main() {
     test_clone_draw_plan_remaps_tex_version(spy);
     test_lightmapped_forward_pass_draw_plan(spy);
     test_mpb_cb_version_cache_and_sintime(spy);
+    test_active_renderer_table_enabled_and_force_off();
+    test_transform_world_cache_local_ver_and_aba();
+    test_transform_world_cache_sweep_with_mid_pass_invalidation();
 
     set_device_for_test(nullptr);
     return radical::test::summary("render_hotpath");

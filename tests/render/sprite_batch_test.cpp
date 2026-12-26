@@ -30,6 +30,7 @@
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/ui.h"
+#include "render/visibility.h"
 #include "scripting/icalls.h"
 #include "test_assert.h"
 
@@ -2523,11 +2524,11 @@ int main() {
                 dev.drawn_ps_tex0.clear();
                 render_camera_scene_components(cam, 4);
                 expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12b: child sprite inside frustum draws");
-                parent_tr->local_position = {50, 0, 0};
+                parent_tr->set_local_position({50, 0, 0});
                 dev.drawn_ps_tex0.clear();
                 render_camera_scene_components(cam, 5);
                 expect(dev.drawn_ps_tex0.empty(), "12b: direct parent transform move invalidates cached world AABB");
-                parent_tr->local_position = {0, 0, 0};
+                parent_tr->set_local_position({0, 0, 0});
                 dev.drawn_ps_tex0.clear();
                 render_camera_scene_components(cam, 6);
                 expect_eq(dev.drawn_ps_tex0.size(), size_t(1), "12b: moving parent back draws child again");
@@ -2632,10 +2633,10 @@ int main() {
                 auto* root = new Transform();
                 root_go->add_component(root);
                 mr->batch_root_id = root->instance_id;
-                root->local_position = {-100, 0, 0};
+                root->set_local_position({-100, 0, 0});
                 draw_mesh(14);
                 expect(dev.drawn_ps_tex0.empty(), "12d: unrelated visible submesh cannot keep a member in view");
-                root->local_position = {1, 0, 0};
+                root->set_local_position({1, 0, 0});
                 draw_mesh(15);
                 expect(dev.drawn_ps_tex0.size() == 2 && read_last_vs_world_xy(dev, wx, wy) && wx == 1,
                        "12d: moving the batch root updates both culling and the submitted matrix");
@@ -2643,7 +2644,7 @@ int main() {
                 draw_mesh(16);
                 expect(dev.drawn_ps_tex0.empty(), "12d: out-of-range batch does not draw the combined mesh");
                 mr->batch_count = 0;
-                mesh_tr->local_position = {-2, 0, 0};
+                mesh_tr->set_local_position({-2, 0, 0});
                 draw_mesh(17);
                 expect(dev.drawn_ps_tex0 == std::vector<gfx::Texture*>{g0, g1, g0} &&
                            read_last_vs_world_xy(dev, wx, wy) && wx == -2,
@@ -3441,7 +3442,7 @@ int main() {
             expect_eq(dev.write_buffer_calls, 0, "14a: white static batch hit performs zero buffer writes");
 
             // Mutating transform of one sprite invalidates cache immediately on frame 105.
-            g_h2->transform()->local_position.x = 5.0f;
+            g_h2->transform()->set_local_position({5.0f, 0.0f, 0.0f});
             render_frame(105);
             expect_eq(dev.draw_calls, 3, "14a: moving a member invalidates cached static batch immediately");
 
@@ -3470,7 +3471,9 @@ int main() {
             set_sprite_static_batch_for_test(1);
 
             // 14b. Rotated high-vertex (>64) sprites stay unbatched (exact GPU FMA parity).
-            sr_h1->enabled = sr_h2->enabled = sr_h3->enabled = false;
+            set_renderer_enabled(sr_h1, false);
+            set_renderer_enabled(sr_h2, false);
+            set_renderer_enabled(sr_h3, false);
 
             auto [g_r1, sr_r1] = make_sr14(sp_hi, 0.0f, {1, 1, 1, 1}, 10);
             auto [g_r2, sr_r2] = make_sr14(sp_hi, 2.0f, {1, 1, 1, 1}, 11);
@@ -3490,7 +3493,8 @@ int main() {
                 render_frame(f);
                 expect_eq(dev.draw_calls, 2, "14b: a cached affine result cannot promote dense sprites");
             }
-            sr_r1->enabled = sr_r2->enabled = false;
+            set_renderer_enabled(sr_r1, false);
+            set_renderer_enabled(sr_r2, false);
 
             // 14c. Compact dynamic batching: white (20B, 1 stream), uniform tint (20B, 2 streams), mixed (36B, 1 stream).
             auto [g_d1, sr_d1] = make_sr14(sp_lo, 0.0f, {1, 1, 1, 1}, 20);
@@ -3975,7 +3979,7 @@ int main() {
                 expect_eq(int(dev.last_state.blend.src), 5, "16b: base material _SrcBlend preserved after MPB draw");
 
                 // Split-alpha batching through submit_sprite_draw_with_overrides.
-                sr_sec->enabled = false;
+                set_renderer_enabled(sr_sec, false);
                 Sprite* sp_alpha = make_quad_sprite(tex16, alpha16);
                 sp_alpha->recompute_bounds();
                 auto* ga0 = new GameObject();
@@ -4088,7 +4092,7 @@ int main() {
                     // Use 2 separate-interaction sprites (inside then outside) so they draw in 2 separate calls.
                     srm0->mask_interaction = 1;
                     srm0->sorting_order = 5;
-                    srm1->enabled = false;
+                    set_renderer_enabled(srm1, false);
                     srm2->mask_interaction = 2;
                     srm2->sorting_order = 6;
                     sm->is_custom_range_active = true;
@@ -4142,7 +4146,7 @@ int main() {
                     auto* esm1 = static_cast<SpriteMask*>(extra_objs[0]);
                     esm1->back_sorting_order = 1;
                     esm1->front_sorting_order = 10;
-                    srm2->enabled = false;
+                    set_renderer_enabled(srm2, false);
 
                     dev.draw_calls = 0;
                     dev.stencil_clear_draws = 0;
@@ -4179,7 +4183,7 @@ int main() {
                         five_objs.push_back(r);
                         five_objs.push_back(g);
                     }
-                    srm0->enabled = false;
+                    set_renderer_enabled(srm0, false);
                     dev.draw_calls = 0;
                     dev.stencil_test_draws = 0;
                     dev.reject_stencil_clear_draws = true;
@@ -4263,9 +4267,9 @@ int main() {
                     for (Object* o : five_objs) retire_object(o);
 
                     for (Object* o : extra_objs) retire_object(o);
-                    srm0->enabled = true;
-                    srm1->enabled = false;
-                    srm2->enabled = false;
+                    set_renderer_enabled(srm0, true);
+                    set_renderer_enabled(srm1, false);
+                    set_renderer_enabled(srm2, false);
 
                     // 16c4. Mid-redraw discard on static (<=4 ranges) path: 2 static masks (ranges 0 & 1).
                     auto* m2_go = new GameObject();
@@ -4303,8 +4307,8 @@ int main() {
 
                     retire_object(sm2);
                     retire_object(m2_go);
-                    srm1->enabled = true;
-                    srm2->enabled = true;
+                    set_renderer_enabled(srm1, true);
+                    set_renderer_enabled(srm2, true);
                 }
 
                 for (Object* o :
@@ -4391,7 +4395,7 @@ int main() {
                 expect_eq(dev.write_buffer_calls, 0, "16d: frame 5 cached static chunks perform zero buffer writes");
 
                 // Moving-run cooldown: continuously moving run skips snapshots during cooldown, then promotes once still.
-                for (auto* sr : big_srs) sr->enabled = false;
+                for (auto* sr : big_srs) set_renderer_enabled(sr, false);
                 Sprite* sp_q = make_quad_sprite(tex16);
                 sp_q->recompute_bounds();
                 auto* gmv0 = new GameObject();

@@ -560,7 +560,7 @@ void SceneCull::cull_meshes() {
         if (skin && !skin->active_mesh()) return;
         Vector3 wc, we, cull_extents;
         if (skin && skin->update_when_offscreen) {
-            skin->compute_world_bounds(wc, we);
+            skin->compute_world_bounds(wc, we, &tcache);
             cull_extents = we;
         } else {
             Vector3 lc;
@@ -726,7 +726,7 @@ void SceneCull::cull_meshes() {
                     we = scc.we;
                     has_extents = scc.has_extents;
                 } else {
-                    skin->compute_world_bounds(wc, we);
+                    skin->compute_world_bounds(wc, we, &tcache);
                     has_extents = (we.x > 0.0f || we.y > 0.0f || we.z > 0.0f);
                     scc.valid = true;
                     scc.was_offscreen = true;
@@ -1193,7 +1193,9 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     const bool use_fast = cull_cache_enabled();
     const bool reuse_visible_tcache =
         use_fast && g_cull_visible_cam == cam && g_cull_visible_tcache &&
-        g_cull_visible_tcache->last_transform_gen == transform_change_generation();
+        !g_cull_visible_tcache->invalidated_in_pass &&
+        g_cull_visible_tcache->last_transform_gen == transform_change_generation() &&
+        g_cull_visible_tcache->last_ui_transform_gen == ui_transform_change_generation();
     TransformWorldCache& active_tcache = reuse_visible_tcache ? *g_cull_visible_tcache : shadow_tcache;
     if (!reuse_visible_tcache) {
         shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
@@ -1278,6 +1280,8 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
             } else {
                 r->compute_world_bounds(c, e);
             }
+        } else if (r->class_id == ClassID::SkinnedMeshRenderer) {
+            static_cast<const SkinnedMeshRenderer*>(r)->compute_world_bounds(c, e, &active_tcache);
         } else {
             r->compute_world_bounds(c, e);
         }
@@ -1316,7 +1320,7 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
         Vector3 c{0, 0, 0}, e{0, 0, 0};
         const auto* skin = fast_object_cast<SkinnedMeshRenderer>(r);
         if (skin && skin->update_when_offscreen) {
-            skin->compute_world_bounds(c, e);
+            skin->compute_world_bounds(c, e, &depth_tcache);
         } else {
             Vector3 lc{0, 0, 0}, le{0, 0, 0};
             r->compute_local_bounds(lc, le);
@@ -1541,6 +1545,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     const uint64_t cull_tgen = transform_change_generation();
     const uint64_t cull_ui_tgen = ui_transform_change_generation();
+    const uint32_t cull_pass_stamp = tcache.pass_stamp;
     if (have_sprites) cull.cull_sprites();
     if (have_meshes) cull.cull_meshes();
     if (have_shapes) cull.cull_shapes();
@@ -1571,12 +1576,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             if (profile::enabled()) sc_vis.emplace(c_vis);
             visibility_after_cull();
         }
+        tcache.invalidate_checked_stamp();
         after.done = true;
         if (after_cull) {
             ScopedVisibleList vis(cam, &list, &tcache);
             if (!(*after_cull)()) return;
         }
         if (cam->is_destroyed()) return;
+        tcache.invalidate_checked_stamp();
         if (visibility_off_events() != off_before) {
             static profile::Counter* const c_vis = profile::counter("render: visibility_after_cull");
             std::optional<profile::Scope> sc_vis;
@@ -1595,7 +1602,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
     }
 
-    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
+    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen, cull_pass_stamp};
     detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
     const bool has_opaque_static_batch =
         cull.has_opaque_static_batch || (static_batch_change_generation() != sb_before);
