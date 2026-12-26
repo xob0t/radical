@@ -74,9 +74,15 @@ int main() {
     leaf->set_parent(t, false);
     parent->local_rotation = {0, 0.317832202f, 0, 0.948146999f};
     t->local_rotation = {0, 0.172245383f, 0, 0.985054076f};
+    parent->mark_world_pose_dirty();
     leaf->set_rotation({0, 0.91633755f, 0, 0.400406629f});
     const auto& q = leaf->local_rotation;
     expect(q.y == 0.614920259f && q.w == 0.788589299f, "world rotation converts root first");
+    // Also verify the O(1) cached-parent fast path produces the exact same local result.
+    (void)t->rotation();
+    leaf->set_local_rotation({0, 0, 0, 1});
+    leaf->set_rotation({0, 0.91633755f, 0, 0.400406629f});
+    expect(q.y == 0.614920259f && q.w == 0.788589299f, "cached-parent world rotation matches root first");
     leaf->set_rotation({0, 0, 0, 0});
     expect(q.x == 0 && q.y == 0 && q.z == 0 && q.w == 1, "zero world input resets the local rotation");
     leaf->set_local_rotation({1e-15f, 0, 0, 0});

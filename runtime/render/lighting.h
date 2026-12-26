@@ -249,6 +249,10 @@ void begin_camera_lighting();
 // bit 2; the ambient colours, bit 8). When it can't, the pass is drawn as an unlit one, exactly as before lights
 // existed, and batches as one.
 bool lighting_matters(uint8_t reads);
+// True when any active non-directional (Point or Spot) light for this camera includes `layer` in its culling mask.
+bool layer_has_local_lights(int layer);
+// True when any active Point/Spot light matching `layer` and `rendering_layer_mask` overlaps `[center-extents, center+extents]`.
+bool bounds_hit_local_light(int layer, uint32_t rendering_layer_mask, const Vector3& center, const Vector3& extents);
 
 // Screen-space scissor result for a ForwardAdd light pass (in device window coordinates, origin top-left).
 enum class LightScissorKind : uint8_t {

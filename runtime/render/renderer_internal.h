@@ -380,6 +380,14 @@ bool material_needs_legacy_prepass_targets(const Material* material, const Rende
 // whose static-batched draws with identical mesh/material/lightmap/receiver state can be grouped
 // and submitted as coalesced index ranges.
 bool material_is_opaque_coalesceable(Material* material);
+// Cached 3D dynamic mesh batching eligibility flags for `material` (pass_binding.cpp).
+constexpr uint8_t kDynBatch3dAllowed = 1u << 0;
+constexpr uint8_t kDynBatch3dForwardLit = 1u << 1;
+constexpr uint8_t kDynBatch3dLegacy = 1u << 2;
+uint8_t material_dynamic_batch_3d_flags(Material* material);
+// Submits a pre-built indexed DrawCall (e.g., dynamically batched world-space 3D meshes) through
+// Legacy Deferred, Forward PassDrawPlan, or generic pass submission with `world`.
+void submit_mesh_draw_call(const gfx::DrawCall& call, const Matrix4& world, Material* material);
 // Submits a run of coalesced indexed draw ranges sharing `mesh`, `base_call`, `world`, and `material`.
 void submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, const gfx::DrawIndexRange* ranges,
                            size_t range_count, const Matrix4& world, Material* material,
@@ -525,6 +533,19 @@ void acquire_item(Item& it, Mesh* source_mesh);
 // --- batching (batching.cpp) ------------------------------------------------------------------
 
 bool batching_enabled();
+// RADICAL_DYNAMIC_BATCHING_3D: Unity-style CPU world-space dynamic batching for contiguous small
+// non-skinned MeshRenderers (<= 300 verts, <= 900 attributes). Also requires RADICAL_BATCHING.
+bool dynamic_batching_3d_enabled();
+void set_dynamic_batching_3d_for_test(int mode);
+uint64_t dynamic_batch_3d_batches_for_test();
+uint64_t dynamic_batch_3d_draws_for_test();
+void reset_dynamic_batch_3d_stats_for_test();
+struct DynamicMeshBatchItem {
+    const Mesh* mesh = nullptr;
+    Matrix4 world = Matrix4::identity();
+};
+bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count, Material* material,
+                                uint32_t total_verts, uint32_t total_indices);
 bool subshader_disables_batching(const SubShader& sub);
 // Bit 0: pure canonical_object_transform (no _Flip).
 // Bit 1: canonical_object_transform or canonical_object_transform_with_flip (safe when _Flip == (1, 1)).

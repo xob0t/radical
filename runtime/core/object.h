@@ -463,7 +463,7 @@ public:
         has_changed_flags_ |= kHasChanged;
         if (__builtin_expect((has_changed_flags_ & kSubtreeHasCleanChanged) != 0, 0)) mark_has_changed_slow();
 #ifdef RADICAL_PHYSICS3D
-        if (physics3d_watched) mark_physics3d_dirty();
+        if (physics3d_watched && physics3d_dirty_slot == ~uint32_t(0)) mark_physics3d_dirty();
 #endif
         if (notify_animator) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) mark_physics_dirty();
@@ -556,6 +556,13 @@ public:
     static constexpr uint8_t kWorldPoseValid = 1u << 0;
     static constexpr uint8_t kWorldBasisValid = 1u << 1;
     static constexpr uint8_t kSubtreeHasCache = 1u << 2;
+    // Cumulative parity of negative local_scale axes from root down to and including this Transform
+    // (valid whenever kWorldPoseValid is set). Lets local_rotation_from_world() conjugate by ancestor
+    // scale signs in O(1) without walking the ancestor chain.
+    static constexpr uint8_t kWorldNegScaleX = 1u << 3;
+    static constexpr uint8_t kWorldNegScaleY = 1u << 4;
+    static constexpr uint8_t kWorldNegScaleZ = 1u << 5;
+    static constexpr uint8_t kWorldNegScaleMask = kWorldNegScaleX | kWorldNegScaleY | kWorldNegScaleZ;
     mutable uint8_t world_cache_flags_ = 0;
     // Transform.hasChanged state + subtree hint (fits in trailing 1-byte padding before cached_world_pos_).
     // Invariant: if any node in this subtree has kHasChanged == 0, kSubtreeHasCleanChanged is set on

@@ -12,6 +12,7 @@ void Animator::set_avatar(Object* o) {
     human.reset();
     bind_cache.reset();
     if (runtime) runtime->bound = false;
+    if (timeline) timeline->rt.bound = false;
 }
 
 namespace anim {

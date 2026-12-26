@@ -807,6 +807,7 @@ int main() {
                         {100, 28, make_texture2d_payload("ReloadableTex", 4, 4, rgba)},
                         {101, 28, make_texture2d_payload("ReadableTex", 4, 4, rgba, true)},
                         {200, 49, make_text_payload("ReloadableTxt", text_body)},
+                        {221, 221, {}},  // AnimatorOverrideController PPtr target
                         {300, 1, {}},    // serialized prefab GameObject handle for Test 7
                         {301, 114, {}},  // serialized prefab MonoBehaviour handle for Test 7
                         {302, 114, {}},  // serialized MonoBehaviour handle for kLoadingSentinel test
@@ -946,8 +947,9 @@ int main() {
         player::load_empty_scene_for_test("SceneAdditive", /*Additive=*/1, nullptr);
         expect(find_object(tex_id) != nullptr, "LoadSceneMode.Additive does not run UnloadUnusedAssets");
 
-        player::load_empty_scene_for_test("SceneSingle", /*Single=*/0, nullptr);
+        const int32_t single = player::load_empty_scene_for_test("SceneSingle", /*Single=*/0, nullptr);
         expect(find_object(tex_id) == nullptr, "LoadSceneMode.Single automatically runs UnloadUnusedAssets");
+        player::unload_scene_runtime(single);
     }
 
     // 6. Managed GC weak-handle probe: frees dead wrapped assets, keeps GC-surviving wrappers and their native
@@ -1219,7 +1221,7 @@ int main() {
                "after Animator scene unloads, previously saved sprites unload cleanly");
     }
 
-    // 9. LoadSceneMode.Single runs UnloadUnusedAssets AFTER the incoming scene is loaded and registered as roots,
+    // 9. A same-scene Single reload runs UnloadUnusedAssets after the incoming scene is registered,
     //    so shared assets and mutable ScriptableObjects keep their exact object identity and runtime state.
     {
         auto* shared_tex = new render::Texture2D();
@@ -1231,7 +1233,8 @@ int main() {
         auto* old_only_tex = new render::Texture2D();
         old_only_tex->persistent_asset = true;
 
-        const int32_t s_old = player::add_empty_scene_for_test("SceneOld");
+        const char* scene_name = "Reload";
+        const int32_t s_old = player::add_empty_scene_for_test(scene_name);
         auto* old_go = new GameObject();
         old_go->scene_handle = s_old;
         auto* old_sr = new render::SpriteRenderer();
@@ -1246,7 +1249,7 @@ int main() {
         const int32_t old_only_id = old_only_tex->instance_id;
 
         const int32_t s_new = player::load_scene_for_test(
-            "SceneNew", /*Single=*/0,
+            scene_name, /*Single=*/0,
             [&](std::vector<GameObject*>& gos, std::vector<Object*>& standalones) {
                 auto* new_go = new GameObject();
                 auto* new_sr = new render::SpriteRenderer();
@@ -1259,7 +1262,7 @@ int main() {
                 // Incoming scene also references the shared mutable ScriptableObject.
                 standalones.push_back(shared_so);
             });
-        expect(s_new != 0, "LoadSceneMode.Single into SceneNew succeeds");
+        expect(s_new != 0, "LoadSceneMode.Single reload succeeds");
         expect(find_object(old_only_id) == nullptr, "old-scene-only Texture2D is unloaded on LoadSceneMode.Single");
         expect(find_object(shared_tex_id) == shared_tex && !shared_tex->is_destroyed(),
                "shared Texture2D referenced by incoming scene survives LoadSceneMode.Single without unloading");
@@ -1270,7 +1273,7 @@ int main() {
         player::unload_scene_runtime(s_new);
         player::unload_unused_assets("test-single-shared-cleanup");
         expect(find_object(shared_tex_id) == nullptr && find_object(shared_so_id) == nullptr,
-               "shared assets unload once SceneNew is unloaded");
+               "shared assets unload once the reloaded scene is unloaded");
     }
 
     // 10. Batch-forget cleanup (RenderForgetBatch, AnimationForgetBatch, audio::ClipForgetBatch) + assets::has_handle
@@ -1768,6 +1771,40 @@ int main() {
         auto put_i32 = [](Il2CppObject* o, size_t off, int32_t v) {
             std::memcpy(reinterpret_cast<uint8_t*>(o) + off, &v, sizeof v);
         };
+
+        // Exercise the parent-only backend through the real asset cache.
+        {
+            static FCls controller{"UnityEngine", "RuntimeAnimatorController", &c_u_obj, nullptr, 0, 24};
+            static FCls over{"UnityEngine", "AnimatorOverrideController", &controller, nullptr, 0, 24};
+            static FCls holder{"Test", "ControllerHolder", &c_u_mb, nullptr, 0, 40};
+            for (auto* cls : {&controller, &over, &holder}) reg_cls(*cls, IL2CPP_TYPE_CLASS);
+            holder.fields = {{"controller", &controller.type, 24}, {"texture", &c_u_tex.type, 32}};
+            auto* file = assets::db().file("sharedassets0.assets");
+            auto* asset = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            asset->name = "Override";
+            assets::adopt(assets::db().find(file, 221), asset);
+            il2cpp::il2cpp_gc_wbarrier_set_field = mock_wbarrier;
+            auto* wrapper = make_obj(&over, 24);
+            managed::bind_wrapper(asset, wrapper);
+            auto* instance = make_obj(&holder, 40);
+            const auto subclass = il2cpp::il2cpp_class_is_subclass_of;
+            il2cpp::il2cpp_class_is_subclass_of = nullptr;
+            std::vector<uint8_t> data;
+            for (int i = 0; i < 2; ++i) {
+                push_le32(data, 0);
+                push_le64(data, 221);
+            }
+            auto result = assets::read_managed_fields(instance, reinterpret_cast<Il2CppClass*>(&holder),
+                                                      data.data(), data.size(), file, "ControllerHolder");
+            il2cpp::il2cpp_class_is_subclass_of = subclass;
+            auto** fields = reinterpret_cast<Il2CppObject**>(reinterpret_cast<uint8_t*>(instance) + 24);
+            expect(result.complete && fields[0] == wrapper && !fields[1],
+                   "override PPtr accepted as RuntimeAnimatorController and rejected as Texture2D");
+            assets::forget_object(asset);
+            retire_object(asset);
+            flush_graveyard();
+            il2cpp::il2cpp_gc_wbarrier_set_field = nullptr;
+        }
 
         // Create native Texture2D targets.
         std::vector<render::Texture2D*> texs;

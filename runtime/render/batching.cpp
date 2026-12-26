@@ -9,6 +9,13 @@
 #include <strings.h>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define RADICAL_BATCH_NEON 1
+#else
+#define RADICAL_BATCH_NEON 0
+#endif
+
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "render/camera.h"
@@ -64,6 +71,28 @@ bool batching_enabled() {
         if (!on) RLOG("render", "draw batching off (RADICAL_BATCHING=0)");
     }
     return on != 0;
+}
+
+static int g_dyn_batch_3d_override = -1;
+static uint64_t g_dyn_batch_3d_batches = 0;
+static uint64_t g_dyn_batch_3d_draws = 0;
+
+bool dynamic_batching_3d_enabled() {
+    if (g_dyn_batch_3d_override >= 0) return g_dyn_batch_3d_override != 0 && batching_enabled();
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_DYNAMIC_BATCHING_3D", true);
+        if (!on) RLOG("render", "3D dynamic mesh batching off (RADICAL_DYNAMIC_BATCHING_3D=0)");
+    }
+    return on != 0 && batching_enabled();
+}
+
+void set_dynamic_batching_3d_for_test(int mode) { g_dyn_batch_3d_override = mode; }
+uint64_t dynamic_batch_3d_batches_for_test() { return g_dyn_batch_3d_batches; }
+uint64_t dynamic_batch_3d_draws_for_test() { return g_dyn_batch_3d_draws; }
+void reset_dynamic_batch_3d_stats_for_test() {
+    g_dyn_batch_3d_batches = 0;
+    g_dyn_batch_3d_draws = 0;
 }
 
 bool subshader_disables_batching(const SubShader& sub) {
@@ -337,6 +366,188 @@ void draw_item(Item& it) {
 std::vector<uint8_t> g_batch_vertices;
 std::vector<uint16_t> g_batch_indices;
 
+// Computes the 3x3 normal matrix N = upper3x3(world)^{-T} for a positive-determinant affine matrix.
+// Uses a uniform-orthogonal shortcut (N = upper3x3 / scale) when columns are orthogonal with equal
+// squared length, avoiding cofactor/inverse math on the common rigid/uniform-scale case.
+void compute_normal_matrix_3x3(const Matrix4& w, float (&out_cols)[9]) {
+    const float* m = w.m;
+    const float d00 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+    const float d11 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+    const float d22 = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+    const float tol = 1e-4f * d00;
+    if (d00 >= 1e-12f && std::fabs(d11 - d00) <= tol && std::fabs(d22 - d00) <= tol) {
+        const float d01 = m[0] * m[4] + m[1] * m[5] + m[2] * m[6];
+        const float d02 = m[0] * m[8] + m[1] * m[9] + m[2] * m[10];
+        const float d12 = m[4] * m[8] + m[5] * m[9] + m[6] * m[10];
+        if (std::fabs(d01) <= tol && std::fabs(d02) <= tol && std::fabs(d12) <= tol) {
+            const float inv_s = (std::fabs(d00 - 1.0f) <= 1e-4f) ? 1.0f : (1.0f / std::sqrt(d00));
+            out_cols[0] = m[0] * inv_s;
+            out_cols[1] = m[1] * inv_s;
+            out_cols[2] = m[2] * inv_s;
+            out_cols[3] = m[4] * inv_s;
+            out_cols[4] = m[5] * inv_s;
+            out_cols[5] = m[6] * inv_s;
+            out_cols[6] = m[8] * inv_s;
+            out_cols[7] = m[9] * inv_s;
+            out_cols[8] = m[10] * inv_s;
+            return;
+        }
+    }
+    // General cofactor columns: col0 = cross(c1, c2), col1 = cross(c2, c0), col2 = cross(c0, c1).
+    const float c0x = m[5] * m[10] - m[6] * m[9];
+    const float c0y = m[6] * m[8] - m[4] * m[10];
+    const float c0z = m[4] * m[9] - m[5] * m[8];
+    const float det = m[0] * c0x + m[1] * c0y + m[2] * c0z;
+    const float inv_det = (det > 1e-12f && std::isfinite(det)) ? (1.0f / det) : 1.0f;
+    out_cols[0] = c0x * inv_det;
+    out_cols[1] = c0y * inv_det;
+    out_cols[2] = c0z * inv_det;
+    out_cols[3] = (m[9] * m[2] - m[10] * m[1]) * inv_det;
+    out_cols[4] = (m[10] * m[0] - m[8] * m[2]) * inv_det;
+    out_cols[5] = (m[8] * m[1] - m[9] * m[0]) * inv_det;
+    out_cols[6] = (m[1] * m[6] - m[2] * m[5]) * inv_det;
+    out_cols[7] = (m[2] * m[4] - m[0] * m[6]) * inv_det;
+    out_cols[8] = (m[0] * m[5] - m[1] * m[4]) * inv_det;
+}
+
+#if RADICAL_BATCH_NEON
+inline float32x4_t batch_neon_unit3(float32x4_t v) {
+    alignas(16) static constexpr uint32_t kMaskXYZ[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0u};
+    const uint32x4_t mask = vld1q_u32(kMaskXYZ);
+    const float32x4_t v2 = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vmulq_f32(v, v)), mask));
+    float32x2_t s = vpadd_f32(vget_low_f32(v2), vget_high_f32(v2));
+    s = vpadd_f32(s, s);
+    const uint32x2_t nz = vcgt_f32(s, vdup_n_f32(0.0f));
+    const float32x2_t safe_s = vbsl_f32(nz, s, vdup_n_f32(1.0f));
+    float32x2_t e = vrsqrte_f32(safe_s);
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(safe_s, e), e));
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(safe_s, e), e));
+    const float32x2_t inv = vbsl_f32(nz, e, vdup_n_f32(0.0f));
+    return vmulq_lane_f32(v, inv, 0);
+}
+#endif
+
+void transform_positions_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, uint32_t vc, size_t es, size_t stride) {
+#if RADICAL_BATCH_NEON
+    const float32x4_t c0 = vld1q_f32(w.m + 0);
+    const float32x4_t c1 = vld1q_f32(w.m + 4);
+    const float32x4_t c2 = vld1q_f32(w.m + 8);
+    const float32x4_t c3 = vld1q_f32(w.m + 12);
+    for (uint32_t v = 0; v < vc; ++v) {
+        const float* sp = reinterpret_cast<const float*>(src + size_t(v) * es);
+        const float32x2_t p01 = vld1_f32(sp);
+        const float32x2_t p2 = vld1_dup_f32(sp + 2);
+        float32x4_t out = vmlaq_lane_f32(c3, c0, p01, 0);
+        out = vmlaq_lane_f32(out, c1, p01, 1);
+        out = vmlaq_lane_f32(out, c2, p2, 0);
+        float* dp = reinterpret_cast<float*>(dst + size_t(v) * stride);
+        vst1_f32(dp, vget_low_f32(out));
+        vst1_lane_f32(dp + 2, vget_high_f32(out), 0);
+    }
+#else
+    const float m0 = w.m[0], m1 = w.m[1], m2 = w.m[2];
+    const float m4 = w.m[4], m5 = w.m[5], m6 = w.m[6];
+    const float m8 = w.m[8], m9 = w.m[9], m10 = w.m[10];
+    const float m12 = w.m[12], m13 = w.m[13], m14 = w.m[14];
+    for (uint32_t v = 0; v < vc; ++v) {
+        float sp[3];
+        std::memcpy(sp, src + size_t(v) * es, sizeof(sp));
+        const float dp[3] = {
+            m0 * sp[0] + m4 * sp[1] + m8 * sp[2] + m12,
+            m1 * sp[0] + m5 * sp[1] + m9 * sp[2] + m13,
+            m2 * sp[0] + m6 * sp[1] + m10 * sp[2] + m14,
+        };
+        std::memcpy(dst + size_t(v) * stride, dp, sizeof(dp));
+    }
+#endif
+}
+
+void transform_normals_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, uint32_t vc, size_t es, size_t stride) {
+    float nmat[9];
+    compute_normal_matrix_3x3(w, nmat);
+#if RADICAL_BATCH_NEON
+    alignas(16) const float nc0[4] = {nmat[0], nmat[1], nmat[2], 0.0f};
+    alignas(16) const float nc1[4] = {nmat[3], nmat[4], nmat[5], 0.0f};
+    alignas(16) const float nc2[4] = {nmat[6], nmat[7], nmat[8], 0.0f};
+    const float32x4_t c0 = vld1q_f32(nc0);
+    const float32x4_t c1 = vld1q_f32(nc1);
+    const float32x4_t c2 = vld1q_f32(nc2);
+    for (uint32_t v = 0; v < vc; ++v) {
+        const float* sn = reinterpret_cast<const float*>(src + size_t(v) * es);
+        const float32x2_t n01 = vld1_f32(sn);
+        const float32x2_t n2 = vld1_dup_f32(sn + 2);
+        float32x4_t out = vmulq_lane_f32(c0, n01, 0);
+        out = vmlaq_lane_f32(out, c1, n01, 1);
+        out = vmlaq_lane_f32(out, c2, n2, 0);
+        out = batch_neon_unit3(out);
+        float* dn = reinterpret_cast<float*>(dst + size_t(v) * stride);
+        vst1_f32(dn, vget_low_f32(out));
+        vst1_lane_f32(dn + 2, vget_high_f32(out), 0);
+    }
+#else
+    const float n0 = nmat[0], n1 = nmat[1], n2 = nmat[2];
+    const float n3 = nmat[3], n4 = nmat[4], n5 = nmat[5];
+    const float n6 = nmat[6], n7 = nmat[7], n8 = nmat[8];
+    for (uint32_t v = 0; v < vc; ++v) {
+        float sn[3];
+        std::memcpy(sn, src + size_t(v) * es, sizeof(sn));
+        float x = n0 * sn[0] + n3 * sn[1] + n6 * sn[2];
+        float y = n1 * sn[0] + n4 * sn[1] + n7 * sn[2];
+        float z = n2 * sn[0] + n5 * sn[1] + n8 * sn[2];
+        const float len2 = x * x + y * y + z * z;
+        if (len2 > 0.0f && std::fabs(len2 - 1.0f) > 1e-4f) {
+            const float inv = 1.0f / std::sqrt(len2);
+            x *= inv;
+            y *= inv;
+            z *= inv;
+        }
+        const float dn[3] = {x, y, z};
+        std::memcpy(dst + size_t(v) * stride, dn, sizeof(dn));
+    }
+#endif
+}
+
+void transform_tangents_3d(const Matrix4& w, const uint8_t* src, uint8_t* dst, uint32_t vc, size_t es, size_t stride) {
+#if RADICAL_BATCH_NEON
+    const float32x4_t c0 = vld1q_f32(w.m + 0);
+    const float32x4_t c1 = vld1q_f32(w.m + 4);
+    const float32x4_t c2 = vld1q_f32(w.m + 8);
+    for (uint32_t v = 0; v < vc; ++v) {
+        const float* st = reinterpret_cast<const float*>(src + size_t(v) * es);
+        const float32x2_t t01 = vld1_f32(st);
+        const float32x2_t t2 = vld1_dup_f32(st + 2);
+        float32x4_t out = vmulq_lane_f32(c0, t01, 0);
+        out = vmlaq_lane_f32(out, c1, t01, 1);
+        out = vmlaq_lane_f32(out, c2, t2, 0);
+        out = batch_neon_unit3(out);
+        float* dt = reinterpret_cast<float*>(dst + size_t(v) * stride);
+        vst1_f32(dt, vget_low_f32(out));
+        vst1_lane_f32(dt + 2, vget_high_f32(out), 0);
+        dt[3] = st[3];
+    }
+#else
+    const float m0 = w.m[0], m1 = w.m[1], m2 = w.m[2];
+    const float m4 = w.m[4], m5 = w.m[5], m6 = w.m[6];
+    const float m8 = w.m[8], m9 = w.m[9], m10 = w.m[10];
+    for (uint32_t v = 0; v < vc; ++v) {
+        float st[4];
+        std::memcpy(st, src + size_t(v) * es, sizeof(st));
+        float x = m0 * st[0] + m4 * st[1] + m8 * st[2];
+        float y = m1 * st[0] + m5 * st[1] + m9 * st[2];
+        float z = m2 * st[0] + m6 * st[1] + m10 * st[2];
+        const float len2 = x * x + y * y + z * z;
+        if (len2 > 0.0f && std::fabs(len2 - 1.0f) > 1e-4f) {
+            const float inv = 1.0f / std::sqrt(len2);
+            x *= inv;
+            y *= inv;
+            z *= inv;
+        }
+        const float dt[4] = {x, y, z, st[3]};
+        std::memcpy(dst + size_t(v) * stride, dt, sizeof(dt));
+    }
+#endif
+}
+
 bool draw_batch(Batch& b) {
     const Mesh* first = b.items[0]->mesh;
     // One stream per channel, each item's vertices after the last's: the layout every item
@@ -445,6 +656,117 @@ bool draw_batch(Batch& b) {
     render_counters().batched_draws += b.items.size();
     return true;
 }
+
+}  // namespace
+
+namespace detail {
+
+bool draw_dynamic_mesh_batch_3d(const DynamicMeshBatchItem* items, size_t count, Material* material,
+                                uint32_t total_verts, uint32_t total_indices) {
+    if (!items || count < 2 || !material || total_verts == 0 || total_verts > 65535u || total_indices == 0)
+        return false;
+    const Mesh* first = items[0].mesh;
+    if (!first) return false;
+    struct Stream {
+        int ch;
+        const MeshBlob* blob;
+        size_t offset, stride;
+    } streams[Mesh::kChannels];
+    int n = 0;
+    size_t bytes = 0;
+    uint8_t present_sem = gfx::DrawCall::kSemanticMaskValid;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        const MeshBlob* blob = first->channel(ch);
+        if (!blob || !blob->size) continue;
+        const size_t stride = mesh_gpu_stride(blob);
+        streams[n++] = {ch, blob, bytes, stride};
+        bytes += (size_t(total_verts) * stride + 15u) & ~size_t(15u);
+        if (ch == 1) present_sem |= gfx::DrawCall::kSemanticNormal;
+        else if (ch == 2) present_sem |= gfx::DrawCall::kSemanticTangent;
+    }
+    if (n == 0 || bytes == 0) return false;
+    g_batch_vertices.assign(bytes, 0);
+    g_batch_indices.clear();
+    g_batch_indices.reserve(total_indices);
+
+    uint32_t base = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const Mesh* m = items[i].mesh;
+        const Matrix4& w = items[i].world;
+        const uint32_t vc = uint32_t(m->vertex_count());
+        for (int s = 0; s < n; ++s) {
+            const MeshBlob* blob = m->channel(streams[s].ch);
+            const size_t es = blob->element_bytes();
+            const size_t stride = streams[s].stride;
+            const uint8_t* src = blob->data();
+            uint8_t* dst = &g_batch_vertices[streams[s].offset + size_t(base) * stride];
+            if (streams[s].ch == 0) {
+                transform_positions_3d(w, src, dst, vc, es, stride);
+            } else if (streams[s].ch == 1) {
+                transform_normals_3d(w, src, dst, vc, es, stride);
+            } else if (streams[s].ch == 2) {
+                transform_tangents_3d(w, src, dst, vc, es, stride);
+            } else if (stride == es) {
+                std::memcpy(dst, src, size_t(vc) * es);
+            } else {
+                for (uint32_t v = 0; v < vc; ++v) std::memcpy(dst + size_t(v) * stride, src + size_t(v) * es, es);
+            }
+        }
+        const MeshBlob* ib = m->indices(0);
+        const int32_t bv = m->base_vertex(0);
+        const bool is_u32 = (ib->format == gfx::AttribFormat::UInt32);
+        const uint32_t* ib32 = is_u32 ? reinterpret_cast<const uint32_t*>(ib->data()) : nullptr;
+        const uint16_t* ib16 = is_u32 ? nullptr : reinterpret_cast<const uint16_t*>(ib->data());
+        auto read_idx = [&](size_t k) -> uint16_t {
+            const uint32_t v = is_u32 ? ib32[k] : uint32_t(ib16[k]);
+            return uint16_t(int64_t(v) + bv + int64_t(base));
+        };
+        if (m->topology(0) == 2) {
+            for (size_t k = 0; k + 3 < ib->count(); k += 4)
+                for (size_t o : {0, 1, 2, 0, 2, 3}) g_batch_indices.push_back(read_idx(k + o));
+        } else {
+            for (size_t k = 0, n3 = ib->count() / 3 * 3; k < n3; ++k) g_batch_indices.push_back(read_idx(k));
+        }
+        base += vc;
+    }
+
+    const size_t voff = ring_write(gfx::BufferKind::Vertex, g_batch_vertices.data(), g_batch_vertices.size());
+    const size_t ioff = ring_write(gfx::BufferKind::Index, g_batch_indices.data(), g_batch_indices.size() * 2);
+    if (voff == SIZE_MAX || ioff == SIZE_MAX) return false;
+
+    MeshCall mc;
+    gfx::DrawCall& c = mc.call;
+    for (int s = 0; s < n; ++s) {
+        gfx::VertexAttrib& a = mc.attribs[s];
+        a.semantic = mesh_channel_semantic(streams[s].ch, a.index);
+        a.format = streams[s].blob->format;
+        a.dim = streams[s].blob->dim;
+        a.stream = uint8_t(s);
+        a.offset = 0;
+        c.streams[s] = {g_ring[0].buf.get(), uint32_t(streams[s].stride), uint32_t(voff + streams[s].offset)};
+    }
+    c.attribs = mc.attribs;
+    c.attrib_count = n;
+    c.stream_count = n;
+    c.present_semantics = present_sem;
+    c.index_buffer = g_ring[1].buf.get();
+    c.index32 = false;
+    c.index_count = uint32_t(g_batch_indices.size());
+    c.first_index = uint32_t(ioff / 2);
+    c.base_vertex = 0;
+    c.topology = gfx::Topology::Triangles;
+
+    submit_mesh_draw_call(c, Matrix4::identity(), material);
+    render_counters().batches++;
+    render_counters().batched_draws += count;
+    g_dyn_batch_3d_batches++;
+    g_dyn_batch_3d_draws += count;
+    return true;
+}
+
+}  // namespace detail
+
+namespace {
 
 // Draws the batch, then lets go of the pages its items pinned: the device has what it needs.
 void flush_batch(Batch& b) {

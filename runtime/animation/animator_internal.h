@@ -21,6 +21,8 @@
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 
+namespace radical { class Avatar; }
+
 namespace radical::render {
 class Mesh;
 }
@@ -388,6 +390,8 @@ struct AnimatorBindCache {
         uint8_t write_domain = kAnimWriteDomainNone;
         bool culled_offscreen = false;
     };
+    int32_t avatar_id = 0;
+    uint32_t avatar_creation = 0;
     int32_t controller_id = 0;
     std::shared_ptr<const CompiledControllerBindings> plan;
     int32_t root_transform_id = 0;
@@ -476,6 +480,8 @@ struct AnimatorRuntime {
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
     bool bound_apply_root_motion = false;
+    int32_t bound_avatar_id = 0;
+    uint32_t bound_avatar_creation = 0;
     int32_t bound_root_id = 0;
     uint32_t bound_root_version = 0;
     std::vector<Slot> slots;
@@ -679,6 +685,9 @@ void refresh_binding_defaults(AnimatorRuntime& rt);
 void resume_binding(AnimatorRuntime& rt);
 
 // animator_binding.cpp
+Avatar* live_avatar(const Animator* a);
+std::unordered_map<uint32_t, int32_t> generic_model_paths(
+    const Avatar* avatar, Transform* root, const std::vector<AnimatorRuntimePathEntry>* snapshot = nullptr);
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
                         std::unordered_map<uint32_t, int32_t>& out, int depth);
 void materialize_path_snapshot(AnimatorRuntime& rt);

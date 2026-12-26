@@ -979,6 +979,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(sprite_tiled SOURCES tests/render/sprite_tiled_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_coalesce_opt SOURCES tests/render/mesh_coalesce_opt_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(dynamic_batch_3d SOURCES tests/render/dynamic_batch_3d_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(render_hotpath SOURCES tests/render/render_hotpath_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(opaque_forward_add_batch SOURCES tests/render/opaque_forward_add_batch_test.cpp RUNTIME BUILD_DIR)

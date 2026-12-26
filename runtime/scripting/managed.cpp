@@ -99,7 +99,16 @@ const Il2CppImage* find_image(const char* name) {
 
 bool is_subclass(Il2CppClass* klass, Il2CppClass* base) {
     if (!klass || !base) return false;
-    return klass == base || il2cpp::il2cpp_class_is_subclass_of(klass, base, true);
+    if (klass == base) return true;
+    if (il2cpp::il2cpp_class_is_subclass_of)
+        return il2cpp::il2cpp_class_is_subclass_of(klass, base, true);
+    if (il2cpp::il2cpp_class_get_parent) {
+        for (int depth = 0; klass && depth < 128; ++depth) {
+            klass = il2cpp::il2cpp_class_get_parent(klass);
+            if (klass == base) return true;
+        }
+    }
+    return false;
 }
 
 AttrLookup for_each_class_attribute(Il2CppClass* klass, Il2CppClass* attr_class,
