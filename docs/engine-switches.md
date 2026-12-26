@@ -23,6 +23,7 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | `RADICAL_SPRITE_BATCH_MVP_SNAP` | once | Default **off**. `1` allows CPU-transform batching on canonical `glstate_matrix_mvp` shaders reading `_ScreenParams` (`PIXELSNAP_ON`; may shift half-pixel boundaries by 1 px). | `runtime/render/batching.cpp` |
 | `RADICAL_SPRITE_STATIC_BATCH` | once (test hook) | Disables 1 MiB `StaticSpriteBatchCache` GPU buffer reuse for unchanged sprite runs. | `runtime/render/sprite.cpp` |
 | `RADICAL_SPRITE_ZERO_ALPHA_CULL` | once | Disables skipping provably no-op `SpriteRenderer` draws with exact `color.a == 0`. | `runtime/render/sprite.cpp` |
+| `RADICAL_MESH_PRELOAD` | each mesh load | Default **off**. Decode serialized mesh data with the header. Costs CPU heap for meshes that have yet to draw. GPU uploads remain on demand. | `runtime/render/mesh.cpp` |
 | `RADICAL_MESH_STATIC_COALESCE` | once | Disables coalescing matching opaque non-stencil static-batched `MeshRenderer` draws across contiguous `(deferred_group, queue)` segments. | `runtime/render/sprite.cpp` |
 | `RADICAL_SHAPE_CACHE` | once | Disables cached GPU vertex/index buffers on `SpriteShapeRenderer::Prepare()`. | `runtime/render/sprite.cpp` |
 | `RADICAL_TILEMAP_ANIM_CACHE` | once (test hook) | Disables per-frame animated tilemap chunk snapshot caching (6 MiB GPU budget). | `runtime/render/tilemap.cpp` |
@@ -65,6 +66,7 @@ On Vita, `RADICAL_SHADER_CACHE=<path|none>` overrides the precompiled GXP cache 
 
 | Variable | Read | Behavior | Reader |
 |---|---|---|---|
+| `RADICAL_ANIM_PRELOAD_CURVES` | each clip load | Default **off**. Decode non-legacy clip bindings and curves with the asset, trading load time and heap for fewer reads and decodes on first playback. | `runtime/animation/load.cpp` |
 | `RADICAL_ANIM_SKIP_UNCHANGED` | once (test hook) | Disables skipping unchanged Animator writes (including O(1) held-clip skips) in supported property domains. | `runtime/animation/animator.cpp` |
 
 ## Adding or retiring a switch

@@ -30,6 +30,7 @@
 #include "player/player.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -487,6 +488,7 @@ void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
 }  // namespace
 
 int main() {
+    test::set_env("RADICAL_ANIM_PRELOAD_CURVES", "0");
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const fs::path root = fs::temp_directory_path() / "radical_clip_demand_load_test";
     std::error_code ec;
@@ -532,6 +534,7 @@ int main() {
         {29, 74, make_clip_payload({"ClipParamPlainA", 0.0f, 2.0f, false, false, 0, 0})},
         {30, 74, make_clip_payload({"ClipParamPlainB", 0.0f, 2.0f, false, false, 0, 0})},
         {31, 74, make_clip_payload({"ClipUnrelated", 0.0f, 2.0f, false, false, 0, 0})},
+        {32, 74, make_clip_payload({"ClipPreloaded", 0.0f, 2.0f, true, true, 10, 11})},
     };
     write_bytes(data_dir / "level0", build_serialized_file(level0_objs));
 
@@ -594,6 +597,13 @@ int main() {
         expect(direct != nullptr && !direct->data, "2: ClipDirect starts at Tier 1");
         const auto& d_direct = direct->ensure_curves();
         const auto& d_stepped = stepped->ensure_curves();
+        test::set_env("RADICAL_ANIM_PRELOAD_CURVES", "1");
+        AnimationClip* preloaded = load_clip(32);
+        test::set_env("RADICAL_ANIM_PRELOAD_CURVES", "0");
+        expect(preloaded && preloaded->bindings_loaded() && preloaded->curves_loaded() && preloaded->data &&
+                   preloaded->data->dense == d_stepped->dense && preloaded->data->constants == d_stepped->constants &&
+                   preloaded->data->events.size() == 1 && preloaded->data->pptrs.size() == 1,
+               "2: opt-in preload decodes curves, events and PPtrs before the first sample");
         expect(d_direct != nullptr && d_direct->curves_loaded.load(std::memory_order_acquire),
                "2: direct ensure_curves() loads full ClipData in one pass");
         bool deltas_match = d_direct->loop_deltas.size() == d_stepped->loop_deltas.size();

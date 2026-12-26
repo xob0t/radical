@@ -29,6 +29,7 @@
 #include "render/ui.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -497,6 +498,7 @@ void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
 }  // namespace
 
 int main() {
+    test::set_env("RADICAL_MESH_PRELOAD", "0");
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const fs::path root = fs::temp_directory_path() / "radical_mesh_demand_load_test";
     std::error_code ec;
@@ -519,6 +521,7 @@ int main() {
         {14, 43, make_mesh_payload({"UiMesh", 300, 1, false, false, -1})},
         {15, 43, make_mesh_payload({"ExplicitDrop", 300, 1, true, false, -1})},
         {16, 43, make_mesh_payload({"BakeOnlyMesh", 300, 1, false, false, -1})},
+        {17, 43, make_mesh_payload({"PreloadedMesh", 300, 1, false, false, -1})},
     };
     write_bytes(data_dir / "level0", build_serialized_file(level0_objs));
 
@@ -534,6 +537,13 @@ int main() {
         Object* o = assets::load(assets::db().find(level0, path_id));
         return o && o->class_id == ClassID::Mesh ? static_cast<Mesh*>(o) : nullptr;
     };
+
+    test::set_env("RADICAL_MESH_PRELOAD", "1");
+    Mesh* warm = load_mesh(17);
+    test::set_env("RADICAL_MESH_PRELOAD", "0");
+    expect(warm && warm->is_source_loaded() && warm->has_cpu_data() && warm->vertex_count() == 300 &&
+               !warm->readable && warm->has_channel(0),
+           "opt-in preload materializes CPU geometry and preserves metadata");
 
     // 1. Demand-load lifecycle + Bug #1 regression (packed_ib survives bounds edit / MarkModified + set_submesh_count rejected)
     {

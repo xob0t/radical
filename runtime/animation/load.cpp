@@ -21,6 +21,7 @@
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "core/det_math.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/unity_math.h"
@@ -697,6 +698,9 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         }
         c->param_curve_hashes_loaded = true;
         c->source = ser::ObjectRef::from(h);
+        // Ports with room for the decoded clips can pay for them while the asset
+        // is hot in the loader cache, before the first bind or state transition.
+        if (env_switch("RADICAL_ANIM_PRELOAD_CURVES", false)) c->ensure_curves();
         return c;
     }
 
