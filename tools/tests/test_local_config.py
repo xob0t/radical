@@ -7,6 +7,7 @@ temp file only (RADICAL_LOCAL_CONFIG points every test at it; the PC's own confi
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ _spec.loader.exec_module(lc)
 class LocalConfig(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="radical-local-config-"))
+        self.addCleanup(shutil.rmtree, self.d)
         self.file = self.d / "local.json"
         self.env = {"RADICAL_LOCAL_CONFIG": str(self.file), "KIT": "K:/kit"}
 

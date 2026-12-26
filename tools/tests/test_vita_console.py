@@ -160,10 +160,12 @@ class HostAndLock(unittest.TestCase):
 
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="radical-lock-"))
+        self.addCleanup(shutil.rmtree, self.home)
         p = mock.patch.object(device, "lock_home", lambda: self.home)
         p.start()
         self.addCleanup(p.stop)
         self.other = Path(tempfile.mkdtemp(prefix="radical-lock-other-"))
+        self.addCleanup(shutil.rmtree, self.other)
         self.config = self.home / "local.json"
         self.write_config({HOST: {"lock": str(self.home / "vita-device.lock")},
                            FALLBACK: {"lock": "%RADICAL_TEST_LOCKS%/console-b.lock", "only_while_held": HOST}})
@@ -734,8 +736,8 @@ class Names(unittest.TestCase):
     def test_run_fetch_refuses_bad_names(self):
         c = FakeConsole()
         c.listing = lambda f: [("..", True, 0)]
-        with self.assertRaises(device.Failed):
-            run.fetch_folder(c, "ux0:data/radical-game/X", Path(tempfile.mkdtemp()))
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(device.Failed):
+            run.fetch_folder(c, "ux0:data/radical-game/X", Path(folder))
 
 
 class Saves(unittest.TestCase):
@@ -776,6 +778,7 @@ class Saves(unittest.TestCase):
 
     def test_clear_saves_needs_the_hosts_line(self):
         d = Path(tempfile.mkdtemp(prefix="radical-verdict-"))
+        self.addCleanup(shutil.rmtree, d)
         base = "I host     env RADICAL_RUN_ID=r1\nI host     RESULT exit 0\n"
         (d / "radical.log").write_text(base, encoding="utf-8")
         self.assertIsNone(run.verdict(d, "r1", None))
@@ -814,6 +817,7 @@ class RunValidation(Quick):
     def setUp(self):
         super().setUp()
         self.dir = Path(tempfile.mkdtemp(prefix="radical-run-val-"))
+        self.addCleanup(shutil.rmtree, self.dir)
         self.out = self.dir / "out"
         self.out.mkdir()
         self.c = FakeConsole()
@@ -1432,6 +1436,7 @@ class DeployAndIntegrity(Quick):
     def setUp(self):
         super().setUp()
         self.dir = Path(tempfile.mkdtemp(prefix="radical-deploy-"))
+        self.addCleanup(shutil.rmtree, self.dir)
 
     def test_eboot_only_deploy_and_up_to_date(self):
         c = SizedFakeConsole()
@@ -1978,6 +1983,7 @@ class AbRunner(Quick):
     def setUp(self):
         super().setUp()
         self.dir = Path(tempfile.mkdtemp(prefix="radical-ab-"))
+        self.addCleanup(shutil.rmtree, self.dir)
 
     def test_build_ab_schedules(self):
         self.assertEqual(run.build_ab_schedules([HOST], "auto", 2), {HOST: ["A", "B", "B", "A"]})
@@ -3066,6 +3072,7 @@ class ConsoleSaveSafety(Quick):
     def setUp(self):
         super().setUp()
         self.dir = Path(tempfile.mkdtemp(prefix="radical-save-safety-"))
+        self.addCleanup(shutil.rmtree, self.dir)
         self.work = self.dir / "work"
         self.out = self.work / "vita" / "console"
         self.out.mkdir(parents=True)
@@ -3614,6 +3621,7 @@ class SelfContained(Quick):
     def setUp(self):
         super().setUp()
         self.dir = Path(tempfile.mkdtemp(prefix="radical-app0-"))
+        self.addCleanup(shutil.rmtree, self.dir)
         self.out = self.dir / "out"
         self.out.mkdir()
 

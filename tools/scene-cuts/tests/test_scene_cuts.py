@@ -7,6 +7,7 @@ With RADICAL_SCENE_CUTS_UNITY=<folder holding UnityEngine*.dll> (a port's work/r
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -26,20 +27,22 @@ def ids(*xs):
     return np.array(sorted(xs), dtype=np.int64)
 
 
-def tmp(name, text):
-    p = Path(tempfile.mkdtemp()) / name
+def write_file(folder, name, text):
+    p = Path(folder) / name
     p.write_text(text, encoding="utf-8")
     return p
 
 
 def scan_of(*lines):
-    return sc.Scan(tmp("w.tsv", "".join("\t".join(l) + "\n" for l in lines)))
+    with tempfile.TemporaryDirectory() as folder:
+        return sc.Scan(write_file(folder, "w.tsv", "".join("\t".join(l) + "\n" for l in lines)))
 
 
 def rules_of(**kw):
     obj = {"format": sc.RULES_FORMAT, "adds_animators": False}
     obj.update(kw)
-    return sc.load_rules(tmp("rules.json", json.dumps(obj)))
+    with tempfile.TemporaryDirectory() as folder:
+        return sc.load_rules(write_file(folder, "rules.json", json.dumps(obj)))
 
 
 class FakeLevel(sc.Level):
@@ -134,12 +137,12 @@ class Rules(unittest.TestCase):
                     {"format": 2, "ref_walkers": {"A": 0}}, {"format": 2, "reviewed": {"A": "why"}},
                     {"format": 2, "reviewed": {"walk A": ""}}, {"format": 2, "self_walkers": "A"},
                     {"format": 2, "animator_swappers": ["A"]}, {"format": 2, "animator_swappers": {"A": "mine"}}):
-            with self.assertRaises(sc.CutError, msg=bad):
-                sc.load_rules(tmp("r.json", json.dumps(bad)))
+            with tempfile.TemporaryDirectory() as folder, self.assertRaises(sc.CutError, msg=bad):
+                sc.load_rules(write_file(folder, "r.json", json.dumps(bad)))
 
     def test_bad_scan_line(self):
-        with self.assertRaises(sc.CutError):
-            sc.Scan(tmp("w.tsv", "bogus\tA\n"))
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(sc.CutError):
+            sc.Scan(write_file(folder, "w.tsv", "bogus\tA\n"))
 
     def test_check_covers_by_kind(self):
         r = rules_of(self_walkers=["A"], ref_walkers={"B": 2}, reviewed={"global C": "only reads"})
@@ -218,6 +221,7 @@ class Findings(unittest.TestCase):
     # 6. write starts from an empty output: a scene with no cuts any more leaves no file behind.
     def test_reset_output(self):
         out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out)
         (out / "files").mkdir()
         (out / "files" / "level3").write_bytes(b"stale")
         (out / "scene-cuts.json").write_text("{}", encoding="utf-8")
@@ -234,11 +238,15 @@ class Findings(unittest.TestCase):
         self.assertEqual(sc.stale_inputs({}, {"rules": "a"}), ["rules"])
 
     def test_input_digests(self):
-        data = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        data = root / "data"
+        data.mkdir()
         (data / "level0").write_bytes(b"L0")
         (data / "sharedassets0.assets").write_bytes(b"S0")
         (data / "level0.resS").write_bytes(b"big")
-        rules, walkers = tmp("r.json", "{}"), tmp("w.tsv", "")
+        rules = write_file(root, "r.json", "{}")
+        walkers = write_file(root, "w.tsv", "")
         d = sc.input_digests(data, rules, walkers, {"il/A.dll": "x"})
         self.assertIn("data/level0", d)
         self.assertIn("data/sharedassets0.assets", d)
@@ -299,6 +307,7 @@ class WalkersScan(unittest.TestCase):
         cecil = Path(os.environ.get("RADICAL_SCENE_CUTS_CECIL") or unity.parent / "bin" / "RecoveredRepairs" / "Mono.Cecil.dll")
         csc = Path(os.environ.get("RADICAL_CSC") or r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
         (d / "Fixture.cs").write_text(FIXTURE, encoding="utf-8")
         refs = [f"-r:{unity / n}" for n in ("UnityEngine.CoreModule.dll", "UnityEngine.AnimationModule.dll",
                                             "UnityEngine.DirectorModule.dll", "mscorlib.dll", "netstandard.dll")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -469,6 +470,7 @@ class PackerTests(unittest.TestCase):
 class AtlasCompactTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="atlas_compact_test_"))
+        self.addCleanup(shutil.rmtree, self.tmp)
         self.schemas_dir = self.tmp / "schemas"
         self.schemas_dir.mkdir()
         _write_test_rtts(self.schemas_dir / f"{TEST_UNITY_VERSION}.bin")
