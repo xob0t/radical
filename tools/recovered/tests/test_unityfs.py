@@ -203,7 +203,7 @@ class UnityFSTests(unittest.TestCase):
             self.assertEqual(unreadable, [])
             self.assertEqual(names, ["UnityEngine.ParticleSystem"])
 
-    def test_corrupt_bundle_reported_cleanly(self):
+    def test_corrupt_bundle_and_corrupt_entry_reported(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             (d / "data.unity3d").write_bytes(b"NotUnityFS\0\0")
@@ -212,7 +212,88 @@ class UnityFSTests(unittest.TestCase):
             self.assertEqual([n for n, _ in unreadable], ["data.unity3d"])
             targets, unresolved = pc.scan(d)
             self.assertEqual(targets, {})
+            self.assertEqual([u[0] for u in unresolved], ["data.unity3d"])
+
+            # Valid header/metadata, but corrupt trailing LZ4 data block: persistent_calls reports it.
+            shared = serialized_file([(10, pc.MONO_SCRIPT, monoscript("Room", "", "Assembly-CSharp.dll"))])
+            good = bytearray(make_unityfs([("sharedassets0.assets", shared)], block_size=64, block_comp=2))
+            # Corrupt the first byte of the final LZ4 block (turn literal-only token into an invalid 0-offset match).
+            with tempfile.TemporaryDirectory() as probe:
+                pp = Path(probe) / "p.unity3d"
+                pp.write_bytes(bytes(good))
+                with unityfs.UnityFS(pp) as fs:
+                    last_blk_off = fs.blocks[-1][2]
+            good[last_blk_off] = 0x0F
+            good[last_blk_off + 1] = 0x00
+            good[last_blk_off + 2] = 0x00
+            (d / "data.unity3d").write_bytes(bytes(good))
+            targets, unresolved = pc.scan(d)
+            self.assertEqual(targets, {})
+            self.assertEqual([u[0] for u in unresolved], ["sharedassets0.assets"])
+
+    def test_duplicate_basename_resolution_consistent(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cab_lvl = serialized_file([(1, 108, b"\0" * 8)])  # Light
+            root_lvl = serialized_file([
+                (1, 198, b"\0" * 8),  # ParticleSystem
+                (10, pc.MONO_SCRIPT, monoscript("Room", "", "Assembly-CSharp.dll")),
+                (20, pc.MONO_BEHAVIOUR, monobehaviour(
+                    (0, 10), struct.pack("<i", 1) + call((0, 20), "Room, Assembly-CSharp", "Ping"))),
+            ])
+            (d / "data.unity3d").write_bytes(make_unityfs([("CAB-A/level0", cab_lvl), ("level0", root_lvl)]))
+            names, unreadable = ec.scan(d)
+            self.assertEqual(unreadable, [])
+            self.assertIn("UnityEngine.ParticleSystem", names)
+            self.assertNotIn("UnityEngine.Light", names)
+            targets, unresolved = pc.scan(d)
             self.assertEqual(unresolved, [])
+            self.assertEqual(sorted(targets), [("Assembly-CSharp", "Room", "Ping")])
+
+    def test_case_insensitive_loose_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bundled_shared = serialized_file([
+                (10, pc.MONO_SCRIPT, monoscript("Bundled", "", "Assembly-CSharp.dll")),
+            ])
+            loose_shared = serialized_file([
+                (10, pc.MONO_SCRIPT, monoscript("Loose", "", "Assembly-CSharp.dll")),
+            ])
+            level0 = serialized_file([
+                (20, pc.MONO_BEHAVIOUR, monobehaviour(
+                    (1, 10), struct.pack("<i", 1) + call((0, 20), "", "Trigger"))),
+            ], externals=["SHAREDASSETS0.ASSETS"])
+            (d / "data.unity3d").write_bytes(make_unityfs([
+                ("sharedassets0.assets", bundled_shared),
+                ("level0", level0),
+            ]))
+            (d / "sharedassets0.assets").write_bytes(loose_shared)
+            targets, unresolved = pc.scan(d)
+            self.assertEqual(unresolved, [])
+            self.assertEqual(sorted(targets), [("Assembly-CSharp", "Loose", "Trigger")])
+
+    def test_blocks_overlapping_trailing_info_rejected(self):
+        # Build a valid info_at_end bundle, then truncate 1 byte between data and footer so blocks overlap info_at.
+        raw = make_unityfs([("level0", b"abcdef")], fmt=7, block_size=64, block_comp=0, info_at_end=True)
+        # Re-read info_comp from header to splice out 1 byte of the payload before the footer.
+        pos = 8 + 4 + len(b"5.x.x\0") + len(b"2020.3.36f1\0")
+        total, info_comp, info_uncomp, flags = struct.unpack_from(">QIII", raw, pos)
+        corrupt = bytearray(raw[:len(raw) - info_comp - 1] + raw[len(raw) - info_comp:])
+        struct.pack_into(">Q", corrupt, pos, total - 1)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "overlap.unity3d"
+            p.write_bytes(bytes(corrupt))
+            with self.assertRaises(unityfs.UnityFSError):
+                unityfs.UnityFS(p)
+
+    def test_lzma_oversized_and_huge_dict_rejected(self):
+        packed = _lzma_compress_unity(b"abcdef")
+        with self.assertRaises(unityfs.UnityFSError):
+            unityfs._lzma_decompress_block(packed, 3)
+        huge_dict = bytearray(packed)
+        struct.pack_into("<I", huge_dict, 1, 256 << 20)
+        with self.assertRaises(unityfs.UnityFSError):
+            unityfs._lzma_decompress_block(bytes(huge_dict), 6)
 
 
 if __name__ == "__main__":

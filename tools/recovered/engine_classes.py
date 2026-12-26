@@ -148,8 +148,8 @@ def scan(data_dir):
     if bundle.is_file():
         try:
             with unityfs.UnityFS(bundle) as fs:
-                for entry in sorted(fs.entries, key=lambda e: e.name):
-                    if not unityfs.is_serialized_name(entry.name) or entry.name in seen:
+                for entry in fs.serialized_entries():
+                    if entry.name in seen:
                         continue
                     seen.add(entry.name)
                     try:

@@ -1,9 +1,9 @@
 """Read-only UnityFS (data.unity3d) archive reader for tools/recovered and tools/fmod.
 
 Matches runtime/serialize/bundle.cpp: parses UnityFS headers (format 6 and 7+, blocks info at start or end,
-alignment padding flags 0x80 / 0x200), supports uncompressed (0), LZMA (1), and LZ4/LZ4HC (2/3) blocks using
-stdlib only (accelerating LZ4 with lz4.block when installed), and reads only the blocks overlapping a requested
-entry or byte slice with a small bounded LRU block cache.
+alignment padding flags 0x80 / 0x200; like bundle.cpp, format-6 headers are not 16-byte aligned), supports
+uncompressed (0), LZMA (1), and LZ4/LZ4HC (2/3) blocks using stdlib only (accelerating LZ4 with lz4.block when
+installed), and reads only the blocks overlapping a requested entry or byte slice with a small bounded LRU cache.
 """
 from bisect import bisect_right
 from collections import OrderedDict
@@ -145,10 +145,12 @@ def _lzma_decompress_block(src, uncompressed_size):
     lp = rem % 5
     pb = rem // 5
     (dict_size,) = struct.unpack_from("<I", src, 1)
+    if dict_size > _MAX_BLOCK_UNCOMPRESSED:
+        raise UnityFSError(f"Corrupt LZMA block: dictionary size {dict_size} exceeds limit")
     filt = {"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": max(dict_size, 4096)}
     try:
         dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[filt])
-        out = dec.decompress(src[5:], max_length=uncompressed_size)
+        out = dec.decompress(src[5:], max_length=uncompressed_size + 1)
     except lzma.LZMAError as e:
         raise UnityFSError(f"LZMA decompress failed: {e}") from e
     if len(out) != uncompressed_size:
@@ -240,6 +242,9 @@ class UnityFS:
         data_at = pos if (flags & _BLOCKS_INFO_AT_END) else (info_at + info_comp)
         if flags & _PADDING_AT_START:
             data_at = (data_at + 15) & ~15
+        data_limit = info_at if (flags & _BLOCKS_INFO_AT_END) else file_size
+        if data_at > data_limit:
+            raise UnityFSError(f"{self.path}: block data starts past end of data region")
 
         if len(info) < 20:
             raise UnityFSError(f"{self.path}: blocks info too short")
@@ -261,8 +266,8 @@ class UnityFS:
             file_off += comp
             stream_off += uncomp
             self._block_ends.append(stream_off)
-        if file_off > file_size:
-            raise UnityFSError(f"{self.path}: blocks run past end of file")
+        if file_off > data_limit:
+            raise UnityFSError(f"{self.path}: blocks run past end of data region")
         self.stream_size = stream_off
 
         if ip + 4 > len(info):
@@ -303,6 +308,11 @@ class UnityFS:
             return hit
         base = norm.rsplit("/", 1)[-1]
         return self._by_base.get(base) if base else None
+
+    def serialized_entries(self):
+        """Canonical sorted list of serialized entries (one per unique basename, resolved via find_entry)."""
+        bases = sorted({e.name for e in self.entries if is_serialized_name(e.name)})
+        return [self.find_entry(b) for b in bases if self.find_entry(b) is not None]
 
     def _load_block(self, idx):
         cached = self._cache.get(idx)

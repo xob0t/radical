@@ -114,7 +114,10 @@ class SerializedFile:
         for _ in range(self._i32()):
             self._cstr()
             self.p += 20  # guid, type
-            self.externals.append(self._cstr().replace("\\", "/").rsplit("/", 1)[-1])
+            ext = self._cstr().replace("\\", "/")
+            if ext.lower().startswith("archive:/"):
+                ext = ext[len("archive:/"):]
+            self.externals.append(ext.lstrip("/"))
         self.p = 0
 
     def _u8(self):
@@ -147,13 +150,18 @@ class Files:
     def __init__(self, data_dir):
         self.dir = Path(data_dir)
         self.cache = {}
+        self.errors = []
+        self._loose = {
+            p.name.lower(): p for p in sorted(self.dir.iterdir()) if p.is_file()
+        } if self.dir.is_dir() else {}
         self._bundle = None
-        bundle = self.dir / "data.unity3d"
-        if bundle.is_file():
+        bundle = self._loose.get("data.unity3d")
+        if bundle is not None:
             try:
                 self._bundle = unityfs.UnityFS(bundle)
-            except (unityfs.UnityFSError, OSError, struct.error, ValueError):
+            except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:
                 self._bundle = None
+                self.errors.append((bundle.name, str(e)))
 
     def __enter__(self):
         return self
@@ -176,20 +184,22 @@ class Files:
             out.append(p.name)
             seen.add(p.name.lower())
         if self._bundle is not None:
-            for entry in sorted(self._bundle.entries, key=lambda e: e.name):
-                if unityfs.is_serialized_name(entry.name) and entry.name not in seen:
+            for entry in self._bundle.serialized_entries():
+                if entry.name not in seen:
                     out.append(entry.name)
                     seen.add(entry.name)
         return out
 
     def get(self, name):
-        key = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if key not in self.cache:
-            path = self.dir / name
+        norm = unityfs.normalize_path(name)
+        base = norm.rsplit("/", 1)[-1]
+        loose = self._loose.get(base)
+        cache_key = ("loose", base) if loose is not None else ("bundle", norm)
+        if cache_key not in self.cache:
             sf = None
-            if path.is_file():
+            if loose is not None:
                 try:
-                    sf = SerializedFile(path)
+                    sf = SerializedFile(loose)
                 except (Unreadable, struct.error, ValueError, IndexError):
                     sf = None
             elif self._bundle is not None:
@@ -197,10 +207,11 @@ class Files:
                 if entry is not None:
                     try:
                         sf = SerializedFile(entry.name, data=self._bundle.read_entry(entry))
-                    except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError):
+                    except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
+                        self.errors.append((entry.path, str(e)))
                         sf = None
-            self.cache[key] = sf
-        return self.cache[key]
+            self.cache[cache_key] = sf
+        return self.cache[cache_key]
 
     def resolve(self, f, file_id, path_id):
         """(file, object) a PPtr in file f names, or None."""
@@ -495,6 +506,8 @@ def scan(data_dir, class_names=None):
                     continue
                 if named and t and not t[0].startswith("#") and named[0] != t[0]:
                     add(named[1], named[0], c)
+        for err_name, why in files.errors:
+            unresolved.append((err_name, 0, "<bundle>", why))
     return targets, unresolved
 
 
