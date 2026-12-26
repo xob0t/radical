@@ -432,7 +432,7 @@ def _load_api():
 
 def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_versions, out_base_dir,
                     radical_root=REPO, texture_pack_rel=None, version='dev',
-                    require_current_radical=True, layout='app0', env=None):
+                    require_current_radical=True, layout='app0', env=None, client_cg_jobs=False):
     """Verifies `vpk_path` and exports the generic Vita web-builder base into `out_base_dir`.
 
     Writes:
@@ -440,8 +440,10 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
       param.sfo
       il2cpp_data/...
       cg/... (the game's Cg programs, when the VPK has them)
-      cg-jobs.bin (first-launch Cg shader jobs, when present)
-      shader-cache.bin or shader-cache/... (the pre-compiled GXP shader cache, when the VPK has it)
+      cg-jobs.bin (first-launch Cg shader jobs, when present and `client_cg_jobs` is False)
+      builtin-cg.json (Radical's plain built-in Cg manifest, when `client_cg_jobs` is True)
+      shader-cache.bin or shader-cache/... (the pre-compiled GXP shader cache, when the VPK has it and
+        `client_cg_jobs` is False; refused when `client_cg_jobs` is True)
       typetrees/<ver>.bin (for each ver in schema_versions)
       radical-game.txt (self-contained app0:/ config)
       version.txt
@@ -459,10 +461,28 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
     )
     with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
         names = set(zf.namelist())
-    shader_cache = ('shader-cache.bin' if 'shader-cache.bin' in names
-                    else 'shader-cache' if any(n.startswith('shader-cache/') for n in names) else None)
-    cfg_bytes = make_packaged_game_txt(game_pack, layout=layout, texture_pack_rel=texture_pack_rel,
-                                       shader_cache=shader_cache)
+    has_cache_bin = 'shader-cache.bin' in names
+    has_cache_dir = any(n == 'shader-cache' or n.startswith('shader-cache/') for n in names)
+    shader_cache = 'shader-cache.bin' if has_cache_bin else ('shader-cache' if has_cache_dir else None)
+    if client_cg_jobs and shader_cache is not None:
+        raise ExportError(
+            f'{vpk_path}: client_cg_jobs=True refuses VPKs containing a pre-compiled GXP shader cache '
+            f'({shader_cache}); rebuild the VPK without --precompile-shaders / --vita-shader-cache'
+        )
+    cfg_bytes = make_packaged_game_txt(
+        game_pack, layout=layout, texture_pack_rel=texture_pack_rel,
+        shader_cache=None if client_cg_jobs else shader_cache,
+    )
+
+    builtin_cg_bytes = None
+    if client_cg_jobs:
+        export_builtin_mod = _load_private_module(
+            '_radical_web_export_builtin_cg', HERE / 'export_builtin_cg.py'
+        )
+        try:
+            builtin_cg_bytes = export_builtin_mod.export_builtin_cg_bytes(radical_root)
+        except export_builtin_mod.ExportBuiltinCgError as exc:
+            raise ExportError(f'cannot export builtin-cg.json: {exc}') from None
 
     schemas_root = Path(schemas_dir)
     schema_blobs = []
@@ -487,12 +507,24 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
             write_entry('eboot.bin', zf.read('eboot.bin'))
             write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
             for info in sorted(zf.infolist(), key=lambda x: x.filename):
-                if info.is_dir() or not (info.filename.startswith(('il2cpp_data/', 'cg/', 'shader-cache/'))
-                                         or info.filename in ('shader-cache.bin', 'cg-jobs.bin')):
+                if info.is_dir():
+                    continue
+                if client_cg_jobs and (
+                    info.filename == 'cg-jobs.bin'
+                    or info.filename == 'shader-cache.bin'
+                    or info.filename == 'shader-cache'
+                    or info.filename.startswith('shader-cache/')
+                ):
+                    continue
+                if not (info.filename.startswith(('il2cpp_data/', 'cg/', 'shader-cache/'))
+                        or info.filename in ('shader-cache.bin', 'cg-jobs.bin')):
                     continue
                 if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
                     raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')
                 write_entry(info.filename, zf.read(info.filename))
+
+        if builtin_cg_bytes is not None:
+            write_entry('builtin-cg.json', builtin_cg_bytes)
 
         for rel_path, blob in schema_blobs:
             write_entry(rel_path, blob)
