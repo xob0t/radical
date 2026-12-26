@@ -938,6 +938,9 @@ void test_parallel_scene_skins() {
                "one direct reservation, no second copy");
         expect(read(a) == ref_a && read(b) == ref_b, "parallel mixed streams bit-identical to serial");
         expect_workers("large batch starts workers");
+        detail::set_parallel_skin_for_test(0);
+        expect_eq(detail::skin_worker_count_for_test(), size_t(0), "disabled skinning ignores live shared workers");
+        detail::set_parallel_skin_for_test(1);
         preskin({&a, &b});
         expect_eq(dev.maps, before + 1, "same-epoch cache hits skip work");
         a.release_skin_cache();

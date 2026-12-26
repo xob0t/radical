@@ -3613,7 +3613,7 @@ void shutdown_skin_workers() {
 }
 
 void detail::set_parallel_skin_for_test(int mode) { parallel_skin_override = mode; }
-size_t detail::skin_worker_count_for_test() { return FrameWorkers::count(); }
+size_t detail::skin_worker_count_for_test() { return parallel_skin_enabled() ? FrameWorkers::count() : 0; }
 size_t detail::skin_chunk_count_for_test() { return last_skin_chunks; }
 
 uint32_t detail::skin_stride(const Mesh& mesh) {

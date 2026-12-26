@@ -48,6 +48,8 @@ struct Actor {
     render::SpriteRenderer* renderer;
 };
 
+enum class Scenario { Trigger, Prebind, Parameter, LateClip, Rig };
+
 struct Scene {
     Avatar avatar;
     render::Sprite sprites[2];
@@ -55,6 +57,8 @@ struct Scene {
     std::vector<std::unique_ptr<RuntimeAnimatorController>> controllers;
     std::vector<Actor> group;
     bool mutated = false;
+    Scenario scenario{};
+    float observed = 0;
 
     AnimationClip* make_clip(bool human, int variant, bool event) {
         auto d = std::make_shared<anim::ClipData>();
@@ -127,7 +131,7 @@ struct Scene {
         c->clips = {make_clip(human, 0, event), make_clip(human, 1, false)};
         auto d = std::make_shared<anim::ControllerData>();
         d->parameters = {{hash("Mix"), anim::kParamFloat, .32f}, {hash("Output"), anim::kParamFloat},
-                         {hash("Next"), anim::kParamTrigger}};
+                         {hash("Go"), anim::kParamTrigger}};
         d->needs_hold_tracking = false;
         for (int i = 0; i < (multi ? 3 : 1); ++i) {
             auto& layer = d->layers.emplace_back();
@@ -161,7 +165,7 @@ struct Scene {
         }
         auto& states = d->state_machines[0].states;
         auto& transition = states[0].transitions.emplace_back();
-        transition.conditions.push_back({anim::kIf, hash("Next")});
+        transition.conditions.push_back({anim::kIf, hash("Go")});
         transition.destination = 1;
         transition.fixed_duration = true;
         transition.duration = .15f;
@@ -221,6 +225,7 @@ struct Scene {
             const auto* p = reinterpret_cast<const unsigned char*>(&value);
             result.insert(result.end(), p, p + sizeof(value));
         };
+        append(observed);
         for (auto& actor : group) {
             auto* a = actor.a;
             if (!a) continue;
@@ -263,7 +268,7 @@ void mutate(GameObject*, const anim::Event&) {
     player::destroy_immediate(group[3].a->game_object);
     group[3].a = nullptr;
     anim::set_float(group[4].a, hash("Mix"), .85f);
-    anim::set_trigger(group[6].a, hash("Next"), true);
+    anim::set_trigger(group[6].a, hash("Go"), true);
     anim::set_controller(group[8].a, group[0].a->controller);
     player::set_behaviour_enabled(group[5].a, false);
     anim::update_one(group[7].a, .1f);
@@ -274,12 +279,15 @@ std::vector<unsigned char> run(bool parallel, bool event) {
     anim::set_parallel_anim_for_test(parallel);
     check(anim::parallel_anim_enabled() == parallel, "parallel override");
     Scene scene(actors, event);
+    // Bind and map rigs before measuring dispatch. First-time binding runs serially.
+    anim::update(0, 0, 1);
+    for (const auto& c : scene.clips) c->data->seg_cursor.reset();
     current = &scene;
     anim::set_event_observer_for_test(mutate);
     std::vector<unsigned char> result;
     for (int i = 0; i < (event ? 4 : 40); ++i) {
         if (i == 7) {
-            for (auto& actor : scene.group) anim::set_trigger(actor.a, hash("Next"), true);
+            for (auto& actor : scene.group) anim::set_trigger(actor.a, hash("Go"), true);
         }
         if (i == 16) {
             for (int j = 0; j < actors; ++j) {
@@ -312,14 +320,109 @@ std::vector<unsigned char> run(bool parallel, bool event) {
                 check(anim::get_float(scene.group[4].a, hash("Mix")) == .85f, "updated blend parameter");
             }
         }
+        if (i == 6) {
+            const auto& cursors = scene.group[10].a->runtime->clip_cursors;
+            check(!cursors.empty() && !cursors[0].chunks.empty() && cursors[0].chunks[0].valid_lo >= .35f,
+                  "additive reference preserves playback cursor");
+        }
         if (i == 7) {
             check(scene.group[0].a->runtime->machines[0].in_transition, "transition started");
-            check(!anim::get_bool(scene.group[0].a, hash("Next")), "trigger consumed");
+            check(!anim::get_bool(scene.group[0].a, hash("Go")), "trigger consumed");
         }
         if (i == 15) check(anim::parallel_anim_jobs_for_test() == 0, "stationary pose skips dispatch");
         scene.snapshot(result);
     }
     anim::set_event_observer_for_test(nullptr);
+    current = nullptr;
+    return result;
+}
+
+void observe_later_animator(GameObject* go, const anim::Event&) {
+    check(go == current->group[0].a->game_object, "first Animator fires event");
+    current->mutated = true;
+    auto& target = current->group[4];
+    auto* a = target.a;
+    switch (current->scenario) {
+    case Scenario::Trigger:
+        check(anim::get_bool(a, hash("Go")), "trigger still armed during callback");
+        anim::set_float(a, hash("Mix"), .9f);
+        break;
+    case Scenario::Prebind:
+        check(a->runtime->prebound_only && a->runtime->revalidate, "prebind still pending");
+        target.transforms.push_back(object(bone(0), target.transforms[0])->transform());
+        break;
+    case Scenario::Parameter:
+        // Undo the override before the Animator sees it. Output must retain its last sample.
+        a->controller->overrides.clear();
+        current->observed = anim::get_float(a, hash("Output"));
+        break;
+    case Scenario::LateClip:
+        check(a->runtime->clip_slots.empty(), "late clip still unbound during callback");
+        break;
+    case Scenario::Rig:
+        player::set_behaviour_enabled(a, false);
+        check(!target.transforms.back()->anim_bound, "disabled rig never registers new bone");
+        break;
+    }
+}
+
+std::vector<unsigned char> callback_frames(bool parallel, Scenario scenario) {
+    anim::set_parallel_anim_for_test(parallel);
+    Scene scene(9, true);
+    current = &scene;
+    auto& target = scene.group[4];
+    auto* a = target.a;
+    if (scenario == Scenario::Prebind || scenario == Scenario::Rig)
+        target.transforms[1]->game_object->name = "Missing";
+    if (scenario == Scenario::Rig) {
+        anim::set_controller(a, scene.group[2].a->controller);
+        a->set_avatar(&scene.avatar);
+    }
+    if (scenario == Scenario::Trigger) {
+        // Different child lengths make a stale length visible in normalized time too.
+        a->controller->clips[1]->length = 2;
+        anim::set_float(a, hash("Mix"), .2f);
+    }
+    for (auto& actor : scene.group)
+        if (actor.a != a || scenario != Scenario::Prebind) anim::update_one(actor.a, actor.a == a ? dt : 0);
+
+    if (scenario == Scenario::Parameter || scenario == Scenario::LateClip) {
+        auto* base = a->controller;
+        auto& ctrl = scene.controllers.emplace_back(
+            std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorOverrideController));
+        ctrl->base_controller = base;
+        if (scenario == Scenario::Parameter) {
+            auto& gap = scene.clips.emplace_back(std::make_unique<AnimationClip>());
+            gap->data = std::make_shared<anim::ClipData>();
+            gap->length = 1;
+            for (auto* clip : base->clips) ctrl->overrides.set_override(clip, gap.get());
+        } else {
+            ctrl->overrides.set_override(base->clips[0], scene.make_clip(false, 1, false));
+        }
+        anim::set_controller(a, ctrl.get());
+    }
+    if (scenario == Scenario::Trigger) {
+        check(a->runtime->layer_len_cache[0].slot[0].bt_leaves_valid, "blend tree warmed");
+        anim::set_trigger(a, hash("Go"), true);
+    }
+    if (scenario == Scenario::Rig)
+        target.transforms.push_back(object(bone(0), target.transforms[0])->transform());
+
+    scene.scenario = scenario;
+    anim::set_event_observer_for_test(observe_later_animator);
+    std::vector<unsigned char> result;
+    anim::update(dt, dt, 1);
+    anim::set_event_observer_for_test(nullptr);
+    check(scene.mutated, "earlier callback ran");
+    if (parallel) check(anim::parallel_anim_jobs_for_test() >= 4, "callback runs in a dispatched batch");
+    if (scenario == Scenario::Trigger)
+        check(a->runtime->machines[0].in_transition && !anim::get_bool(a, hash("Go")), "transition took trigger");
+    if (scenario == Scenario::Prebind) check(target.transforms.back()->anim_bound, "new child bound this frame");
+    if (scenario == Scenario::Parameter) check(scene.observed != 0, "curve value survives transient override");
+    if (scenario == Scenario::LateClip) check(!a->runtime->clip_slots.empty(), "late clip bound at serial turn");
+    scene.snapshot(result);
+    anim::update(dt, dt, 1);
+    scene.snapshot(result);
     current = nullptr;
     return result;
 }
@@ -353,6 +456,7 @@ int main(int argc, char** argv) {
     }
     {
         Scene mixed(6, false);
+        anim::update(0, 0, 1);
         for (int i = 0; i < 3; ++i) mixed.group[i].a->culling_mode = 2;
         anim::update(dt, dt, 1);
         check(anim::parallel_anim_jobs_for_test() == 0, "three eligible out of six stay serial");
@@ -366,6 +470,34 @@ int main(int argc, char** argv) {
         }
         check(reference == result, event ? "callback mutation parity" : "mixed pose bit parity");
     }
+    auto compare = [](Scenario scenario, const char* name) {
+        const auto reference = callback_frames(false, scenario);
+        const auto result = callback_frames(true, scenario);
+        check(reference == result, name);
+    };
+    compare(Scenario::Trigger, "trigger rollback blend parity on callback and following frame");
+    compare(Scenario::Prebind, "new child binding parity");
+    compare(Scenario::Parameter, "override parameter read parity");
+    compare(Scenario::LateClip, "late clip binding parity");
+    compare(Scenario::Rig, "disabled rig parity");
+#if defined(__cpp_exceptions)
+    {
+        Scene scene(9, true);
+        anim::update(0, 0, 1);
+        struct Interrupted {};
+        anim::set_event_observer_for_test([](GameObject*, const anim::Event&) { throw Interrupted{}; });
+        bool interrupted = false;
+        try {
+            anim::update(dt, dt, 1);
+        } catch (const Interrupted&) {
+            interrupted = true;
+        }
+        anim::set_event_observer_for_test(nullptr);
+        check(interrupted && scene.group[4].a->runtime.use_count() == 1, "interrupted frame releases runtimes");
+        anim::update(dt, dt, 1);
+        check(anim::parallel_anim_jobs_for_test() > 0, "dispatch resumes after interrupted frame");
+    }
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark();
     anim::set_parallel_anim_for_test(-1);
     check(anim::parallel_anim_enabled() == environment, "restore environment setting");

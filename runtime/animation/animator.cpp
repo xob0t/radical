@@ -308,7 +308,7 @@ void init_runtime(Animator* a) {
     a->runtime = std::move(rt);
 }
 
-AnimatorRuntime* runtime_fast(Animator* a, uint64_t asset_epoch) {
+AnimatorRuntime* runtime_fast(Animator* a, uint64_t asset_epoch, bool existing_only = false) {
     if (!a) return nullptr;
     AnimatorRuntime* rt = a->runtime.get();
     if (rt && asset_epoch != 0 && a->controller && a->controller == rt->cached_controller &&
@@ -323,14 +323,16 @@ AnimatorRuntime* runtime_fast(Animator* a, uint64_t asset_epoch) {
         }
     }
     if (!controller_live(a)) {
-        if (a->runtime) drop_runtime(a->runtime);
+        if (!existing_only && a->runtime) drop_runtime(a->runtime);
         return nullptr;
     }
     if (rt && (rt->controller_id != a->controller->instance_id || rt->data.get() != data_ptr_of(a->controller))) {
+        if (existing_only) return nullptr;
         drop_runtime(a->runtime);
         rt = nullptr;
     }
     if (!rt) {
+        if (existing_only) return nullptr;
         init_runtime(a);
         rt = a->runtime.get();
     }
@@ -406,7 +408,7 @@ static bool compiled_plan_fast_valid(const RuntimeAnimatorController* ctrl, cons
 
 // Parameter control covers the effective clips of the entire controller, even
 // before the first evaluation or while playing a state with no keyed floats.
-static const ParameterCurvePlan* parameter_plan(Animator* a, AnimatorRuntime& rt) {
+static const ParameterCurvePlan* parameter_plan(Animator* a, AnimatorRuntime& rt, bool allow_rebind = true) {
     auto* ctrl = a->controller;
     if (!ctrl) return nullptr;
     const uint64_t cur_asset_epoch = anim_asset_retire_epoch();
@@ -419,6 +421,7 @@ static const ParameterCurvePlan* parameter_plan(Animator* a, AnimatorRuntime& rt
     // its authored default and remove the stale slot before the next script write.
     const auto* previous = rt.compiled_plan.get();
     if (previous && plan && !rt.evaluating && previous->curve_parameters != plan->curve_parameters) {
+        if (!allow_rebind) return nullptr;
         for (size_t i = 0; i < previous->curve_parameters.size(); ++i) {
             if (!previous->curve_parameters[i] || plan->controls(i)) continue;
             rt.fval[i] = rt.data->parameters[i].default_float;
@@ -1550,13 +1553,15 @@ void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_
     }
 }
 
-void lookup_clip_slots(Animator* a, AnimatorRuntime* rt, const AnimationClip* clip, const ClipData& d, uint32_t clip_index,
-                       const std::vector<int32_t>*& compiled_map, const std::vector<int32_t>*& direct_slots) {
+// Only the serial evaluator supplies a binding owner. Gather can reuse existing maps only.
+bool lookup_clip_slots(Animator* bind_owner, AnimatorRuntime* rt, const AnimationClip* clip, const ClipData& d,
+                       uint32_t clip_index, const std::vector<int32_t>*& compiled_map,
+                       const std::vector<int32_t>*& direct_slots) {
     const int32_t cid = clip->instance_id;
     if (cid == rt->last_clip_id && (rt->last_compiled_map || rt->last_direct_slots)) {
         compiled_map = rt->last_compiled_map;
         direct_slots = rt->last_direct_slots;
-        return;
+        return true;
     }
     compiled_map = nullptr;
     direct_slots = nullptr;
@@ -1572,12 +1577,13 @@ void lookup_clip_slots(Animator* a, AnimatorRuntime* rt, const AnimationClip* cl
     if (!compiled_map) {
         auto cs = rt->clip_slots.find(cid);
         if (cs == rt->clip_slots.end()) {
+            if (!bind_owner) return false;
             // A clip not seen at bind time (an override set later): bind against the bind-time path snapshot.
             materialize_path_snapshot(*rt);
             std::vector<int32_t> per;
             per.reserve(d.bindings.size());
             for (size_t bi = 0; bi < d.bindings.size(); bi++)
-                per.push_back(bind_one(a, *rt, d, bi, d.bindings[bi], a->creation));
+                per.push_back(bind_one(bind_owner, *rt, d, bi, d.bindings[bi], bind_owner->creation));
             cs = rt->clip_slots.emplace(cid, std::move(per)).first;
         }
         direct_slots = &cs->second;
@@ -1585,6 +1591,7 @@ void lookup_clip_slots(Animator* a, AnimatorRuntime* rt, const AnimationClip* cl
     rt->last_clip_id = cid;
     rt->last_compiled_map = compiled_map;
     rt->last_direct_slots = direct_slots;
+    return true;
 }
 
 auto lookup_fast_clip_map(AnimatorRuntime* rt, const AnimationClip* clip, const ClipData& d,
@@ -1689,6 +1696,7 @@ struct OutputSlotWrite {
 
 struct WorkerScratch {
     EvalScratch eval;
+    ClipData::StreamedCursor reference_cursor;
     std::vector<SlotBlend> blends;
     std::vector<PendingPPtr> references;
     uint32_t stamp = 0;
@@ -1704,7 +1712,6 @@ struct FrameJob {
     std::shared_ptr<AnimatorRuntime> runtime;
     const RuntimeAnimatorController* controller;
     const HumanRig* rig;
-    std::shared_ptr<HumanRig> pending_rig;
     int32_t avatar;
     uint64_t flush, retire, assets, mutation, params, overrides, names, ids;
     uint32_t binding, hierarchy, cached_stamp;
@@ -1727,7 +1734,13 @@ struct FrameJob {
     void swap_state(AnimatorRuntime& rt) {
         machines.swap(rt.machines);
         bools.swap(rt.bval);
-        std::swap(stepped_params, rt.param_version);
+        // Trigger consumption can stamp blend lengths and leaves with the next
+        // version. After rollback a callback could reuse it for different floats.
+        if (stepped_params != rt.param_version) {
+            for (auto& layer : rt.layer_len_cache)
+                for (auto& entry : layer.slot) entry.param_version = 0;
+            std::swap(stepped_params, rt.param_version);
+        }
     }
 };
 
@@ -1738,7 +1751,7 @@ struct FrameArena {
     std::vector<PreparedClip> all_contribs;
     std::vector<PreparedLayer> all_layers;
     WorkerScratch ws[FrameWorkers::max_workers + 1];
-    size_t used = 0, max_slots = 0, max_curves = 0, max_refs = 0;
+    size_t used = 0, max_slots = 0, max_curves = 0, max_streamed = 0, max_refs = 0;
 
     void clear() {
         for (size_t i = 0; i < used; ++i) {
@@ -1746,12 +1759,14 @@ struct FrameArena {
             job.runtime.reset();
             job.controller = nullptr;
             job.rig = nullptr;
-            job.pending_rig.reset();
             job.events.clear();
             job.slot_writes.clear();
         }
-        for (auto& w : ws) w.references.clear();
-        used = max_slots = max_curves = max_refs = 0;
+        for (auto& w : ws) {
+            w.references.clear();
+            w.reference_cursor.reset();
+        }
+        used = max_slots = max_curves = max_streamed = max_refs = 0;
         eligible.clear();
         all_contribs.clear();
         all_layers.clear();
@@ -1766,8 +1781,7 @@ size_t last_parallel_commits = 0;
 
 // Resolve cache entries on the main thread. The maps are node-based, so later
 // insertions cannot move entries already referenced by the frame.
-void prepare_clip(FrameArena& frame, Animator* a, AnimatorRuntime* rt, const Contribution& c,
-                  const Layer* mask) {
+void prepare_clip(FrameArena& frame, AnimatorRuntime* rt, const Contribution& c, const Layer* mask) {
     auto& pc = frame.all_contribs.emplace_back();
     static_cast<Contribution&>(pc) = c;
     c.clip->ensure_curves();
@@ -1775,9 +1789,13 @@ void prepare_clip(FrameArena& frame, Animator* a, AnimatorRuntime* rt, const Con
     if (!d.meta_ready) d.ensure_meta();
     if (c.events_only || d.bindings.empty()) return;
     if (mask) pc.mask = &masked_clip_entry(rt->data, *mask, c.clip->data);
-    lookup_clip_slots(a, rt, c.clip, d, c.clip_index, pc.compiled, pc.direct);
-    if (!mask) pc.fast = lookup_fast_clip_map(rt, c.clip, d, pc.compiled, pc.direct);
     frame.max_curves = std::max(frame.max_curves, size_t(d.streamed_count + d.dense_count) + 3);
+}
+
+void reserve_cursor(ClipData::StreamedCursor& cursor, size_t n) {
+    cursor.offsets.reserve(n);
+    cursor.coeffs.reserve(n * 5);
+    cursor.chunks.reserve(n / ClipData::StreamedCursor::kChunkSize + 2);
 }
 
 void prepare_buffers(FrameArena& frame, FrameJob& job, AnimatorRuntime& rt) {
@@ -1785,15 +1803,20 @@ void prepare_buffers(FrameArena& frame, FrameJob& job, AnimatorRuntime& rt) {
     size_t cursors = rt.clip_cursors.size();
     for (size_t i = job.first_clip; i < end; ++i) {
         auto& c = frame.all_contribs[i];
-        if (c.events_only || !c.data->streamed_count || c.data->bindings.empty()) continue;
+        if (c.events_only || c.data->bindings.empty()) continue;
+        if (!lookup_clip_slots(nullptr, &rt, c.clip, *c.data, c.clip_index, c.compiled, c.direct)) {
+            job.sync_fallback = true;
+            return;
+        }
+        if (!c.mask) c.fast = lookup_fast_clip_map(&rt, c.clip, *c.data, c.compiled, c.direct);
+        if (!c.data->streamed_count) continue;
         if (c.clip_index >= 4096u) {
             job.sync_fallback = true;
             return;
         }
         cursors = std::max(cursors, size_t(c.clip_index) + 1);
     }
-    // Resolve pointers only after the last possible resize. Reserve for either
-    // subset or full sampling (including the additive reference at time zero).
+    // Resolve pointers only after the last possible resize.
     rt.clip_cursors.resize(cursors);
     size_t refs = 0;
     for (size_t i = job.first_clip; i < end; ++i) {
@@ -1804,9 +1827,8 @@ void prepare_buffers(FrameArena& frame, FrameJob& job, AnimatorRuntime& rt) {
         if (!n) continue;
         auto& cursor = rt.clip_cursors[c.clip_index];
         c.cursor = &cursor;
-        cursor.offsets.reserve(n);
-        cursor.coeffs.reserve(n * 5);
-        cursor.chunks.reserve(n / ClipData::StreamedCursor::kChunkSize + 2);
+        reserve_cursor(cursor, n);
+        frame.max_streamed = std::max(frame.max_streamed, n);
     }
     frame.max_refs = std::max(frame.max_refs, refs);
     frame.max_slots = std::max(frame.max_slots, rt.slots.size());
@@ -1865,10 +1887,9 @@ struct PoseSampler {
         }
     }
 
-    void sample_reference(const ClipData& d, float* values, const MaskClipEntry* mask,
-                          ClipData::StreamedCursor* cursor) {
-        // A null streamed cursor selects the shared main-thread cache.
-        auto* ref_cursor = Worker ? cursor : nullptr;
+    void sample_reference(const ClipData& d, float* values, const MaskClipEntry* mask) {
+        // Keep playback cursors at the sampled time. Only serial code can use the shared cache.
+        auto* ref_cursor = Worker ? &ws->reference_cursor : nullptr;
         if (mask) d.sample_subset_dynamic(0, values, mask->active_curves, ref_cursor);
         else d.sample_dynamic(0, values, ref_cursor);
     }
@@ -2127,7 +2148,7 @@ struct PoseSampler {
                         rvals = const_data;
                     } else {
                         ref_values.resize(size_t(const_base) + 3u);
-                        sample_reference(d, ref_values.data(), mask_entry, cursor);
+                        sample_reference(d, ref_values.data(), mask_entry);
                         rvals = ref_values.data();
                     }
                 }
@@ -2580,7 +2601,7 @@ struct PoseSampler {
                     rvals = const_data;
                 } else {
                     ref_values.resize(size_t(const_base) + 3u);
-                    sample_reference(d, ref_values.data(), mask_entry, cursor);
+                    sample_reference(d, ref_values.data(), mask_entry);
                     rvals = ref_values.data();
                 }
             }
@@ -3623,6 +3644,20 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
     return ran_scripts;
 }
 
+// Borrow only mappings that human_rig would reuse without validating or registering joints.
+bool rig_ready(const Animator* a, uint64_t flush_epoch) {
+    const auto* rig = a->human.get();
+    if (!rig) {
+        const auto* av = live_avatar(a);
+        return !av || !av->data.is_human();
+    }
+    const auto* root = a->game_object->transform();
+    return rig->epoch == flush_epoch && rig->id_epoch == instance_id_change_epoch() &&
+           rig->retire_epoch == anim_retire_epoch() && rig->avatar == live_avatar(a) &&
+           rig->root_id == root->instance_id && rig->hierarchy == root->subtree_structure_version &&
+           rig->names == compact_name_any_write_epoch();
+}
+
 // One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
 // Returns true if any managed script or registered property setter may have executed (so callers invalidate caches).
 //
@@ -3636,22 +3671,25 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
               FrameArena* frame = nullptr, FrameJob* job = nullptr) {
     if (flush_epoch == 0) flush_epoch = graveyard_flush_epoch();
     if (asset_epoch == 0) asset_epoch = anim_asset_retire_epoch();
-    if (!runtime_validated && !runtime_fast(a, asset_epoch)) return false;
+    if (!runtime_validated && !runtime_fast(a, asset_epoch, job != nullptr)) return false;
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
     if (!rt || rt->evaluating) return false;
-    if (job && rt->revalidate && !rt->prebound_only) return false;
-    if (rt->compiled_plan && (rt->compiled_plan->is_override || a->controller != rt->compiled_plan->owner))
-        parameter_plan(a, *rt);
+    // Revalidation, releasing curve control and mapping bones all change state
+    // visible to earlier callbacks. Leave them to this Animator's serial turn.
+    if (job && (!rt->bound || rt->revalidate || (a->avatar_id && !rig_ready(a, flush_epoch)))) return false;
+    if (rt->compiled_plan && (rt->compiled_plan->is_override || a->controller != rt->compiled_plan->owner)) {
+        const auto* plan = parameter_plan(a, *rt, !job);
+        if (job && !plan) return false;
+    }
     EvaluatingScope scope(rt);
     bool ran_scripts = false;
     const float step = dt * a->speed;
-    ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
-    if (!job) rt->prebound_only = false;
-    const bool stage_rig = job && !a->human;
-    auto* human = a->avatar_id ? human_rig(a) : nullptr;
-    // If an earlier script disables this Animator, it must never acquire a pose.
-    if (stage_rig) job->pending_rig = std::move(a->human);
+    if (!job) {
+        ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
+        rt->prebound_only = false;
+    }
+    HumanRig* human = a->avatar_id ? (job ? a->human.get() : human_rig(a)) : nullptr;
     const auto keep_rig = a->human;  // A callback may replace the Avatar mid-evaluation.
     if (!job) {
         if (human) human->begin_pose();
@@ -3876,7 +3914,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         job->single_t = t;
                         const Contribution c{clip, &d, 1, prev_nt, nt, mr->cur.fresh, clip->loop_time,
                                              clip->length, total_offset, 0, false, clip_index};
-                        prepare_clip(*frame, a, rt, c, nullptr);
+                        prepare_clip(*frame, rt, c, nullptr);
                     } else {
                         clip->ensure_curves();
                         out_stamp = ++rt->stamp;
@@ -3983,7 +4021,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         if (job) {
             const size_t first = frame->all_contribs.size();
             for (const auto& c : motions.list)
-                prepare_clip(*frame, a, rt, c, has_mask ? &rt->data->layers[l] : nullptr);
+                prepare_clip(*frame, rt, c, has_mask ? &rt->data->layers[l] : nullptr);
             if (first != frame->all_contribs.size())
                 frame->all_layers.push_back({motions, l, first, frame->all_contribs.size(), lw});
         } else {
@@ -4417,7 +4455,6 @@ void sample_job(void* data, size_t index, uint32_t worker_id) {
 
 void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32_t start_creation,
                   int which, float dt, float unscaled_dt, float time_scale, CullingCache& culling) {
-    frame.busy = true;
     if (frame.jobs.size() < anims.size()) frame.jobs.resize(anims.size());
     for (auto* a : anims) {
         if (!a || a->creation >= start_creation) break;
@@ -4444,6 +4481,7 @@ void gather_frame(FrameArena& frame, const std::vector<Animator*>& anims, uint32
         }
         ws.eval.values.reserve(frame.max_curves);
         ws.eval.ref_values.reserve(frame.max_curves);
+        reserve_cursor(ws.reference_cursor, frame.max_streamed);
         ws.eval.touched.reserve(frame.max_slots);
         ws.references.reserve(frame.max_refs);
         if (ws.blends.size() < frame.max_slots) ws.blends.resize(frame.max_slots);
@@ -4462,7 +4500,7 @@ bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_c
         job.retire != anim_retire_epoch() || job.mutation != clip_data_mutation_epoch() ||
         job.ids != instance_id_change_epoch() || job.avatar != a->avatar_id ||
         job.overrides != a->controller->overrides.version() ||
-        (job.pending_rig ? bool(a->human) : job.rig != a->human.get())) return false;
+        job.rig != a->human.get()) return false;
     auto* root = a->game_object->transform();
     if (!root || job.hierarchy != root->subtree_structure_version ||
         (job.rig && job.names != compact_name_any_write_epoch())) return false;
@@ -4472,7 +4510,6 @@ bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_c
 bool commit_job(FrameArena& frame, FrameJob& job, Animator* a, float dt, float time_scale, bool unscaled) {
     auto* rt = job.runtime.get();
     EvaluatingScope scope(rt);
-    if (job.pending_rig) a->human = std::move(job.pending_rig);
     const auto keep_rig = a->human;
     auto* human = keep_rig.get();
     if (human) human->begin_pose();
@@ -4530,13 +4567,23 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         explicit UpdateModeGuard(int mode) : prev(g_in_update_mode) { g_in_update_mode = mode; }
         ~UpdateModeGuard() { g_in_update_mode = prev; }
     } mode_guard(which);
+    struct FrameArenaGuard {
+        FrameArena* frame;
+        explicit FrameArenaGuard(FrameArena* f) : frame(f) {
+            if (frame) frame->busy = true;
+        }
+        ~FrameArenaGuard() {
+            if (frame) frame->clear();
+        }
+    };
     static FrameArena arena;
-    FrameArena* frame = nullptr;
     const size_t fixed_count = g_active_animators.fixed_count();
     const size_t candidates = which ? fixed_count : anims->size() - std::min(fixed_count, anims->size());
-    if (candidates >= kMinParallelJobs && !arena.busy && parallel_anim_enabled()) {
-        gather_frame(arena, *anims, start_creation, which, dt, unscaled_dt, time_scale, s_culling);
-        frame = &arena;
+    const bool parallel = candidates >= kMinParallelJobs && !arena.busy && parallel_anim_enabled();
+    FrameArenaGuard guard(parallel ? &arena : nullptr);
+    FrameArena* frame = guard.frame;
+    if (frame) {
+        gather_frame(*frame, *anims, start_creation, which, dt, unscaled_dt, time_scale, s_culling);
         flush_epoch = graveyard_flush_epoch();
         asset_epoch = anim_asset_retire_epoch();
     }
@@ -4599,7 +4646,6 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
             }
         }
     }
-    if (frame) frame->clear();
     // Flush any previously-active Animator disabled mid-pass by a later-creation Animator (e.g. a parent
     // controller animating child m_IsActive=0) so writeDefaultValuesOnDisable runs on the same frame as in Unity.
     std::vector<int32_t> pending_inactive;
