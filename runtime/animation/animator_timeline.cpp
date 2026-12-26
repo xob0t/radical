@@ -10,6 +10,7 @@
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
 #include "animation/data.h"
+#include "animation/humanoid.h"
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
@@ -33,6 +34,12 @@ std::vector<int32_t>& timeline_animators() {
 // Lifetime as in evaluate(): writes may run scripts that destroy the Animator or drop its timeline.
 void apply_timeline(Animator* a, int prebind_which) {
     apply_layered_pose(a, a->timeline, prebind_which);
+}
+
+// Timeline shares scene properties, but a muscle binding targets only its own Animator.
+uint32_t timeline_binding_owner(Component* a, const Binding& b) {
+    return a->class_id == ClassID::Animator && b.type_id == int32_t(ClassID::Animator) &&
+           b.custom_type == kCustomAnimatorMuscle ? a->creation : 0;
 }
 
 bool spec_has_track(const TimelinePruneSpec& spec, int32_t track_id) {
@@ -128,7 +135,8 @@ std::vector<uint8_t> compute_keep_slots(Animator* a, const TimelineRuntime* tl, 
                 if (cd) {
                     const ClipData& d = *cd;
                     for (size_t bi = 0; bi < d.bindings.size(); bi++) {
-                        const int32_t si = find_bound_slot(a, rt, d, bi, d.bindings[bi], 0);
+                        const auto& b = d.bindings[bi];
+                        const int32_t si = find_bound_slot(a, rt, d, bi, b, timeline_binding_owner(a, b));
                         if (si >= 0 && size_t(si) < nslots) keep_slot[size_t(si)] = 1;
                     }
                 }
@@ -161,6 +169,7 @@ void refresh_controller_defaults_for_retired_slots(Animator* a, const AnimatorRu
     for (size_t si = 0; si < nslots; si++) {
         if (keep_slot[si]) continue;
         const Slot& ts = tl_rt.slots[si];
+        if (ts.kind == Kind::Human) continue;
         for (size_t ci = 0; ci < crt.slots.size(); ci++) {
             Slot& cs = crt.slots[ci];
             if (!slot_matches_timeline_write(cs, ts)) continue;
@@ -327,8 +336,10 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                     if (!bind_new_slots) continue;
                     std::vector<int32_t> per;
                     per.reserve(cd->bindings.size());
-                    for (size_t bi = 0; bi < cd->bindings.size(); bi++)
-                        per.push_back(bind_one(a, rt, *cd, bi, cd->bindings[bi], 0));
+                    for (size_t bi = 0; bi < cd->bindings.size(); bi++) {
+                        const auto& b = cd->bindings[bi];
+                        per.push_back(bind_one(a, rt, *cd, bi, b, timeline_binding_owner(a, b)));
+                    }
                     static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);
                     if (trace) {
                         size_t bound = 0;
@@ -340,6 +351,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                 }
                 const ClipData& d = *cd;
                 if (d.bindings.empty()) continue;
+                if (!d.meta_ready) d.ensure_meta();
                 values.resize(d.curve_count());
                 d.sample(smp.time, values.data());
                 const float phase = d.loop_phase(smp.time);
@@ -453,7 +465,9 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                     float v[4] = {0, 0, 0, 0};
                     int32_t obj = 0;
                     if (si == root_ps || si == root_qs) continue;  // written below, with the offsets
-                    if (b.is_pptr) {
+                    if (s.human_rotation()) {
+                        if (!d.read_human_rotation(bi, values.data(), phase, v)) continue;
+                    } else if (b.is_pptr) {
                         Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
                         obj = o ? o->instance_id : 0;
                     } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
@@ -464,13 +478,15 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                         for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
                         if (s.kind == Kind::Rotation) normalize_quat(v);
                     }
-                    if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
+                    if (phase && !s.discrete && !s.human_rotation()) d.apply_loop_pose(bi, phase, v);
                     SlotBlend& sb = rt.slot_blends[size_t(si)];
                     if (sb.layer_stamp != layer_stamp) touched.push_back(si);
                     float ref[4]{};
                     if (additive) {
                         const float* first = &refs[b.first_curve];
-                        if (s.kind == Kind::Rotation && b.attribute == kTransformEuler) {
+                        if (s.human_rotation()) {
+                            d.read_human_rotation(bi, refs.data(), 0, ref);
+                        } else if (s.kind == Kind::Rotation && b.attribute == kTransformEuler) {
                             const Quaternion q = euler_to_quat(first[0], first[1], first[2]);
                             ref[0] = q.x, ref[1] = q.y, ref[2] = q.z, ref[3] = q.w;
                         } else {
@@ -526,14 +542,14 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                     if (additive) {
                         float ref[4];
                         for (int i = 0; i < 4; i++) ref[i] = sb.ref_acc[i] / sb.w;
-                        if (s.kind == Kind::Rotation) {
+                        if (s.rotation()) {
                             normalize_quat(lv);
                             normalize_quat(ref);
-                            add_relative_rotation(res, base, lv, ref, w);
+                            add_relative_rotation(res, base, lv, ref, w, s.human_rotation());
                         } else {
                             for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - ref[i]) * w;
                         }
-                    } else if (s.kind == Kind::Rotation) {
+                    } else if (s.rotation()) {
                         normalize_quat(lv);
                         const float dot = base[0] * lv[0] + base[1] * lv[1] + base[2] * lv[2] + base[3] * lv[3];
                         const float sign = dot < 0 ? -1.0f : 1.0f;
@@ -573,6 +589,10 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
     }
 
     // The scene: every property the tracks' clips bind, the default where no clip animates it now.
+    auto* animator = legacy ? nullptr : static_cast<Animator*>(a);
+    auto* human = human_rig(animator);
+    const auto keep_rig = animator ? animator->human : nullptr;
+    if (human) human->begin_pose();
     const uint16_t writer_depth = legacy ? 0 : transform_depth(root);
     std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
     applied_scripts.clear();
@@ -596,12 +616,13 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
         const Kind kind = s.kind;
         const Property* prop = s.prop;
         const int32_t target = s.target;
-        const bool changed = write_slot(s, o, v, obj);
+        const bool changed = write_slot(s, o, v, obj, nullptr, false, nullptr, animated);
         if (changed) {
             if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
             if (slot_may_run_scripts(kind, prop) && !still_ours()) return;
         }
     }
+    if (human && human_rig(animator) == human && human->has_pose) apply_human(animator, *human);
     if (!applied_scripts.empty()) {
         if (applied_scripts.size() > 1) {
             std::sort(applied_scripts.begin(), applied_scripts.end());

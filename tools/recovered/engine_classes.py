@@ -53,7 +53,7 @@ ENGINE_CLASSES = {
     224: "UnityEngine.RectTransform", 225: "UnityEngine.CanvasGroup", 241: "UnityEngine.Audio.AudioMixer",
     231: "UnityEngine.SpringJoint2D", 243: "UnityEngine.Audio.AudioMixerGroup",
     245: "UnityEngine.Audio.AudioMixerSnapshot", 251: "UnityEngine.PlatformEffector2D",
-    320: "UnityEngine.Playables.PlayableDirector", 328: "UnityEngine.Video.VideoPlayer",
+    319: "UnityEngine.AvatarMask", 320: "UnityEngine.Playables.PlayableDirector", 328: "UnityEngine.Video.VideoPlayer",
     329: "UnityEngine.Video.VideoClip", 331: "UnityEngine.SpriteMask", 156049354: "UnityEngine.Grid",
     483693784: "UnityEngine.Tilemaps.TilemapRenderer", 1839735485: "UnityEngine.Tilemaps.Tilemap",
 }

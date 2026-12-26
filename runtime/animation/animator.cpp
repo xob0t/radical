@@ -24,6 +24,7 @@
 #include "animation/animator_internal.h"
 #include "animation/data.h"
 #include "animation/legacy.h"
+#include "animation/humanoid.h"
 #include "assets/asset_objects.h"
 #include "core/det_math.h"
 #include "core/env_switch.h"
@@ -250,6 +251,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->multi_pose.layer_weights.clear();
             invalidate_single_cache(*rt);
             rt->delta_position = {0, 0, 0};
+            rt->delta_rotation = {0, 0, 0, 1};
             rt->velocity = {0, 0, 0};
             pool.push_back(std::move(rt));
             return;
@@ -520,12 +522,15 @@ Vector3 root_at(const Contribution& c, uint32_t first_curve, float nt) {
 
 }  // namespace
 
-void add_relative_rotation(float* res, const float* base, const float* lv, const float* ref, float lw) {
+void add_relative_rotation(float* res, const float* base, const float* lv, const float* ref, float lw, bool spherical) {
     // base * (inverse(reference) * value), the difference scaled by the weight from identity.
     const Quaternion r{-ref[0], -ref[1], -ref[2], ref[3]};
     const Quaternion q = r * Quaternion{lv[0], lv[1], lv[2], lv[3]};
     float dq[4] = {q.x * lw, q.y * lw, q.z * lw, (q.w < 0 ? -1.0f : 1.0f) * (1 - lw) + q.w * lw};
-    normalize_quat(dq);
+    if (spherical) {
+        const auto step = unity_math::slerp_unclamped({0,0,0,1}, q, lw);
+        dq[0] = step.x, dq[1] = step.y, dq[2] = step.z, dq[3] = step.w;
+    } else normalize_quat(dq);
     const Quaternion o = Quaternion{base[0], base[1], base[2], base[3]} * Quaternion{dq[0], dq[1], dq[2], dq[3]};
     res[0] = o.x, res[1] = o.y, res[2] = o.z, res[3] = o.w;
     normalize_quat(res);
@@ -586,7 +591,7 @@ namespace {
 
 // Adds w * v into acc (a quaternion on the hemisphere of what acc holds so far, when `some` is set).
 void add_weighted(const Slot& s, float* acc, bool some, const float* v, float w) {
-    if (s.kind == Kind::Rotation && some) {
+    if (s.rotation() && some) {
         const float dot = acc[0] * v[0] + acc[1] * v[1] + acc[2] * v[2] + acc[3] * v[3];
         const float sign = dot < 0 ? -1.0f : 1.0f;
         for (int i = 0; i < 4; i++) acc[i] += sign * w * v[i];
@@ -665,7 +670,7 @@ namespace {
 // iterate only enabled curves (skipping per-binding std::binary_search and excluded bones) and
 // reuse the specialized non-additive hot loop. Weak-pointer validation prevents ABA aliasing.
 struct MaskClipKey {
-    const std::vector<uint32_t>* mask;
+    const Layer* mask;
     const ClipData* clip;
     bool operator==(const MaskClipKey& o) const { return mask == o.mask && clip == o.clip; }
 };
@@ -683,14 +688,14 @@ struct MaskClipEntry {
 };
 
 const MaskClipEntry& masked_clip_entry(const std::shared_ptr<const ControllerData>& data_owner,
-                                       const std::vector<uint32_t>& mask,
+                                       const Layer& mask,
                                        const std::shared_ptr<const ClipData>& clip_owner) {
     static std::unordered_map<MaskClipKey, MaskClipEntry, MaskClipKeyHash> cache;
-    static const std::vector<uint32_t>* last_mask = nullptr;
+    static const Layer* last_mask = nullptr;
     static const ClipData* last_clip = nullptr;
     static const MaskClipEntry* last_entry = nullptr;
 
-    const std::vector<uint32_t>* mp = &mask;
+    const Layer* mp = &mask;
     const ClipData* cp = clip_owner.get();
     if (last_entry && last_mask == mp && last_clip == cp && !last_entry->data_w.expired() &&
         !last_entry->clip_w.expired()) {
@@ -721,9 +726,11 @@ const MaskClipEntry& masked_clip_entry(const std::shared_ptr<const ControllerDat
     entry.active_bindings.reserve(binds.size());
     for (size_t bi = 0; bi < binds.size(); ++bi) {
         const Binding& b = binds[bi];
-        if (b.type_id != 4 || std::binary_search(mp->begin(), mp->end(), b.path)) {
-            entry.active_bindings.push_back(uint32_t(bi));
-        }
+        const auto& paths = mp->skeleton_mask;
+        if (b.type_id == 4 && paths && !std::binary_search(paths->begin(), paths->end(), b.path)) continue;
+        if (b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
+            !human_active(mask, b.attribute)) continue;
+        entry.active_bindings.push_back(uint32_t(bi));
     }
     cp->build_curve_subset(entry.active_bindings, entry.active_curves);
     auto [ins, _] = cache.emplace(key, std::move(entry));
@@ -1305,6 +1312,12 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
         }
         return;
     }
+    if (s.human_rotation()) {
+        const float sign = v[3] < 0 ? -1.f : 1.f;  // Identity default, aligned to the held pose.
+        for (int i = 0; i < 4; ++i) v[i] += (sign * s.def[i] - v[i]) * wd;
+        normalize_quat(v);
+        return;
+    }
     for (int i = 0; i < 4; i++) v[i] += (s.def[i] - v[i]) * wd;
     if (s.kind == Kind::Rotation) normalize_quat(v);
 }
@@ -1320,6 +1333,7 @@ void refresh_binding_defaults(AnimatorRuntime& rt) {
     }
     for (Slot& s : rt.slots) {
         if (s.kind == Kind::Root) continue;
+        if (s.kind == Kind::Human) continue;
         if (s.kind == Kind::AnimatorFloat) {
             s.def[0] = rt.data->parameters[s.index].default_float;
         } else if (Object* o = slot_target(s)) {
@@ -1427,6 +1441,8 @@ struct TransformPassGuard {
     }
 };
 
+}  // namespace
+
 bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t writer_depth, bool is_root) {
     if (!g_transform_claims.active || !target || kind > Kind::Scale) return true;
     auto& e = g_transform_claims.find_or_insert(target);
@@ -1435,6 +1451,8 @@ bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t wri
     if (writer_depth < e.min_depth[c]) e.min_depth[c] = writer_depth;
     return true;
 }
+
+namespace {
 
 bool has_same_bound_plan(const Animator* a, const AnimatorRuntime& rt, const Transform* root) {
     return rt.bound && root && root->instance_id == rt.bound_root_id &&
@@ -1493,6 +1511,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const float step = dt * a->speed;
     ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
     rt->prebound_only = false;
+    auto* human = a->avatar_id ? human_rig(a) : nullptr;
+    const auto keep_rig = a->human; // a callback may replace the Avatar mid-evaluation
+    if (human) human->begin_pose();
+    rt->delta_rotation = {0, 0, 0, 1};
 
     bool cull_visual = false;
     if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
@@ -1568,7 +1590,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     std::vector<PendingEvent>& events = scope.scratch->events;
     events.clear();
     std::vector<int32_t>& touched = scope.scratch->touched;
-    Vector3 root_delta{0, 0, 0};
+    Vector3 root_delta{0, 0, 0}, human_delta{};
     float base_wd = 1;  // the base layer's write-defaults weight
 
     auto lookup_clip_slots = [&](const AnimationClip* clip, const ClipData& d, uint32_t clip_index,
@@ -1659,7 +1681,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     else mode = AnimatorRuntime::FastBind::kRotQuat;
                 } else if (s.kind == Kind::Position || s.kind == Kind::Scale) {
                     mode = AnimatorRuntime::FastBind::kPosOrScale;
-                } else if (b.curves == 1) {
+                } else if (b.curves == 1 && !s.human_rotation()) {
                     mode = AnimatorRuntime::FastBind::kFloat1;
                 }
             }
@@ -1678,7 +1700,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     bool used_single_fast_path = false;
     bool same_pose = false;
     // A masked base layer needs the same per-binding selection as upper layers.
-    const bool single_unmasked = nlayers >= 1 && !has_active_upper_layer && !rt->data->layers[0].skeleton_mask;
+    auto masked = [human](const Layer& layer) {
+        return layer.skeleton_mask || (human && (layer.body_mask[0] != ~0u || layer.body_mask[1] != ~0u ||
+                                                (layer.body_mask[2] & 0x7ffffu) != 0x7ffffu));
+    };
+    const bool single_unmasked = nlayers >= 1 && !has_active_upper_layer && !masked(rt->data->layers[0]);
     if (single_unmasked && !needs_root_motion) {
         const StateMachine* sm = machine_of(*rt, 0);
         const MachineRuntime* mr = machine_rt(*rt, 0);
@@ -1840,7 +1866,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 sb.out_obj = 0;
                                 sb.out_obj_ptr = nullptr;
                                 sb.out_obj_flush_epoch = 0;
-                                if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
+                                if (s.human_rotation()) {
+                                    if (!d.read_human_rotation(bi, vals, phase, sb.out)) return;
+                                } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
                                     const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
                                     sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
                                     if (nlayers > 1) normalize_quat_inline(sb.out);
@@ -1865,7 +1893,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                     }
                                 }
                             }
-                            if (phase && !s.discrete) d.apply_loop_pose(bi, phase, sb.out);
+                            if (phase && !s.discrete && !s.human_rotation()) d.apply_loop_pose(bi, phase, sb.out);
                             if (track_hold) set_hold(s, sb, sb.out, sb.out_obj);
                             s.out_stamp = out_stamp;
                         };
@@ -2020,7 +2048,28 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
         const bool full_override = is_base_layer || (lw >= 1.0f && !additive);
         const auto& mask = rt->data->layers[l].skeleton_mask;
-        const bool has_mask = bool(mask);
+        const bool has_mask = masked(rt->data->layers[l]);
+        if (human && rt->root_motion && human_active(rt->data->layers[l], 0)) {
+            Vector3 translation{};
+            Quaternion rotation{0,0,0,1};
+            bool has_motion = false;
+            for (const Contribution& c : motions.list) {
+                if (c.events_only || !c.data) continue;
+                if (c.clip) c.clip->ensure_curves();
+                if (!c.data->meta_ready) c.data->ensure_meta();
+                for (int curve : c.data->motion_curves) has_motion |= curve >= 0;
+                human_motion(c, c.weight, human->avatar->data.scale, translation, rotation);
+            }
+            if (has_motion) {
+                const float w = is_base_layer ? 1.f : lw;
+                const float below = additive ? 1.f : 1.f - w;
+                human_delta = {below * human_delta.x + w * translation.x, below * human_delta.y + w * translation.y,
+                               below * human_delta.z + w * translation.z};
+                auto& q = rt->delta_rotation;
+                q = additive ? q * unity_math::slerp_unclamped({0,0,0,1}, rotation, w)
+                             : unity_math::slerp_unclamped(q, rotation, w);
+            }
+        }
         const bool has_root = rt->root_motion;
         Slot* slot_data = rt->slots.data();
         SlotBlend* blend_data = rt->slot_blends.data();
@@ -2045,7 +2094,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (!d.meta_ready) d.ensure_meta();
             if (!d.has_duplicate_slot_keys) {
                 const MaskClipEntry* mask_entry =
-                    (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, *mask, c.clip->data) : nullptr;
+                    (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, rt->data->layers[l], c.clip->data) : nullptr;
                 const std::vector<uint32_t>* active_mask_binds = mask_entry ? &mask_entry->active_bindings : nullptr;
                 if (active_mask_binds && active_mask_binds->empty()) continue;
                 const std::vector<int32_t>* compiled_map = nullptr;
@@ -2117,9 +2166,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         const uint32_t fc = b.first_curve;
                         const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (vals + fc);
                         if (!b.is_pptr) {
-                            if (kind == Kind::Rotation) {
+                            if (s.rotation()) {
                                 float qv[4];
-                                if (b.type_id == 4 && b.attribute == kTransformEuler) {
+                                if (s.human_rotation()) {
+                                    if (!d.read_human_rotation(bi, vals, phase, qv)) return;
+                                } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
                                     const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
                                     qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                                     normalize_quat_inline(qv);
@@ -2132,7 +2183,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                     if (n2 != 1.0f) normalize_quat_inline(qv);
 #endif
                                 }
-                                if (loop_deltas) {
+                                if (loop_deltas && !s.human_rotation()) {
                                     const Vector4& ld = loop_deltas[bi];
                                     if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
                                         const Quaternion r = unity_math::qnormalize(
@@ -2163,7 +2214,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             } else {
                                 sb.out[0] = sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
                                 for (int k = 0; k < b.curves && k < 4; k++) sb.out[k] = src[k];
-                                if (phase && !s.discrete) d.apply_loop_pose(bi, phase, sb.out);
+                                if (phase && !s.discrete && !s.human_rotation()) d.apply_loop_pose(bi, phase, sb.out);
                             }
                             sb.out_obj = 0;
                             sb.out_obj_ptr = nullptr;
@@ -2309,16 +2360,18 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             s.out_stamp = out_stamp;
                             return;
                         }
-                        if (kind == Kind::Rotation) {
+                        if (s.rotation()) {
                             float qv[4];
-                            if (b.type_id == 4 && b.attribute == kTransformEuler) {
+                            if (s.human_rotation()) {
+                                if (!d.read_human_rotation(bi, vals, phase, qv)) return;
+                            } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
                                 const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
                                 qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                             } else {
                                 qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
                                 if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
                             }
-                            if (loop_deltas) {
+                            if (loop_deltas && !s.human_rotation()) {
                                 const Vector4& ld = loop_deltas[bi];
                                 if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
                                     const Quaternion r = unity_math::qnormalize(
@@ -2399,7 +2452,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                     const uint32_t fc = b.first_curve;
                     // Constant curve without loop-pose offset has identical value and ref pose: delta is 0.
-                    if (fc >= const_base && phase == 0.0f && !b.is_pptr && !s.discrete) return;
+                    if (fc >= const_base && phase == 0.0f && !b.is_pptr && !s.discrete && kind != Kind::Human) return;
                     SlotBlend& sb = blend_data[size_t(si)];
                     const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (vals + fc);
                     const float* const rsrc = (fc >= const_base) ? (const_data + (fc - const_base)) : (rvals + fc);
@@ -2435,9 +2488,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         s.out_stamp = out_stamp;
                         return;
                     }
-                    if (kind == Kind::Rotation) {
+                    if (s.rotation()) {
                         float v[4], ref[4];
-                        if (b.type_id == 4 && b.attribute == kTransformEuler) {
+                        if (s.human_rotation()) {
+                            if (!d.read_human_rotation(bi, vals, phase, v)) return;
+                            d.read_human_rotation(bi, rvals, 0, ref);
+                        } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
                             const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
                             const Quaternion rq = euler_to_quat(rsrc[0], rsrc[1], rsrc[2]);
                             v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
@@ -2450,8 +2506,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 normalize_quat_inline(ref);
                             }
                         }
-                        if (phase) d.apply_loop_pose(bi, phase, v);
-                        add_relative_rotation(sb.out, base, v, ref, lw);
+                        if (phase && !s.human_rotation()) d.apply_loop_pose(bi, phase, v);
+                        add_relative_rotation(sb.out, base, v, ref, lw, s.human_rotation());
                     } else if (kind == Kind::Position || kind == Kind::Scale) {
                         float v0 = src[0], v1 = src[1], v2 = src[2];
                         if (loop_deltas) {
@@ -2508,7 +2564,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             if (!d.meta_ready) d.ensure_meta();
             ++active_clips_in_layer;
             const MaskClipEntry* mask_entry =
-                (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, *mask, c.clip->data) : nullptr;
+                (has_mask && c.clip && c.clip->data) ? &masked_clip_entry(rt->data, rt->data->layers[l], c.clip->data) : nullptr;
             const std::vector<uint32_t>* active_mask_binds = mask_entry ? &mask_entry->active_bindings : nullptr;
             if (active_mask_binds && active_mask_binds->empty()) continue;
             const uint32_t const_base = d.streamed_count + d.dense_count;
@@ -2578,16 +2634,18 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const uint32_t fc = b.first_curve;
                     const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (vals + fc);
                     if (!b.is_pptr && !s.discrete) {
-                        if (kind == Kind::Rotation) {
+                        if (s.rotation()) {
                             float qv[4];
-                            if (b.type_id == 4 && b.attribute == kTransformEuler) {
+                            if (s.human_rotation()) {
+                                if (!d.read_human_rotation(bi, vals, phase, qv)) return;
+                            } else if (b.type_id == 4 && b.attribute == kTransformEuler) {
                                 const Quaternion q = euler_to_quat(src[0], src[1], src[2]);
                                 qv[0] = q.x, qv[1] = q.y, qv[2] = q.z, qv[3] = q.w;
                             } else {
                                 qv[0] = src[0], qv[1] = src[1], qv[2] = src[2], qv[3] = src[3];
                                 if (!(unit_const_q && fc >= const_base)) normalize_quat_inline(qv);
                             }
-                            if (loop_deltas) {
+                            if (loop_deltas && !s.human_rotation()) {
                                 const Vector4& ld = loop_deltas[bi];
                                 if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
                                     const Quaternion r = unity_math::qnormalize(
@@ -2820,7 +2878,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (si < 0) return;
                 const Slot& s = slot_data[size_t(si)];
                 const Binding& b = bind_data[bi];
-                if (has_mask && !active_mask_binds && b.type_id == 4 &&
+                if (mask && !active_mask_binds && b.type_id == 4 &&
                     !std::binary_search(mask->begin(), mask->end(), b.path))
                     return;
                 if (s.kind == Kind::Root) {
@@ -2857,9 +2915,14 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float* const src = (fc >= const_base) ? (const_data + (fc - const_base)) : (vals + fc);
                     pobj = d.resolve_pptr_fast(round_pptr_index(src[0]), flush_epoch, &obj);
                 } else {
-                    value_of(vals, v);
-                    if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
-                    if (additive) value_of(rvals, ref);
+                    if (s.human_rotation()) {
+                        if (!d.read_human_rotation(bi, vals, phase, v)) return;
+                        d.read_human_rotation(bi, rvals, 0, ref);
+                    } else {
+                        value_of(vals, v);
+                        if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
+                        if (additive) value_of(rvals, ref);
+                    }
                 }
                 SlotBlend& sb = blend_data[size_t(si)];
                 if (sb.layer_stamp != layer_stamp) touched.push_back(si);
@@ -2887,7 +2950,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             // The layer's value from an accumulation: the weighted values, plus the default for wd_rest.
             auto layer_value = [&](const float* acc, float* out) {
                 const float total = sb.w + wd_rest;
-                if (s.kind == Kind::Rotation) {
+                if (s.rotation()) {
                     if (total > 0.0f) {
                         if (wd_rest > 0.0f) {
                             const float dot =
@@ -2992,13 +3055,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         res_obj = base_obj;
                         res_obj_ptr = base_obj_ptr;
                     }
-                } else if (s.kind == Kind::Rotation) {
-                    add_relative_rotation(res, base, lv, ref, lw);
+                } else if (s.rotation()) {
+                    add_relative_rotation(res, base, lv, ref, lw, s.human_rotation());
                 } else {
                     for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - ref[i]) * lw;
                 }
             } else {
-                if (s.kind == Kind::Rotation) {
+                if (s.rotation()) {
                     const float dot = base[0] * lv[0] + base[1] * lv[1] + base[2] * lv[2] + base[3] * lv[3];
                     const float sign = dot < 0 ? -1.0f : 1.0f;
                     for (int i = 0; i < 4; i++) res[i] = base[i] * (1 - lw) + sign * lv[i] * lw;
@@ -3062,7 +3125,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     rt->velocity = {0, 0, 0};
     if (rt->root_motion && a->game_object) {
         if (Transform* t = a->game_object->transform()) {
-            const Vector3 wd = t->transform_vector(root_delta);
+            const Vector3 wd = t->transform_vector({root_delta.x + human_delta.x, root_delta.y + human_delta.y,
+                                                     root_delta.z + human_delta.z});
             rt->delta_position = wd;
             const float ts = unscaled ? 1.0f : time_scale;
             if (dt > 0.0f) rt->velocity = {wd.x / dt * ts, wd.y / dt * ts, wd.z / dt * ts};
@@ -3174,7 +3238,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     }
                 }
                 local_written++;
-                const bool changed = write_slot(s, o, v, obj, pre_wrap, true, resolved_pre_obj(si, animated, obj));
+                const bool changed = write_slot(s, o, v, obj, pre_wrap, true, resolved_pre_obj(si, animated, obj), animated);
                 if (changed) {
                     if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
                     else if (kind == Kind::MaterialRef) rt->written_valid = false;
@@ -3375,7 +3439,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 Object* pre_obj = (kind == Kind::Sprite || kind == Kind::MaterialRef || kind == Kind::ManagedObject)
                                       ? resolved_pre_obj(si, animated, obj)
                                       : nullptr;
-                const bool changed = write_slot(s, o, v, obj, pre_wrap, true, pre_obj);
+                const bool changed = write_slot(s, o, v, obj, pre_wrap, true, pre_obj, animated);
                 if (!shared_tx && dom < kAnimWriteDomainCount) {
                     s.wrote_valid = true;
                     if (!animated && base_wd >= 1.0f) {
@@ -3473,6 +3537,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         rt->written_valid = false;
     }
 
+    if (!cull_visual && human && human_rig(a) == human && human->has_pose) {
+        const bool skip = skip_unchanged_enabled();
+        if (!skip || human->dirty || human->write_epoch != anim_write_epoch(AnimWriteDomain::Transform))
+            apply_human(a, *human, skip ? anim_write_eps() : 0.f);
+    }
+
     // OnAnimatorMove, or the motion applied to the Transform.
     if (rt->root_motion && a->game_object) {
         if (rt->has_on_animator_move) {
@@ -3497,7 +3567,39 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const Vector3 p = t->position();
                     t->set_position({p.x + rt->delta_position.x, p.y + rt->delta_position.y, p.z + rt->delta_position.z});
                 }
+                const auto& dq = rt->delta_rotation;
+                if ((dq.x != 0 || dq.y != 0 || dq.z != 0) &&
+                    (!t->anim_shared || allow_controller_transform_write(t, Kind::Rotation, get_anim_depth(), true))) {
+                    t->set_rotation(t->rotation() * rt->delta_rotation);
+                }
             }
+        }
+    }
+
+    if (!cull_visual && human && human_rig(a) == human) {
+        // Callbacks can replace the avatar, destroy bones or retire the Animator itself.
+        for (size_t layer = 0; layer < nlayers; ++layer) {
+            if (!rt->data->layers[layer].ik_pass || (layer && rt->layer_weights[layer] <= 0)) continue;
+            begin_ik(a, *human);
+            std::vector<int32_t> receivers;
+            for (Component* c : a->game_object->components)
+                if (c && c->class_id == ClassID::MonoBehaviour) receivers.push_back(c->instance_id);
+            for (int32_t sid : receivers) {
+                auto* mb = fast_object_cast<MonoBehaviour>(find_object(sid));
+                if (!mb || !mb->enabled || mb->destroying) continue;
+                auto* m = cached_on_animator_ik(mb->managed_class.load());
+                Il2CppObject* w = m ? managed::bound_wrapper(mb) : nullptr;
+                if (!w) continue;
+                int32_t index = int32_t(layer);
+                void* args[] = {&index};
+                ran_scripts = true;
+                const bool previous = human->in_ik;
+                human->in_ik = true;
+                managed::invoke(m, w, il2cpp::il2cpp_method_get_param_count(m) ? args : nullptr, "OnAnimatorIK");
+                human->in_ik = previous;
+                if (!still_ours() || human_rig(a) != human) return true;
+            }
+            solve_ik(*human);
         }
     }
 
@@ -3994,7 +4096,7 @@ void prebind_runnable_animators(int which) {
             flush_epoch = graveyard_flush_epoch();
             asset_epoch = anim_asset_retire_epoch();
             for (const Slot& ps : probe.slots) {
-                if (ps.kind == Kind::Root || ps.kind == Kind::AnimatorFloat) continue;
+                if (ps.kind == Kind::Root || ps.kind == Kind::AnimatorFloat || ps.kind == Kind::Human) continue;
                 bool already = false;
                 if (same_plan) {
                     for (const Slot& s : rt->slots) {
@@ -4072,7 +4174,7 @@ void prebind_for_timeline_writes(int which, const Transform* scope_root, const s
         // without mutating `bound`, `slots`, or `revalidate` ahead of actual evaluation.
         AnimatorRuntime* rt = existing;
         for (const Slot* ts : written_slots) {
-            if (!ts || ts->kind == Kind::Root || ts->kind == Kind::AnimatorFloat) continue;
+            if (!ts || ts->kind == Kind::Root || ts->kind == Kind::AnimatorFloat || ts->kind == Kind::Human) continue;
             Object* o = find_object(ts->target);
             if (!o || o->destroyed || o->destroying) continue;
             const Transform* target_tr = slot_target_transform(*ts, o);
@@ -4361,6 +4463,7 @@ void write_defaults(Animator* a) {
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
     if (!rt || !rt->bound || rt->prebound_only) return;
+    if (auto* r = human_rig(a)) r->begin_pose();
     rt->written_valid = false;
     const int32_t id = a->instance_id;
     for (size_t i = 0; i < rt->slots.size(); i++) {
@@ -4375,6 +4478,7 @@ void write_defaults(Animator* a) {
                 return;
         }
     }
+    if (auto* r = human_rig(a); r && r->has_pose) apply_human(a, *r);
 }
 
 void rebind(Animator* a) {
@@ -4726,6 +4830,11 @@ bool has_root_motion(Animator* a) {
     if (!rt) return false;
     if (!rt->bound) return a->apply_root_motion || go_has_on_animator_move(a->game_object);
     return rt->root_motion;
+}
+
+Quaternion delta_rotation(Animator* a) {
+    const AnimatorRuntime* rt = rt_of(a);
+    return rt ? rt->delta_rotation : Quaternion{0, 0, 0, 1};
 }
 
 Vector3 delta_position(Animator* a) {

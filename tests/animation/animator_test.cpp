@@ -41,6 +41,8 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "core/animation_curve.h"
 #include "render/visibility.h"
 #include "animation/data.h"
+#include "animation/humanoid.h"
+#include "animation/animator_internal.h"
 #include "animation/objects.h"
 #include "animation/legacy.h"
 #include "animation/timeline.h"
@@ -62,6 +64,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "serialize/program.h"
 
 using namespace radical;
 
@@ -209,6 +212,466 @@ Animator* make_animator(const char* name, RuntimeAnimatorController* c) {
     a->controller = c;
     a->ensure_initialized();
     return a;
+}
+
+void test_avatar_data() {
+    // A minimal AvatarConstant with nested OffsetPtr.data, a variable-size staticvector and
+    // fields following it. The real-player probe additionally covers the full serialized asset.
+    serialize::TypeTree tree;
+    auto node = [&](int level, const char* type, const char* name, int size = -1) {
+        tree.add_node(uint8_t(level), type, name, size, 0, 1, 0);
+    };
+    node(0, "AvatarConstant", "Base");
+    node(1, "OffsetPtr", "m_Human");
+    node(2, "Human", "data");
+    node(3, "staticvector", "m_HumanBoneIndex");
+    node(4, "Array", "Array");
+    node(5, "int", "size", 4);
+    node(5, "int", "data", 4);
+    node(3, "float", "m_Scale", 4);
+    node(1, "int", "m_RootMotionBoneIndex", 4);
+    expect(tree.finish(), "avatar type tree is well formed");
+    auto program = serialize::Program::compile(tree, anim::AvatarData::fields, nullptr);
+    const uint32_t data[] = {2, 1, 7, 0x40000000, 3};
+    auto* bytes = reinterpret_cast<const uint8_t*>(data);
+    serialize::ByteReader reader(bytes, sizeof data);
+    anim::AvatarData avatar;
+    expect(program && program->run(reader, &avatar, 0) && avatar.body == std::vector<int32_t>({1,7}) &&
+           avatar.scale == 2 && avatar.motion_index == 3 && !avatar.is_human(),
+           "AvatarConstant reads typed vectors and scalar fields safely with a missing skeleton");
+    serialize::ByteReader truncated(bytes, sizeof data - 1);
+    expect(program && !program->run(truncated, &avatar, 0), "reject truncated avatar data");
+}
+
+// Simulate the four signatures on distinct classes so we exercise the actual method cache.
+void test_ik_signatures() {
+    struct Signature { int type; bool byref; };
+    static Signature signatures[] = {{IL2CPP_TYPE_STRING, false}, {IL2CPP_TYPE_I4, true},
+                                     {IL2CPP_TYPE_I4, false}, {IL2CPP_TYPE_VOID, false}};
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+        if (*iter) return nullptr;
+        *iter = k;
+        return reinterpret_cast<const MethodInfo*>(k);
+    };
+    il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) { return true; };
+    il2cpp::il2cpp_method_get_name = [](const MethodInfo*) { return "OnAnimatorIK"; };
+    il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
+        return reinterpret_cast<const Signature*>(m)->type != IL2CPP_TYPE_VOID;
+    };
+    il2cpp::il2cpp_method_get_return_type = [](const MethodInfo*) {
+        return reinterpret_cast<const Il2CppType*>(&signatures[3]);
+    };
+    il2cpp::il2cpp_method_get_param = [](const MethodInfo* m, uint32_t) {
+        return reinterpret_cast<const Il2CppType*>(m);
+    };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) { return reinterpret_cast<const Signature*>(t)->type; };
+    il2cpp::il2cpp_type_is_byref = [](const Il2CppType* t) { return reinterpret_cast<const Signature*>(t)->byref; };
+    auto accepts = [](int i) { return anim::cached_on_animator_ik(reinterpret_cast<Il2CppClass*>(&signatures[i])); };
+    expect(!accepts(0) && !accepts(1) && accepts(2) && accepts(3), "OnAnimatorIK rejects string and ref int");
+    il2cpp::il2cpp_class_get_parent = nullptr;
+    il2cpp::il2cpp_class_get_methods = nullptr;
+    il2cpp::il2cpp_method_is_instance = nullptr;
+    il2cpp::il2cpp_method_get_name = nullptr;
+    il2cpp::il2cpp_method_get_param_count = nullptr;
+    il2cpp::il2cpp_method_get_return_type = nullptr;
+    il2cpp::il2cpp_method_get_param = nullptr;
+    il2cpp::il2cpp_type_get_type = nullptr;
+    il2cpp::il2cpp_type_is_byref = nullptr;
+}
+
+void test_human_layers() {
+    auto clip = [](float sign, bool additive = false) {
+        auto d = std::make_shared<anim::ClipData>();
+        auto curve = [&](uint32_t attr, float v, float end) {
+            anim::Binding b;
+            b.type_id = int32_t(ClassID::Animator);
+            b.attribute = attr;
+            b.custom_type = anim::kCustomAnimatorMuscle;
+            b.first_curve = d->streamed_count;
+            d->bindings.push_back(b);
+            add_streamed_curve(*d, {{0,v}, {1,end}}, true);
+        };
+        curve(0, 0, 1);
+        curve(4, 0, .0001f);
+        curve(6, 1, 1);
+        if (sign) {
+            curve(28, .25f, .25f);
+            for (uint32_t q : {10u, 31u}) {
+                // Sparse, out of order RootQ and left hand GoalQ.
+                if (additive) {
+                    curve(q+3, 1, .5f);
+                    curve(q, 0, .8660254f);
+                } else {
+                    curve(q+3, sign*.8f, sign*.8f);
+                    curve(q+1, sign*.6f, sign*.6f);
+                }
+            }
+        }
+        return make_clip("HumanLayer", 1, false, d);
+    };
+    auto* base = clip(1);
+    auto* flipped = clip(-1);
+    auto* empty = clip(0);
+    auto* delta = clip(1, true);
+    anim::StateMachine lower, over, add;
+    lower.states = {state("Base", 0), state("Flip", 1), state("Empty", 2), state("Mix", 0)};
+    anim::BlendNode node, left, right;
+    node.type = anim::kBlend1D;
+    node.param_x = h("Mix");
+    node.children = {1, 2};
+    node.thresholds = {0, 1};
+    left.clip_index = 0;
+    right.clip_index = 1;
+    lower.states[3].blend_trees[0].nodes = {node, left, right};
+    over.states = {state("Override", 1)};
+    add.states = {state("Add", 3)};
+    anim::Layer replace, plus;
+    replace.state_machine = 1;
+    plus.state_machine = 2;
+    plus.blending = anim::kLayerAdditive;
+    replace.default_weight = plus.default_weight = 0;
+    auto* ctrl = make_ctrl({base, flipped, empty, delta}, {{h("Mix"), anim::kParamFloat, .5f}},
+                           {lower, over, add}, {anim::Layer{}, replace, plus});
+    Avatar avatar;
+    avatar.data.body.assign(25, -1);
+    avatar.data.body[0] = 0;
+    avatar.data.body[anim::native_bone(17)] = 1;
+    avatar.data.skeleton.ids = {h("Hip"), h("Hand")};
+    avatar.data.human.nodes = {{-1,-1}, {-1,-1}};
+    avatar.data.scale = INFINITY;
+    expect(!avatar.data.is_human(), "infinite avatar scale rejected");
+    avatar.data.scale = 1;
+    auto* a = make_animator("Layers", ctrl);
+    auto* root = a->game_object->transform();
+    auto* hip = make_go("Hip", root)->transform();
+    auto* end = make_go("Hand", root)->transform();
+    end->set_local_position({2,0,0});
+    end->set_local_rotation({.6f,0,0,.8f});
+    a->set_avatar(&avatar);
+    anim::update_one(a, 0);
+    auto* rig = anim::human_rig(a);
+    expect(rig->joints[17].transform == end, "hand goal maps to a live joint");
+    auto pose = [&] { return near(hip->local_rotation.y, .6f) && near(std::fabs(rig->values[32]), .6f); };
+    anim::cross_fade(a, h("Flip"), 1, 0, 0, 0, true);
+    anim::update_one(a, 0);
+    anim::update_one(a, .5f);
+    expect(pose(), "antipodal RootQ and GoalQ crossfade on the short arc");
+    anim::play(a, h("Mix"), 0, 0, false);
+    anim::update_one(a, 0);
+    expect(pose(), "antipodal blend tree preserves RootQ and GoalQ");
+    anim::play(a, h("Base"), 0, 0, false);
+    anim::set_layer_weight(a, 1, .5f);
+    anim::update_one(a, 0);
+    expect(pose(), "antipodal partial override preserves RootQ and GoalQ");
+    anim::set_layer_weight(a, 1, 0);
+    anim::set_layer_weight(a, 2, .25f);
+    anim::update_one(a, 1);
+    expect(near(hip->local_rotation.x, .8f * std::sin(.2617994f)) &&
+           near(hip->local_rotation.z, -.6f * std::sin(.2617994f)) &&
+           near(rig->values[33], hip->local_rotation.z), "additive layer composes a quarter of the relative turn");
+    anim::set_layer_weight(a, 2, 0);
+    anim::play(a, h("Flip"), 0, 0, false);
+    anim::update_one(a, 0);
+    anim::cross_fade(a, h("Empty"), 1, 0, 0, 0, true);
+    anim::update_one(a, 0);
+    anim::update_one(a, .5f);
+    expect(near(hip->local_rotation.y, .31622777f), "Write Defaults aligns identity with negative-w RootQ");
+    anim::update_one(a, .5f);
+    auto fallback = [&] {
+        anim::begin_ik(a, *rig);
+        return !rig->present[28] && !rig->present[32] && near(rig->goals[2].position.x, 2) &&
+               near(rig->goals[2].rotation.x, .6f);
+    };
+    expect(fallback(), "unkeyed state uses the current hand transform for both IK goals");
+    anim::play(a, h("Base"), 0, 0, false);
+    anim::update_one(a, 0);
+    expect(rig->present[28] && rig->present[32], "authored IK goal is present again");
+    anim::write_defaults(a);
+    expect(fallback(), "explicit Write Defaults does not author an IK goal");
+
+    PlayableDirector director;
+    auto timeline = [&](Animator* target) {
+        anim::set_timeline_pose(target, director.instance_id,
+                                {{{base->instance_id, 0, .5f}, {flipped->instance_id, 0, .5f}}});
+        anim::apply_timeline_now(target);
+    };
+    timeline(a);
+    expect(pose(), "Timeline applies humanoid pose over controller");
+    anim::prune_timeline_clips(a, director.instance_id, {});
+    anim::release_timeline(a, director.instance_id);
+    anim::write_defaults(a);
+    expect(near(hip->local_rotation.w, 1), "retiring Timeline slots preserves neutral controller RootQ");
+    auto* cutscene = make_animator("Cutscene", nullptr);
+    auto* cut_hip = make_go("Hip", cutscene->game_object->transform())->transform();
+    cutscene->set_avatar(&avatar);
+    timeline(cutscene);
+    expect(near(cut_hip->local_rotation.y, .6f), "controllerless Timeline creates a rig and rotates the hip");
+    anim::release_timeline(cutscene, director.instance_id);
+    player::destroy_immediate(cutscene->game_object);
+
+    auto* parent = make_animator("Parent", nullptr);
+    root->set_parent(parent->game_object->transform(), false);
+    auto driven = std::make_shared<anim::ClipData>();
+    anim::Binding rotation;
+    rotation.type_id = 4;
+    rotation.attribute = anim::kTransformRotation;
+    rotation.path = h("Layers/Hip");
+    rotation.curves = 4;
+    driven->bindings.push_back(rotation);
+    driven->constants = {.6f,0,0,.8f};
+    auto* claimed = make_clip("Claim", 1, false, driven);
+    anim::set_timeline_pose(parent, director.instance_id, {{{claimed->instance_id, 0, 1}}});
+    step(1, 0);
+    expect(near(hip->local_rotation.x, .6f), "ancestor Timeline keeps its claim on a humanoid bone");
+    anim::release_timeline(parent, director.instance_id);
+    step(1, 0);
+    expect(near(hip->local_rotation.y, .6f), "stationary rig resumes writing when the claim expires");
+    root->set_parent(nullptr, false);
+    player::destroy_immediate(parent->game_object);
+    delete claimed;
+
+    a->apply_root_motion = true;
+    anim::rebind(a);
+    anim::set_layer_weight(a, 1, .5f);
+    anim::update_one(a, 0);
+    anim::update_one(a, .5f);
+    const auto dq = anim::delta_rotation(a);
+    expect(near(anim::delta_position(a).x, .5f) && near(dq.y, .00005f, 1e-7f),
+           "upper override blends root motion instead of summing it");
+    expect(dq.w == 1 && near(root->rotation().y, .00005f, 1e-7f), "slow root rotation survives rounded w");
+    auto builtin = reinterpret_cast<void (*)(intptr_t)>(
+        icalls::registered_for_test("UnityEngine.Animator::ApplyBuiltinRootMotion_Injected(System.IntPtr)"));
+    if (builtin) builtin(intptr_t(a));
+    expect(builtin && near(root->position().x, 1) && near(root->rotation().y, .0001f, 1e-7f),
+           "ApplyBuiltinRootMotion applies translation and slow rotation");
+    player::destroy_immediate(a->game_object);
+    delete ctrl;
+    for (auto* c : {base, flipped, empty, delta}) delete c;
+}
+
+void test_humanoid() {
+    auto clip = [](float start, float end) {
+        auto d = std::make_shared<anim::ClipData>();
+        auto curve = [&](uint32_t attr, float a, float b) {
+            anim::Binding binding;
+            binding.type_id = int32_t(ClassID::Animator);
+            binding.attribute = attr;
+            binding.custom_type = anim::kCustomAnimatorMuscle;
+            binding.first_curve = d->streamed_count;
+            d->bindings.push_back(binding);
+            add_streamed_curve(*d, {{0, a}, {1, b}}, true);
+        };
+        curve(42, start, end);
+        curve(43, start, end);
+        curve(7, .2f, .2f);
+        curve(8, .75f, .75f);
+        curve(11, .6f, .6f);
+        curve(13, .8f, .8f);
+        curve(0, 0, 1);
+        curve(137, .1f, .1f);
+        curve(28, .75f, .75f);
+        return make_clip("Pose", 1, false, d);
+    };
+    auto* base = clip(-.5f, -.5f);
+    auto* upper = clip(.5f, 1.f);
+    anim::StateMachine lower, over, add;
+    lower.states = {state("A", 0), state("B", 1), state("Mix", 0)};
+    anim::BlendNode node, left, right;
+    node.type = anim::kBlend1D;
+    node.param_x = h("Mix");
+    node.children = {1, 2};
+    node.thresholds = {0, 1};
+    left.clip_index = 0;
+    right.clip_index = 1;
+    lower.states[2].blend_trees[0].nodes = {node, left, right};
+    over.states = {state("Override", 1)};
+    add.states = {state("Add", 1)};
+    anim::Layer replace, plus;
+    replace.state_machine = 1;
+    replace.body_mask[0] = 1u << 1;
+    plus.state_machine = 2;
+    plus.blending = anim::kLayerAdditive;
+    plus.body_mask[0] = 1u << 2;
+    replace.default_weight = plus.default_weight = 0;
+    auto* ctrl = make_ctrl({base, upper}, {{h("Mix"), anim::kParamFloat, .25f}},
+                           {lower, over, add}, {anim::Layer{}, replace, plus});
+    auto* a = make_animator("Human", ctrl);
+    auto* root = a->game_object->transform();
+    auto* hips = make_go("Pelvis", root)->transform();
+    auto* spine = make_go("Torso", hips)->transform();
+    auto* finger = make_go("Finger", spine)->transform();
+    Avatar generic;
+    a->set_avatar(&generic);
+    expect(!anim::human_rig(a), "generic Avatar has no humanoid bindings");
+    auto* avatar = new Avatar();
+    auto& d = avatar->data;
+    d.scale = 2;
+    d.tdof = true;
+    d.body.assign(25, -1);
+    d.body[0] = 0;
+    d.body[7] = 1;
+    d.left = {2};
+    d.skeleton.ids = {h("Pelvis/Torso"), h("Pelvis"), 0};
+    d.names = {h("Torso"), h("Pelvis"), h("Finger")};
+    d.human.nodes = {{-1, -1}, {0, 0}, {1, -1}};
+    d.to_avatar = {1, 0, 2};
+    d.human_pose.resize(3);
+    d.human_pose[1].t = {0, .25f, 0};
+    auto& axes = d.human.axes.emplace_back();
+    axes.pre = {0, 0, .6f, .8f};
+    axes.post = {0, 0, .6f, .8f};
+    axes.sign.z = -1;
+    axes.min.z = -1;
+    axes.max.z = 1.5f;
+    a->set_avatar(avatar);
+    expect(anim::human_bone(a, 7) == spine && anim::human_bone(a, 24) == finger &&
+           !anim::human_bone(a, -1) && !anim::human_bone(a, 55) && !anim::human_bone(a, 8),
+           "humanoid resolves remapped paths, hand names, invalid and missing bones");
+    expect(anim::native_bone(54) == 9 && anim::mono_bone(10) == 9 && anim::native_bone(24) == 25,
+           "native HumanTrait inserts UpperChest after Chest");
+    anim::update_one(a, 0);
+    expect(near(spine->local_rotation.z, std::sin(.25f)), "negative muscle uses min, sign, pre and inverse post");
+    expect(near(hips->local_position.x, .4f) && near(hips->local_position.y, 1.5f) &&
+           near(hips->local_rotation.y, .6f) && near(hips->local_rotation.w, .8f),
+           "RootT scales to avatar units and RootQ rotates the hips");
+    expect(near(spine->local_position.x, .056f) && near(spine->local_position.y, .442f),
+           "TDoF offsets the skeleton pose in the joint frame");
+    auto* mapped = anim::human_rig(a);
+    mapped->joints[7].axes.length = 123;
+    Avatar unrelated;
+    expect(set_instance_id(&unrelated, 12345678) && anim::human_rig(a)->joints[7].axes.length == 123 &&
+           mapped->id_epoch == instance_id_change_epoch(), "unrelated ID changes validate without remapping joints");
+    const auto version = spine->transform_version;
+    anim::update_one(a, 0);
+    expect(version == spine->transform_version, "unchanged muscle pose skips Transform writes");
+    spine->set_local_rotation({0,0,0,1});
+    anim::update_one(a, 0);
+    expect(near(spine->local_rotation.z, std::sin(.25f)), "external bone edit invalidates write skip");
+    anim::set_layer_weight(a, 1, 1);
+    anim::set_layer_weight(a, 2, .5f);
+    anim::update_one(a, .5f);
+    auto* rig = anim::human_rig(a);
+    expect(near(rig->values[42], .75f) && near(rig->values[43], -.375f) &&
+           near(spine->local_rotation.z, -std::sin(.5625f)), "human mask splits override and additive muscle slots");
+    anim::set_layer_weight(a, 1, 0);
+    anim::set_layer_weight(a, 2, 0);
+    anim::cross_fade(a, h("B"), 1, 0, 0, 0, true);
+    anim::update_one(a, 0);
+    anim::update_one(a, .5f);
+    expect(near(rig->values[42], .125f), "crossfade blends before applying asymmetric limits");
+    anim::play(a, h("Mix"), 0, 0, false);
+    anim::update_one(a, 0);
+    expect(near(rig->values[42], -.25f), "blend tree weights act in muscle space");
+    a->apply_root_motion = true;
+    anim::rebind(a);
+    anim::play(a, h("A"), 0, 0, false);
+    anim::update_one(a, 0);
+    anim::update_one(a, .25f);
+    expect(near(root->local_position.x, .5f) && near(anim::delta_position(a).x, .5f), "motion uses human scale");
+    anim::write_defaults(a);
+    expect(near(spine->local_rotation.z, 0) && near(hips->local_position.y, 2), "write defaults restores neutral muscles");
+
+    anim::update_one(a, 0);
+    anim::Layer mask;
+    mask.body_mask[0] = mask.body_mask[2] = 0;
+    mask.body_mask[1] = (1u << (60-32)) | (1u << (58-32));
+    expect(anim::human_active(mask, 97) && anim::human_active(mask, 116) && !anim::human_active(mask, 117) &&
+           anim::human_active(mask, 28) && !anim::human_active(mask, 35) && !anim::human_active(mask, 137),
+           "controller body masks separate hand, finger and translation groups");
+    for (int k = 0; k < 4; ++k) {
+        const int id = k < 2 ? 1+k : 11+k;
+        auto* joint = make_go("Upper", root)->transform();
+        auto* middle = make_go("Lower", joint)->transform();
+        auto* tip = make_go("End", middle)->transform();
+        middle->set_local_position({1,0,0});
+        tip->set_local_position({1,0,0});
+        rig->joints[id].transform = joint;
+        rig->joints[id+2].transform = middle;
+        rig->joints[id+4].transform = tip;
+        anim::begin_ik(a, *rig);
+        auto& g = rig->goals[k];
+        if (k == 2) expect(near(g.position.x, root->position().x + 1.5f), "hand goal comes from the clip");
+        g.position = {root->position().x+1, 1, 0};
+        g.rotation = {0,.6f,0,.8f};
+        g.rotation_weight = g.position_weight = 1;
+        const auto before = anim_write_epoch(AnimWriteDomain::Transform);
+        anim::solve_ik(*rig);
+        expect(rig->dirty && before == anim_write_epoch(AnimWriteDomain::Transform),
+               "IK invalidates only this rig");
+        expect(near(tip->position().x, g.position.x) && near(tip->position().y, 1) &&
+               near(tip->position().z, 0) && near(std::fabs(tip->rotation().y), .6f),
+               "analytic two-bone IK reaches target and applies world rotation");
+    }
+    auto* head = make_go("Head", root)->transform();
+    rig->joints[10].transform = head;
+    rig->look = {{root->position().x+1, 0, 0}, 1, 0, 1, 0, 0};
+    anim::solve_ik(*rig);
+    expect(near(rotate(head->rotation(), {0,0,1}).x, 1), "look-at turns head toward world position");
+    auto* mirror = make_go("Mirror", root)->transform();
+    mirror->local_scale = {-1,1,1};
+    mirror->mark_transform_changed();
+    head->set_parent(mirror, false);
+    head->set_local_rotation({0,0,0,1});
+    anim::solve_ik(*rig);
+    expect(near(rotate(head->rotation(), {0,0,1}).x, 1), "look-at preserves mirrored parent rotation semantics");
+    rig->look = {{0,0,1}, 1, 0, 1, 0, NAN};
+    rig->goals[2].position.x = INFINITY;
+    rig->goals[2].rotation.w = NAN;
+    anim::solve_ik(*rig);
+    expect(near(rotate(head->rotation(), {0,0,1}).x, 1) && anim::finite_rotation(rig->joints[17].transform->rotation()),
+           "IK ignores nonfinite goals and clamp");
+    rig = anim::human_rig(a);
+    auto& joint = rig->joints[7];
+    joint.axes.pre = joint.axes.post = {0,0,0,1};
+    joint.axes.max.y = 3.14159265f;
+    rig->values[42] = NAN;
+    rig->values[43] = .99999f;
+    anim::apply_human(a, *rig);
+    const float before_pole = spine->local_rotation.y;
+    rig->values[43] = 1.01f;
+    anim::apply_human(a, *rig);
+    expect(before_pole > .999f && near(spine->local_rotation.y, before_pole),
+           "swing stays finite and continuous past the half-angle pole");
+    auto set_pos = reinterpret_cast<void (*)(intptr_t,int32_t,Vector3*)>(icalls::registered_for_test(
+        "UnityEngine.Animator::SetGoalPosition_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,UnityEngine.Vector3&)"));
+    auto set_weight = reinterpret_cast<void (*)(intptr_t,int32_t,float)>(icalls::registered_for_test(
+        "UnityEngine.Animator::SetGoalWeightPosition_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,System.Single)"));
+    auto set_look = reinterpret_cast<void (*)(intptr_t,Vector3*)>(icalls::registered_for_test(
+        "UnityEngine.Animator::SetLookAtPositionInternal_Injected(System.IntPtr,UnityEngine.Vector3&)"));
+    Vector3 target{4,5,6};
+    rig->goals[0] = {};
+    rig->look = {};
+    auto set = [&](float w) {
+        set_pos(intptr_t(a), 0, &target);
+        set_weight(intptr_t(a), 0, w);
+        set_look(intptr_t(a), &target);
+    };
+    set(1);
+    expect(!rig->goals[0].position.x && !rig->goals[0].position_weight && !rig->look.position.x,
+           "IK setters ignore writes outside the callback");
+    rig->in_ik = true;
+    set(.5f);
+    for (float bad : {NAN, INFINITY, -INFINITY}) {
+        target.x = bad;
+        set(bad);
+    }
+    rig->in_ik = false;
+    expect(rig->goals[0].position.x == 4 && rig->goals[0].position_weight == .5f && rig->look.position.x == 4,
+           "IK setters accept only finite inputs during the callback");
+    player::destroy_immediate(finger->game_object);
+    flush_graveyard();
+    expect(!anim::human_bone(a, 24), "retired joint cannot be used after graveyard flush");
+    auto* replacement = make_go("Finger", spine)->transform();
+    expect(anim::human_bone(a, 24) == replacement, "replacement joint resolves with a fresh identity");
+    retire_object(avatar);
+    flush_graveyard();
+    expect(!a->avatar() && !anim::human_bone(a, 7), "retired Avatar invalidates the cached rig");
+    anim::update_one(a, .1f);
+    player::destroy_immediate(a->game_object);
+    delete ctrl;
+    delete base;
+    delete upper;
 }
 
 void test_parameter_curves() {
@@ -461,6 +924,10 @@ int main() {
     test_freeform_weights();
     test_skeleton_masks();
     test_parameter_curves();
+    test_avatar_data();
+    test_ik_signatures();
+    test_human_layers();
+    test_humanoid();
 
     // The scene: root (Animator) / body (SpriteRenderer).
     GameObject* root = make_go("root", nullptr);

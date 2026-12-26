@@ -17,6 +17,7 @@
 
 #include "animation/animator_internal.h"
 #include "animation/data.h"
+#include "animation/humanoid.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -274,6 +275,7 @@ const ser::FieldTable kClipHeaderTable = {"AnimationClip.Header", kClipHeaderFie
 struct ClipBindingsRaw {
     float start_time = 0.0f, stop_time = 0.0f;
     bool loop_time = false, loop_blend = false;
+    bool bake_xz = true, bake_y = true, bake_rotation = true;
     uint32_t streamed_curves = 0;
     uint32_t discrete_curves = 0;
     int32_t dense_frames = 0;
@@ -293,6 +295,7 @@ struct ClipCurvesRaw {
 struct ClipNonLegacyRaw {
     float start_time = 0.0f, stop_time = 0.0f;
     bool loop_time = false, loop_blend = false;
+    bool bake_xz = true, bake_y = true, bake_rotation = true;
     std::vector<CurveEndpoints> endpoints;
     std::vector<uint32_t> streamed;
     uint32_t streamed_curves = 0;
@@ -314,6 +317,7 @@ struct ClipRaw {
     float sample_rate = 60.0f;
     float start_time = 0, stop_time = 0;
     bool loop_time = false, loop_blend = false;
+    bool bake_xz = true, bake_y = true, bake_rotation = true;
     std::vector<CurveEndpoints> endpoints;
     std::vector<uint32_t> streamed;
     uint32_t streamed_curves = 0;
@@ -333,6 +337,9 @@ const ser::Field kClipBindingsFields[] = {
     {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipBindingsRaw, stop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, loop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopBlend", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, loop_blend), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendPositionXZ", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, bake_xz), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendPositionY", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, bake_y), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendOrientation", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipBindingsRaw, bake_rotation), nullptr, nullptr, true},
     {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipBindingsRaw, streamed_curves), nullptr,
      nullptr, true},
     {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipBindingsRaw, discrete_curves),
@@ -379,6 +386,9 @@ const ser::Field kClipNonLegacyFields[] = {
     {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipNonLegacyRaw, stop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, loop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopBlend", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, loop_blend), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendPositionXZ", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, bake_xz), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendPositionY", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, bake_y), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendOrientation", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipNonLegacyRaw, bake_rotation), nullptr, nullptr, true},
     {"m_MuscleClip.m_ValueArrayDelta", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, endpoints), nullptr,
      &kEndpointVec, true},
     {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipNonLegacyRaw, streamed), nullptr, &kU32Vec, true},
@@ -420,6 +430,9 @@ const ser::Field kClipFields[] = {
     {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, stop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, loop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopBlend", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, loop_blend), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendPositionXZ", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, bake_xz), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendPositionY", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, bake_y), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlendOrientation", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, bake_rotation), nullptr, nullptr, true},
     {"m_MuscleClip.m_ValueArrayDelta", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, endpoints), nullptr, &kEndpointVec,
      true},
     {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, streamed), nullptr, &kU32Vec, true},
@@ -534,12 +547,22 @@ bool populate_clip_bindings_and_events(ClipData& d, ser::SerializedFile* file, c
                                        uint32_t expected_const_count, const char* name) {
     uint32_t next = 0;
     d.bindings.reserve(raw_bindings.size());
+    const bool explicit_motion = std::any_of(raw_bindings.begin(), raw_bindings.end(), [](const BindingData& b) {
+        return b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle && b.attribute < 7;
+    });
     for (const BindingData& b : raw_bindings) {
         Binding x;
         x.path = b.path;
         x.attribute = b.attribute;
         x.type_id = b.type_id;
         x.custom_type = b.custom_type;
+        // A clip without explicit MotionT/Q extracts unbaked components of RootT/Q as motion.
+        if (!explicit_motion && b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
+            b.attribute >= 7 && b.attribute < 14 &&
+            !(b.attribute >= 10 ? d.bake_rotation : b.attribute == 8 ? d.bake_y : d.bake_xz)) {
+            d.extracted_root_curves = true;
+            x.attribute -= 7;
+        }
         x.is_pptr = b.is_pptr != 0;
         x.is_int = b.is_int != 0;
         x.curves = curves_of(b);
@@ -719,6 +742,9 @@ Object* load_animation_clip(ser::ObjectHandle h) {
     d->stop = r.stop_time;
     d->loop_time = r.loop_time;
     d->loop_blend = r.loop_blend;
+    d->bake_xz = r.bake_xz;
+    d->bake_y = r.bake_y;
+    d->bake_rotation = r.bake_rotation;
     d->streamed_count = r.streamed_curves + r.discrete_curves;
     d->continuous_streamed_count = r.streamed_curves;
     bool ok = decode_streamed(r.streamed, d->streamed_count, *d, c->name.c_str());
@@ -779,6 +805,9 @@ std::shared_ptr<ClipData> decode_clip_bindings_from_source(const ser::ObjectRef&
     d->stop = r.stop_time;
     d->loop_time = r.loop_time;
     d->loop_blend = r.loop_blend;
+    d->bake_xz = r.bake_xz;
+    d->bake_y = r.bake_y;
+    d->bake_rotation = r.bake_rotation;
     d->streamed_count = r.streamed_curves + r.discrete_curves;
     d->continuous_streamed_count = r.streamed_curves;
     d->dense_count = r.dense_curves;
@@ -807,6 +836,9 @@ std::shared_ptr<ClipData> decode_clip_full_from_source(const ser::ObjectRef& sou
     d->stop = r.stop_time;
     d->loop_time = r.loop_time;
     d->loop_blend = r.loop_blend;
+    d->bake_xz = r.bake_xz;
+    d->bake_y = r.bake_y;
+    d->bake_rotation = r.bake_rotation;
     d->streamed_count = r.streamed_curves + r.discrete_curves;
     d->continuous_streamed_count = r.streamed_curves;
     d->dense_count = r.dense_curves;
@@ -1054,9 +1086,15 @@ struct LayerData {
     int32_t blending = 0;
     float weight = 1;
     bool synced_timing = false;
+    bool ik_pass = false;
+    uint32_t body[3] = {~0u, ~0u, ~0u};
     std::vector<MaskElement> mask;
 };
 const ser::Field kLayerFields[] = {
+    {"data.m_IKPass", ser::FieldKind::Bool, RADICAL_SER_OFF(LayerData, ik_pass), nullptr, nullptr, true},
+    {"data.m_BodyMask.word0", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, body[0]), nullptr, nullptr, true},
+    {"data.m_BodyMask.word1", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, body[1]), nullptr, nullptr, true},
+    {"data.m_BodyMask.word2", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, body[2]), nullptr, nullptr, true},
     {"data.m_SkeletonMask.data.m_Data", ser::FieldKind::Array, RADICAL_SER_OFF(LayerData, mask), nullptr, &kMaskVec, true},
     {"data.m_StateMachineIndex", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, state_machine)},
     {"data.m_StateMachineSynchronizedLayerIndex", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, motion_set), nullptr, nullptr,
@@ -1093,6 +1131,142 @@ const ser::Field kTosFields[] = {
 };
 const ser::FieldTable kTosTable = {"pair", kTosFields, 2};
 const ser::ArrayOps kTosVec = {&kTosTable, ser::vec_resize<std::vector<TosData>>, ser::vec_at<std::vector<TosData>>};
+
+const ser::Field kBonePoseFields[] = {
+    {"t", ser::FieldKind::Struct, RADICAL_SER_OFF(BonePose, t), &u::Vector3::kFields},
+    {"q", ser::FieldKind::Struct, RADICAL_SER_OFF(BonePose, q), &u::Quaternion::kFields},
+    {"s", ser::FieldKind::Struct, RADICAL_SER_OFF(BonePose, s), &u::Vector3::kFields},
+};
+const ser::FieldTable kBonePoseTable = {"BonePose", kBonePoseFields, std::size(kBonePoseFields)};
+const ser::ArrayOps kBonePoseVec = {&kBonePoseTable, ser::vec_resize<std::vector<BonePose>>,
+    ser::vec_at<std::vector<BonePose>>};
+
+const ser::Field kBoneAxesFields[] = {
+    {"m_PreQ", ser::FieldKind::Struct, RADICAL_SER_OFF(BoneAxes, pre), &u::Quaternion::kFields},
+    {"m_PostQ", ser::FieldKind::Struct, RADICAL_SER_OFF(BoneAxes, post), &u::Quaternion::kFields},
+    {"m_Sgn", ser::FieldKind::Struct, RADICAL_SER_OFF(BoneAxes, sign), &u::Vector3::kFields},
+    {"m_Limit.m_Min", ser::FieldKind::Struct, RADICAL_SER_OFF(BoneAxes, min), &u::Vector3::kFields},
+    {"m_Limit.m_Max", ser::FieldKind::Struct, RADICAL_SER_OFF(BoneAxes, max), &u::Vector3::kFields},
+    {"m_Length", ser::FieldKind::F32, RADICAL_SER_OFF(BoneAxes, length)},
+    {"m_Type", ser::FieldKind::U32, RADICAL_SER_OFF(BoneAxes, type)},
+};
+const ser::FieldTable kBoneAxesTable = {"BoneAxes", kBoneAxesFields, std::size(kBoneAxesFields)};
+const ser::ArrayOps kBoneAxesVec = {&kBoneAxesTable, ser::vec_resize<std::vector<BoneAxes>>,
+    ser::vec_at<std::vector<BoneAxes>>};
+
+const ser::Field kSkeletonNodeFields[] = {
+    {"m_ParentId", ser::FieldKind::I32, RADICAL_SER_OFF(SkeletonNode, parent)},
+    {"m_AxesId", ser::FieldKind::I32, RADICAL_SER_OFF(SkeletonNode, axes)},
+};
+const ser::FieldTable kSkeletonNodeTable = {"SkeletonNode", kSkeletonNodeFields, std::size(kSkeletonNodeFields)};
+const ser::ArrayOps kSkeletonNodeVec = {&kSkeletonNodeTable, ser::vec_resize<std::vector<SkeletonNode>>,
+    ser::vec_at<std::vector<SkeletonNode>>};
+
+const ser::Field kSkeletonFields[] = {
+    {"m_Node", ser::FieldKind::Array, RADICAL_SER_OFF(Skeleton, nodes), nullptr, &kSkeletonNodeVec},
+    {"m_ID", ser::FieldKind::Array, RADICAL_SER_OFF(Skeleton, ids), nullptr, &kU32Vec},
+    {"m_AxesArray", ser::FieldKind::Array, RADICAL_SER_OFF(Skeleton, axes), nullptr, &kBoneAxesVec},
+};
+const ser::FieldTable kSkeletonTable = {"Skeleton", kSkeletonFields, std::size(kSkeletonFields)};
+
+const ser::Field kAvatarDataFields[] = {
+    {"m_AvatarSkeleton.data", ser::FieldKind::Struct, RADICAL_SER_OFF(AvatarData, skeleton), &kSkeletonTable},
+    {"m_AvatarSkeletonPose.data.m_X", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, pose), nullptr, &kBonePoseVec},
+    {"m_DefaultPose.data.m_X", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, defaults), nullptr, &kBonePoseVec},
+    {"m_SkeletonNameIDArray", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, names), nullptr, &kU32Vec},
+    {"m_HumanSkeletonIndexArray", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, to_avatar), nullptr, &kI32Vec},
+    {"m_HumanSkeletonReverseIndexArray", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, to_human), nullptr, &kI32Vec},
+    {"m_RootMotionBoneIndex", ser::FieldKind::I32, RADICAL_SER_OFF(AvatarData, motion_index)},
+    {"m_RootMotionBoneX", ser::FieldKind::Struct, RADICAL_SER_OFF(AvatarData, motion), &kBonePoseTable},
+    {"m_Human.data.m_RootX", ser::FieldKind::Struct, RADICAL_SER_OFF(AvatarData, root), &kBonePoseTable},
+    {"m_Human.data.m_Skeleton.data", ser::FieldKind::Struct, RADICAL_SER_OFF(AvatarData, human), &kSkeletonTable},
+    {"m_Human.data.m_SkeletonPose.data.m_X", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, human_pose), nullptr, &kBonePoseVec},
+    {"m_Human.data.m_LeftHand.data.m_HandBoneIndex", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, left), nullptr, &kI32Vec},
+    {"m_Human.data.m_RightHand.data.m_HandBoneIndex", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, right), nullptr, &kI32Vec},
+    {"m_Human.data.m_HumanBoneIndex", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, body), nullptr, &kI32Vec},
+    {"m_Human.data.m_HumanBoneMass", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarData, mass), nullptr, &kF32Vec},
+    {"m_Human.data.m_Scale", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, scale)},
+    {"m_Human.data.m_ArmTwist", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, arm_twist)},
+    {"m_Human.data.m_ForeArmTwist", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, forearm_twist)},
+    {"m_Human.data.m_UpperLegTwist", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, upper_leg_twist)},
+    {"m_Human.data.m_LegTwist", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, leg_twist)},
+    {"m_Human.data.m_ArmStretch", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, arm_stretch)},
+    {"m_Human.data.m_LegStretch", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, leg_stretch)},
+    {"m_Human.data.m_FeetSpacing", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarData, feet_spacing)},
+    {"m_Human.data.m_HasLeftHand", ser::FieldKind::Bool, RADICAL_SER_OFF(AvatarData, has_left)},
+    {"m_Human.data.m_HasRightHand", ser::FieldKind::Bool, RADICAL_SER_OFF(AvatarData, has_right)},
+    {"m_Human.data.m_HasTDoF", ser::FieldKind::Bool, RADICAL_SER_OFF(AvatarData, tdof)},
+};
+} // namespace
+
+const serialize::FieldTable AvatarData::fields = {"AvatarData", kAvatarDataFields, std::size(kAvatarDataFields)};
+
+namespace {
+
+struct AvatarRaw {
+    std::string name;
+    AvatarData data;
+    std::vector<TosData> paths;
+};
+const ser::Field kAvatarFields[] = {
+    {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(AvatarRaw, name)},
+    {"m_Avatar", ser::FieldKind::Struct, RADICAL_SER_OFF(AvatarRaw, data), &AvatarData::fields},
+    {"m_TOS", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarRaw, paths), nullptr, &kTosVec},
+};
+const ser::FieldTable kAvatarTable = {"AvatarRaw", kAvatarFields, std::size(kAvatarFields)};
+
+Object* load_avatar(ser::ObjectHandle h) {
+    AvatarRaw raw;
+    if (!assets::db().load_into(h, kAvatarTable, &raw)) return nullptr;
+    for (auto* skeleton : {&raw.data.skeleton, &raw.data.human}) {
+        for (auto& axes : skeleton->axes) {
+            if (!finite_rotation(axes.pre)) axes.pre = {0,0,0,1};
+            if (!finite_rotation(axes.post)) axes.post = {0,0,0,1};
+            if (!finite_vector(axes.sign)) axes.sign = {1,1,1};
+            if (!finite_vector(axes.min)) axes.min = {};
+            if (!finite_vector(axes.max)) axes.max = {};
+            if (!std::isfinite(axes.length)) axes.length = 0;
+        }
+    }
+    for (float& mass : raw.data.mass) if (!std::isfinite(mass)) mass = 0;
+    auto* avatar = new Avatar();
+    avatar->name = raw.name;
+    avatar->data = std::move(raw.data);
+    for (auto& entry : raw.paths) avatar->paths.emplace_back(entry.first, std::move(entry.second));
+    assets::adopt(h, avatar);
+    return avatar;
+}
+
+struct AvatarMaskRaw {
+    std::string name;
+    std::vector<uint32_t> mask;
+    std::vector<AvatarMask::Element> elements;
+};
+const ser::Field kAvatarMaskElementFields[] = {
+    {"m_Path", ser::FieldKind::String, RADICAL_SER_OFF(AvatarMask::Element, path)},
+    {"m_Weight", ser::FieldKind::F32, RADICAL_SER_OFF(AvatarMask::Element, weight)},
+};
+const ser::FieldTable kAvatarMaskElementTable = {"AvatarMask::Element", kAvatarMaskElementFields, std::size(kAvatarMaskElementFields)};
+const ser::ArrayOps kAvatarMaskElementVec = {&kAvatarMaskElementTable, ser::vec_resize<std::vector<AvatarMask::Element>>,
+    ser::vec_at<std::vector<AvatarMask::Element>>};
+
+const ser::Field kAvatarMaskFields[] = {
+    {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(AvatarMaskRaw, name)},
+    {"m_Mask", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarMaskRaw, mask), nullptr, &kU32Vec},
+    {"m_Elements", ser::FieldKind::Array, RADICAL_SER_OFF(AvatarMaskRaw, elements), nullptr, &kAvatarMaskElementVec},
+};
+const ser::FieldTable kAvatarMaskTable = {"AvatarMaskRaw", kAvatarMaskFields, std::size(kAvatarMaskFields)};
+
+Object* load_avatar_mask(ser::ObjectHandle h) {
+    AvatarMaskRaw raw;
+    if (!assets::db().load_into(h, kAvatarMaskTable, &raw)) return nullptr;
+    auto* mask = new AvatarMask();
+    mask->name = raw.name;
+    mask->mask = std::move(raw.mask);
+    mask->elements = std::move(raw.elements);
+    assets::adopt(h, mask);
+    return mask;
+}
 
 struct ControllerRaw {
     std::string name;
@@ -1204,6 +1378,8 @@ Object* load_animator_controller(ser::ObjectHandle h) {
         x.blending = l.blending;
         x.default_weight = d->layers.empty() ? 1.0f : l.weight;  // the base layer always weighs 1
         x.synced_affects_timing = l.synced_timing;
+        x.ik_pass = l.ik_pass;
+        std::copy_n(l.body, 3, x.body_mask);
         if (!l.mask.empty()) {
             auto& active = x.skeleton_mask.emplace();
             for (const auto& element : l.mask)
@@ -1307,7 +1483,9 @@ Object* load_animator_override_controller(ser::ObjectHandle h) {
 }
 
 const bool g_registered =
-    (assets::register_factory(ClassID::AnimationClip, load_animation_clip),
+    (assets::register_factory(ClassID::Avatar, load_avatar),
+     assets::register_factory(ClassID::AvatarMask, load_avatar_mask),
+     assets::register_factory(ClassID::AnimationClip, load_animation_clip),
      assets::register_factory(ClassID::AnimatorController, load_animator_controller),
      assets::register_factory(ClassID::AnimatorOverrideController, load_animator_override_controller), true);
 
@@ -1417,7 +1595,44 @@ void ControllerData::finalize() {
     finalized = true;
 }
 
+bool ClipData::read_human_rotation(size_t bi, const float* dynamic, float phase, float* out) const {
+    if (human_rotations.empty()) return false;
+    const auto& group = human_rotations[bindings[bi].attribute / 7 - 1];
+    if (group.first != int32_t(bi)) return false;  // Accumulate the whole quaternion exactly once.
+    const uint32_t base = streamed_count + dense_count;
+    for (int k = 0; k < 4; ++k) {
+        const int32_t i = group.binding[k];
+        out[k] = k == 3 ? 1.f : 0.f;
+        if (i < 0) continue;
+        const auto curve = bindings[i].first_curve;
+        const float v = curve < base ? dynamic[curve] : constants[curve-base];
+        if (std::isfinite(v)) out[k] = v;
+    }
+    if (phase && bi < loop_deltas.size()) {
+        const auto& d = loop_deltas[bi];
+        if (d.x || d.y || d.z) {
+            const auto q = Quaternion{out[0], out[1], out[2], out[3]} * Quaternion{phase*d.x, phase*d.y, phase*d.z, d.w};
+            out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+        }
+    }
+    normalize_quat(out);
+    return true;
+}
+
 void ClipData::ensure_meta() const {
+    std::fill_n(motion_curves, 7, -1);
+    human_rotations.clear();
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const Binding& b = bindings[i];
+        if (b.type_id != int32_t(ClassID::Animator) || b.custom_type != kCustomAnimatorMuscle ||
+            b.is_pptr || b.is_int || b.path) continue;
+        if (b.attribute < 7) motion_curves[b.attribute] = int32_t(b.first_curve);
+        if (!human_quaternion(b.attribute)) continue;
+        if (human_rotations.empty()) human_rotations.resize(5);
+        auto& group = human_rotations[b.attribute / 7 - 1];
+        if (group.first < 0) group.first = int32_t(i);
+        group.binding[b.attribute % 7 - 3] = int32_t(i);
+    }
     all_const_quats_unit = true;
     has_duplicate_slot_keys = false;
     const uint32_t const_base = streamed_count + dense_count;
@@ -1580,14 +1795,25 @@ void ClipData::prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints) {
 
     // Unity stores the original endpoints in curve order, even for resampled or compressed tracks.
     loop_deltas.resize(bindings.size());
+    // RootQ and GoalQ are serialized as separate scalar endpoints.
+    CurveEndpoints human_q[5][4]{};
+    for (auto& q : human_q) q[3] = {1, 1};
+    auto is_human_q = [](const Binding& b) {
+        return b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
+               !b.path && !b.is_int && !b.is_pptr && human_quaternion(b.attribute);
+    };
+    for (const auto& b : bindings)
+        if (is_human_q(b)) human_q[b.attribute / 7 - 1][b.attribute % 7 - 3] = endpoints[b.first_curve];
     for (size_t i = 0; i < bindings.size(); ++i) {
         const Binding& b = bindings[i];
         if (b.is_pptr || b.is_int) continue;
         const CurveEndpoints* c = endpoints.data() + b.first_curve;
-        if (rotation_binding(b)) {
-            if (std::all_of(c, c + b.curves, [](CurveEndpoints v) { return v.start == v.stop; })) continue;
+        const bool human = is_human_q(b);
+        if (human) c = human_q[b.attribute / 7 - 1];
+        if (human || rotation_binding(b)) {
+            if (std::all_of(c, c + (human ? 4 : b.curves), [](CurveEndpoints v) { return v.start == v.stop; })) continue;
             Quaternion first, last;
-            if (b.curves == 4) {
+            if (human || b.curves == 4) {
                 first = {c[0].start, c[1].start, c[2].start, c[3].start};
                 last = {c[0].stop, c[1].stop, c[2].stop, c[3].stop};
             } else {

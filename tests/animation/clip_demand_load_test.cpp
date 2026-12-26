@@ -23,6 +23,8 @@
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
 #include "animation/data.h"
+#include "animation/humanoid.h"
+#include "scripting/icalls.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -153,7 +155,9 @@ std::vector<uint8_t> build_schema() {
         {2, "float", "m_StartTime", 4, 0},
         {2, "float", "m_StopTime", 4, 0},
         {2, "bool", "m_LoopTime", 1, 0},
-        {2, "bool", "m_LoopBlend", 1, kAlign},
+        {2, "bool", "m_LoopBlend", 1, 0},
+        {2, "bool", "m_LoopBlendPositionXZ", 1, 0},
+        {2, "bool", "m_LoopBlendOrientation", 1, kAlign},
         {2, "vector", "m_ValueArrayDelta", -1, 0},
         {3, "Array", "Array", -1, 0},
         {4, "int", "size", 4, 0},
@@ -342,6 +346,7 @@ struct ClipSpec {
     uint32_t param_curve_hash = 0;      // if != 0, adds an Animator float parameter curve (typeID=95, path=0)
     float param_curve_const = 5.0f;     // constant value for the Animator float parameter curve
     uint32_t non_param_anim_hash = 0;   // if != 0, adds non-matching Animator curves (non-zero path, is_int=1)
+    bool unbaked = false;
 };
 
 // Builds a non-legacy AnimationClip payload with:
@@ -410,6 +415,8 @@ std::vector<uint8_t> make_clip_payload(const ClipSpec& spec) {
     push_f32(p, spec.stop_time);
     p.push_back(spec.loop_time ? 1 : 0);
     p.push_back(spec.loop_blend ? 1 : 0);
+    p.push_back(!spec.unbaked);
+    p.push_back(!spec.unbaked);
     align4(p);
 
     // m_ValueArrayDelta: one endpoint per curve. Give curve 0 a non-zero delta (start=0, stop=10 -> delta=-10).
@@ -431,6 +438,10 @@ std::vector<uint8_t> make_clip_payload(const ClipSpec& spec) {
         {0u, anim::crc32("DenseProp"), 114, 0, 0, 0},
         {0u, anim::kTransformRotation, 4, anim::kCustomTransform, 0, 0},
     };
+    if (spec.unbaked) {
+        binds[0] = {0, 7, int32_t(ClassID::Animator), anim::kCustomAnimatorMuscle, 0, 0};
+        binds[1] = {0, 11, int32_t(ClassID::Animator), anim::kCustomAnimatorMuscle, 0, 0};
+    }
     if (spec.pptr_path_id != 0) binds.push_back({0u, 0u, 212, anim::kCustomSpriteRenderer, 1, 0});
     if (spec.param_curve_hash != 0)
         binds.push_back({0u, spec.param_curve_hash, int32_t(ClassID::Animator), 0, 0, 0});
@@ -516,7 +527,10 @@ int main() {
     //   25: ClipReach     (Tier 1 -> UnloadUnusedAssets reachability for PPtr + Event)
     //   26: ClipPlain     (Tier 1 -> UnloadUnusedAssets stays Tier 1 when no PPtrs/events)
     //   27: ClipRetire    (Tier 1 -> retire clears source)
+    ClipSpec unbaked{"Unbaked"};
+    unbaked.unbaked = true;
     const std::vector<ObjSpec> level0_objs = {
+        {33, 74, make_clip_payload(unbaked)},
         {10, 49, make_text_payload("PPtrTarget", "pptr")},
         {11, 49, make_text_payload("EventTarget", "event")},
         {12, 49, make_text_payload("UnusedTarget", "unused")},
@@ -547,6 +561,23 @@ int main() {
         Object* o = assets::load(assets::db().find(level0, path_id));
         return o && o->class_id == ClassID::AnimationClip ? static_cast<AnimationClip*>(o) : nullptr;
     };
+
+    {
+        auto* clip = load_clip(33);
+        auto root_curves = reinterpret_cast<bool (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.AnimationClip::get_hasRootCurves_Injected(System.IntPtr)"));
+        auto human_motion = reinterpret_cast<bool (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.AnimationClip::get_humanMotion_Injected(System.IntPtr)"));
+        expect(root_curves && human_motion && root_curves(intptr_t(clip)) && human_motion(intptr_t(clip)) &&
+                   !clip->curves_loaded(), "unbaked RootT/Q retain clip metadata before curve loading");
+        const auto& d = clip->ensure_curves();
+        expect(d && d->motion_curves[0] == 0 && d->motion_curves[4] == 1 &&
+                   root_curves(intptr_t(clip)) && human_motion(intptr_t(clip)),
+               "unbaked RootT/Q still report root and human motion after extraction");
+        clip->add_event({});
+        expect(root_curves(intptr_t(clip)) && human_motion(intptr_t(clip)),
+               "editing events keeps unbaked root metadata");
+    }
 
     // 1. Tier 1 -> Tier 2a -> Tier 2b
     {
@@ -707,7 +738,17 @@ int main() {
 
         // Release the object table first to verify UnloadUnusedAssets works even on scene-embedded Tier-1 clips.
         assets::db().release_object_table(level0);
+        auto* mask = new AvatarMask();
+        auto active = reinterpret_cast<bool (*)(intptr_t, int32_t)>(icalls::registered_for_test(
+            "UnityEngine.AvatarMask::GetHumanoidBodyPartActive_Injected(System.IntPtr,UnityEngine.AvatarMaskBodyPart)"));
+        expect(active && !active(0, 0) && active(intptr_t(mask), 0), "null mask is inactive and live mask defaults on");
+        const auto mask_id = mask->instance_id;
+        const auto avatar_id = (new Avatar())->instance_id;
+        auto* used = new Avatar();
+        animator->set_avatar(used);
         player::unload_unused_assets();
+        expect(!find_object(mask_id) && !find_object(avatar_id) && animator->avatar() == used,
+               "unused runtime mask and avatar unload while a bound avatar stays live");
 
         expect(find_object(pptr_id) != nullptr, "5: UnloadUnusedAssets keeps PPtr target referenced by Tier-1 clip");
         expect(find_object(event_id) != nullptr, "5: UnloadUnusedAssets keeps AnimationEvent target referenced by Tier-1 clip");

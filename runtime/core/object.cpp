@@ -626,6 +626,8 @@ const char* class_id_name(ClassID id) {
         case ClassID::Transform: return "Transform";
         case ClassID::Behaviour: return "Behaviour";
         case ClassID::Camera: return "Camera";
+        case ClassID::Avatar: return "Avatar";
+        case ClassID::AvatarMask: return "AvatarMask";
         case ClassID::AnimationClip: return "AnimationClip";
         case ClassID::AudioListener: return "AudioListener";
         case ClassID::AudioSource: return "AudioSource";
@@ -1079,6 +1081,8 @@ bool Object::is_component() const {
             return static_cast<const Placeholder*>(this)->component;
         case ClassID::Object:
         case ClassID::GameObject:
+        case ClassID::Avatar:
+        case ClassID::AvatarMask:
         case ClassID::AnimationClip:
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
@@ -1601,8 +1605,6 @@ void PlayableDirector::set_playable_asset(Object* o) {
 }
 
 Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : nullptr; }
-
-void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
 
 void Animator::clear_behaviour_instances() {
     for (const auto& entry : behaviour_instances) retire_object(find_object(entry.second));
@@ -2168,16 +2170,11 @@ Quaternion Transform::rotation() const {
     return cached_world_rot_;
 }
 
-void Transform::set_rotation(const Quaternion& world_rot) {
-    if (!parent) {
-        set_local_rotation(world_rot);
-        return;
-    }
+Quaternion Transform::local_rotation_from_world(const Quaternion& world_rot) const {
+    if (!parent) return world_rot;
     if (!parent->parent) {
         const Quaternion& p = parent->local_rotation;
-        set_local_rotation(
-            conjugate_by_scale_signs(parent->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot)));
-        return;
+        return conjugate_by_scale_signs(parent->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot));
     }
     Quaternion local = world_rot;
     // Apply each inverse separately, starting at the root. Flattening the
@@ -2186,7 +2183,11 @@ void Transform::set_rotation(const Quaternion& world_rot) {
         const Quaternion& p = t->local_rotation;
         local = conjugate_by_scale_signs(t->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, local));
     });
-    set_local_rotation(local);
+    return local;
+}
+
+void Transform::set_rotation(const Quaternion& world_rot) {
+    set_local_rotation(local_rotation_from_world(world_rot));
 }
 
 void Transform::set_local_rotation(const Quaternion& v) {

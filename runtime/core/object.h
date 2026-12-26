@@ -514,6 +514,7 @@ public:
         mark_transform_changed();
     }
     Quaternion rotation() const;
+    Quaternion local_rotation_from_world(const Quaternion& world_rot) const;
     void set_rotation(const Quaternion& world_rot);
     void set_local_rotation(const Quaternion& local_rot);
     Vector3 lossy_scale() const;
@@ -1033,6 +1034,8 @@ inline bool class_is_component_base(ClassID id) {
     switch (id) {
         case ClassID::Object:
         case ClassID::GameObject:
+        case ClassID::Avatar:
+        case ClassID::AvatarMask:
         case ClassID::AnimationClip:
         case ClassID::AudioClip:
         case ClassID::AnimatorController:

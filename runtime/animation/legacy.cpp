@@ -901,6 +901,7 @@ std::shared_ptr<anim::ClipData> clone_clip_data_with_events(const anim::ClipData
     d->events = events;
     d->loop_deltas = src.loop_deltas;
     d->has_root_curve = src.has_root_curve;
+    d->extracted_root_curves = src.extracted_root_curves;
     d->root_binding = src.root_binding;
     d->file = src.file;
     d->pptrs = src.pptrs;
@@ -1054,6 +1055,7 @@ AnimationClip* AnimationClip::clone_clip(const std::string& new_name, int32_t fi
 
         auto d = std::make_shared<anim::ClipData>();
         d->bindings = data->bindings;
+        d->extracted_root_curves = data->extracted_root_curves;
         d->pptrs = data->pptrs;
         d->file = data->file;
         d->pptr_ids.assign(d->pptrs.size(), 0);

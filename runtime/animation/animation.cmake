@@ -4,6 +4,7 @@
 
 target_sources(radical_runtime PRIVATE
   runtime/animation/load.cpp
+  runtime/animation/humanoid.cpp
   runtime/animation/legacy.cpp
   runtime/bindings/legacy_animation.cpp
   runtime/animation/animator.cpp

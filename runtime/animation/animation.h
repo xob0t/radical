@@ -152,6 +152,7 @@ bool parameter_at(Animator* a, int32_t index, uint32_t* hash, uint32_t* type, fl
 
 bool has_root_motion(Animator* a);
 Vector3 delta_position(Animator* a);
+Quaternion delta_rotation(Animator* a);
 // Animator.velocity: the root motion of the last evaluation in world space, per second of real time (the delta over
 // deltaTime, times timeScale for Normal and AnimatePhysics Animators). Games that divide by Time.timeScale to get
 // game-time speed rely on this (measured in a Vita port's emulator runs).

@@ -68,6 +68,21 @@ class ProbeOutcome(unittest.TestCase):
             self.assertEqual(self.outcome("other\nEND\n", xfail=xfail)[0], int(not xfail))
 
 
+class JointResults(unittest.TestCase):
+    def test_pose_identity_sign_and_invalid_values(self):
+        p = "f:00000000,f:00000000,f:00000000"
+        q = p + ",f:3F800000"
+        row = f"joint sample=0 bone=3 local={p} rotation={q} world={p} orientation={q}"
+        self.assertEqual(conf.joint_errors(row, row.replace("3F800000", "BF800000")), (0, 0))
+        for bad in ("7FC00000", "7F800000", "00000000"):
+            self.assertIsNone(conf.joint_errors(row, row.replace("3F800000", bad)))
+        self.assertIsNone(conf.joint_errors(row, row.replace("bone=3", "bone=4")))
+        self.assertIsNone(conf.joint_errors(row, row.split(" world")[0]))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(conf.differences(row, row.replace("00000000", "3F800000", 1), pose=True)[0], 1)
+            self.assertEqual(conf.differences(row, row.replace(q, "f:3F800000," + p), pose=True)[0], 1)
+
+
 class Trajectories(unittest.TestCase):
     def test_first_mismatch_and_peak_for_each_vector(self):
         reference = "frame tick=0 v=p:0,p:0 x=p:0\nframe tick=1 v=p:0,p:0 x=p:0\n"
