@@ -52,8 +52,15 @@ int main() {
 
     // 2. Enable RADICAL_PROFILE=1 and re-latch on main thread.
     test::set_env("RADICAL_PROFILE", "1");
+    test::set_env("RADICAL_PROFILE_SCRIPTS", "0");
     profile::set_main_thread();
-    expect(profile::enabled(), "profiling enabled when RADICAL_PROFILE=1");
+    expect(profile::enabled() && !profile::scripts_timed(), "RADICAL_PROFILE_SCRIPTS=0 disables per-script timing");
+    expect(profile::script_counter(&cls_enemy_main, "Assembly-CSharp.dll", "Game.EnemyAI", "Update") == nullptr,
+           "script_counter returns null when RADICAL_PROFILE_SCRIPTS=0");
+
+    test::set_env("RADICAL_PROFILE_SCRIPTS", "");
+    profile::set_main_thread();
+    expect(profile::enabled() && profile::scripts_timed(), "profiling enabled with script timing by default");
     expect(profile::script_counter(nullptr, "Assembly-CSharp.dll", "Game.EnemyAI", "Update") == nullptr,
            "null class_key returns null");
 

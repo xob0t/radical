@@ -33,6 +33,11 @@ ExceptionTable g_exceptions;
 // lock, on the slow path only. Exactly one caller sees a record as new, so each distinct exception is logged once.
 platform::Mutex g_exceptions_mutex;
 
+bool increment_existing_exception(const void* method, const char* what, const char* text, const std::string& trace) {
+    std::lock_guard<platform::Mutex> lock(g_exceptions_mutex);
+    return g_exceptions.increment_if_present(method, what, text, trace);
+}
+
 // Adds the exception under the lock; true for the caller that made the record, with its first phase.
 bool add_exception(const void* method, const std::string& method_name, const std::string& text, const std::string& trace,
                    const char* what, std::string* first_phase) {
@@ -929,8 +934,10 @@ std::string exception_stack_trace(Il2CppException* exc) {
         Il2CppObject* s = il2cpp::il2cpp_runtime_invoke(getter, exc, nullptr, &inner);
         if (!inner && s) return to_utf8(reinterpret_cast<Il2CppString*>(s));
     }
-    char trace[8192] = {0};
+    char trace[8192];
+    trace[0] = '\0';
     il2cpp::il2cpp_format_stack_trace(exc, trace, sizeof trace);
+    trace[sizeof trace - 1] = '\0';
     return trace;
 }
 
@@ -1019,22 +1026,27 @@ void deliver_worker_logs() {
 }
 
 [[gnu::noinline, gnu::cold]] void log_invoke_exception(const MethodInfo* method, Il2CppException* exc, const char* what) {
-    char message[4096] = {0};
-    char trace[8192] = {0};
+    char message[4096];
+    message[0] = '\0';
     il2cpp::il2cpp_format_exception(exc, message, sizeof message);
+    message[sizeof message - 1] = '\0';
     std::string stack = exception_stack_trace(exc);
-    std::snprintf(trace, sizeof trace, "%s", stack.c_str());
     // Unity logs an exception a script call throws through Debug.LogException: logMessageReceived sees every one.
-    send_log_callback(exception_log_condition(message), stack, 4);
+    if (g_log_callback_defined.load(std::memory_order_acquire) && !t_in_log_callback) {
+        send_log_callback(exception_log_condition(message), stack, 4);
+    }
+    constexpr size_t kMaxStoredTrace = 8191;
+    if (stack.size() > kMaxStoredTrace) stack.resize(kMaxStoredTrace);
+    if (increment_existing_exception(method, what, message, stack)) return;
     std::string method_name;
     if (method) {
         Il2CppClass* k = il2cpp::il2cpp_method_get_class(method);
         method_name = std::string(k ? il2cpp::il2cpp_class_get_name(k) : "?") + "." + il2cpp::il2cpp_method_get_name(method);
     }
     std::string first_phase;
-    if (!add_exception(method, method_name, message, trace, what, &first_phase)) return;
+    if (!add_exception(method, method_name, message, stack, what, &first_phase)) return;
     RERROR("managed", "exception in %s [%s]: %s", what, first_phase.c_str(), message);
-    RERROR("managed", "  managed stack:\n%s", trace[0] ? trace : "  (empty)");
+    RERROR("managed", "  managed stack:\n%s", !stack.empty() ? stack.c_str() : "  (empty)");
     // The inner exceptions (a TypeInitializationException says only which type's initializer threw).
     static FieldInfo* inner_field = nullptr;
     if (!inner_field)
@@ -1043,9 +1055,11 @@ void deliver_worker_logs() {
     Il2CppObject* inner = nullptr;
     if (inner_field) il2cpp::il2cpp_field_get_value(reinterpret_cast<Il2CppObject*>(exc), inner_field, &inner);
     for (int depth = 1; inner && depth <= 4; depth++) {
-        char inner_message[4096] = {0};
+        char inner_message[4096];
+        inner_message[0] = '\0';
         auto* ie = reinterpret_cast<Il2CppException*>(inner);
         il2cpp::il2cpp_format_exception(ie, inner_message, sizeof inner_message);
+        inner_message[sizeof inner_message - 1] = '\0';
         std::string inner_stack = exception_stack_trace(ie);
         RERROR("managed", "  inner exception %d: %s", depth, inner_message);
         RERROR("managed", "    managed stack:\n%s", inner_stack.empty() ? "  (empty)" : inner_stack.c_str());

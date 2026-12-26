@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #elif defined(__vita__)
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #endif
 
@@ -28,6 +29,7 @@ namespace radical::profile {
 namespace detail {
 std::atomic<bool> g_main_set{false};
 std::atomic<bool> g_enabled{false};
+std::atomic<uint8_t> g_profile_state{0};
 #if defined(__vita__)
 std::atomic<uintptr_t> g_main_stack_lo{0};
 std::atomic<uintptr_t> g_main_stack_size{0};
@@ -49,9 +51,12 @@ std::atomic<SceUID> g_main_tid{-1};
 std::thread::id g_main;
 #endif
 std::atomic<double> g_slow_ms{50.0};
+std::atomic<bool> g_scripts_timed{true};
 Scope* g_top = nullptr;      // the innermost timed scope on that thread
 uint64_t g_covered_ns = 0;   // the outermost scopes' time on it
 double g_started_ms = -1;    // the process's age when the main thread was set
+uint64_t g_started_ns = 0;   // now_ns() when the main thread was set
+uint64_t g_excluded_at_start_ns = 0;  // excluded time already accumulated before set_main_thread()
 // The current frame (frame_end): its serial, the counters it touched and its outermost scopes' time.
 uint64_t g_frame_serial = 1;
 std::vector<Counter*> g_frame_counters;
@@ -63,7 +68,13 @@ uint64_t g_excluded_ns = 0;
 uint64_t g_excluded_open_ns = 0;  // when the outermost open Excluded scope began
 uint64_t g_frame_excluded_ns = 0;
 
-uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
+uint64_t now_ns() {
+#if defined(__vita__)
+    return sceKernelGetProcessTimeWide() * 1000ULL;
+#else
+    return uint64_t(platform::now() * 1e9);
+#endif
+}
 
 // RADICAL_PROFILE_TOP: how many counters a slow frame's profile lists (default: the caller's, 12).
 int read_env_top() {
@@ -86,6 +97,13 @@ bool icalls_timed() {
         return !(v && std::strcmp(v, "0") == 0);
     }();
     return timed;
+}
+
+bool scripts_timed() {
+    if (detail::g_profile_state.load(std::memory_order_relaxed) != 0)
+        return g_scripts_timed.load(std::memory_order_relaxed);
+    const char* v = std::getenv("RADICAL_PROFILE_SCRIPTS");
+    return !(v && std::strcmp(v, "0") == 0);
 }
 
 namespace detail {
@@ -149,7 +167,14 @@ void set_main_thread() {
     g_main = std::this_thread::get_id();
 #endif
     g_started_ms = platform::process_age_ms();
+    g_started_ns = now_ns();
+    g_excluded_at_start_ns = g_excluded_ns;
+    if (g_excluding.load(std::memory_order_relaxed) > 0 && g_started_ns > g_excluded_open_ns)
+        g_excluded_at_start_ns += g_started_ns - g_excluded_open_ns;
     detail::g_enabled.store(on, std::memory_order_relaxed);
+    const char* sv = std::getenv("RADICAL_PROFILE_SCRIPTS");
+    g_scripts_timed.store(!(sv && std::strcmp(sv, "0") == 0), std::memory_order_relaxed);
+    detail::g_profile_state.store(on ? 2 : 1, std::memory_order_relaxed);
     g_slow_ms.store(read_env_slow_ms(), std::memory_order_relaxed);
     detail::g_main_set.store(true, std::memory_order_release);
     if (on) {
@@ -179,14 +204,17 @@ void Scope::enter_slow() {
 void Scope::leave_slow() {
     const uint64_t end_ns = now_ns();
     const uint64_t dt = end_ns - start_ns_;
-    c_->calls.fetch_add(1, std::memory_order_relaxed);
-    c_->total_ns.fetch_add(dt, std::memory_order_relaxed);
-    c_->self_ns.fetch_add(dt > child_ns_ ? dt - child_ns_ : 0, std::memory_order_relaxed);
-    // The frame's share: less the excluded time inside the scope (its children's shares are less theirs).
-    // Excluded scopes closed inside it, and the part of one still open that it covers.
+    // Less the excluded time inside the scope (its children's shares are less theirs):
+    // excluded scopes closed inside it, and the part of one still open that it covers.
     uint64_t excluded = g_excluded_ns - excluded_start_ns_;
     if (g_excluding.load(std::memory_order_relaxed) > 0) excluded += end_ns - std::max(start_ns_, g_excluded_open_ns);
     const uint64_t fdt = dt > excluded ? dt - excluded : 0;
+    const uint64_t self_fdt = fdt > child_frame_ns_ ? fdt - child_frame_ns_ : 0;
+    // Scope::enter_slow() enforces on_main(): main thread is the sole writer, so relaxed load+store
+    // avoids 64-bit ldrexd/strexd atomic RMW loops on ARMv7 while remaining data-race-free.
+    c_->calls.store(c_->calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    c_->total_ns.store(c_->total_ns.load(std::memory_order_relaxed) + fdt, std::memory_order_relaxed);
+    c_->self_ns.store(c_->self_ns.load(std::memory_order_relaxed) + self_fdt, std::memory_order_relaxed);
     if (c_->frame_serial != g_frame_serial) {
         c_->frame_serial = g_frame_serial;
         c_->frame_calls = c_->frame_total_ns = c_->frame_self_ns = 0;
@@ -194,13 +222,12 @@ void Scope::leave_slow() {
     }
     c_->frame_calls++;
     c_->frame_total_ns += fdt;
-    c_->frame_self_ns += fdt > child_frame_ns_ ? fdt - child_frame_ns_ : 0;
+    c_->frame_self_ns += self_fdt;
     g_top = parent_;
     if (parent_) {
-        parent_->child_ns_ += dt;
         parent_->child_frame_ns_ += fdt;
     } else {
-        g_covered_ns += dt;
+        g_covered_ns += fdt;
         g_frame_covered_ns += fdt;
     }
 }
@@ -293,7 +320,7 @@ std::unordered_map<ScriptCounterKey, Counter*, ScriptCounterKeyHash> g_script_co
 }  // namespace
 
 Counter* script_counter(const void* class_key, const char* assembly_name, const char* class_name, const char* message) {
-    if (!enabled() || !on_main() || !class_key || !class_name || !message) return nullptr;
+    if (!enabled() || !scripts_timed() || !on_main() || !class_key || !class_name || !message) return nullptr;
     ScriptCounterKey key{class_key, message};
     auto it = g_script_counters.find(key);
     if (it != g_script_counters.end()) return it->second;
@@ -322,7 +349,17 @@ void log(const char* when, int top) {
     for (Counter* c = g_counters.load(); c; c = c->next)
         if (c->calls.load()) all.push_back(c);
     std::sort(all.begin(), all.end(), [](Counter* a, Counter* b) { return a->self_ns.load() > b->self_ns.load(); });
-    const double wall = platform::process_age_ms() - g_started_ms, covered = double(g_covered_ns) * 1e-6;
+    const double raw_wall = platform::process_age_ms() - g_started_ms;
+    uint64_t excl_total = g_excluded_ns;
+    if (g_excluding.load(std::memory_order_relaxed) > 0) {
+        const uint64_t tnow = now_ns();
+        if (tnow > g_excluded_open_ns) excl_total += tnow - g_excluded_open_ns;
+    }
+    const uint64_t excl_since_start =
+        excl_total > g_excluded_at_start_ns ? excl_total - g_excluded_at_start_ns : 0;
+    const double excl_ms = double(excl_since_start) * 1e-6;
+    const double wall = raw_wall > excl_ms ? raw_wall - excl_ms : 0.0;
+    const double covered = double(g_covered_ns) * 1e-6;
     RLOG("profile", "%s: %.0f ms since the profile started; %.0f ms in timed scopes, %.0f ms outside them (the game's own "
          "code, the collector and untimed engine work); %zu counters, by self time:",
          when, wall, covered, wall - covered, all.size());

@@ -59,6 +59,18 @@ int main() {
         t.add(nullptr, "", nre, "", "delegate A", "Update", nullptr);
         expect(t.records().size() == 2 && t.records()[0].count == 2, "without a method the context keys the record");
     }
+    {
+        ExceptionTable t;
+        expect(!t.increment_if_present(&hit, "Update", nre.c_str(), ""),
+               "increment_if_present returns false before first insert");
+        t.add(&hit, "Player.OnHit", nre, "", "Update", "Update", nullptr);
+        expect(t.increment_if_present(&hit, "LateUpdate", nre.c_str(), ""),
+               "increment_if_present matches existing record by method+text+trace");
+        expect(t.records().size() == 1 && t.records()[0].count == 2 && t.records()[0].first_where == "Update",
+               "increment_if_present increments count and preserves first_where");
+        expect(!t.increment_if_present(&hit, "Update", nre.c_str(), "  at Other()"),
+               "increment_if_present rejects distinct stack trace");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
