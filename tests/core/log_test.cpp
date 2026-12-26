@@ -952,6 +952,162 @@ int main() {
                             " s CPU vs " + std::to_string(wall_s) + " s wall)");
     }
 
+    // Write coalescing: Info/Warn lines batch up to the coalescing interval, while log_flush(),
+    // RERROR / RESULT, high-watermark (>= kLogBatchBytes), and log_close() flush immediately.
+    {
+        static std::atomic<int> g_coal_writes{0};
+        auto count_writes = [](size_t n) -> long {
+            g_coal_writes.fetch_add(1, std::memory_order_relaxed);
+            return long(n);
+        };
+        radical::log_set_device_hook_for_test(count_writes);
+
+        // 1. Coalesced Info/Warn lines stay buffered until the timer elapses, then land in one write.
+        g_coal_writes.store(0);
+        radical::log_set_write_coalesce_ms(200);
+        radical::log_open(path.c_str());
+        expect(radical::log_write_coalesce_ms() == 200, "coalesce: active interval reports 200 ms");
+        RLOG("coal", "batch-1");
+        RWARN("coal", "batch-2");
+        RLOG("coal", "batch-3");
+        sleep_ms(40);
+        expect(g_coal_writes.load() == 0 && !contains(lines_of(path), "batch-1"),
+               "coalesce: Info/Warn lines stay buffered before interval elapses");
+        const bool landed = wait_until([&] { return g_coal_writes.load() >= 1 && contains(lines_of(path), "batch-3"); }, 5.0);
+        expect(landed && g_coal_writes.load() == 1,
+               "coalesce: buffered lines flush in a single write after interval (" +
+                   std::to_string(g_coal_writes.load()) + " writes)");
+        radical::log_close();
+
+        // 2. log_flush() flushes immediately well before a long coalescing interval expires.
+        g_coal_writes.store(0);
+        radical::log_set_write_coalesce_ms(10000);
+        radical::log_open(path.c_str());
+        RLOG("coal", "flush-before-timer");
+        sleep_ms(30);
+        expect(g_coal_writes.load() == 0, "coalesce+flush: stays buffered before log_flush");
+        const auto tf0 = std::chrono::steady_clock::now();
+        {
+            Watchdog dog(5, "log_flush under 10 s coalesce");
+            radical::log_flush();
+        }
+        const double flush_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+        expect(g_coal_writes.load() == 1 && contains(lines_of(path), "flush-before-timer") && flush_ms < 2000.0,
+               "coalesce+flush: log_flush writes immediately (" + std::to_string(int(flush_ms)) + " ms)");
+
+        // 3. RERROR flushes immediately (along with prior buffered Info lines) before the timer expires.
+        RLOG("coal", "before-error");
+        sleep_ms(30);
+        expect(g_coal_writes.load() == 1, "coalesce+error: prior Info line still buffered before RERROR");
+        const auto te0 = std::chrono::steady_clock::now();
+        {
+            Watchdog dog(5, "RERROR under 10 s coalesce");
+            RERROR("coal", "immediate-error");
+        }
+        const double err_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        const std::vector<std::string> err_lines = lines_of(path);
+        expect(g_coal_writes.load() == 2 && contains(err_lines, "before-error") &&
+                   contains(err_lines, "E coal     immediate-error") && err_ms < 2000.0,
+               "coalesce+error: RERROR flushes immediately (" + std::to_string(int(err_ms)) + " ms)");
+
+        // 3b. RESULT lines flush immediately under coalescing, along with prior buffered Info lines.
+        RLOG("coal", "before-result");
+        sleep_ms(30);
+        expect(g_coal_writes.load() == 2, "coalesce+result: prior Info line stays buffered before RESULT");
+        const auto tr0 = std::chrono::steady_clock::now();
+        {
+            Watchdog dog(5, "RESULT under 10 s coalesce");
+            RLOG("host", "RESULT exit 0");
+        }
+        const double res_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+        const std::vector<std::string> res_lines = lines_of(path);
+        expect(g_coal_writes.load() == 3 && contains(res_lines, "before-result") &&
+                   contains(res_lines, "I host     RESULT exit 0") && res_ms < 2000.0,
+               "coalesce+result: RESULT flushes immediately (" + std::to_string(int(res_ms)) + " ms)");
+
+        // 4. High watermark (>= kLogBatchBytes) flushes immediately without waiting for the 10 s timer.
+        const int writes_before_hwm = g_coal_writes.load();
+        const std::string payload(1000, 'w');
+        const int hwm_lines = int(radical::kLogBatchBytes / 1000) + 4;
+        for (int i = 0; i < hwm_lines; i++) RLOG("hwm", "%04d %s", i, payload.c_str());
+        const bool hwm_flushed = wait_until([&] { return g_coal_writes.load() > writes_before_hwm; }, 2.0);
+        expect(hwm_flushed, "coalesce+hwm: buffering >= kLogBatchBytes triggers immediate flush");
+
+        // 5. log_close() flushes remaining buffered lines immediately without waiting for the 10 s timer.
+        RLOG("coal", "tail-before-close");
+        const auto tc0 = std::chrono::steady_clock::now();
+        {
+            Watchdog dog(5, "log_close under 10 s coalesce");
+            radical::log_close();
+        }
+        const double close_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        expect(contains(lines_of(path), "tail-before-close") && close_ms < 2000.0,
+               "coalesce+close: log_close flushes immediately (" + std::to_string(int(close_ms)) + " ms)");
+
+        // 5b. Live log_set_write_coalesce_ms(0) wakes a sleeping coalescing writer immediately.
+        g_coal_writes.store(0);
+        radical::log_set_write_coalesce_ms(10000);
+        radical::log_open(path.c_str());
+        RLOG("coal", "woken-by-zero");
+        sleep_ms(30);
+        expect(g_coal_writes.load() == 0, "coalesce+live0: stays buffered before setting coalesce to 0");
+        const auto tz0 = std::chrono::steady_clock::now();
+        radical::log_set_write_coalesce_ms(0);
+        const bool woke_now = wait_until([&] { return g_coal_writes.load() >= 1 && contains(lines_of(path), "woken-by-zero"); }, 2.0);
+        const double wake_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tz0).count();
+        expect(woke_now && wake_ms < 2000.0,
+               "coalesce+live0: live log_set_write_coalesce_ms(0) wakes writer immediately (" +
+                   std::to_string(int(wake_ms)) + " ms)");
+        radical::log_close();
+
+        // 5c. log_enter_emergency() drains buffered coalesced lines in FIFO order before the emergency line.
+        g_coal_writes.store(0);
+        radical::log_set_write_coalesce_ms(10000);
+        radical::log_open(path.c_str());
+        RLOG("coal", "emerg-buffered-1");
+        RLOG("coal", "emerg-buffered-2");
+        sleep_ms(30);
+        expect(g_coal_writes.load() == 0, "coalesce+emerg: buffered before emergency");
+        {
+            Watchdog dog(5, "emergency drain under 10 s coalesce");
+            radical::log_enter_emergency();
+            RERROR("coal", "emerg-after-buffered");
+        }
+        const std::vector<std::string> em_lines = lines_of(path);
+        const int e1 = index_of(em_lines, "emerg-buffered-1"), e2 = index_of(em_lines, "emerg-buffered-2"),
+                  e3 = index_of(em_lines, "E coal     emerg-after-buffered");
+        expect(e1 >= 0 && e2 > e1 && e3 > e2,
+               "coalesce+emerg: emergency drain flushes buffered coalesced lines in FIFO order (" +
+                   std::to_string(e1) + ", " + std::to_string(e2) + ", " + std::to_string(e3) + ")");
+        radical::log_close();
+
+        // 6. RADICAL_LOG_COALESCE_MS env var overrides programmatic default (including =0 to disable).
+#ifdef _WIN32
+        _putenv_s("RADICAL_LOG_COALESCE_MS", "0");
+#else
+        setenv("RADICAL_LOG_COALESCE_MS", "0", 1);
+#endif
+        g_coal_writes.store(0);
+        radical::log_open(path.c_str());  // programmatic default is still 10000 ms, env overrides to 0
+        expect(radical::log_write_coalesce_ms() == 0, "RADICAL_LOG_COALESCE_MS=0 overrides programmatic default");
+        RLOG("coal", "env-override-immediate");
+        const bool env_immediate = wait_until([&] { return g_coal_writes.load() >= 1 && contains(lines_of(path), "env-override-immediate"); }, 2.0);
+        expect(env_immediate, "RADICAL_LOG_COALESCE_MS=0 writes immediately");
+        radical::log_close();
+#ifdef _WIN32
+        _putenv_s("RADICAL_LOG_COALESCE_MS", "");
+#else
+        unsetenv("RADICAL_LOG_COALESCE_MS");
+#endif
+        radical::log_set_write_coalesce_ms(0);
+        radical::log_set_device_hook_for_test(nullptr);
+    }
+
     // A host that returns from main with the log open: the writer is stopped at exit, not left waiting.
     radical::log_open(path.c_str());
     RLOG("test", "left open");

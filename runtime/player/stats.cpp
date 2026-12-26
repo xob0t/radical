@@ -92,6 +92,7 @@ const char* const kColumns[] = {"frame", "work_ms", "frame_ms", "excluded_ms", "
                                 "au_mix_ms", "host_ms"};
 constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
+bool g_frames_enabled = true;
 std::vector<std::string> g_host_names;
 std::function<void(std::vector<float>&)> g_host_values;
 std::function<void(int)> g_host_frame_begin;
@@ -1070,7 +1071,7 @@ void end_record() {
 
 // The record is opened at the first frame's end, when the host's columns are known.
 void record(const float* base, size_t n) {
-    if (g_frames_path.empty()) return;
+    if (g_frames_path.empty() || !g_frames_enabled) return;
     if (!g_record_tried) {
         g_record_tried = true;
         std::vector<std::string> cols(std::begin(kColumns), std::end(kColumns));
@@ -1347,6 +1348,9 @@ void set_frames_file(const std::string& path) {
     const size_t slash = path.find_last_of("/\\");
     gfx::gpu_cost::set_output_folder(slash == std::string::npos ? std::string() : path.substr(0, slash));
 }
+
+void set_frames_enabled(bool enabled) { g_frames_enabled = enabled; }
+bool frames_enabled() { return g_frames_enabled; }
 
 void set_host_frame_begin(std::function<void(int)> begin) { g_host_frame_begin = std::move(begin); }
 

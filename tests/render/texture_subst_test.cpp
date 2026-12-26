@@ -192,15 +192,30 @@ void test_header_reuse(const fs::path& data) {
     auto header = asset(1, "a");
     auto check = [&] { remember_bound_header(tex, header); };
     auto miss = [&] { return load_bound_header(tex) == Load::NotListed; };
+    // Bound packs enable validated header reuse by default.
     check();
-    expect(miss(), "bound header reuse defaults off");
-    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "1");
+    expect(load_bound_header(tex) == Load::Loaded && tex.pixels == std::vector<uint8_t>(16, 0x40),
+           "bound header reuse defaults on");
+    tex.pixels.clear();
+    tex.source_loaded = false;
+    // RADICAL_TEXTURE_SUBST_REUSE_HEADER=0 opts out for bound packs.
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "0");
+    expect(open_for_data(data.generic_string(), ""), "reopen bound pack with REUSE_HEADER=0");
+    check();
+    expect(miss(), "RADICAL_TEXTURE_SUBST_REUSE_HEADER=0 disables bound header reuse");
+    // Unbound packs never reuse headers (even with default unset or explicit =1).
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "");
     const auto manifest = data / "radical-textures" / "manifest.bin";
     expect(open_for_data(data.parent_path().generic_string(), manifest.generic_string()), "unbound explicit pack opens");
     check();
-    expect(miss(), "unbound pack must still check the source bytes");
+    expect(miss(), "unbound pack must still check the source bytes by default");
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "1");
+    expect(open_for_data(data.parent_path().generic_string(), manifest.generic_string()), "unbound explicit pack opens with =1");
+    check();
+    expect(miss(), "unbound pack must still check the source bytes even with REUSE_HEADER=1");
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "");
     radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "1");
-    expect(open_for_data(data.generic_string(), ""), "enable header reuse and stored verification");
+    expect(open_for_data(data.generic_string(), ""), "bound pack defaults header reuse on with stored verification");
     check();
     header.stream_data.offset++;
     check();

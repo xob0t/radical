@@ -88,6 +88,7 @@ std::atomic<bool> g_fail_writer_start{false};
 std::atomic<LogCvNotifyHookForTest> g_cv_notify_hook{nullptr};
 std::atomic<LogInflightHookForTest> g_inflight_hook{nullptr};
 std::atomic<uint32_t> g_once_epoch{1};
+std::atomic<int> g_coalesce_ms{0};
 
 struct OnceKeyTable {
     platform::Mutex mu;
@@ -413,6 +414,13 @@ struct Log {
     size_t cap = 0, read = 0, used = 0;
     // Stream positions: bytes admitted, and of them processed by the writer (written, or lost).
     uint64_t queued = 0, done = 0;
+    // Write-coalescing state (under q): flush_target marks bytes that must hit disk immediately
+    // (Error/RESULT lines, log_flush()); oldest_queued_at tracks the oldest buffered byte's age.
+    int coalesce_ms = 0;
+    std::atomic<int> active_coalesce_ms{0};
+    uint64_t flush_target = 0;
+    double oldest_queued_at = 0.0;
+    bool has_oldest = false;
     // Admission tickets: a caller takes `next_ticket` and goes in when `serving` reaches it.
     uint64_t next_ticket = 0, serving = 0;
     // Stream ranges the file didn't take (merged when they touch; fixed-capacity so writer_main never
@@ -573,11 +581,24 @@ void writer_main(Log& s) {
         QLock lock(s);
         for (;;) {
             if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) break;
-            if (s.used && !s.held) break;
-            // The last empty check closes admission in the same step, so no caller can queue a line no one writes.
-            if (s.stop && !s.used && s.next_ticket == s.serving) break;
+            int wait_ms = 250;
+            if (s.used && !s.held) {
+                const int coal = s.coalesce_ms;
+                const bool urgent = coal <= 0 || s.stop || s.done < s.flush_target ||
+                                    s.used >= kLogBatchBytes || s.used >= s.cap / 2 ||
+                                    s.next_ticket != s.serving;
+                if (urgent) break;
+                const double elapsed_ms =
+                    s.has_oldest ? (now_seconds() - s.oldest_queued_at) * 1000.0 : double(coal);
+                if (elapsed_ms >= double(coal)) break;
+                const double rem_ms = double(coal) - elapsed_ms;
+                wait_ms = std::clamp(int(rem_ms) + 1, 1, 250);
+            } else if (s.stop && !s.used && s.next_ticket == s.serving) {
+                // The last empty check closes admission in the same step, so no caller can queue a line no one writes.
+                break;
+            }
             s.writer_idle = true;
-            lock.wait(s.wake, 250);
+            lock.wait(s.wake, wait_ms);
         }
         if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) {
             s.async.store(false, std::memory_order_release);
@@ -599,6 +620,7 @@ void writer_main(Log& s) {
             while (n > 0 && b[n - 1] != '\n') n--;
         s.read = (s.read + n) % s.cap;
         s.used -= n;
+        if (s.used == 0) s.has_oldest = false;
         const uint64_t at = s.done;
         s.batch_n.store(n, std::memory_order_release);
         s.batch_done.store(0, std::memory_order_release);
@@ -818,6 +840,11 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
         s.next_ticket++;
         s.serving++;
     }
+    const bool was_empty = s.used == 0;
+    if (was_empty) {
+        s.oldest_queued_at = now_seconds();
+        s.has_oldest = true;
+    }
     const size_t at = (s.read + s.used) % s.cap;
     const size_t first = std::min(n, s.cap - at);
     std::memcpy(s.ring.get() + at, line, first);
@@ -827,7 +854,10 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
     s.queued += n;
     s.lines++;
     s.bytes += n;
-    if (s.writer_idle) notify_cv(s.wake, false);
+    if (level == LogLevel::Error || result) s.flush_target = std::max(s.flush_target, s.queued);
+    const bool wake_writer = s.coalesce_ms <= 0 || was_empty || s.done < s.flush_target ||
+                             s.used >= kLogBatchBytes || s.used >= s.cap / 2 || s.next_ticket != s.serving;
+    if (s.writer_idle && wake_writer) notify_cv(s.wake, false);
     notify_cv(s.progress, true);  // the next caller's turn
     if (!may_wait || (level != LogLevel::Error && !result)) return true;
     const uint64_t end = s.queued;
@@ -984,6 +1014,17 @@ void log_open(const char* path) {
         if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) return;
         s.read = s.used = 0;
         s.queued = s.done = 0;
+        s.flush_target = 0;
+        s.oldest_queued_at = 0.0;
+        s.has_oldest = false;
+        int coalesce_ms = g_coalesce_ms.load(std::memory_order_acquire);
+        if (const char* ce = std::getenv("RADICAL_LOG_COALESCE_MS"); ce && *ce) {
+            char* end = nullptr;
+            const long v = std::strtol(ce, &end, 10);
+            if (end != ce && *end == '\0' && v >= 0) coalesce_ms = int(std::min<long>(v, 600000));
+        }
+        s.coalesce_ms = coalesce_ms;
+        s.active_coalesce_ms.store(coalesce_ms, std::memory_order_release);
         s.next_ticket = s.serving = 0;
         s.lost_count = 0;
         s.lines = s.bytes = s.writes = s.waits = s.lost_bytes = 0;
@@ -1023,10 +1064,29 @@ void log_flush() {
     QLock lock(s);
     if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state || !s.async.load(std::memory_order_acquire)) return;
     const uint64_t target = s.queued;
+    if (target > s.flush_target) s.flush_target = target;
     if (s.writer_idle && s.used) notify_cv(s.wake, false);
     while (!s.emergency.load(std::memory_order_acquire) && lock.owns_q_state &&
            s.async.load(std::memory_order_acquire) && s.done < target)
         lock.wait(s.progress);
+}
+
+void log_set_write_coalesce_ms(int ms) {
+    const int clamped = std::clamp(ms, 0, 600000);
+    g_coalesce_ms.store(clamped, std::memory_order_release);
+    Log& s = g();
+    if (s.emergency.load(std::memory_order_acquire) || s.writer.load(std::memory_order_acquire) == this_thread()) return;
+    QLock lock(s);
+    if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) return;
+    s.coalesce_ms = clamped;
+    s.active_coalesce_ms.store(clamped, std::memory_order_release);
+    if (s.async.load(std::memory_order_acquire) && s.writer_idle && s.used) notify_cv(s.wake, false);
+}
+
+int log_write_coalesce_ms() {
+    Log& s = g();
+    return s.async.load(std::memory_order_acquire) ? s.active_coalesce_ms.load(std::memory_order_acquire)
+                                                   : g_coalesce_ms.load(std::memory_order_acquire);
 }
 
 void log_hold_writer_for_test(bool hold) {

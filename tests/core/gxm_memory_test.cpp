@@ -380,6 +380,29 @@ void test_can_prewarm_cdram() {
     // With kernel_free=26 MiB, 10 MiB dedicated leaves 16 MiB kernel_free -> 12+16=28 >= 24 MiB.
     expect(can_prewarm_cdram(10 * kM, 12 * kM, 26 * kM, false, kActiveFloor, kBlock, kGranule),
            "10 MiB dedicated alloc keeping a full 16 MiB kernel block admitted");
+
+    // Reload cliff regression: PS Vita scene reload with 5x16 = 80 MiB reserved, 58 MiB used
+    // (heap_free = 22 MiB inside already-allocated shared blocks) + 10 MiB kernel tail
+    // (total real CDRAM free = 32 MiB). With the GXM floors (16 MiB active / 24 MiB inactive),
+    // active prewarm admits textures fitting existing shared blocks down to 16 MiB heap_free
+    // (keeping 16 + 10 = 26 MiB real free and NEVER touching the 10 MiB kernel tail), while
+    // fragmented requests needing a new block and speculative inactive prewarm stay blocked.
+    expect(kPrewarmMinUsableCdramActive == 16 * kM && kPrewarmMinUsableCdramInactive == 24 * kM,
+           "GXM prewarm floors are 16 MiB active / 24 MiB inactive");
+    expect(can_prewarm_cdram(0, 22 * kM, 10 * kM, true, kPrewarmMinUsableCdramActive, kBlock, kGranule),
+           "58/80 MiB + 10 MiB tail reload keeps active prewarm open");
+    expect(can_prewarm_cdram(96 * 1024, 22 * kM, 10 * kM, true, kPrewarmMinUsableCdramActive, kBlock, kGranule),
+           "58/80 MiB + 10 MiB tail reload admits 96 KiB texture in existing shared block");
+    expect(can_prewarm_cdram(6 * kM, 22 * kM, 10 * kM, true, kPrewarmMinUsableCdramActive, kBlock, kGranule),
+           "58/80 MiB + 10 MiB tail reload admits up to 6 MiB in existing shared blocks (leaves 16+10=26 MiB)");
+    expect(!can_prewarm_cdram(6 * kM + 16, 22 * kM, 10 * kM, true, kPrewarmMinUsableCdramActive, kBlock, kGranule),
+           "58/80 MiB + 10 MiB tail reload stops at 16 MiB usable floor");
+    expect(!can_prewarm_cdram(2 * kM, 22 * kM, 10 * kM, false, kPrewarmMinUsableCdramActive, kBlock, kGranule),
+           "58/80 MiB + 10 MiB tail reload still refuses new block when fragmented (never eats 10 MiB tail)");
+    expect(!can_prewarm_cdram(0, 22 * kM, 10 * kM, true, kPrewarmMinUsableCdramInactive, kBlock, kGranule),
+           "58/80 MiB + 10 MiB tail reload holds speculative inactive prewarm above 24 MiB floor");
+    expect(can_prewarm_cdram(1 * kM, 26 * kM, 10 * kM, true, kPrewarmMinUsableCdramInactive, kBlock, kGranule),
+           "54/80 MiB + 10 MiB tail reload admits 1 MiB inactive prewarm inside existing shared block");
 }
 
 void test_may_rename_upload() {

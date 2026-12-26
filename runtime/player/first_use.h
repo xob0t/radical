@@ -30,6 +30,9 @@
 
 namespace radical {
 class Object;
+namespace render {
+struct Texture2D;
+}
 }
 
 namespace radical::first_use {
@@ -41,6 +44,10 @@ void scene_load_begin(const std::string& scene);
 void scene_objects_loaded();
 void scene_load_end(int32_t handle, const std::string& scene);
 void scene_unloaded(int32_t handle);
+
+// Whether a listed texture entry (`in_load` = P flag) stays in the post-load read-ahead queue
+// (`complement` pass) given the loaded Texture2D object `t` (null when the scene didn't load it).
+bool keep_complement_texture(bool in_load, const render::Texture2D* t);
 
 // Around assets::load's factory: a traced load (no-op unless RADICAL_FIRST_USE_TRACE).
 class LoadScope {

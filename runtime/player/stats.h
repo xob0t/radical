@@ -109,6 +109,11 @@ void run_end();
 void flush();
 // Where frames.tsv goes ("" for nowhere, the default).
 void set_frames_file(const std::string& path);
+// Enables or disables writing frames.tsv rows (true by default). Disabling skips opening
+// frames.tsv, spawning its writer thread, and sampling host per-frame columns while keeping the
+// output folder available for opt-in profile/GPU dumps and frame_begin host hooks.
+void set_frames_enabled(bool enabled);
+bool frames_enabled();
 // Columns the host adds to every row of frames.tsv: their names, and a function that appends this
 // frame's values in that order, called once a frame.
 void set_host_columns(std::vector<std::string> names, std::function<void(std::vector<float>&)> values);

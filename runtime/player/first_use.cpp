@@ -507,7 +507,7 @@ void drop_read_ahead(Worker* w, const std::unordered_set<long>* keep_texels, boo
 // runs. After the preload (`complement` true): only what is still to load, objects the preload held back and textures
 // not uploaded; texels already read for those stay. Main thread: entries resolve here (the asset database isn't the
 // worker's).
-void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, bool complement, int32_t handle = 0) {
+void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, bool complement) {
     Worker* w = worker();
     render::texture_subst::use_device(render::device());
     std::vector<Item> items;
@@ -528,10 +528,7 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
                 ser::ObjectHandle h = resolve(e);
                 Object* o = h && assets::is_loaded(h) ? assets::load(h) : nullptr;
                 const auto* t = o && o->class_id == ClassID::Texture2D ? static_cast<render::Texture2D*>(o) : nullptr;
-                // P usually means another route if the load didn't draw it. A prewarm candidate
-                // this scene skipped for memory still needs its texels on the first visible frame.
-                if (e.in_load && (!t || !t->prewarm_deferred_for(handle))) continue;
-                if (t && t->source_loaded) continue;
+                if (!keep_complement_texture(e.in_load, t)) continue;
                 // Count each remaining pack entry once, using its device layout, not compressed storage.
                 if (reserve && h && h.class_id() == int32_t(ClassID::Texture2D)) {
                     gfx::TextureDesc d;
@@ -756,7 +753,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         }
         const platform::ProcessMemory mem2 = platform::process_memory();
         g_preloading = true;  // the complement's look at textures isn't a use
-        start_read_ahead(scene, *list, true, handle);
+        start_read_ahead(scene, *list, true);
         g_preloading = false;
         if (g_trace.f) g_trace.phase = was;
         RLOG("first-use", "'%s': loaded %zu listed objects ahead (%zu were loaded, %zu not in the data, %zu held back "
@@ -784,6 +781,17 @@ void scene_unloaded(int32_t handle) {
     for (int32_t id : it->second)
         if (Object* o = find_object(id)) o->preload_pinned = false;
     g_pins.erase(it);
+}
+
+bool keep_complement_texture(bool in_load, const render::Texture2D* t) {
+    // Destroyed, already uploaded, script-mutated, or backed by a texture pack: no stored texel read needed.
+    if (t && (t->is_destroyed() || t->source_loaded || t->tex || t->pack_source >= 0)) return false;
+    // P (`in_load`) textures are skipped only when the Texture2D asset itself was never loaded by
+    // this scene (e.g. another route). Any already-loaded but unuploaded Texture2D — whether
+    // deferred by the prewarm budget or referenced only by an inactive object/MonoBehaviour that
+    // scene_prewarm skipped — keeps its read-ahead so its first draw avoids a synchronous card read.
+    if (in_load) return t != nullptr;
+    return true;
 }
 
 void note_used(Object* o) {
