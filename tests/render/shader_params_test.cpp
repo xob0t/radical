@@ -3,11 +3,13 @@
 // row_major or column_major as the program's reflection data says).
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
 #include <lz4.h>
 
+#include "common/host_common.h"
 #include "render/dxbc_scan.h"
 #include "render/shader.h"
 #include "serialize/bundle.h"
@@ -236,6 +238,8 @@ int main() {
             bool omit_keyword_space = false;
             bool large_seg0 = false;
             bool both_subprog_lists = false;
+            bool valid_dxbc_entry = false;
+            std::string shader_name = "Custom/MiniTest";
         };
         auto build_nested_shader_tree = [](const TreeOpts& opts) {
             ser::TypeTree t;
@@ -398,6 +402,19 @@ int main() {
                 seg0.resize(16);
                 seg0.insert(seg0.end(), out.begin(), out.end());
                 out.clear();
+            } else if (opts.valid_dxbc_entry) {
+                // Synthetic 2021+ entry with single keyword list and valid DXBC container.
+                for (int i = 0; i < 6; i++) put32(0);
+                put32(0);  // single keyword list (empty)
+                auto code = dxbc_with("Unused", {});
+                put32(uint32_t(code.size()));
+                out.insert(out.end(), code.begin(), code.end());
+                align4();
+                entry_len = uint32_t(out.size());
+                std::memcpy(&seg0[8], &entry_len, 4);
+                seg0.resize(16);
+                seg0.insert(seg0.end(), out.begin(), out.end());
+                out.clear();
             }
             if (opts.large_seg0) {
                 // Append 64 KiB of trailing payload to exercise prefix-only entry-table decompression.
@@ -408,7 +425,7 @@ int main() {
                                             reinterpret_cast<char*>(lz4_buf.data()), int(seg0.size()), int(lz4_buf.size()));
             lz4_buf.resize(size_t(clen > 0 ? clen : 0));
 
-            put_str("Custom/MiniTest");   // m_Name
+            put_str(opts.shader_name.c_str());  // m_Name
             put_str("Hidden/Fallback");   // m_FallbackName
             put32(1);                     // m_SubShaders.size
             put32(1);                     // m_Passes.size
@@ -628,6 +645,60 @@ int main() {
                 }
             }
             expect(all_ok, "lz4_decompress_partial: every prefix matches full block byte-for-byte");
+        }
+        // 5g. collect_shader_cg_jobs (used by --export-cg-jobs) expands lazy variant tables on demand so
+        // Unity 2020 compact_entries shaders and Unity 2021+ lazy descriptor shaders export their VS/FS jobs.
+        {
+            TreeOpts opts;
+            opts.inline_params = true;
+            opts.omit_keyword_space = true;
+            opts.shader_name = "Hidden/BlitCopy";
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            auto bytes = serialize_shader(opts);
+            auto shader = load_shader_bytes(tree, bytes.data(), bytes.size());
+            expect(shader && shader->ok && shader->subshaders.size() == 1 && shader->subshaders[0].passes.size() == 1 &&
+                       shader->subshaders[0].passes[0].vs.variants.empty() &&
+                       shader->subshaders[0].passes[0].ps.variants.empty() &&
+                       !shader->subshaders[0].passes[0].vs.empty() && !shader->subshaders[0].passes[0].ps.empty(),
+                   "collect_shader_cg_jobs (2020 compact): variants start empty in compact LazyTable");
+            std::map<uint64_t, radical::gfx::gxm::CgCompileJob> jobs;
+            bool any_legacy_prepass = false;
+            const bool had_cg = radical::host::collect_shader_cg_jobs(*shader, jobs, any_legacy_prepass);
+            bool has_vs = false, has_fs = false;
+            for (const auto& [k, j] : jobs) {
+                if (j.stage == radical::gfx::Stage::Vertex) has_vs = true;
+                if (j.stage == radical::gfx::Stage::Fragment) has_fs = true;
+            }
+            expect(had_cg && jobs.size() == 2 && has_vs && has_fs,
+                   "collect_shader_cg_jobs (2020 compact): expands lazy variants and emits VS + FS Cg jobs");
+            // Idempotent when called again after lazy expansion.
+            std::map<uint64_t, radical::gfx::gxm::CgCompileJob> jobs2;
+            const bool had_cg2 = radical::host::collect_shader_cg_jobs(*shader, jobs2, any_legacy_prepass);
+            bool same_keys = had_cg2 && jobs2.size() == jobs.size();
+            for (const auto& [k, _] : jobs) same_keys = same_keys && jobs2.count(k) == 1;
+            expect(same_keys, "collect_shader_cg_jobs (2020 compact): idempotent on already-expanded shader");
+        }
+        {
+            TreeOpts opts;
+            opts.valid_dxbc_entry = true;
+            opts.shader_name = "Hidden/BlitCopy";
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            auto bytes = serialize_shader(opts);
+            auto shader = load_shader_bytes_lazy(tree, bytes.data(), bytes.size());
+            expect(shader && shader->ok && shader->subshaders.size() == 1 && shader->subshaders[0].passes.size() == 1 &&
+                       shader->subshaders[0].passes[0].vs.variants.empty() &&
+                       shader->subshaders[0].passes[0].ps.variants.empty(),
+                   "collect_shader_cg_jobs (2021+ lazy): variants start empty in raw LazyTable");
+            std::map<uint64_t, radical::gfx::gxm::CgCompileJob> jobs;
+            bool any_legacy_prepass = false;
+            const bool had_cg = radical::host::collect_shader_cg_jobs(*shader, jobs, any_legacy_prepass);
+            bool has_vs = false, has_fs = false;
+            for (const auto& [k, j] : jobs) {
+                if (j.stage == radical::gfx::Stage::Vertex) has_vs = true;
+                if (j.stage == radical::gfx::Stage::Fragment) has_fs = true;
+            }
+            expect(had_cg && jobs.size() == 2 && has_vs && has_fs,
+                   "collect_shader_cg_jobs (2021+ lazy): expands lazy variants and emits VS + FS Cg jobs");
         }
     }
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

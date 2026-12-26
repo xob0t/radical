@@ -717,8 +717,12 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_log BUILD_DIR)
   # Serialized string pooling (UTF-8/UTF-16 comparison, lazy scope, no standalone churn) and empty-array rules.
   radical_add_test(string_pool SOURCES tests/assets/string_pool_test.cpp RUNTIME)
-  # Shader parameter layout: vector widths however Unity wrote them.
-  radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
+  # Shader parameter layout: vector widths however Unity wrote them, plus lazy variant Cg-job export.
+  radical_add_test(shader_params
+    SOURCES tests/render/shader_params_test.cpp hosts/common/host_common.cpp
+    INCLUDES hosts "${CMAKE_BINARY_DIR}/generated"
+    LIBS radical_probes
+    RUNTIME)
   # Unity 2020's direct managed arguments and return values for shader, material and blit calls.
   radical_add_test(shader_bindings SOURCES tests/render/shader_bindings_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_bindings SOURCES tests/render/mesh_bindings_test.cpp RUNTIME BUILD_DIR)

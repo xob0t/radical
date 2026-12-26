@@ -5,11 +5,17 @@
 
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "gfx/gxm/shader_cache.h"
 #include "scripting/il2cpp_api.h"
+
+namespace radical::render {
+struct ShaderData;
+}
 
 namespace radical::host {
 
@@ -82,6 +88,11 @@ private:
 
 // Portable software SHA-256 of a file using `os.fopen_rb` (lowercase hex, or empty on failure).
 std::string sha256_file_software(const std::string& path, const Platform& os);
+
+// Appends all Vita Cg -> GXP compile jobs for a single ShaderData (expanding lazy variant tables on demand).
+// Sets `any_legacy_prepass` if any matched pass uses PrePassBase/PrePassFinal. Returns true if any job was emitted.
+bool collect_shader_cg_jobs(const render::ShaderData& sd, std::map<uint64_t, gfx::gxm::CgCompileJob>& jobs,
+                            bool& any_legacy_prepass);
 
 // Runs the shared desktop host flow (args should exclude argv[0]).
 int run(const std::vector<std::string>& args, const Platform& os);
