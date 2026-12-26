@@ -21,6 +21,10 @@
 #include "player/player.h"
 #include "scripting/il2cpp_api.h"
 
+namespace radical::render {
+class Mesh;
+}
+
 namespace radical::anim {
 
 // ---- the runtime an Animator holds ----------------------------------------------------------------------------
@@ -304,6 +308,7 @@ struct CompiledControllerBindings {
     bool has_material_bindings = false;
     uint64_t clip_gen = 0;
     uint64_t anim_asset_epoch = 0;
+    uint64_t clip_mutation_epoch = 0;
     std::vector<OverrideChainSig> chain_sigs;
     std::vector<ClipSig> clip_sigs;
     std::vector<AnimationClip*> resolved_clips;              // indexed by clip_index (live clip or null)
@@ -395,6 +400,7 @@ struct AnimatorBindCache {
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
     bool has_unculled_slots = false;
+    bool has_root_slots = false;
 
     std::vector<SlotTemplate> slots;
     std::vector<int32_t> non_skippable_slots;
@@ -497,7 +503,9 @@ struct AnimatorRuntime {
     struct FastClipMap {
         const ClipData* data = nullptr;
         const std::vector<int32_t>* map_ptr = nullptr;
+        uint64_t data_version = 0;
         bool has_root = false;
+        bool has_dynamic = false;
         std::vector<uint32_t> root_first_curves;
         std::vector<FastBind> binds;
     };
@@ -525,8 +533,32 @@ struct AnimatorRuntime {
     SlotKeyTable slot_keys;                                        // a slot's target and property -> its index
     std::vector<PathEntry> path_snapshot;                          // bind-time DFS (hash, id) for lazy rt.paths fill
     std::unordered_map<uint32_t, int32_t> paths;                   // path hash -> Transform instance id
+    struct RendererBoundCache {
+        Object* obj = nullptr;
+        const Transform* tf = nullptr;
+        const render::Mesh* mesh = nullptr;
+        uint64_t flush_epoch = 0;
+        uint64_t tgen = 0;
+        uint64_t ui_tgen = 0;
+        uint64_t tf_chain_hash = 0;
+        uint64_t mesh_cull_epoch = 0;
+        uint64_t mf_class_gen = 0;
+        uint64_t mesh_rev = 0;
+        uint32_t tf_creation = 0;
+        int32_t aux_id = 0;  // batch_root_id for MeshRenderer, root_bone_id for SkinnedMeshRenderer
+        uint16_t first_submesh = 0;
+        uint16_t batch_count = 0;
+        bool has_custom_bounds = false;
+        bool mesh_is_dynamic = false;
+        bool valid = false;
+        Vector3 lc{0, 0, 0};
+        Vector3 le{0, 0, 0};
+        Vector3 c{0, 0, 0};
+        Vector3 e{0, 0, 0};
+    };
     std::vector<int32_t> renderers;                                // culling (captured at bind time)
     std::vector<Object*> renderer_ptrs;                            // cached renderer pointers (graveyard_flush_epoch)
+    std::vector<RendererBoundCache> renderer_bounds;               // cached world bounds per renderer for animator_visible()
     uint64_t renderer_ptrs_epoch = 0;
     uint32_t last_visible_renderer = 0;
     uint32_t stamp = 0;
@@ -537,11 +569,13 @@ struct AnimatorRuntime {
     static constexpr uint8_t kSinglePptrAny = 2;
     const AnimationClip* last_single_clip = nullptr;
     const ClipData* last_single_data = nullptr;
+    uint64_t last_single_data_version = 0;
     float last_single_t = -1e30f;
     float last_single_wd = -1.0f;
     uint32_t last_single_out_stamp = 0;
     uint64_t last_single_pptr_epoch = 0;
     uint8_t last_single_pptr_kind = kSinglePptrNone;
+    bool last_single_time_invariant = false;
 
     // Inline zero-overhead multi-layer unchanged-pose snapshot (hits on dt==0 / stationary poses without
     // pre-gathering layers or allocating a global hash map on moving frames).
@@ -574,6 +608,7 @@ struct AnimatorRuntime {
     uint16_t skippable_domain_mask = 0;
     bool has_script_non_skippable = false;
     bool has_unculled_slots = false;
+    bool has_root_slots = false;
     bool written_valid = false;
     std::vector<int32_t> non_skippable_slots;
     uint64_t written_epochs[kAnimWriteDomainCount] = {};
@@ -765,6 +800,7 @@ inline bool controller_live(const Animator* a) {
 inline void invalidate_single_cache(AnimatorRuntime& rt) {
     rt.last_single_clip = nullptr;
     rt.last_single_pptr_kind = AnimatorRuntime::kSinglePptrNone;
+    rt.last_single_time_invariant = false;
     rt.multi_pose.valid = false;
 }
 

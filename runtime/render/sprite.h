@@ -495,6 +495,7 @@ public:
     Mesh* active_mesh() const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
     void compute_world_bounds(Vector3& center, Vector3& extents) const override;
+    bool has_active_dynamic_world_bounds() const noexcept;
     void release_skin_cache() const;
 
     struct SkinStreamCache {

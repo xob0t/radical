@@ -8481,6 +8481,217 @@ int main() {
         retire_object(c_null);
     }
 
+    // 54. Animator culling & FastClipMap optimizations:
+    //     54a: CullUpdateTransforms + apply_root_motion=true with NO Kind::Root curves takes the cull_visual
+    //          fast path off-screen (skips transform writes while still advancing state and firing events),
+    //          and disables the bypass as soon as an AnimatorOverrideController introduces a Kind::Root clip.
+    //     54b: RendererBoundCache invalidates when an ancestor Transform moves even when child transform_version
+    //          is higher than the ancestor's, and catches SkinnedMeshRenderer custom_bounds updates.
+    //     54c: All-constant clips hit time-invariant same_pose/whole_skip as t advances across frames.
+    {
+        // Camera at (0, 0, -10) looking +Z with narrow orthographic box around origin.
+        GameObject* cam_go = make_go("cull54-cam", nullptr);
+        cam_go->transform()->set_local_position({0.0f, 0.0f, -10.0f});
+        auto* cam54 = new Camera();
+        cam54->orthographic = true;
+        cam54->orthographic_size = 5.0f;
+        cam54->culling_mask = 0xffffffffu;
+        cam_go->add_component(cam54);
+        player::state.screen_width = 960;
+        player::state.screen_height = 544;
+
+        // Off-screen parent -> child hierarchy (x = 500 is well outside ortho half-width ~8.8).
+        GameObject* p54 = make_go("cull54-parent", nullptr);
+        p54->transform()->set_local_position({500.0f, 0.0f, 0.0f});
+        GameObject* r54 = make_go("cull54-root", p54->transform());
+        GameObject* bone54 = make_go("bone", r54->transform());
+        bone54->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+
+        // Attach a SkinnedMeshRenderer with custom_bounds (1x1x1 around origin).
+        auto* smr54 = new render::SkinnedMeshRenderer();
+        smr54->set_custom_bounds({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+        bone54->add_component(smr54);
+
+        // Clip A: animates bone position (NO Kind::Root curve).
+        auto d_bone = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d_bone, {{0.0f, 1.0f}, {1.0f, 11.0f}}, true);
+        add_streamed_curve(*d_bone, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+        add_streamed_curve(*d_bone, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+        d_bone->bindings = {pos_binding("bone")};
+        auto* c_bone = make_clip("Cull54Bone", 1.0f, true, d_bone);
+
+        // Clip B: animates root position (HAS Kind::Root curve when apply_root_motion == true).
+        auto d_root = std::make_shared<anim::ClipData>();
+        add_streamed_curve(*d_root, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+        add_streamed_curve(*d_root, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+        add_streamed_curve(*d_root, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+        d_root->bindings = {pos_binding("")};
+        auto* c_root = make_clip("Cull54Root", 1.0f, true, d_root);
+
+        anim::StateMachine sm54;
+        sm54.states = {state("Idle", 0)};
+        auto* ctrl54 = make_ctrl({c_bone}, {}, {sm54}, {anim::Layer{}});
+        finalize_ctrl(ctrl54);
+
+        auto* ov54 = new RuntimeAnimatorController();
+        ov54->base_controller = ctrl54;
+
+        auto* a54 = new Animator();
+        a54->controller = ov54;
+        a54->culling_mode = 1;       // CullUpdateTransforms
+        a54->apply_root_motion = true;
+        r54->add_component(a54);
+        a54->ensure_initialized();
+
+        // 54a-i: Off-screen with apply_root_motion=true and 0 Kind::Root slots: bone is NOT written,
+        //        delta_position stays zero, and state time still advances.
+        anim::update_one(a54, 0.25f);
+        expect(near(bone54->transform()->local_position.x, 0.0f),
+               "cull54a: off-screen CullUpdateTransforms with apply_root_motion=true and no Kind::Root skips bone write");
+        expect(near(anim::delta_position(a54).x, 0.0f),
+               "cull54a: off-screen no-root-curve delta_position is zero");
+
+        // 54a-ii: Mutating AnimatorOverrideController to introduce a Kind::Root clip immediately breaks the
+        //         bypass so root motion runs even while still off-screen.
+        ov54->overrides.set_override(c_bone, c_root);
+        anim::update_one(a54, 0.25f);
+        expect(anim::delta_position(a54).x > 1.0f,
+               "cull54a: override introducing Kind::Root disables no-root bypass and applies root motion off-screen");
+        ov54->overrides.set_override(c_bone, nullptr);
+
+        // 54b: Bump bone54 transform_version above parent p54, then move parent p54 back into view (x=0).
+        //      RendererBoundCache must notice the ancestor movement and evaluate bone writes on-screen.
+        for (int k = 0; k < 5; ++k) bone54->transform()->set_local_position({0.0f, float(k) * 0.01f, 0.0f});
+        anim::update_one(a54, 0.1f);  // populates RendererBoundCache while still off-screen
+        p54->transform()->set_local_position({0.0f, 0.0f, 0.0f});  // ancestor ver < child ver
+        anim::update_one(a54, 0.1f);
+        expect(bone54->transform()->local_position.x > 0.5f,
+               "cull54b: RendererBoundCache detects ancestor move even when child transform_version > parent");
+
+        // Move back off-screen, then expand SkinnedMeshRenderer custom_bounds to cover camera at origin.
+        p54->transform()->set_local_position({500.0f, 0.0f, 0.0f});
+        bone54->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+        anim::update_one(a54, 0.1f);
+        expect(near(bone54->transform()->local_position.x, 0.0f),
+               "cull54b: off-screen again after moving parent away");
+        smr54->set_custom_bounds({-500.0f, 0.0f, 0.0f}, {5.0f, 5.0f, 5.0f});
+        anim::update_one(a54, 0.1f);
+        expect(bone54->transform()->local_position.x > 0.5f,
+               "cull54b: RendererBoundCache detects SkinnedMeshRenderer custom_bounds change");
+
+        // 54c: All-constant clip hits time-invariant same_pose / whole_skip across advancing t.
+        auto d_const = std::make_shared<anim::ClipData>();
+        d_const->bindings = {pos_binding("bone")};
+        d_const->constants = {4.0f, 5.0f, 6.0f};
+        auto* c_const = make_clip("Cull54Const", 1.0f, true, d_const);
+        auto* ctrl54c = make_ctrl({c_const}, {}, {sm54}, {anim::Layer{}});
+        finalize_ctrl(ctrl54c);
+        GameObject* r54c = make_go("cull54c-root", nullptr);
+        GameObject* b54c = make_go("bone", r54c->transform());
+        auto* a54c = new Animator();
+        a54c->controller = ctrl54c;
+        a54c->apply_root_motion = true;  // also tests single_unmasked fast path with apply_root_motion=true, 0 root slots
+        r54c->add_component(a54c);
+        a54c->ensure_initialized();
+        anim::set_skip_unchanged_for_test(1);
+        anim::update_one(a54c, 0.1f);  // t=0.1
+        expect(near(b54c->transform()->local_position.x, 4.0f), "cull54c: first frame writes constant pos");
+        anim::reset_skip_write_stats();
+        anim::update_one(a54c, 0.15f);  // t=0.25 (advancing t, all-constant clip)
+        {
+            const anim::SkipWriteStats st = anim::skip_write_stats();
+            expect(st.whole_skipped_animators == 1 && st.slot_written == 0,
+                   "cull54c: all-constant clip hits time-invariant whole-Animator O(1) skip as t advances");
+        }
+
+        // 54d: MeshRenderer watched-mesh second mutation invalidates RendererBoundCache, and late override
+        //      adding both root + new non-root slots refreshes rt->slots.data() without UAF.
+        {
+            GameObject* p54d = make_go("cull54d-parent", nullptr);
+            p54d->transform()->set_local_position({500.0f, 0.0f, 0.0f});
+            GameObject* r54d = make_go("cull54d-root", p54d->transform());
+            GameObject* m54d = make_go("meshchild", r54d->transform());
+            GameObject* extra54d = make_go("extrabone", r54d->transform());
+            auto* mesh54d = new render::Mesh();
+            mesh54d->center = {0.0f, 0.0f, 0.0f};
+            mesh54d->extents = {1.0f, 1.0f, 1.0f};
+            mesh54d->changed();
+            auto* mf54d = new render::MeshFilter();
+            mf54d->shared_mesh = mesh54d;
+            auto* mr54d = new render::MeshRenderer();
+            m54d->add_component(mf54d);
+            m54d->add_component(mr54d);
+
+            auto d_m_base = std::make_shared<anim::ClipData>();
+            d_m_base->bindings = {pos_binding("meshchild")};
+            d_m_base->constants = {3.0f, 0.0f, 0.0f};
+            auto* c_m_base = make_clip("Cull54dBase", 1.0f, true, d_m_base);
+
+            // Override clip adds both Kind::Root and a brand-new child slot (forces rt->slots reallocation).
+            auto d_m_ov = std::make_shared<anim::ClipData>();
+            add_streamed_curve(*d_m_ov, {{0.0f, 0.0f}, {1.0f, 10.0f}}, true);
+            add_streamed_curve(*d_m_ov, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+            add_streamed_curve(*d_m_ov, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);
+            d_m_ov->bindings = {pos_binding(""), pos_binding("extrabone")};
+            d_m_ov->bindings[0].first_curve = 0;
+            d_m_ov->bindings[1].first_curve = 3;
+            d_m_ov->constants = {7.0f, 8.0f, 9.0f};
+            auto* c_m_ov = make_clip("Cull54dOv", 1.0f, true, d_m_ov);
+
+            auto* ctrl54d = make_ctrl({c_m_base}, {}, {sm54}, {anim::Layer{}});
+            finalize_ctrl(ctrl54d);
+            auto* ov54d = new RuntimeAnimatorController();
+            ov54d->base_controller = ctrl54d;
+
+            auto* a54d = new Animator();
+            a54d->controller = ov54d;
+            a54d->culling_mode = 1;
+            a54d->apply_root_motion = true;
+            r54d->add_component(a54d);
+            a54d->ensure_initialized();
+
+            // Off-screen initially; populate cache, do a 1st mesh mutation (still off-screen),
+            // then a 2nd mutation expanding bounds into the camera frustum.
+            anim::update_one(a54d, 0.1f);
+            expect(near(m54d->transform()->local_position.x, 0.0f), "cull54d: off-screen before mesh edit");
+            mesh54d->extents = {2.0f, 2.0f, 2.0f};
+            mesh54d->changed();  // 1st mutation sets cull_dynamic_ = true
+            anim::update_one(a54d, 0.1f);
+            expect(near(m54d->transform()->local_position.x, 0.0f), "cull54d: still off-screen after 1st edit");
+            mesh54d->center = {-500.0f, 0.0f, 0.0f};
+            mesh54d->extents = {5.0f, 5.0f, 5.0f};
+            mesh54d->changed();  // 2nd mutation must invalidate via mesh->revision()
+            anim::update_one(a54d, 0.1f);
+            expect(near(m54d->transform()->local_position.x, 3.0f),
+                   "cull54d: RendererBoundCache detects 2nd mutation on dynamic Mesh");
+
+            // Late override with both root + new non-root slot writes extrabone cleanly and applies root motion.
+            ov54d->overrides.set_override(c_m_base, c_m_ov);
+            anim::update_one(a54d, 0.25f);
+            expect(anim::delta_position(a54d).x > 1.0f && near(extra54d->transform()->local_position.x, 7.0f),
+                   "cull54d: late override adding root + new non-root slot succeeds without stale slot_data");
+
+            player::destroy_immediate(p54d);
+            retire_object(ov54d);
+            retire_object(ctrl54d);
+            retire_object(c_m_ov);
+            retire_object(c_m_base);
+            retire_object(mesh54d);
+            flush_graveyard();
+        }
+
+        player::destroy_immediate(r54c);
+        player::destroy_immediate(p54);
+        player::destroy_immediate(cam_go);
+        retire_object(ctrl54c);
+        retire_object(c_const);
+        retire_object(ov54);
+        retire_object(ctrl54);
+        retire_object(c_root);
+        retire_object(c_bone);
+        flush_graveyard();
+    }
+
     delete move;
     delete a;
     delete ctrl;
