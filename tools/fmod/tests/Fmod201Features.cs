@@ -883,7 +883,7 @@ namespace Radical.Fmod
                 ""events"":[
                     {
                         ""path"":""event:/SheetScatterPause"",""guid"":[71,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":0,""oneshot"":false,
+                        ""snapshot"":-1,""bus"":0,""length"":20,""oneshot"":false,
                         ""parameters"":[0],
                         ""placements"":[
                             {""instrument"":1,""start"":0,""length"":0,""async"":true,""sheet"":true,""volume"":0,""parameters"":[0],""minimum"":[0],""maximum"":[0],""invert"":[true]}
@@ -938,6 +938,46 @@ namespace Radical.Fmod
 
             Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop SheetScatterPause");
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release SheetScatterPause");
+
+            // Second scenario: sheet scatterer starts ineligible (State=0), pauses, condition becomes
+            // true while paused (State=1), then resumes -> must trigger immediately on resume and keep scattering!
+            IntPtr inst2;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst2) == 0, "CreateInstance SheetScatterPause2");
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSource.TotalPlays = 0;
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst2, "State", 0f, false) == 0, "Set State=0");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst2) == 0, "Start SheetScatterPause2");
+            FmodRuntime.LateTick();
+            Assert(UnityEngine.AudioSource.TotalPlays == 0, "Ineligible sheet scatterer must start silent, got " + UnityEngine.AudioSource.TotalPlays);
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.05;
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(inst2, true) == 0, "Pause SheetScatterPause2");
+            FmodNative.FMOD_Studio_System_Update(sys);
+
+            // Flip condition true while paused.
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst2, "State", 1f, false) == 0, "Set State=1 while paused");
+
+            // Resume at 0.15s -> newly eligible scatterer must trigger immediately (1 play) and keep scattering at 5.15s & 10.15s.
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.15;
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(inst2, false) == 0, "Resume SheetScatterPause2");
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 1, "Newly eligible sheet scatterer must spawn on resume, got " + UnityEngine.AudioSource.TotalPlays);
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 5.20;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 2, "Newly eligible sheet scatterer must spawn grain #2 at 5.20s, got " + UnityEngine.AudioSource.TotalPlays);
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 10.30;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 3, "Newly eligible sheet scatterer must spawn grain #3 at 10.30s, got " + UnityEngine.AudioSource.TotalPlays);
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst2, 1) == 0, "Stop SheetScatterPause2");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst2) == 0, "Release SheetScatterPause2");
         }
 
         static int Main()
