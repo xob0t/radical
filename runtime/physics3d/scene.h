@@ -255,8 +255,8 @@ public:
     // Same shapes in attachment order, with new layers or collision masks.
     bool set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled);
     // Same shapes in attachment order, updating only moved shape local poses in place.
-    // Recomputes mass/inertia and wakes non-kinematic bodies when a solid shape moves;
-    // defers inertia refresh on kinematic bodies until mass_properties() or set_motion().
+    // Recomputes mass/inertia and wakes affected dynamic bodies when a solid shape moves;
+    // defers kinematic inertia refresh until move_kinematic(), mass_properties(), or set_motion().
     bool set_shape_local_poses(BodyId id, const std::vector<Attachment>& shapes, const Dynamics& dynamics,
                                bool* solid_changed = nullptr);
     // Update contact listener hint bits on all shapes of an existing actor (static or dynamic).

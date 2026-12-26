@@ -1673,6 +1673,131 @@ void stationary_controller_trigger_cache() {
     CHECK(p11b.size() == 2 && p11b[0] == TriggerPair(1, 300) && p11b[1] == TriggerPair(300, 400));
 }
 
+void in_place_kinematic_wakeup_mass_and_layer_cache() {
+    // 1a. Moving a kinematic child solid platform sideways via set_shape_local_poses()
+    //     must wake a sleeping dynamic box resting on it so the box falls.
+    {
+        auto s = Scene::create({0, -9.81f, 0});
+        CHECK(s);
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> plat_shapes{
+            {Box{{2.f, 0.5f, 2.f}}, {{0, -0.5f, 0}}, 0, ~0u, 10, false},
+        };
+        const BodyId plat = s->add_moving({{0, 0, 0}}, kin, plat_shapes);
+        const BodyId box = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0.55f, 0}}, Motion::Dynamic, 1.f, 0, ~0u, 11});
+        CHECK(plat && box);
+        for (int i = 0; i < 180 && !s->sleeping(box); ++i) CHECK(s->step(dt));
+        CHECK(s->sleeping(box));
+        CHECK(near(s->pose(box)->position.y, 0.5f, 0.03f));
+
+        plat_shapes[0].local.position = {10.f, -0.5f, 0.f};
+        bool solid_changed = false;
+        CHECK(s->set_shape_local_poses(plat, plat_shapes, kin, &solid_changed));
+        CHECK(solid_changed);
+        CHECK(!s->sleeping(box));
+        for (int i = 0; i < 30; ++i) CHECK(s->step(dt));
+        CHECK(!s->sleeping(box));
+        CHECK(s->pose(box)->position.y < -0.5f);
+    }
+
+    // 1b. Moving a kinematic child solid platform INTO a sleeping dynamic box via
+    //     set_shape_local_poses() must wake the box and resolve penetration.
+    {
+        auto s = Scene::create({0, -9.81f, 0});
+        CHECK(s);
+        CHECK(s->add({Box{{20.f, 0.5f, 20.f}}, {{0, -0.5f, 0}}, Motion::Static, 1.f, 0, ~0u, 1}));
+        const BodyId box = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0.55f, 0}}, Motion::Dynamic, 1.f, 0, ~0u, 2});
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> pusher_shapes{
+            {Box{{0.5f, 0.5f, 0.5f}}, {{5.f, 0.5f, 0.f}}, 0, ~0u, 3, false},
+        };
+        const BodyId pusher = s->add_moving({{0, 0, 0}}, kin, pusher_shapes);
+        CHECK(box && pusher);
+        for (int i = 0; i < 180 && !s->sleeping(box); ++i) CHECK(s->step(dt));
+        CHECK(s->sleeping(box));
+
+        pusher_shapes[0].local.position = {0.25f, 0.5f, 0.f};
+        bool solid_changed = false;
+        CHECK(s->set_shape_local_poses(pusher, pusher_shapes, kin, &solid_changed));
+        CHECK(solid_changed);
+        CHECK(!s->sleeping(box));
+        for (int i = 0; i < 10; ++i) CHECK(s->step(dt));
+        // Box pushed out to the left of the pusher (x <= -0.5) so penetration resolves.
+        const auto bp = s->pose(box)->position;
+        CHECK(bp.x < -0.4f || bp.y > 1.0f);
+    }
+
+    // 2. Stale kinematic mass properties must be refreshed before move_kinematic()
+    //    so simulation velocity does not depend on whether mass_properties() was queried.
+    {
+        auto s = Scene::create({0, 0, 0});
+        CHECK(s);
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> shapes_a{{Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, 0, ~0u, 20, false}};
+        std::vector<Attachment> shapes_b{{Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, 0, ~0u, 21, false}};
+        const BodyId kin_a = s->add_moving({{0, 0, 0}}, kin, shapes_a);
+        const BodyId kin_b = s->add_moving({{0, 10, 0}}, kin, shapes_b);
+        CHECK(kin_a && kin_b);
+
+        shapes_a[0].local.position = {2.f, 0.f, 0.f};
+        shapes_b[0].local.position = {2.f, 0.f, 0.f};
+        CHECK(s->set_shape_local_poses(kin_a, shapes_a, kin));
+        CHECK(s->set_shape_local_poses(kin_b, shapes_b, kin));
+        // Query mass_properties ONLY on kin_b; kin_a must produce the exact same velocity.
+        const auto mp_b = s->mass_properties(kin_b);
+        CHECK(mp_b && near(mp_b->center_of_mass.x, 2.f));
+
+        constexpr float pi = 3.14159265358979323846f;
+        const Quaternion rot90z{0.f, 0.f, std::sin(pi * 0.25f), std::cos(pi * 0.25f)};
+        CHECK(s->move_kinematic(kin_a, {{0, 0, 0}, rot90z}));
+        CHECK(s->move_kinematic(kin_b, {{0, 10, 0}, rot90z}));
+        CHECK(s->step(0.02f));
+
+        const auto va = s->velocity(kin_a);
+        const auto vb = s->velocity(kin_b);
+        CHECK(va && vb);
+        CHECK(near(va->linear.x, -100.f, 1e-2f) && near(va->linear.y, 100.f, 1e-2f) && near(va->linear.z, 0.f, 1e-2f));
+        CHECK(near(vb->linear.x, va->linear.x, 1e-3f) && near(vb->linear.y, va->linear.y, 1e-3f) &&
+              near(vb->linear.z, va->linear.z, 1e-3f));
+    }
+
+    // 5. Solid-only layer changes on a compound actor with a cached trigger must NOT rebuild
+    //    the actor's DynamicTriggerCache (dynamic_trigger_full_evals stays unchanged).
+    {
+        auto s = Scene::create({0, 0, 0});
+        CHECK(s);
+        Dynamics kin;
+        kin.kinematic = true;
+        std::vector<Attachment> shapes{
+            {Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, 0, ~0u, 30, false},  // solid on layer 0
+            {Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 5}}, 0, ~0u, 31, true},   // trigger on layer 0
+        };
+        const BodyId actor = s->add_moving({{0, 0, 0}}, kin, shapes);
+        const BodyId st_solid = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 5}}, Motion::Static, 1, 0, ~0u, 32, false});
+        // Static trigger accepting only layer 2 at origin.
+        const BodyId st_trig_l2 =
+            s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0, 0}}, Motion::Static, 1, 2, 1u << 2, 33, true});
+        CHECK(actor && st_solid && st_trig_l2);
+
+        auto p0 = s->trigger_pairs();
+        CHECK(p0.size() == 1 && p0[0] == TriggerPair(31, 32));
+        const uint64_t evals_before = s->dynamic_trigger_full_evals_for_test();
+
+        // Change ONLY the solid shape's layer (0 -> 2).
+        shapes[0].layer = 2;
+        CHECK(s->set_layers(actor, shapes, true));
+        auto p1 = s->trigger_pairs();
+        CHECK(s->dynamic_trigger_full_evals_for_test() == evals_before);
+        CHECK(p1.size() == 2 && p1[0] == TriggerPair(30, 33) && p1[1] == TriggerPair(31, 32));
+        CHECK(!s->raycast({0, 3, 0}, {0, -1, 0}, 6, QueryMask{1u << 0, 0u}));
+        auto hit_l2 = s->raycast({0, 3, 0}, {0, -1, 0}, 6, QueryMask{1u << 2, 0u});
+        CHECK(hit_l2 && hit_l2->collider == 30);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1709,6 +1834,7 @@ int main() {
     worker_pool_vita_affinity_and_inline_bypass();
     worker_pool_stress_waiter_gated_notify();
     in_place_shape_local_poses_and_granular_triggers();
+    in_place_kinematic_wakeup_mass_and_layer_cache();
     pruner_rebuild_throttle_and_accuracy();
     stationary_controller_trigger_cache();
     std::puts("Physics3D scene tests passed");

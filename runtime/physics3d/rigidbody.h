@@ -110,8 +110,9 @@ public:
     bool is_pose_current(const Rigidbody& rb) const;
     // Incremental full sync for one Rigidbody after the caller has populated its pending attachments.
     // Returns true if the actor's BodyId or lossy_scale changed (callers may need to re-sync joints).
-    bool sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen = true);
-    bool remove_one(uint32_t creation, class RemovalBatch& removals);
+    bool sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen = true,
+                  bool* convex_dropped = nullptr);
+    bool remove_one(uint32_t creation, class RemovalBatch& removals, bool* convex_dropped = nullptr);
     void refresh_generation();
     void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene, bool stepped = true);

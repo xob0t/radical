@@ -2130,6 +2130,126 @@ void in_place_animated_child_colliders_and_convex_hulls() {
     physics3d::shutdown();
 }
 
+void in_place_review_regressions() {
+    physics3d::shutdown();
+    settings().auto_sync_transforms = true;
+
+    // 1. Moving a kinematic child solid platform sideways wakes a sleeping dynamic Rigidbody resting on it.
+    {
+        auto* plat_root = player::create_game_object("PlatRoot");
+        plat_root->transform()->set_position({500.f, 50.f, 0.f});
+        auto* plat_rb = component<Rigidbody>(plat_root);
+        plat_rb->dynamics.kinematic = true;
+        auto* plat_child = player::create_game_object("PlatChild");
+        player::set_parent(plat_child->transform(), plat_root->transform(), false);
+        plat_child->transform()->set_local_position({0.f, -0.5f, 0.f});
+        auto* plat_box = component<BoxCollider>(plat_child);
+        plat_box->size = {4.f, 1.f, 4.f};
+
+        auto* box_go = player::create_game_object("RestingBox");
+        box_go->transform()->set_position({500.f, 50.55f, 0.f});
+        auto* box_rb = component<Rigidbody>(box_go);
+        component<BoxCollider>(box_go);
+
+        sync_transforms();
+        for (int i = 0; i < 180 && !box_rb->sleeping; ++i) fixed_update(dt);
+        expect(box_rb->sleeping, "kinematic platform wakeup: dynamic box settles asleep on child platform");
+
+        plat_child->transform()->set_local_position({10.f, -0.5f, 0.f});
+        for (int i = 0; i < 30; ++i) fixed_update(dt);
+        expect(!box_rb->sleeping && box_go->transform()->position().y < 49.5f,
+               "kinematic platform wakeup: moving child platform sideways wakes and drops sleeping box");
+
+        player::destroy_immediate(box_go);
+        player::destroy_immediate(plat_root);
+        physics3d::shutdown();
+    }
+
+    // 4. Direct retirement of one of two convex MeshColliders attached to one Rigidbody must prune
+    //    its unused convex hull immediately and stay pruned across subsequent child movements.
+    {
+        auto* root = player::create_game_object("DualConvexRB");
+        root->transform()->set_position({0.f, 0.f, 0.f});
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.kinematic = true;
+
+        auto* mesh1 = new render::Mesh();
+        Vector3 v1[] = {{-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f}, {0.f, -0.5f, 0.5f}, {0.f, 0.5f, 0.f}};
+        mesh1->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v1), 4, true);
+
+        auto* mesh2 = new render::Mesh();
+        Vector3 v2[] = {{-1.f, -0.5f, -0.5f}, {1.f, -0.5f, -0.5f}, {0.f, -0.5f, 1.f}, {0.f, 1.f, 0.f}};
+        mesh2->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(v2), 4, true);
+
+        auto* c1_go = player::create_game_object("ConvexChild1");
+        player::set_parent(c1_go->transform(), root->transform(), false);
+        auto* mc1 = component<MeshCollider>(c1_go);
+        mc1->convex = true;
+        mc1->mesh_id = mesh1->instance_id;
+
+        auto* c2_go = player::create_game_object("ConvexChild2");
+        player::set_parent(c2_go->transform(), root->transform(), false);
+        c2_go->transform()->set_local_position({3.f, 0.f, 0.f});
+        auto* mc2 = component<MeshCollider>(c2_go);
+        mc2->convex = true;
+        mc2->mesh_id = mesh2->instance_id;
+
+        sync_transforms();
+        expect(hull_cache_size_for_test() == 2, "dual convex retirement: starts with 2 cooked hulls");
+
+        // Directly retire mc2 without destroy_immediate / note_disabled.
+        retire_object(mc2);
+        fixed_update(dt);
+        expect(hull_cache_size_for_test() == 1,
+               "dual convex retirement: unused hull is pruned immediately after direct collider retirement");
+
+        for (int i = 1; i <= 5; ++i) {
+            c1_go->transform()->set_local_position({float(i), 0.f, 0.f});
+            fixed_update(dt);
+        }
+        expect(hull_cache_size_for_test() == 1,
+               "dual convex retirement: hull cache stays at 1 across subsequent surviving child moves");
+
+        player::destroy_immediate(root);
+        player::destroy_immediate(mesh1);
+        player::destroy_immediate(mesh2);
+        physics3d::shutdown();
+    }
+
+    // 6. Trigger-only edits on a translated sleeping dynamic body with an unchanged solid child
+    //    must not wake the body due to world-space float32 round-trip noise.
+    {
+        auto* root = player::create_game_object("TriggerSleepRB");
+        root->transform()->set_position({0.f, 0.f, 0.f});
+        auto* rb = component<Rigidbody>(root);
+        rb->dynamics.use_gravity = false;
+        auto* trig = component<BoxCollider>(root);
+        trig->is_trigger = true;
+
+        auto* solid_child = player::create_game_object("SolidChild");
+        player::set_parent(solid_child->transform(), root->transform(), false);
+        solid_child->transform()->set_local_position({0.1f, 0.f, 0.f});
+        component<BoxCollider>(solid_child);
+
+        sync_transforms();
+        // Translate the body to x=100 so world-space round-trip (100.1f - 100.0f) differs from 0.1f.
+        root->transform()->set_position({100.f, 0.f, 0.f});
+        fixed_update(dt);
+        rb->set_sleeping(true);
+        fixed_update(dt);
+        expect(rb->sleeping, "trigger-only edit sleep: translated body starts asleep");
+
+        trig->center = {0.f, 2.f, 0.f};
+        note_state_changed(trig);
+        fixed_update(dt);
+        expect(rb->sleeping,
+               "trigger-only edit sleep: editing trigger center does not wake sleeping body via child round-trip noise");
+
+        player::destroy_immediate(root);
+        physics3d::shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2182,6 +2302,7 @@ int main() {
     kinematic_epsilon_skip_and_incremental_writeback();
     point_velocity_and_simple_move();
     in_place_animated_child_colliders_and_convex_hulls();
+    in_place_review_regressions();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }

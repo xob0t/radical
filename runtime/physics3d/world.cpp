@@ -672,19 +672,22 @@ void enqueue_struct_dirty_one(const Component* c) {
         // or if it was never synced into the physics scene, skip redundant work in O(1); otherwise fall back to
         // full sync only when an unnotified synced non-static collider is retired directly.
         if (world.notified_destroying_colliders.erase(c->creation)) return;
-        if (!world.colliders.find(c->creation)) return;
-        bool in_static = false;
-        if (c->class_id == ClassID::BoxCollider) in_static = world.boxes.count(c->creation) != 0;
-        else if (c->class_id == ClassID::SphereCollider) in_static = world.spheres.count(c->creation) != 0;
-        else if (c->class_id == ClassID::CapsuleCollider) in_static = world.capsules.count(c->creation) != 0;
-        else if (c->class_id == ClassID::MeshCollider)
-            in_static = world.meshes.count(c->creation) != 0 || world.convexes.count(c->creation) != 0;
-        if (!in_static) {
-            if (ColliderRef* ref = world.colliders.find(c->creation); ref && ref->owner_rb_creation != 0) {
-                world.dirty_struct.push_back({ref->owner_rb_ptr, ref->owner_rb_id, ref->owner_rb_creation,
-                                              ref->owner_rb_flush, ClassID::Rigidbody});
-                ref->owner_rb_creation = 0;
-            } else {
+        ColliderRef* ref = world.colliders.find(c->creation);
+        if (!ref) return;
+        if (ref->owner_rb_creation != 0) {
+            // Queue the owning Rigidbody even for body-attached convex MeshColliders, which also
+            // hold a hull cache entry in world.convexes.
+            world.dirty_struct.push_back({ref->owner_rb_ptr, ref->owner_rb_id, ref->owner_rb_creation,
+                                          ref->owner_rb_flush, ClassID::Rigidbody});
+            ref->owner_rb_creation = 0;
+        } else {
+            bool in_static = false;
+            if (c->class_id == ClassID::BoxCollider) in_static = world.boxes.count(c->creation) != 0;
+            else if (c->class_id == ClassID::SphereCollider) in_static = world.spheres.count(c->creation) != 0;
+            else if (c->class_id == ClassID::CapsuleCollider) in_static = world.capsules.count(c->creation) != 0;
+            else if (c->class_id == ClassID::MeshCollider)
+                in_static = world.meshes.count(c->creation) != 0 || world.convexes.count(c->creation) != 0;
+            if (!in_static) {
                 // Collider is neither a synced static actor nor attached to any synced Rigidbody
                 // (e.g. a disabled or inactive collider that was never materialized in PhysX).
                 return;
@@ -2494,8 +2497,9 @@ struct BodyStructuralChange {
 static BodyStructuralChange sync_body_subtree_and_actor(Rigidbody* rb, BodyId prev_id) {
     const bool had_joint = prev_id && !world.joints.empty() && world.scene->has_joint(prev_id);
     const bool convex_rebuilt = sync_body_subtree_shapes(rb);
-    const bool changed = world.bodies.sync_one(*world.scene, rb, false, false);
-    return {changed, changed && had_joint, convex_rebuilt};
+    bool convex_dropped = false;
+    const bool changed = world.bodies.sync_one(*world.scene, rb, false, false, &convex_dropped);
+    return {changed, changed && had_joint, convex_rebuilt || convex_dropped};
 }
 
 static void finish_body_structural_sync(bool structural, bool replaced_jointed,
@@ -3794,17 +3798,21 @@ static bool try_sync_structural_incremental() {
             Rigidbody* rb = resolve_deferred_obj(bt.ptr, bt.instance_id, bt.creation, bt.flush_epoch, cur_flush);
             if (!rb || rb->persistent_asset || !rb->game_object ||
                 !player::active_in_hierarchy_for_scripts(rb->game_object) || rb->game_object->destroying) {
-                if (world.bodies.remove_one(bt.creation, world.removals)) {
+                bool convex_dropped = false;
+                if (world.bodies.remove_one(bt.creation, world.removals, &convex_dropped)) {
                     body_structural = true;
                     world.changed_body_creations.push_back(bt.creation);
                 }
+                convex_rebuilt |= convex_dropped;
                 continue;
             }
             convex_rebuilt |= sync_body_subtree_shapes(rb);
-            if (world.bodies.sync_one(*world.scene, rb, false, false)) {
+            bool convex_dropped = false;
+            if (world.bodies.sync_one(*world.scene, rb, false, false, &convex_dropped)) {
                 body_structural = true;
                 world.changed_body_creations.push_back(rb->creation);
             }
+            convex_rebuilt |= convex_dropped;
         }
     }
     if (convex_rebuilt) prune_unused_hulls();

@@ -854,6 +854,68 @@ void exercise_in_place_child_collider_triggers() {
     shutdown();
 }
 
+void exercise_simultaneous_child_pose_and_layer_exit() {
+    shutdown();
+    settings().auto_sync_transforms = true;
+    const auto saved_layers = settings().layers;
+    // Exclude layer 8 from colliding/triggering with layer 0.
+    settings().layers[0] &= ~(1u << 8);
+    settings().layers[8] &= ~(1u << 0);
+
+    // Stationary dynamic trigger on layer 0.
+    auto* trig_go = player::create_game_object("StationaryDynTrig");
+    trig_go->layer = 0;
+    trig_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* trig_rb = add<Rigidbody>(trig_go);
+    trig_rb->dynamics.kinematic = true;
+    auto* trig_col = add<BoxCollider>(trig_go);
+    trig_col->is_trigger = true;
+    auto* trig_script = listen(trig_go);
+
+    // Kinematic Rigidbody with a child solid collider initially overlapping the trigger on layer 0.
+    auto* actor_go = player::create_game_object("CompoundMover");
+    actor_go->layer = 0;
+    actor_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* actor_rb = add<Rigidbody>(actor_go);
+    actor_rb->dynamics.kinematic = true;
+    auto* actor_script = listen(actor_go);
+
+    auto* child_go = player::create_game_object("ChildSolid");
+    child_go->layer = 0;
+    child_go->transform()->set_parent(actor_go->transform(), false);
+    child_go->transform()->set_local_position({0.f, 0.f, 0.f});
+    auto* child_col = add<BoxCollider>(child_go);
+
+    // Step 1: initial overlap populates stationary trigger's dyn_pairs while actor_go still has
+    // dyn_pose_valid == false.
+    expect(step() == 4 && received(trig_script, "OnTriggerEnter", child_col) &&
+               received(trig_script, "OnTriggerStay", child_col) &&
+               received(actor_script, "OnTriggerEnter", trig_col) &&
+               received(actor_script, "OnTriggerStay", trig_col),
+           "simultaneous pose+layer exit: initial step fires Enter + Stay");
+
+    // Immediately move the child solid out AND switch its layer to excluded layer 8 in the same step.
+    child_go->transform()->set_local_position({10.f, 0.f, 0.f});
+    child_go->layer = 8;
+    bump_layer_generation_for(child_go);
+
+    // Step 2: must emit OnTriggerExit cleanly (not Stay).
+    expect(step() == 2 && received(trig_script, "OnTriggerExit", child_col) &&
+               received(actor_script, "OnTriggerExit", trig_col) &&
+               !received(trig_script, "OnTriggerStay", child_col) &&
+               !received(actor_script, "OnTriggerStay", trig_col),
+           "simultaneous pose+layer exit: next step fires OnTriggerExit");
+
+    // Steps 3-4: no further trigger callbacks.
+    expect(step() == 0, "simultaneous pose+layer exit: step 3 emits no callbacks");
+    expect(step() == 0, "simultaneous pose+layer exit: step 4 emits no callbacks");
+
+    retire_object(actor_go);
+    retire_object(trig_go);
+    settings().layers = saved_layers;
+    shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -863,6 +925,7 @@ int main() {
     exercise_listener_aware_trigger_filtering();
     exercise_stationary_controller_static_trigger_lifecycle();
     exercise_in_place_child_collider_triggers();
+    exercise_simultaneous_child_pose_and_layer_exit();
     exercise();
     shutdown();
     return summary("physics3d_triggers");

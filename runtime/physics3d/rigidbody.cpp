@@ -664,7 +664,9 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     return true;
 }
 
-bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen) {
+bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen,
+                           bool* convex_dropped) {
+    if (convex_dropped) *convex_dropped = false;
     auto* go = rb->game_object;
     if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
         rb->forces = {};
@@ -721,11 +723,17 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     bool shape_identity_changed = entry.shapes.size() != entry.pending.size();
     bool local_pose_changed = false;
     bool filter_changed = false;
+    bool basis_unchanged = true;
+    if (entry.id && !t_unchanged && entry.shear_sensitive && !is_uniform_scale(prod)) {
+        Vector3 bx, by, bz;
+        world_basis(t, visible.rotation, bx, by, bz);
+        basis_unchanged = near(bx, entry.basis_x) && near(by, entry.basis_y) && near(bz, entry.basis_z);
+    }
     for (size_t i = 0; !shape_identity_changed && i < entry.shapes.size(); ++i) {
         const auto& a = entry.shapes[i];
         const auto& b = entry.pending[i];
         shape_identity_changed = !same_shape_identity(a, b);
-        local_pose_changed |= !same_relative_pose(entry.relative_poses[i], entry.pending_relative[i]);
+        local_pose_changed |= !basis_unchanged || !same_relative_pose(entry.relative_poses[i], entry.pending_relative[i]);
         filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask ||
                           a.trigger_listen != b.trigger_listen;
     }
@@ -749,13 +757,22 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         entry.update_query_layer_mask();
         filter_changed = false;
     }
-    if (can_keep_actor && local_pose_changed && !filter_changed &&
-        scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place)) {
+    if (can_keep_actor && local_pose_changed && !filter_changed) {
+        // Preserve the previous local pose for attachments whose canonical relative pose is
+        // unchanged so world-space float32 round-trip noise never marks unchanged solid shapes dirty.
         for (size_t i = 0; i < entry.shapes.size(); ++i) {
-            entry.shapes[i].local = entry.pending[i].local;
+            if (basis_unchanged && same_relative_pose(entry.relative_poses[i], entry.pending_relative[i])) {
+                entry.pending[i].local = entry.shapes[i].local;
+                entry.pending_relative[i] = entry.relative_poses[i];
+            }
         }
-        entry.relative_poses.swap(entry.pending_relative);
-        local_pose_changed = false;
+        if (scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place)) {
+            for (size_t i = 0; i < entry.shapes.size(); ++i) {
+                entry.shapes[i].local = entry.pending[i].local;
+            }
+            entry.relative_poses.swap(entry.pending_relative);
+            local_pose_changed = false;
+        }
     }
     const bool shapes_changed = shape_identity_changed || local_pose_changed || filter_changed;
     const bool rebuild = body_changed || shapes_changed;
@@ -771,6 +788,24 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         } else {
             if (entry.id) scene.remove(entry.id);
             entry.shapes.swap(entry.pending);
+            if (convex_dropped) {
+                for (const auto& old_s : entry.pending) {
+                    if (const auto* old_c = std::get_if<Convex>(&old_s.shape); old_c && old_c->hull) {
+                        bool kept = false;
+                        for (const auto& new_s : entry.shapes) {
+                            if (const auto* new_c = std::get_if<Convex>(&new_s.shape);
+                                new_c && new_c->hull == old_c->hull) {
+                                kept = true;
+                                break;
+                            }
+                        }
+                        if (!kept) {
+                            *convex_dropped = true;
+                            break;
+                        }
+                    }
+                }
+            }
             entry.relative_poses.swap(entry.pending_relative);
             entry.id = scene.add_moving(current, d, entry.shapes);
             entry.handle = entry.id ? scene.dynamic_handle(entry.id) : DynamicHandle{};
@@ -869,7 +904,18 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     if (actors_.size() != before) bump_entry_epoch();
 }
 
-bool Rigidbodies::remove_one(uint32_t creation, RemovalBatch& removals) {
+bool Rigidbodies::remove_one(uint32_t creation, RemovalBatch& removals, bool* convex_dropped) {
+    if (convex_dropped) {
+        *convex_dropped = false;
+        if (auto it = actors_.find(creation); it != actors_.end()) {
+            for (const auto& s : it->second.shapes) {
+                if (std::holds_alternative<Convex>(s.shape)) {
+                    *convex_dropped = true;
+                    break;
+                }
+            }
+        }
+    }
     if (!removals.collect_one(actors_, creation)) return false;
     bump_entry_epoch();
     return true;
