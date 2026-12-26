@@ -1189,7 +1189,8 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     const bool use_fast = cull_cache_enabled();
     const bool reuse_visible_tcache =
         use_fast && g_cull_visible_cam == cam && g_cull_visible_tcache &&
-        g_cull_visible_tcache->last_transform_gen == transform_change_generation();
+        g_cull_visible_tcache->last_transform_gen == transform_change_generation() &&
+        g_cull_visible_tcache->last_ui_transform_gen == ui_transform_change_generation();
     TransformWorldCache& active_tcache = reuse_visible_tcache ? *g_cull_visible_tcache : shadow_tcache;
     if (!reuse_visible_tcache) {
         shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
@@ -1539,6 +1540,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     const uint64_t cull_tgen = transform_change_generation();
     const uint64_t cull_ui_tgen = ui_transform_change_generation();
+    const uint32_t cull_pass_stamp = tcache.pass_stamp;
     if (have_sprites) cull.cull_sprites();
     if (have_meshes) cull.cull_meshes();
     if (have_shapes) cull.cull_shapes();
@@ -1568,12 +1570,14 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             if (profile::enabled()) sc_vis.emplace(c_vis);
             visibility_after_cull();
         }
+        tcache.invalidate_checked_stamp();
         after.done = true;
         if (after_cull) {
             ScopedVisibleList vis(cam, &list, &tcache);
             if (!(*after_cull)()) return;
         }
         if (cam->is_destroyed()) return;
+        tcache.invalidate_checked_stamp();
         if (visibility_off_events() != off_before) {
             static profile::Counter* const c_vis = profile::counter("render: visibility_after_cull");
             std::optional<profile::Scope> sc_vis;
@@ -1592,7 +1596,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
     }
 
-    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
+    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen, cull_pass_stamp};
     detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared,
                     need_prepass_ptr ? *need_prepass_ptr : true);

@@ -1878,6 +1878,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                 camera_gone = true;
                 return false;
             }
+            if (detail::g_cull_visible_tcache) detail::g_cull_visible_tcache->invalidate_checked_stamp();
             static profile::Counter* const c_cam_setup = profile::counter("render: camera_setup");
             std::optional<profile::Scope> sc_setup;
             if (profile::enabled()) sc_setup.emplace(c_cam_setup);

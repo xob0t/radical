@@ -64,8 +64,10 @@ bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, V
     const uint32_t slot = ctx->tcache->lookup_slot(t);
     if (slot == detail::TransformWorldCache::kInvalid) return false;
     const auto& he = ctx->tcache->hot[slot];
-    if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
-    if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t)) return false;
+    if ((he.checked_stamp != ctx->cull_pass_stamp && he.checked_stamp != ctx->tcache->pass_stamp) ||
+        he.world_ver != cc.world_ver)
+        return false;
+    if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t, ctx->cull_pass_stamp)) return false;
     if (cc.sprite != sp) return false;
     const bool sprite_ok =
         (fast_epoch && cc.sprite_bounds_epoch == sb_epoch) ||
@@ -99,8 +101,10 @@ bool try_cached_mesh_world_bounds(const MeshRenderer* mr, Vector3& center, Vecto
         const uint32_t slot = ctx->tcache->lookup_slot(t);
         if (slot == detail::TransformWorldCache::kInvalid) return false;
         const auto& he = ctx->tcache->hot[slot];
-        if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
-        if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t)) return false;
+        if ((he.checked_stamp != ctx->cull_pass_stamp && he.checked_stamp != ctx->tcache->pass_stamp) ||
+            he.world_ver != cc.world_ver)
+            return false;
+        if (tgen_changed && !ctx->tcache->chain_unchanged_since_cull(t, ctx->cull_pass_stamp)) return false;
     }
     center = cc.wc;
     extents = cc.we;

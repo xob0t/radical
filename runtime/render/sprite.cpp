@@ -3624,27 +3624,32 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
     gfx::VertexStream deformed;
     std::unique_ptr<gfx::Buffer> large_buffer;
     Matrix4 effective_world = world;
-    const Matrix4* draw_world = &world;
+    bool used_rigid_bone_world = false;
+    const uint32_t pre_skin_wver =
+        (tcache && world_idx != TransformWorldCache::kInvalid) ? tcache->world_ver_at(world_idx) : 0u;
     if (skin && !mesh->bind_poses().empty()) {
-        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, tcache)) {
-            draw_world = &effective_world;
+        if (try_rigid_single_bone_world(*mesh, *skin, effective_world, effective_world, tcache)) {
+            used_rigid_bone_world = true;
         } else {
-            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache, world_idx)) return;
+            if (!skin_mesh_renderer_once(skin, effective_world, deformed, large_buffer, tcache, world_idx)) return;
             stream = &deformed;
         }
     }
     const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
     const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
-    TransformWorldCache* inv_tcache = (draw_world == &world) ? tcache : nullptr;
-    const uint32_t inv_idx = (draw_world == &world) ? world_idx : TransformWorldCache::kInvalid;
+    const bool inv_valid =
+        !used_rigid_bone_world &&
+        (!tcache || world_idx == TransformWorldCache::kInvalid || tcache->world_ver_at(world_idx) == pre_skin_wver);
+    TransformWorldCache* inv_tcache = inv_valid ? tcache : nullptr;
+    const uint32_t inv_idx = inv_valid ? world_idx : TransformWorldCache::kInvalid;
     for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
         const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
-        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat, eff_mpb, nullptr, stream, inv_tcache,
+        detail::submit_mesh_draw_cached(mesh, first + s, effective_world, mat, eff_mpb, nullptr, stream, inv_tcache,
                                         inv_idx);
     }
     // `large_buffer` is local to this draw; flush any pending legacy deferred finals that reference it.

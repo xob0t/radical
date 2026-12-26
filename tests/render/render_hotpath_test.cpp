@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -1134,19 +1135,22 @@ void test_active_renderer_table_enabled_and_force_off() {
 
     auto* go_mr = new GameObject();
     go_mr->layer = kTestLayer;
-    go_mr->add_component(new Transform());
+    auto* tf_mr = new Transform();
+    go_mr->add_component(tf_mr);
     auto* mr = new MeshRenderer();
     go_mr->add_component(mr);
 
     auto* go_sr = new GameObject();
     go_sr->layer = kTestLayer;
-    go_sr->add_component(new Transform());
+    auto* tf_sr = new Transform();
+    go_sr->add_component(tf_sr);
     auto* sr = new SpriteRenderer();
     go_sr->add_component(sr);
 
     auto* go_skin = new GameObject();
     go_skin->layer = kTestLayer;
-    go_skin->add_component(new Transform());
+    auto* tf_skin = new Transform();
+    go_skin->add_component(tf_skin);
     auto* skin = new SkinnedMeshRenderer();
     go_skin->add_component(skin);
 
@@ -1251,7 +1255,8 @@ void test_active_renderer_table_enabled_and_force_off() {
     {
         auto* go_pre = new GameObject();
         go_pre->layer = kTestLayer;
-        go_pre->add_component(new Transform());
+        auto* tf_pre = new Transform();
+        go_pre->add_component(tf_pre);
         auto* mr_pre = new MeshRenderer();
         mr_pre->enabled = false;
         go_pre->add_component(mr_pre);
@@ -1260,7 +1265,8 @@ void test_active_renderer_table_enabled_and_force_off() {
 
         auto* go_copy = new GameObject();
         go_copy->layer = kTestLayer;
-        go_copy->add_component(new Transform());
+        auto* tf_copy = new Transform();
+        go_copy->add_component(tf_copy);
         auto* mr_copy = new MeshRenderer();
         go_copy->add_component(mr_copy);
         expect(contains_r(detail::g_active_meshes, kTestMask, mr_copy),
@@ -1269,10 +1275,12 @@ void test_active_renderer_table_enabled_and_force_off() {
         expect(!contains_r(detail::g_active_meshes, kTestMask, mr_copy),
                "active table: copy_renderer_fields syncs attached destination when disabled");
 
-        for (Object* o : std::initializer_list<Object*>{mr_pre, go_pre, mr_copy, go_copy}) retire_object(o);
+        for (Object* o : std::initializer_list<Object*>{mr_pre, tf_pre, go_pre, mr_copy, tf_copy, go_copy})
+            retire_object(o);
     }
 
-    for (Object* o : std::initializer_list<Object*>{mr, go_mr, sr, go_sr, skin, go_skin}) retire_object(o);
+    for (Object* o : std::initializer_list<Object*>{mr, tf_mr, go_mr, sr, tf_sr, go_sr, skin, tf_skin, go_skin})
+        retire_object(o);
     flush_graveyard();
 }
 
@@ -1351,36 +1359,59 @@ void test_transform_world_cache_local_ver_and_aba() {
         expect(tc.world_ver_at(cslot5) != cver4 && near_f(cw5.m[12], 15.0f) && near_f(cw5.m[13], 1.0f),
                "tcache local_ver: parent move propagates through parent_ver to child world matrix");
 
-        // Destroy + recreate Transform (ABA / address reuse and stale-slot sweep safety).
-        auto* ephemeral = new Transform();
+        // Destroy + recreate Transform at the EXACT same address via placement new so both inline-slot
+        // and fallback_slots modes deterministically exercise ABA collision and sweep_stale() preservation.
+        alignas(Transform) unsigned char aba_buf[sizeof(Transform)];
+        auto* ephemeral = new (aba_buf) Transform();
         ephemeral->set_local_position({12.0f, -6.0f, 0.0f});
         tc.begin_pass(true, 6);
         const uint32_t eslot1 = tc.resolve_idx(ephemeral);
         const uint32_t ever1 = tc.world_ver_at(eslot1);
         const uint32_t ecreate1 = ephemeral->creation;
+        const uintptr_t ephemeral_addr = reinterpret_cast<uintptr_t>(ephemeral);
         expect(near_f(tc.world_at(eslot1).m[12], 12.0f), "tcache ABA: initial ephemeral position cached");
-        retire_object(ephemeral);
-        flush_graveyard();
+        ephemeral->~Transform();
 
-        // Allocate fresh transforms (allocator may reuse the exact freed address).
-        auto* replacement = new Transform();
+        // Construct replacement Transform at the exact freed address `aba_buf`.
+        auto* replacement = new (aba_buf) Transform();
         replacement->set_local_position({-8.0f, 7.0f, 0.0f});
         tc.begin_pass(true, 7);
         const uint32_t rslot = tc.resolve_idx(replacement);
-        expect(replacement->creation != ecreate1 && tc.world_ver_at(rslot) != ever1 &&
+        const uint32_t rver = tc.world_ver_at(rslot);
+        expect(reinterpret_cast<uintptr_t>(replacement) == ephemeral_addr && rslot != eslot1 &&
+                   replacement->creation != ecreate1 && rver != ever1 &&
                    near_f(tc.world_at(rslot).m[12], -8.0f) && near_f(tc.world_at(rslot).m[13], 7.0f),
-               "tcache ABA: recreated Transform never collides with stale HotEntry");
+               "tcache ABA: same-address replacement allocates distinct slot and never collides with stale HotEntry");
 
-        // Stale-slot sweep recycles old slot cleanly and zeroes local_ver.
+        // Advance pass_stamp past the 256-pass stale threshold and refresh `replacement` BEFORE sweeping
+        // so `eslot1` is stale while `rslot` (and fallback_slots[replacement] -> rslot) is live.
+        // sweep_stale() must recycle `eslot1` WITHOUT erasing the live replacement mapping or slot!
         tc.pass_stamp += 300u;
+        const uint32_t rslot_refreshed = tc.resolve_idx(replacement);
+        expect_eq(rslot_refreshed, rslot, "tcache ABA: refreshing replacement before sweep keeps original slot");
+        expect_eq(tc.world_ver_at(rslot_refreshed), rver,
+                  "tcache ABA: refreshing unmoved replacement preserves world_ver");
+
         tc.sweep_stale();
-        expect(!tc.free_slots.empty(), "tcache ABA: sweep_stale recycles unvisited slots");
+        expect(tc.hot[eslot1].key == nullptr && tc.hot[eslot1].local_ver == 0 &&
+                   std::find(tc.free_slots.begin(), tc.free_slots.end(), eslot1) != tc.free_slots.end(),
+               "tcache ABA: sweep_stale recycles stale same-address old slot and zeroes local_ver");
+        expect_eq(tc.lookup_slot(replacement), rslot,
+                  "tcache ABA: sweep_stale preserves live same-address replacement slot mapping");
+        expect_eq(tc.world_ver_at(rslot), rver,
+                  "tcache ABA: sweep_stale preserves live same-address replacement world_ver");
+
+        // Subsequent resolve after sweep reuses the preserved slot and world_ver with exact matrix.
         tc.begin_pass(true, 8);
         const uint32_t rslot2 = tc.resolve_idx(replacement);
+        expect_eq(rslot2, rslot, "tcache ABA: resolve after sweep_stale reuses preserved replacement slot");
+        expect_eq(tc.world_ver_at(rslot2), rver,
+                  "tcache ABA: resolve after sweep_stale keeps replacement world_ver without recompute");
         expect(near_f(tc.world_at(rslot2).m[12], -8.0f) && near_f(tc.world_at(rslot2).m[13], 7.0f),
-               "tcache ABA: resolving after sweep_stale recomputes accurate matrix in recycled slot");
+               "tcache ABA: preserved replacement slot retains accurate matrix");
 
-        for (Object* o : std::initializer_list<Object*>{child, parent, unrelated, replacement}) retire_object(o);
+        replacement->~Transform();
+        for (Object* o : std::initializer_list<Object*>{child, parent, unrelated}) retire_object(o);
         flush_graveyard();
     }
 }

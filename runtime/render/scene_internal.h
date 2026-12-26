@@ -375,6 +375,7 @@ struct TransformWorldCache {
     uint32_t tcache_epoch = 1;
     int64_t last_frame_stamp = 0;
     uint64_t last_transform_gen = 0;
+    uint64_t last_ui_transform_gen = 0;
 
     explicit TransformWorldCache(bool inline_slots = false) : use_inline_slots(inline_slots) {}
 
@@ -387,6 +388,7 @@ struct TransformWorldCache {
         fallback_slots.clear();
         last_frame_stamp = 0;
         last_transform_gen = 0;
+        last_ui_transform_gen = 0;
         if (++pass_stamp == 0) pass_stamp = 1;
         if (++tcache_epoch == 0) tcache_epoch = 1;
     }
@@ -412,19 +414,42 @@ struct TransformWorldCache {
         }
     }
 
+    // Bumps `pass_stamp` in place without clearing `hot`/`worlds` (preserving existing
+    // `Drawable::world_idx` indices) whenever transforms changed mid-pass (e.g. inside
+    // OnBecameVisible / OnWillRenderObject / OnPreRender). Subsequent `resolve_idx()` calls
+    // re-check `local_ver == transform_version` in O(1) and only recompute moved transforms.
+    void invalidate_checked_stamp() {
+        const uint64_t tgen = transform_change_generation();
+        const uint64_t ui_tgen = ui_transform_change_generation();
+        if (tgen == last_transform_gen && ui_tgen == last_ui_transform_gen) return;
+        last_transform_gen = tgen;
+        last_ui_transform_gen = ui_tgen;
+        if (++pass_stamp == 0) {
+            for (HotEntry& e : hot) e.checked_stamp = 0;
+            pass_stamp = 1;
+        }
+    }
+
     void begin_pass(bool persistent, int64_t frame_stamp) {
+        const uint64_t tgen = transform_change_generation();
+        const uint64_t ui_tgen = ui_transform_change_generation();
         if (!persistent) {
             reset_all();
+            last_transform_gen = tgen;
+            last_ui_transform_gen = ui_tgen;
             return;
         }
-        const uint64_t tgen = transform_change_generation();
-        if (frame_stamp > 0 && frame_stamp == last_frame_stamp && tgen == last_transform_gen) {
+        if (frame_stamp > 0 && frame_stamp == last_frame_stamp && tgen == last_transform_gen &&
+            ui_tgen == last_ui_transform_gen) {
             return;  // same render_frame() and no Transform changed between cameras: keep pass_stamp
         }
         last_frame_stamp = frame_stamp;
         last_transform_gen = tgen;
+        last_ui_transform_gen = ui_tgen;
         if (++pass_stamp == 0) {
             reset_all();
+            last_transform_gen = tgen;
+            last_ui_transform_gen = ui_tgen;
             return;
         }
         if (hot.size() > 4096u && (pass_stamp & 255u) == 0u) sweep_stale();
@@ -446,15 +471,16 @@ struct TransformWorldCache {
 
     // Read-only check that `t` and every ancestor still match their cull-time transform_version,
     // parent link, and world_ver snapshot without mutating `hot`/`worlds` or allocating slots during draw_scene_list().
-    bool chain_unchanged_since_cull(const Transform* t) const {
+    bool chain_unchanged_since_cull(const Transform* t, uint32_t cull_stamp = 0u) const {
         if (!t) return false;
+        const uint32_t expected_stamp = cull_stamp ? cull_stamp : pass_stamp;
         int depth = 0;
         for (const Transform* cur = t; cur; cur = cur->parent) {
             if (++depth > 256 || cur->is_destroyed() || cur->class_id == ClassID::RectTransform) return false;
             const uint32_t s = lookup_slot(cur);
             if (s == kInvalid) return false;
             const HotEntry& e = hot[s];
-            if (e.checked_stamp != pass_stamp) return false;
+            if (e.checked_stamp != expected_stamp && e.checked_stamp != pass_stamp) return false;
             if (e.parent != cur->parent) return false;
             if (e.local_ver != cur->transform_version) return false;
             if (cur->parent) {
@@ -714,6 +740,7 @@ struct SpriteBoundsCacheContext {
     const TransformWorldCache* tcache = nullptr;
     uint64_t tgen = 0;
     uint64_t ui_tgen = 0;
+    uint32_t cull_pass_stamp = 0;
 };
 struct ScopedSpriteBoundsCache {
     explicit ScopedSpriteBoundsCache(const SpriteBoundsCacheContext* ctx);

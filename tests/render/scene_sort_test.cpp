@@ -1613,6 +1613,84 @@ int main() {
                        "SkinnedMeshRenderer CullCache: OnPreRender bone move invalidates offscreen bounds for cam2");
             }
 
+            // 3b. Visible bone moved in FIRST camera's OnPreRender (update_when_offscreen = true, rigid single-bone):
+            //     pose_bounds() populates tcache during cam's cull; cam's OnPreRender moves the visible joint +4 in X.
+            //     BOTH cam (first camera) AND cam2 (second camera) must render at the new right-half position!
+            root_a->set_local_position({0.0f, 0.0f, 0.0f});
+            joint->set_local_position({0.0f, 0.0f, 0.0f});
+            skin->update_when_offscreen = true;
+            render::render_frame({cam, cam2}, render::CameraHooks{}, "skin-prerender-visible-rigid-prime");
+            expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                       read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                       is_green(l1) && is_bg(r1) && is_green(l2) && is_bg(r2),
+                   "SkinnedMeshRenderer OnPreRender: visible rigid-bone quad primes on left for both cameras");
+            {
+                render::CameraHooks hooks;
+                hooks.pre_render = [&](Camera* c) {
+                    if (c == cam) joint->set_local_position({4.0f, 0.0f, 0.0f});  // [-3,-1]+4=[1,3] (right half)
+                };
+                render::render_frame({cam, cam2}, hooks, "skin-prerender-visible-rigid-move");
+                expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                           read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                           is_bg(l1) && is_green(r1) && is_bg(l2) && is_green(r2),
+                       "SkinnedMeshRenderer OnPreRender: rigid single-bone move renders at new position on cam and cam2");
+            }
+
+            // 3c. Same regression test for general multi-bone CPU skinning (2 weighted bones, non-rigid path):
+            //     tests both check_skin_bones_unchanged() and compute_skin_bone_poses() after OnPreRender.
+            {
+                auto* mesh_2b = new render::Mesh();
+                const Vector3 pos[4] = {{-3.0f, -2.0f, 0.0f}, {-1.0f, -2.0f, 0.0f},
+                                        {-1.0f, 2.0f, 0.0f},  {-3.0f, 2.0f, 0.0f}};
+                const Color col[4] = {kGreen, kGreen, kGreen, kGreen};
+                const uint32_t tris[6] = {0, 1, 2, 0, 2, 3};
+                const float weights[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+                const uint32_t bones[8] = {0, 1, 0, 1, 0, 1, 0, 1};
+                mesh_2b->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
+                mesh_2b->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(col), 4);
+                mesh_2b->set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(weights), 4);
+                mesh_2b->set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(bones), 4);
+                mesh_2b->set_indices(0, 0, tris, 6, true, 0);
+                mesh_2b->set_bind_poses({render::Matrix4::identity(), render::Matrix4::identity()});
+                mesh_2b->upload_mesh_data(true);
+
+                auto* b0_go = sc.track(new GameObject());
+                auto* b0 = new Transform();
+                b0_go->add_component(b0);
+                b0->set_parent(joint, false);
+                auto* b1_go = sc.track(new GameObject());
+                auto* b1 = new Transform();
+                b1_go->add_component(b1);
+                b1->set_parent(joint, false);
+
+                joint->set_local_position({0.0f, 0.0f, 0.0f});
+                skin->mesh_id = mesh_2b->instance_id;
+                skin->bone_ids = {b0->instance_id, b1->instance_id};
+                skin->update_when_offscreen = true;
+                expect(!mesh_2b->is_rigid_single_bone(),
+                       "SkinnedMeshRenderer OnPreRender: 2-bone mesh exercises general CPU skinning path");
+
+                render::render_frame({cam, cam2}, render::CameraHooks{}, "skin-prerender-visible-2bone-prime");
+                expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                           read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                           is_green(l1) && is_bg(r1) && is_green(l2) && is_bg(r2),
+                       "SkinnedMeshRenderer OnPreRender: visible 2-bone quad primes on left for both cameras");
+
+                render::CameraHooks hooks;
+                hooks.pre_render = [&](Camera* c) {
+                    if (c == cam) joint->set_local_position({4.0f, 0.0f, 0.0f});
+                };
+                render::render_frame({cam, cam2}, hooks, "skin-prerender-visible-2bone-move");
+                expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                           read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                           is_bg(l1) && is_green(r1) && is_bg(l2) && is_green(r2),
+                       "SkinnedMeshRenderer OnPreRender: 2-bone move renders at new position on cam and cam2");
+
+                skin->mesh_id = mesh_a->instance_id;
+                skin->bone_ids = {joint->instance_id};
+                retire_object(mesh_2b);
+            }
+
             // 4. Mesh swap and root_bone swap invalidate CullCache cleanly.
             root_a->set_local_position({0.0f, 0.0f, 0.0f});
             joint->set_local_position({0.0f, 0.0f, 0.0f});
