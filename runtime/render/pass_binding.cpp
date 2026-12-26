@@ -128,11 +128,11 @@ gfx::Viewport active_device_viewport(const CamEnv& cam) {
     return v;
 }
 
-// Applies the screen-space scissor rect for one ForwardAdd light pass; returns false if the light projects
-// wholly outside the active viewport so the caller can skip the draw.
-bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam,
-                               gfx::Viewport* volume = nullptr) {
-    g_light_scissor_active = false;
+// Computes whether one ForwardAdd light pass needs screen-space scissoring; returns false if the light
+// projects wholly outside the active viewport so the caller can skip the draw.
+bool compute_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam, bool& out_clipped,
+                                 gfx::Viewport& out_rect) {
+    out_clipped = false;
     if (!light_scissor_enabled() || !ol.add_light_index || ol.add_kind[i] == AddKind::Directional) return true;
     gfx::Device* dev = device();
     if (!dev || cam.target_w <= 0 || cam.target_h <= 0) return true;
@@ -141,9 +141,24 @@ bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv&
                                                             cam.target_w, cam.target_h, cam.gl_ver);
     if (sc.kind == LightScissorKind::Empty) return false;
     if (sc.kind == LightScissorKind::Clipped) {
-        dev->set_scissor(sc.rect);
+        out_clipped = true;
+        out_rect = sc.rect;
+    }
+    return true;
+}
+
+// Applies the screen-space scissor rect for one ForwardAdd light pass; returns false if the light projects
+// wholly outside the active viewport so the caller can skip the draw.
+bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam,
+                               gfx::Viewport* volume = nullptr) {
+    g_light_scissor_active = false;
+    bool clipped = false;
+    gfx::Viewport rect{};
+    if (!compute_forward_add_scissor(ol, i, cam, clipped, rect)) return false;
+    if (clipped) {
+        if (gfx::Device* dev = device()) dev->set_scissor(rect);
         g_light_scissor_active = true;
-        if (volume) *volume = sc.rect;
+        if (volume) *volume = rect;
     }
     return true;
 }
@@ -993,6 +1008,7 @@ namespace {
 // and target, for the first object that uses it, as Unity does. Where the device can't copy mid-frame (sceGxm) the
 // texture stays as it was.
 void grab(const ShaderPass& pass) {
+    flush_opaque_forward_add_fast();
     sync_deferred_blit_for_draw();
     gfx::Device* dev = device();
     if (!dev || !dev->grabs()) return;
@@ -1131,13 +1147,25 @@ namespace {
 // Sprite meshes have no normals: Unity's SpriteRenderer gives a lit shader the normal (0, 0, -1) and the tangent
 // (1, 0, 0, -1). A lit draw without them reads those from a constant stream (stride 0) rather than the device's zeros,
 // which a lit shader would normalize into NaN. `attribs` has room for 18.
-const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, gfx::DrawCall& out, gfx::VertexAttrib* attribs) {
+// `need_mask`: bit 0 = Normal needed, bit 1 = Tangent needed (default 3 = both).
+const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, gfx::DrawCall& out, gfx::VertexAttrib* attribs,
+                                          uint8_t need_mask = 3u) {
+    constexpr uint8_t kHaveBoth = gfx::DrawCall::kSemanticMaskValid | gfx::DrawCall::kSemanticNormal |
+                                  gfx::DrawCall::kSemanticTangent;
+    if ((in.present_semantics & kHaveBoth) == kHaveBoth || need_mask == 0u) return in;
     bool has_n = false, has_t = false;
-    for (int i = 0; i < in.attrib_count; i++) {
-        has_n = has_n || in.attribs[i].semantic == gfx::Semantic::Normal;
-        has_t = has_t || in.attribs[i].semantic == gfx::Semantic::Tangent;
+    if (in.present_semantics & gfx::DrawCall::kSemanticMaskValid) {
+        has_n = (in.present_semantics & gfx::DrawCall::kSemanticNormal) != 0;
+        has_t = (in.present_semantics & gfx::DrawCall::kSemanticTangent) != 0;
+    } else {
+        for (int i = 0; i < in.attrib_count; i++) {
+            has_n = has_n || in.attribs[i].semantic == gfx::Semantic::Normal;
+            has_t = has_t || in.attribs[i].semantic == gfx::Semantic::Tangent;
+        }
     }
-    if ((has_n && has_t) || in.stream_count >= 16 || in.stream_count < 0 || in.attrib_count > 16) return in;
+    const bool add_n = (need_mask & 1u) != 0 && !has_n;
+    const bool add_t = (need_mask & 2u) != 0 && !has_t;
+    if ((!add_n && !add_t) || in.stream_count >= 16 || in.stream_count < 0 || in.attrib_count > 16) return in;
     gfx::Device* dev = device();
     static gfx::Device* buf_dev = nullptr;
     static std::unique_ptr<gfx::Buffer>& buf = *new std::unique_ptr<gfx::Buffer>();  // never destroyed (exit order)
@@ -1151,13 +1179,37 @@ const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, gfx::DrawCall
     int n = 0;
     for (; n < in.attrib_count; n++) attribs[n] = in.attribs[n];
     const uint8_t s = uint8_t(in.stream_count);
-    if (!has_n) attribs[n++] = {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, s, 0};
-    if (!has_t) attribs[n++] = {gfx::Semantic::Tangent, 0, gfx::AttribFormat::Float32, 4, s, 16};
+    if (add_n) attribs[n++] = {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, s, 0};
+    if (add_t) attribs[n++] = {gfx::Semantic::Tangent, 0, gfx::AttribFormat::Float32, 4, s, 16};
     out.attribs = attribs;
     out.attrib_count = n;
     out.streams[s] = {buf.get(), 0, 0};
     out.stream_count = in.stream_count + 1;
+    out.present_semantics = gfx::DrawCall::kSemanticMaskValid |
+                            ((has_n || add_n) ? gfx::DrawCall::kSemanticNormal : 0u) |
+                            ((has_t || add_t) ? gfx::DrawCall::kSemanticTangent : 0u);
     return out;
+}
+
+uint16_t compute_vs_channel_mask(const gfx::Program* vs) {
+    if (!vs || vs->inputs.empty()) return 0xffffu;
+    uint16_t mask = 0u;
+    for (const gfx::ProgramInput& in : vs->inputs) {
+        switch (in.semantic) {
+            case gfx::Semantic::Position: mask |= uint16_t(1u << 0); break;
+            case gfx::Semantic::Normal: mask |= uint16_t(1u << 1); break;
+            case gfx::Semantic::Tangent: mask |= uint16_t(1u << 2); break;
+            case gfx::Semantic::Color: mask |= uint16_t(1u << 3); break;
+            case gfx::Semantic::TexCoord:
+                if (in.index < 8) mask |= uint16_t(1u << (4 + in.index));
+                else return 0xffffu;
+                break;
+            case gfx::Semantic::BlendWeight: mask |= uint16_t(1u << 12); break;
+            case gfx::Semantic::BlendIndices: mask |= uint16_t(1u << 13); break;
+            default: return 0xffffu;
+        }
+    }
+    return mask;
 }
 
 const ShaderPass* add_pass_of(const SubShader& sub) {
@@ -1670,27 +1722,7 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
                 pc.vs = vs;
                 pc.ps = ps;
                 pc.programs = pp;
-                if (pp.vs && !pp.vs->inputs.empty()) {
-                    uint16_t mask = 0u;
-                    bool known = true;
-                    for (const gfx::ProgramInput& in : pp.vs->inputs) {
-                        switch (in.semantic) {
-                            case gfx::Semantic::Position: mask |= uint16_t(1u << 0); break;
-                            case gfx::Semantic::Normal: mask |= uint16_t(1u << 1); break;
-                            case gfx::Semantic::Tangent: mask |= uint16_t(1u << 2); break;
-                            case gfx::Semantic::Color: mask |= uint16_t(1u << 3); break;
-                            case gfx::Semantic::TexCoord:
-                                if (in.index < 8) mask |= uint16_t(1u << (4 + in.index));
-                                else known = false;
-                                break;
-                            case gfx::Semantic::BlendWeight: mask |= uint16_t(1u << 12); break;
-                            case gfx::Semantic::BlendIndices: mask |= uint16_t(1u << 13); break;
-                            default: known = false; break;
-                        }
-                        if (!known) break;
-                    }
-                    pc.vs_channel_mask = known ? mask : 0xffffu;
-                }
+                pc.vs_channel_mask = compute_vs_channel_mask(pp.vs);
             }
         }
     }
@@ -3814,6 +3846,7 @@ Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, cons
                     pc.vs = vs;
                     pc.ps = ps;
                     pc.programs = pp;
+                    pc.vs_channel_mask = compute_vs_channel_mask(pp.vs);
                     pc.single_pass_index = pass_index;
                     pc.valid_single_pass = true;
                 }
@@ -4577,10 +4610,28 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     const OnePassLightMode op_mode =
         sprite_onepass_lights_enabled() ? resolve_lit_onepass(lp, material, sd, sub) : OnePassLightMode::Off;
     const ObjectLights& ol = object_lights(op_mode);
+    Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0);
+    constexpr uint8_t kHaveBothNT = gfx::DrawCall::kSemanticMaskValid | gfx::DrawCall::kSemanticNormal |
+                                    gfx::DrawCall::kSemanticTangent;
+    uint8_t need_nt_mask = 3u;
+    if ((call.present_semantics & kHaveBothNT) != kHaveBothNT) {
+        need_nt_mask = b ? uint8_t((b->vs_channel_mask >> 1) & 3u) : 0u;
+        if (ol.add_count && lp.add_index >= 0 && need_nt_mask != 3u) {
+            uint8_t seen_kinds = 0u;
+            for (uint32_t i = 0; i < ol.add_count; ++i) {
+                const uint8_t bit = uint8_t(1u << uint8_t(ol.add_kind[i]));
+                if (seen_kinds & bit) continue;
+                seen_kinds |= bit;
+                if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
+                    need_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
+                    if (need_nt_mask == 3u) break;
+                }
+            }
+        }
+    }
     gfx::DrawCall nc;
     gfx::VertexAttrib na[18];
-    const gfx::DrawCall& c = with_default_normals(call, nc, na);
-    Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0);
+    const gfx::DrawCall& c = with_default_normals(call, nc, na, need_nt_mask);
     if (b) {
         if (ol.add_count && lp.add_index >= 0 && sprite &&
             draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, current_cam_env(), c, true)) {
@@ -4614,6 +4665,234 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     g_light_scissor_active = false;
     g_lit_block = nullptr;
 }
+
+// --- Deferred opaque ForwardAdd batching ---------------------------------------------------------------------------
+//
+// In a contiguous run of opaque meshes (queue <= 2500) where ForwardBase overwrites depth and color
+// (zwrite=true, non-blended, ztest Less/LEqual, no stencil, no scissor) and ForwardAdd is pure additive
+// (zwrite=false, ztest Equal/LEqual, matching depth offset, additive blend One/SrcAlpha/Zero + One, no
+// stencil, write_mask subset of ForwardBase), drawing all ForwardBase passes before all ForwardAdd passes
+// grouped by (light_index, vs, ps, material) is pixel-equivalent and eliminates per-mesh program, blend,
+// depth, scissor, texture, and fragment constant-buffer ping-ponging.
+
+bool is_safe_opaque_base_state(const gfx::PipelineState& st, const gfx::Program* ps) {
+    if (!st.zwrite || st.stencil.enabled || st.scissor) return false;
+    // Reversed-Z: 5 = ShaderLab Less, 7 = ShaderLab LEqual.
+    if (st.ztest != 5 && st.ztest != 7) return false;
+    const gfx::BlendState b = gfx::draw_blend(ps, st.blend);
+    if (b.enabled()) return false;
+    // Must overwrite at least RGB (ColorMask RGB = 14 or RGBA = 15).
+    return (b.write_mask & 14u) == 14u;
+}
+
+bool is_safe_opaque_add_state(const gfx::PipelineState& add_st, const gfx::Program* add_ps,
+                              const gfx::PipelineState& base_st, const gfx::Program* base_ps) {
+    if (add_st.zwrite || add_st.stencil.enabled || add_st.scissor) return false;
+    // Reversed-Z: 3 = ShaderLab Equal, 7 = ShaderLab LEqual.
+    if (add_st.ztest != 3 && add_st.ztest != 7) return false;
+    if (add_st.offset_factor != base_st.offset_factor || add_st.offset_units != base_st.offset_units) return false;
+    const gfx::BlendState ab = gfx::draw_blend(add_ps, add_st.blend);
+    const gfx::BlendState bb = gfx::draw_blend(base_ps, base_st.blend);
+    if ((ab.write_mask & ~bb.write_mask) != 0) return false;
+    auto src_indep = [](uint8_t f) { return f == 0 || f == 1 || f == 5; };  // Zero, One, SrcAlpha
+    if (ab.write_mask & 14u) {
+        if (ab.op != 0 || !src_indep(ab.src) || ab.dst != 1) return false;
+    }
+    if (ab.write_mask & 1u) {
+        if (ab.op_alpha != 0 || !src_indep(ab.src_alpha) || ab.dst_alpha != 1) return false;
+    }
+    return true;
+}
+
+struct OpaqueForwardAddEntry {
+    uint32_t light_index = 0;
+    uint32_t seq = 0;
+    const LightBlock* light_block = nullptr;
+    Material* material = nullptr;
+    const ShaderData* sd = nullptr;
+    const ShaderPass* add_pass = nullptr;
+    Material::PassCache* add_pc = nullptr;
+    const gfx::Program* vs = nullptr;
+    const gfx::Program* ps = nullptr;
+    Matrix4 world{};
+    detail::TransformWorldCache* tcache = nullptr;
+    uint32_t world_idx = detail::TransformWorldCache::kInvalid;
+    bool world_is_identity = false;
+    bool has_scissor = false;
+    gfx::Viewport scissor{};
+    gfx::DrawCall call{};
+    uint32_t attrib_first = 0;
+    uint8_t attrib_count = 0;
+    uint32_t range_first = 0;
+    uint32_t range_count = 0;
+};
+
+struct OpaqueForwardAddBatch {
+    static constexpr size_t kMaxEntries = 4096;
+    std::vector<OpaqueForwardAddEntry> entries;
+    std::vector<gfx::VertexAttrib> attribs;
+    std::vector<gfx::DrawIndexRange> ranges;
+    std::vector<uint32_t> order;
+    gfx::Device* dev = nullptr;
+    uint64_t cam_gl_ver = 0;
+    uint8_t pending_write_mask = 0;
+
+    void clear() {
+        entries.clear();
+        attribs.clear();
+        ranges.clear();
+        dev = nullptr;
+        cam_gl_ver = 0;
+        pending_write_mask = 0;
+    }
+};
+
+OpaqueForwardAddBatch g_opaque_fwdadd_batch;
+bool g_opaque_fwdadd_defer_active = false;
+int g_opaque_fwdadd_override = -1;
+
+void enqueue_opaque_forward_add(gfx::Device* dev, const CamEnv& cam, uint32_t light_index,
+                                const LightBlock* light_block, bool has_scissor, const gfx::Viewport& scissor,
+                                Material* material, const ShaderData& sd, const ShaderPass& add_pass,
+                                Material::PassCache& add_pc, uint8_t add_write_mask, const Matrix4& world,
+                                bool world_is_identity, detail::TransformWorldCache* tcache, uint32_t world_idx,
+                                const gfx::DrawCall& call, const gfx::DrawIndexRange* ranges, size_t range_count) {
+    auto& b = g_opaque_fwdadd_batch;
+    if (detail::g_opaque_fwdadd_has_pending &&
+        (b.dev != dev || b.cam_gl_ver != cam.gl_ver || b.entries.size() >= OpaqueForwardAddBatch::kMaxEntries)) {
+        detail::flush_opaque_forward_add();
+    }
+    if (!detail::g_opaque_fwdadd_has_pending) {
+        b.dev = dev;
+        b.cam_gl_ver = cam.gl_ver;
+    }
+    OpaqueForwardAddEntry e;
+    e.light_index = light_index;
+    e.seq = uint32_t(b.entries.size());
+    e.light_block = light_block;
+    e.material = material;
+    e.sd = &sd;
+    e.add_pass = &add_pass;
+    e.add_pc = &add_pc;
+    e.vs = add_pc.programs.vs;
+    e.ps = add_pc.programs.ps;
+    e.world = world;
+    e.tcache = tcache;
+    e.world_idx = world_idx;
+    e.world_is_identity = world_is_identity;
+    e.has_scissor = has_scissor;
+    e.scissor = scissor;
+    e.call = call;
+    e.call.attribs = nullptr;
+    e.attrib_first = uint32_t(b.attribs.size());
+    e.attrib_count = uint8_t(std::clamp(call.attrib_count, 0, 18));
+    if (e.attrib_count > 0 && call.attribs) {
+        b.attribs.insert(b.attribs.end(), call.attribs, call.attribs + e.attrib_count);
+    } else {
+        e.attrib_count = 0;
+    }
+    e.range_first = uint32_t(b.ranges.size());
+    e.range_count = (ranges && range_count > 0) ? uint32_t(range_count) : 0u;
+    if (e.range_count > 0) {
+        b.ranges.insert(b.ranges.end(), ranges, ranges + e.range_count);
+    }
+    b.entries.push_back(e);
+    b.pending_write_mask |= add_write_mask;
+    detail::g_opaque_fwdadd_has_pending = true;
+}
+
+}  // namespace
+
+namespace detail {
+
+bool g_opaque_fwdadd_has_pending = false;
+
+bool opaque_forward_add_batch_enabled() {
+    if (g_opaque_fwdadd_override >= 0) return g_opaque_fwdadd_override != 0;
+    static const bool on = env_switch("RADICAL_OPAQUE_FWDADD_BATCH", true);
+    return on;
+}
+
+void set_opaque_forward_add_batch_for_test(int mode) { g_opaque_fwdadd_override = mode; }
+
+void flush_opaque_forward_add() {
+    if (!g_opaque_fwdadd_has_pending) return;
+    g_opaque_fwdadd_has_pending = false;
+    auto& b = g_opaque_fwdadd_batch;
+    const size_t n = b.entries.size();
+    gfx::Device* dev = device();
+    if (!n || !dev || dev != b.dev) {
+        b.clear();
+        return;
+    }
+    const CamEnv& cur_cam = current_cam_env();
+    auto entry_less = [&](uint32_t ia, uint32_t ib) {
+        const auto& a = b.entries[ia];
+        const auto& c = b.entries[ib];
+        if (a.light_index != c.light_index) return a.light_index < c.light_index;
+        if (a.vs != c.vs) return a.vs < c.vs;
+        if (a.ps != c.ps) return a.ps < c.ps;
+        if (a.material != c.material) return a.material < c.material;
+        return a.seq < c.seq;
+    };
+    b.order.resize(n);
+    bool already_sorted = true;
+    for (size_t i = 0; i < n; ++i) {
+        b.order[i] = uint32_t(i);
+        if (i > 0 && entry_less(uint32_t(i), uint32_t(i - 1))) already_sorted = false;
+    }
+    if (!already_sorted) std::sort(b.order.begin(), b.order.end(), entry_less);
+
+    bool prev_scissor_set = false;
+    gfx::Viewport prev_scissor{};
+    for (size_t k = 0; k < n; ++k) {
+        const OpaqueForwardAddEntry& e = b.entries[b.order[k]];
+        if (e.has_scissor) {
+            if (!prev_scissor_set || prev_scissor.x != e.scissor.x || prev_scissor.y != e.scissor.y ||
+                prev_scissor.width != e.scissor.width || prev_scissor.height != e.scissor.height) {
+                dev->set_scissor(e.scissor);
+                prev_scissor = e.scissor;
+                prev_scissor_set = true;
+            }
+            g_light_scissor_active = true;
+        } else {
+            g_light_scissor_active = false;
+        }
+        g_lit_block = e.light_block;
+        gfx::DrawCall dc = e.call;
+        dc.attribs = e.attrib_count ? (b.attribs.data() + e.attrib_first) : nullptr;
+        dc.attrib_count = int(e.attrib_count);
+        const gfx::DrawIndexRange* ranges = e.range_count ? (b.ranges.data() + e.range_first) : nullptr;
+        DrawMatrixScratch scratch;
+        scratch.tcache = e.tcache;
+        scratch.world_idx = e.world_idx;
+        execute_pass_draw_plan_runs(dev, e.material, *e.sd, *e.add_pass, *e.add_pc, DrawPlanKind::Direct, nullptr,
+                                    e.world, dc, e.world_is_identity, &scratch, ranges, e.range_count, &cur_cam);
+    }
+    g_light_scissor_active = false;
+    g_lit_block = nullptr;
+    b.clear();
+}
+
+ScopedOpaqueForwardAddBatch::ScopedOpaqueForwardAddBatch(bool enable) : saved_active(g_opaque_fwdadd_defer_active) {
+    if (g_opaque_fwdadd_has_pending) flush_opaque_forward_add();
+    g_opaque_fwdadd_defer_active = enable;
+}
+
+void ScopedOpaqueForwardAddBatch::set_active(bool enable) {
+    if (g_opaque_fwdadd_defer_active == enable) return;
+    if (!enable && g_opaque_fwdadd_has_pending) flush_opaque_forward_add();
+    g_opaque_fwdadd_defer_active = enable;
+}
+
+ScopedOpaqueForwardAddBatch::~ScopedOpaqueForwardAddBatch() {
+    if (g_opaque_fwdadd_has_pending) flush_opaque_forward_add();
+    g_opaque_fwdadd_defer_active = saved_active;
+}
+
+}  // namespace detail
+
+namespace {
 
 bool blend_is_zero_rgba_noop(const gfx::BlendState& b) {
     // For a fragment output of (0, 0, 0, 0), blending leaves dst bit-identical iff every written channel uses
@@ -4733,6 +5012,7 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call) {
     sync_deferred_blit_for_draw();
+    flush_opaque_forward_add_fast();
     flush_legacy_prepass_fast();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
@@ -4801,6 +5081,7 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
                               bool world_is_identity) {
     sync_deferred_blit_for_draw();
+    flush_opaque_forward_add_fast();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4851,6 +5132,7 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
                                        const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
                                        bool world_is_identity) {
     sync_deferred_blit_for_draw();
+    flush_opaque_forward_add_fast();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4888,6 +5170,7 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
 
 bool submit_plain_particle_draw(Material* material, Texture* override_tex, const gfx::DrawCall& call) {
     sync_deferred_blit_for_draw();
+    flush_opaque_forward_add_fast();
     flush_legacy_prepass_fast();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
@@ -6032,6 +6315,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         apply_engine_stencil(base_state, g_stencil_override, g_reserved_stencil_bits);
     }
     if (!base_state.zwrite) return LegacyCachedResult::NotLegacy;
+    flush_opaque_forward_add_fast();
 
     const std::vector<PrepassLight>* lights_ptr = nullptr;
     uint64_t lights_ver = 0;
@@ -6627,6 +6911,7 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     PreparedPass depth, colour;
     ScopedPendingPass pin(&depth);
     if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return false;
+    flush_opaque_forward_add_fast();
 
     Substitute buffer;
     buffer.prop = property_id("_LightBuffer");
@@ -7063,6 +7348,7 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
                     pslot.pc.vs = vs;
                     pslot.pc.ps = ps;
                     pslot.pc.programs = pp;
+                    pslot.pc.vs_channel_mask = compute_vs_channel_mask(pp.vs);
                     pslot.pc.single_pass_index = flm.pass_idx[pi];
                     pslot.pc.valid_single_pass = true;
                     pslot.pc.lit = flm.is_forward_base[pi];
@@ -7084,6 +7370,60 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
     }
 
     flush_legacy_prepass();
+    const bool has_overrides = (override_props && !override_props->all().empty());
+    bool defer_lm_add = false;
+    Material::PassCache* lm_add_entries[int(AddKind::Count)] = {};
+    uint8_t lm_add_write_masks[int(AddKind::Count)] = {};
+    const bool check_lm_defer =
+        (g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled()) || detail::g_opaque_fwdadd_has_pending;
+    if (check_lm_defer) {
+        bool safe_in_opaque_run = false;
+        if (flm.count == 1 && flm.grab_pass_index < 0 && !has_overrides && material->queue() <= 2500 &&
+            !g_stencil_override && mslot.passes[0].valid && plans[0]) {
+            const gfx::PipelineState& base_st = plans[0]->base_state;
+            const gfx::Program* base_ps = mslot.passes[0].pc.programs.ps;
+            if (is_safe_opaque_base_state(base_st, base_ps)) {
+                const uint8_t base_wm = gfx::draw_blend(base_ps, base_st.blend).write_mask;
+                if (!detail::g_opaque_fwdadd_has_pending ||
+                    (g_opaque_fwdadd_batch.pending_write_mask & ~base_wm) == 0) {
+                    safe_in_opaque_run = true;
+                    if (flm.is_forward_base[0] && ol_ptr && ol_ptr->add_count > 0 && flm.add_pass_index >= 0) {
+                        const ShaderPass& add_pass = sub.passes[size_t(flm.add_pass_index)];
+                        Material::LitPasses& lp = lit_passes(material, sd, &sub, flm.pass_idx[0]);
+                        uint8_t seen_kinds = 0u;
+                        bool all_adds_safe = true;
+                        for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
+                            const int ak = int(ol_ptr->add_kind[li]);
+                            const uint8_t bit = uint8_t(1u << ak);
+                            if (seen_kinds & bit) continue;
+                            seen_kinds |= bit;
+                            Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + ak);
+                            lm_add_entries[ak] = a;
+                            if (!a || !a->programs.vs || !a->programs.ps) continue;
+                            const gfx::PipelineState& add_st =
+                                ensure_pass_draw_plan_state(material, sd, add_pass, *a, DrawPlanKind::Direct);
+                            const Material::PassDrawPlan* ap = a->plan_direct.get();
+                            const bool add_reads_lm =
+                                !ap || ap->reads_prop(ids.lm_color) || ap->reads_prop(ids.lm_st) ||
+                                ap->reads_prop(ids.lm_hdr) || (dir_lm && ap->reads_prop(ids.lm_dir)) ||
+                                (shadow_mask && ap->reads_prop(ids.lm_mask));
+                            if (add_reads_lm || !is_safe_opaque_add_state(add_st, a->programs.ps, base_st, base_ps)) {
+                                all_adds_safe = false;
+                                break;
+                            }
+                            lm_add_write_masks[ak] = gfx::draw_blend(a->programs.ps, add_st.blend).write_mask;
+                        }
+                        if (!all_adds_safe) {
+                            safe_in_opaque_run = false;
+                        } else if (g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled()) {
+                            defer_lm_add = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!safe_in_opaque_run) flush_opaque_forward_add_fast();
+    }
     if (flm.grab_pass_index >= 0) {
         grab(sub.passes[size_t(flm.grab_pass_index)]);
         // grab() updates _GrabTexture in global_properties(); refresh plan globals so CBs see it.
@@ -7105,7 +7445,6 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
     float atlas[4], hdr_params[4];
     compute_lightmap_uniforms(map, renderer, atlas, hdr_params);
     const bool neg_det = world_has_neg_det(world, world_is_identity, &scratch);
-    const bool has_overrides = (override_props && !override_props->all().empty());
     const auto& mall = material->props.all();
     const uint64_t mat_tex_ver = material->props.texture_version();
     gfx::DrawCall lit_nc;
@@ -7422,6 +7761,22 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
         // Emit realtime ForwardAdd passes for this ForwardBase pass (uses unbaked keywords + light kind).
         if (flm.is_forward_base[pi] && ol_ptr && ol_ptr->add_count > 0 && flm.add_pass_index >= 0) {
             const ShaderPass& add_pass = sub.passes[size_t(flm.add_pass_index)];
+            if (defer_lm_add) {
+                for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
+                    bool clipped = false;
+                    gfx::Viewport sc_rect{};
+                    if (!compute_forward_add_scissor(*ol_ptr, li, cur_cam, clipped, sc_rect)) continue;
+                    const int ak = int(ol_ptr->add_kind[li]);
+                    Material::PassCache* a = lm_add_entries[ak];
+                    if (!a || !a->programs.vs || !a->programs.ps) continue;
+                    const uint32_t light_idx =
+                        ol_ptr->add_light_index ? ol_ptr->add_light_index[li] : uint32_t(uintptr_t(ol_ptr->add[li]) >> 4);
+                    enqueue_opaque_forward_add(dev, cur_cam, light_idx, ol_ptr->add[li], clipped, sc_rect, material,
+                                               sd, add_pass, *a, lm_add_write_masks[ak], world, world_is_identity,
+                                               tcache, world_idx, draw_geom, ranges, range_count);
+                }
+                continue;
+            }
             Material::LitPasses& lp = lit_passes(material, sd, &sub, flm.pass_idx[pi]);
             for (uint32_t li = 0; li < ol_ptr->add_count; ++li) {
                 if (!begin_forward_add_scissor(*ol_ptr, li, cur_cam)) continue;
@@ -7499,6 +7854,118 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
         flush_legacy_prepass();
         if (pc->grab_pass_index >= 0) grab(sub.passes[size_t(pc->grab_pass_index)]);
         if (pc->lit_base) {
+            const bool want_defer = g_opaque_fwdadd_defer_active && detail::opaque_forward_add_batch_enabled();
+            if (!has_overrides && (!extra_keywords || extra_keywords->empty()) && pc->grab_pass_index < 0 &&
+                (want_defer || detail::g_opaque_fwdadd_has_pending)) {
+                const int base_index = pc->single_pass_index;
+                const ShaderPass& base_pass = sub.passes[size_t(base_index)];
+                if (!lighting_matters(pc->light_reads)) {
+                    if (pc->programs.vs && pc->programs.ps) {
+                        if (detail::g_opaque_fwdadd_has_pending) {
+                            const bool can_keep =
+                                material->queue() <= 2500 && !g_stencil_override &&
+                                [&]() {
+                                    const gfx::PipelineState& st = ensure_pass_draw_plan_state(
+                                        material, sd, base_pass, *pc, DrawPlanKind::Direct);
+                                    return is_safe_opaque_base_state(st, pc->programs.ps) &&
+                                           (g_opaque_fwdadd_batch.pending_write_mask &
+                                            ~gfx::draw_blend(pc->programs.ps, st.blend).write_mask) == 0;
+                                }();
+                            if (!can_keep) flush_opaque_forward_add_fast();
+                        }
+                        execute_pass_draw_plan_runs(dev, material, sd, base_pass, *pc, DrawPlanKind::Direct, nullptr,
+                                                    world, call, world_is_identity, &scratch, ranges, range_count,
+                                                    &cur_cam);
+                    }
+                    return true;
+                }
+                Material::LitPasses& lp = lit_passes(material, sd, &sub, base_index);
+                const OnePassLightMode op_mode =
+                    sprite_onepass_lights_enabled() ? resolve_lit_onepass(lp, material, sd, &sub)
+                                                    : OnePassLightMode::Off;
+                const ObjectLights& ol = object_lights(op_mode);
+                Material::PassCache* b = lit_entry(lp, material, sd, &sub, ol.vertex_lights ? 1 : 0);
+                if (b && b->programs.vs && b->programs.ps && material->queue() <= 2500 && !g_stencil_override) {
+                    const gfx::PipelineState& base_st =
+                        ensure_pass_draw_plan_state(material, sd, base_pass, *b, DrawPlanKind::Direct);
+                    const bool base_safe = is_safe_opaque_base_state(base_st, b->programs.ps);
+                    const uint8_t base_wm = gfx::draw_blend(b->programs.ps, base_st.blend).write_mask;
+                    bool all_adds_safe = base_safe;
+                    Material::PassCache* add_entries[int(AddKind::Count)] = {};
+                    uint8_t add_write_masks[int(AddKind::Count)] = {};
+                    uint8_t need_nt_mask = uint8_t((b->vs_channel_mask >> 1) & 3u);
+                    if (ol.add_count && lp.add_index >= 0) {
+                        const ShaderPass& add_pass = sub.passes[size_t(lp.add_index)];
+                        uint8_t seen_kinds = 0u;
+                        for (uint32_t i = 0; i < ol.add_count; ++i) {
+                            const int ak = int(ol.add_kind[i]);
+                            const uint8_t bit = uint8_t(1u << ak);
+                            if (seen_kinds & bit) continue;
+                            seen_kinds |= bit;
+                            Material::PassCache* a = lit_entry(lp, material, sd, &sub, 2 + ak);
+                            add_entries[ak] = a;
+                            if (!a || !a->programs.vs || !a->programs.ps) continue;
+                            need_nt_mask |= uint8_t((a->vs_channel_mask >> 1) & 3u);
+                            if (all_adds_safe) {
+                                const gfx::PipelineState& add_st =
+                                    ensure_pass_draw_plan_state(material, sd, add_pass, *a, DrawPlanKind::Direct);
+                                if (!is_safe_opaque_add_state(add_st, a->programs.ps, base_st, b->programs.ps)) {
+                                    all_adds_safe = false;
+                                } else {
+                                    add_write_masks[ak] = gfx::draw_blend(a->programs.ps, add_st.blend).write_mask;
+                                }
+                            }
+                        }
+                    }
+                    if (!base_safe || !all_adds_safe ||
+                        (detail::g_opaque_fwdadd_has_pending &&
+                         (g_opaque_fwdadd_batch.pending_write_mask & ~base_wm) != 0)) {
+                        flush_opaque_forward_add_fast();
+                    }
+                    gfx::DrawCall nc;
+                    gfx::VertexAttrib na[18];
+                    const gfx::DrawCall& c = with_default_normals(call, nc, na, need_nt_mask);
+                    g_lit_block = ol.base;
+                    g_light_scissor_active = false;
+                    execute_pass_draw_plan_runs(dev, material, sd, base_pass, *b, DrawPlanKind::Direct, nullptr, world,
+                                                c, world_is_identity, &scratch, ranges, range_count, &cur_cam);
+                    if (ol.add_count && lp.add_index >= 0) {
+                        const ShaderPass& add_pass = sub.passes[size_t(lp.add_index)];
+                        if (want_defer && all_adds_safe) {
+                            for (uint32_t i = 0; i < ol.add_count; ++i) {
+                                bool clipped = false;
+                                gfx::Viewport sc_rect{};
+                                if (!compute_forward_add_scissor(ol, i, cur_cam, clipped, sc_rect)) continue;
+                                const int ak = int(ol.add_kind[i]);
+                                Material::PassCache* a = add_entries[ak];
+                                if (!a || !a->programs.vs || !a->programs.ps) continue;
+                                const uint32_t light_idx =
+                                    ol.add_light_index ? ol.add_light_index[i] : uint32_t(uintptr_t(ol.add[i]) >> 4);
+                                enqueue_opaque_forward_add(dev, cur_cam, light_idx, ol.add[i], clipped, sc_rect,
+                                                           material, sd, add_pass, *a, add_write_masks[ak], world,
+                                                           world_is_identity, tcache, world_idx, c, ranges,
+                                                           range_count);
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < ol.add_count; ++i) {
+                                if (!begin_forward_add_scissor(ol, i, cur_cam)) continue;
+                                Material::PassCache* a = add_entries[int(ol.add_kind[i])];
+                                if (!a || !a->programs.vs || !a->programs.ps) continue;
+                                g_lit_block = ol.add[i];
+                                execute_pass_draw_plan_runs(dev, material, sd, add_pass, *a, DrawPlanKind::Direct,
+                                                            nullptr, world, c, world_is_identity, &scratch, ranges,
+                                                            range_count, &cur_cam);
+                            }
+                        }
+                    }
+                    g_light_scissor_active = false;
+                    g_lit_block = nullptr;
+                    return true;
+                }
+                flush_opaque_forward_add_fast();
+            } else if (detail::g_opaque_fwdadd_has_pending) {
+                flush_opaque_forward_add_fast();
+            }
             draw_lit(material, sd, &sub, *pc, call,
                      [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                          if (!lpc.programs.vs || !lpc.programs.ps) return;
@@ -7516,6 +7983,19 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
         }
         if (pc->programs.vs && pc->programs.ps) {
             const ShaderPass& pass = sub.passes[size_t(pc->single_pass_index)];
+            if (detail::g_opaque_fwdadd_has_pending) {
+                const bool can_keep =
+                    !has_overrides && (!extra_keywords || extra_keywords->empty()) && pc->grab_pass_index < 0 &&
+                    material->queue() <= 2500 && !g_stencil_override &&
+                    [&]() {
+                        const gfx::PipelineState& st =
+                            ensure_pass_draw_plan_state(material, sd, pass, *pc, DrawPlanKind::Direct);
+                        return is_safe_opaque_base_state(st, pc->programs.ps) &&
+                               (g_opaque_fwdadd_batch.pending_write_mask &
+                                ~gfx::draw_blend(pc->programs.ps, st.blend).write_mask) == 0;
+                    }();
+                if (!can_keep) flush_opaque_forward_add_fast();
+            }
             if (has_overrides) {
                 execute_pass_draw_plan_runs_with_overrides(dev, material, sd, pass, *pc, override_props, world, call,
                                                            world_is_identity, &scratch, ranges, range_count, &cur_cam);
@@ -7588,6 +8068,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
         }
     }
     if (!mp.valid) return false;
+    flush_opaque_forward_add_fast();
     flush_legacy_prepass();
     for (uint8_t pi = 0; pi < mp.count; ++pi) {
         Material::PassCache& epc = mp.passes[pi];
@@ -7623,6 +8104,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
 }  // namespace
 
 bool detail::submit_skybox_draw(Material* mat, const CamEnv& sky, const gfx::DrawCall& call) {
+    flush_opaque_forward_add_fast();
     gfx::Device* dev = device();
     if (!dev || !draw_plan_enabled() || !mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() ||
         !mat->shader->data)
@@ -7709,6 +8191,7 @@ void detail::submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, c
 
     const LightTarget* target = light_target();
     if (target && target->casting) {
+        flush_opaque_forward_add_fast();
         if (material->queue() <= 2500) {
             const std::vector<std::string>* kws = merge_keywords(material->keywords, nullptr);
             Props props{nullptr, &material->props, &sd, nullptr};
@@ -7764,6 +8247,7 @@ void detail::submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, c
         }
         if (handled) return;
     }
+    flush_opaque_forward_add_fast();
     flush_legacy_prepass_fast();
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;
@@ -7799,6 +8283,7 @@ void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& wor
 
     const LightTarget* target = light_target();
     if (target && target->casting) {
+        flush_opaque_forward_add_fast();
         if (material->queue() <= 2500) {
             const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
             Props props{override_props, &material->props, &sd, nullptr};
@@ -7840,6 +8325,7 @@ void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& wor
     if (try_legacy_slow && draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call, baked_keywords)) {
         return;
     }
+    flush_opaque_forward_add_fast();
     flush_legacy_prepass_fast();
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;

@@ -3639,8 +3639,11 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat, eff_mpb, nullptr, stream, inv_tcache,
                                         inv_idx);
     }
-    // `large_buffer` is local to this draw; flush any pending legacy deferred finals that reference it.
-    if (large_buffer) flush_legacy_prepass_fast();
+    // `large_buffer` is local to this draw; flush any pending deferred passes that reference it.
+    if (large_buffer) {
+        flush_opaque_forward_add_fast();
+        flush_legacy_prepass_fast();
+    }
 }
 
 namespace {
@@ -5272,7 +5275,8 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
 }  // namespace
 
 void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
-                             const Vector3& fwd, bool use_fast, bool use_shared, bool need_prepass) {
+                             const Vector3& fwd, bool use_fast, bool use_shared, bool need_prepass,
+                             bool has_opaque_static_batch) {
     struct ScopedMaskState {
         ~ScopedMaskState() {
             g_masks.clear();
@@ -5382,10 +5386,13 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     const bool split_deferred = is_deferred_cam && need_prepass;
     bool has_deferred_opaque = false;
     uint32_t forward_opaque_bucket = UINT32_MAX;
+    const bool allow_static_mesh_coalesce =
+        has_opaque_static_batch && g_masks.ranges.empty() && mesh_static_coalesce_enabled();
     {
         static profile::Counter* const c_group = profile::counter("render: group_static_meshes");
         std::optional<profile::Scope> sc_group;
-        if (profile::enabled() && opaque_end > 1) sc_group.emplace(c_group);
+        if (profile::enabled() && opaque_end > 1 && (split_deferred || allow_static_mesh_coalesce))
+            sc_group.emplace(c_group);
         if (split_deferred) {
         // In Legacy Deferred (when prepass targets are active), opaque deferred drawables precede
         // forward-only opaque drawables, grouped by receiver light signature (preserving original
@@ -5501,7 +5508,6 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
 
     // Group opaque non-stencil static-batched MeshRenderers sharing (mesh, material, lightmap, receiver, world)
     // within each contiguous (deferred_group, queue) MeshR segment, sorted by submesh index ascending.
-    const bool allow_static_mesh_coalesce = g_masks.ranges.empty() && mesh_static_coalesce_enabled();
     if (allow_static_mesh_coalesce && opaque_end > 1) {
         for (size_t seg = 0; seg < opaque_end; ) {
             if (list[seg].kind != Drawable::MeshR) {
@@ -5529,12 +5535,16 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     static std::vector<gfx::DrawIndexRange> shared_mesh_runs;
     std::vector<gfx::DrawIndexRange> own_mesh_runs;
     auto& mesh_runs = use_shared ? shared_mesh_runs : own_mesh_runs;
+    const bool has_static_runs = !static_runs.groups.empty();
+    ScopedOpaqueForwardAddBatch opaque_fwdadd(false);
 
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
+        if (kind != Drawable::MeshR) opaque_fwdadd.set_active(false);
         if (kind != Drawable::MeshR && kind != Drawable::ParticleR) flush_legacy_prepass_fast();
         profile::Scope sc_kind(c_kind[int(kind)]);
         while (i < list.size() && list[i].kind == kind) {
+            if (kind == Drawable::MeshR) opaque_fwdadd.set_active(i < opaque_end);
             draw.pf_upto(i);
             const Drawable& d = list[i];
             light_target.renderer = d.kind == Drawable::CanvasC ? nullptr : static_cast<const Renderer*>(d.obj);
@@ -5546,6 +5556,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR: {
+                    if (has_static_runs) {
                     if (const StaticMeshRunGroup* grp = static_runs.find(i); grp && grp->end > i) {
                         const size_t j = grp->end;
                         if (draw_log::g_on) {
@@ -5613,6 +5624,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                         i = j - 1;
                         break;
                     }
+                    }
                     draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache,
                                        d.world_idx);
                     break;
@@ -5629,6 +5641,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             i++;
         }
     }
+    opaque_fwdadd.set_active(false);
     flush_legacy_prepass_fast();
 }
 

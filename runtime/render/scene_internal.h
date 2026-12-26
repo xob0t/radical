@@ -720,8 +720,10 @@ extern TransformWorldCache* g_cull_visible_tcache;
 // Draws `cam`'s sorted scene `list` (sprite.cpp), batching what it can, under the SpriteMasks the camera sees.
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.
 // `need_prepass` is true when Legacy Deferred prepass targets are active for this camera.
+// `has_opaque_static_batch` may be false only when no opaque MeshRenderer in `list` has `batch_count > 0`.
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
-                     const Vector3& cam_forward, bool use_fast, bool use_shared, bool need_prepass = true);
+                     const Vector3& cam_forward, bool use_fast, bool use_shared, bool need_prepass = true,
+                     bool has_opaque_static_batch = true);
 
 // Active sprite cull-bounds cache during draw_scene_list(): lets object_lights() reuse
 // SpriteRenderer::cull_cache.(wc, we) validated by cull_sprites() without recomputing transforms.

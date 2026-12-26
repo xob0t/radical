@@ -464,6 +464,7 @@ private:
             bool sub0_valid = false;
             bool sub0_index32 = false;
             gfx::Topology sub0_topology = gfx::Topology::Triangles;
+            uint8_t present_semantics = 0;
             int32_t sub0_base_vertex = 0;
             uint32_t sub0_first_index = 0;
             uint32_t sub0_index_count = 0;

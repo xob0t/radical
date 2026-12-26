@@ -449,6 +449,23 @@ using ::radical::render::flush_legacy_prepass;
 inline void flush_legacy_prepass_fast() {
     if (__builtin_expect(g_legacy_prepass_has_finals, 0)) ::radical::render::flush_legacy_prepass();
 }
+// Fast inline guard for deferred opaque ForwardAdd batching (pass_binding.cpp): true only while
+// deferred opaque additive light passes are queued in the current opaque mesh run.
+extern bool g_opaque_fwdadd_has_pending;
+void flush_opaque_forward_add();
+inline void flush_opaque_forward_add_fast() {
+    if (__builtin_expect(g_opaque_fwdadd_has_pending, 0)) flush_opaque_forward_add();
+}
+bool opaque_forward_add_batch_enabled();
+void set_opaque_forward_add_batch_for_test(int mode);
+struct ScopedOpaqueForwardAddBatch {
+    bool saved_active = false;
+    explicit ScopedOpaqueForwardAddBatch(bool enable = true);
+    void set_active(bool enable);
+    ~ScopedOpaqueForwardAddBatch();
+    ScopedOpaqueForwardAddBatch(const ScopedOpaqueForwardAddBatch&) = delete;
+    ScopedOpaqueForwardAddBatch& operator=(const ScopedOpaqueForwardAddBatch&) = delete;
+};
 // Fast inline guard for deferred identity-blit elision (renderer.cpp): true only while a deferred
 // Graphics.Blit(src, dst) is pending or the device render target has not yet been synced to g_target_rt.
 extern bool g_deferred_blit_or_target_dirty;
