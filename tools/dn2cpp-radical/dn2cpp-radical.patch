@@ -2830,33 +2830,35 @@ index 41ddd3b..c7db8e4 100644
  }
  
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
-index 48d9540..a2fd857 100644
+index 48d9540..f6c3e2b 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
-@@ -500,7 +500,7 @@ internal sealed partial class Compilation
+@@ -500,7 +500,11 @@ internal sealed partial class Compilation
          var sig = method.Signature;
          NotePreservedType(sig.ReturnType);
          foreach (var type in sig.ParameterTypes) NotePreservedType(type);
 -        if (PreservesDeclarationOnly(method))
-+        if (PreservesDeclarationOnly(method) || RefusesBackendCall(method))
++        bool closedNonCanonical = !IsOpenGenericMethod(method)
++            && !ContainsGenericVar(method.DeclaringClass)
++            && !IsCanonicalMethod(method);
++        if (PreservesDeclarationOnly(method)
++            || (closedNonCanonical && RefusesBackendCall(method)))
          {
              // The listed row survives a library owner's unreached-row trim and selects no
              // invoker, so a reflective call throws.
-@@ -509,9 +509,14 @@ internal sealed partial class Compilation
+@@ -509,9 +513,12 @@ internal sealed partial class Compilation
              return;
          }
          ReachReflectedNetworkFrameworkImport(method);
 -        // An explicit root binds an intrinsic-mapped owner's member as a listed row's
 -        // invoke does: the row runs the body its direct call lowers to.
 -        if (!LowersThroughIntrinsicOwner(method) || !NoteReflectedBody(method, row: true))
-+        // An explicit root binds an intrinsic-mapped or backend-lowered member as a
-+        // listed row's invoke does: the row runs the body its direct call lowers to.
-+        bool lowersBackend = LowersBackendCall(method)
-+            && !IsOpenGenericMethod(method)
-+            && !ContainsGenericVar(method.DeclaringClass)
-+            && !IsCanonicalMethod(method);
-+        if (!(LowersThroughIntrinsicOwner(method) || lowersBackend)
-+            || !NoteReflectedBody(method, row: true))
++        // An explicit root binds an intrinsic-mapped or backend-lowered member as
++        // InvokeTarget does: the row runs the body its direct call lowers to.
++        bool lowersIntrinsic = LowersThroughIntrinsicOwner(method);
++        bool lowersBackend = closedNonCanonical && LowersBackendCall(method);
++        if (!(lowersIntrinsic || lowersBackend)
++            || !NoteReflectedBody(method, row: lowersIntrinsic))
              Reach(method);
          // Reflection enters a reflected slot through the slot, which reaches the runtime
          // override standing for it.
