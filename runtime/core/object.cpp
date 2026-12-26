@@ -1729,6 +1729,8 @@ void AnimationClip::on_retire() {
     detach_animation_clip(this);
     source = {};
     data.reset();
+    param_curve_hashes.clear();
+    param_curve_hashes_loaded = false;
 }
 
 AnimationClip::~AnimationClip() {
@@ -1739,6 +1741,7 @@ AnimationClip::~AnimationClip() {
 void RuntimeAnimatorController::on_retire() {
     detach_animator_controller(this);
     binding_plan.reset();
+    param_curve_plan.reset();
 }
 
 RuntimeAnimatorController::~RuntimeAnimatorController() {

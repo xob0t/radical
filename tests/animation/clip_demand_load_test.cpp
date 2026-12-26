@@ -6,6 +6,9 @@
 // 5. Resources.UnloadUnusedAssets() keeps PPtr and AnimationEvent object references alive on Tier-1 clips without
 //    loading curve arrays (Tier 2b), and leaves plain Tier-1 clips (no PPtrs, no events) at Tier 1.
 // 6. Retiring a Tier-1 clip clears source and prevents subsequent demand loads.
+// 7. Tier-1 ParameterCurvePlan: SetFloat / SetFloatDamp / parameter_controlled_by_curve never trigger Tier-2a
+//    ensure_bindings() on unplayed clips, work across base controllers and depth >= 2 AnimatorOverrideController
+//    chains, survive unrelated clip retirements, and preserve bound-Animator release-to-default semantics.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +21,7 @@
 #include <vector>
 
 #include "animation/animation.h"
+#include "animation/animator_internal.h"
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
@@ -334,6 +338,9 @@ struct ClipSpec {
     bool loop_blend = true;
     int64_t pptr_path_id = 0;   // if != 0, adds a PPtr curve referencing this path_id
     int64_t event_path_id = 0;  // if != 0, adds an AnimationEvent referencing this path_id
+    uint32_t param_curve_hash = 0;      // if != 0, adds an Animator float parameter curve (typeID=95, path=0)
+    float param_curve_const = 5.0f;     // constant value for the Animator float parameter curve
+    uint32_t non_param_anim_hash = 0;   // if != 0, adds non-matching Animator curves (non-zero path, is_int=1)
 };
 
 // Builds a non-legacy AnimationClip payload with:
@@ -386,9 +393,14 @@ std::vector<uint8_t> make_clip_payload(const ClipSpec& spec) {
     for (float v : dense_vals) push_f32(p, v);
 
     // m_ConstantClip: unnormalized quaternion (0, 3, 0, 4) [norm = 5 -> (0, 0.6, 0, 0.8)]
-    // plus optional 0.0f index for PPtr curve.
+    // plus optional 0.0f index for PPtr curve and optional Animator parameter curves.
     std::vector<float> consts = {0.0f, 3.0f, 0.0f, 4.0f};
     if (spec.pptr_path_id != 0) consts.push_back(0.0f);
+    if (spec.param_curve_hash != 0) consts.push_back(spec.param_curve_const);
+    if (spec.non_param_anim_hash != 0) {
+        consts.push_back(1.0f);
+        consts.push_back(2.0f);
+    }
     push_le32(p, uint32_t(consts.size()));
     for (float v : consts) push_f32(p, v);
 
@@ -419,6 +431,13 @@ std::vector<uint8_t> make_clip_payload(const ClipSpec& spec) {
         {0u, anim::kTransformRotation, 4, anim::kCustomTransform, 0, 0},
     };
     if (spec.pptr_path_id != 0) binds.push_back({0u, 0u, 212, anim::kCustomSpriteRenderer, 1, 0});
+    if (spec.param_curve_hash != 0)
+        binds.push_back({0u, spec.param_curve_hash, int32_t(ClassID::Animator), 0, 0, 0});
+    if (spec.non_param_anim_hash != 0) {
+        // Non-zero path and isIntCurve=1 must NOT be classified as Animator float parameter curves.
+        binds.push_back({anim::crc32("Child"), spec.non_param_anim_hash, int32_t(ClassID::Animator), 0, 0, 0});
+        binds.push_back({0u, spec.non_param_anim_hash, int32_t(ClassID::Animator), 0, 0, 1});
+    }
     push_le32(p, uint32_t(binds.size()));
     for (const auto& b : binds) {
         push_le32(p, b.path);
@@ -507,6 +526,12 @@ int main() {
         {25, 74, make_clip_payload({"ClipReach", 0.0f, 2.0f, true, false, 10, 11})},
         {26, 74, make_clip_payload({"ClipPlain", 0.0f, 2.0f, false, false, 0, 0})},
         {27, 74, make_clip_payload({"ClipRetire", 0.0f, 2.0f, false, false, 0, 0})},
+        {28, 74,
+         make_clip_payload({"ClipParamDriven", 0.0f, 2.0f, false, false, 0, 0, anim::crc32("CurveParam"), 5.0f,
+                            anim::crc32("NotCurveParam")})},
+        {29, 74, make_clip_payload({"ClipParamPlainA", 0.0f, 2.0f, false, false, 0, 0})},
+        {30, 74, make_clip_payload({"ClipParamPlainB", 0.0f, 2.0f, false, false, 0, 0})},
+        {31, 74, make_clip_payload({"ClipUnrelated", 0.0f, 2.0f, false, false, 0, 0})},
     };
     write_bytes(data_dir / "level0", build_serialized_file(level0_objs));
 
@@ -695,6 +720,165 @@ int main() {
         retire_object(cr);
         expect(!cr->source && !cr->data && !cr->ensure_bindings() && !cr->ensure_curves(),
                "6: retiring Tier-1 clip clears source and prevents reload");
+        flush_graveyard();
+    }
+
+    // 7. Tier-1 ParameterCurvePlan: SetFloat / SetFloatDamp / parameter_controlled_by_curve without Tier-2a
+    //    ensure_bindings(), across base controllers, depth >= 2 AnimatorOverrideController chains, unrelated
+    //    clip retirements, and bound-Animator release-to-default transitions.
+    {
+        const uint32_t h_curve = anim::crc32("CurveParam");
+        const uint32_t h_plain = anim::crc32("PlainParam");
+        const uint32_t h_not_curve = anim::crc32("NotCurveParam");
+        const uint32_t h_int_param = anim::crc32("IntParam");
+
+        AnimationClip* c_driven = load_clip(28);
+        AnimationClip* c_plain_a = load_clip(29);
+        AnimationClip* c_plain_b = load_clip(30);
+        AnimationClip* c_unrelated = load_clip(31);
+        expect(c_driven && c_plain_a && c_plain_b && c_unrelated, "7: loaded Tier-1 clips for parameter-curve test");
+        if (!c_driven || !c_plain_a || !c_plain_b || !c_unrelated) return 1;
+
+        expect(c_driven->param_curve_hashes_loaded && c_driven->param_curve_hashes.size() == 1 &&
+                   c_driven->param_curve_hashes[0] == h_curve && !c_driven->bindings_loaded() && !c_driven->data,
+               "7: Tier-1 load extracts exact Animator float parameter curve hashes (ignoring child path & isInt)");
+        expect(c_plain_a->param_curve_hashes_loaded && c_plain_a->param_curve_hashes.empty() &&
+                   !c_plain_a->bindings_loaded() && !c_plain_a->data,
+               "7: Tier-1 plain clip has empty param_curve_hashes without loading ClipData");
+
+        auto make_state = [](const char* name, uint32_t clip_idx) {
+            anim::State st;
+            st.name_hash = st.path_hash = st.full_path_hash = anim::crc32(name);
+            anim::BlendTree bt;
+            anim::BlendNode bn;
+            bn.clip_index = clip_idx;
+            bn.duration = 2.0f;
+            bt.nodes.push_back(bn);
+            st.blend_trees.push_back(std::move(bt));
+            st.blend_tree_index.push_back(0);
+            return st;
+        };
+
+        auto* base_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        base_ctrl->clips = {c_plain_a, c_driven, c_plain_b};
+        auto cdata = std::make_shared<anim::ControllerData>();
+        cdata->parameters = {
+            {h_curve, anim::kParamFloat, 2.0f, 0, false},
+            {h_plain, anim::kParamFloat, 1.0f, 0, false},
+            {h_not_curve, anim::kParamFloat, 3.0f, 0, false},
+            {h_int_param, anim::kParamInt, 0.0f, 4, false},
+        };
+        anim::StateMachine sm;
+        sm.states = {make_state("Plain", 0), make_state("Driven", 1)};
+        cdata->state_machines.push_back(std::move(sm));
+        cdata->layers.push_back(anim::Layer{});
+        cdata->finalize();
+        base_ctrl->data = cdata;
+
+        auto* go = new GameObject();
+        go->name = "ParamCurveTier1Host";
+        go->add_component(new Transform());
+        auto* animator = new Animator();
+        animator->controller = base_ctrl;
+        go->add_component(animator);
+
+        auto all_clips_tier1 = [&]() {
+            return !c_driven->bindings_loaded() && !c_driven->data && !c_plain_a->bindings_loaded() &&
+                   !c_plain_a->data && !c_plain_b->bindings_loaded() && !c_plain_b->data;
+        };
+
+        // 7a. Base controller: parameter_controlled_by_curve / SetFloat / SetFloatDamp stay at Tier 1.
+        expect(anim::parameter_controlled_by_curve(animator, int32_t(h_curve)) &&
+                   !anim::parameter_controlled_by_curve(animator, int32_t(h_plain)) &&
+                   !anim::parameter_controlled_by_curve(animator, int32_t(h_not_curve)) &&
+                   !anim::parameter_controlled_by_curve(animator, int32_t(h_int_param)),
+               "7a: base controller detects only true float parameter curve");
+        expect(!anim::set_float(animator, int32_t(h_curve), 19.0f) &&
+                   near(anim::get_float(animator, int32_t(h_curve)), 2.0f),
+               "7a: SetFloat rejected on curve-driven parameter");
+        anim::set_float_damp(animator, int32_t(h_curve), 23.0f, 0.1f, 0.2f);
+        expect(near(anim::get_float(animator, int32_t(h_curve)), 2.0f),
+               "7a: SetFloatDamp ignored on curve-driven parameter");
+        expect(anim::set_float(animator, int32_t(h_plain), 7.0f) &&
+                   anim::set_float(animator, int32_t(h_not_curve), 9.0f) &&
+                   near(anim::get_float(animator, int32_t(h_plain)), 7.0f) &&
+                   near(anim::get_float(animator, int32_t(h_not_curve)), 9.0f),
+               "7a: SetFloat succeeds on non-curve parameters");
+        anim::set_float_damp(animator, int32_t(h_plain), 15.0f, 0.1f, 0.1f);
+        expect(anim::get_float(animator, int32_t(h_plain)) > 7.0f &&
+                   anim::get_float(animator, int32_t(h_plain)) < 15.0f,
+               "7a: SetFloatDamp eases non-curve parameter");
+        expect(all_clips_tier1() && base_ctrl->binding_plan == nullptr && base_ctrl->param_curve_plan != nullptr,
+               "7a: SetFloat/SetFloatDamp/parameter_controlled_by_curve NEVER trigger ensure_bindings() or binding_plan");
+
+        // 7b. Unrelated clip retirement bumps anim_asset_retire_epoch() without triggering ensure_bindings().
+        const anim::ParameterCurvePlan* base_plan_ptr = base_ctrl->param_curve_plan.get();
+        retire_object(c_unrelated);
+        flush_graveyard();
+        expect(anim::parameter_controlled_by_curve(animator, int32_t(h_curve)) &&
+                   anim::set_float(animator, int32_t(h_plain), 11.0f) &&
+                   base_ctrl->param_curve_plan.get() == base_plan_ptr && all_clips_tier1() &&
+                   base_ctrl->binding_plan == nullptr,
+               "7b: unrelated clip retirement revalidates Tier-1 ParameterCurvePlan in place without ensure_bindings()");
+
+        // 7c. Depth-4 AnimatorOverrideController chain (ov3 -> ov2 -> ov1 -> base_ctrl) stays at Tier 1 and hits fast path.
+        auto* ov1 = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        ov1->base_controller = base_ctrl;
+        ov1->overrides.set_override(c_driven, c_plain_a);
+        auto* ov2 = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        ov2->base_controller = ov1;
+        auto* ov3 = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        ov3->base_controller = ov2;
+
+        anim::set_controller(animator, ov3);
+        expect(!anim::parameter_controlled_by_curve(animator, int32_t(h_curve)) &&
+                   anim::set_float(animator, int32_t(h_curve), 14.0f) &&
+                   near(anim::get_float(animator, int32_t(h_curve)), 14.0f),
+               "7c: depth-4 override chain releases curve control without ensure_bindings()");
+        const anim::ParameterCurvePlan* ov3_plan_ptr = ov3->param_curve_plan.get();
+        anim::set_float(animator, int32_t(h_curve), 16.0f);
+        anim::set_float_damp(animator, int32_t(h_curve), 20.0f, 0.1f, 0.1f);
+        expect(ov3_plan_ptr != nullptr && ov3->param_curve_plan.get() == ov3_plan_ptr && all_clips_tier1() &&
+                   ov3->binding_plan == nullptr,
+               "7c: repeated SetFloat/SetFloatDamp on depth-4 override chain hit cached plan with zero ensure_bindings()");
+
+        // Mutating an intermediate override controller in the chain invalidates ov3's plan cleanly (still Tier 1).
+        ov1->overrides.set_override(c_driven, nullptr);
+        expect(anim::parameter_controlled_by_curve(animator, int32_t(h_curve)) &&
+                   !anim::set_float(animator, int32_t(h_curve), 99.0f) && all_clips_tier1() &&
+                   ov3->binding_plan == nullptr,
+               "7c: intermediate override mutation restores curve detection while keeping all clips at Tier 1");
+
+        // 7d. Bound Animator release-to-default & rebind_kept semantics through depth-4 override chain.
+        anim::set_controller(animator, base_ctrl);
+        anim::play(animator, int32_t(anim::crc32("Driven")), 0, 0.0f, false);
+        anim::update_one(animator, 0.0f);
+        expect(near(anim::get_float(animator, int32_t(h_curve)), 5.0f),
+               "7d: evaluated Animator drives float parameter from curve");
+
+        ov1->overrides.set_override(c_driven, c_plain_a);
+        anim::set_controller(animator, ov3);
+        expect(near(anim::get_float(animator, int32_t(h_curve)), 2.0f) &&
+                   !anim::parameter_controlled_by_curve(animator, int32_t(h_curve)),
+               "7d: depth-4 override removing last curve releases bound Animator parameter to authored default");
+        expect(anim::set_float(animator, int32_t(h_curve), 21.0f), "7d: script write succeeds after release");
+        anim::play(animator, int32_t(anim::crc32("Driven")), 0, 0.0f, false);
+        anim::update_one(animator, 0.0f);
+        expect(near(anim::get_float(animator, int32_t(h_curve)), 21.0f),
+               "7d: removed curve slot does not overwrite script value on subsequent evaluation");
+
+        ov1->overrides.set_override(c_driven, nullptr);
+        expect(anim::parameter_controlled_by_curve(animator, int32_t(h_curve)),
+               "7d: clearing intermediate override restores curve control on bound Animator");
+        anim::update_one(animator, 0.0f);
+        expect(near(anim::get_float(animator, int32_t(h_curve)), 5.0f),
+               "7d: re-enabled curve drives parameter again on subsequent evaluation");
+
+        player::destroy_immediate(go);
+        retire_object(ov3);
+        retire_object(ov2);
+        retire_object(ov1);
+        retire_object(base_ctrl);
         flush_graveyard();
     }
 

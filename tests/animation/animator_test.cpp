@@ -259,8 +259,42 @@ void test_parameter_curves() {
     swap->overrides.set_override(ramp, nullptr);
     expect(anim::parameter_controlled_by_curve(a, output) && near(sample("Ramp", .25f), 5),
            "restoring an override restores curve control");
+    // Depth-3 override chain (swap2 -> swap -> c): intermediate override mutations release and restore control.
+    auto* swap2 = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+    swap2->base_controller = swap;
+    anim::set_controller(a, swap2);
+    expect(anim::parameter_controlled_by_curve(a, output) && near(sample("Ramp", .25f), 5),
+           "depth-3 override chain inherits curve control");
+    swap->overrides.set_override(ramp, gap);
+    expect(near(anim::get_float(a, output), 2) && !anim::parameter_controlled_by_curve(a, output),
+           "depth-3 intermediate override releases curve control at authored default");
+    anim::set_float(a, output, 33);
+    expect(near(sample("Ramp", .25f), 33), "depth-3 removed curve leaves script value intact");
+    swap->overrides.set_override(ramp, nullptr);
+    expect(anim::parameter_controlled_by_curve(a, output) && near(sample("Ramp", .25f), 5),
+           "depth-3 clearing intermediate override restores curve control");
+
+    // Runtime-created legacy clip mutated via SetCurve / ClearCurves keeps Tier-1 param_curve_hashes in sync.
+    auto* rt_clip = new AnimationClip();
+    rt_clip->name = "RuntimeParamCurve";
+    rt_clip->legacy = true;
+    rt_clip->runtime_created = true;
+    NativeAnimationCurve nc;
+    nc.keys = {{0.0f, 3.0f, 0.0f, 0.0f}, {1.0f, 9.0f, 0.0f, 0.0f}};
+    rt_clip->set_curve("", int32_t(ClassID::Animator), nullptr, "Output", &nc);
+    swap->overrides.set_override(ramp, rt_clip);
+    expect(anim::parameter_controlled_by_curve(a, output) && !anim::set_float(a, output, 77),
+           "runtime SetCurve Animator parameter curve is detected");
+    rt_clip->clear_curves();
+    expect(!anim::parameter_controlled_by_curve(a, output) && near(anim::get_float(a, output), 2) &&
+               anim::set_float(a, output, 44) && near(anim::get_float(a, output), 44),
+           "runtime ClearCurves releases curve control at authored default");
+    swap->overrides.set_override(ramp, nullptr);
+
     player::destroy_immediate(a->game_object);
     player::destroy_immediate(other->game_object);
+    delete rt_clip;
+    delete swap2;
     delete swap;
     delete c;
     delete gap;
