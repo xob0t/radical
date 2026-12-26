@@ -667,6 +667,7 @@ void SceneCull::cull_meshes() {
             }
             if (!st) st = sgo->transform();
 
+            const Mesh* const prev_mesh = scc.mesh;
             Mesh* sm = nullptr;
             const int32_t mid = skin->mesh_id;
             if (mid != 0) {
@@ -713,7 +714,7 @@ void SceneCull::cull_meshes() {
                     scc.bounds_stamp == particle_bounds_stamp && scc.frame == skin_cur_frame &&
                     scc.tgen == skin_cur_tgen && scc.ui_tgen == skin_cur_ui_tgen &&
                     scc.tf_class_gen == skin_tf_cgen && scc.rt_class_gen == skin_rt_cgen &&
-                    scc.bone_bounds_epoch == skin_bb_epoch && scc.mesh == sm && scc.mesh_creation == sm->creation &&
+                    scc.bone_bounds_epoch == skin_bb_epoch && prev_mesh == sm && scc.mesh_creation == sm->creation &&
                     scc.mesh_rev == mrev && scc.bone_count == bcount && scc.bone_hash == bhash &&
                     scc.render_tf == st && scc.tf_creation == st->creation && scc.has_custom_bounds == has_cb &&
                     (!has_cb || (scc.lc.x == lc.x && scc.lc.y == lc.y && scc.lc.z == lc.z &&
@@ -1187,7 +1188,8 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     static TransformWorldCache shadow_tcache(false);
     const bool use_fast = cull_cache_enabled();
     const bool reuse_visible_tcache =
-        use_fast && g_cull_visible_tcache && g_cull_visible_tcache->last_transform_gen == transform_change_generation();
+        use_fast && g_cull_visible_cam == cam && g_cull_visible_tcache &&
+        g_cull_visible_tcache->last_transform_gen == transform_change_generation();
     TransformWorldCache& active_tcache = reuse_visible_tcache ? *g_cull_visible_tcache : shadow_tcache;
     if (!reuse_visible_tcache) {
         shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
