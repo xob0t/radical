@@ -370,7 +370,9 @@ struct TransformWorldCache {
     std::vector<uint32_t> free_slots; // recycled in-place by sweep_stale() so live indices never move
     std::unordered_map<const Transform*, uint32_t> fallback_slots;  // only used by nested non-shared cache
     bool use_inline_slots = false;
+    bool invalidated_in_pass = false;
     uint32_t pass_stamp = 1;
+    uint32_t passes_since_sweep = 0;
     uint32_t next_world_ver = 1;
     uint32_t tcache_epoch = 1;
     int64_t last_frame_stamp = 0;
@@ -386,6 +388,8 @@ struct TransformWorldCache {
         inv_vers.clear();
         free_slots.clear();
         fallback_slots.clear();
+        invalidated_in_pass = false;
+        passes_since_sweep = 0;
         last_frame_stamp = 0;
         last_transform_gen = 0;
         last_ui_transform_gen = 0;
@@ -418,12 +422,15 @@ struct TransformWorldCache {
     // `Drawable::world_idx` indices) whenever transforms changed mid-pass (e.g. inside
     // OnBecameVisible / OnWillRenderObject / OnPreRender). Subsequent `resolve_idx()` calls
     // re-check `local_ver == transform_version` in O(1) and only recompute moved transforms.
+    // Marks `invalidated_in_pass` so post-cull passes (shadows, skinning, sprite masks) do not
+    // mutate `worlds[world_idx]` between depth submission and color draw.
     void invalidate_checked_stamp() {
         const uint64_t tgen = transform_change_generation();
         const uint64_t ui_tgen = ui_transform_change_generation();
         if (tgen == last_transform_gen && ui_tgen == last_ui_transform_gen) return;
         last_transform_gen = tgen;
         last_ui_transform_gen = ui_tgen;
+        invalidated_in_pass = true;
         if (++pass_stamp == 0) {
             for (HotEntry& e : hot) e.checked_stamp = 0;
             pass_stamp = 1;
@@ -433,6 +440,7 @@ struct TransformWorldCache {
     void begin_pass(bool persistent, int64_t frame_stamp) {
         const uint64_t tgen = transform_change_generation();
         const uint64_t ui_tgen = ui_transform_change_generation();
+        invalidated_in_pass = false;
         if (!persistent) {
             reset_all();
             last_transform_gen = tgen;
@@ -452,7 +460,11 @@ struct TransformWorldCache {
             last_ui_transform_gen = ui_tgen;
             return;
         }
-        if (hot.size() > 4096u && (pass_stamp & 255u) == 0u) sweep_stale();
+        if (passes_since_sweep < 256u) ++passes_since_sweep;
+        if (passes_since_sweep >= 256u && hot.size() > 4096u) {
+            passes_since_sweep = 0;
+            sweep_stale();
+        }
     }
 
     uint32_t lookup_slot(const Transform* t) const {

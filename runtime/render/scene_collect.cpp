@@ -1189,6 +1189,7 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     const bool use_fast = cull_cache_enabled();
     const bool reuse_visible_tcache =
         use_fast && g_cull_visible_cam == cam && g_cull_visible_tcache &&
+        !g_cull_visible_tcache->invalidated_in_pass &&
         g_cull_visible_tcache->last_transform_gen == transform_change_generation() &&
         g_cull_visible_tcache->last_ui_transform_gen == ui_transform_change_generation();
     TransformWorldCache& active_tcache = reuse_visible_tcache ? *g_cull_visible_tcache : shadow_tcache;

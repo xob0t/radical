@@ -1416,6 +1416,45 @@ void test_transform_world_cache_local_ver_and_aba() {
     }
 }
 
+// 8. Mid-pass invalidate_checked_stamp() must not prevent TransformWorldCache::begin_pass() from
+//    periodically running sweep_stale() and reclaiming stale slots.
+void test_transform_world_cache_sweep_with_mid_pass_invalidation() {
+    for (bool inline_slots : {true, false}) {
+        for (int inv_per_frame : {1, 2}) {
+            detail::TransformWorldCache tc(inline_slots);
+            Transform churn;
+            tc.begin_pass(true, 1);
+            for (int j = 0; j < 4097; ++j) {
+                Transform tmp;
+                tc.resolve_idx(&tmp);
+            }
+            const size_t initial_slots = tc.hot.size();
+            expect(initial_slots == 4097, "tcache sweep: initial pass populated 4097 slots");
+
+            // Run 1024 frames (> 512) with 1 or 2 mid-pass invalidations per frame.
+            // Previously `(pass_stamp & 255u) == 0u` was skipped indefinitely when 1 mid-pass
+            // invalidation per frame kept begin_pass() landing on odd pass_stamp values.
+            for (int f = 2; f <= 1025; ++f) {
+                Transform tmp;
+                tc.begin_pass(true, f);
+                tc.resolve_idx(&tmp);
+                for (int k = 0; k < inv_per_frame; ++k) {
+                    churn.set_local_position({float(f * 4 + k), 0.0f, 0.0f});
+                    tc.invalidate_checked_stamp();
+                }
+            }
+            expect(!tc.free_slots.empty(),
+                   "tcache sweep: stale slots are reclaimed despite per-frame mid-pass invalidation");
+            expect(tc.hot.size() < initial_slots + 512u,
+                   "tcache sweep: hot slot table stays bounded under per-frame mid-pass invalidation");
+            if (!inline_slots) {
+                expect(tc.fallback_slots.size() < 512u,
+                       "tcache sweep: fallback_slots map shrinks as stale entries are reclaimed");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1429,6 +1468,7 @@ int main() {
     test_mpb_cb_version_cache_and_sintime(spy);
     test_active_renderer_table_enabled_and_force_off();
     test_transform_world_cache_local_ver_and_aba();
+    test_transform_world_cache_sweep_with_mid_pass_invalidation();
 
     set_device_for_test(nullptr);
     return radical::test::summary("render_hotpath");

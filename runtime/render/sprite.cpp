@@ -1793,7 +1793,7 @@ void prepare_sprite_masks(Camera* cam, TransformWorldCache& tcache, const std::v
         if (!sp || sp->positions.empty() || sp->indices.empty()) return;
         Transform* t = sm->game_object->transform();
         if (!t) return;
-        const Matrix4 world = tcache.world_of(t);
+        const Matrix4 world = tcache.invalidated_in_pass ? transform_local_to_world(t) : tcache.world_of(t);
         if (ortho_cull) {
             Vector3 lc, le, wc, we;
             sm->compute_local_bounds(lc, le);
@@ -3585,10 +3585,12 @@ void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, 
     Matrix4 effective_world = world;
     const Matrix4* draw_world = &world;
     if (skin && !mesh->bind_poses().empty()) {
-        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, tcache)) {
+        TransformWorldCache* skin_tcache = (tcache && !tcache->invalidated_in_pass) ? tcache : nullptr;
+        const uint32_t skin_widx = skin_tcache ? world_idx : TransformWorldCache::kInvalid;
+        if (try_rigid_single_bone_world(*mesh, *skin, world, effective_world, skin_tcache)) {
             draw_world = &effective_world;
         } else {
-            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, tcache, world_idx)) return;
+            if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer, skin_tcache, skin_widx)) return;
             stream = &deformed;
         }
     }
@@ -3628,10 +3630,12 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
     const uint32_t pre_skin_wver =
         (tcache && world_idx != TransformWorldCache::kInvalid) ? tcache->world_ver_at(world_idx) : 0u;
     if (skin && !mesh->bind_poses().empty()) {
-        if (try_rigid_single_bone_world(*mesh, *skin, effective_world, effective_world, tcache)) {
+        TransformWorldCache* skin_tcache = (tcache && !tcache->invalidated_in_pass) ? tcache : nullptr;
+        const uint32_t skin_widx = skin_tcache ? world_idx : TransformWorldCache::kInvalid;
+        if (try_rigid_single_bone_world(*mesh, *skin, effective_world, effective_world, skin_tcache)) {
             used_rigid_bone_world = true;
         } else {
-            if (!skin_mesh_renderer_once(skin, effective_world, deformed, large_buffer, tcache, world_idx)) return;
+            if (!skin_mesh_renderer_once(skin, effective_world, deformed, large_buffer, skin_tcache, skin_widx)) return;
             stream = &deformed;
         }
     }

@@ -30,6 +30,7 @@
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/tilemap.h"
@@ -1717,6 +1718,66 @@ int main() {
                            read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
                            is_bg(l1) && is_blue(r1) && is_bg(l2) && is_blue(r2),
                        "Camera.Render inside OnPostRender preserves exact TransformWorldCache state");
+            }
+
+            // 6. Post-OnPreRender depth/color TransformWorldCache slot stability:
+            //    after invalidate_checked_stamp() runs following OnPreRender, collect_shadow_meshes()
+            //    must NOT mutate g_cull_visible_tcache->worlds[idx] between depth and color reads,
+            //    while still resolving fresh shadow world matrices (and still reusing tcache when clean).
+            {
+                using render::detail::ShadowMesh;
+                using render::detail::TransformWorldCache;
+                using render::detail::collect_shadow_meshes;
+                using render::detail::g_cull_visible_cam;
+                using render::detail::g_cull_visible_tcache;
+
+                for (bool invalidate : {false, true}) {
+                    SceneScope sub_sc;
+                    auto* mgo = sub_sc.track(new GameObject());
+                    mgo->layer = 29;
+                    auto* mtf = new Transform();
+                    mgo->add_component(mtf);
+                    auto* mmr = new render::MeshRenderer();
+                    mgo->add_component(mmr);
+                    mmr->set_shared_material(0, mat_opaque);
+                    mgo->set_active_self(true);
+
+                    Camera sub_cam;
+                    sub_cam.culling_mask = 1u << 29;
+                    TransformWorldCache tc(true);
+                    tc.begin_pass(true, 1);
+                    const uint32_t idx = tc.resolve_idx(mtf);
+
+                    g_cull_visible_cam = &sub_cam;
+                    g_cull_visible_tcache = &tc;
+
+                    mtf->set_local_position({4.0f, 0.0f, 0.0f});
+                    if (invalidate) tc.invalidate_checked_stamp();
+
+                    const render::Matrix4 depth_world = tc.mesh_world_at(idx);
+                    std::vector<ShadowMesh> shadow_meshes;
+                    collect_shadow_meshes(&sub_cam, ~0u, ~0u, shadow_meshes);
+                    const render::Matrix4 color_world = tc.mesh_world_at(idx);
+
+                    g_cull_visible_cam = nullptr;
+                    g_cull_visible_tcache = nullptr;
+
+                    expect(shadow_meshes.size() == 1 && std::fabs(shadow_meshes[0].world.m[12] - 4.0f) < 1e-4f,
+                           invalidate
+                               ? "OnPreRender depth/color parity (invalidated): shadow pass sees updated X=4 transform"
+                               : "OnPreRender depth/color parity (uninvalidated): shadow pass sees updated X=4 transform");
+                    expect(std::fabs(depth_world.m[12] - color_world.m[12]) < 1e-4f &&
+                               std::fabs(color_world.m[12]) < 1e-4f,
+                           invalidate
+                               ? "OnPreRender depth/color parity (invalidated): depth and color tcache slots stay identical (X=0)"
+                               : "OnPreRender depth/color parity (uninvalidated): depth and color tcache slots stay identical (X=0)");
+
+                    // Next camera pass in the same frame resets invalidated_in_pass and reuses visible tcache cleanly.
+                    tc.begin_pass(true, 1);
+                    const uint32_t idx2 = tc.resolve_idx(mtf);
+                    expect(!tc.invalidated_in_pass && std::fabs(tc.mesh_world_at(idx2).m[12] - 4.0f) < 1e-4f,
+                           "OnPreRender depth/color parity: subsequent begin_pass resets invalidated_in_pass and resolves X=4");
+                }
             }
 
             retire_object(mesh_a);
