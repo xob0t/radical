@@ -47,7 +47,7 @@ switch/<port-id>/
   schemas/
 ```
 
-The host uses a fixed 1280x720 display and a Windows player profile for the original game's platform branches. Its controller mapping follows the physical positions of an Xbox pad. Interactive saves go in `save/` beside the executable. Use full application memory for game builds.
+The host uses a fixed 1280x720 display and a Windows player profile for the original game's platform branches. Its controller mapping follows the physical positions of an Xbox pad. Interactive saves go in `save/` beside the executable. Use full application memory and Horizon 4.0.0 or later for game builds. Earlier versions use a libnx path that rejects GPU submissions with more than 512 entries. A busy 3D scene can exceed that limit.
 
 ## Bounded diagnostics
 

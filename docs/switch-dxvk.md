@@ -52,9 +52,14 @@ physical display mode.
   Stock builds failed to reserve NVK's fixed GPU addresses correctly.
   Running complete games also needed fixes for adjacent free ranges,
   NVK buffer spans, indirect vertex uniforms, Maxwell PRMT instructions
-  and ARM64 instruction translation. Use a fresh emulator profile with an
-  empty Mesa shader cache for each test. A reused cache caused a compute
-  shader decoding failure. Eden failed at the first NVK channel submission.
+  and ARM64 instruction translation. The emulator also needed correct A8
+  clears, completion waits for GPU work, and a valid single mip level for
+  the 1x1 placeholder texture. A firmware-free profile reporting Horizon
+  3.0.0 hit libnx's 512-entry submission limit. With 4.0.0 reported, the
+  same 1,245-entry test completed and read back the expected color.
+  Use a fresh emulator profile with an empty Mesa shader cache for each
+  test. A reused cache caused a compute shader decoding failure. Eden
+  failed at the first NVK channel submission.
 * The standalone check exercises device creation, clearing, readback and
   presentation. For a game, capture multiple frames with the
   [bounded diagnostic options](switch.md#bounded-diagnostics).
