@@ -1,12 +1,12 @@
 // Serialized demand-load tests for Mesh (header-only load, auto-drop, late reload, packed IB stability):
 // 1. Real serialized demand-load via MeshLoader/kMeshHeaderTable: is_source_loaded() stays false across metadata &
-//    static_batch_bounds(); first geometry() materializes + auto-drops !readable >256-vert mesh; late ensure_cpu_data()
+//    static_batch_bounds(); first geometry() materializes + auto-drops !readable >300-vert mesh; late ensure_cpu_data()
 //    reloads CPU blobs with stable revision() and suppresses reload/drop thrashing on subsequent draws.
 // 2. ScopedObjectTable reload after AssetDatabase::release_object_table() (scene-embedded mesh).
 // 3. Multi-submesh packed_ib survives Mesh::changed() (mesh.bounds = ... / MarkModified) and set_submesh_count()
 //    is rejected on !readable meshes (regression for packed_ib destruction on bounds edit).
 // 4. Mesh::rigid_single_bone_index() materializes an unloaded demand-loaded skinned mesh and returns the bone index.
-// 5. CanvasRenderer::set_mesh() and bake_skinned_mesh() reload auto-dropped !readable >256-vert meshes;
+// 5. CanvasRenderer::set_mesh() and bake_skinned_mesh() reload auto-dropped !readable >300-vert meshes;
 //    positions_collapsed() stays accurate across auto-drop; ensure_cpu_data() returns false on runtime/explicitly
 //    UploadMeshData(true)-dropped meshes and true on auto-dropped serialized meshes.
 #include <cmath>
@@ -357,7 +357,7 @@ std::vector<uint8_t> build_serialized_file(const std::vector<ObjSpec>& objs) {
 
 struct MeshSpec {
     std::string name;
-    int nv = 300;
+    int nv = 320;
     int submeshes = 3;
     bool readable = false;
     bool collapsed = false;
@@ -514,14 +514,14 @@ int main() {
     write_bytes(data_dir / "globalgamemanagers", build_serialized_file({{1, 141, bs_payload}}));
 
     const std::vector<ObjSpec> level0_objs = {
-        {10, 43, make_mesh_payload({"StaticMulti", 300, 3, false, false, -1})},
-        {11, 43, make_mesh_payload({"SceneEmbedded", 300, 2, false, false, -1})},
-        {12, 43, make_mesh_payload({"RigidSkinned", 300, 1, false, false, 2})},
-        {13, 43, make_mesh_payload({"CollapsedMesh", 300, 1, false, true, -1})},
-        {14, 43, make_mesh_payload({"UiMesh", 300, 1, false, false, -1})},
-        {15, 43, make_mesh_payload({"ExplicitDrop", 300, 1, true, false, -1})},
-        {16, 43, make_mesh_payload({"BakeOnlyMesh", 300, 1, false, false, -1})},
-        {17, 43, make_mesh_payload({"PreloadedMesh", 300, 1, false, false, -1})},
+        {10, 43, make_mesh_payload({"StaticMulti", 320, 3, false, false, -1})},
+        {11, 43, make_mesh_payload({"SceneEmbedded", 320, 2, false, false, -1})},
+        {12, 43, make_mesh_payload({"RigidSkinned", 320, 1, false, false, 2})},
+        {13, 43, make_mesh_payload({"CollapsedMesh", 320, 1, false, true, -1})},
+        {14, 43, make_mesh_payload({"UiMesh", 320, 1, false, false, -1})},
+        {15, 43, make_mesh_payload({"ExplicitDrop", 320, 1, true, false, -1})},
+        {16, 43, make_mesh_payload({"BakeOnlyMesh", 320, 1, false, false, -1})},
+        {17, 43, make_mesh_payload({"PreloadedMesh", 320, 1, false, false, -1})},
     };
     write_bytes(data_dir / "level0", build_serialized_file(level0_objs));
 
@@ -541,7 +541,7 @@ int main() {
     test::set_env("RADICAL_MESH_PRELOAD", "1");
     Mesh* warm = load_mesh(17);
     test::set_env("RADICAL_MESH_PRELOAD", "0");
-    expect(warm && warm->is_source_loaded() && warm->has_cpu_data() && warm->vertex_count() == 300 &&
+    expect(warm && warm->is_source_loaded() && warm->has_cpu_data() && warm->vertex_count() == 320 &&
                !warm->readable && warm->has_channel(0),
            "opt-in preload materializes CPU geometry and preserves metadata");
 
@@ -549,7 +549,7 @@ int main() {
     {
         Mesh* m = load_mesh(10);
         expect(m != nullptr && !m->is_source_loaded(), "1: StaticMulti loaded header-only (is_source_loaded == false)");
-        expect(m->vertex_count() == 300 && m->submesh_count() == 3 && m->has_channel(0) && !m->readable,
+        expect(m->vertex_count() == 320 && m->submesh_count() == 3 && m->has_channel(0) && !m->readable,
                "1: header metadata populated without reading vertex/index blobs");
 
         Vector3 c, e;
@@ -634,7 +634,7 @@ int main() {
         auto* cr = new CanvasRenderer();
         go->add_component(cr);
         cr->set_mesh(m);
-        expect(m->has_cpu_data() && cr->data() && cr->data()->mesh_data.vertex_count == 300 &&
+        expect(m->has_cpu_data() && cr->data() && cr->data()->mesh_data.vertex_count == 320 &&
                    !cr->data()->mesh_data.channels.empty(),
                "5: CanvasRenderer::set_mesh() reloads auto-dropped serialized mesh");
 
@@ -648,7 +648,7 @@ int main() {
         smr->mesh_id = m_bake->instance_id;
         smr_go->add_component(smr);
         Mesh baked;
-        expect(bake_skinned_mesh(*smr, baked, false) && m_bake->has_cpu_data() && baked.vertex_count() == 300,
+        expect(bake_skinned_mesh(*smr, baked, false) && m_bake->has_cpu_data() && baked.vertex_count() == 320,
                "5: bake_skinned_mesh() reloads auto-dropped serialized !readable mesh");
         retire_object(smr_go);
         retire_object(go);
@@ -663,8 +663,8 @@ int main() {
                "6: ensure_cpu_data() returns false after explicit UploadMeshData(true)");
 
         Mesh runtime_m;
-        std::vector<Vector3> pos(300, {1, 2, 3});
-        runtime_m.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), 300, true);
+        std::vector<Vector3> pos(320, {1, 2, 3});
+        runtime_m.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), 320, true);
         const uint32_t tri[3] = {0, 1, 2};
         runtime_m.set_indices(0, 0, tri, 3, false, 0);
         runtime_m.readable = false;

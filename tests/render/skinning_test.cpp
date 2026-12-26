@@ -1533,6 +1533,126 @@ void test_pose_bounds_tcache_and_invalidation() {
     flush_graveyard();
 }
 
+void test_shared_skeleton_frame_pose_cache() {
+    // Multi-part rigged character: 3 SkinnedMeshRenderers sharing the same root Transform and
+    // 4-bone skeleton hierarchy in the same frame/pass. Verify:
+    //  1) Root-inverse cache hits and shared (root, bone) local-pose cache hits occur for parts 2 & 3;
+    //  2) Resulting SkinBonePoses, SkinBoneWorldStamp, and skinned vertices are BIT-IDENTICAL to
+    //     uncached evaluation (tcache == nullptr);
+    //  3) Mutating a bone or advancing pass_stamp invalidates the cache immediately.
+    auto* root = new Transform();
+    root->set_local_position({4.0f, -1.5f, 2.25f});
+    root->set_local_rotation(quat_axis_angle({0, 1, 0}, 0.65f));
+    root->local_scale = {1.25f, 1.25f, 1.25f};
+    root->mark_transform_changed();
+
+    Transform* bones[4];
+    for (int i = 0; i < 4; ++i) {
+        bones[i] = new Transform();
+        bones[i]->set_parent(i == 0 ? root : bones[i - 1], false);
+        bones[i]->set_local_position({0.5f * float(i + 1), 0.25f, -0.3f});
+        bones[i]->set_local_rotation(quat_axis_angle({float(i == 0), float(i == 1), float(i >= 2)}, 0.4f * float(i + 1)));
+        bones[i]->mark_transform_changed();
+    }
+
+    auto make_part_mesh = [](float offset_x) {
+        auto* m = new Mesh();
+        const Vector3 pos[4] = {{offset_x, 0, 0}, {offset_x + 1, 0, 0}, {offset_x, 1, 0}, {offset_x, 0, 1}};
+        const Vector3 nrm[4] = {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}, {0.6f, 0.8f, 0}};
+        const Vector4 wt[4] = {{0.7f, 0.3f, 0, 0}, {0.5f, 0.5f, 0, 0}, {0.25f, 0.25f, 0.5f, 0}, {0.4f, 0.2f, 0.2f, 0.2f}};
+        const uint32_t bi[4][4] = {{0, 1, 0, 0}, {1, 2, 0, 0}, {1, 2, 3, 0}, {0, 1, 2, 3}};
+        m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4, true);
+        m->set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm), 4, false);
+        m->set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(wt), 4, false);
+        m->set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(bi), 4, false);
+        std::vector<Matrix4> binds(4);
+        for (int b = 0; b < 4; ++b) {
+            binds[size_t(b)] =
+                Matrix4::trs({-0.2f * float(b) - offset_x * 0.1f, 0.1f * float(b), 0.0f},
+                             quat_axis_angle({0, 0, 1}, -0.15f * float(b)), {1, 1, 1});
+        }
+        m->set_bind_poses(binds);
+        const uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+        m->set_indices(0, 0, idx, 6, true, 0);
+        return m;
+    };
+
+    Mesh* meshes[3] = {make_part_mesh(0.0f), make_part_mesh(1.5f), make_part_mesh(-2.0f)};
+    SkinnedMeshRenderer* parts[3];
+    for (int p = 0; p < 3; ++p) {
+        parts[p] = new SkinnedMeshRenderer();
+        parts[p]->mesh_id = meshes[p]->instance_id;
+        parts[p]->root_bone_id = root->instance_id;
+        parts[p]->bone_ids = {bones[0]->instance_id, bones[1]->instance_id, bones[2]->instance_id, bones[3]->instance_id};
+    }
+
+    detail::TransformWorldCache tcache(false);
+    tcache.begin_pass(true, 100);
+    const uint32_t root_slot = tcache.resolve_idx(root);
+    const Matrix4 root_world = tcache.world_at(root_slot);
+    const uint32_t root_wver = tcache.world_ver_at(root_slot);
+
+    reset_skin_frame_cache_stats_for_test();
+
+    SkinBonePoses cached_poses[3];
+    SkinBoneWorldStamp stamps[3];
+    for (int p = 0; p < 3; ++p) {
+        expect(compute_skin_bone_poses(*meshes[p], *parts[p], root_world, cached_poses[p], &tcache, 0, root_wver,
+                                       &stamps[p]),
+               "shared skeleton cached compute_skin_bone_poses succeeds");
+    }
+    // Part 0 populates root_inv + 4 bones; Parts 1 & 2 hit root_inv (2 hits) and all 4 bones each (8 hits).
+    expect_eq(skin_root_inv_cache_hits_for_test(), uint64_t(2),
+              "shared skeleton: parts 2 & 3 hit root-inverse cache");
+    expect_eq(skin_bone_local_cache_hits_for_test(), uint64_t(8),
+              "shared skeleton: parts 2 & 3 hit shared (root, bone) local-pose cache for all 4 bones");
+
+    // Verify bit-for-bit identical poses & skinned vertices against uncached tcache path (root_world_ver = 0).
+    for (int p = 0; p < 3; ++p) {
+        reset_skin_frame_cache_stats_for_test();
+        SkinBonePoses ref_poses;
+        expect(compute_skin_bone_poses(*meshes[p], *parts[p], root_world, ref_poses, &tcache, 0, 0u, nullptr),
+               "shared skeleton uncached reference succeeds");
+        expect(cached_poses[p].matches(ref_poses, 0.0f),
+               "shared skeleton cached SkinBonePoses is bit-identical to uncached reference");
+        std::vector<uint8_t> bytes_cached, bytes_ref;
+        uint32_t sc = 0, sr = 0;
+        expect(skin_vertices_packed(*meshes[p], cached_poses[p], bytes_cached, sc) &&
+                   skin_vertices_packed(*meshes[p], ref_poses, bytes_ref, sr),
+               "skin_vertices_packed succeeds for cached and uncached poses");
+        expect_eq(sc, sr, "skinned stride identical");
+        expect(bytes_cached.size() == bytes_ref.size() &&
+                   std::memcmp(bytes_cached.data(), bytes_ref.data(), bytes_ref.size()) == 0,
+               "shared skeleton cached skinned vertex bytes are bit-identical to uncached");
+        expect(stamps[p].valid && stamps[p].bone_world_vers.size() == 4, "world stamp populated on cache hit");
+        expect(check_skin_bones_unchanged(*meshes[p], *parts[p], 0, root_wver, &tcache, stamps[p]),
+               "world stamp populated from cache hit validates unchanged");
+    }
+
+    // Mutate bone 2 -> must invalidate bone cache on next pass and produce bit-identical updated pose.
+    bones[2]->set_local_rotation(quat_axis_angle({1, 0, 0}, -1.2f));
+    tcache.begin_pass(true, 101);
+    const uint32_t root_slot2 = tcache.resolve_idx(root);
+    const Matrix4 root_world2 = tcache.world_at(root_slot2);
+    const uint32_t root_wver2 = tcache.world_ver_at(root_slot2);
+    SkinBonePoses after_cached, after_ref;
+    expect(compute_skin_bone_poses(*meshes[1], *parts[1], root_world2, after_cached, &tcache, 0, root_wver2, nullptr),
+           "post-mutation cached compute_skin_bone_poses succeeds");
+    reset_skin_frame_cache_stats_for_test();
+    expect(compute_skin_bone_poses(*meshes[1], *parts[1], root_world2, after_ref, &tcache, 0, 0u, nullptr),
+           "post-mutation uncached reference succeeds");
+    expect(after_cached.matches(after_ref, 0.0f), "post-mutation cached pose is bit-identical to uncached");
+    expect(!after_cached.matches(cached_poses[1], 0.0f), "post-mutation pose reflects updated bone 2");
+
+    for (int p = 0; p < 3; ++p) {
+        retire_object(parts[p]);
+        retire_object(meshes[p]);
+    }
+    for (int i = 0; i < 4; ++i) retire_object(bones[i]);
+    retire_object(root);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
@@ -1546,5 +1666,6 @@ int main() {
     test_pose_cache_and_persistent_vb();
     test_pose_epsilon_tolerance();
     test_bake_skinned_mesh();
+    test_shared_skeleton_frame_pose_cache();
     return radical::test::summary("skinning");
 }

@@ -26,6 +26,7 @@
 #include "render/matrix.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
@@ -569,6 +570,9 @@ void test_scene_cull_tbdr_end_to_end() {
     spawn(mat_tr_a, mesh1, 1.0f);
     spawn(mat_tr_b, mesh1, 12.0f);
 
+    // Disable 3D dynamic batching here so each individual mesh's sorted Z order is observable.
+    detail::set_dynamic_batching_3d_for_test(0);
+
     // Run 1: TBDR OFF -> opaque q=2000 sorted strictly front-to-back (z = 2, 4, 6, 8, 10).
     detail::set_tbdr_opaque_sort_for_test(0);
     dev.drawn_ps.clear();
@@ -600,6 +604,7 @@ void test_scene_cull_tbdr_end_to_end() {
         expect(dev.drawn_ps[3] == ps_b.get() && dev.drawn_ps[4] == ps_b.get(),
                "TBDR ON groups all ShaderB draws back-to-back");
     }
+    detail::set_dynamic_batching_3d_for_test(-1);
 }
 
 }  // namespace

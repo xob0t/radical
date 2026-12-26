@@ -5303,6 +5303,183 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
     std::copy(ws.out.begin(), ws.out.end(), list.begin() + ptrdiff_t(lo));
 }
 
+// Unity-style 3D dynamic mesh batching for contiguous compatible small non-skinned MeshRenderers:
+// collapses adjacent small meshes (pickups, shattered shards, projectiles, props; <= 300 vertices,
+// <= 900 vertex attributes) sharing the same material, vertex layout, and lighting/deferred state
+// into a single world-space ring draw with Matrix4::identity().
+constexpr uint32_t kMaxDynamicBatch3DItemVerts = 300;
+constexpr uint32_t kMaxDynamicBatch3DItemAttribs = 900;
+constexpr uint32_t kMaxDynamicBatch3DBatchVerts = 8192;
+constexpr uint32_t kMaxDynamicBatch3DBatchIndices = 65535;
+
+bool dynamic_mesh_same_layout(const Mesh* a, const Mesh* b) {
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        const MeshBlob *x = a->channel(ch), *y = b->channel(ch);
+        const bool hx = (x && x->size > 0);
+        const bool hy = (y && y->size > 0);
+        if (hx != hy) return false;
+        if (hx && (x->format != y->format || x->dim != y->dim)) return false;
+    }
+    return true;
+}
+
+bool dynamic_mesh_item_eligible(const Drawable& d, const TransformWorldCache& tcache, bool use_fast,
+                                const MeshRenderer*& out_mr, const Mesh*& out_mesh, Material*& out_mat,
+                                uint8_t& out_mat_flags, uint32_t& out_vc, uint32_t& out_ic, Matrix4& out_world) {
+    if (d.kind != Drawable::MeshR) return false;
+    const auto* rigid = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
+    if (!rigid || rigid->batch_count != 0 || rigid->is_destroyed() || !rigid->enabled ||
+        rigid->force_rendering_off || !rigid->game_object)
+        return false;
+    if ((rigid->property_block_if_any() && !rigid->property_block_if_any()->all().empty()) ||
+        rigid->has_nonempty_material_property_blocks())
+        return false;
+    const int raw_lm = rigid->lightmap().index;
+    if (raw_lm >= 0 && raw_lm < 0xFFFE) return false;
+    Mesh* mesh = (use_fast && rigid->cull_cache.valid && rigid->cull_cache.mesh &&
+                  rigid->cull_cache.mesh_cull_epoch == mesh_cull_epoch())
+                     ? const_cast<Mesh*>(rigid->cull_cache.mesh)
+                     : rigid->active_mesh();
+    if (!mesh || mesh->is_destroyed() || mesh->submesh_count() != 1 || !mesh->has_cpu_data()) return false;
+    const int vc_i = mesh->vertex_count();
+    if (vc_i <= 0 || uint32_t(vc_i) > kMaxDynamicBatch3DItemVerts) return false;
+    const MeshBlob* pos = mesh->channel(0);
+    if (!pos || !pos->size || pos->format != gfx::AttribFormat::Float32 || pos->dim != 3) return false;
+    const MeshBlob* nrm = mesh->channel(1);
+    if (nrm && nrm->size > 0 && (nrm->format != gfx::AttribFormat::Float32 || nrm->dim != 3)) return false;
+    const MeshBlob* tan = mesh->channel(2);
+    if (tan && tan->size > 0 && (tan->format != gfx::AttribFormat::Float32 || tan->dim != 4)) return false;
+    uint32_t active_channels = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ++ch) {
+        const MeshBlob* b = mesh->channel(ch);
+        if (b && b->size > 0) ++active_channels;
+    }
+    if (uint32_t(vc_i) * active_channels > kMaxDynamicBatch3DItemAttribs) return false;
+    const MeshBlob* ib = mesh->indices(0);
+    const int topo = mesh->topology(0);
+    if (!ib || (topo != 0 && topo != 2)) return false;
+    const uint32_t ic = (topo == 2) ? uint32_t(ib->count() / 4 * 6) : uint32_t(ib->count() / 3 * 3);
+    if (ic == 0) return false;
+    if (mesh->positions_collapsed()) return false;
+    Material* mat = rigid->active_material_0();
+    if (!mat) return false;
+    const uint8_t mflags = material_dynamic_batch_3d_flags(mat);
+    if ((mflags & kDynBatch3dAllowed) == 0) return false;
+    if (tcache.neg_det_at(d.world_idx)) return false;
+    const Matrix4& world = tcache.mesh_world_at(d.world_idx);
+    if (!cpu_affine_matrix(world)) return false;
+    if (matrix_det3(world) <= 1e-12f) return false;
+    // For Forward-lit shaders, skip items touched by local Point/Spot lights so per-object light
+    // selection (ForwardAdd / VERTEXLIGHT_ON / SH folding) stays identical to unbatched draws.
+    if ((mflags & kDynBatch3dForwardLit) != 0) {
+        const int layer = rigid->game_object->layer;
+        if (layer_has_local_lights(layer)) {
+            Vector3 wc, we;
+            transform_aabb(world, mesh->center, mesh->extents, wc, we);
+            if (bounds_hit_local_light(layer, rigid->rendering_layer_mask, wc, we)) return false;
+        }
+    }
+    out_mr = rigid;
+    out_mesh = mesh;
+    out_mat = mat;
+    out_mat_flags = mflags;
+    out_vc = uint32_t(vc_i);
+    out_ic = ic;
+    out_world = world;
+    return true;
+}
+
+size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t start, size_t opaque_end,
+                                      const std::vector<uint32_t>& opaque_groups, const StaticMeshRunTable& static_runs,
+                                      bool has_static_runs, const TransformWorldCache& tcache, bool use_fast,
+                                      bool use_shared, LightTarget& light_target, int cur_frame) {
+    if (start + 1 >= list.size() || list[start + 1].kind != Drawable::MeshR) return 0;
+    if (has_static_runs && static_runs.find(start + 1) != nullptr) return 0;
+
+    const MeshRenderer* mr0 = nullptr;
+    const Mesh* mesh0 = nullptr;
+    Material* mat0 = nullptr;
+    uint8_t flags0 = 0;
+    uint32_t vc0 = 0, ic0 = 0;
+    Matrix4 world0;
+    if (!dynamic_mesh_item_eligible(list[start], tcache, use_fast, mr0, mesh0, mat0, flags0, vc0, ic0, world0))
+        return 0;
+
+    const bool transp0 = list[start].transparent;
+    const uint32_t queue0 = list[start].sub;
+    const uint32_t grp0 = (!transp0 && start < opaque_groups.size()) ? opaque_groups[start] : UINT32_MAX;
+    const int layer0 = mr0->game_object->layer;
+    const uint32_t rmask0 = mr0->rendering_layer_mask;
+    const bool recv0 = mr0->receive_shadows;
+    uint32_t mat0_equiv = 0;
+    bool mat0_equiv_computed = false;
+
+    auto same_material = [&](Material* m) -> bool {
+        if (m == mat0) return true;
+        if (!mat0_equiv_computed) {
+            mat0_equiv = material_draw_equiv_id(mat0);
+            mat0_equiv_computed = true;
+        }
+        return mat0_equiv != 0u && material_draw_equiv_id(m) == mat0_equiv;
+    };
+
+    // Quick check on item start+1 before populating the batch vector.
+    const Drawable& d1 = list[start + 1];
+    if (d1.transparent != transp0 || d1.sub != queue0) return 0;
+    if (!transp0 && (start + 1 < opaque_groups.size() ? opaque_groups[start + 1] : UINT32_MAX) != grp0) return 0;
+    const MeshRenderer* mr1 = nullptr;
+    const Mesh* mesh1 = nullptr;
+    Material* mat1 = nullptr;
+    uint8_t flags1 = 0;
+    uint32_t vc1 = 0, ic1 = 0;
+    Matrix4 world1;
+    if (!dynamic_mesh_item_eligible(d1, tcache, use_fast, mr1, mesh1, mat1, flags1, vc1, ic1, world1)) return 0;
+    if (!same_material(mat1) || mr1->game_object->layer != layer0 || mr1->rendering_layer_mask != rmask0 ||
+        mr1->receive_shadows != recv0 || (mesh1 != mesh0 && !dynamic_mesh_same_layout(mesh0, mesh1)))
+        return 0;
+    if (vc0 + vc1 > kMaxDynamicBatch3DBatchVerts || ic0 + ic1 > kMaxDynamicBatch3DBatchIndices) return 0;
+
+    static std::vector<DynamicMeshBatchItem> shared_items;
+    std::vector<DynamicMeshBatchItem> own_items;
+    auto& batch_items = use_shared ? shared_items : own_items;
+    batch_items.clear();
+    batch_items.push_back({mesh0, world0});
+    batch_items.push_back({mesh1, world1});
+    uint32_t total_verts = vc0 + vc1;
+    uint32_t total_indices = ic0 + ic1;
+
+    const size_t limit = transp0 ? list.size() : opaque_end;
+    for (size_t k = start + 2; k < limit; ++k) {
+        const Drawable& dk = list[k];
+        if (dk.kind != Drawable::MeshR || dk.transparent != transp0 || dk.sub != queue0) break;
+        if (has_static_runs && static_runs.find(k) != nullptr) break;
+        if (!transp0 && (k < opaque_groups.size() ? opaque_groups[k] : UINT32_MAX) != grp0) break;
+        const MeshRenderer* mrk = nullptr;
+        const Mesh* meshk = nullptr;
+        Material* matk = nullptr;
+        uint8_t flagsk = 0;
+        uint32_t vck = 0, ick = 0;
+        Matrix4 worldk;
+        if (!dynamic_mesh_item_eligible(dk, tcache, use_fast, mrk, meshk, matk, flagsk, vck, ick, worldk)) break;
+        if (!same_material(matk) || mrk->game_object->layer != layer0 || mrk->rendering_layer_mask != rmask0 ||
+            mrk->receive_shadows != recv0 || (meshk != mesh0 && !dynamic_mesh_same_layout(mesh0, meshk)))
+            break;
+        if (total_verts + vck > kMaxDynamicBatch3DBatchVerts || total_indices + ick > kMaxDynamicBatch3DBatchIndices)
+            break;
+        batch_items.push_back({meshk, worldk});
+        total_verts += vck;
+        total_indices += ick;
+    }
+
+    light_target.renderer = mr0;
+    if (!draw_dynamic_mesh_batch_3d(batch_items.data(), batch_items.size(), mat0, total_verts, total_indices))
+        return 0;
+    if (draw_log::g_on) {
+        for (size_t k = 1; k < batch_items.size(); ++k) draw_log::note("mesh", list[start + k].obj, false, cur_frame);
+    }
+    return batch_items.size();
+}
+
 }  // namespace
 
 void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
@@ -5567,6 +5744,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     std::vector<gfx::DrawIndexRange> own_mesh_runs;
     auto& mesh_runs = use_shared ? shared_mesh_runs : own_mesh_runs;
     const bool has_static_runs = !static_runs.groups.empty();
+    const bool allow_dynamic_batch_3d = dynamic_batching_3d_enabled();
     ScopedOpaqueForwardAddBatch opaque_fwdadd(false);
 
     for (size_t i = 0; i < list.size(); ) {
@@ -5655,6 +5833,15 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                         i = j - 1;
                         break;
                     }
+                    }
+                    if (allow_dynamic_batch_3d) {
+                        const size_t batched = try_draw_dynamic_mesh_batch_3d(
+                            list, i, opaque_end, opaque_groups, static_runs, has_static_runs, tcache, use_fast,
+                            use_shared, light_target, cur_frame);
+                        if (batched > 1) {
+                            i += batched - 1;
+                            break;
+                        }
                     }
                     draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache,
                                        d.world_idx);
