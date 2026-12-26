@@ -199,6 +199,8 @@ class Files:
         # Match runtime AssetDatabase::open_member: exact loose path in data_dir first (no basename fallback
         # for nested paths, so a loose root file never shadows an explicit nested bundle member), then bundle.
         loose = self._loose.get(norm)
+        if loose is None and "/" in norm:
+            loose = unityfs.find_loose_file(self.dir, name)
         cache_key = ("loose", norm) if loose is not None else ("bundle", norm)
         if cache_key not in self.cache:
             sf = None

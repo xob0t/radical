@@ -277,6 +277,37 @@ class UnityFSTests(unittest.TestCase):
                 ("Assembly-CSharp", "NestedScript", "NestedCall"),
             ])
 
+    def test_nested_loose_file_overrides_nested_bundle_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bundled_nested = serialized_file([
+                (1, 108, b"\0" * 8),  # Light
+                (10, pc.MONO_SCRIPT, monoscript("BundledNested", "", "Assembly-CSharp.dll")),
+            ])
+            loose_nested = serialized_file([
+                (1, 198, b"\0" * 8),  # ParticleSystem
+                (10, pc.MONO_SCRIPT, monoscript("LooseNested", "", "Assembly-CSharp.dll")),
+            ])
+            level0 = serialized_file([
+                (30, pc.MONO_BEHAVIOUR, monobehaviour(
+                    (1, 10), struct.pack("<i", 1) + call((0, 30), "", "Trigger"))),
+            ], externals=["cab-a/SHAREDASSETS0.ASSETS"])
+            (d / "data.unity3d").write_bytes(make_unityfs([
+                ("CAB-A/sharedassets0.assets", bundled_nested),
+                ("level0", level0),
+            ]))
+            (d / "CAB-A").mkdir()
+            (d / "CAB-A" / "sharedassets0.assets").write_bytes(loose_nested)
+
+            names, unreadable = ec.scan(d)
+            self.assertEqual(unreadable, [])
+            self.assertIn("UnityEngine.ParticleSystem", names)
+            self.assertNotIn("UnityEngine.Light", names)
+
+            targets, unresolved = pc.scan(d)
+            self.assertEqual(unresolved, [])
+            self.assertEqual(sorted(targets), [("Assembly-CSharp", "LooseNested", "Trigger")])
+
     def test_case_insensitive_loose_precedence(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

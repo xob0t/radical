@@ -153,9 +153,13 @@ def scan(data_dir):
                     if norm in seen:
                         continue
                     seen.add(norm)
+                    loose = unityfs.find_loose_file(data_dir, entry.path)
                     try:
-                        ids.update(_class_ids_from_reader(
-                            entry.path, lambda off, size, _e=entry: fs.read_slice(_e, off, size)))
+                        if loose is not None:
+                            ids.update(class_ids(loose))
+                        else:
+                            ids.update(_class_ids_from_reader(
+                                entry.path, lambda off, size, _e=entry: fs.read_slice(_e, off, size)))
                     except (Unreadable, unityfs.UnityFSError, struct.error, ValueError, IndexError) as e:
                         unreadable.append((entry.path, str(e)))
         except (unityfs.UnityFSError, OSError, struct.error, ValueError) as e:

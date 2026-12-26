@@ -47,6 +47,30 @@ def normalize_path(name):
     return str(name).replace("\\", "/").lstrip("/").lower()
 
 
+def find_loose_file(data_dir, rel_path):
+    """Resolve `rel_path` (including nested paths) under `data_dir` case-insensitively, or return None."""
+    parts = [p for p in str(rel_path).replace("\\", "/").split("/") if p and p != "."]
+    if not parts or ".." in parts:
+        return None
+    cur = Path(data_dir)
+    direct = cur.joinpath(*parts)
+    if direct.is_file():
+        return direct
+    for part in parts:
+        if not cur.is_dir():
+            return None
+        want = part.lower()
+        hit = None
+        for child in sorted(cur.iterdir()):
+            if child.name.lower() == want:
+                hit = child
+                break
+        if hit is None:
+            return None
+        cur = hit
+    return cur if cur.is_file() else None
+
+
 def is_serialized_name(name):
     """Whether an entry/file basename is a Unity serialized file (levels, sharedassets, resources, managers)."""
     base = str(name).replace("\\", "/").rsplit("/", 1)[-1]
