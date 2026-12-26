@@ -52,7 +52,7 @@ target_include_directories(radical_vorbis SYSTEM PUBLIC
 target_include_directories(radical_vorbis PRIVATE ${V})
 target_compile_options(radical_vorbis PRIVATE -w)
 
-# The portable core: no engine objects, no platform APIs outside output_wasapi.cpp.
+# The portable core and the platform's device output.
 add_library(radical_audio STATIC
   runtime/audio/fsb5.cpp
   runtime/audio/bank_io.cpp
@@ -68,6 +68,8 @@ if(WIN32)
 elseif(VITA)
   target_sources(radical_audio PRIVATE runtime/audio/output_vita.cpp)  # sceAudioOut
   target_link_libraries(radical_audio PUBLIC SceAudio_stub)
+elseif(RADICAL_SWITCH)
+  target_sources(radical_audio PRIVATE runtime/audio/output_switch.cpp)
 endif()
 target_include_directories(radical_audio PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
 target_link_libraries(radical_audio PUBLIC radical_vorbis radical_serialize radical_log radical_native_thread)
@@ -83,9 +85,16 @@ target_sources(radical_runtime PRIVATE
 )
 target_link_libraries(radical_runtime PUBLIC radical_audio)
 
-if(VITA)
+if(VITA OR RADICAL_SWITCH)
   return()  # radical-audio is a PC tool
 endif()
+
+# Run the real mixer against simulated audout on the host. Give this test's device factory
+# its own name so it can link alongside the host's factory in radical_audio.
+cmake_language(DEFER CALL radical_add_test switch_audio
+  SOURCES runtime/audio/tests/switch_audio_test.cpp runtime/audio/output_switch.cpp
+  INCLUDES runtime/audio/tests LIBS radical_audio DEFINES make_device_output=make_switch_test_output
+  COMPILE_OPTIONS -Wno-unused-parameter)
 
 # radical-audio: codec census, decoding clips to raw float for comparisons, seek/stream checks.
 add_executable(radical-audio hosts/audio/main.cpp)
