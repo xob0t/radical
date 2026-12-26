@@ -165,6 +165,71 @@ class WebBuilderEngineTests(unittest.TestCase):
         with self.assertRaises(export_base.ExportError):
             export_base.read_sfo_title_id(_make_sfo([('TITLE', 'NoId')]))
 
+    def test_make_param_sfo_roundtrip_layout_and_validation(self):
+        def decode_sfo(blob):
+            magic, ver, key_off, data_off, count = struct.unpack_from('<4sIIII', blob, 0)
+            self.assertEqual((magic, ver, count), (b'\x00PSF', 0x00000101, 19))
+            self.assertEqual(key_off, 20 + 19 * 16)
+            self.assertEqual(data_off % 4, 0)
+            out = {}
+            order = []
+            for i in range(count):
+                k_rel, fmt, used, maxl, d_rel = struct.unpack_from('<HHIII', blob, 20 + i * 16)
+                k_end = blob.index(b'\x00', key_off + k_rel)
+                key = blob[key_off + k_rel:k_end].decode('ascii')
+                order.append(key)
+                self.assertEqual(d_rel % 4, 0)
+                self.assertEqual(maxl % 4, 0)
+                raw = blob[data_off + d_rel:data_off + d_rel + used]
+                val = struct.unpack('<I', raw)[0] if fmt == 0x0404 else raw.rstrip(b'\x00').decode('utf-8')
+                out[key] = (fmt, used, maxl, val)
+            self.assertEqual(order, sorted(order))
+            return out
+
+        sfo = export_base.make_param_sfo('Synthetic Game', 'TEST00001')
+        self.assertEqual(len(sfo), 912)
+        self.assertEqual(export_base.read_sfo_title_id(sfo), 'TEST00001')
+        entries = decode_sfo(sfo)
+        self.assertEqual(entries['TITLE'], (0x0204, 15, 128, 'Synthetic Game'))
+        self.assertEqual(entries['STITLE'], (0x0204, 15, 52, 'Synthetic Game'))
+        self.assertEqual(entries['TITLE_ID'], (0x0204, 10, 12, 'TEST00001'))
+        self.assertEqual(entries['APP_VER'], (0x0204, 6, 8, '01.00'))
+        self.assertEqual(entries['CATEGORY'], (0x0204, 3, 4, 'gd'))
+        self.assertEqual(entries['ATTRIBUTE'], (0x0404, 4, 4, 0x8000))
+        self.assertEqual(entries['ATTRIBUTE2'], (0x0404, 4, 4, 12))
+        self.assertEqual(entries['ATTRIBUTE_MINOR'], (0x0404, 4, 4, 0x10))
+
+        # Explicit short_title uses 4-byte-aligned max_len (matching vita-mksfoex -s STITLE=...)
+        # and extended_memory=False sets ATTRIBUTE2=0.
+        long_title = 'A Very Long Title Exceeding Fifty-One Bytes Easily Here!'
+        sfo2 = export_base.make_param_sfo(long_title, 'TEST00002', short_title='Short Name', extended_memory=False)
+        self.assertEqual(len(sfo2), 872)  # 912 - (52 - 12)
+        self.assertEqual(export_base.read_sfo_title_id(sfo2), 'TEST00002')
+        entries2 = decode_sfo(sfo2)
+        self.assertEqual(entries2['TITLE'], (0x0204, len(long_title) + 1, 128, long_title))
+        self.assertEqual(entries2['STITLE'], (0x0204, 11, 12, 'Short Name'))
+        self.assertEqual(entries2['ATTRIBUTE2'], (0x0404, 4, 4, 0))
+
+        # Validation failures
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'BAD')
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('A' * 52, 'TEST00001')  # exceeds STITLE without short_title
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', short_title='B' * 52)
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', short_title=123)
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game\x00Bad', 'TEST00001')
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', attribute=True)
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', extended_memory='false')
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', extended_memory=0)
+        with self.assertRaises(export_base.ExportError):
+            export_base.make_param_sfo('Game', 'TEST00001', app_ver='12345678')
+
     def test_strict_inside_work_and_overlap_checks(self):
         work = self.tmp / 'work'
         work.mkdir()
