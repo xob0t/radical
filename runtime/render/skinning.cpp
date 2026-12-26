@@ -2652,10 +2652,14 @@ const std::vector<BoneBounds>& Mesh::bone_bounds() const {
 
 namespace {
 
+uint64_t g_pose_bounds_recomputes = 0;
+
 struct CachedPoseBounds {
     bool valid = false;
     bool has_bounds = false;
+    bool has_tcache_stamp = false;
     const Mesh* mesh = nullptr;
+    uint32_t mesh_creation = 0;
     uint64_t mesh_rev = 0;
     uint64_t bone_bounds_epoch = 0;
     uint64_t graveyard_epoch = 0;
@@ -2664,8 +2668,13 @@ struct CachedPoseBounds {
     size_t bone_count = 0;
     uint64_t bone_hash = 0;
     const Transform* root = nullptr;
+    uint32_t root_creation = 0;
     uint64_t tgen = 0;
     uint64_t ui_tgen = 0;
+    const detail::TransformWorldCache* tcache_ptr = nullptr;
+    uint32_t tcache_epoch = 0;
+    uint32_t root_world_ver = 0;
+    std::vector<uint32_t> bone_world_vers;  // 0 = empty box / null / destroyed bone
     Vector3 center{};
     Vector3 extents{};
 };
@@ -2733,10 +2742,12 @@ inline Transform* resolve_bone_at(CachedBonePtrs& cached, const SkinnedMeshRende
 }
 
 // Union in the requested space. Rotating an already merged local box would inflate it.
-bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, Vector3& extents) {
+bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, Vector3& extents,
+                 detail::TransformWorldCache* tcache = nullptr) {
     const Mesh* mesh = skin.active_mesh();
     if (!mesh || skin.bone_ids.empty()) return false;
 
+    const uint32_t mesh_creation = mesh->creation;
     const uint64_t mesh_rev = mesh->revision();
     const uint64_t g_epoch = graveyard_flush_epoch();
     const uint64_t tf_class_gen = class_generation(ClassID::Transform);
@@ -2745,13 +2756,17 @@ bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, V
     const uint64_t tgen = transform_change_generation();
     const uint64_t ui_tgen = ui_transform_change_generation();
     const Transform* root = local ? skin.render_transform() : nullptr;
+    const uint32_t root_creation = root ? root->creation : 0u;
 
     CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
     CachedPoseBounds& pb = local ? cached.local_bounds : cached.world_bounds;
-    if (pb.valid && pb.mesh == mesh && pb.mesh_rev == mesh_rev && pb.bone_bounds_epoch == g_bone_bounds_epoch &&
-        pb.graveyard_epoch == g_epoch && pb.tf_class_gen == tf_class_gen && pb.rt_class_gen == rt_class_gen &&
-        pb.bone_count == skin.bone_ids.size() && pb.bone_hash == bhash && pb.root == root && pb.tgen == tgen &&
-        pb.ui_tgen == ui_tgen) {
+    const bool meta_match =
+        pb.valid && pb.mesh == mesh && pb.mesh_creation == mesh_creation && pb.mesh_rev == mesh_rev &&
+        pb.bone_bounds_epoch == g_bone_bounds_epoch && pb.bone_count == skin.bone_ids.size() &&
+        pb.bone_hash == bhash && pb.root == root && pb.root_creation == root_creation;
+
+    if (meta_match && pb.graveyard_epoch == g_epoch && pb.tf_class_gen == tf_class_gen &&
+        pb.rt_class_gen == rt_class_gen && pb.tgen == tgen && pb.ui_tgen == ui_tgen) {
         if (!pb.has_bounds) return false;
         center = pb.center;
         extents = pb.extents;
@@ -2762,7 +2777,69 @@ bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, V
     const size_t count = std::min(boxes.size(), skin.bone_ids.size());
     ensure_bone_ptrs(cached, skin, count, bhash, g_epoch);
 
-    const Matrix4 inverse = local ? transform_world_to_local(root) : Matrix4::identity();
+    // Cross-frame per-bone world_ver check: when a TransformWorldCache is supplied, stationary rigs
+    // reuse their cached bounds without matrix/AABB work even while unrelated transforms move.
+    if (tcache && meta_match && pb.has_tcache_stamp && pb.tcache_ptr == tcache &&
+        pb.tcache_epoch == tcache->tcache_epoch && pb.bone_world_vers.size() == count) {
+        bool unchanged = true;
+        if (local) {
+            if (root) {
+                const uint32_t rwv = tcache->world_ver_at(tcache->resolve_idx(root));
+                if (rwv == 0u || rwv != pb.root_world_ver) unchanged = false;
+            } else if (pb.root_world_ver != 0u) {
+                unchanged = false;
+            }
+        }
+        if (unchanged) {
+            const uint32_t* prev_vers = pb.bone_world_vers.data();
+            for (size_t i = 0; i < count; ++i) {
+                if (boxes[i].empty()) continue;
+                Transform* bone = resolve_bone_at(cached, skin, i);
+                if (!bone) {
+                    if (prev_vers[i] != 0u) {
+                        unchanged = false;
+                        break;
+                    }
+                    continue;
+                }
+                const uint32_t wver = tcache->world_ver_at(tcache->resolve_idx(bone));
+                if (wver == 0u || wver != prev_vers[i]) {
+                    unchanged = false;
+                    break;
+                }
+            }
+        }
+        if (unchanged) {
+            pb.graveyard_epoch = g_epoch;
+            pb.tf_class_gen = tf_class_gen;
+            pb.rt_class_gen = rt_class_gen;
+            pb.tgen = tgen;
+            pb.ui_tgen = ui_tgen;
+            if (!pb.has_bounds) return false;
+            center = pb.center;
+            extents = pb.extents;
+            return true;
+        }
+    }
+
+    ++g_pose_bounds_recomputes;
+    Matrix4 inverse = Matrix4::identity();
+    uint32_t root_wv = 0u;
+    if (local && root) {
+        if (tcache) {
+            const uint32_t rslot = tcache->resolve_idx(root);
+            inverse = tcache->world_inv_at(rslot);
+            root_wv = tcache->world_ver_at(rslot);
+        } else {
+            inverse = transform_world_to_local(root);
+        }
+    }
+    if (tcache) {
+        pb.bone_world_vers.assign(count, 0u);
+    } else {
+        pb.bone_world_vers.clear();
+    }
+
     BoneBounds result;
     bool any_bone = false;
     for (size_t i = 0; i < count; ++i) {
@@ -2770,16 +2847,31 @@ bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, V
         Transform* bone = resolve_bone_at(cached, skin, i);
         // Unity uses identity for a null slot but falls back to authored bounds without a rig.
         any_bone |= bone != nullptr;
-        const Matrix4 world = bone ? transform_local_to_world(bone) : Matrix4::identity();
+        Matrix4 world_storage;
+        const Matrix4* world_ptr = nullptr;
+        if (bone) {
+            if (tcache) {
+                const uint32_t bslot = tcache->resolve_idx(bone);
+                world_ptr = &tcache->world_at(bslot);
+                pb.bone_world_vers[i] = tcache->world_ver_at(bslot);
+            } else {
+                world_storage = transform_local_to_world(bone);
+                world_ptr = &world_storage;
+            }
+        } else {
+            world_storage = Matrix4::identity();
+            world_ptr = &world_storage;
+        }
         Vector3 c, e, tc, te;
         boxes[i].bounds(c, e);
-        detail::transform_aabb(local ? inverse.mul_affine(world) : world, c, e, tc, te);
+        detail::transform_aabb(local ? inverse.mul_affine(*world_ptr) : *world_ptr, c, e, tc, te);
         result.include(unity_math::sub(tc, te));
         result.include(unity_math::add(tc, te));
     }
 
     pb.valid = true;
     pb.mesh = mesh;
+    pb.mesh_creation = mesh_creation;
     pb.mesh_rev = mesh_rev;
     pb.bone_bounds_epoch = g_bone_bounds_epoch;
     pb.graveyard_epoch = g_epoch;
@@ -2788,8 +2880,20 @@ bool pose_bounds(const SkinnedMeshRenderer& skin, bool local, Vector3& center, V
     pb.bone_count = skin.bone_ids.size();
     pb.bone_hash = bhash;
     pb.root = root;
+    pb.root_creation = root_creation;
     pb.tgen = tgen;
     pb.ui_tgen = ui_tgen;
+    if (tcache) {
+        pb.has_tcache_stamp = true;
+        pb.tcache_ptr = tcache;
+        pb.tcache_epoch = tcache->tcache_epoch;
+        pb.root_world_ver = root_wv;
+    } else {
+        pb.has_tcache_stamp = false;
+        pb.tcache_ptr = nullptr;
+        pb.tcache_epoch = 0;
+        pb.root_world_ver = 0;
+    }
     if (!any_bone || result.empty()) {
         pb.has_bounds = false;
         return false;
@@ -2809,12 +2913,16 @@ uint64_t root_version(const Transform* t) {
 
 }  // namespace
 
+uint64_t pose_bounds_recomputes_for_test() { return g_pose_bounds_recomputes; }
+void reset_pose_bounds_recomputes_for_test() { g_pose_bounds_recomputes = 0; }
+
 void SkinnedMeshRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
     if (update_when_offscreen && pose_bounds(*this, true, center, extents)) return;
     Renderer::compute_local_bounds(center, extents);
 }
 
-void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
+void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents,
+                                               detail::TransformWorldCache* tcache) const {
     // Unity restores localBounds immediately on switching off, but a world box already
     // evaluated this frame remains observable until the next frame or a root transform change.
     if (!update_when_offscreen && dynamic_world_frame_ == frame_number() &&
@@ -2823,7 +2931,7 @@ void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents
         extents = dynamic_extents_;
         return;
     }
-    if (update_when_offscreen && pose_bounds(*this, false, center, extents)) {
+    if (update_when_offscreen && pose_bounds(*this, false, center, extents, tcache)) {
         dynamic_world_frame_ = frame_number();
         dynamic_root_version_ = root_version(render_transform());
         dynamic_center_ = center;
@@ -2831,6 +2939,10 @@ void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents
         return;
     }
     Renderer::compute_world_bounds(center, extents);
+}
+
+void SkinnedMeshRenderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
+    compute_world_bounds(center, extents, nullptr);
 }
 
 bool SkinnedMeshRenderer::has_active_dynamic_world_bounds() const noexcept {

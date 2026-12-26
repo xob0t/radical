@@ -559,7 +559,7 @@ void SceneCull::cull_meshes() {
         if (skin && !skin->active_mesh()) return;
         Vector3 wc, we, cull_extents;
         if (skin && skin->update_when_offscreen) {
-            skin->compute_world_bounds(wc, we);
+            skin->compute_world_bounds(wc, we, &tcache);
             cull_extents = we;
         } else {
             Vector3 lc;
@@ -724,7 +724,7 @@ void SceneCull::cull_meshes() {
                     we = scc.we;
                     has_extents = scc.has_extents;
                 } else {
-                    skin->compute_world_bounds(wc, we);
+                    skin->compute_world_bounds(wc, we, &tcache);
                     has_extents = (we.x > 0.0f || we.y > 0.0f || we.z > 0.0f);
                     scc.valid = true;
                     scc.was_offscreen = true;
@@ -1274,6 +1274,8 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
             } else {
                 r->compute_world_bounds(c, e);
             }
+        } else if (r->class_id == ClassID::SkinnedMeshRenderer) {
+            static_cast<const SkinnedMeshRenderer*>(r)->compute_world_bounds(c, e, &active_tcache);
         } else {
             r->compute_world_bounds(c, e);
         }
@@ -1312,7 +1314,7 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
         Vector3 c{0, 0, 0}, e{0, 0, 0};
         const auto* skin = fast_object_cast<SkinnedMeshRenderer>(r);
         if (skin && skin->update_when_offscreen) {
-            skin->compute_world_bounds(c, e);
+            skin->compute_world_bounds(c, e, &depth_tcache);
         } else {
             Vector3 lc{0, 0, 0}, le{0, 0, 0};
             r->compute_local_bounds(lc, le);

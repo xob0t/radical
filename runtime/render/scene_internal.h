@@ -219,8 +219,9 @@ struct CachedLayerList {
     }
 };
 
-// O(1)-maintained layer buckets of active, non-prefab scene Renderers of one ClassID.
-// Updated via hooks on GameObject activity flips, component attach/unlink, and Renderer teardown.
+// O(1)-maintained layer buckets of active, enabled, non-prefab scene Renderers of one ClassID.
+// Updated via hooks on GameObject activity flips, component attach/unlink, Renderer enabled /
+// force_rendering_off changes, and Renderer teardown.
 struct ActiveRendererTable {
     platform::Mutex mutex;
     std::vector<Renderer*> by_layer[32];
@@ -244,8 +245,8 @@ struct ActiveRendererTable {
     void sync_locked(Renderer* r) {
         if (!r) return;
         GameObject* go = r->game_object;
-        const bool want = !r->is_destroyed() && !r->persistent_asset && go && !go->is_destroyed() &&
-                          !go->persistent_asset && go->active_in_hierarchy();
+        const bool want = !r->is_destroyed() && !r->persistent_asset && r->enabled && !r->force_rendering_off &&
+                          go && !go->is_destroyed() && !go->persistent_asset && go->active_in_hierarchy();
         if (!want) {
             remove_locked(r);
             return;
@@ -274,7 +275,7 @@ struct ActiveRendererTable {
                 Renderer* r = bucket[i];
                 GameObject* go = r->game_object;
                 if (!go || r->is_destroyed() || go->is_destroyed() || r->persistent_asset || go->persistent_asset ||
-                    !go->active_in_hierarchy()) {
+                    !r->enabled || r->force_rendering_off || !go->active_in_hierarchy()) {
                     remove_locked(r);
                     continue;
                 }
@@ -338,8 +339,8 @@ extern CachedLayerList g_cache_masks;
 extern std::atomic<uint64_t> g_sprite_bounds_epoch;
 
 // Persistent transform world-matrix cache across frames and cameras.
-// Validates local TRS + parent world_ver at most once per frame/pass (`pass_stamp`), avoiding matrix
-// math for static transforms while staying exact even when Transform fields are mutated directly.
+// Validates per-Transform `transform_version` + parent `world_ver` at most once per frame/pass (`pass_stamp`),
+// avoiding matrix math and 40-byte local TRS comparisons for static transforms.
 // Uses dense direct-indexed storage (via Transform::render_world_slot on the shared cache) with
 // hot/cold split so culled static sprites never pull 64B Matrix4 values into cache, and shares
 // validated entries across cameras within the same render_frame() when no Transform changed.
@@ -359,11 +360,9 @@ struct TransformWorldCache {
         SpriteMatrix sprite_matrix = SpriteMatrix::Unknown;  // classified lazily by the sprite batcher
         bool is_identity = false;
         bool neg_det = false;
-        // Local TRS snapshot (touched when validating a new pass).
-        Vector3 pos{0, 0, 0};
-        Quaternion rot{0, 0, 0, 1};
-        Vector3 scale{1, 1, 1};
+        uint64_t local_ver = 0;  // Transform::transform_version snapshot at last validation
     };
+    static_assert(sizeof(HotEntry) <= 48, "HotEntry fits in a single 64B cache line");
     std::vector<HotEntry> hot;
     std::vector<Matrix4> worlds;      // cold: parallel to `hot`, untouched on static culled hits
     std::vector<Matrix4> world_invs;  // lazily populated parallel to `worlds` via world_inv_at()
@@ -397,13 +396,17 @@ struct TransformWorldCache {
         for (uint32_t i = 0; i < n; ++i) {
             HotEntry& e = hot[i];
             if (e.key && (pass_stamp - e.checked_stamp > 256u)) {
-                if (!use_inline_slots) fallback_slots.erase(e.key);
+                if (!use_inline_slots) {
+                    auto it = fallback_slots.find(e.key);
+                    if (it != fallback_slots.end() && it->second == i) fallback_slots.erase(it);
+                }
                 e.key = nullptr;
                 e.parent = nullptr;
                 e.creation = 0;
                 e.world_ver = 0;
                 e.checked_stamp = 0;
                 e.parent_slot = kInvalid;
+                e.local_ver = 0;
                 free_slots.push_back(i);
             }
         }
@@ -441,8 +444,8 @@ struct TransformWorldCache {
         return kInvalid;
     }
 
-    // Read-only check that `t` and every ancestor still match their cull-time local TRS, parent link,
-    // and world_ver snapshot without mutating `hot`/`worlds` or allocating slots during draw_scene_list().
+    // Read-only check that `t` and every ancestor still match their cull-time transform_version,
+    // parent link, and world_ver snapshot without mutating `hot`/`worlds` or allocating slots during draw_scene_list().
     bool chain_unchanged_since_cull(const Transform* t) const {
         if (!t) return false;
         int depth = 0;
@@ -453,7 +456,7 @@ struct TransformWorldCache {
             const HotEntry& e = hot[s];
             if (e.checked_stamp != pass_stamp) return false;
             if (e.parent != cur->parent) return false;
-            if (!local_trs_equal(e, cur)) return false;
+            if (e.local_ver != cur->transform_version) return false;
             if (cur->parent) {
                 if (e.parent_slot >= hot.size() || hot[e.parent_slot].key != cur->parent ||
                     hot[e.parent_slot].creation != cur->parent->creation ||
@@ -483,23 +486,6 @@ struct TransformWorldCache {
         return idx;
     }
 
-    static bool local_trs_equal(const HotEntry& e, const Transform* t) {
-        static_assert(offsetof(HotEntry, rot) == offsetof(HotEntry, pos) + sizeof(Vector3),
-                      "HotEntry TRS must be contiguous");
-        static_assert(offsetof(HotEntry, scale) == offsetof(HotEntry, rot) + sizeof(Quaternion),
-                      "HotEntry TRS must be contiguous");
-        constexpr size_t kTrsBytes = sizeof(Vector3) + sizeof(Quaternion) + sizeof(Vector3);
-        if (reinterpret_cast<const char*>(&t->local_rotation) ==
-                reinterpret_cast<const char*>(&t->local_position) + sizeof(Vector3) &&
-            reinterpret_cast<const char*>(&t->local_scale) ==
-                reinterpret_cast<const char*>(&t->local_rotation) + sizeof(Quaternion)) {
-            return std::memcmp(&e.pos, &t->local_position, kTrsBytes) == 0;
-        }
-        return std::memcmp(&e.pos, &t->local_position, sizeof(Vector3)) == 0 &&
-               std::memcmp(&e.rot, &t->local_rotation, sizeof(Quaternion)) == 0 &&
-               std::memcmp(&e.scale, &t->local_scale, sizeof(Vector3)) == 0;
-    }
-
     uint32_t bump_ver() {
         // Monotonic across all TransformWorldCache instances (including nested non-shared cameras) so a fresh
         // nested cache cannot assign a world_ver that collides with a SpriteRenderer::CullCache entry.
@@ -515,7 +501,8 @@ struct TransformWorldCache {
         const Transform* p = t->parent;
         const uint32_t pver = (parent_idx != kInvalid) ? hot[parent_idx].world_ver : 0u;
         const bool is_rt = (t->class_id == ClassID::RectTransform);
-        if (!is_rt && e.world_ver != 0u && e.parent == p && (!p || e.parent_ver == pver) && local_trs_equal(e, t)) {
+        const uint64_t lver = t->transform_version;
+        if (!is_rt && e.world_ver != 0u && e.parent == p && (!p || e.parent_ver == pver) && e.local_ver == lver) {
             e.parent_slot = parent_idx;
             e.checked_stamp = pass_stamp;
             return idx;
@@ -527,9 +514,7 @@ struct TransformWorldCache {
         e.parent = p;
         e.parent_ver = pver;
         e.parent_slot = parent_idx;
-        e.pos = t->local_position;
-        e.rot = t->local_rotation;
-        e.scale = t->local_scale;
+        e.local_ver = lver;
         if (!same_mat) {
             worlds[idx] = new_world;
             e.sprite_matrix = SpriteMatrix::Unknown;

@@ -1453,7 +1453,7 @@ int main() {
         expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
                "TransformMatrixCache (>64 deep chain): sprite draws on left half");
         // Mutating an ancestor between renders must invalidate cache immediately.
-        deep_root->transform()->local_position = {5.0f, 0.0f, 0.0f};
+        deep_root->transform()->set_local_position({5.0f, 0.0f, 0.0f});
         expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_red(right),
                "TransformMatrixCache: parent transform update between renders shifts sprite to right half");
     }

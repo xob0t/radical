@@ -93,6 +93,9 @@ struct SkinBoneWorldStamp {
 float skin_pose_epsilon();
 // Test hook: non-negative sets an explicit override; negative restores RADICAL_SKIN_POSE_EPS.
 void set_skin_pose_epsilon_for_test(float eps);
+// Test hooks: count slow pose_bounds() recomputations (cache misses).
+uint64_t pose_bounds_recomputes_for_test();
+void reset_pose_bounds_recomputes_for_test();
 
 // Releases cached per-Mesh pre-packed skinning stream when a Mesh retires or is destroyed.
 void forget_mesh_skin_cache(const Mesh* mesh);

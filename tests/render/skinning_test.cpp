@@ -1386,6 +1386,153 @@ void test_pose_bounds_cache_and_invalidation() {
     flush_graveyard();
 }
 
+void test_pose_bounds_tcache_and_invalidation() {
+    std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::identity()};
+    Mesh mesh;
+    init_basic_mesh(mesh, 4, true, false, binds);
+    mesh.set_bone_bounds({{{-1, -1, -1}, {1, 1, 1}}, {{-1, -1, -1}, {1, 1, 1}}});
+
+    auto* gp = new Transform();
+    auto* parent = new Transform();
+    auto* b0 = new Transform();
+    auto* b1 = new Transform();
+    auto* b2 = new Transform();
+    auto* unrelated = new Transform();
+
+    gp->set_local_position({2.0f, 0.0f, 0.0f});
+    parent->set_parent(gp, false);
+    parent->set_local_position({0.0f, 3.0f, 0.0f});
+    b0->set_parent(parent, false);
+    b0->set_local_position({0.0f, 0.0f, 0.0f});
+    b1->set_parent(parent, false);
+    b1->set_local_position({10.0f, 0.0f, 0.0f});
+    b2->set_local_position({-20.0f, 0.0f, 0.0f});
+
+    SkinnedMeshRenderer skin;
+    skin.mesh_id = mesh.instance_id;
+    skin.root_bone_id = parent->instance_id;
+    skin.bone_ids = {b0->instance_id, b1->instance_id};
+    skin.update_when_offscreen = true;
+
+    detail::TransformWorldCache tcache(/*inline_slots=*/false);
+    reset_pose_bounds_recomputes_for_test();
+
+    // Pass 1: populates pose bounds using TransformWorldCache (matches null-tcache reference).
+    // b0 world = (2,3,0), b1 world = (12,3,0) -> union x=[1,13], y=[2,4], z=[-1,1] -> c=(7,3,0), e=(6,1,1).
+    tcache.begin_pass(true, 1);
+    Vector3 wc, we;
+    skin.compute_world_bounds(wc, we, &tcache);
+    expect(near_v3(wc, {7, 3, 0}, 1e-4f) && near_v3(we, {6, 1, 1}, 1e-4f),
+           "pose_bounds tcache: initial hierarchical world bounds");
+    expect_eq(pose_bounds_recomputes_for_test(), uint64_t(1),
+              "pose_bounds tcache: first evaluation performs 1 recompute");
+
+    // Pass 2: unrelated transform moves AND an unrelated Transform is created+retired+flushed
+    // (bumping global transform_change_generation, class_generation, and graveyard_flush_epoch):
+    // stationary rig must hit per-bone world_ver stamp with ZERO recomputations!
+    unrelated->set_local_position({123.0f, -45.0f, 67.0f});
+    auto* temp_tf = new Transform();
+    retire_object(temp_tf);
+    flush_graveyard();
+
+    tcache.begin_pass(true, 2);
+    Vector3 wc2, we2;
+    skin.compute_world_bounds(wc2, we2, &tcache);
+    expect(near_v3(wc2, wc, 0.0f) && near_v3(we2, we, 0.0f),
+           "pose_bounds tcache: cross-frame stationary hit returns exact cached bounds");
+    expect_eq(pose_bounds_recomputes_for_test(), uint64_t(1),
+              "pose_bounds tcache: unrelated transform motion and graveyard flush perform 0 recomputes");
+
+    // Pass 3: moving a bound bone invalidates immediately.
+    b1->set_local_position({20.0f, 0.0f, 0.0f});
+    tcache.begin_pass(true, 3);
+    skin.compute_world_bounds(wc, we, &tcache);
+    // b0 world = (2,3,0), b1 world = (22,3,0) -> c=(12,3,0), e=(11,1,1).
+    expect(near_v3(wc, {12, 3, 0}, 1e-4f) && near_v3(we, {11, 1, 1}, 1e-4f),
+           "pose_bounds tcache: bone local move recomputes world bounds");
+    expect_eq(pose_bounds_recomputes_for_test(), uint64_t(2),
+              "pose_bounds tcache: bone move increments recompute count to 2");
+
+    // Pass 4: moving an ancestor (grandparent) while bone local TRS stays constant invalidates immediately.
+    gp->set_local_position({10.0f, 0.0f, 0.0f});
+    tcache.begin_pass(true, 4);
+    skin.compute_world_bounds(wc, we, &tcache);
+    // b0 world = (10,3,0), b1 world = (30,3,0) -> c=(20,3,0), e=(11,1,1).
+    expect(near_v3(wc, {20, 3, 0}, 1e-4f) && near_v3(we, {11, 1, 1}, 1e-4f),
+           "pose_bounds tcache: ancestor move invalidates bone world_ver and updates bounds");
+    expect_eq(pose_bounds_recomputes_for_test(), uint64_t(3),
+              "pose_bounds tcache: ancestor move increments recompute count to 3");
+
+    // Pass 5: mesh revision mutation (mesh.changed()) invalidates cached bounds.
+    // Note: mesh.changed() clears synthetic set_bone_bounds() on this unweighted mesh, so
+    // compute_world_bounds() falls back through compute_local_bounds() (1 world + 1 local recompute).
+    const uint64_t before_rev = pose_bounds_recomputes_for_test();
+    mesh.changed();
+    tcache.begin_pass(true, 5);
+    skin.compute_world_bounds(wc, we, &tcache);
+    const uint64_t after_rev = pose_bounds_recomputes_for_test();
+    expect(after_rev > before_rev, "pose_bounds tcache: mesh revision bump forces recompute");
+
+    // Pass 6: Mesh::set_bone_bounds() invalidates cached bounds even without mesh revision bump.
+    mesh.set_bone_bounds({{{-2, -2, -2}, {2, 2, 2}}, {{-2, -2, -2}, {2, 2, 2}}});
+    tcache.begin_pass(true, 6);
+    skin.compute_world_bounds(wc, we, &tcache);
+    expect(near_v3(wc, {20, 3, 0}, 1e-4f) && near_v3(we, {12, 2, 2}, 1e-4f),
+           "pose_bounds tcache: set_bone_bounds updates cached world bounds");
+    expect_eq(pose_bounds_recomputes_for_test(), after_rev + 1,
+              "pose_bounds tcache: set_bone_bounds increments recompute count by 1");
+
+    // Pass 7: replacing a bone in bone_ids invalidates cached bounds.
+    skin.bone_ids[1] = b2->instance_id;
+    tcache.begin_pass(true, 7);
+    skin.compute_world_bounds(wc, we, &tcache);
+    // b0 world = (10,3,0) [-2,2] -> x=[8,12],y=[1,5]; b2 world = (-20,0,0) [-2,2] -> x=[-22,-18],y=[-2,2].
+    // Union: x=[-22,12] (c=-5,e=17), y=[-2,5] (c=1.5,e=3.5), z=[-2,2] (c=0,e=2).
+    expect(near_v3(wc, {-5, 1.5f, 0}, 1e-4f) && near_v3(we, {17, 3.5f, 2}, 1e-4f),
+           "pose_bounds tcache: bone_ids replacement invalidates and updates bounds");
+    expect_eq(pose_bounds_recomputes_for_test(), after_rev + 2,
+              "pose_bounds tcache: bone_ids mutation increments recompute count by 1");
+
+    // Pass 8: retiring a bone invalidates cached bounds immediately (even before flush_graveyard()).
+    retire_object(b2);
+    tcache.begin_pass(true, 8);
+    skin.compute_world_bounds(wc, we, &tcache);
+    // b0 at (10,3,0) [-2,2] unioned with identity [-2,2] -> x=[-2,12] (c=5,e=7), y=[-2,5] (c=1.5,e=3.5).
+    expect(near_v3(wc, {5, 1.5f, 0}, 1e-4f) && near_v3(we, {7, 3.5f, 2}, 1e-4f),
+           "pose_bounds tcache: retiring bone invalidates before graveyard flush");
+    expect_eq(pose_bounds_recomputes_for_test(), after_rev + 3,
+              "pose_bounds tcache: retiring bone increments recompute count by 1");
+
+    // Pass 9: tcache.reset_all() bumps tcache_epoch and forces a clean recompute when tgen advances.
+    tcache.reset_all();
+    unrelated->set_local_position({99.0f, 0.0f, 0.0f});
+    tcache.begin_pass(true, 9);
+    skin.compute_world_bounds(wc, we, &tcache);
+    expect_eq(pose_bounds_recomputes_for_test(), after_rev + 4,
+              "pose_bounds tcache: tcache.reset_all() invalidates stamp");
+
+    // Pass 10: Parity check with rotated+scaled hierarchy against tcache == nullptr fallback.
+    gp->set_local_rotation(quat_axis_angle({0, 0, 1}, 0.7f));
+    parent->local_scale = {1.5f, 2.0f, 0.5f};
+    parent->mark_transform_changed();
+    skin.bone_ids[1] = b1->instance_id;
+    tcache.begin_pass(true, 10);
+    Vector3 wc_tc, we_tc, wc_ref, we_ref;
+    skin.compute_world_bounds(wc_tc, we_tc, &tcache);
+    // Force a fresh null-tcache evaluation by toggling a different mesh_rev-independent path via another skin.
+    SkinnedMeshRenderer skin_ref;
+    skin_ref.mesh_id = mesh.instance_id;
+    skin_ref.root_bone_id = parent->instance_id;
+    skin_ref.bone_ids = {b0->instance_id, b1->instance_id};
+    skin_ref.update_when_offscreen = true;
+    skin_ref.compute_world_bounds(wc_ref, we_ref, nullptr);
+    expect(near_v3(wc_tc, wc_ref, 1e-4f) && near_v3(we_tc, we_ref, 1e-4f),
+           "pose_bounds tcache: rotated/scaled hierarchy matches null-tcache reference");
+
+    for (Object* o : std::initializer_list<Object*>{b0, b1, parent, gp, unrelated}) retire_object(o);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
@@ -1395,6 +1542,7 @@ int main() {
     test_skin_bone_world_stamp();
     test_bone_ids_hash_cache();
     test_pose_bounds_cache_and_invalidation();
+    test_pose_bounds_tcache_and_invalidation();
     test_pose_cache_and_persistent_vb();
     test_pose_epsilon_tolerance();
     test_bake_skinned_mesh();

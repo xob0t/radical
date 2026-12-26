@@ -1067,6 +1067,14 @@ void ensure_renderer_hooks() {
 
 }  // namespace
 
+void sync_active_renderer(Renderer* r) {
+    if (!r) return;
+    if (ActiveRendererTable* tbl = active_table_for(r->class_id)) {
+        std::lock_guard<platform::Mutex> lock(tbl->mutex);
+        tbl->sync_locked(r);
+    }
+}
+
 namespace detail {
 
 CachedLayerList g_cache_meshes;
@@ -6507,6 +6515,7 @@ void copy_renderer_fields(const Renderer* src, Renderer* dst) {
     dst->shadow_casting_mode = src->shadow_casting_mode;
     dst->receive_shadows = src->receive_shadows;
     dst->copy_rare_from(*src);
+    if (dst->game_object) sync_active_renderer(dst);
 }
 
 namespace {

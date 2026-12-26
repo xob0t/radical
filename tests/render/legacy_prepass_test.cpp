@@ -785,10 +785,10 @@ int main() {
         render_camera_scene(&camera);
         pixel(32, 32, 128, 127, 64, "caster rendering layer mask");
         caster.rendering_layer_mask = 1;
-        caster.enabled = false;
+        set_renderer_enabled(&caster, false);
         render_camera_scene(&camera);
         pixel(32, 32, 128, 127, 64, "disabled caster leaves no stale map");
-        caster.enabled = true;
+        set_renderer_enabled(&caster, true);
         // A 45-degree light projects this off-camera quad onto the centre of the receiver.
         transform.local_rotation = {0, 0.38268343f, 0, 0.92387953f};
         transform.mark_transform_changed();
@@ -2033,7 +2033,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             // Case C: Static-batch contiguous index packing, coalescing, draw_indexed_ranges, and CameraPos CB caching.
             {
                 // Disable mr_a so only our static-batch renderers draw.
-                mr_a.enabled = false;
+                set_renderer_enabled(&mr_a, false);
                 Mesh combined;
                 const Vector3 verts[] = {
                     {-3, -3, 2}, {-3, 3, 2}, {0, 3, 2}, {0, -3, 2},
@@ -2610,7 +2610,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 expect(spy.draws.size() == 1, "MeshRenderer::CullCache invalidates when Mesh::set_bounds bumps revision");
 
                 // 13e. Unlit opaque static-batch coalescing through submit_mesh_draw_runs PassDrawPlan fast path.
-                mr.enabled = false;
+                set_renderer_enabled(&mr, false);
                 Mesh batched;
                 const Vector3 bverts[12] = {
                     {-1, -1, 2}, {-1, 1, 2}, {0, 1, 2}, {0, -1, 2},
@@ -2731,7 +2731,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                        "camera_needs_legacy_prepass_targets calls retain_depth when deferred mesh is visible");
 
                 // Test submit_legacy_particle_draw cached single-pass vs read-override fallback.
-                dmr.enabled = false;
+                set_renderer_enabled(&dmr, false);
                 gfx::DrawCall pcall;
                 const gfx::VertexAttrib pattr{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
                 auto pvb = spy.create_buffer(gfx::BufferKind::Vertex, sizeof(tpos), tpos, gfx::BufferUsage::Static);
