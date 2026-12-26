@@ -141,8 +141,8 @@ bool is_engine_image(const char* name) { return std::strncmp(name, "UnityEngine"
 // this namespace are bound in whichever image declares their class.
 constexpr const char* kRadicalNamespace = "Radical";
 
-#if defined(__arm__)
-#if !defined(__ARM_PCS_VFP)
+#if defined(__arm__) || defined(__aarch64__)
+#if defined(__arm__) && !defined(__ARM_PCS_VFP)
 #error "Radical's ARM icall stubs follow AAPCS-VFP (-mfloat-abi=hard, the PS Vita's); softfp builds are not supported"
 #endif
 // A struct's scalar leaves, nested structs flattened, at their offsets in the runtime's native layout (the layout the
@@ -190,15 +190,19 @@ int32_t hidden_return_size(const Il2CppType* ret, const std::string& name) {
     if (!k || !il2cpp::il2cpp_class_is_valuetype(k) || il2cpp::il2cpp_class_is_enum(k)) return 0;
     uint32_t align = 0;
     int32_t size = il2cpp::il2cpp_class_value_size(k, &align);
-#if defined(__arm__)
-    if (size <= 4) return 0;
+#if defined(__arm__) || defined(__aarch64__)
+    if (size <= (sizeof(void*) == 8 ? 16 : 4)) return 0;
     std::vector<abi::Leaf> leaves;
     if (!layout_leaves(k, 0, leaves, 0)) {
         // Registers is the safe guess: a stub that zeroed memory the caller didn't pass would corrupt it.
         RWARN("icalls", "%s: can't lay out its %d-byte result; its stub returns it in registers", name.c_str(), size);
         return 0;
     }
+#if defined(__aarch64__)
+    return abi::aapcs64_returns_in_memory(size, leaves) ? size : 0;
+#else
     return abi::aapcs_vfp_returns_in_memory(size, leaves) ? size : 0;
+#endif
 #elif defined(_WIN32)
     return abi::win64_returns_in_memory(size) ? size : 0;
 #elif defined(__x86_64__)

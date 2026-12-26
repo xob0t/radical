@@ -60,6 +60,12 @@ int main() {
     check("short pair", aapcs_vfp_returns_in_memory(4, {{0, LeafKind::Other}, {2, LeafKind::Other}}), false);
     check("float", aapcs_vfp_returns_in_memory(4, floats(1)), false);
 
+    check("aapcs64 integer pair", aapcs64_returns_in_memory(16, {}), false);
+    check("aapcs64 Bounds", aapcs64_returns_in_memory(24, floats(6)), true);
+    check("aapcs64 double triple", aapcs64_returns_in_memory(24, floats(3, LeafKind::Float64, 8)), false);
+    check("aapcs64 four doubles", aapcs64_returns_in_memory(32, floats(4, LeafKind::Float64, 8)), false);
+    check("aapcs64 padded", aapcs64_returns_in_memory(24, floats(2, LeafKind::Float64, 8)), true);
+
     // Win64: RAX for 1, 2, 4 and 8 bytes only.
     check("win64 8", win64_returns_in_memory(8), false);
     check("win64 4", win64_returns_in_memory(4), false);

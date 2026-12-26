@@ -45,11 +45,11 @@ if(MINGW)
     "__try" "#if PX_VC\n\t\t__try"
     "// this runs if not attached to a debugger (thus not really naming the thread)\n\t\t}"
     "\n\t\t}\n#endif")
-elseif(VITA)
-  # Use the Unix implementation with VitaSDK's pthreads and newlib. There are no worker
+elseif(VITA OR RADICAL_SWITCH)
+  # Use the Unix implementation with newlib and the console SDK's pthreads. There are no worker
   # threads, Linux affinity syscalls, priority inheritance or GNU FP trap controls.
   px_adapt("" pxshared/include/foundation/PxPreprocessor.h
-    "#elif defined(__linux__)" "#elif defined(__arm__) || defined(__linux__)")
+    "#elif defined(__linux__)" "#elif defined(__arm__) || defined(__SWITCH__) || defined(__linux__)")
   # Enable ARM NEON SIMD (COMPILE_VECTOR_INTRINSICS=1): Vita maps __arm__ to PX_LINUX,
   # whereas upstream PsVecMath.h only enables NEON for PX_ANDROID/PX_IOS/PX_UWP/PX_SWITCH.
   set(foundation physx/source/foundation/include)
@@ -71,14 +71,22 @@ elseif(VITA)
     "feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);" "")
   px_adapt(PhysXFoundation ${unix}/PsUnixMutex.cpp
     "pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);" "")
-  # Adapt PsUnixThread.cpp for VitaSDK: no <bits/local_lim.h> or Linux syscalls, and Vita's
+  if(RADICAL_SWITCH)
+    set(thread_header "switch.h")
+    set(thread_yield "svcSleepThread(0)")
+  else()
+    set(thread_header "psp2/kernel/threadmgr.h")
+    set(thread_yield "sceKernelDelayThread(1)")
+  endif()
+  # Adapt PsUnixThread.cpp for newlib: no <bits/local_lim.h> or Linux syscalls, and Vita's
   # sched_yield() does not yield equal-priority FIFO threads on Core 2 (use sceKernelDelayThread(1)
   # like radical::platform::yield_thread() so PhysX WAIT_FOR_PROGRESS loops cannot livelock).
   px_adapt(PhysXFoundation ${unix}/PsUnixThread.cpp
     "#include <bits/local_lim.h>" ""
-    "#include <unistd.h>" "#include <unistd.h>\n#include <psp2/kernel/threadmgr.h>"
+    "#include <unistd.h>" "#include <unistd.h>\n#include <${thread_header}>"
     "#if !PX_PS4\n#include <sys/syscall.h>" "#if 0"
     "syscall(__NR_gettid)" "int(uintptr_t(pthread_self()))"
-    "sched_yield();" "sceKernelDelayThread(1);"
-    "#elif !PX_APPLE_FAMILY // Apple" "#elif 0 // Apple")
+    "sched_yield();" "${thread_yield};"
+    "#elif !PX_APPLE_FAMILY // Apple" "#elif 0 // Apple"
+    "#if !PX_APPLE_FAMILY" "#if !PX_APPLE_FAMILY && !defined(__SWITCH__)")
 endif()

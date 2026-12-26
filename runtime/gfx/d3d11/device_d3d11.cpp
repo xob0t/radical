@@ -14,6 +14,7 @@
 extern "C" {
 struct NWindow;
 NWindow* nwindowGetDefault();
+bool appletMainLoop();
 }
 #else
 #include <dlfcn.h>
@@ -2143,6 +2144,8 @@ bool D3D11Device::pump_events() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+#elif defined(__SWITCH__)
+    if (!appletMainLoop()) closed = true;
 #endif
     return !closed;
 }

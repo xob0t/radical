@@ -20,7 +20,7 @@ endif()
 target_include_directories(radical_serialize PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
 target_link_libraries(radical_serialize PUBLIC radical_log)
 target_compile_options(radical_serialize PRIVATE -Wall -Wextra)
-if(VITA)
+if(VITA OR RADICAL_SWITCH)
   return()  # radical-dump is a PC tool
 endif()
 

@@ -67,7 +67,7 @@ add_library(radical_physics3d STATIC scene.cpp)
 target_compile_features(radical_physics3d PUBLIC cxx_std_17)
 target_include_directories(radical_physics3d PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(radical_physics3d PRIVATE radical_det_math PhysXCharacterKinematic PhysXExtensions PhysXCooking)
-if(NOT WIN32)
+if(NOT WIN32 AND NOT RADICAL_SWITCH)
   target_link_libraries(radical_physics3d PRIVATE pthread)
 endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR

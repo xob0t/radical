@@ -82,7 +82,7 @@ private:
     std::vector<std::unique_ptr<Container>> containers_;
 #ifdef _WIN32
     void* handle_ = nullptr;
-#elif !defined(__vita__)
+#elif !defined(__vita__) && !defined(__SWITCH__)
     int fd_ = -1;
 #else
     bool open_ = false;

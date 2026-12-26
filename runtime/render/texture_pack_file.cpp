@@ -92,6 +92,12 @@ long read_piece(Handle h, uint8_t* buf, size_t n, uint64_t offset) {
     return long(got);
 #elif defined(__vita__)
     return long(sceIoPread(h, buf, SceSize(n), SceOff(offset)));
+#elif defined(__SWITCH__)
+    // libnx devoptab has no pread. Keep each seek/read pair atomic against preload reads.
+    static platform::Mutex mutex;
+    std::lock_guard<platform::Mutex> lock(mutex);
+    if (::lseek(h, off_t(offset), SEEK_SET) < 0) return -1;
+    return long(::read(h, buf, n));
 #else
     const ssize_t got = ::pread(h, buf, n, off_t(offset));
     return long(got);
@@ -282,7 +288,7 @@ PackFolder::~PackFolder() { close(); }
 bool PackFolder::is_open() const {
 #ifdef _WIN32
     return handle_ != nullptr;
-#elif !defined(__vita__)
+#elif !defined(__vita__) && !defined(__SWITCH__)
     return fd_ >= 0;
 #else
     return open_;
@@ -300,7 +306,7 @@ void PackFolder::close() {
 #ifdef _WIN32
     if (handle_) CloseHandle(HANDLE(handle_));
     handle_ = nullptr;
-#elif !defined(__vita__)
+#elif !defined(__vita__) && !defined(__SWITCH__)
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
 #else
@@ -344,6 +350,13 @@ bool PackFolder::open(const std::string& dir, std::string& why) {
     }
     sceIoDclose(d);
     open_ = true;
+#elif defined(__SWITCH__)
+    struct stat st {};
+    if (::stat(dir.c_str(), &st) || !S_ISDIR(st.st_mode)) {
+        why = "not a folder";
+        return false;
+    }
+    open_ = true;
 #else
     const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
@@ -386,9 +399,14 @@ bool open_in(void* folder, const std::string& name, bool sequential, Handle& out
     out = h;
     return true;
 }
-#elif defined(__vita__)
+#elif defined(__vita__) || defined(__SWITCH__)
 bool open_in(const std::string& dir, const std::string& name, Handle& out, std::string& why) {
+#ifdef __SWITCH__
+    // Both sdmc and romfs have no symbolic links. The caller checked plain_name.
+    const int fd = ::open((dir + "/" + name).c_str(), O_RDONLY);
+#else
     const SceUID fd = serialize::vita_open((dir + "/" + name).c_str(), SCE_O_RDONLY, 0, false);
+#endif
     if (fd < 0) {
         why = "can't be opened";
         return false;
@@ -423,7 +441,7 @@ ReadResult PackFolder::read_manifest(const std::string& name, size_t limit, std:
     Handle h{};
 #ifdef _WIN32
     if (!open_in(handle_, name, true, h, why)) return ReadResult::Invalid;
-#elif defined(__vita__)
+#elif defined(__vita__) || defined(__SWITCH__)
     if (!open_in(path_, name, h, why)) return ReadResult::Invalid;
 #else
     if (!open_in(fd_, name, h, why)) return ReadResult::Invalid;
@@ -444,7 +462,7 @@ int PackFolder::open_container(const std::string& name, uint64_t size, std::stri
     c->name = name;
 #ifdef _WIN32
     if (!open_in(handle_, name, false, c->h, why)) return -1;
-#elif defined(__vita__)
+#elif defined(__vita__) || defined(__SWITCH__)
     if (!open_in(path_, name, c->h, why)) return -1;
 #else
     if (!open_in(fd_, name, c->h, why)) return -1;
@@ -515,7 +533,11 @@ bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>
     }
     return read_handle(fd, limit, out, why) == ReadResult::Ok;
 #else
+#ifdef __SWITCH__
+    const int fd = ::open(path.c_str(), O_RDONLY);
+#else
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+#endif
     if (fd < 0) {
         why = "can't be opened (or a symbolic link)";
         return false;
