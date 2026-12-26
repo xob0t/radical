@@ -8,6 +8,8 @@
 // 3. Lightmapped Forward meshes (LIGHTMAP_ON, DIRLIGHTMAP_COMBINED, SHADOWS_SHADOWMASK, RGBM vs HDR,
 //    Gamma vs Linear, static-batched batch_count, with and without MPB overrides and ForwardAdd lights)
 //    on PassDrawPlan fast path match the expected uniforms, textures, variants, and CB versioning.
+#include "draw_bench.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -147,9 +149,11 @@ struct SpyDevice final : gfx::Device {
         cur_cbs[{int(stage), slot}].assign(bytes, bytes + size);
         cur_cb_vers[{int(stage), slot}] = content_version;
     }
+    bool bench = false;
+    unsigned submitted = 0;
     void set_constants_borrowed(gfx::Stage stage, int slot, const void* data, size_t size,
                                 uint64_t content_version) override {
-        set_constants_versioned(stage, slot, data, size, content_version);
+        if (!bench) set_constants_versioned(stage, slot, data, size, content_version);
     }
     void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
         cur_tex[{int(stage), slot}] = t;
@@ -169,7 +173,10 @@ struct SpyDevice final : gfx::Device {
         rd.range_count = range_count;
         draws.push_back(std::move(rd));
     }
-    void draw(const gfx::DrawCall& c) override { record_draw(c, 0); }
+    void draw(const gfx::DrawCall& c) override {
+        if (bench) ++submitted;
+        else record_draw(c, 0);
+    }
     void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange*, size_t count) override {
         record_draw(c, count);
     }
@@ -453,11 +460,54 @@ void test_draw_matrix_scratch(SpyDevice& spy) {
                "world inverse, MV, MVP and winding follow each transform on a warm plan");
     }
 
+    Matrix4 world = Matrix4::scale(2, 3, 4);
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    expect(spy.draws.at(0).cb_versions == spy.draws.at(1).cb_versions,
+           "same unversioned world preserves matrix CB versions across stages");
+    world.m[12] = 7;
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    expect(spy.draws.at(1).cb_versions != spy.draws.at(2).cb_versions && spy.draws[1].cbs != spy.draws[2].cbs,
+           "in-place world change updates the plan");
+    gl_push_matrix();
+    gl_load_pixel_matrix(0, 32, 0, 64);
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    expect(spy.draws.at(2).cb_versions != spy.draws.at(3).cb_versions && spy.draws[2].cbs != spy.draws[3].cbs,
+           "same world under a new projection refreshes MVP");
+    gl_pop_matrix();
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    expect(spy.draws.at(2).cbs == spy.draws.at(4).cbs, "restoring projection restores MVP");
+
+    spy.bench = true;
+    Matrix4 repeated = Matrix4::scale(2, 3, 4);
+    for (bool moving : {false, true}) {
+        radical::test::draw_bench(moving ? "matrix changing" : "matrix repeated", 200000, [&](int i) {
+            if (moving) repeated.m[12] = float(i);
+            submit_mesh_draw(&mesh, 0, repeated, &mat, nullptr);
+            return spy.submitted;
+        });
+    }
+    spy.bench = false;
+
     // The identity shortcut preserves positive zeros, including the inverse translation.
     spy.reset_recording();
     submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
     expect(spy.draws.size() == 1 && same_recorded_draw(spy.draws[0], identity, "restored identity"),
            "identity after a non-identity transform restores both stages");
+
+    // Rebuild a world-only variant, then change the camera without changing the world.
+    vv.cbs[0].params.resize(2);
+    pv.cbs = vv.cbs;
+    mat.touch_keywords();
+    spy.reset_recording();
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    gl_push_matrix();
+    gl_load_pixel_matrix(0, 128, 0, 128);
+    submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
+    gl_pop_matrix();
+    expect(spy.draws.at(0).cb_versions == spy.draws.at(1).cb_versions,
+           "world-only variant keeps both CB versions through projection changes");
 }
 
 // 2. MaterialPropertyBlock overrides on PassDrawPlan fast path vs slow path.

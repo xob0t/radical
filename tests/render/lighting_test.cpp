@@ -1,5 +1,7 @@
 // Unity's forward-lighting helpers (render/lighting.h): the point-light falloff, the spherical harmonics as ShadeSH9
 // reads them, a spot light's unity_WorldToLight, and which lights a renderer gets per pixel, per vertex and in SH.
+#include "draw_bench.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -155,6 +157,15 @@ int main() {
         assign_lights(many, 12, 4, a, 8);
         expect(a.pixel.size() == 8 && a.pixel[0] == 11 && a.pixel[7] == 4, "at most 8 add passes, the brightest");
         expect(a.vertex.size() == 4 && a.vertex[0] == 3 && a.sh.empty(), "the capped point lights go per vertex");
+
+        // The stack and overflow paths must both keep creation order on equal importance.
+        LightCandidate tied[17];
+        for (uint32_t i = 0; i < 17; ++i) tied[i] = {Light::Point, Light::Auto, 1.0f, i};
+        for (int n : {16, 17, 16}) {
+            assign_lights(tied, n, 4, a, 8);
+            expect(a.pixel.front() == 0 && a.vertex.front() == 4 && a.sh.front() == 8 &&
+                       a.sh.back() == uint32_t(n - 1), "stable order across the local light sort capacity");
+        }
 
         LightCandidate none[] = {{Light::Point, Light::Auto, 1.0f, 3}};
         assign_lights(none, 1, 4, a);
@@ -577,6 +588,44 @@ int main() {
             const ObjectLights ol_hit_layer = object_lights(OnePassLightMode::Enabled);
             expect(ol_hit_layer.base && ol_hit_layer.base->sh[0][3] > 0.0f,
                    "onepass Enabled: ForceVertex spot on large quad keeps SH contribution even when center is outside cone");
+            clear_created();
+        }
+
+        {
+            Light* left = make_light(Light::Point, {-2, 0, 0}, 10.0f, 1.0f, Light::ForceVertex);
+            make_light(Light::Point, {2, 0, 0}, 10.0f, 1.0f, Light::ForceVertex);
+            begin_camera_lighting();
+            BoxCtx box{{-1, 0, 0}, {0.5f, 0.5f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &box};
+            ScopedLightTarget slt(&lt);
+            const auto* first = object_lights(OnePassLightMode::Off).base;
+            expect(first && first->pos_x[0] == -2 && first->pos_x[1] == 2, "nearer vertex light first");
+            radical::test::draw_bench("moving bounds, two vertex lights", 300000, [&](int i) {
+                box.c.x = -1.0f - float(i & 31) * 0.01f;
+                return unsigned(object_lights(OnePassLightMode::Off).base->version);
+            });
+            box.c.x = 1;
+            const auto* other = object_lights(OnePassLightMode::Off).base;
+            expect(other != first && other->pos_x[0] == 2, "moving bounds reorder vertex lights");
+            left->range = 5;
+            note_light_changed();
+            const auto* resized = object_lights(OnePassLightMode::Off).base;
+            expect(resized != other && resized->atten4[1] == 1, "local change refreshes vertex attenuation");
+            clear_created();
+        }
+
+        // Same light, same epoch, different analytic cookie weights.
+        {
+            make_light(Light::Spot, {0, 0, -4}, 12, 1, Light::ForcePixel, 1u, 90);
+            begin_camera_lighting();
+            BoxCtx box{{0, 0, 0}, {0.1f, 0.1f, 0}};
+            LightTarget lt{nullptr, 0, box_bounds, &box};
+            ScopedLightTarget slt(&lt);
+            const auto* centre = object_lights(OnePassLightMode::Enabled).base;
+            box.c.x = 3;
+            const auto* edge = object_lights(OnePassLightMode::Enabled).base;
+            expect(edge->vertex_colors[0][0] > 0 && edge->vertex_colors[0][0] < centre->vertex_colors[0][0],
+                   "moving inside a spot updates the folded vertex color");
             clear_created();
         }
 

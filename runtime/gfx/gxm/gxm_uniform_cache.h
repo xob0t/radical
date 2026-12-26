@@ -286,6 +286,19 @@ inline bool direct_uniforms_all_fit(const std::vector<DirectUniform>& f32,
     return true;
 }
 
+// The common uncached layout contains only complete, contiguous F32 writes.
+// If any source is short the caller must repack the entire destination with
+// zero fill and clipped copies, including any prefix already written.
+template <typename SlotT>
+inline bool stream_direct_f32(uint8_t* dst, const std::vector<DirectUniform>& list, const SlotT* slots) {
+    for (const DirectUniform& du : list) {
+        const SlotT& slot = slots[du.slot];
+        if (slot.size() < size_t(du.src_off) + du.bytes) return false;
+        std::memcpy(dst + du.dst_off, slot.data() + du.src_off, du.bytes);
+    }
+    return true;
+}
+
 template <typename SlotT>
 inline void copy_direct_f32_uniforms(uint8_t* dst, const std::vector<DirectUniform>& list, const SlotT* slots) {
     for (const DirectUniform& du : list) {
@@ -418,6 +431,17 @@ struct UbPackCache {
         uint64_t keys[BoundUbState::kMaxTrackedSlots]{};
     };
     Entry entries[kCap]{};
+    // One bit per ring slot. A collision only adds a full key comparison.
+    static_assert(kCap == 32);
+    uint32_t candidates[kCap]{};
+
+    static uint8_t bucket(const uint64_t* keys, uint8_t n) {
+        uint32_t h = n;
+        for (uint8_t i = 0; i < n; ++i)
+            h = h * 33u + uint32_t(keys[i]) + uint32_t(keys[i] >> 32);
+        return uint8_t((h * 2654435761u) >> 27);
+    }
+
     uint8_t last = 0;
     uint8_t next = 0;
     uint16_t stride = 0;
@@ -430,6 +454,7 @@ struct UbPackCache {
     }
 
     void clear() {
+        std::memset(candidates, 0, sizeof candidates);
         for (Entry& e : entries) {
             e.valid = false;
             e.slot_count = 0;
@@ -450,8 +475,11 @@ struct UbPackCache {
         if (match_entry(entries[last])) {
             return bytes.data() + size_t(last) * stride;
         }
-        for (uint8_t idx = 0; idx < kCap; ++idx) {
-            if (idx != last && match_entry(entries[idx])) {
+        uint32_t mask = candidates[bucket(cur_keys, nslots)] & ~(1u << last);
+        while (mask) {
+            const uint8_t idx = uint8_t(__builtin_ctz(mask));
+            mask &= mask - 1u;
+            if (match_entry(entries[idx])) {
                 last = idx;
                 return bytes.data() + size_t(idx) * stride;
             }
@@ -461,6 +489,7 @@ struct UbPackCache {
 
     template <typename FillFn>
     const uint8_t* pack_into_slot(const uint64_t* cur_keys, uint8_t nslots, FillFn&& fill_fn) {
+        if (nslots > BoundUbState::kMaxTrackedSlots || stride == 0) return nullptr;
         uint8_t slot_idx = next;
         if (slot_idx == last && entries[slot_idx].valid) {
             slot_idx = uint8_t((slot_idx + 1u) & (kCap - 1u));
@@ -470,6 +499,9 @@ struct UbPackCache {
         uint8_t* dst_cached = bytes.data() + size_t(slot_idx) * stride;
         fill_fn(dst_cached);
         Entry& e = entries[slot_idx];
+        const uint32_t bit = 1u << slot_idx;
+        if (e.valid) candidates[bucket(e.keys, e.slot_count)] &= ~bit;
+        candidates[bucket(cur_keys, nslots)] |= bit;
         e.slot_count = nslots;
         for (uint8_t i = 0; i < nslots; ++i) e.keys[i] = cur_keys[i];
         e.valid = true;

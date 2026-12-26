@@ -22,6 +22,8 @@
 // 9. Static-batch scan skip when batch_count == 0, full coalescing when batch_count > 0, and
 //    invalidation when SetStaticBatchInfo runs during OnPreRender callbacks.
 // 10. SkinnedMeshRenderer opaque lit draws preserve distinct transient VB slices across deferred Add.
+#include "draw_bench.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -155,7 +157,10 @@ struct SpyDevice final : gfx::Device {
         ++set_scissor_calls;
     }
     void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+    bool bench = false;
+    unsigned submitted = 0;
     void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+        if (bench) return;
         const auto* bytes = static_cast<const uint8_t*>(data);
         cur_cbs[{int(stage), slot}].assign(bytes, bytes + size);
     }
@@ -169,6 +174,10 @@ struct SpyDevice final : gfx::Device {
     void set_sampler(gfx::Stage stage, int slot, const gfx::Sampler& s) override { cur_smp[{int(stage), slot}] = s; }
 
     void record_draw(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges, size_t range_count) {
+        if (bench) {
+            ++submitted;
+            return;
+        }
         RecordedDraw rd;
         rd.vs = c.vs;
         rd.ps = c.ps;
@@ -791,6 +800,13 @@ void test_opaque_forward_add_deinterleave_and_grouping(SpyDevice& spy) {
     render_camera_scene(cam);
     const auto on_draws = spy.draws;
     const int on_scissor_calls = spy.set_scissor_calls;
+    spy.bench = true;
+    radical::test::draw_bench("opaque scene, four meshes and eight adds", 10000, [&](int) {
+        prepare_camera_render(cam);
+        render_camera_scene(cam);
+        return spy.submitted;
+    });
+    spy.bench = false;
     detail::set_opaque_forward_add_batch_for_test(-1);
 
     expect_eq(off_draws.size(), size_t(12), "deinterleave: OFF emits 4 Base + 8 Add draws");
@@ -938,6 +954,36 @@ void test_multiple_lights_scissor_and_directional_restore(SpyDevice& spy) {
     expect_eq(pt_add_scissor, 4, "scissor+dir: point ForwardAdd draws run with scissor=true");
     expect_eq(spy.set_scissor_calls, 2, "scissor+dir: set_scissor called exactly once per clipped point light");
     expect(!detail::transient_overrides_active(), "scissor+dir: g_light_scissor_active cleanly reset to false");
+}
+
+void test_capacity_split(SpyDevice& spy) {
+    ObjectJanitor j;
+    Shader* sh = make_test_shader(spy, j, make_spec("Test/Split"));
+    Material* mat = make_material(j, sh, {1, 1, 1, 1});
+    Mesh* mesh = make_mesh(j, true, true);
+    for (int i = 0; i < 4; ++i)
+        add_light(j, Light::Directional, {0, 0, -5}, 10, {1, 1, 1, 1}, float(i + 1));
+    prepare_camera_render(nullptr);
+    detail::set_opaque_forward_add_batch_for_test(1);
+    spy.reset_recording();
+    {
+        detail::ScopedOpaqueForwardAddBatch batch;
+        Matrix4 world = Matrix4::identity();
+        for (int i = 1; i <= 1366; ++i) {
+            world.m[12] = float(i);
+            submit_mesh_draw(mesh, 0, world, mat, nullptr);
+        }
+        // 4096 queued lights filled the first batch in the middle of mesh 1366.
+        expect_eq(spy.draws.size(), size_t(1366 + 4096), "capacity flush leaves two adds pending");
+    }
+    detail::set_opaque_forward_add_batch_for_test(-1);
+    expect_eq(spy.draws.size(), size_t(1366 * 4), "capacity flush preserves every add");
+    for (size_t i = 1366 + 4096; i < spy.draws.size(); ++i) {
+        const auto& draw = spy.draws[i];
+        expect(!draw.attribs.empty() && draw.index_buffer && draw.index_count &&
+                   read_f32(draw.cbs.at({int(gfx::Stage::Vertex), 0}), 48) == 1366,
+               "remaining lights own the split mesh geometry and transform");
+    }
 }
 
 // 3. Non-deferrable barriers flush cleanly; safe opaque unlit does not break the batch.
@@ -1613,6 +1659,7 @@ int main() {
     test_default_opt_in_off(spy);
     test_opaque_forward_add_deinterleave_and_grouping(spy);
     test_multiple_lights_scissor_and_directional_restore(spy);
+    test_capacity_split(spy);
     test_non_deferrable_barriers(spy);
     test_depthless_render_target_stays_interleaved(spy);
     test_software_framebuffer_parity(spy);

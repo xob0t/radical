@@ -4585,42 +4585,11 @@ void GxmDevice::draw(const DrawCall& c) {
         const size_t ub_bytes = p->default_uniform_bytes;
         const bool direct_uncached_ok = cross_plan ? cross_plan->layout.ub_direct_uncached_ok : p->ub_direct_uncached_ok;
         if (!dst_is_cached && direct_uncached_ok) {
-            if (!cross_plan && p->direct_uniforms.size() == 1) {
-                const gxm::DirectUniform& du = p->direct_uniforms[0];
-                const ConstSlot& cs = constants_[s][du.slot];
-                if (cs.size() >= size_t(du.src_off) + du.bytes) {
-                    std::memcpy(static_cast<uint8_t*>(gpu_dst) + du.dst_off, cs.data() + du.src_off, du.bytes);
-                    return;
-                }
-            } else {
-                bool all_fit = true;
-                for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                    if (constants_[s][du.slot].size() < size_t(du.src_off) + du.bytes) {
-                        all_fit = false;
-                        break;
-                    }
-                }
-                if (all_fit && cross_plan) {
-                    for (const gxm::DirectUniform& du : cross_plan->layout.direct_uniforms) {
-                        if (constants_[1][du.slot].size() < size_t(du.src_off) + du.bytes) {
-                            all_fit = false;
-                            break;
-                        }
-                    }
-                }
-                if (all_fit) {
-                    auto* out = static_cast<uint8_t*>(gpu_dst);
-                    for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                        std::memcpy(out + du.dst_off, constants_[s][du.slot].data() + du.src_off, du.bytes);
-                    }
-                    if (cross_plan) {
-                        for (const gxm::DirectUniform& du : cross_plan->layout.direct_uniforms) {
-                            std::memcpy(out + du.dst_off, constants_[1][du.slot].data() + du.src_off, du.bytes);
-                        }
-                    }
-                    return;
-                }
-            }
+            auto* out = static_cast<uint8_t*>(gpu_dst);
+            if (gxm::stream_direct_f32(out, p->direct_uniforms, constants_[s]) &&
+                (!cross_plan || gxm::stream_direct_f32(out, cross_plan->layout.direct_uniforms, constants_[1])))
+                return;
+            // A short slot falls through to a full repack, overwriting any streamed prefix.
         }
         auto fill_buf = [&](uint8_t* dst) {
             const bool use_zero_gaps = cross_plan ? cross_plan->layout.ub_use_zero_gaps : p->ub_use_zero_gaps;

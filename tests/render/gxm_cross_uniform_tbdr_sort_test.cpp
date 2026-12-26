@@ -8,6 +8,8 @@
 //    parity (including ID overflow fallback), grouping by (queue, shader_id, material_id, mesh_id, dist)
 //    for queue <= 2400, preserving front-to-back for alpha-test 2450 and back-to-front for
 //    transparent >= 3000, and end-to-end render_camera_scene_components draw-order verification.
+#include "draw_bench.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -102,6 +104,15 @@ void test_ub_pack_cache() {
     }
     expect_eq(fill_calls, int(UbPackCache::kCap), "zero re-packs on 32-material interleaved hits");
 
+    for (bool miss : {false, true}) {
+        radical::test::draw_bench(miss ? "uniform miss" : "uniform hit", 2000000, [&](int i) {
+            const unsigned m = unsigned(i) % UbPackCache::kCap;
+            const uint64_t keys[] = {1000u + m, miss ? 5000u + unsigned(i) : 2000u + m};
+            const auto* hit = cache.find(keys, 2);
+            return hit ? unsigned(*hit) : 1u;
+        });
+    }
+
     // Touch slot 0 so it becomes MRU (`last`), then insert a 33rd material:
     // MRU slot 0 must survive eviction, while slot 1 is evicted cleanly without returning stale data.
     const uint64_t k_mru[2] = {1000u, 2000u};
@@ -121,6 +132,22 @@ void test_ub_pack_cache() {
     // Different slot_count with identical prefix key must not falsely match.
     const uint64_t k_short[1] = {9000u};
     expect(cache.find(k_short, 1) == nullptr, "slot_count mismatch does not return stale entry");
+
+    // Different high and low words with identical bucket hashes.
+    cache.clear();
+    expect(!cache.find(k_new, 2), "clear drops both MRU and bucket membership");
+    for (uint32_t i = 0; i < 96; ++i) {
+        uint64_t k[8] = {1, 2, 3, 4, 5, 6, 7, (uint64_t(i) << 32) | (100u - i)};
+        expect(!cache.find(k, 8), "colliding eighth key is a miss");
+        cache.pack_into_slot(k, 8, [i](uint8_t* dst) { dst[0] = uint8_t(i); });
+    }
+    for (uint32_t i = 0; i < 96; ++i) {
+        uint64_t k[8] = {1, 2, 3, 4, 5, 6, 7, (uint64_t(i) << 32) | (100u - i)};
+        const auto* hit = cache.find(k, 8);
+        expect(i < 64 ? !hit : hit && hit[0] == i, "collisions preserve all retained keys through ring wrap");
+    }
+    cache.init(16);
+    expect(!cache.find(k_new, 2) && !cache.find(k_short, 9), "reinit and oversized key lists miss");
 }
 
 // =========================================================================
@@ -191,6 +218,18 @@ void test_cross_uniform_layout_and_cache() {
     for (int i = 0; i < 4; ++i) write_f32(ps_slots[0].buf, size_t(i) * 4, 10.0f + float(i));
     const float f16_vals[8] = {0.5f, -1.0f, 2.25f, 0.0f, -0.25f, 4.0f, 8.5f, 16.0f};
     for (int i = 0; i < 8; ++i) write_f32(ps_slots[0].buf, 16u + size_t(i) * 4, f16_vals[i]);
+
+    std::array<uint8_t, 112> streamed{};
+    expect(stream_direct_f32(streamed.data(), vs_f32, vs_slots), "stream complete vertex source");
+    ps_slots[1].buf.resize(15, 0xAB);
+    expect(!stream_direct_f32(streamed.data(), full_f32.direct_uniforms, ps_slots) &&
+               std::memcmp(streamed.data() + 64, ps_slots[0].data(), 32) == 0 && streamed[96] == 0,
+           "short second slot requests repack after writing only the complete prefix");
+    ps_slots[1].buf.push_back(0xBA);
+    expect(stream_direct_f32(streamed.data(), full_f32.direct_uniforms, ps_slots) &&
+               std::memcmp(streamed.data(), vs_slots[0].data(), 64) == 0 &&
+               std::memcmp(streamed.data() + 96, ps_slots[1].data(), 16) == 0,
+           "restored slot streams both cross-stage ranges");
 
     std::vector<uint8_t> ub(128, 0xCC);
     expect(direct_uniforms_all_fit(vs_f32, vs_f16, vs_slots), "VS slots fit");

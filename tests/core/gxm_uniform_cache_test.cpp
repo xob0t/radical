@@ -125,6 +125,32 @@ void test_coalesce_and_zero_gaps() {
     CHECK(gaps2.empty());
 }
 
+void test_direct_stream_boundaries() {
+    std::vector<uint8_t> slots[2] = {{}, std::vector<uint8_t>(32, 0x42)};
+    const std::vector<DirectUniform> plan = {{0, 16, 16, 1, 0}};
+    uint8_t dst[16]{};
+    CHECK(stream_direct_f32(dst, plan, slots));
+    CHECK(dst[0] == 0x42 && dst[15] == 0x42);
+    slots[1].assign(31, 0xAB);
+    CHECK(!stream_direct_f32(dst, plan, slots));
+    CHECK(dst[0] == 0x42 && dst[15] == 0x42);
+    std::memset(dst, 0, sizeof dst);
+    copy_direct_f32_uniforms(dst, plan, slots);
+    CHECK(dst[11] == 0xAB && dst[12] == 0 && dst[15] == 0);
+    slots[1].clear();
+    CHECK(!stream_direct_f32(dst, plan, slots));
+}
+
+void test_pack_cache_invalid_input() {
+    UbPackCache cache;
+    const uint64_t keys[BoundUbState::kMaxTrackedSlots + 1]{};
+    auto never_fill = [](uint8_t*) { CHECK(false); };
+    CHECK(!cache.pack_into_slot(keys, 1, never_fill));
+    cache.init(16);
+    CHECK(!cache.pack_into_slot(keys, BoundUbState::kMaxTrackedSlots + 1, never_fill));
+    CHECK(!cache.find(keys, 1));
+}
+
 void test_bound_ub_state() {
     BoundUbState st;
     CHECK(!st.matches1(1, 100));
@@ -171,6 +197,8 @@ int main() {
     test_probe_direct_f32_uniform();
     test_f32_to_f16_and_probe();
     test_coalesce_and_zero_gaps();
+    test_direct_stream_boundaries();
+    test_pack_cache_invalid_input();
     test_bound_ub_state();
     if (g_failures == 0) {
         std::printf("PASS: gxm_uniform_cache_test\n");
