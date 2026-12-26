@@ -385,7 +385,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                         float v[4] = {c[0], c[1], c[2], 0};
                         if (b.attribute == kTransformRotation) v[3] = c[3];
                         if (b.attribute == kTransformEuler) {
-                            const Quaternion e = euler_to_quat(c[0], c[1], c[2]);
+                            const Quaternion e = euler_to_quat(b.custom_type, c[0], c[1], c[2]);
                             v[0] = e.x, v[1] = e.y, v[2] = e.z, v[3] = e.w;
                         }
                         if (progress) d.apply_loop_pose(bi, progress, v);
@@ -483,7 +483,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                         Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
                         obj = o ? o->instance_id : 0;
                     } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                        const Quaternion q = euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
+                        const Quaternion q = euler_to_quat(b.custom_type, values[b.first_curve], values[b.first_curve + 1],
                                                            values[b.first_curve + 2]);
                         v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
                     } else {
@@ -499,7 +499,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                         if (s.human_rotation()) {
                             d.read_human_rotation(bi, refs.data(), 0, ref);
                         } else if (s.kind == Kind::Rotation && b.attribute == kTransformEuler) {
-                            const Quaternion q = euler_to_quat(first[0], first[1], first[2]);
+                            const Quaternion q = euler_to_quat(b.custom_type, first[0], first[1], first[2]);
                             ref[0] = q.x, ref[1] = q.y, ref[2] = q.z, ref[3] = q.w;
                         } else {
                             std::copy_n(first, b.curves, ref);

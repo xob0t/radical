@@ -150,6 +150,7 @@ struct SlotBlend {
     float hold[4] = {0, 0, 0, 0};
     int32_t hold_obj = 0;
     bool hold_valid = false;
+    bool additive_euler = false;  // Euler contribution to this layer's rotation delta
     float wrote[4] = {0, 0, 0, 0};
     int32_t wrote_obj = 0;
     bool has_wrote = false;
@@ -507,8 +508,14 @@ struct AnimatorRuntime {
         uint32_t src_off;   // offset into vals (if !is_const) or const_data (if is_const)
         uint16_t bind_idx;  // index in ClipData::bindings (for loop_deltas / fallback)
         uint8_t mode;
-        uint8_t is_const;
+        uint8_t flags;
+        static uint8_t pack(bool constant, uint8_t order) {
+            return uint8_t(constant | ((order < 6 ? order : 4) << 1));
+        }
+        bool is_const() const { return flags & 1; }
+        uint8_t euler_order() const { return flags >> 1; }
     };
+    static_assert(sizeof(FastBind) == 12);
     struct FastClipMap {
         const ClipData* data = nullptr;
         const std::vector<int32_t>* map_ptr = nullptr;
@@ -672,7 +679,7 @@ void collect_events(const Component* a, const Contribution& c, std::vector<Pendi
 void dispatch_events(const std::vector<PendingEvent>& events, int32_t legacy_id = 0);
 void add_relative_rotation(float* out, const float* base, const float* value, const float* ref, float weight,
                            bool spherical = false);
-Quaternion euler_to_quat(float x, float y, float z);
+Quaternion euler_to_quat(uint8_t order, float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);

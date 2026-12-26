@@ -571,7 +571,7 @@ void apply_legacy_pose(Component* owner, GameObject* root_go, const std::shared_
                         Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
                         obj = o ? o->instance_id : 0;
                     } else if (b.type_id == 4 && b.attribute == anim::kTransformEuler && s.kind == anim::Kind::Rotation) {
-                        const Quaternion q = anim::euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
+                        const Quaternion q = anim::euler_to_quat(b.custom_type, values[b.first_curve], values[b.first_curve + 1],
                                                                  values[b.first_curve + 2]);
                         v[0] = q.x; v[1] = q.y; v[2] = q.z; v[3] = q.w;
                     } else {
@@ -679,10 +679,10 @@ void apply_legacy_pose(Component* owner, GameObject* root_go, const std::shared_
                 float v[4] = {0, 0, 0, 0};
                 float ref[4] = {0, 0, 0, 0};
                 if (b.type_id == 4 && b.attribute == anim::kTransformEuler && s.kind == anim::Kind::Rotation) {
-                    const Quaternion q = anim::euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
+                    const Quaternion q = anim::euler_to_quat(b.custom_type, values[b.first_curve], values[b.first_curve + 1],
                                                              values[b.first_curve + 2]);
                     v[0] = q.x; v[1] = q.y; v[2] = q.z; v[3] = q.w;
-                    const Quaternion rq = anim::euler_to_quat(refs[b.first_curve], refs[b.first_curve + 1],
+                    const Quaternion rq = anim::euler_to_quat(b.custom_type, refs[b.first_curve], refs[b.first_curve + 1],
                                                               refs[b.first_curve + 2]);
                     ref[0] = rq.x; ref[1] = rq.y; ref[2] = rq.z; ref[3] = rq.w;
                 } else {
