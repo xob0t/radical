@@ -8,6 +8,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const relpack = await import(pathToFileURL(join(here, '..', 'relpack.js')).href);
+const fself = await import(pathToFileURL(join(here, '..', 'fself.js')).href);
+
+const { makeFself, parseFself } = fself;
 
 const {
   Velf,
@@ -131,7 +134,7 @@ function buildSyntheticVelf(seg0Init, seg1Init, memsz1, entries) {
   return out;
 }
 
-function runSelfTests() {
+async function runSelfTests() {
   // 1. Rich synthetic .velf covering formats 0, 1, 2, 3 (Thumb + ARM), 6, 7, 8, 9, dropped/kept PC-rel, crowded, NONE/V4BX.
   const size0 = 4608 * 1024;
   const size1 = 16384;
@@ -312,11 +315,171 @@ function runSelfTests() {
   const edgePacked = packVelf(edgeValid);
   assert.ok(edgePacked.bytes.byteLength > 0);
 
+  // 7. Regression tests for BSS-only PT_LOAD at EOF & post-reltab e_phoff / overlapping headers
+  // 7a. BSS-only PT_LOAD (p_filesz === 0) sitting at EOF (oldEnd) -> packVelf -> new Velf() -> makeFself()
+  {
+    const bssSeg0 = new Uint8Array(0x200);
+    // Valid sce_module_info_raw at seg0 + 0x20 for makeFself()
+    bssSeg0[0x22] = 1;
+    bssSeg0[0x23] = 1;
+    bssSeg0.set(new TextEncoder().encode('BssTestMod\0'), 0x24);
+    const bssSeg1 = new Uint8Array(0x100);
+    const bssEntries = [];
+    for (let i = 0; i < 20; i++) {
+      bssEntries.push([0, 0x100 + i * 4, R_ARM_ABS32, 1, i * 4]);
+    }
+    const bssTable = new Uint8Array(bssEntries.length * 12);
+    const btdv = new DataView(bssTable.buffer);
+    for (let i = 0; i < bssEntries.length; i++) {
+      const [seg, rOff, code, sym, add] = bssEntries[i];
+      btdv.setUint32(i * 12 + 0, ((sym << 4) | (code << 8) | (seg << 16)) >>> 0, true);
+      btdv.setUint32(i * 12 + 4, add >>> 0, true);
+      btdv.setUint32(i * 12 + 8, rOff >>> 0, true);
+    }
+    const bssLoads = new Map([
+      [0, { vaddr: V0, filesz: bssSeg0.byteLength, memsz: bssSeg0.byteLength, offset: 0 }],
+      [1, { vaddr: V1, filesz: bssSeg1.byteLength, memsz: 0x200, offset: 0 }],
+    ]);
+    applyTable(
+      bssTable,
+      new Map([[0, bssSeg0], [1, new Uint8Array(0x200)]]),
+      new Layout(bssLoads, new Map([[0, V0], [1, V1]])),
+      'kernel',
+    );
+    const o0 = 0x100;
+    const o1 = align(o0 + bssSeg0.byteLength, 16);
+    const orel = align(o1 + bssSeg1.byteLength, 16);
+    const oldEnd = orel + bssTable.byteLength;
+    const bssVelf = new Uint8Array(oldEnd);
+    bssVelf.set([0x7F, 0x45, 0x4C, 0x46, 1, 1, 1], 0);
+    writeU16(bssVelf, 0x10, 0xFE04);
+    writeU16(bssVelf, 0x12, 40);
+    writeU32(bssVelf, 0x14, 1);
+    writeU32(bssVelf, 0x18, (0 << 30) | 0x20);
+    writeU32(bssVelf, 0x1C, 52);
+    writeU32(bssVelf, 0x20, 0);
+    writeU32(bssVelf, 0x24, 0x05000000);
+    writeU16(bssVelf, 0x28, 52);
+    writeU16(bssVelf, 0x2A, 32);
+    writeU16(bssVelf, 0x2C, 4); // 4 phdrs: text, data, rel, bss-only PT_LOAD at EOF
+    const bssPhdrs = [
+      [PT_LOAD, o0, V0, V0, bssSeg0.byteLength, bssSeg0.byteLength, 5, 0x1000],
+      [PT_LOAD, o1, V1, V1, bssSeg1.byteLength, 0x200, 6, 0x1000],
+      [PT_SCE_RELA, orel, 0, 0, bssTable.byteLength, 0, 0, 0x10],
+      [PT_LOAD, oldEnd, 0x81900000, 0x81900000, 0, 0x1000, 6, 0x1000], // BSS-only at EOF
+    ];
+    for (let i = 0; i < bssPhdrs.length; i++) {
+      for (let k = 0; k < 8; k++) writeU32(bssVelf, 52 + i * 32 + k * 4, bssPhdrs[i][k]);
+    }
+    bssVelf.set(bssSeg0, o0);
+    bssVelf.set(bssSeg1, o1);
+    bssVelf.set(bssTable, orel);
+
+    const { bytes: bssPacked, stats: bssStats } = packVelf(bssVelf);
+    assert.ok(bssPacked.byteLength < bssVelf.byteLength, 'expected BSS test velf to shrink');
+    assert.ok(bssStats.bytes_out < bssStats.bytes_in);
+    const parsedBss = new Velf(bssPacked);
+    assert.equal(parsedBss.phdrs[3][0], PT_LOAD);
+    assert.equal(parsedBss.phdrs[3][4], 0);
+    assert.equal(parsedBss.phdrs[3][5], 0x1000);
+    assert.ok(parsedBss.phdrs[3][1] <= bssPacked.byteLength, 'BSS-only PT_LOAD p_offset ran past new EOF');
+    assert.equal(parsedBss.phdrs[3][1], bssPacked.byteLength);
+
+    // Full makeFself + parseFself round-trip on the packed BSS-only VELF
+    const { bytes: selfBytes } = await makeFself(bssPacked);
+    const parsedSelf = await parseFself(selfBytes, { decompress: true });
+    assert.equal(parsedSelf.segments.length, 4);
+    assert.equal(parsedSelf.segments[3].data.byteLength, 0);
+    assert.equal(parsedSelf.phdrs[3].p_memsz, 0x1000);
+  }
+
+  // 7b. VELF whose program header table follows the relocation table (e_phoff >= relOff + relSize)
+  {
+    const pSeg0 = new Uint8Array(0x200);
+    const pSeg1 = new Uint8Array(0x100);
+    const pEntries = [];
+    for (let i = 0; i < 20; i++) {
+      pEntries.push([0, 0x100 + i * 4, R_ARM_ABS32, 1, i * 4]);
+    }
+    const pTable = new Uint8Array(pEntries.length * 12);
+    const ptdv = new DataView(pTable.buffer);
+    for (let i = 0; i < pEntries.length; i++) {
+      const [seg, rOff, code, sym, add] = pEntries[i];
+      ptdv.setUint32(i * 12 + 0, ((sym << 4) | (code << 8) | (seg << 16)) >>> 0, true);
+      ptdv.setUint32(i * 12 + 4, add >>> 0, true);
+      ptdv.setUint32(i * 12 + 8, rOff >>> 0, true);
+    }
+    const pLoads = new Map([
+      [0, { vaddr: V0, filesz: pSeg0.byteLength, memsz: pSeg0.byteLength, offset: 0 }],
+      [1, { vaddr: V1, filesz: pSeg1.byteLength, memsz: 0x200, offset: 0 }],
+    ]);
+    applyTable(
+      pTable,
+      new Map([[0, pSeg0], [1, new Uint8Array(0x200)]]),
+      new Layout(pLoads, new Map([[0, V0], [1, V1]])),
+      'kernel',
+    );
+    const o0 = 0x40;
+    const o1 = o0 + pSeg0.byteLength;
+    const orel = align(o1 + pSeg1.byteLength, 16);
+    const oldEnd = orel + pTable.byteLength;
+    const oldPhoff = align(oldEnd, 16);
+    const phSize = 3 * 32;
+    const postPhVelf = new Uint8Array(oldPhoff + phSize);
+    postPhVelf.set([0x7F, 0x45, 0x4C, 0x46, 1, 1, 1], 0);
+    writeU16(postPhVelf, 0x10, 0xFE04);
+    writeU16(postPhVelf, 0x12, 40);
+    writeU32(postPhVelf, 0x14, 1);
+    writeU32(postPhVelf, 0x18, 0);
+    writeU32(postPhVelf, 0x1C, oldPhoff); // program headers placed AFTER relocation table
+    writeU32(postPhVelf, 0x20, 0);
+    writeU32(postPhVelf, 0x24, 0x05000000);
+    writeU16(postPhVelf, 0x28, 52);
+    writeU16(postPhVelf, 0x2A, 32);
+    writeU16(postPhVelf, 0x2C, 3);
+    const phdrs = [
+      [PT_LOAD, o0, V0, V0, pSeg0.byteLength, pSeg0.byteLength, 5, 0x10],
+      [PT_LOAD, o1, V1, V1, pSeg1.byteLength, 0x200, 6, 0x10],
+      [PT_SCE_RELA, orel, 0, 0, pTable.byteLength, 0, 0, 0x10],
+    ];
+    for (let i = 0; i < phdrs.length; i++) {
+      for (let k = 0; k < 8; k++) writeU32(postPhVelf, oldPhoff + i * 32 + k * 4, phdrs[i][k]);
+    }
+    postPhVelf.set(pSeg0, o0);
+    postPhVelf.set(pSeg1, o1);
+    postPhVelf.set(pTable, orel);
+
+    const { bytes: postPhPacked } = packVelf(postPhVelf);
+    assert.ok(postPhPacked.byteLength < oldPhoff + phSize, 'expected newLen < oldPhoff + phSize');
+    const origPostV = new Velf(postPhVelf);
+    const packPostV = new Velf(postPhPacked);
+    const expectedShift = postPhPacked.byteLength - postPhVelf.byteLength;
+    assert.equal(packPostV.e_phoff, oldPhoff + expectedShift);
+    assert.equal(packPostV.phdrs.length, 3);
+    // Verify relocations apply identically at alternate load bases under both loader models
+    const altBases = new Map([[0, 0x91000000], [1, 0x95000000]]);
+    for (const model of MODELS) {
+      const lay = new Layout(origPostV.loads(), altBases);
+      const a = new Map([[0, origPostV.image(0)], [1, origPostV.image(1)]]);
+      const b = new Map([[0, packPostV.image(0)], [1, packPostV.image(1)]]);
+      applyTable(origPostV.relTable(2), a, lay, model);
+      applyTable(packPostV.relTable(2), b, lay, model);
+      assert.deepEqual(b.get(0), a.get(0), `post-reltab e_phoff seg0 mismatch (${model})`);
+      assert.deepEqual(b.get(1), a.get(1), `post-reltab e_phoff seg1 mismatch (${model})`);
+    }
+
+    // 7c. Overlapping e_phoff inside [relOff, oldEnd) throws RelpackError cleanly
+    const overlapPh = new Uint8Array(postPhVelf);
+    // Extend PT_SCE_RELA filesz to overlap the program header table (still inside file bounds)
+    writeU32(overlapPh, oldPhoff + 2 * 32 + 16, phSize + pTable.byteLength);
+    assert.throws(() => replaceRelTable(new Velf(overlapPh), new Uint8Array(0)), RelpackError);
+  }
+
   // Suppress unused import lint
   assert.equal(typeof replaceRelTable, 'function');
   assert.equal(typeof R_ARM_CALL, 'number');
 
-  console.log(JSON.stringify({ ok: true, tests: 6, formats: stats.formats, bytes_in: stats.bytes_in, bytes_out: stats.bytes_out }));
+  console.log(JSON.stringify({ ok: true, tests: 7, formats: stats.formats, bytes_in: stats.bytes_in, bytes_out: stats.bytes_out }));
 }
 
 const args = process.argv.slice(2);
@@ -331,5 +494,5 @@ if (args[0] === '--pack') {
   if (statsPath) await writeFile(statsPath, JSON.stringify(stats, null, 1), 'utf8');
   console.log(JSON.stringify({ ok: true, bytes_in: stats.bytes_in, bytes_out: stats.bytes_out }));
 } else {
-  runSelfTests();
+  await runSelfTests();
 }

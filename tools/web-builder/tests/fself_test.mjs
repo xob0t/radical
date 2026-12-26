@@ -267,6 +267,29 @@ async function runSelfTests() {
   new DataView(truncUncomp.buffer).setBigUint64(pUncomp.header.section_info_offset + 0x20 + 0x08, BigInt(seg1.length - 8), true);
   await assert.rejects(() => parseFself(truncUncomp, { decompress: true }), FselfError);
 
+  // 7g. Oversized / non-32 embedded e_phentsize (e.g. 65535, 40, 16)
+  for (const badPhent of [65535, 40, 16, 0]) {
+    const badPhEntBuf = new Uint8Array(selfBytes);
+    new DataView(badPhEntBuf.buffer).setUint16(parsed.header.elf_offset + 0x2A, badPhent, true);
+    await assert.rejects(() => parseFself(badPhEntBuf), FselfError, `expected FselfError for e_phentsize=${badPhent}`);
+  }
+
+  // 7h. Out-of-range metadata_offset (0xffffffff, > header_len, and < SCE_header size)
+  for (const badMetaOff of [0xffffffff, SCE_HEADER_LEN + 0x10, 0x10]) {
+    const badMetaBuf = new Uint8Array(selfBytes);
+    new DataView(badMetaBuf.buffer).setUint32(0x0C, badMetaOff, true);
+    await assert.rejects(
+      () => parseFself(badMetaBuf),
+      FselfError,
+      `expected FselfError for metadata_offset=0x${badMetaOff.toString(16)}`,
+    );
+  }
+
+  // 7i. Header sub-table offset outside header_len (e.g. sceversion_offset = header_len)
+  const badSceVer = new Uint8Array(selfBytes);
+  new DataView(badSceVer.buffer).setBigUint64(0x60, BigInt(SCE_HEADER_LEN), true);
+  await assert.rejects(() => parseFself(badSceVer), FselfError);
+
   // 8. Regression tests for explicit authid precision & validation (Finding 8)
   const hexStrAuth = await makeFself(velf, { authid: '0x2F00000000000005' });
   assert.equal((await parseFself(hexStrAuth.bytes)).appinfo.authid, 0x2F00000000000005n);

@@ -259,6 +259,25 @@ export function replaceRelTable(velf, tableBytes) {
   const off = p[1];
   const old = p[4];
   const end = off + old;
+  if (off < 0x34) {
+    throw new RelpackError('relocation table overlaps the ELF header');
+  }
+  const phSize = velf.e_phnum * velf.e_phentsize;
+  if (
+    (phSize > 0 && velf.e_phoff < end && velf.e_phoff + phSize > off) ||
+    (phSize === 0 && off <= velf.e_phoff && velf.e_phoff < end)
+  ) {
+    throw new RelpackError('program header table overlaps the relocation table');
+  }
+  const shSize = velf.shdrs.length * velf.e_shentsize;
+  if (
+    velf.e_shoff &&
+    ((shSize > 0 && velf.e_shoff < end && velf.e_shoff + shSize > off) ||
+      (shSize === 0 && off <= velf.e_shoff && velf.e_shoff < end))
+  ) {
+    throw new RelpackError('section header table overlaps the relocation table');
+  }
+
   const delta = table.byteLength - old;
   // Round delta up toward +infinity to a multiple of 16 so later offsets keep their 16-byte alignment.
   const shift = (Math.ceil(delta / 16) * 16) || 0;
@@ -273,24 +292,25 @@ export function replaceRelTable(velf, tableBytes) {
   const moved = (o) => (o >= end ? o + shift : o);
 
   // Program headers
+  const phoff = moved(velf.e_phoff);
+  dv.setUint32(0x1C, phoff >>> 0, true);
   for (let i = 0; i < velf.phdrs.length; i++) {
     const ph = velf.phdrs[i].slice();
     if (i === ri) {
       ph[4] = table.byteLength;
-    } else if (ph[4] && ph[1] >= end) {
-      ph[1] += shift;
     } else if (ph[4] && ph[1] < end && ph[1] + ph[4] > off) {
       throw new RelpackError(`program header ${i} overlaps the relocation table`);
+    } else if (ph[1] >= end) {
+      ph[1] += shift;
+    } else if (ph[1] > off && ph[1] < end) {
+      throw new RelpackError(`program header ${i} offset falls inside the relocation table`);
     }
-    const base = velf.e_phoff + i * velf.e_phentsize;
+    const base = phoff + i * velf.e_phentsize;
     for (let k = 0; k < 8; k++) dv.setUint32(base + k * 4, ph[k] >>> 0, true);
   }
 
   // Section headers
   const shoff = velf.e_shoff ? moved(velf.e_shoff) : 0;
-  if (velf.e_shoff && off <= velf.e_shoff && velf.e_shoff < end) {
-    throw new RelpackError('section header table inside the relocation table');
-  }
   dv.setUint32(0x20, shoff >>> 0, true);
   let found = false;
   for (let i = 0; i < velf.shdrs.length; i++) {

@@ -104,7 +104,7 @@ class BrowserAotToolsTests(unittest.TestCase):
         out = _run_node([str(HERE / 'relpack_test.mjs')])
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res['ok'], res)
-        self.assertGreaterEqual(res['tests'], 6)
+        self.assertGreaterEqual(res['tests'], 7)
         self.assertEqual(set(int(k) for k in res['formats']), {0, 1, 2, 3, 6, 7, 8, 9})
 
     def test_relpack_js_bit_for_bit_parity_and_verify(self):
@@ -200,6 +200,120 @@ class BrowserAotToolsTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, 'relpack.js should reject out-of-bounds relocation site')
         self.assertIn('RelpackError', r.stderr)
 
+    def test_relpack_js_bss_only_pt_load_and_fself_roundtrip(self):
+        """Regression test: BSS-only PT_LOAD (p_filesz=0) at EOF shifts cleanly through relpack.js -> fself.js."""
+        v0, v1, v2 = 0x81000000, 0x81800000, 0x81900000
+        seg0 = bytearray(0x200)
+        seg0[0x22:0x24] = b'\x01\x01'
+        seg0[0x24:0x30] = b'BssPyTestMod'
+        seg1 = bytearray(0x100)
+        entries = [(0, 0x100 + i * 4, py_relpack.R_ARM_ABS32, 1, i * 4) for i in range(20)]
+        table = bytearray()
+        for seg, roff, code, sym, add in entries:
+            table += struct.pack('<III', (sym << 4) | (code << 8) | (seg << 16), add, roff)
+        loads = {0: (v0, len(seg0), len(seg0), 0), 1: (v1, len(seg1), 0x200, 0)}
+        imgs = {0: seg0, 1: bytearray(0x200)}
+        py_relpack.apply_table(bytes(table), imgs, py_relpack.Layout(loads, {0: v0, 1: v1}), 'kernel')
+
+        o0 = 0x100
+        o1 = (o0 + len(seg0) + 15) & ~15
+        orel = (o1 + len(seg1) + 15) & ~15
+        old_end = orel + len(table)
+        velf = bytearray(old_end)
+        struct.pack_into(
+            '<16sHHIIIIIHHHHHH', velf, 0,
+            b'\x7fELF\x01\x01\x01' + bytes(9), 0xFE04, 0x28, 1, (0 << 30) | 0x20,
+            0x34, 0, 0x05000000, 0x34, 0x20, 4, 0, 0, 0,
+        )
+        struct.pack_into('<8I', velf, 0x34 + 0x00, 1, o0, v0, v0, len(seg0), len(seg0), 5, 0x1000)
+        struct.pack_into('<8I', velf, 0x34 + 0x20, 1, o1, v1, v1, len(seg1), 0x200, 6, 0x1000)
+        struct.pack_into('<8I', velf, 0x34 + 0x40, 0x60000000, orel, 0, 0, len(table), 0, 0, 0x10)
+        struct.pack_into('<8I', velf, 0x34 + 0x60, 1, old_end, v2, v2, 0, 0x1000, 6, 0x1000)
+        velf[o0:o0 + len(seg0)] = seg0
+        velf[o1:o1 + len(seg1)] = seg1
+        velf[orel:orel + len(table)] = table
+
+        in_path = self.tmp / 'bss.in.velf'
+        packed_path = self.tmp / 'bss.packed.velf'
+        self_path = self.tmp / 'bss.eboot.bin'
+        in_path.write_bytes(velf)
+
+        _run_node([str(HERE / 'relpack_test.mjs'), '--pack', str(in_path), str(packed_path)])
+        packed = packed_path.read_bytes()
+        self.assertLess(len(packed), len(velf))
+        bss_phdr = struct.unpack_from('<8I', packed, 0x34 + 0x60)
+        self.assertEqual(bss_phdr[0], 1)
+        self.assertEqual(bss_phdr[4], 0)
+        self.assertEqual(bss_phdr[5], 0x1000)
+        self.assertEqual(bss_phdr[1], len(packed))
+
+        # Full round-trip into FSELF and inflate BSS segment to empty bytes
+        _run_node([str(HERE / 'fself_test.mjs'), '--make', str(packed_path), str(self_path)])
+        self_data = self_path.read_bytes()
+        secinfo_off = struct.unpack_from('<Q', self_data, 0x58)[0]
+        s_off, s_len, s_comp, _s_enc = struct.unpack_from('<4Q', self_data, secinfo_off + 3 * 32)
+        self.assertEqual(s_comp, 2)
+        self.assertEqual(zlib.decompress(self_data[s_off:s_off + s_len]), b'')
+
+    def test_relpack_js_post_reltab_phdr_table(self):
+        """Regression test: VELF with e_phoff >= relOff + relSize packs cleanly without RangeError."""
+        v0, v1 = 0x81000000, 0x81800000
+        seg0 = bytearray(0x200)
+        seg1 = bytearray(0x100)
+        entries = [(0, 0x100 + i * 4, py_relpack.R_ARM_ABS32, 1, i * 4) for i in range(20)]
+        table = bytearray()
+        for seg, roff, code, sym, add in entries:
+            table += struct.pack('<III', (sym << 4) | (code << 8) | (seg << 16), add, roff)
+        loads = {0: (v0, len(seg0), len(seg0), 0), 1: (v1, len(seg1), 0x200, 0)}
+        imgs = {0: seg0, 1: bytearray(0x200)}
+        py_relpack.apply_table(bytes(table), imgs, py_relpack.Layout(loads, {0: v0, 1: v1}), 'kernel')
+
+        o0 = 0x40
+        o1 = o0 + len(seg0)
+        orel = (o1 + len(seg1) + 15) & ~15
+        old_end = orel + len(table)
+        old_phoff = (old_end + 15) & ~15
+        velf = bytearray(old_phoff + 3 * 32)
+        struct.pack_into(
+            '<16sHHIIIIIHHHHHH', velf, 0,
+            b'\x7fELF\x01\x01\x01' + bytes(9), 0xFE04, 0x28, 1, 0,
+            old_phoff, 0, 0x05000000, 0x34, 0x20, 3, 0, 0, 0,
+        )
+        struct.pack_into('<8I', velf, old_phoff + 0x00, 1, o0, v0, v0, len(seg0), len(seg0), 5, 0x10)
+        struct.pack_into('<8I', velf, old_phoff + 0x20, 1, o1, v1, v1, len(seg1), 0x200, 6, 0x10)
+        struct.pack_into('<8I', velf, old_phoff + 0x40, 0x60000000, orel, 0, 0, len(table), 0, 0, 0x10)
+        velf[o0:o0 + len(seg0)] = seg0
+        velf[o1:o1 + len(seg1)] = seg1
+        velf[orel:orel + len(table)] = table
+
+        in_path = self.tmp / 'post_phoff.in.velf'
+        out_path = self.tmp / 'post_phoff.out.velf'
+        in_path.write_bytes(velf)
+
+        _run_node([str(HERE / 'relpack_test.mjs'), '--pack', str(in_path), str(out_path)])
+        packed = out_path.read_bytes()
+        new_phoff = struct.unpack_from('<I', packed, 0x1C)[0]
+        self.assertLess(len(packed), old_phoff + 3 * 32)
+        self.assertEqual(new_phoff, old_phoff + (len(packed) - len(velf)))
+        # ELF header differs only in e_phoff (0x1C..0x20)
+        self.assertEqual(packed[:0x1C], bytes(velf[:0x1C]))
+        self.assertEqual(packed[0x20:0x34], bytes(velf[0x20:0x34]))
+
+        # Parse with Python Velf and verify identical relocated images under both loader models
+        orig_v = py_relpack.Velf(bytes(velf))
+        pack_v = py_relpack.Velf(packed)
+        self.assertEqual(pack_v.e_phoff, new_phoff)
+        self.assertEqual(len(pack_v.phdrs), 3)
+        alt_bases = {0: 0x91000000, 1: 0x95000000}
+        for model in py_relpack.MODELS:
+            lay = py_relpack.Layout(orig_v.loads(), alt_bases)
+            img_orig = {0: orig_v.image(0), 1: orig_v.image(1)}
+            img_pack = {0: pack_v.image(0), 1: pack_v.image(1)}
+            py_relpack.apply_table(orig_v.rel_table(2), img_orig, lay, model)
+            py_relpack.apply_table(pack_v.rel_table(2), img_pack, lay, model)
+            self.assertEqual(img_pack[0], img_orig[0], f'seg 0 mismatch ({model})')
+            self.assertEqual(img_pack[1], img_orig[1], f'seg 1 mismatch ({model})')
+
     def test_fself_js_rejects_oob_module_info_entry(self):
         """Regression test (Finding 4): fself.js rejects e_entry whose sce_module_info spills past seg0.p_filesz."""
         velf, _mod_off, seg0, _seg1, _seg2 = _build_fself_fixture_velf()
@@ -276,7 +390,7 @@ class BrowserAotToolsTests(unittest.TestCase):
         out = _run_node([str(HERE / 'wasi_vfs_test.mjs')])
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res['ok'], res)
-        self.assertEqual(res['tests'], 11)
+        self.assertEqual(res['tests'], 12)
         self.assertGreater(res['writeBench']['mibPerSec'], 10.0)
 
 

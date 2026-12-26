@@ -72,6 +72,12 @@ export const WASI_WHENCE = Object.freeze({
   END: 2,
 });
 
+export const WASI_EVENTTYPE = Object.freeze({
+  CLOCK: 0,
+  FD_READ: 1,
+  FD_WRITE: 2,
+});
+
 export const WASI_RIGHTS = Object.freeze({
   FD_DATASYNC: 1n << 0n,
   FD_READ: 1n << 1n,
@@ -687,7 +693,7 @@ export class WasiVfs {
       baseDir = this.root;
     }
 
-    const trailingSlash = rawPath.endsWith('/');
+    let mustBeDir = rawPath.endsWith('/');
     let cur = baseDir;
     // Track ancestor chain within sandboxRoot so '..' never escapes sandboxRoot.
     const trail = [baseDir];
@@ -695,7 +701,7 @@ export class WasiVfs {
     let symlinksFollowed = 0;
 
     if (queue.length === 0) {
-      return { errno: WASI_ERRNO.SUCCESS, node: cur, parent: cur.parent, name: '', trailingSlash };
+      return { errno: WASI_ERRNO.SUCCESS, node: cur, parent: cur.parent, name: '', trailingSlash: mustBeDir };
     }
 
     let qi = 0;
@@ -728,21 +734,25 @@ export class WasiVfs {
       const next = cur.entries.get(seg);
       if (!next) {
         if (isLast && wantParent) {
-          return { errno: WASI_ERRNO.SUCCESS, node: null, parent: cur, name: seg, trailingSlash };
+          return { errno: WASI_ERRNO.SUCCESS, node: null, parent: cur, name: seg, trailingSlash: mustBeDir };
         }
         return { errno: WASI_ERRNO.NOENT };
       }
 
       const mustFollow =
         next.type === WASI_FILETYPE.SYMBOLIC_LINK &&
-        (!isLast || followFinalSymlink || (trailingSlash && followFinalSymlinkOnTrailingSlash));
+        (!isLast || followFinalSymlink || (mustBeDir && followFinalSymlinkOnTrailingSlash));
       if (mustFollow) {
         symlinksFollowed++;
         if (symlinksFollowed > MAX_SYMLINK_DEPTH) {
           return { errno: WASI_ERRNO.LOOP };
         }
         let target = next.target;
+        const targetTrailingSlash = target.endsWith('/');
         const remaining = queue.slice(qi);
+        if (remaining.length === 0 && targetTrailingSlash) {
+          mustBeDir = true;
+        }
         if (target.startsWith('/')) {
           if (sandboxRoot !== this.root) {
             return { errno: WASI_ERRNO.NOTCAPABLE };
@@ -758,16 +768,19 @@ export class WasiVfs {
         for (let k = 0; k < remaining.length; k++) queue.push(remaining[k]);
         qi = 0;
         if (queue.length === 0) {
-          return { errno: WASI_ERRNO.SUCCESS, node: cur, parent: cur.parent, name: '', trailingSlash };
+          if (mustBeDir && cur.type !== WASI_FILETYPE.DIRECTORY) {
+            return { errno: WASI_ERRNO.NOTDIR };
+          }
+          return { errno: WASI_ERRNO.SUCCESS, node: cur, parent: cur.parent, name: '', trailingSlash: mustBeDir };
         }
         continue;
       }
 
       if (isLast) {
-        if (trailingSlash && next.type !== WASI_FILETYPE.DIRECTORY) {
+        if (mustBeDir && next.type !== WASI_FILETYPE.DIRECTORY) {
           return { errno: WASI_ERRNO.NOTDIR };
         }
-        return { errno: WASI_ERRNO.SUCCESS, node: next, parent: cur, name: seg, trailingSlash };
+        return { errno: WASI_ERRNO.SUCCESS, node: next, parent: cur, name: seg, trailingSlash: mustBeDir };
       }
 
       if (next.type !== WASI_FILETYPE.DIRECTORY) {
@@ -777,7 +790,7 @@ export class WasiVfs {
       trail.push(cur);
     }
 
-    return { errno: WASI_ERRNO.SUCCESS, node: cur, parent: cur.parent, name: '', trailingSlash };
+    return { errno: WASI_ERRNO.SUCCESS, node: cur, parent: cur.parent, name: '', trailingSlash: mustBeDir };
   }
 
   _writeFilestat(dv, ptr, node) {
@@ -1841,18 +1854,55 @@ export class WasiVfs {
         ) {
           return WASI_ERRNO.FAULT;
         }
+        // Pre-validate subscription eventtype tags before writing any output events.
+        for (let i = 0; i < count; i++) {
+          const tag = dv.getUint8(ip + i * 48 + 8);
+          if (
+            tag !== WASI_EVENTTYPE.CLOCK &&
+            tag !== WASI_EVENTTYPE.FD_READ &&
+            tag !== WASI_EVENTTYPE.FD_WRITE
+          ) {
+            return WASI_ERRNO.INVAL;
+          }
+        }
         let events = 0;
         for (let i = 0; i < count; i++) {
           const sub = ip + i * 48;
           const userdata = dv.getBigUint64(sub + 0, true);
           const tag = dv.getUint8(sub + 8);
+          let evErrno = WASI_ERRNO.SUCCESS;
+          let nbytes = 0n;
+          if (tag === WASI_EVENTTYPE.CLOCK) {
+            const clockId = dv.getUint32(sub + 16, true);
+            if (clockId > 3) evErrno = WASI_ERRNO.INVAL;
+          } else {
+            const fd = dv.getUint32(sub + 16, true);
+            const entry = self._fds.get(fd);
+            if (!entry) {
+              evErrno = WASI_ERRNO.BADF;
+            } else {
+              const requiredRights =
+                WASI_RIGHTS.POLL_FD_READWRITE |
+                (tag === WASI_EVENTTYPE.FD_READ ? WASI_RIGHTS.FD_READ : WASI_RIGHTS.FD_WRITE);
+              if (!self._hasRights(entry, requiredRights)) {
+                evErrno = WASI_ERRNO.NOTCAPABLE;
+              } else if (tag === WASI_EVENTTYPE.FD_READ) {
+                if (entry.kind === 'file') {
+                  const rem = BigInt(entry.node.size) - entry.pos;
+                  nbytes = rem > 0n ? rem : 0n;
+                } else if (entry.kind === 'stdin') {
+                  nbytes = BigInt(Math.max(0, self._stdinBytes.byteLength - self._stdinPos));
+                }
+              }
+            }
+          }
           const ev = op + events * 32;
           dv.setBigUint64(ev + 0, userdata, true);
-          dv.setUint16(ev + 8, WASI_ERRNO.SUCCESS, true);
+          dv.setUint16(ev + 8, evErrno, true);
           dv.setUint8(ev + 10, tag);
           dv.setUint8(ev + 11, 0);
           dv.setUint32(ev + 12, 0, true);
-          dv.setBigUint64(ev + 16, 0n, true);
+          dv.setBigUint64(ev + 16, nbytes, true);
           dv.setUint16(ev + 24, 0, true);
           dv.setUint16(ev + 26, 0, true);
           dv.setUint32(ev + 28, 0, true);

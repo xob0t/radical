@@ -16,6 +16,7 @@ const {
   WASI_FDFLAGS,
   WASI_LOOKUPFLAGS,
   WASI_WHENCE,
+  WASI_EVENTTYPE,
   WASI_RIGHTS,
   normalizePath,
 } = mod;
@@ -718,6 +719,155 @@ function testDirectoryRenameCyclesAndSymlinkTrailingSlash() {
   assert.equal(h.api.path_unlink_file(3, pSymDir, lSymDir), WASI_ERRNO.SUCCESS);
   assert.equal(h.vfs.stat('/sym_dir', { followSymlinks: false }), null);
   assert.ok(h.vfs.stat('/target_dir') !== null);
+
+  // 6c. Symlink whose target ends with '/' must preserve directory requirement (NOTDIR on non-directory)
+  h.vfs.addSymlink('/link_file_slash', 'target_file.txt/');
+  h.vfs.addSymlink('/link_chain_to_slash', 'link_file_slash');
+  h.vfs.addSymlink('/link_slash_to_plain', 'sym_file/');
+  h.vfs.addSymlink('/link_missing_slash', 'does_not_exist/');
+  h.vfs.addFile('/target_dir/inside.txt', 'dir-child');
+  h.vfs.addSymlink('/link_dir_slash', 'target_dir/');
+
+  // Opening link -> f/ with TRUNC must return NOTDIR and leave f completely untouched
+  assert.equal(
+    h.openPath(3, 'link_file_slash', {
+      oflags: WASI_OFLAGS.TRUNC,
+      rightsBase: WASI_RIGHTS.FD_WRITE | WASI_RIGHTS.FD_READ,
+    }).err,
+    WASI_ERRNO.NOTDIR,
+  );
+  assert.equal(dec.decode(h.vfs.readFile('/target_file.txt')), 'keep-me');
+
+  // Chained link2 -> link -> f/ with TRUNC must also return NOTDIR and leave f untouched
+  assert.equal(
+    h.openPath(3, 'link_chain_to_slash', {
+      oflags: WASI_OFLAGS.TRUNC,
+      rightsBase: WASI_RIGHTS.FD_WRITE | WASI_RIGHTS.FD_READ,
+    }).err,
+    WASI_ERRNO.NOTDIR,
+  );
+  assert.equal(dec.decode(h.vfs.readFile('/target_file.txt')), 'keep-me');
+
+  // Reverse chain link3 -> link_plain/ where link_plain -> f must also return NOTDIR
+  assert.equal(
+    h.openPath(3, 'link_slash_to_plain', {
+      oflags: WASI_OFLAGS.TRUNC,
+      rightsBase: WASI_RIGHTS.FD_WRITE | WASI_RIGHTS.FD_READ,
+    }).err,
+    WASI_ERRNO.NOTDIR,
+  );
+  assert.equal(dec.decode(h.vfs.readFile('/target_file.txt')), 'keep-me');
+
+  // path_filestat_get following link -> f/ must return NOTDIR
+  const [pLfs, lLfs] = h.writeStr('link_file_slash');
+  const stBuf = h.alloc(64);
+  assert.equal(h.api.path_filestat_get(3, WASI_LOOKUPFLAGS.SYMLINK_FOLLOW, pLfs, lLfs, stBuf), WASI_ERRNO.NOTDIR);
+
+  // CREAT through link -> missing/ must NOT create a regular file
+  assert.equal(
+    h.openPath(3, 'link_missing_slash', {
+      oflags: WASI_OFLAGS.CREAT | WASI_OFLAGS.TRUNC,
+      rightsBase: WASI_RIGHTS.FD_WRITE,
+    }).err,
+    WASI_ERRNO.NOENT,
+  );
+  assert.equal(h.vfs.stat('/does_not_exist'), null);
+
+  // Symlink target ending in '/' that points to an actual directory succeeds both as dir and intermediate component
+  const dirViaLink = h.openPath(3, 'link_dir_slash', { rightsBase: WASI_RIGHTS.FD_READDIR });
+  assert.equal(dirViaLink.err, WASI_ERRNO.SUCCESS);
+  h.api.fd_close(dirViaLink.fd);
+  const childViaLink = h.openPath(3, 'link_dir_slash/inside.txt', { rightsBase: WASI_RIGHTS.FD_READ });
+  assert.equal(childViaLink.err, WASI_ERRNO.SUCCESS);
+  assert.equal(dec.decode(h.readFd(childViaLink.fd, 32).data), 'dir-child');
+  h.api.fd_close(childViaLink.fd);
+}
+
+function testPollOneoffPerEventValidation() {
+  const h = makeHarness({ stdin: 'abc' });
+  h.vfs.addFile('/poll.txt', 'hello-poll');
+
+  // Open readable+pollable fd, writable+pollable fd, read-without-poll fd, and zero-rights fd
+  const rdFd = h.openPath(3, 'poll.txt', {
+    rightsBase: WASI_RIGHTS.FD_READ | WASI_RIGHTS.POLL_FD_READWRITE,
+  });
+  assert.equal(rdFd.err, WASI_ERRNO.SUCCESS);
+
+  const wrFd = h.openPath(3, 'poll.txt', {
+    rightsBase: WASI_RIGHTS.FD_WRITE | WASI_RIGHTS.POLL_FD_READWRITE,
+  });
+  assert.equal(wrFd.err, WASI_ERRNO.SUCCESS);
+
+  const noPollFd = h.openPath(3, 'poll.txt', {
+    rightsBase: WASI_RIGHTS.FD_READ | WASI_RIGHTS.FD_WRITE,
+  });
+  assert.equal(noPollFd.err, WASI_ERRNO.SUCCESS);
+
+  const zeroFd = h.openPath(3, 'poll.txt', {
+    rightsBase: WASI_RIGHTS.FD_READ | WASI_RIGHTS.FD_WRITE | WASI_RIGHTS.POLL_FD_READWRITE,
+  });
+  assert.equal(zeroFd.err, WASI_ERRNO.SUCCESS);
+  assert.equal(h.api.fd_fdstat_set_rights(zeroFd.fd, 0n, 0n), WASI_ERRNO.SUCCESS);
+
+  const subs = [
+    { userdata: 101n, tag: WASI_EVENTTYPE.FD_READ, val: 9999 },         // nonexistent -> BADF
+    { userdata: 102n, tag: WASI_EVENTTYPE.FD_WRITE, val: 9999 },        // nonexistent -> BADF
+    { userdata: 103n, tag: WASI_EVENTTYPE.FD_READ, val: zeroFd.fd },    // zero rights -> NOTCAPABLE
+    { userdata: 104n, tag: WASI_EVENTTYPE.FD_WRITE, val: zeroFd.fd },   // zero rights -> NOTCAPABLE
+    { userdata: 105n, tag: WASI_EVENTTYPE.FD_READ, val: noPollFd.fd },  // missing POLL_FD_READWRITE -> NOTCAPABLE
+    { userdata: 106n, tag: WASI_EVENTTYPE.FD_WRITE, val: rdFd.fd },     // missing FD_WRITE -> NOTCAPABLE
+    { userdata: 107n, tag: WASI_EVENTTYPE.FD_READ, val: wrFd.fd },      // missing FD_READ -> NOTCAPABLE
+    { userdata: 108n, tag: WASI_EVENTTYPE.FD_READ, val: rdFd.fd },      // valid readable -> SUCCESS
+    { userdata: 109n, tag: WASI_EVENTTYPE.FD_WRITE, val: wrFd.fd },     // valid writable -> SUCCESS
+    { userdata: 110n, tag: WASI_EVENTTYPE.CLOCK, val: 1 },              // valid monotonic clock -> SUCCESS
+  ];
+
+  const inPtr = h.alloc(subs.length * 48);
+  const outPtr = h.alloc(subs.length * 32);
+  const neventsPtr = h.alloc(4);
+  const dv = new DataView(h.memory.buffer);
+  for (let i = 0; i < subs.length; i++) {
+    const base = inPtr + i * 48;
+    new Uint8Array(h.memory.buffer, base, 48).fill(0);
+    dv.setBigUint64(base + 0, subs[i].userdata, true);
+    dv.setUint8(base + 8, subs[i].tag);
+    dv.setUint32(base + 16, subs[i].val, true);
+  }
+
+  assert.equal(h.api.poll_oneoff(inPtr, outPtr, subs.length, neventsPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u32(neventsPtr), subs.length);
+
+  const expectedErrnos = [
+    WASI_ERRNO.BADF,
+    WASI_ERRNO.BADF,
+    WASI_ERRNO.NOTCAPABLE,
+    WASI_ERRNO.NOTCAPABLE,
+    WASI_ERRNO.NOTCAPABLE,
+    WASI_ERRNO.NOTCAPABLE,
+    WASI_ERRNO.NOTCAPABLE,
+    WASI_ERRNO.SUCCESS,
+    WASI_ERRNO.SUCCESS,
+    WASI_ERRNO.SUCCESS,
+  ];
+  for (let i = 0; i < subs.length; i++) {
+    const ev = outPtr + i * 32;
+    assert.equal(dv.getBigUint64(ev + 0, true), subs[i].userdata, `event ${i} userdata mismatch`);
+    assert.equal(dv.getUint16(ev + 8, true), expectedErrnos[i], `event ${i} errno mismatch`);
+    assert.equal(dv.getUint8(ev + 10), subs[i].tag, `event ${i} tag mismatch`);
+  }
+  // Valid FD_READ event reports remaining readable bytes
+  assert.equal(dv.getBigUint64(outPtr + 7 * 32 + 16, true), 10n);
+
+  // Invalid eventtype tag returns top-level INVAL
+  const badSubPtr = h.alloc(48);
+  new Uint8Array(h.memory.buffer, badSubPtr, 48).fill(0);
+  dv.setUint8(badSubPtr + 8, 99);
+  assert.equal(h.api.poll_oneoff(badSubPtr, outPtr, 1, neventsPtr), WASI_ERRNO.INVAL);
+
+  h.api.fd_close(rdFd.fd);
+  h.api.fd_close(wrFd.fd);
+  h.api.fd_close(noPollFd.fd);
+  h.api.fd_close(zeroFd.fd);
 }
 
 function testMemoryGrowInStdioCallbacksAndSocketsAndRoot() {
@@ -789,6 +939,7 @@ testRightsEnforcement();
 testInvalidWasmMemoryRanges();
 test64BitOffsetsAndFileSizeCeilings();
 testDirectoryRenameCyclesAndSymlinkTrailingSlash();
+testPollOneoffPerEventValidation();
 testMemoryGrowInStdioCallbacksAndSocketsAndRoot();
 
-console.log(JSON.stringify({ ok: true, tests: 11, writeBench: bench }));
+console.log(JSON.stringify({ ok: true, tests: 12, writeBench: bench }));
