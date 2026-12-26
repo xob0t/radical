@@ -55,14 +55,17 @@ set(RADICAL_DN2CPP_INCLUDES
 )
 
 separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
-set(RADICAL_DN2CPP_COMMON_FLAGS
-  ${_DN_OPT_LIST} -ffunction-sections -fdata-sections
+set(RADICAL_DN2CPP_ABI_FLAGS
+  -ffunction-sections -fdata-sections
   -fno-strict-aliasing -fwrapv -ffp-contract=off
   -fno-math-errno -fno-trapping-math -fexceptions
 )
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  list(APPEND RADICAL_DN2CPP_COMMON_FLAGS -fno-strict-overflow)
+  list(APPEND RADICAL_DN2CPP_ABI_FLAGS -fno-strict-overflow)
 endif()
+set(RADICAL_DN2CPP_COMMON_FLAGS
+  ${_DN_OPT_LIST} ${RADICAL_DN2CPP_ABI_FLAGS}
+)
 set(RADICAL_DN2CPP_FLAGS ${RADICAL_DN2CPP_COMMON_FLAGS} -g)
 
 if(NOT RADICAL_VITA_PREBUILT_ENGINE_SDK)
@@ -130,6 +133,92 @@ if(RADICAL_VITA_LTO)
   list(APPEND RADICAL_DN2CPP_GAME_CODE_OPTIONS -fno-lto)
 endif()
 
+# Collects sorted "relpath=sha256" lines for every Radical/dn2cpp/bdwgc header that affects
+# the managed-to-native binary ABI, registering each file in CMAKE_CONFIGURE_DEPENDS so
+# incremental builds re-run configure and catch ABI changes.
+function(_radical_dn2cpp_collect_abi_header_entries out_var)
+  set(_abi_entries "")
+  set(_il2cpp_hdr "${CMAKE_SOURCE_DIR}/runtime/scripting/il2cpp_api.h")
+  if(EXISTS "${_il2cpp_hdr}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_il2cpp_hdr}")
+    file(SHA256 "${_il2cpp_hdr}" _sha)
+    list(APPEND _abi_entries "radical/runtime/scripting/il2cpp_api.h=${_sha}")
+  endif()
+
+  foreach(_tree_spec
+      "radical/runtime/dn2cpp|${_RAD_DN}"
+      "dn2cpp/runtime/core|${_DN_CORE}"
+      "dn2cpp/bdwgc/include|${_DN_GC}/include")
+    string(REPLACE "|" ";" _parts "${_tree_spec}")
+    list(GET _parts 0 _prefix)
+    list(GET _parts 1 _root)
+    if(EXISTS "${_root}")
+      file(GLOB_RECURSE _hdrs CONFIGURE_DEPENDS RELATIVE "${_root}"
+        "${_root}/*.h" "${_root}/*.hpp" "${_root}/*.inc")
+      list(SORT _hdrs)
+      foreach(_rel IN LISTS _hdrs)
+        set(_abs "${_root}/${_rel}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_abs}")
+        file(SHA256 "${_abs}" _sha)
+        list(APPEND _abi_entries "${_prefix}/${_rel}=${_sha}")
+      endforeach()
+    endif()
+  endforeach()
+
+  list(SORT _abi_entries)
+  set(${out_var} "${_abi_entries}" PARENT_SCOPE)
+endfunction()
+
+# Computes a strict binary-compatibility ABI fingerprint for matching a prebuilt Radical Vita
+# Engine SDK against a game build. Hashes everything affecting binary ABI (system, processor,
+# ISA/tune/FPU modes, compiler ID & major version, target triple, ABI-relevant compiler flags,
+# dn2cpp defines and non-opt ABI flags, LTO mode, C++ standard, and all Radical/dn2cpp/bdwgc/
+# il2cpp_api.h headers) while excluding only explicitly permitted per-TU optimization knobs
+# (RADICAL_DN2CPP_OPT, RADICAL_DN2CPP_COLD_OPT) and sysroot include paths.
+function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
+  get_directory_property(_dir_defs COMPILE_DEFINITIONS)
+  if(RADICAL_VITA_LTO)
+    set(_vita_lto_norm "1")
+  else()
+    set(_vita_lto_norm "0")
+  endif()
+  string(REGEX REPLACE "^([0-9]+).*$" "\\1" _compiler_major "${CMAKE_CXX_COMPILER_VERSION}")
+  set(_abi_cxx_flags)
+  separate_arguments(_cxx_flags_list UNIX_COMMAND "${CMAKE_CXX_FLAGS}")
+  foreach(_flag IN LISTS _cxx_flags_list)
+    if(_flag MATCHES "^(-m(cpu|arch|tune|fpu|float-abi|thumb|arm)|-f(no-)?(short-enums|signed-char|unsigned-char|emulated-tls|exceptions|rtti|abi-version|pack-struct))")
+      list(APPEND _abi_cxx_flags "${_flag}")
+    endif()
+  endforeach()
+  set(_fp "radical_vita_sdk_compat_abi_v1\n")
+  string(APPEND _fp
+    "system=${CMAKE_SYSTEM_NAME}\n"
+    "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
+    "isa=${_VITA_ISA_MODE}\n"
+    "tune=${_VITA_TUNE_MODE}\n"
+    "fpu=${_VITA_FPU_MODE}\n"
+    "compiler_id=${CMAKE_CXX_COMPILER_ID}\n"
+    "compiler_major=${_compiler_major}\n"
+    "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
+    "abi_cxx_flags=${_abi_cxx_flags}\n"
+    "dir_defs=${_dir_defs}\n"
+    "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
+    "dn2cpp_abi_flags=${RADICAL_DN2CPP_ABI_FLAGS}\n"
+    "vita_lto=${_vita_lto_norm}\n"
+    "vita_lto_flag=${RADICAL_VITA_LTO_FLAG}\n"
+    "cxx_standard=17\n"
+    "cxx_extensions=ON\n"
+  )
+
+  _radical_dn2cpp_collect_abi_header_entries(_abi_entries)
+  foreach(_entry IN LISTS _abi_entries)
+    string(APPEND _fp "${_entry}\n")
+  endforeach()
+
+  string(SHA256 _digest "${_fp}")
+  set(${out_var} "${_digest}" PARENT_SCOPE)
+endfunction()
+
 # Computes a SHA-256 fingerprint of everything that affects the binary ABI of libradical_game_code.a:
 # the Radical/dn2cpp/bdwgc headers that generated code includes, the compiler and target, and the
 # effective compile defines and flags (including -fno-lto). Every hashed header is registered in
@@ -164,35 +253,7 @@ function(radical_dn2cpp_game_code_abi_fingerprint out_var)
     "cxx_extensions=ON\n"
   )
 
-  set(_abi_entries "")
-  set(_il2cpp_hdr "${CMAKE_SOURCE_DIR}/runtime/scripting/il2cpp_api.h")
-  if(EXISTS "${_il2cpp_hdr}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_il2cpp_hdr}")
-    file(SHA256 "${_il2cpp_hdr}" _sha)
-    list(APPEND _abi_entries "radical/runtime/scripting/il2cpp_api.h=${_sha}")
-  endif()
-
-  foreach(_tree_spec
-      "radical/runtime/dn2cpp|${_RAD_DN}"
-      "dn2cpp/runtime/core|${_DN_CORE}"
-      "dn2cpp/bdwgc/include|${_DN_GC}/include")
-    string(REPLACE "|" ";" _parts "${_tree_spec}")
-    list(GET _parts 0 _prefix)
-    list(GET _parts 1 _root)
-    if(EXISTS "${_root}")
-      file(GLOB_RECURSE _hdrs CONFIGURE_DEPENDS RELATIVE "${_root}"
-        "${_root}/*.h" "${_root}/*.hpp" "${_root}/*.inc")
-      list(SORT _hdrs)
-      foreach(_rel IN LISTS _hdrs)
-        set(_abs "${_root}/${_rel}")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_abs}")
-        file(SHA256 "${_abs}" _sha)
-        list(APPEND _abi_entries "${_prefix}/${_rel}=${_sha}")
-      endforeach()
-    endif()
-  endforeach()
-
-  list(SORT _abi_entries)
+  _radical_dn2cpp_collect_abi_header_entries(_abi_entries)
   foreach(_entry IN LISTS _abi_entries)
     string(APPEND _fp "${_entry}\n")
   endforeach()

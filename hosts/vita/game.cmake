@@ -135,29 +135,82 @@ else()
   radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
 endif()
 if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
-  if(NOT EXISTS "${RADICAL_VITA_PREBUILT_ENGINE_SDK}/sdk_manifest.cmake")
-    message(FATAL_ERROR
-      "RADICAL_VITA_PREBUILT_ENGINE_SDK=${RADICAL_VITA_PREBUILT_ENGINE_SDK} has no sdk_manifest.cmake")
-  endif()
-  include("${RADICAL_VITA_PREBUILT_ENGINE_SDK}/sdk_manifest.cmake")
+  option(RADICAL_NAVMESH "Read and query baked Unity NavMesh tiles with Detour" OFF)
+  option(RADICAL_PHYSICS3D "Build the PhysX backend and enable 3D physics support" OFF)
   set(_SDK_DIR "${RADICAL_VITA_PREBUILT_ENGINE_SDK}")
+  set(_SDK_MANIFEST "${_SDK_DIR}/sdk_manifest.cmake")
+  if(NOT EXISTS "${_SDK_MANIFEST}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK=${_SDK_DIR} has no sdk_manifest.cmake")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_SDK_MANIFEST}")
+  include("${_SDK_MANIFEST}")
   if(NOT RADICAL_SDK_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
     message(FATAL_ERROR
       "RADICAL_VITA_PREBUILT_ENGINE_SDK compiler mismatch: SDK=${RADICAL_SDK_COMPILER_ID}, current=${CMAKE_CXX_COMPILER_ID}")
   endif()
-  # Verify SDK ABI fingerprint against current dn2cpp/Radical headers and flags.
-  radical_dn2cpp_game_code_abi_fingerprint(_CURRENT_SDK_ABI_FP)
-  if(RADICAL_SDK_ABI_FINGERPRINT AND NOT RADICAL_SDK_ABI_FINGERPRINT STREQUAL _CURRENT_SDK_ABI_FP)
-    message(WARNING
-      "RADICAL_VITA_PREBUILT_ENGINE_SDK ABI fingerprint differs from current game-code flags "
-      "(SDK=${RADICAL_SDK_ABI_FINGERPRINT}, game=${_CURRENT_SDK_ABI_FP}); continuing because only game-code opt flags may differ")
+  # Fail closed if the SDK's strict compatibility ABI fingerprint is missing or mismatches.
+  radical_dn2cpp_game_code_compat_abi_fingerprint(_CURRENT_SDK_ABI_FP)
+  if(NOT DEFINED RADICAL_SDK_ABI_FINGERPRINT OR "${RADICAL_SDK_ABI_FINGERPRINT}" STREQUAL "")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK=${_SDK_DIR} sdk_manifest.cmake is missing required "
+      "RADICAL_SDK_ABI_FINGERPRINT; refusing unverified Engine SDK")
+  endif()
+  if(NOT RADICAL_SDK_ABI_FINGERPRINT STREQUAL _CURRENT_SDK_ABI_FP)
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK ABI fingerprint mismatch for ${_SDK_DIR}:\n"
+      "  SDK:     ${RADICAL_SDK_ABI_FINGERPRINT}\n"
+      "  current: ${_CURRENT_SDK_ABI_FP}\n"
+      "Rebuild the Engine SDK against the current Radical/dn2cpp/bdwgc ABI headers, compiler, and flags.")
+  endif()
+  # Validate GC and optional engine feature settings (fail closed on missing or mismatched values).
+  if(RADICAL_GC_INCREMENTAL)
+    set(_CUR_GC_INCREMENTAL_NORM "ON")
+  else()
+    set(_CUR_GC_INCREMENTAL_NORM "OFF")
+  endif()
+  if(RADICAL_PHYSICS3D)
+    set(_CUR_PHYSICS3D_NORM "ON")
+  else()
+    set(_CUR_PHYSICS3D_NORM "OFF")
+  endif()
+  if(RADICAL_NAVMESH)
+    set(_CUR_NAVMESH_NORM "ON")
+  else()
+    set(_CUR_NAVMESH_NORM "OFF")
+  endif()
+  if(NOT DEFINED RADICAL_SDK_GC_INCREMENTAL OR NOT RADICAL_SDK_GC_INCREMENTAL STREQUAL "${_CUR_GC_INCREMENTAL_NORM}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK RADICAL_GC_INCREMENTAL mismatch for ${_SDK_DIR}: "
+      "SDK=${RADICAL_SDK_GC_INCREMENTAL}, requested=${_CUR_GC_INCREMENTAL_NORM}")
+  endif()
+  if(NOT DEFINED RADICAL_SDK_GC_TIME_SLICE_MS OR NOT RADICAL_SDK_GC_TIME_SLICE_MS STREQUAL "${RADICAL_GC_TIME_SLICE_MS}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK RADICAL_GC_TIME_SLICE_MS mismatch for ${_SDK_DIR}: "
+      "SDK=${RADICAL_SDK_GC_TIME_SLICE_MS}, requested=${RADICAL_GC_TIME_SLICE_MS}")
+  endif()
+  if(NOT DEFINED RADICAL_SDK_PHYSICS3D OR NOT RADICAL_SDK_PHYSICS3D STREQUAL "${_CUR_PHYSICS3D_NORM}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK RADICAL_PHYSICS3D mismatch for ${_SDK_DIR}: "
+      "SDK=${RADICAL_SDK_PHYSICS3D}, requested=${_CUR_PHYSICS3D_NORM}")
+  endif()
+  if(NOT DEFINED RADICAL_SDK_NAVMESH OR NOT RADICAL_SDK_NAVMESH STREQUAL "${_CUR_NAVMESH_NORM}")
+    message(FATAL_ERROR
+      "RADICAL_VITA_PREBUILT_ENGINE_SDK RADICAL_NAVMESH mismatch for ${_SDK_DIR}: "
+      "SDK=${RADICAL_SDK_NAVMESH}, requested=${_CUR_NAVMESH_NORM}")
   endif()
   set(_TLSF_LICENSE_SRC "${_SDK_DIR}/tlsf-license.txt")
   if(NOT EXISTS "${_TLSF_LICENSE_SRC}")
     message(FATAL_ERROR "RADICAL_VITA_PREBUILT_ENGINE_SDK is missing tlsf-license.txt")
   endif()
+  if(NOT RADICAL_SDK_ARCHIVE_NAMES)
+    message(FATAL_ERROR "RADICAL_VITA_PREBUILT_ENGINE_SDK=${_SDK_DIR} sdk_manifest.cmake has empty RADICAL_SDK_ARCHIVE_NAMES")
+  endif()
   set(_SDK_EXTRA_ARCHIVES)
   foreach(_arch IN LISTS RADICAL_SDK_ARCHIVE_NAMES)
+    if(NOT EXISTS "${_SDK_DIR}/${_arch}")
+      message(FATAL_ERROR "RADICAL_VITA_PREBUILT_ENGINE_SDK=${_SDK_DIR} is missing staged archive ${_arch}")
+    endif()
     if(_arch STREQUAL "libradical_runtime.a" OR _arch STREQUAL "libradical_vita_host.a"
        OR _arch STREQUAL "libdn2cpp_vita_runtime.a" OR _arch STREQUAL "libdn2cpp_vita_gc.a")
       continue()
@@ -197,16 +250,33 @@ if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
       message(STATUS "Radical Vita engine SDK: linking prebuilt SDK from ${_SDK_DIR} (zero engine/host C++ compiles)")
     endif()
   else()
+    if(NOT RADICAL_SDK_TLSF_INCLUDE_DIR OR NOT EXISTS "${RADICAL_SDK_TLSF_INCLUDE_DIR}/tlsf.h")
+      message(FATAL_ERROR
+        "RADICAL_VITA_PREBUILT_ENGINE_SDK=${_SDK_DIR} is missing staged tlsf.h "
+        "(RADICAL_SDK_TLSF_INCLUDE_DIR='${RADICAL_SDK_TLSF_INCLUDE_DIR}') required to rebuild Vita host TUs")
+    endif()
+    set(_SDK_HOST_TLSF_DEFS "${RADICAL_SDK_TLSF_DEFINES}")
+    if(NOT _SDK_HOST_TLSF_DEFS)
+      set(_SDK_HOST_TLSF_DEFS "TLSF_USED_SIZE_SUPPORT=1")
+    endif()
     add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp hosts/vita/heap.cpp)
     set(_boot_mask "${CMAKE_CURRENT_LIST_DIR}/shader_boot.png")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_boot_mask}")
     file(READ "${_boot_mask}" _mask HEX)
     string(REGEX REPLACE "(..)" "0x\\1," _mask "${_mask}")
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shader_boot.inc" CONTENT "${_mask}")
-    target_include_directories(radical_vita_game PRIVATE runtime "${CMAKE_CURRENT_BINARY_DIR}")
-    target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
+    target_include_directories(radical_vita_game PRIVATE
+      runtime "${CMAKE_CURRENT_BINARY_DIR}" "${RADICAL_SDK_TLSF_INCLUDE_DIR}")
+    target_compile_definitions(radical_vita_game PRIVATE
+      RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB} ${_SDK_HOST_TLSF_DEFS})
     if(RADICAL_VITA_TEST_CONTROLS)
       target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
+    endif()
+    if(RADICAL_PHYSICS3D)
+      target_compile_definitions(radical_vita_game PRIVATE RADICAL_PHYSICS3D)
+    endif()
+    if(RADICAL_NAVMESH)
+      target_compile_definitions(radical_vita_game PRIVATE RADICAL_NAVMESH)
     endif()
     target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
     set(_HOST_SDK_LIB)
@@ -215,8 +285,12 @@ if(RADICAL_VITA_PREBUILT_ENGINE_SDK)
   target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
     -Wl,--wrap=_ZSt20__throw_system_errori
     -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
+  # Always keep host TUs and the empty link stub out of LTO (-fno-lto):
+  # - When rebuilding host TUs, game_main.cpp defines --wrap=abort / __throw_system_error.
+  # - When linking a pre-lowered native ARMv7 SDK object, sdk_link_stub.c must emit a native
+  #   ARMv7 ELF object (never LLVM bitcode) so the link path stays 100% non-LTO.
+  target_compile_options(radical_vita_game PRIVATE -fno-lto)
   if(RADICAL_VITA_LTO AND RADICAL_VITA_LTO_FLAG AND NOT _SDK_USE_PRELOWER)
-    target_compile_options(radical_vita_game PRIVATE -fno-lto)
     target_link_options(radical_vita_game PRIVATE ${RADICAL_VITA_LTO_FLAG})
   endif()
   if(_SDK_USE_PRELOWER)
