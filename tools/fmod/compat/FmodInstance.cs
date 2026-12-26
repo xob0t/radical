@@ -46,6 +46,7 @@ namespace Radical.Fmod
             public double EndDsp;
             public bool Triggered;
             public bool MidTailStolen;
+            public bool WasActiveBeforePause;
         }
 
         struct PausedAsyncVoice
@@ -344,6 +345,7 @@ namespace Radical.Fmod
             for (int i = 0; i < placements; i++)
             {
                 active[i] = false;
+                spawnAt[i] = double.PositiveInfinity;
                 snapshotUses[i] = null;
                 placementState[i] = new PlacementState { Leaf = -1 };
             }
@@ -361,6 +363,7 @@ namespace Radical.Fmod
         {
             for (int i = 0; i < placementState.Length; i++)
             {
+                spawnAt[i] = double.PositiveInfinity;
                 placementState[i].Leaf = -1;
                 placementState[i].OriginOffset = 0;
                 placementState[i].FadeInEnd = 0;
@@ -427,7 +430,7 @@ namespace Radical.Fmod
             }
         }
 
-        bool Holds(int[] slots, float[] minimum, float[] maximum)
+        bool Holds(int[] slots, float[] minimum, float[] maximum, bool[] invert)
         {
             for (int c = 0; c < slots.Length; c++)
             {
@@ -437,6 +440,7 @@ namespace Radical.Fmod
                 bool inside = data.discrete
                     ? value >= low && (value < high || (high <= low && value == low))
                     : value >= low && value <= high;
+                if (invert != null && c < invert.Length && invert[c]) inside = !inside;
                 if (!inside) return false;
             }
             return true;
@@ -1225,6 +1229,7 @@ namespace Radical.Fmod
             for (int i = 0; i < active.Length; i++)
             {
                 active[i] = false;
+                if (atStart) spawnAt[i] = double.PositiveInfinity;
                 placementState[i].EndDsp = 0;
                 placementState[i].Triggered = false;
                 placementState[i].MidTailStolen = false;
@@ -1293,7 +1298,7 @@ namespace Radical.Fmod
             fading = true;
             fadeStart = AudioSettings.dspTime;
             fadeEnd = fadeStart + release;
-            RefreshVoicePriorities();
+            RefreshVoicePriorities(fadeStart);
         }
 
         internal void Release()
@@ -1793,11 +1798,15 @@ namespace Radical.Fmod
         void ShiftPausedPlacementTimers(double now)
         {
             double pauseDelta = Math.Max(0.0, now - pausedAtDsp);
-            if (pauseDelta <= 0.0) return;
             for (int i = 0; i < placementState.Length; i++)
             {
-                if (placementState[i].Leaf < 0) continue;
-                placementState[i].AttackStartDsp += pauseDelta;
+                placementState[i].WasActiveBeforePause = active[i];
+                if (!active[i])
+                    spawnAt[i] = double.PositiveInfinity;
+                else if (pauseDelta > 0.0 && !double.IsPositiveInfinity(spawnAt[i]))
+                    spawnAt[i] += pauseDelta;
+                if (pauseDelta > 0.0 && placementState[i].Leaf >= 0)
+                    placementState[i].AttackStartDsp += pauseDelta;
             }
         }
 
@@ -2103,7 +2112,7 @@ namespace Radical.Fmod
                     if (State == STOPPED) return false;
                 }
             }
-            UpdateSnapshots(cursor);
+            UpdateSnapshots(cursor, now);
             for (int i = voices.Count - 1; i >= 0; i--)
             {
                 FmodVoice voice = voices[i];
@@ -2338,9 +2347,8 @@ namespace Radical.Fmod
             }
         }
 
-        void RefreshVoicePriorities()
+        void RefreshVoicePriorities(double now)
         {
-            double now = AudioSettings.dspTime;
             for (int i = 0; i < voices.Count; i++)
             {
                 FmodVoice voice = voices[i];
@@ -2348,7 +2356,7 @@ namespace Radical.Fmod
                 ApplyVoicePriority(voice, voiceFadingOut);
             }
             for (int c = 0; c < children.Count; c++)
-                if (ChildAlive(c)) children[c].RefreshVoicePriorities();
+                if (ChildAlive(c)) children[c].RefreshVoicePriorities(now);
         }
 
         void Mix(FmodVoice voice, double cursor, double now)
@@ -2527,7 +2535,7 @@ namespace Radical.Fmod
         bool TransitionConditionsHold(FmodTransitionData transition)
         {
             if (transition.stopping && !stopping) return false;
-            return Holds(transition.parameters, transition.minimum, transition.maximum);
+            return Holds(transition.parameters, transition.minimum, transition.maximum, transition.invert);
         }
 
         static bool TransitionChanceHolds(FmodTransitionData transition)
@@ -2671,6 +2679,7 @@ namespace Radical.Fmod
                     RemoveSnapshot(placement);
                     return;
                 case 2:
+                    spawnAt[placement] = double.PositiveInfinity;
                     return;
             }
             int epoch = placementState[placement].Epoch;
@@ -2811,7 +2820,7 @@ namespace Radical.Fmod
             {
                 FmodPlacementData p = placements[i];
                 if (!p.sheet || !active[i]) continue;
-                if (!Holds(p.parameters, p.minimum, p.maximum))
+                if (!Holds(p.parameters, p.minimum, p.maximum, p.invert))
                     EndPlacement(i, now, 0);
             }
             int[] order = (InstanceVoiceCap() > 0 || (IsEnvironment && FmodRuntime.MaxEnvStreams > 0))
@@ -2822,7 +2831,7 @@ namespace Radical.Fmod
                 int i = order != null ? order[idx] : idx;
                 FmodPlacementData p = placements[i];
                 if (!p.sheet || active[i]) continue;
-                if (!Holds(p.parameters, p.minimum, p.maximum)) continue;
+                if (!Holds(p.parameters, p.minimum, p.maximum, p.invert)) continue;
                 active[i] = true;
                 placementState[i].Epoch++;
                 placementState[i].EndDsp = 0;
@@ -2835,7 +2844,11 @@ namespace Radical.Fmod
                     placementState[i].FadeInEnd = 0;
                 }
                 bool loops = Instrument(i).loopCount != 0 || (placementState[i].Leaf >= 0 && FmodRuntime.Data.instruments[placementState[i].Leaf].loopCount != 0);
-                if (!(resuming && !loops)) Trigger(i, now, 0);
+                bool isScatter = Instrument(i).kind == 2;
+                bool shouldTrigger = isScatter
+                    ? (!resuming || !placementState[i].WasActiveBeforePause)
+                    : !(resuming && !loops);
+                if (shouldTrigger) Trigger(i, now, 0);
             }
         }
 
@@ -2844,9 +2857,17 @@ namespace Radical.Fmod
             FmodPlacementData[] placements = Event.Data.placements;
             for (int i = 0; i < placements.Length; i++)
             {
-                if (!active[i] || placements[i].sheet && !Holds(placements[i].parameters, placements[i].minimum, placements[i].maximum)) continue;
+                if (!active[i]) continue;
                 FmodInstrumentData instrument = Instrument(i);
-                if (instrument.kind != 2 || now < spawnAt[i]) continue;
+                if (instrument.kind != 2) continue;
+                FmodPlacementData p = placements[i];
+                if (p.parameters.Length > 0 && !Holds(p.parameters, p.minimum, p.maximum, p.invert)) continue;
+                if (now < spawnAt[i]) continue;
+                if (!p.sheet && !placementState[i].Triggered)
+                {
+                    Trigger(i, Math.Max(now, spawnAt[i]), 0);
+                    if (!placementState[i].Triggered || now < spawnAt[i]) continue;
+                }
                 if (instrument.children.Length > 0) Spawn(i, Math.Max(now, spawnAt[i]), 0);
                 spawnAt[i] = Math.Max(now, spawnAt[i]) + NextInterval(instrument);
             }
@@ -2859,7 +2880,7 @@ namespace Radical.Fmod
             return Math.Max(0.01, interval / rate);
         }
 
-        void UpdateSnapshots(double cursor)
+        void UpdateSnapshots(double cursor, double now)
         {
             for (int i = 0; i < snapshotUses.Length; i++)
             {
@@ -2873,7 +2894,7 @@ namespace Radical.Fmod
                     if (curve.property != 3) continue;
                     intensity *= Mathf.Clamp01(Evaluate(curve, curve.parameter < 0 ? (float)cursor : Parameter(curve.parameter)));
                 }
-                if (fading) intensity *= Mathf.Clamp01((float)((fadeEnd - AudioSettings.dspTime) / Math.Max(1e-4, fadeEnd - fadeStart)));
+                if (fading) intensity *= Mathf.Clamp01((float)((fadeEnd - now) / Math.Max(1e-4, fadeEnd - fadeStart)));
                 if (use.Intensity == intensity) continue;
                 use.Intensity = intensity;
                 FmodRuntime.BusesDirty = true;  // the lean mixer updates the buses only when something changed
@@ -2885,12 +2906,18 @@ namespace Radical.Fmod
             FmodPlacementData where = Event.Data.placements[placement];
             FmodInstrumentData instrument = Instrument(placement);
             bool resumeKeep = resuming && landed && segments == 1 && jumpFadeIn == 0 && placementState[placement].Leaf >= 0;
-            if (!where.sheet && where.parameters.Length > 0 && !Holds(where.parameters, where.minimum, where.maximum)) return;
+            if (instrument.kind == 2) spawnAt[placement] = double.PositiveInfinity;
+            if (!where.sheet && where.parameters.Length > 0 && !Holds(where.parameters, where.minimum, where.maximum, where.invert))
+            {
+                if (instrument.kind == 2) spawnAt[placement] = dsp;
+                return;
+            }
             if (!resumeKeep && instrument.probability < 100f && FmodRuntime.Rng.NextDouble() * 100.0 >= instrument.probability) return;
             if (!resumeKeep && instrument.delayMax > 0f) dsp += instrument.delayMin + FmodRuntime.Rng.NextDouble() * (instrument.delayMax - instrument.delayMin);
             switch (instrument.kind)
             {
                 case 2:
+                    placementState[placement].Triggered = true;
                     spawnAt[placement] = dsp;
                     return;
                 case 3:

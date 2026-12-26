@@ -701,6 +701,94 @@ class FmodBankFormatTests(unittest.TestCase):
         kinds = sorted(data["instruments"][pl["instrument"]]["kind"] for pl in parent["placements"])
         self.assertEqual(kinds, [3, 4])
 
+    def test_condition_invert_flag_parsing_and_export(self):
+        """OP_PARAMETER bit 0x100 sets invert=True and exports 'invert'; 0x5020/0x5220 omit it."""
+        g_p0, g_p1 = _guid(100), _guid(101)
+
+        def encode_condition(entries: list[tuple[bytes, int, float, float]]) -> bytes:
+            ops = bytearray()
+            for idx, (param_guid, flags, low, high) in enumerate(entries):
+                ops += struct.pack("<I", fb.OP_PARAMETER) + param_guid + struct.pack("<Iff", flags, low, high)
+                if idx > 0:
+                    ops += struct.pack("<I", fb.OP_AND)
+            return struct.pack("<I", len(ops)) + bytes(ops)
+
+        # Direct read_condition + Condition.parameters() checks
+        cond_inv = fb.read_condition(fb.Reader(encode_condition([(g_p0, 0x5120, 0.0, 0.0)])))
+        self.assertEqual(cond_inv.parameters(), [(g_p0, 0.0, 0.0, True)])
+
+        cond_norm_5020 = fb.read_condition(fb.Reader(encode_condition([(g_p0, 0x5020, 0.0, 0.0)])))
+        self.assertEqual(cond_norm_5020.parameters(), [(g_p0, 0.0, 0.0, False)])
+
+        cond_norm_5220 = fb.read_condition(fb.Reader(encode_condition([(g_p0, 0x5220, 1.0, 3.0)])))
+        self.assertEqual(cond_norm_5220.parameters(), [(g_p0, 1.0, 3.0, False)])
+
+        cond_mixed = fb.read_condition(
+            fb.Reader(encode_condition([(g_p0, 0x5020, 0.0, 1.0), (g_p1, 0x5120, 2.0, 5.0)]))
+        )
+        self.assertEqual(cond_mixed.parameters(), [(g_p0, 0.0, 1.0, False), (g_p1, 2.0, 5.0, True)])
+
+        # Builder export checks: inverted transitions/placements emit "invert", non-inverted omit it (zero diff).
+        bank = fb.Bank("Synthetic", _guid(1), [fb.Subsound(0, "s0", 48000, 2, 96000, 0)], 15)
+        root_bus, ev_in, ev_master = _guid(10), _guid(11), _guid(12)
+        for bg, kind, parent in ((root_bus, "MBSB", fb.ZERO), (ev_in, "IBSB", root_bus), (ev_master, "GBSB", ev_in)):
+            bank.buses[bg] = fb.Bus(bg, kind, parent, 2, [], 0, 0.0, 0.0, [], 0)
+
+        bank.parameters[g_p0] = fb.Parameter(g_p0, "State", 0, 0, 0.0, 10.0, 0.0, 0.0, [])
+        bank.parameters[g_p1] = fb.Parameter(g_p1, "Mode", fb.PARAM_DISCRETE, 0, 0.0, 5.0, 0.0, 0.0, [])
+
+        g_wav = _guid(20)
+        bank.waveforms[g_wav] = fb.Waveform(g_wav, "Synthetic", 0, 0, 0)
+
+        g_ev, g_tl = _guid(30), _guid(31)
+        g_l0, g_l1 = _guid(32), _guid(33)
+        g_i_norm, g_i_inv, g_i_sheet_inv = _guid(40), _guid(41), _guid(42)
+
+        for ig, cond in ((g_i_norm, cond_norm_5020), (g_i_inv, cond_inv), (g_i_sheet_inv, cond_mixed)):
+            bank.instruments[ig] = fb.Instrument(
+                ig, "single", g_ev, 0.0, 0.0, 0, 100.0, (0.0, 0.0), 0, ev_master, 2, 0, 0.0, cond, {}, waveform=g_wav
+            )
+
+        bank.layouts[g_l0] = fb.Layout(g_l0, g_p0, [], [], 0)
+        bank.layouts[g_l1] = fb.Layout(g_l1, g_p1, [g_i_sheet_inv], [], 0)
+
+        g_m0, g_m1 = _guid(50), _guid(51)
+        markers = [fb.Marker(g_m0, 0, "A", 0), fb.Marker(g_m1, 48000, "B", 0)]
+        transitions = [
+            fb.Transition(_guid(60), g_m1, 0, 48000, cond_inv, (0, 0), 100.0, 0, None),
+            fb.Transition(_guid(61), g_m0, 48000, 96000, cond_norm_5020, (0, 0), 100.0, 0, None),
+            fb.Transition(_guid(62), g_m0, 48000, 96000, cond_norm_5220, (0, 0), 100.0, 0, None),
+            fb.Transition(_guid(63), g_m1, 0, 48000, cond_mixed, (0, 0), 100.0, 0, None),
+        ]
+        bank.timelines[g_tl] = fb.Timeline(
+            g_tl,
+            [fb.Placement(g_i_norm, 0, 48000, False), fb.Placement(g_i_inv, 48000, 48000, False)],
+            markers,
+            transitions,
+            [],
+            [],
+            [],
+        )
+        bank.events[g_ev] = fb.Event(
+            g_ev, fb.ZERO, g_tl, ev_in, ev_master, 0, [g_l0, g_l1], 0, 0.0, [], [], 1.0, 20.0, {}, ["Synthetic"]
+        )
+        bank.strings = {root_bus: "bus:/", g_ev: "event:/CondTest"}
+
+        proj = fb.Project([bank], bank.strings, {k: getattr(bank, k) for k in fb.KINDS})
+        data = fr.Builder(proj).build()
+        ev = next(e for e in data["events"] if e["path"] == "event:/CondTest")
+
+        # Transitions: inverted has "invert", non-inverted (0x5020 / 0x5220) omits "invert"
+        self.assertEqual(ev["transitions"][0].get("invert"), [True])
+        self.assertNotIn("invert", ev["transitions"][1])
+        self.assertNotIn("invert", ev["transitions"][2])
+        self.assertEqual(ev["transitions"][3].get("invert"), [False, True])
+
+        # Placements (sync trigger + parameter sheet): inverted has "invert", normal omits it
+        self.assertNotIn("invert", ev["placements"][0])
+        self.assertEqual(ev["placements"][1].get("invert"), [True])
+        self.assertEqual(ev["placements"][2].get("invert"), [False, True])
+
 
 class FmodCSharpRuntimeTests(unittest.TestCase):
     def _run_csharp_harness(self, name: str, sources: list[Path], expected_token: str, unsafe: bool = True):
@@ -769,11 +857,19 @@ static class FmodJsonTest
         catch (FormatException) { threw = true; }
         Assert(threw, "trailing garbage after null must throw");
 
-        // Alias support: tempo/timeSignatureUpper/timeSignatureLower and marker region flag
+        // Alias support: tempo/timeSignatureUpper/timeSignatureLower, marker region flag, and optional invert arrays
         FmodData aliases = FmodJson.Deserialize(
             "{\"events\":[{\"markers\":[{\"name\":\"m\",\"position\":1000,\"region\":true}]," +
+            "\"placements\":[{\"parameters\":[0],\"minimum\":[0],\"maximum\":[0]}," +
+            "{\"parameters\":[0,1],\"minimum\":[0,2],\"maximum\":[0,5],\"invert\":[false,true]}]," +
+            "\"transitions\":[{\"start\":0,\"end\":48000,\"destination\":48000,\"parameters\":[0],\"minimum\":[0],\"maximum\":[0],\"invert\":[true]}," +
+            "{\"start\":48000,\"end\":96000,\"destination\":0,\"parameters\":[0],\"minimum\":[0],\"maximum\":[0]}]," +
             "\"tempos\":[{\"position\":0,\"tempo\":140,\"timeSignatureUpper\":6,\"timeSignatureLower\":8}]}]}");
         Assert(aliases.events[0].markers[0].region, "marker.region");
+        Assert(aliases.events[0].placements[0].invert != null && aliases.events[0].placements[0].invert.Length == 0, "placement missing invert normalized empty");
+        Assert(aliases.events[0].placements[1].invert.Length == 2 && !aliases.events[0].placements[1].invert[0] && aliases.events[0].placements[1].invert[1], "placement invert parsed");
+        Assert(aliases.events[0].transitions[0].invert.Length == 1 && aliases.events[0].transitions[0].invert[0], "transition invert parsed");
+        Assert(aliases.events[0].transitions[1].invert != null && aliases.events[0].transitions[1].invert.Length == 0, "transition missing invert normalized empty");
         Assert(Math.Abs(aliases.events[0].tempos[0].bpm - 140f) < 1e-4f, "tempo alias");
         Assert(aliases.events[0].tempos[0].upper == 6 && aliases.events[0].tempos[0].lower == 8, "timeSig aliases");
 
