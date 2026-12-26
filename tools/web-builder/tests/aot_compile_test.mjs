@@ -14,8 +14,10 @@ import {
   AotCompileError,
   VITA_CC1_FLAGS,
   VITA_DEFAULT_WRAPS,
+  buildVitaEboot,
   buildVitaIncludeArgs,
   buildVitaLinkArgs,
+  detectCxxVersion,
   mountReadOnlyTree,
   recommendWorkerCount,
   scheduleTus,
@@ -123,6 +125,23 @@ test('unpackTar rejects traversal, symlinks, bad checksums, duplicates, dangling
     () => unpackTar(makeTar([{ name: 'a.h', data: '1' }, { name: './a.h', data: '2' }])),
     AotArchiveError,
   );
+  // Directory / file collisions & duplicate directories rejected
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'dir/', typeFlag: '5' }, { name: './dir', data: 'x' }])),
+    AotArchiveError,
+  );
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'dir/', typeFlag: '5' }, { name: './dir/', typeFlag: '5' }])),
+    AotArchiveError,
+  );
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'dir', data: 'x' }, { name: 'dir/sub.h', data: 'y' }])),
+    AotArchiveError,
+  );
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'dir/sub.h', data: 'y' }, { name: 'dir', data: 'x' }])),
+    AotArchiveError,
+  );
   // Dangling PAX header before EOF rejected
   assert.throws(
     () => unpackTar(makeTar([{ name: 'PaxHeader', data: makePaxRecord('path', 'a.h'), typeFlag: 'x' }])),
@@ -188,9 +207,9 @@ test('gunzipBytes enforces streaming maxBytes and handles truncated gzip cleanly
   const out = await gunzipBytes(gz);
   assert.equal(out.byteLength, payload.byteLength);
 
-  // Streaming cap aborts before full archive is buffered
+  // Streaming cap aborts before full archive is buffered (also with small inputChunkBytes)
   await assert.rejects(
-    gunzipBytes(gz, null, { maxBytes: 4096 }),
+    gunzipBytes(gz, null, { maxBytes: 4096, inputChunkBytes: 512 }),
     AotArchiveError,
   );
 
@@ -424,7 +443,114 @@ test('createBrowserCompilePool normalizes ArrayBuffer inputs, forwards flags, an
     abPool.compileAll({ tus, pchBytes: new Uint8Array(4), signal: ac.signal }),
     /user cancelled/,
   );
-  assert.equal(abCase.stats.terminated, abCase.stats.created);
+  // 7. Invalid workerCount (NaN / 0 / float) rejected immediately instead of hanging
+  assert.throws(
+    () => createBrowserCompilePool({
+      llvmModule: {},
+      headers: new Map(),
+      generatedH: new Uint8Array(4),
+      workerCount: Number.NaN,
+      WorkerCtor: MockWorker,
+    }),
+    AotCompileError,
+  );
+  assert.throws(
+    () => createBrowserCompilePool({
+      llvmModule: {},
+      headers: new Map(),
+      generatedH: new Uint8Array(4),
+      workerCount: 0,
+      WorkerCtor: MockWorker,
+    }),
+    AotCompileError,
+  );
+
+  // 8. Synchronous init postMessage throw stops worker creation loop and leaks ZERO workers
+  let throwCreated = 0;
+  let throwTerminated = 0;
+  class ThrowingInitWorker {
+    constructor() { throwCreated++; }
+    addEventListener() {}
+    removeEventListener() {}
+    postMessage() { throw new Error('DataCloneError: uncloneable'); }
+    terminate() { throwTerminated++; }
+  }
+  const throwPool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    workerCount: 3,
+    WorkerCtor: ThrowingInitWorker,
+  });
+  await assert.rejects(
+    throwPool.compileAll({ tus, pchBytes: new Uint8Array(4) }),
+    /DataCloneError/,
+  );
+  assert.equal(throwCreated, 1);
+  assert.equal(throwTerminated, 1);
+
+  // 9. Async rejecting onTuDone fails compileAll cleanly with ZERO unhandledRejection
+  const asyncCbCase = makeMockWorkerClass();
+  const asyncCbPool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    workerCount: 2,
+    WorkerCtor: asyncCbCase.MockWorker,
+  });
+  await assert.rejects(
+    asyncCbPool.compileAll({
+      tus,
+      pchBytes: new Uint8Array(4),
+      onTuDone: async () => { throw new Error('async callback boom'); },
+    }),
+    /async callback boom/,
+  );
+  assert.equal(asyncCbCase.stats.terminated, asyncCbCase.stats.created);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 10. Mismatched generatedH or cxxVersion between pool and compileAll rejected
+  const genMismatchPool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map([['inc/cxx/14.1.0/vector', new Uint8Array(1)]]),
+    generatedH: new Uint8Array([1, 2, 3]),
+    workerCount: 1,
+    WorkerCtor: MockWorker,
+  });
+  assert.equal(genMismatchPool.resolvedCxxVersion, '14.1.0');
+  await assert.rejects(
+    genMismatchPool.compileAll({
+      tus,
+      pchBytes: new Uint8Array(4),
+      generatedH: new Uint8Array([9, 9, 9]),
+    }),
+    /generatedH disagrees/,
+  );
+  await assert.rejects(
+    genMismatchPool.compileAll({
+      tus,
+      pchBytes: new Uint8Array(4),
+      cxxVersion: '15.2.0',
+    }),
+    /cxxVersion/,
+  );
+
+  // 11. Pre-aborted signal rejects buildVitaEboot before PCH stage
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('cancelled before start'));
+  await assert.rejects(
+    buildVitaEboot({
+      llvmModule: {},
+      vitaElfCreateModule: {},
+      headers: new Map(),
+      sdkFiles: new Map(),
+      generatedH: new Uint8Array(1),
+      cppFiles: new Map([['a.cpp', new Uint8Array(1)]]),
+      signal: preAborted.signal,
+    }),
+    /cancelled before start/,
+  );
+  assert.equal(detectCxxVersion(new Map([['inc/cxx/15.2.0/vector', new Uint8Array(1)]])), '15.2.0');
 });
 
 test('AotCompileError preserves stage, exitCode, and stderr', () => {

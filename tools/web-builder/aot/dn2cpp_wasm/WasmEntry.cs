@@ -46,6 +46,21 @@ public static partial class RadicalDn2CppWasmExports
         return false;
     }
 
+    private static IEnumerable<string> ReadAssemblyReferences(string dllPath)
+    {
+        using var fs = File.OpenRead(dllPath);
+        using var pe = new PEReader(fs);
+        if (!pe.HasMetadata)
+            return Array.Empty<string>();
+        var reader = pe.GetMetadataReader();
+        var names = new List<string>(reader.AssemblyReferences.Count);
+        foreach (var arh in reader.AssemblyReferences)
+        {
+            names.Add(reader.GetString(reader.GetAssemblyReference(arh).Name));
+        }
+        return names;
+    }
+
     private static bool TryResolveReferences(
         string inputPath,
         List<string> refs,
@@ -65,8 +80,10 @@ public static partial class RadicalDn2CppWasmExports
         {
             Path.GetFileName(inputPath),
         };
-        bool hasCoreLib = Path.GetFileName(inputPath)
-            .Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase);
+        string? coreLibPath = Path.GetFileName(inputPath)
+            .Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase)
+            ? inputPath
+            : null;
         bool hasRuntimeShim = Path.GetFileName(inputPath)
             .Equals("Dn2Cpp.Runtime.dll", StringComparison.OrdinalIgnoreCase);
 
@@ -82,7 +99,7 @@ public static partial class RadicalDn2CppWasmExports
                 continue;
             resolvedRefs.Add(rawRef);
             if (fileName.Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase))
-                hasCoreLib = true;
+                coreLibPath = rawRef;
             if (fileName.Equals("Dn2Cpp.Runtime.dll", StringComparison.OrdinalIgnoreCase))
                 hasRuntimeShim = true;
         }
@@ -95,11 +112,12 @@ public static partial class RadicalDn2CppWasmExports
             if (File.Exists(baseShim))
             {
                 resolvedRefs.Add(baseShim);
+                seenFileNames.Add(Path.GetFileName(baseShim));
                 hasRuntimeShim = true;
             }
         }
 
-        if (!hasCoreLib)
+        if (coreLibPath is null)
         {
             error = "error: browser WASM transpilation requires an explicit System.Private.CoreLib.dll "
                 + "in references (AutoRef is disabled because Assembly.Location is unavailable in WASM)";
@@ -109,6 +127,61 @@ public static partial class RadicalDn2CppWasmExports
         {
             error = "error: browser WASM transpilation requires Dn2Cpp.Runtime.dll in references "
                 + "or next to the runtime in AppContext.BaseDirectory";
+            return false;
+        }
+
+        // Resolve the transitive BCL/framework reference closure from the directory containing
+        // System.Private.CoreLib.dll so AutoRef=false never leaves referenced framework assemblies
+        // unloaded. Fail with an actionable diagnostic if any referenced framework assembly is missing.
+        string? bclDir = Path.GetDirectoryName(coreLibPath);
+        var loadedNames = new HashSet<string>(
+            seenFileNames.Select(Path.GetFileNameWithoutExtension)!,
+            StringComparer.OrdinalIgnoreCase);
+        var queue = new Queue<string>();
+        queue.Enqueue(inputPath);
+        foreach (string r in resolvedRefs) queue.Enqueue(r);
+
+        var missingFramework = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (queue.Count > 0)
+        {
+            string cur = queue.Dequeue();
+            IEnumerable<string> asmRefs;
+            try
+            {
+                asmRefs = ReadAssemblyReferences(cur);
+            }
+            catch (Exception ex)
+            {
+                error = $"error: failed to read PE metadata from {cur}: {ex.Message}";
+                return false;
+            }
+
+            foreach (string refName in asmRefs)
+            {
+                if (loadedNames.Contains(refName)) continue;
+                if (!RadicalCallIntrinsics.IsCoreLibOrBcl(refName)) continue;
+
+                string? candidate = !string.IsNullOrEmpty(bclDir)
+                    ? Path.Combine(bclDir, refName + ".dll")
+                    : null;
+                if (candidate is not null && File.Exists(candidate))
+                {
+                    loadedNames.Add(refName);
+                    seenFileNames.Add(refName + ".dll");
+                    resolvedRefs.Add(candidate);
+                    queue.Enqueue(candidate);
+                }
+                else
+                {
+                    missingFramework.Add(refName + ".dll");
+                }
+            }
+        }
+
+        if (missingFramework.Count > 0)
+        {
+            error = "error: missing required .NET framework reference assemblies next to "
+                + $"{coreLibPath}: {string.Join(", ", missingFramework)}";
             return false;
         }
 

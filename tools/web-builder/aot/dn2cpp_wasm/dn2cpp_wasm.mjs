@@ -4,16 +4,27 @@
 import { dotnet } from './_framework/dotnet.js';
 
 export async function createDn2CppWasm({ onStdout = null, onStderr = null } = {}) {
+  const stdoutLines = [];
+  const stderrLines = [];
   const runtime = await dotnet
     .withModuleConfig({
-      print: (line) => { if (typeof onStdout === 'function') onStdout(line); },
-      printErr: (line) => { if (typeof onStderr === 'function') onStderr(line); },
+      print: (line) => {
+        stdoutLines.push(line);
+        if (typeof onStdout === 'function') onStdout(line);
+      },
+      printErr: (line) => {
+        stderrLines.push(line);
+        if (typeof onStderr === 'function') onStderr(line);
+        else console.error(`[dn2cpp-wasm] ${line}`);
+      },
     })
     .create();
   const asmExports = await runtime.getAssemblyExports('dn2cpp.dll');
-  return {
+  const api = {
     runtime,
     FS: runtime.Module.FS,
+    lastStdout: '',
+    lastStderr: '',
     transpile({
       inputPath,
       references = [],
@@ -27,7 +38,9 @@ export async function createDn2CppWasm({ onStdout = null, onStderr = null } = {}
       keepUiToolkit = false,
       splitBytes = 1 << 20,
     }) {
-      return asmExports.RadicalDn2CppWasmExports.Transpile(
+      stdoutLines.length = 0;
+      stderrLines.length = 0;
+      const rc = asmExports.RadicalDn2CppWasmExports.Transpile(
         inputPath,
         references.join('\n'),
         outDir,
@@ -40,6 +53,10 @@ export async function createDn2CppWasm({ onStdout = null, onStderr = null } = {}
         Boolean(keepUiToolkit),
         splitBytes,
       );
+      api.lastStdout = stdoutLines.join('\n');
+      api.lastStderr = stderrLines.join('\n');
+      return rc;
     },
   };
+  return api;
 }

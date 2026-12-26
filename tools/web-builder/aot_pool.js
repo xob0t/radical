@@ -3,7 +3,7 @@
 // across workers with zero-copy .o buffer transfers back to the coordinator.
 'use strict';
 
-import { AotCompileError, recommendWorkerCount } from './aot_compile.js';
+import { AotCompileError, detectCxxVersion, recommendWorkerCount } from './aot_compile.js';
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -34,6 +34,14 @@ function maybeShareBuffer(input) {
     return new Uint8Array(sab);
   }
   return bytes;
+}
+
+function bytesEqual(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function arraysEqual(a, b) {
@@ -69,17 +77,25 @@ export function createBrowserCompilePool({
   if (typeof WorkerCtor !== 'function') {
     throw new Error('createBrowserCompilePool requires globalThis.Worker (browser environment)');
   }
-  const count = Math.max(1, Math.floor(workerCount));
+  if (!Number.isInteger(workerCount) || workerCount < 1) {
+    throw new AotCompileError(`invalid workerCount: ${workerCount} (expected positive integer)`, {
+      stage: 'compile',
+    });
+  }
+  const count = workerCount;
   const sharedGenH = maybeShareBuffer(generatedH);
   const poolExtraFlags = extraFlags === null || extraFlags === undefined ? null : [...extraFlags];
-  const poolCxxVersion = cxxVersion === undefined ? null : cxxVersion;
+  const poolExplicitCxxVersion = cxxVersion === undefined ? null : cxxVersion;
+  const poolResolvedCxxVersion = detectCxxVersion(headers, poolExplicitCxxVersion);
 
   return {
     workerCount: count,
+    resolvedCxxVersion: poolResolvedCxxVersion,
 
     async compileAll({
       tus,
       pchBytes,
+      generatedH: callGeneratedH = null,
       extraFlags: callExtraFlags = null,
       cxxVersion: callCxxVersion = null,
       onTuDone = null,
@@ -91,6 +107,16 @@ export function createBrowserCompilePool({
         throw abortReason(signal);
       }
 
+      if (callGeneratedH !== null && callGeneratedH !== undefined) {
+        const callGenBytes = toUint8(callGeneratedH);
+        if (!bytesEqual(sharedGenH, callGenBytes)) {
+          throw new AotCompileError(
+            'compilePool generatedH disagrees with buildVitaEboot generatedH (would diverge from PCH)',
+            { stage: 'compile' },
+          );
+        }
+      }
+
       const normCallFlags = callExtraFlags === null || callExtraFlags === undefined ? null : [...callExtraFlags];
       if (poolExtraFlags !== null && normCallFlags !== null && !arraysEqual(poolExtraFlags, normCallFlags)) {
         throw new AotCompileError(
@@ -98,14 +124,19 @@ export function createBrowserCompilePool({
           { stage: 'compile' },
         );
       }
-      if (poolCxxVersion !== null && callCxxVersion !== null && poolCxxVersion !== callCxxVersion) {
+      if (
+        callCxxVersion !== null &&
+        callCxxVersion !== undefined &&
+        poolResolvedCxxVersion !== null &&
+        poolResolvedCxxVersion !== callCxxVersion
+      ) {
         throw new AotCompileError(
-          `compilePool cxxVersion (${poolCxxVersion}) disagrees with buildVitaEboot cxxVersion (${callCxxVersion})`,
+          `compilePool cxxVersion (${poolResolvedCxxVersion}) disagrees with buildVitaEboot cxxVersion (${callCxxVersion})`,
           { stage: 'compile' },
         );
       }
       const effExtraFlags = normCallFlags ?? poolExtraFlags ?? [];
-      const effCxxVersion = callCxxVersion ?? poolCxxVersion ?? null;
+      const effCxxVersion = callCxxVersion ?? poolResolvedCxxVersion ?? null;
 
       if (!Array.isArray(tus) || tus.length === 0) {
         return [];
@@ -188,14 +219,23 @@ export function createBrowserCompilePool({
           signal.addEventListener('abort', onAbort, { once: true });
         }
 
-        // Phase 1: Boot and initialize all workers in parallel with deadline + error/messageerror guards.
+        // Phase 1: Boot and initialize all workers in parallel with immediate stop on settlement.
         const initPromises = [];
         for (let i = 0; i < actualWorkers; i++) {
+          if (settled) break;
           let w;
           try {
             w = new WorkerCtor(workerUrl, { type: 'module' });
           } catch (err) {
             failAll(err);
+            return;
+          }
+          if (settled) {
+            try {
+              w.terminate();
+            } catch {
+              // ignore
+            }
             return;
           }
           workers.push(w);
@@ -259,7 +299,9 @@ export function createBrowserCompilePool({
               }
             }),
           );
+          if (settled) return;
         }
+        if (settled) return;
 
         // Phase 2: Dynamic work-stealing queue across the initialized worker pool.
         Promise.all(initPromises).then(() => {
@@ -267,9 +309,18 @@ export function createBrowserCompilePool({
           let cursor = 0;
           let completed = 0;
           let workersDone = 0;
+          const pendingCallbacks = new Set();
           const results = new Array(tus.length);
 
+          function maybeFinish() {
+            if (settled) return;
+            if (workersDone === workers.length && pendingCallbacks.size === 0) {
+              succeedAll(results);
+            }
+          }
+
           for (const w of workers) {
+            if (settled) break;
             let activeIdx = -1;
             let activeId = -1;
             let activeTimer = null;
@@ -301,9 +352,7 @@ export function createBrowserCompilePool({
                 if (cursor >= tus.length) {
                   cleanup();
                   workersDone++;
-                  if (workersDone === workers.length) {
-                    succeedAll(results);
-                  }
+                  maybeFinish();
                   return;
                 }
                 activeIdx = cursor++;
@@ -357,7 +406,20 @@ export function createBrowserCompilePool({
                 };
                 completed++;
                 if (typeof onTuDone === 'function') {
-                  onTuDone(completed, tus.length, data.name);
+                  const ret = onTuDone(completed, tus.length, data.name);
+                  if (ret && typeof ret.then === 'function') {
+                    const tracked = Promise.resolve(ret).then(
+                      () => {
+                        pendingCallbacks.delete(tracked);
+                        maybeFinish();
+                      },
+                      (err) => {
+                        pendingCallbacks.delete(tracked);
+                        failAll(err);
+                      },
+                    );
+                    pendingCallbacks.add(tracked);
+                  }
                 }
                 dispatchNext();
               } catch (err) {

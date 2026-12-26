@@ -5,6 +5,7 @@
 const TAR_BLOCK = 512;
 const DEFAULT_MAX_FILES = 20000;
 const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+const GUNZIP_INPUT_CHUNK_BYTES = 64 * 1024;
 const TEXT_DECODER = new TextDecoder('utf-8');
 const SAFE_TAR_PATH_RE = /^[A-Za-z0-9_.+-]+(\/[A-Za-z0-9_.+-]+)*$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -82,11 +83,23 @@ export async function verifyArtifactBytes(bytes, spec, label = 'artifact') {
 
 /**
  * Decompresses gzip bytes using standard DecompressionStream('gzip') (or caller-provided gunzip),
- * enforcing `maxBytes` during streaming so oversized archives cannot exhaust memory before validation.
+ * feeding bounded compressed chunks with backpressure and enforcing `maxBytes` during streaming so
+ * oversized archives cannot exhaust browser memory (including Chromium's InflateTransformer).
+ *
+ * When a custom `gunzipFn` is supplied, it receives `(bytes, { maxBytes })` and MUST enforce
+ * `maxBytes` internally (e.g. `zlib.gunzipSync(buf, { maxOutputLength: maxBytes })`); the returned
+ * buffer is also checked against `maxBytes` as a defense-in-depth guard.
  */
-export async function gunzipBytes(gzBytes, gunzipFn = null, { maxBytes = DEFAULT_MAX_TOTAL_BYTES } = {}) {
+export async function gunzipBytes(
+  gzBytes,
+  gunzipFn = null,
+  { maxBytes = DEFAULT_MAX_TOTAL_BYTES, inputChunkBytes = GUNZIP_INPUT_CHUNK_BYTES } = {},
+) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new AotArchiveError(`invalid maxBytes limit: ${maxBytes}`);
+  }
+  if (!Number.isSafeInteger(inputChunkBytes) || inputChunkBytes < 1) {
+    throw new AotArchiveError(`invalid inputChunkBytes: ${inputChunkBytes}`);
   }
   const view = toUint8Array(gzBytes);
   if (typeof gunzipFn === 'function') {
@@ -105,19 +118,31 @@ export async function gunzipBytes(gzBytes, gunzipFn = null, { maxBytes = DEFAULT
     typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer
       ? new Uint8Array(view)
       : view;
+
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
   const reader = ds.readable.getReader();
 
-  // Attach error handler immediately so an early reader failure or stream abort never leaves
-  // an unhandled rejection from the writable side (e.g. truncated gzip on Node / Chromium).
+  let stopWriting = false;
   let writeError = null;
-  const writePromise = writer
-    .write(copy)
-    .then(() => writer.close())
-    .catch((err) => {
-      writeError = err;
-    });
+  const writePromise = (async () => {
+    try {
+      for (let off = 0; off < copy.byteLength; off += inputChunkBytes) {
+        if (stopWriting) return;
+        const end = Math.min(off + inputChunkBytes, copy.byteLength);
+        await writer.ready;
+        if (stopWriting) return;
+        await writer.write(copy.subarray(off, end));
+      }
+      if (!stopWriting) {
+        await writer.close();
+      }
+    } catch (err) {
+      if (!stopWriting) {
+        writeError = err;
+      }
+    }
+  })();
 
   const chunks = [];
   let total = 0;
@@ -128,6 +153,7 @@ export async function gunzipBytes(gzBytes, gunzipFn = null, { maxBytes = DEFAULT
       if (done) break;
       const chunk = toUint8Array(value);
       if (total + chunk.byteLength > maxBytes) {
+        stopWriting = true;
         const limitErr = new AotArchiveError(
           `decompressed archive exceeds maxBytes (${total + chunk.byteLength} > ${maxBytes})`,
         );
@@ -139,10 +165,12 @@ export async function gunzipBytes(gzBytes, gunzipFn = null, { maxBytes = DEFAULT
       total += chunk.byteLength;
     }
   } catch (err) {
+    stopWriting = true;
     readError = err;
     await reader.cancel(err).catch(() => {});
     await writer.abort(err).catch(() => {});
   } finally {
+    stopWriting = true;
     await writePromise;
     try {
       reader.releaseLock();
@@ -275,10 +303,24 @@ function sanitizeTarEntryPath(rawPath) {
   return p;
 }
 
+function registerAncestors(cleanPath, files, implicitDirs) {
+  const parts = cleanPath.split('/');
+  let cur = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = cur ? `${cur}/${parts[i]}` : parts[i];
+    if (files.has(cur)) {
+      throw new AotArchiveError(
+        `tar path conflict: ${JSON.stringify(cleanPath)} traverses regular file ${JSON.stringify(cur)}`,
+      );
+    }
+    implicitDirs.add(cur);
+  }
+}
+
 /**
  * Unpacks an uncompressed POSIX ustar/PAX/GNU-longname tar buffer into a Map<relPath, Uint8Array>.
  * Rejects symlinks, hardlinks, device nodes, absolute paths, `..` traversals, duplicate paths,
- * dangling extended headers, and non-zero trailing data after end-of-archive blocks.
+ * file/directory path collisions, dangling extended headers, and non-zero trailing data after EOF.
  */
 export function unpackTar(
   tarBytes,
@@ -291,6 +333,8 @@ export function unpackTar(
     );
   }
   const files = new Map();
+  const explicitDirs = new Set();
+  const implicitDirs = new Set();
   let entryCount = 0;
   let totalBytes = 0;
   let off = 0;
@@ -303,7 +347,6 @@ export function unpackTar(
       if (pendingPax !== null || pendingLongName !== null) {
         throw new AotArchiveError('dangling PAX/GNU extended header before end-of-archive');
       }
-      // Standard tar end-of-archive: at least two consecutive zero blocks, followed only by zero padding.
       if (off + 2 * TAR_BLOCK > bytes.byteLength || !isZeroBlock(bytes, off + TAR_BLOCK)) {
         throw new AotArchiveError(`invalid single zero block at offset ${off}`);
       }
@@ -357,7 +400,6 @@ export function unpackTar(
       if (pendingPax !== null || pendingLongName !== null) {
         throw new AotArchiveError('dangling PAX/GNU header before global PAX header');
       }
-      // Validate syntax of global PAX header even though metadata is ignored.
       parsePaxRecords(payload);
       continue;
     }
@@ -382,8 +424,18 @@ export function unpackTar(
     }
 
     if (typeChar === '5') {
-      // Directory entry: validate path if non-root, no payload stored.
-      sanitizeTarEntryPath(rawName);
+      const cleanDir = sanitizeTarEntryPath(rawName);
+      if (cleanDir) {
+        if (files.has(cleanDir)) {
+          throw new AotArchiveError(`tar directory conflicts with regular file: ${JSON.stringify(cleanDir)}`);
+        }
+        if (explicitDirs.has(cleanDir)) {
+          throw new AotArchiveError(`duplicate tar directory entry: ${JSON.stringify(cleanDir)}`);
+        }
+        registerAncestors(cleanDir, files, implicitDirs);
+        explicitDirs.add(cleanDir);
+        implicitDirs.add(cleanDir);
+      }
       continue;
     }
     if (typeChar !== '0') {
@@ -399,11 +451,15 @@ export function unpackTar(
     if (files.has(cleanPath)) {
       throw new AotArchiveError(`duplicate tar entry path: ${JSON.stringify(cleanPath)}`);
     }
+    if (explicitDirs.has(cleanPath) || implicitDirs.has(cleanPath)) {
+      throw new AotArchiveError(`tar regular file conflicts with directory: ${JSON.stringify(cleanPath)}`);
+    }
+    registerAncestors(cleanPath, files, implicitDirs);
+
     totalBytes += size;
     if (totalBytes > maxTotalBytes) {
       throw new AotArchiveError(`tar archive exceeds maxTotalBytes (${maxTotalBytes})`);
     }
-    // Copy slice so callers can drop the full decompressed tar buffer cleanly.
     files.set(cleanPath, new Uint8Array(payload));
   }
 
@@ -433,7 +489,6 @@ export async function unpackTarGz(
   } = {},
 ) {
   const verified = await verifyArtifactBytes(gzBytes, spec, label);
-  // Default archive byte cap covers file payload limit plus reasonable TAR header/padding overhead.
   const archiveCap =
     maxArchiveBytes !== null && maxArchiveBytes !== undefined
       ? maxArchiveBytes

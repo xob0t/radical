@@ -181,20 +181,25 @@ function validateFlatFilename(rawName, label, stage = 'vfs') {
 }
 
 /**
+ * Resolves the libstdc++ GCC version folder (e.g. `cxx/15.2.0`) from the header map when not
+ * explicitly provided. Shared between PCH compilation and parallel worker compilation so both
+ * stages always agree on include search paths.
+ */
+export function detectCxxVersion(headers, cxxVersion = null) {
+  if (cxxVersion) return cxxVersion;
+  for (const [rel] of normalizeMapEntries(headers)) {
+    const m = /^(?:inc\/)?cxx\/([^/]+)\//.exec(rel);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/**
  * Builds the Clang -cc1 include search arguments for Radical's packaged web-sdk header tree.
  * Auto-detects the libstdc++ GCC version folder (e.g. `cxx/15.2.0`) from the header map.
  */
 export function buildVitaIncludeArgs(headers, { cxxVersion = null, srcDir = '/src', sdkIncDir = '/sdk/inc' } = {}) {
-  let ver = cxxVersion;
-  if (!ver) {
-    for (const [rel] of normalizeMapEntries(headers)) {
-      const m = /^(?:inc\/)?cxx\/([^/]+)\//.exec(rel);
-      if (m) {
-        ver = m[1];
-        break;
-      }
-    }
-  }
+  const ver = detectCxxVersion(headers, cxxVersion);
   const args = [
     `-I${srcDir}`,
     `-I${sdkIncDir}/radical`,
@@ -521,17 +526,42 @@ export async function buildVitaEboot({
   onProgress = null,
 }) {
   const emit = typeof onProgress === 'function' ? onProgress : () => {};
+  const checkCancelled = (stage) => {
+    if (signal && signal.aborted) {
+      const msg = signal.reason instanceof Error
+        ? signal.reason.message
+        : (signal.reason ? String(signal.reason) : 'compilation cancelled');
+      throw new AotCompileError(msg, { stage });
+    }
+  };
+
+  checkCancelled('pch');
   const tStart = performance.now();
+  const genHBytes = toBytes(generatedH);
+  const resolvedCxxVersion = detectCxxVersion(headers, cxxVersion);
+  if (
+    compilePool &&
+    compilePool.resolvedCxxVersion !== undefined &&
+    compilePool.resolvedCxxVersion !== null &&
+    resolvedCxxVersion !== null &&
+    compilePool.resolvedCxxVersion !== resolvedCxxVersion
+  ) {
+    throw new AotCompileError(
+      `compilePool cxxVersion (${compilePool.resolvedCxxVersion}) disagrees with resolved cxxVersion (${resolvedCxxVersion})`,
+      { stage: 'pch' },
+    );
+  }
 
   emit({ stage: 'pch', fraction: 0.0, text: 'Building precompiled header (generated.h)...' });
   const pchRes = await compilePch({
     llvmModule,
     headers,
-    generatedH,
+    generatedH: genHBytes,
     extraFlags: extraCcFlags,
-    cxxVersion,
+    cxxVersion: resolvedCxxVersion,
   });
 
+  checkCancelled('compile');
   const tus = scheduleTus(cppFiles);
   if (tus.length === 0) {
     throw new AotCompileError('no .cpp translation units provided', { stage: 'compile' });
@@ -553,8 +583,9 @@ export async function buildVitaEboot({
     const compiled = await compilePool.compileAll({
       tus,
       pchBytes: pchRes.pchBytes,
+      generatedH: genHBytes,
       extraFlags: extraCcFlags,
-      cxxVersion,
+      cxxVersion: resolvedCxxVersion,
       signal,
       onTuDone: (done, total, tuName) => {
         emit({
@@ -573,18 +604,16 @@ export async function buildVitaEboot({
   } else {
     let done = 0;
     for (const tu of tus) {
-      if (signal && signal.aborted) {
-        throw new AotCompileError('compilation cancelled', { stage: 'compile' });
-      }
+      checkCancelled('compile');
       const res = await compileTu({
         llvmModule,
         headers,
-        generatedH,
+        generatedH: genHBytes,
         pchBytes: pchRes.pchBytes,
         name: tu.name,
         source: tu.bytes,
         extraFlags: extraCcFlags,
-        cxxVersion,
+        cxxVersion: resolvedCxxVersion,
       });
       objects.set(`${res.name}.o`, res.objBytes);
       compileCpuMs += res.durationMs;
@@ -600,6 +629,7 @@ export async function buildVitaEboot({
   }
   const compileWallMs = performance.now() - tCompile;
 
+  checkCancelled('link');
   emit({ stage: 'link', fraction: 0.82, text: 'Linking ARMv7 executable (ld.lld)...' });
   const linkRes = await linkVitaElf({
     llvmModule,
@@ -608,6 +638,7 @@ export async function buildVitaEboot({
     linkOptions,
   });
 
+  checkCancelled('vita-elf-create');
   emit({ stage: 'velf', fraction: 0.88, text: 'Building Vita ELF (vita-elf-create)...' });
   const vecRes = await runVitaElfCreate({
     vitaElfCreateModule,
@@ -615,12 +646,14 @@ export async function buildVitaEboot({
     elfName,
   });
 
+  checkCancelled('relpack');
   emit({ stage: 'relpack', fraction: 0.92, text: 'Packing Vita relocations...' });
   const tRp = performance.now();
   const rpRes = packVelf(vecRes.velfBytes);
   const relpackedVelfBytes = rpRes.bytes || rpRes;
   const relpackMs = performance.now() - tRp;
 
+  checkCancelled('fself');
   emit({ stage: 'fself', fraction: 0.96, text: 'Packaging eboot.bin (FSELF)...' });
   const tFs = performance.now();
   const fselfRes = await makeFself(relpackedVelfBytes, {
