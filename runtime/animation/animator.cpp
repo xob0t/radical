@@ -764,7 +764,7 @@ struct CullingCam {
     float aspect = 0.0f;
     Rect rect{0, 0, 1, 1};
     Vector2 lens_shift{0, 0};
-    float cp_x = 0.0f, cp_y = 0.0f, hw = 0.0f, hh = 0.0f;
+    bool custom_matrices = false;
     CullingPlane planes[6] = {};
 };
 
@@ -797,6 +797,7 @@ inline bool culling_cam_active(const Camera* cam) {
 }
 
 inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool check_transforms) {
+    if (cc.custom_matrices || cam->has_custom_projection || cam->has_custom_world_to_camera) return false;
     if (cc.culling_mask != cam->culling_mask || cc.orthographic != cam->orthographic) return false;
     if (check_transforms) {
         Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
@@ -830,6 +831,7 @@ inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool ch
 void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     g_culling_stats.frustum_rebuilds++;
     out.cam = cam;
+    out.custom_matrices = cam->has_custom_projection || cam->has_custom_world_to_camera;
     out.culling_mask = cam->culling_mask;
     out.orthographic = cam->orthographic;
     out.use_physical_properties = cam->use_physical_properties;
@@ -855,19 +857,8 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     out.transform = ct;
     out.transform_ver = ct ? cam_chain_transform_version(ct) : 0;
     if (!ct) return;
-    if (cam->orthographic) {
-        const Vector3 cp = ct->position();
-        const float aspect =
-            (sh > 0.0f && cam->rect.height > 0.0f) ? (sw * cam->rect.width) / (sh * cam->rect.height) : 1.0f;
-        out.cp_x = cp.x;
-        out.cp_y = cp.y;
-        out.hh = cam->orthographic_size;
-        out.hw = out.hh * aspect;
-        out.frustum_valid = true;
-        return;
-    }
     const bool has_rt = out.target_tex_alive;
-    if (!has_rt && (sw <= 0.0f || sh <= 0.0f)) return;
+    if (!cam->orthographic && !has_rt && (sw <= 0.0f || sh <= 0.0f)) return;
     const render::Matrix4 vp = render::camera_projection(cam) * render::camera_world_to_camera(cam);
     const float r0[4] = {vp.at(0, 0), vp.at(0, 1), vp.at(0, 2), vp.at(0, 3)};
     const float r1[4] = {vp.at(1, 0), vp.at(1, 1), vp.at(1, 2), vp.at(1, 3)};
@@ -1065,15 +1056,16 @@ bool renderer_visible(Object* o, const std::vector<CullingCam>& cams,
     for (const CullingCam& cc : cams) {
         if (!(cc.culling_mask & layer_bit)) continue;
         if (!cc.frustum_valid) return true;
-        if (cc.orthographic) {
-            if (std::fabs(c.x - cc.cp_x) <= cc.hw + e.x && std::fabs(c.y - cc.cp_y) <= cc.hh + e.y) return true;
-            continue;
+        if (!cc.orthographic) {
+            if (zero_bounds_uncullable) return true;
+            if (!has_extents && (o->class_id == ClassID::MeshRenderer || o->class_id == ClassID::SkinnedMeshRenderer))
+                return true;
         }
-        if (zero_bounds_uncullable) return true;
-        if (!has_extents && (o->class_id == ClassID::MeshRenderer || o->class_id == ClassID::SkinnedMeshRenderer))
-            return true;
+        // Orthographic cameras can be tilted. Test the four projected edges against the
+        // world AABB, keeping the existing depth-independent cull for 2D Animators.
         bool inside = true;
-        for (const CullingPlane& p : cc.planes) {
+        for (int i = cc.orthographic ? 1 : 0; i < (cc.orthographic ? 5 : 6); ++i) {
+            const CullingPlane& p = cc.planes[i];
             const float dist = p.a * c.x + p.b * c.y + p.c * c.z + p.d;
             const float radius = p.ax * e.x + p.ay * e.y + p.az * e.z;
             if (dist + radius < 0.0f) {

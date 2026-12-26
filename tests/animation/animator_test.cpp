@@ -450,6 +450,62 @@ void test_human_layers() {
     for (auto* c : {base, flipped, empty, delta}) delete c;
 }
 
+void test_humanoid_ortho_culling() {
+    auto data = std::make_shared<anim::ClipData>();
+    anim::Binding muscle;
+    muscle.type_id = int32_t(ClassID::Animator);
+    muscle.custom_type = anim::kCustomAnimatorMuscle;
+    muscle.attribute = 42;  // Spine Front-Back
+    data->bindings.push_back(muscle);
+    add_streamed_curve(*data, {{0, 0}, {1, 1}}, true);
+    auto* clip = make_clip("Bend", 1, false, data);
+    anim::StateMachine sm;
+    sm.states = {state("Bend", 0)};
+    auto* ctrl = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+    auto* a = make_animator("Actor", ctrl);
+    a->culling_mode = 1;
+    auto* model = make_go("Model", a->game_object->transform());
+    auto* hips = make_go("Pelvis", model->transform());
+    auto* spine = make_go("Spine", hips->transform())->transform();
+    auto* skin = new render::SkinnedMeshRenderer();
+    skin->set_custom_bounds({}, {1, 1, 1});
+    model->add_component(skin);
+    Avatar avatar;
+    auto& d = avatar.data;
+    d.human.nodes = {{-1, -1}, {0, 0}};
+    d.human.axes.emplace_back().max.z = 1;
+    d.body.assign(25, -1);
+    d.body[0] = 0;
+    d.body[7] = 1;
+    d.skeleton.ids = {h("Pelvis"), h("Pelvis/Spine")};
+    d.names = {h("Pelvis"), h("Spine")};
+    a->set_avatar(&avatar);
+
+    // A camera pitched -90 degrees about X looks along +Y. The actor at the
+    // origin is centered in the view despite being 20 units away in world Y.
+    auto* camera = make_go("Camera", nullptr);
+    auto* cam = new Camera();
+    cam->orthographic = true;
+    cam->orthographic_size = 3;
+    camera->add_component(cam);
+    camera->transform()->set_local_position({0, -20, 0});
+    camera->transform()->set_local_rotation({-.70710678f, 0, 0, .70710678f});
+    anim::update_one(a, .25f);
+    const float first = spine->local_rotation.z;
+    anim::update_one(a, .25f);
+    expect(near(first, std::sin(.125f)) && near(spine->local_rotation.z, std::sin(.25f)),
+           "tilted orthographic camera sees animated Humanoid behind a model wrapper");
+    const float visible = spine->local_rotation.z;
+    a->game_object->transform()->set_local_position({0, -20, 10});
+    anim::update_one(a, .25f);
+    expect(near(spine->local_rotation.z, visible),
+           "CullUpdateTransforms skips Humanoid outside projected bounds even when world XY matches");
+    player::destroy_immediate(camera);
+    player::destroy_immediate(a->game_object);
+    delete ctrl;
+    delete clip;
+}
+
 void test_humanoid() {
     auto clip = [](float start, float end) {
         auto d = std::make_shared<anim::ClipData>();
@@ -928,6 +984,7 @@ int main() {
     test_ik_signatures();
     test_human_layers();
     test_humanoid();
+    test_humanoid_ortho_culling();
 
     // The scene: root (Animator) / body (SpriteRenderer).
     GameObject* root = make_go("root", nullptr);
