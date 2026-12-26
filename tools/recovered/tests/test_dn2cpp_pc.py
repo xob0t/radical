@@ -1450,6 +1450,139 @@ namespace AppMain {
             is_array = [h.startswith(arrays) for h in rows]
             self.assertEqual(is_array, sorted(is_array), f"non-array after array in {label}")
 
+    def test_persistent_calls_icall_reflection_invokers(self):
+        """A backend-lowered Unity icall or Mathf intrinsic preserved by --persistent-calls
+        (e.g. UnityEngine.GameObject.SetActive(bool), inherited Behaviour.set_enabled(bool),
+        virtual icalls, struct/out-param icalls) gets a synthesized callable body and a non-null
+        reflection fnPtr + invoker under --trim-reflection, while unpreserved icalls do not."""
+        if not CSC.is_file():
+            self.skipTest("csc.exe not available")
+        dn2cpp_root, dotnet_exe, proj, cli_dll = self._find_dn2cpp_and_dotnet()
+        if not dn2cpp_root or not dotnet_exe:
+            self.skipTest("dn2cpp checkout or .NET 11 dotnet not available")
+
+        d = fresh("radical-backend-icall-refl")
+        ue_core_cs = d / "UnityEngine.CoreModule.cs"
+        ue_core_cs.write_text(
+            """using System.Runtime.CompilerServices;
+namespace UnityEngine {
+    public struct Vector3 { public float x, y, z; }
+    public class Object {}
+    public class GameObject : Object {
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void SetActive(bool value);
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void SetVec(Vector3 v);
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void GetVec_Injected(out Vector3 v);
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void DirectOnlyIcall();
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void DeadIcall();
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern T GenericIcall<T>();
+    }
+    public class Component : Object {}
+    public class Behaviour : Component {
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void set_enabled(bool value);
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public virtual extern void VirtualIcall(int x);
+    }
+    public class Light : Behaviour {}
+    public class MonoBehaviour : Behaviour {}
+    public struct Mathf {
+        public static float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        ue_core_dll = csc(d / "UnityEngine.CoreModule.dll", ue_core_cs)
+
+        app_cs = d / "AppMain.cs"
+        app_cs.write_text(
+            """using UnityEngine;
+namespace AppMain {
+    public class Driver : MonoBehaviour {
+        public GameObject Go;
+        public Light L;
+        void Awake() {
+            if (Go != null) Go.DirectOnlyIcall();
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        app_dll = csc(d / "AppMain.dll", app_cs, f"-r:{ue_core_dll}")
+
+        pc_tsv = d / "persistent-calls.tsv"
+        pc_tsv.write_text(
+            "# assembly\ttype\tmethod\tmodes\n"
+            "UnityEngine.CoreModule\tUnityEngine.GameObject\tSetActive\tBool\n"
+            "UnityEngine.CoreModule\tUnityEngine.GameObject\tSetVec\tVoid\n"
+            "UnityEngine.CoreModule\tUnityEngine.GameObject\tGetVec_Injected\tVoid\n"
+            "UnityEngine.CoreModule\tUnityEngine.GameObject\tGenericIcall\tVoid\n"
+            "UnityEngine.CoreModule\tUnityEngine.Light\tset_enabled\tBool\n"
+            "UnityEngine.CoreModule\tUnityEngine.Behaviour\tVirtualIcall\tInt\n"
+            "UnityEngine.CoreModule\tUnityEngine.Mathf\tLerp\tFloat\n",
+            encoding="utf-8",
+        )
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        r_build = subprocess.run(
+            [str(dotnet_exe), "build", str(proj), "-c", "Release", f"-p:Dn2CppRoot={dn2cpp_root}"],
+            env=clean_env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(r_build.returncode, 0, r_build.stdout + r_build.stderr)
+        fw_dir = build.dotnet_framework_dir(dotnet_exe, target_major=build._dn2cpp_target_major(proj))
+
+        out = d / "cpp"
+        out.mkdir()
+        cmd = [
+            str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(app_dll),
+            "-r", str(ue_core_dll),
+            "--auto-ref", "--no-ildiet", "--trim-reflection",
+            "--persistent-calls", str(pc_tsv),
+            "-o", str(out),
+        ]
+        r = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        gen = "\n".join(f.read_text(encoding="utf-8", errors="ignore")
+                        for f in sorted(out.glob("generated*.cpp")) + [out / "generated.h"])
+
+        # Each preserved non-generic icall / Mathf intrinsic must have:
+        #   1) a synthesized C++ wrapper body, AND
+        #   2) its fnPtr wired into the reflection pointer pool alongside its shared signature invoker thunk.
+        for sym_prefix, inv_sym, expect_icall_name in (
+            ("GameObject_SetActive_m", "inv_i_int32_t__r_v",
+             "UnityEngine.GameObject::SetActive(System.Boolean)"),
+            ("GameObject_SetVec_m", "inv_i_t_UnityEngine_Vector3__r_v",
+             "UnityEngine.GameObject::SetVec(UnityEngine.Vector3)"),
+            ("GameObject_GetVec_Injected_m", "inv_i_P__r_v",
+             "UnityEngine.GameObject::GetVec_Injected(UnityEngine.Vector3&)"),
+            ("Behaviour_set_enabled_m", "inv_i_int32_t__r_v",
+             "UnityEngine.Behaviour::set_enabled(System.Boolean)"),
+            ("Behaviour_VirtualIcall_m", "inv_i_int32_t__r_v",
+             "UnityEngine.Behaviour::VirtualIcall(System.Int32)"),
+            ("Mathf_Lerp_m", "inv_s_float_float_float__r_float", None),
+        ):
+            with self.subTest(target=sym_prefix):
+                m_sym = re.search(rf"\b({sym_prefix}[0-9]+)\b", gen)
+                self.assertIsNotNone(m_sym, f"no synthesized body for {sym_prefix}")
+                sym = m_sym.group(1)
+                self.assertIn(f"(void*)&{sym}", gen, f"reflection fnPtr missing for {sym}")
+                self.assertIn(f"(void*)&{inv_sym}", gen, f"reflection invoker {inv_sym} missing for {sym}")
+                if expect_icall_name is not None:
+                    self.assertIn(f'"{expect_icall_name}"', gen, f"icall resolve missing for {expect_icall_name}")
+
+        # Open generic icall, unpreserved dead icall, and direct-call-only icall must NOT get synthesized bodies.
+        self.assertNotRegex(gen, r"\bGameObject_GenericIcall_m[0-9]+\b")
+        self.assertNotRegex(gen, r"\bGameObject_DeadIcall_m[0-9]+\b")
+        self.assertNotRegex(gen, r"\bGameObject_DirectOnlyIcall_m[0-9]+\b")
+
 
 if __name__ == "__main__":
     unittest.main()
