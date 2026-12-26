@@ -248,6 +248,7 @@ void log_skip_write_summary();
 
 struct CullingCacheStats {
     uint64_t list_rebuilds = 0;     // full player::cameras() list rebuilds
+    uint64_t camera_chain_walks = 0;  // rearming camera subtree invalidation after a move
     uint64_t frustum_rebuilds = 0;  // build_culling_cam() frustum extractions
     uint64_t cache_hits = 0;        // animator_visible() calls reusing cached camera list
 };

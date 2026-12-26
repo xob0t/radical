@@ -3115,7 +3115,7 @@ const Transform* local_root(const SkinnedMeshRenderer& skin, const detail::Trans
     // determinant at the root. Check the cached chain, without resolving bones.
     for (uint32_t i = slot; i != cache->kInvalid; i = cache->hot[i].parent_slot) {
         const auto& e = cache->hot[i];
-        if (!e.invertible || !e.key || e.key->class_id != ClassID::Transform) return nullptr;
+        if (!cache->invertible_at(i) || !e.key || e.key->class_id != ClassID::Transform) return nullptr;
     }
     return root;
 }

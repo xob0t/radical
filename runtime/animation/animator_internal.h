@@ -741,6 +741,25 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
 // animator_timeline.cpp
 void apply_timelines();
 
+// Reserve ordered versions once per uninterrupted pose write. An observer or a
+// script can edit transforms itself, so discard unused versions at every barrier.
+class TransformWriteBatch {
+    uint64_t next_ = 0;
+    size_t remaining_ = 0;
+    const size_t capacity_;
+public:
+    explicit TransformWriteBatch(size_t capacity) : capacity_(capacity ? capacity : 1) {}
+    void barrier() { remaining_ = 0; }
+    void mark(Transform* t) {
+        if (!remaining_) {
+            next_ = reserve_transform_versions(capacity_);
+            remaining_ = capacity_;
+        }
+        --remaining_;
+        t->mark_transform_changed_impl(t->anim_shared, next_++);
+    }
+};
+
 inline uint16_t transform_depth(const Transform* t) noexcept {
     uint16_t d = 0;
     for (const Transform* p = t ? t->parent : nullptr; p && d < 0xfffeu; p = p->parent) ++d;

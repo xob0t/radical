@@ -39,6 +39,8 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 
 #include "animation/animation.h"
 #include "core/animation_curve.h"
+#include "core/det_math.h"
+#include "core/unity_math.h"
 #include "render/visibility.h"
 #include "animation/data.h"
 #include "animation/humanoid.h"
@@ -718,6 +720,7 @@ void test_humanoid() {
     expect(rig->goals[0].position.x == 4 && rig->goals[0].position_weight == .5f && rig->look.position.x == 4,
            "IK setters accept only finite inputs during the callback");
     player::destroy_immediate(finger->game_object);
+    expect(!anim::human_bone(a, 24), "retired joint cannot be used before graveyard flush");
     flush_graveyard();
     expect(!anim::human_bone(a, 24), "retired joint cannot be used after graveyard flush");
     auto* replacement = make_go("Finger", spine)->transform();
@@ -1198,6 +1201,31 @@ void test_euler_layers() {
 }  // namespace
 
 int main() {
+    for (float x : {0.f, 1e-12f, std::numeric_limits<float>::quiet_NaN(),
+                    std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), FLT_MAX}) {
+        float q[4] = {x, 0, 0, 0};
+        anim::normalize_quat(q);
+        expect(q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 1, "degenerate quaternion maps to identity");
+    }
+    float normal[4] = {0, 3, 0, -4};
+    anim::normalize_quat(normal);
+    expect(normal[0] == 0 && near(normal[1], .6f, 1e-6f) && normal[2] == 0 && near(normal[3], -.8f, 1e-6f),
+           "quaternion normalization preserves sign");
+    bool parity = true;
+    for (int i = -90; i <= 90; ++i) {
+        const float x = i * 7.125f, y = i * -3.25f, z = i * 17.75f;
+        auto half = [](float angle) { return detmath::sincos(angle * unity_math::kDeg2Rad * .5f); };
+        auto a = half(x), b = half(y), c = half(z);
+        const Quaternion qx{a.s, 0, 0, a.c}, qy{0, b.s, 0, b.c}, qz{0, 0, c.s, c.c};
+        const Quaternion ref[] = {qz * qy * qx, qy * qz * qx, qx * qz * qy,
+                                  qz * qx * qy, qy * qx * qz, qx * qy * qz};
+        for (uint8_t order = 0; order < 6; ++order) {
+            const auto q = anim::euler_to_quat(order, x, y, z);
+            const auto r = ref[order];
+            parity &= q.x == r.x && q.y == r.y && q.z == r.z && q.w == r.w;
+        }
+    }
+    expect(parity, "all Euler orders match grouped axis products exactly");
     test_constant_euler();
     test_euler_layers();
     // Unity player samples for the six serialized Transform Euler orders, rounded to 1e-5.
@@ -8930,6 +8958,16 @@ int main() {
         retire_object(rc);
     }
 
+    {
+        Transform target;
+        anim::TransformWriteBatch batch(0);
+        batch.mark(&target);
+        const auto first = target.transform_version;
+        batch.mark(&target);
+        expect(target.transform_version == first + 1 && target.transform_version == transform_change_generation(),
+               "zero-capacity batch reserves a fresh version for each write");
+    }
+
     // 48. Batched Transform P/R/S dirtying: non-adjacent P/R/S bindings per bone are grouped at bind time
     //     so mark_transform_changed_from_animator() runs ONCE per dirty bone per frame (with lazy world-cache parity).
     {
@@ -9005,7 +9043,7 @@ int main() {
 
         // Frame 2: advance 0.25s so P+R+S all change on b0 & b2, and P+S change (R unchanged) on b1.
         // Because P/R/S are grouped per bone and dirtying is coalesced, transform_version must advance
-        // by exactly 1 step per bone (3 total global bumps across the 3 bones, not 8).
+        // by exactly one step per bone within the reserved generation range.
         anim::update_one(a48, 0.25f);
         const uint64_t v0_after = gb0->transform()->transform_version;
         const uint64_t v1_after = gb1->transform()->transform_version;
@@ -9123,12 +9161,13 @@ int main() {
     {
         auto build_staggered_clip = [](bool normalize) {
             auto d = std::make_shared<anim::ClipData>();
-            constexpr uint32_t kCont = 67;  // > 4 chunks of 16, non-multiple of 4 & 16
-            constexpr uint32_t kDisc = 19;  // > 1 chunk of 16
+            static_assert(anim::ClipData::StreamedCursor::kChunkSize == 4);
+            constexpr uint32_t kCont = 67;  // partial final chunk
+            constexpr uint32_t kDisc = 19;
             d->seg_begin.push_back(0);
             for (uint32_t c = 0; c < kCont; ++c) {
                 if (c == 20) {
-                    // Empty curve (b == e) inside chunk 1: must output 0.0f without caching invalid state.
+                    // Empty curve (b == e) inside chunk 5: must output 0.0f without caching invalid state.
                     d->seg_begin.push_back(uint32_t(d->segs.size()));
                     continue;
                 }
@@ -9215,22 +9254,26 @@ int main() {
                    norm ? "Chunked StreamedCursor (normalized): bit-exact parity across forward/backward/wrap/non-finite"
                         : "Chunked StreamedCursor (raw sentinels): bit-exact parity across forward/backward/wrap/non-finite");
 
-            // Verify per-chunk isolation: when chunk 0 crosses a keyframe, chunk 3's interval remains valid
-            // (chunk 1 has an empty curve so its chunk range intentionally stays uncached).
+            // Verify per-chunk isolation: when chunk 0 crosses a keyframe, chunk 12's interval remains valid
+            // (chunk 5 has an empty curve so its chunk range intentionally stays uncached).
             clip->sample_dynamic(0.005f, out.data(), &cursor);
-            const float c3_lo = cursor.chunks[3].valid_lo;
-            const float c3_hi = cursor.chunks[3].valid_hi;
-            // Advance past chunk 0's earliest key (0.013) while staying inside chunk 3's interval (< 0.51).
+            const auto initial_offsets = cursor.offsets;
+            const float c3_lo = cursor.chunks[12].valid_lo;
+            const float c3_hi = cursor.chunks[12].valid_hi;
+            // Advance past chunk 0's earliest key (0.013) while staying inside chunk 12's interval (< 0.51).
             clip->sample_dynamic(0.02f, out.data(), &cursor);
-            expect(cursor.chunks[3].valid_lo == c3_lo && cursor.chunks[3].valid_hi == c3_hi &&
-                       0.02f >= c3_lo && 0.02f < c3_hi && cursor.chunks[1].valid_lo > cursor.chunks[1].valid_hi &&
+            expect(cursor.offsets[1] != initial_offsets[1] && cursor.offsets[0] == initial_offsets[0] &&
+                       cursor.offsets[2] == initial_offsets[2] && cursor.offsets[3] == initial_offsets[3],
+                   "a partial chunk miss advances only the expired lane");
+            expect(cursor.chunks[12].valid_lo == c3_lo && cursor.chunks[12].valid_hi == c3_hi &&
+                       0.02f >= c3_lo && 0.02f < c3_hi && cursor.chunks[5].valid_lo > cursor.chunks[5].valid_hi &&
                        out[20] == 0.0f,
                    norm ? "Chunked StreamedCursor (normalized): unrelated chunk stays cached and empty-curve chunk stays uncached"
                         : "Chunked StreamedCursor (raw sentinels): unrelated chunk stays cached and empty-curve chunk stays uncached");
 
             // Verify sample_subset_dynamic parity across the same seek sequence (spanning multiple subset chunks).
             std::vector<uint32_t> sub_bindings;
-            for (uint32_t i = 0; i < n; i += 2) sub_bindings.push_back(i);  // 34 cont + 10 disc = 3+1 chunks
+            for (uint32_t i = 0; i < n; i += 2) sub_bindings.push_back(i);  // 34 cont + 10 disc
             anim::ClipData::CurveSubset subset;
             clip->build_curve_subset(sub_bindings, subset);
             bool subset_exact = true;
@@ -9323,6 +9366,7 @@ int main() {
         anim::update(0.1f, 0.1f, 1.0f);
         anim::update(0.1f, 0.1f, 1.0f);
         const anim::CullingCacheStats st1 = anim::culling_cache_stats();
+        expect(st1.camera_chain_walks <= 1, "unrelated animated bones leave camera ancestors cached");
         expect(g_events >= 3 && st1.list_rebuilds <= 1 && st1.frustum_rebuilds <= 1 && st1.cache_hits >= 5 &&
                    ch2->local_position.x > 2.5f && ch3->local_position.x > 2.5f,
                "CullingCache: ran_scripts with unchanged camera does not rebuild camera list or frustums");
@@ -9356,7 +9400,8 @@ int main() {
         anim::update(0.1f, 0.1f, 1.0f);  // Ping50 moves camera to x=500 before a_c2 runs
         const anim::CullingCacheStats st_move = anim::culling_cache_stats();
         expect(near(ch2->local_position.x, ch2_before_move) && st_move.list_rebuilds == list_before &&
-                   st_move.frustum_rebuilds == frust_before + 1,
+                   st_move.frustum_rebuilds == frust_before + 1 &&
+                   st_move.camera_chain_walks == st1.camera_chain_walks + 1,
                "CullingCache: mid-pass camera Transform move rebuilds frustum once and culls same frame");
 
         // Move camera back, then disable camera mid-pass -> Animator 2 culled same frame without list rebuild!

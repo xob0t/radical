@@ -358,6 +358,7 @@ public:
     struct CullCache {
         uint64_t graveyard_epoch = 0;
         uint64_t mesh_cull_epoch = 0;
+        uint64_t validated_pass_stamp = 0;  // shared cache epoch and camera pass
         Vector3 wc{0, 0, 0};
         Vector3 we{0, 0, 0};
         uint16_t cached_first_submesh = 0;

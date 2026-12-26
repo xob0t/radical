@@ -592,6 +592,7 @@ void SceneCull::cull_meshes() {
     const bool deferred_persp = cam->rendering_path == Camera::DeferredLighting && !cam->orthographic;
     const bool prefetch = scan_prefetch_enabled();
     const uint64_t mc_epoch = mesh_cull_epoch();
+    const uint64_t validation = tcache.validation_token();
     bool skin_meta_loaded = false;
     uint64_t skin_cur_tgen = 0;
     uint64_t skin_cur_ui_tgen = 0;
@@ -623,14 +624,16 @@ void SceneCull::cull_meshes() {
                 if (rigid->cull_cache.mesh_cull_epoch != mc_epoch) {
                     if (const MeshFilter* mf = rigid->cull_cache.mesh_filter) __builtin_prefetch(mf, 0, 0);
                 }
-                if (!rigid->cull_cache.tf_is_null) {
+                if (!rigid->cull_cache.tf_is_null &&
+                    (!validation || rigid->cull_cache.validated_pass_stamp != validation)) {
                     if (const Transform* pt = rigid->cull_cache.render_tf) __builtin_prefetch(pt, 0, 0);
                 }
                 if (const Material* pm = rigid->primary_shared_material_) __builtin_prefetch(pm, 0, 0);
             }
             if (mi + 1 < n_mr && mr_data[mi + 1]->class_id == ClassID::MeshRenderer) {
                 const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + 1]);
-                if (!rigid->cull_cache.tf_is_null) {
+                if (!rigid->cull_cache.tf_is_null &&
+                    (!validation || rigid->cull_cache.validated_pass_stamp != validation)) {
                     if (const Transform* pt = rigid->cull_cache.render_tf;
                         pt && rigid->cull_cache.graveyard_epoch == gy_epoch) {
                         tcache.prefetch_entry(pt);
@@ -809,10 +812,7 @@ void SceneCull::cull_meshes() {
         MeshRenderer::CullCache& cc = rigid->cull_cache;
         const uint16_t bcount = rigid->batch_count;
         const int32_t broot = rigid->batch_root_id;
-        // g_active_meshes guarantees `rigid` and `rigid->game_object` are alive, non-persistent, and
-        // active_in_hierarchy(); `mc_epoch` bumps on every Mesh revision, Mesh/MeshFilter retire,
-        // MeshFilter slot write, and MeshFilter attach/detach. Only an external `batch_root_id`
-        // Transform pointer (`bcount != 0 && broot != 0`) depends on `gy_epoch`.
+        // The mesh epoch covers mesh/filter changes and renderer or primary Transform moves.
         const bool mesh_topo_ok = cc.valid && !rigid->has_custom_bounds &&
                                   cc.mesh_cull_epoch == mc_epoch &&
                                   cc.cached_first_submesh == rigid->first_submesh &&
@@ -838,12 +838,18 @@ void SceneCull::cull_meshes() {
                           cc.mesh_creation);
             continue;
         }
+        const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
+        // Later cameras can reject an ordinary static mesh entirely from the hot AABB.
+        // Nested culls publish zero, so overwriting this entry always revokes the shortcut.
+        const bool validated = bcount == 0 && mesh_epoch_ok && fast_epoch && validation &&
+                               cc.validated_pass_stamp == validation;
+        if (validated && cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
         GameObject* go = rigid->game_object;
         if (!go) continue;
-        const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
         Transform* t = nullptr;
         if (bcount == 0) {
-            t = go->transform();
+            t = fast_epoch && mesh_topo_ok && cc.render_tf && cc.render_tf->game_object == go
+                    ? const_cast<Transform*>(cc.render_tf) : go->transform();
             if (!t) continue;
         } else if (broot != 0) {
             if (fast_epoch && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count != 0 &&
@@ -882,13 +888,13 @@ void SceneCull::cull_meshes() {
         const bool tf_same = (cc.render_tf == t) && (cc.tf_is_null == (t == nullptr)) &&
                              (!t || cc.tf_creation == t->creation) && (cc.world_ver == wver);
 
+        cc.validated_pass_stamp = bcount == 0 && !rigid->has_custom_bounds ? validation : 0;
         Vector3 wc, we;
         bool has_extents = false;
         if (!rigid->has_custom_bounds && cc.valid && tf_same && mesh_same) {
             if (cc.graveyard_epoch != gy_epoch) cc.graveyard_epoch = gy_epoch;
             if (cc.mesh_cull_epoch != mc_epoch) cc.mesh_cull_epoch = mc_epoch;
-            const bool dyn = mesh ? mesh->is_cull_dynamic() : false;
-            if (cc.mesh_is_dynamic != dyn) cc.mesh_is_dynamic = dyn;
+            if (!mesh_epoch_ok) cc.mesh_is_dynamic = mesh && mesh->is_cull_dynamic();
             if (!cc.has_bounds) continue;
             wc = cc.wc;
             we = cc.we;
@@ -920,9 +926,11 @@ void SceneCull::cull_meshes() {
                 cc.graveyard_epoch = gy_epoch;
                 cc.mesh_cull_epoch = mc_epoch;
                 cc.mesh = mesh;
-                cc.mesh_creation = mesh ? mesh->creation : 0;
-                cc.mesh_rev = mesh ? mesh->revision() : 0;
-                cc.mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
+                if (!mesh_epoch_ok) {
+                    cc.mesh_creation = mesh ? mesh->creation : 0;
+                    cc.mesh_rev = mesh ? mesh->revision() : 0;
+                    cc.mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
+                }
                 cc.render_tf = t;
                 cc.tf_creation = t ? t->creation : 0;
                 cc.tf_is_null = (t == nullptr);
@@ -959,9 +967,11 @@ void SceneCull::cull_meshes() {
             cc.graveyard_epoch = gy_epoch;
             cc.mesh_cull_epoch = mc_epoch;
             cc.mesh = mesh;
-            cc.mesh_creation = mesh ? mesh->creation : 0;
-            cc.mesh_rev = mesh ? mesh->revision() : 0;
-            cc.mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
+            if (!mesh_epoch_ok) {
+                cc.mesh_creation = mesh ? mesh->creation : 0;
+                cc.mesh_rev = mesh ? mesh->revision() : 0;
+                cc.mesh_is_dynamic = mesh ? mesh->is_cull_dynamic() : false;
+            }
             cc.render_tf = t;
             cc.tf_creation = t ? t->creation : 0;
             cc.tf_is_null = (t == nullptr);
@@ -970,7 +980,7 @@ void SceneCull::cull_meshes() {
             cc.cached_first_submesh = rigid->first_submesh;
             cc.cached_batch_count = bcount;
         }
-        if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+        if (!validated && has_extents && !frustum.intersects_aabb(wc, we)) continue;
         Material* mat = rigid->active_material_0();
         const int q = mat ? mat->queue() : 2000;
         int32_t sl_order;
@@ -984,7 +994,7 @@ void SceneCull::cull_meshes() {
         }
         if (q <= 2500 && bcount != 0) has_opaque_static_batch = true;
         push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q,
-                      distance_of(wc, q > 2500), rigid->creation, mat, mesh ? mesh->creation : 0u);
+                      distance_of(wc, q > 2500), rigid->creation, mat, cc.mesh_creation);
     }
 }
 
@@ -1182,6 +1192,14 @@ const Camera* g_cull_visible_cam = nullptr;
 const std::vector<Drawable>* g_cull_visible_list = nullptr;
 TransformWorldCache* g_cull_visible_tcache = nullptr;
 
+TransformWorldCache* clean_visible_tcache(const Camera* cam) {
+    auto* tc = g_cull_visible_tcache;
+    if (!tc || g_cull_visible_cam != cam || tc->invalidated_in_pass ||
+        tc->last_transform_gen != transform_change_generation() ||
+        tc->last_ui_transform_gen != ui_transform_change_generation()) return nullptr;
+    return tc;
+}
+
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out) {
     out.clear();
     const Frustum frustum = Frustum::from_vp(camera_projection(cam) * camera_world_to_camera(cam));
@@ -1191,13 +1209,9 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     if (meshes.empty()) return;
     static TransformWorldCache shadow_tcache(false);
     const bool use_fast = cull_cache_enabled();
-    const bool reuse_visible_tcache =
-        use_fast && g_cull_visible_cam == cam && g_cull_visible_tcache &&
-        !g_cull_visible_tcache->invalidated_in_pass &&
-        g_cull_visible_tcache->last_transform_gen == transform_change_generation() &&
-        g_cull_visible_tcache->last_ui_transform_gen == ui_transform_change_generation();
-    TransformWorldCache& active_tcache = reuse_visible_tcache ? *g_cull_visible_tcache : shadow_tcache;
-    if (!reuse_visible_tcache) {
+    auto* visible = use_fast ? clean_visible_tcache(cam) : nullptr;
+    TransformWorldCache& active_tcache = visible ? *visible : shadow_tcache;
+    if (!visible) {
         shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
     }
     const uint64_t gy_epoch = graveyard_flush_epoch();
@@ -1293,6 +1307,26 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
 void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>& out) {
     out.clear();
     if (!cam || cam->culling_mask == 0) return;
+    auto casts_depth = [](const Renderer* r) {
+        if (!r || !r->enabled || r->force_rendering_off || r->is_destroyed() || r->destroying ||
+            r->shadow_casting_mode == 3 || !r->game_object || r->game_object->is_destroyed() ||
+            r->game_object->destroying || !r->game_object->active_in_hierarchy())
+            return false;
+        const size_t nmat = r->material_count();
+        for (size_t i = 0; i < nmat; ++i) {
+            if (material_has_opaque_shadow_caster(r->active_material(i))) return true;
+        }
+        return false;
+    };
+    if (auto* visible = clean_visible_tcache(cam); visible && g_cull_visible_list) {
+        for (const Drawable& d : *g_cull_visible_list) {
+            if (d.kind != Drawable::MeshR) continue;
+            const auto* r = static_cast<const Renderer*>(d.obj);
+            if (casts_depth(r)) out.push_back({r, visible->mesh_world_at(d.world_idx)});
+        }
+        return;
+    }
+    // A fresh query after a callback must not overwrite worlds held for the color pass.
     static std::vector<Renderer*> meshes;
     meshes.clear();
     g_active_meshes.collect_in_mask(cam->culling_mask, meshes);
@@ -1302,19 +1336,7 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
     const bool use_fast = cull_cache_enabled();
     depth_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
     for (const Renderer* r : meshes) {
-        if (!r || !r->enabled || r->force_rendering_off || r->is_destroyed() || r->destroying ||
-            r->shadow_casting_mode == 3 || !r->game_object || r->game_object->is_destroyed() ||
-            r->game_object->destroying || !r->game_object->active_in_hierarchy())
-            continue;
-        bool has_caster = false;
-        const size_t nmat = r->material_count();
-        for (size_t i = 0; i < nmat; ++i) {
-            if (material_has_opaque_shadow_caster(r->active_material(i))) {
-                has_caster = true;
-                break;
-            }
-        }
-        if (!has_caster) continue;
+        if (!casts_depth(r)) continue;
         Transform* t = r->render_transform();
         const Matrix4 world = t ? depth_tcache.mesh_world_at(depth_tcache.resolve_idx(t)) : Matrix4::identity();
         Vector3 c{0, 0, 0}, e{0, 0, 0};

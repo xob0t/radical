@@ -349,6 +349,8 @@ inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from
 // Incremented whenever a Transform or RectTransform changes pose, scale, rect layout, or parent.
 uint64_t transform_change_generation() noexcept;
 uint64_t bump_transform_change_generation() noexcept;
+// First of a contiguous range for a callback-free run of Animator TRS writes.
+uint64_t reserve_transform_versions(size_t count) noexcept;
 // Incremented whenever a Transform bearing (or ancestor of) a Physics2D component changes, or when a Physics2D
 // component attaches to or detaches from a Transform. Allows Physics2D pose/joint sync to skip walks when only
 // non-physics Transforms (UI, sprites, cameras) moved.
@@ -433,6 +435,7 @@ public:
     Transform* parent = nullptr;
     // Direct slot index in the scene pass's shared TransformWorldCache (scene_collect.cpp; ~0u when unassigned).
     mutable uint32_t render_world_slot = ~uint32_t(0);
+    mutable uint32_t render_world_epoch = 0;
     // Number of Physics2D components (Rigidbody2D, Collider2D, Joint2D) on this Transform or its descendants.
     uint32_t physics_subtree_count = 0;
     std::vector<Transform*> children;
@@ -457,8 +460,8 @@ public:
 
     void mark_transform_changed() noexcept { mark_transform_changed_impl(anim_bound); }
     void mark_transform_changed_from_animator() noexcept { mark_transform_changed_impl(anim_shared); }
-    void mark_transform_changed_impl(bool notify_animator) noexcept {
-        transform_version = bump_transform_change_generation();
+    void mark_transform_changed_impl(bool notify_animator, uint64_t version = bump_transform_change_generation()) noexcept {
+        transform_version = version;
         mark_world_pose_dirty();
         has_changed_flags_ |= kHasChanged;
         if (__builtin_expect((has_changed_flags_ & kSubtreeHasCleanChanged) != 0, 0)) mark_has_changed_slow();
@@ -550,7 +553,7 @@ public:
     bool physics3d_watched = false;
 #endif
     // Flags for the hierarchical lazy world-space transform cache below (fits in tail padding).
-    // Invariant: if kWorldPoseValid or kWorldBasisValid is set on a Transform, kSubtreeHasCache is
+    // Invariant: if any world validity bit is set on a Transform, kSubtreeHasCache is
     // set on this Transform and every ancestor up to the root, so invalidation early-stops at any
     // child with kSubtreeHasCache == 0 in O(1) amortized time.
     static constexpr uint8_t kWorldPoseValid = 1u << 0;
@@ -563,6 +566,10 @@ public:
     static constexpr uint8_t kWorldNegScaleY = 1u << 4;
     static constexpr uint8_t kWorldNegScaleZ = 1u << 5;
     static constexpr uint8_t kWorldNegScaleMask = kWorldNegScaleX | kWorldNegScaleY | kWorldNegScaleZ;
+    // Hints cleared by the same subtree walk as the pose. The render hint also requires
+    // an epoch, slot key and creation match in the shared scene cache.
+    static constexpr uint8_t kTcacheWorldValid = 1u << 6;
+    static constexpr uint8_t kAnimatorCameraValid = 1u << 7;
     mutable uint8_t world_cache_flags_ = 0;
     // Transform.hasChanged state + subtree hint (fits in trailing 1-byte padding before cached_world_pos_).
     // Invariant: if any node in this subtree has kHasChanged == 0, kSubtreeHasCleanChanged is set on

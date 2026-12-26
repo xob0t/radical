@@ -97,6 +97,7 @@ void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
     r.names = compact_name_any_write_epoch();
     r.id_epoch = instance_id_change_epoch();
     r.epoch = graveyard_flush_epoch();
+    r.retire_epoch = anim_retire_epoch();
     r.joints = {};
     muscles(r);
     for (int i = 0; i < 55; ++i) {
@@ -146,6 +147,7 @@ HumanRig* human_rig(Animator* a) {
     auto& rig = a->human;
     const uint64_t epoch = graveyard_flush_epoch();
     const uint64_t id_epoch = instance_id_change_epoch();
+    const uint64_t retire_epoch = anim_retire_epoch();
     bool remap = false;
     if (!rig || rig->epoch != epoch || rig->id_epoch != id_epoch) {
         auto* av = fast_object_cast<Avatar>(a->avatar());
@@ -171,9 +173,18 @@ HumanRig* human_rig(Animator* a) {
         rig.reset();
         return nullptr;
     }
-    for (const auto& j : rig->joints) {
-        auto* t = j.transform;
-        if (t && (t->destroyed || t->destroying || t->instance_id != j.id)) remap = true;
+    // Every mapped joint is anim_bound. Retirement advances the animation epoch,
+    // and DestroyImmediate marks the root hierarchy before invoking callbacks.
+    // ID changes and graveyard flushes were checked by pointer lookup above.
+    if (rig->retire_epoch != retire_epoch) {
+        rig->retire_epoch = retire_epoch;
+        for (const auto& j : rig->joints) {
+            auto* t = j.transform;
+            if (t && (t->destroyed || t->destroying || t->instance_id != j.id)) {
+                remap = true;
+                break;
+            }
+        }
     }
     if (remap || rig->root_id != root->instance_id || rig->hierarchy != root->subtree_structure_version ||
         rig->names != compact_name_any_write_epoch()) map_bones(*rig, root, a->creation);
@@ -268,18 +279,18 @@ Quaternion muscle_rotation(const HumanRig::Joint& j, const float* values, float 
     return normalized(q);
 }
 
-void local_rotation(Transform* t, Quaternion q, float eps) {
+void local_rotation(TransformWriteBatch& writes, Transform* t, Quaternion q, float eps) {
     auto& old = t->local_rotation;
     if (std::fabs(old.x-q.x) <= eps && std::fabs(old.y-q.y) <= eps &&
         std::fabs(old.z-q.z) <= eps && std::fabs(old.w-q.w) <= eps) return;
     old = q;
-    t->mark_transform_changed_from_animator();
+    writes.mark(t);
 }
-void local_position(Transform* t, Vector3 p, float eps) {
+void local_position(TransformWriteBatch& writes, Transform* t, Vector3 p, float eps) {
     auto& old = t->local_position;
     if (std::fabs(old.x-p.x) <= eps && std::fabs(old.y-p.y) <= eps && std::fabs(old.z-p.z) <= eps) return;
     old = p;
-    t->mark_transform_changed_from_animator();
+    writes.mark(t);
 }
 
 // Body axes are defined by the four proximal limb joints, independent of the clip's spine bend.
@@ -344,6 +355,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
     Transform* hips = joints[0].transform;
     if (!root || !hips) return;
 
+    TransformWriteBatch writes(joints.size() * 2);  // at most one translation and rotation per joint
     const uint16_t depth = transform_depth(root);
     bool shared = false;
     auto writable = [&](Transform* t, Kind kind) {
@@ -359,7 +371,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
             if (!j.transform || size_t(j.node) >= d.human_pose.size() ||
                 !r.translated[i] || !writable(j.transform, Kind::Position)) continue;
             auto offset = mul(track_position(r.values + attr), d.scale);
-            local_position(j.transform, add(d.human_pose[j.node].t, rotate(j.axes.pre, offset)), epsilon);
+            local_position(writes, j.transform, add(d.human_pose[j.node].t, rotate(j.axes.pre, offset)), epsilon);
         }
     }
 
@@ -376,7 +388,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
         else if (i == 15 || i == 16) twist = d.forearm_twist;
         Quaternion q = muscle_rotation(j, r.values, twist, carry[i]);
         if (twist != 1) carry[i+2] = carry[i];
-        if (writable(j.transform, Kind::Rotation)) local_rotation(j.transform, q, epsilon);
+        if (writable(j.transform, Kind::Rotation)) local_rotation(writes, j.transform, q, epsilon);
     }
 
     // Measure in hips space so this frame never feeds the previous hips transform back into the pose.
@@ -401,7 +413,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
     const Quaternion target = track_rotation(r.values+7);
     const auto world_q = normalized(root->rotation() * target * d.root.q * inverse(body));
     if (writable(hips, Kind::Rotation))
-        local_rotation(hips, normalized(hips->local_rotation_from_world(world_q)), epsilon);
+        local_rotation(writes, hips, normalized(hips->local_rotation_from_world(world_q)), epsilon);
     if (!writable(hips, Kind::Position)) {
         r.dirty = true;
         return;
@@ -411,11 +423,11 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
     if (d.mass.empty() && size_t(joints[0].node) < d.human_pose.size())
         center = sub(d.root.t, d.human_pose[joints[0].node].t);
     if (hips->parent == root) {
-        local_position(hips, sub(target_p, rotate(hips->local_rotation, center)), epsilon);
+        local_position(writes, hips, sub(target_p, rotate(hips->local_rotation, center)), epsilon);
     } else {
         auto local_target = hips->parent ? hips->parent->inverse_transform_point(root->transform_point(target_p))
                                          : root->transform_point(target_p);
-        local_position(hips, sub(local_target, rotate(hips->local_rotation, center)), epsilon);
+        local_position(writes, hips, sub(local_target, rotate(hips->local_rotation, center)), epsilon);
     }
     r.write_epoch = anim_write_epoch(AnimWriteDomain::Transform);
     r.dirty = shared;  // Recheck claims next pass even for a stationary pose.
@@ -439,6 +451,7 @@ void begin_ik(Animator* a, HumanRig& r) {
 }
 
 void solve_ik(HumanRig& r) {
+    TransformWriteBatch writes(r.joints.size());
     auto set_world = [&](Transform* t, Quaternion world) {
         if (t->anim_shared) {
             auto* root = fast_object_cast<Transform>(find_object(r.root_id));
@@ -446,7 +459,7 @@ void solve_ik(HumanRig& r) {
         }
         const auto local = t->local_rotation_from_world(world);
         if (!finite_rotation(local)) return;
-        local_rotation(t, normalized(local), 0);
+        local_rotation(writes, t, normalized(local), 0);
         r.dirty = true;  // Restore the animated pose before the next IK pass.
     };
     auto aim = [&](int bone, float weight) {

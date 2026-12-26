@@ -1023,6 +1023,9 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
     const uint32_t mask = cam->culling_mask;
     if (mask != 0) {
         if (g_cull_visible_list && g_cull_visible_cam == cam) {
+            // Draw the same frozen rigid worlds as color even after OnPreRender.
+            // Only a clean cache may be extended by skinning during depth submission.
+            auto* skin_cache = clean_visible_tcache(cam);
             for (const Drawable& d : *g_cull_visible_list) {
                 if (d.kind != Drawable::MeshR) continue;
                 const auto* r = static_cast<const Renderer*>(d.obj);
@@ -1035,7 +1038,7 @@ bool render_camera_depth(Camera* cam, const std::vector<Item>& items, gfx::Textu
                                           ? g_cull_visible_tcache->mesh_world_at(d.world_idx)
                                           : (r->render_transform() ? transform_local_to_world(r->render_transform())
                                                                    : Matrix4::identity());
-                draw_mesh_renderer_depth(r, world, g_cull_visible_tcache, d.world_idx);
+                draw_mesh_renderer_depth(r, world, skin_cache, d.world_idx);
             }
         } else {
             static std::vector<CameraDepthMesh> meshes;

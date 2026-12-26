@@ -1511,6 +1511,173 @@ void test_transform_world_cache_local_ver_and_aba() {
     }
 }
 
+void test_shared_world_hints() {
+    using Cache = detail::TransformWorldCache;
+    Transform root, parent, child, replacement;
+    RectTransform rect;
+    parent.set_parent(&root, false);
+    child.set_parent(&parent, false);
+    Cache shared(true), nested(false);
+    shared.begin_pass(true, 1);
+    const auto slot = shared.resolve_idx(&child);
+    auto valid = [&] { return (child.world_cache_flags_ & Transform::kTcacheWorldValid) != 0; };
+    expect(valid() && root.subtree_has_cached_world_pose() && parent.subtree_has_cached_world_pose(),
+           "shared cache marks the whole dirty chain");
+    child.ensure_world_basis();
+    expect(valid() && shared.hot[slot].kind == Cache::HotEntry::WorldKind::Unknown &&
+               shared.is_identity_at(slot) && !shared.neg_det_at(slot) && shared.invertible_at(slot),
+           "classification is lazy and survives pose reads");
+    root.set_local_position({2, 0, 0});
+    expect(!valid(), "ancestor movement revokes shared world");
+    nested.begin_pass(true, 1);
+    expect(nested.world_of(&child).m[12] == 2 && !valid(), "nested resolve cannot republish a shared world");
+    shared.begin_pass(true, 1);
+    expect(shared.world_of(&child).m[12] == 2 && valid() && !shared.is_identity_at(slot),
+           "second camera sees the updated world");
+    parent.set_parent(&rect, false);
+    expect(!valid(), "reparent revokes descendant validity");
+    shared.begin_pass(true, 2);
+    shared.resolve_idx(&child);
+    expect(!valid() && !(rect.world_cache_flags_ & Transform::kTcacheWorldValid),
+           "layout-dependent descendants never publish a world hint");
+    parent.set_parent(&root, false);
+    child.local_scale.x = -1;
+    child.mark_transform_changed();
+    shared.begin_pass(true, 3);
+    expect(shared.invertible_at(shared.resolve_idx(&child)) && shared.neg_det_at(slot) && valid(),
+           "skin root classification preserves mirrored winding after reparent");
+    child.local_scale.x = 0;
+    child.mark_transform_changed();
+    shared.begin_pass(true, 3);
+    expect(!shared.invertible_at(shared.resolve_idx(&child)) && !shared.neg_det_at(slot),
+           "zero scale invalidates both invertibility and mirrored winding");
+    const auto epoch = shared.tcache_epoch;
+    shared.reset_all();
+    expect(shared.tcache_epoch != epoch && shared.lookup_slot(&child) == Cache::kInvalid,
+           "reset retires all shared hints without visiting keys");
+    shared.begin_pass(true, 4);
+    shared.resolve_idx(&replacement);
+    expect(shared.world_of(&child).m[12] == 2, "reset and slot reuse preserve the correct world");
+    shared.pass_stamp += 300;
+    shared.sweep_stale();
+    shared.resolve_idx(&replacement);
+    expect(shared.lookup_slot(&child) == Cache::kInvalid && shared.world_of(&child).m[12] == 2,
+           "stale sweep cannot alias the replacement slot");
+    Cache second(true);
+    root.set_local_position({5, 0, 0});
+    second.begin_pass(true, 5);
+    second.resolve_idx(&child);
+    shared.begin_pass(true, 5);
+    expect(shared.world_of(&child).m[12] == 5, "another inline cache cannot validate stale ancestors");
+
+    parent.set_local_position({1.5f, -.5f, 0});
+    parent.set_local_rotation({0, 0, .3007058f, .9537169f});
+    parent.local_scale = {1.5f, -.75f, 1};
+    parent.mark_transform_changed();
+    child.set_local_position({.8f, .4f, 0});
+    child.set_local_rotation({0, 0, -.1736482f, .9848077f});
+    child.local_scale = {-1.2f, 1.3f, 1};
+    child.mark_transform_changed();
+    shared.begin_pass(true, 6);
+    const auto reference = transform_local_matrix(&root) * transform_local_matrix(&parent) * transform_local_matrix(&child);
+    const auto composed = shared.world_of(&child);
+    expect(std::equal(reference.m, reference.m + 16, composed.m),
+           "rotated mirrored hierarchy retains left-to-right matrix rounding");
+}
+
+void test_ordinary_mesh_cameras_and_depth() {
+    using namespace radical::render::detail;
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    shader.data->render_queue = 2000;
+    auto& pass = shader.data->subshaders.emplace_back().passes.emplace_back();
+    pass.tags["LightMode"] = "ShadowCaster";
+    pass.vs.variants.emplace_back().program = std::make_shared<SlotProg>();
+    pass.ps.variants.emplace_back().program = std::make_shared<SlotProg>();
+    Material mat;
+    mat.shader = &shader;
+    Mesh mesh;
+    init_mesh(mesh);
+    mesh.center = {};
+    mesh.extents = {.5f, .5f, .5f};
+    GameObject go;
+    go.layer = 26;
+    Transform tf;
+    MeshFilter mf;
+    MeshRenderer mr;
+    go.add_component(&tf);
+    go.add_component(&mf);
+    go.add_component(&mr);
+    mf.shared_mesh = &mesh;
+    mr.set_shared_material(0, &mat);
+    GameObject camera_go;
+    Transform eye;
+    Camera first, second;
+    camera_go.add_component(&eye);
+    camera_go.add_component(&first);
+    camera_go.add_component(&second);
+    for (auto* cam : {&first, &second}) {
+        cam->culling_mask = 1u << 26;
+        cam->orthographic = true;
+        cam->orthographic_size = 5;
+        cam->aspect = 1;
+    }
+    auto visible = [&](Camera* cam) {
+        bool found = false;
+        const std::function<bool()> inspect = [&] {
+            if (g_cull_visible_list)
+                for (auto& d : *g_cull_visible_list) found |= d.obj == &mr;
+            return false;
+        };
+        render_camera_scene_components(cam, 42, &inspect);
+        return found;
+    };
+    tf.set_local_position({100, 0, 5});
+    expect(!visible(&first), "ordinary mesh outside first frustum");
+    const auto stamp = mr.cull_cache.validated_pass_stamp;
+    expect(stamp && !visible(&second) && mr.cull_cache.validated_pass_stamp == stamp,
+           "ordinary mesh shares validated AABB across cameras");
+    second.orthographic_size = 150;
+    expect(visible(&second), "same cached AABB is tested against each camera frustum");
+    tf.set_local_position({0, 0, 5});
+    expect(visible(&first) && mr.cull_cache.validated_pass_stamp != stamp,
+           "same-frame movement invalidates the ordinary mesh cull stamp");
+
+    mesh.center.x = 100;
+    mesh.changed();
+    expect(!visible(&first) && mr.cull_cache.mesh_is_dynamic, "mesh revision revokes a same-frame stamp");
+    mesh.center.x = 0;
+    mesh.changed();
+    expect(visible(&first), "subsequent dynamic bounds changes bypass the shared stamp");
+
+    TransformWorldCache tc(true);
+    tc.begin_pass(true, 43);
+    const uint32_t idx = tc.resolve_idx(&tf);
+    std::vector<Drawable> list;
+    std::vector<CameraDepthMesh> depth;
+    g_cull_visible_cam = &first;
+    g_cull_visible_tcache = &tc;
+    g_cull_visible_list = &list;
+    collect_camera_depth_meshes(&first, depth);
+    expect(depth.empty(), "clean depth collector honors an empty visible list");
+    collect_camera_depth_meshes(&second, depth);
+    expect(depth.size() == 1, "different camera falls back to independent depth cull");
+    list.push_back({Drawable::MeshR, false, &mr, idx});
+    collect_camera_depth_meshes(&first, depth);
+    expect(depth.size() == 1 && depth.front().world.m[12] == 0, "depth collector reads the visible slot");
+    tf.set_local_position({2, 0, 5});
+    for (bool invalidate : {false, true}) {
+        if (invalidate) tc.invalidate_checked_stamp();
+        collect_camera_depth_meshes(&first, depth);
+        expect(depth.size() == 1 && depth.front().world.m[12] == 2 && tc.world_at(idx).m[12] == 0,
+               "OnPreRender depth re-query sees the move without overwriting the color slot");
+    }
+    g_cull_visible_cam = nullptr;
+    g_cull_visible_tcache = nullptr;
+    g_cull_visible_list = nullptr;
+}
+
 // 8. Mid-pass invalidate_checked_stamp() must not prevent TransformWorldCache::begin_pass() from
 //    periodically running sweep_stale() and reclaiming stale slots.
 void test_transform_world_cache_sweep_with_mid_pass_invalidation() {
@@ -1564,6 +1731,8 @@ int main() {
     test_mpb_cb_version_cache_and_sintime(spy);
     test_active_renderer_table_enabled_and_force_off();
     test_transform_world_cache_local_ver_and_aba();
+    test_shared_world_hints();
+    test_ordinary_mesh_cameras_and_depth();
     test_transform_world_cache_sweep_with_mid_pass_invalidation();
 
     set_device_for_test(nullptr);

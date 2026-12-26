@@ -103,11 +103,11 @@ struct ClipData {
     };
     // Per-clip chunked streamed-curve segment cursor & SoA active-segment cache: curves are partitioned into
     // fixed chunks of kChunkSize with independent [valid_lo, valid_hi) intervals so a keyframe crossing on
-    // one bone only re-searches its own chunk instead of all 100-300 curves, and chunk hits evaluate directly
+    // one bone only refreshes expired lanes in its chunk. Chunk hits evaluate directly
     // from chunk-interleaved contiguous SoA coefficients ([chunk][5][len] + disc_d tail) in a single flat
     // buffer without per-curve segment gathers, sentinel branches, or multi-vector L1D set aliasing.
     struct StreamedCursor {
-        static constexpr uint32_t kChunkSize = 16;
+        static constexpr uint32_t kChunkSize = 4;
         struct ChunkRange {
             float valid_lo = 1.0f;
             float valid_hi = -1.0f;

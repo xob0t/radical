@@ -359,12 +359,12 @@ struct TransformWorldCache {
         uint32_t parent_ver = 0;
         uint32_t parent_slot = kInvalid;
         SpriteMatrix sprite_matrix = SpriteMatrix::Unknown;  // classified lazily by the sprite batcher
-        bool is_identity = false;
-        bool neg_det = false;
-        bool invertible = false;
+        enum class WorldKind : uint8_t { Unknown, Identity, Negative, Other };
+        mutable WorldKind kind = WorldKind::Unknown;
+        mutable bool invertible = false;  // valid when kind is known
         uint64_t local_ver = 0;  // Transform::transform_version snapshot at last validation
     };
-    static_assert(sizeof(HotEntry) <= 48, "HotEntry fits in a single 64B cache line");
+    static_assert(sizeof(HotEntry) <= (sizeof(void*) == 4 ? 40 : 48), "HotEntry size budget");
     std::vector<HotEntry> hot;
     std::vector<Matrix4> worlds;      // cold: parallel to `hot`, untouched on static culled hits
     std::vector<Matrix4> world_invs;  // lazily populated parallel to `worlds` via world_inv_at()
@@ -376,12 +376,25 @@ struct TransformWorldCache {
     uint32_t pass_stamp = 1;
     uint32_t passes_since_sweep = 0;
     uint32_t next_world_ver = 1;
+    // Only inline caches publish cross-pass validity. Unique tokens also isolate test
+    // caches and reconstructed caches at the same address. Reset never visits retired keys.
+    static uint32_t new_inline_epoch() {
+        static uint32_t epoch = 0;
+        if (++epoch == 0) ++epoch;
+        return epoch;
+    }
     uint32_t tcache_epoch = 1;
+    uint64_t validation_token() const { return use_inline_slots ? (uint64_t(tcache_epoch) << 32) | pass_stamp : 0; }
     int64_t last_frame_stamp = 0;
     uint64_t last_transform_gen = 0;
     uint64_t last_ui_transform_gen = 0;
 
-    explicit TransformWorldCache(bool inline_slots = false) : use_inline_slots(inline_slots) {}
+    explicit TransformWorldCache(bool inline_slots = false) : use_inline_slots(inline_slots) {
+        if (inline_slots) tcache_epoch = new_inline_epoch();
+    }
+
+    TransformWorldCache(const TransformWorldCache&) = delete;
+    TransformWorldCache& operator=(const TransformWorldCache&) = delete;
 
     void reset_all() {
         hot.clear();
@@ -396,7 +409,8 @@ struct TransformWorldCache {
         last_transform_gen = 0;
         last_ui_transform_gen = 0;
         if (++pass_stamp == 0) pass_stamp = 1;
-        if (++tcache_epoch == 0) tcache_epoch = 1;
+        if (use_inline_slots) tcache_epoch = new_inline_epoch();
+        else if (++tcache_epoch == 0) tcache_epoch = 1;
     }
 
     void sweep_stale() {
@@ -434,6 +448,7 @@ struct TransformWorldCache {
         last_ui_transform_gen = ui_tgen;
         invalidated_in_pass = true;
         if (++pass_stamp == 0) {
+            if (use_inline_slots) tcache_epoch = new_inline_epoch();
             for (HotEntry& e : hot) e.checked_stamp = 0;
             pass_stamp = 1;
         }
@@ -494,7 +509,9 @@ struct TransformWorldCache {
             const uint32_t s = lookup_slot(cur);
             if (s == kInvalid) return false;
             const HotEntry& e = hot[s];
-            if (e.checked_stamp != expected_stamp && e.checked_stamp != pass_stamp) return false;
+            // Cross-frame hits stamp just the leaf. The local and parent snapshots
+            // below still validate the whole chain, including unstamped ancestors.
+            if (cur == t && e.checked_stamp != expected_stamp && e.checked_stamp != pass_stamp) return false;
             if (e.parent != cur->parent) return false;
             if (e.local_ver != cur->transform_version) return false;
             if (cur->parent) {
@@ -521,8 +538,13 @@ struct TransformWorldCache {
         HotEntry& e = hot[idx];
         e.key = t;
         e.creation = t->creation;
-        if (use_inline_slots) t->render_world_slot = idx;
-        else fallback_slots[t] = idx;
+        if (use_inline_slots) {
+            t->world_cache_flags_ &= ~Transform::kTcacheWorldValid;
+            t->render_world_slot = idx;
+            t->render_world_epoch = tcache_epoch;
+        } else {
+            fallback_slots[t] = idx;
+        }
         return idx;
     }
 
@@ -542,6 +564,16 @@ struct TransformWorldCache {
         const uint32_t pver = (parent_idx != kInvalid) ? hot[parent_idx].world_ver : 0u;
         const bool is_rt = (t->class_id == ClassID::RectTransform);
         const uint64_t lver = t->transform_version;
+        // update_slot runs bottom-up. A valid parent has already marked every ancestor,
+        // and a RectTransform breaks the chain because layout can move it independently.
+        if (use_inline_slots) {
+            t->render_world_slot = idx;
+            t->render_world_epoch = tcache_epoch;
+            if (!is_rt && (!p || (p->world_cache_flags_ & Transform::kTcacheWorldValid)))
+                t->world_cache_flags_ |= Transform::kTcacheWorldValid | Transform::kSubtreeHasCache;
+            else
+                t->world_cache_flags_ &= ~Transform::kTcacheWorldValid;
+        }
         if (!is_rt && e.world_ver != 0u && e.parent == p && (!p || e.parent_ver == pver) && e.local_ver == lver) {
             e.parent_slot = parent_idx;
             e.checked_stamp = pass_stamp;
@@ -558,15 +590,7 @@ struct TransformWorldCache {
         if (!same_mat) {
             worlds[idx] = new_world;
             e.sprite_matrix = SpriteMatrix::Unknown;
-            e.is_identity = new_world.m[12] == 0.0f && new_world.m[13] == 0.0f && new_world.m[14] == 0.0f &&
-                            new_world.m[0] == 1.0f && new_world.m[5] == 1.0f && new_world.m[10] == 1.0f &&
-                            new_world.m[15] == 1.0f && new_world.m[1] == 0.0f && new_world.m[2] == 0.0f &&
-                            new_world.m[3] == 0.0f && new_world.m[4] == 0.0f && new_world.m[6] == 0.0f &&
-                            new_world.m[7] == 0.0f && new_world.m[8] == 0.0f && new_world.m[9] == 0.0f &&
-                            new_world.m[11] == 0.0f;
-            const float det = e.is_identity ? 1.0f : matrix_det3(new_world);
-            e.neg_det = det < 0.0f;
-            e.invertible = std::isfinite(det) && std::fabs(det) >= FLT_MIN;
+            e.kind = HotEntry::WorldKind::Unknown;
             e.world_ver = bump_ver();
         }
         e.checked_stamp = pass_stamp;
@@ -651,7 +675,16 @@ struct TransformWorldCache {
     uint32_t resolve_idx(const Transform* t) {
         // Fast path 1: already validated in this camera pass (or earlier camera in same frame).
         const uint32_t hit = lookup_slot(t);
-        if (hit != kInvalid && hot[hit].checked_stamp == pass_stamp) return hit;
+        if (hit != kInvalid) {
+            HotEntry& e = hot[hit];
+            if (e.checked_stamp == pass_stamp) return hit;
+            if (use_inline_slots && t->render_world_epoch == tcache_epoch &&
+                (t->world_cache_flags_ & Transform::kTcacheWorldValid) &&
+                e.local_ver == t->transform_version && e.parent == t->parent) {
+                e.checked_stamp = pass_stamp;
+                return hit;
+            }
+        }
         return resolve_idx_slow(t, hit);
     }
 
@@ -686,8 +719,28 @@ struct TransformWorldCache {
         static const Matrix4 identity = Matrix4::identity();
         return idx == kInvalid ? identity : world_at(idx);
     }
-    bool is_identity_at(uint32_t idx) const { return idx == kInvalid || hot[idx].is_identity; }
-    bool neg_det_at(uint32_t idx) const { return idx != kInvalid && hot[idx].neg_det; }
+    // Classify on the render thread, including skin roots and ancestors before worker dispatch.
+    // Keep winding independent of invertibility for negative subnormal determinants.
+    HotEntry::WorldKind world_kind(uint32_t idx) const {
+        using Kind = HotEntry::WorldKind;
+        if (idx == kInvalid) return Kind::Identity;
+        const auto& e = hot[idx];
+        if (e.kind == Kind::Unknown) {
+            const Matrix4& m = worlds[idx];
+            const bool identity = m.is_identity();
+            const float det = identity ? 1.0f : matrix_det3(m);
+            e.invertible = std::isfinite(det) && std::fabs(det) >= FLT_MIN;
+            e.kind = identity ? Kind::Identity : det < 0.0f ? Kind::Negative : Kind::Other;
+        }
+        return e.kind;
+    }
+    bool invertible_at(uint32_t idx) const {
+        if (idx == kInvalid) return true;
+        world_kind(idx);
+        return hot[idx].invertible;
+    }
+    bool is_identity_at(uint32_t idx) const { return world_kind(idx) == HotEntry::WorldKind::Identity; }
+    bool neg_det_at(uint32_t idx) const { return world_kind(idx) == HotEntry::WorldKind::Negative; }
     uint32_t world_ver_at(uint32_t idx) const { return hot[idx].world_ver; }
 
     Matrix4 world_of(const Transform* t) {
@@ -744,6 +797,7 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
 extern const Camera* g_cull_visible_cam;
 extern const std::vector<Drawable>* g_cull_visible_list;
 extern TransformWorldCache* g_cull_visible_tcache;
+TransformWorldCache* clean_visible_tcache(const Camera* cam);
 
 // Draws `cam`'s sorted scene `list` (sprite.cpp), batching what it can, under the SpriteMasks the camera sees.
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.

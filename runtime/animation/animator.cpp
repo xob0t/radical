@@ -137,18 +137,22 @@ using unity_math::kDeg2Rad;
 Quaternion euler_to_quat(uint8_t order, float x, float y, float z) {
     const float hx = x * kDeg2Rad * 0.5f, hy = y * kDeg2Rad * 0.5f, hz = z * kDeg2Rad * 0.5f;
     const detmath::SinCos sx = detmath::sincos(hx), sy = detmath::sincos(hy), sz = detmath::sincos(hz);
-    const Quaternion qx{sx.s, 0, 0, sx.c};
-    const Quaternion qy{0, sy.s, 0, sy.c};
-    const Quaternion qz{0, 0, sz.s, sz.c};
-    // Transform Euler bindings store RotationOrder in customType. Apply the first axis last
-    // in the product. Unknown orders retain the public Euler API's ZXY default.
+    // Expand (qa * qb) * qc in product-axis coordinates, keeping the original
+    // grouping of the products. Odd axis permutations reverse the cross terms.
+    auto product = [](detmath::SinCos a, detmath::SinCos b, detmath::SinCos c, bool odd) {
+        const float ac = a.s * b.c, bc = a.c * b.s, ss = a.s * b.s, cc = a.c * b.c;
+        const float signed_s = odd ? -c.s : c.s;
+        return Quaternion{ac * c.c + bc * signed_s, bc * c.c - ac * signed_s,
+                          cc * c.s + (odd ? -ss : ss) * c.c, cc * c.c - ss * signed_s};
+    };
+    // RotationOrder applies the first axis last in the product. Unknown orders use ZXY.
     switch (order) {
-        case 0: return qz * qy * qx;  // XYZ
-        case 1: return qy * qz * qx;  // XZY
-        case 2: return qx * qz * qy;  // YZX
-        case 3: return qz * qx * qy;  // YXZ
-        case 5: return qx * qy * qz;  // ZYX
-        default: return qy * qx * qz;  // ZXY (4)
+        case 0: { const auto q = product(sz, sy, sx, true); return {q.z, q.y, q.x, q.w}; }   // XYZ
+        case 1: { const auto q = product(sy, sz, sx, false); return {q.z, q.x, q.y, q.w}; }  // XZY
+        case 2: { const auto q = product(sx, sz, sy, true); return {q.x, q.z, q.y, q.w}; }   // YZX
+        case 3: { const auto q = product(sz, sx, sy, false); return {q.y, q.z, q.x, q.w}; }  // YXZ
+        case 5: return product(sx, sy, sz, false);                                           // ZYX
+        default: { const auto q = product(sy, sx, sz, true); return {q.y, q.x, q.z, q.w}; }  // ZXY
     }
 }
 
@@ -658,19 +662,17 @@ inline void normalize_quat_inline(float* q) {
     float32x2_t s = vpadd_f32(vget_low_f32(v2), vget_high_f32(v2));
     s = vpadd_f32(s, s);
     // Match scalar threshold `n > 1e-8f` (`n^2 > 1e-16f`): degenerate quaternions map to identity (0,0,0,1).
-    const uint32x2_t ok = vcgt_f32(s, vdup_n_f32(1e-16f));
-    if (vget_lane_u32(ok, 0) != 0u) [[likely]] {
-        float32x2_t e = vrsqrte_f32(s);
-        e = vmul_f32(e, vrsqrts_f32(vmul_f32(s, e), e));
-        e = vmul_f32(e, vrsqrts_f32(vmul_f32(s, e), e));
-        vst1q_f32(q, vmulq_lane_f32(v, e, 0));
-    } else {
-        q[0] = q[1] = q[2] = 0.0f;
-        q[3] = 1.0f;
-    }
+    const uint32x2_t ok = vand_u32(vcgt_f32(s, vdup_n_f32(1e-16f)),
+                                   vcle_f32(s, vdup_n_f32(std::numeric_limits<float>::max())));
+    s = vbsl_f32(ok, s, vdup_n_f32(1.0f));
+    float32x2_t e = vrsqrte_f32(s);
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(s, e), e));
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(s, e), e));
+    const float32x4_t identity = vsetq_lane_f32(1.0f, vdupq_n_f32(0.0f), 3);
+    vst1q_f32(q, vbslq_f32(vcombine_u32(ok, ok), vmulq_lane_f32(v, e, 0), identity));
 #else
     const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (n > 1e-8f) {
+    if (n > 1e-8f && std::isfinite(n)) {
         q[0] /= n;
         q[1] /= n;
         q[2] /= n;
@@ -779,7 +781,7 @@ struct CullingPlane {
 struct CullingCam {
     Camera* cam = nullptr;
     Transform* transform = nullptr;
-    uint64_t transform_ver = 0;
+    uint32_t transform_creation = 0;
     uint32_t culling_mask = 0;
     bool orthographic = false;
     bool use_physical_properties = false;
@@ -835,7 +837,8 @@ inline bool culling_cam_matches(const CullingCam& cc, const Camera* cam, bool ch
     if (check_transforms) {
         Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
         if (cc.transform != ct) return false;
-        if (ct && cam_chain_transform_version(ct) != cc.transform_ver) return false;
+        if (ct && (ct->creation != cc.transform_creation ||
+                   !(ct->world_cache_flags_ & Transform::kAnimatorCameraValid))) return false;
     }
     if (cc.rect.x != cam->rect.x || cc.rect.y != cam->rect.y || cc.rect.width != cam->rect.width ||
         cc.rect.height != cam->rect.height)
@@ -886,10 +889,10 @@ void build_culling_cam(Camera* cam, float sw, float sh, CullingCam& out) {
     }
     out.frustum_valid = false;
     out.ortho_axis_aligned = false;
-    if (out.orthographic && !cam->has_custom_projection && !(out.orthographic_size > 0)) return;
     Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
     out.transform = ct;
-    out.transform_ver = ct ? cam_chain_transform_version(ct) : 0;
+    out.transform_creation = ct ? ct->creation : 0;
+    if (out.orthographic && !cam->has_custom_projection && !(out.orthographic_size > 0)) return;
     if (!ct) return;
     const bool has_rt = out.target_tex_alive;
     if (!cam->orthographic && !has_rt && (sw <= 0.0f || sh <= 0.0f)) return;
@@ -1142,6 +1145,11 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                                   (flush_epoch != 0 && cache->flush_epoch != flush_epoch) ||
                                   cache->screen_w != sw_i || cache->screen_h != sh_i ||
                                   (cache->needs_verify && cache->has_unattached);
+        bool built_camera = false;
+        auto rebuild = [&](Camera* cam, CullingCam& cc) {
+            build_culling_cam(cam, sw, sh, cc);
+            built_camera = true;
+        };
         if (rebuild_list) {
             g_culling_stats.list_rebuilds++;
             std::vector<Camera*> all_cams = objects_of_class<Camera>(ClassID::Camera);
@@ -1167,7 +1175,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
             for (Camera* cam : cache->cams) {
                 if (!culling_cam_active(cam)) continue;
                 CullingCam cc;
-                build_culling_cam(cam, sw, sh, cc);
+                rebuild(cam, cc);
                 cache->active_cams.push_back(cc);
             }
             cache->valid = true;
@@ -1197,23 +1205,36 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
                     for (Camera* cam : cache->cams) {
                         if (!culling_cam_active(cam)) continue;
                         CullingCam cc;
-                        build_culling_cam(cam, sw, sh, cc);
+                        rebuild(cam, cc);
                         cache->active_cams.push_back(cc);
                     }
                 } else {
                     for (CullingCam& cc : cache->active_cams) {
-                        if (!culling_cam_matches(cc, cc.cam, true)) build_culling_cam(cc.cam, sw, sh, cc);
+                        if (!culling_cam_matches(cc, cc.cam, true)) rebuild(cc.cam, cc);
                     }
                 }
                 cache->needs_verify = false;
             } else {
                 // Recompute frustum only if an active camera's Transform or projection settings changed mid-pass.
                 for (CullingCam& cc : cache->active_cams) {
-                    if (!culling_cam_matches(cc, cc.cam, check_transforms)) build_culling_cam(cc.cam, sw, sh, cc);
+                    if (!culling_cam_matches(cc, cc.cam, check_transforms)) rebuild(cc.cam, cc);
                 }
             }
             cache->last_tgen = cur_tgen;
             cache->last_ui_tgen = cur_ui_tgen;
+        }
+        // Only the persistent cache publishes this hint. Arm it after *all* cameras
+        // were checked, since two cameras can share one moved Transform. An unrelated
+        // bone write leaves the hint intact and requires no camera ancestor walk.
+        if (built_camera) {
+            for (const CullingCam& cc : cache->active_cams) {
+                Transform* t = cc.transform;
+                if (!t || (t->world_cache_flags_ & Transform::kAnimatorCameraValid)) continue;
+                ++g_culling_stats.camera_chain_walks;
+                t->world_cache_flags_ |= Transform::kAnimatorCameraValid;
+                for (; t && !(t->world_cache_flags_ & Transform::kSubtreeHasCache); t = t->parent)
+                    t->world_cache_flags_ |= Transform::kSubtreeHasCache;
+            }
         }
         active_cams = &cache->active_cams;
     } else {
@@ -3288,9 +3309,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             size_t local_skipped = 0;
             size_t local_written = 0;
             Transform* pending_dirty_tr = nullptr;
+            TransformWriteBatch writes(nslots);
             auto flush_pending_tr = [&]() {
                 if (pending_dirty_tr) {
-                    pending_dirty_tr->mark_transform_changed_from_animator();
+                    writes.mark(pending_dirty_tr);
                     pending_dirty_tr = nullptr;
                 }
             };
@@ -3384,6 +3406,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 } else {
                     if (pending_dirty_tr && (s.kind > Kind::Scale || o != pending_dirty_tr)) flush_pending_tr();
                     SlotBlend& sb = blend_data[si];
+                    if (s.kind > Kind::Scale) writes.barrier();
                     rest_value(s, sb, base_wd, v_buf, &obj, o, flush_epoch);
                     v = v_buf;
                     std::memcpy(sb.wrote, v, sizeof sb.wrote);
@@ -3459,6 +3482,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     continue;
                 }
                 flush_pending_tr();
+                writes.barrier();  // a non-TRS setter may observe the generation or run scripts
                 local_written++;
                 const Property* prop = s.prop;
                 const int32_t target = s.target;

@@ -101,7 +101,7 @@ struct HumanRig {
     uint64_t epoch = 0;
     int32_t root_id = 0;
     uint32_t hierarchy = 0;
-    uint64_t names = 0, id_epoch = 0;
+    uint64_t names = 0, id_epoch = 0, retire_epoch = 0;
     bool has_pose = false, dirty = true;
     uint64_t write_epoch = 0;
     static constexpr int channels = 137 + 3 * 21;

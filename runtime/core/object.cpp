@@ -1402,7 +1402,7 @@ void Component::unlink_component() {
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
         if (class_id == ClassID::MonoBehaviour) old_go->invalidate_visibility_msg_cache(false);
-        else if (class_id == ClassID::MeshFilter && !old_go->destroying && !old_go->destroyed) {
+        else if ((class_id == ClassID::MeshFilter || was_primary_tr) && !old_go->destroying && !old_go->destroyed) {
             for (const Component* comp : old_go->components) {
                 if (comp && comp->class_id == ClassID::MeshRenderer) {
                     bump_mesh_cull_epoch();
@@ -1510,6 +1510,8 @@ void Transform::unlink_transform() {
 
 void Transform::on_retire() {
     render_world_slot = ~uint32_t(0);
+    render_world_epoch = 0;
+    world_cache_flags_ &= ~kTcacheWorldValid;
     unlink_transform();
     Component::on_retire();
 }
@@ -1784,7 +1786,10 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     if (c->class_id == ClassID::MonoBehaviour) {
         invalidate_visibility_msg_cache(true);
         if (old_go) old_go->invalidate_visibility_msg_cache(false);
-    } else if (c->class_id == ClassID::MeshFilter) {
+    } else if (old_go && c->class_id == ClassID::MeshRenderer) {
+        // A renderer or its primary Transform can move without a graveyard flush.
+        bump_mesh_cull_epoch();
+    } else if (c->class_id == ClassID::MeshFilter || was_old_primary_tr) {
         bool has_mr = false;
         for (const Component* comp : components) {
             if (comp && comp->class_id == ClassID::MeshRenderer) {
@@ -2451,6 +2456,10 @@ uint64_t transform_change_generation() noexcept { return g_transform_change_gen.
 
 uint64_t bump_transform_change_generation() noexcept {
     return g_transform_change_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+uint64_t reserve_transform_versions(size_t count) noexcept {
+    return g_transform_change_gen.fetch_add(count, std::memory_order_relaxed) + 1;
 }
 
 uint64_t physics_transform_change_generation() noexcept {
