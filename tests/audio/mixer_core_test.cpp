@@ -1855,6 +1855,37 @@ void test_1to1_fast_path_parity() {
               "spatial stereo crossfeed, ramps, clipping and pitch match scalar reference (length %d)", len);
     }
 
+    // Hold the bank closed until Play has panned the declared format. Once it opens,
+    // the mono samples must still use both columns of that stereo gain matrix.
+    for (int declared : {0, 2}) {
+        for (float pitch : {1.f, .75f}) {
+            BankSpec spec;
+            spec.channels = 1;
+            spec.samples = 2048;
+            std::vector<int16_t> pcm;
+            auto bytes = std::make_shared<GatedBytes>(make_bank(spec, &pcm));
+            std::vector<int16_t> ref_pcm(pcm.size() * 3);
+            for (size_t i = 0; i < pcm.size(); ++i) ref_pcm[3 * i] = ref_pcm[3 * i + 1] = pcm[i];
+
+            RtRig fast(44100);
+            Rig ref(44100);
+            Source x, y;
+            x.clip = ClipAudio::deferred("deferred mono", LoadType::Streaming, declared, 44100, spec.samples,
+                                         [bytes](std::string*, double*) { return bytes; });
+            y.clip = ClipAudio::from_pcm16("ref", std::move(ref_pcm), 3, 44100);
+            x.spatial_pan = y.spatial_pan = {.7f, -.8f, .3f, true};
+            x.pitch = y.pitch = pitch;
+            fast.mixer.play(x);
+            bytes->open_all = true;
+            const bool opened = wait_for([&] { return x.stream && x.stream->opened(); });
+            ref.mixer.play(y);
+            fast.run(1024);
+            ref.run(1024);
+            check(opened && x.clip->channels() == 1 && ref.l(512) != 0 && compare_buffers(fast.out, ref.out) == 0,
+                  "deferred mono crossfeed matches scalar reference (declared %d, pitch %.2f)", declared, pitch);
+        }
+    }
+
     // 5. Mid-stream gain ramp and filter toggle (1:1 -> ramped/filtered -> 1:1).
     {
         int64_t diffs = 0;

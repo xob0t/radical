@@ -61,12 +61,13 @@ inline int audio_kernel_parity() {
         if (float_to_s16(values[i], clipped) != expected[i]) return 11;
     if (clipped != 2) return 12;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    uint64_t src_clipped = 0;
     for (int i = 0; i < 512; i += 4) {
         uint32x4_t clips = vdupq_n_u32(0);
         int16_t got[4];
         vst1_s16(got, float4_to_s16x4(vld1q_f32(src + i), clips));
         for (int j = 0; j < 4; ++j)
-            if (got[j] != float_to_s16(src[i + j], clipped)) return 16;
+            if (got[j] != float_to_s16(src[i + j], src_clipped)) return 16;
     }
     uint32x4_t counts = vdupq_n_u32(0);
     int16_t samples[8];

@@ -4407,7 +4407,9 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
     const bool has_filters = (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
                              (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
     const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
-    const bool bulk = !has_filters && (v.channels == 1 || v.channels == 2);
+    // A deferred clip can open as mono after being panned as stereo. The mono
+    // kernels only apply diagonal gains, so keep crossfeed on the scalar path.
+    const bool bulk = !has_filters && (v.channels == 2 || (v.channels == 1 && !crossfeed));
     for (int i = s; i < e; ++i) {
         // Keep the general cursor for ramps, downmix, filter history, underruns
         // and loop edges. Resume contiguous mixing immediately after a ramp.
