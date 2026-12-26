@@ -165,8 +165,8 @@ Counter* counter(const char* name) {
     return new Counter(strdup(name));  // kept to the end, as every counter is
 }
 
-Scope::Scope(Counter* c) : c_(c), parent_(nullptr) {
-    if (!c_ || !enabled() || !on_main()) {
+void Scope::enter_slow() {
+    if (!on_main()) {
         c_ = nullptr;
         return;
     }
@@ -176,8 +176,7 @@ Scope::Scope(Counter* c) : c_(c), parent_(nullptr) {
     start_ns_ = now_ns();
 }
 
-Scope::~Scope() {
-    if (!c_) return;
+void Scope::leave_slow() {
     const uint64_t end_ns = now_ns();
     const uint64_t dt = end_ns - start_ns_;
     c_->calls.fetch_add(1, std::memory_order_relaxed);
@@ -186,7 +185,7 @@ Scope::~Scope() {
     // The frame's share: less the excluded time inside the scope (its children's shares are less theirs).
     // Excluded scopes closed inside it, and the part of one still open that it covers.
     uint64_t excluded = g_excluded_ns - excluded_start_ns_;
-    if (excluding()) excluded += end_ns - std::max(start_ns_, g_excluded_open_ns);
+    if (g_excluding.load(std::memory_order_relaxed) > 0) excluded += end_ns - std::max(start_ns_, g_excluded_open_ns);
     const uint64_t fdt = dt > excluded ? dt - excluded : 0;
     if (c_->frame_serial != g_frame_serial) {
         c_->frame_serial = g_frame_serial;

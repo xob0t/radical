@@ -94,12 +94,22 @@ Counter* script_counter(const void* class_key, const char* assembly_name, const 
 // Times the scope under `c` (nothing if `c` is null or the profile is off).
 class Scope {
 public:
-    explicit Scope(Counter* c);
-    ~Scope();
+    explicit Scope(Counter* c) : c_(c), parent_(nullptr) {
+        if (__builtin_expect(!c_ || !enabled(), 1)) {
+            c_ = nullptr;
+            return;
+        }
+        enter_slow();
+    }
+    ~Scope() {
+        if (__builtin_expect(c_ != nullptr, 0)) leave_slow();
+    }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
 private:
+    void enter_slow();
+    void leave_slow();
     Counter* c_;
     Scope* parent_;
     uint64_t start_ns_ = 0, child_ns_ = 0;

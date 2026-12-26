@@ -101,6 +101,7 @@ void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin);
 
 namespace detail {
 struct TransformWorldCache;
+uint64_t bone_bounds_epoch() noexcept;
 }
 
 // If `mesh` is a single-bone rigid skinned mesh (`rigid_single_bone_index() >= 0`) and `skin` has

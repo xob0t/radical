@@ -1519,6 +1519,134 @@ int main() {
             flush_graveyard();
         }
 
+        // Same-frame multi-camera SkinnedMeshRenderer::CullCache + OnPreRender / Camera.Render invalidation:
+        // verifies cached bounds stay exact when OnPreRender moves bones/root, toggles update_when_offscreen,
+        // or swaps mesh/root_bone between cameras in the same frame.
+        {
+            auto make_skinned_quad = [](float x0, float x1, const Color& c) {
+                auto* m = new render::Mesh();
+                const Vector3 pos[4] = {{x0, -2, 0}, {x1, -2, 0}, {x1, 2, 0}, {x0, 2, 0}};
+                const Color col[4] = {c, c, c, c};
+                const uint32_t tris[6] = {0, 1, 2, 0, 2, 3};
+                const uint32_t bones[4] = {0, 0, 0, 0};
+                m->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4);
+                m->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(col), 4);
+                m->set_channel(13, gfx::AttribFormat::UInt32, 1, reinterpret_cast<const uint8_t*>(bones), 4);
+                m->set_indices(0, 0, tris, 6, true, 0);
+                m->set_bind_poses({render::Matrix4::identity()});
+                m->upload_mesh_data(true);
+                return m;
+            };
+            SceneScope sc;
+            render::Mesh* mesh_a = make_skinned_quad(-3.0f, -1.0f, kGreen);
+            render::Mesh* mesh_b = make_skinned_quad(1.0f, 3.0f, kBlue);
+            auto* rt2 = new render::RenderTexture();
+            rt2->width = 64;
+            rt2->height = 64;
+            rt2->color_format = render::fmt::R8G8B8A8_UNorm;
+            rt2->depth_format = render::fmt::D24_UNorm_S8_UInt;
+            rt2->create();
+            Camera* cam2 = make_camera(rt2, true);
+            cam2->depth = 1.0f;
+            cam->depth = 0.0f;
+            sc.track(cam2->game_object);
+
+            auto* rig_go = sc.track(new GameObject());
+            auto* root_a = new Transform();
+            rig_go->add_component(root_a);
+            auto* alt_root_go = sc.track(new GameObject());
+            auto* root_b = new Transform();
+            alt_root_go->add_component(root_b);
+            root_b->set_local_position({50.0f, 0.0f, 0.0f});  // offscreen
+
+            auto* joint_go = sc.track(new GameObject());
+            auto* joint = new Transform();
+            joint_go->add_component(joint);
+            joint->set_parent(root_a, false);
+
+            auto* skin_go = sc.track(new GameObject());
+            auto* skin_t = new Transform();
+            skin_go->add_component(skin_t);
+            auto* skin = new render::SkinnedMeshRenderer();
+            skin->mesh_id = mesh_a->instance_id;
+            skin->root_bone_id = root_a->instance_id;
+            skin->bone_ids = {joint->instance_id};
+            skin->set_shared_material(0, mat_opaque);
+            skin->set_custom_bounds({-2.0f, 0.0f, 0.0f}, {1.5f, 2.0f, 1.0f});
+            skin->update_when_offscreen = false;
+            skin_go->add_component(skin);
+            skin_go->set_active_self(true);
+
+            uint8_t l1[4] = {}, r1[4] = {}, l2[4] = {}, r2[4] = {};
+            // 1. Steady multi-camera reuse (update_when_offscreen = false).
+            render::render_frame({cam, cam2}, render::CameraHooks{}, "skin-cull-steady");
+            expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                       read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                       is_green(l1) && is_bg(r1) && is_green(l2) && is_bg(r2),
+                   "SkinnedMeshRenderer CullCache: steady multi-camera draws on both cameras");
+
+            // 2. OnPreRender on cam moves root_a +4 in X -> cam2 must invalidate cached world bounds and draw on right.
+            {
+                render::CameraHooks hooks;
+                hooks.pre_render = [&](Camera* c) {
+                    if (c == cam) root_a->set_local_position({4.0f, 0.0f, 0.0f});
+                };
+                render::render_frame({cam, cam2}, hooks, "skin-cull-prerender-move");
+                expect(read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) && is_bg(l2) && is_green(r2),
+                       "SkinnedMeshRenderer CullCache: OnPreRender root move invalidates bounds for next camera");
+            }
+
+            // 3. update_when_offscreen = true: root_a starts offscreen (x=50), joint starts offscreen (local 0 -> world 50).
+            //    OnPreRender on cam moves joint to local -48 (world +2, right half) -> cam2 must bring it into frustum!
+            root_a->set_local_position({50.0f, 0.0f, 0.0f});
+            joint->set_local_position({0.0f, 0.0f, 0.0f});
+            skin->update_when_offscreen = true;
+            {
+                render::CameraHooks hooks;
+                hooks.pre_render = [&](Camera* c) {
+                    if (c == cam) joint->set_local_position({-46.0f, 0.0f, 0.0f});  // world x=4 -> [-3,-1]+4=[1,3]
+                };
+                render::render_frame({cam, cam2}, hooks, "skin-cull-offscreen-bone-move");
+                expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                           read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                           is_bg(l1) && is_bg(r1) && is_bg(l2) && is_green(r2),
+                       "SkinnedMeshRenderer CullCache: OnPreRender bone move invalidates offscreen bounds for cam2");
+            }
+
+            // 4. Mesh swap and root_bone swap invalidate CullCache cleanly.
+            root_a->set_local_position({0.0f, 0.0f, 0.0f});
+            joint->set_local_position({0.0f, 0.0f, 0.0f});
+            skin->update_when_offscreen = false;
+            skin->set_custom_bounds({2.0f, 0.0f, 0.0f}, {1.5f, 2.0f, 1.0f});
+            skin->mesh_id = mesh_b->instance_id;
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_blue(right),
+                   "SkinnedMeshRenderer CullCache: swapping mesh_id + custom bounds draws new mesh");
+            skin->root_bone_id = root_b->instance_id;  // at x=50 -> culled out!
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+                   "SkinnedMeshRenderer CullCache: swapping root_bone_id to offscreen root culls renderer");
+
+            // 5. Camera.Render() inside OnPostRender reuses frame stamp when unchanged and reflects transform updates.
+            skin->root_bone_id = root_a->instance_id;
+            {
+                render::CameraHooks hooks;
+                hooks.post_render = [&](Camera* c) {
+                    if (c == cam) {
+                        render::render_camera_scene(cam2);  // unchanged transform: draws blue on right
+                    }
+                };
+                render::render_frame({cam}, hooks, "cam-render-in-postrender");
+                expect(read_rt_px(rt, 16, 32, l1) && read_rt_px(rt, 48, 32, r1) &&
+                           read_rt_px(rt2, 16, 32, l2) && read_rt_px(rt2, 48, 32, r2) &&
+                           is_bg(l1) && is_blue(r1) && is_bg(l2) && is_blue(r2),
+                       "Camera.Render inside OnPostRender preserves exact TransformWorldCache state");
+            }
+
+            retire_object(mesh_a);
+            retire_object(mesh_b);
+            retire_object(rt2);
+            flush_graveyard();
+        }
+
         // Sprite::bounds_ver invalidates cached SpriteRenderer local/world bounds in place.
         {
             SceneScope sc;

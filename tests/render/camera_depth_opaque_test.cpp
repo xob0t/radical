@@ -387,13 +387,19 @@ int run_main_tests() {
     manual_out.width = manual_out.height = 64;
     manual_out.color_format = fmt::R8G8B8A8_UNorm;
     if (!manual_out.create()) return 1;
+    auto depth_is_unbound = [&]() {
+        const PropValue* pv = global_properties().find(depth_id);
+        return !pv || (pv->type() == PropValue::Type::Texture && pv->texture() == nullptr);
+    };
     render_camera_scene(cam);
-    expect(global_properties().find(depth_id) == nullptr,
+    expect(depth_is_unbound(),
            "render_camera_scene restores _CameraDepthTexture to unbound after Camera.Render()");
 
-    // Verify depth is also populated when sampled during render_object (in-scene pass before OnRenderImage).
+    // Verify depth is also populated when sampled during render_object (in-scene pass before OnRenderImage),
+    // and that repeated frames with an opaque depth RT do not bump global_properties().layout_version().
     bool saw_rt_in_render_object = false;
-    {
+    const uint64_t lv_before_steady = global_properties().layout_version();
+    for (int f = 0; f < 3; ++f) {
         CameraHooks hooks;
         hooks.render_object = [&](Camera*) {
             if (const PropValue* pv = global_properties().find(depth_id)) {
@@ -404,7 +410,9 @@ int run_main_tests() {
         render_frame({cam}, hooks, "render_object_check");
     }
     expect(saw_rt_in_render_object, "_CameraDepthTexture RenderTexture is bound and GPU-ready during render_object");
-    expect(global_properties().find(depth_id) == nullptr, "_CameraDepthTexture is cleared after render_frame");
+    expect(depth_is_unbound(), "_CameraDepthTexture is cleared after render_frame");
+    expect(global_properties().layout_version() == lv_before_steady,
+           "repeated opaque depth camera frames do not bump global_properties().layout_version()");
 
     return g_failures ? 1 : 0;
 }

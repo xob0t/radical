@@ -2614,6 +2614,8 @@ void BoneBounds::bounds(Vector3& center, Vector3& extents) const {
 
 static uint64_t g_bone_bounds_epoch = 1;
 
+uint64_t detail::bone_bounds_epoch() noexcept { return g_bone_bounds_epoch; }
+
 void Mesh::set_bone_bounds(const std::vector<BoneBounds>& bounds) {
     if (bounds.size() != bind_poses().size()) return;
     extra().bone_bounds = bounds;
