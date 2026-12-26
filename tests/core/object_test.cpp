@@ -963,9 +963,12 @@ int main() {
         // drain_class_delta: first call full_reset, incremental add/remove/re-add, and overflow -> full_reset.
         {
             static int delta_reader = 0;
+            static int frequent_reader = 0;
             {
                 const ClassDeltaBatch b0 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);
                 expect(b0.full_reset, "drain_class_delta(MonoBehaviour) first call sets full_reset");
+                expect(drain_class_delta(ClassID::MonoBehaviour, &frequent_reader).full_reset,
+                       "a second lifecycle consumer gets its own initial snapshot");
             }
             auto* mb1 = new MonoBehaviour();
             auto* mb2 = new MonoBehaviour();
@@ -978,11 +981,19 @@ int main() {
                            b1.events[2].first == mb1 && !b1.events[2].second &&
                            b1.generation == class_generation(ClassID::MonoBehaviour),
                        "drain_class_delta() records chronological add/remove events and generation");
+                const auto frequent = drain_class_delta(ClassID::MonoBehaviour, &frequent_reader);
+                expect(!frequent.full_reset && frequent.events == b1.events,
+                       "draining one lifecycle queue leaves the other intact");
             }
             // Trigger overflow (>4096 events) and verify automatic full_reset containing only live mb2.
             for (int i = 0; i < 2100; i++) {
                 auto* tmp = new MonoBehaviour();
                 delete tmp;
+                if ((i + 1) % 700 == 0) {
+                    const auto frequent = drain_class_delta(ClassID::MonoBehaviour, &frequent_reader);
+                    expect(!frequent.full_reset && frequent.events.size() == 1400,
+                           "overflow in a slow reader cannot suppress another reader's events");
+                }
             }
             {
                 const ClassDeltaBatch b2 = drain_class_delta(ClassID::MonoBehaviour, &delta_reader);

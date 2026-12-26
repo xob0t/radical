@@ -522,8 +522,8 @@ std::atomic<uint64_t>& generation_of(ClassID id) {
     return g_class_generations[(i >= 0 && i < kGenerations) ? i : kGenerations];
 }
 
-// Per-class chronological lifecycle delta log for FindObjectsByType (typically 0..2 tracked classes:
-// MonoBehaviour and Placeholder). Protected by g_objects_mutex.
+// One bounded lifecycle queue per (class, reader). FindObjectsByType and physics
+// read MonoBehaviour changes on different schedules. Protected by g_objects_mutex.
 constexpr size_t kMaxClassDeltaEvents = 4096;
 struct ClassDeltaState {
     int32_t class_id = 0;
@@ -537,12 +537,11 @@ void record_class_delta_locked(ClassID id, Object* o, bool added) noexcept {
     if (g_class_deltas.empty()) return;
     const int32_t cid = int32_t(id);
     for (ClassDeltaState& d : g_class_deltas) {
-        if (d.class_id != cid) continue;
-        if (d.overflow) return;
+        if (d.class_id != cid || d.overflow) continue;
         if (d.events.size() >= kMaxClassDeltaEvents) {
             d.overflow = true;
             d.events.clear();
-            return;
+            continue;
         }
         try {
             d.events.emplace_back(o, added);
@@ -550,7 +549,6 @@ void record_class_delta_locked(ClassID id, Object* o, bool added) noexcept {
             d.overflow = true;
             d.events.clear();
         }
-        return;
     }
 }
 
@@ -2850,15 +2848,10 @@ ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag) {
         const int32_t cid = int32_t(id);
         ClassDeltaState* found = nullptr;
         for (ClassDeltaState& d : g_class_deltas) {
-            if (d.class_id == cid) {
+            if (d.class_id == cid && d.reader_tag == reader_tag) {
                 found = &d;
                 break;
             }
-        }
-        if (found && reader_tag) {
-            assert((!found->reader_tag || found->reader_tag == reader_tag) &&
-                   "drain_class_delta supports only one reader per ClassID");
-            found->reader_tag = reader_tag;
         }
         if (!found || found->overflow) {
             if (!found) {

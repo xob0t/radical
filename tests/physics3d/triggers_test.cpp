@@ -599,10 +599,22 @@ void exercise_listener_aware_trigger_filtering() {
     retire_object(decoy_mb);
     expect(step() == 0, "pure MonoBehaviour removal keeps listener delta tracking in sync");
 
+    // Exercise mixed churn. The removed address can also be reused immediately.
+    std::vector<MonoBehaviour*> idle;
+    for (int i = 0; i < 256; ++i) idle.push_back(new MonoBehaviour());
+    expect(step() == 0, "idle behaviour population");
+    reset_sync_stats_for_test();
+    delete idle.back();
+    idle.pop_back();
+    delete new MonoBehaviour();
     auto* late_script = listen(late_trig_go);
+    note_object_reclassified(late_script);
     expect(step() == 1 && !received(late_script, "OnTriggerEnter", late_dyn_col) &&
                received(late_script, "OnTriggerStay", late_dyn_col),
            "listener attached mid-overlap after prior step seeds Stay without spurious Enter");
+    expect(sync_stats_for_test().listener_events == 6,
+           "listener refresh visits only the six lifecycle events, not the idle scripts");
+    for (auto* mb : idle) delete mb;
     late_dyn_go->transform()->set_position({25.f, 0.f, 0.f});
     expect(step() == 1 && received(late_script, "OnTriggerExit", late_dyn_col),
            "late listener receives OnTriggerExit upon separation");

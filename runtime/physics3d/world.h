@@ -175,6 +175,7 @@ struct SyncStats {
     uint64_t step_body_visits = 0;
     uint64_t sim_steps = 0;
     uint64_t trigger_evals = 0;
+    uint64_t listener_events = 0;
     uint64_t hull_prunes = 0;
 };
 SyncStats sync_stats_for_test();

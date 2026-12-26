@@ -946,13 +946,13 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
 // retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
 uint64_t class_generation(ClassID id);
-// Incremental lifecycle batch for a class id (for ClassGroupCache in FindObjectsByType):
+// Incremental lifecycle batch for a class id and a process-lifetime reader:
 // - On the first call (or after an overflow of >4096 queued events), `full_reset` is true and `events` holds
 //   {o, true} for every currently live object of `id`.
 // - On subsequent calls, `events` holds chronological {o, true} (registered) and {o, false} (begin_destroy)
 //   entries since the previous drain. Never dereference pointers from {o, false} entries!
 // `snapshot` keeps all live objects alive while the caller updates its index; drop it before calling managed code.
-// Draining is destructive, so each ClassID supports only a single reader (checked via `reader_tag` in debug builds).
+// Use a distinct stable tag per consumer. Each (id, tag) retains a bounded queue for the life of the process.
 struct ClassDeltaBatch {
     bool full_reset = false;
     uint64_t generation = 0;
