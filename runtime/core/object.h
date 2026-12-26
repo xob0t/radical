@@ -754,6 +754,7 @@ public:
     static constexpr uint16_t kObserverPhysics3D = 1u << 6;
     static constexpr uint16_t kObserverRigidbody = 1u << 7;
     static constexpr uint16_t kObserverLegacyAnimation = 1u << 8;
+    static constexpr uint16_t kObserverLight = 1u << 9;
 
     bool has_activity_observer() const { return activity_observer_mask_ != 0; }
     bool has_activity_observer(uint16_t mask) const { return (activity_observer_mask_ & mask) != 0; }

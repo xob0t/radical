@@ -44,6 +44,7 @@ class Light final : public Behaviour {
 public:
     Light();
     ~Light() override;
+    void on_retire() override;
     enum Type : int32_t { Spot = 0, Directional = 1, Point = 2, Rectangle = 3, Disc = 4 };
     enum RenderMode : int32_t { Auto = 0, ForcePixel = 1, ForceVertex = 2 };
     int32_t type = Point;
@@ -68,6 +69,7 @@ public:
     float shadow_normal_bias = 0.4f;
     float shadow_near_plane = 0.2f;
     int32_t cookie_id = 0;  // the cookie texture's instance id (0: none)
+    int32_t active_slot = -1;  // slot in ActiveLightTable (-1 when inactive/disabled)
     Texture* cookie() const;
 };
 
@@ -118,9 +120,11 @@ struct LightBlock {
     float lightmodel_ambient[4] = {};                                            // glstate_lightmodel_ambient
     float occlusion_mask_selector[4] = {1, 0, 0, 0};                             // unity_OcclusionMaskSelector
     mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
+    mutable uint64_t tex0_alloc_id = 0;    // gfx::Texture::alloc_id matching tex0 (0 when null)
     mutable int32_t pending_cookie = 0;
+    mutable int32_t cookie_id = 0;         // Texture instance_id when tex0 came from a spot cookie
     gfx::Texture* texture0(const gfx::Program* program, int slot) const {
-        if (pending_cookie && (!program || program->reads_texture_slot(slot))) resolve_cookie();
+        if ((pending_cookie || cookie_id) && (!program || program->reads_texture_slot(slot))) resolve_cookie();
         return tex0;
     }
     void resolve_cookie() const;
@@ -227,9 +231,16 @@ uint64_t prepass_light_signature(int layer, uint32_t rendering_layer_mask, bool 
                                  const Light* const* points = nullptr, int point_count = 0);
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();
+// Test inspection hooks for ActiveLightTable and decoupled per-light dirty tracking.
+size_t active_light_count_for_test();
+uint64_t lighting_global_epoch_for_test();
+uint64_t object_lights_cache_hits_for_test();
 
 // A Light or the RenderSettings changed in a way the frame's light list must see at once (scripts' setters).
 void note_light_changed();
+void note_light_changed(Light* l);
+// Called from player::set_behaviour_enabled() so ActiveLightTable tracks Light::enabled in O(1).
+void light_enabled_changed(Behaviour* b);
 // A camera render starts: the scene's lights are gathered again on first use (they may have moved or been turned
 // off since the last render, Camera.Render included).
 void begin_camera_lighting();

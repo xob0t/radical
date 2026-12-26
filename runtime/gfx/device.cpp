@@ -1,6 +1,13 @@
 #include "gfx/device.h"
 
+#include <atomic>
+
 namespace radical::gfx {
+
+uint64_t Texture::next_alloc_id() noexcept {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 Counters& counters() {
     static Counters c;

@@ -97,8 +97,14 @@ struct TextureDesc {
 
 class Texture {
 public:
+    Texture() : alloc_id(next_alloc_id()) {}
     virtual ~Texture() = default;
     TextureDesc desc;
+    // Monotonic non-zero identifier unique to this GPU allocation (guards cached borrowed pointers against ABA).
+    uint64_t alloc_id = 0;
+
+private:
+    static uint64_t next_alloc_id() noexcept;
 };
 
 // A texture's memory image made ahead of its upload (Device::DeviceImageFn): its bytes, in memory the device chose

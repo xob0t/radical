@@ -3390,6 +3390,7 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     if (audio::is_source_filter(b->class_id)) audio::refresh_filters(b->game_object);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
     if (b->class_id == ClassID::Camera) sync_camera_enable_order(static_cast<Camera*>(b));
+    if (b->class_id == ClassID::Light) render::light_enabled_changed(b);
     if (b->class_id == ClassID::AudioSource) {
         auto* src = static_cast<audio::AudioSourceComponent*>(b);
         if (enabled) {
