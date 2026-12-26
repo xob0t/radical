@@ -1689,6 +1689,125 @@ namespace AppMain {
         self.assertNotRegex(gen, r"\bGameObject_DeadIcall_m[0-9]+\b")
         self.assertNotRegex(gen, r"\bGenericBox_BoxIcall_m[0-9]+\b")
 
+    def test_open_generic_shells_not_rooted_or_emitted(self):
+        """Deferred-substitution open generic shells (e.g. TweenerCore<!!0, !!1> minted by an empty-context
+        overload/preservation decode into Compilation.Classes with TypeArgs.Length == GenericArity containing
+        GenericVar) must be treated as open generics by RadicalBackend, never rooted by ExternallyAllocatedClasses
+        or AdditionalRootMethods and never emitted into RadicalClassDesc, while closed instantiations still work."""
+        if not CSC.is_file():
+            self.skipTest("csc.exe not available")
+        dn2cpp_root, dotnet_exe, proj, cli_dll = self._find_dn2cpp_and_dotnet()
+        if not dn2cpp_root or not dotnet_exe:
+            self.skipTest("dn2cpp checkout or .NET 11 dotnet not available")
+
+        d = fresh("radical-backend-open-shells")
+        ue_core_cs = d / "UnityEngine.CoreModule.cs"
+        ue_core_cs.write_text(
+            """using System;
+using System.Runtime.CompilerServices;
+namespace UnityEngine {
+    public class Object {}
+    public class GameObject : Object {
+        [UnityEngine.Scripting.Preserve]
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public extern void SetActive(bool value);
+    }
+    public class Component : Object {}
+    public class Behaviour : Component {}
+    public class MonoBehaviour : Behaviour {}
+}
+namespace UnityEngine.Scripting {
+    [AttributeUsage(AttributeTargets.All)]
+    public class PreserveAttribute : Attribute {}
+}
+""",
+            encoding="utf-8",
+        )
+        ue_core_dll = csc(d / "UnityEngine.CoreModule.dll", ue_core_cs)
+
+        tween_cs = d / "TweenLib.cs"
+        tween_cs.write_text(
+            """using UnityEngine.Scripting;
+namespace TweenLib {
+    public delegate T Getter<T>();
+    [Preserve]
+    public abstract class Tweener {
+        public static bool DoStartup<T1, T2>(TweenerCore<T1, T2> t) {
+            T1 val = t.getter();
+            return val != null;
+        }
+        public static TweenerCore<T1, T2> Make<T1, T2>(Getter<T1> g) {
+            var c = new TweenerCore<T1, T2>();
+            c.getter = g;
+            return c;
+        }
+    }
+    public class TweenerCore<T1, T2> : Tweener {
+        public Getter<T1> getter;
+        public bool RunStartup() {
+            return DoStartup<T1, T2>(this);
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        tween_dll = csc(d / "TweenLib.dll", tween_cs, f"-r:{ue_core_dll}")
+
+        app_cs = d / "AppMain.cs"
+        app_cs.write_text(
+            """using UnityEngine;
+using UnityEngine.Scripting;
+using TweenLib;
+namespace AppMain {
+    public enum Mode { A, B }
+    [Preserve]
+    public class Driver : MonoBehaviour {
+        public static bool Ok;
+        public static string S;
+        [Preserve]
+        public void Awake() {
+            S = Mode.A.ToString();
+            var tc = Tweener.Make<string, int>(() => "ok");
+            Ok = Tweener.DoStartup<string, int>(tc) && tc.RunStartup();
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        app_dll = csc(d / "AppMain.dll", app_cs, f"-r:{ue_core_dll}", f"-r:{tween_dll}")
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        r_build = subprocess.run(
+            [str(dotnet_exe), "build", str(proj), "-c", "Release", f"-p:Dn2CppRoot={dn2cpp_root}"],
+            env=clean_env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(r_build.returncode, 0, r_build.stdout + r_build.stderr)
+        fw_dir = build.dotnet_framework_dir(dotnet_exe, target_major=build._dn2cpp_target_major(proj))
+
+        out = d / "cpp"
+        out.mkdir()
+        cmd = [
+            str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(app_dll),
+            "-r", str(ue_core_dll), "-r", str(tween_dll),
+            "--auto-ref", "--no-ildiet", "--trim-reflection",
+            "--root-assembly", "AppMain",
+            "--root-assembly", "TweenLib",
+            "-o", str(out),
+        ]
+        r = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        gen = "\n".join(f.read_text(encoding="utf-8", errors="ignore")
+                        for f in sorted(out.glob("generated*.cpp")) + [out / "generated.h"])
+        # Closed instantiation must be emitted cleanly; no open GenericVar shell may be rooted or emitted
+        # as a C++ type, TypeInfo, or RadicalClassDesc (dn2cpp's own md_name_pool metadata string is fine).
+        self.assertIn("TweenLib_TweenerCore_String_Int32", gen)
+        self.assertNotIn("ti_TweenLib_TweenerCore_GvarM", gen)
+        self.assertNotIn("t_TweenLib_TweenerCore_GvarM", gen)
+        self.assertNotIn("TweenerCore_GvarM", gen)
+
 
 if __name__ == "__main__":
     unittest.main()
