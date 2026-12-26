@@ -590,6 +590,13 @@ void SceneCull::cull_meshes() {
     const bool deferred_persp = cam->rendering_path == Camera::DeferredLighting && !cam->orthographic;
     const bool prefetch = scan_prefetch_enabled();
     const uint64_t mc_epoch = mesh_cull_epoch();
+    bool skin_meta_loaded = false;
+    uint64_t skin_cur_tgen = 0;
+    uint64_t skin_cur_ui_tgen = 0;
+    uint64_t skin_tf_cgen = 0;
+    uint64_t skin_rt_cgen = 0;
+    uint64_t skin_bb_epoch = 0;
+    int skin_cur_frame = 0;
     constexpr size_t kAheadObj = 6, kAheadRef = 3;
     auto prefetch_mesh_r = [](const Renderer* r) {
         __builtin_prefetch(r, 0, 0);
@@ -597,6 +604,10 @@ void SceneCull::cull_meshes() {
             const auto* rigid = static_cast<const MeshRenderer*>(r);
             __builtin_prefetch(&rigid->cull_cache, 0, 0);
             __builtin_prefetch(reinterpret_cast<const char*>(&rigid->cull_cache) + 32, 0, 0);
+        } else if (r->class_id == ClassID::SkinnedMeshRenderer) {
+            const auto* skin = static_cast<const SkinnedMeshRenderer*>(r);
+            __builtin_prefetch(&skin->cull_cache, 0, 0);
+            __builtin_prefetch(reinterpret_cast<const char*>(&skin->cull_cache) + 32, 0, 0);
         }
     };
     if (prefetch) {
@@ -637,25 +648,158 @@ void SceneCull::cull_meshes() {
             auto* skin = static_cast<SkinnedMeshRenderer*>(mr);
             GameObject* sgo = skin->game_object;
             if (!sgo) continue;
-            Transform* st = skin->render_transform();
-            Mesh* sm = skin->active_mesh();
-            if (!st || !sm) continue;
-            const uint32_t tslot = tcache.resolve_idx(st);
-            Vector3 wc, we, cull_extents;
-            if (skin->update_when_offscreen) {
-                skin->compute_world_bounds(wc, we);
-                cull_extents = we;
+            SkinnedMeshRenderer::CullCache& scc = skin->cull_cache;
+            const bool fast_ep = (scc.graveyard_epoch == gy_epoch);
+            Transform* st = nullptr;
+            const int32_t root_id = skin->root_bone_id;
+            if (root_id != 0) {
+                if (fast_ep && scc.cached_root_bone_id == root_id && scc.root_tf && !scc.root_tf->is_destroyed() &&
+                    scc.root_tf->instance_id == root_id) {
+                    st = const_cast<Transform*>(scc.root_tf);
+                } else {
+                    st = fast_object_cast<Transform>(find_object(root_id));
+                    scc.root_tf = st;
+                    scc.cached_root_bone_id = root_id;
+                }
             } else {
-                Vector3 lc;
-                skin->compute_local_bounds(lc, cull_extents);
-                transform_aabb(tcache.world_at(tslot), lc, cull_extents, wc, we);
+                scc.root_tf = nullptr;
+                scc.cached_root_bone_id = 0;
             }
-            if ((cull_extents.x > 0 || cull_extents.y > 0 || cull_extents.z > 0) && !frustum.intersects_aabb(wc, we))
+            if (!st) st = sgo->transform();
+
+            const Mesh* const prev_mesh = scc.mesh;
+            Mesh* sm = nullptr;
+            const int32_t mid = skin->mesh_id;
+            if (mid != 0) {
+                if (fast_ep && scc.cached_mesh_id == mid && scc.mesh && !scc.mesh->is_destroyed() &&
+                    scc.mesh->instance_id == mid) {
+                    sm = const_cast<Mesh*>(scc.mesh);
+                } else {
+                    sm = fast_object_cast<Mesh>(find_object(mid));
+                    scc.mesh = sm;
+                    scc.cached_mesh_id = mid;
+                }
+            } else {
+                scc.mesh = nullptr;
+                scc.cached_mesh_id = 0;
+            }
+            if (!st || !sm) {
+                scc.valid = false;
+                scc.graveyard_epoch = gy_epoch;
                 continue;
+            }
+
+            Vector3 wc, we;
+            bool has_extents = false;
+            uint32_t tslot = TransformWorldCache::kInvalid;
+            const bool has_cb = skin->has_custom_bounds;
+            Vector3 lc{0, 0, 0}, le{0, 0, 0};
+            if (has_cb) skin->get_custom_bounds(lc, le);
+
+            if (skin->update_when_offscreen) {
+                if (!skin_meta_loaded) {
+                    skin_meta_loaded = true;
+                    skin_cur_tgen = transform_change_generation();
+                    skin_cur_ui_tgen = ui_transform_change_generation();
+                    skin_tf_cgen = class_generation(ClassID::Transform);
+                    skin_rt_cgen = class_generation(ClassID::RectTransform);
+                    skin_bb_epoch = detail::bone_bounds_epoch();
+                    skin_cur_frame = frame_number();
+                }
+                const uint64_t mrev = sm->revision();
+                const uint64_t bhash = skin->bone_ids_hash();
+                const size_t bcount = skin->bone_ids.size();
+                const bool offscreen_hit =
+                    scc.valid && scc.was_offscreen && fast_ep && particle_bounds_stamp > 0 &&
+                    scc.bounds_stamp == particle_bounds_stamp && scc.frame == skin_cur_frame &&
+                    scc.tgen == skin_cur_tgen && scc.ui_tgen == skin_cur_ui_tgen &&
+                    scc.tf_class_gen == skin_tf_cgen && scc.rt_class_gen == skin_rt_cgen &&
+                    scc.bone_bounds_epoch == skin_bb_epoch && prev_mesh == sm && scc.mesh_creation == sm->creation &&
+                    scc.mesh_rev == mrev && scc.bone_count == bcount && scc.bone_hash == bhash &&
+                    scc.render_tf == st && scc.tf_creation == st->creation && scc.has_custom_bounds == has_cb &&
+                    (!has_cb || (scc.lc.x == lc.x && scc.lc.y == lc.y && scc.lc.z == lc.z &&
+                                 scc.le.x == le.x && scc.le.y == le.y && scc.le.z == le.z));
+                if (offscreen_hit) {
+                    wc = scc.wc;
+                    we = scc.we;
+                    has_extents = scc.has_extents;
+                } else {
+                    skin->compute_world_bounds(wc, we);
+                    has_extents = (we.x > 0.0f || we.y > 0.0f || we.z > 0.0f);
+                    scc.valid = true;
+                    scc.was_offscreen = true;
+                    scc.graveyard_epoch = gy_epoch;
+                    scc.bounds_stamp = particle_bounds_stamp;
+                    scc.frame = skin_cur_frame;
+                    scc.tgen = skin_cur_tgen;
+                    scc.ui_tgen = skin_cur_ui_tgen;
+                    scc.tf_class_gen = skin_tf_cgen;
+                    scc.rt_class_gen = skin_rt_cgen;
+                    scc.bone_bounds_epoch = skin_bb_epoch;
+                    scc.mesh_creation = sm->creation;
+                    scc.mesh_rev = mrev;
+                    scc.bone_count = bcount;
+                    scc.bone_hash = bhash;
+                    scc.render_tf = st;
+                    scc.tf_creation = st->creation;
+                    scc.has_custom_bounds = has_cb;
+                    scc.lc = lc;
+                    scc.le = le;
+                    scc.wc = wc;
+                    scc.we = we;
+                    scc.has_extents = has_extents;
+                }
+                if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+                tslot = tcache.resolve_idx(st);
+            } else {
+                tslot = tcache.resolve_idx(st);
+                const uint32_t wver = tcache.world_ver_at(tslot);
+                if (scc.valid && !scc.was_offscreen && scc.render_tf == st && scc.tf_creation == st->creation &&
+                    scc.world_ver == wver && scc.has_custom_bounds == has_cb &&
+                    (!has_cb || (scc.lc.x == lc.x && scc.lc.y == lc.y && scc.lc.z == lc.z &&
+                                 scc.le.x == le.x && scc.le.y == le.y && scc.le.z == le.z))) {
+                    if (!fast_ep) scc.graveyard_epoch = gy_epoch;
+                    wc = scc.wc;
+                    we = scc.we;
+                    has_extents = scc.has_extents;
+                } else {
+                    const Matrix4& wm = tcache.world_at(tslot);
+                    if (has_cb) {
+                        transform_aabb(wm, lc, le, wc, we);
+                        has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+                    } else {
+                        wc = {wm.m[12], wm.m[13], wm.m[14]};
+                        we = {0.0f, 0.0f, 0.0f};
+                        has_extents = false;
+                    }
+                    scc.valid = true;
+                    scc.was_offscreen = false;
+                    scc.graveyard_epoch = gy_epoch;
+                    scc.render_tf = st;
+                    scc.tf_creation = st->creation;
+                    scc.world_ver = wver;
+                    scc.mesh_creation = sm->creation;
+                    scc.has_custom_bounds = has_cb;
+                    scc.lc = lc;
+                    scc.le = le;
+                    scc.wc = wc;
+                    scc.we = we;
+                    scc.has_extents = has_extents;
+                }
+                if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+            }
             Material* mat = skin->active_material_0();
             const int q = mat ? mat->queue() : 2000;
-            push_drawable(Drawable::MeshR, skin, tslot, uint32_t(q), q > 2500,
-                          sorting_layer_order_cached(uint32_t(skin->sorting_layer_id)), skin->sorting_order, q,
+            int32_t sl_order;
+            if (scc.sl_gen == sl_gen && scc.sl_id == skin->sorting_layer_id) {
+                sl_order = scc.sl_order;
+            } else {
+                sl_order = sorting_layer_order_cached(uint32_t(skin->sorting_layer_id));
+                scc.sl_id = skin->sorting_layer_id;
+                scc.sl_gen = sl_gen;
+                scc.sl_order = sl_order;
+            }
+            push_drawable(Drawable::MeshR, skin, tslot, uint32_t(q), q > 2500, sl_order, skin->sorting_order, q,
                           distance_of(wc, q > 2500), skin->creation, mat, sm->creation);
             continue;
         }
@@ -1043,7 +1187,13 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     if (meshes.empty()) return;
     static TransformWorldCache shadow_tcache(false);
     const bool use_fast = cull_cache_enabled();
-    shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
+    const bool reuse_visible_tcache =
+        use_fast && g_cull_visible_cam == cam && g_cull_visible_tcache &&
+        g_cull_visible_tcache->last_transform_gen == transform_change_generation();
+    TransformWorldCache& active_tcache = reuse_visible_tcache ? *g_cull_visible_tcache : shadow_tcache;
+    if (!reuse_visible_tcache) {
+        shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
+    }
     const uint64_t gy_epoch = graveyard_flush_epoch();
     for (const Renderer* r : meshes) {
         if (!r->enabled || r->force_rendering_off || r->is_destroyed() || !(r->rendering_layer_mask & rendering_mask))
@@ -1086,8 +1236,8 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
         Matrix4 world = Matrix4::identity();
         bool has_world = false;
         if (t) {
-            const uint32_t slot = shadow_tcache.resolve_idx(t);
-            world = shadow_tcache.mesh_world_at(slot);
+            const uint32_t slot = active_tcache.resolve_idx(t);
+            world = active_tcache.mesh_world_at(slot);
             has_world = true;
         } else if (rigid && rigid->batch_count) {
             has_world = true;
@@ -1157,11 +1307,22 @@ void collect_camera_depth_meshes(const Camera* cam, std::vector<CameraDepthMesh>
             }
         }
         if (!has_caster) continue;
-        Vector3 c{0, 0, 0}, e{0, 0, 0};
-        r->compute_world_bounds(c, e);
-        if ((e.x != 0.0f || e.y != 0.0f || e.z != 0.0f) && !frustum.intersects_aabb(c, e)) continue;
         Transform* t = r->render_transform();
         const Matrix4 world = t ? depth_tcache.mesh_world_at(depth_tcache.resolve_idx(t)) : Matrix4::identity();
+        Vector3 c{0, 0, 0}, e{0, 0, 0};
+        const auto* skin = fast_object_cast<SkinnedMeshRenderer>(r);
+        if (skin && skin->update_when_offscreen) {
+            skin->compute_world_bounds(c, e);
+        } else {
+            Vector3 lc{0, 0, 0}, le{0, 0, 0};
+            r->compute_local_bounds(lc, le);
+            if (t) transform_aabb(world, lc, le, c, e);
+            else {
+                c = lc;
+                e = le;
+            }
+        }
+        if ((e.x != 0.0f || e.y != 0.0f || e.z != 0.0f) && !frustum.intersects_aabb(c, e)) continue;
         out.push_back({r, world});
     }
 }

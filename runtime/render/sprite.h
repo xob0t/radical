@@ -523,6 +523,42 @@ public:
     };
     mutable SkinStreamCache skin_cache_;
 
+    // Per-renderer cull cache (scene_collect.cpp): caches resolved root bone / mesh pointers
+    // (guarded by graveyard_epoch) and world AABB across same-frame cameras and steady frames.
+    struct CullCache {
+        uint64_t graveyard_epoch = 0;
+        uint64_t tgen = 0;
+        uint64_t ui_tgen = 0;
+        uint64_t tf_class_gen = 0;
+        uint64_t rt_class_gen = 0;
+        uint64_t bone_bounds_epoch = 0;
+        uint64_t mesh_rev = 0;
+        uint64_t bone_hash = 0;
+        int64_t bounds_stamp = 0;
+        Vector3 wc{0, 0, 0};
+        Vector3 we{0, 0, 0};
+        const Transform* root_tf = nullptr;
+        const Transform* render_tf = nullptr;
+        const Mesh* mesh = nullptr;
+        size_t bone_count = 0;
+        int frame = -1;
+        uint32_t tf_creation = 0;
+        uint32_t mesh_creation = 0;
+        uint32_t world_ver = 0;
+        int32_t cached_root_bone_id = 0;
+        int32_t cached_mesh_id = 0;
+        int32_t sl_id = 0;
+        uint32_t sl_gen = 0;
+        int32_t sl_order = 0;
+        bool valid = false;
+        bool was_offscreen = false;
+        bool has_extents = false;
+        bool has_custom_bounds = false;
+        Vector3 lc{0, 0, 0};
+        Vector3 le{0, 0, 0};
+    };
+    mutable CullCache cull_cache;
+
 private:
     mutable int dynamic_world_frame_ = -1;
     mutable uint64_t dynamic_root_version_ = 0;

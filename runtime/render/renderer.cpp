@@ -1305,8 +1305,9 @@ Texture2D* camera_depth_far_texture() {
 // (and RADICAL_CAMERA_DEPTH_OPAQUES != 0), render them into a sampleable D32F RenderTexture.
 //
 // RAII-scoped across the camera's draw and image effects (covering early exits and Camera.Render): restores any prior
-// global _CameraDepthTexture value (or erases the entry if none existed) when the camera finishes, unless a script
-// overwrote _CameraDepthTexture during the camera pass.
+// global _CameraDepthTexture value when the camera finishes, unless a script overwrote _CameraDepthTexture during the
+// camera pass. When no prior entry existed, clears the slot in-place to a null texture (with default ST) rather than
+// erasing the key so global_properties().layout_version() stays stable across cameras and frames.
 class ScopedCameraDepthTexture {
 public:
     ScopedCameraDepthTexture() = default;
@@ -1377,8 +1378,14 @@ public:
         const bool still_ours = cur && cur->type() == PropValue::Type::Texture &&
                                 (bound_destroyed_ ? cur->texture() == nullptr : cur->texture() == bound_);
         if (still_ours) {
-            if (had_prev_) global_properties().set_value(id_, prev_);
-            else global_properties().erase(id_);
+            if (had_prev_) {
+                global_properties().set_value(id_, prev_);
+            } else {
+                PropValue empty;
+                const float default_st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+                empty.set_texture(nullptr, default_st);
+                global_properties().set_value(id_, empty);
+            }
         }
         if (holds_shared_rt_) {
             g_camera_depth_rt_in_use = false;
@@ -1661,6 +1668,8 @@ void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false)
     if (cf == 1) draw_skybox(dev, cam);
 }
 
+int64_t g_active_frame_stamp = 0;
+
 }  // namespace
 
 void render_camera_scene(Camera* cam) {
@@ -1701,7 +1710,7 @@ void render_camera_scene(Camera* cam) {
     touch_gl();
     clear_camera(dev, cam);
     draw_items(cam, items);
-    render_camera_scene_components(cam, -1, nullptr, &need_prepass);
+    render_camera_scene_components(cam, g_active_frame_stamp > 0 ? g_active_frame_stamp : -1, nullptr, &need_prepass);
     items.clear();
     end_of_camera(cam);
     g_current = saved_cam;
@@ -1720,6 +1729,11 @@ void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hook
 void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     static int64_t g_render_frame_stamp = 0;
     const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
+    struct ScopedFrameStamp {
+        int64_t prev;
+        explicit ScopedFrameStamp(int64_t s) : prev(g_active_frame_stamp) { g_active_frame_stamp = s; }
+        ~ScopedFrameStamp() { g_active_frame_stamp = prev; }
+    } frame_stamp_guard(particle_bounds_stamp);
     gfx::Device* dev = device();
     if (!dev) {
         RERROR_ONCE("render", "no GPU device available; rendering skipped (on headless Linux with DXVK-native, run under xvfb-run)");
@@ -2203,7 +2217,6 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
     flush_deferred_blit();
     if (saved_active && saved_active->is_destroyed()) saved_active = nullptr;
     g_active = saved_active;
-    bind_device_target(g_active);
     if (dev) {
         static profile::Counter* const c_overlay = profile::counter("render: overlay_canvases");
         profile::Scope sc_ov(c_overlay);
@@ -2211,6 +2224,10 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label("UiCanvas");
         gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
         render_overlay_canvases();
+    }
+    if (g_active && g_active->is_destroyed()) g_active = nullptr;
+    if (g_device_target_dirty || g_target_rt != g_active || g_target_is_texture != (g_active != nullptr)) {
+        bind_device_target(g_active);
     }
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
     if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label(nullptr);

@@ -578,6 +578,7 @@ public:
     // Per-frame world-bounds cache for multi-camera frustum culling (stamped by render frame).
     mutable int64_t bounds_cache_stamp = -1;
     mutable size_t bounds_cache_count = 0;
+    mutable uint64_t bounds_cache_geom_ver = 0;
     // transform_change_generation() at store time: a camera callback that moves the emitter between two
     // cameras in one frame must not reuse the first camera's bounds.
     mutable uint64_t bounds_cache_tgen = 0;

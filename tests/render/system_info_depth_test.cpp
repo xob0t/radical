@@ -196,6 +196,18 @@ void test_camera_depth_texture_scoping() {
     set_device_for_test(&dev);
 
     const int32_t depth_id = property_id("_CameraDepthTexture");
+    auto get_global_tex =
+        icall<intptr_t (*)(int32_t)>("UnityEngine.Shader::GetGlobalTextureImpl_Injected(System.Int32)");
+    auto is_unbound_depth = [&]() {
+        if (get_global_tex && get_global_tex(depth_id) != 0) return false;
+        const PropValue* v = global_properties().find(depth_id);
+        if (!v) return true;
+        float st[4] = {0, 0, 0, 0};
+        v->copy_st(st);
+        const float def_st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        return v->type() == PropValue::Type::Texture && v->texture() == nullptr &&
+               std::memcmp(st, def_st, sizeof def_st) == 0;
+    };
     global_properties().erase(depth_id);
 
     Camera* depth_cam = make_camera("DepthCam", 0, 1);
@@ -222,7 +234,7 @@ void test_camera_depth_texture_scoping() {
     Texture* seen_ro = nullptr;
     Texture* seen_pr = nullptr;
     Texture* seen_fx = nullptr;
-    bool plain_cam_saw_entry = true;
+    bool plain_cam_saw_tex = true;
     {
         CameraHooks hooks;
         hooks.render_object = [&](Camera* c) {
@@ -230,7 +242,7 @@ void test_camera_depth_texture_scoping() {
                 const PropValue* v = global_properties().find(depth_id);
                 seen_ro = v ? v->texture() : nullptr;
             } else if (c == plain_cam) {
-                plain_cam_saw_entry = global_properties().find(depth_id) != nullptr;
+                plain_cam_saw_tex = !is_unbound_depth();
             }
         };
         hooks.post_render = [&](Camera* c) {
@@ -256,8 +268,8 @@ void test_camera_depth_texture_scoping() {
            "_CameraDepthTexture uploaded as 1x1 non-RT texture");
     expect(dev.last_pixel == std::array<uint8_t, 4>{0, 0, 0, 0},
            "reversed-Z far-plane depth texel is 0 (black)");
-    expect(!plain_cam_saw_entry && global_properties().find(depth_id) == nullptr,
-           "_CameraDepthTexture is erased after depth camera finishes and does not leak to DepthTextureMode.None camera");
+    expect(!plain_cam_saw_tex && is_unbound_depth(),
+           "_CameraDepthTexture is cleared after depth camera finishes and does not leak to DepthTextureMode.None camera");
 
     // 3. Script-set global _CameraDepthTexture (with ST) is saved during depth camera and restored afterwards.
     auto* script_tex = new Texture2D();
@@ -323,8 +335,8 @@ void test_camera_depth_texture_scoping() {
            "render_camera_scene (Camera.Render) restores prior _CameraDepthTexture");
     global_properties().erase(depth_id);
     render_camera_scene(depth_cam);
-    expect(global_properties().find(depth_id) == nullptr,
-           "render_camera_scene (Camera.Render) erases _CameraDepthTexture when none existed prior");
+    expect(is_unbound_depth(),
+           "render_camera_scene (Camera.Render) clears _CameraDepthTexture when none existed prior");
 
     // 7. Destroying g_camera_depth_texture clears the cached pointer (no UAF) and recreates cleanly on next draw.
     Texture* first_far = seen_ro;
@@ -340,8 +352,8 @@ void test_camera_depth_texture_scoping() {
     }
     expect(second_far != nullptr && second_far->class_id == ClassID::Texture2D && !second_far->is_destroyed(),
            "destroying _CameraDepthTexture clears cache and next draw recreates it safely");
-    expect(global_properties().find(depth_id) == nullptr,
-           "recreated _CameraDepthTexture is still erased on scope exit");
+    expect(is_unbound_depth(),
+           "recreated _CameraDepthTexture is still cleared on scope exit");
 
     // 8. Destroying g_camera_depth_texture mid-scope (while bound) restores prior value without UAF.
     global_properties().set_texture(depth_id, script_tex);
@@ -391,6 +403,37 @@ void test_camera_depth_texture_scoping() {
     expect(third_far != nullptr && third_far->class_id == ClassID::Texture2D && !third_far->is_destroyed(),
            "batch-forgetting g_camera_depth_texture clears cache and next draw recreates it safely");
 
+    // 10. Repeated frames and multiple cameras must NOT bump global_properties().layout_version() after the first
+    //     frame establishes the _CameraDepthTexture slot.
+    Camera* depth_cam2 = make_camera("DepthCam2", 2, 1);
+    global_properties().erase(depth_id);
+    render_frame({depth_cam, plain_cam, depth_cam2}, CameraHooks{}, "layout_ver_warmup");
+    expect(is_unbound_depth(), "layout_ver_warmup leaves _CameraDepthTexture unbound after frame");
+    const uint64_t lv_after_first = global_properties().layout_version();
+    bool saw_depth1 = false, saw_depth2 = false, saw_plain_unbound = true;
+    for (int f = 0; f < 4; ++f) {
+        CameraHooks hooks;
+        hooks.render_object = [&](Camera* c) {
+            if (c == depth_cam) {
+                const PropValue* v = global_properties().find(depth_id);
+                saw_depth1 = (v && v->texture() != nullptr);
+            } else if (c == depth_cam2) {
+                const PropValue* v = global_properties().find(depth_id);
+                saw_depth2 = (v && v->texture() != nullptr);
+            } else if (c == plain_cam) {
+                saw_plain_unbound = saw_plain_unbound && is_unbound_depth();
+            }
+        };
+        render_frame({depth_cam, plain_cam, depth_cam2}, hooks, "layout_ver_steady");
+        render_camera_scene(depth_cam);
+    }
+    expect(global_properties().layout_version() == lv_after_first,
+           "repeated frames and cameras do not bump global_properties().layout_version() after first depth camera");
+    expect(saw_depth1 && saw_depth2 && saw_plain_unbound && is_unbound_depth(),
+           "steady-state _CameraDepthTexture scoping preserves per-camera visibility and Shader.GetGlobalTexture");
+
+    delete depth_cam2->game_object;
+    delete depth_cam2;
     global_properties().erase(depth_id);
     delete script_tex;
     delete override_tex;
