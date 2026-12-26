@@ -23,7 +23,7 @@ template <class T, class V>
 void set_light(intptr_t self, T Light::*field, V value) {
     if (Light* l = light(self)) {
         l->*field = T(value);
-        render::note_light_changed();
+        render::note_light_changed(l);
     }
 }
 

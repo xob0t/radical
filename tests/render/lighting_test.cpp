@@ -2203,22 +2203,40 @@ int main() {
                            "sprite_spot_plane planar_bounds_ rejects non-planar tight mesh");
                 }
 
-                // 9) Cross-frame FrameLights reuse preserves base block version when lights are unchanged,
-                // and immediately invalidates when a light's intensity or transform changes.
+                // 9) Cross-frame FrameLights reuse preserves base and add block versions when lights are unchanged;
+                // mutating a local light's intensity updates its add block immediately while keeping unaffected base/add blocks stable.
                 {
                     begin_camera_lighting();
                     const ObjectLights ol_a = object_lights(OnePassLightMode::Off);
                     const uint64_t ver_a = ol_a.base ? ol_a.base->version : 0;
+                    std::vector<uint64_t> add_vers_a(ol_a.add_count);
+                    float sum_r_a = 0.0f;
+                    for (uint32_t k = 0; k < ol_a.add_count; ++k) {
+                        add_vers_a[k] = ol_a.add[k] ? ol_a.add[k]->version : 0;
+                        if (ol_a.add[k]) sum_r_a += ol_a.add[k]->light_color[0];
+                    }
                     begin_camera_lighting();
                     const ObjectLights ol_b = object_lights(OnePassLightMode::Off);
-                    expect(ver_a != 0 && ol_b.base && ol_b.base->version == ver_a,
-                           "FrameLights reuse keeps LightBlock version stable across unchanged camera renders");
+                    bool same_b = (ver_a != 0 && ol_b.base && ol_b.base->version == ver_a &&
+                                   ol_b.add_count == ol_a.add_count);
+                    for (uint32_t k = 0; k < ol_b.add_count && same_b; ++k)
+                        same_b = (ol_b.add[k] && ol_b.add[k]->version == add_vers_a[k]);
+                    expect(same_b,
+                           "FrameLights reuse keeps LightBlock versions stable across unchanged camera renders");
                     const float saved_i = wide_spot->intensity;
                     wide_spot->intensity = saved_i * 0.5f;
                     begin_camera_lighting();
                     const ObjectLights ol_c = object_lights(OnePassLightMode::Off);
-                    expect(ol_c.base && ol_c.base->version != ver_a,
-                           "FrameLights reuse invalidates immediately when light intensity mutates");
+                    float sum_r_c = 0.0f;
+                    uint32_t changed_adds = 0;
+                    for (uint32_t k = 0; k < ol_c.add_count; ++k) {
+                        if (!ol_c.add[k]) continue;
+                        sum_r_c += ol_c.add[k]->light_color[0];
+                        if (std::find(add_vers_a.begin(), add_vers_a.end(), ol_c.add[k]->version) == add_vers_a.end())
+                            ++changed_adds;
+                    }
+                    expect(ol_c.base && ol_c.base->version == ver_a && changed_adds == 1 && sum_r_c < sum_r_a,
+                           "FrameLights reuse updates mutated local light add block immediately while preserving base and unchanged add blocks");
                     wide_spot->intensity = saved_i;
                     begin_camera_lighting();
                 }
@@ -2693,6 +2711,378 @@ int main() {
                    "Unity 2020 direct Light shadowResolution/shadowCustomResolution icalls round-trip");
         }
 #endif
+    }
+
+    // ActiveLightTable + decoupled per-light dirty tracking + 512-entry 2-way ol_cache tests.
+    {
+        const int32_t saved_plc = pixel_light_count();
+        set_pixel_light_count(4);
+        const size_t base_active = active_light_count_for_test();
+        std::vector<Object*> owned;
+        auto track = [&](Object* o) {
+            owned.push_back(o);
+            return o;
+        };
+        auto cleanup = [&]() {
+            for (auto it = owned.rbegin(); it != owned.rend(); ++it) retire_object(*it);
+            owned.clear();
+            flush_graveyard();
+        };
+
+        auto make_node = [&](Vector3 pos, Transform* parent = nullptr, bool active = true, int layer = 0) {
+            auto* go = static_cast<GameObject*>(track(new GameObject()));
+            go->layer = layer;
+            go->set_active_self(active);
+            auto* tr = static_cast<Transform*>(track(new Transform()));
+            go->add_component(tr);
+            if (parent) tr->set_parent(parent, false);
+            tr->set_local_position(pos);
+            return std::pair<GameObject*, Transform*>{go, tr};
+        };
+
+        auto make_mesh_box = [&](Vector3 pos, Vector3 ext, int layer = 0) {
+            auto [go, tr] = make_node(pos, nullptr, true, layer);
+            auto* mr = static_cast<MeshRenderer*>(track(new MeshRenderer()));
+            go->add_component(mr);
+            mr->set_custom_bounds({0, 0, 0}, ext);
+            return std::tuple<GameObject*, Transform*, MeshRenderer*>{go, tr, mr};
+        };
+
+        // 1) ActiveLightTable tracks hierarchy activation/deactivation, reparenting, Light::enabled,
+        //    persistent_asset prefabs, and retirement/destruction in O(1) while matching full-scan lighting.
+        {
+            auto [root_go, root_tr] = make_node({0, 0, 0}, nullptr, true);
+            auto [mid_go, mid_tr] = make_node({0, 0, 0}, root_tr, true);
+            auto [leaf_go, leaf_tr] = make_node({0, 0, 0}, mid_tr, true);
+            auto* l1 = static_cast<Light*>(track(new Light()));
+            l1->type = Light::Point;
+            l1->range = 10.0f;
+            l1->intensity = 2.0f;
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: detached Light is not indexed");
+            leaf_go->add_component(l1);
+            expect(active_light_count_for_test() == base_active + 1,
+                   "ActiveLightTable: attached active Light is indexed");
+
+            // Deactivating an ancestor removes descendant lights immediately.
+            root_go->set_active_self(false);
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: deactivating ancestor removes nested Light");
+            root_go->set_active_self(true);
+            expect(active_light_count_for_test() == base_active + 1,
+                   "ActiveLightTable: reactivating ancestor restores nested Light");
+
+            // Reparenting under an inactive parent removes Light; reparenting back restores it.
+            auto [inactive_go, inactive_tr] = make_node({0, 0, 0}, nullptr, false);
+            leaf_tr->set_parent(inactive_tr, false);
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: reparenting under inactive parent removes Light");
+            leaf_tr->set_parent(mid_tr, false);
+            expect(active_light_count_for_test() == base_active + 1,
+                   "ActiveLightTable: reparenting back under active parent restores Light");
+
+            // Toggling Light::enabled via player::set_behaviour_enabled updates ActiveLightTable in O(1).
+            player::set_behaviour_enabled(l1, false);
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: disabling Light removes it immediately");
+            root_go->set_active_self(false);
+            root_go->set_active_self(true);
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: disabled Light stays out across ancestor active toggles");
+            player::set_behaviour_enabled(l1, true);
+            expect(active_light_count_for_test() == base_active + 1,
+                   "ActiveLightTable: re-enabling Light restores it immediately");
+
+            // Prefab persistent_asset lights are excluded immediately.
+            l1->persistent_asset = true;
+            notify_persistent_asset_changed(l1);
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: persistent_asset Light is removed");
+            l1->persistent_asset = false;
+            notify_persistent_asset_changed(l1);
+            expect(active_light_count_for_test() == base_active + 1,
+                   "ActiveLightTable: clearing persistent_asset restores Light");
+
+            // Large inactive pool (300 inactive lights under inactive parent) + 3 active lights.
+            auto [pool_go, pool_tr] = make_node({0, 0, 0}, nullptr, false);
+            for (int i = 0; i < 300; ++i) {
+                auto [cg, ct] = make_node({float(i), 0, 0}, pool_tr, true);
+                auto* cl = static_cast<Light*>(track(new Light()));
+                cl->type = Light::Point;
+                cl->range = 20.0f;
+                cg->add_component(cl);
+            }
+            expect(active_light_count_for_test() == base_active + 1,
+                   "ActiveLightTable: 300 inactive descendant lights stay excluded");
+
+            // Retiring an active Light removes it before graveyard flush.
+            retire_object(l1);
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: retiring Light removes it immediately before graveyard flush");
+            cleanup();
+            expect(active_light_count_for_test() == base_active,
+                   "ActiveLightTable: cleanup restores baseline active count");
+        }
+
+        // 2) Decoupled per-light dirty tracking: moving/rotating/mutating a bounded local light
+        //    updates entering, leaving, and staying objects while preserving global epoch,
+        //    unaffected objects' ol_cache hits, base block version, and static light add block version.
+        {
+            auto [dir_go, dir_tr] = make_node({0, 0, 0});
+            dir_tr->set_local_rotation({0, 0, 0, 1});
+            auto* sun = static_cast<Light*>(track(new Light()));
+            sun->type = Light::Directional;
+            sun->color = {1.0f, 0.95f, 0.9f, 1.0f};
+            sun->intensity = 0.8f;
+            dir_go->add_component(sun);
+
+            auto [st_go, st_tr] = make_node({100.0f, 0.0f, 0.0f});
+            auto* static_pt = static_cast<Light*>(track(new Light()));
+            static_pt->type = Light::Point;
+            static_pt->range = 10.0f;
+            static_pt->color = {0.2f, 0.6f, 1.0f, 1.0f};
+            static_pt->intensity = 1.5f;
+            st_go->add_component(static_pt);
+
+            auto [dyn_go, dyn_tr] = make_node({0.0f, 0.0f, 0.0f});
+            auto* dyn_pt = static_cast<Light*>(track(new Light()));
+            dyn_pt->type = Light::Point;
+            dyn_pt->range = 5.0f;
+            dyn_pt->color = {1.0f, 0.3f, 0.1f, 1.0f};
+            dyn_pt->intensity = 2.0f;
+            dyn_go->add_component(dyn_pt);
+
+            auto [spot_go, spot_tr] = make_node({30.0f, 0.0f, 0.0f});
+            // Point spot along +X: rotate +90 deg around Y (0, sin(45), 0, cos(45)).
+            const float s45 = 0.70710678f;
+            spot_tr->set_local_rotation({0.0f, s45, 0.0f, s45});
+            auto* dyn_spot = static_cast<Light*>(track(new Light()));
+            dyn_spot->type = Light::Spot;
+            dyn_spot->range = 10.0f;
+            dyn_spot->spot_angle = 40.0f;
+            dyn_spot->color = {0.3f, 1.0f, 0.3f, 1.0f};
+            dyn_spot->intensity = 2.5f;
+            spot_go->add_component(dyn_spot);
+
+            auto [leave_go, leave_tr, mesh_leave] = make_mesh_box({-4.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            auto [stay_go, stay_tr, mesh_stay] = make_mesh_box({2.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            auto [enter_go, enter_tr, mesh_enter] = make_mesh_box({8.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            auto [sleave_go, sleave_tr, mesh_spot_leave] = make_mesh_box({35.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            auto [senter_go, senter_tr, mesh_spot_enter] = make_mesh_box({25.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            auto [far_go, far_tr, far_mesh] = make_mesh_box({100.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            auto [dormant_go, dormant_tr, dormant_mesh] = make_mesh_box({60.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+            (void)leave_go; (void)leave_tr; (void)stay_go; (void)stay_tr; (void)enter_go; (void)enter_tr;
+            (void)sleave_go; (void)sleave_tr; (void)senter_go; (void)senter_tr; (void)far_go; (void)far_tr;
+            (void)dormant_go; (void)dormant_tr;
+
+            auto eval_mesh = [](const MeshRenderer* mr) {
+                LightTarget lt{};
+                lt.renderer = mr;
+                ScopedLightTarget scope(&lt);
+                return object_lights(OnePassLightMode::Off);
+            };
+
+            // Frame 1: prime all caches.
+            begin_camera_lighting();
+            const ObjectLights ol_leave_1 = eval_mesh(mesh_leave);
+            const ObjectLights ol_stay_1 = eval_mesh(mesh_stay);
+            const ObjectLights ol_enter_1 = eval_mesh(mesh_enter);
+            const ObjectLights ol_sleave_1 = eval_mesh(mesh_spot_leave);
+            const ObjectLights ol_senter_1 = eval_mesh(mesh_spot_enter);
+            const ObjectLights ol_far_1 = eval_mesh(far_mesh);
+            const ObjectLights ol_dormant_1 = eval_mesh(dormant_mesh);
+
+            const uint64_t epoch_1 = lighting_global_epoch_for_test();
+            const uint64_t stay_add_ver_1 = ol_stay_1.add_count ? ol_stay_1.add[0]->version : 0;
+            const uint64_t far_base_ver_1 = ol_far_1.base ? ol_far_1.base->version : 0;
+            const uint64_t far_add_ver_1 = ol_far_1.add_count ? ol_far_1.add[0]->version : 0;
+            expect(ol_leave_1.add_count == 1 && ol_stay_1.add_count == 1 && ol_enter_1.add_count == 0 &&
+                       ol_sleave_1.add_count == 1 && ol_senter_1.add_count == 0 &&
+                       ol_far_1.add_count == 1 && ol_dormant_1.add_count == 0,
+                   "decoupled lighting: initial local light ranges match geometry");
+
+            // Frame 2: move dyn_pt from x=0 to x=+4 (mesh_leave exits old AABB, mesh_enter enters new AABB).
+            dyn_tr->set_local_position({4.0f, 0.0f, 0.0f});
+            begin_camera_lighting();
+            const uint64_t hits_before_far = object_lights_cache_hits_for_test();
+            const ObjectLights ol_far_2 = eval_mesh(far_mesh);
+            const uint64_t hits_after_far = object_lights_cache_hits_for_test();
+            const ObjectLights ol_leave_2 = eval_mesh(mesh_leave);
+            const ObjectLights ol_stay_2 = eval_mesh(mesh_stay);
+            const ObjectLights ol_enter_2 = eval_mesh(mesh_enter);
+
+            expect(lighting_global_epoch_for_test() == epoch_1,
+                   "decoupled lighting: moving point light does NOT bump global epoch");
+            expect(hits_after_far == hits_before_far + 1 &&
+                       ol_far_2.base && ol_far_2.base->version == far_base_ver_1 &&
+                       ol_far_2.add_count == 1 && ol_far_2.add[0]->version == far_add_ver_1,
+                   "decoupled lighting: unaffected distant mesh hits ol_cache and keeps base/static add versions");
+            expect(ol_leave_2.add_count == 0 && ol_enter_2.add_count == 1 &&
+                       ol_stay_2.add_count == 1 && near(ol_stay_2.add[0]->light_pos[0], 4.0f) &&
+                       ol_stay_2.add[0]->version != stay_add_ver_1,
+                   "decoupled lighting: objects leaving, entering, and staying in moved point light update immediately");
+
+            // Frame 3: rotate dyn_spot 180 deg to point -X instead of +X.
+            spot_tr->set_local_rotation({0.0f, -s45, 0.0f, s45});
+            begin_camera_lighting();
+            const uint64_t hits_before_far3 = object_lights_cache_hits_for_test();
+            const ObjectLights ol_far_3 = eval_mesh(far_mesh);
+            const uint64_t hits_after_far3 = object_lights_cache_hits_for_test();
+            const ObjectLights ol_sleave_3 = eval_mesh(mesh_spot_leave);
+            const ObjectLights ol_senter_3 = eval_mesh(mesh_spot_enter);
+            expect(lighting_global_epoch_for_test() == epoch_1 &&
+                       hits_after_far3 == hits_before_far3 + 1 &&
+                       ol_far_3.add_count == 1 && ol_far_3.add[0]->version == far_add_ver_1 &&
+                       ol_sleave_3.add_count == 0 && ol_senter_3.add_count == 1,
+                   "decoupled lighting: rotating spot light updates old/new cone objects while preserving distant ol_cache");
+
+            // Frame 4..265: move dyn_pt 262 times (> kDirtyLocalCap=256) while querying far_mesh each frame
+            // (far_mesh cursor advances every frame -> 100% hits), while dormant_mesh is not queried until the end
+            // (ring wrapped past dormant_mesh cursor -> cleanly misses and recomputes without staleness).
+            uint64_t far_loop_hits = 0;
+            for (int step = 0; step < 262; ++step) {
+                dyn_tr->set_local_position({4.0f + 0.01f * float(step & 7), 0.0f, 0.0f});
+                begin_camera_lighting();
+                const uint64_t hb = object_lights_cache_hits_for_test();
+                const ObjectLights olf = eval_mesh(far_mesh);
+                if (object_lights_cache_hits_for_test() == hb + 1 && olf.add_count == 1 &&
+                    olf.add[0]->version == far_add_ver_1) {
+                    ++far_loop_hits;
+                }
+            }
+            expect(far_loop_hits == 262 && lighting_global_epoch_for_test() == epoch_1,
+                   "decoupled lighting: cursor advancement sustains 100% ol_cache hits past 256 dirty frames");
+            // Move dyn_pt right onto dormant_mesh (x=60) so if ring wrap had failed it would return stale add_count==0.
+            dyn_tr->set_local_position({60.0f, 0.0f, 0.0f});
+            begin_camera_lighting();
+            const ObjectLights ol_dormant_2 = eval_mesh(dormant_mesh);
+            expect(ol_dormant_2.add_count == 1 && near(ol_dormant_2.add[0]->light_pos[0], 60.0f),
+                   "decoupled lighting: ring-buffer wrap forces safe recompute on dormant renderer");
+
+            // 3) Property changes on local light: color, intensity, range, spotAngle, renderMode, cullingMask, type.
+            dyn_pt->color = {0.1f, 0.9f, 0.2f, 1.0f};
+            dyn_pt->intensity = 3.0f;
+            note_light_changed(dyn_pt);
+            const ObjectLights ol_col = eval_mesh(dormant_mesh);
+            expect(ol_col.add_count == 1 && ol_col.add[0]->light_color[1] > ol_col.add[0]->light_color[0] &&
+                       lighting_global_epoch_for_test() == epoch_1,
+                   "decoupled lighting: local light color/intensity change updates affected object in-place");
+
+            dyn_pt->render_mode = Light::ForceVertex;
+            note_light_changed(dyn_pt);
+            const ObjectLights ol_vtx = eval_mesh(dormant_mesh);
+            expect(ol_vtx.add_count == 0 && ol_vtx.vertex_lights && lighting_global_epoch_for_test() == epoch_1,
+                   "decoupled lighting: local light renderMode change to ForceVertex updates immediately");
+            dyn_pt->render_mode = Light::Auto;
+            note_light_changed(dyn_pt);
+
+            dyn_pt->range = 0.1f;
+            note_light_changed(dyn_pt);
+            const ObjectLights ol_shrunk = eval_mesh(dormant_mesh);
+            // dormant_mesh center is (60,0,0) with extents 0.5, so dist2=0 still hits; move dyn_pt to 61.5 first.
+            dyn_tr->set_local_position({61.5f, 0.0f, 0.0f});
+            begin_camera_lighting();
+            const ObjectLights ol_out_range = eval_mesh(dormant_mesh);
+            dyn_pt->range = 5.0f;
+            note_light_changed(dyn_pt);
+            const ObjectLights ol_in_range = eval_mesh(dormant_mesh);
+            expect(ol_shrunk.add_count == 1 && ol_out_range.add_count == 0 && ol_in_range.add_count == 1,
+                   "decoupled lighting: local light range shrink/grow updates immediately");
+
+            // Culling mask switch: exclude layer 0 -> dormant_mesh (layer 0) drops dyn_pt; re-include -> restored.
+            dyn_pt->culling_mask = (1u << 2);
+            note_light_changed(dyn_pt);
+            const ObjectLights ol_masked = eval_mesh(dormant_mesh);
+            dyn_pt->culling_mask = 0xffffffffu;
+            note_light_changed(dyn_pt);
+            const ObjectLights ol_unmasked = eval_mesh(dormant_mesh);
+            expect(ol_masked.add_count == 0 && ol_unmasked.add_count == 1 &&
+                       lighting_global_epoch_for_test() == epoch_1,
+                   "decoupled lighting: local light cullingMask change updates immediately in-place");
+
+            // Switching Point <-> Spot stays in-place and updates AddKind; switching to Directional bumps global epoch.
+            dyn_pt->type = Light::Spot;
+            dyn_pt->spot_angle = 90.0f;
+            dyn_tr->set_local_position({58.0f, 0.0f, 0.0f});
+            dyn_tr->set_local_rotation({0.0f, s45, 0.0f, s45});  // +X towards dormant_mesh at x=60
+            note_light_changed(dyn_pt);
+            begin_camera_lighting();
+            const ObjectLights ol_as_spot = eval_mesh(dormant_mesh);
+            expect(ol_as_spot.add_count == 1 && ol_as_spot.add_kind[0] == AddKind::Spot &&
+                       lighting_global_epoch_for_test() == epoch_1,
+                   "decoupled lighting: Point->Spot type switch updates AddKind in-place");
+
+            // QualitySettings.pixelLightCount change immediately updates cached object without staleness.
+            set_pixel_light_count(0);
+            const ObjectLights ol_plc0 = eval_mesh(dormant_mesh);
+            set_pixel_light_count(4);
+            const ObjectLights ol_plc4 = eval_mesh(dormant_mesh);
+            expect(ol_plc0.add_count == 0 && ol_plc4.add_count == 1,
+                   "decoupled lighting: pixelLightCount change bypasses stale cache immediately");
+
+            // Directional light change bumps global epoch and updates far_mesh base block.
+            sun->intensity = 1.6f;
+            note_light_changed(sun);
+            const ObjectLights ol_sun_mut = eval_mesh(far_mesh);
+            const uint64_t epoch_after_sun = lighting_global_epoch_for_test();
+            expect(epoch_after_sun > epoch_1 && ol_sun_mut.base && ol_sun_mut.base->version != far_base_ver_1,
+                   "decoupled lighting: directional light mutation bumps global epoch and updates base block");
+
+            // Ambient / RenderSettings change bumps global epoch and updates base block.
+            RenderSettings& rs = active_render_settings();
+            const int32_t saved_amode = rs.ambient_mode;
+            const Color saved_asky = rs.ambient_sky;
+            rs.ambient_mode = 3;  // Flat
+            rs.ambient_sky = {0.4f, 0.5f, 0.6f, 1.0f};
+            rs.changed();
+            const ObjectLights ol_amb = eval_mesh(far_mesh);
+            const uint64_t epoch_after_amb = lighting_global_epoch_for_test();
+            expect(epoch_after_amb > epoch_after_sun && ol_amb.base &&
+                       ol_amb.base->version != ol_sun_mut.base->version,
+                   "decoupled lighting: RenderSettings ambient change bumps global epoch and updates base block");
+            rs.ambient_mode = saved_amode;
+            rs.ambient_sky = saved_asky;
+            rs.changed();
+
+            // Switching cameras with distinct cullingMasks in the same frame picks exact per-camera shadow lights.
+            sun->shadows = 1;
+            sun->culling_mask = (1u << 0);
+            auto [dir2_go, dir2_tr] = make_node({0, 0, 0});
+            auto* sun2 = static_cast<Light*>(track(new Light()));
+            sun2->type = Light::Directional;
+            sun2->intensity = 1.2f;
+            sun2->shadows = 1;
+            sun2->culling_mask = (1u << 3);
+            dir2_go->add_component(sun2);
+            begin_camera_lighting();
+            Matrix4 w2l_a, w2l_b;
+            const Light* sh_a = prepass_shadow_light(1u << 0, Light::Directional, w2l_a);
+            begin_camera_lighting();
+            const Light* sh_b = prepass_shadow_light(1u << 3, Light::Directional, w2l_b);
+            expect(sh_a == sun && sh_b == sun2,
+                   "decoupled lighting: per-camera cullingMask selects exact shadow light across same-frame camera switches");
+
+            // 4) 512-entry 2-way ol_cache sustains high hit rate for 200 visible static meshes when 1 local light moves.
+            std::vector<MeshRenderer*> static_meshes;
+            static_meshes.reserve(200);
+            for (int i = 0; i < 200; ++i) {
+                auto [mg, mt, mr] = make_mesh_box({200.0f + float(i) * 3.0f, 0.0f, 0.0f}, {0.4f, 0.4f, 0.4f});
+                (void)mg; (void)mt;
+                static_meshes.push_back(mr);
+            }
+            begin_camera_lighting();
+            for (MeshRenderer* mr : static_meshes) eval_mesh(mr);
+            dyn_tr->set_local_position({-50.0f, 0.0f, 0.0f});
+            begin_camera_lighting();
+            const uint64_t hits_200_before = object_lights_cache_hits_for_test();
+            for (MeshRenderer* mr : static_meshes) eval_mesh(mr);
+            const uint64_t hits_200 = object_lights_cache_hits_for_test() - hits_200_before;
+            expect(hits_200 >= 170,
+                   "ol_cache 512-entry 2-way: 200 static meshes sustain >=85% cross-frame hit rate while local light moves");
+
+            cleanup();
+        }
+        set_pixel_light_count(saved_plc);
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");

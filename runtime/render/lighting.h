@@ -44,6 +44,7 @@ class Light final : public Behaviour {
 public:
     Light();
     ~Light() override;
+    void on_retire() override;
     enum Type : int32_t { Spot = 0, Directional = 1, Point = 2, Rectangle = 3, Disc = 4 };
     enum RenderMode : int32_t { Auto = 0, ForcePixel = 1, ForceVertex = 2 };
     int32_t type = Point;
@@ -68,6 +69,7 @@ public:
     float shadow_normal_bias = 0.4f;
     float shadow_near_plane = 0.2f;
     int32_t cookie_id = 0;  // the cookie texture's instance id (0: none)
+    int32_t active_slot = -1;  // slot in ActiveLightTable (-1 when inactive/disabled)
     Texture* cookie() const;
 };
 
@@ -227,9 +229,16 @@ uint64_t prepass_light_signature(int layer, uint32_t rendering_layer_mask, bool 
                                  const Light* const* points = nullptr, int point_count = 0);
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();
+// Test inspection hooks for ActiveLightTable and decoupled per-light dirty tracking.
+size_t active_light_count_for_test();
+uint64_t lighting_global_epoch_for_test();
+uint64_t object_lights_cache_hits_for_test();
 
 // A Light or the RenderSettings changed in a way the frame's light list must see at once (scripts' setters).
 void note_light_changed();
+void note_light_changed(Light* l);
+// Called from player::set_behaviour_enabled() so ActiveLightTable tracks Light::enabled in O(1).
+void light_enabled_changed(Behaviour* b);
 // A camera render starts: the scene's lights are gathered again on first use (they may have moved or been turned
 // off since the last render, Camera.Render included).
 void begin_camera_lighting();

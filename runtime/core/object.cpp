@@ -446,7 +446,7 @@ void evict_main_live(const Object* o) { g_main_cache.evict_live(o); }
 void evict_main_id(int32_t id) { g_main_cache.evict_id(id); }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
-constexpr size_t kMaxActivityHooks = 12;
+constexpr size_t kMaxActivityHooks = 16;
 platform::Mutex g_hooks_mutex;
 std::atomic<GameObjectActivityHook> g_activity_hooks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_activity_hook_count{0};
@@ -469,6 +469,7 @@ uint16_t activity_observer_bit(const Component* c) {
         case ClassID::Animation: return GameObject::kObserverLegacyAnimation;
         case ClassID::Canvas: return GameObject::kObserverCanvas;
         case ClassID::Camera: return GameObject::kObserverCamera;
+        case ClassID::Light: return GameObject::kObserverLight;
 #ifdef RADICAL_PHYSICS3D
         case ClassID::MeshCollider:
         case ClassID::BoxCollider:
