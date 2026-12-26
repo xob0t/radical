@@ -991,6 +991,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     const int32_t index = int32_t(rt.slots.size() - 1);
     rt.slot_keys.emplace(key, index);
     if (s.kind != Kind::Root && !s.culled_offscreen) rt.has_unculled_slots = true;
+    if (s.kind == Kind::Root) rt.has_root_slots = true;
     if (s.write_domain < kAnimWriteDomainCount) {
         // Check for intra-Animator aliasing between distinct SlotKeys writing the same native field. Both
         // aliasing slots must stay non-skippable so they always execute in Unity slot order.
@@ -1129,6 +1130,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
     const bool is_override = (owner != ctrl) || !ctrl->overrides.empty();
     const uint64_t cur_clip_gen = class_generation(ClassID::AnimationClip);
     const uint64_t cur_anim_asset_epoch = anim_asset_retire_epoch();
+    const uint64_t cur_clip_mut_epoch = clip_data_mutation_epoch();
 
     auto apply_overrides = [&](AnimationClip* raw) -> AnimationClip* {
         if (!raw || !is_override) return raw;
@@ -1200,6 +1202,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             if (match) {
                 if (gen_changed) cached->clip_gen = cur_clip_gen;
                 cached->anim_asset_epoch = cur_anim_asset_epoch;
+                cached->clip_mutation_epoch = cur_clip_mut_epoch;
                 return ctrl->binding_plan;
             }
         }
@@ -1211,6 +1214,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
     plan->is_override = is_override;
     plan->clip_gen = cur_clip_gen;
     plan->anim_asset_epoch = cur_anim_asset_epoch;
+    plan->clip_mutation_epoch = cur_clip_mut_epoch;
     if (is_override) {
         plan->chain_sigs.reserve(size_t(chain_len));
         for (int i = 0; i < chain_len; i++) plan->chain_sigs.push_back({chain[i], chain[i]->overrides.version()});
@@ -1578,10 +1582,12 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.renderers.clear();
     rt.renderer_ptrs.clear();
     rt.renderer_ptrs_epoch = 0;
+    rt.renderer_bounds.clear();
     rt.last_visible_renderer = 0;
     rt.skippable_domain_mask = 0;
     rt.has_script_non_skippable = false;
     rt.has_unculled_slots = false;
+    rt.has_root_slots = false;
     rt.written_valid = false;
     rt.non_skippable_slots.clear();
     if (++rt.stamp == 0) rt.stamp = 1;
@@ -1634,6 +1640,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                 rt.skippable_domain_mask = bc.skippable_domain_mask;
                 rt.has_script_non_skippable = bc.has_script_non_skippable;
                 rt.has_unculled_slots = bc.has_unculled_slots;
+                rt.has_root_slots = bc.has_root_slots;
                 rt.non_skippable_slots = bc.non_skippable_slots;
                 rt.written_valid = false;
                 const size_t nslots = bc.slots.size();
@@ -1724,6 +1731,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             bc->skippable_domain_mask = rt.skippable_domain_mask;
             bc->has_script_non_skippable = rt.has_script_non_skippable;
             bc->has_unculled_slots = rt.has_unculled_slots;
+            bc->has_root_slots = rt.has_root_slots;
             bc->non_skippable_slots = rt.non_skippable_slots;
             bc->slots.reserve(rt.slots.size());
             for (const Slot& s : rt.slots) {
