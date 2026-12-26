@@ -416,9 +416,11 @@ inline void write_fast_mat(const CBParam& cp, const float m[16], uint8_t* buf, s
 }
 
 struct DrawMatrixScratch {
-    Matrix4 mvp{};
-    Matrix4 mv{};
-    Matrix4 world_inv{};
+    // Each matrix is assigned in full before its has_* flag is set. Avoid clearing
+    // three matrices for every pass, including passes that use a caller's scratch.
+    Matrix4 mvp;
+    Matrix4 mv;
+    Matrix4 world_inv;
     const Matrix4* precomputed_inv = nullptr;
     detail::TransformWorldCache* tcache = nullptr;
     uint32_t world_idx = detail::TransformWorldCache::kInvalid;

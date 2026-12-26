@@ -407,6 +407,61 @@ void test_draw_count_reduction_and_geometry_equivalence(SpyDevice& dev, Camera* 
     flush_graveyard();
 }
 
+void test_mesh_caches() {
+    Mesh* mesh = make_box_tri_mesh(true, true, true);
+    TestBuffer a, b;
+    gfx::VertexStream first{&a, 40, 32}, next{&b, 48, 80};
+    gfx::DrawCall call;
+    gfx::VertexAttrib attrs[Mesh::kChannels]{};
+    auto geometry = [&](const gfx::VertexStream* stream) {
+        return mesh->geometry(0, call, attrs, stream);
+    };
+    expect(geometry(&first) && call.stream_count == 2 && call.attrib_count == 4, "skinned layout plus UV");
+    const auto uv = call.streams[1];
+    expect(geometry(&next) && call.streams[0].buffer == &b && call.streams[0].offset == 80 &&
+               call.streams[0].stride == 48 && call.streams[1].buffer == uv.buffer &&
+               call.streams[1].offset == uv.offset && call.attribs[2].stream == 0 && call.attribs[3].stream == 1,
+           "warm skinned geometry uses the new deformation and the original UV stream");
+    expect(geometry(&call.streams[0]) && call.streams[0].buffer == &b && call.streams[0].offset == 80,
+           "reusing the current deformation stream does not overwrite it with mesh data");
+    expect(geometry(nullptr) && call.stream_count == 4 && call.attribs[2].stream == 2 &&
+               call.streams[0].buffer != &b, "switching to rigid geometry restores mesh streams");
+    expect(geometry(&first) && call.stream_count == 2 && call.streams[0].buffer == &a,
+           "switching back to skinned geometry replaces the rigid layout");
+    expect_eq(mesh->dynamic_batch_index_count(), 3u, "triangle eligible");
+    mesh->set_channel(2, gfx::AttribFormat::Float32, 4, nullptr, 0);
+    expect(geometry(&next) && call.attrib_count == 3 && !(call.present_semantics & gfx::DrawCall::kSemanticTangent),
+           "removing a tangent invalidates skinned semantics");
+    const uint32_t indices[] = {0, 1, 2, 0};
+    mesh->set_indices(0, 2, indices, 4, true, 0);
+    expect(geometry(&first) && call.index_count == 6 && mesh->dynamic_batch_index_count() == 6,
+           "quad expansion replaces the cached triangle count in both paths");
+    mesh->set_indices(0, 3, indices, 4, true, 0);
+    expect_eq(mesh->dynamic_batch_index_count(), 0u, "line topology invalidates batch eligibility");
+    mesh->set_indices(0, 0, indices, 3, true, 0);
+    expect_eq(mesh->dynamic_batch_index_count(), 3u, "restoring triangles clears rejection");
+    mesh->set_submesh_count(2);
+    expect_eq(mesh->dynamic_batch_index_count(), 0u, "multiple submeshes excluded");
+    mesh->set_submesh_count(1);
+    expect_eq(mesh->dynamic_batch_index_count(), 3u, "single submesh eligible again");
+    mesh->upload_mesh_data(true);
+    expect(!mesh->has_cpu_data() && !mesh->dynamic_batch_index_count() && geometry(nullptr),
+           "device-only copies remain drawable but cannot join a CPU batch");
+    retire_object(mesh);
+
+    mesh = make_box_tri_mesh(true, false, true, 297);
+    expect_eq(mesh->dynamic_batch_index_count(), 3u, "900 attributes allowed");
+    std::vector<Vector4> tangents(300, {1, 0, 0, 1});
+    mesh->set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tangents.data()), 300);
+    expect_eq(mesh->dynamic_batch_index_count(), 0u, "adding a channel invalidates the attribute budget");
+    mesh->set_channel(2, gfx::AttribFormat::Float32, 4, nullptr, 0);
+    expect_eq(mesh->dynamic_batch_index_count(), 3u, "removing a channel clears the budget rejection");
+    const Vector3 collapsed[3]{};
+    mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(collapsed), 3);
+    expect_eq(mesh->dynamic_batch_index_count(), 0u, "collapsed positions invalidate eligibility");
+    retire_object(mesh);
+}
+
 void test_exclusions(SpyDevice& dev, Camera* cam) {
     Shader* sh = make_test_shader(dev);
     Shader* sh_nobatch = make_test_shader(dev, /*disable_batching=*/true);
@@ -526,6 +581,21 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         run_draw_list(cam, objs, tcache, 16);
         expect_eq(dev.draws.size(), size_t(3),
                   "Forward-lit meshes outside point light batch (1 draw), inside point light stay unbatched (2 draws)");
+        ltr->set_local_position({100, 0, 0});
+        note_light_changed(pt);
+        begin_camera_lighting();
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 17);
+        expect_eq(dev.draws.size(), size_t(1), "moving the light rechecks all instances of the same mesh");
+        objs[0].tr->local_scale = {-1, 1, 1};
+        objs[0].tr->mark_transform_changed();
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 18);
+        expect_eq(dev.draws.size(), size_t(2), "negative scale still splits a warm batch");
+        mat_lit->shader = sh_nobatch;
+        dev.reset();
+        run_draw_list(cam, objs, tcache, 19);
+        expect_eq(dev.draws.size(), size_t(4), "material changes still exclude a warm mesh");
         for (auto& o : objs) destroy_mesh_obj(o);
         retire_object(lgo);
         retire_object(mat_lit);
@@ -590,6 +660,7 @@ int main() {
 
     test_draw_count_reduction_and_geometry_equivalence(dev, cam);
     test_exclusions(dev, cam);
+    test_mesh_caches();
 
     detail::g_current = nullptr;
     detail::set_dynamic_batching_3d_for_test(-1);

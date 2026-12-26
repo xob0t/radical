@@ -570,6 +570,7 @@ void Mesh::on_retire() {
     sub0_ = SubMesh();
     submesh_count_ = 0;
     vertex_count_ = 0;
+    dynamic_batch_indices_ = 0;
     source_loaded_ = true;
     auto_dropped_ = false;
     delete extra_;
@@ -1348,6 +1349,7 @@ bool Mesh::drop_cpu_data(bool preserve_packed_ib, bool reuse_uploaded) {
         s->indices = index_copies[size_t(i)];
     }
     if (extra_) extra_->geo_cache = {};
+    dynamic_batch_indices_ = 0;  // device-only copies retain the mesh revision
     return true;
 }
 
@@ -1487,15 +1489,42 @@ bool Mesh::gather_packed_submesh_runs(const int* submeshes, size_t count, gfx::D
     return true;
 }
 
+uint32_t Mesh::dynamic_batch_index_count() {
+    if (dynamic_batch_indices_ != UINT32_MAX) return dynamic_batch_indices_;
+    // Reject large meshes from the header alone. Material, lighting and transform checks
+    // belong to the renderer and must still run for every eligible instance.
+    auto fits = [&] { return submesh_count_ == 1 && vertex_count_ > 0 && vertex_count_ <= 300; };
+    if (!source_loaded_ && fits()) ensure_loaded();
+    dynamic_batch_indices_ = 0;
+    if (!fits() || !has_cpu_data()) return 0;
+    const MeshBlob* pos = channel(0);
+    if (!pos || !pos->size || pos->format != gfx::AttribFormat::Float32 || pos->dim != 3) return 0;
+    const MeshBlob* nrm = channel(1);
+    if (nrm && nrm->size && (nrm->format != gfx::AttribFormat::Float32 || nrm->dim != 3)) return 0;
+    const MeshBlob* tan = channel(2);
+    if (tan && tan->size && (tan->format != gfx::AttribFormat::Float32 || tan->dim != 4)) return 0;
+    int active_channels = 0;
+    for (uint16_t mask = channel_mask_; mask; mask &= uint16_t(mask - 1u)) {
+        const MeshBlob* b = channel(__builtin_ctz(mask));
+        if (b && b->size) ++active_channels;
+    }
+    if (vertex_count_ * active_channels > 900) return 0;
+    const MeshBlob* ib = indices(0);
+    const int topo = topology(0);
+    if (!ib || (topo != 0 && topo != 2) || positions_collapsed()) return 0;
+    dynamic_batch_indices_ = uint32_t(topo == 2 ? ib->count() / 4 * 6 : ib->count() / 3 * 3);
+    return dynamic_batch_indices_;
+}
+
 bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
                     const gfx::VertexStream* skinned) {
     ensure_loaded();
     gfx::Device* dev = device();
     if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
 
-    if (!skinned && extra_) {
+    if (extra_) {
         auto& gc = extra_->geo_cache;
-        if (gc.dev == dev && gc.rev == revision_ && gc.attrib_count > 0) {
+        if (gc.dev == dev && gc.rev == revision_ && gc.skinned == bool(skinned) && gc.attrib_count > 0) {
             if (submesh == 0 && gc.sub0_valid) {
                 c.index_buffer = gc.sub0_index_buffer;
                 c.index32 = gc.sub0_index32;
@@ -1507,7 +1536,8 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
                                               c.first_index, c.index_count)) {
                 return false;
             }
-            std::memcpy(c.streams, gc.streams, size_t(gc.stream_count) * sizeof(gfx::VertexStream));
+            if (skinned) c.streams[0] = *skinned;
+            for (int i = skinned ? 1 : 0; i < gc.stream_count; ++i) c.streams[i] = gc.streams[i];
             c.attribs = gc.attribs;
             c.attrib_count = gc.attrib_count;
             c.stream_count = gc.stream_count;
@@ -1570,15 +1600,19 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     c.attrib_count = n;
     c.stream_count = streams;
     c.present_semantics = present_sem;
-    if (!skinned) {
+    {
         auto& gc = extra().geo_cache;
+        gc.skinned = skinned != nullptr;
         gc.dev = dev;
         gc.rev = revision_;
         gc.attrib_count = n;
         gc.stream_count = streams;
         gc.present_semantics = present_sem;
         if (n > 0) std::memcpy(gc.attribs, attribs, size_t(n) * sizeof(gfx::VertexAttrib));
-        if (streams > 0) std::memcpy(gc.streams, c.streams, size_t(streams) * sizeof(gfx::VertexStream));
+        // Stream zero of a skinned draw belongs to the current renderer and frame.
+        const int first = skinned ? 1 : 0;
+        if (streams > first)
+            std::memcpy(gc.streams + first, c.streams + first, size_t(streams - first) * sizeof(gfx::VertexStream));
         if (submesh == 0) {
             gc.sub0_index_buffer = c.index_buffer;
             gc.sub0_index32 = c.index32;
@@ -1798,6 +1832,7 @@ void Mesh::ensure_loaded() const {
 }
 
 bool Mesh::reload_from_source() {
+    dynamic_batch_indices_ = UINT32_MAX;
     const bool was_unloaded = !source_loaded_;
     const serialize::ObjectRef src = source();
     auto reset_empty_header = [&]() {

@@ -479,25 +479,25 @@ void test_submesh_local_aabb_and_auto_cpu_drop() {
         m.readable = readable;
     };
 
-    // 2a. Non-readable >256-vert single-submesh mesh auto-drops CPU data on first geometry() and returns valid GPU data.
+    // 2a. Non-readable >300-vert single-submesh mesh auto-drops CPU data on first geometry() and returns valid GPU data.
     {
         Mesh m;
-        make_grid_mesh(m, 300, /*readable=*/false, /*submeshes=*/1, /*skinned=*/false);
+        make_grid_mesh(m, 301, /*readable=*/false, /*submeshes=*/1, /*skinned=*/false);
         expect(m.has_cpu_data(), "auto-drop: CPU data present before first draw");
         gfx::DrawCall dc{};
         gfx::VertexAttrib attribs[Mesh::kChannels]{};
         expect(m.geometry(0, dc, attribs), "auto-drop: first geometry() succeeds");
-        expect(!m.has_cpu_data(), "auto-drop: !readable >256-vert non-skinned mesh drops CPU data after GPU upload");
+        expect(!m.has_cpu_data(), "auto-drop: !readable >300-vert non-skinned mesh drops CPU data after GPU upload");
         expect(dc.stream_count == 1 && dc.streams[0].buffer != nullptr && dc.index_buffer != nullptr &&
                    dc.index_count == 3,
                "auto-drop: first geometry() returns live GPU vertex and index spans");
         const auto* vb = static_cast<const MockBuffer*>(dc.streams[0].buffer);
-        Vector3 v0{}, v299{};
-        if (vb && dc.streams[0].offset + 300 * sizeof(Vector3) <= vb->data.size()) {
+        Vector3 v0{}, v300{};
+        if (vb && dc.streams[0].offset + 301 * sizeof(Vector3) <= vb->data.size()) {
             std::memcpy(&v0, vb->data.data() + dc.streams[0].offset, sizeof(Vector3));
-            std::memcpy(&v299, vb->data.data() + dc.streams[0].offset + 299 * sizeof(Vector3), sizeof(Vector3));
+            std::memcpy(&v300, vb->data.data() + dc.streams[0].offset + 300 * sizeof(Vector3), sizeof(Vector3));
         }
-        expect(v0.x == 0.f && v299.x == 299.f && v299.y == 598.f && v299.z == -299.f,
+        expect(v0.x == 0.f && v300.x == 300.f && v300.y == 600.f && v300.z == -300.f,
                "auto-drop: uploaded GPU vertex buffer holds exact positions");
         gfx::DrawCall dc2{};
         gfx::VertexAttrib attribs2[Mesh::kChannels]{};
@@ -506,10 +506,10 @@ void test_submesh_local_aabb_and_auto_cpu_drop() {
                "auto-drop: subsequent geometry() hits geo_cache with identical live GPU spans");
     }
 
-    // 2b. Non-readable >256-vert multi-submesh mesh preserves packed_ib across auto-drop.
+    // 2b. Non-readable >300-vert multi-submesh mesh preserves packed_ib across auto-drop.
     {
         Mesh m;
-        make_grid_mesh(m, 300, /*readable=*/false, /*submeshes=*/3, /*skinned=*/false);
+        make_grid_mesh(m, 301, /*readable=*/false, /*submeshes=*/3, /*skinned=*/false);
         const int subs[3] = {0, 1, 2};
         gfx::DrawCall base{};
         gfx::VertexAttrib attribs[Mesh::kChannels]{};
@@ -527,20 +527,20 @@ void test_submesh_local_aabb_and_auto_cpu_drop() {
                "auto-drop multi-submesh: subsequent gather_packed_submesh_runs stays coalesced");
     }
 
-    // 2c. Small (<=256), readable, and skinned meshes retain CPU data.
+    // 2c. Small (<=300), readable, and skinned meshes retain CPU data.
     {
         Mesh small_m, readable_m, skinned_m;
-        make_grid_mesh(small_m, 256, /*readable=*/false, /*submeshes=*/1, /*skinned=*/false);
-        make_grid_mesh(readable_m, 300, /*readable=*/true, /*submeshes=*/1, /*skinned=*/false);
-        make_grid_mesh(skinned_m, 300, /*readable=*/false, /*submeshes=*/1, /*skinned=*/true);
+        make_grid_mesh(small_m, 300, /*readable=*/false, /*submeshes=*/1, /*skinned=*/false);
+        make_grid_mesh(readable_m, 301, /*readable=*/true, /*submeshes=*/1, /*skinned=*/false);
+        make_grid_mesh(skinned_m, 301, /*readable=*/false, /*submeshes=*/1, /*skinned=*/true);
         gfx::DrawCall dc{};
         gfx::VertexAttrib attribs[Mesh::kChannels]{};
         expect(small_m.geometry(0, dc, attribs) && small_m.has_cpu_data(),
-               "auto-drop: <=256-vert mesh keeps CPU data for dynamic batching");
+               "auto-drop: <=300-vert mesh keeps CPU data for dynamic batching");
         expect(readable_m.geometry(0, dc, attribs) && readable_m.has_cpu_data(),
-               "auto-drop: readable >256-vert mesh keeps CPU data");
+               "auto-drop: readable >300-vert mesh keeps CPU data");
         expect(skinned_m.geometry(0, dc, attribs) && skinned_m.has_cpu_data(),
-               "auto-drop: skinned >256-vert mesh keeps CPU data");
+               "auto-drop: skinned >300-vert mesh keeps CPU data");
     }
 
     set_device_for_test(nullptr);
