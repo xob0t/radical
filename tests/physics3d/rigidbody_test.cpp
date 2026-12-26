@@ -2399,6 +2399,62 @@ void in_place_review_regressions() {
         player::destroy_immediate(root);
         physics3d::shutdown();
     }
+
+    // 4. Mixed compound movement: parent actor moves while ONLY a trigger child changes locally;
+    //    sleeping dynamic box supported by the unchanged solid child must wake and fall in both
+    //    incremental (auto_sync_transforms = true) and explicit (auto_sync_transforms = false) sync.
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool auto_sync = (mode == 0);
+        physics3d::shutdown();
+        settings().auto_sync_transforms = auto_sync;
+
+        auto* plat_root = player::create_game_object("MixedPlatRoot");
+        plat_root->transform()->set_position({0.f, 50.f, 0.f});
+        auto* plat_rb = component<Rigidbody>(plat_root);
+        plat_rb->dynamics.kinematic = true;
+
+        auto* solid_child = player::create_game_object("MixedSolidChild");
+        solid_child->transform()->set_parent(plat_root->transform(), false);
+        solid_child->transform()->set_local_position({0.f, 0.f, 0.f});
+        auto* solid_box = component<BoxCollider>(solid_child);
+        solid_box->size = {4.f, 1.f, 4.f};
+
+        auto* trig_child = player::create_game_object("MixedTrigChild");
+        trig_child->transform()->set_parent(plat_root->transform(), false);
+        trig_child->transform()->set_local_position({0.f, 2.f, 0.f});
+        auto* trig_box = component<BoxCollider>(trig_child);
+        trig_box->size = {1.f, 1.f, 1.f};
+        trig_box->is_trigger = true;
+
+        auto* crate = player::create_game_object("MixedCrate");
+        crate->transform()->set_position({0.f, 51.0f, 0.f});
+        auto* crate_rb = component<Rigidbody>(crate);
+        crate_rb->dynamics.use_gravity = true;
+        component<BoxCollider>(crate)->size = {1.f, 1.f, 1.f};
+
+        if (!auto_sync) sync_transforms();
+        for (int i = 0; i < 60; ++i) fixed_update(dt);
+        crate_rb->set_sleeping(true);
+        fixed_update(dt);
+        const float settled_y = crate->transform()->position().y;
+        expect(crate_rb->sleeping && settled_y > 50.8f,
+               auto_sync ? "mixed compound (auto): crate settles and sleeps on unchanged solid child"
+                         : "mixed compound (explicit): crate settles and sleeps on unchanged solid child");
+
+        // Move parent sideways 10m while ONLY the trigger child changes locally.
+        plat_root->transform()->set_position({10.f, 50.f, 0.f});
+        trig_child->transform()->set_local_position({0.f, 3.f, 0.f});
+        if (!auto_sync) sync_transforms();
+        for (int i = 0; i < 10; ++i) fixed_update(dt);
+        expect(!crate_rb->sleeping && crate->transform()->position().y < settled_y - 0.1f,
+               auto_sync ? "mixed compound (auto): parent move + trigger-only local edit wakes unsupported crate"
+                         : "mixed compound (explicit): parent move + trigger-only local edit wakes unsupported crate");
+
+        player::destroy_immediate(crate);
+        player::destroy_immediate(plat_root);
+        settings().auto_sync_transforms = true;
+        physics3d::shutdown();
+    }
 }
 
 }  // namespace

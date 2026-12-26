@@ -2141,8 +2141,11 @@ bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shap
         } else if (self_da) {
             self_da->mass_properties_stale = true;
         }
-        // If the parent actor pose also moved since the last step/sync, include any unchanged
-        // solid shapes whose world bounds shifted too so self_da->last_sim_pose advances consistently.
+    }
+    // If any local solid moved, OR the parent actor pose shifted while unchanged solid shapes exist
+    // (e.g. mixed compound where the parent moves and only a trigger changes locally), wake eligible
+    // sleeping contact partners against pre-sync and post-sync world bounds.
+    if (solid_changed || (actor_pose_moved && any_unchanged_solid)) {
         if (actor_pose_moved && any_unchanged_solid && may_have_sleeping_others) {
             const size_t initial_wake_len = heap_wake.empty() ? size_t(wake_count) : heap_wake.size();
             for (PxU32 i = 0; i < count; ++i) {
