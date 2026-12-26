@@ -2737,7 +2737,9 @@ def parser():
     ap.add_argument("--vita-host", help="vpk: the build host (an ssh name) with Docker and vitasdk/vitasdk; default: "
                     "the local config's vita_host.ssh (docs/local-config.md)")
     ap.add_argument("--vita-jobs", type=int, default=12, help="vpk: parallel compiles on the build host")
-    ap.add_argument("--vita-heap-mb", type=int, help="vpk: soft C heap budget for speculative work in MiB (default: hosts/vita/game.cmake's)")
+    ap.add_argument("--vita-heap-mb", type=int,
+                    help="vpk: optional soft C heap ceiling for speculative work in MiB "
+                         "(0 = automatic, reserve-driven; default 0)")
     ap.add_argument("--vita-opt", help="vpk: optimization flags for the dn2cpp runtime and the generated code (default -O2)")
     ap.add_argument("--vita-gc-time-slice-ms", type=int,
                     help="vpk: the incremental GC's time slice in ms, 0 for a GC that stops the world for each mark "

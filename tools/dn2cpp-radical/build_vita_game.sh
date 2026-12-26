@@ -4,7 +4,7 @@
 #
 #   bash tools/dn2cpp-radical/build_vita_game.sh --dn2cpp <dn2cpp root> --cpp <generated C++ dir>
 #                                                --game-cfg <radical-game.txt> --out <out dir>
-#                                                [--heap-mb 192] [--opt -O2] [--jobs 12] [--host <ssh host>]
+#                                                [--heap-mb 0] [--opt -O2] [--jobs 12] [--host <ssh host>]
 # The host is --host, else the local config's (docs/local-config.md: vita_host.ssh, or RADICAL_VITA_HOST); its folders are
 # under vita_host.root (or RADICAL_VITA_ROOT). Without them the build refuses before ssh.
 set -euo pipefail
@@ -13,7 +13,7 @@ DN2CPP_ROOT=""
 CPP_DIR=""
 GAME_CFG=""
 OUT_DIR=""
-HEAP_MB=192
+HEAP_MB=0
 OPT="-O2"
 JOBS=12
 HOST=""
@@ -34,6 +34,11 @@ done
 
 [ -n "$DN2CPP_ROOT" ] && [ -n "$CPP_DIR" ] && [ -n "$GAME_CFG" ] && [ -n "$OUT_DIR" ] || {
   echo "usage: $0 --dn2cpp <dir> --cpp <dir> --game-cfg <radical-game.txt> --out <dir>" >&2
+  exit 2
+}
+
+[[ "$HEAP_MB" =~ ^[0-9]+$ ]] && { [ "$HEAP_MB" -eq 0 ] || { [ "$HEAP_MB" -ge 16 ] && [ "$HEAP_MB" -le 400 ]; }; } || {
+  echo "invalid --heap-mb '$HEAP_MB': 0 (automatic) or between 16 and 400" >&2
   exit 2
 }
 
