@@ -3322,6 +3322,27 @@ int main() {
                            sp4.add0_tex0_alloc_id != sp3.add0_tex0_alloc_id && sp4.add0_ver != sp3.add0_ver,
                        "spotlight cookie GPU regression: eviction restores GPU texture and refreshes add.version");
 
+                // Simulate post-gather cold-LRU eviction in the SAME camera frame (before bind-time texture0()):
+                // texture0() must re-resolve through cookie->gpu() and never return the freed GPU pointer!
+                LightTarget post_lt;
+                post_lt.renderer = spot_mesh;
+                ScopedLightTarget post_slt(&post_lt);
+                const ObjectLights ol_live = object_lights();
+                expect(ol_live.add_count == 1, "post-gather eviction: spotlight add light present");
+                if (ol_live.add_count == 1) {
+                    const LightBlock* lb = ol_live.add[0];
+                    const uint64_t before_alloc = lb->tex0_alloc_id;
+                    explicit_cookie->tex.reset();
+                    explicit_cookie->dirty = true;
+                    explicit_cookie->cold_evicted = true;
+                    bump_texture_state_generation();
+                    gfx::Texture* bound = lb->texture0(nullptr, 0);
+                    gfx::Texture* live_gpu = explicit_cookie->resident_gpu();
+                    expect(bound != nullptr && bound == live_gpu && dev.is_live(bound, bound->alloc_id) &&
+                               bound->alloc_id != before_alloc,
+                           "post-gather eviction: LightBlock::texture0() restores live GPU cookie at bind time");
+                }
+
                 // (b) RenderSettings default spot cookie (Light::cookie == nullptr): reinitialize & evict.
                 cookie_spot->cookie_id = 0;
                 auto* rs_cookie = static_cast<Texture2D*>(track(new Texture2D()));

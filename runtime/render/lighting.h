@@ -122,8 +122,9 @@ struct LightBlock {
     mutable gfx::Texture* tex0 = nullptr;  // _LightTexture0: attenuation (point) or cookie (spot)
     mutable uint64_t tex0_alloc_id = 0;    // gfx::Texture::alloc_id matching tex0 (0 when null)
     mutable int32_t pending_cookie = 0;
+    mutable int32_t cookie_id = 0;         // Texture instance_id when tex0 came from a spot cookie
     gfx::Texture* texture0(const gfx::Program* program, int slot) const {
-        if (pending_cookie && (!program || program->reads_texture_slot(slot))) resolve_cookie();
+        if ((pending_cookie || cookie_id) && (!program || program->reads_texture_slot(slot))) resolve_cookie();
         return tex0;
     }
     void resolve_cookie() const;

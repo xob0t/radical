@@ -1752,8 +1752,10 @@ bool spot_cookie_add_valid(const FrameLight& fl, const Texture* eff_cookie, gfx:
     if (!eff_cookie) {
         gfx::Texture* def = g_tex.spot.get();
         const uint64_t def_id = def ? def->alloc_id : 0;
-        return fl.add.pending_cookie == 0 && fl.add.tex0 == def && fl.add.tex0_alloc_id == def_id;
+        return fl.add.pending_cookie == 0 && fl.add.cookie_id == 0 && fl.add.tex0 == def &&
+               fl.add.tex0_alloc_id == def_id;
     }
+    if (fl.add.cookie_id != eff_cookie->instance_id) return false;
     if (fl.add.pending_cookie != 0) {
         gfx::Texture* def = g_tex.spot.get();
         const uint64_t def_id = def ? def->alloc_id : 0;
@@ -2056,6 +2058,8 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             static const bool defer = env_switch("RADICAL_DEFER_SPOT_COOKIE", false);
             b.tex0 = g_tex.spot.get();
             b.tex0_alloc_id = b.tex0 ? b.tex0->alloc_id : 0;
+            b.cookie_id = cookie ? cookie->instance_id : 0;
+            b.pending_cookie = 0;
             if (defer && cookie && !fl.cookie && !f.spot_cookie_custom) {
                 // Analytic spots and light grids can draw without ever sampling the scene's default cookie.
                 b.pending_cookie = cookie->instance_id;
@@ -2072,6 +2076,8 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             const float s = 1.0f / fl.range;
             const Matrix4 m = Matrix4::scale(s, s, s) * fl.world_to_local;
             std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
+            b.cookie_id = 0;
+            b.pending_cookie = 0;
             b.tex0 = g_tex.attenuation.get();
             b.tex0_alloc_id = b.tex0 ? b.tex0->alloc_id : 0;
             b.sampler0 = clamp_bilinear();
@@ -2180,13 +2186,36 @@ float dist2_point_aabb(const Vector3& p, const Vector3& c, const Vector3& e) {
 }  // namespace
 
 void LightBlock::resolve_cookie() const {
-    // A later pass can still need the cookie even if the first program did not sample it.
-    auto* cookie = fast_object_cast<Texture>(find_object(pending_cookie));
+    // A later pass can still need the cookie even if the first program did not sample it,
+    // and cold-LRU eviction or Texture2D::reinitialize() can release the GPU allocation
+    // between gather() and draw-time binding in the same frame.
+    const bool had_pending = pending_cookie != 0;
+    const int32_t cid = had_pending ? pending_cookie : cookie_id;
     pending_cookie = 0;
-    if (!cookie || cookie->is_destroyed()) return;
-    if (auto* g = cookie->gpu()) {
+    if (cid == 0) return;
+    auto* cookie = fast_object_cast<Texture>(find_object(cid));
+    if (!cookie || cookie->is_destroyed()) {
+        cookie_id = 0;
+        if (!had_pending) {
+            tex0 = g_tex.spot.get();
+            tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
+        }
+        return;
+    }
+    if (gfx::Texture* res = cookie->resident_gpu()) {
+        if (res == tex0 && res->alloc_id == tex0_alloc_id) return;
+        tex0 = res;
+        tex0_alloc_id = res->alloc_id;
+        return;
+    }
+    if (gfx::Texture* g = cookie->gpu()) {
         tex0 = g;
         tex0_alloc_id = g->alloc_id;
+        return;
+    }
+    if (!had_pending) {
+        tex0 = g_tex.spot.get();
+        tex0_alloc_id = tex0 ? tex0->alloc_id : 0;
     }
 }
 
