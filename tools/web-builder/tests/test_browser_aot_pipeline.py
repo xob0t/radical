@@ -3,6 +3,7 @@ aot_worker.js, aot/package_toolchain.py, and Python -> JS PAX tar.gz interoperab
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -41,35 +42,39 @@ class BrowserAotPipelineTests(unittest.TestCase):
     def test_node_syntax_and_unit_suite(self):
         for name in ('aot_tar.js', 'aot_compile.js', 'aot_pool.js', 'aot_worker.js'):
             _run_node(['--check', str(WEB_BUILDER / name)])
+        _run_node(['--check', str(AOT_DIR / 'dn2cpp_wasm' / 'dn2cpp_wasm.mjs')])
         _run_node(['--test', str(HERE / 'aot_compile_test.mjs')])
 
-    def _make_fake_inputs(self):
-        llvm = self.tmp / 'llvm.wasm'
+    def _make_fake_inputs(self, base: Path | None = None):
+        root = base if base is not None else self.tmp
+        root.mkdir(parents=True, exist_ok=True)
+        llvm = root / 'llvm.wasm'
         llvm.write_bytes(b'\x00asm\x01\x00\x00\x00LLVM')
-        vec = self.tmp / 'vita-elf-create.wasm'
+        vec = root / 'vita-elf-create.wasm'
         vec.write_bytes(b'\x00asm\x01\x00\x00\x00VEC')
 
-        headers = self.tmp / 'headers'
-        (headers / 'cxx' / '15.2.0').mkdir(parents=True)
+        headers = root / 'headers'
+        (headers / 'cxx' / '15.2.0').mkdir(parents=True, exist_ok=True)
         (headers / 'cxx' / '15.2.0' / 'vector').write_bytes(b'// vector\n')
         # Long path (> 100 chars) to exercise PAX_FORMAT -> aot_tar.js PAX decoding!
         deep = headers / 'dn2cpp' / 'isa' / 'arm' / ('a' * 40) / ('b' * 40)
-        deep.mkdir(parents=True)
+        deep.mkdir(parents=True, exist_ok=True)
         (deep / 'long_isa_header_test.h').write_bytes(b'#pragma once\n')
 
-        sdk = self.tmp / 'sdk'
+        sdk = root / 'sdk'
         for rel in (
             'lib/radical_engine_prelowered.o',
             'lib/libdn2cpp_vita_runtime.a',
             'lib/libdn2cpp_vita_gc.a',
             'ld/vita_lld.ld',
             *(f'crt/{c}' for c in pkg_mod.VITA_CRT_OBJECTS),
+            *(f'lib/{lib}' for lib in pkg_mod.VITA_SDK_REQUIRED_LIBS),
         ):
             p = sdk / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(f'fake:{rel}'.encode('utf-8'))
 
-        cmake_manifest = self.tmp / 'sdk_manifest.cmake'
+        cmake_manifest = root / 'sdk_manifest.cmake'
         cmake_manifest.write_text(
             'set(RADICAL_SDK_COMPILER_ID "Clang")\n'
             'set(RADICAL_SDK_COMPILER_VERSION "19.1.1")\n'
@@ -122,11 +127,63 @@ class BrowserAotPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pkg_mod.verify_aot_manifest(out)
 
+    def test_missing_required_sdk_libs_rejected_individually(self):
+        self.assertIn('libgcc.a', pkg_mod.VITA_SDK_REQUIRED_LIBS)
+        for missing_lib in pkg_mod.VITA_SDK_REQUIRED_LIBS:
+            with self.subTest(missing_lib=missing_lib):
+                case_dir = self.tmp / f'case-{missing_lib}'
+                llvm, vec, headers, sdk, cmake_manifest = self._make_fake_inputs(case_dir)
+                (sdk / 'lib' / missing_lib).unlink()
+                with self.assertRaisesRegex(ValueError, missing_lib.replace('+', r'\+')):
+                    pkg_mod.build_aot_manifest(
+                        case_dir / 'out',
+                        llvm_wasm=llvm,
+                        vita_elf_create_wasm=vec,
+                        headers_dir=headers,
+                        sdk_dir=sdk,
+                        engine_sdk_manifest_cmake=cmake_manifest,
+                    )
+
+    def test_verify_manifest_rejects_traversal_and_path_mismatches(self):
+        llvm, vec, headers, sdk, cmake_manifest = self._make_fake_inputs()
+        out = self.tmp / 'staged'
+        pkg_mod.build_aot_manifest(
+            out,
+            llvm_wasm=llvm,
+            vita_elf_create_wasm=vec,
+            headers_dir=headers,
+            sdk_dir=sdk,
+            engine_sdk_manifest_cmake=cmake_manifest,
+        )
+        manifest_path = out / 'aot-manifest.json'
+        orig = json.loads(manifest_path.read_text(encoding='utf-8'))
+
+        # Dot / parent traversal paths must be rejected
+        for bad_path in ('../sdk.tar.gz', 'lib/../sdk.tar.gz', './sdk.tar.gz', '/abs/sdk.tar.gz'):
+            self.assertFalse(pkg_mod.is_safe_rel_path(bad_path))
+            doc = json.loads(json.dumps(orig))
+            doc['artifacts']['extra'] = {
+                'path': bad_path,
+                'size': orig['artifacts']['sdk.tar.gz']['size'],
+                'sha256': orig['artifacts']['sdk.tar.gz']['sha256'],
+            }
+            manifest_path.write_text(json.dumps(doc), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                pkg_mod.verify_aot_manifest(out)
+
+        # Fixed artifact pointing to a different filename must be rejected
+        doc = json.loads(json.dumps(orig))
+        (out / 'renamed.tar.gz').write_bytes((out / 'sdk.tar.gz').read_bytes())
+        doc['artifacts']['sdk.tar.gz']['path'] = 'renamed.tar.gz'
+        manifest_path.write_text(json.dumps(doc), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'fixed artifact'):
+            pkg_mod.verify_aot_manifest(out)
+
     @needs_node
     def test_python_pax_targz_unpacked_by_aot_tar_js(self):
         llvm, vec, headers, sdk, cmake_manifest = self._make_fake_inputs()
         out = self.tmp / 'staged'
-        doc = pkg_mod.build_aot_manifest(
+        pkg_mod.build_aot_manifest(
             out,
             llvm_wasm=llvm,
             vita_elf_create_wasm=vec,

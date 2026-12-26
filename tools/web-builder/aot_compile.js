@@ -151,6 +151,35 @@ function normalizeMapEntries(fileMap) {
   return Object.entries(fileMap || {});
 }
 
+function validateSafeRelPath(rawRel, label, stage = 'vfs') {
+  if (typeof rawRel !== 'string' || !rawRel) {
+    throw new AotCompileError(`${label}: empty relative path`, { stage });
+  }
+  if (rawRel.includes('\\') || rawRel.includes('\0')) {
+    throw new AotCompileError(`${label}: disallowed path characters in ${JSON.stringify(rawRel)}`, { stage });
+  }
+  if (rawRel.startsWith('/') || rawRel.endsWith('/')) {
+    throw new AotCompileError(`${label}: path must be canonical relative (${JSON.stringify(rawRel)})`, { stage });
+  }
+  const parts = rawRel.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..') {
+      throw new AotCompileError(`${label}: unsafe path segment in ${JSON.stringify(rawRel)}`, { stage });
+    }
+  }
+  return rawRel;
+}
+
+function validateFlatFilename(rawName, label, stage = 'vfs') {
+  const rel = validateSafeRelPath(rawName, label, stage);
+  const slash = rel.lastIndexOf('/');
+  const base = slash >= 0 ? rel.slice(slash + 1) : rel;
+  if (!base || base === '.' || base === '..') {
+    throw new AotCompileError(`${label}: unsafe filename ${JSON.stringify(rawName)}`, { stage });
+  }
+  return base;
+}
+
 /**
  * Builds the Clang -cc1 include search arguments for Radical's packaged web-sdk header tree.
  * Auto-detects the libstdc++ GCC version folder (e.g. `cxx/15.2.0`) from the header map.
@@ -188,29 +217,50 @@ export function buildVitaIncludeArgs(headers, { cxxVersion = null, srcDir = '/sr
 
 /**
  * Mounts a file map (`Map<relPath, Uint8Array>` or plain object) read-only under `prefix`.
- * Strips an optional leading `stripPrefix` (e.g. `inc/`) if present.
+ * Validates every relative path (rejecting `..`/`.`/leading-slash escapes) and rejects
+ * duplicate destination paths after optional `stripPrefix` normalization.
  */
 export function mountReadOnlyTree(vfs, fileMap, prefix, stripPrefix = '') {
   const cleanPrefix = prefix.replace(/\/+$/, '');
+  const seen = new Set();
   for (const [rawRel, data] of normalizeMapEntries(fileMap)) {
-    let rel = String(rawRel).replace(/^\/+/, '');
+    const checked = validateSafeRelPath(String(rawRel), 'mountReadOnlyTree', 'vfs');
+    let rel = checked;
     if (stripPrefix && rel.startsWith(stripPrefix)) {
       rel = rel.slice(stripPrefix.length);
+      validateSafeRelPath(rel, 'mountReadOnlyTree', 'vfs');
     }
-    vfs.addReadOnlyFile(`${cleanPrefix}/${rel}`, toBytes(data));
+    const dest = `${cleanPrefix}/${rel}`;
+    if (seen.has(dest)) {
+      throw new AotCompileError(`mountReadOnlyTree: duplicate destination path ${JSON.stringify(dest)}`, {
+        stage: 'vfs',
+      });
+    }
+    seen.add(dest);
+    vfs.addReadOnlyFile(dest, toBytes(data));
   }
 }
 
 /**
  * Sorts generated C++ TUs largest-first so parallel worker pools avoid straggler tail latency
  * (`generated.cpp` and large `generated_data_*.cpp` start immediately on worker 0/1).
+ * Validates TU names and rejects duplicate flattened filenames.
  */
 export function scheduleTus(cppFiles) {
   const list = [];
-  for (const [name, source] of normalizeMapEntries(cppFiles)) {
-    if (!name.endsWith('.cpp')) continue;
+  const seenBase = new Set();
+  for (const [rawName, source] of normalizeMapEntries(cppFiles)) {
+    const rel = validateSafeRelPath(String(rawName), 'scheduleTus', 'compile');
+    if (!rel.endsWith('.cpp')) continue;
+    const base = validateFlatFilename(rel, 'scheduleTus', 'compile');
+    if (seenBase.has(base)) {
+      throw new AotCompileError(`scheduleTus: duplicate TU filename ${JSON.stringify(base)}`, {
+        stage: 'compile',
+      });
+    }
+    seenBase.add(base);
     const bytes = toBytes(source);
-    list.push({ name, bytes, size: bytes.byteLength });
+    list.push({ name: base, bytes, size: bytes.byteLength });
   }
   list.sort((a, b) => (b.size - a.size) || a.name.localeCompare(b.name));
   return list;
@@ -271,7 +321,7 @@ export async function compileTu({
   extraFlags = [],
   cxxVersion = null,
 }) {
-  const safeName = String(name).replace(/^.*\//, '');
+  const safeName = validateFlatFilename(String(name), 'compileTu', 'compile');
   const includeArgs = buildVitaIncludeArgs(headers, { cxxVersion });
   const args = [
     'clang++', '-cc1',
@@ -368,9 +418,16 @@ export async function linkVitaElf({
 }) {
   const objPaths = [];
   const objEntries = [];
+  const seenObj = new Set();
   for (const [name, data] of normalizeMapEntries(objects)) {
-    const safeName = String(name).replace(/^.*\//, '');
+    const safeName = validateFlatFilename(String(name), 'linkVitaElf', 'link');
     const p = `/obj/${safeName}`;
+    if (seenObj.has(p)) {
+      throw new AotCompileError(`linkVitaElf: duplicate object filename ${JSON.stringify(safeName)}`, {
+        stage: 'link',
+      });
+    }
+    seenObj.add(p);
     objPaths.push(p);
     objEntries.push([p, toBytes(data)]);
   }
@@ -408,7 +465,7 @@ export async function runVitaElfCreate({
   elfBytes,
   elfName = 'radical_vita_game.elf',
 }) {
-  const safeName = String(elfName).replace(/^.*\//, '');
+  const safeName = validateFlatFilename(String(elfName), 'runVitaElfCreate', 'vita-elf-create');
   const vfs = new WasiVfs({
     args: ['vita-elf-create', `/${safeName}`, '/out.velf'],
   });
@@ -460,6 +517,7 @@ export async function buildVitaEboot({
   elfName = 'radical_vita_game.elf',
   fselfOptions = {},
   compilePool = null,
+  signal = null,
   onProgress = null,
 }) {
   const emit = typeof onProgress === 'function' ? onProgress : () => {};
@@ -495,6 +553,9 @@ export async function buildVitaEboot({
     const compiled = await compilePool.compileAll({
       tus,
       pchBytes: pchRes.pchBytes,
+      extraFlags: extraCcFlags,
+      cxxVersion,
+      signal,
       onTuDone: (done, total, tuName) => {
         emit({
           stage: 'compile',
@@ -512,6 +573,9 @@ export async function buildVitaEboot({
   } else {
     let done = 0;
     for (const tu of tus) {
+      if (signal && signal.aborted) {
+        throw new AotCompileError('compilation cancelled', { stage: 'compile' });
+      }
       const res = await compileTu({
         llvmModule,
         headers,

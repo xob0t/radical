@@ -63,7 +63,10 @@ void err(int eval, const char *fmt, ...) {
     va_end(ap);
 }
 
-/* vita-elf.c uses anonymous mmap solely as a zero-initialized segment buffer. */
+/* vita-elf.c uses anonymous mmap solely as a zero-initialized segment buffer and checks
+ * `if (vaddr == NULL)` on failure (matching its Windows `#define mmap(...) malloc(size)`).
+ * BSD elftoolchain libelf uses fd-backed mmap and checks `== MAP_FAILED` to fall back to read().
+ */
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
     (void)addr;
     (void)prot;
@@ -72,7 +75,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
         void *p = calloc(1, len ? len : 1);
         if (!p) {
             errno = ENOMEM;
-            return MAP_FAILED;
+            return NULL;
         }
         return p;
     }
@@ -82,6 +85,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
 
 int munmap(void *addr, size_t len) {
     (void)len;
+    if (!addr || addr == MAP_FAILED)
+        return 0;
     free(addr);
     return 0;
 }

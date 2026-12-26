@@ -3,18 +3,51 @@
 // across workers with zero-copy .o buffer transfers back to the coordinator.
 'use strict';
 
-import { recommendWorkerCount } from './aot_compile.js';
+import { AotCompileError, recommendWorkerCount } from './aot_compile.js';
 
-function maybeShareBuffer(bytes) {
+const TEXT_ENCODER = new TextEncoder();
+
+function toUint8(input) {
+  if (input instanceof Uint8Array) return input;
+  if (typeof input === 'string') return TEXT_ENCODER.encode(input);
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
+    return new Uint8Array(input);
+  }
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new TypeError('expected Uint8Array, ArrayBuffer, SharedArrayBuffer, ArrayBufferView, or string');
+}
+
+function maybeShareBuffer(input) {
+  const bytes = toUint8(input);
   if (
     typeof SharedArrayBuffer !== 'undefined' &&
     globalThis.crossOriginIsolated === true
   ) {
+    if (bytes.buffer instanceof SharedArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return bytes;
+    }
     const sab = new SharedArrayBuffer(bytes.byteLength);
     new Uint8Array(sab).set(bytes);
     return new Uint8Array(sab);
   }
   return bytes;
+}
+
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function abortReason(signal) {
+  if (signal && signal.reason instanceof Error) return signal.reason;
+  const msg = signal && signal.reason ? String(signal.reason) : 'compilation cancelled';
+  return new AotCompileError(msg, { stage: 'compile' });
 }
 
 /**
@@ -25,28 +58,89 @@ export function createBrowserCompilePool({
   llvmModule,
   headers,
   generatedH,
-  extraFlags = [],
+  extraFlags = null,
   cxxVersion = null,
   workerUrl = new URL('./aot_worker.js', import.meta.url),
   workerCount = recommendWorkerCount(),
   WorkerCtor = globalThis.Worker,
+  initTimeoutMs = 60000,
+  compileTimeoutMs = 180000,
 }) {
   if (typeof WorkerCtor !== 'function') {
     throw new Error('createBrowserCompilePool requires globalThis.Worker (browser environment)');
   }
   const count = Math.max(1, Math.floor(workerCount));
   const sharedGenH = maybeShareBuffer(generatedH);
+  const poolExtraFlags = extraFlags === null || extraFlags === undefined ? null : [...extraFlags];
+  const poolCxxVersion = cxxVersion === undefined ? null : cxxVersion;
 
   return {
     workerCount: count,
 
-    async compileAll({ tus, pchBytes, onTuDone = null }) {
+    async compileAll({
+      tus,
+      pchBytes,
+      extraFlags: callExtraFlags = null,
+      cxxVersion: callCxxVersion = null,
+      onTuDone = null,
+      signal = null,
+      initTimeoutMs: callInitTimeoutMs = initTimeoutMs,
+      compileTimeoutMs: callCompileTimeoutMs = compileTimeoutMs,
+    }) {
+      if (signal && signal.aborted) {
+        throw abortReason(signal);
+      }
+
+      const normCallFlags = callExtraFlags === null || callExtraFlags === undefined ? null : [...callExtraFlags];
+      if (poolExtraFlags !== null && normCallFlags !== null && !arraysEqual(poolExtraFlags, normCallFlags)) {
+        throw new AotCompileError(
+          'compilePool extraFlags disagrees with buildVitaEboot extraCcFlags (would diverge from PCH)',
+          { stage: 'compile' },
+        );
+      }
+      if (poolCxxVersion !== null && callCxxVersion !== null && poolCxxVersion !== callCxxVersion) {
+        throw new AotCompileError(
+          `compilePool cxxVersion (${poolCxxVersion}) disagrees with buildVitaEboot cxxVersion (${callCxxVersion})`,
+          { stage: 'compile' },
+        );
+      }
+      const effExtraFlags = normCallFlags ?? poolExtraFlags ?? [];
+      const effCxxVersion = callCxxVersion ?? poolCxxVersion ?? null;
+
+      if (!Array.isArray(tus) || tus.length === 0) {
+        return [];
+      }
+
       const actualWorkers = Math.min(count, tus.length);
       const sharedPch = maybeShareBuffer(pchBytes);
       const workers = [];
+      const timers = new Set();
       let nextMsgId = 1;
 
+      function clearAllTimers() {
+        for (const t of timers) clearTimeout(t);
+        timers.clear();
+      }
+
+      function addTimer(ms, onTimeout) {
+        if (!Number.isFinite(ms) || ms <= 0) return null;
+        const id = setTimeout(() => {
+          timers.delete(id);
+          onTimeout();
+        }, ms);
+        timers.add(id);
+        return id;
+      }
+
+      function removeTimer(id) {
+        if (id !== null && id !== undefined) {
+          clearTimeout(id);
+          timers.delete(id);
+        }
+      }
+
       function terminateAll() {
+        clearAllTimers();
         for (const w of workers) {
           try {
             w.terminate();
@@ -57,113 +151,228 @@ export function createBrowserCompilePool({
         workers.length = 0;
       }
 
-      try {
-        // Boot and initialize all workers in parallel.
-        await Promise.all(
-          Array.from({ length: actualWorkers }, () => {
-            const w = new WorkerCtor(workerUrl, { type: 'module' });
-            workers.push(w);
-            const id = nextMsgId++;
-            return new Promise((resolve, reject) => {
-              const onMsg = ({ data }) => {
-                if (data.id !== id) return;
+      return await new Promise((resolveOuter, rejectOuter) => {
+        let settled = false;
+        const onAbort = () => failAll(abortReason(signal));
+
+        function cleanupOuter() {
+          if (signal) {
+            try {
+              signal.removeEventListener('abort', onAbort);
+            } catch {
+              // ignore
+            }
+          }
+          terminateAll();
+        }
+
+        function failAll(err) {
+          if (settled) return;
+          settled = true;
+          cleanupOuter();
+          rejectOuter(err instanceof Error ? err : new Error(String(err)));
+        }
+
+        function succeedAll(results) {
+          if (settled) return;
+          settled = true;
+          cleanupOuter();
+          resolveOuter(results);
+        }
+
+        if (signal) {
+          if (signal.aborted) {
+            failAll(abortReason(signal));
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        // Phase 1: Boot and initialize all workers in parallel with deadline + error/messageerror guards.
+        const initPromises = [];
+        for (let i = 0; i < actualWorkers; i++) {
+          let w;
+          try {
+            w = new WorkerCtor(workerUrl, { type: 'module' });
+          } catch (err) {
+            failAll(err);
+            return;
+          }
+          workers.push(w);
+          const id = nextMsgId++;
+          initPromises.push(
+            new Promise((resolveInit) => {
+              let timerId = null;
+              const cleanup = () => {
+                removeTimer(timerId);
                 w.removeEventListener('message', onMsg);
                 w.removeEventListener('error', onErr);
-                if (data.error) reject(new Error(data.error));
-                else resolve();
+                w.removeEventListener('messageerror', onMsgErr);
+              };
+              const onMsg = ({ data }) => {
+                try {
+                  if (settled) {
+                    cleanup();
+                    return;
+                  }
+                  if (!data || data.id !== id) return;
+                  cleanup();
+                  if (data.error) {
+                    failAll(new AotCompileError(String(data.error), { stage: 'compile', stderr: data.stderr || '' }));
+                  } else {
+                    resolveInit();
+                  }
+                } catch (err) {
+                  cleanup();
+                  failAll(err);
+                }
               };
               const onErr = (ev) => {
-                w.removeEventListener('message', onMsg);
-                w.removeEventListener('error', onErr);
-                reject(new Error(`aot_worker init crashed: ${ev.message || 'unknown error'}`));
+                cleanup();
+                failAll(new AotCompileError(`aot_worker init crashed: ${(ev && ev.message) || 'unknown error'}`, { stage: 'compile' }));
               };
+              const onMsgErr = () => {
+                cleanup();
+                failAll(new AotCompileError('aot_worker init messageerror (deserialization failed)', { stage: 'compile' }));
+              };
+              timerId = addTimer(callInitTimeoutMs, () => {
+                cleanup();
+                failAll(new AotCompileError(`aot_worker init timed out after ${callInitTimeoutMs} ms`, { stage: 'compile' }));
+              });
               w.addEventListener('message', onMsg);
               w.addEventListener('error', onErr);
-              w.postMessage({
-                id,
-                cmd: 'init',
-                llvmModule,
-                headers,
-                generatedH: sharedGenH,
-                pchBytes: sharedPch,
-                extraFlags,
-                cxxVersion,
-              });
-            });
-          }),
-        );
+              w.addEventListener('messageerror', onMsgErr);
+              try {
+                w.postMessage({
+                  id,
+                  cmd: 'init',
+                  llvmModule,
+                  headers,
+                  generatedH: sharedGenH,
+                  pchBytes: sharedPch,
+                  extraFlags: effExtraFlags,
+                  cxxVersion: effCxxVersion,
+                });
+              } catch (err) {
+                cleanup();
+                failAll(err);
+              }
+            }),
+          );
+        }
 
-        // Dynamic work-stealing queue across the initialized worker pool.
-        let cursor = 0;
-        let completed = 0;
-        const results = new Array(tus.length);
+        // Phase 2: Dynamic work-stealing queue across the initialized worker pool.
+        Promise.all(initPromises).then(() => {
+          if (settled) return;
+          let cursor = 0;
+          let completed = 0;
+          let workersDone = 0;
+          const results = new Array(tus.length);
 
-        await Promise.all(
-          workers.map(
-            (w) =>
-              new Promise((resolve, reject) => {
-                let activeIdx = -1;
-                let activeId = -1;
+          for (const w of workers) {
+            let activeIdx = -1;
+            let activeId = -1;
+            let activeTimer = null;
 
-                const onErr = (ev) => {
+            const cleanup = () => {
+              removeTimer(activeTimer);
+              activeTimer = null;
+              w.removeEventListener('message', onMsg);
+              w.removeEventListener('error', onErr);
+              w.removeEventListener('messageerror', onMsgErr);
+            };
+
+            const onErr = (ev) => {
+              cleanup();
+              failAll(new AotCompileError(`aot_worker crashed: ${(ev && ev.message) || 'unknown error'}`, { stage: 'compile' }));
+            };
+
+            const onMsgErr = () => {
+              cleanup();
+              failAll(new AotCompileError('aot_worker compile messageerror (deserialization failed)', { stage: 'compile' }));
+            };
+
+            const dispatchNext = () => {
+              try {
+                if (settled) {
                   cleanup();
-                  reject(new Error(`aot_worker crashed: ${ev.message || 'unknown error'}`));
-                };
-
-                const onMsg = ({ data }) => {
-                  if (data.id !== activeId) return;
-                  if (data.error) {
-                    cleanup();
-                    const err = new Error(data.error);
-                    err.stderr = data.stderr || '';
-                    reject(err);
-                    return;
-                  }
-                  results[activeIdx] = {
-                    name: data.name,
-                    objBytes: new Uint8Array(data.objBuffer),
-                    durationMs: data.durationMs,
-                  };
-                  completed++;
-                  if (typeof onTuDone === 'function') {
-                    onTuDone(completed, tus.length, data.name);
-                  }
-                  dispatchNext();
-                };
-
-                function cleanup() {
-                  w.removeEventListener('message', onMsg);
-                  w.removeEventListener('error', onErr);
+                  return;
                 }
-
-                function dispatchNext() {
-                  if (cursor >= tus.length) {
-                    cleanup();
-                    resolve();
-                    return;
+                if (cursor >= tus.length) {
+                  cleanup();
+                  workersDone++;
+                  if (workersDone === workers.length) {
+                    succeedAll(results);
                   }
-                  activeIdx = cursor++;
-                  activeId = nextMsgId++;
-                  const tu = tus[activeIdx];
-                  w.postMessage({
-                    id: activeId,
-                    cmd: 'compile',
-                    name: tu.name,
-                    source: tu.bytes,
-                  });
+                  return;
                 }
+                activeIdx = cursor++;
+                activeId = nextMsgId++;
+                const tu = tus[activeIdx];
+                removeTimer(activeTimer);
+                activeTimer = addTimer(callCompileTimeoutMs, () => {
+                  cleanup();
+                  failAll(
+                    new AotCompileError(
+                      `aot_worker compile timed out for ${tu.name} after ${callCompileTimeoutMs} ms`,
+                      { stage: 'compile' },
+                    ),
+                  );
+                });
+                w.postMessage({
+                  id: activeId,
+                  cmd: 'compile',
+                  name: tu.name,
+                  source: toUint8(tu.bytes),
+                });
+              } catch (err) {
+                cleanup();
+                failAll(err);
+              }
+            };
 
-                w.addEventListener('message', onMsg);
-                w.addEventListener('error', onErr);
+            const onMsg = ({ data }) => {
+              try {
+                if (settled) {
+                  cleanup();
+                  return;
+                }
+                if (!data || data.id !== activeId) return;
+                removeTimer(activeTimer);
+                activeTimer = null;
+                if (data.error) {
+                  cleanup();
+                  failAll(
+                    new AotCompileError(String(data.error), {
+                      stage: 'compile',
+                      stderr: data.stderr || '',
+                    }),
+                  );
+                  return;
+                }
+                results[activeIdx] = {
+                  name: data.name,
+                  objBytes: toUint8(data.objBuffer),
+                  durationMs: data.durationMs,
+                };
+                completed++;
+                if (typeof onTuDone === 'function') {
+                  onTuDone(completed, tus.length, data.name);
+                }
                 dispatchNext();
-              }),
-          ),
-        );
+              } catch (err) {
+                cleanup();
+                failAll(err);
+              }
+            };
 
-        return results;
-      } finally {
-        terminateAll();
-      }
+            w.addEventListener('message', onMsg);
+            w.addEventListener('error', onErr);
+            w.addEventListener('messageerror', onMsgErr);
+            dispatchNext();
+          }
+        }, failAll);
+      });
     },
   };
 }

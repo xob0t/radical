@@ -3,8 +3,11 @@
 'use strict';
 
 const TAR_BLOCK = 512;
+const DEFAULT_MAX_FILES = 20000;
+const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const TEXT_DECODER = new TextDecoder('utf-8');
 const SAFE_TAR_PATH_RE = /^[A-Za-z0-9_.+-]+(\/[A-Za-z0-9_.+-]+)*$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export class AotArchiveError extends Error {
   constructor(message) {
@@ -45,33 +48,55 @@ export async function sha256Hex(data) {
 }
 
 /**
- * Verifies exact byte length and SHA-256 digest (if provided) before trusting a downloaded artifact.
+ * Verifies exact byte length and SHA-256 digest when a manifest spec is supplied.
+ * If `spec` is non-null/non-undefined, both `size` (non-negative safe integer) and
+ * `sha256` (64-hex string) are mandatory so malformed specs never disable verification.
  */
 export async function verifyArtifactBytes(bytes, spec, label = 'artifact') {
   const view = toUint8Array(bytes);
-  if (spec && typeof spec.size === 'number' && view.byteLength !== spec.size) {
+  if (spec === null || spec === undefined) {
+    return view;
+  }
+  if (typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new AotArchiveError(`${label}: invalid artifact specification`);
+  }
+  if (!Number.isSafeInteger(spec.size) || spec.size < 0) {
+    throw new AotArchiveError(`${label}: manifest spec has invalid size (${JSON.stringify(spec.size)})`);
+  }
+  if (typeof spec.sha256 !== 'string' || !SHA256_HEX_RE.test(spec.sha256)) {
+    throw new AotArchiveError(`${label}: manifest spec has invalid sha256`);
+  }
+  if (view.byteLength !== spec.size) {
     throw new AotArchiveError(
       `${label}: size mismatch (got ${view.byteLength} bytes, expected ${spec.size})`,
     );
   }
-  if (spec && typeof spec.sha256 === 'string') {
-    const got = await sha256Hex(view);
-    if (got !== spec.sha256.toLowerCase()) {
-      throw new AotArchiveError(
-        `${label}: SHA-256 mismatch (got ${got.slice(0, 16)}..., expected ${spec.sha256.slice(0, 16)}...)`,
-      );
-    }
+  const got = await sha256Hex(view);
+  if (got !== spec.sha256.toLowerCase()) {
+    throw new AotArchiveError(
+      `${label}: SHA-256 mismatch (got ${got.slice(0, 16)}..., expected ${spec.sha256.slice(0, 16)}...)`,
+    );
   }
   return view;
 }
 
 /**
- * Decompresses gzip bytes using standard DecompressionStream('gzip') (or caller-provided gunzip).
+ * Decompresses gzip bytes using standard DecompressionStream('gzip') (or caller-provided gunzip),
+ * enforcing `maxBytes` during streaming so oversized archives cannot exhaust memory before validation.
  */
-export async function gunzipBytes(gzBytes, gunzipFn = null) {
+export async function gunzipBytes(gzBytes, gunzipFn = null, { maxBytes = DEFAULT_MAX_TOTAL_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new AotArchiveError(`invalid maxBytes limit: ${maxBytes}`);
+  }
   const view = toUint8Array(gzBytes);
   if (typeof gunzipFn === 'function') {
-    return toUint8Array(await gunzipFn(view));
+    const out = toUint8Array(await gunzipFn(view, { maxBytes }));
+    if (out.byteLength > maxBytes) {
+      throw new AotArchiveError(
+        `decompressed archive exceeds maxBytes (${out.byteLength} > ${maxBytes})`,
+      );
+    }
+    return out;
   }
   if (typeof DecompressionStream !== 'function') {
     throw new AotArchiveError('DecompressionStream is unavailable; pass a gunzip callback');
@@ -82,21 +107,64 @@ export async function gunzipBytes(gzBytes, gunzipFn = null) {
       : view;
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
-  const writePromise = writer.write(copy).then(() => writer.close());
   const reader = ds.readable.getReader();
+
+  // Attach error handler immediately so an early reader failure or stream abort never leaves
+  // an unhandled rejection from the writable side (e.g. truncated gzip on Node / Chromium).
+  let writeError = null;
+  const writePromise = writer
+    .write(copy)
+    .then(() => writer.close())
+    .catch((err) => {
+      writeError = err;
+    });
+
   const chunks = [];
   let total = 0;
+  let readError = null;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      chunks.push(value);
-      total += value.byteLength;
+      const chunk = toUint8Array(value);
+      if (total + chunk.byteLength > maxBytes) {
+        const limitErr = new AotArchiveError(
+          `decompressed archive exceeds maxBytes (${total + chunk.byteLength} > ${maxBytes})`,
+        );
+        await reader.cancel(limitErr).catch(() => {});
+        await writer.abort(limitErr).catch(() => {});
+        throw limitErr;
+      }
+      chunks.push(chunk);
+      total += chunk.byteLength;
     }
-    await writePromise;
+  } catch (err) {
+    readError = err;
+    await reader.cancel(err).catch(() => {});
+    await writer.abort(err).catch(() => {});
   } finally {
-    reader.releaseLock();
+    await writePromise;
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+    try {
+      writer.releaseLock();
+    } catch {
+      // already released
+    }
   }
+
+  if (readError) {
+    if (readError instanceof AotArchiveError) throw readError;
+    throw new AotArchiveError(`gzip decompression failed: ${readError.message || readError}`);
+  }
+  if (writeError) {
+    if (writeError instanceof AotArchiveError) throw writeError;
+    throw new AotArchiveError(`gzip decompression failed: ${writeError.message || writeError}`);
+  }
+
   const out = new Uint8Array(total);
   let off = 0;
   for (const c of chunks) {
@@ -144,21 +212,44 @@ function verifyHeaderChecksum(bytes, off) {
   }
 }
 
+/**
+ * Parses POSIX PAX extended header records using exact UTF-8 byte lengths (not UTF-16 code units).
+ * Record format: `<byte-length> <key>=<value>\n`.
+ */
 function parsePaxRecords(data) {
   const out = {};
   let pos = 0;
-  const text = TEXT_DECODER.decode(data);
-  while (pos < text.length) {
-    const sp = text.indexOf(' ', pos);
-    if (sp < 0) break;
-    const len = parseInt(text.slice(pos, sp), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const recordEnd = pos + len;
-    const body = text.slice(sp + 1, recordEnd).replace(/\n$/, '');
-    const eq = body.indexOf('=');
-    if (eq > 0) {
-      out[body.slice(0, eq)] = body.slice(eq + 1);
+  while (pos < data.byteLength) {
+    let sp = pos;
+    while (sp < data.byteLength && data[sp] !== 0x20 /* ' ' */) {
+      if (data[sp] < 0x30 || data[sp] > 0x39) {
+        throw new AotArchiveError(`invalid PAX record length byte at offset ${sp}`);
+      }
+      sp++;
     }
+    if (sp === pos || sp >= data.byteLength) {
+      throw new AotArchiveError(`malformed PAX record length at offset ${pos}`);
+    }
+    const lenStr = TEXT_DECODER.decode(data.subarray(pos, sp));
+    const recLen = Number(lenStr);
+    if (!Number.isSafeInteger(recLen) || recLen <= (sp - pos) + 2) {
+      throw new AotArchiveError(`invalid PAX record length ${JSON.stringify(lenStr)} at offset ${pos}`);
+    }
+    const recordEnd = pos + recLen;
+    if (recordEnd > data.byteLength) {
+      throw new AotArchiveError(`truncated PAX record at offset ${pos} (needs ${recLen} bytes)`);
+    }
+    if (data[recordEnd - 1] !== 0x0a /* '\n' */) {
+      throw new AotArchiveError(`PAX record at offset ${pos} missing trailing newline`);
+    }
+    let eq = sp + 1;
+    while (eq < recordEnd - 1 && data[eq] !== 0x3d /* '=' */) eq++;
+    if (eq <= sp + 1 || eq >= recordEnd - 1) {
+      throw new AotArchiveError(`malformed PAX key=value record at offset ${pos}`);
+    }
+    const key = TEXT_DECODER.decode(data.subarray(sp + 1, eq));
+    const val = TEXT_DECODER.decode(data.subarray(eq + 1, recordEnd - 1));
+    out[key] = val;
     pos = recordEnd;
   }
   return out;
@@ -186,24 +277,45 @@ function sanitizeTarEntryPath(rawPath) {
 
 /**
  * Unpacks an uncompressed POSIX ustar/PAX/GNU-longname tar buffer into a Map<relPath, Uint8Array>.
- * Rejects symlinks, hardlinks, device nodes, absolute paths, and `..` traversals.
+ * Rejects symlinks, hardlinks, device nodes, absolute paths, `..` traversals, duplicate paths,
+ * dangling extended headers, and non-zero trailing data after end-of-archive blocks.
  */
-export function unpackTar(tarBytes, { maxFiles = 20000, maxTotalBytes = 512 * 1024 * 1024 } = {}) {
+export function unpackTar(
+  tarBytes,
+  { maxFiles = DEFAULT_MAX_FILES, maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES } = {},
+) {
   const bytes = toUint8Array(tarBytes);
-  if (bytes.byteLength % TAR_BLOCK !== 0) {
-    throw new AotArchiveError(`tar length ${bytes.byteLength} is not a multiple of ${TAR_BLOCK}`);
+  if (bytes.byteLength < 2 * TAR_BLOCK || bytes.byteLength % TAR_BLOCK !== 0) {
+    throw new AotArchiveError(
+      `tar length ${bytes.byteLength} must be a multiple of ${TAR_BLOCK} (>= ${2 * TAR_BLOCK})`,
+    );
   }
   const files = new Map();
+  let entryCount = 0;
   let totalBytes = 0;
   let off = 0;
   let pendingPax = null;
   let pendingLongName = null;
+  let sawEof = false;
 
   while (off + TAR_BLOCK <= bytes.byteLength) {
     if (isZeroBlock(bytes, off)) {
-      off += TAR_BLOCK;
-      continue;
+      if (pendingPax !== null || pendingLongName !== null) {
+        throw new AotArchiveError('dangling PAX/GNU extended header before end-of-archive');
+      }
+      // Standard tar end-of-archive: at least two consecutive zero blocks, followed only by zero padding.
+      if (off + 2 * TAR_BLOCK > bytes.byteLength || !isZeroBlock(bytes, off + TAR_BLOCK)) {
+        throw new AotArchiveError(`invalid single zero block at offset ${off}`);
+      }
+      for (let z = off + 2 * TAR_BLOCK; z + TAR_BLOCK <= bytes.byteLength; z += TAR_BLOCK) {
+        if (!isZeroBlock(bytes, z)) {
+          throw new AotArchiveError(`unexpected non-zero block at offset ${z} after end-of-archive`);
+        }
+      }
+      sawEof = true;
+      break;
     }
+
     verifyHeaderChecksum(bytes, off);
 
     const nameField = readCString(bytes, off, 100);
@@ -213,10 +325,13 @@ export function unpackTar(tarBytes, { maxFiles = 20000, maxTotalBytes = 512 * 10
     let size = parseOctal(bytes, off + 124, 12);
 
     const dataStart = off + TAR_BLOCK;
-    if (pendingPax && pendingPax.size !== undefined) {
+    if (typeChar !== 'x' && typeChar !== 'g' && typeChar !== 'L' && pendingPax && pendingPax.size !== undefined) {
+      if (!/^[0-9]+$/.test(pendingPax.size)) {
+        throw new AotArchiveError(`invalid PAX size: ${JSON.stringify(pendingPax.size)}`);
+      }
       const paxSize = Number(pendingPax.size);
       if (!Number.isSafeInteger(paxSize) || paxSize < 0) {
-        throw new AotArchiveError(`invalid PAX size: ${pendingPax.size}`);
+        throw new AotArchiveError(`invalid PAX size: ${JSON.stringify(pendingPax.size)}`);
       }
       size = paxSize;
     }
@@ -225,28 +340,46 @@ export function unpackTar(tarBytes, { maxFiles = 20000, maxTotalBytes = 512 * 10
       throw new AotArchiveError(`truncated tar entry ${JSON.stringify(nameField)} (${size} bytes)`);
     }
     const padded = Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+    if (dataStart + padded > bytes.byteLength) {
+      throw new AotArchiveError(`truncated tar padding for ${JSON.stringify(nameField)}`);
+    }
     const payload = bytes.subarray(dataStart, dataEnd);
     off = dataStart + padded;
 
     if (typeChar === 'x') {
+      if (pendingPax !== null) {
+        throw new AotArchiveError('consecutive PAX extended headers without target entry');
+      }
       pendingPax = parsePaxRecords(payload);
       continue;
     }
     if (typeChar === 'g') {
-      // Global PAX header (e.g. git archive pax_global_header); ignore metadata.
+      if (pendingPax !== null || pendingLongName !== null) {
+        throw new AotArchiveError('dangling PAX/GNU header before global PAX header');
+      }
+      // Validate syntax of global PAX header even though metadata is ignored.
+      parsePaxRecords(payload);
       continue;
     }
     if (typeChar === 'L') {
+      if (pendingLongName !== null) {
+        throw new AotArchiveError('consecutive GNU LongName headers without target entry');
+      }
       pendingLongName = readCString(payload, 0, payload.byteLength);
       continue;
     }
 
     let rawName = pendingLongName ?? (prefix ? `${prefix}/${nameField}` : nameField);
-    if (pendingPax && pendingPax.path) {
+    if (pendingPax && pendingPax.path !== undefined) {
       rawName = pendingPax.path;
     }
     pendingPax = null;
     pendingLongName = null;
+
+    entryCount++;
+    if (entryCount > maxFiles) {
+      throw new AotArchiveError(`tar archive exceeds maxFiles (${maxFiles})`);
+    }
 
     if (typeChar === '5') {
       // Directory entry: validate path if non-root, no payload stored.
@@ -263,8 +396,8 @@ export function unpackTar(tarBytes, { maxFiles = 20000, maxTotalBytes = 512 * 10
     if (!cleanPath) {
       throw new AotArchiveError(`empty tar file path: ${JSON.stringify(rawName)}`);
     }
-    if (files.size >= maxFiles) {
-      throw new AotArchiveError(`tar archive exceeds maxFiles (${maxFiles})`);
+    if (files.has(cleanPath)) {
+      throw new AotArchiveError(`duplicate tar entry path: ${JSON.stringify(cleanPath)}`);
     }
     totalBytes += size;
     if (totalBytes > maxTotalBytes) {
@@ -274,14 +407,37 @@ export function unpackTar(tarBytes, { maxFiles = 20000, maxTotalBytes = 512 * 10
     files.set(cleanPath, new Uint8Array(payload));
   }
 
+  if (pendingPax !== null || pendingLongName !== null) {
+    throw new AotArchiveError('dangling PAX/GNU extended header at end of archive');
+  }
+  if (!sawEof) {
+    throw new AotArchiveError('tar archive missing end-of-archive zero blocks');
+  }
+
   return files;
 }
 
 /**
- * Convenience helper: verifies (optional) gzip archive digest, decompresses, and unpacks tar entries.
+ * Convenience helper: verifies (optional) gzip archive digest, decompresses with streaming
+ * size cap, and unpacks tar entries.
  */
-export async function unpackTarGz(gzBytes, { spec = null, label = 'archive', gunzip = null, ...tarOpts } = {}) {
+export async function unpackTarGz(
+  gzBytes,
+  {
+    spec = null,
+    label = 'archive',
+    gunzip = null,
+    maxFiles = DEFAULT_MAX_FILES,
+    maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
+    maxArchiveBytes = null,
+  } = {},
+) {
   const verified = await verifyArtifactBytes(gzBytes, spec, label);
-  const tar = await gunzipBytes(verified, gunzip);
-  return unpackTar(tar, tarOpts);
+  // Default archive byte cap covers file payload limit plus reasonable TAR header/padding overhead.
+  const archiveCap =
+    maxArchiveBytes !== null && maxArchiveBytes !== undefined
+      ? maxArchiveBytes
+      : maxTotalBytes + (maxFiles + 2) * TAR_BLOCK * 2;
+  const tar = await gunzipBytes(verified, gunzip, { maxBytes: archiveCap });
+  return unpackTar(tar, { maxFiles, maxTotalBytes });
 }

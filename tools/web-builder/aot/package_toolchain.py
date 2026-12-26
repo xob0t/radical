@@ -16,16 +16,26 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
+import stat
 import tarfile
 from pathlib import Path
 
 AOT_MANIFEST_FORMAT = 1
 REL_PATH_RE = re.compile(r'^[A-Za-z0-9_.+-]+(/[A-Za-z0-9_.+-]+)*$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+FIXED_ARTIFACT_NAMES = frozenset((
+    'llvm.wasm',
+    'vita-elf-create.wasm',
+    'headers.tar.gz',
+    'sdk.tar.gz',
+    'dn2cpp-wasm.tar.gz',
+))
 
 # VitaSDK static libraries required by hosts/vita/game.cmake + hosts/vita/vita.clang.toolchain.cmake.
 VITA_SDK_REQUIRED_LIBS = (
+    'libgcc.a',
     'libstdc++.a',
     'libm.a',
     'libc.a',
@@ -56,6 +66,37 @@ VITA_SDK_REQUIRED_LIBS = (
 )
 
 VITA_CRT_OBJECTS = ('crti.o', 'crtbegin.o', 'crt0.o', 'crtend.o', 'crtn.o')
+
+
+def is_safe_rel_path(rel: str) -> bool:
+    """Returns True only for canonical relative POSIX paths without dot segments or unsafe chars."""
+    if not isinstance(rel, str) or not rel or rel.startswith('/') or rel.endswith('/') or '\\' in rel:
+        return False
+    if any(ord(ch) < 32 for ch in rel):
+        return False
+    parts = rel.split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        return False
+    if posixpath.normpath(rel) != rel:
+        return False
+    return bool(REL_PATH_RE.fullmatch(rel))
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & 0x400)
+
+
+def _ensure_no_link_components(root: Path, rel: str) -> Path:
+    cur = root
+    for part in rel.split('/'):
+        cur = cur / part
+        if _is_link_or_reparse(cur):
+            raise ValueError(f'symlink or reparse point not allowed in staged artifact path: {cur}')
+    return cur
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -97,7 +138,7 @@ def make_deterministic_tar_gz(entries: dict, out_path: Path) -> dict:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode='w', format=tarfile.PAX_FORMAT) as tf:
         for rel in sorted(entries):
-            if not REL_PATH_RE.fullmatch(rel):
+            if not is_safe_rel_path(rel):
                 raise ValueError(f'unsafe tar entry path: {rel!r}')
             payload = entries[rel]
             if not isinstance(payload, (bytes, bytearray)):
@@ -125,17 +166,19 @@ def make_deterministic_tar_gz(entries: dict, out_path: Path) -> dict:
 def collect_tree(root: Path, prefix: str = '') -> dict:
     """Recursively collects regular files under `root` into `{rel_path: bytes}`."""
     root = Path(root)
-    if not root.is_dir():
+    if _is_link_or_reparse(root) or not root.is_dir():
         raise FileNotFoundError(f'directory not found: {root}')
+    if prefix and not is_safe_rel_path(prefix):
+        raise ValueError(f'unsafe prefix path: {prefix!r}')
     out = {}
     for p in sorted(root.rglob('*')):
-        if p.is_symlink():
+        if _is_link_or_reparse(p):
             continue
         if not p.is_file():
             continue
         rel = p.relative_to(root).as_posix()
         full_rel = f'{prefix}/{rel}' if prefix else rel
-        if not REL_PATH_RE.fullmatch(full_rel):
+        if not is_safe_rel_path(full_rel):
             raise ValueError(f'disallowed path in tree: {full_rel!r}')
         out[full_rel] = p.read_bytes()
     return out
@@ -176,6 +219,7 @@ def build_aot_manifest(
         'lib/libdn2cpp_vita_gc.a',
         'ld/vita_lld.ld',
         *(f'crt/{c}' for c in VITA_CRT_OBJECTS),
+        *(f'lib/{lib}' for lib in VITA_SDK_REQUIRED_LIBS),
     )
     missing_sdk = [p for p in required_sdk_paths if p not in sdk_entries]
     if missing_sdk:
@@ -211,14 +255,20 @@ def build_aot_manifest(
 
 
 def verify_aot_manifest(out_dir: Path) -> dict:
-    """Verifies every artifact declared in `aot-manifest.json` exists with matching size & SHA-256."""
+    """Verifies every artifact declared in `aot-manifest.json` exists within `out_dir`
+    (rejecting traversal, symlinks/junctions, and path mismatches) with matching size & SHA-256."""
     out_dir = Path(out_dir)
+    if _is_link_or_reparse(out_dir) or not out_dir.is_dir():
+        raise ValueError(f'staging directory must be a real directory: {out_dir}')
+    root_resolved = out_dir.resolve()
     manifest_path = out_dir / 'aot-manifest.json'
+    if _is_link_or_reparse(manifest_path):
+        raise ValueError(f'manifest must not be a symlink or reparse point: {manifest_path}')
     if not manifest_path.is_file():
         raise FileNotFoundError(f'missing {manifest_path}')
     doc = json.loads(manifest_path.read_text(encoding='utf-8'))
-    if doc.get('format') != AOT_MANIFEST_FORMAT:
-        raise ValueError(f'unsupported aot-manifest format: {doc.get("format")!r}')
+    if not isinstance(doc, dict) or doc.get('format') != AOT_MANIFEST_FORMAT:
+        raise ValueError(f'unsupported aot-manifest format: {doc.get("format") if isinstance(doc, dict) else doc!r}')
     artifacts = doc.get('artifacts')
     if not isinstance(artifacts, dict):
         raise ValueError('aot-manifest.json missing artifacts dict')
@@ -226,15 +276,25 @@ def verify_aot_manifest(out_dir: Path) -> dict:
         if req not in artifacts:
             raise ValueError(f'aot-manifest.json missing required artifact {req!r}')
     for name, spec in artifacts.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f'invalid artifact spec for {name!r}')
         rel = spec.get('path')
-        if not isinstance(rel, str) or not REL_PATH_RE.fullmatch(rel):
+        if not is_safe_rel_path(rel):
             raise ValueError(f'invalid artifact path for {name!r}: {rel!r}')
-        p = out_dir / rel
+        if name in FIXED_ARTIFACT_NAMES and rel != name:
+            raise ValueError(f'fixed artifact {name!r} must have path {name!r}, got {rel!r}')
+        p = _ensure_no_link_components(out_dir, rel)
+        resolved = p.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(f'artifact path escapes staging directory: {rel!r}')
         if not p.is_file():
             raise FileNotFoundError(f'missing staged artifact {p}')
+        want_size = spec.get('size')
+        if not isinstance(want_size, int) or isinstance(want_size, bool) or want_size < 0:
+            raise ValueError(f'{rel}: invalid manifest size {want_size!r}')
         sz = p.stat().st_size
-        if sz != spec.get('size'):
-            raise ValueError(f'{rel}: size mismatch ({sz} != {spec.get("size")})')
+        if sz != want_size:
+            raise ValueError(f'{rel}: size mismatch ({sz} != {want_size})')
         digest = sha256_file(p)
         expected = spec.get('sha256')
         if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected) or digest != expected:

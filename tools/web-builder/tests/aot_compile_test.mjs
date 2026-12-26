@@ -16,10 +16,37 @@ import {
   VITA_DEFAULT_WRAPS,
   buildVitaIncludeArgs,
   buildVitaLinkArgs,
+  mountReadOnlyTree,
   recommendWorkerCount,
   scheduleTus,
 } from '../aot_compile.js';
 import { createBrowserCompilePool } from '../aot_pool.js';
+import { WasiVfs } from '../wasi_vfs.js';
+
+function makePaxRecord(key, value) {
+  const enc = new TextEncoder();
+  const body = enc.encode(` ${key}=${value}\n`);
+  let len = body.byteLength + 2;
+  while (enc.encode(String(len)).byteLength + body.byteLength !== len) {
+    len = enc.encode(String(len)).byteLength + body.byteLength;
+  }
+  const prefix = enc.encode(String(len));
+  const out = new Uint8Array(len);
+  out.set(prefix, 0);
+  out.set(body, prefix.byteLength);
+  return out;
+}
+
+function concatBytes(...parts) {
+  const total = parts.reduce((a, b) => a + b.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
 
 function makeTarHeader(name, size, typeFlag = '0', prefix = '') {
   const hdr = new Uint8Array(512);
@@ -47,7 +74,7 @@ function makeTarHeader(name, size, typeFlag = '0', prefix = '') {
   return hdr;
 }
 
-function makeTar(entries) {
+function makeTar(entries, { eofBlocks = 2, trailingBlock = null } = {}) {
   const chunks = [];
   for (const { name, data = new Uint8Array(0), typeFlag = '0', prefix = '' } of entries) {
     const payload = typeof data === 'string' ? new TextEncoder().encode(data) : data;
@@ -58,30 +85,21 @@ function makeTar(entries) {
       if (rem !== 0) chunks.push(new Uint8Array(512 - rem));
     }
   }
-  chunks.push(new Uint8Array(1024));
-  const total = chunks.reduce((a, c) => a + c.byteLength, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
+  if (eofBlocks > 0) chunks.push(new Uint8Array(512 * eofBlocks));
+  if (trailingBlock) chunks.push(trailingBlock);
+  return concatBytes(...chunks);
 }
 
-test('unpackTar extracts regular files, prefix paths, PAX paths, and GNU longnames', () => {
-  const paxRec = '32 path=deep/pax/long_header_file.h\n';
-  const paxBuf = new TextEncoder().encode(`${paxRec.length - 3 + String(paxRec.length).length} path=deep/pax/long_header_file.h\n`);
-  const exactPax = (() => {
-    const body = ' path=deep/pax/long_header_file.h\n';
-    let len = body.length + 2;
-    while (String(len).length + body.length !== len) len = String(len).length + body.length;
-    return new TextEncoder().encode(`${len}${body}`);
-  })();
+test('unpackTar extracts regular files, prefix paths, UTF-8 PAX records, and GNU longnames', () => {
+  // Multi-byte UTF-8 comment preceding ASCII path verifies byte-offset PAX parsing (not UTF-16 chars).
+  const paxWithUtf8 = concatBytes(
+    makePaxRecord('comment', 'héllo-🚀-日本語'),
+    makePaxRecord('path', 'deep/pax/long_header_file.h'),
+  );
   const tar = makeTar([
     { name: 'inc/', typeFlag: '5' },
     { name: 'hello.h', data: 'int x = 1;\n', prefix: 'inc/dn2cpp' },
-    { name: 'PaxHeader', data: exactPax, typeFlag: 'x' },
+    { name: 'PaxHeader', data: paxWithUtf8, typeFlag: 'x' },
     { name: 'ignored.h', data: 'int y = 2;\n' },
     { name: '././@LongLink', data: 'gnu/very/long/path/header.h\0', typeFlag: 'L' },
     { name: 'trunc', data: 'int z = 3;\n' },
@@ -93,28 +111,64 @@ test('unpackTar extracts regular files, prefix paths, PAX paths, and GNU longnam
   assert.equal(new TextDecoder().decode(files.get('gnu/very/long/path/header.h')), 'int z = 3;\n');
 });
 
-test('unpackTar rejects path traversal, symlinks, bad checksums, and limits', () => {
+test('unpackTar rejects traversal, symlinks, bad checksums, duplicates, dangling headers, bad EOF, and limits', () => {
   assert.throws(() => unpackTar(makeTar([{ name: '../escape.h', data: 'x' }])), AotArchiveError);
   assert.throws(() => unpackTar(makeTar([{ name: '/abs/file.h', data: 'x' }])), AotArchiveError);
   assert.throws(() => unpackTar(makeTar([{ name: 'link.h', typeFlag: '2' }])), AotArchiveError);
   const bad = makeTar([{ name: 'a.h', data: 'abc' }]);
   bad[10] ^= 0xFF;
   assert.throws(() => unpackTar(bad), AotArchiveError);
+  // Duplicate normalized path rejected
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'a.h', data: '1' }, { name: './a.h', data: '2' }])),
+    AotArchiveError,
+  );
+  // Dangling PAX header before EOF rejected
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'PaxHeader', data: makePaxRecord('path', 'a.h'), typeFlag: 'x' }])),
+    AotArchiveError,
+  );
+  // Missing EOF zero blocks rejected
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'a.h', data: '1' }], { eofBlocks: 0 })),
+    AotArchiveError,
+  );
+  // Single zero block rejected
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'a.h', data: '1' }], { eofBlocks: 1 })),
+    AotArchiveError,
+  );
+  // Non-zero trailing block after EOF rejected
+  const nonZero = new Uint8Array(512);
+  nonZero[0] = 1;
+  assert.throws(
+    () => unpackTar(makeTar([{ name: 'a.h', data: '1' }], { eofBlocks: 2, trailingBlock: nonZero })),
+    AotArchiveError,
+  );
+  // Limits enforced including directory entries
   assert.throws(
     () => unpackTar(makeTar([{ name: 'a.h', data: '123456' }]), { maxTotalBytes: 4 }),
     AotArchiveError,
   );
   assert.throws(
-    () => unpackTar(makeTar([{ name: 'a.h', data: '1' }, { name: 'b.h', data: '2' }]), { maxFiles: 1 }),
+    () => unpackTar(makeTar([{ name: 'dir1/', typeFlag: '5' }, { name: 'a.h', data: '1' }]), { maxFiles: 1 }),
     AotArchiveError,
   );
 });
 
-test('verifyArtifactBytes and unpackTarGz enforce exact size and SHA-256', async () => {
+test('verifyArtifactBytes rejects malformed specs and enforces exact size and SHA-256', async () => {
   const tar = makeTar([{ name: 'lib/test.a', data: 'ARCHIVE' }]);
   const gz = new Uint8Array(zlib.gzipSync(tar));
   const sha = await sha256Hex(gz);
   await verifyArtifactBytes(gz, { size: gz.byteLength, sha256: sha }, 'test.tar.gz');
+  await assert.rejects(
+    verifyArtifactBytes(gz, { size: String(gz.byteLength), sha256: null }, 'test.tar.gz'),
+    AotArchiveError,
+  );
+  await assert.rejects(
+    verifyArtifactBytes(gz, { size: gz.byteLength, sha256: 'not-hex' }, 'test.tar.gz'),
+    AotArchiveError,
+  );
   await assert.rejects(
     verifyArtifactBytes(gz, { size: gz.byteLength + 1, sha256: sha }, 'test.tar.gz'),
     AotArchiveError,
@@ -123,21 +177,56 @@ test('verifyArtifactBytes and unpackTarGz enforce exact size and SHA-256', async
     verifyArtifactBytes(gz, { size: gz.byteLength, sha256: '0'.repeat(64) }, 'test.tar.gz'),
     AotArchiveError,
   );
-  const raw = await gunzipBytes(gz, (b) => new Uint8Array(zlib.gunzipSync(b)));
-  assert.deepEqual(raw, tar);
-  const map = await unpackTarGz(gz, {
-    spec: { size: gz.byteLength, sha256: sha },
-    gunzip: (b) => new Uint8Array(zlib.gunzipSync(b)),
-  });
-  assert.equal(new TextDecoder().decode(map.get('lib/test.a')), 'ARCHIVE');
 });
 
-test('aot_compile helpers produce exact Vita flags, includes, TU order, and link args', () => {
+test('gunzipBytes enforces streaming maxBytes and handles truncated gzip cleanly with default DecompressionStream', async () => {
+  const payload = new Uint8Array(128 * 1024);
+  payload.fill(0x41);
+  const gz = new Uint8Array(zlib.gzipSync(payload));
+
+  // Default DecompressionStream roundtrip
+  const out = await gunzipBytes(gz);
+  assert.equal(out.byteLength, payload.byteLength);
+
+  // Streaming cap aborts before full archive is buffered
+  await assert.rejects(
+    gunzipBytes(gz, null, { maxBytes: 4096 }),
+    AotArchiveError,
+  );
+
+  // Custom gunzip also respects maxBytes
+  await assert.rejects(
+    gunzipBytes(gz, (b) => new Uint8Array(zlib.gunzipSync(b)), { maxBytes: 4096 }),
+    AotArchiveError,
+  );
+
+  // Truncated gzip must reject cleanly without unhandled rejection
+  const truncated = gz.subarray(0, gz.byteLength - 1);
+  await assert.rejects(gunzipBytes(truncated), AotArchiveError);
+  // Give the event loop a tick to confirm no unhandledRejection fires
+  await new Promise((r) => setTimeout(r, 20));
+});
+
+test('aot_compile helpers validate VFS paths, prevent escapes/collisions, and build exact Vita args', () => {
   assert.ok(VITA_CC1_FLAGS.includes('-mrelocation-model'));
   assert.ok(VITA_CC1_FLAGS.includes('static'));
   assert.ok(VITA_CC1_FLAGS.includes('cortex-a9'));
   assert.ok(VITA_CC1_FLAGS.includes('+neon'));
   assert.ok(VITA_CC1_FLAGS.includes('-femulated-tls'));
+
+  const vfs = new WasiVfs();
+  assert.throws(
+    () => mountReadOnlyTree(vfs, new Map([['../src/extra.h', new Uint8Array(1)]]), '/sdk'),
+    AotCompileError,
+  );
+  assert.throws(
+    () => mountReadOnlyTree(vfs, new Map([['inc/a.h', new Uint8Array(1)], ['a.h', new Uint8Array(2)]]), '/sdk/inc', 'inc/'),
+    AotCompileError,
+  );
+  assert.throws(
+    () => scheduleTus(new Map([['a/x.cpp', new Uint8Array(1)], ['b/x.cpp', new Uint8Array(2)]])),
+    AotCompileError,
+  );
 
   const headers = new Map([
     ['inc/cxx/15.2.0/vector', new Uint8Array(1)],
@@ -179,13 +268,11 @@ test('aot_compile helpers produce exact Vita flags, includes, TU order, and link
   assert.equal(recommendWorkerCount({ hardwareConcurrency: 2, deviceMemory: 16 }), 2);
 });
 
-test('createBrowserCompilePool steals work across mock workers and terminates cleanly', async () => {
-  let created = 0;
-  let terminated = 0;
-
+function makeMockWorkerClass(behavior = {}) {
+  const stats = { created: 0, terminated: 0, lastInit: null };
   class MockWorker {
     constructor() {
-      created++;
+      stats.created++;
       this._listeners = new Map();
     }
     addEventListener(type, fn) {
@@ -195,55 +282,149 @@ test('createBrowserCompilePool steals work across mock workers and terminates cl
     removeEventListener(type, fn) {
       this._listeners.get(type)?.delete(fn);
     }
-    _emit(type, data) {
-      for (const fn of [...(this._listeners.get(type) || [])]) fn({ data });
+    _emit(type, payload) {
+      for (const fn of [...(this._listeners.get(type) || [])]) fn(payload);
     }
     postMessage(msg) {
       queueMicrotask(() => {
         if (msg.cmd === 'init') {
-          this._emit('message', { id: msg.id, ok: true });
+          stats.lastInit = msg;
+          if (behavior.hangInit) return;
+          if (behavior.initMessageError) {
+            this._emit('messageerror', {});
+            return;
+          }
+          this._emit('message', { data: { id: msg.id, ok: true } });
         } else if (msg.cmd === 'compile') {
+          if (behavior.hangCompile) return;
+          if (behavior.compileMessageError) {
+            this._emit('messageerror', {});
+            return;
+          }
           const out = new Uint8Array([msg.source.byteLength & 0xFF, 0x7F]);
           this._emit('message', {
-            id: msg.id,
-            name: msg.name,
-            objBuffer: out.buffer,
-            durationMs: 3.5,
+            data: {
+              id: msg.id,
+              name: msg.name,
+              objBuffer: out.buffer,
+              durationMs: 3.5,
+            },
           });
         }
       });
     }
     terminate() {
-      terminated++;
+      stats.terminated++;
     }
   }
+  return { MockWorker, stats };
+}
 
+test('createBrowserCompilePool normalizes ArrayBuffer inputs, forwards flags, and handles callback errors/timeouts/abort/messageerror', async () => {
+  // 1. Normal run with raw ArrayBuffer inputs (must preserve bytes, never zero-fill)
+  const { MockWorker, stats } = makeMockWorkerClass();
+  const genHBuf = new Uint8Array([65, 66]).buffer;
+  const pchBuf = new Uint8Array([67, 68]).buffer;
   const pool = createBrowserCompilePool({
     llvmModule: {},
     headers: new Map(),
-    generatedH: new Uint8Array(4),
-    workerCount: 3,
+    generatedH: genHBuf,
+    workerCount: 2,
     WorkerCtor: MockWorker,
   });
   const tus = [
     { name: 'a.cpp', bytes: new Uint8Array(10), size: 10 },
     { name: 'b.cpp', bytes: new Uint8Array(20), size: 20 },
     { name: 'c.cpp', bytes: new Uint8Array(30), size: 30 },
-    { name: 'd.cpp', bytes: new Uint8Array(40), size: 40 },
-    { name: 'e.cpp', bytes: new Uint8Array(50), size: 50 },
   ];
-  const seen = [];
   const results = await pool.compileAll({
     tus,
-    pchBytes: new Uint8Array(8),
-    onTuDone: (done, total, name) => seen.push([done, total, name]),
+    pchBytes: pchBuf,
+    extraFlags: ['-DFOO=1'],
+    cxxVersion: '15.2.0',
   });
-  assert.equal(created, 3);
-  assert.equal(terminated, 3);
-  assert.equal(results.length, 5);
-  assert.equal(seen.length, 5);
-  assert.deepEqual(results.map((r) => r.name), ['a.cpp', 'b.cpp', 'c.cpp', 'd.cpp', 'e.cpp']);
-  assert.equal(results[2].objBytes[0], 30);
+  assert.equal(stats.created, 2);
+  assert.equal(stats.terminated, 2);
+  assert.deepEqual([...stats.lastInit.generatedH], [65, 66]);
+  assert.deepEqual([...stats.lastInit.pchBytes], [67, 68]);
+  assert.deepEqual(stats.lastInit.extraFlags, ['-DFOO=1']);
+  assert.equal(stats.lastInit.cxxVersion, '15.2.0');
+  assert.equal(results.length, 3);
+
+  // 2. Mismatched extraFlags between pool and compileAll rejected
+  const poolWithFlags = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    extraFlags: ['-DA=1'],
+    workerCount: 1,
+    WorkerCtor: MockWorker,
+  });
+  await assert.rejects(
+    poolWithFlags.compileAll({ tus, pchBytes: new Uint8Array(4), extraFlags: ['-DB=2'] }),
+    AotCompileError,
+  );
+
+  // 3. Throwing onTuDone callback rejects cleanly AND terminates every worker
+  const cbCase = makeMockWorkerClass();
+  const cbPool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    workerCount: 2,
+    WorkerCtor: cbCase.MockWorker,
+  });
+  await assert.rejects(
+    cbPool.compileAll({
+      tus,
+      pchBytes: new Uint8Array(4),
+      onTuDone: () => { throw new Error('callback exploded'); },
+    }),
+    /callback exploded/,
+  );
+  assert.equal(cbCase.stats.terminated, cbCase.stats.created);
+
+  // 4. messageerror rejects cleanly and terminates workers
+  const meCase = makeMockWorkerClass({ compileMessageError: true });
+  const mePool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    workerCount: 2,
+    WorkerCtor: meCase.MockWorker,
+  });
+  await assert.rejects(mePool.compileAll({ tus, pchBytes: new Uint8Array(4) }), /messageerror/);
+  assert.equal(meCase.stats.terminated, meCase.stats.created);
+
+  // 5. Timeout rejects cleanly and terminates workers
+  const toCase = makeMockWorkerClass({ hangCompile: true });
+  const toPool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    workerCount: 2,
+    WorkerCtor: toCase.MockWorker,
+    compileTimeoutMs: 25,
+  });
+  await assert.rejects(toPool.compileAll({ tus, pchBytes: new Uint8Array(4) }), /timed out/);
+  assert.equal(toCase.stats.terminated, toCase.stats.created);
+
+  // 6. AbortSignal cancels hung compile cleanly and terminates workers
+  const abCase = makeMockWorkerClass({ hangCompile: true });
+  const abPool = createBrowserCompilePool({
+    llvmModule: {},
+    headers: new Map(),
+    generatedH: new Uint8Array(4),
+    workerCount: 2,
+    WorkerCtor: abCase.MockWorker,
+  });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error('user cancelled')), 15);
+  await assert.rejects(
+    abPool.compileAll({ tus, pchBytes: new Uint8Array(4), signal: ac.signal }),
+    /user cancelled/,
+  );
+  assert.equal(abCase.stats.terminated, abCase.stats.created);
 });
 
 test('AotCompileError preserves stage, exitCode, and stderr', () => {

@@ -46,12 +46,82 @@ public static partial class RadicalDn2CppWasmExports
         return false;
     }
 
+    private static bool TryResolveReferences(
+        string inputPath,
+        List<string> refs,
+        out List<string> resolvedRefs,
+        out string? error)
+    {
+        resolvedRefs = new List<string>(refs.Count);
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(inputPath) || !File.Exists(inputPath))
+        {
+            error = $"error: input assembly not found: {inputPath}";
+            return false;
+        }
+
+        var seenFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            Path.GetFileName(inputPath),
+        };
+        bool hasCoreLib = Path.GetFileName(inputPath)
+            .Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase);
+        bool hasRuntimeShim = Path.GetFileName(inputPath)
+            .Equals("Dn2Cpp.Runtime.dll", StringComparison.OrdinalIgnoreCase);
+
+        foreach (string rawRef in refs)
+        {
+            if (!File.Exists(rawRef))
+            {
+                error = $"error: reference assembly not found: {rawRef}";
+                return false;
+            }
+            string fileName = Path.GetFileName(rawRef);
+            if (!seenFileNames.Add(fileName))
+                continue;
+            resolvedRefs.Add(rawRef);
+            if (fileName.Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase))
+                hasCoreLib = true;
+            if (fileName.Equals("Dn2Cpp.Runtime.dll", StringComparison.OrdinalIgnoreCase))
+                hasRuntimeShim = true;
+        }
+
+        // In browser WASM, Assembly.Location is empty so AutoRef=false; if a sibling
+        // Dn2Cpp.Runtime.dll exists under AppContext.BaseDirectory, include it explicitly.
+        if (!hasRuntimeShim && !string.IsNullOrEmpty(AppContext.BaseDirectory))
+        {
+            string baseShim = Path.Combine(AppContext.BaseDirectory, "Dn2Cpp.Runtime.dll");
+            if (File.Exists(baseShim))
+            {
+                resolvedRefs.Add(baseShim);
+                hasRuntimeShim = true;
+            }
+        }
+
+        if (!hasCoreLib)
+        {
+            error = "error: browser WASM transpilation requires an explicit System.Private.CoreLib.dll "
+                + "in references (AutoRef is disabled because Assembly.Location is unavailable in WASM)";
+            return false;
+        }
+        if (!hasRuntimeShim)
+        {
+            error = "error: browser WASM transpilation requires Dn2Cpp.Runtime.dll in references "
+                + "or next to the runtime in AppContext.BaseDirectory";
+            return false;
+        }
+
+        return true;
+    }
+
     [JSExport]
     public static int Transpile(
         string inputPath,
         string refsJoined,
         string outDir,
         string rootAssembliesJoined,
+        bool rootAllAppMethods,
         string preserveListsJoined,
         string? persistentCalls,
         string? engineClasses,
@@ -59,7 +129,7 @@ public static partial class RadicalDn2CppWasmExports
         bool keepUiToolkit,
         int splitBytes)
     {
-        var refs = string.IsNullOrEmpty(refsJoined)
+        var rawRefs = string.IsNullOrEmpty(refsJoined)
             ? new List<string>()
             : refsJoined.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList();
         var roots = string.IsNullOrEmpty(rootAssembliesJoined)
@@ -68,6 +138,12 @@ public static partial class RadicalDn2CppWasmExports
         var preserves = string.IsNullOrEmpty(preserveListsJoined)
             ? new List<string>()
             : preserveListsJoined.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList();
+
+        if (!TryResolveReferences(inputPath, rawRefs, out var refs, out var refError))
+        {
+            Console.Error.WriteLine(refError);
+            return 2;
+        }
 
         foreach (var pl in preserves)
         {
@@ -105,14 +181,14 @@ public static partial class RadicalDn2CppWasmExports
             OutDir = outDir,
             SplitBytes = splitBytes > 0 ? splitBytes : (1 << 20),
             AutoRef = false,
-            DefaultRefDir = "/dn2cpp-refs",
+            DefaultRefDir = AppContext.BaseDirectory,
             UseILDiet = false,
             StrippingLevel = StrippingLevel.High,
             ReflectionTrimLevel = trimReflection ? ReflectionTrimLevel.Conservative : ReflectionTrimLevel.None,
             FloatSemantics = FloatSemantics.Ieee32,
             LinkXmlFiles = linkXml,
             Backend = new RadicalBackend(
-                rootAllAppMethods: roots.Count == 0,
+                rootAllAppMethods: rootAllAppMethods,
                 rootAssemblies: roots,
                 preserveListPaths: preserves,
                 trimEngineMetadata: trimReflection,
