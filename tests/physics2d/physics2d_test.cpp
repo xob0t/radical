@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <utility>
@@ -36,6 +37,7 @@
 #include "physics2d/physics2d.h"
 #include "player/director.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
@@ -3211,10 +3213,8 @@ int main() {
                        body_col->build_seq == build2a_body && std::fabs(body_pose(rb).x - (-50.0002f)) < 1e-6f,
                    "small large-coord move past ULP tolerance calls SetTransform without fixture rebuild");
 
-            // True sub-tolerance move at x=-500 (2e-4 < pose_coord_tol(-500,-500) ~= 4.77e-4, > 1e-5 relative):
-            // pose_differs is false so SetTransform is skipped, leaving rb->synced behind Transform.
-            // has_synced_body_basis must clear and bump collider_pose_seq so child colliders recheck relative_to,
-            // while same-GO collider_relative_affine avoids a spurious rebuild on body_col.
+            // Small external move at x=-500 (2e-4): comparing against synced_transform_pose detects the edit
+            // cleanly and moves b2Body via SetTransform with zero fixture rebuilds on both body_col and child_col.
             body->transform()->set_position({-500.0f, 0.0f, 0.0f});
             sync_transforms();
             expect(rb->has_synced_body_basis, "x=-500 move records synced_body_basis");
@@ -3223,9 +3223,10 @@ int main() {
             const uint32_t build2_child = child_col->build_seq;
             body->transform()->set_position({-500.0002f, 0.0f, 0.0f});
             sync_transforms();
-            expect(!rb->has_synced_body_basis && rb->collider_pose_seq == seq2 + 1 &&
-                       body_col->build_seq == build2_body && child_col->build_seq > build2_child,
-                   "sub-tolerance large-coord move clears basis cache, rechecks child fixtures, skips spurious same-GO rebuild");
+            expect(rb->has_synced_body_basis && rb->collider_pose_seq == seq2 &&
+                       body_col->build_seq == build2_body && child_col->build_seq == build2_child &&
+                       std::fabs(body_pose(rb).x - (-500.0002f)) < 1e-6f,
+                   "small external move at x=-500 calls SetTransform without diverging or rebuilding fixtures");
 
             destroy(child);
             destroy(body);
@@ -6255,9 +6256,9 @@ int main() {
                 settings().layer_collision[5] &= ~(1u << 4);
                 layer_matrix_changed();
 
-                std::vector<GameObject*> tracked;
+                std::vector<int32_t> tracked_ids;
                 auto track = [&](GameObject* g) {
-                    tracked.push_back(g);
+                    tracked_ids.push_back(g->instance_id);
                     return g;
                 };
                 int32_t next_id = 3700001;
@@ -6310,10 +6311,11 @@ int main() {
                 (void)probe_col;
 
                 std::vector<StepEventRec> log;
+                g_seen.clear();
                 auto do_step = [&](int s) {
-                    g_seen.clear();
                     simulate(1.0f / 60.0f);
                     for (const Event& e : g_seen) log.push_back({s, int(e.kind), e.collider_a, e.collider_b});
+                    g_seen.clear();
                 };
 
                 // Step 1: initial full build.
@@ -6470,7 +6472,7 @@ int main() {
                     Collider2D* disable_col = nullptr;
                     GameObject* move_go = nullptr;
                     Collider2D* move_col = nullptr;
-                    std::vector<GameObject*>* tracked = nullptr;
+                    std::vector<int32_t>* tracked_ids = nullptr;
                     int32_t* next_id = nullptr;
                     bool fired = false;
                     bool nested_sim_rejected = false;
@@ -6483,7 +6485,7 @@ int main() {
                 s_ctx.disable_col = st_rb_col;
                 s_ctx.move_go = st_trig_go;
                 s_ctx.move_col = st_trig;
-                s_ctx.tracked = &tracked;
+                s_ctx.tracked_ids = &tracked_ids;
                 s_ctx.next_id = &next_id;
 
                 set_event_sink([](const Event& e) {
@@ -6493,7 +6495,7 @@ int main() {
                         s_ctx.nested_sim_rejected = !simulate(1.0f / 60.0f);
                         // Spawn a new static trigger and query it immediately mid-dispatch.
                         GameObject* sp = make_go("mid_spawn", {-5.0f, 0.0f, 0.0f}, 0);
-                        s_ctx.tracked->push_back(sp);
+                        s_ctx.tracked_ids->push_back(sp->instance_id);
                         Collider2D* sp_col = add_box(sp, {2.0f, 2.0f}, true);
                         set_instance_id(sp_col, (*s_ctx.next_id)++);
                         ContactFilter cf;
@@ -6529,10 +6531,22 @@ int main() {
                 if (verify_counters) {
                     expect(step_cols_full_rebuilds_for_test() == rb_post_cb,
                            "37: steady-state steps after mid-dispatch mutations return to 0 full rebuilds");
+                    auto has_exit_at = [&](int step_num, int32_t col_id) {
+                        for (const StepEventRec& r : log) {
+                            if (r.step == step_num && r.kind == int(EventKind::TriggerExit) &&
+                                (r.a == col_id || r.b == col_id))
+                                return true;
+                        }
+                        return false;
+                    };
+                    expect(has_exit_at(27, child_trig->instance_id) && has_exit_at(29, child_trig->instance_id),
+                           "37: parity log captures synchronous TriggerExit callbacks from disable & SetActive(false)");
                 }
 
-                for (GameObject* g : tracked) {
-                    if (g && !g->destroyed) destroy(g);
+                for (int32_t id : tracked_ids) {
+                    if (Object* o = find_object(id); o && o->class_id == ClassID::GameObject && !o->destroyed) {
+                        destroy(static_cast<GameObject*>(o));
+                    }
                 }
                 flush_graveyard();
 
@@ -6549,6 +6563,222 @@ int main() {
             const std::vector<StepEventRec> opt = run_persistent_scenario(true, true);
             expect(!ref.empty() && ref == opt,
                    "37: persistent g_step_cols matches uncached full rebuild event-for-event across all mutations & callbacks");
+            set_substep_cache_enabled_for_test(true);
+        }
+
+        // 38. Coincident own-GO and child colliders stay aligned after small Transform edits at large coordinates
+        //     (x = 1000.000732 and x = 32768.023438) in both cached and uncached modes.
+        {
+            for (const float target_x : {1000.000732f, 32768.023438f}) {
+                const float start_x = std::floor(target_x);
+                std::vector<int> hit_counts_both_modes;
+                for (bool cache_on : {false, true}) {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = true;
+                    ContactFilter cf;
+                    cf.use_triggers = true;
+
+                    GameObject* body = make_go("coincident_kin", {start_x, 0.0f, 0.0f});
+                    Rigidbody2D* rb = add_body(body, 1);  // Kinematic
+                    Collider2D* own_col = add_box(body, {0.02f, 0.02f}, true);
+
+                    GameObject* child = make_go("coincident_child", {0.0f, 0.0f, 0.0f});
+                    child->transform()->set_parent(body->transform(), false);
+                    child->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+                    Collider2D* child_col = add_box(child, {0.02f, 0.02f}, true);
+
+                    sync_transforms();
+                    simulate(1.0f / 60.0f);
+                    const uint32_t own_b0 = own_col->build_seq;
+                    const uint32_t child_b0 = child_col->build_seq;
+
+                    // Small external move that used to sit inside pose_coord_tol while exceeding write_pose_coord_tol.
+                    body->transform()->set_position({target_x, 0.0f, 0.0f});
+                    sync_transforms();
+                    for (int i = 0; i < 4; i++) simulate(1.0f / 60.0f);
+
+                    const auto hits_edge_pos = overlap_point({target_x + 0.0095f, 0.0f}, cf);
+                    const auto hits_edge_neg = overlap_point({target_x - 0.0095f, 0.0f}, cf);
+                    const auto hits_center = overlap_point({target_x, 0.0f}, cf);
+                    const bool body_exact = body_pose(rb).x == target_x && body->transform()->position().x == target_x;
+                    const bool rel_same = own_col->built_relative.tx == 0.0f && child_col->built_relative.tx == 0.0f &&
+                                          own_col->built_relative.ty == 0.0f && child_col->built_relative.ty == 0.0f;
+                    const bool no_rebuilds = own_col->build_seq == own_b0 && child_col->build_seq == child_b0;
+                    expect(body_exact && rel_same && no_rebuilds && hits_center.size() == 2 &&
+                               hits_edge_pos.size() == 2 && hits_edge_neg.size() == 2,
+                           "38: coincident own-GO & child colliders track small large-coord move identically without divergence");
+                    hit_counts_both_modes.push_back(int(hits_edge_pos.size()));
+
+                    destroy(child);
+                    destroy(body);
+                    flush_graveyard();
+                }
+                expect(hit_counts_both_modes.size() == 2 && hit_counts_both_modes[0] == 2 &&
+                           hit_counts_both_modes[1] == 2,
+                       "38: cached and uncached modes return identical 2 point-query hits after large-coord move");
+            }
+            set_substep_cache_enabled_for_test(true);
+        }
+
+        // 39. Camera.CopyFrom bumps layer generation so persistent static layer cache never goes stale.
+        {
+            using CopyFromFn = void (*)(Il2CppObject*, Il2CppObject*);
+            auto copy_from = reinterpret_cast<CopyFromFn>(
+                icalls::registered_for_test("UnityEngine.Camera::CopyFrom(UnityEngine.Camera)"));
+            expect(copy_from != nullptr, "39: Camera::CopyFrom icall is registered");
+            if (copy_from) {
+                for (bool cache_on : {false, true}) {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_on);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = true;
+                    // Layer 6 does not collide with layer 0.
+                    settings().layer_collision[0] &= ~(1u << 6);
+                    settings().layer_collision[6] &= ~(1u << 0);
+                    layer_matrix_changed();
+
+                    GameObject* dst_go = make_go("cam_static_trig", {0.0f, 0.0f, 0.0f}, 0);
+                    auto* dst_cam = new Camera();
+                    dst_go->add_component(dst_cam, false);
+                    Collider2D* st_trig = add_box(dst_go, {2.0f, 2.0f}, true);
+
+                    // Source camera at the exact same Transform position/rotation, but on non-colliding layer 6.
+                    GameObject* src_go = make_go("cam_src_layer6", {0.0f, 0.0f, 0.0f}, 6);
+                    auto* src_cam = new Camera();
+                    src_go->add_component(src_cam, false);
+
+                    GameObject* kin_go = make_go("cam_kin_overlap", {0.0f, 0.0f, 0.0f}, 0);
+                    add_body(kin_go, 1);
+                    Collider2D* kin_col = add_box(kin_go, {1.0f, 1.0f}, false);
+
+                    g_seen.clear();
+                    simulate(1.0f / 60.0f);
+                    expect(count(EventKind::TriggerEnter, st_trig->instance_id, kin_col->instance_id) == 1,
+                           "39: initial step establishes static trigger overlap before Camera.CopyFrom");
+                    // Steady-state step keeps persistent static cache warm.
+                    g_seen.clear();
+                    simulate(1.0f / 60.0f);
+                    expect(count(EventKind::TriggerStay, st_trig->instance_id, kin_col->instance_id) == 1,
+                           "39: steady-state step keeps trigger contact active");
+
+                    const uint64_t lgen_before = layer_generation();
+                    intptr_t dst_ptr = reinterpret_cast<intptr_t>(dst_cam);
+                    intptr_t src_ptr = reinterpret_cast<intptr_t>(src_cam);
+                    copy_from(reinterpret_cast<Il2CppObject*>(&dst_ptr), reinterpret_cast<Il2CppObject*>(&src_ptr));
+                    expect(dst_go->layer == 6 && layer_generation() > lgen_before,
+                           "39: Camera.CopyFrom copies layer and bumps layer_generation");
+
+                    g_seen.clear();
+                    simulate(1.0f / 60.0f);
+                    expect(count(EventKind::TriggerExit, st_trig->instance_id, kin_col->instance_id) == 1,
+                           "39: static trigger contact immediately clears via TriggerExit after Camera.CopyFrom");
+
+                    destroy(kin_go);
+                    destroy(src_go);
+                    destroy(dst_go);
+                    flush_graveyard();
+                }
+                set_substep_cache_enabled_for_test(true);
+            }
+        }
+
+        // 40. Non-finite poses (NaN / +Inf) reject invalid Box2D proxies and recover cleanly when finite returns.
+        {
+            const float kNaN = std::numeric_limits<float>::quiet_NaN();
+            const float kInf = std::numeric_limits<float>::infinity();
+            for (bool cache_on : {false, true}) {
+                begin();
+                set_substep_cache_enabled_for_test(cache_on);
+                settings().gravity = {0, 0};
+                settings().auto_sync_transforms = true;
+                ContactFilter cf;
+                cf.use_triggers = true;
+
+                // 40a. Existing static own_body circle moved to NaN -> +Inf -> recovered to x=1.
+                GameObject* st_go = make_go("nonfinite_circle", {0.0f, 0.0f, 0.0f});
+                auto* st_col = new Collider2D(ClassID::CircleCollider2D);
+                st_col->radius = 0.5f;
+                st_go->add_component(st_col);
+                sync_transforms();
+                expect(st_col->fixtures.size() == 1 && st_col->fixtures[0]->GetAABB(0).IsValid(),
+                       "40a: static circle starts with 1 valid fixture");
+
+                st_go->transform()->set_position({kNaN, 0.0f, 0.0f});
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                expect(st_col->fixtures.empty() && st_col->error_state == ColliderErrorState::NoShapes &&
+                           overlap_point({0.0f, 0.0f}, cf).empty(),
+                       "40a: moving static circle to NaN destroys fixtures cleanly without invalid Box2D proxies");
+
+                st_go->transform()->set_position({kInf, 0.0f, 0.0f});
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                expect(st_col->fixtures.empty() && st_col->error_state == ColliderErrorState::NoShapes &&
+                           overlap_point({0.0f, 0.0f}, cf).empty(),
+                       "40a: moving static circle to +Inf keeps 0 fixtures cleanly");
+
+                st_go->transform()->set_position({1.0f, 0.0f, 0.0f});
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                const auto hit_recovered = overlap_point({1.0f, 0.0f}, cf);
+                const auto miss_origin = overlap_point({0.0f, 0.0f}, cf);
+                expect(st_col->fixtures.size() == 1 && st_col->fixtures[0]->GetAABB(0).IsValid() &&
+                           st_col->error_state == ColliderErrorState::None &&
+                           std::find(hit_recovered.begin(), hit_recovered.end(), st_col) != hit_recovered.end() &&
+                           std::find(miss_origin.begin(), miss_origin.end(), st_col) == miss_origin.end(),
+                       "40a: moving static circle back to x=1 recreates valid fixture with accurate point query");
+
+                // 40b. Static circle created directly at +Inf, then recovered to x=3.
+                GameObject* inf_go = make_go("born_inf_circle", {kInf, 0.0f, 0.0f});
+                auto* inf_col = new Collider2D(ClassID::CircleCollider2D);
+                inf_col->radius = 0.5f;
+                inf_go->add_component(inf_col);
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                expect(inf_col->fixtures.empty() && inf_col->error_state == ColliderErrorState::NoShapes,
+                       "40b: static circle created at +Inf builds 0 fixtures without invalid Box2D proxies");
+
+                inf_go->transform()->set_position({3.0f, 0.0f, 0.0f});
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                const auto hit_born = overlap_point({3.0f, 0.0f}, cf);
+                expect(inf_col->fixtures.size() == 1 && inf_col->fixtures[0]->GetAABB(0).IsValid() &&
+                           inf_col->error_state == ColliderErrorState::None &&
+                           std::find(hit_born.begin(), hit_born.end(), inf_col) != hit_born.end(),
+                       "40b: static circle born at +Inf recovers cleanly at x=3");
+
+                // 40c. Kinematic Rigidbody2D moved to NaN / +Inf and recovered to x=5.
+                GameObject* rb_go = make_go("nonfinite_kin", {4.0f, 0.0f, 0.0f});
+                add_body(rb_go, 1);
+                auto* rb_col = new Collider2D(ClassID::CircleCollider2D);
+                rb_col->radius = 0.5f;
+                rb_go->add_component(rb_col);
+                sync_transforms();
+                expect(rb_col->fixtures.size() == 1 && rb_col->fixtures[0]->GetAABB(0).IsValid(),
+                       "40c: kinematic circle starts with 1 valid fixture");
+
+                rb_go->transform()->set_position({kNaN, kInf, 0.0f});
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                expect(rb_col->fixtures.empty() && rb_col->error_state == ColliderErrorState::NoShapes,
+                       "40c: moving kinematic Rigidbody2D to NaN/+Inf destroys fixtures cleanly");
+
+                rb_go->transform()->set_position({5.0f, 0.0f, 0.0f});
+                sync_transforms();
+                simulate(1.0f / 60.0f);
+                const auto hit_rb = overlap_point({5.0f, 0.0f}, cf);
+                expect(rb_col->fixtures.size() == 1 && rb_col->fixtures[0]->GetAABB(0).IsValid() &&
+                           rb_col->error_state == ColliderErrorState::None &&
+                           std::find(hit_rb.begin(), hit_rb.end(), rb_col) != hit_rb.end(),
+                       "40c: moving kinematic Rigidbody2D back to x=5 recreates valid fixture cleanly");
+
+                destroy(rb_go);
+                destroy(inf_go);
+                destroy(st_go);
+                flush_graveyard();
+            }
             set_substep_cache_enabled_for_test(true);
         }
     }

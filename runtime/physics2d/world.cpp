@@ -394,27 +394,33 @@ float wrap_angle(float a) {
     return a - kPi;
 }
 
-// ULP-safe world-coordinate tolerance for Transform <-> b2Body pose comparison: absorbs float round-trip noise
-// through parented Transforms (up to ~8-16 ULPs) so sleeping bodies never wake spuriously, without creating a
-// multi-centimeter deadzone at large world coordinates (which would lag SetTransform and trigger affine_differs
-// fixture rebuilds).
-inline float pose_coord_tol(float a, float b) {
-    return std::max(1e-5f, 8.0f * std::numeric_limits<float>::epsilon() * std::max(std::fabs(a), std::fabs(b)));
+inline bool pose_is_finite(const Pose& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.angle);
 }
 
-// Strictly inside pose_coord_tol() (4x margin) so write_pose() never skips a write large enough to trip pose_differs().
+inline bool affine_is_finite(const Affine& m) {
+    return std::isfinite(m.a) && std::isfinite(m.b) && std::isfinite(m.c) && std::isfinite(m.d) &&
+           std::isfinite(m.tx) && std::isfinite(m.ty);
+}
+
+// ULP-safe tolerance for write_pose() skipping tiny sub-ULP Box2D drifts / parent round-trip noise.
 inline float write_pose_coord_tol(float a, float b) {
     return std::max(1e-6f, 2.0f * std::numeric_limits<float>::epsilon() * std::max(std::fabs(a), std::fabs(b)));
 }
 
-bool pose_differs(const Pose& p, const Pose& q) {
-    return std::fabs(p.x - q.x) > pose_coord_tol(p.x, q.x) ||
-           std::fabs(p.y - q.y) > pose_coord_tol(p.y, q.y) ||
-           std::fabs(wrap_angle(p.angle - q.angle)) > 1e-5f;
+// Exact position comparison (and tight 1e-6 rad wrapped angle comparison) against the last observed
+// transform_pose(t): detects any genuine external Transform move at any world coordinate while staying
+// bit-for-bit stable when Transform was untouched (including parented round-trip poses).
+inline bool transform_pose_changed(const Pose& p, const Pose& expected) {
+    if (!pose_is_finite(p) || !pose_is_finite(expected)) return true;
+    return p.x != expected.x || p.y != expected.y || !(std::fabs(wrap_angle(p.angle - expected.angle)) <= 1e-6f);
 }
 
 bool affine_differs(const Affine& p, const Affine& q) {
-    auto d = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
+    auto d = [](float u, float v) {
+        if (!std::isfinite(u) || !std::isfinite(v)) return true;
+        return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u));
+    };
     return d(p.a, q.a) || d(p.b, q.b) || d(p.c, q.c) || d(p.d, q.d) || d(p.tx, q.tx) || d(p.ty, q.ty);
 }
 
@@ -481,21 +487,6 @@ Affine relative_to(const Pose& pose, const Affine& m) {
     r.tx = c * dx + s * dy;
     r.ty = -s * dx + c * dy;
     return r;
-}
-
-// Collider affine in host body space. When the collider sits on its own static body or on its Rigidbody2D's own
-// Transform (and host_pose is within pose_differs of that Transform's position), its origin is identically the
-// body's origin, so sub-threshold translation lag cannot leak into fixture vertices or trigger spurious rebuilds.
-inline Affine collider_relative_affine(const Collider2D* c, const Transform* t, const Transform* body_t,
-                                       const Pose& host_pose, const Affine& w) {
-    Affine rel = relative_to(host_pose, w);
-    if (c->own_body || (t && t == body_t &&
-                        std::fabs(w.tx - host_pose.x) <= pose_coord_tol(w.tx, host_pose.x) &&
-                        std::fabs(w.ty - host_pose.y) <= pose_coord_tol(w.ty, host_pose.y))) {
-        rel.tx = 0.0f;
-        rel.ty = 0.0f;
-    }
-    return rel;
 }
 
 bool alive(const Object* o) { return o && !o->destroyed && !o->destroying; }
@@ -931,48 +922,61 @@ Transform* write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     // sit on it (no non-uniform or mirrored scale above it, and composed upright 2D rotation).
     uint64_t before = 0;
     const bool rigid = body_chain_rigid_2d(t, before);
-    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
     const Pose now = transform_pose(t);
-    const bool write_pos = std::fabs(p.x - now.x) > write_pose_coord_tol(p.x, now.x) ||
-                           std::fabs(p.y - now.y) > write_pose_coord_tol(p.y, now.y);
+    const bool write_pos = !(std::fabs(p.x - now.x) <= write_pose_coord_tol(p.x, now.x)) ||
+                           !(std::fabs(p.y - now.y) <= write_pose_coord_tol(p.y, now.y));
     if (write_pos) {
         const float z = t->position().z;
         t->set_position({p.x, p.y, z});
     }
     const float delta = wrap_angle(angle - now.angle);
-    const bool write_rot = std::fabs(delta) > 1e-6f;
+    const bool write_rot = !(std::fabs(delta) <= 1e-6f);
     if (write_rot) {
         const detmath::SinCos h = detmath::sincos(delta * 0.5f);
         const Quaternion q{0, 0, h.s, h.c};
         t->set_rotation(q * t->rotation());
     }
     const Pose next_synced{p.x, p.y, wrap_angle(angle)};
+    const Pose after_pose = (!write_pos && !write_rot)
+                                ? now
+                                : (!t->parent && t->class_id == ClassID::Transform && !write_rot)
+                                      ? Pose{p.x, p.y, now.angle}
+                                      : transform_pose(t);
+    // An own write requires that before the write Transform matched rb->synced (so snapping an already-diverged
+    // Transform back to b2Body cannot mask stale collider offsets), and after the write Transform's XY stays within
+    // affine_differs's 1e-5 threshold of next_synced (keeping cached and uncached collider checks identical).
+    const bool pre_aligned =
+        !rb->has_synced || (!write_pos && !write_rot) ||
+        (pose_is_finite(now) && pose_is_finite(rb->synced) && now.x == rb->synced.x && now.y == rb->synced.y &&
+         std::fabs(wrap_angle(now.angle - rb->synced.angle)) <= 1e-6f);
+    const bool post_aligned = pose_is_finite(after_pose) && pose_is_finite(next_synced) &&
+                              std::fabs(after_pose.x - next_synced.x) <= 1e-5f &&
+                              std::fabs(after_pose.y - next_synced.y) <= 1e-5f;
+    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version && pre_aligned && post_aligned;
     // Clear the rigid-body basis cache whenever Transform's pose or unrotated linear basis may no longer
     // exactly match next_synced / synced_body_basis (e.g. a sub-tolerance skip leaving rb->synced !=
     // transform_pose(t), a rotation write, a non-rigid/external-edit write, or parent/RectTransform position
     // rounding). Unparented plain Transforms translating without rotating pay zero extra work.
     if (rb->has_synced_body_basis) {
-        if (!own || write_rot || next_synced.angle != now.angle) {
+        if (!own || write_rot || after_pose.x != next_synced.x || after_pose.y != next_synced.y ||
+            after_pose.angle != next_synced.angle) {
             rb->has_synced_body_basis = false;
-        } else if (!write_pos) {
-            if (next_synced.x != now.x || next_synced.y != now.y) rb->has_synced_body_basis = false;
-        } else if (t->parent || t->class_id != ClassID::Transform) {
-            const Vector3 after_pos = t->position();
-            if (after_pos.x != next_synced.x || after_pos.y != next_synced.y) rb->has_synced_body_basis = false;
         }
     }
     const bool synced_changed = !rb->has_synced || next_synced.x != rb->synced.x || next_synced.y != rb->synced.y ||
                                 next_synced.angle != rb->synced.angle;
     rb->synced = next_synced;
     rb->has_synced = true;
+    rb->synced_transform_pose = after_pose;
+    rb->has_synced_transform_pose = pose_is_finite(after_pose);
     if (synced_changed) {
         rb->synced_transform_version = 0;
         rb->synced_pose_seq++;
     }
-    // The Transform now shows the synced pose (to within write tolerance, well inside pose_differs'). If nothing but
-    // this write changed its chain since pose_sync looked, the chain's version after it is the body's own: while it
-    // stays, the next pose_sync has nothing to compare. Otherwise an edit pose_sync hasn't seen (a scale set between a
-    // step and the interpolation's write, say) would pass as the body's own, so the next pose_sync checks it all.
+    // The Transform now shows the synced pose (to within write tolerance). If nothing but this write changed its
+    // chain since pose_sync looked, the chain's version after it is the body's own: while it stays, the next
+    // pose_sync has nothing to compare. Otherwise an edit pose_sync hasn't seen (a scale set between a step and the
+    // interpolation's write, say) would pass as the body's own, so the next pose_sync checks it all.
     const uint64_t after = std::max(before, t->transform_version);
     rb->written_version = own ? after : 0;
     rb->accounted_version = own ? after : 0;
@@ -1003,24 +1007,35 @@ Transform* write_visual_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     if (!t) return nullptr;
     uint64_t before = 0;
     const bool rigid = body_chain_rigid_2d(t, before);
-    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
     const Pose now = transform_pose(t);
-    const bool write_pos = std::fabs(p.x - now.x) > write_pose_coord_tol(p.x, now.x) ||
-                           std::fabs(p.y - now.y) > write_pose_coord_tol(p.y, now.y);
+    const bool write_pos = !(std::fabs(p.x - now.x) <= write_pose_coord_tol(p.x, now.x)) ||
+                           !(std::fabs(p.y - now.y) <= write_pose_coord_tol(p.y, now.y));
     if (write_pos) {
         const float z = t->position().z;
         t->set_position({p.x, p.y, z});
     }
     const float delta = wrap_angle(angle - now.angle);
-    const bool write_rot = std::fabs(delta) > 1e-6f;
+    const bool write_rot = !(std::fabs(delta) <= 1e-6f);
     if (write_rot) {
         const detmath::SinCos h = detmath::sincos(delta * 0.5f);
         const Quaternion q{0, 0, h.s, h.c};
         t->set_rotation(q * t->rotation());
     }
     const uint64_t after = std::max(before, t->transform_version);
+    const Pose next_visual{p.x, p.y, wrap_angle(angle)};
+    const Pose after_pose = (!write_pos && !write_rot)
+                                ? now
+                                : (!t->parent && t->class_id == ClassID::Transform && !write_rot)
+                                      ? Pose{p.x, p.y, now.angle}
+                                      : transform_pose(t);
+    const bool post_aligned = pose_is_finite(after_pose) && pose_is_finite(next_visual) &&
+                              std::fabs(after_pose.x - next_visual.x) <= 1e-5f &&
+                              std::fabs(after_pose.y - next_visual.y) <= 1e-5f;
+    const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version && post_aligned;
     rb->interp_displayed = true;
-    rb->interp_displayed_pose = {p.x, p.y, wrap_angle(angle)};
+    rb->interp_displayed_pose = next_visual;
+    rb->synced_transform_pose = after_pose;
+    rb->has_synced_transform_pose = pose_is_finite(after_pose);
     rb->interp_written_version = own ? after : 0;
     g_any_interp_displayed = true;
     if (own) {
@@ -1238,6 +1253,7 @@ void destroy_fixtures(Collider2D* c) {
     if (c->step_idx >= 0) invalidate_step_cols();
     c->step_idx = -1;
     c->error_state = ColliderErrorState::None;
+    c->built_pose_valid = false;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
     c->synced_go_id = 0;
@@ -1320,8 +1336,10 @@ void validate_host_body_basis(Rigidbody2D* rb, const Pose& host_pose) {
 }
 
 void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Pose& host_pose) {
-    c->built_relative =
-        collider_relative_affine(c, transform_of(c), rb ? transform_of(rb) : nullptr, host_pose, w);
+    const bool pose_valid = pose_is_finite(host_pose) && affine_is_finite(w);
+    const Affine rel = pose_valid ? relative_to(host_pose, w) : Affine{};
+    const bool rel_valid = pose_valid && affine_is_finite(rel);
+    c->built_relative = rel;
     c->built_version = c->shape_version;
     c->built_layer = c->game_object->layer;
     c->attached_id = rb ? rb->instance_id : 0;
@@ -1333,19 +1351,26 @@ void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Po
     c->trigger_cache.aabb_valid = false;
     resolve_material(c, rb);
     bool any_dropped = false;
+    bool any_aabb_invalid = false;
     std::vector<Shape> shapes;
-    make_shapes(c, c->built_relative, shapes, &any_dropped);
-    if (c->class_id == ClassID::CompositeCollider2D) {
-        c->error_state = ColliderErrorState::None;
-    } else if (shapes.empty()) {
-        c->error_state = ColliderErrorState::NoShapes;
-    } else if (any_dropped) {
-        c->error_state = ColliderErrorState::RemovedShapes;
-    } else {
-        c->error_state = ColliderErrorState::None;
-    }
+    if (rel_valid) make_shapes(c, c->built_relative, shapes, &any_dropped);
     const bool dynamic = c->host->GetType() == b2_dynamicBody;
+    const b2Transform& host_xf = c->host->GetTransform();
     for (const Shape& s : shapes) {
+        bool aabbs_valid = true;
+        for (int32 ci = 0; ci < s.shape->GetChildCount(); ci++) {
+            b2AABB aabb;
+            s.shape->ComputeAABB(&aabb, host_xf, ci);
+            if (!aabb.IsValid()) {
+                aabbs_valid = false;
+                break;
+            }
+        }
+        if (!aabbs_valid) {
+            any_dropped = true;
+            any_aabb_invalid = true;
+            continue;
+        }
         b2FixtureDef fd;
         fd.shape = s.shape.get();
         fd.isSensor = c->is_trigger;
@@ -1359,6 +1384,16 @@ void populate_fixtures(Collider2D* c, Rigidbody2D* rb, const Affine& w, const Po
         fd.restitutionThreshold = g_settings.bounce_threshold;
         fd.userData.pointer = reinterpret_cast<uintptr_t>(c);
         c->fixtures.push_back(c->host->CreateFixture(&fd));
+    }
+    c->built_pose_valid = rel_valid && !any_aabb_invalid;
+    if (c->class_id == ClassID::CompositeCollider2D) {
+        c->error_state = ColliderErrorState::None;
+    } else if (c->fixtures.empty()) {
+        c->error_state = ColliderErrorState::NoShapes;
+    } else if (any_dropped) {
+        c->error_state = ColliderErrorState::RemovedShapes;
+    } else {
+        c->error_state = ColliderErrorState::None;
     }
     c->multi_fixture =
         c->fixtures.size() > 1 || (c->fixtures.size() == 1 && c->fixtures[0]->GetShape()->GetChildCount() > 1);
@@ -1383,10 +1418,11 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
         validate_host_body_basis(rb, host_pose);
     } else {
         host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
+        const bool valid_pose = pose_is_finite(host_pose);
         b2BodyDef bd;
         bd.type = b2_staticBody;
-        bd.position = {host_pose.x, host_pose.y};
-        bd.angle = host_pose.angle;
+        bd.position = valid_pose ? b2Vec2{host_pose.x, host_pose.y} : b2Vec2{0.0f, 0.0f};
+        bd.angle = valid_pose ? host_pose.angle : 0.0f;
         c->host = g_world->CreateBody(&bd);
         c->own_body = true;
     }
@@ -1421,7 +1457,7 @@ void rebuild_fixtures_in_place(Collider2D* c, Rigidbody2D* rb, const KnownPose* 
     c->all_polygons = false;
     for (b2Fixture* f : c->fixtures) c->host->DestroyFixture(f);
     c->fixtures.clear();
-    if (c->own_body) c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+    if (c->own_body && pose_is_finite(host_pose)) c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
     populate_fixtures(c, rb, w, host_pose);
     if (g_step_cols_valid) {
         if (old_step_idx >= 0 && size_t(old_step_idx) < g_step_cols.size() && !c->fixtures.empty() &&
@@ -1473,10 +1509,11 @@ void create_body(Rigidbody2D* rb) {
     Transform* t = transform_of(rb);
     if (!t) return;
     const Pose p = transform_pose(t);
+    const bool valid_p = pose_is_finite(p);
     b2BodyDef bd;
     bd.type = box2d_type(rb);
-    bd.position = {p.x, p.y};
-    bd.angle = p.angle;
+    bd.position = valid_p ? b2Vec2{p.x, p.y} : b2Vec2{0.0f, 0.0f};
+    bd.angle = valid_p ? p.angle : 0.0f;
     bd.linearVelocity = to_b2(rb->velocity);
     bd.angularVelocity = rb->angular_velocity * kDeg;
     bd.linearDamping = rb->linear_damping;
@@ -1495,6 +1532,8 @@ void create_body(Rigidbody2D* rb) {
     rb->synced = p;
     rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
     rb->has_synced = true;
+    rb->synced_transform_pose = p;
+    rb->has_synced_transform_pose = valid_p;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
@@ -1539,6 +1578,7 @@ void destroy_body(Rigidbody2D* rb) {
     rb->interp_written_version = 0;
     rb->body_pose_dirty = false;
     rb->has_synced = false;
+    rb->has_synced_transform_pose = false;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
@@ -2132,10 +2172,33 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         }
     }
     const bool was_synced = rb->has_synced;
-    // While Transform displays an interpolated visual pose, only a pose differing from `interp_displayed_pose` is an
-    // external script edit (e.g. teleport + SyncTransforms); unchanged visual poses must not drag the b2Body back.
-    const bool moved_body = rb->interp_displayed ? pose_differs(p, rb->interp_displayed_pose)
-                                                 : (!was_synced || pose_differs(p, rb->synced));
+    if (!pose_is_finite(p)) {
+        if (!was_synced || pose_is_finite(rb->synced)) {
+            rb->synced = p;
+            rb->has_synced = true;
+            rb->has_synced_transform_pose = false;
+            rb->has_synced_body_basis = false;
+            rb->synced_pose_seq++;
+            rb->collider_pose_seq++;
+            rb->collider_version = wv;
+            rb->interp_valid = false;
+            rb->interp_displayed = false;
+            rb->interp_written_version = 0;
+            rb->pose_written_version = 0;
+            rb->body_pose_dirty = false;
+        }
+        if (cache_on) {
+            rb->synced_transform_version = wv;
+            rb->accounted_version = wv;
+        }
+        rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
+        return;
+    }
+    // Compare against the last observed transform_pose(t) (synced_transform_pose) so genuine external Transform
+    // edits of any size — even tiny moves at x=32768 — move the body via SetTransform instead of being swallowed
+    // by a loose coordinate tolerance, while unchanged parented/visual/skipped-write Transforms stay bit-exact.
+    const bool moved_body =
+        !was_synced || !rb->has_synced_transform_pose || transform_pose_changed(p, rb->synced_transform_pose);
     if (moved_body) {
         const bool is_static = rb->body->GetType() == b2_staticBody;
         if (is_static) wake_body_overlapping(rb->body);
@@ -2148,6 +2211,8 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         }
         rb->synced = p;
         rb->has_synced = true;
+        rb->synced_transform_pose = p;
+        rb->has_synced_transform_pose = true;
         rb->synced_pose_seq++;
         rb->interp_valid = false;
         rb->interp_displayed = false;
@@ -2332,36 +2397,53 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
     Pose host_pose;
     if (c->own_body) {
         host_pose = transform_pose(t);
-        const b2Vec2 bp = c->host->GetPosition();
-        if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()})) {
-            wake_overlapping(c);
-            c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
-            wake_overlapping(c);
-            mark_step_col_dirty(c);
-        }
     } else {
         host_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
     }
     const bool reshaped = c->built_version != c->shape_version;
-    const Affine rel = collider_relative_affine(c, t, body_t, host_pose, w);
-    if (reshaped || (affine_differs(rel, c->built_relative) && !shape_pose_equivalent(c, rel, c->built_relative))) {
-        // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
-        static profile::Counter* p_rebuild = nullptr;
-        profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
-        if (reshaped) {
-            rebuild_shape(c);
-        } else {
-            // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+    const bool pose_valid = pose_is_finite(host_pose) && affine_is_finite(w);
+    if (!pose_valid) {
+        if (c->built_pose_valid || !c->fixtures.empty()) {
             wake_overlapping(c);
             const KnownPose known{w, host_pose, c->own_body};
             rebuild_fixtures_in_place(c, rb, &known);
-            wake_overlapping(c);
+        } else {
+            c->built_version = c->shape_version;
+            c->built_layer = c->game_object->layer;
         }
-    } else if (c->game_object->layer != c->built_layer) {
-        c->built_layer = c->game_object->layer;
-        for (b2Fixture* f : c->fixtures) f->Refilter();
-        wake_overlapping(c);
-        invalidate_step_cols();
+    } else {
+        if (c->own_body && c->built_pose_valid) {
+            const b2Vec2 bp = c->host->GetPosition();
+            if (host_pose.x != bp.x || host_pose.y != bp.y ||
+                !(std::fabs(wrap_angle(host_pose.angle - c->host->GetAngle())) <= 1e-6f)) {
+                wake_overlapping(c);
+                c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+                wake_overlapping(c);
+                mark_step_col_dirty(c);
+            }
+        }
+        const Affine rel = relative_to(host_pose, w);
+        const bool rel_valid = affine_is_finite(rel);
+        if (!c->built_pose_valid || !rel_valid || reshaped ||
+            (affine_differs(rel, c->built_relative) && !shape_pose_equivalent(c, rel, c->built_relative))) {
+            // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
+            static profile::Counter* p_rebuild = nullptr;
+            profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
+            if (reshaped) {
+                rebuild_shape(c);
+            } else {
+                // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+                wake_overlapping(c);
+                const KnownPose known{w, host_pose, c->own_body};
+                rebuild_fixtures_in_place(c, rb, &known);
+                wake_overlapping(c);
+            }
+        } else if (c->game_object->layer != c->built_layer) {
+            c->built_layer = c->game_object->layer;
+            for (b2Fixture* f : c->fixtures) f->Refilter();
+            wake_overlapping(c);
+            invalidate_step_cols();
+        }
     }
     if (cache_on && c->host) {
         c->synced_transform_version = wv;
@@ -2488,6 +2570,7 @@ void sync(bool poses, bool for_step) {
                 rb->written_version = 0;
                 rb->pose_written_version = 0;
                 rb->has_synced = false;
+                rb->has_synced_transform_pose = false;
                 rb->has_synced_joint_basis = false;
                 rb->has_synced_body_basis = false;
                 rb->interp_valid = false;
@@ -4770,6 +4853,7 @@ void step(float dt, uint32_t layers) {
         for (const auto& [depth, rb] : g_write_order) {
             b2Body* b = rb->body;
             if (!b || !b->IsEnabled() || (b->GetType() == b2_staticBody && !rb->body_pose_dirty)) {
+                if (rb->interp_displayed) rb->has_synced_transform_pose = false;
                 rb->interp_valid = false;
                 rb->interp_displayed = false;
                 rb->interp_written_version = 0;
@@ -4777,6 +4861,14 @@ void step(float dt, uint32_t layers) {
             }
             const b2Vec2 p = b->GetPosition();
             const float ang = b->GetAngle();
+            if (!rb->has_synced || !pose_is_finite(rb->synced) || !std::isfinite(p.x) || !std::isfinite(p.y) ||
+                !std::isfinite(ang)) {
+                if (rb->interp_displayed) rb->has_synced_transform_pose = false;
+                rb->interp_valid = false;
+                rb->interp_displayed = false;
+                rb->interp_written_version = 0;
+                continue;
+            }
             if (cache_on && !b->IsAwake() && !rb->body_pose_dirty && !rb->interp_displayed && rb->has_synced &&
                 p.x == rb->synced.x && p.y == rb->synced.y &&
                 (ang == rb->synced.angle || wrap_angle(ang) == rb->synced.angle) &&
@@ -4864,6 +4956,7 @@ void interpolate(double time) {
         if (!rb->interp_valid) continue;
         if (rb->interpolation == 0 || !rb->body || !rb->body->IsEnabled() ||
             rb->body->GetType() == b2_staticBody || !body_wanted(rb)) {
+            if (rb->interp_displayed) rb->has_synced_transform_pose = false;
             rb->interp_valid = false;
             rb->interp_displayed = false;
             rb->interp_written_version = 0;
@@ -4871,6 +4964,7 @@ void interpolate(double time) {
         }
         Transform* tr = transform_of(rb);
         if (!tr) {
+            if (rb->interp_displayed) rb->has_synced_transform_pose = false;
             rb->interp_valid = false;
             rb->interp_displayed = false;
             rb->interp_written_version = 0;
@@ -4880,8 +4974,8 @@ void interpolate(double time) {
         const uint64_t wv = effective_world_version(tr, epoch);
         const uint64_t expected_ver = rb->interp_displayed ? rb->interp_written_version : rb->written_version;
         if (expected_ver == 0 || expected_ver != wv) {
-            const Pose& expected_pose = rb->interp_displayed ? rb->interp_displayed_pose : rb->synced;
-            if ((!rb->interp_displayed && !rb->has_synced) || pose_differs(transform_pose(tr), expected_pose)) {
+            if (!rb->has_synced_transform_pose || transform_pose_changed(transform_pose(tr), rb->synced_transform_pose)) {
+                if (rb->interp_displayed) rb->has_synced_transform_pose = false;
                 rb->interp_valid = false;
                 rb->interp_displayed = false;
                 rb->interp_written_version = 0;
@@ -4935,6 +5029,7 @@ void reset_interpolation() {
         rb->interp_displayed = false;
         Transform* tr = transform_of(rb);
         if (!tr || !rb->body || !rb->body->IsEnabled() || rb->body->GetType() == b2_staticBody || !body_wanted(rb)) {
+            rb->has_synced_transform_pose = false;
             rb->interp_valid = false;
             rb->interp_written_version = 0;
             continue;
@@ -4942,8 +5037,9 @@ void reset_interpolation() {
         if (epoch == 0) epoch = ++g_world_version_epoch;
         const uint64_t wv = effective_world_version(tr, epoch);
         if (rb->interp_written_version == 0 || rb->interp_written_version != wv) {
-            if (pose_differs(transform_pose(tr), rb->interp_displayed_pose)) {
+            if (!rb->has_synced_transform_pose || transform_pose_changed(transform_pose(tr), rb->synced_transform_pose)) {
                 // Script externally edited Transform between interpolate() and EarlyUpdate: keep the edit.
+                rb->has_synced_transform_pose = false;
                 rb->interp_valid = false;
                 rb->interp_written_version = 0;
                 continue;
@@ -5171,6 +5267,8 @@ void set_body_position(Rigidbody2D* rb, Vector2 p) {
     if (Transform* t = transform_of(rb)) {
         rb->synced = transform_pose(t);
         rb->has_synced = true;
+        rb->synced_transform_pose = rb->synced;
+        rb->has_synced_transform_pose = pose_is_finite(rb->synced);
         rb->synced_transform_version = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
@@ -5206,6 +5304,8 @@ void set_body_angle(Rigidbody2D* rb, float radians) {
     if (Transform* t = transform_of(rb)) {
         rb->synced = transform_pose(t);
         rb->has_synced = true;
+        rb->synced_transform_pose = rb->synced;
+        rb->has_synced_transform_pose = pose_is_finite(rb->synced);
         rb->synced_transform_version = 0;
         rb->written_version = 0;
         rb->accounted_version = 0;
