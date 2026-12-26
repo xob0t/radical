@@ -2083,7 +2083,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 sb.AppendLine("static int32_t dn2cpp_radical_stream_read(Dn2CppObject* _s, Dn2CppArrayN* _buf, int32_t _off, int32_t _cnt)");
                 sb.AppendLine("{");
                 sb.AppendLine("    if (!_s || !_s->type || !_s->type->vtable) dn2cpp_throw_argument_null_param(\"serializationStream\");");
-                sb.AppendLine($"    auto _fn = reinterpret_cast<int32_t(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(_s->type->vtable[{readPhysSlot}]);");
+                sb.AppendLine($"    auto _fn = reinterpret_cast<int32_t(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(const_cast<void*>(_s->type->vtable[{readPhysSlot}]));");
                 sb.AppendLine("    return _fn(_s, _buf, _off, _cnt);");
                 sb.AppendLine("}");
                 streamReadFn = "&dn2cpp_radical_stream_read";
@@ -2093,7 +2093,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 sb.AppendLine("static void dn2cpp_radical_stream_write(Dn2CppObject* _s, Dn2CppArrayN* _buf, int32_t _off, int32_t _cnt)");
                 sb.AppendLine("{");
                 sb.AppendLine("    if (!_s || !_s->type || !_s->type->vtable) dn2cpp_throw_argument_null_param(\"serializationStream\");");
-                sb.AppendLine($"    auto _fn = reinterpret_cast<void(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(_s->type->vtable[{writePhysSlot}]);");
+                sb.AppendLine($"    auto _fn = reinterpret_cast<void(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(const_cast<void*>(_s->type->vtable[{writePhysSlot}]));");
                 sb.AppendLine("    _fn(_s, _buf, _off, _cnt);");
                 sb.AppendLine("}");
                 streamWriteFn = "&dn2cpp_radical_stream_write";

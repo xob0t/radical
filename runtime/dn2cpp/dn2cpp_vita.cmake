@@ -15,7 +15,8 @@
 
 set(DN2CPP_ROOT "" CACHE PATH "dn2cpp repository root (runtime/core, third_party/bdwgc-upstream and third_party/zlib)")
 set(VITA_GC_DIR "" CACHE PATH "Radical's PS Vita GC platform layer (default: runtime/dn2cpp/gc)")
-set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "optimization flags for dn2cpp runtime and generated code")
+set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "optimization flags for dn2cpp runtime and hot generated code")
+set(RADICAL_DN2CPP_COLD_OPT "" CACHE STRING "optional optimization flags for cold generated TUs (generated_data_*, generated.cpp, generated_radmeta_*, generated_radinv_*)")
 set(RADICAL_MIN_THREAD_STACK_KB "64" CACHE STRING "smallest thread stack allowed by sceKernelCreateThread wrap, in KiB")
 
 if(NOT DN2CPP_ROOT)
@@ -54,13 +55,20 @@ set(RADICAL_DN2CPP_INCLUDES
 )
 
 separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
-set(RADICAL_DN2CPP_COMMON_FLAGS
-  ${_DN_OPT_LIST} -ffunction-sections -fdata-sections
-  -fno-strict-aliasing -fno-strict-overflow -fwrapv -ffp-contract=off
+set(RADICAL_DN2CPP_ABI_FLAGS
+  -ffunction-sections -fdata-sections
+  -fno-strict-aliasing -fwrapv -ffp-contract=off
   -fno-math-errno -fno-trapping-math -fexceptions
+)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  list(APPEND RADICAL_DN2CPP_ABI_FLAGS -fno-strict-overflow)
+endif()
+set(RADICAL_DN2CPP_COMMON_FLAGS
+  ${_DN_OPT_LIST} ${RADICAL_DN2CPP_ABI_FLAGS}
 )
 set(RADICAL_DN2CPP_FLAGS ${RADICAL_DN2CPP_COMMON_FLAGS} -g)
 
+if(NOT RADICAL_VITA_PREBUILT_ENGINE_SDK)
 # ---- Upstream MIT bdwgc 8.2.8 + Radical's PS Vita stop-the-world & memblock arena ----
 add_library(dn2cpp_vita_gc STATIC "${_RAD_DN}/dn2cpp_vita_gc.c")
 target_include_directories(dn2cpp_vita_gc PRIVATE
@@ -105,12 +113,13 @@ target_compile_definitions(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_DEFINES})
 target_compile_definitions(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_GC_MODE_DEFINES} DN2CPP_USE_ZLIB=1)
 target_compile_options(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_FLAGS} -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function)
 if(RADICAL_VITA_LTO)
-  # Keep the dn2cpp runtime out of LTO so GCC whole-program ipa.cc analysis cannot drop stores to
+  # Keep the dn2cpp runtime out of LTO so whole-program LTO analysis cannot drop stores to
   # write-only DN2CPP_GC_STATIC_ROOT globals that only Boehm GC scans via dn2cpp_roots, and so
   # dn2cpp's -O2/-fwrapv/-fno-strict-aliasing flags stay separate from the engine's LTO link.
   target_compile_options(dn2cpp_vita_runtime PRIVATE -fno-lto)
 endif()
 set_target_properties(dn2cpp_vita_runtime PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
+endif()
 
 # Effective compile options for generated game code (shared with the ABI fingerprint below).
 set(RADICAL_DN2CPP_GAME_CODE_OPTIONS
@@ -124,39 +133,10 @@ if(RADICAL_VITA_LTO)
   list(APPEND RADICAL_DN2CPP_GAME_CODE_OPTIONS -fno-lto)
 endif()
 
-# Computes a SHA-256 fingerprint of everything that affects the binary ABI of libradical_game_code.a:
-# the Radical/dn2cpp/bdwgc headers that generated code includes, the compiler and target, and the
-# effective compile defines and flags (including -fno-lto). Every hashed header is registered in
-# CMAKE_CONFIGURE_DEPENDS so incremental builds re-run configure and catch ABI changes.
-function(radical_dn2cpp_game_code_abi_fingerprint out_var)
-  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt_upper)
-  get_directory_property(_dir_defs COMPILE_DEFINITIONS)
-  get_directory_property(_dir_opts COMPILE_OPTIONS)
-  if(RADICAL_VITA_LTO)
-    set(_vita_lto_norm "1")
-  else()
-    set(_vita_lto_norm "0")
-  endif()
-  set(_fp "radical_vita_game_code_abi_v1\n")
-  string(APPEND _fp
-    "system=${CMAKE_SYSTEM_NAME}\n"
-    "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
-    "isa=${_VITA_ISA_MODE}\n"
-    "compiler_id=${CMAKE_CXX_COMPILER_ID}\n"
-    "compiler_ver=${CMAKE_CXX_COMPILER_VERSION}\n"
-    "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
-    "build_type=${CMAKE_BUILD_TYPE}\n"
-    "cxx_flags=${CMAKE_CXX_FLAGS}\n"
-    "cxx_flags_cfg=${CMAKE_CXX_FLAGS_${_bt_upper}}\n"
-    "dir_defs=${_dir_defs}\n"
-    "dir_opts=${_dir_opts}\n"
-    "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
-    "game_code_options=${RADICAL_DN2CPP_GAME_CODE_OPTIONS}\n"
-    "vita_lto=${_vita_lto_norm}\n"
-    "cxx_standard=17\n"
-    "cxx_extensions=ON\n"
-  )
-
+# Collects sorted "relpath=sha256" lines for every Radical/dn2cpp/bdwgc header that affects
+# the managed-to-native binary ABI, registering each file in CMAKE_CONFIGURE_DEPENDS so
+# incremental builds re-run configure and catch ABI changes.
+function(_radical_dn2cpp_collect_abi_header_entries out_var)
   set(_abi_entries "")
   set(_il2cpp_hdr "${CMAKE_SOURCE_DIR}/runtime/scripting/il2cpp_api.h")
   if(EXISTS "${_il2cpp_hdr}")
@@ -186,6 +166,140 @@ function(radical_dn2cpp_game_code_abi_fingerprint out_var)
   endforeach()
 
   list(SORT _abi_entries)
+  set(${out_var} "${_abi_entries}" PARENT_SCOPE)
+endfunction()
+
+# Strips only explicitly non-ABI flags (optimization level, debug info, warnings/diagnostics,
+# and include/sysroot/prefix paths) from a compiler flag string so any ABI-affecting flag or
+# macro (-mfloat-abi=*, -mfpu=*, -mcpu=*, -fshort-enums, -D*, -U*, -std=*, etc.) is hashed.
+function(_radical_dn2cpp_filter_compat_flags out_var raw_flags)
+  set(_kept)
+  separate_arguments(_tokens UNIX_COMMAND "${raw_flags}")
+  set(_skip_next FALSE)
+  foreach(_tok IN LISTS _tokens)
+    if(_skip_next)
+      set(_skip_next FALSE)
+      continue()
+    endif()
+    if(_tok MATCHES "^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot)$")
+      set(_skip_next TRUE)
+      continue()
+    endif()
+    if(_tok MATCHES "^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot=|-ffile-prefix-map=|-fdebug-prefix-map=|-fmacro-prefix-map=)"
+       OR _tok MATCHES "^-O([0-3szg]|fast)?$"
+       OR _tok MATCHES "^-g([0-3]|gdb[0-3]?|dwarf(-[0-9])?|z(=.*)?|split-dwarf)?$"
+       OR (_tok MATCHES "^-W" AND NOT _tok MATCHES "^-W[pal],")
+       OR _tok MATCHES "^(-w$|-f(no-)?(color-diagnostics|diagnostics-)|-Qunused-arguments$|-pipe$)")
+      continue()
+    endif()
+    list(APPEND _kept "${_tok}")
+  endforeach()
+  set(${out_var} "${_kept}" PARENT_SCOPE)
+endfunction()
+
+# Computes a strict binary-compatibility ABI fingerprint for matching a prebuilt Radical Vita
+# Engine SDK against a game build. Hashes everything affecting binary ABI (system, processor,
+# ISA/tune/FPU modes, compiler ID & major version, target triple, effective C/C++ global and
+# per-configuration ABI flags & definitions, directory compile options/definitions, dn2cpp
+# defines and non-opt ABI flags, any non-optimization flags injected via RADICAL_DN2CPP_OPT /
+# RADICAL_DN2CPP_COLD_OPT, LTO mode, C++ standard, and all Radical/dn2cpp/bdwgc/il2cpp_api.h
+# headers) while excluding only explicitly permitted optimization, debug/warning, and sysroot
+# include path flags.
+function(radical_dn2cpp_game_code_compat_abi_fingerprint out_var)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt_upper)
+  get_directory_property(_dir_defs COMPILE_DEFINITIONS)
+  get_directory_property(_dir_opts COMPILE_OPTIONS)
+  if(RADICAL_VITA_LTO)
+    set(_vita_lto_norm "1")
+  else()
+    set(_vita_lto_norm "0")
+  endif()
+  string(REGEX REPLACE "^([0-9]+).*$" "\\1" _compiler_major "${CMAKE_CXX_COMPILER_VERSION}")
+  set(_c_all "${CMAKE_C_FLAGS}")
+  set(_cxx_all "${CMAKE_CXX_FLAGS}")
+  if(_bt_upper)
+    string(APPEND _c_all " ${CMAKE_C_FLAGS_${_bt_upper}}")
+    string(APPEND _cxx_all " ${CMAKE_CXX_FLAGS_${_bt_upper}}")
+  endif()
+  _radical_dn2cpp_filter_compat_flags(_abi_c_flags "${_c_all}")
+  _radical_dn2cpp_filter_compat_flags(_abi_cxx_flags "${_cxx_all}")
+  _radical_dn2cpp_filter_compat_flags(_abi_dn2cpp_opt "${RADICAL_DN2CPP_OPT}")
+  _radical_dn2cpp_filter_compat_flags(_abi_dn2cpp_cold_opt "${RADICAL_DN2CPP_COLD_OPT}")
+  set(_abi_dir_opts)
+  foreach(_opt IN LISTS _dir_opts)
+    _radical_dn2cpp_filter_compat_flags(_opt_kept "${_opt}")
+    if(_opt_kept)
+      list(APPEND _abi_dir_opts "${_opt_kept}")
+    endif()
+  endforeach()
+  set(_fp "radical_vita_sdk_compat_abi_v3\n")
+  string(APPEND _fp
+    "system=${CMAKE_SYSTEM_NAME}\n"
+    "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
+    "isa=${_VITA_ISA_MODE}\n"
+    "tune=${_VITA_TUNE_MODE}\n"
+    "fpu=${_VITA_FPU_MODE}\n"
+    "compiler_id=${CMAKE_CXX_COMPILER_ID}\n"
+    "compiler_major=${_compiler_major}\n"
+    "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
+    "abi_c_flags=${_abi_c_flags}\n"
+    "abi_cxx_flags=${_abi_cxx_flags}\n"
+    "abi_dn2cpp_opt=${_abi_dn2cpp_opt}\n"
+    "abi_dn2cpp_cold_opt=${_abi_dn2cpp_cold_opt}\n"
+    "abi_dir_opts=${_abi_dir_opts}\n"
+    "dir_defs=${_dir_defs}\n"
+    "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
+    "dn2cpp_abi_flags=${RADICAL_DN2CPP_ABI_FLAGS}\n"
+    "vita_lto=${_vita_lto_norm}\n"
+    "vita_lto_flag=${RADICAL_VITA_LTO_FLAG}\n"
+    "cxx_standard=17\n"
+    "cxx_extensions=ON\n"
+  )
+
+  _radical_dn2cpp_collect_abi_header_entries(_abi_entries)
+  foreach(_entry IN LISTS _abi_entries)
+    string(APPEND _fp "${_entry}\n")
+  endforeach()
+
+  string(SHA256 _digest "${_fp}")
+  set(${out_var} "${_digest}" PARENT_SCOPE)
+endfunction()
+
+# Computes a SHA-256 fingerprint of everything that affects the binary ABI of libradical_game_code.a:
+# the Radical/dn2cpp/bdwgc headers that generated code includes, the compiler and target, and the
+# effective compile defines and flags (including -fno-lto). Every hashed header is registered in
+# CMAKE_CONFIGURE_DEPENDS so incremental builds re-run configure and catch ABI changes.
+function(radical_dn2cpp_game_code_abi_fingerprint out_var)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt_upper)
+  get_directory_property(_dir_defs COMPILE_DEFINITIONS)
+  get_directory_property(_dir_opts COMPILE_OPTIONS)
+  if(RADICAL_VITA_LTO)
+    set(_vita_lto_norm "1")
+  else()
+    set(_vita_lto_norm "0")
+  endif()
+  set(_fp "radical_vita_game_code_abi_v1\n")
+  string(APPEND _fp
+    "system=${CMAKE_SYSTEM_NAME}\n"
+    "processor=${CMAKE_SYSTEM_PROCESSOR}\n"
+    "isa=${_VITA_ISA_MODE}\n"
+    "compiler_id=${CMAKE_CXX_COMPILER_ID}\n"
+    "compiler_ver=${CMAKE_CXX_COMPILER_VERSION}\n"
+    "compiler_target=${CMAKE_CXX_COMPILER_TARGET}\n"
+    "build_type=${CMAKE_BUILD_TYPE}\n"
+    "cxx_flags=${CMAKE_CXX_FLAGS}\n"
+    "cxx_flags_cfg=${CMAKE_CXX_FLAGS_${_bt_upper}}\n"
+    "dir_defs=${_dir_defs}\n"
+    "dir_opts=${_dir_opts}\n"
+    "dn2cpp_defines=${RADICAL_DN2CPP_DEFINES}\n"
+    "game_code_options=${RADICAL_DN2CPP_GAME_CODE_OPTIONS}\n"
+    "game_code_cold_opt=${RADICAL_DN2CPP_COLD_OPT}\n"
+    "vita_lto=${_vita_lto_norm}\n"
+    "cxx_standard=17\n"
+    "cxx_extensions=ON\n"
+  )
+
+  _radical_dn2cpp_collect_abi_header_entries(_abi_entries)
   foreach(_entry IN LISTS _abi_entries)
     string(APPEND _fp "${_entry}\n")
   endforeach()
@@ -199,7 +313,50 @@ function(radical_dn2cpp_generated target dir)
   if(NOT _gen_srcs)
     message(FATAL_ERROR "no dn2cpp output (generated*.cpp) in ${dir}")
   endif()
-  add_library(${target} STATIC ${_gen_srcs})
+  set(_hot_srcs)
+  set(_cold_srcs)
+  if(RADICAL_DN2CPP_COLD_OPT)
+    foreach(_src IN LISTS _gen_srcs)
+      get_filename_component(_base "${_src}" NAME)
+      if(_base MATCHES "^(generated\\.cpp|generated_data_.*\\.cpp|generated_radmeta_.*\\.cpp|generated_radinv_.*\\.cpp|generated_platform_isa\\.cpp)$")
+        list(APPEND _cold_srcs "${_src}")
+      else()
+        list(APPEND _hot_srcs "${_src}")
+      endif()
+    endforeach()
+  else()
+    set(_hot_srcs ${_gen_srcs})
+  endif()
+
+  # Under Clang, a PCH compiled with -O2 can be reused by -O1 TUs (both define __OPTIMIZE__=1
+  # and neither defines __OPTIMIZE_SIZE__), but -Os/-Oz/-O0 change predefined macros and need
+  # their own PCH on a companion OBJECT library so cold TUs still benefit from generated.h.pch.
+  set(_split_cold_pch FALSE)
+  if(_cold_srcs)
+    separate_arguments(_cold_opt_list UNIX_COMMAND "${RADICAL_DN2CPP_COLD_OPT}")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
+       (RADICAL_DN2CPP_COLD_OPT MATCHES "(^| )-O[s0z]( |$)" OR RADICAL_DN2CPP_OPT MATCHES "(^| )-O[s0z]( |$)"))
+      set(_split_cold_pch TRUE)
+    endif()
+  endif()
+
+  if(_split_cold_pch)
+    set(_cold_target "${target}_cold")
+    add_library(${_cold_target} OBJECT ${_cold_srcs})
+    target_include_directories(${_cold_target} PRIVATE ${RADICAL_DN2CPP_INCLUDES} "${dir}")
+    target_compile_definitions(${_cold_target} PRIVATE ${RADICAL_DN2CPP_DEFINES})
+    target_compile_options(${_cold_target} PRIVATE ${RADICAL_DN2CPP_GAME_CODE_OPTIONS} ${_cold_opt_list})
+    set_target_properties(${_cold_target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
+    if(EXISTS "${dir}/generated.h")
+      target_precompile_headers(${_cold_target} PRIVATE "${dir}/generated.h")
+    endif()
+    add_library(${target} STATIC ${_hot_srcs} $<TARGET_OBJECTS:${_cold_target}>)
+  else()
+    add_library(${target} STATIC ${_gen_srcs})
+    if(_cold_srcs)
+      set_source_files_properties(${_cold_srcs} PROPERTIES COMPILE_OPTIONS "${_cold_opt_list}")
+    endif()
+  endif()
   target_include_directories(${target} PRIVATE ${RADICAL_DN2CPP_INCLUDES} "${dir}")
   target_compile_definitions(${target} PRIVATE ${RADICAL_DN2CPP_DEFINES})
   # Generated C++ is compiled without DWARF (-g0): on full-sized games (500+ TUs / 60k+ types),
@@ -209,6 +366,11 @@ function(radical_dn2cpp_generated target dir)
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
   if(EXISTS "${dir}/generated.h")
     target_precompile_headers(${target} PRIVATE "${dir}/generated.h")
+  endif()
+  if(_cold_srcs)
+    list(LENGTH _hot_srcs _n_hot)
+    list(LENGTH _cold_srcs _n_cold)
+    message(STATUS "dn2cpp tiered opt (${target}): ${_n_hot} hot TUs at '${RADICAL_DN2CPP_OPT}', ${_n_cold} cold TUs at '${RADICAL_DN2CPP_COLD_OPT}' (separate cold PCH=${_split_cold_pch})")
   endif()
   # Write a sidecar ABI fingerprint stamp beside the built archive so RADICAL_VITA_PREBUILT_GAME_CODE
   # can reject stale archives across ABI header, compiler, or flag changes.

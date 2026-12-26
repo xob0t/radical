@@ -83,7 +83,9 @@ void log_enter_emergency();
 // Returns false when the line was dropped (a *_NOWAIT line that found no room), or when it is an
 // Error or RESULT line the file didn't take. Lines that aren't written through return true.
 bool logf(LogLevel level, const char* tag, const char* fmt, ...)
-#if defined(__GNUC__)
+#if defined(__clang__)
+    __attribute__((format(printf, 3, 4)))
+#elif defined(__GNUC__)
     __attribute__((format(gnu_printf, 3, 4)))
 #endif
     ;
@@ -94,7 +96,9 @@ bool logf(LogLevel level, const char* tag, const char* fmt, ...)
 // In async mode, briefly spins on queue-lock contention before dropping so brief contention does not
 // drop lines when room is available.
 bool logf_nowait(LogLevel level, const char* tag, const char* fmt, ...)
-#if defined(__GNUC__)
+#if defined(__clang__)
+    __attribute__((format(printf, 3, 4)))
+#elif defined(__GNUC__)
     __attribute__((format(gnu_printf, 3, 4)))
 #endif
     ;
@@ -125,12 +129,16 @@ bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, c
 // Bounded keyed logging: emits the line at most once per distinct key at `site` (capped at kLogOnceKeyCap keys
 // per reset epoch). Returns true if this call claimed `key` and logged the line.
 bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, uint64_t key, const char* fmt, ...)
-#if defined(__GNUC__)
+#if defined(__clang__)
+    __attribute__((format(printf, 5, 6)))
+#elif defined(__GNUC__)
     __attribute__((format(gnu_printf, 5, 6)))
 #endif
     ;
 bool log_once_key(LogOnceKeySite& site, LogLevel level, const char* tag, const char* key, const char* fmt, ...)
-#if defined(__GNUC__)
+#if defined(__clang__)
+    __attribute__((format(printf, 5, 6)))
+#elif defined(__GNUC__)
     __attribute__((format(gnu_printf, 5, 6)))
 #endif
     ;
