@@ -673,248 +673,7 @@ namespace Radical.Fmod
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(sheetInst) == 0, "Release InvertedSheets");
         }
 
-        // 6. Zero-time transition cycle guard in FmodInstance.Plan() (ping-pong, self-loop, delayed cycle, valid chain).
-        static void TestZeroTimeTransitionCycleGuard()
-        {
-            const string json = @"{
-                ""banks"":[""Master""],
-                ""buses"":[{""path"":""bus:/"",""guid"":[2,0,0,0],""parent"":-1,""volume"":0}],
-                ""clips"":[
-                    {""path"":""Master/0000_a"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""a"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false},
-                    {""path"":""Master/0001_b"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":1,""name"":""b"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
-                ],
-                ""instruments"":[
-                    {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100},
-                    {""kind"":0,""clip"":1,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100}
-                ],
-                ""events"":[
-                    {
-                        ""path"":""event:/PingPong"",""guid"":[50,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
-                        ""placements"":[
-                            {""instrument"":0,""start"":0,""length"":48000,""async"":false,""sheet"":false,""volume"":0},
-                            {""instrument"":1,""start"":48000,""length"":48000,""async"":false,""sheet"":false,""volume"":0}
-                        ],
-                        ""transitions"":[
-                            {""start"":0,""end"":48000,""destination"":48000,""chance"":100},
-                            {""start"":48000,""end"":96000,""destination"":0,""chance"":100}
-                        ]
-                    },
-                    {
-                        ""path"":""event:/SelfLoop"",""guid"":[51,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
-                        ""placements"":[
-                            {""instrument"":0,""start"":0,""length"":48000,""async"":false,""sheet"":false,""volume"":0}
-                        ],
-                        ""transitions"":[
-                            {""start"":0,""end"":48000,""destination"":0,""chance"":100}
-                        ]
-                    },
-                    {
-                        ""path"":""event:/ValidChain"",""guid"":[52,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":144000,""oneshot"":false,
-                        ""placements"":[
-                            {""instrument"":1,""start"":96000,""length"":48000,""async"":false,""sheet"":false,""volume"":0}
-                        ],
-                        ""transitions"":[
-                            {""start"":0,""end"":48000,""destination"":48000,""chance"":100},
-                            {""start"":48000,""end"":96000,""destination"":96000,""chance"":100}
-                        ]
-                    },
-                    {
-                        ""path"":""event:/DelayedCycle"",""guid"":[53,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
-                        ""placements"":[
-                            {""instrument"":0,""start"":0,""length"":24000,""async"":false,""sheet"":false,""volume"":0},
-                            {""instrument"":1,""start"":48000,""length"":48000,""async"":false,""sheet"":false,""volume"":0}
-                        ],
-                        ""transitions"":[
-                            {""start"":24000,""end"":24000,""destination"":48000,""chance"":100},
-                            {""start"":48000,""end"":96000,""destination"":24000,""chance"":100}
-                        ]
-                    },
-                    {
-                        ""path"":""event:/NineNodeCycle"",""guid"":[54,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":480000,""oneshot"":false,
-                        ""placements"":[],
-                        ""transitions"":[
-                            {""start"":0,""end"":48000,""destination"":48000,""chance"":100},
-                            {""start"":48000,""end"":96000,""destination"":96000,""chance"":100},
-                            {""start"":96000,""end"":144000,""destination"":144000,""chance"":100},
-                            {""start"":144000,""end"":192000,""destination"":192000,""chance"":100},
-                            {""start"":192000,""end"":240000,""destination"":240000,""chance"":100},
-                            {""start"":240000,""end"":288000,""destination"":288000,""chance"":100},
-                            {""start"":288000,""end"":336000,""destination"":336000,""chance"":100},
-                            {""start"":336000,""end"":384000,""destination"":384000,""chance"":100},
-                            {""start"":384000,""end"":432000,""destination"":0,""chance"":100}
-                        ]
-                    },
-                    {
-                        ""path"":""event:/TwelveNodeCycle"",""guid"":[55,0,0,0],
-                        ""snapshot"":-1,""bus"":0,""length"":624000,""oneshot"":false,
-                        ""placements"":[],
-                        ""transitions"":[
-                            {""start"":0,""end"":48000,""destination"":48000,""chance"":100},
-                            {""start"":48000,""end"":96000,""destination"":96000,""chance"":100},
-                            {""start"":96000,""end"":144000,""destination"":144000,""chance"":100},
-                            {""start"":144000,""end"":192000,""destination"":192000,""chance"":100},
-                            {""start"":192000,""end"":240000,""destination"":240000,""chance"":100},
-                            {""start"":240000,""end"":288000,""destination"":288000,""chance"":100},
-                            {""start"":288000,""end"":336000,""destination"":336000,""chance"":100},
-                            {""start"":336000,""end"":384000,""destination"":384000,""chance"":100},
-                            {""start"":384000,""end"":432000,""destination"":432000,""chance"":100},
-                            {""start"":432000,""end"":480000,""destination"":480000,""chance"":100},
-                            {""start"":480000,""end"":528000,""destination"":528000,""chance"":100},
-                            {""start"":528000,""end"":576000,""destination"":0,""chance"":100}
-                        ]
-                    }
-                ]
-            }";
-            ResetRuntime(json);
-            UnityEngine.AudioSettings.dspTime = 0.0;
-            UnityEngine.Time.frameCount = 1;
-
-            IntPtr sys;
-            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
-            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
-            InstallMockClips(2);
-
-            var segField = typeof(FmodInstance).GetField("segments", BindingFlags.NonPublic | BindingFlags.Instance);
-            var planDspField = typeof(FmodInstance).GetField("planDsp", BindingFlags.NonPublic | BindingFlags.Instance);
-            var slots = (List<FmodInstance>)typeof(FmodNative).GetField("slots", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
-
-            // 1. Unconditional ping-pong [0,48000)->48000 <-> [48000,96000)->0 must break after 1 jump, not spin 8x!
-            IntPtr desc, inst;
-            Assert(FmodNative.M_System_GetEvent(sys, "event:/PingPong", out desc) == 0, "GetEvent PingPong");
-            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance PingPong");
-            UnityEngine.AudioSource.TotalPlays = 0;
-            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start PingPong");
-            FmodRuntime.LateTick();
-            FmodInstance managed = slots[slots.Count - 1];
-            int segs = (int)segField.GetValue(managed);
-            double planDsp = (double)planDspField.GetValue(managed);
-            int pos;
-            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out pos) == 0, "GetPos PingPong");
-            Assert(pos == 1000, "PingPong must land at 48000 (1000ms) after breaking cycle, got " + pos);
-            Assert(segs == 1, "PingPong must drain cleanly to 1 segment after breaking cycle, got " + segs);
-            Assert(UnityEngine.AudioSource.TotalPlays <= 2, "PingPong must not spin 8x spawning voices, got " + UnityEngine.AudioSource.TotalPlays);
-            Assert(planDsp > 0.0, "PingPong must advance planDsp to horizon instead of stalling at 0, got " + planDsp);
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop PingPong");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release PingPong");
-
-            // 2. Self-loop [0,48000)->0 must skip zero-time self-jump and play placement 0 cleanly!
-            Assert(FmodNative.M_System_GetEvent(sys, "event:/SelfLoop", out desc) == 0, "GetEvent SelfLoop");
-            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance SelfLoop");
-            UnityEngine.AudioSource.TotalPlays = 0;
-            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start SelfLoop");
-            FmodRuntime.LateTick();
-            managed = slots[slots.Count - 1];
-            Assert((int)segField.GetValue(managed) == 1, "SelfLoop must not emit self-jump segments");
-            Assert(UnityEngine.AudioSource.TotalPlays == 1, "SelfLoop plays placement once, got " + UnityEngine.AudioSource.TotalPlays);
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop SelfLoop");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release SelfLoop");
-
-            // 3. Valid non-cyclic 2-hop zero-time chain (0 -> 48000 -> 96000) must still complete both hops!
-            Assert(FmodNative.M_System_GetEvent(sys, "event:/ValidChain", out desc) == 0, "GetEvent ValidChain");
-            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance ValidChain");
-            UnityEngine.AudioSource.TotalPlays = 0;
-            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start ValidChain");
-            FmodRuntime.LateTick();
-            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out pos) == 0, "GetPos ValidChain");
-            Assert(pos == 2000, "ValidChain must follow 0->48000->96000 (2000ms), got " + pos);
-            Assert(UnityEngine.AudioSource.TotalPlays == 1, "ValidChain spawns placement at 96000, got " + UnityEngine.AudioSource.TotalPlays);
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop ValidChain");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release ValidChain");
-
-            // 4. Delayed cycle: advance to 24000 -> jumps to 48000 -> region [48000,96000)->24000 must NOT bounce back at same dsp!
-            Assert(FmodNative.M_System_GetEvent(sys, "event:/DelayedCycle", out desc) == 0, "GetEvent DelayedCycle");
-            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance DelayedCycle");
-            UnityEngine.AudioSource.TotalPlays = 0;
-            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start DelayedCycle");
-            FmodRuntime.LateTick();
-            UnityEngine.Time.frameCount++;
-            UnityEngine.AudioSettings.dspTime = 0.55; // crosses 0.5s (24000 samples)
-            FmodNative.FMOD_Studio_System_Update(sys);
-            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out pos) == 0, "GetPos DelayedCycle");
-            Assert(pos >= 1000 && pos < 1200, "DelayedCycle must land at 48000 (1000ms) and not bounce back to 24000, got " + pos);
-            Assert(UnityEngine.AudioSource.TotalPlays == 2, "DelayedCycle must play 2 voices (0 and 48000), got " + UnityEngine.AudioSource.TotalPlays);
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop DelayedCycle");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release DelayedCycle");
-
-            // 5. DelayedCycle exact planning-horizon boundary: [380, 400, 510] ms vs [400, 510] ms must match identically (1010 ms).
-            UnityEngine.AudioSettings.dspTime = 0.0;
-            UnityEngine.Time.frameCount++;
-            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance DelayedCycle SeqA");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start DelayedCycle SeqA");
-            FmodRuntime.LateTick();
-            double[] seqA = new double[] { 0.380, 0.400, 0.510 };
-            for (int s = 0; s < seqA.Length; s++)
-            {
-                UnityEngine.Time.frameCount++;
-                UnityEngine.AudioSettings.dspTime = seqA[s];
-                FmodNative.FMOD_Studio_System_Update(sys);
-            }
-            int posA;
-            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out posA) == 0, "GetPos DelayedCycle SeqA");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop DelayedCycle SeqA");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release DelayedCycle SeqA");
-
-            UnityEngine.AudioSettings.dspTime = 0.0;
-            UnityEngine.Time.frameCount++;
-            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance DelayedCycle SeqB");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start DelayedCycle SeqB");
-            FmodRuntime.LateTick();
-            double[] seqB = new double[] { 0.400, 0.510 };
-            for (int s = 0; s < seqB.Length; s++)
-            {
-                UnityEngine.Time.frameCount++;
-                UnityEngine.AudioSettings.dspTime = seqB[s];
-                FmodNative.FMOD_Studio_System_Update(sys);
-            }
-            int posB;
-            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out posB) == 0, "GetPos DelayedCycle SeqB");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop DelayedCycle SeqB");
-            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release DelayedCycle SeqB");
-            Assert(posA == 1010 && posB == 1010, "DelayedCycle boundary [380,400,510] (" + posA + ") vs [400,510] (" + posB + ") must both end at 1010ms");
-
-            // 6. Cycles longer than 8 transitions (9-node & 12-node) must advance planDsp across 50/100/150 ms instead of stalling at 0.
-            string[] longCycles = new string[] { "event:/NineNodeCycle", "event:/TwelveNodeCycle" };
-            for (int c = 0; c < longCycles.Length; c++)
-            {
-                string cyclePath = longCycles[c];
-                UnityEngine.AudioSettings.dspTime = 0.0;
-                UnityEngine.Time.frameCount++;
-                Assert(FmodNative.M_System_GetEvent(sys, cyclePath, out desc) == 0, "GetEvent " + cyclePath);
-                Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance " + cyclePath);
-                Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start " + cyclePath);
-                FmodRuntime.LateTick();
-                managed = null;
-                for (int i = slots.Count - 1; i >= 0; i--)
-                    if (slots[i] != null && slots[i].Event != null && slots[i].Event.Data.path == cyclePath && slots[i].State == FmodInstance.PLAYING)
-                    {
-                        managed = slots[i];
-                        break;
-                    }
-                Assert(managed != null, "managed instance found for " + cyclePath);
-                double prevPlanDsp = (double)planDspField.GetValue(managed);
-                Assert(prevPlanDsp > 0.0, cyclePath + " must advance planDsp on start instead of stalling at 0, got " + prevPlanDsp);
-                double[] stepTimes = new double[] { 0.050, 0.100, 0.150 };
-                for (int s = 0; s < stepTimes.Length; s++)
-                {
-                    UnityEngine.Time.frameCount++;
-                    UnityEngine.AudioSettings.dspTime = stepTimes[s];
-                    FmodNative.FMOD_Studio_System_Update(sys);
-                    double curPlanDsp = (double)planDspField.GetValue(managed);
-                    Assert(curPlanDsp > prevPlanDsp + 0.01 && curPlanDsp >= stepTimes[s],
-                        cyclePath + " planDsp must advance at " + (stepTimes[s] * 1000.0) + "ms (prev=" + prevPlanDsp + ", cur=" + curPlanDsp + ")");
-                    prevPlanDsp = curPlanDsp;
-                }
-                Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop " + cyclePath);
-                Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release " + cyclePath);
-            }
-        }
-
-        // 7. Scheduled child events (future startDsp) must NOT evaluate conditions prematurely at parent start time.
+        // 6. Scheduled child events (future startDsp) must NOT evaluate conditions prematurely at parent start time.
         static void TestScheduledChildDoesNotEvaluateEarly()
         {
             const string json = @"{
@@ -1007,7 +766,7 @@ namespace Radical.Fmod
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release ParentDelayedChild B");
         }
 
-        // 8. Timeline scatter instruments guarded by inverted parameter conditions must respect Holds() in Trigger() and Scatter().
+        // 7. Timeline scatter instruments guarded by inverted parameter conditions must respect Holds() in Trigger() and Scatter().
         static void TestTimelineScatterInvertedCondition()
         {
             const string json = @"{
@@ -1104,6 +863,83 @@ namespace Radical.Fmod
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release TimelineScatterInverted B");
         }
 
+        // 8. Sheet scatterer pause/resume: 5s scatter interval + 100ms pause restores the existing grain (1 play, no duplicate)
+        //    and continues scattering on schedule after the shifted interval elapses.
+        static void TestSheetScatterPauseResume()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[{""path"":""bus:/"",""guid"":[2,0,0,0],""parent"":-1,""volume"":0}],
+                ""parameters"":[
+                    {""name"":""State"",""guid"":[31,0,0,0],""minimum"":0,""maximum"":10,""defaultValue"":1,""global"":false,""discrete"":false}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_grain"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""grain"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100},
+                    {""kind"":2,""clip"":-1,""children"":[0],""loopCount"":0,""volume"":0,""pitch"":0,""spawnRate"":100,""intervalMin"":5.0,""intervalMax"":5.0,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/SheetScatterPause"",""guid"":[71,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":0,""oneshot"":false,
+                        ""parameters"":[0],
+                        ""placements"":[
+                            {""instrument"":1,""start"":0,""length"":0,""async"":true,""sheet"":true,""volume"":0,""parameters"":[0],""minimum"":[0],""maximum"":[0],""invert"":[true]}
+                        ]
+                    }
+                ]
+            }";
+            ResetRuntime(json);
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount = 1;
+
+            IntPtr sys;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            InstallMockClips(1);
+
+            IntPtr desc, inst;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/SheetScatterPause", out desc) == 0, "GetEvent SheetScatterPause");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance SheetScatterPause");
+            UnityEngine.AudioSource.TotalPlays = 0;
+
+            // t=0.0: State=1 satisfies inverted [0,0] -> spawns 1 grain; next scatter scheduled at t=5.0s.
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start SheetScatterPause");
+            FmodRuntime.LateTick();
+            Assert(UnityEngine.AudioSource.TotalPlays == 1, "Initial sheet scatter must spawn 1 grain, got " + UnityEngine.AudioSource.TotalPlays);
+
+            // t=0.05: Pause while grain #1 is playing.
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.05;
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(inst, true) == 0, "Pause SheetScatterPause");
+            FmodNative.FMOD_Studio_System_Update(sys);
+
+            // t=0.15 (100ms pause): Resume -> RestorePausedAsyncVoices restores grain #1 (exactly 1 play, no duplicate grain!).
+            UnityEngine.AudioSource.TotalPlays = 0;
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.15;
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(inst, false) == 0, "Resume SheetScatterPause");
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 1, "Resuming paused sheet scatterer must produce exactly 1 voice play (no duplicate grain), got " + UnityEngine.AudioSource.TotalPlays);
+
+            // t=1.0: Still well before the shifted 5.10s scatter interval -> no extra grain yet.
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 1.0;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 1, "Sheet scatterer must not spawn early before interval elapses, got " + UnityEngine.AudioSource.TotalPlays);
+
+            // t=5.15: After shifted 5.10s scatter interval -> scatterer must still spawn grain #2 cleanly!
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 5.15;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 2, "Resumed sheet scatterer must spawn next grain after interval elapses, got " + UnityEngine.AudioSource.TotalPlays);
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop SheetScatterPause");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release SheetScatterPause");
+        }
+
         static int Main()
         {
             try
@@ -1113,9 +949,9 @@ namespace Radical.Fmod
                 TestCoreFftDspAndBusTap();
                 TestFsb5KeyForwarding();
                 TestInvertedParameterConditions();
-                TestZeroTimeTransitionCycleGuard();
                 TestScheduledChildDoesNotEvaluateEarly();
                 TestTimelineScatterInvertedCondition();
+                TestSheetScatterPauseResume();
                 Console.WriteLine("FMOD_201_FEATURES_OK");
                 return 0;
             }

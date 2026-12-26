@@ -93,9 +93,6 @@ namespace Radical.Fmod
         float silentFor, stoppingFor, attackElapsed;
 
         readonly double[] segmentDsp = new double[8], segmentPos = new double[8];
-        readonly double[] zeroJumpPos = new double[9];
-        double zeroJumpDsp = double.NegativeInfinity;
-        int zeroJumpCount;
         int segments;
         double planDsp, planPos;
         double lastCallbackPos = -1.0;
@@ -351,7 +348,6 @@ namespace Radical.Fmod
                 snapshotUses[i] = null;
                 placementState[i] = new PlacementState { Leaf = -1 };
             }
-            ResetZeroJumps();
             pausedAsyncVoices.Clear();
             children.Clear();
             childGenerations.Clear();
@@ -366,6 +362,7 @@ namespace Radical.Fmod
         {
             for (int i = 0; i < placementState.Length; i++)
             {
+                spawnAt[i] = double.PositiveInfinity;
                 placementState[i].Leaf = -1;
                 placementState[i].OriginOffset = 0;
                 placementState[i].FadeInEnd = 0;
@@ -913,8 +910,7 @@ namespace Radical.Fmod
                 return;
             }
             if (started) Finish();
-            double currentDsp = AudioSettings.dspTime;
-            double now = Math.Max(dsp, currentDsp);
+            double now = Math.Max(dsp, AudioSettings.dspTime);
             bool standbyCap = UseStandbyCap(Event);
             bool isChild = Parent != null;
             int maxActive = FmodRuntime.EffectiveMaxActiveInstances(Event, isChild);
@@ -976,7 +972,7 @@ namespace Radical.Fmod
             else
             {
                 hasRunPlayback = true;
-                Restart(now, currentDsp, position, true);
+                Restart(now, position, true);
             }
         }
 
@@ -1182,15 +1178,10 @@ namespace Radical.Fmod
             segmentPos[0] = pos;
             planDsp = now;
             planPos = pos;
-            ResetZeroJumps();
             landed = true;
             includeStart = true;
             timelineDone = false;
-            for (int i = 0; i < active.Length; i++)
-            {
-                active[i] = false;
-                spawnAt[i] = double.PositiveInfinity;
-            }
+            for (int i = 0; i < active.Length; i++) active[i] = false;
             return true;
         }
 
@@ -1215,14 +1206,13 @@ namespace Radical.Fmod
             }
             soughtWhilePaused = false;
             StopEverything();
-            double now = AudioSettings.dspTime;
-            Restart(now, now, position, true);
+            Restart(AudioSettings.dspTime, position, true);
         }
 
-        void Restart(double timelineDsp, double now, double position, bool atStart)
+        void Restart(double now, double position, bool atStart)
         {
-            ResetTimeline(timelineDsp, position, atStart);
-            Update(now, 0f);
+            ResetTimeline(now, position, atStart);
+            Update(AudioSettings.dspTime, 0f);
         }
 
         void ResetTimeline(double now, double position, bool atStart)
@@ -1232,14 +1222,13 @@ namespace Radical.Fmod
             segmentPos[0] = position;
             planDsp = now;
             planPos = position;
-            ResetZeroJumps();
             landed = true;
             includeStart = atStart;
             timelineDone = false;
             for (int i = 0; i < active.Length; i++)
             {
                 active[i] = false;
-                spawnAt[i] = double.PositiveInfinity;
+                if (atStart) spawnAt[i] = double.PositiveInfinity;
                 placementState[i].EndDsp = 0;
                 placementState[i].Triggered = false;
                 placementState[i].MidTailStolen = false;
@@ -1341,7 +1330,6 @@ namespace Radical.Fmod
             inaudibleSinceDsp = -1.0;
             pausedAsyncVoices.Clear();
             ClearPlacementState();
-            ResetZeroJumps();
             hasCallbackPos = false;
             lastCallbackPos = -1.0;
             State = STOPPED;
@@ -1809,11 +1797,14 @@ namespace Radical.Fmod
         void ShiftPausedPlacementTimers(double now)
         {
             double pauseDelta = Math.Max(0.0, now - pausedAtDsp);
-            if (pauseDelta <= 0.0) return;
             for (int i = 0; i < placementState.Length; i++)
             {
-                if (placementState[i].Leaf < 0) continue;
-                placementState[i].AttackStartDsp += pauseDelta;
+                if (!active[i])
+                    spawnAt[i] = double.PositiveInfinity;
+                else if (pauseDelta > 0.0 && !double.IsPositiveInfinity(spawnAt[i]))
+                    spawnAt[i] += pauseDelta;
+                if (pauseDelta > 0.0 && placementState[i].Leaf >= 0)
+                    placementState[i].AttackStartDsp += pauseDelta;
             }
         }
 
@@ -2435,35 +2426,10 @@ namespace Radical.Fmod
 
         // ------------------------------------------------------------ timeline
 
-        void ResetZeroJumps()
-        {
-            zeroJumpDsp = double.NegativeInfinity;
-            zeroJumpCount = 0;
-        }
-
-        static bool VisitedZeroJump(double[] visited, int count, double position)
-        {
-            for (int i = 0; i < count; i++)
-                if (Math.Abs(visited[i] - position) <= 1e-6) return true;
-            return false;
-        }
-
-        bool BlockedZeroJump(double destination)
-        {
-            return zeroJumpCount >= zeroJumpPos.Length || VisitedZeroJump(zeroJumpPos, zeroJumpCount, destination);
-        }
-
         void Plan(double horizon)
         {
-            if (planDsp >= horizon || timelineDone) return;
             FmodEventData data = Event.Data;
-            if (zeroJumpCount == 0 || Math.Abs(planDsp - zeroJumpDsp) > 1e-6)
-            {
-                zeroJumpDsp = planDsp;
-                zeroJumpPos[0] = planPos;
-                zeroJumpCount = 1;
-            }
-            for (int guard = 0; guard < zeroJumpPos.Length && planDsp < horizon && !timelineDone; guard++)
+            for (int guard = 0; guard < 8 && planDsp < horizon && !timelineDone; guard++)
             {
                 double windowEnd = planPos + (horizon - planDsp) * Rate;
                 double jumpAt = double.MaxValue;
@@ -2476,8 +2442,6 @@ namespace Radical.Fmod
                         double at = transition.start;
                         bool crossed = includeStart ? at >= planPos : at > planPos;
                         if (!crossed || at > windowEnd || at >= jumpAt) continue;
-                        if (at <= planPos + 1e-6 && BlockedZeroJump(transition.destination))
-                            continue;
                         if (TransitionHolds(transition))
                         {
                             jumpAt = at;
@@ -2490,8 +2454,6 @@ namespace Radical.Fmod
                     {
                         double at = Math.Max(planPos, transition.start);
                         if (at >= transition.end || at > windowEnd || at >= jumpAt) continue;
-                        if (at <= planPos + 1e-6 && BlockedZeroJump(transition.destination))
-                            continue;
                         if (TransitionChanceHolds(transition))
                         {
                             jumpAt = at;
@@ -2504,11 +2466,6 @@ namespace Radical.Fmod
                     double qAt = Quantize(qPos, transition, atInclusive);
                     while (qAt < transition.end && qAt <= windowEnd && qAt < jumpAt)
                     {
-                        if (qAt <= planPos + 1e-6 && BlockedZeroJump(transition.destination))
-                        {
-                            qAt = Quantize(qAt, transition, false);
-                            continue;
-                        }
                         if (TransitionChanceHolds(transition))
                         {
                             jumpAt = qAt;
@@ -2534,7 +2491,6 @@ namespace Radical.Fmod
                 FmodTransitionData taken = data.transitions[jump];
                 double jumpDsp = planDsp + (jumpAt - planPos) / Rate;
                 double destination = taken.destination;
-                bool zeroTimeJump = jumpAt <= planPos + 1e-6;
                 double fadeOut = taken.fadeOut / Rate;
                 for (int i = 0; i < data.placements.Length; i++)
                 {
@@ -2559,17 +2515,6 @@ namespace Radical.Fmod
                     }
                     if (LoopsOver(i, jumpAt, destination)) continue;
                     EndPlacement(i, jumpDsp, fadeOut);
-                }
-                if (zeroTimeJump)
-                {
-                    if (zeroJumpCount < zeroJumpPos.Length) zeroJumpPos[zeroJumpCount++] = destination;
-                }
-                else
-                {
-                    zeroJumpDsp = jumpDsp;
-                    zeroJumpPos[0] = jumpAt;
-                    zeroJumpPos[1] = destination;
-                    zeroJumpCount = 2;
                 }
                 planPos = destination;
                 planDsp = jumpDsp;
@@ -2897,7 +2842,7 @@ namespace Radical.Fmod
                     placementState[i].FadeInEnd = 0;
                 }
                 bool loops = Instrument(i).loopCount != 0 || (placementState[i].Leaf >= 0 && FmodRuntime.Data.instruments[placementState[i].Leaf].loopCount != 0);
-                if (!(resuming && !loops && Instrument(i).kind != 2)) Trigger(i, now, 0);
+                if (!(resuming && !loops)) Trigger(i, now, 0);
             }
         }
 
@@ -2912,7 +2857,7 @@ namespace Radical.Fmod
                 FmodPlacementData p = placements[i];
                 if (p.parameters.Length > 0 && !Holds(p.parameters, p.minimum, p.maximum, p.invert)) continue;
                 if (now < spawnAt[i]) continue;
-                if (!placementState[i].Triggered)
+                if (!p.sheet && !placementState[i].Triggered)
                 {
                     Trigger(i, Math.Max(now, spawnAt[i]), 0);
                     if (!placementState[i].Triggered || now < spawnAt[i]) continue;
@@ -3053,7 +2998,6 @@ namespace Radical.Fmod
             segments++;
             planDsp = dsp;
             planPos = position;
-            ResetZeroJumps();
             landed = true;
             includeStart = true;
             timelineDone = false;
