@@ -1438,9 +1438,15 @@ RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_enum(const Il2CppClass* klass) {
 RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_subclass_of(Il2CppClass* klass, Il2CppClass* klassc, bool check_interfaces) {
     if (!klass || !klassc) return false;
     if (klass == klassc) return true;
-    if (klass->ti && klassc->ti) return ti_is_subclass_of(klass->ti, klassc->ti, check_interfaces);
-    for (Il2CppClass* cur = klass->parent; cur; cur = cur->parent) {
+    if (klass->ti && klassc->ti) {
+        if (ti_is_subclass_of(klass->ti, klassc->ti, check_interfaces)) return true;
+        if (klass->ti->base) return false;
+    }
+    // Older metadata-only stubs have a descriptor parent but no TypeInfo base.
+    Il2CppClass* cur = klass->parent;
+    for (int depth = 0; cur && depth < 128; ++depth, cur = cur->parent) {
         if (cur == klassc) return true;
+        if (cur->ti && klassc->ti && ti_is_subclass_of(cur->ti, klassc->ti, check_interfaces)) return true;
     }
     return false;
 }

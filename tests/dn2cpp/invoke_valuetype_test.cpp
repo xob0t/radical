@@ -357,6 +357,24 @@ void test_bridge_barriers() {
 int main() {
     GC_INIT();
 
+    // Legacy metadata-only wrappers have no TypeInfo base, but retain a class parent.
+    Dn2CppTypeInfo stub{}, emitted{}, iface{};
+    iface.flags = DN2CPP_TF_INTERFACE;
+    Dn2CppInterfaceEntry entry{&iface, nullptr};
+    emitted.base = &dn2cpp_object_type;
+    emitted.interfaces = &entry;
+    emitted.interfaceCount = 1;
+    Il2CppClass child{}, parent{}, contract{};
+    parent.ti = &emitted;
+    contract.ti = &iface;
+    child.ti = &stub;
+    child.parent = &parent;
+    if (!il2cpp_class_is_subclass_of(&child, &parent, false) ||
+        !il2cpp_class_is_subclass_of(&child, &contract, true) ||
+        il2cpp_class_is_subclass_of(&child, &contract, false)) return 1;
+    child.parent = &child;
+    if (il2cpp_class_is_subclass_of(&child, &contract, true)) return 1;
+
     Dn2CppTypeInfo byte_ti{};
     byte_ti.name = "TinyByte";
     byte_ti.flags = DN2CPP_TF_VALUETYPE;

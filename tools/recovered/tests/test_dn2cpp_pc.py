@@ -658,7 +658,18 @@ class RadicalBackendRooting(unittest.TestCase):
         ue_core_cs.write_text(
             """using System;
 namespace UnityEngine {
-    public class Object {}
+    public class Object { public IntPtr m_CachedPtr; }
+    public class MetadataLeaf : MetadataParent {}
+    public class MetadataParent : Object {}
+    public class OpaqueWrapper : Object {}
+    public class OpaqueLeaf : OpaqueWrapper {}
+    public class TrimmedBase : Object {}
+    public class TrimmedMiddle : PlayerLoop.KeptParent {}
+    namespace PlayerLoop {
+        public class DirectLeaf : TrimmedBase {}
+        public class IndirectLeaf : TrimmedMiddle {}
+        public class KeptParent : Object {}
+    }
     public class Component : Object {}
     public class Behaviour : Component {}
     public class MonoBehaviour : Behaviour {}
@@ -830,7 +841,8 @@ namespace MainGame {
     }
     public class Entry : MonoBehaviour {
         public System.Delegate Callback;
-        void Awake() { Callback = new ProbeException().Capture(); }
+        public System.Type WrapperType;
+        void Awake() { WrapperType = typeof(OpaqueWrapper); Callback = new ProbeException().Capture(); }
         void OnWidget(Shared.Widget a) {}  // this assembly's Shared.Widget, not SecondaryGame's
     }
 }
@@ -875,6 +887,16 @@ namespace Shared {
         self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
 
         gen_text = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir.glob("generated*.cpp")))
+        # Unreferenced wrappers need the parent chain and storage for inherited fields.
+        parent = re.search(r'Dn2CppTypeInfo (_rad_sti_\w+) = \{ "UnityEngine.MetadataParent", &ti_UnityEngine_Object \};', gen_text)
+        self.assertIsNotNone(parent)
+        self.assertIn(f'{{ "UnityEngine.MetadataLeaf", &{parent.group(1)} }};', gen_text)
+        self.assertRegex(gen_text, r'"MetadataLeaf", "UnityEngine.MetadataLeaf", [^\n]*\n[^\n]*\n'
+                                   r'\s*static_cast<int32_t>\(sizeof\(t_UnityEngine_Object\)\)')
+        self.assertIn('&ti_UnityEngine_OpaqueWrapper', gen_text)
+        for name in ("OpaqueWrapper", "OpaqueLeaf"):
+            self.assertRegex(gen_text, rf'"{name}", "UnityEngine\.{name}", [^\n]*\n[^\n]*\n'
+                                       r'\s*static_cast<int32_t>\(sizeof\(t_UnityEngine_Object\)\)')
         # The method's receiver can be more specific than its type as a regular argument.
         receiver = re.search(r"\bException_GetObjectData_m\d+\(reinterpret_cast<([^>]+)>\(_self\)", gen_text)
         self.assertIsNotNone(receiver, "no invoker for the receiver probe")
@@ -957,6 +979,21 @@ namespace Shared {
         r_run2 = subprocess.run(cmd2, env=clean_env, capture_output=True, text=True, timeout=180)
         self.assertEqual(r_run2.returncode, 0, r_run2.stdout + r_run2.stderr)
         gen_text2 = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir2.glob("generated*.cpp")))
+        # Trimmed bases must be skipped in both the type info and class descriptor.
+        for name in ("TrimmedBase", "TrimmedMiddle"):
+            self.assertNotIn(f'"UnityEngine.{name}"', gen_text2)
+        def check_parent(name, parent):
+            full = f"UnityEngine.PlayerLoop.{name}"
+            stub = re.search(r'Dn2CppTypeInfo (_rad_sti_\w+) = \{ "' + re.escape(full)
+                             + r'", &' + parent + r' \};', gen_text2)
+            self.assertIsNotNone(stub, full)
+            self.assertRegex(gen_text2, rf'"{name}", "{re.escape(full)}", [^\n]*\n\s*&{parent},')
+            return stub
+
+        check_parent("DirectLeaf", "ti_UnityEngine_Object")
+        kept = check_parent("KeptParent", "ti_UnityEngine_Object")
+        child = check_parent("IndirectLeaf", kept.group(1))
+        self.assertLess(kept.start(), child.start())
         dead_inv2 = [ln for ln in gen_text2.splitlines() if '"UnpreservedDead"' in ln and row_invoker(ln)]
         self.assertTrue(dead_inv2, "UnpreservedDead should be rooted when --root-assembly SecondaryGame is passed")
 
