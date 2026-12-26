@@ -993,7 +993,7 @@ void test_gradient(MockHeap& heap) {
         auto* nom = static_cast<bindings::NativeOwnedMemory*>(out_ck.data);
         auto* arr = static_cast<const GradientColorKey*>(nom->data);
         expect_near(arr[0].time, 0.0f, 1e-6f, "sorted colorKey[0].time == 0");
-        expect_near(arr[1].time, 0.5f, 1e-6f, "sorted colorKey[1].time == 0.5");
+        expect_near(arr[1].time, 32768.0f / 65535.0f, 1e-6f, "sorted midpoint uses 16-bit gradient time");
         expect_near(arr[2].time, 1.0f, 1e-6f, "sorted colorKey[2].time == 1");
         free_native(out_ck.data);
     }

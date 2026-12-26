@@ -946,8 +946,9 @@ int main() {
         player::load_empty_scene_for_test("SceneAdditive", /*Additive=*/1, nullptr);
         expect(find_object(tex_id) != nullptr, "LoadSceneMode.Additive does not run UnloadUnusedAssets");
 
-        player::load_empty_scene_for_test("SceneSingle", /*Single=*/0, nullptr);
+        const int32_t single = player::load_empty_scene_for_test("SceneSingle", /*Single=*/0, nullptr);
         expect(find_object(tex_id) == nullptr, "LoadSceneMode.Single automatically runs UnloadUnusedAssets");
+        player::unload_scene_runtime(single);
     }
 
     // 6. Managed GC weak-handle probe: frees dead wrapped assets, keeps GC-surviving wrappers and their native
@@ -1219,7 +1220,7 @@ int main() {
                "after Animator scene unloads, previously saved sprites unload cleanly");
     }
 
-    // 9. LoadSceneMode.Single runs UnloadUnusedAssets AFTER the incoming scene is loaded and registered as roots,
+    // 9. A same-scene Single reload runs UnloadUnusedAssets after the incoming scene is registered,
     //    so shared assets and mutable ScriptableObjects keep their exact object identity and runtime state.
     {
         auto* shared_tex = new render::Texture2D();
@@ -1231,7 +1232,8 @@ int main() {
         auto* old_only_tex = new render::Texture2D();
         old_only_tex->persistent_asset = true;
 
-        const int32_t s_old = player::add_empty_scene_for_test("SceneOld");
+        const char* scene_name = "Reload";
+        const int32_t s_old = player::add_empty_scene_for_test(scene_name);
         auto* old_go = new GameObject();
         old_go->scene_handle = s_old;
         auto* old_sr = new render::SpriteRenderer();
@@ -1246,7 +1248,7 @@ int main() {
         const int32_t old_only_id = old_only_tex->instance_id;
 
         const int32_t s_new = player::load_scene_for_test(
-            "SceneNew", /*Single=*/0,
+            scene_name, /*Single=*/0,
             [&](std::vector<GameObject*>& gos, std::vector<Object*>& standalones) {
                 auto* new_go = new GameObject();
                 auto* new_sr = new render::SpriteRenderer();
@@ -1259,7 +1261,7 @@ int main() {
                 // Incoming scene also references the shared mutable ScriptableObject.
                 standalones.push_back(shared_so);
             });
-        expect(s_new != 0, "LoadSceneMode.Single into SceneNew succeeds");
+        expect(s_new != 0, "LoadSceneMode.Single reload succeeds");
         expect(find_object(old_only_id) == nullptr, "old-scene-only Texture2D is unloaded on LoadSceneMode.Single");
         expect(find_object(shared_tex_id) == shared_tex && !shared_tex->is_destroyed(),
                "shared Texture2D referenced by incoming scene survives LoadSceneMode.Single without unloading");
@@ -1270,7 +1272,7 @@ int main() {
         player::unload_scene_runtime(s_new);
         player::unload_unused_assets("test-single-shared-cleanup");
         expect(find_object(shared_tex_id) == nullptr && find_object(shared_so_id) == nullptr,
-               "shared assets unload once SceneNew is unloaded");
+               "shared assets unload once the reloaded scene is unloaded");
     }
 
     // 10. Batch-forget cleanup (RenderForgetBatch, AnimationForgetBatch, audio::ClipForgetBatch) + assets::has_handle
