@@ -346,7 +346,7 @@ test('createBrowserCompilePool normalizes ArrayBuffer inputs, forwards flags, an
   const pchBuf = new Uint8Array([67, 68]).buffer;
   const pool = createBrowserCompilePool({
     llvmModule: {},
-    headers: new Map(),
+    headers: new Map([['inc/cxx/15.2.0/vector', new Uint8Array(1)]]),
     generatedH: genHBuf,
     workerCount: 2,
     WorkerCtor: MockWorker,
@@ -531,6 +531,27 @@ test('createBrowserCompilePool normalizes ArrayBuffer inputs, forwards flags, an
       tus,
       pchBytes: new Uint8Array(4),
       cxxVersion: '15.2.0',
+    }),
+    /cxxVersion/,
+  );
+  // null vs non-null cxxVersion disagreement must also be rejected (both in compileAll and buildVitaEboot)
+  await assert.rejects(
+    genMismatchPool.compileAll({
+      tus,
+      pchBytes: new Uint8Array(4),
+      cxxVersion: null,
+    }),
+    /cxxVersion/,
+  );
+  await assert.rejects(
+    buildVitaEboot({
+      llvmModule: {},
+      vitaElfCreateModule: {},
+      headers: new Map(),
+      sdkFiles: new Map(),
+      generatedH: new Uint8Array([1, 2, 3]),
+      cppFiles: new Map([['a.cpp', new Uint8Array(1)]]),
+      compilePool: genMismatchPool,
     }),
     /cxxVersion/,
   );

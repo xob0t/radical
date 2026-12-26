@@ -541,9 +541,7 @@ export async function buildVitaEboot({
   const resolvedCxxVersion = detectCxxVersion(headers, cxxVersion);
   if (
     compilePool &&
-    compilePool.resolvedCxxVersion !== undefined &&
-    compilePool.resolvedCxxVersion !== null &&
-    resolvedCxxVersion !== null &&
+    'resolvedCxxVersion' in compilePool &&
     compilePool.resolvedCxxVersion !== resolvedCxxVersion
   ) {
     throw new AotCompileError(

@@ -97,7 +97,7 @@ export function createBrowserCompilePool({
       pchBytes,
       generatedH: callGeneratedH = null,
       extraFlags: callExtraFlags = null,
-      cxxVersion: callCxxVersion = null,
+      cxxVersion: callCxxVersion = undefined,
       onTuDone = null,
       signal = null,
       initTimeoutMs: callInitTimeoutMs = initTimeoutMs,
@@ -124,19 +124,14 @@ export function createBrowserCompilePool({
           { stage: 'compile' },
         );
       }
-      if (
-        callCxxVersion !== null &&
-        callCxxVersion !== undefined &&
-        poolResolvedCxxVersion !== null &&
-        poolResolvedCxxVersion !== callCxxVersion
-      ) {
+      if (callCxxVersion !== undefined && poolResolvedCxxVersion !== callCxxVersion) {
         throw new AotCompileError(
           `compilePool cxxVersion (${poolResolvedCxxVersion}) disagrees with buildVitaEboot cxxVersion (${callCxxVersion})`,
           { stage: 'compile' },
         );
       }
       const effExtraFlags = normCallFlags ?? poolExtraFlags ?? [];
-      const effCxxVersion = callCxxVersion ?? poolResolvedCxxVersion ?? null;
+      const effCxxVersion = callCxxVersion !== undefined ? callCxxVersion : poolResolvedCxxVersion;
 
       if (!Array.isArray(tus) || tus.length === 0) {
         return [];
