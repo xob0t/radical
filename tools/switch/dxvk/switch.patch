@@ -1,0 +1,236 @@
+diff --git a/meson.build b/meson.build
+index 70d824f..2ee0e38 100644
+--- a/meson.build
++++ b/meson.build
+@@ -51,6 +50,0 @@ endif
+-dep_displayinfo = dependency(
+-  'libdisplay-info',
+-  version: ['>= 0.0.0', '< 0.2.0'],
+-  fallback: ['libdisplay-info', 'di_dep'],
+-  default_options: ['default_library=static'],
+-)
+@@ -150,15 +143,0 @@ else
+-  lib_sdl3 = dependency('SDL3', required: false)
+-  lib_sdl2 = dependency('SDL2', required: false)
+-  lib_glfw = dependency('glfw', required: false)
+-  if lib_sdl3.found()
+-    compiler_args += ['-DDXVK_WSI_SDL3']
+-  endif
+-  if lib_sdl2.found()
+-    compiler_args += ['-DDXVK_WSI_SDL2']
+-  endif
+-  if lib_glfw.found()
+-    compiler_args += ['-DDXVK_WSI_GLFW']
+-  endif
+-  if (not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
+-    error('SDL3, SDL2, or GLFW are required to build dxvk-native')
+-  endif
+diff --git a/src/d3d11/d3d11_annotation.cpp b/src/d3d11/d3d11_annotation.cpp
+index 1bb09fd..009e590 100644
+--- a/src/d3d11/d3d11_annotation.cpp
++++ b/src/d3d11/d3d11_annotation.cpp
+@@ -13,20 +13 @@ namespace dxvk {
+-    using RegistrationFunctionType = void(__stdcall *)(IDXVKUserDefinedAnnotation*);
+-    static const int16_t RegisterOrdinal = 28257;
+-    static const int16_t UnregisterOrdinal = 28258;
+-
+-    HMODULE d3d9Module = ::LoadLibraryA("d3d9.dll");
+-    if (!d3d9Module) {
+-      Logger::info("Unable to find d3d9, some annotations may be missed.");
+-      return;
+-    }
+-
+-    const int16_t ordinal = Register ? RegisterOrdinal : UnregisterOrdinal;
+-    auto registrationFunction = reinterpret_cast<RegistrationFunctionType>(::GetProcAddress(d3d9Module,
+-      reinterpret_cast<const char*>(static_cast<uintptr_t>(ordinal))));
+-
+-    if (!registrationFunction) {
+-      Logger::info("Unable to find DXVK_RegisterAnnotation, some annotations may be missed.");
+-      return;
+-    }
+-
+-    registrationFunction(annotation);
++    (void)annotation; // The NRO has no D3D9 DLL to receive annotations.
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index 8ae32c0..1d47726 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -11,3 +11 @@
+-namespace dxvk {
+-  Logger Logger::s_instance("d3d11.log");
+-}
++// Static linkage uses the one logger defined in dxgi_main.cpp.
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 20bec08..2418426 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -80 +80 @@ endif
+-d3d11_dll = shared_library(dxvk_name_prefix+'d3d11', dxgi_common_src + d3d11_src + d3d10_src,
++d3d11_dll = static_library(dxvk_name_prefix+'d3d11', dxgi_common_src + d3d11_src + d3d10_src,
+@@ -85,4 +84,0 @@ d3d11_dll = shared_library(dxvk_name_prefix+'d3d11', dxgi_common_src + d3d11_src
+-  vs_module_defs      : 'd3d11'+def_spec_ext,
+-  link_args           : d3d11_ld_args,
+-  link_depends        : [ d3d11_link_depends ],
+-  kwargs              : dxvk_so_version,
+diff --git a/src/dxgi/meson.build b/src/dxgi/meson.build
+index 7c3f432..9ac5001 100644
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -24 +24 @@ endif
+-dxgi_dll = shared_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
++dxgi_dll = static_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
+@@ -28,4 +27,0 @@ dxgi_dll = shared_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
+-  vs_module_defs      : 'dxgi'+def_spec_ext,
+-  link_args           : dxgi_ld_args,
+-  link_depends        : [ dxgi_link_depends ],
+-  kwargs              : dxvk_so_version,
+diff --git a/src/util/thread.h b/src/util/thread.h
+index 2c20c02..e045f1e 100644
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -314,12 +314 @@ namespace dxvk {
+-      ::sched_param param = {};
+-      int32_t policy;
+-      switch (priority) {
+-        default:
+-        case ThreadPriority::Normal: policy = SCHED_OTHER; break;
+-#ifndef __linux__
+-        case ThreadPriority::Lowest: policy = SCHED_OTHER; break;
+-#else
+-        case ThreadPriority::Lowest: policy = SCHED_IDLE;  break;
+-#endif
+-      }
+-      ::pthread_setschedparam(this->native_handle(), policy, &param);
++      (void)priority;
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index c86c3ab..162d126 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -89,0 +90,2 @@ namespace dxvk::env {
++#elif defined(__SWITCH__)
++    return "radical.nro";
+@@ -128,3 +130 @@ namespace dxvk::env {
+-    std::array<char, 16> posixName = {};
+-    dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
+-    ::pthread_setname_np(pthread_self(), posixName.data());
++    (void)name;
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index 5b156c6..cb40f58 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -3 +3 @@
+-#if defined(__unix__)
++#if defined(__SWITCH__)
+@@ -6 +5,0 @@
+-#include <dlfcn.h>
+@@ -10,15 +8,0 @@
+-inline HMODULE LoadLibraryA(LPCSTR lpLibFileName) {
+-  return dlopen(lpLibFileName, RTLD_NOW);
+-}
+-
+-inline void FreeLibrary(HMODULE module) {
+-  dlclose(module);
+-}
+-
+-inline void* GetProcAddress(HMODULE module, LPCSTR lpProcName) {
+-  if (!module)
+-    return nullptr;
+-
+-  return dlsym(module, lpProcName);
+-}
+-
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index 17e9b62..81411e8 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -11,36 +11,2 @@ namespace dxvk::vk {
+-
+-  static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
+-    static const std::array<const char*, 2> dllNames = {{
+-#ifdef _WIN32
+-      "winevulkan.dll",
+-      "vulkan-1.dll",
+-#else
+-      "libvulkan.so",
+-      "libvulkan.so.1",
+-#endif
+-    }};
+-
+-    for (auto dllName : dllNames) {
+-      HMODULE library = LoadLibraryA(dllName);
+-
+-      if (!library)
+-        continue;
+-
+-      auto proc = GetProcAddress(library, "vkGetInstanceProcAddr");
+-
+-      if (!proc) {
+-        FreeLibrary(library);
+-        continue;
+-      }
+-
+-      Logger::info(str::format("Vulkan: Found vkGetInstanceProcAddr in ", dllName, " @ 0x", std::hex, reinterpret_cast<uintptr_t>(proc)));
+-      return std::make_pair(library, reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc));
+-    }
+-
+-    Logger::err("Vulkan: vkGetInstanceProcAddr not found");
+-    return { };
+-  }
+-
+-  LibraryLoader::LibraryLoader() {
+-    std::tie(m_library, m_getInstanceProcAddr) = loadVulkanLibrary();
+-  }
++  extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char*);
++  LibraryLoader::LibraryLoader() : LibraryLoader(&vkGetInstanceProcAddr) {}
+@@ -53,2 +18,0 @@ namespace dxvk::vk {
+-    if (m_library)
+-      FreeLibrary(m_library);
+diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+index 1d88e2c..db9c3b6 100644
+--- a/src/wsi/meson.build
++++ b/src/wsi/meson.build
+@@ -1,32 +1 @@
+-wsi_src = [
+-  'wsi_edid.cpp',
+-  'wsi_platform.cpp',
+-  'win32/wsi_monitor_win32.cpp',
+-  'win32/wsi_platform_win32.cpp',
+-  'win32/wsi_window_win32.cpp',
+-  'sdl3/wsi_monitor_sdl3.cpp',
+-  'sdl3/wsi_platform_sdl3.cpp',
+-  'sdl3/wsi_window_sdl3.cpp',
+-  'sdl2/wsi_monitor_sdl2.cpp',
+-  'sdl2/wsi_platform_sdl2.cpp',
+-  'sdl2/wsi_window_sdl2.cpp',
+-  'glfw/wsi_monitor_glfw.cpp',
+-  'glfw/wsi_platform_glfw.cpp',
+-  'glfw/wsi_window_glfw.cpp',
+-]
+-
+-wsi_deps = [ dep_displayinfo ]
+-
+-if platform == 'windows'
+-  lib_setupapi = cpp.find_library('setupapi')
+-  wsi_deps += [ lib_setupapi ]
+-else
+-  wsi_deps += [
+-    lib_sdl3.partial_dependency(compile_args: true, includes: true),
+-    lib_sdl2.partial_dependency(compile_args: true, includes: true),
+-    lib_glfw.partial_dependency(compile_args: true, includes: true),
+-  ]
+-endif
+-
+-wsi_lib = static_library('wsi', wsi_src,
+-  dependencies        : wsi_deps,
++wsi_lib = static_library('wsi', ['wsi_platform.cpp', 'wsi_nx.cpp'],
+diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+index c6f12bd..f924cb6 100644
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -10,0 +11 @@ namespace dxvk::wsi {
++  extern WsiBootstrap NxWSI;
+@@ -11,0 +13 @@ namespace dxvk::wsi {
++    &NxWSI,
+@@ -37 +39 @@ namespace dxvk::wsi {
+-        throw DxvkError("DXVK_WSI_DRIVER environment variable unset");
++        hint = "NX";

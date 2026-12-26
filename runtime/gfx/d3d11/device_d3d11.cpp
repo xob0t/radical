@@ -1,4 +1,4 @@
-// The D3D11 backend of gfx::Device (Win32 swapchain on Windows, headless offscreen via DXVK-native on Linux).
+// gfx::Device using D3D11 on Windows or DXVK-native on Linux (offscreen) and Switch (libnx NWindow).
 //
 // On Windows: one window, one flip-model swap chain (R8G8B8A8_UNORM, stretched into the client area when
 // the window is resized), immediate context only. On Linux (DXVK-native): headless offscreen color + depth
@@ -7,6 +7,14 @@
 // layouts, samplers and constant buffers are cached by value; resources are plain D3D11 objects behind the gfx types.
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__SWITCH__)
+#include <strings.h>
+#include <thread>
+#define _stricmp strcasecmp
+extern "C" {
+struct NWindow;
+NWindow* nwindowGetDefault();
+}
 #else
 #include <dlfcn.h>
 #include <sched.h>
@@ -37,6 +45,9 @@ namespace {
 inline void sleep_ms(unsigned ms) {
 #ifdef _WIN32
     Sleep(ms);
+#elif defined(__SWITCH__)
+    if (ms) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    else std::this_thread::yield();
 #else
     if (ms == 0) sched_yield();
     else usleep(ms * 1000u);
@@ -49,7 +60,7 @@ inline void sleep_ms(unsigned ms) {
 
 namespace radical::gfx {
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
 // DXVK's own presenter interfaces (dxvk src/dxgi/dxgi_interfaces.h; same IIDs and the same methods in the same
 // order from v2.0 to master), which DXVK-native does not install. The D3D11 device makes a presenter from a surface
 // factory without going through DXGI's swap chain: DXGI's Present reads the monitor's refresh rate, and on a display
@@ -504,7 +515,7 @@ public:
         height = bb_height_;
     }
     void present(int vsync) override;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
     double take_present_wait_seconds() override {
         double w = present_wait_;
         present_wait_ = 0;
@@ -555,6 +566,8 @@ private:
     ID3D11DeviceContext1* ctx1_ = nullptr;
 #ifdef _WIN32
     IDXGISwapChain1* swap_ = nullptr;
+#elif defined(__SWITCH__)
+    IDXGISwapChain* swap_ = nullptr;
 #else
     // DXVK ends a frame only in a swap chain's Present (D3D11ImmediateContext::EndFrame). Until then a context keeps
     // every descriptor set it allocated and recycles none of them, so a run that only flushes grows its sets for
@@ -742,7 +755,29 @@ std::wstring widen(const std::string& s) {
 #endif
 
 bool D3D11Device::init(int width, int height, const char* title) {
-#ifdef _WIN32
+#ifdef __SWITCH__
+    (void)title;
+    window_mode_ = window_mode();
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferDesc.Width = UINT(width);
+    sd.BufferDesc.Height = UINT(height);
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.OutputWindow = nwindowGetDefault();
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    D3D_FEATURE_LEVEL got;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, device_flags(), nullptr, 0,
+                                                D3D11_SDK_VERSION, &sd, &swap_, &dev_, &got, &ctx_);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "D3D11CreateDeviceAndSwapChain (NVK) failed: 0x%08x", unsigned(hr));
+        return false;
+    }
+    ctx_->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1_));
+    RLOG("d3d11", "DXVK-native (NVK), feature level %x", unsigned(got));
+#elif defined(_WIN32)
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof wc;
@@ -925,7 +960,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
     return true;
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
 void D3D11Device::create_frame_swap_chain() {
     // DXVK-native's SDL2 WSI is the default; with another WSI driver present() keeps flushing only.
     const char* wsi = std::getenv("DXVK_WSI_DRIVER");
@@ -1015,7 +1050,7 @@ D3D11Device::~D3D11Device() {
     release(defaults_);
     release(bb_rtv_);
     release(bb_tex_);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
     release(swap_);
 #else
     release(frame_swap_);
@@ -1963,7 +1998,7 @@ void D3D11Device::present(int vsync) {
         cost_cur_ = CostFrame{};
         cost_poll(false);
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
     if (!swap_) return;
     swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
     // The flip model unbinds the back buffer.
@@ -2004,7 +2039,7 @@ void D3D11Device::start_backbuffer_frame() {
 }
 
 bool D3D11Device::create_backbuffer_views(int width, int height) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
     HRESULT hr = swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb_tex_));
     if (FAILED(hr) || !bb_tex_) {
         RERROR("d3d11", "GetBuffer %dx%d failed: 0x%08x", width, height, static_cast<unsigned int>(hr));
@@ -2065,7 +2100,7 @@ bool D3D11Device::create_backbuffer_views(int width, int height) {
 }
 
 void D3D11Device::resize(int width, int height) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
     if (!swap_ || width <= 0 || height <= 0) return;
 #else
     if (!dev_ || width <= 0 || height <= 0) return;
@@ -2078,9 +2113,9 @@ void D3D11Device::resize(int width, int height) {
         release(bb_depth_.dsv);
         release(bb_depth_.tex);
         ctx_->Flush();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
         HRESULT hr = swap_->ResizeBuffers(0, UINT(width), UINT(height), DXGI_FORMAT_UNKNOWN, 0);
-        if (FAILED(hr)) RWARN("d3d11", "ResizeBuffers %dx%d failed: 0x%08lx", width, height, hr);
+        if (FAILED(hr)) RWARN("d3d11", "ResizeBuffers %dx%d failed: 0x%08x", width, height, unsigned(hr));
 #endif
         if (!create_backbuffer_views(width, height)) {
             RERROR("d3d11", "resize %dx%d: recreating backbuffer views failed", width, height);
@@ -2373,6 +2408,8 @@ Device* existing_device() { return g_device; }
 void* native_window() {
 #ifdef _WIN32
     return g_device ? g_device->hwnd : nullptr;
+#elif defined(__SWITCH__)
+    return g_device ? nwindowGetDefault() : nullptr;
 #else
     return nullptr;
 #endif
@@ -2384,7 +2421,7 @@ const char* window_mode() {
     static std::string mode;
     if (mode.empty()) {
         const char* env = std::getenv("RADICAL_WINDOW");
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
         mode = env && *env ? env : "normal";
 #else
         mode = env && *env ? env : "hidden";
@@ -2393,7 +2430,7 @@ const char* window_mode() {
             RWARN("d3d11", "RADICAL_WINDOW=%s is not normal, noactivate or hidden; using hidden", mode.c_str());
             mode = "hidden";
         }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
         if (mode == "normal" || mode == "noactivate") {
             RWARN("d3d11", "RADICAL_WINDOW=%s has no desktop window in headless Linux DXVK-native; rendering offscreen",
                   mode.c_str());
