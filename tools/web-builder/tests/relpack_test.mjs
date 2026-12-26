@@ -259,11 +259,64 @@ function runSelfTests() {
   const fromSab = packVelf(new Uint8Array(sab));
   assert.deepEqual(fromSab.bytes, packed);
 
+  // 6. Regression tests for ELF header bounds, segment ranges, and relocation site bounds (Finding 5)
+  const smallValid = buildSyntheticVelf(new Uint8Array(64), new Uint8Array(64), 128, [
+    [0, 0, R_ARM_ABS32, 1, 0],
+  ]);
+
+  // 6a. e_phentsize < 32
+  const badPhEnt = new Uint8Array(smallValid);
+  writeU16(badPhEnt, 0x2A, 16);
+  assert.throws(() => new Velf(badPhEnt), RelpackError);
+
+  // 6b. e_shentsize < 40 when e_shnum > 0
+  const badShEnt = new Uint8Array(smallValid);
+  writeU16(badShEnt, 0x2E, 20);
+  assert.throws(() => new Velf(badShEnt), RelpackError);
+
+  // 6c. p_offset + p_filesz > bytes.length
+  const badPhRange = new Uint8Array(smallValid);
+  writeU32(badPhRange, 52 + 16, badPhRange.byteLength + 16); // phdr 0 p_filesz past EOF
+  assert.throws(() => new Velf(badPhRange), RelpackError);
+
+  // 6d. PT_LOAD p_memsz < p_filesz
+  const badMemSz = new Uint8Array(smallValid);
+  writeU32(badMemSz, 52 + 20, 32); // phdr 0 p_memsz (32) < p_filesz (64)
+  assert.throws(() => new Velf(badMemSz), RelpackError);
+
+  // 6e. Relocation site out of file-backed bounds: r_offset = 64 in a 64-byte segment (even with memsz=128)
+  const badRelOff = new Uint8Array(smallValid);
+  const relVelf = new Velf(badRelOff);
+  const relPh = relVelf.phdrs[relVelf.relPhdrs()[0]];
+  const relPos = relPh[1];
+  // Patch entry 0 to seg=1 (filesz=64, memsz=128), r_offset=64 (past filesz!)
+  writeU32(badRelOff, relPos + 0, ((0 << 4) | (R_ARM_ABS32 << 8) | (1 << 16)) >>> 0);
+  writeU32(badRelOff, relPos + 4, 0);
+  writeU32(badRelOff, relPos + 8, 64);
+  assert.throws(() => packVelf(badRelOff), RelpackError);
+
+  // 6f. Partial 4-byte overrun: r_offset = 62 in a 64-byte segment (62 + 4 = 66 > 64)
+  const badRelEdge = new Uint8Array(badRelOff);
+  writeU32(badRelEdge, relPos + 8, 62);
+  assert.throws(() => packVelf(badRelEdge), RelpackError);
+
+  // 6g. Unsigned wraparound: r_offset = 0xFFFFFFFC
+  const badRelWrap = new Uint8Array(badRelOff);
+  writeU32(badRelWrap, relPos + 8, 0xFFFFFFFC);
+  assert.throws(() => packVelf(badRelWrap), RelpackError);
+
+  // 6h. Last valid 4-byte slot (r_offset = 60 in a 64-byte segment) succeeds
+  const edgeValid = buildSyntheticVelf(new Uint8Array(64), new Uint8Array(64), 128, [
+    [1, 60, R_ARM_ABS32, 0, 0],
+  ]);
+  const edgePacked = packVelf(edgeValid);
+  assert.ok(edgePacked.bytes.byteLength > 0);
+
   // Suppress unused import lint
   assert.equal(typeof replaceRelTable, 'function');
   assert.equal(typeof R_ARM_CALL, 'number');
 
-  console.log(JSON.stringify({ ok: true, tests: 5, formats: stats.formats, bytes_in: stats.bytes_in, bytes_out: stats.bytes_out }));
+  console.log(JSON.stringify({ ok: true, tests: 6, formats: stats.formats, bytes_in: stats.bytes_in, bytes_out: stats.bytes_out }));
 }
 
 const args = process.argv.slice(2);

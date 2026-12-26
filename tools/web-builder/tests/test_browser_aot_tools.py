@@ -104,6 +104,7 @@ class BrowserAotToolsTests(unittest.TestCase):
         out = _run_node([str(HERE / 'relpack_test.mjs')])
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res['ok'], res)
+        self.assertGreaterEqual(res['tests'], 6)
         self.assertEqual(set(int(k) for k in res['formats']), {0, 1, 2, 3, 6, 7, 8, 9})
 
     def test_relpack_js_bit_for_bit_parity_and_verify(self):
@@ -178,6 +179,41 @@ class BrowserAotToolsTests(unittest.TestCase):
         out = _run_node([str(HERE / 'fself_test.mjs')])
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res['ok'], res)
+        self.assertGreaterEqual(res['tests'], 8)
+
+    def test_relpack_js_rejects_malformed_velf(self):
+        """Regression test (Finding 5): relpack.js rejects out-of-bounds relocation sites cleanly."""
+        velf = bytearray(py_relpack_fixtures.build_velf(bytes(64), bytes(64), 128, [
+            (0, 0, py_relpack.R_ARM_ABS32, 1, 0),
+        ]))
+        # Locate PT_SCE_RELA table and point entry 0 to seg 1 offset 64 (past filesz=64, inside memsz=128)
+        e_phoff = struct.unpack_from('<I', velf, 0x1C)[0]
+        rel_off = struct.unpack_from('<I', velf, e_phoff + 2 * 32 + 4)[0]
+        struct.pack_into('<III', velf, rel_off, (0 << 4) | (py_relpack.R_ARM_ABS32 << 8) | (1 << 16), 0, 64)
+        in_path = self.tmp / 'oob_reloc.velf'
+        out_path = self.tmp / 'oob_reloc.out.velf'
+        in_path.write_bytes(velf)
+        r = subprocess.run(
+            ['node', str(HERE / 'relpack_test.mjs'), '--pack', str(in_path), str(out_path)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(r.returncode, 0, 'relpack.js should reject out-of-bounds relocation site')
+        self.assertIn('RelpackError', r.stderr)
+
+    def test_fself_js_rejects_oob_module_info_entry(self):
+        """Regression test (Finding 4): fself.js rejects e_entry whose sce_module_info spills past seg0.p_filesz."""
+        velf, _mod_off, seg0, _seg1, _seg2 = _build_fself_fixture_velf()
+        bad = bytearray(velf)
+        struct.pack_into('<I', bad, 0x18, (0 << 30) | (len(seg0) - 0x20))
+        in_path = self.tmp / 'spill_entry.velf'
+        out_path = self.tmp / 'spill_entry.self'
+        in_path.write_bytes(bad)
+        r = subprocess.run(
+            ['node', str(HERE / 'fself_test.mjs'), '--make', str(in_path), str(out_path)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(r.returncode, 0, 'fself.js should reject out-of-bounds sce_module_info')
+        self.assertIn('FselfError', r.stderr)
 
     def test_fself_js_python_independent_verification(self):
         velf, mod_off, _seg0, seg1, seg2 = _build_fself_fixture_velf()
@@ -240,7 +276,7 @@ class BrowserAotToolsTests(unittest.TestCase):
         out = _run_node([str(HERE / 'wasi_vfs_test.mjs')])
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res['ok'], res)
-        self.assertEqual(res['tests'], 6)
+        self.assertEqual(res['tests'], 11)
         self.assertGreater(res['writeBench']['mibPerSec'], 10.0)
 
 

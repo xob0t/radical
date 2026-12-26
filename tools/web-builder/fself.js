@@ -31,6 +31,9 @@ export const COMPRESSION_DEFLATE = 2;
 export const ENCRYPTION_ENCRYPTED = 1;
 export const ENCRYPTION_PLAIN = 2;
 
+const PT_LOAD = 1;
+const MAX_U64 = 0xFFFFFFFFFFFFFFFFn;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const SCE_HEADER_SIZE = 0x80;
 const SCE_APPINFO_SIZE = 0x20;
 const ELF32_EHDR_SIZE = 0x34;
@@ -166,15 +169,57 @@ export async function defaultZlibInflate(bytes) {
   return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
 }
 
+function parseAuthId(authid) {
+  let val;
+  if (typeof authid === 'bigint') {
+    val = authid;
+  } else if (typeof authid === 'number') {
+    if (!Number.isSafeInteger(authid) || authid < 0) {
+      throw new RangeError(
+        `authid number ${authid} must be a non-negative safe integer; pass a BigInt or integer string for 64-bit PAIDs`
+      );
+    }
+    val = BigInt(authid);
+  } else if (typeof authid === 'string') {
+    const trimmed = authid.trim();
+    if (!/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(trimmed)) {
+      throw new TypeError(`invalid authid string: ${JSON.stringify(authid)}`);
+    }
+    val = BigInt(trimmed);
+  } else {
+    throw new TypeError(`authid must be a BigInt, safe integer Number, or integer string (got ${typeof authid})`);
+  }
+  if (val < 0n || val > MAX_U64) {
+    throw new RangeError(`authid 0x${val.toString(16)} is outside unsigned 64-bit range [0, 0xFFFFFFFFFFFFFFFF]`);
+  }
+  return val;
+}
+
 function resolveAuthId(options) {
   if (options.authid !== undefined && options.authid !== null) {
-    return BigInt(options.authid);
+    return parseAuthId(options.authid);
   }
   const safe = options.safe === undefined ? true : options.safe;
   if (safe === false || safe === 0) return AUTHID_UNSAFE;
   if (safe === true || safe === 2 || safe === 'safe') return AUTHID_SAFE;
   if (safe === 3 || safe === 'secret' || safe === 'secret-safe') return AUTHID_SECRET_SAFE;
   throw new FselfError(`invalid safe option: ${String(safe)}`);
+}
+
+function bigToSafeNumber(val, label) {
+  if (val > MAX_SAFE_BIGINT) {
+    throw new FselfError(`${label} exceeds Number.MAX_SAFE_INTEGER: 0x${val.toString(16)}`);
+  }
+  return Number(val);
+}
+
+function checkFselfRange(offset, size, totalLen, label) {
+  if (offset < 0 || size < 0 || offset > totalLen || size > totalLen - offset) {
+    throw new FselfError(
+      `${label} [0x${offset.toString(16)}..0x${(offset + size).toString(16)}) ` +
+      `is out of bounds (file size 0x${totalLen.toString(16)})`
+    );
+  }
 }
 
 // Computes vita-make-fself's module NID: big-endian first 4 bytes of SHA-256(SHA-256(velfBytes)).
@@ -191,7 +236,7 @@ export async function computeModuleNid(velfBytes) {
  * Options:
  *   - compressed: boolean (default true) — zlib deflate each segment (`-c`)
  *   - safe: boolean | 'safe' | 'secret' | 0 | 2 | 3 (default true -> safe, 0x2F00000000000002n)
- *   - authid: bigint | number | null (default null) — explicit PAID (`-a`), overrides `safe`
+ *   - authid: bigint | string | number | null (default null) — explicit PAID (`-a`), overrides `safe`
  *   - noAslr: boolean (default false) — disable ASLR (`-na`)
  *   - selfType: number (default SCE_SELF_TYPE_NPDRM = 8)
  *   - memBudget: number (default 0) — total memory budget in KiB (`-m`)
@@ -245,6 +290,9 @@ export async function makeFself(velfBytes, options = {}) {
     if (ph.p_offset + ph.p_filesz > input.byteLength) {
       throw new FselfError(`program header ${i} data extends past end of input .velf`);
     }
+    if (ph.p_type === PT_LOAD && ph.p_memsz < ph.p_filesz) {
+      throw new FselfError(`PT_LOAD program header ${i} has p_memsz (${ph.p_memsz}) < p_filesz (${ph.p_filesz})`);
+    }
     phdrs.push(ph);
   }
 
@@ -254,8 +302,19 @@ export async function makeFself(velfBytes, options = {}) {
   if (patchModuleNid) {
     if (eType === ET_SCE_EXEC) {
       if (ePhnum < 1) throw new FselfError('ET_SCE_EXEC has no program headers');
-      const infoOff = phdrs[0].p_offset + phdrs[0].p_paddr;
-      if (infoOff + MODULE_INFO_NID_OFFSET + 4 > input.byteLength) {
+      const segPhdr = phdrs[0];
+      if (segPhdr.p_type !== PT_LOAD) {
+        throw new FselfError(`ET_SCE_EXEC segment 0 is not PT_LOAD (p_type=0x${segPhdr.p_type.toString(16)})`);
+      }
+      const modOff = segPhdr.p_paddr;
+      if (modOff + MODULE_INFO_MIN_SIZE > segPhdr.p_filesz) {
+        throw new FselfError(
+          `ET_SCE_EXEC sce_module_info at seg 0 offset 0x${modOff.toString(16)} ` +
+          `exceeds p_filesz 0x${segPhdr.p_filesz.toString(16)}`
+        );
+      }
+      const infoOff = segPhdr.p_offset + modOff;
+      if (infoOff + MODULE_INFO_MIN_SIZE > input.byteLength) {
         throw new FselfError(`ET_SCE_EXEC sce_module_info at 0x${infoOff.toString(16)} is out of bounds`);
       }
       inView.setUint32(infoOff + MODULE_INFO_NID_OFFSET, modNid, true);
@@ -265,8 +324,20 @@ export async function makeFself(velfBytes, options = {}) {
       if (seg >= ePhnum) {
         throw new FselfError(`ET_SCE_RELEXEC e_entry segment ${seg} >= e_phnum ${ePhnum}`);
       }
-      const infoOff = phdrs[seg].p_offset + off;
-      if (infoOff + MODULE_INFO_NID_OFFSET + 4 > input.byteLength) {
+      const segPhdr = phdrs[seg];
+      if (segPhdr.p_type !== PT_LOAD) {
+        throw new FselfError(
+          `ET_SCE_RELEXEC e_entry segment ${seg} is not PT_LOAD (p_type=0x${segPhdr.p_type.toString(16)})`
+        );
+      }
+      if (off + MODULE_INFO_MIN_SIZE > segPhdr.p_filesz) {
+        throw new FselfError(
+          `ET_SCE_RELEXEC sce_module_info at seg ${seg} offset 0x${off.toString(16)} ` +
+          `exceeds p_filesz 0x${segPhdr.p_filesz.toString(16)}`
+        );
+      }
+      const infoOff = segPhdr.p_offset + off;
+      if (infoOff + MODULE_INFO_MIN_SIZE > input.byteLength) {
         throw new FselfError(`ET_SCE_RELEXEC sce_module_info at 0x${infoOff.toString(16)} is out of bounds`);
       }
       inView.setUint32(infoOff + MODULE_INFO_NID_OFFSET, modNid, true);
@@ -512,25 +583,32 @@ export async function parseFself(selfBytes, options = {}) {
     sdk_type: view.getUint16(0x08, true),
     header_type: view.getUint16(0x0A, true),
     metadata_offset: view.getUint32(0x0C, true),
-    header_len: Number(view.getBigUint64(0x10, true)),
-    elf_filesize: Number(view.getBigUint64(0x18, true)),
-    self_filesize: Number(view.getBigUint64(0x20, true)),
-    unknown: Number(view.getBigUint64(0x28, true)),
-    self_offset: Number(view.getBigUint64(0x30, true)),
-    appinfo_offset: Number(view.getBigUint64(0x38, true)),
-    elf_offset: Number(view.getBigUint64(0x40, true)),
-    phdr_offset: Number(view.getBigUint64(0x48, true)),
-    shdr_offset: Number(view.getBigUint64(0x50, true)),
-    section_info_offset: Number(view.getBigUint64(0x58, true)),
-    sceversion_offset: Number(view.getBigUint64(0x60, true)),
-    controlinfo_offset: Number(view.getBigUint64(0x68, true)),
-    controlinfo_size: Number(view.getBigUint64(0x70, true)),
+    header_len: bigToSafeNumber(view.getBigUint64(0x10, true), 'header_len'),
+    elf_filesize: bigToSafeNumber(view.getBigUint64(0x18, true), 'elf_filesize'),
+    self_filesize: bigToSafeNumber(view.getBigUint64(0x20, true), 'self_filesize'),
+    unknown: bigToSafeNumber(view.getBigUint64(0x28, true), 'unknown'),
+    self_offset: bigToSafeNumber(view.getBigUint64(0x30, true), 'self_offset'),
+    appinfo_offset: bigToSafeNumber(view.getBigUint64(0x38, true), 'appinfo_offset'),
+    elf_offset: bigToSafeNumber(view.getBigUint64(0x40, true), 'elf_offset'),
+    phdr_offset: bigToSafeNumber(view.getBigUint64(0x48, true), 'phdr_offset'),
+    shdr_offset: bigToSafeNumber(view.getBigUint64(0x50, true), 'shdr_offset'),
+    section_info_offset: bigToSafeNumber(view.getBigUint64(0x58, true), 'section_info_offset'),
+    sceversion_offset: bigToSafeNumber(view.getBigUint64(0x60, true), 'sceversion_offset'),
+    controlinfo_offset: bigToSafeNumber(view.getBigUint64(0x68, true), 'controlinfo_offset'),
+    controlinfo_size: bigToSafeNumber(view.getBigUint64(0x70, true), 'controlinfo_size'),
   };
 
-  if (header.self_filesize > bytes.byteLength) {
-    throw new FselfError(`FSELF truncated: header says ${header.self_filesize}, got ${bytes.byteLength}`);
+  if (header.self_filesize < SCE_HEADER_SIZE || header.self_filesize > bytes.byteLength) {
+    throw new FselfError(
+      `FSELF self_filesize invalid or truncated: header says ${header.self_filesize}, got ${bytes.byteLength}`
+    );
+  }
+  const limit = header.self_filesize;
+  if (header.header_len < SCE_HEADER_SIZE || header.header_len > limit) {
+    throw new FselfError(`FSELF header_len 0x${header.header_len.toString(16)} is out of bounds`);
   }
 
+  checkFselfRange(header.appinfo_offset, SCE_APPINFO_SIZE, limit, 'SCE_appinfo');
   const ai = header.appinfo_offset;
   const appinfo = {
     authid: view.getBigUint64(ai + 0x00, true),
@@ -540,6 +618,7 @@ export async function parseFself(selfBytes, options = {}) {
     padding: view.getBigUint64(ai + 0x18, true),
   };
 
+  checkFselfRange(header.elf_offset, ELF32_EHDR_SIZE, limit, 'embedded Elf32_Ehdr');
   const eo = header.elf_offset;
   const elfHeader = {
     e_type: view.getUint16(eo + 0x10, true),
@@ -553,7 +632,11 @@ export async function parseFself(selfBytes, options = {}) {
     e_phentsize: view.getUint16(eo + 0x2A, true),
     e_phnum: view.getUint16(eo + 0x2C, true),
   };
+  if (elfHeader.e_phnum > 0 && elfHeader.e_phentsize < ELF32_PHDR_SIZE) {
+    throw new FselfError(`invalid embedded e_phentsize: ${elfHeader.e_phentsize}`);
+  }
 
+  checkFselfRange(header.phdr_offset, elfHeader.e_phnum * ELF32_PHDR_SIZE, limit, 'program headers');
   const phdrs = [];
   for (let i = 0; i < elfHeader.e_phnum; i++) {
     const base = header.phdr_offset + i * ELF32_PHDR_SIZE;
@@ -569,24 +652,36 @@ export async function parseFself(selfBytes, options = {}) {
     });
   }
 
+  checkFselfRange(header.section_info_offset, elfHeader.e_phnum * SEGMENT_INFO_SIZE, limit, 'segment_info table');
   const decompressFn = options.decompressFn || defaultZlibInflate;
   const segmentInfos = [];
   const segments = [];
   for (let i = 0; i < elfHeader.e_phnum; i++) {
     const base = header.section_info_offset + i * SEGMENT_INFO_SIZE;
     const si = {
-      offset: Number(view.getBigUint64(base + 0x00, true)),
-      length: Number(view.getBigUint64(base + 0x08, true)),
-      compression: Number(view.getBigUint64(base + 0x10, true)),
-      encryption: Number(view.getBigUint64(base + 0x18, true)),
+      offset: bigToSafeNumber(view.getBigUint64(base + 0x00, true), `segment ${i} offset`),
+      length: bigToSafeNumber(view.getBigUint64(base + 0x08, true), `segment ${i} length`),
+      compression: bigToSafeNumber(view.getBigUint64(base + 0x10, true), `segment ${i} compression`),
+      encryption: bigToSafeNumber(view.getBigUint64(base + 0x18, true), `segment ${i} encryption`),
     };
+    checkFselfRange(si.offset, si.length, limit, `segment ${i} payload`);
     segmentInfos.push(si);
     const rawSlice = bytes.subarray(si.offset, si.offset + si.length);
     let data = null;
     if (options.decompress) {
       if (si.compression === COMPRESSION_DEFLATE) {
-        data = await decompressFn(rawSlice);
+        data = toUint8Array(await decompressFn(rawSlice));
+        if (data.byteLength !== phdrs[i].p_filesz) {
+          throw new FselfError(
+            `segment ${i} decompressed length (${data.byteLength}) does not match p_filesz (${phdrs[i].p_filesz})`
+          );
+        }
       } else if (si.compression === COMPRESSION_NONE) {
+        if (si.length < phdrs[i].p_filesz) {
+          throw new FselfError(
+            `segment ${i} uncompressed length (${si.length}) is smaller than p_filesz (${phdrs[i].p_filesz})`
+          );
+        }
         data = rawSlice.subarray(0, phdrs[i].p_filesz);
       } else {
         throw new FselfError(`unknown segment compression ${si.compression}`);
@@ -595,6 +690,7 @@ export async function parseFself(selfBytes, options = {}) {
     segments.push({ info: si, raw: rawSlice, data });
   }
 
+  checkFselfRange(header.sceversion_offset, SCE_VERSION_SIZE, limit, 'SCE_version');
   const sv = header.sceversion_offset;
   const sceVersion = {
     unk1: view.getUint32(sv + 0x00, true),
@@ -603,10 +699,14 @@ export async function parseFself(selfBytes, options = {}) {
     unk4: view.getUint32(sv + 0x0C, true),
   };
 
+  checkFselfRange(header.controlinfo_offset, header.controlinfo_size, limit, 'SCE_controlinfo');
   const controlInfos = [];
   let pos = header.controlinfo_offset;
   const end = pos + header.controlinfo_size;
   while (pos < end) {
+    if (pos + 16 > end) {
+      throw new FselfError(`truncated controlinfo header at 0x${pos.toString(16)}`);
+    }
     const type = view.getUint32(pos + 0x00, true);
     const size = view.getUint32(pos + 0x04, true);
     const unk = view.getUint32(pos + 0x08, true);
@@ -615,10 +715,16 @@ export async function parseFself(selfBytes, options = {}) {
     }
     const ci = { type, size, unk };
     if (type === 4) {
+      if (size < CONTROLINFO_4_SIZE) {
+        throw new FselfError(`controlinfo type 4 too small (${size}) at 0x${pos.toString(16)}`);
+      }
       ci.constant = bytes.slice(pos + 0x10, pos + 0x24);
       ci.elf_digest = bytes.slice(pos + 0x24, pos + 0x44);
       ci.min_required_fw = view.getBigUint64(pos + 0x48, true);
     } else if (type === 6) {
+      if (size < 0x20) {
+        throw new FselfError(`controlinfo type 6 too small (${size}) at 0x${pos.toString(16)}`);
+      }
       ci.is_used = view.getUint32(pos + 0x10, true);
       ci.attr = view.getUint32(pos + 0x14, true);
       ci.phycont_memsize = view.getUint32(pos + 0x18, true);

@@ -227,9 +227,9 @@ function testZeroCopySharedArrayBufferReadOnly() {
   });
   assert.equal(err, WASI_ERRNO.SUCCESS);
 
-  // Writing or truncating the opened RO fd must fail with EACCES
-  assert.equal(h.writeFd(fd, new Uint8Array([1, 2, 3])).err, WASI_ERRNO.ACCES);
-  assert.equal(h.api.fd_filestat_set_size(fd, 0n), WASI_ERRNO.ACCES);
+  // Writing or truncating the opened RO fd must fail with ENOTCAPABLE (lacks write/set_size rights)
+  assert.equal(h.writeFd(fd, new Uint8Array([1, 2, 3])).err, WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_filestat_set_size(fd, 0n), WASI_ERRNO.NOTCAPABLE);
 
   // fd_pread at offset 12345
   const preadBuf = h.alloc(256);
@@ -436,11 +436,359 @@ function testSymlinksAndErrors() {
   assert.ok(h.u64(clkPtr) > 0n);
 }
 
+function testRightsEnforcement() {
+  // Regression test for Finding 1: every fd_* and path_* op enforces rightsBase & rightsInheriting -> NOTCAPABLE.
+  const h = makeHarness();
+  h.vfs.addFile('/rtest/file.txt', 'hello');
+  h.vfs.addFile('/rtest/other.txt', 'world');
+  h.vfs.mkdirp('/rtest/empty');
+  h.vfs.addSymlink('/rtest/sym', 'file.txt');
+
+  // 1a. FD_READ-only file descriptor cannot allocate, advise, sync, truncate, set_times, write, pwrite, pread, seek, tell, etc.
+  const ro = h.openPath(3, 'rtest/file.txt', { rightsBase: WASI_RIGHTS.FD_READ });
+  assert.equal(ro.err, WASI_ERRNO.SUCCESS);
+  const out8 = h.alloc(8);
+  const out64 = h.alloc(64);
+  const iov = h.alloc(8);
+  const buf = h.alloc(8);
+  const nw = h.alloc(4);
+  new DataView(h.memory.buffer).setUint32(iov, buf, true);
+  new DataView(h.memory.buffer).setUint32(iov + 4, 4, true);
+
+  assert.equal(h.api.fd_allocate(ro.fd, 0n, 4096n), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.vfs.stat('/rtest/file.txt').size, 5, 'fd_allocate mutated file without FD_ALLOCATE');
+  assert.equal(h.api.fd_advise(ro.fd, 0n, 5n, 0), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_datasync(ro.fd), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_sync(ro.fd), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_fdstat_set_flags(ro.fd, WASI_FDFLAGS.APPEND), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_filestat_get(ro.fd, out64), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_filestat_set_size(ro.fd, 1n), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_filestat_set_times(ro.fd, 0n, 0n, 2), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_write(ro.fd, iov, 1, nw), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_pwrite(ro.fd, iov, 1, 0n, nw), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_pread(ro.fd, iov, 1, 0n, nw), WASI_ERRNO.NOTCAPABLE); // lacks FD_SEEK
+  assert.equal(h.api.fd_seek(ro.fd, 1n, WASI_WHENCE.SET, out8), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_tell(ro.fd, out8), WASI_ERRNO.NOTCAPABLE);
+  // fd_read succeeds because FD_READ is present
+  assert.equal(h.api.fd_read(ro.fd, iov, 1, nw), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u32(nw), 4);
+  h.api.fd_close(ro.fd);
+
+  // 1b. FD_WRITE-only file descriptor cannot read
+  const wo = h.openPath(3, 'rtest/file.txt', { rightsBase: WASI_RIGHTS.FD_WRITE });
+  assert.equal(wo.err, WASI_ERRNO.SUCCESS);
+  assert.equal(h.api.fd_read(wo.fd, iov, 1, nw), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.fd_pwrite(wo.fd, iov, 1, 0n, nw), WASI_ERRNO.NOTCAPABLE); // lacks FD_SEEK
+  h.api.fd_close(wo.fd);
+
+  // 1c. Directory fd with rights dropped via fd_fdstat_set_rights
+  const dirOpen = h.openPath(3, 'rtest', { oflags: WASI_OFLAGS.DIRECTORY });
+  assert.equal(dirOpen.err, WASI_ERRNO.SUCCESS);
+  // Drop all base rights and restrict inheriting rights to FD_READ only
+  assert.equal(h.api.fd_fdstat_set_rights(dirOpen.fd, 0n, WASI_RIGHTS.FD_READ), WASI_ERRNO.SUCCESS);
+  const [pFile, lFile] = h.writeStr('file.txt');
+  const [pNew, lNew] = h.writeStr('newfile.txt');
+  const [pNewDir, lNewDir] = h.writeStr('newdir');
+  const [pEmpty, lEmpty] = h.writeStr('empty');
+  const [pSym, lSym] = h.writeStr('sym');
+  const [pLink, lLink] = h.writeStr('hardlink');
+  const [pNewSym, lNewSym] = h.writeStr('newsym');
+  const fdOut = h.alloc(4);
+  const rdBuf = h.alloc(64);
+  const rdUsed = h.alloc(4);
+
+  assert.equal(h.api.fd_readdir(dirOpen.fd, rdBuf, 64, 0n, rdUsed), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_open(dirOpen.fd, 0, pFile, lFile, 0, WASI_RIGHTS.FD_READ, 0n, 0, fdOut), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_create_directory(dirOpen.fd, pNewDir, lNewDir), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_filestat_get(dirOpen.fd, 0, pFile, lFile, out64), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_filestat_set_times(dirOpen.fd, 0, pFile, lFile, 0n, 0n, 2), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_link(dirOpen.fd, 0, pFile, lFile, dirOpen.fd, pLink, lLink), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_readlink(dirOpen.fd, pSym, lSym, rdBuf, 64, rdUsed), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_remove_directory(dirOpen.fd, pEmpty, lEmpty), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_rename(dirOpen.fd, pFile, lFile, dirOpen.fd, pNew, lNew), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_symlink(pFile, lFile, dirOpen.fd, pNewSym, lNewSym), WASI_ERRNO.NOTCAPABLE);
+  assert.equal(h.api.path_unlink_file(dirOpen.fd, pFile, lFile), WASI_ERRNO.NOTCAPABLE);
+  assert.ok(h.vfs.stat('/rtest/file.txt') !== null);
+  assert.ok(h.vfs.stat('/rtest/empty') !== null);
+  assert.equal(h.vfs.stat('/rtest/newdir'), null);
+  h.api.fd_close(dirOpen.fd);
+
+  // 1d. path_open enforces PATH_CREATE_FILE, PATH_FILESTAT_SET_SIZE, and rightsInheriting
+  const dirRO = h.openPath(3, 'rtest', {
+    oflags: WASI_OFLAGS.DIRECTORY,
+    rightsBase: WASI_RIGHTS.PATH_OPEN,
+    rightsInheriting: WASI_RIGHTS.FD_READ,
+  });
+  assert.equal(dirRO.err, WASI_ERRNO.SUCCESS);
+  assert.equal(
+    h.api.path_open(dirRO.fd, 0, pNew, lNew, WASI_OFLAGS.CREAT, WASI_RIGHTS.FD_READ, 0n, 0, fdOut),
+    WASI_ERRNO.NOTCAPABLE,
+  );
+  assert.equal(h.vfs.stat('/rtest/newfile.txt'), null, 'CREAT created file without PATH_CREATE_FILE');
+  assert.equal(
+    h.api.path_open(dirRO.fd, 0, pFile, lFile, WASI_OFLAGS.TRUNC, WASI_RIGHTS.FD_READ, 0n, 0, fdOut),
+    WASI_ERRNO.NOTCAPABLE,
+  );
+  assert.equal(h.vfs.stat('/rtest/file.txt').size, 5, 'TRUNC truncated file without PATH_FILESTAT_SET_SIZE');
+  // Requesting FD_WRITE when dirRO.rightsInheriting only allows FD_READ -> NOTCAPABLE
+  assert.equal(
+    h.api.path_open(dirRO.fd, 0, pFile, lFile, 0, WASI_RIGHTS.FD_WRITE, 0n, 0, fdOut),
+    WASI_ERRNO.NOTCAPABLE,
+  );
+  // Requesting FD_READ succeeds
+  assert.equal(
+    h.api.path_open(dirRO.fd, 0, pFile, lFile, 0, WASI_RIGHTS.FD_READ, 0n, 0, fdOut),
+    WASI_ERRNO.SUCCESS,
+  );
+  h.api.fd_close(h.u32(fdOut));
+  h.api.fd_close(dirRO.fd);
+}
+
+function testInvalidWasmMemoryRanges() {
+  // Regression test for Finding 2: out-of-range / negative / wrapping pointers return FAULT with zero partial mutation.
+  const h = makeHarness({ args: ['a', 'b'], env: { K: 'V' }, stdin: 'abcdef' });
+  const memLen = h.memory.buffer.byteLength;
+  h.vfs.addFile('/mem.bin', '0123456789');
+
+  const f = h.openPath(3, 'mem.bin', {
+    rightsBase: WASI_RIGHTS.FD_READ | WASI_RIGHTS.FD_WRITE | WASI_RIGHTS.FD_SEEK | WASI_RIGHTS.FD_TELL | WASI_RIGHTS.FD_FILESTAT_GET,
+  });
+  assert.equal(f.err, WASI_ERRNO.SUCCESS);
+
+  // Out-of-bounds result pointers and negative signed i32 pointers (-1 -> 0xFFFFFFFF)
+  assert.equal(h.api.args_sizes_get(-1, 1024), WASI_ERRNO.FAULT);
+  assert.equal(h.api.args_get(memLen - 2, 1024), WASI_ERRNO.FAULT);
+  assert.equal(h.api.environ_sizes_get(1024, memLen), WASI_ERRNO.FAULT);
+  assert.equal(h.api.environ_get(1024, memLen - 1), WASI_ERRNO.FAULT);
+  assert.equal(h.api.clock_res_get(0, memLen - 4), WASI_ERRNO.FAULT);
+  assert.equal(h.api.clock_time_get(0, 0n, -8), WASI_ERRNO.FAULT);
+  assert.equal(h.api.fd_fdstat_get(f.fd, memLen - 8), WASI_ERRNO.FAULT);
+  assert.equal(h.api.fd_filestat_get(f.fd, memLen - 32), WASI_ERRNO.FAULT);
+  assert.equal(h.api.fd_prestat_get(3, memLen - 4), WASI_ERRNO.FAULT);
+  assert.equal(h.api.fd_prestat_dir_name(3, memLen - 1, 4), WASI_ERRNO.FAULT);
+  assert.equal(h.api.fd_seek(f.fd, 5n, WASI_WHENCE.SET, memLen - 4), WASI_ERRNO.FAULT);
+  // Seek must NOT have mutated file offset on FAULT!
+  const tellPtr = h.alloc(8);
+  assert.equal(h.api.fd_tell(f.fd, tellPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(tellPtr), 0n);
+  assert.equal(h.api.fd_tell(f.fd, memLen - 4), WASI_ERRNO.FAULT);
+  assert.equal(h.api.random_get(memLen - 4, 8), WASI_ERRNO.FAULT);
+  assert.equal(h.api.poll_oneoff(memLen - 16, 1024, 1, 1080), WASI_ERRNO.FAULT);
+
+  // Two-iovec fd_write where iovec 0 is valid and iovec 1 is out-of-bounds -> FAULT with ZERO partial write
+  const validBuf = h.alloc(4);
+  new Uint8Array(h.memory.buffer, validBuf, 4).set(enc.encode('XXXX'));
+  const iovs2 = h.alloc(16);
+  const dv = new DataView(h.memory.buffer);
+  dv.setUint32(iovs2 + 0, validBuf, true);
+  dv.setUint32(iovs2 + 4, 4, true);
+  dv.setUint32(iovs2 + 8, memLen - 2, true);
+  dv.setUint32(iovs2 + 12, 8, true); // runs past memLen
+  const nwPtr = h.alloc(4);
+  assert.equal(h.api.fd_write(f.fd, iovs2, 2, nwPtr), WASI_ERRNO.FAULT);
+  assert.equal(dec.decode(h.vfs.readFile('/mem.bin')), '0123456789', 'partial write occurred on FAULT');
+  assert.equal(h.api.fd_tell(f.fd, tellPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(tellPtr), 0n, 'fd offset moved on FAULT');
+
+  // Same for fd_read: iovec 0 valid, iovec 1 wraps 32-bit (0xFFFFFFFC + 8) -> FAULT, zero read/pos change
+  dv.setUint32(iovs2 + 8, 0xFFFFFFFC, true);
+  dv.setUint32(iovs2 + 12, 8, true);
+  new Uint8Array(h.memory.buffer, validBuf, 4).fill(0xEE);
+  assert.equal(h.api.fd_read(f.fd, iovs2, 2, nwPtr), WASI_ERRNO.FAULT);
+  assert.deepEqual(new Uint8Array(h.memory.buffer, validBuf, 4), new Uint8Array([0xEE, 0xEE, 0xEE, 0xEE]));
+  assert.equal(h.api.fd_tell(f.fd, tellPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(tellPtr), 0n);
+
+  // path_open with CREAT + TRUNC and out-of-bounds openedFdPtr -> FAULT with zero file creation or truncation
+  const [newP, newL] = h.writeStr('should_not_exist.txt');
+  assert.equal(
+    h.api.path_open(3, 0, newP, newL, WASI_OFLAGS.CREAT, WASI_RIGHTS.FD_WRITE, 0n, 0, memLen - 2),
+    WASI_ERRNO.FAULT,
+  );
+  assert.equal(h.vfs.stat('/should_not_exist.txt'), null);
+  const [exP, exL] = h.writeStr('mem.bin');
+  assert.equal(
+    h.api.path_open(3, 0, exP, exL, WASI_OFLAGS.TRUNC, WASI_RIGHTS.FD_WRITE, 0n, 0, -4),
+    WASI_ERRNO.FAULT,
+  );
+  assert.equal(h.vfs.stat('/mem.bin').size, 10);
+
+  // path_create_directory with out-of-range pathPtr -> FAULT
+  assert.equal(h.api.path_create_directory(3, memLen - 2, 10), WASI_ERRNO.FAULT);
+  assert.equal(h.api.fd_readdir(3, memLen - 4, 16, 0n, nwPtr), WASI_ERRNO.FAULT);
+  h.api.fd_close(f.fd);
+}
+
+function test64BitOffsetsAndFileSizeCeilings() {
+  // Regression test for Finding 3: exact BigInt 64-bit offsets, maxFileSize ceiling (FBIG), and RangeError -> NOMEM.
+  const h = makeHarness({ maxFileSize: 65536 });
+  const { err, fd } = h.openPath(3, 'big.bin', { oflags: WASI_OFLAGS.CREAT | WASI_OFLAGS.TRUNC });
+  assert.equal(err, WASI_ERRNO.SUCCESS);
+  assert.equal(h.writeFd(fd, enc.encode('ABCD')).err, WASI_ERRNO.SUCCESS);
+
+  // Exact 64-bit offset above Number.MAX_SAFE_INTEGER (2^53 + 1 = 9007199254740993n)
+  const oddBig = 9007199254740993n;
+  const offPtr = h.alloc(8);
+  assert.equal(h.api.fd_seek(fd, oddBig, WASI_WHENCE.SET, offPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(offPtr), oddBig, 'fd_seek lost 64-bit precision');
+  assert.equal(h.api.fd_tell(fd, offPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(offPtr), oddBig, 'fd_tell lost 64-bit precision');
+
+  // Relative +1n and -1n arithmetic at > 2^53 stays exact
+  assert.equal(h.api.fd_seek(fd, 1n, WASI_WHENCE.CUR, offPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(offPtr), oddBig + 1n);
+  assert.equal(h.api.fd_seek(fd, -1n, WASI_WHENCE.CUR, offPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u64(offPtr), oddBig);
+
+  // fd_read and fd_pread at oddBig return 0 bytes cleanly (EOF), no crash
+  const rd = h.readFd(fd, 16);
+  assert.equal(rd.err, WASI_ERRNO.SUCCESS);
+  assert.equal(rd.nread, 0);
+  const preadBuf = h.alloc(16);
+  const iov = h.alloc(8);
+  const nr = h.alloc(4);
+  new DataView(h.memory.buffer).setUint32(iov, preadBuf, true);
+  new DataView(h.memory.buffer).setUint32(iov + 4, 16, true);
+  assert.equal(h.api.fd_pread(fd, iov, 1, oddBig, nr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u32(nr), 0);
+
+  // fd_write at oddBig, fd_pwrite at oddBig, fd_allocate / fd_filestat_set_size past maxFileSize -> FBIG (no mutation)
+  assert.equal(h.writeFd(fd, enc.encode('Z')).err, WASI_ERRNO.FBIG);
+  assert.equal(h.api.fd_pwrite(fd, iov, 1, oddBig, nr), WASI_ERRNO.FBIG);
+  assert.equal(h.api.fd_allocate(fd, oddBig, 1n), WASI_ERRNO.FBIG);
+  assert.equal(h.api.fd_allocate(fd, 0n, 65537n), WASI_ERRNO.FBIG);
+  assert.equal(h.api.fd_filestat_set_size(fd, 65537n), WASI_ERRNO.FBIG);
+  assert.equal(h.api.fd_filestat_set_size(fd, oddBig), WASI_ERRNO.FBIG);
+  assert.equal(h.vfs.stat('/big.bin').size, 4, 'oversized ops mutated file size');
+
+  // Growing right up to maxFileSize succeeds and capacity is bounded to maxFileSize (never overshoots)
+  assert.equal(h.api.fd_allocate(fd, 0n, 60000n), WASI_ERRNO.SUCCESS);
+  assert.equal(h.vfs.stat('/big.bin').size, 60000);
+  assert.ok(h.vfs.stat('/big.bin').capacity <= 65536);
+  h.api.fd_close(fd);
+
+  // RangeError allocation failure translates cleanly to WASI_ERRNO.NOMEM (no uncaught exception)
+  const hUnbounded = makeHarness({ maxFileSize: Number.MAX_SAFE_INTEGER });
+  const bigF = hUnbounded.openPath(3, 'oom.bin', { oflags: WASI_OFLAGS.CREAT | WASI_OFLAGS.TRUNC });
+  assert.equal(bigF.err, WASI_ERRNO.SUCCESS);
+  assert.equal(hUnbounded.api.fd_filestat_set_size(bigF.fd, BigInt(Number.MAX_SAFE_INTEGER)), WASI_ERRNO.NOMEM);
+  assert.equal(hUnbounded.vfs.stat('/oom.bin').size, 0);
+  hUnbounded.api.fd_close(bigF.fd);
+}
+
+function testDirectoryRenameCyclesAndSymlinkTrailingSlash() {
+  // Regression test for Finding 6: reject directory rename into self/descendant & preserve symlink trailing-slash semantics.
+  const h = makeHarness();
+  h.vfs.addFile('/tree/sub/deep/leaf.txt', 'precious');
+  h.vfs.mkdirp('/target_dir');
+  h.vfs.addSymlink('/sym_dir', 'target_dir');
+  h.vfs.addFile('/target_file.txt', 'keep-me');
+  h.vfs.addSymlink('/sym_file', 'target_file.txt');
+
+  // 6a. Renaming directory into itself or any descendant must return INVAL and preserve subtree
+  const [pTree, lTree] = h.writeStr('tree');
+  const [pSelfChild, lSelfChild] = h.writeStr('tree/moved');
+  const [pDescendant, lDescendant] = h.writeStr('tree/sub/deep/moved');
+  assert.equal(h.api.path_rename(3, pTree, lTree, 3, pSelfChild, lSelfChild), WASI_ERRNO.INVAL);
+  assert.equal(h.api.path_rename(3, pTree, lTree, 3, pDescendant, lDescendant), WASI_ERRNO.INVAL);
+  assert.equal(dec.decode(h.vfs.readFile('/tree/sub/deep/leaf.txt')), 'precious');
+
+  // 6b. Destructive ops with trailing slash on symlink MUST NOT follow symlink to target_dir / target_file
+  const [pSymDirSlash, lSymDirSlash] = h.writeStr('sym_dir/');
+  const [pSymFileSlash, lSymFileSlash] = h.writeStr('sym_file/');
+  const [pMoved, lMoved] = h.writeStr('moved_entry');
+  assert.equal(h.api.path_remove_directory(3, pSymDirSlash, lSymDirSlash), WASI_ERRNO.NOTDIR);
+  assert.ok(h.vfs.stat('/target_dir') !== null, 'path_remove_directory("sym_dir/") deleted target directory!');
+  assert.ok(h.vfs.stat('/sym_dir', { followSymlinks: false }) !== null);
+
+  assert.equal(h.api.path_unlink_file(3, pSymDirSlash, lSymDirSlash), WASI_ERRNO.NOTDIR);
+  assert.ok(h.vfs.stat('/target_dir') !== null);
+  assert.ok(h.vfs.stat('/sym_dir', { followSymlinks: false }) !== null);
+
+  assert.equal(h.api.path_rename(3, pSymDirSlash, lSymDirSlash, 3, pMoved, lMoved), WASI_ERRNO.NOTDIR);
+  assert.ok(h.vfs.stat('/target_dir') !== null);
+  assert.equal(h.vfs.stat('/moved_entry'), null);
+
+  assert.equal(h.api.path_unlink_file(3, pSymFileSlash, lSymFileSlash), WASI_ERRNO.NOTDIR);
+  assert.equal(dec.decode(h.vfs.readFile('/target_file.txt')), 'keep-me');
+  assert.equal(h.api.path_rename(3, pSymFileSlash, lSymFileSlash, 3, pMoved, lMoved), WASI_ERRNO.NOTDIR);
+
+  // Unlinking symlink WITHOUT trailing slash removes only the symlink, leaving target intact
+  const [pSymDir, lSymDir] = h.writeStr('sym_dir');
+  assert.equal(h.api.path_unlink_file(3, pSymDir, lSymDir), WASI_ERRNO.SUCCESS);
+  assert.equal(h.vfs.stat('/sym_dir', { followSymlinks: false }), null);
+  assert.ok(h.vfs.stat('/target_dir') !== null);
+}
+
+function testMemoryGrowInStdioCallbacksAndSocketsAndRoot() {
+  // Regression tests for Findings 9, 10, 11.
+  const outChunks = [];
+  const errChunks = [];
+  let memRef = null;
+  const h = makeHarness({
+    onStdout: (chunk) => {
+      outChunks.push(dec.decode(chunk));
+      memRef.grow(1); // detaches previous ArrayBuffer during callback!
+    },
+    onStderr: (chunk) => {
+      errChunks.push(dec.decode(chunk));
+      memRef.grow(1);
+    },
+  });
+  memRef = h.memory;
+
+  // Finding 9: multi-iovec fd_write to stdout & stderr while callbacks call memory.grow()
+  const p1 = h.alloc(5);
+  const p2 = h.alloc(6);
+  new Uint8Array(h.memory.buffer, p1, 5).set(enc.encode('hello'));
+  new Uint8Array(h.memory.buffer, p2, 6).set(enc.encode(' world'));
+  const iovs = h.alloc(16);
+  const dv = new DataView(h.memory.buffer);
+  dv.setUint32(iovs + 0, p1, true);
+  dv.setUint32(iovs + 4, 5, true);
+  dv.setUint32(iovs + 8, p2, true);
+  dv.setUint32(iovs + 12, 6, true);
+  const nwPtr = h.alloc(4);
+
+  assert.equal(h.api.fd_write(1, iovs, 2, nwPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u32(nwPtr), 11);
+  assert.deepEqual(outChunks, ['hello', ' world']);
+  assert.equal(h.vfs.getStdoutText(), 'hello world');
+
+  assert.equal(h.api.fd_write(2, iovs, 2, nwPtr), WASI_ERRNO.SUCCESS);
+  assert.equal(h.u32(nwPtr), 11);
+  assert.deepEqual(errChunks, ['hello', ' world']);
+  assert.equal(h.vfs.getStderrText(), 'hello world');
+
+  // Finding 10: socket stubs return WASI_ERRNO.NOSYS (52), never undefined
+  assert.equal(WASI_ERRNO.NOSYS, 52);
+  assert.equal(h.api.sock_accept(), WASI_ERRNO.NOSYS);
+  assert.equal(h.api.sock_recv(), WASI_ERRNO.NOSYS);
+  assert.equal(h.api.sock_send(), WASI_ERRNO.NOSYS);
+  assert.equal(h.api.sock_shutdown(), WASI_ERRNO.NOSYS);
+
+  // Finding 11: host root inspection stat('/') and default listDir() / listDir('/')
+  h.vfs.addFile('/top.txt', 'root-file');
+  h.vfs.mkdirp('/dir_a');
+  const rootStat = h.vfs.stat('/');
+  assert.ok(rootStat !== null, 'stat("/") returned null');
+  assert.strictEqual(rootStat, h.vfs.root);
+  assert.equal(rootStat.type, WASI_FILETYPE.DIRECTORY);
+  assert.strictEqual(h.vfs.stat('///'), h.vfs.root);
+  assert.deepEqual(h.vfs.listDir().sort(), ['dir_a', 'top.txt']);
+  assert.deepEqual(h.vfs.listDir('/').sort(), ['dir_a', 'top.txt']);
+}
+
 testNormalizePath();
 testTraversalAndPreopenSandbox();
 const bench = testO1LargeWritePerformance();
 testZeroCopySharedArrayBufferReadOnly();
 testFdAndPathOperations();
 testSymlinksAndErrors();
+testRightsEnforcement();
+testInvalidWasmMemoryRanges();
+test64BitOffsetsAndFileSizeCeilings();
+testDirectoryRenameCyclesAndSymlinkTrailingSlash();
+testMemoryGrowInStdioCallbacksAndSocketsAndRoot();
 
-console.log(JSON.stringify({ ok: true, tests: 6, writeBench: bench }));
+console.log(JSON.stringify({ ok: true, tests: 11, writeBench: bench }));

@@ -175,14 +175,30 @@ export class Velf {
     this.e_shnum = dv.getUint16(0x30, true);
     this.e_shstrndx = dv.getUint16(0x32, true);
 
+    if (this.e_phentsize < 32) {
+      throw new RelpackError(`invalid e_phentsize: ${this.e_phentsize}`);
+    }
     if (this.e_phoff + this.e_phnum * this.e_phentsize > d.byteLength) {
       throw new RelpackError('program header table runs past end of file');
+    }
+    if (this.e_shnum > 0 && this.e_shentsize < 40) {
+      throw new RelpackError(`invalid e_shentsize: ${this.e_shentsize}`);
     }
     this.phdrs = [];
     for (let i = 0; i < this.e_phnum; i++) {
       const base = this.e_phoff + i * this.e_phentsize;
       const ph = new Array(8);
       for (let k = 0; k < 8; k++) ph[k] = dv.getUint32(base + k * 4, true);
+      const pType = ph[0];
+      const pOffset = ph[1];
+      const pFilesz = ph[4];
+      const pMemsz = ph[5];
+      if (pOffset + pFilesz > d.byteLength) {
+        throw new RelpackError(`program header ${i} extends past end of file`);
+      }
+      if (pType === PT_LOAD && pMemsz < pFilesz) {
+        throw new RelpackError(`PT_LOAD segment ${i} has p_memsz (${pMemsz}) < p_filesz (${pFilesz})`);
+      }
       this.phdrs.push(ph);
     }
 
@@ -650,6 +666,9 @@ export function applyTable(tableBytes, images, layout, model, resolved = null) {
         }
       }
       const img = images.get(seg);
+      if (!img) {
+        throw new RelpackError(`format ${f} at ${pos}: unknown segment ${seg}`);
+      }
       let sseg = 0;
       let a = 0;
       for (let d = 0; d < deltas.length; d++) {
@@ -676,6 +695,12 @@ export function applyTable(tableBytes, images, layout, model, resolved = null) {
     }
 
     const img = images.get(seg);
+    if (!img) {
+      throw new RelpackError(`format ${f} at ${pos}: unknown segment ${seg}`);
+    }
+    if (symseg !== 0xF && !layout.base.has(symseg)) {
+      throw new RelpackError(`format ${f} at ${pos}: unknown symbol segment ${symseg}`);
+    }
     const s = symseg === 0xF ? 0 : layout.base.get(symseg);
     const segBase = layout.base.get(seg);
     for (let k = 0; k < sites.length; k++) {
@@ -741,6 +766,14 @@ export function pack(entries, velf, stats = null) {
     const e = entries[i];
     if (!loads.has(e[0]) || (!loads.has(e[3]) && e[3] !== 0xF)) {
       throw new RelpackError(`entry [${e.join(', ')}] names a segment that isn't loaded`);
+    }
+    const segInfo = loads.get(e[0]);
+    const siteOff = e[1] >>> 0;
+    if (siteOff + 4 > segInfo.filesz) {
+      throw new RelpackError(
+        `relocation site ${e[0]}:0x${siteOff.toString(16)}..0x${(siteOff + 4).toString(16)} ` +
+        `exceeds PT_LOAD file-backed size 0x${segInfo.filesz.toString(16)}`
+      );
     }
   }
 

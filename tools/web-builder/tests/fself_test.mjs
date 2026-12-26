@@ -209,9 +209,89 @@ async function runSelfTests() {
   await assert.rejects(() => makeFself(new Uint8Array(64)), FselfError);
   await assert.rejects(() => parseFself(new Uint8Array(200)), FselfError);
 
+  // 6. Regression tests for FSELF module_nid patching boundary (Finding 4)
+  // 6a. ET_SCE_RELEXEC: e_entry offset spills past seg0.p_filesz into seg1 (must NOT overwrite seg1!)
+  const spillRel = new Uint8Array(velf);
+  new DataView(spillRel.buffer).setUint32(0x18, (0 << 30) | (seg0.length - 0x20), true);
+  await assert.rejects(() => makeFself(spillRel), FselfError);
+
+  // 6b. ET_SCE_RELEXEC: e_entry points to a non-PT_LOAD segment (phdr 2 = PT_SCE_RELA)
+  const nonLoadRel = new Uint8Array(velf);
+  new DataView(nonLoadRel.buffer).setUint32(0x18, (2 << 30) | 0, true);
+  await assert.rejects(() => makeFself(nonLoadRel), FselfError);
+
+  // 6c. ET_SCE_RELEXEC: e_entry segment index out of range
+  const badSegRel = new Uint8Array(velf);
+  new DataView(badSegRel.buffer).setUint32(0x18, (3 << 30) | 0, true);
+  await assert.rejects(() => makeFself(badSegRel), FselfError);
+
+  // 6d. ET_SCE_EXEC: p_paddr offset spills past phdr[0].p_filesz into seg1
+  const spillExec = new Uint8Array(execCase.velf);
+  new DataView(spillExec.buffer).setUint32(0x34 + 12, seg0.length - 0x20, true);
+  await assert.rejects(() => makeFself(spillExec), FselfError);
+
+  // 6e. ET_SCE_EXEC: phdr[0] is not PT_LOAD
+  const nonLoadExec = new Uint8Array(execCase.velf);
+  new DataView(nonLoadExec.buffer).setUint32(0x34 + 0, 0x60000000, true);
+  await assert.rejects(() => makeFself(nonLoadExec), FselfError);
+
+  // 7. Regression tests for parseFself strict validation (Finding 7)
+  // 7a. 64-bit header field exceeding Number.MAX_SAFE_INTEGER
+  const hugeAppOff = new Uint8Array(selfBytes);
+  new DataView(hugeAppOff.buffer).setBigUint64(0x38, BigInt(Number.MAX_SAFE_INTEGER) + 1n, true);
+  await assert.rejects(() => parseFself(hugeAppOff), FselfError);
+
+  // 7b. Metadata range (controlinfo_offset + controlinfo_size) out of bounds
+  const badCinfo = new Uint8Array(selfBytes);
+  new DataView(badCinfo.buffer).setBigUint64(0x70, BigInt(selfBytes.byteLength), true);
+  await assert.rejects(() => parseFself(badCinfo), FselfError);
+
+  // 7c. Segment payload byte range out of bounds (segment_info[0].length past EOF)
+  const badSegLen = new Uint8Array(selfBytes);
+  new DataView(badSegLen.buffer).setBigUint64(parsed.header.section_info_offset + 0x08, BigInt(selfBytes.byteLength), true);
+  await assert.rejects(() => parseFself(badSegLen), FselfError);
+
+  // 7d. Segment 64-bit offset > MAX_SAFE_INTEGER
+  const hugeSegOff = new Uint8Array(selfBytes);
+  new DataView(hugeSegOff.buffer).setBigUint64(parsed.header.section_info_offset + 0x00, 0x100000000000000n, true);
+  await assert.rejects(() => parseFself(hugeSegOff), FselfError);
+
+  // 7e. Decompressed segment length mismatch (truncated compressed payload)
+  const truncComp = new Uint8Array(selfBytes);
+  // Increase embedded phdr[1].p_filesz so decompressed bytes are shorter than p_filesz
+  new DataView(truncComp.buffer).setUint32(parsed.header.phdr_offset + 0x20 + 16, seg1.length + 16, true);
+  await assert.rejects(() => parseFself(truncComp, { decompress: true }), FselfError);
+
+  // 7f. Truncated uncompressed segment (si.length < p_filesz)
+  const truncUncomp = new Uint8Array(uncomp.bytes);
+  new DataView(truncUncomp.buffer).setBigUint64(pUncomp.header.section_info_offset + 0x20 + 0x08, BigInt(seg1.length - 8), true);
+  await assert.rejects(() => parseFself(truncUncomp, { decompress: true }), FselfError);
+
+  // 8. Regression tests for explicit authid precision & validation (Finding 8)
+  const hexStrAuth = await makeFself(velf, { authid: '0x2F00000000000005' });
+  assert.equal((await parseFself(hexStrAuth.bytes)).appinfo.authid, 0x2F00000000000005n);
+
+  const decStrAuth = await makeFself(velf, { authid: '3386706919782612994' });
+  assert.equal((await parseFself(decStrAuth.bytes)).appinfo.authid, AUTHID_SAFE);
+
+  const safeNumAuth = await makeFself(velf, { authid: 42 });
+  assert.equal((await parseFself(safeNumAuth.bytes)).appinfo.authid, 42n);
+
+  // Unsafe JS Number (> Number.MAX_SAFE_INTEGER) must be rejected
+  await assert.rejects(() => makeFself(velf, { authid: 0x2F00000000000002 }), RangeError);
+  await assert.rejects(() => makeFself(velf, { authid: -1 }), RangeError);
+  await assert.rejects(() => makeFself(velf, { authid: Number.NaN }), RangeError);
+  await assert.rejects(() => makeFself(velf, { authid: 1.5 }), RangeError);
+  // Out-of-range BigInts and invalid strings must be rejected
+  await assert.rejects(() => makeFself(velf, { authid: -1n }), RangeError);
+  await assert.rejects(() => makeFself(velf, { authid: 0x10000000000000000n }), RangeError);
+  await assert.rejects(() => makeFself(velf, { authid: '0x10000000000000000' }), RangeError);
+  await assert.rejects(() => makeFself(velf, { authid: 'not-a-paid' }), TypeError);
+  await assert.rejects(() => makeFself(velf, { authid: '-1' }), TypeError);
+
   console.log(JSON.stringify({
     ok: true,
-    tests: 5,
+    tests: 8,
     selfFilesize: stats.selfFilesize,
     elfFilesize: stats.elfFilesize,
     moduleNid: `0x${stats.moduleNid.toString(16).padStart(8, '0')}`,
