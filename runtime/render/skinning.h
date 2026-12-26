@@ -53,8 +53,9 @@ struct SkinBonePoses {
         if (poses.size() != other.poses.size() || valid.size() != other.valid.size()) return false;
         if (!valid.empty() && std::memcmp(valid.data(), other.valid.data(), valid.size()) != 0) return false;
         if (poses.empty()) return true;
-        if (eps <= 0.0f && !sparse && !other.sparse) {
-            return std::memcmp(poses.data(), other.poses.data(), poses.size() * sizeof(Matrix4)) == 0;
+        if (eps <= 0.0f && !sparse && !other.sparse &&
+            std::memcmp(poses.data(), other.poses.data(), poses.size() * sizeof(Matrix4)) == 0) {
+            return true;
         }
         const size_t n = poses.size();
         for (size_t i = 0; i < n; ++i) {

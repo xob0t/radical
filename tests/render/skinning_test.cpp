@@ -1272,8 +1272,10 @@ void test_pose_epsilon_tolerance() {
         a.valid = {1, 1};
         b = a;
         expect(a.matches(b, 0.0f), "exact match with eps=0");
+        b.poses[0].m[1] = -0.0f;
+        expect(a.matches(b), "exact dense match ignores the sign of zero");
         b.poses[1].m[12] += 1e-5f;
-        expect(!a.matches(b, 0.0f), "1e-5 drift fails exact memcmp (eps=0)");
+        expect(!a.matches(b, 0.0f), "1e-5 drift fails exact comparison (eps=0)");
         expect(a.matches(b, 0.002f), "1e-5 drift hits with eps=0.002");
         b.poses[1].m[12] = a.poses[1].m[12] + 0.0019f;
         expect(a.matches(b, 0.002f), "0.0019 drift hits with eps=0.002");
@@ -1312,9 +1314,14 @@ void test_pose_epsilon_tolerance() {
     mesh->set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt.data()), 16);
     mesh->set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx.data()), 16);
 
-    Transform b0, b1;
+    GameObject owner;
+    Transform root, b0, b1;
+    owner.add_component(&root);
+    b0.set_parent(&root, false);
+    b1.set_parent(&root, false);
     b1.local_position = {2.0f, 0.0f, 0.0f};
     SkinnedMeshRenderer skin;
+    skin.game_object = &owner;
     skin.mesh_id = mesh->instance_id;
     skin.bone_ids = {b0.instance_id, b1.instance_id};
     const Matrix4 world = Matrix4::identity();
@@ -1329,6 +1336,23 @@ void test_pose_epsilon_tolerance() {
     b1.mark_transform_changed();
     expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0 frame 1");
     expect(skin.skin_cache_.persistent_buf == nullptr, "eps=0 does not promote on 0.0005f drift");
+
+    // The identity root's inverse can give the world path signed zeros absent from the local pose.
+    const auto& c = skin.skin_cache_;
+    expect(!c.poses.sparse && !c.world_stamp.local_plan, "dense rig starts on the world path");
+    detail::TransformWorldCache cache(false);
+    present_frame();
+    cache.begin_pass(true, 1);
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large, &cache, cache.resolve_idx(&root)),
+           "dense rig switches to local poses");
+    const auto* persistent = c.persistent_buf.get();
+    expect(!c.poses.sparse && c.world_stamp.local_plan && persistent, "dense world-to-local hit promotes the stream");
+    const int writes = dev.write_buffer_calls;
+    present_frame();
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "dense rig returns to world poses");
+    expect(!c.world_stamp.local_plan && stream.buffer == persistent && !c.consecutive_changes,
+           "dense local-to-world hit preserves the persistent stream");
+    expect_eq(dev.write_buffer_calls, writes, "dense fallback needs no upload");
 
     // Opt-in eps=0.002f: slow-mo nudges promote cleanly, hit while cumulative drift <= eps,
     // and update in-place via write_buffer(0) once cumulative drift > eps (never freezing!).
