@@ -4356,7 +4356,7 @@ void CanvasRenderer::disable_rect_clipping() {
 }
 
 void CanvasRenderer::set_clipping_softness(const Vector2& v) {
-    if (data_ ? vec2_bits_equal(data_->clipping_softness, v) : (v.x == 0 && v.y == 0)) return;
+    if (vec2_bits_equal(v, data_ ? data_->clipping_softness : Vector2{0.0f, 0.0f})) return;
     ensure_data().clipping_softness = v;
 }
 
@@ -4517,12 +4517,21 @@ void CanvasRenderer::set_mesh(Mesh* m) {
 }
 
 void CanvasRenderer::clear() {
+    const bool keep_clipping =
+        data_ && (has_rect_clipping_ || !vec2_bits_equal(data_->clipping_softness, Vector2{0.0f, 0.0f}));
+    // A repeated Clear can still have data solely to preserve clipping.
+    if (keep_clipping && !has_pop_instruction_ && !data_->source_mesh && data_->mesh_data.vertex_count == 0 &&
+        data_->mesh_data.channels.empty() && data_->mesh_data.submeshes.empty() &&
+        data_->materials.empty() && data_->pop_materials.empty() && !data_->texture && !data_->alpha_texture &&
+        data_->secondary_textures.empty()) {
+        return;
+    }
     if ((has_pop_instruction_ || data_) && !is_destroyed()) renderer_changed();
     has_pop_instruction_ = false;
     mesh_all_alpha_zero = false;
     mesh_all_collapsed = false;
     if (data_) {
-        if (!has_rect_clipping_ && data_->clipping_softness.x == 0 && data_->clipping_softness.y == 0) {
+        if (!keep_clipping) {
             data_.reset();
         } else {
             data_->source_mesh = nullptr;
@@ -4624,6 +4633,7 @@ void walk_pixel_perfect_canvas(GameObject* go, bool is_canvas_root, uint64_t par
 }
 
 bool notify_pixel_perfect_moved_renderers() {
+    g_canvas_cache_stats.pixel_perfect_scans++;
     const auto active = cached_active_canvases();
     if (active->empty()) return false;
     bool any_pixel_perfect = false;
@@ -4671,6 +4681,9 @@ bool notify_pixel_perfect_moved_renderers() {
 }  // namespace
 
 void prepare_canvases() {
+    // Any callback, including a dimensions notification, can force a nested prepare.
+    static uint64_t prepare_seq = 0;
+    const uint64_t my_seq = ++prepare_seq;
     flush_animated_rect_transforms();  // anything animated after the animation passes flushed theirs
     // objects_of_class_raw takes a lock and copies every entry, including inactive canvases.
     // Keep dispatching both managed events even if every registered canvas is inactive.
@@ -4776,7 +4789,8 @@ void prepare_canvases() {
         last_key = capture_drive_key(screen_rect);
     };
     auto drive_root_canvases_if_dirty = [&](bool notify_dims) {
-        if (all_driven) {
+        // A nested pass may have invalidated a root even if the inputs were restored.
+        if (all_driven && prepare_seq == my_seq) {
             const Rect screen_rect = current_screen_rect();
             if (capture_drive_key(screen_rect) == last_key) {
                 g_canvas_cache_stats.prepare_pass_skips++;
@@ -4821,11 +4835,16 @@ void prepare_canvases() {
     // scan if no canvas qualified and the inputs to that decision (activity, ancestry,
     // mode and pixel-perfect flags) have not changed since the last completed pass.
     static bool had_pixel_perfect = false;
-    if (!previous_valid || had_pixel_perfect || !(last_key == previous_key))
-        had_pixel_perfect = notify_pixel_perfect_moved_renderers();
-    previous_valid = all_driven;
-    previous_key = last_key;
-    previous_root_count = last_root_count;
+    const bool scan = !previous_valid || had_pixel_perfect || !(last_key == previous_key);
+    const bool cur_pp = scan && notify_pixel_perfect_moved_renderers();
+    // Only the newest invocation owns the baseline. Notifications can also change
+    // drive inputs without forcing another prepare.
+    if (prepare_seq == my_seq) {
+        had_pixel_perfect = cur_pp;
+        previous_valid = all_driven && capture_drive_key(current_screen_rect()) == last_key;
+        previous_key = last_key;
+        previous_root_count = last_root_count;
+    }
 }
 
 bool has_active_canvases_in_mask(uint32_t culling_mask) {

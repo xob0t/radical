@@ -357,6 +357,7 @@ void forget_camera_in_ui(const Camera* c);
 struct CanvasCacheStats {
     uint64_t renderer_scan_skips = 0;
     uint64_t prepare_root_skips = 0;
+    uint64_t pixel_perfect_scans = 0;
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t empty_fast_skips = 0;
