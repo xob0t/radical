@@ -539,7 +539,7 @@ PassUse pass_use(const ProgramVariant* vs, const ProgramVariant* ps, const Textu
 // The manifest's declaration for the programs this device runs for a pass; null for none.
 const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, const ProgramVariant* ps);
 bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<std::string>& kw, const ProgramVariant*& vs,
-              const ProgramVariant*& ps);
+              const ProgramVariant*& ps, PairPrograms* programs = nullptr, bool spot_cookie = false);
 // Whether a kZeroIndependent declaration holds for this draw.
 bool zero_holds(const texture_pack::ManifestPass& decl, const ProgramVariant* vs, const ProgramVariant* ps, const Props& p);
 // A draw of `mesh` with `p`: its texture pack substitution, if _MainTex is a stand-in.

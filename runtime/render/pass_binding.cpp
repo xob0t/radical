@@ -1480,12 +1480,13 @@ const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, cons
 }
 
 bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<std::string>& kw, const ProgramVariant*& vs,
-              const ProgramVariant*& ps) {
+              const ProgramVariant*& ps, PairPrograms* programs, bool spot_cookie) {
     if (pass.type != 0) return false;
     vs = select_variant(sd, pass.vs, kw);
     ps = select_variant(sd, pass.ps, kw);
     if (!vs || !ps) return false;
-    const PairPrograms pair = pair_programs(*vs, *ps);
+    const PairPrograms pair = pair_programs(*vs, *ps, spot_cookie);
+    if (programs) *programs = pair;
     return pair.vs && pair.ps;
 }
 
@@ -8274,6 +8275,31 @@ bool detail::material_is_opaque_coalesceable(Material* material) {
     return any;
 }
 
+namespace {
+
+bool is_object_transform(int32_t prop) {
+    const uint8_t k = builtins().kind_of(prop);
+    return k == Builtins::ObjectToWorld || k == Builtins::WorldToObject || k == Builtins::MatrixMVP ||
+           k == Builtins::MatrixMV || k == Builtins::WorldTransformParams;
+}
+
+bool ps_reads_object_transform(const ProgramVariant& ps, const gfx::Program& program) {
+    // A replacement fragment program can both drop and introduce transform reads.
+    // Check the resolved pair, including qualified buffer members and matrix arrays.
+    const auto reflected = program.reads_any_uniform([](std::string_view name) {
+        const auto dot = name.rfind('.');
+        if (dot != name.npos) name.remove_prefix(dot + 1);
+        return is_object_transform(property_id(name.substr(0, name.find('['))));
+    });
+    if (reflected.has_value()) return *reflected;
+    for (const CBLayout& cb : ps.cbs)
+        for (const CBParam& cp : cb.params)
+            if (is_object_transform(cp.prop)) return true;
+    return false;
+}
+
+}  // namespace
+
 uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
     if (!material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data)
@@ -8311,7 +8337,6 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
 
     if (subshader_disables_batching(*sub)) return 0;
 
-    const Builtins& bi = builtins();
     auto vs_reads_flip = [](const ProgramVariant* vs) -> bool {
         const int32_t flip_id = prop_flip();
         for (const CBLayout& cb : vs->cbs)
@@ -8319,32 +8344,23 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
                 if (cp.prop == flip_id) return true;
         return false;
     };
-    auto ps_reads_object_matrix = [&](const ProgramVariant* ps) -> bool {
-        for (const CBLayout& cb : ps->cbs)
-            for (const CBParam& cp : cb.params) {
-                const uint8_t k = bi.kind_of(cp.prop);
-                if (k == Builtins::ObjectToWorld || k == Builtins::WorldToObject || k == Builtins::MatrixMVP ||
-                    k == Builtins::MatrixMV || k == Builtins::WorldTransformParams)
-                    return true;
-            }
-        return false;
-    };
     uint8_t instance_flags = kInstanceRows | kInstanceColor;
     for (const auto& pass : sub->passes)
         if (pass.type == 2) instance_flags = 0;  // Also guard legacy prepass shaders with a GrabPass.
     auto check_pass_kw = [&](const ShaderPass& p, const std::vector<std::string>& kws, bool& out_drew,
-                             bool& out_reads_light) -> bool {
+                             bool& out_reads_light, bool spot_cookie = false) -> bool {
         const ProgramVariant *vs = nullptr, *ps = nullptr;
-        if (!drawable(p, sd, kws, vs, ps)) {
+        // pair_programs materializes both stages synchronously before we cache the flags.
+        PairPrograms pp;
+        if (!drawable(p, sd, kws, vs, ps, &pp, spot_cookie)) {
             out_drew = false;
             return true;
         }
         out_drew = true;
-        const PairPrograms pp = pair_programs(*vs, *ps);
         if (!programs_allow_batching(pp.vs, pp.ps)) return false;
         instance_flags &= instance_inputs(*pp.vs);
         if (vs_reads_flip(vs)) return false;
-        if (ps_reads_object_matrix(ps)) return false;
+        if (ps_reads_object_transform(*ps, *pp.ps)) return false;
         if (light_reads_of(vs, ps) != 0) out_reads_light = true;
         return true;
     };
@@ -8376,11 +8392,14 @@ uint8_t detail::material_dynamic_batch_3d_flags(Material* material) {
             if (drew) has_fwd_add = true;
             // Directional adds can run without local lights. A mesh particle system may
             // also receive point/spot adds since it keeps its own per-renderer lighting.
-            for (AddKind kind : {AddKind::Directional, AddKind::Point, AddKind::Spot}) {
-                if (!instance_flags || (kind != AddKind::Directional && !(instance_flags & kInstanceColor))) break;
+            for (AddKind kind : {AddKind::Directional, AddKind::Point, AddKind::Spot, AddKind::SpotCookie}) {
+                if (kind != AddKind::Directional && !(instance_flags & kInstanceColor)) break;
                 lit_kw = material->keywords;
                 lit_kw.emplace_back(add_kind_keyword(kind));
-                if (!check_pass_kw(p, lit_kw, drew, rl)) instance_flags = 0;
+                if (!check_pass_kw(p, lit_kw, drew, rl, kind == AddKind::SpotCookie)) {
+                    if (kind == AddKind::Directional) return 0;
+                    instance_flags = 0;
+                }
             }
             continue;
         }

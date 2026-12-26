@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace radical::gfx {
@@ -240,6 +242,9 @@ public:
     virtual ~Program() = default;
     // A backend without compiled sampler reflection must assume every declared texture is read.
     virtual bool reads_texture_slot(int) const { return true; }
+    // Match names from the compiled program, including buffer members. No reflection
+    // (nullopt) is distinct from a program with no uniforms (false).
+    virtual std::optional<bool> reads_any_uniform(bool (*)(std::string_view)) const { return std::nullopt; }
     Stage stage = Stage::Vertex;
     std::string debug_name;
     std::vector<UniformBufferLayout> uniform_buffers;

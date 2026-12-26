@@ -49,6 +49,14 @@ struct TestBuffer final : gfx::Buffer {
     std::vector<uint8_t> data;
 };
 
+struct ReflectedFragment final : gfx::Program {
+    explicit ReflectedFragment(const char* name) : uniform(name) { stage = gfx::Stage::Fragment; }
+    std::optional<bool> reads_any_uniform(bool (*matches)(std::string_view)) const override {
+        return uniform && matches(uniform);
+    }
+    const char* uniform;
+};
+
 struct RecordedDraw {
     Matrix4 vs_world = Matrix4::identity();
     uint32_t instance_count = 1;
@@ -144,7 +152,7 @@ struct SpyDevice final : gfx::Device {
 };
 
 Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool forward_lit = false,
-                         bool extra_pass = false, bool ps_reads_o2w = false) {
+                         bool extra_pass = false, const char* ps_transform = nullptr) {
     auto* sh = new Shader();
     sh->data = std::make_shared<ShaderData>();
     sh->data->render_queue = 2000;
@@ -187,18 +195,16 @@ Shader* make_test_shader(SpyDevice& dev, bool disable_batching = false, bool for
             ProgramVariant ps;
             ps.materialized = true;
             ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
-            if (ps_reads_o2w) {
+            if (ps_transform) {
                 CBLayout cb0;
                 cb0.slot = 0;
                 cb0.size = 64;
-                CBParam o2w;
-                o2w.prop = property_id("unity_ObjectToWorld");
-                o2w.name = "unity_ObjectToWorld";
-                o2w.offset = 0;
-                o2w.matrix = true;
-                o2w.rows = 4;
-                o2w.columns = 4;
-                cb0.params.push_back(o2w);
+                CBParam transform;
+                transform.prop = property_id(ps_transform);
+                transform.name = ps_transform;
+                transform.matrix = true;
+                transform.rows = transform.columns = 4;
+                cb0.params.push_back(transform);
                 ps.cbs.push_back(std::move(cb0));
             }
             pass.ps.variants.push_back(std::move(ps));
@@ -622,7 +628,7 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
 
     // H) Multi-pass Forward shader exclusion (preserves per-object pass ordering).
     {
-        Shader* sh_multi = make_test_shader(dev, false, false, /*extra_pass=*/true, false);
+        Shader* sh_multi = make_test_shader(dev, false, false, /*extra_pass=*/true);
         Material* mat_multi = new Material();
         mat_multi->shader = sh_multi;
         std::vector<MeshObj> objs;
@@ -636,9 +642,11 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         retire_object(sh_multi);
     }
 
-    // I) Fragment shader reading unity_ObjectToWorld is excluded from 3D dynamic batching.
-    {
-        Shader* sh_ps_mat = make_test_shader(dev, false, false, false, /*ps_reads_o2w=*/true);
+    // I) The compiled PS can drop or introduce a transform. Run on both CPU and instanced paths.
+    auto check_fragment = [&](const char* declared, bool reflected, const char* uniform, bool batch) {
+        Shader* sh_ps_mat = make_test_shader(dev, false, false, false, declared);
+        auto& ps = sh_ps_mat->data->subshaders[0].passes[0].ps.variants[0];
+        if (reflected) ps.program = std::make_shared<ReflectedFragment>(uniform);
         Material* mat_ps_mat = new Material();
         mat_ps_mat->shader = sh_ps_mat;
         std::vector<MeshObj> objs;
@@ -646,11 +654,22 @@ void test_exclusions(SpyDevice& dev, Camera* cam) {
         objs.push_back(spawn_mesh_obj(small_mesh, mat_ps_mat, {1, 0, 0}));
         dev.reset();
         run_draw_list(cam, objs, tcache, 18);
-        expect_eq(dev.draws.size(), size_t(2), "fragment shader reading unity_ObjectToWorld is not batched");
+        expect_eq(dev.draws.size(), size_t(batch ? 1 : 2), "fragment transform controls draw merging");
+        if (batch && dev.draws.size() == 1) {
+            expect_eq(dev.draws[0].instance_count, dev.instanced_shader ? 2u : 1u, "fragment permits instancing");
+            expect_eq(dev.draws[0].index_count, dev.instanced_shader ? 3u : 6u, "fragment permits CPU batching");
+        }
         for (auto& o : objs) destroy_mesh_obj(o);
         retire_object(mat_ps_mat);
         retire_object(sh_ps_mat);
-    }
+    };
+    check_fragment("unity_WorldToObject", true, nullptr, true);
+    check_fragment("unity_WorldToObject", true, "unity_MatrixVP", true);
+    check_fragment("unity_WorldToObject", false, nullptr, false);
+    check_fragment("unity_WorldToObject", true, "unity_WorldToObject", false);
+    for (const char* name : {"unity_ObjectToWorld", "unity_MatrixMVP", "unity_MatrixMV", "glstate_matrix_mvp",
+                             "glstate_matrix_modelview0", "unity_WorldTransformParams", "block.unity_WorldToObject[0]"})
+        check_fragment(nullptr, true, name, false);
 
     retire_object(no_uv_mesh);
     retire_object(big_mesh);
@@ -798,6 +817,47 @@ void test_pass_contract(SpyDevice& dev, Camera* cam) {
     flush_graveyard();
 }
 
+void test_forward_fragment_variants(SpyDevice& dev) {
+    auto* sh = make_test_shader(dev, false, true, true);
+    auto& passes = sh->data->subshaders[0].passes;
+    passes[1].tags["LightMode"] = "ForwardAdd";
+    sh->data->keyword_names = {"DIRECTIONAL", "SAFE"};
+    auto& variants = passes[1].ps.variants;
+    variants.emplace_back().keywords = {0};
+    variants.back().program = std::make_shared<ReflectedFragment>("unity_WorldToObject");
+    variants.emplace_back().keywords = {0, 1};
+    variants.back().program = std::make_shared<ReflectedFragment>(nullptr);
+    auto* mat = new Material();
+    mat->shader = sh;
+    expect(!detail::material_dynamic_batch_3d_flags(mat), "directional add prevents CPU and GPU merging");
+    mat->keywords = {"SAFE"};
+    mat->touch_keywords();
+    expect(detail::material_dynamic_batch_3d_flags(mat) & detail::kInstanceRows,
+           "keyword change rechecks the selected fragment");
+    retire_object(mat);
+    retire_object(sh);
+
+    // A mesh particle can receive a different compiled PS for the same SPOT keywords.
+    CgProgram cg;
+    cg.has_spot_cookie_variant = true;
+    sh = make_test_shader(dev, false, true, true);
+    auto& lit = sh->data->subshaders[0].passes;
+    for (auto& pass : lit) pass.vs.variants[0].program->inputs.push_back({gfx::Semantic::TexCoord, 7, 7, 4});
+    lit[1].tags["LightMode"] = "ForwardAdd";
+    auto& add = lit[1].ps.variants[0];
+    lit[1].vs.variants[0].cg = add.cg = &cg;
+    add.cg_alternates[{&cg, {"RADICAL_SPOT_COOKIE"}}].program =
+        std::make_shared<ReflectedFragment>("glstate_matrix_mvp");
+    mat = new Material();
+    mat->shader = sh;
+    const auto flags = detail::material_dynamic_batch_3d_flags(mat);
+    expect((flags & detail::kDynBatch3dAllowed) && !(flags & detail::kInstanceColor),
+           "cookie alternate prevents mesh particle instancing");
+    retire_object(mat);
+    retire_object(sh);
+    flush_graveyard();
+}
+
 void test_particle_instances(SpyDevice& dev, bool enabled) {
     using namespace radical::particles;
     auto* mesh = make_box_tri_mesh();
@@ -886,6 +946,7 @@ int main(int argc, char** argv) {
         if (enabled) {
             test_exclusions(dev, cam);
             test_pass_contract(dev, cam);
+            test_forward_fragment_variants(dev);
         }
         test_particle_instances(dev, enabled);
     } else {

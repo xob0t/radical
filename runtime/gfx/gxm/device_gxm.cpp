@@ -363,6 +363,20 @@ public:
             if (s.slot == slot) return true;
         return false;
     }
+    std::optional<bool> reads_any_uniform(bool (*matches)(std::string_view)) const override {
+        // The retained GXP includes default and secondary uniforms. `constants`
+        // instead describes the source layout, including unused cross-stage inputs.
+        const unsigned count = sceGxmProgramGetParameterCount(gxp);
+        std::optional<bool> result = false;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto* param = sceGxmProgramGetParameter(gxp, i);
+            if (sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_UNIFORM) continue;
+            const char* name = sceGxmProgramParameterGetName(param);
+            if (!name || !*name) result.reset();
+            else if (matches(name)) return true;
+        }
+        return result;
+    }
     std::vector<Attribute> attributes;
     unsigned default_uniform_bytes = 0;
     uint32_t uniform_slot_mask = 0;
