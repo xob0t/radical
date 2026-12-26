@@ -812,11 +812,10 @@ struct Scene::Impl {
     static constexpr uint32_t kQueryDynamicRebuildThreshold = 48;
     static constexpr uint32_t kStepStaticRebuildThreshold = 16;
     static constexpr uint32_t kStepDynamicRebuildThreshold = 16;
-    // Below this many non-kinematic dynamic bodies, running PhysX tasks inline on the main thread
-    // avoids mutex + kernel condvar wakeups for tiny sequential steps while keeping full worker
-    // parallelism for multi-body / ragdoll / combat scenes. non_kinematic_dynamic_count
-    // intentionally counts sleeping dynamics too so wakeups from impulses/contacts are never missed.
-    static constexpr uint32_t kParallelDynamicThreshold = 4;
+    // Below this many awake non-kinematic dynamic bodies, running PhysX tasks inline on the main
+    // thread avoids mutex + kernel condvar wakeups for light or mostly-sleeping steps while keeping
+    // full worker parallelism for active multi-body / ragdoll / combat scenes.
+    static constexpr uint32_t kParallelDynamicThreshold = 12;
     mutable uint32_t unindexed_static_adds = 0;
     mutable uint32_t unindexed_dynamic_adds = 0;
     mutable bool query_committed = false;
@@ -827,6 +826,7 @@ struct Scene::Impl {
     uint64_t inline_step_count = 0;
     uint64_t parallel_step_count = 0;
     mutable uint64_t controller_static_trigger_tests = 0;
+    mutable uint64_t dynamic_trigger_full_evals = 0;
     std::vector<BodyId> step_active_ids;
 
     // Per-layer active query shape counts and bitmasks, split by static vs dynamic pruner.
@@ -902,6 +902,11 @@ struct Scene::Impl {
         PxTransform last_dyn_pose{PxIdentity};
         uint64_t last_dyn_shape_epoch = 0;
         bool dyn_pose_valid = false;
+        // Actor world pose as of the last simulation step (or creation / solid local-pose sync),
+        // used to compute accurate pre-sync world bounds when parent and child move together.
+        PxTransform last_sim_pose{PxIdentity};
+        bool sim_pose_dirty = false;
+        mutable bool mass_properties_stale = false;
     };
     struct DynamicTriggerCache {
         const PxRigidDynamic* actor = nullptr;
@@ -1007,6 +1012,7 @@ struct Scene::Impl {
     mutable std::vector<DynamicTriggerCache> dynamic_trigger_actors;
     mutable std::vector<DynamicActorCache> dynamic_actors;
     BodyIndexMap dyn_index_map;
+    std::vector<BodyId> sim_pose_dirty_ids;
     mutable bool st_need_full_dyn_scan = true;
     mutable bool dt_need_full_dyn_scan = true;
     mutable bool dt_skipped_track = false;
@@ -1170,6 +1176,14 @@ struct Scene::Impl {
         }
     }
 
+    void note_sim_pose_dirty(BodyId id) {
+        uint32_t idx = 0;
+        if (dyn_index_map.find(id, idx) && idx < dynamic_actors.size() && !dynamic_actors[idx].sim_pose_dirty) {
+            dynamic_actors[idx].sim_pose_dirty = true;
+            sim_pose_dirty_ids.push_back(id);
+        }
+    }
+
     void track_dynamic_actor(const PxRigidDynamic* actor, int delta) {
         const BodyId id = body_id(*actor);
         uint32_t idx = 0;
@@ -1179,6 +1193,8 @@ struct Scene::Impl {
                 DynamicActorCache e;
                 e.actor = actor;
                 e.id = id;
+                e.last_sim_pose = actor->getGlobalPose();
+                e.sim_pose_dirty = false;
                 dyn_index_map.set(id, uint32_t(dynamic_actors.size()));
                 dynamic_actors.push_back(std::move(e));
                 mark_dynamic_moved(id);
@@ -1213,22 +1229,24 @@ struct Scene::Impl {
         }
     }
 
-    void invalidate_dynamic_actor(const PxRigidDynamic* dy) {
+    void invalidate_dynamic_actor(const PxRigidDynamic* dy, bool invalidate_own_triggers = true) {
         const BodyId id = body_id(*dy);
         uint32_t idx = 0;
         if (dyn_index_map.find(id, idx) && idx < dynamic_actors.size()) {
             ++dynamic_actors[idx].shape_epoch;
         }
-        for (auto& e : dynamic_trigger_actors) {
-            if (e.actor == dy) {
-                ++e.shape_epoch;
-                break;
+        if (invalidate_own_triggers) {
+            for (auto& e : dynamic_trigger_actors) {
+                if (e.actor == dy) {
+                    ++e.shape_epoch;
+                    break;
+                }
             }
         }
         mark_dynamic_moved(id);
     }
 
-    void track_actor_query_layers(const PxRigidActor& actor, int delta) {
+    void track_actor_query_layers(const PxRigidActor& actor, int delta, bool update_trigger_cache = true) {
         const PxU32 total = actor.getNbShapes();
         if (!total) return;
         const auto* st = actor.is<PxRigidStatic>();
@@ -1258,7 +1276,7 @@ struct Scene::Impl {
                 }
             }
         }
-        if (has_trigger_shape) {
+        if (update_trigger_cache && has_trigger_shape) {
             if (st) {
                 track_static_trigger_actor(st, delta);
             } else if (const auto* dy = actor.is<PxRigidDynamic>()) {
@@ -1270,6 +1288,17 @@ struct Scene::Impl {
                 }
             }
         }
+    }
+
+    bool refresh_mass_if_needed(BodyId id, PxRigidDynamic& rb) const {
+        uint32_t didx = 0;
+        if (!dyn_index_map.find(id, didx) || didx >= dynamic_actors.size() ||
+            !dynamic_actors[didx].mass_properties_stale) {
+            return true;
+        }
+        if (!PxRigidBodyExt::setMassAndUpdateInertia(rb, rb.getMass())) return false;
+        dynamic_actors[didx].mass_properties_stale = false;
+        return true;
     }
 
     void ensure_pruners_built(bool want_static = true, bool want_dynamic = true) const {
@@ -1456,6 +1485,7 @@ uint64_t Scene::triangle_mesh_cook_count_for_test() const { return impl_->triang
 uint64_t Scene::inline_step_count_for_test() const { return impl_->inline_step_count; }
 uint64_t Scene::parallel_step_count_for_test() const { return impl_->parallel_step_count; }
 uint64_t Scene::controller_static_trigger_tests_for_test() const { return impl_->controller_static_trigger_tests; }
+uint64_t Scene::dynamic_trigger_full_evals_for_test() const { return impl_->dynamic_trigger_full_evals; }
 
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
@@ -1743,6 +1773,9 @@ bool Scene::set_motion(BodyId id, const Dynamics& d) {
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return false;
     const bool was_kinematic = rb->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
+    if (was_kinematic && !d.kinematic) {
+        if (!impl_->refresh_mass_if_needed(id, *rb)) return false;
+    }
     configure_motion(*rb, d);
     if (was_kinematic != d.kinematic) {
         if (d.kinematic) {
@@ -1952,18 +1985,42 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end()) return false;
     auto* rb = it->second->is<PxRigidDynamic>();
-    if (!rb || shapes.size() != rb->getNbShapes()) return false;
-    // Validate the entire compound before publishing any new masks.
-    for (PxU32 i = 0; i < shapes.size(); ++i) {
-        PxShape* shape = nullptr;
-        if (shapes[i].layer >= 32 || !rb->getShapes(&shape, 1, i) || collider_id(*shape) != shapes[i].collider)
-            return false;
+    const PxU32 count = rb ? rb->getNbShapes() : 0;
+    if (!rb || shapes.size() != count) return false;
+    PxShape* stack_shapes[16];
+    std::vector<PxShape*> heap_shapes;
+    PxShape** px_shapes = stack_shapes;
+    if (count > 16) {
+        heap_shapes.resize(count);
+        px_shapes = heap_shapes.data();
     }
-    impl_->track_actor_query_layers(*rb, -1);
-    for (PxU32 i = 0; i < shapes.size(); ++i) {
+    if (count > 0 && rb->getShapes(px_shapes, count) != count) return false;
+    // Validate the entire compound before publishing any new masks.
+    bool any_changed = false;
+    bool trigger_changed = false;
+    for (PxU32 i = 0; i < count; ++i) {
         const auto& part = shapes[i];
-        PxShape* shape = nullptr;
-        rb->getShapes(&shape, 1, i);
+        PxShape* shape = px_shapes[i];
+        if (part.layer >= 32 || !shape || collider_id(*shape) != part.collider) return false;
+        const uint32_t bit = 1u << part.layer;
+        const auto filter = shape->getSimulationFilterData();
+        const uint32_t next_w0 = enabled ? bit : 0;
+        const uint32_t next_w1 = part.collision_mask;
+        const uint32_t next_w2 =
+            (filter.word2 & ~kFilterTriggerListen) | (part.trigger_listen ? kFilterTriggerListen : 0u);
+        const auto old_qfd = shape->getQueryFilterData();
+        const PxFilterData next_qfd(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0);
+        if (filter.word0 != next_w0 || filter.word1 != next_w1 || filter.word2 != next_w2 ||
+            old_qfd.word0 != next_qfd.word0 || old_qfd.word1 != next_qfd.word1) {
+            any_changed = true;
+            if (part.trigger || old_qfd.word1 != 0) trigger_changed = true;
+        }
+    }
+    if (!any_changed) return true;
+    impl_->track_actor_query_layers(*rb, -1, trigger_changed);
+    for (PxU32 i = 0; i < count; ++i) {
+        const auto& part = shapes[i];
+        PxShape* shape = px_shapes[i];
         const uint32_t bit = 1u << part.layer;
         auto filter = shape->getSimulationFilterData();
         filter.word0 = enabled ? bit : 0;
@@ -1972,8 +2029,207 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
         shape->setSimulationFilterData(filter);
         shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0));
     }
-    impl_->track_actor_query_layers(*rb, +1);
-    impl_->invalidate_dynamic_actor(rb);
+    impl_->track_actor_query_layers(*rb, +1, trigger_changed);
+    impl_->invalidate_dynamic_actor(rb, trigger_changed);
+    return true;
+}
+
+bool Scene::set_shape_local_poses(BodyId id, const std::vector<Attachment>& shapes, const Dynamics& d,
+                                  bool* solid_changed_out, const Pose* prev_actor_pose,
+                                  const Pose* next_actor_pose) {
+    if (solid_changed_out) *solid_changed_out = false;
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return false;
+    auto* rb = it->second->is<PxRigidDynamic>();
+    const PxU32 count = rb ? rb->getNbShapes() : 0;
+    if (!rb || shapes.size() != count) return false;
+    if (prev_actor_pose && !px(*prev_actor_pose).isValid()) return false;
+    if (next_actor_pose && !px(*next_actor_pose).isValid()) return false;
+    PxShape* stack_shapes[16];
+    std::vector<PxShape*> heap_shapes;
+    PxShape** px_shapes = stack_shapes;
+    if (count > 16) {
+        heap_shapes.resize(count);
+        px_shapes = heap_shapes.data();
+    }
+    if (count > 0 && rb->getShapes(px_shapes, count) != count) return false;
+    // Validate the entire compound before mutating any shape pose.
+    for (PxU32 i = 0; i < count; ++i) {
+        if (!px(shapes[i].local).isValid() || !px_shapes[i] || collider_id(*px_shapes[i]) != shapes[i].collider)
+            return false;
+    }
+    uint32_t self_didx = 0;
+    Impl::DynamicActorCache* self_da =
+        (impl_->dyn_index_map.find(id, self_didx) && self_didx < impl_->dynamic_actors.size())
+            ? &impl_->dynamic_actors[self_didx]
+            : nullptr;
+    const bool is_kinematic = rb->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
+    const bool may_have_sleeping_others = impl_->non_kinematic_dynamic_count > (is_kinematic ? 0u : 1u);
+    const PxTransform current_pose = rb->getGlobalPose();
+    const PxTransform old_actor_pose =
+        prev_actor_pose ? px(*prev_actor_pose).getNormalized() : (self_da ? self_da->last_sim_pose : current_pose);
+    const PxTransform new_actor_pose = next_actor_pose ? px(*next_actor_pose).getNormalized() : current_pose;
+    const bool actor_pose_moved = !Impl::same_px_transform(old_actor_pose, new_actor_pose);
+    const PxVec3 wake_pad(impl_->contact_offset * 2.0f + 0.01f);
+    struct WakeShape {
+        PxBounds3 old_bounds;
+        PxBounds3 new_bounds;
+        PxFilterData filter;
+        uint32_t collider;
+        PxU32 shape_idx;
+    };
+    WakeShape stack_wake[16];
+    uint32_t wake_count = 0;
+    std::vector<WakeShape> heap_wake;
+    auto push_wake_shape = [&](PxBounds3 old_b, PxBounds3 new_b, PxFilterData filter, uint32_t collider,
+                               PxU32 shape_idx) {
+        old_b.minimum -= wake_pad;
+        old_b.maximum += wake_pad;
+        new_b.minimum -= wake_pad;
+        new_b.maximum += wake_pad;
+        const WakeShape entry{old_b, new_b, filter, collider, shape_idx};
+        if (!heap_wake.empty()) {
+            heap_wake.push_back(entry);
+        } else if (wake_count < 16) {
+            stack_wake[wake_count++] = entry;
+        } else {
+            heap_wake.assign(stack_wake, stack_wake + wake_count);
+            heap_wake.push_back(entry);
+        }
+    };
+    bool any_changed = false;
+    bool solid_changed = false;
+    bool trigger_changed = false;
+    bool any_unchanged_solid = false;
+    for (PxU32 i = 0; i < count; ++i) {
+        const auto& part = shapes[i];
+        PxTransform next = px(part.local);
+        if (std::holds_alternative<Capsule>(part.shape)) {
+            next.q = next.q * PxQuat(PxHalfPi, PxVec3(0, 0, 1));
+        }
+        const PxTransform old_local = px_shapes[i]->getLocalPose();
+        const PxTransform next_norm = next.getNormalized();
+        // NpShape::setLocalPose() stores next.getNormalized(), so compare against the
+        // normalized transform to avoid 1-ULP false positives on unchanged capsule/rotated shapes.
+        if (Impl::same_px_transform(old_local, next_norm)) {
+            if (!part.trigger) any_unchanged_solid = true;
+            continue;
+        }
+        if (!part.trigger && may_have_sleeping_others &&
+            px_shapes[i]->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) {
+            const PxFilterData mfd = px_shapes[i]->getSimulationFilterData();
+            if (mfd.word0 && mfd.word1) {
+                const PxGeometryHolder gh = px_shapes[i]->getGeometry();
+                push_wake_shape(fast_world_bounds(gh, old_actor_pose * old_local),
+                                fast_world_bounds(gh, new_actor_pose * next_norm), mfd, part.collider, i);
+            }
+        }
+        px_shapes[i]->setLocalPose(next);
+        any_changed = true;
+        if (part.trigger) trigger_changed = true;
+        else solid_changed = true;
+    }
+    if (!any_changed) return true;
+    if (solid_changed) {
+        if (solid_changed_out) *solid_changed_out = true;
+        if (!is_kinematic) {
+            if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d.mass)) return false;
+            if (d.constraints & Dynamics::freeze_rotation)
+                rb->setMassSpaceInertiaTensor(px(d.unlocked_rotation(vec(rb->getMassSpaceInertiaTensor()))));
+            if (self_da) self_da->mass_properties_stale = false;
+            rb->wakeUp();
+        } else if (self_da) {
+            self_da->mass_properties_stale = true;
+        }
+    }
+    // If any local solid moved, OR the parent actor pose shifted while unchanged solid shapes exist
+    // (e.g. mixed compound where the parent moves and only a trigger changes locally), wake eligible
+    // sleeping contact partners against pre-sync and post-sync world bounds.
+    if (solid_changed || (actor_pose_moved && any_unchanged_solid)) {
+        if (actor_pose_moved && any_unchanged_solid && may_have_sleeping_others) {
+            const size_t initial_wake_len = heap_wake.empty() ? size_t(wake_count) : heap_wake.size();
+            for (PxU32 i = 0; i < count; ++i) {
+                const auto& part = shapes[i];
+                if (part.trigger || !px_shapes[i]->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) continue;
+                const PxFilterData mfd = px_shapes[i]->getSimulationFilterData();
+                if (!mfd.word0 || !mfd.word1) continue;
+                const WakeShape* wp = heap_wake.empty() ? stack_wake : heap_wake.data();
+                bool already = false;
+                for (size_t wi = 0; wi < initial_wake_len; ++wi) {
+                    if (wp[wi].shape_idx == i) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+                const PxTransform local = px_shapes[i]->getLocalPose();
+                const PxGeometryHolder gh = px_shapes[i]->getGeometry();
+                push_wake_shape(fast_world_bounds(gh, old_actor_pose * local),
+                                fast_world_bounds(gh, new_actor_pose * local), mfd, part.collider, i);
+            }
+        }
+        const WakeShape* wake_ptr = heap_wake.empty() ? stack_wake : heap_wake.data();
+        const size_t wake_len = heap_wake.empty() ? size_t(wake_count) : heap_wake.size();
+        if (wake_len > 0) {
+            uint32_t moved_layers = 0;
+            uint32_t moved_masks = 0;
+            for (size_t wi = 0; wi < wake_len; ++wi) {
+                moved_layers |= wake_ptr[wi].filter.word0;
+                moved_masks |= wake_ptr[wi].filter.word1;
+            }
+            PxShape* cand_stack[16];
+            std::vector<PxShape*> cand_heap;
+            // PxShape::setLocalPose() does not automatically wake sleeping contact partners.
+            // Wake only sleeping non-kinematic dynamic actors with at least one eligible solid
+            // simulation shape (detectCollisions enabled, layer-matrix colliding, not ignored)
+            // overlapping a moved solid shape's pre-sync or post-sync padded world AABB.
+            for (const auto& da : impl_->dynamic_actors) {
+                auto* other = const_cast<PxRigidDynamic*>(da.actor);
+                if (!other || other == rb) continue;
+                if (other->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC)) continue;
+                if (!other->isSleeping()) continue;
+                const PxU32 cand_count = other->getNbShapes();
+                if (cand_count == 0) continue;
+                const PxBounds3 ob = other->getWorldBounds(1.0f);
+                bool actor_overlaps = false;
+                for (size_t wi = 0; wi < wake_len; ++wi) {
+                    if (ob.intersects(wake_ptr[wi].old_bounds) || ob.intersects(wake_ptr[wi].new_bounds)) {
+                        actor_overlaps = true;
+                        break;
+                    }
+                }
+                if (!actor_overlaps) continue;
+                PxShape** cand_shapes = cand_stack;
+                if (cand_count > 16) {
+                    cand_heap.resize(cand_count);
+                    cand_shapes = cand_heap.data();
+                }
+                if (other->getShapes(cand_shapes, cand_count) != cand_count) continue;
+                bool should_wake = false;
+                for (PxU32 ci = 0; ci < cand_count && !should_wake; ++ci) {
+                    PxShape* cshape = cand_shapes[ci];
+                    if (!cshape || !cshape->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) continue;
+                    const PxFilterData cfd = cshape->getSimulationFilterData();
+                    // detectCollisions == false clears word0 to 0.
+                    if (!cfd.word0 || !cfd.word1) continue;
+                    if ((cfd.word0 & moved_masks) == 0 || (cfd.word1 & moved_layers) == 0) continue;
+                    const uint32_t ccol = collider_id(*cshape);
+                    const PxBounds3 cb = PxShapeExt::getWorldBounds(*cshape, *other, 1.0f);
+                    for (size_t wi = 0; wi < wake_len; ++wi) {
+                        const auto& w = wake_ptr[wi];
+                        if (!shapes_collide(w.filter, w.collider, cfd, ccol, impl_->ignored)) continue;
+                        if (cb.intersects(w.old_bounds) || cb.intersects(w.new_bounds)) {
+                            should_wake = true;
+                            break;
+                        }
+                    }
+                }
+                if (should_wake) other->wakeUp();
+            }
+        }
+        if (self_da) self_da->last_sim_pose = new_actor_pose;
+    }
+    impl_->invalidate_dynamic_actor(rb, trigger_changed);
     return true;
 }
 
@@ -2004,6 +2260,7 @@ bool Scene::set_pose(BodyId id, Pose pose) {
     if (it == impl_->actors.end() || !it->second->is<PxRigidDynamic>() || !px(pose).isValid()) return false;
     it->second->setGlobalPose(px(pose));
     ++impl_->dynamic_pose_writes;
+    impl_->note_sim_pose_dirty(id);
     impl_->mark_dynamic_moved(id);
     return true;
 }
@@ -2051,7 +2308,9 @@ bool Scene::set_pose_fast(DynamicHandle handle, Pose pose, bool autowake) {
     if (!rb || !px(pose).isValid()) return false;
     rb->setGlobalPose(px(pose), autowake);
     ++impl_->dynamic_pose_writes;
-    impl_->mark_dynamic_moved(body_id(*rb));
+    const BodyId id = body_id(*rb);
+    impl_->note_sim_pose_dirty(id);
+    impl_->mark_dynamic_moved(id);
     return true;
 }
 
@@ -2084,6 +2343,7 @@ std::optional<MassProperties> Scene::mass_properties(BodyId id) const {
     if (it == impl_->actors.end()) return {};
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return {};
+    if (!impl_->refresh_mass_if_needed(id, *rb)) return {};
     const auto pose = rb->getCMassLocalPose();
     return MassProperties{vec(pose.p), vec(rb->getMassSpaceInertiaTensor()),
                           {pose.q.x, pose.q.y, pose.q.z, pose.q.w}};
@@ -2237,8 +2497,10 @@ void Scene::set_sleeping(BodyId id, bool sleep) {
 bool Scene::move_kinematic(BodyId id, Pose target) {
     auto* rb = impl_->moving(id, true);
     if (!rb || !px(target).isValid()) return false;
+    if (!impl_->refresh_mass_if_needed(id, *rb)) return false;
     rb->setKinematicTarget(px(target));
     impl_->kinematic_target_pending = true;
+    impl_->note_sim_pose_dirty(id);
     impl_->mark_dynamic_moved(id);
     return true;
 }
@@ -2286,8 +2548,20 @@ bool Scene::step(float seconds) {
     impl_->contacts.reports.clear();
     impl_->step_active_ids.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
-    const bool use_parallel = impl_->dispatcher.pool.worker_count() > 0 &&
-                              impl_->non_kinematic_dynamic_count >= Impl::kParallelDynamicThreshold;
+    bool use_parallel = false;
+    if (impl_->dispatcher.pool.worker_count() > 0 &&
+        impl_->non_kinematic_dynamic_count >= Impl::kParallelDynamicThreshold) {
+        uint32_t awake_dynamics = 0;
+        for (const auto& da : impl_->dynamic_actors) {
+            const PxRigidDynamic* dy = da.actor;
+            if (!dy->getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC) && !dy->isSleeping()) {
+                if (++awake_dynamics >= Impl::kParallelDynamicThreshold) {
+                    use_parallel = true;
+                    break;
+                }
+            }
+        }
+    }
     if (use_parallel) {
         ++impl_->parallel_step_count;
         StepWaiter waiter;
@@ -2315,9 +2589,23 @@ bool Scene::step(float seconds) {
                     const BodyId id = body_id(*dy);
                     impl_->step_active_ids.push_back(id);
                     impl_->mark_dynamic_moved(id);
+                    uint32_t didx = 0;
+                    if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size()) {
+                        impl_->dynamic_actors[didx].last_sim_pose = dy->getGlobalPose();
+                        impl_->dynamic_actors[didx].sim_pose_dirty = false;
+                    }
                 }
             }
         }
+        for (BodyId id : impl_->sim_pose_dirty_ids) {
+            uint32_t didx = 0;
+            if (impl_->dyn_index_map.find(id, didx) && didx < impl_->dynamic_actors.size() &&
+                impl_->dynamic_actors[didx].sim_pose_dirty) {
+                impl_->dynamic_actors[didx].last_sim_pose = impl_->dynamic_actors[didx].actor->getGlobalPose();
+                impl_->dynamic_actors[didx].sim_pose_dirty = false;
+            }
+        }
+        impl_->sim_pose_dirty_ids.clear();
         // Rebuild pruners cleanly at step boundaries once moderate spawns have accumulated so
         // mid-frame queries don't pay synchronous tree rebuild stalls while keeping trees balanced.
         const bool rebuild_static = impl_->unindexed_static_adds >= Impl::kStepStaticRebuildThreshold;
@@ -2939,6 +3227,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
             evals[idx] = {pose, need_full_static, need_inc_static, need_full_dyn};
 
             if (need_full_static || need_full_dyn) {
+                ++impl_->dynamic_trigger_full_evals;
                 entry.trigger_shapes.clear();
                 entry.bounds = PxBounds3::empty();
                 entry.layer_union = 0;
@@ -3089,7 +3378,7 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
                     (da.all_layer_union & eff_masks) != 0 && (da.all_mask_union & eff_layers) != 0;
                 if (!matches_stat) {
                     if (da.last_dyn_shape_epoch != da.shape_epoch) {
-                        if (any_stat_dyn_trig_has_pairs && da.dyn_pose_valid) dirty_or_removed_set.insert(da.id);
+                        if (any_stat_dyn_trig_has_pairs) dirty_or_removed_set.insert(da.id);
                         da.last_dyn_shape_epoch = da.shape_epoch;
                     }
                     if (!da.dyn_pose_valid) {

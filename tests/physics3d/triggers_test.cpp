@@ -750,6 +750,172 @@ void exercise_stationary_controller_static_trigger_lifecycle() {
     shutdown();
 }
 
+void exercise_in_place_child_collider_triggers() {
+    shutdown();
+    settings().auto_sync_transforms = true;
+
+    // Actor A: kinematic Rigidbody with one animated solid child bone and one trigger child.
+    auto* actor_a = player::create_game_object("AnimActorA");
+    actor_a->transform()->set_position({0.f, 0.f, 0.f});
+    auto* rb_a = add<Rigidbody>(actor_a);
+    rb_a->dynamics.kinematic = true;
+    auto* script_a = listen(actor_a);
+
+    auto* solid_bone = player::create_game_object("SolidBone");
+    solid_bone->transform()->set_parent(actor_a->transform(), false);
+    solid_bone->transform()->set_local_position({0.f, 0.f, 0.f});
+    auto* solid_col = add<BoxCollider>(solid_bone);
+
+    auto* own_trig_go = player::create_game_object("OwnTrig");
+    own_trig_go->transform()->set_parent(actor_a->transform(), false);
+    own_trig_go->transform()->set_local_position({0.f, 0.f, 5.f});
+    auto* own_trig = add<BoxCollider>(own_trig_go);
+    own_trig->is_trigger = true;
+    auto* own_trig_script = listen(own_trig_go);
+
+    // Static solid overlapping Actor A's own trigger at z=5.
+    auto* st_solid_go = player::create_game_object("StaticSolid");
+    st_solid_go->transform()->set_position({0.f, 0.f, 5.f});
+    auto* st_solid = add<BoxCollider>(st_solid_go);
+
+    // Static trigger at x=4.
+    auto* st_trig_go = player::create_game_object("StaticTrig");
+    st_trig_go->transform()->set_position({4.f, 0.f, 0.f});
+    auto* st_trig = add<BoxCollider>(st_trig_go);
+    st_trig->is_trigger = true;
+    auto* st_trig_script = listen(st_trig_go);
+
+    // Actor B: stationary kinematic Rigidbody with a dynamic trigger at x=8.
+    auto* actor_b = player::create_game_object("DynTrigActorB");
+    actor_b->transform()->set_position({8.f, 0.f, 0.f});
+    auto* rb_b = add<Rigidbody>(actor_b);
+    rb_b->dynamics.kinematic = true;
+    auto* dyn_trig = add<BoxCollider>(actor_b);
+    dyn_trig->is_trigger = true;
+    auto* script_b = listen(actor_b);
+
+    // Initial step: OwnTrig enters StaticSolid; capture Actor A's BodyId.
+    expect(step() >= 2 && received(own_trig_script, "OnTriggerEnter", st_solid),
+           "in-place triggers: Actor A own trigger initially enters static solid");
+    auto hit_a0 = query_scene()->raycast({0.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+    expect(hit_a0.has_value(), "in-place triggers: initial raycast hits Actor A solid bone");
+    const BodyId id_a = hit_a0 ? hit_a0->body : no_body;
+    const uint64_t full_evals_before = query_scene()->dynamic_trigger_full_evals_for_test();
+
+    // Move Actor A's solid bone into StaticTrig (x=4): StaticTrig enters, OwnTrig stays (no false Enter/Exit),
+    // BodyId unchanged, and Actor A's own DynamicTriggerCache is NOT rebuilt!
+    solid_bone->transform()->set_local_position({4.f, 0.f, 0.f});
+    expect(step() >= 4 && received(st_trig_script, "OnTriggerEnter", solid_col) &&
+               received(script_a, "OnTriggerEnter", st_trig) &&
+               received(own_trig_script, "OnTriggerStay", st_solid) &&
+               !received(own_trig_script, "OnTriggerEnter", st_solid),
+           "in-place triggers: moved solid bone enters static trigger while own trigger stays");
+    auto hit_a1 = query_scene()->raycast({4.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+    expect(hit_a1 && hit_a1->body == id_a, "in-place triggers: Actor A BodyId preserved on solid bone move");
+    expect(query_scene()->dynamic_trigger_full_evals_for_test() == full_evals_before,
+           "in-place triggers: moving solid bone does not invalidate Actor A own DynamicTriggerCache");
+
+    // Move Actor A's solid bone from StaticTrig (x=4) into Actor B's dynamic trigger (x=8):
+    // StaticTrig exits, Actor B's dynamic trigger enters, OwnTrig still stays!
+    solid_bone->transform()->set_local_position({8.f, 0.f, 0.f});
+    expect(step() >= 6 && received(st_trig_script, "OnTriggerExit", solid_col) &&
+               received(script_b, "OnTriggerEnter", solid_col) &&
+               received(script_a, "OnTriggerEnter", dyn_trig) &&
+               received(own_trig_script, "OnTriggerStay", st_solid),
+           "in-place triggers: moved solid bone exits static trigger and enters Actor B dynamic trigger");
+    expect(query_scene()->dynamic_trigger_full_evals_for_test() == full_evals_before,
+           "in-place triggers: solid bone entering dynamic trigger still avoids rebuilding Actor A own trigger cache");
+
+    // Move Actor A's solid bone back to origin -> Actor B exits cleanly.
+    solid_bone->transform()->set_local_position({0.f, 0.f, 0.f});
+    expect(step() >= 3 && received(script_b, "OnTriggerExit", solid_col) &&
+               received(script_a, "OnTriggerExit", dyn_trig) &&
+               received(own_trig_script, "OnTriggerStay", st_solid),
+           "in-place triggers: moving solid bone out exits Actor B dynamic trigger");
+
+    // Move Actor A's trigger child out of StaticSolid -> OnTriggerExit fires, BodyId still preserved.
+    own_trig_go->transform()->set_local_position({0.f, 0.f, 15.f});
+    expect(step() >= 1 && received(own_trig_script, "OnTriggerExit", st_solid),
+           "in-place triggers: moving trigger child out fires OnTriggerExit");
+    auto hit_a2 = query_scene()->raycast({0.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f);
+    expect(hit_a2 && hit_a2->body == id_a, "in-place triggers: Actor A BodyId preserved on trigger child move");
+    expect(query_scene()->dynamic_trigger_full_evals_for_test() == full_evals_before + 1,
+           "in-place triggers: moving trigger child invalidates Actor A DynamicTriggerCache");
+
+    // Move Actor A's trigger child back into StaticSolid -> OnTriggerEnter fires.
+    own_trig_go->transform()->set_local_position({0.f, 0.f, 5.f});
+    expect(step() >= 2 && received(own_trig_script, "OnTriggerEnter", st_solid),
+           "in-place triggers: moving trigger child back fires OnTriggerEnter");
+
+    retire_object(actor_b);
+    retire_object(st_trig_go);
+    retire_object(st_solid_go);
+    retire_object(actor_a);
+    shutdown();
+}
+
+void exercise_simultaneous_child_pose_and_layer_exit() {
+    shutdown();
+    settings().auto_sync_transforms = true;
+    const auto saved_layers = settings().layers;
+    // Exclude layer 8 from colliding/triggering with layer 0.
+    settings().layers[0] &= ~(1u << 8);
+    settings().layers[8] &= ~(1u << 0);
+
+    // Stationary dynamic trigger on layer 0.
+    auto* trig_go = player::create_game_object("StationaryDynTrig");
+    trig_go->layer = 0;
+    trig_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* trig_rb = add<Rigidbody>(trig_go);
+    trig_rb->dynamics.kinematic = true;
+    auto* trig_col = add<BoxCollider>(trig_go);
+    trig_col->is_trigger = true;
+    auto* trig_script = listen(trig_go);
+
+    // Kinematic Rigidbody with a child solid collider initially overlapping the trigger on layer 0.
+    auto* actor_go = player::create_game_object("CompoundMover");
+    actor_go->layer = 0;
+    actor_go->transform()->set_position({0.f, 0.f, 0.f});
+    auto* actor_rb = add<Rigidbody>(actor_go);
+    actor_rb->dynamics.kinematic = true;
+    auto* actor_script = listen(actor_go);
+
+    auto* child_go = player::create_game_object("ChildSolid");
+    child_go->layer = 0;
+    child_go->transform()->set_parent(actor_go->transform(), false);
+    child_go->transform()->set_local_position({0.f, 0.f, 0.f});
+    auto* child_col = add<BoxCollider>(child_go);
+
+    // Step 1: initial overlap populates stationary trigger's dyn_pairs while actor_go still has
+    // dyn_pose_valid == false.
+    expect(step() == 4 && received(trig_script, "OnTriggerEnter", child_col) &&
+               received(trig_script, "OnTriggerStay", child_col) &&
+               received(actor_script, "OnTriggerEnter", trig_col) &&
+               received(actor_script, "OnTriggerStay", trig_col),
+           "simultaneous pose+layer exit: initial step fires Enter + Stay");
+
+    // Immediately move the child solid out AND switch its layer to excluded layer 8 in the same step.
+    child_go->transform()->set_local_position({10.f, 0.f, 0.f});
+    child_go->layer = 8;
+    bump_layer_generation_for(child_go);
+
+    // Step 2: must emit OnTriggerExit cleanly (not Stay).
+    expect(step() == 2 && received(trig_script, "OnTriggerExit", child_col) &&
+               received(actor_script, "OnTriggerExit", trig_col) &&
+               !received(trig_script, "OnTriggerStay", child_col) &&
+               !received(actor_script, "OnTriggerStay", trig_col),
+           "simultaneous pose+layer exit: next step fires OnTriggerExit");
+
+    // Steps 3-4: no further trigger callbacks.
+    expect(step() == 0, "simultaneous pose+layer exit: step 3 emits no callbacks");
+    expect(step() == 0, "simultaneous pose+layer exit: step 4 emits no callbacks");
+
+    retire_object(actor_go);
+    retire_object(trig_go);
+    settings().layers = saved_layers;
+    shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -758,6 +924,8 @@ int main() {
     exercise_incremental_static_triggers();
     exercise_listener_aware_trigger_filtering();
     exercise_stationary_controller_static_trigger_lifecycle();
+    exercise_in_place_child_collider_triggers();
+    exercise_simultaneous_child_pose_and_layer_exit();
     exercise();
     shutdown();
     return summary("physics3d_triggers");

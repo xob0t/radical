@@ -174,9 +174,11 @@ struct SyncStats {
     uint64_t dirty_visits = 0;
     uint64_t sim_steps = 0;
     uint64_t trigger_evals = 0;
+    uint64_t hull_prunes = 0;
 };
 SyncStats sync_stats_for_test();
 void reset_sync_stats_for_test();
+size_t hull_cache_size_for_test();
 int32_t collider_instance_id(const Hit& hit);
 Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,
                                  Behaviour* other, Component* other_body);

@@ -188,10 +188,13 @@ bool same_shape(const Shape& a, const Shape& b) {
     return std::abs(x.radius - y.radius) < 1e-5f && std::abs(x.half_segment - y.half_segment) < 1e-5f;
 }
 
-bool same_geometry(const Attachment& a, Pose a_rel, const Attachment& b, Pose b_rel) {
+bool same_shape_identity(const Attachment& a, const Attachment& b) {
     return a.collider == b.collider && a.trigger == b.trigger &&
-           a.surface == b.surface && same_shape(a.shape, b.shape) && near(a_rel.position, b_rel.position) &&
-           same(a_rel.rotation, b_rel.rotation);
+           a.surface == b.surface && same_shape(a.shape, b.shape);
+}
+
+bool same_relative_pose(Pose a_rel, Pose b_rel) {
+    return near(a_rel.position, b_rel.position) && same(a_rel.rotation, b_rel.rotation);
 }
 
 Vector3 scale(Vector3 a, Vector3 b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
@@ -661,7 +664,9 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     return true;
 }
 
-bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen) {
+bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen,
+                           bool* convex_dropped) {
+    if (convex_dropped) *convex_dropped = false;
     auto* go = rb->game_object;
     if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
         rb->forces = {};
@@ -715,16 +720,34 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     entry.pose_dirty = false;
     entry.teleport_dirty = false;
     const auto current = entry.simulation_pose(visible);
-    bool geometry_changed = entry.shapes.size() != entry.pending.size();
+    bool shape_identity_changed = entry.shapes.size() != entry.pending.size();
+    bool local_pose_changed = false;
     bool filter_changed = false;
-    for (size_t i = 0; !geometry_changed && i < entry.shapes.size(); ++i) {
+    bool basis_unchanged = true;
+    if (entry.id && !t_unchanged && entry.shear_sensitive && !is_uniform_scale(prod)) {
+        Vector3 bx, by, bz;
+        world_basis(t, visible.rotation, bx, by, bz);
+        basis_unchanged = near(bx, entry.basis_x) && near(by, entry.basis_y) && near(bz, entry.basis_z);
+    }
+    for (size_t i = 0; !shape_identity_changed && i < entry.shapes.size(); ++i) {
         const auto& a = entry.shapes[i];
         const auto& b = entry.pending[i];
-        geometry_changed = !same_geometry(a, entry.relative_poses[i], b, entry.pending_relative[i]);
+        shape_identity_changed = !same_shape_identity(a, b);
+        local_pose_changed |= !basis_unchanged || !same_relative_pose(entry.relative_poses[i], entry.pending_relative[i]);
         filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask ||
                           a.trigger_listen != b.trigger_listen;
     }
-    if (filter_changed && !geometry_changed && entry.id &&
+    auto switched = entry.dynamics;
+    switched.kinematic = d.kinematic;
+    switched.collision_mode = d.collision_mode;
+    switched.iterations = d.iterations;
+    switched.velocity_iterations = d.velocity_iterations;
+    switched.sleep_threshold = d.sleep_threshold;
+    const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
+    const bool can_keep_actor = entry.id && !shape_identity_changed &&
+                                (!body_changed || (properties(switched) == properties(d) && scene.has_joint(entry.id)));
+    bool solid_pose_updated_in_place = false;
+    if (can_keep_actor && filter_changed &&
         scene.set_layers(entry.id, entry.pending, entry.detect_collisions)) {
         for (size_t i = 0; i < entry.shapes.size(); ++i) {
             entry.shapes[i].layer = entry.pending[i].layer;
@@ -734,20 +757,47 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         entry.update_query_layer_mask();
         filter_changed = false;
     }
-    const bool shapes_changed = geometry_changed || filter_changed;
-    const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
+    const bool will_skip_kinematic_pose =
+        !body_changed && edited && !was_teleport && !entry.displayed && d.kinematic &&
+        kinematic_pose_near(current, entry.fixed);
+    if (can_keep_actor && local_pose_changed && !filter_changed) {
+        // Preserve the previous local pose for attachments whose canonical relative pose is
+        // unchanged so world-space float32 round-trip noise never marks unchanged solid shapes dirty.
+        for (size_t i = 0; i < entry.shapes.size(); ++i) {
+            if (basis_unchanged && same_relative_pose(entry.relative_poses[i], entry.pending_relative[i])) {
+                entry.pending[i].local = entry.shapes[i].local;
+                entry.pending_relative[i] = entry.relative_poses[i];
+            }
+        }
+        Pose next_actor_pose = (edited && !will_skip_kinematic_pose) ? current : entry.fixed;
+        if (!d.kinematic && (rb->move_position || rb->move_rotation)) {
+            const Pose target{rb->move_position.value_or(current.position),
+                              rb->move_rotation.value_or(current.rotation)};
+            if (std::isfinite(target.position.x) && std::isfinite(target.position.y) &&
+                std::isfinite(target.position.z) && std::isfinite(target.rotation.x) &&
+                std::isfinite(target.rotation.y) && std::isfinite(target.rotation.z) &&
+                std::isfinite(target.rotation.w) &&
+                (target.rotation.x * target.rotation.x + target.rotation.y * target.rotation.y +
+                 target.rotation.z * target.rotation.z + target.rotation.w * target.rotation.w) > 0.f) {
+                next_actor_pose = target;
+            }
+        }
+        if (scene.set_shape_local_poses(entry.id, entry.pending, d, &solid_pose_updated_in_place,
+                                        nullptr, &next_actor_pose)) {
+            for (size_t i = 0; i < entry.shapes.size(); ++i) {
+                entry.shapes[i].local = entry.pending[i].local;
+            }
+            entry.relative_poses.swap(entry.pending_relative);
+            local_pose_changed = false;
+        }
+    }
+    const bool shapes_changed = shape_identity_changed || local_pose_changed || filter_changed;
     const bool rebuild = body_changed || shapes_changed;
     bool skipped_kinematic_pose = false;
     if (rebuild) {
         // Recreating just one actor reorders its constraints relative to the
         // rest of a joint chain, changing the result of a finite solver pass.
         // Unjointed bodies keep the rebuild path to preserve contact ordering.
-        auto switched = entry.dynamics;
-        switched.kinematic = d.kinematic;
-        switched.collision_mode = d.collision_mode;
-        switched.iterations = d.iterations;
-        switched.velocity_iterations = d.velocity_iterations;
-        switched.sleep_threshold = d.sleep_threshold;
         if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
             scene.has_joint(entry.id) && scene.set_motion(entry.id, d)) {
             if (edited) scene.set_pose(entry.id, current);
@@ -755,6 +805,24 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         } else {
             if (entry.id) scene.remove(entry.id);
             entry.shapes.swap(entry.pending);
+            if (convex_dropped) {
+                for (const auto& old_s : entry.pending) {
+                    if (const auto* old_c = std::get_if<Convex>(&old_s.shape); old_c && old_c->hull) {
+                        bool kept = false;
+                        for (const auto& new_s : entry.shapes) {
+                            if (const auto* new_c = std::get_if<Convex>(&new_s.shape);
+                                new_c && new_c->hull == old_c->hull) {
+                                kept = true;
+                                break;
+                            }
+                        }
+                        if (!kept) {
+                            *convex_dropped = true;
+                            break;
+                        }
+                    }
+                }
+            }
             entry.relative_poses.swap(entry.pending_relative);
             entry.id = scene.add_moving(current, d, entry.shapes);
             entry.handle = entry.id ? scene.dynamic_handle(entry.id) : DynamicHandle{};
@@ -768,8 +836,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         }
         entry.dynamics = d;
     } else if (edited) {
-        skipped_kinematic_pose = !was_teleport && !entry.displayed && d.kinematic &&
-                                 kinematic_pose_near(current, entry.fixed);
+        skipped_kinematic_pose = will_skip_kinematic_pose;
         if (!skipped_kinematic_pose) {
             if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
             else scene.set_pose(entry.id, current);
@@ -799,9 +866,9 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     } else if (became_shear_sensitive) {
         world_basis(t, visible.rotation, entry.basis_x, entry.basis_y, entry.basis_z);
     }
-    // A filter-only edit publishes new query and simulation masks without
-    // changing either endpoint of the displayed interpolation interval.
-    if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
+    // Filter-only and in-place child shape-pose edits publish updates without
+    // changing either endpoint of the body's displayed interpolation interval.
+    if (edited || body_changed || shapes_changed || rb->interpolation != 1) entry.previous.reset();
     if (simulate && rb->interpolation == 1 && (!d.kinematic || rb->move_position || rb->move_rotation)) {
         entry.previous = current;
         any_interpolated_ = true;
@@ -829,6 +896,8 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         // A removed shape can leave a resting body unsupported.
         if (rb->sleep_changed || (rebuild && !shapes_changed && rb->sleeping))
             scene.set_sleeping(entry.id, rb->sleeping);
+        else if (solid_pose_updated_in_place)
+            rb->sleeping = scene.sleeping(entry.id);
         rb->sleep_changed = false;
         if (!simulate) rb->sleeping = scene.sleeping(entry.id);
         if (simulate && rb->forces.pending) {
@@ -851,7 +920,18 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     if (actors_.size() != before) bump_entry_epoch();
 }
 
-bool Rigidbodies::remove_one(uint32_t creation, RemovalBatch& removals) {
+bool Rigidbodies::remove_one(uint32_t creation, RemovalBatch& removals, bool* convex_dropped) {
+    if (convex_dropped) {
+        *convex_dropped = false;
+        if (auto it = actors_.find(creation); it != actors_.end()) {
+            for (const auto& s : it->second.shapes) {
+                if (std::holds_alternative<Convex>(s.shape)) {
+                    *convex_dropped = true;
+                    break;
+                }
+            }
+        }
+    }
     if (!removals.collect_one(actors_, creation)) return false;
     bump_entry_epoch();
     return true;
@@ -1080,11 +1160,23 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
                 rb->move_rotation.reset();
                 continue;
             }
-            t->set_position(pose.position);
-            t->set_rotation(pose.rotation);
-            entry.transform = {t->position(), t->rotation()};
+            const bool can_skip = !entry.displayed && cur_tver == entry.transform_ver;
+            const bool write_pos = !can_skip || !same(pre_step.position, pose.position);
+            const bool write_rot = !can_skip || !same(pre_step.rotation, pose.rotation);
+            if (!t->parent && t->class_id == ClassID::Transform) {
+                Physics3DDirtySuppressGuard guard;
+                if (write_pos && !same(t->local_position, pose.position)) t->set_local_position(pose.position);
+                if (write_rot && !same(t->local_rotation, pose.rotation)) t->set_local_rotation(pose.rotation);
+                entry.transform = {t->local_position, t->local_rotation};
+                entry.transform_ver = t->transform_version;
+            } else {
+                Physics3DDirtySuppressGuard guard;
+                if (write_pos) t->set_position(pose.position);
+                if (write_rot) t->set_rotation(pose.rotation);
+                entry.transform = {t->position(), t->rotation()};
+                entry.transform_ver = chain_transform_version(t);
+            }
             entry.fixed = pose;
-            entry.transform_ver = chain_transform_version(t);
             entry.displayed = false;
             if (rb->interpolation == 1 && !pose_unchanged) {
                 entry.previous = pre_step;
