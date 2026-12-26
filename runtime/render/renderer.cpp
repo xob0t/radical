@@ -805,6 +805,15 @@ Rect compute_pixel_rect(int w, int h, const Rect& r) {
 }
 
 const Camera::GeoCache& get_camera_view_cache(const Camera* c, Camera::GeoCache& scratch) {
+    if (c->has_custom_world_to_camera) {
+        scratch.world_to_camera = c->custom_world_to_camera;
+        scratch.world_to_local = c->custom_world_to_camera;
+        scratch.world_to_local.m[2] = -scratch.world_to_local.m[2];
+        scratch.world_to_local.m[6] = -scratch.world_to_local.m[6];
+        scratch.world_to_local.m[10] = -scratch.world_to_local.m[10];
+        scratch.world_to_local.m[14] = -scratch.world_to_local.m[14];
+        return scratch;
+    }
     const bool use_cache = !profile::main_thread_set() || profile::on_main();
     Camera::GeoCache& gc = use_cache ? c->geo_cache : scratch;
     Transform* t = c->game_object ? c->game_object->transform() : nullptr;
@@ -844,13 +853,16 @@ const Camera::GeoCache& get_camera_proj_cache(const Camera* c, Camera::GeoCache&
     // A camera that renders into a texture always covers all of it: rect is ignored (Camera.targetTexture).
     const Rect eff_rect = to_texture ? Rect{0, 0, 1, 1} : c->rect;
     const uint8_t flags = uint8_t((c->orthographic ? 1u : 0u) | (c->use_physical_properties ? 2u : 0u) |
-                                  (to_texture ? 4u : 0u));
+                                  (to_texture ? 4u : 0u) | (c->has_custom_projection ? 8u : 0u));
     Camera::GeoCache& gc = use_cache ? c->geo_cache : scratch;
     const bool mode_match =
-        c->orthographic
-            ? (gc.ortho_size == c->orthographic_size)
-            : (gc.fov == c->field_of_view &&
-               (!c->use_physical_properties || (gc.lens_shift.x == c->lens_shift.x && gc.lens_shift.y == c->lens_shift.y)));
+        c->has_custom_projection
+            ? (std::memcmp(gc.projection.m, c->custom_projection.m, sizeof gc.projection.m) == 0)
+            : (c->orthographic
+                   ? (gc.ortho_size == c->orthographic_size)
+                   : (gc.fov == c->field_of_view &&
+                      (!c->use_physical_properties ||
+                       (gc.lens_shift.x == c->lens_shift.x && gc.lens_shift.y == c->lens_shift.y))));
     if (use_cache && gc.proj_valid && gc.target_w == w && gc.target_h == h && gc.proj_flags == flags &&
         gc.rect.x == eff_rect.x && gc.rect.y == eff_rect.y && gc.rect.width == eff_rect.width &&
         gc.rect.height == eff_rect.height && gc.aspect_setting == c->aspect && gc.near_clip == c->near_clip &&
@@ -870,7 +882,9 @@ const Camera::GeoCache& get_camera_proj_cache(const Camera* c, Camera::GeoCache&
     gc.pixel_rect = compute_pixel_rect(w, h, eff_rect);
     gc.computed_aspect =
         c->aspect > 0 ? c->aspect : (gc.pixel_rect.height > 0 ? gc.pixel_rect.width / gc.pixel_rect.height : 1.0f);
-    if (c->orthographic) {
+    if (c->has_custom_projection) {
+        gc.projection = c->custom_projection;
+    } else if (c->orthographic) {
         const float s = c->orthographic_size;
         gc.projection = Matrix4::ortho(-s * gc.computed_aspect, s * gc.computed_aspect, -s, s, c->near_clip, c->far_clip);
     } else {
@@ -940,7 +954,7 @@ Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
     float ny = pr.height > 0 ? (p.y - pr.y) / pr.height * 2 - 1 : 0;
     Matrix4 cam_to_world = gcv.world_to_camera.inverse();
     Vector3 local;
-    if (c->orthographic) {
+    if (c->orthographic && !c->has_custom_projection) {
         local = {nx * c->orthographic_size * gcp.computed_aspect, ny * c->orthographic_size, -p.z};
     } else {
         Matrix4 inv = gcp.projection.inverse();
@@ -2682,6 +2696,11 @@ void gl_end() {
     draw_immediate(*tris, topo, *g_pass.shader, g_pass.pass, p, g_pass.keywords, g_gl.world);
     g_imm.clear();
     g_imm_mode = -1;
+}
+
+void gl_viewport(const Rect& pixel_rect) {
+    sync_deferred_blit_for_draw();
+    set_pixel_viewport(pixel_rect);
 }
 
 // --- read-back and temporaries -----------------------------------------------------------------

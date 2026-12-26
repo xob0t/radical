@@ -50,21 +50,7 @@ RADICAL_ICALL("UnityEngine.GL::LoadProjectionMatrix_Injected(UnityEngine.Matrix4
 
 RADICAL_ICALL("UnityEngine.GL::Viewport_Injected(UnityEngine.Rect&)", void, gl_viewport_icall, (const Rect* pixel_rect)) {
     if (!pixel_rect) return;
-    gfx::Device* dev = device();
-    if (!dev) return;
-    gfx::Viewport v{};
-    v.x = int(std::lround(pixel_rect->x));
-    v.width = std::max(0, int(std::lround(pixel_rect->width)));
-    v.height = std::max(0, int(std::lround(pixel_rect->height)));
-    const int y = int(std::lround(pixel_rect->y));
-    if (active_target()) {
-        v.y = y;
-    } else {
-        int tw = 0, th = 0;
-        dev->backbuffer_size(tw, th);
-        v.y = th - y - v.height;
-    }
-    dev->set_viewport(v);
+    gl_viewport(*pixel_rect);
 }
 
 RADICAL_ICALL("UnityEngine.GL::get_invertCulling()", bool, gl_get_invert_culling_icall, ()) { return g_invert_culling; }

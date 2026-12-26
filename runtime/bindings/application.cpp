@@ -371,6 +371,10 @@ RADICAL_ICALL("UnityEngine.Time::get_renderedFrameCount()", int32_t, time_get_re
     return state.frame_count;
 }
 
+RADICAL_ICALL("UnityEngine.Time::get_captureDeltaTime()", float, time_get_capture_delta_time, ()) {
+    return g_capture_delta_time;
+}
+
 RADICAL_ICALL("UnityEngine.Time::set_captureDeltaTime(System.Single)", void, time_set_capture_delta_time,
               (float value)) {
     if (std::isfinite(value)) g_capture_delta_time = std::max(0.0f, value);
@@ -477,7 +481,10 @@ RADICAL_ICALL("UnityEngine.Debug::ExtractStackTraceNoAlloc(System.Byte*,System.I
     if (!buffer || buffer_max <= 0 || !il2cpp::il2cpp_current_thread_walk_frame_stack) return 0;
     StackText st;
     il2cpp::il2cpp_current_thread_walk_frame_stack(quit_frame, &st);
-    if (st.text.empty()) return 0;
+    if (st.text.empty()) {
+        buffer[0] = '\0';
+        return 0;
+    }
     const size_t n = std::min(st.text.size(), size_t(buffer_max - 1));
     std::memcpy(buffer, st.text.data(), n);
     buffer[n] = '\0';

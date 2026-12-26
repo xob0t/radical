@@ -399,6 +399,11 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGraphHandle_Injected(S
     store(ret, player::director_graph(object_cast<PlayableDirector>(self)));
 }
 
+RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGraphHandle_Injected(UnityEngine.Playables.PlayableGraph&)",
+              void, director_get_graph_handle_direct, (Il2CppObject* self, ManagedHandle* ret)) {
+    director_get_graph_handle(managed::cached_ptr(self), ret);
+}
+
 // --- PlayableGraph --------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableGraph::IsValid()", bool, playable_graph_is_valid, (ManagedHandle* self)) {
@@ -870,16 +875,23 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableOutputHandle::PushNotification_Inje
     PlayableOutput* o = output_of(self);
     if (!o || !notification || !il2cpp::il2cpp_object_get_class || !il2cpp::il2cpp_runtime_invoke) return;
     ManagedHandle orig = origin ? *origin : ManagedHandle{};
-    // Snapshot receivers in case a notification callback adds more receivers.
-    std::vector<Il2CppObject*> targets;
+    // Snapshot and GC-root receivers in case a notification callback mutates receivers or destroys the graph.
+    std::vector<ManagedRef> targets;
     targets.reserve(o->receivers.size());
     for (const ManagedRef& ref : o->receivers) {
-        if (Il2CppObject* r = ref.get()) targets.push_back(r);
+        if (Il2CppObject* r = ref.get()) {
+            ManagedRef rooted;
+            rooted.set(r);
+            targets.push_back(std::move(rooted));
+        }
     }
-    for (Il2CppObject* r : targets) {
+    for (const ManagedRef& ref : targets) {
+        Il2CppObject* r = ref.get();
+        if (!r) continue;
         Il2CppClass* k = il2cpp::il2cpp_object_get_class(r);
         if (!k) continue;
         const MethodInfo* m = find_method_hier(k, "OnNotify", 3);
+        if (!m) m = find_method_hier(k, "UnityEngine.Playables.INotificationReceiver.OnNotify", 3);
         if (!m) continue;
         void* args[3] = {&orig, notification, context};
         managed::invoke(m, r, args, "PlayableOutput.PushNotification");
@@ -930,6 +942,11 @@ RADICAL_ICALL("UnityEngine.Animations.AnimationMixerPlayable::CreateHandleIntern
     if (!create_node(graph, NodeKind::AnimationMixer, handle, &n)) return false;
     n->normalize_weights = normalize_weights;
     return true;
+}
+
+RADICAL_ICALL("UnityEngine.Animations.AnimationMixerPlayable::CreateHandleInternal_Injected(UnityEngine.Playables.PlayableGraph&,UnityEngine.Playables.PlayableHandle&)",
+              bool, anim_mixer_playable_create_2, (ManagedHandle* graph, ManagedHandle* handle)) {
+    return anim_mixer_playable_create(graph, false, handle);
 }
 
 RADICAL_ICALL("UnityEngine.Animations.AnimationLayerMixerPlayable::CreateHandleInternal_Injected(UnityEngine.Playables.PlayableGraph&,UnityEngine.Playables.PlayableHandle&)",

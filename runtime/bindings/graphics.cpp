@@ -13,6 +13,7 @@
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -155,13 +156,26 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawTexture(UnityEngine.Internal_D
     Texture* tex = object_cast<Texture>(managed::cached_ptr(args->texture));
     if (!mat || !tex) return;
     static const int32_t main_tex_id = property_id("_MainTex");
-    Texture* prev = nullptr;
-    if (const PropValue* v = mat->props.find(main_tex_id)) prev = v->texture();
+    bool had_prev = false;
+    PropValue prev_val{};
+    if (const PropValue* v = mat->props.find(main_tex_id)) {
+        had_prev = true;
+        prev_val = *v;
+    }
     mat->props.set_texture(main_tex_id, tex);
-    const int32_t pass_idx = args->pass >= 0 ? args->pass : 0;
-    if (set_pass(mat, pass_idx)) {
-        const Rect& sr = args->screen_rect;
-        const Rect& uv = args->source_rect;
+    int32_t first_pass = 0;
+    int32_t last_pass = 1;
+    if (args->pass >= 0) {
+        first_pass = args->pass;
+        last_pass = args->pass + 1;
+    } else if (mat->shader && mat->shader->data) {
+        if (const SubShader* sub = mat->shader->data->active(); sub && !sub->passes.empty())
+            last_pass = int32_t(sub->passes.size());
+    }
+    const Rect& sr = args->screen_rect;
+    const Rect& uv = args->source_rect;
+    for (int32_t p = first_pass; p < last_pass; ++p) {
+        if (!set_pass(mat, p)) continue;
         gl_begin(7);  // GL.QUADS
         gl_color(args->color);
         gl_texcoord(uv.x, uv.y + uv.height, 0.0f);
@@ -174,7 +188,8 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawTexture(UnityEngine.Internal_D
         gl_vertex(sr.x, sr.y + sr.height, 0.0f);
         gl_end();
     }
-    if (prev != tex) mat->props.set_texture(main_tex_id, prev);
+    if (had_prev) mat->props.set_value(main_tex_id, prev_val);
+    else mat->props.erase(main_tex_id);
 }
 
 RADICAL_ICALL("UnityEngine.Graphics::CopyTexture_Slice(UnityEngine.Texture,System.Int32,System.Int32,UnityEngine.Texture,System.Int32,System.Int32)",
@@ -186,7 +201,9 @@ RADICAL_ICALL("UnityEngine.Graphics::CopyTexture_Slice(UnityEngine.Texture,Syste
     Texture* d = object_cast<Texture>(managed::cached_ptr(dst));
     if (!s || !d || s == d) return;
     if (auto* d_rt = fast_object_cast<RenderTexture>(d)) {
+        RenderTexture* prev_rt = active_target();
         blit(s, d_rt, nullptr, -1);
+        set_active_target(prev_rt);
         return;
     }
     if (auto* s2 = fast_object_cast<Texture2D>(s); s2) {
@@ -194,13 +211,19 @@ RADICAL_ICALL("UnityEngine.Graphics::CopyTexture_Slice(UnityEngine.Texture,Syste
             if (s2->is_readable() && d2->readable) {
                 std::vector<uint8_t> rgba;
                 if (s2->read_rgba8(0, 0, s2->width, s2->height, rgba)) {
+                    if (d2->pack_source >= 0) {
+                        texture_pack::stand_in_gone(d2);
+                        d2->pack_source = -1;
+                    }
                     d2->revoke_prewarm_eviction();
                     d2->clear_stored();
+                    d2->texture_format = fmt::tex::RGBA32;
                     d2->pixel_format = gfx::Format::RGBA8;
                     d2->pixels = std::move(rgba);
                     d2->pixels_level = 0;
                     d2->pixels_have_mips = false;
                     d2->dirty = true;
+                    bump_texture_state_generation();
                     return;
                 }
             }
@@ -587,8 +610,6 @@ intptr_t cmdbuf_m_ptr(Il2CppObject* self) {
 }
 
 CommandBufferData* lookup_cmdbuf(Il2CppObject* self) { return cmdbuf_table().lookup(cmdbuf_m_ptr(self)); }
-
-std::atomic<intptr_t> g_next_gpu_fence{1};
 
 }  // namespace
 
@@ -1009,9 +1030,10 @@ RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::CreateGPUFence_Internal(Unit
               intptr_t, cmdbuf_create_gpu_fence, (Il2CppObject* self, int32_t fence_type, int32_t stage)) {
     (void)fence_type;
     (void)stage;
-    const intptr_t fence = g_next_gpu_fence.fetch_add(1, std::memory_order_relaxed);
     if (auto* cb = lookup_cmdbuf(self)) cb->commands.push_back({CommandBufferData::CmdKind::CreateFence});
-    return fence;
+    // SystemInfo.supportsGraphicsFence is false; returning 0 makes GraphicsFence.InitPostAllocation() use
+    // GetPlatformNotSupportedVersion() so GraphicsFence.passed is immediately true instead of hanging forever.
+    return 0;
 }
 
 RADICAL_ICALL("UnityEngine.Rendering.CommandBuffer::WaitOnGPUFence_Internal(System.IntPtr,UnityEngine.Rendering.SynchronisationStageFlags)",

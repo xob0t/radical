@@ -53,6 +53,7 @@ void radical::player::random_state_words(uint32_t out[4]) {
 
 RADICAL_ICALL("UnityEngine.Bounds::Contains_Injected(UnityEngine.Bounds&,UnityEngine.Vector3&)", bool,
               bounds_contains, (const bindings::Bounds* bounds, const Vector3* point)) {
+    if (!bounds || !point) return false;
     const auto& c = bounds->center;
     const auto& e = bounds->extents;
     return point->x >= c.x - e.x && point->x <= c.x + e.x &&
@@ -162,7 +163,22 @@ bool matrix4_valid_trs(const Matrix4* m) {
     if (!m) return false;
     for (int i = 0; i < 16; i++)
         if (!std::isfinite(m->m[i])) return false;
-    return m->m[3] == 0.0f && m->m[7] == 0.0f && m->m[11] == 0.0f && m->m[15] == 1.0f;
+    if (m->m[3] != 0.0f || m->m[7] != 0.0f || m->m[11] != 0.0f || m->m[15] != 1.0f) return false;
+    // Upper-3x3 columns must be non-degenerate (non-zero scale) and mutually orthogonal (no shear).
+    const Vector3 cx{m->m[0], m->m[1], m->m[2]};
+    const Vector3 cy{m->m[4], m->m[5], m->m[6]};
+    const Vector3 cz{m->m[8], m->m[9], m->m[10]};
+    const float lx2 = um::dot(cx, cx);
+    const float ly2 = um::dot(cy, cy);
+    const float lz2 = um::dot(cz, cz);
+    constexpr float kMinScale2 = 1e-12f;
+    if (!(lx2 > kMinScale2 && ly2 > kMinScale2 && lz2 > kMinScale2)) return false;
+    const Vector3 ux = um::scale(cx, 1.0f / std::sqrt(lx2));
+    const Vector3 uy = um::scale(cy, 1.0f / std::sqrt(ly2));
+    const Vector3 uz = um::scale(cz, 1.0f / std::sqrt(lz2));
+    constexpr float kOrthoEps = 1e-3f;
+    return std::fabs(um::dot(ux, uy)) <= kOrthoEps && std::fabs(um::dot(ux, uz)) <= kOrthoEps &&
+           std::fabs(um::dot(uy, uz)) <= kOrthoEps;
 }
 
 Matrix4 matrix4_frustum(float l, float r, float b, float t, float n, float f) {

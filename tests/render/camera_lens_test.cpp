@@ -281,7 +281,8 @@ int main() {
                    !cb_val_flags(reinterpret_cast<Il2CppObject*>(&cb_obj), 2, 2),
                "CommandBuffer::ValidateAgainstExecutionFlags checks required and invalid bits");
         const intptr_t fence = cb_fence(reinterpret_cast<Il2CppObject*>(&cb_obj), 0, 1);
-        expect(fence != 0 && fence_ver(fence) == 1 && fence_ver(0) == 0, "GraphicsFence version number");
+        expect(fence == 0 && fence_ver(fence) == 0 && fence_ver(0) == 0,
+               "GraphicsFence unsupported returns 0 so GraphicsFence.passed is immediately true");
 
         add_cb(c20_obj, 11, reinterpret_cast<Il2CppObject*>(&cb_obj));
         auto* got_arr = reinterpret_cast<SyntheticArray*>(get_cbs(c20_obj, 11));

@@ -526,7 +526,7 @@ RADICAL_ICALL("UnityEngine.Physics::get_bounceThreshold()", float, physics_get_b
 
 RADICAL_ICALL("UnityEngine.Physics::set_bounceThreshold(System.Single)", void, physics_set_bounce_threshold,
               (float value)) {
-    set_bounce_threshold(std::max(0.f, value));
+    if (std::isfinite(value)) set_bounce_threshold(std::max(0.f, value));
 }
 
 RADICAL_ICALL("UnityEngine.Physics::get_sleepThreshold()", float, physics_get_sleep_threshold, ()) {

@@ -1122,7 +1122,7 @@ RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_humanMotion()", bool, animati
 RADICAL_ICALL("UnityEngine.AnimationClip::get_wrapMode_Injected(System.IntPtr)", int32_t, animation_clip_get_wrap_mode,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
-    if (c && (c->legacy || c->runtime_created)) return c->wrap_mode;
+    if (c && (c->legacy || c->runtime_created || c->wrap_mode_override)) return c->wrap_mode;
     return c && c->loop_time ? 2 : 0;  // WrapMode.Loop / Default
 }
 RADICAL_DIRECT_GET("UnityEngine.AnimationClip::get_wrapMode()", int32_t, animation_clip_get_wrap_mode_direct,
@@ -1131,7 +1131,7 @@ RADICAL_ICALL("UnityEngine.AnimationClip::set_wrapMode_Injected(System.IntPtr,Un
               animation_clip_set_wrap_mode, (intptr_t self, int32_t mode)) {
     if (AnimationClip* c = clip(self)) {
         c->wrap_mode = mode;
-        c->loop_time = (mode == 2);  // WrapMode.Loop
+        c->wrap_mode_override = true;
     }
 }
 RADICAL_DIRECT_SET("UnityEngine.AnimationClip::set_wrapMode(UnityEngine.WrapMode)", animation_clip_set_wrap_mode_direct,

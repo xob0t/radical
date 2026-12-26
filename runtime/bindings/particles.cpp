@@ -418,7 +418,7 @@ void from_managed_curve(ParticleSystem* ps, uint32_t slot_base, const ManagedMin
 void native_to_particle_gradient(const NativeGradient& src, Gradient& dst) {
     dst.color_count = std::clamp<uint8_t>(src.color_count, 1, 8);
     dst.alpha_count = std::clamp<uint8_t>(src.alpha_count, 1, 8);
-    dst.mode = uint8_t(src.mode);
+    dst.mode = uint8_t(std::clamp(src.mode, 0, 2));
     for (int i = 0; i < 8; ++i) {
         dst.colors[i] = src.colors[i];
         dst.color_times[i] = src.color_times[i];

@@ -622,6 +622,10 @@ RADICAL_ICALL("UnityEngine.Texture2D::LoadRawTextureDataImplArray(System.Byte[])
     gfx::Format out_fmt = gfx::Format::RGBA8;
     std::vector<uint8_t> decoded;
     if (!fmt::decode(t->texture_format, t->width, t->height, 1, src, len, out_fmt, decoded)) return false;
+    if (t->pack_source >= 0) {
+        texture_pack::stand_in_gone(t);
+        t->pack_source = -1;
+    }
     t->revoke_prewarm_eviction();
     t->clear_stored();
     t->pixel_format = out_fmt;

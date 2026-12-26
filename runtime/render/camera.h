@@ -72,7 +72,7 @@ public:
     render::Matrix4 custom_world_to_camera = render::Matrix4::identity();
     bool has_non_jittered_projection = false;
     render::Matrix4 non_jittered_projection = render::Matrix4::identity();
-    Object* replacement_shader = nullptr;
+    int32_t replacement_shader_id = 0;
     std::string replacement_tag;
     std::vector<CommandBufferRef> command_buffers;
 

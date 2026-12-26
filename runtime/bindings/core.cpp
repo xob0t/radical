@@ -1705,6 +1705,53 @@ RADICAL_ICALL("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)",
     return items;
 }
 
+namespace {
+
+// Recursively collects byte offsets of managed reference slots inside a value-type struct element so
+// NoAllocHelpers.Internal_ResizeList can issue GC write barriers (required under Boehm MANUAL_VDB).
+void collect_valuetype_ref_offsets(Il2CppClass* k, size_t base_off, size_t elem_size, std::vector<size_t>& out,
+                                   int depth) {
+    if (!k || depth > 32 || !il2cpp::il2cpp_class_get_fields || !il2cpp::il2cpp_field_get_flags ||
+        !il2cpp::il2cpp_field_get_type || !il2cpp::il2cpp_field_get_offset || !il2cpp::il2cpp_type_get_type)
+        return;
+    if (il2cpp::il2cpp_class_is_enum && il2cpp::il2cpp_class_is_enum(k)) return;
+    const size_t hdr = managed::object_header_size();
+    void* iter = nullptr;
+    while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(k, &iter)) {
+        if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
+        const size_t raw_off = il2cpp::il2cpp_field_get_offset(f);
+        if (raw_off < hdr) continue;
+        const size_t rel_off = base_off + (raw_off - hdr);
+        const Il2CppType* ft = il2cpp::il2cpp_field_get_type(f);
+        if (!ft) continue;
+        const int et = il2cpp::il2cpp_type_get_type(ft);
+        switch (et) {
+            case IL2CPP_TYPE_STRING:
+            case IL2CPP_TYPE_CLASS:
+            case IL2CPP_TYPE_ARRAY:
+            case IL2CPP_TYPE_SZARRAY:
+            case IL2CPP_TYPE_OBJECT:
+                if (rel_off + sizeof(void*) <= elem_size) out.push_back(rel_off);
+                break;
+            case IL2CPP_TYPE_VALUETYPE:
+            case IL2CPP_TYPE_GENERICINST: {
+                Il2CppClass* fk = il2cpp::il2cpp_class_from_type ? il2cpp::il2cpp_class_from_type(ft) : nullptr;
+                if (!fk) break;
+                if (il2cpp::il2cpp_class_is_valuetype && !il2cpp::il2cpp_class_is_valuetype(fk)) {
+                    if (rel_off + sizeof(void*) <= elem_size) out.push_back(rel_off);
+                } else {
+                    collect_valuetype_ref_offsets(fk, rel_off, elem_size, out, depth + 1);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.NoAllocHelpers::Internal_ResizeList(System.Object,System.Int32)", void,
               no_alloc_internal_resize_list, (Il2CppObject* list, int32_t size)) {
     if (!list || size < 0) return;
@@ -1733,7 +1780,22 @@ RADICAL_ICALL("UnityEngine.NoAllocHelpers::Internal_ResizeList(System.Object,Sys
                     auto** dst = static_cast<Il2CppObject**>(dst_data);
                     for (size_t i = 0; i < prev; ++i) managed::store_ref(holder, &dst[i], src[i]);
                 } else if (l->elem_size > 0) {
-                    std::memcpy(dst_data, src_data, prev * size_t(l->elem_size));
+                    const size_t esz = size_t(l->elem_size);
+                    std::memcpy(dst_data, src_data, prev * esz);
+                    std::vector<size_t> ref_offs;
+                    collect_valuetype_ref_offsets(l->elem, 0, esz, ref_offs, 0);
+                    if (!ref_offs.empty()) {
+                        auto* holder = reinterpret_cast<Il2CppObject*>(fresh);
+                        auto* dst_bytes = static_cast<uint8_t*>(dst_data);
+                        for (size_t i = 0; i < prev; ++i) {
+                            uint8_t* elem_ptr = dst_bytes + i * esz;
+                            for (size_t off : ref_offs) {
+                                Il2CppObject* val = nullptr;
+                                std::memcpy(&val, elem_ptr + off, sizeof val);
+                                managed::store_ref(holder, elem_ptr + off, val);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1746,8 +1808,18 @@ RADICAL_ICALL("UnityEngine.NoAllocHelpers::Internal_ResizeList(System.Object,Sys
                 auto** slots = static_cast<Il2CppObject**>(data);
                 for (size_t i = target; i < prev; ++i) managed::store_ref(holder, &slots[i], nullptr);
             } else if (l->elem_size > 0) {
-                std::memset(static_cast<uint8_t*>(data) + target * size_t(l->elem_size), 0,
-                            (prev - target) * size_t(l->elem_size));
+                const size_t esz = size_t(l->elem_size);
+                std::vector<size_t> ref_offs;
+                collect_valuetype_ref_offsets(l->elem, 0, esz, ref_offs, 0);
+                std::memset(static_cast<uint8_t*>(data) + target * esz, 0, (prev - target) * esz);
+                if (!ref_offs.empty()) {
+                    auto* holder = reinterpret_cast<Il2CppObject*>(arr);
+                    auto* bytes = static_cast<uint8_t*>(data);
+                    for (size_t i = target; i < prev; ++i) {
+                        uint8_t* elem_ptr = bytes + i * esz;
+                        for (size_t off : ref_offs) managed::store_ref(holder, elem_ptr + off, nullptr);
+                    }
+                }
             }
         }
     }

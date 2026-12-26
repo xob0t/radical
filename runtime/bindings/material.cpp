@@ -861,7 +861,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorArrayImpl(System.Int3
               void, mpb_set_vector_array_direct,
               (Il2CppObject* self, int32_t name, Il2CppArray* values, int32_t count)) {
     if (!values) return;
-    ManagedSpanWrapper span{il2cpp::il2cpp_array_data_ptr(values), int32_t(il2cpp::il2cpp_array_length(values))};
+    ManagedSpanWrapper span{managed::array_data(values), int32_t(il2cpp::il2cpp_array_length(values))};
     mpb_set_vector_array(mpb_m_ptr(self), name, &span, count);
 }
 

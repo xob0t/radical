@@ -371,13 +371,13 @@ void test_scene_utility() {
         "UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex(System.Int32)");
     const std::vector<std::string> scenes = {
         "Assets/Scenes/Intro.unity",
-        "Assets/Scenes/PEN_Airlock.unity",
-        "Assets/Scenes/S23_B1_Corridor.unity",
+        "Assets/Scenes/Level1.unity",
+        "Assets/Scenes/Level2.unity",
     };
     bindings::set_build_scenes_for_test(&scenes);
     expect_eq(read_str(get_path(0)), std::string("Assets/Scenes/Intro.unity"), "SceneUtility build index 0");
-    expect_eq(read_str(get_path(1)), std::string("Assets/Scenes/PEN_Airlock.unity"), "SceneUtility build index 1");
-    expect_eq(read_str(get_path(2)), std::string("Assets/Scenes/S23_B1_Corridor.unity"), "SceneUtility build index 2");
+    expect_eq(read_str(get_path(1)), std::string("Assets/Scenes/Level1.unity"), "SceneUtility build index 1");
+    expect_eq(read_str(get_path(2)), std::string("Assets/Scenes/Level2.unity"), "SceneUtility build index 2");
     expect_eq(read_str(get_path(-1)), std::string(""), "SceneUtility negative index returns empty");
     expect_eq(read_str(get_path(3)), std::string(""), "SceneUtility out-of-range index returns empty");
     bindings::set_build_scenes_for_test(nullptr);

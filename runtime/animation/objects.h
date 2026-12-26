@@ -42,6 +42,7 @@ public:
     float stop_time = 0.0f;
     bool legacy = false;
     int32_t wrap_mode = 0;
+    bool wrap_mode_override = false;
     bool loop_time = false;
     bool runtime_created = false;
     bool has_pptr_curves = false;

@@ -773,7 +773,7 @@ RADICAL_ICALL("UnityEngine.Camera::CopyFrom(UnityEngine.Camera)", void, camera_c
     dst->custom_world_to_camera = src->custom_world_to_camera;
     dst->has_non_jittered_projection = src->has_non_jittered_projection;
     dst->non_jittered_projection = src->non_jittered_projection;
-    dst->replacement_shader = src->replacement_shader;
+    dst->replacement_shader_id = src->replacement_shader_id;
     dst->replacement_tag = src->replacement_tag;
     dst->geo_cache.view_valid = false;
     dst->geo_cache.proj_valid = false;
@@ -857,7 +857,8 @@ RADICAL_ICALL("UnityEngine.Camera::SetReplacementShader(UnityEngine.Shader,Syste
               camera_set_replacement_shader_direct,
               (Il2CppObject* self, Il2CppObject* shader, Il2CppString* replacement_tag)) {
     if (auto* c = object_cast<Camera>(managed::cached_ptr(self))) {
-        c->replacement_shader = object_from_ptr(managed::cached_ptr(shader));
+        Object* s = object_from_ptr(managed::cached_ptr(shader));
+        c->replacement_shader_id = s ? s->instance_id : 0;
         c->replacement_tag = managed::to_utf8(replacement_tag);
     }
 }
@@ -879,7 +880,10 @@ RADICAL_ICALL("UnityEngine.Camera::SetTargetBuffersMRTImpl_Injected(UnityEngine.
     Object* next = nullptr;
     if (color_buffers && il2cpp::il2cpp_array_length(color_buffers) > 0) {
         const auto* bufs = static_cast<const CameraRenderBuffer*>(managed::array_data(color_buffers));
-        if (bufs && bufs[0].instance_id != 0) next = find_object(bufs[0].instance_id);
+        if (bufs && bufs[0].instance_id != 0) {
+            auto* rt = fast_object_cast<render::RenderTexture>(find_object(bufs[0].instance_id));
+            if (rt && !rt->is_destroyed() && bufs[0].token == rt->buffer_token) next = rt;
+        }
     }
     if (c->target_texture != next) {
         c->target_texture = next;
