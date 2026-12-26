@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 
 #include "animation/objects.h"
@@ -44,7 +46,7 @@ struct AvatarData {
     float arm_stretch = .05f, leg_stretch = .05f, feet_spacing = 0;
     bool has_left = false, has_right = false, tdof = false;
     bool is_human() const {
-        return !body.empty() && size_t(body[0]) < human.nodes.size() && scale > 0;
+        return !body.empty() && size_t(body[0]) < human.nodes.size() && std::isfinite(scale) && scale > 0.f;
     }
 };
 
@@ -52,12 +54,14 @@ struct AvatarData {
 
 class Avatar final : public Object {
 public:
+    ~Avatar() override { begin_destroy(); }
     Avatar() : Object(ClassID::Avatar, DeferRegister{}) { register_object(); }
     anim::AvatarData data;
     std::vector<std::pair<uint32_t, std::string>> paths;
 };
 class AvatarMask final : public Object {
 public:
+    ~AvatarMask() override { begin_destroy(); }
     AvatarMask() : Object(ClassID::AvatarMask, DeferRegister{}) { register_object(); }
     struct Element {
         std::string path;
@@ -70,6 +74,9 @@ RADICAL_OBJECT_CAST_CLASS_ID(Avatar, ClassID::Avatar);
 RADICAL_OBJECT_CAST_CLASS_ID(AvatarMask, ClassID::AvatarMask);
 
 namespace anim {
+
+inline bool finite_vector(Vector3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+inline bool finite_rotation(Quaternion q) { return finite_vector({q.x, q.y, q.z}) && std::isfinite(q.w); }
 
 struct IKGoal {
     Vector3 position{};
@@ -85,6 +92,7 @@ struct HumanRig {
         Transform* transform = nullptr;
         int32_t id = 0;
         BoneAxes axes;
+        Quaternion rest{0, 0, 0, 1};
         int muscle[3] = {-1, -1, -1};
         int node = -1;
     };
@@ -98,11 +106,15 @@ struct HumanRig {
     uint64_t write_epoch = 0;
     static constexpr int channels = 137 + 3 * 21;
     float values[channels]{};
-    bool present[channels]{};
+    bool present[channels]{};  // Authored this evaluation, excluding Write Defaults and held values.
+    bool translated[21]{};     // A default write also restores a translation DOF.
+    void begin_pose() {
+        has_pose = false;
+        std::fill_n(present, channels, false);
+    }
     IKGoal goals[4];
     LookAt look;
     bool in_ik = false;
-    std::vector<int32_t> receivers;
 };
 
 struct Layer;
@@ -114,6 +126,7 @@ struct Contribution;
 void human_motion(const Contribution& c, float weight, float scale, Vector3& delta, Quaternion& rotation);
 bool human_active(const Layer& layer, uint32_t attr);
 float human_default(uint32_t attr);
+inline bool human_quaternion(uint32_t attr) { return attr >= 10 && attr < 42 && attr % 7 >= 3; }
 void apply_human(Animator* a, HumanRig& rig, float epsilon = 0);
 void begin_ik(Animator* a, HumanRig& rig);
 void solve_ik(HumanRig& rig);

@@ -4278,6 +4278,8 @@ bool is_unloadable_asset_class(const Object* o) {
         case ClassID::Sprite:
         case ClassID::Material:
         case ClassID::Mesh:
+        case ClassID::Avatar:
+        case ClassID::AvatarMask:
         case ClassID::AnimationClip:
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:

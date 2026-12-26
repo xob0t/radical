@@ -2170,16 +2170,11 @@ Quaternion Transform::rotation() const {
     return cached_world_rot_;
 }
 
-void Transform::set_rotation(const Quaternion& world_rot) {
-    if (!parent) {
-        set_local_rotation(world_rot);
-        return;
-    }
+Quaternion Transform::local_rotation_from_world(const Quaternion& world_rot) const {
+    if (!parent) return world_rot;
     if (!parent->parent) {
         const Quaternion& p = parent->local_rotation;
-        set_local_rotation(
-            conjugate_by_scale_signs(parent->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot)));
-        return;
+        return conjugate_by_scale_signs(parent->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, world_rot));
     }
     Quaternion local = world_rot;
     // Apply each inverse separately, starting at the root. Flattening the
@@ -2188,7 +2183,11 @@ void Transform::set_rotation(const Quaternion& world_rot) {
         const Quaternion& p = t->local_rotation;
         local = conjugate_by_scale_signs(t->local_scale, compose_rotation({-p.x, -p.y, -p.z, p.w}, local));
     });
-    set_local_rotation(local);
+    return local;
+}
+
+void Transform::set_rotation(const Quaternion& world_rot) {
+    set_local_rotation(local_rotation_from_world(world_rot));
 }
 
 void Transform::set_local_rotation(const Quaternion& v) {

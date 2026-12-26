@@ -135,6 +135,13 @@ struct ClipData {
     bool loop_blend = false;
     // Root Transform settings (Bake Into Pose). Motion and body tracks have independent bindings.
     bool bake_xz = true, bake_y = true, bake_rotation = true;
+    bool extracted_root_curves = false;  // Original RootT/Q channels routed to MotionT/Q.
+    // A humanoid quaternion can span streamed, dense and constant scalar bindings, in any order.
+    struct HumanRotation {
+        int32_t first = -1, binding[4] = {-1, -1, -1, -1};
+    };
+    mutable std::vector<HumanRotation> human_rotations;
+    bool read_human_rotation(size_t bi, const float* dynamic, float phase, float* out) const;
     mutable int32_t motion_curves[7] = {-1, -1, -1, -1, -1, -1, -1};
     bool streamed_branchless = false;  // true when all segments have finite times in (-1e30f, 1e30f]
     // False while only bindings/events/pptrs are loaded (Tier 2a); true once curve arrays are populated (Tier 2b)

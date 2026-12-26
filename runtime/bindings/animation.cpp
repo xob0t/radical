@@ -416,6 +416,8 @@ RADICAL_ICALL("UnityEngine.Animator::ApplyBuiltinRootMotion_Injected(System.IntP
     if (!t) return;
     const Vector3 d = anim::delta_position(a), p = t->position();
     t->set_position({p.x + d.x, p.y + d.y, p.z + d.z});
+    const auto q = anim::delta_rotation(a);
+    if (q.x != 0 || q.y != 0 || q.z != 0) t->set_rotation(t->rotation() * q);
 }
 
 RADICAL_ICALL("UnityEngine.Animator::OnUpdateModeChanged_Injected(System.IntPtr)", void, animator_on_update_mode_changed,
@@ -799,9 +801,9 @@ RADICAL_ICALL("UnityEngine.Animator::GetBoneTransformInternal_Injected(System.In
 }
 
 namespace {
-anim::IKGoal* goal(intptr_t self, int32_t id) {
+anim::IKGoal* goal(intptr_t self, int32_t id, bool writing = false) {
     auto* rig = anim::human_rig(animator(self));
-    return rig && unsigned(id) < 4 ? &rig->goals[id] : nullptr;
+    return rig && (!writing || rig->in_ik) && unsigned(id) < 4 ? &rig->goals[id] : nullptr;
 }
 }
 
@@ -817,7 +819,7 @@ RADICAL_ICALL("UnityEngine.Animator::get_humanScale_Injected(System.IntPtr)", fl
 
 RADICAL_ICALL("UnityEngine.Animator::SetGoalPosition_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,UnityEngine.Vector3&)",
               void, animator_set_goal_position, (intptr_t self, int32_t id, Vector3* v)) {
-    if (auto* g = goal(self, id); g && v) g->position = *v;
+    if (auto* g = goal(self, id, true); g && v && anim::finite_vector(*v)) g->position = *v;
 }
 
 RADICAL_ICALL("UnityEngine.Animator::GetGoalPosition_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,UnityEngine.Vector3&)",
@@ -828,7 +830,7 @@ RADICAL_ICALL("UnityEngine.Animator::GetGoalPosition_Injected(System.IntPtr,Unit
 
 RADICAL_ICALL("UnityEngine.Animator::SetGoalRotation_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,UnityEngine.Quaternion&)",
               void, animator_set_goal_rotation, (intptr_t self, int32_t id, Quaternion* q)) {
-    if (auto* g = goal(self, id); g && q) g->rotation = *q;
+    if (auto* g = goal(self, id, true); g && q && anim::finite_rotation(*q)) g->rotation = *q;
 }
 
 RADICAL_ICALL("UnityEngine.Animator::GetGoalRotation_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,UnityEngine.Quaternion&)",
@@ -839,7 +841,7 @@ RADICAL_ICALL("UnityEngine.Animator::GetGoalRotation_Injected(System.IntPtr,Unit
 
 RADICAL_ICALL("UnityEngine.Animator::SetGoalWeightPosition_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,System.Single)",
               void, animator_set_goal_weight_position, (intptr_t self, int32_t id, float w)) {
-    if (auto* g = goal(self, id)) g->position_weight = w;
+    if (auto* g = goal(self, id, true); g && std::isfinite(w)) g->position_weight = w;
 }
 
 RADICAL_ICALL("UnityEngine.Animator::GetGoalWeightPosition_Injected(System.IntPtr,UnityEngine.AvatarIKGoal)",
@@ -850,7 +852,7 @@ RADICAL_ICALL("UnityEngine.Animator::GetGoalWeightPosition_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.Animator::SetGoalWeightRotation_Injected(System.IntPtr,UnityEngine.AvatarIKGoal,System.Single)",
               void, animator_set_goal_weight_rotation, (intptr_t self, int32_t id, float w)) {
-    if (auto* g = goal(self, id)) g->rotation_weight = w;
+    if (auto* g = goal(self, id, true); g && std::isfinite(w)) g->rotation_weight = w;
 }
 
 RADICAL_ICALL("UnityEngine.Animator::GetGoalWeightRotation_Injected(System.IntPtr,UnityEngine.AvatarIKGoal)",
@@ -861,12 +863,15 @@ RADICAL_ICALL("UnityEngine.Animator::GetGoalWeightRotation_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.Animator::SetLookAtPositionInternal_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               animator_set_look_at_position, (intptr_t self, Vector3* v)) {
-    if (auto* r = anim::human_rig(animator(self)); r && v) r->look.position = *v;
+    if (auto* r = anim::human_rig(animator(self)); r && r->in_ik && v && anim::finite_vector(*v)) r->look.position = *v;
 }
 
 RADICAL_ICALL("UnityEngine.Animator::SetLookAtWeightInternal_Injected(System.IntPtr,System.Single,System.Single,System.Single,System.Single,System.Single)",
               void, animator_set_look_at_weight, (intptr_t self, float w, float body, float head, float eyes, float clamp)) {
-    if (auto* r = anim::human_rig(animator(self))) r->look = {r->look.position, w, body, head, eyes, clamp};
+    if (!std::isfinite(w) || !std::isfinite(body) || !std::isfinite(head) || !std::isfinite(eyes) ||
+        !std::isfinite(clamp)) return;
+    if (auto* r = anim::human_rig(animator(self)); r && r->in_ik)
+        r->look = {r->look.position, w, body, head, eyes, clamp};
 }
 
 namespace {
@@ -1018,7 +1023,8 @@ RADICAL_ICALL("UnityEngine.AvatarMask::GetTransformWeight(System.Int32)", float,
 RADICAL_ICALL("UnityEngine.AvatarMask::GetHumanoidBodyPartActive_Injected(System.IntPtr,UnityEngine.AvatarMaskBodyPart)",
               bool, avatar_mask_active, (intptr_t self, int32_t index)) {
     auto* m = object_cast<AvatarMask>(self);
-    return unsigned(index) < 13 && (!m || m->mask.empty() || (size_t(index) < m->mask.size() && m->mask[index]));
+    return m && !m->destroyed && !m->destroying && unsigned(index) < 13 &&
+           (m->mask.empty() || (size_t(index) < m->mask.size() && m->mask[index]));
 }
 
 RADICAL_ICALL("UnityEngine.AvatarMask::GetHumanoidBodyPartActive(UnityEngine.AvatarMaskBodyPart)", bool,
@@ -1237,6 +1243,7 @@ bool has_human_curves(AnimationClip* c, uint32_t first, uint32_t end) {
     if (!c || c->legacy) return false;
     const auto& d = c->ensure_bindings();
     if (!d) return false;
+    if (first == 7 && d->extracted_root_curves && !d->bindings.empty()) return true;
     for (const auto& b : d->bindings)
         if (b.type_id == int32_t(ClassID::Animator) && b.custom_type == anim::kCustomAnimatorMuscle &&
             first <= b.attribute && b.attribute < end) return true;

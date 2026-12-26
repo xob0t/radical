@@ -1,5 +1,6 @@
 #include "animation/humanoid.h"
 #include "animation/animator_internal.h"
+#include "core/unity_math.h"
 #include <cmath>
 
 namespace radical {
@@ -92,7 +93,7 @@ void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
     r.hierarchy = root->subtree_structure_version;
     r.root_id = root->instance_id;
     r.dirty = true;
-    r.names = compact_name_rename_epoch();
+    r.names = compact_name_any_write_epoch();
     r.id_epoch = instance_id_change_epoch();
     r.epoch = graveyard_flush_epoch();
     r.joints = {};
@@ -116,12 +117,15 @@ void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
         }
         if (!id) continue;
         auto& j = r.joints[i];
-        j.transform = fast_object_cast<Transform>(find_object(id));
+        auto* transform = fast_object_cast<Transform>(find_object(id));
+        if (!transform || transform->destroyed || transform->destroying) continue;
+        j.transform = transform;
         j.id = id;
         j.node = int(n);
         size_t ax = size_t(d.human.nodes[n].axes);
         if (ax < d.human.axes.size()) j.axes = d.human.axes[ax];
-        if (j.transform) register_bound_target(owner, j.transform, AnimWriteDomain::Transform);
+        j.rest = normalized(j.axes.pre * inverse(j.axes.post));
+        register_bound_target(owner, j.transform, AnimWriteDomain::Transform);
     }
 }
 } // namespace
@@ -140,7 +144,9 @@ HumanRig* human_rig(Animator* a) {
     if (!root) return nullptr;
     auto& rig = a->human;
     const uint64_t epoch = graveyard_flush_epoch();
-    if (!rig || rig->epoch != epoch || rig->id_epoch != instance_id_change_epoch()) {
+    const uint64_t id_epoch = instance_id_change_epoch();
+    bool remap = false;
+    if (!rig || rig->epoch != epoch || rig->id_epoch != id_epoch) {
         auto* av = fast_object_cast<Avatar>(a->avatar());
         if (!av || !av->data.is_human()) {
             rig.reset();
@@ -152,20 +158,24 @@ HumanRig* human_rig(Animator* a) {
             for (int i = 0; i < HumanRig::channels; ++i) rig->values[i] = human_default(i);
         }
         rig->epoch = epoch;
-        for (auto& j : rig->joints)
-            if (j.id && find_object(j.id) != j.transform) j.transform = nullptr;
+        rig->id_epoch = id_epoch;
+        for (auto& j : rig->joints) {
+            if (j.id && find_object(j.id) != j.transform) {
+                j.transform = nullptr;
+                remap = true;
+            }
+        }
     }
     if (rig->avatar->destroyed || rig->avatar->destroying || rig->avatar->instance_id != a->avatar_id) {
         rig.reset();
         return nullptr;
     }
-    if (rig->root_id != root->instance_id || rig->hierarchy != root->subtree_structure_version ||
-        rig->names != compact_name_rename_epoch() ||
-        rig->id_epoch != instance_id_change_epoch()) map_bones(*rig, root, a->creation);
-    for (auto& j : rig->joints) {
+    for (const auto& j : rig->joints) {
         auto* t = j.transform;
-        if (t && (t->destroyed || t->destroying || t->instance_id != j.id)) j.transform = nullptr;
+        if (t && (t->destroyed || t->destroying || t->instance_id != j.id)) remap = true;
     }
+    if (remap || rig->root_id != root->instance_id || rig->hierarchy != root->subtree_structure_version ||
+        rig->names != compact_name_any_write_epoch()) map_bones(*rig, root, a->creation);
     return rig.get();
 }
 
@@ -227,20 +237,33 @@ Quaternion muscle_rotation(const HumanRig::Joint& j, const float* values, float 
     auto angle = [&](int axis, float sign, float lo, float hi) {
         const int index = j.muscle[axis];
         const float v = index < 0 ? 0 : values[42+index];
-        return .5f * sign * v * (v < 0 ? -lo : hi);
+        const float half = .5f * sign * v * (v < 0 ? -lo : hi);
+        return std::isfinite(half) ? half : 0.f;
     };
     const float x = angle(0, a.sign.x, a.min.x, a.max.x);
     const float y = angle(1, a.sign.y, a.min.y, a.max.y);
     const float z = angle(2, a.sign.z, a.min.z, a.max.z);
-    // Unity encodes swing by the two half-angle tangents, followed by twist about local X.
-    const Quaternion swing = normalized({0, std::tan(y), std::tan(z), 1});
+    if (x == 0 && y == 0 && z == 0) {
+        const auto incoming = carry;
+        carry = identity;
+        return incoming.x == 0 && incoming.y == 0 && incoming.z == 0 ? j.rest : normalized(incoming * j.rest);
+    }
+    // Saturate just below the half-turn pole. Crossing it reverses the direction of swing.
+    auto swing_axis = [](float half) {
+        constexpr float limit = 1.570795f;
+        return half == 0 ? 0.f : detmath::tan(std::clamp(half, -limit, limit));
+    };
+    const Quaternion swing = normalized({0, swing_axis(y), swing_axis(z), 1});
     const float half = x * twist;
-    Quaternion q = swing * Quaternion{std::sin(half), 0, 0, std::cos(half)};
+    const auto sc = detmath::sincos(half);
+    Quaternion q = swing * Quaternion{sc.s, 0, 0, sc.c};
     q = carry * a.pre * q * inverse(a.post);
     // Leave the endpoint orientation invariant when sharing twist with the next joint.
     carry = identity;
-    if (x != half)
-        carry = a.post * Quaternion{std::sin(x-half), 0, 0, std::cos(x-half)} * inverse(a.post);
+    if (x != half) {
+        const auto remaining = detmath::sincos(x-half);
+        carry = a.post * Quaternion{remaining.s, 0, 0, remaining.c} * inverse(a.post);
+    }
     return normalized(q);
 }
 
@@ -320,13 +343,20 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
     Transform* hips = joints[0].transform;
     if (!root || !hips) return;
 
+    const uint16_t depth = transform_depth(root);
+    bool shared = false;
+    auto writable = [&](Transform* t, Kind kind) {
+        if (!t->anim_shared) return true;
+        shared = true;
+        return allow_controller_transform_write(t, kind, depth, true);
+    };
     if (d.tdof) {
         constexpr int translated[] = {7,8,54,9,10, 1,3,5,19, 2,4,6,20, 11,13,15,17, 12,14,16,18};
         for (int i = 0; i < 21; ++i) {
             auto& j = joints[translated[i]];
             int attr = 137 + 3*i;
             if (!j.transform || size_t(j.node) >= d.human_pose.size() ||
-                !(r.present[attr] || r.present[attr+1] || r.present[attr+2])) continue;
+                !r.translated[i] || !writable(j.transform, Kind::Position)) continue;
             auto offset = mul(track_position(r.values + attr), d.scale);
             local_position(j.transform, add(d.human_pose[j.node].t, rotate(j.axes.pre, offset)), epsilon);
         }
@@ -345,7 +375,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
         else if (i == 15 || i == 16) twist = d.forearm_twist;
         Quaternion q = muscle_rotation(j, r.values, twist, carry[i]);
         if (twist != 1) carry[i+2] = carry[i];
-        local_rotation(j.transform, q, epsilon);
+        if (writable(j.transform, Kind::Rotation)) local_rotation(j.transform, q, epsilon);
     }
 
     // Measure in hips space so this frame never feeds the previous hips transform back into the pose.
@@ -369,8 +399,12 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
     const auto body = complete ? body_rotation(p) : identity;
     const Quaternion target = track_rotation(r.values+7);
     const auto world_q = normalized(root->rotation() * target * d.root.q * inverse(body));
-    const auto parent_q = hips->parent ? hips->parent->rotation() : identity;
-    local_rotation(hips, normalized(inverse(parent_q) * world_q), epsilon);
+    if (writable(hips, Kind::Rotation))
+        local_rotation(hips, normalized(hips->local_rotation_from_world(world_q)), epsilon);
+    if (!writable(hips, Kind::Position)) {
+        r.dirty = true;
+        return;
+    }
     Vector3 target_p = mul(track_position(r.values+7), d.scale);
     Vector3 center = body_center(r, p);
     if (d.mass.empty() && size_t(joints[0].node) < d.human_pose.size())
@@ -383,7 +417,7 @@ void apply_human(Animator* a, HumanRig& r, float epsilon) {
         local_position(hips, sub(local_target, rotate(hips->local_rotation, center)), epsilon);
     }
     r.write_epoch = anim_write_epoch(AnimWriteDomain::Transform);
-    r.dirty = false;
+    r.dirty = shared;  // Recheck claims next pass even for a stationary pose.
 }
 
 void begin_ik(Animator* a, HumanRig& r) {
@@ -404,17 +438,28 @@ void begin_ik(Animator* a, HumanRig& r) {
 }
 
 void solve_ik(HumanRig& r) {
+    auto set_world = [&](Transform* t, Quaternion world) {
+        if (t->anim_shared) {
+            auto* root = fast_object_cast<Transform>(find_object(r.root_id));
+            if (!allow_controller_transform_write(t, Kind::Rotation, transform_depth(root), true)) return;
+        }
+        const auto local = t->local_rotation_from_world(world);
+        if (!finite_rotation(local)) return;
+        local_rotation(t, normalized(local), 0);
+        r.dirty = true;  // Restore the animated pose before the next IK pass.
+    };
     auto aim = [&](int bone, float weight) {
         auto* t = r.joints[bone].transform;
-        if (!t || weight <= 0) return;
+        if (!t || !std::isfinite(weight) || weight <= 0) return;
         auto q = t->rotation();
         auto delta = from_to(rotate(q, {0,0,1}), sub(r.look.position, t->position()));
-        const float angle = 2 * std::acos(std::clamp(delta.w, 0.f, 1.f));
+        const float angle = 2 * detmath::acos(std::clamp(delta.w, 0.f, 1.f));
         const float max_angle = 3.14159265f * (1 - std::clamp(r.look.clamp, 0.f, 1.f));
         if (angle > max_angle && angle > 0) weight *= max_angle/angle;
-        t->set_rotation(weighted(delta, std::clamp(weight * r.look.weight, 0.f, 1.f)) * q);
+        set_world(t, weighted(delta, std::clamp(weight * r.look.weight, 0.f, 1.f)) * q);
     };
-    if (r.look.weight > 0) {
+    if (r.look.weight > 0 && std::isfinite(r.look.weight) && std::isfinite(r.look.clamp) &&
+        finite_vector(r.look.position)) {
         aim(7, r.look.body);
         aim(10, r.look.head);
         aim(21, r.look.eyes);
@@ -427,7 +472,7 @@ void solve_ik(HumanRig& r) {
         auto* b = r.joints[id+2].transform;
         auto* c = r.joints[id+4].transform;
         if (!a || !b || !c) continue;
-        if (g.position_weight > 0) {
+        if (g.position_weight > 0 && std::isfinite(g.position_weight) && finite_vector(g.position)) {
             const Vector3 p = a->position(), mid = b->position(), end = c->position();
             const float ab = length(sub(mid,p)), bc = length(sub(end,mid));
             const Vector3 goal = add(end, mul(sub(g.position,end), std::min(1.f, g.position_weight)));
@@ -445,14 +490,14 @@ void solve_ik(HumanRig& r) {
                         bend = cross(axis, std::fabs(axis.x) < .8f ? Vector3{1,0,0} : Vector3{0,1,0});
                 }
                 const Vector3 joint = add(mul(axis, along), mul(unit(bend), height));
-                a->set_rotation(from_to(sub(mid,p), joint) * a->rotation());
+                set_world(a, from_to(sub(mid,p), joint) * a->rotation());
                 const Vector3 elbow = b->position();
-                b->set_rotation(from_to(sub(c->position(),elbow), sub(add(p,mul(axis,distance)),elbow)) * b->rotation());
+                set_world(b, from_to(sub(c->position(),elbow), sub(add(p,mul(axis,distance)),elbow)) * b->rotation());
             }
         }
-        if (g.rotation_weight > 0) {
+        if (g.rotation_weight > 0 && std::isfinite(g.rotation_weight) && finite_rotation(g.rotation)) {
             auto old = c->rotation();
-            c->set_rotation(weighted(g.rotation * inverse(old), std::min(1.f, g.rotation_weight)) * old);
+            set_world(c, weighted(g.rotation * inverse(old), std::min(1.f, g.rotation_weight)) * old);
         }
     }
 }

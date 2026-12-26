@@ -104,6 +104,8 @@ struct Property {
 struct Slot {
     Kind kind = Kind::Position;
     uint8_t width = 1;
+    bool human_rotation() const { return kind == Kind::Human && width == 4; }
+    bool rotation() const { return kind == Kind::Rotation || human_rotation(); }
     bool discrete = false;
     bool wrote_is_def = false;
     int8_t comp = -1;  // Material: 0..3, -1 a float
@@ -662,13 +664,15 @@ void apply_layered_pose(Component* owner, const std::shared_ptr<TimelineRuntime>
 // animator.cpp
 void collect_events(const Component* a, const Contribution& c, std::vector<PendingEvent>& out);
 void dispatch_events(const std::vector<PendingEvent>& events, int32_t legacy_id = 0);
-void add_relative_rotation(float* out, const float* base, const float* value, const float* ref, float weight);
+void add_relative_rotation(float* out, const float* base, const float* value, const float* ref, float weight,
+                           bool spherical = false);
 Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
 void prebind_runnable_animators(int which = -1);
 void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
+bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t writer_depth, bool is_root);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 bool slot_matches_timeline_write(const Slot& cs, const Slot& ts);
 void refresh_binding_defaults(AnimatorRuntime& rt);
@@ -684,7 +688,7 @@ const MethodInfo* cached_on_did_apply(Il2CppClass* k);
 bool go_has_on_animator_move(GameObject* go);
 void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj);
 bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr,
-                bool from_animator = false, Object* pre_obj = nullptr);
+                bool from_animator = false, Object* pre_obj = nullptr, bool animated = false);
 void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain);
 int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
                           uint32_t owner_anim_creation, Transform* root = nullptr);

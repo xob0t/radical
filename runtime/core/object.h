@@ -514,6 +514,7 @@ public:
         mark_transform_changed();
     }
     Quaternion rotation() const;
+    Quaternion local_rotation_from_world(const Quaternion& world_rot) const;
     void set_rotation(const Quaternion& world_rot);
     void set_local_rotation(const Quaternion& local_rot);
     Vector3 lossy_scale() const;

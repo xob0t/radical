@@ -559,8 +559,10 @@ bool populate_clip_bindings_and_events(ClipData& d, ser::SerializedFile* file, c
         // A clip without explicit MotionT/Q extracts unbaked components of RootT/Q as motion.
         if (!explicit_motion && b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
             b.attribute >= 7 && b.attribute < 14 &&
-            !(b.attribute >= 10 ? d.bake_rotation : b.attribute == 8 ? d.bake_y : d.bake_xz))
+            !(b.attribute >= 10 ? d.bake_rotation : b.attribute == 8 ? d.bake_y : d.bake_xz)) {
+            d.extracted_root_curves = true;
             x.attribute -= 7;
+        }
         x.is_pptr = b.is_pptr != 0;
         x.is_int = b.is_int != 0;
         x.curves = curves_of(b);
@@ -1216,6 +1218,17 @@ const ser::FieldTable kAvatarTable = {"AvatarRaw", kAvatarFields, std::size(kAva
 Object* load_avatar(ser::ObjectHandle h) {
     AvatarRaw raw;
     if (!assets::db().load_into(h, kAvatarTable, &raw)) return nullptr;
+    for (auto* skeleton : {&raw.data.skeleton, &raw.data.human}) {
+        for (auto& axes : skeleton->axes) {
+            if (!finite_rotation(axes.pre)) axes.pre = {0,0,0,1};
+            if (!finite_rotation(axes.post)) axes.post = {0,0,0,1};
+            if (!finite_vector(axes.sign)) axes.sign = {1,1,1};
+            if (!finite_vector(axes.min)) axes.min = {};
+            if (!finite_vector(axes.max)) axes.max = {};
+            if (!std::isfinite(axes.length)) axes.length = 0;
+        }
+    }
+    for (float& mass : raw.data.mass) if (!std::isfinite(mass)) mass = 0;
     auto* avatar = new Avatar();
     avatar->name = raw.name;
     avatar->data = std::move(raw.data);
@@ -1582,11 +1595,44 @@ void ControllerData::finalize() {
     finalized = true;
 }
 
+bool ClipData::read_human_rotation(size_t bi, const float* dynamic, float phase, float* out) const {
+    if (human_rotations.empty()) return false;
+    const auto& group = human_rotations[bindings[bi].attribute / 7 - 1];
+    if (group.first != int32_t(bi)) return false;  // Accumulate the whole quaternion exactly once.
+    const uint32_t base = streamed_count + dense_count;
+    for (int k = 0; k < 4; ++k) {
+        const int32_t i = group.binding[k];
+        out[k] = k == 3 ? 1.f : 0.f;
+        if (i < 0) continue;
+        const auto curve = bindings[i].first_curve;
+        const float v = curve < base ? dynamic[curve] : constants[curve-base];
+        if (std::isfinite(v)) out[k] = v;
+    }
+    if (phase && bi < loop_deltas.size()) {
+        const auto& d = loop_deltas[bi];
+        if (d.x || d.y || d.z) {
+            const auto q = Quaternion{out[0], out[1], out[2], out[3]} * Quaternion{phase*d.x, phase*d.y, phase*d.z, d.w};
+            out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+        }
+    }
+    normalize_quat(out);
+    return true;
+}
+
 void ClipData::ensure_meta() const {
     std::fill_n(motion_curves, 7, -1);
-    for (const Binding& b : bindings)
-        if (b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle && b.attribute < 7)
-            motion_curves[b.attribute] = int32_t(b.first_curve);
+    human_rotations.clear();
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const Binding& b = bindings[i];
+        if (b.type_id != int32_t(ClassID::Animator) || b.custom_type != kCustomAnimatorMuscle ||
+            b.is_pptr || b.is_int || b.path) continue;
+        if (b.attribute < 7) motion_curves[b.attribute] = int32_t(b.first_curve);
+        if (!human_quaternion(b.attribute)) continue;
+        if (human_rotations.empty()) human_rotations.resize(5);
+        auto& group = human_rotations[b.attribute / 7 - 1];
+        if (group.first < 0) group.first = int32_t(i);
+        group.binding[b.attribute % 7 - 3] = int32_t(i);
+    }
     all_const_quats_unit = true;
     has_duplicate_slot_keys = false;
     const uint32_t const_base = streamed_count + dense_count;
@@ -1749,14 +1795,25 @@ void ClipData::prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints) {
 
     // Unity stores the original endpoints in curve order, even for resampled or compressed tracks.
     loop_deltas.resize(bindings.size());
+    // RootQ and GoalQ are serialized as separate scalar endpoints.
+    CurveEndpoints human_q[5][4]{};
+    for (auto& q : human_q) q[3] = {1, 1};
+    auto is_human_q = [](const Binding& b) {
+        return b.type_id == int32_t(ClassID::Animator) && b.custom_type == kCustomAnimatorMuscle &&
+               !b.path && !b.is_int && !b.is_pptr && human_quaternion(b.attribute);
+    };
+    for (const auto& b : bindings)
+        if (is_human_q(b)) human_q[b.attribute / 7 - 1][b.attribute % 7 - 3] = endpoints[b.first_curve];
     for (size_t i = 0; i < bindings.size(); ++i) {
         const Binding& b = bindings[i];
         if (b.is_pptr || b.is_int) continue;
         const CurveEndpoints* c = endpoints.data() + b.first_curve;
-        if (rotation_binding(b)) {
-            if (std::all_of(c, c + b.curves, [](CurveEndpoints v) { return v.start == v.stop; })) continue;
+        const bool human = is_human_q(b);
+        if (human) c = human_q[b.attribute / 7 - 1];
+        if (human || rotation_binding(b)) {
+            if (std::all_of(c, c + (human ? 4 : b.curves), [](CurveEndpoints v) { return v.start == v.stop; })) continue;
             Quaternion first, last;
-            if (b.curves == 4) {
+            if (human || b.curves == 4) {
                 first = {c[0].start, c[1].start, c[2].start, c[3].start};
                 last = {c[0].stop, c[1].stop, c[2].stop, c[3].stop};
             } else {
