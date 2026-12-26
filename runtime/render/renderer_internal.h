@@ -563,6 +563,7 @@ struct Ring {
 };
 extern Ring g_ring[2];
 
+size_t ring_reserve(gfx::BufferKind kind, size_t bytes, bool allow_rollover);
 // Appends bytes to a ring buffer; returns their offset, or SIZE_MAX if there's no device.
 size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes);
 // Makes the rings, at the first frame rendered.

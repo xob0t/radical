@@ -1892,6 +1892,16 @@ bool material_may_displace_ui_vertices(const Material* mat, const std::vector<st
     return true;
 }
 
+bool reserve_transient_bytes(gfx::BufferKind kind, size_t bytes, bool allow_rollover,
+                             gfx::Buffer*& out_buf, uint32_t& out_offset) {
+    if (!bytes) return false;
+    const size_t off = ring_reserve(kind, bytes, allow_rollover);
+    if (off == SIZE_MAX) return false;
+    out_buf = g_ring[int(kind)].buf.get();
+    out_offset = uint32_t(off);
+    return true;
+}
+
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset) {
     if (!data || !bytes) return false;

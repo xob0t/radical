@@ -9,6 +9,7 @@ Environment variables for measuring a cache/fast path or isolating rendering/phy
 | Variable | Read | Behavior (when off, or default if opt-in) | Reader |
 |---|---|---|---|
 | `RADICAL_BATCHING` | once | Disables frame/material batching, tilemap bucketing, and canvas overlay compositing. | `runtime/render/batching.cpp` |
+| `RADICAL_PARALLEL_SKIN` | per eligible batch | Disables worker dispatch for CPU skinning. The main thread uses the same packed runs and ring writes. | `runtime/render/skinning.cpp` |
 | `RADICAL_DYNAMIC_BATCHING_3D` | once (test hook) | Disables Unity-style 3D dynamic mesh batching for contiguous small non-skinned `MeshRenderer` draws (`<= 300` verts, `<= 900` attributes; also off when `RADICAL_BATCHING=0`). | `runtime/render/batching.cpp` |
 | `RADICAL_DRAW_PLAN` | once | Disables per-material pass draw plans (`execute_pass_draw_plan`); falls back to `draw_pass_resolved`. | `runtime/render/pass_binding.cpp` |
 | `RADICAL_FRUSTUM_CULL` | once | Disables camera frustum culling (`Frustum{}`); collects all visible-layer renderers. | `runtime/render/scene_collect.cpp`, `runtime/particles/render.cpp` |

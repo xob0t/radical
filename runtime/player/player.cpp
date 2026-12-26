@@ -70,6 +70,7 @@
 #include "render/renderer.h"
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
+#include "render/skinning.h"
 #include "render/sprite.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
@@ -5448,6 +5449,7 @@ int run(const Options& options) {
     first_use::shutdown();
     stats::run_end();
     state_hash::shutdown();
+    render::shutdown_skin_workers();
     render::draw_log::shutdown();
     particles::release_gpu_resources();
     probe_progress("end of run");

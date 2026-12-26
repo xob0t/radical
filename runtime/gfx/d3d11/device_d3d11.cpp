@@ -465,6 +465,8 @@ public:
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     bool update_buffer(Buffer* b, const void* data, size_t size) override;
+    uint8_t* map_ring_write(Buffer* buf, size_t offset, size_t size) override;
+    void unmap_ring_write(Buffer* buf, size_t size) override;
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
@@ -1213,6 +1215,21 @@ bool D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
     return true;
+}
+
+uint8_t* D3D11Device::map_ring_write(Buffer* buf, size_t offset, size_t size) {
+    auto* b = static_cast<D3DBuffer*>(buf);
+    if (!b || !b->buf || b->usage != BufferUsage::Static || !size || offset >= b->size ||
+        size > b->size - offset) return nullptr;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ctx_->Map(b->buf, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped))) return nullptr;
+    return static_cast<uint8_t*>(mapped.pData) + offset;
+}
+
+void D3D11Device::unmap_ring_write(Buffer* buf, size_t size) {
+    ctx_->Unmap(static_cast<D3DBuffer*>(buf)->buf, 0);
+    counters().buffer_writes++;
+    counters().buffer_write_bytes += size;
 }
 
 bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {

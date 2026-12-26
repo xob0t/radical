@@ -108,8 +108,22 @@ void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin);
 
 namespace detail {
 struct TransformWorldCache;
+struct SkinJob {
+    const Mesh* mesh;
+    const SkinBonePoses* poses;
+    uint8_t* output;
+    bool success = false;
+};
+// Synchronous. Outputs are disjoint, write-only ranges of vertex_count * skin_stride bytes.
+uint32_t skin_stride(const Mesh& mesh);
+void skin_vertex_batch(SkinJob* jobs, size_t count, bool parallel);
+size_t skin_worker_count_for_test();
+size_t skin_chunk_count_for_test();
+
 uint64_t bone_bounds_epoch() noexcept;
 }
+
+void shutdown_skin_workers();
 
 // If `mesh` is a single-bone rigid skinned mesh (`rigid_single_bone_index() >= 0`) and `skin` has
 // at least one bone slot, computes the effective rigid world matrix (`bone_k_world * bind_poses[k]`,
