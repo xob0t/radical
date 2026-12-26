@@ -8,6 +8,7 @@
 #include <new>
 
 #include "assets/assets.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/unity_math.h"
 #include "render/geometry_pool.h"
@@ -2082,6 +2083,9 @@ struct MeshLoader {
         m->readable = hdr.readable;
         m->source_loaded_ = false;
         m->auto_dropped_ = false;
+        // Decode CPU geometry while loading the asset. GPU upload and the
+        // normal post-upload CPU data policy still run on first use.
+        if (env_switch("RADICAL_MESH_PRELOAD", false)) m->ensure_loaded();
         return m;
     }
 };

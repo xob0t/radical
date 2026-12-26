@@ -136,9 +136,9 @@ bool pread_all(SceUID fd, void* dst, size_t len, SceOff off) {
 }
 
 void ensure_precompiled_pack_loaded(const std::string& path, uint64_t gen) {
-    // Keep small packs (<= 1 MiB) resident in RAM; stream larger packs (e.g. 15+ MiB)
-    // by keeping only the sorted index (~16 B/entry) and preading individual hits on demand.
-    constexpr SceOff kResidentPackLimit = 1 << 20;
+    // A random read per stage can cost a frame on first use, even for a cache hit.
+    // Keep small packs resident like first-launch packs. Stream larger ones by index.
+    constexpr SceOff kResidentPackLimit = 2 << 20;
     std::vector<uint8_t> whole;
     std::vector<CachePackEntry> idx;
     std::string why;
@@ -168,7 +168,7 @@ void ensure_precompiled_pack_loaded(const std::string& path, uint64_t gen) {
                     std::vector<uint8_t> ibuf(index_end);
                     if (pread_all(fd, ibuf.data(), ibuf.size(), 0)) {
                         ok = parse_cache_pack_index(ibuf.data(), ibuf.size(), size_t(total_size), idx, why);
-                        // Don't hold an open FD forever for an empty >1 MiB pack.
+                        // Don't hold an open FD forever for an empty pack.
                         streaming = ok && !idx.empty();
                     } else {
                         why = "short read of RGXP index";
