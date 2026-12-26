@@ -634,6 +634,10 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
                 }
                 Il2CppClass* prev_class = native->managed_class.exchange(klass, std::memory_order_acq_rel);
                 if (prev_class && prev_class != klass) reclassified = true;
+#ifdef RADICAL_PHYSICS3D
+                // Physics can already have seen this component while untyped.
+                if (!prev_class && klass && native->class_id == ClassID::MonoBehaviour) reclassified = true;
+#endif
                 const bool full = held_by_handle(native);
                 if (full != was_full) full ? g_keep_full++ : g_keep_full--;
                 if (only_if_unbound) g_wrappers_made++;

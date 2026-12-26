@@ -2198,6 +2198,9 @@ static void sync_world(bool simulate, bool force_all = false) {
     const uint64_t cur_flush = graveyard_flush_epoch();
 
     const bool had_scene = world.scene != nullptr;
+    // A query or explicit sync can run before the next fixed step. Seed
+    // established overlaps before a shape update flips its listener bit.
+    if (had_scene) refresh_new_monobehaviour_listeners();
     bool can_skip_clean = !force_all && had_scene &&
                           world.reparent_epoch == cur_reparent &&
                           world.layer_epoch == cur_layer &&
@@ -2357,7 +2360,7 @@ static void sync_world(bool simulate, bool force_all = false) {
     world.removals.collect(world.controllers);
     world.removals.flush(*world.scene);
     world.has_pending_dynamic_move = false;
-    world.mb_listen_gen = reset_class_delta(ClassID::MonoBehaviour, &listener_reader);
+    if (!had_scene) world.mb_listen_gen = reset_class_delta(ClassID::MonoBehaviour, &listener_reader);
     forget_inactive_pairs();
 }
 
@@ -3650,6 +3653,7 @@ static bool pending_auto_sync(uint64_t query_layers = kAllSyncLayers) {
 static bool flush_dirty_state_bodies();
 
 static bool try_sync_structural_incremental() {
+    refresh_new_monobehaviour_listeners();
     const uint64_t cur_reparent = physics3d_reparent_generation();
     const uint64_t cur_global_structure = g_global_structure_epoch.load(std::memory_order_relaxed);
     const uint64_t cur_mesh_rev = render::Mesh::physics3d_revision();

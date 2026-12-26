@@ -553,7 +553,8 @@ void exercise_incremental_static_triggers() {
     shutdown();
 }
 
-void exercise_listener_churn() {
+void exercise_listener_churn(int sync_mode) {
+    shutdown();
     auto* zone = player::create_game_object("Zone");
     add<BoxCollider>(zone)->is_trigger = true;
     auto* pending = new MonoBehaviour();
@@ -571,9 +572,16 @@ void exercise_listener_churn() {
     delete new MonoBehaviour();
     expect(step() == 0 && sync_stats_for_test().listener_events == 2,
            "world sync consumes the pending overflow before the first fixed step");
-    pending->managed_class = reinterpret_cast<Il2CppClass*>(&listener);
+    auto previous_get_class = il2cpp::il2cpp_object_get_class;
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject*) { return reinterpret_cast<Il2CppClass*>(&listener); };
+    managed::bind_wrapper(pending, il2cpp::il2cpp_object_new(reinterpret_cast<Il2CppClass*>(&listener)));
+    il2cpp::il2cpp_object_get_class = previous_get_class;
     pending->did_awake = true;
-    note_object_reclassified(pending);
+    if (sync_mode == 1) sync_transforms();
+    if (sync_mode == 2) {
+        mark_dirty();
+        query_scene();
+    }
     expect(step() == 1 && received(pending, "OnTriggerStay", box),
            "late binding on an existing script seeds Stay for an established overlap");
     other->transform()->set_position({10, 0, 0});
@@ -1241,7 +1249,7 @@ int main(int argc, char** argv) {
     exercise_dirty_rig();
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
-    exercise_listener_churn();
+    for (int mode : {0, 1, 2}) exercise_listener_churn(mode);
     exercise_listener_aware_trigger_filtering();
     exercise_stationary_controller_static_trigger_lifecycle();
     exercise_in_place_child_collider_triggers();
