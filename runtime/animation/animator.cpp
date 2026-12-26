@@ -3212,7 +3212,9 @@ void cache_multi(AnimatorRuntime* rt, const RuntimeAnimatorController* ctrl_ptr,
 bool settled_pose(const Animator& a, const AnimatorRuntime& rt, const HumanRig* human) {
     if (!rt.written_valid || rt.root_motion || rt.has_on_animator_move || a.apply_root_motion ||
         !rt.bound || rt.revalidate || rt.pending_timeline_release || !rt.compiled_plan ||
+        // Override clips can leave material slots bound outside the base plan.
         rt.compiled_plan->has_material_bindings ||
+        (rt.skippable_domain_mask & (1u << uint8_t(AnimWriteDomain::Material))) != 0 ||
         (rt.data->needs_hold_tracking && rt.written_base_wd < 1)) return false;
     for (const auto& m : rt.machines)
         if (m.in_transition || m.entry_pending || m.cur.hold_entry || !m.dropped.empty() ||

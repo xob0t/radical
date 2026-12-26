@@ -15,6 +15,7 @@
 #include "animation/objects.h"
 #include "core/frame_workers.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "render/sprite.h"
 
 using namespace radical;
@@ -514,6 +515,50 @@ void test_paused(bool parallel) {
     check(!human->runtime->paused.valid, "IK pass never bypasses OnAnimatorIK");
 }
 
+void test_paused_material_override() {
+    render::Material mat;
+    const auto fade = render::property_id("_Fade");
+    mat.props.set_float(fade, .1f);
+    Scene scene(1, false, true);
+    auto& actor = scene.group.front();
+    actor.renderer->push_shared_material(&mat);
+    auto* a = actor.a;
+    auto* base = a->controller;
+    auto data = std::make_shared<anim::ClipData>();
+    data->bindings.push_back({0, (8u << 28) | (hash("_Fade") & 0x0fffffffu),
+                              int(ClassID::SpriteRenderer), anim::kCustomRendererMaterial});
+    data->constants = {.6f};
+    auto& clip = scene.clips.emplace_back(std::make_unique<AnimationClip>());
+    clip->data = data;
+    clip->length = 1;
+    auto& swap = scene.controllers.emplace_back(
+        std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorOverrideController));
+    swap->base_controller = base;
+    swap->overrides.set_override(base->clips[0], clip.get());
+
+    auto tick = [] {
+        anim::reset_skip_write_stats();
+        anim::update(0, dt, 0);
+        return anim::skip_write_stats().paused_animators;
+    };
+    tick();
+    tick();
+    check(tick() == 1, "base pose settles before material override");
+    anim::set_controller(a, swap.get());
+    tick();
+    const auto* block = actor.renderer->property_block_if_any();
+    const auto* value = block ? block->find(fade) : nullptr;
+    check(value && value->as_float() == .6f, "override binds and writes material at zero step");
+    anim::set_controller(a, base);
+    tick();
+    tick();
+    const auto& rt = *a->runtime;
+    check(rt.compiled_plan && !rt.compiled_plan->has_material_bindings &&
+              (rt.skippable_domain_mask & (1u << uint8_t(AnimWriteDomain::Material))),
+          "lazy material slot survives return to base outside the compiled plan");
+    check(tick() == 0 && !rt.paused.valid, "live override material slot keeps paused skip disarmed");
+}
+
 void test_paused_callback() {
     Scene scene(8, true, true);
     current = &scene;
@@ -585,6 +630,7 @@ int main(int argc, char** argv) {
         check(anim::parallel_anim_jobs_for_test() == 0, "three eligible out of six stay serial");
     }
     for (bool parallel : {false, true}) test_paused(parallel);
+    test_paused_material_override();
     test_paused_callback();
     for (bool event : {false, true}) {
         const auto reference = run(false, event);
