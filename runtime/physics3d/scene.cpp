@@ -445,7 +445,7 @@ struct DynTriggerPair {
     TriggerPair pair{};
 };
 
-struct DynTriggerHits final : PxOverlapCallback {
+struct DynTriggerHits final : PxOverlapCallback, PxQueryFilterCallback {
     PxOverlapHit buffer[16];
     const PxRigidDynamic* source;
     const PxFilterData& src_filter;
@@ -460,14 +460,24 @@ struct DynTriggerHits final : PxOverlapCallback {
         : PxOverlapCallback(buffer, 16), source(actor), src_filter(filter), a(collider),
           ignored(ignored), statics(statics), dynamics(dynamics) {}
 
+    // PhysX has already checked the source mask against the target layer. Reject
+    // siblings, silent pairs and reverse-mask/ignore failures before narrow phase.
+    PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor* actor,
+                                   PxHitFlags&) override {
+        if (actor == source) return PxQueryHitType::eNONE;
+        const auto filter = shape->getSimulationFilterData();
+        if (!((src_filter.word2 | filter.word2) & kFilterTriggerListen) ||
+            !shapes_collide(src_filter, a, filter, collider_id(*shape), ignored))
+            return PxQueryHitType::eNONE;
+        return PxQueryHitType::eTOUCH;
+    }
+    PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&) override {
+        return PxQueryHitType::eTOUCH;
+    }
+
     PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
-        const bool src_listen = (src_filter.word2 & kFilterTriggerListen) != 0;
         for (PxU32 i = 0; i < count; ++i) {
-            const auto& other = *hits[i].shape;
-            const auto other_filter = other.getSimulationFilterData();
-            if (!src_listen && !(other_filter.word2 & kFilterTriggerListen)) continue;
-            const auto b = collider_id(other);
-            if (hits[i].actor == source || !shapes_collide(src_filter, a, other_filter, b, ignored)) continue;
+            const auto b = collider_id(*hits[i].shape);
             auto& pairs = hits[i].actor->is<PxRigidStatic>() ? statics : dynamics;
             pairs.push_back({body_id(*hits[i].actor), {std::min(a, b), std::max(a, b)}});
         }
@@ -1001,20 +1011,40 @@ struct Scene::Impl {
     };
     mutable std::vector<StaticTriggerCache> static_trigger_actors;
     mutable std::vector<uint32_t> static_trigger_listen_indices;
-    // Group consecutive entries while building the existing summary. No extra sorting
-    // or tree rebuild when a static trigger moves. Small lists keep the linear path.
+    // Creation order need not be spatial. Group nearby triggers without moving
+    // actor records (their indices are also used by the incremental update).
     static constexpr size_t kTriggerBlock = 8;
+    mutable std::vector<uint32_t> trigger_order;
+    mutable size_t trigger_additions = 0;
     mutable std::vector<PxBounds3> trigger_blocks, listening_blocks;
+
+    void partition_triggers(uint32_t* first, size_t count) const {
+        if (count <= kTriggerBlock) return;
+        PxBounds3 centers = PxBounds3::empty();
+        for (size_t i = 0; i < count; ++i)
+            centers.include(static_trigger_actors[first[i]].bounds.getCenter());
+        const auto span = centers.getDimensions();
+        unsigned axis = span.y > span.x ? 1 : 0;
+        if (span.z > span[axis]) axis = 2;
+        // Keep each split on a block boundary, including the final partial block.
+        const size_t mid = ((count / kTriggerBlock + 1) / 2) * kTriggerBlock;
+        std::nth_element(first, first + mid, first + count, [&](uint32_t a, uint32_t b) {
+            return static_trigger_actors[a].bounds.getCenter(axis) < static_trigger_actors[b].bounds.getCenter(axis);
+        });
+        partition_triggers(first, mid);
+        partition_triggers(first + mid, count - mid);
+    }
 
     template<class Test>
     void visit_static_triggers(const PxBounds3& bounds, bool all, Test test) const {
         const auto& blocks = all ? trigger_blocks : listening_blocks;
-        const size_t count = all ? static_trigger_actors.size() : static_trigger_listen_indices.size();
+        const auto& indices = all ? trigger_order : static_trigger_listen_indices;
+        const size_t count = indices.size();
         for (size_t base = 0; base < count; base += kTriggerBlock) {
             if (!blocks.empty() && !blocks[base / kTriggerBlock].intersects(bounds)) continue;
             const size_t end = std::min(base + kTriggerBlock, count);
             for (size_t i = base; i < end; ++i)
-                test(static_trigger_actors[all ? i : static_trigger_listen_indices[i]]);
+                test(static_trigger_actors[indices[i]]);
         }
     }
 
@@ -1233,6 +1263,7 @@ struct Scene::Impl {
                 e.dirty = true;
                 static_trigger_index.set(id, uint32_t(static_trigger_actors.size()));
                 static_trigger_actors.push_back(std::move(e));
+                ++trigger_additions;
                 ++static_trigger_change_epoch;
                 if (was_empty) {
                     ++static_trigger_bulk_epoch;
@@ -2958,14 +2989,28 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
         if (any_st_struct_change) {
             impl_->clear_static_trigger_summary();
             const size_t count = impl_->static_trigger_actors.size();
-            if (count >= 4 * Impl::kTriggerBlock)
+            // Pose and listener edits only refit bounds. Swap removals keep
+            // indices dense, so just trim the permutation or append new slots.
+            auto& order = impl_->trigger_order;
+            if (count < order.size())
+                order.erase(std::remove_if(order.begin(), order.end(), [count](uint32_t i) { return i >= count; }),
+                            order.end());
+            while (order.size() < count) order.push_back(uint32_t(order.size()));
+            if (count >= 4 * Impl::kTriggerBlock) {
+                // Amortize repartitioning across incremental spawns.
+                if (impl_->trigger_additions >= count / 4) {
+                    impl_->partition_triggers(order.data(), count);
+                    impl_->trigger_additions = 0;
+                }
                 impl_->trigger_blocks.resize((count + Impl::kTriggerBlock - 1) / Impl::kTriggerBlock,
                                              PxBounds3::empty());
-            for (uint32_t si = 0; si < uint32_t(impl_->static_trigger_actors.size()); ++si) {
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t si = order[i];
                 const auto& stc = impl_->static_trigger_actors[si];
                 if (stc.shapes.empty()) continue;
                 if (!impl_->trigger_blocks.empty()) {
-                    impl_->trigger_blocks[si / Impl::kTriggerBlock].include(stc.bounds);
+                    impl_->trigger_blocks[i / Impl::kTriggerBlock].include(stc.bounds);
                     if (stc.any_trigger_listen) {
                         if (impl_->static_trigger_listen_indices.size() % Impl::kTriggerBlock == 0)
                             impl_->listening_blocks.push_back(PxBounds3::empty());
@@ -3600,12 +3645,12 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                         dynamic_pruner_ready |= dyn;
                     }
                     auto data = query_filter({mask, mask});
-                    data.flags = PxQueryFlag::eNO_BLOCK;
+                    data.flags = PxQueryFlag::eNO_BLOCK | PxQueryFlag::ePREFILTER;
                     if (st) data.flags |= PxQueryFlag::eSTATIC;
                     if (dyn) data.flags |= PxQueryFlag::eDYNAMIC;
                     DynTriggerHits hits(dy, ts.sim_filter, ts.collider, impl_->ignored,
                                         entry.static_pairs, entry.dyn_pairs);
-                    impl_->scene->overlap(ts.geom.any(), ts.world_pose, hits, data);
+                    impl_->scene->overlap(ts.geom.any(), ts.world_pose, hits, data, &hits);
                 }
             }
             if (ev.need_full_static) {

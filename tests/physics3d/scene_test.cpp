@@ -91,24 +91,53 @@ void mixed_trigger_pruners() {
     CHECK(scene->remove(actors[0]) && scene->trigger_pairs().empty());
 }
 
+void moving_trigger_filters() {
+    auto scene = Scene::create({});
+    Dynamics kin;
+    kin.kinematic = true;
+    Attachment trigger{unit, {}, 0, ~0u, 1, true};
+    trigger.trigger_listen = false;
+    const auto rig = scene->add_moving({}, kin, {trigger, {unit, {}, 0, ~0u, 2}});
+    Body silent{unit, {}, Motion::Static, 1, 0, ~0u, 3};
+    silent.trigger_listen = false;
+    const auto target = scene->add(silent);
+    CHECK(rig && target);
+    CHECK(scene->add({unit, {}, Motion::Kinematic, 1, 1, 2, 4})); // reverse mask excludes layer 0
+    CHECK(scene->add({unit, {}, Motion::Kinematic, 1, 0, ~0u, 5}));
+    CHECK(scene->add({unit, {}, Motion::Static, 1, 0, ~0u, 6}));
+    scene->set_ignore_collision(1, 5, true);
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 6}}));
+    scene->set_trigger_listen(target, true);
+    scene->set_ignore_collision(1, 5, false);
+    CHECK(scene->set_pose(rig, {{0.1f, 0, 0}}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 3}, {1, 5}, {1, 6}}));
+}
+
 void sparse_static_triggers() {
     auto scene = Scene::create({});
-    std::vector<BodyId> zones;
-    for (unsigned i = 0; i < 67; ++i) {
+    std::vector<BodyId> zones(67);
+    // Interleave opposite ends of the map so consecutive IDs have broad bounds.
+    for (unsigned j = 0; j < zones.size(); ++j) {
+        const unsigned i = (j * 29) % zones.size();
         Body b{unit, {{float(i * 5), 0, 0}}, Motion::Static, 1, 0, ~0u, i + 100, true};
         b.trigger_listen = i % 2 == 0;
-        zones.push_back(scene->add(b));
-        CHECK(zones.back());
+        zones[i] = scene->add(b);
+        CHECK(zones[i]);
     }
     CapsuleController cc;
     cc.collider = 1;
     cc.trigger_listen = false;
-    cc.position = {330, 0, 0};
-    CHECK(scene->add_controller(cc) != no_controller);
+    cc.position = {160, 0, 0};
+    const auto middle = scene->add_controller(cc);
+    CHECK(middle != no_controller);
     Body solid{unit, {{5, 0, 0}}, Motion::Kinematic, 1, 0, ~0u, 2};
     auto id = scene->add(solid);
-    CHECK(id && scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 166}, {2, 101}}));
-    CHECK(scene->controller_static_trigger_tests_for_test() < 34);
+    CHECK(id && scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 132}, {2, 101}}));
+    CHECK(scene->controller_static_trigger_tests_for_test() <= 8);
+    CHECK(scene->remove_controller(middle));
+    cc.position = {330, 0, 0};
+    CHECK(scene->add_controller(cc) != no_controller);
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 166}, {2, 101}}));
     CHECK(scene->remove(zones[0]) && scene->set_pose(id, {{330, 0, 0}}));
     CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 166}, {2, 166}}));
     CHECK(scene->set_static_pose(zones.back(), {{10, 0, 0}}));
@@ -2103,6 +2132,7 @@ int main() {
     repeated_rays();
     sparse_static_triggers();
     mixed_trigger_pruners();
+    moving_trigger_filters();
     repeated_spatial_queries();
     mesh_validation();
     material_contacts();
