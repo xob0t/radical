@@ -732,6 +732,41 @@ namespace Radical.Fmod
                             {""start"":24000,""end"":24000,""destination"":48000,""chance"":100},
                             {""start"":48000,""end"":96000,""destination"":24000,""chance"":100}
                         ]
+                    },
+                    {
+                        ""path"":""event:/NineNodeCycle"",""guid"":[54,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":480000,""oneshot"":false,
+                        ""placements"":[],
+                        ""transitions"":[
+                            {""start"":0,""end"":48000,""destination"":48000,""chance"":100},
+                            {""start"":48000,""end"":96000,""destination"":96000,""chance"":100},
+                            {""start"":96000,""end"":144000,""destination"":144000,""chance"":100},
+                            {""start"":144000,""end"":192000,""destination"":192000,""chance"":100},
+                            {""start"":192000,""end"":240000,""destination"":240000,""chance"":100},
+                            {""start"":240000,""end"":288000,""destination"":288000,""chance"":100},
+                            {""start"":288000,""end"":336000,""destination"":336000,""chance"":100},
+                            {""start"":336000,""end"":384000,""destination"":384000,""chance"":100},
+                            {""start"":384000,""end"":432000,""destination"":0,""chance"":100}
+                        ]
+                    },
+                    {
+                        ""path"":""event:/TwelveNodeCycle"",""guid"":[55,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":624000,""oneshot"":false,
+                        ""placements"":[],
+                        ""transitions"":[
+                            {""start"":0,""end"":48000,""destination"":48000,""chance"":100},
+                            {""start"":48000,""end"":96000,""destination"":96000,""chance"":100},
+                            {""start"":96000,""end"":144000,""destination"":144000,""chance"":100},
+                            {""start"":144000,""end"":192000,""destination"":192000,""chance"":100},
+                            {""start"":192000,""end"":240000,""destination"":240000,""chance"":100},
+                            {""start"":240000,""end"":288000,""destination"":288000,""chance"":100},
+                            {""start"":288000,""end"":336000,""destination"":336000,""chance"":100},
+                            {""start"":336000,""end"":384000,""destination"":384000,""chance"":100},
+                            {""start"":384000,""end"":432000,""destination"":432000,""chance"":100},
+                            {""start"":432000,""end"":480000,""destination"":480000,""chance"":100},
+                            {""start"":480000,""end"":528000,""destination"":528000,""chance"":100},
+                            {""start"":528000,""end"":576000,""destination"":0,""chance"":100}
+                        ]
                     }
                 ]
             }";
@@ -805,6 +840,268 @@ namespace Radical.Fmod
             Assert(UnityEngine.AudioSource.TotalPlays == 2, "DelayedCycle must play 2 voices (0 and 48000), got " + UnityEngine.AudioSource.TotalPlays);
             Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop DelayedCycle");
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release DelayedCycle");
+
+            // 5. DelayedCycle exact planning-horizon boundary: [380, 400, 510] ms vs [400, 510] ms must match identically (1010 ms).
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount++;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance DelayedCycle SeqA");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start DelayedCycle SeqA");
+            FmodRuntime.LateTick();
+            double[] seqA = new double[] { 0.380, 0.400, 0.510 };
+            for (int s = 0; s < seqA.Length; s++)
+            {
+                UnityEngine.Time.frameCount++;
+                UnityEngine.AudioSettings.dspTime = seqA[s];
+                FmodNative.FMOD_Studio_System_Update(sys);
+            }
+            int posA;
+            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out posA) == 0, "GetPos DelayedCycle SeqA");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop DelayedCycle SeqA");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release DelayedCycle SeqA");
+
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount++;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance DelayedCycle SeqB");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start DelayedCycle SeqB");
+            FmodRuntime.LateTick();
+            double[] seqB = new double[] { 0.400, 0.510 };
+            for (int s = 0; s < seqB.Length; s++)
+            {
+                UnityEngine.Time.frameCount++;
+                UnityEngine.AudioSettings.dspTime = seqB[s];
+                FmodNative.FMOD_Studio_System_Update(sys);
+            }
+            int posB;
+            Assert(FmodNative.FMOD_Studio_EventInstance_GetTimelinePosition(inst, out posB) == 0, "GetPos DelayedCycle SeqB");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop DelayedCycle SeqB");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release DelayedCycle SeqB");
+            Assert(posA == 1010 && posB == 1010, "DelayedCycle boundary [380,400,510] (" + posA + ") vs [400,510] (" + posB + ") must both end at 1010ms");
+
+            // 6. Cycles longer than 8 transitions (9-node & 12-node) must advance planDsp across 50/100/150 ms instead of stalling at 0.
+            string[] longCycles = new string[] { "event:/NineNodeCycle", "event:/TwelveNodeCycle" };
+            for (int c = 0; c < longCycles.Length; c++)
+            {
+                string cyclePath = longCycles[c];
+                UnityEngine.AudioSettings.dspTime = 0.0;
+                UnityEngine.Time.frameCount++;
+                Assert(FmodNative.M_System_GetEvent(sys, cyclePath, out desc) == 0, "GetEvent " + cyclePath);
+                Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance " + cyclePath);
+                Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start " + cyclePath);
+                FmodRuntime.LateTick();
+                managed = null;
+                for (int i = slots.Count - 1; i >= 0; i--)
+                    if (slots[i] != null && slots[i].Event != null && slots[i].Event.Data.path == cyclePath && slots[i].State == FmodInstance.PLAYING)
+                    {
+                        managed = slots[i];
+                        break;
+                    }
+                Assert(managed != null, "managed instance found for " + cyclePath);
+                double prevPlanDsp = (double)planDspField.GetValue(managed);
+                Assert(prevPlanDsp > 0.0, cyclePath + " must advance planDsp on start instead of stalling at 0, got " + prevPlanDsp);
+                double[] stepTimes = new double[] { 0.050, 0.100, 0.150 };
+                for (int s = 0; s < stepTimes.Length; s++)
+                {
+                    UnityEngine.Time.frameCount++;
+                    UnityEngine.AudioSettings.dspTime = stepTimes[s];
+                    FmodNative.FMOD_Studio_System_Update(sys);
+                    double curPlanDsp = (double)planDspField.GetValue(managed);
+                    Assert(curPlanDsp > prevPlanDsp + 0.01 && curPlanDsp >= stepTimes[s],
+                        cyclePath + " planDsp must advance at " + (stepTimes[s] * 1000.0) + "ms (prev=" + prevPlanDsp + ", cur=" + curPlanDsp + ")");
+                    prevPlanDsp = curPlanDsp;
+                }
+                Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop " + cyclePath);
+                Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release " + cyclePath);
+            }
+        }
+
+        // 7. Scheduled child events (future startDsp) must NOT evaluate conditions prematurely at parent start time.
+        static void TestScheduledChildDoesNotEvaluateEarly()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[{""path"":""bus:/"",""guid"":[2,0,0,0],""parent"":-1,""volume"":0}],
+                ""parameters"":[
+                    {""name"":""Gate"",""guid"":[20,0,0,0],""minimum"":0,""maximum"":1,""defaultValue"":0,""global"":false,""discrete"":false}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_child"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""child"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100},
+                    {""kind"":3,""clip"":-1,""event"":0,""loopCount"":0,""volume"":0,""pitch"":0,""delayMin"":2.0,""delayMax"":2.0,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/ChildGuarded"",""guid"":[60,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":48000,""oneshot"":true,
+                        ""parameters"":[0],
+                        ""placements"":[
+                            {""instrument"":0,""start"":0,""length"":48000,""async"":false,""sheet"":false,""volume"":0,""parameters"":[0],""minimum"":[0],""maximum"":[0]}
+                        ]
+                    },
+                    {
+                        ""path"":""event:/ParentDelayedChild"",""guid"":[61,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":192000,""oneshot"":false,
+                        ""parameters"":[0],
+                        ""placements"":[
+                            {""instrument"":1,""start"":0,""length"":192000,""async"":false,""sheet"":false,""volume"":0}
+                        ]
+                    }
+                ]
+            }";
+            ResetRuntime(json);
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount = 1;
+
+            IntPtr sys;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            InstallMockClips(1);
+
+            // Case A: Child scheduled for t+2.0s; Gate changes from 0 -> 1 at t+0.5s -> child voice must be suppressed cleanly.
+            IntPtr desc, inst;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/ParentDelayedChild", out desc) == 0, "GetEvent ParentDelayedChild");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance ParentDelayedChild A");
+            UnityEngine.AudioSource.TotalPlays = 0;
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start ParentDelayedChild A");
+            FmodRuntime.LateTick();
+            Assert(UnityEngine.AudioSource.TotalPlays == 0, "Scheduled child at t+2.0s must not play at t=0.0s, got " + UnityEngine.AudioSource.TotalPlays);
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.5;
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "Gate", 1f, false) == 0, "Set Gate=1 at t=0.5s");
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 0, "Scheduled child must still have 0 plays at t=0.5s, got " + UnityEngine.AudioSource.TotalPlays);
+
+            double[] checkTimes = new double[] { 1.95, 2.05, 2.50 };
+            for (int i = 0; i < checkTimes.Length; i++)
+            {
+                UnityEngine.Time.frameCount++;
+                UnityEngine.AudioSettings.dspTime = checkTimes[i];
+                FmodNative.FMOD_Studio_System_Update(sys);
+                Assert(UnityEngine.AudioSource.TotalPlays == 0,
+                    "Child voice must be suppressed after Gate=1 at 0.5s (t=" + checkTimes[i] + "), got " + UnityEngine.AudioSource.TotalPlays);
+            }
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop ParentDelayedChild A");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release ParentDelayedChild A");
+
+            // Case B (positive control): Gate stays 0 -> 0 plays before lookahead of t+2.0s, then plays 1 voice when t+2.0s arrives.
+            UnityEngine.AudioSettings.dspTime = 10.0;
+            UnityEngine.Time.frameCount++;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance ParentDelayedChild B");
+            UnityEngine.AudioSource.TotalPlays = 0;
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start ParentDelayedChild B");
+            FmodRuntime.LateTick();
+            Assert(UnityEngine.AudioSource.TotalPlays == 0, "Positive control must not play early at t=10.0s, got " + UnityEngine.AudioSource.TotalPlays);
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 10.5;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 0, "Positive control must not play early at t=10.5s, got " + UnityEngine.AudioSource.TotalPlays);
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 12.05;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == 1, "Positive control must play 1 voice when t+2.0s arrives, got " + UnityEngine.AudioSource.TotalPlays);
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop ParentDelayedChild B");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release ParentDelayedChild B");
+        }
+
+        // 8. Timeline scatter instruments guarded by inverted parameter conditions must respect Holds() in Trigger() and Scatter().
+        static void TestTimelineScatterInvertedCondition()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[{""path"":""bus:/"",""guid"":[2,0,0,0],""parent"":-1,""volume"":0}],
+                ""parameters"":[
+                    {""name"":""State"",""guid"":[30,0,0,0],""minimum"":0,""maximum"":10,""defaultValue"":0,""global"":false,""discrete"":false}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_grain"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""grain"",""samples"":48000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100},
+                    {""kind"":2,""clip"":-1,""children"":[0],""loopCount"":0,""volume"":0,""pitch"":0,""spawnRate"":100,""intervalMin"":0.05,""intervalMax"":0.05,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/TimelineScatterInverted"",""guid"":[70,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
+                        ""parameters"":[0],
+                        ""placements"":[
+                            {""instrument"":1,""start"":0,""length"":96000,""async"":false,""sheet"":false,""volume"":0,""parameters"":[0],""minimum"":[0],""maximum"":[0],""invert"":[true]}
+                        ]
+                    }
+                ]
+            }";
+            ResetRuntime(json);
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount = 1;
+
+            IntPtr sys;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            InstallMockClips(1);
+
+            IntPtr desc, inst;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/TimelineScatterInverted", out desc) == 0, "GetEvent TimelineScatterInverted");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance TimelineScatterInverted A");
+            UnityEngine.AudioSource.TotalPlays = 0;
+
+            // Default State=0 -> inverted [0,0] condition is FALSE: 0 voices must spawn across multiple ticks!
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start TimelineScatterInverted A");
+            FmodRuntime.LateTick();
+            Assert(UnityEngine.AudioSource.TotalPlays == 0, "Timeline scatterer with false inverted condition must spawn 0 voices at t=0, got " + UnityEngine.AudioSource.TotalPlays);
+
+            double[] falseTimes = new double[] { 0.06, 0.12, 0.20 };
+            for (int i = 0; i < falseTimes.Length; i++)
+            {
+                UnityEngine.Time.frameCount++;
+                UnityEngine.AudioSettings.dspTime = falseTimes[i];
+                FmodNative.FMOD_Studio_System_Update(sys);
+                Assert(UnityEngine.AudioSource.TotalPlays == 0,
+                    "Timeline scatterer with false inverted condition must spawn 0 voices at t=" + falseTimes[i] + ", got " + UnityEngine.AudioSource.TotalPlays);
+            }
+
+            // Flip State=1 -> inverted [0,0] condition becomes TRUE while inside [0,96000): voices must spawn cleanly!
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "State", 1f, false) == 0, "Set State=1");
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.30;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays >= 1, "Timeline scatterer must spawn when inverted condition becomes true, got " + UnityEngine.AudioSource.TotalPlays);
+            int playsAfterFirst = UnityEngine.AudioSource.TotalPlays;
+
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.40;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays > playsAfterFirst, "Timeline scatterer must continue spawning while condition remains true");
+
+            // Flip State=0 -> inverted condition becomes FALSE again: spawning must stop immediately!
+            int playsBeforeSuppress = UnityEngine.AudioSource.TotalPlays;
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "State", 0f, false) == 0, "Set State=0");
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.50;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime = 0.60;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(UnityEngine.AudioSource.TotalPlays == playsBeforeSuppress,
+                "Timeline scatterer must stop spawning when inverted condition turns false again, got " + UnityEngine.AudioSource.TotalPlays + " vs " + playsBeforeSuppress);
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop TimelineScatterInverted A");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release TimelineScatterInverted A");
+
+            // Fresh start with State=1 already true on entry -> spawns immediately!
+            UnityEngine.AudioSettings.dspTime = 1.0;
+            UnityEngine.Time.frameCount++;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance TimelineScatterInverted B");
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "State", 1f, false) == 0, "Set State=1 before start");
+            UnityEngine.AudioSource.TotalPlays = 0;
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start TimelineScatterInverted B");
+            FmodRuntime.LateTick();
+            Assert(UnityEngine.AudioSource.TotalPlays == 1, "Fresh start with true inverted condition must spawn 1 voice immediately, got " + UnityEngine.AudioSource.TotalPlays);
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop TimelineScatterInverted B");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release TimelineScatterInverted B");
         }
 
         static int Main()
@@ -817,6 +1114,8 @@ namespace Radical.Fmod
                 TestFsb5KeyForwarding();
                 TestInvertedParameterConditions();
                 TestZeroTimeTransitionCycleGuard();
+                TestScheduledChildDoesNotEvaluateEarly();
+                TestTimelineScatterInvertedCondition();
                 Console.WriteLine("FMOD_201_FEATURES_OK");
                 return 0;
             }
