@@ -859,7 +859,6 @@ struct Scene::Impl {
     uint32_t dynamic_listen_mask = 0;
     // Actors currently owning at least one active trigger query shape (maintained by track_actor_query_layers).
     struct CachedDynShape {
-        const PxShape* shape = nullptr;
         PxGeometryHolder geom;
         PxTransform world_pose{PxIdentity};
         PxBounds3 bounds;
@@ -870,7 +869,6 @@ struct Scene::Impl {
         bool trigger_listen = true;
     };
     struct CachedShapeMeta {
-        const PxShape* shape = nullptr;
         PxGeometryHolder geom;
         PxTransform local_pose{PxIdentity};
         PxVec3 local_sphere_center{0.f, 0.f, 0.f};
@@ -923,25 +921,22 @@ struct Scene::Impl {
         bool sim_pose_dirty = false;
         mutable bool mass_properties_stale = false;
     };
+    struct DynamicTriggerShape : CachedDynShape {
+        PxTransform local_pose;
+    };
     struct DynamicTriggerCache {
         const PxRigidDynamic* actor = nullptr;
         BodyId id = no_body;
-        uint64_t shape_epoch = 1;
+        bool shapes_dirty = true;
         PxTransform last_pose{PxIdentity};
         uint64_t last_static_epoch = 0;
         uint64_t last_static_bulk_epoch = 0;
-        uint64_t last_shape_epoch = 0;
-        bool static_cache_valid = false;
         std::vector<DynTriggerPair> static_pairs;
-        // Incremental dynamic-vs-dynamic trigger overlap cache:
-        PxTransform last_dyn_pose{PxIdentity};
-        uint64_t last_dyn_shape_epoch = 0;
-        bool dyn_cache_valid = false;
         PxBounds3 bounds = PxBounds3::empty();
         uint32_t layer_union = 0;
         uint32_t mask_union = 0;
         bool any_trigger_listen = false;
-        std::vector<CachedDynShape> trigger_shapes;
+        std::vector<DynamicTriggerShape> trigger_shapes;
         std::vector<DynTriggerPair> dyn_pairs;
     };
     struct StaticTriggerShape {
@@ -997,7 +992,6 @@ struct Scene::Impl {
         bool any_trigger_listen = false;
     };
     struct DynTrigEval {
-        PxTransform pose{PxIdentity};
         bool need_full_static = false;
         bool need_inc_static = false;
         bool need_full_dyn = false;
@@ -1363,7 +1357,7 @@ struct Scene::Impl {
         if (invalidate_own_triggers) {
             for (auto& e : dynamic_trigger_actors) {
                 if (e.actor == dy) {
-                    ++e.shape_epoch;
+                    e.shapes_dirty = true;
                     break;
                 }
             }
@@ -2860,7 +2854,7 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                 da.all_any_trigger_listen |= trig_listen;
                 all_local_bounds.include(lb);
                 da.shape_meta.push_back(
-                    {shape, gh, lp, lc, lr, sim, collider_id(*shape), is_solid, is_tri, center_in, lp_ident, lq_ident,
+                    {gh, lp, lc, lr, sim, collider_id(*shape), is_solid, is_tri, center_in, lp_ident, lq_ident,
                      lc_zero, trig_listen});
             }
         }
@@ -3355,25 +3349,23 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
         for (size_t idx = 0; idx < impl_->dynamic_trigger_actors.size(); ++idx) {
             auto& entry = impl_->dynamic_trigger_actors[idx];
             const PxRigidDynamic* dy = entry.actor;
-            const bool init_or_shape = !entry.static_cache_valid || !entry.dyn_cache_valid ||
-                                       entry.last_shape_epoch != entry.shape_epoch ||
-                                       entry.last_dyn_shape_epoch != entry.shape_epoch;
-            const bool may_move = init_or_shape || impl_->is_dynamic_moved(entry.id);
-            const PxTransform pose = may_move ? dy->getGlobalPose() : entry.last_pose;
-            const bool need_full_static = !entry.static_cache_valid ||
-                                          entry.last_static_bulk_epoch != sb_epoch ||
-                                          entry.last_shape_epoch != entry.shape_epoch ||
-                                          (may_move && !Impl::same_px_transform(entry.last_pose, pose));
+            // Both pruners use the same source geometry. Only a bulk change on the
+            // static side can require a full query without a change to the source.
+            bool need_full_dyn = entry.shapes_dirty;
+            if (entry.shapes_dirty || impl_->is_dynamic_moved(entry.id)) {
+                const auto pose = dy->getGlobalPose();
+                need_full_dyn |= !Impl::same_px_transform(entry.last_pose, pose);
+                entry.last_pose = pose;
+            }
+            const bool need_full_static = need_full_dyn || entry.last_static_bulk_epoch != sb_epoch;
             const bool need_inc_static = !need_full_static && entry.last_static_epoch != sa_epoch;
-            const bool need_full_dyn = !entry.dyn_cache_valid ||
-                                       entry.last_dyn_shape_epoch != entry.shape_epoch ||
-                                       (may_move && !Impl::same_px_transform(entry.last_dyn_pose, pose));
-            evals[idx] = {pose, need_full_static, need_inc_static, need_full_dyn};
+            evals[idx] = {need_full_static, need_inc_static, need_full_dyn};
 
-            if (need_full_static || need_full_dyn) {
-                ++impl_->dynamic_trigger_full_evals;
+            if (need_full_static) ++impl_->dynamic_trigger_full_evals;
+            // A rigid move preserves local poses, filters and geometry. Avoid
+            // walking the compound (including its solids) on every such move.
+            if (entry.shapes_dirty) {
                 entry.trigger_shapes.clear();
-                entry.bounds = PxBounds3::empty();
                 entry.layer_union = 0;
                 entry.mask_union = 0;
                 entry.any_trigger_listen = false;
@@ -3387,18 +3379,28 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                         if (!sim.word0 || !sim.word1) continue;
                         const auto gh = shape->getGeometry();
                         if (gh.getType() == PxGeometryType::eTRIANGLEMESH) continue;
-                        const PxTransform wp = pose * shape->getLocalPose();
-                        const PxBounds3 sb = fast_world_bounds(gh, wp);
-                        const bool aabb_box = gh.getType() == PxGeometryType::eBOX && is_identity_quat(wp.q);
-                        const bool center_in = is_center_inside_geom(gh.getType());
                         const bool trig_listen = (sim.word2 & kFilterTriggerListen) != 0;
-                        entry.bounds.include(sb);
                         entry.layer_union |= sim.word0;
                         entry.mask_union |= sim.word1;
                         entry.any_trigger_listen |= trig_listen;
-                        entry.trigger_shapes.push_back(
-                            {shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in, trig_listen});
+                        auto& ts = entry.trigger_shapes.emplace_back();
+                        ts.geom = gh;
+                        ts.local_pose = shape->getLocalPose();
+                        ts.sim_filter = sim;
+                        ts.collider = collider_id(*shape);
+                        ts.center_inside = is_center_inside_geom(gh.getType());
+                        ts.trigger_listen = trig_listen;
                     }
+                }
+                entry.shapes_dirty = false;
+            }
+            if (need_full_dyn) {
+                entry.bounds = PxBounds3::empty();
+                for (auto& ts : entry.trigger_shapes) {
+                    ts.world_pose = entry.last_pose * ts.local_pose;
+                    ts.bounds = fast_world_bounds(ts.geom, ts.world_pose);
+                    ts.is_aabb_box = ts.geom.getType() == PxGeometryType::eBOX && is_identity_quat(ts.world_pose.q);
+                    entry.bounds.include(ts.bounds);
                 }
             }
             if (!need_full_dyn && !entry.trigger_shapes.empty()) {
@@ -3474,7 +3476,7 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                         s_masks |= sim.word1;
                         s_any_listen |= trig_listen;
                         dirty_st_shapes.push_back(
-                            {shape, gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in, trig_listen});
+                            {gh, wp, sb, sim, collider_id(*shape), aabb_box, center_in, trig_listen});
                     }
                     const uint32_t shape_count = uint32_t(dirty_st_shapes.size()) - first_shape;
                     if (shape_count > 0) {
@@ -3600,7 +3602,7 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                     d_masks |= sm.sim_filter.word1;
                     d_any_listen |= sm.trigger_listen;
                     dirty_shapes.push_back(
-                        {sm.shape, sm.geom, wp, sb, sm.sim_filter, sm.collider, aabb_box, sm.center_inside,
+                        {sm.geom, wp, sb, sm.sim_filter, sm.collider, aabb_box, sm.center_inside,
                          sm.trigger_listen});
                 }
                 const uint32_t shape_count = uint32_t(dirty_shapes.size()) - first_shape;
@@ -3631,12 +3633,12 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
 
             // A moved trigger usually needs both pruners. Submit its geometry once,
             // retaining separate pair lists for incremental updates of either side.
-            if (ev.need_full_static) entry.static_pairs.clear();
-            if (ev.need_full_dyn) entry.dyn_pairs.clear();
-            if (ev.need_full_static || ev.need_full_dyn) {
+            if (ev.need_full_static) {
+                entry.static_pairs.clear();
+                if (ev.need_full_dyn) entry.dyn_pairs.clear();
                 for (const auto& ts : entry.trigger_shapes) {
                     const uint32_t mask = ts.sim_filter.word1;
-                    const bool st = ev.need_full_static && (mask & (ts.trigger_listen ? any_static : st_listen_mask));
+                    const bool st = (mask & (ts.trigger_listen ? any_static : st_listen_mask)) != 0;
                     const bool dyn = ev.need_full_dyn && (mask & (ts.trigger_listen ? any_dynamic : dyn_listen_mask));
                     if (!st && !dyn) continue;
                     if ((st && !static_pruner_ready) || (dyn && !dynamic_pruner_ready)) {
@@ -3652,13 +3654,8 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                                         entry.static_pairs, entry.dyn_pairs);
                     impl_->scene->overlap(ts.geom.any(), ts.world_pose, hits, data, &hits);
                 }
-            }
-            if (ev.need_full_static) {
-                entry.last_pose = ev.pose;
                 entry.last_static_epoch = sa_epoch;
                 entry.last_static_bulk_epoch = sb_epoch;
-                entry.last_shape_epoch = entry.shape_epoch;
-                entry.static_cache_valid = true;
             } else if (ev.need_inc_static) {
                 if (!entry.static_pairs.empty() && !dirty_or_removed_st_set.empty()) {
                     entry.static_pairs.erase(
@@ -3703,11 +3700,7 @@ const std::vector<TriggerPair>& Scene::sample_trigger_pairs() const {
                 entry.last_static_epoch = sa_epoch;
             }
 
-            if (ev.need_full_dyn) {
-                entry.last_dyn_pose = ev.pose;
-                entry.last_dyn_shape_epoch = entry.shape_epoch;
-                entry.dyn_cache_valid = true;
-            } else if (!dirty_or_removed_set.empty() || !dirty_dyn.empty()) {
+            if (!ev.need_full_dyn && (!dirty_or_removed_set.empty() || !dirty_dyn.empty())) {
                 if (!entry.dyn_pairs.empty() && !dirty_or_removed_set.empty()) {
                     entry.dyn_pairs.erase(
                         std::remove_if(entry.dyn_pairs.begin(), entry.dyn_pairs.end(),

@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -111,6 +113,75 @@ void moving_trigger_filters() {
     scene->set_ignore_collision(1, 5, false);
     CHECK(scene->set_pose(rig, {{0.1f, 0, 0}}));
     CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{1, 3}, {1, 5}, {1, 6}}));
+}
+
+void moving_trigger_compound() {
+    auto scene = Scene::create({});
+    Dynamics kin;
+    kin.kinematic = true;
+    std::vector<Attachment> parts{{unit, {}, 0, ~0u, 1},
+                                  {Sphere{0.25f}, {{2, 0, 0}}, 0, high_bit, 2, true},
+                                  {unit, {{-2, 0, 0}}, 0, high_bit, 3, true}};
+    const auto rig = scene->add_moving({}, kin, parts);
+    CHECK(rig && scene->add({unit, {{2, 0, 0}}, Motion::Static, 1, 31, 1, 4}));
+    CHECK(scene->add({unit, {{-2, 0, 0}}, Motion::Kinematic, 1, 31, 1, 5}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{2, 4}, {3, 5}}));
+    const Pose rotated{{}, {0, 1, 0, 0}};
+    CHECK(scene->set_pose(rig, rotated));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{2, 5}, {3, 4}}));
+    // Overflow the incremental static change list. Keep the dynamic pair
+    // while refreshing just the static overlaps of the stationary compound.
+    for (unsigned i = 0; i < 260; ++i) {
+        const Pose pose{{i == 0 ? 2.f : float(10 + i), 0, 0}};
+        CHECK(scene->add({unit, pose, Motion::Static, 1, 31, 1, 6 + i}));
+    }
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{2, 5}, {3, 4}, {3, 6}}));
+    parts[1].local.position.x = 6;
+    CHECK(scene->set_shape_local_poses(rig, parts, kin));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{3, 4}, {3, 6}}));
+    CHECK(scene->set_pose(rig, {}));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{3, 5}}));
+    parts[2].collision_mask = 0;
+    CHECK(scene->set_layers(rig, parts, true));
+    CHECK(scene->set_pose(rig, rotated) && scene->trigger_pairs().empty());
+    parts[2].collision_mask = high_bit;
+    CHECK(scene->set_layers(rig, parts, true));
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{3, 4}, {3, 6}}));
+    scene->set_ignore_collision(3, 5, true);
+    CHECK(scene->set_pose(rig, {}) && scene->trigger_pairs().empty());
+    scene->set_ignore_collision(3, 5, false);
+    CHECK(scene->trigger_pairs() == (std::vector<TriggerPair>{{3, 5}}));
+}
+
+// Time sampling only. Pose writes happen outside the timer, pruner updates inside.
+void benchmark_moving_triggers(unsigned siblings) {
+    auto scene = Scene::create({});
+    Dynamics kin;
+    kin.kinematic = true;
+    std::vector<BodyId> movers;
+    constexpr unsigned count = 32;
+    for (unsigned i = 0; i < count; ++i) {
+        const Pose start{{float(i * 4), 0, 0}};
+        const unsigned base = i * 100 + 1;
+        std::vector<Attachment> parts{{unit, {}, 0, 2, base, true}};
+        for (unsigned j = 0; j < siblings; ++j)
+            parts.push_back({unit, {{0, float(j + 1), 0}}, 0, 2, base + j + 1});
+        movers.push_back(scene->add_moving(start, kin, parts));
+        CHECK(movers.back() && scene->add({unit, start, Motion::Static, 1, 1, 1, base + 99}));
+    }
+    using Clock = std::chrono::steady_clock;
+    Clock::duration elapsed{};
+    constexpr int samples = 10000;
+    for (int i = -100; i < samples; ++i) {
+        for (unsigned j = 0; j < count; ++j)
+            CHECK(scene->set_pose(movers[j], {{float(j * 4), 0, (i & 1) * 0.125f}}));
+        const auto start = Clock::now();
+        const auto& pairs = scene->sample_trigger_pairs();
+        if (i >= 0) elapsed += Clock::now() - start;
+        CHECK(pairs.size() == count);
+    }
+    std::printf("%u moving triggers, %u solid siblings each: %.3f us/sample\n", count, siblings,
+                std::chrono::duration<double, std::micro>(elapsed).count() / samples);
 }
 
 void sparse_static_triggers() {
@@ -2128,11 +2199,17 @@ void in_place_kinematic_wakeup_mass_and_layer_cache() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--benchmark") == 0) {
+        benchmark_moving_triggers(0);
+        benchmark_moving_triggers(8);
+        return 0;
+    }
     repeated_rays();
     sparse_static_triggers();
     mixed_trigger_pruners();
     moving_trigger_filters();
+    moving_trigger_compound();
     repeated_spatial_queries();
     mesh_validation();
     material_contacts();
