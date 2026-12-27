@@ -8103,7 +8103,8 @@ int main() {
         retire_object(shader1);
     }
 
-    // 42. RectTransform.m_LocalPosition.{x,y} and Tilemap.m_Color.{r,g,b,a}.
+    // 42. RectTransform.m_LocalPosition.{x,y} ignored (Unity parity: only m_AnchoredPosition.{x,y} and
+    // m_LocalPosition.z bind on RectTransform) and Tilemap.m_Color.{r,g,b,a}.
     {
         auto* parent_go = new GameObject();
         parent_go->name = "rt-parent";
@@ -8129,22 +8130,31 @@ int main() {
         child_go->add_component(tm);
 
         auto drt = std::make_shared<anim::ClipData>();
+        auto bapx = prop_binding("rt-child", 224, "m_AnchoredPosition.x");
+        bapx.custom_type = anim::kCustomRectTransform;
+        bapx.first_curve = 0;
+        auto bapy = prop_binding("rt-child", 224, "m_AnchoredPosition.y");
+        bapy.custom_type = anim::kCustomRectTransform;
+        bapy.first_curve = 1;
         auto bx = prop_binding("rt-child", 224, "m_LocalPosition.x");
-        bx.custom_type = anim::kCustomRectTransform;
-        bx.first_curve = 0;
+        bx.custom_type = anim::kCustomNone;
+        bx.first_curve = 2;
         auto by = prop_binding("rt-child", 224, "m_LocalPosition.y");
-        by.custom_type = anim::kCustomRectTransform;
-        by.first_curve = 1;
+        by.custom_type = anim::kCustomNone;
+        by.first_curve = 3;
+        auto bz = prop_binding("rt-child", 224, "m_LocalPosition.z");
+        bz.custom_type = anim::kCustomRectTransform;
+        bz.first_curve = 4;
         auto br = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.r");
-        br.first_curve = 2;
+        br.first_curve = 5;
         auto bg = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.g");
-        bg.first_curve = 3;
+        bg.first_curve = 6;
         auto bb = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.b");
-        bb.first_curve = 4;
+        bb.first_curve = 7;
         auto ba = prop_binding("rt-child", int32_t(ClassID::Tilemap), "m_Color.a");
-        ba.first_curve = 5;
-        drt->bindings = {bx, by, br, bg, bb, ba};
-        drt->constants = {150.0f, -30.0f, 0.25f, 0.5f, 0.75f, 0.4f};
+        ba.first_curve = 8;
+        drt->bindings = {bapx, bapy, bx, by, bz, br, bg, bb, ba};
+        drt->constants = {-16.0f, -7.0f, 1992.5f, -392.2f, -130.0f, 0.25f, 0.5f, 0.75f, 0.4f};
         auto* crt = make_clip("RtTm", 1.0f, true, drt);
         anim::StateMachine sm_rt;
         sm_rt.states = {state("Run", 0)};
@@ -8157,19 +8167,19 @@ int main() {
         const uint64_t tver0 = child_rt->transform_version;
         anim::update_one(art, 0.1f);
         const Vector3 eff = child_rt->effective_local_position();
-        expect(near(eff.x, 150.0f) && near(eff.y, -30.0f) && near(eff.z, 5.0f) &&
-                   near(child_rt->local_position.x, 150.0f) && near(child_rt->local_position.y, -30.0f) &&
-                   near(child_rt->anchored_position.x, 50.0f) && near(child_rt->anchored_position.y, -30.0f) &&
+        expect(near(eff.x, 84.0f) && near(eff.y, -7.0f) && near(eff.z, -130.0f) &&
+                   near(child_rt->anchored_position.x, -16.0f) && near(child_rt->anchored_position.y, -7.0f) &&
                    child_rt->transform_version > tver0,
-               "RectTransform.m_LocalPosition.{x,y}: updates local_position, anchored_position, and transform_version");
+               "RectTransform.m_LocalPosition.{x,y} ignored: m_AnchoredPosition.{x,y} and m_LocalPosition.z win");
         expect(near(tm->color.r, 0.25f) && near(tm->color.g, 0.5f) && near(tm->color.b, 0.75f) &&
                    near(tm->color.a, 0.4f) && tm->all_dirty && tm->version > tm_ver0,
                "Tilemap.m_Color.{r,g,b,a}: updates color and marks Tilemap all_dirty");
 
         anim::write_defaults(art);
         const Vector3 eff_restored = child_rt->effective_local_position();
-        expect(near(eff_restored.x, 110.0f) && near(eff_restored.y, 20.0f) && near(tm->color.a, 1.0f),
-               "RectTransform.m_LocalPosition & Tilemap.m_Color: write_defaults restores defaults");
+        expect(near(eff_restored.x, 110.0f) && near(eff_restored.y, 20.0f) && near(eff_restored.z, 5.0f) &&
+                   near(tm->color.a, 1.0f),
+               "RectTransform & Tilemap.m_Color: write_defaults restores defaults");
 
         player::destroy_immediate(parent_go);
         retire_object(ctrl_rt);

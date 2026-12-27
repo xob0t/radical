@@ -1,0 +1,26 @@
+BEGIN animator-rect-transform default
+start.lpXY lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+start.lpXYZ lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+start.both lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+start.trLp lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+start.trAndAp lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+start.apOnly lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+t0.lpXY lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+t0.lpXYZ lpx=f:42DC0000 lpy=f:41A00000 lpz=f:42200000 apx=f:41200000 apy=f:41A00000
+t0.both lpx=f:42A80000 lpy=f:C0E00000 lpz=f:C3020000 apx=f:C1800000 apy=f:C0E00000
+t0.trLp lpx=f:43160000 lpy=f:C1F00000 lpz=f:42200000 apx=f:42480000 apy=f:C1F00000
+t0.trAndAp lpx=f:42A80000 lpy=f:C0E00000 lpz=f:C3020000 apx=f:C1800000 apy=f:C0E00000
+t0.apOnly lpx=f:42A80000 lpy=f:C0E00000 lpz=f:C3020000 apx=f:C1800000 apy=f:C0E00000
+t05.lpXY lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+t05.lpXYZ lpx=f:42DC0000 lpy=f:41A00000 lpz=f:42700000 apx=f:41200000 apy=f:41A00000
+t05.both lpx=f:43720000 lpy=f:C1E40000 lpz=f:C2D70000 apx=f:430E0000 apy=f:C1E40000
+t05.trLp lpx=f:43480000 lpy=f:C2200000 lpz=f:42700000 apx=f:42C80000 apy=f:C2200000
+t05.trAndAp lpx=f:43720000 lpy=f:C1E40000 lpz=f:C2D70000 apx=f:430E0000 apy=f:C1E40000
+t05.apOnly lpx=f:43720000 lpy=f:C1E40000 lpz=f:C2D70000 apx=f:430E0000 apy=f:C1E40000
+t1.lpXY lpx=f:42DC0000 lpy=f:41A00000 lpz=f:40A00000 apx=f:41200000 apy=f:41A00000
+t1.lpXYZ lpx=f:42DC0000 lpy=f:41A00000 lpz=f:42A00000 apx=f:41200000 apy=f:41A00000
+t1.both lpx=f:43C80000 lpy=f:C2480000 lpz=f:C2AA0000 apx=f:43960000 apy=f:C2480000
+t1.trLp lpx=f:437A0000 lpy=f:C2480000 lpz=f:42A00000 apx=f:43160000 apy=f:C2480000
+t1.trAndAp lpx=f:43C80000 lpy=f:C2480000 lpz=f:C2AA0000 apx=f:43960000 apy=f:C2480000
+t1.apOnly lpx=f:43C80000 lpy=f:C2480000 lpz=f:C2AA0000 apx=f:43960000 apy=f:C2480000
+END

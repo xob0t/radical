@@ -193,22 +193,11 @@ const bool g_registered = [] {
          if (RT(c)->pivot.x != v) { RT(c)->pivot.x = v; RT(c)->mark_transform_changed(); });
     PROP(224, "m_Pivot.y", RT(c)->pivot.y,
          if (RT(c)->pivot.y != v) { RT(c)->pivot.y = v; RT(c)->mark_transform_changed(); });
-    PROP(224, "m_LocalPosition.x", RT(c)->effective_local_position().x, {
-        RectTransform* rt = RT(c);
-        Vector3 p = rt->effective_local_position();
-        if (p.x != v || rt->local_position.x != v) {
-            p.x = v;
-            rt->set_local_position(p);
-        }
-    });
-    PROP(224, "m_LocalPosition.y", RT(c)->effective_local_position().y, {
-        RectTransform* rt = RT(c);
-        Vector3 p = rt->effective_local_position();
-        if (p.y != v || rt->local_position.y != v) {
-            p.y = v;
-            rt->set_local_position(p);
-        }
-    });
+    // Unity's RectTransform custom binder (customType=28) animates m_AnchoredPosition.{x,y} and m_LocalPosition.z
+    // only. Timeline/Animation clips that key Pos Z also serialize RectTransform.m_LocalPosition.{x,y} with
+    // customType=0, which Unity's runtime Animator ignores (binding them here would clobber m_AnchoredPosition.{x,y}).
+    // Whole-vector Transform.m_LocalPosition (typeID=4, attr=1) is handled in animator_binding.cpp and still moves
+    // RectTransforms as in Unity.
     PROP(224, "m_LocalPosition.z", RT(c)->local_position.z,
          if (RT(c)->local_position.z != v) { RT(c)->local_position.z = v; RT(c)->mark_transform_changed(); });
     // LineRenderer (120) and TrailRenderer (96): their LineParameters (m_Parameters) and the trail's own fields.

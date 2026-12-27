@@ -1,0 +1,5 @@
+{
+  "probe": "animator-rect-transform",
+  "fps": 60,
+  "ulps": 4
+}
