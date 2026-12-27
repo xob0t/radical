@@ -8,7 +8,7 @@ Radical stays generic; game-specific rules, compat replacements, shaders, input 
 
 1. **Mother Russia Bleeds** (`xob0t/mrb-radical`) — End-to-end playable on PS Vita (all 34 story levels, Level 8-6, 10 Survival arenas, saves, controls, LiveArea, 34 trophies) at 60 fps across all 46 playable scenes.
 2. **Terminator 2D: NO FATE (T2D)** (`xob0t/t2d-radical`) — Unity 6000.0.60f1 IL2CPP (recovered IL). Fully playable end-to-end (all 19 levels, saves, controls, LiveArea, 33 trophies) at 60 fps on PS Vita with `dn2cpp`.
-3. **Rubinite** (`xob0t/rubinite-radical`) — Unity 6000.3 direct-Mono. Fully playable on PS Vita (story, tutorial, church hub, all 14 boss fights, LiveArea, 33 trophies) at ~60 fps in most scenes (~2.2× Unity 2018.2's Vita player).
+3. **Rubinite** (`xob0t/rubinite-radical`) — Unity 6000.3 direct-Mono. Fully playable on PS Vita (story, tutorial, church hub, all 14 boss fights, LiveArea, 39 trophies) at ~60 fps in most scenes (~2.2× Unity 2018.2's Vita player).
 4. **SUPERHOT** (`xob0t/superhot-radical`) — Unity 2020.3 first 3D port in progress: running on Windows and PS Vita (3D physics, Detour navigation, legacy deferred lighting/shadows, skinned meshes, cubemaps, precompiled FP16 shaders, QEM static mesh decimation; 60 fps menus and ~30 fps gameplay on Vita).
 
 ## Current focus
