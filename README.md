@@ -8,6 +8,8 @@
 
 Radical plays Unity games on the PS Vita and PC without Unity. It takes the files a game already ships with (its levels, art, sound and compiled code) and runs them on its own open-source engine.
 
+There is no editor or GUI — Radical is just the C++ runtime and build tooling. 2D games are in a good state (multiple full games running at ~60 fps on PS Vita); 3D is still early, and bringing over a new game usually means filling in some missing Unity APIs.
+
 **Nintendo Switch support is experimental.** The [homebrew target](docs/switch.md) cross-compiles game packs to ARM64 with devkitPro and libnx. Switch testing so far is limited to Rubinite and SUPERHOT in a patched version of Ryujinx.
 
 ## Why not just use Unity?
@@ -25,11 +27,18 @@ Radical plays Unity games on the PS Vita and PC without Unity. It takes the file
 - **[Rubinite](https://github.com/xob0t/rubinite-radical)** ([Web VPK builder](https://xob0t.github.io/rubinite-radical/)) — Full game playable end to end on PS Vita (all 14 boss fights, saves, native controls, LiveArea and 39 trophies) at ~60 fps in most scenes, with brief dips in a few fights.
 - **[SUPERHOT](https://github.com/xob0t/superhot-radical)** — First 3D port in progress: running on Windows and PS Vita (3D physics, navigation, precompiled single-pass FP16 shaders, `1.34 GiB` compacted data, QEM static mesh decimation; 60 fps menus and ~30 fps gameplay with occasional dips verified on real PS Vita hardware across early levels and heavy scenes; full story playthrough and Vita polish in progress).
 
+### Community ports
+
+- **[Blasphemous](https://github.com/jrefill/blasphemous-vita)** (by `jrefill`) — Full PC game running on Radical (~50–60 fps on PS Vita) with a Windows/Linux patcher for your own Steam copy.
+- **[Salt and Sacrifice](https://github.com/PsV-Player/Ps-Vita-Salt-Sacrifice-Port)** (by `PsV-Player`) — Native MonoGame PS Vita port (~60 fps) reusing Radical's PS Vita `dn2cpp` support.
+
 ## Getting started
 
 This repository contains no game files. Radical reads your own copy of the game without modifying it.
 
 Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run), [Linux](docs/linux.md) or [PS Vita](docs/vita-game.md).
+
+To port a new game, the most practical starting point is pointing your coding agent at this repository and one of the existing ports above (`rubinite-radical`, `t2d-radical`, `mrb-radical`, or `superhot-radical` for 3D), then iterating on the PC build before targeting PS Vita. Because Radical's core is plain C++17 with `dn2cpp`, it is also a solid base for targets beyond PS Vita (Nintendo Switch, ARM Linux / PortMaster, Android, WebAssembly).
 
 [Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md)
 
