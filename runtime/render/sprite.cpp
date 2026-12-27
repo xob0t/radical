@@ -3894,8 +3894,8 @@ void detail::draw_mesh_renderer_depth(const Renderer* mr, const Matrix4& world, 
     }
 }
 
-void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
-                                uint32_t world_idx) {
+static void draw_mesh_renderer(MeshCall& mc, const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
+                               uint32_t world_idx) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
     const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
@@ -3962,7 +3962,7 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
         if (!mat) continue;
         const PropertySheet* sub_mpb = mr->property_block_for_material(s);
         const PropertySheet* eff_mpb = sub_mpb ? (sub_mpb->empty() ? nullptr : sub_mpb) : mpb;
-        detail::submit_mesh_draw_cached(mesh, first + s, effective_world, mat, eff_mpb, nullptr, stream, inv_tcache,
+        detail::submit_mesh_draw_cached(mc, mesh, first + s, effective_world, mat, eff_mpb, nullptr, stream, inv_tcache,
                                         inv_idx, gpu ? &*gpu : nullptr);
     }
     // `large_buffer` is local to this draw; flush any pending deferred passes that reference it.
@@ -6152,8 +6152,12 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     ScopedOpaqueForwardAddBatch opaque_fwdadd(false);
 
     if (!use_fast || !g_active_meshes.empty_in_mask(mask)) preskin_visible_skinned_meshes(list, tcache);
+    // One scratch per camera invocation, including nested renders. Keep instanced draws separate
+    // since they append an instance stream and change instance_count.
+    std::optional<MeshCall> mesh_scratch;
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
+        if (kind == Drawable::MeshR && !mesh_scratch) mesh_scratch.emplace();
         if (kind != Drawable::MeshR) opaque_fwdadd.set_active(false);
         if (kind != Drawable::MeshR && kind != Drawable::ParticleR) flush_legacy_prepass_fast();
         profile::Scope sc_kind(c_kind[int(kind)]);
@@ -6170,6 +6174,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR: {
+                    MeshCall& mesh_call = *mesh_scratch;
                     if (has_static_runs) {
                     if (const StaticMeshRunGroup* grp = static_runs.find(i); grp && grp->end > i) {
                         const size_t j = grp->end;
@@ -6184,11 +6189,14 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                             Material* run_mat = run.mat;
                             const Matrix4& run_world = tcache.mesh_world_at(run.world_idx);
                             if (run.sub_count == 1) {
-                                detail::submit_mesh_draw_cached(run_mesh, sub_data[run.sub_first], run_world, run_mat,
-                                                                nullptr, nullptr, nullptr, &tcache, run.world_idx);
+                                detail::submit_mesh_draw_cached(mesh_call, run_mesh, sub_data[run.sub_first],
+                                                                run_world, run_mat, nullptr, nullptr, nullptr,
+                                                                &tcache, run.world_idx);
                                 continue;
                             }
-                            MeshCall base_mc;
+                            MeshCall& base_mc = mesh_call;
+                            base_mc.call.vertex_source = nullptr;
+                            base_mc.call.uniform_buffers = nullptr;
                             mesh_runs.clear();
                             if (run_mesh->gather_packed_submesh_runs(sub_data + run.sub_first, run.sub_count,
                                                                      base_mc.call, base_mc.attribs, mesh_runs)) {
@@ -6257,8 +6265,8 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                             break;
                         }
                     }
-                    draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache,
-                                       d.world_idx);
+                    draw_mesh_renderer(mesh_call, static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx),
+                                       &tcache, d.world_idx);
                     break;
                 }
                 case Drawable::ShapeR:

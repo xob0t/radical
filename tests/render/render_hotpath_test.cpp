@@ -41,6 +41,7 @@
 #include "render/renderer_internal.h"
 #include "render/scene_internal.h"
 #include "render/shader.h"
+#include "render/skinning.h"
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "scripting/icalls.h"
@@ -599,6 +600,22 @@ void test_gxm_constant_reads(SpyDevice& spy) {
             expect(spy.draws[0].cb_versions.at({1, 0}) == spy.draws[1].cb_versions.at({1, 0}) &&
                    spy.draws[0].cb_versions.at({0, 0}) != spy.draws[1].cb_versions.at({0, 0}),
                    "unused inverse no longer invalidates the fragment uniform buffer on every object");
+
+            // Exercise both layout changes and warm geometry hits in the same scene scratch.
+            detail::MeshCall mc;
+            TestBuffer vb;
+            const gfx::VertexStream skinned{&vb, sizeof(SkinnedVertex), 64};
+            const gfx::UniformBufferBinding palette{gfx::Stage::Vertex, 0, color, sizeof color};
+            for (bool skin : {true, true, false, false}) {
+                mc.call.uniform_buffers = &palette;
+                detail::submit_mesh_draw_cached(mc, &mesh, 0, world, &mat, skin ? nullptr : &mpb, nullptr,
+                                                skin ? &skinned : nullptr, nullptr, detail::TransformWorldCache::kInvalid);
+                expect(mc.call.stream_count == (skin ? 1 : 2) && (mc.call.streams[0].buffer == &vb) == skin &&
+                       mc.call.attribs[1].stream == (skin ? 0 : 1) && !mc.call.uniform_buffers,
+                       "scene scratch uses only the current mesh streams, attributes and bindings");
+                if (!skin) expect(same_recorded_draw(spy.draws[1], spy.draws.back(), "scene scratch"),
+                                  "rigid draw restores the material override after a skinned draw");
+            }
         }
         spy.bench = true;
         spy.submitted = 0;
@@ -607,6 +624,18 @@ void test_gxm_constant_reads(SpyDevice& spy) {
             submit_mesh_draw(&mesh, 0, world, &mat, nullptr);
             return spy.submitted;
         });
+        if (reflect) {
+            detail::MeshCall mc;
+            for (bool overrides : {false, true}) {
+                spy.submitted = 0;
+                radical::test::draw_bench(overrides ? "scene reflected MPB" : "scene reflected", 300000, [&](int i) {
+                    world.m[12] = float(i);
+                    detail::submit_mesh_draw_cached(mc, &mesh, 0, world, &mat, overrides ? &mpb : nullptr,
+                                                    nullptr, nullptr, nullptr, detail::TransformWorldCache::kInvalid);
+                    return spy.submitted;
+                });
+            }
+        }
         spy.bench = false;
     }
     spy.reset_recording();

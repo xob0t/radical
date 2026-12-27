@@ -1150,11 +1150,18 @@ bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
 
 namespace {
 
+// Construct the extra draw and its attributes only when a shader needs a missing channel.
+struct NormalFallback {
+    explicit NormalFallback(const gfx::DrawCall& in) : call(in) {}
+    gfx::DrawCall call;
+    gfx::VertexAttrib attribs[18];
+};
+
 // Sprite meshes have no normals: Unity's SpriteRenderer gives a lit shader the normal (0, 0, -1) and the tangent
 // (1, 0, 0, -1). A lit draw without them reads those from a constant stream (stride 0) rather than the device's zeros,
 // which a lit shader would normalize into NaN. `attribs` has room for 18.
 // `need_mask`: bit 0 = Normal needed, bit 1 = Tangent needed (default 3 = both).
-const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, gfx::DrawCall& out, gfx::VertexAttrib* attribs,
+const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, std::optional<NormalFallback>& fallback,
                                           uint8_t need_mask = 3u) {
     constexpr uint8_t kHaveBoth = gfx::DrawCall::kSemanticMaskValid | gfx::DrawCall::kSemanticNormal |
                                   gfx::DrawCall::kSemanticTangent;
@@ -1181,7 +1188,7 @@ const gfx::DrawCall& with_default_normals(const gfx::DrawCall& in, gfx::DrawCall
         buf_dev = dev;
     }
     if (!buf) return in;
-    out = in;
+    auto& [out, attribs] = fallback.emplace(in);
     int n = 0;
     for (; n < in.attrib_count; n++) attribs[n] = in.attribs[n];
     const uint8_t s = uint8_t(in.stream_count);
@@ -1303,9 +1310,8 @@ bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
         }
     }
     const ObjectLights& ol = object_lights(op_mode);
-    gfx::DrawCall nc;
-    gfx::VertexAttrib na[18];
-    const gfx::DrawCall& c = with_default_normals(call, nc, na);
+    std::optional<NormalFallback> fallback;
+    const gfx::DrawCall& c = with_default_normals(call, fallback);
     if (baked_keywords) {
         kw = *baked_keywords;
         kw.emplace_back("DIRECTIONAL");
@@ -4679,9 +4685,8 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
             }
         }
     }
-    gfx::DrawCall nc;
-    gfx::VertexAttrib na[18];
-    const gfx::DrawCall& c = with_default_normals(call, nc, na, need_nt_mask);
+    std::optional<NormalFallback> fallback;
+    const gfx::DrawCall& c = with_default_normals(call, fallback, need_nt_mask);
     if (b) {
         if (ol.add_count && lp.add_index >= 0 && sprite &&
             draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, current_cam_env(), c, true)) {
@@ -7544,9 +7549,8 @@ bool try_submit_forward_lightmap_pass_plan(Material* material, const ShaderData&
     const bool neg_det = world_has_neg_det(world, world_is_identity, &scratch);
     const auto& mall = material->props.all();
     const uint64_t mat_tex_ver = material->props.texture_version();
-    gfx::DrawCall lit_nc;
-    gfx::VertexAttrib lit_na[18];
-    const gfx::DrawCall* lit_call = any_forward_base ? &with_default_normals(call, lit_nc, lit_na) : nullptr;
+    std::optional<NormalFallback> fallback;
+    const gfx::DrawCall* lit_call = any_forward_base ? &with_default_normals(call, fallback) : nullptr;
 
     for (uint8_t pi = 0; pi < flm.count; ++pi) {
         auto& pslot = mslot.passes[pi];
@@ -8026,9 +8030,8 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
                          (g_opaque_fwdadd_batch.pending_write_mask & ~base_wm) != 0)) {
                         flush_opaque_forward_add_fast();
                     }
-                    gfx::DrawCall nc;
-                    gfx::VertexAttrib na[18];
-                    const gfx::DrawCall& c = with_default_normals(call, nc, na, need_nt_mask);
+                    std::optional<NormalFallback> fallback;
+                    const gfx::DrawCall& c = with_default_normals(call, fallback, need_nt_mask);
                     g_lit_block = ol.base;
                     g_light_scissor_active = false;
                     execute_pass_draw_plan_runs(dev, material, sd, base_pass, *b, DrawPlanKind::Direct, nullptr, world,
@@ -8605,7 +8608,7 @@ bool detail::material_may_skin(const Material* mat, size_t bones) {
     return false;
 }
 
-void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
+void detail::submit_mesh_draw_cached(MeshCall& mc, Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                                      const PropertySheet* override_props,
                                      const std::vector<std::string>* extra_keywords, const gfx::VertexStream* skinned,
                                      TransformWorldCache* tcache, uint32_t world_idx, gfx::VertexSource* source) {
@@ -8621,9 +8624,9 @@ void detail::submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& wor
         const int topo = mesh->topology(submesh);
         if ((topo == 0 || topo == 2) && !material_may_displace_ui_vertices(material, extra_keywords)) return;
     }
-    MeshCall mc;
     if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned, source != nullptr)) return;
     mc.call.vertex_source = source;
+    mc.call.uniform_buffers = nullptr;
 
     const LightTarget* target = light_target();
     if (target && target->casting) {
@@ -8686,7 +8689,8 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
                       const gfx::VertexStream* skinned) {
     sync_deferred_blit_for_draw();
-    detail::submit_mesh_draw_cached(mesh, submesh, world, material, override_props, extra_keywords, skinned, nullptr,
+    MeshCall mc;
+    detail::submit_mesh_draw_cached(mc, mesh, submesh, world, material, override_props, extra_keywords, skinned, nullptr,
                                     detail::TransformWorldCache::kInvalid);
 }
 

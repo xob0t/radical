@@ -409,8 +409,10 @@ void submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, const gfx
                            size_t range_count, const Matrix4& world, Material* material,
                            TransformWorldCache* tcache = nullptr, uint32_t world_idx = ~uint32_t(0));
 // Same as `submit_mesh_draw`, forwarding an optional `TransformWorldCache` slot so shaders reading
-// `unity_WorldToObject` reuse the lazily cached world inverse for static transforms.
-void submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
+// `unity_WorldToObject` reuse the lazily cached world inverse for static transforms. Reuse the
+// same scratch across synchronous scene draws. Mesh::geometry overwrites every active stream,
+// attribute and index field. Deferred passes snapshot their geometry before returning.
+void submit_mesh_draw_cached(MeshCall& mc, Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                              const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
                              const gfx::VertexStream* skinned, TransformWorldCache* tcache, uint32_t world_idx,
                              gfx::VertexSource* source = nullptr);

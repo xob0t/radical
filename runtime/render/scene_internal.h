@@ -758,9 +758,6 @@ struct Drawable {
     uint32_t sub = 0;        // TilemapR: tile index or Tilemap::kNone; MeshR: int32_t primary render queue
 };
 
-// Shared submission for the camera and its directional shadow map.
-void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world, TransformWorldCache* tcache = nullptr,
-                        uint32_t world_idx = TransformWorldCache::kInvalid);
 // Fast shadow-caster submission (reuses precomputed world/inverse/det3 and optional skinned stream).
 void draw_mesh_renderer_shadow(const Renderer* renderer, const Matrix4& world, const Matrix4* world_inv,
                                const float* precomputed_det3, int casting_mode,
