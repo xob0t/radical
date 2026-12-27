@@ -21,6 +21,9 @@ struct BakedLightmap {
 
 // A null color means no usable baked map. The texture pointers are borrowed for this draw.
 BakedLightmap baked_lightmap(const Renderer* renderer);
+// Compact 3-bit lightmap keyword mask for `renderer`: bit 0 = LIGHTMAP_ON, bit 1 = DIRLIGHTMAP_COMBINED,
+// bit 2 = SHADOWS_SHADOWMASK. Zero when no usable color lightmap is bound.
+uint8_t baked_lightmap_mask(const Renderer* renderer);
 
 // Keep instance IDs so explicit texture destruction cannot leave dangling pointers.
 // A scene owns its entries until unload. Script replacements last until the next Single load.

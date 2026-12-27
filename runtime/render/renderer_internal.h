@@ -392,6 +392,8 @@ bool legacy_prepass_active(const CamEnv& env);
 bool material_uses_legacy_prepass(const Material* material);
 bool material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
                                            bool has_lights);
+bool material_needs_legacy_prepass_targets_mask(const Material* material, uint8_t lm_mask, bool want_hdr,
+                                                bool has_lights);
 // True when `material` is a non-stencil, non-blended, ZWrite-on opaque material (queue <= 2500)
 // whose static-batched draws with identical mesh/material/lightmap/receiver state can be grouped
 // and submitted as coalesced index ranges.
@@ -528,6 +530,10 @@ void submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& world, cons
                              const float* precomputed_det3, Material* material,
                              const PropertySheet* override_props, int casting_mode,
                              const gfx::VertexStream* skinned = nullptr);
+// Fast PassDrawPlan submission for Graphics.Blit (explicit pass >= 0 or all passes when pass == -1).
+// Returns false to fall back to draw_immediate_raw (e.g. GrabPass, UsePass, or pass >= cache cap).
+bool try_submit_blit_pass_plan(Material* material, int pass_index, const gfx::DrawCall& call);
+uint64_t blit_fast_path_hits_for_test();
 // Camera-depth submission for a single opaque submesh (respects ShadowCaster cull/zwrite/cutout).
 void submit_camera_depth_draw(Mesh* mesh, int submesh, const Matrix4& world, const float* precomputed_det3,
                               Material* material, const PropertySheet* override_props,

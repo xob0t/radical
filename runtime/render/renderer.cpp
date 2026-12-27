@@ -493,6 +493,9 @@ void bind_device_target(RenderTexture* rt) {
     update_deferred_dirty_flag();
     gfx::Device* dev = device();
     if (!dev) return;
+    const bool prev_is_tex = g_target_is_texture;
+    const int prev_w = g_target_w;
+    const int prev_h = g_target_h;
     if (rt) {
         if (rt->released || !rt->attachments_ready()) rt->create();
         dev->set_render_target(rt->color.get(), rt->depth.get());
@@ -504,7 +507,9 @@ void bind_device_target(RenderTexture* rt) {
         g_target_rt = nullptr;
     }
     dev->target_size(g_target_w, g_target_h);
-    touch_gl();
+    if (g_target_is_texture != prev_is_tex || g_target_w != prev_w || g_target_h != prev_h) {
+        touch_gl();
+    }
 }
 
 // Snaps a pixel rect to whole-pixel edges (camera_pixel_rect already snaps camera rects from normalized edges).
@@ -543,6 +548,42 @@ std::vector<ImmVertex> g_imm;
 int g_imm_mode = -1;
 ImmVertex g_imm_current = {{0, 0, 0}, {0, 0, 0}, {1, 1, 1, 1}};
 std::unique_ptr<gfx::Buffer> g_imm_vb;
+gfx::Device* g_imm_vb_dev = nullptr;
+std::unique_ptr<gfx::Buffer> g_blit_vb_std;
+std::unique_ptr<gfx::Buffer> g_blit_vb_flip;
+gfx::Device* g_blit_vb_dev = nullptr;
+
+bool ensure_imm_vb(gfx::Device* dev, size_t bytes) {
+    if (!dev) return false;
+    if (g_imm_vb_dev != dev || !g_imm_vb || g_imm_vb->size < bytes) {
+        g_imm_vb = dev->create_buffer(gfx::BufferKind::Vertex, std::max<size_t>(bytes, 4096));
+        g_imm_vb_dev = g_imm_vb ? dev : nullptr;
+    }
+    return g_imm_vb != nullptr;
+}
+
+// Static 6-vertex fullscreen quad buffers for Graphics.Blit (normal UV and vertically flipped UV),
+// eliminating per-blit dynamic vertex uploads and keeping GXM vertex stream bindings constant.
+gfx::Buffer* blit_full_quad_vb(gfx::Device* dev, bool flip_v) {
+    if (!dev) return nullptr;
+    if (g_blit_vb_dev != dev) {
+        g_blit_vb_std.reset();
+        g_blit_vb_flip.reset();
+        g_blit_vb_dev = dev;
+    }
+    auto& slot = flip_v ? g_blit_vb_flip : g_blit_vb_std;
+    if (!slot) {
+        const float tv0 = flip_v ? 1.0f : 0.0f;
+        const float tv1 = flip_v ? 0.0f : 1.0f;
+        const ImmVertex verts[6] = {
+            {{0, 0, 0.1f}, {0, tv0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {0, tv1, 0}, {1, 1, 1, 1}},
+            {{1, 1, 0.1f}, {1, tv1, 0}, {1, 1, 1, 1}}, {{0, 0, 0.1f}, {0, tv0, 0}, {1, 1, 1, 1}},
+            {{1, 1, 0.1f}, {1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {1, tv0, 0}, {1, 1, 1, 1}},
+        };
+        slot = dev->create_buffer(gfx::BufferKind::Vertex, sizeof(verts), verts, gfx::BufferUsage::Static);
+    }
+    return slot.get();
+}
 
 // Draws `count` vertices of `stride` bytes laid out as `attribs` from the immediate vertex buffer.
 void draw_immediate_raw(const void* verts, uint32_t count, uint32_t stride, const gfx::VertexAttrib* attribs,
@@ -551,8 +592,7 @@ void draw_immediate_raw(const void* verts, uint32_t count, uint32_t stride, cons
     gfx::Device* dev = device();
     if (!dev || count == 0) return;
     size_t bytes = size_t(count) * stride;
-    if (!g_imm_vb || g_imm_vb->size < bytes) g_imm_vb = dev->create_buffer(gfx::BufferKind::Vertex, std::max<size_t>(bytes, 4096));
-    if (!g_imm_vb) return;
+    if (!ensure_imm_vb(dev, bytes)) return;
     if (!dev->update_buffer(g_imm_vb.get(), verts, bytes)) return;
     gfx::DrawCall c;
     c.attribs = attribs;
@@ -717,6 +757,11 @@ void release_camera_depth_rt_for_device_change();
 
 void set_device_for_test(gfx::Device* dev) {
     release_camera_depth_rt_for_device_change();
+    g_imm_vb.reset();
+    g_imm_vb_dev = nullptr;
+    g_blit_vb_std.reset();
+    g_blit_vb_flip.reset();
+    g_blit_vb_dev = nullptr;
     g_deferred_blit = {};
     g_device_target_dirty = false;
     update_deferred_dirty_flag();
@@ -1438,11 +1483,12 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
     const bool has_lights = lighting_matters(1);
     const bool has_any_lm = !lightmaps().empty();
 
-    // Generation-cleared flat open-addressed hash set of (Material*, lm_index) checked in this call.
+    // Generation-cleared flat open-addressed hash set of (Material*, lm_mask) checked in this call.
+    // Keying on the 3-bit lightmap keyword mask collapses all atlases with the same mode into one lookup.
     struct SeenSlot {
         uint32_t gen = 0;
         const Material* mat = nullptr;
-        int lm_index = -1;
+        uint8_t lm_mask = 0;
     };
     struct SeenSet {
         std::vector<SeenSlot> slots;
@@ -1458,13 +1504,13 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
             count = 0;
         }
 
-        static size_t hash_key(const Material* m, int lm) {
-            uint64_t h = uintptr_t(m) * 11400714819323198485ull ^ (uint64_t(uint32_t(lm)) * 2654435761ull);
+        static size_t hash_key(const Material* m, uint8_t lm) {
+            uint64_t h = uintptr_t(m) * 11400714819323198485ull ^ (uint64_t(lm) * 2654435761ull);
             return size_t(h ^ (h >> 33));
         }
 
         // Returns true if newly inserted; false if already present.
-        bool insert(const Material* m, int lm) {
+        bool insert(const Material* m, uint8_t lm) {
             if ((count + 1) * 2 >= slots.size()) {
                 std::vector<SeenSlot> old = std::move(slots);
                 slots.assign(old.size() * 2, SeenSlot{});
@@ -1473,9 +1519,9 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
                 const size_t nmask = slots.size() - 1;
                 for (const SeenSlot& s : old) {
                     if (s.gen != old_gen) continue;
-                    size_t idx = hash_key(s.mat, s.lm_index) & nmask;
+                    size_t idx = hash_key(s.mat, s.lm_mask) & nmask;
                     while (slots[idx].gen == gen) idx = (idx + 1) & nmask;
-                    slots[idx] = {gen, s.mat, s.lm_index};
+                    slots[idx] = {gen, s.mat, s.lm_mask};
                 }
             }
             const size_t mask = slots.size() - 1;
@@ -1487,7 +1533,7 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
                     ++count;
                     return true;
                 }
-                if (s.mat == m && s.lm_index == lm) return false;
+                if (s.mat == m && s.lm_mask == lm) return false;
                 idx = (idx + 1) & mask;
             }
         }
@@ -1495,17 +1541,16 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
     static SeenSet seen;
     seen.reset();
     const Material* last_m = nullptr;
-    int last_lm = -2;
+    uint8_t last_lm = 0xFFu;
 
     auto check_mat = [&](const Material* m, const Renderer* r) -> bool {
-        if (!m || m->is_destroyed()) return false;
-        const int lm_idx = (has_any_lm && r) ? r->lightmap().index : -1;
-        if (m == last_m && lm_idx == last_lm) return false;
+        if (!m || m->is_destroyed() || m->queue() > 2500) return false;
+        const uint8_t lm_mask = (has_any_lm && r) ? baked_lightmap_mask(r) : 0u;
+        if (m == last_m && lm_mask == last_lm) return false;
         last_m = m;
-        last_lm = lm_idx;
-        if (m->queue() > 2500) return false;
-        if (!seen.insert(m, lm_idx)) return false;
-        return material_needs_legacy_prepass_targets(m, r, want_hdr, has_lights);
+        last_lm = lm_mask;
+        if (!seen.insert(m, lm_mask)) return false;
+        return detail::material_needs_legacy_prepass_targets_mask(m, lm_mask, want_hdr, has_lights);
     };
 
     for (const Item& it : items) {
@@ -2366,15 +2411,43 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
         }
     }
     if (!mat) mat = blit_material();
-    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data || !device())
+    gfx::Device* dev = device();
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data || !dev)
         return;
     // Graphics.Blit sets the material's main texture to the source.
     mat->props.set_texture(builtins().main_tex, src);
     note_anim_target_write(mat, AnimWriteDomain::Material, false);
-    MatrixState saved = g_gl;
     set_active_target(dst);
     if (dst_vp) set_pixel_viewport(*dst_vp);
     else if (!dst && g_current) set_pixel_viewport(camera_pixel_rect(g_current));
+
+    const bool full_uv = (u0 == 0.0f && v0 == 0.0f && u1 == 1.0f && v1 == 1.0f);
+    gfx::Buffer* vb = nullptr;
+    if (full_uv) {
+        vb = blit_full_quad_vb(dev, flip_v);
+    } else {
+        const float tv0 = flip_v ? (1.0f - v0) : v0, tv1 = flip_v ? (1.0f - v1) : v1;
+        const ImmVertex verts[6] = {
+            {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {u0, tv1, 0}, {1, 1, 1, 1}},
+            {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}}, {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}},
+            {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {u1, tv0, 0}, {1, 1, 1, 1}},
+        };
+        if (ensure_imm_vb(dev, sizeof(verts)) && dev->update_buffer(g_imm_vb.get(), verts, sizeof(verts))) {
+            vb = g_imm_vb.get();
+        }
+    }
+    if (vb) {
+        gfx::DrawCall call;
+        call.attribs = kImmVertexAttribs;
+        call.attrib_count = 3;
+        call.streams[0] = {vb, uint32_t(sizeof(ImmVertex)), 0};
+        call.stream_count = 1;
+        call.topology = gfx::Topology::Triangles;
+        call.index_count = 6;
+        if (detail::try_submit_blit_pass_plan(mat, pass, call)) return;
+    }
+
+    MatrixState saved = g_gl;
     g_gl.view = Matrix4::identity();
     g_gl.world = Matrix4::identity();
     g_gl.proj = Matrix4::ortho(0, 1, 0, 1, -1, 100);

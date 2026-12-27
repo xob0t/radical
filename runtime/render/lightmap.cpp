@@ -160,4 +160,17 @@ BakedLightmap baked_lightmap(const Renderer* renderer) {
     return {color, dir, mask, map.scale_offset, g_mode};
 }
 
+uint8_t baked_lightmap_mask(const Renderer* renderer) {
+    if (g_maps.empty() || !renderer || renderer->is_destroyed()) return 0u;
+    const auto map = renderer->lightmap();
+    if (map.index < 0 || map.index >= kReserved || size_t(map.index) >= g_maps.size()) return 0u;
+    const auto& data = g_maps[map.index];
+    data.resolve_cached();
+    if (!data.cached_color || data.cached_color->is_destroyed()) return 0u;
+    uint8_t bits = 1u;
+    if (g_mode == 1 && data.cached_direction && !data.cached_direction->is_destroyed()) bits |= 2u;
+    if (data.cached_shadow_mask && !data.cached_shadow_mask->is_destroyed()) bits |= 4u;
+    return bits;
+}
+
 }  // namespace radical::render

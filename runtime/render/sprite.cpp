@@ -5399,6 +5399,7 @@ struct StaticMeshGroupScratch {
     std::vector<int32_t> item_bucket;  // -1: pass-through, >=0: single-submesh bid, -2: multi-submesh absorbed
     std::vector<int> sub_sort;
     std::vector<Material*> tmp_mats;
+    std::vector<uint32_t> tmp_equivs;
     std::vector<Drawable> out;
 
     void reset_table(size_t max_entries) {
@@ -5498,10 +5499,10 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
             return last_coal_ok;
         }
         last_coal_mat = m;
-        last_coal_ok = material_is_opaque_coalesceable(m);
-        last_coal_equiv = last_coal_ok ? material_draw_equiv_id(m) : 0u;
+        last_coal_equiv = material_is_opaque_coalesceable(m) ? material_draw_equiv_id(m) : 0u;
+        last_coal_ok = (last_coal_equiv != 0u);
         out_equiv = last_coal_equiv;
-        return last_coal_ok && last_coal_equiv != 0u;
+        return last_coal_ok;
     };
     const Material* last_leg_mat = nullptr;
     bool last_leg_ok = false;
@@ -5551,10 +5552,14 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
         if (!allow_multi_sub) continue;
         const int bc = rigid->batch_count;
         Material* stack_mats[16];
+        uint32_t stack_equivs[16];
         Material** sub_mats = stack_mats;
+        uint32_t* sub_equivs = stack_equivs;
         if (bc > 16) {
             ws.tmp_mats.resize(size_t(bc));
+            ws.tmp_equivs.resize(size_t(bc));
             sub_mats = ws.tmp_mats.data();
+            sub_equivs = ws.tmp_equivs.data();
         }
         Material* fallback_mat = rigid->shared_material_count() > 0 ? rigid->active_material_0() : nullptr;
         bool all_ok = true;
@@ -5562,23 +5567,23 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
             Material* ms = rigid->active_material(size_t(s));
             if (!ms) ms = fallback_mat;
             sub_mats[s] = ms;
+            sub_equivs[s] = 0u;
             if (!ms) continue;
-            uint32_t unused_eq = 0;
-            if (ms->queue() != seg_q || !check_coal_equiv(ms, unused_eq) ||
+            uint32_t eq = 0;
+            if (ms->queue() != seg_q || !check_coal_equiv(ms, eq) ||
                 (is_deferred_cam && is_leg(ms) != seg_is_deferred)) {
                 all_ok = false;
                 break;
             }
+            sub_equivs[s] = eq;
         }
         if (!all_ok) continue;
         ws.item_bucket[i] = -2;
         for (int s = 0; s < bc; ++s) {
             Material* ms = sub_mats[s];
             if (!ms) continue;
-            uint32_t eq = 0;
-            check_coal_equiv(ms, eq);
             key.mat = ms;
-            key.mat_equiv_id = eq;
+            key.mat_equiv_id = sub_equivs[s];
             ws.add_submesh(key, rigid, rigid->first_submesh + s, true, any_multi);
         }
     }
@@ -5711,7 +5716,14 @@ size_t try_draw_instanced_meshes(const std::vector<Drawable>& list, size_t start
     // Reject unlike neighbours before resolving any shader variants on a cold material.
     const auto* r0 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(first.obj));
     const auto* r1 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(next.obj));
-    if (!r0 || !r1 || r0->batch_count || r1->batch_count || r0->active_mesh() != r1->active_mesh()) return 0;
+    if (!r0 || !r1 || r0->batch_count || r1->batch_count) return 0;
+    const uint64_t mc_epoch = use_fast ? mesh_cull_epoch() : 0;
+    auto fast_mesh = [&](const MeshRenderer* r) -> const Mesh* {
+        if (use_fast && r->cull_cache.valid && r->cull_cache.mesh && r->cull_cache.mesh_cull_epoch == mc_epoch)
+            return r->cull_cache.mesh;
+        return r->active_mesh();
+    };
+    if (fast_mesh(r0) != fast_mesh(r1)) return 0;
     const auto group = [&](size_t i) { return i < groups.size() ? groups[i] : UINT32_MAX; };
     auto compatible_slot = [](Material* a, Material* b) {
         if (a == b) return true;
@@ -5805,6 +5817,9 @@ size_t try_draw_dynamic_mesh_batch_3d(const std::vector<Drawable>& list, size_t 
     const Drawable& d1 = list[start + 1];
     if (d1.transparent != transp0 || d1.sub != queue0) return 0;
     if (!transp0 && (start + 1 < opaque_groups.size() ? opaque_groups[start + 1] : UINT32_MAX) != grp0) return 0;
+    const auto* fast_r0 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(list[start].obj));
+    const auto* fast_r1 = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d1.obj));
+    if (!fast_r0 || !fast_r1 || fast_r0->batch_count || fast_r1->batch_count) return 0;
 
     const MeshRenderer* mr0 = nullptr;
     const Mesh* mesh0 = nullptr;

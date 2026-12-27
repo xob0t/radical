@@ -97,31 +97,64 @@ static_assert(sizeof(PropValue) <= 32, "PropValue must stay compact");
 // A set of named values: a material's properties, a MaterialPropertyBlock, the globals.
 class PropertySheet {
 public:
+    static constexpr size_t kRecentValueCap = 64;
+    static_assert((kRecentValueCap & (kRecentValueCap - 1u)) == 0, "kRecentValueCap must be a power of two");
+    static constexpr uint64_t prop_bloom_bit(int32_t id) noexcept {
+        return uint64_t(1) << ((uint32_t(id) * 2654435761u) >> 26);
+    }
+
+    // Global per-slot version and recent-change bloom tracker used by global_properties() without
+    // adding any per-instance bytes or heap vectors to Material / MaterialPropertyBlock sheets.
+    struct GlobalChangeTracker {
+        std::vector<uint64_t> slot_versions;
+        uint64_t recent_val_base = 1;
+        uint64_t recent_val_bits[kRecentValueCap]{};
+        mutable uint64_t cached_since = 0;
+        mutable uint64_t cached_cur = 0;
+        mutable uint64_t cached_mask = 0;
+    };
+
     PropertySheet() = default;
     PropertySheet(const PropertySheet& o)
-        : props_(o.props_), version_(1), layout_version_(1), texture_version_(1) {}
+        : props_(o.props_),
+          version_(1),
+          value_version_(1),
+          layout_version_(1),
+          texture_version_(1) {}
     PropertySheet& operator=(const PropertySheet& o) {
         if (this != &o) {
             props_ = o.props_;
-            ++version_;
+            bump_version();
+            reset_recent_value_changes();
+            if (auto* tr = tracker_if_global()) tr->slot_versions.assign(props_.size(), value_version_);
             bump_layout_version();
             bump_texture_version();
         }
         return *this;
     }
     PropertySheet(PropertySheet&& o) noexcept
-        : props_(std::move(o.props_)), version_(1), layout_version_(1), texture_version_(1) {
-        ++o.version_;
+        : props_(std::move(o.props_)),
+          version_(1),
+          value_version_(1),
+          layout_version_(1),
+          texture_version_(1) {
+        if (auto* tr = o.tracker_if_global()) tr->slot_versions.clear();
+        o.bump_version();
+        o.reset_recent_value_changes();
         o.bump_layout_version();
         o.bump_texture_version();
     }
     PropertySheet& operator=(PropertySheet&& o) noexcept {
         if (this != &o) {
             props_ = std::move(o.props_);
-            ++version_;
+            bump_version();
+            reset_recent_value_changes();
+            if (auto* tr = tracker_if_global()) tr->slot_versions.assign(props_.size(), value_version_);
             bump_layout_version();
             bump_texture_version();
-            ++o.version_;
+            if (auto* tr = o.tracker_if_global()) tr->slot_versions.clear();
+            o.bump_version();
+            o.reset_recent_value_changes();
             o.bump_layout_version();
             o.bump_texture_version();
         }
@@ -148,16 +181,53 @@ public:
     void clear() {
         if (!props_.empty()) {
             props_.clear();
-            ++version_;
+            if (auto* tr = tracker_if_global()) tr->slot_versions.clear();
+            bump_version();
+            reset_recent_value_changes();
             bump_layout_version();
             bump_texture_version();
         }
     }
-    void shrink_to_fit() { props_.shrink_to_fit(); }
+    void shrink_to_fit() {
+        props_.shrink_to_fit();
+        if (auto* tr = tracker_if_global()) tr->slot_versions.shrink_to_fit();
+    }
     bool empty() const { return props_.empty(); }
     // Monotonic counter bumped whenever the sheet's entries or values change; starts at 1 so
     // caches initialized to 0 miss on first query.
-    uint64_t version() const { return version_; }
+    uint64_t version() const { return uint64_t(version_); }
+    // Monotonic counter bumped on every change EXCEPT pure Texture* pointer swaps on an existing
+    // Texture slot (which preserve type and _ST). Covers all scalar/int/vector/matrix/array values,
+    // texture _ST, slot types, and slot insertions/erasures/clears.
+    uint64_t value_version() const { return uint64_t(value_version_); }
+    // Per-slot value_version() stamped when props_[idx] was inserted or last had a non-pointer change.
+    uint64_t slot_value_version(size_t idx) const {
+        const GlobalChangeTracker* tr = tracker_if_global();
+        return tr ? tr->slot_versions[idx] : uint64_t(value_version_);
+    }
+    // True when every value_version() change in (since_value_ver, value_version_] is still in the
+    // recent ring and none of the changed property IDs hash into `bloom_mask`.
+    // Caches the combined bloom mask for repeated queries with the same (since_value_ver, value_version_),
+    // giving O(1) rejection across all materials in a frame after batch global shader updates.
+    bool recent_value_changes_disjoint(uint64_t since_value_ver, uint64_t bloom_mask) const noexcept {
+        const uint64_t cur = uint64_t(value_version_);
+        if (since_value_ver == cur) return true;
+        const GlobalChangeTracker* tr = tracker_if_global();
+        if (!tr) return false;
+        if (since_value_ver > cur || since_value_ver < tr->recent_val_base) return false;
+        if (cur - since_value_ver > kRecentValueCap) return false;
+        if (tr->cached_since == since_value_ver && tr->cached_cur == cur) {
+            return (tr->cached_mask & bloom_mask) == 0;
+        }
+        uint64_t mask = 0;
+        for (uint64_t v = since_value_ver + 1; v <= cur; ++v) {
+            mask |= tr->recent_val_bits[v & (kRecentValueCap - 1u)];
+        }
+        tr->cached_since = since_value_ver;
+        tr->cached_cur = cur;
+        tr->cached_mask = mask;
+        return (mask & bloom_mask) == 0;
+    }
     // Monotonic counter bumped only when entry keys or value types change (insert/erase/clear/
     // reassign/type switch). In-place value updates leave indices into all() and value types stable.
     uint64_t layout_version() const { return uint64_t(layout_version_); }
@@ -172,6 +242,13 @@ public:
     const std::vector<std::pair<int32_t, PropValue>>& all() const { return props_; }
 
 private:
+    friend PropertySheet& global_properties();
+    static const PropertySheet* g_global_sheet_;
+    static GlobalChangeTracker* g_global_tracker_;
+    GlobalChangeTracker* tracker_if_global() noexcept { return this == g_global_sheet_ ? g_global_tracker_ : nullptr; }
+    const GlobalChangeTracker* tracker_if_global() const noexcept {
+        return this == g_global_sheet_ ? g_global_tracker_ : nullptr;
+    }
     size_t lower_bound_index(int32_t id) const {
         const size_t n = props_.size();
         if (n <= 8) {
@@ -187,15 +264,53 @@ private:
         }
         return lo;
     }
+    void bump_version() noexcept {
+        if (++version_ == 0u) ++version_;
+    }
     void bump_layout_version() noexcept {
         if (++layout_version_ == 0u) ++layout_version_;
     }
     void bump_texture_version() noexcept {
         if (++texture_version_ == 0u) ++texture_version_;
     }
+    void record_value_change(int32_t id) noexcept {
+        const bool wrapped = (++value_version_ == 0u);
+        if (wrapped) ++value_version_;
+        if (auto* tr = tracker_if_global()) {
+            if (wrapped) {
+                tr->recent_val_base = value_version_;
+                tr->cached_cur = 0;
+            }
+            tr->recent_val_bits[value_version_ & (kRecentValueCap - 1u)] = prop_bloom_bit(id);
+        }
+    }
+    void record_slot_update(size_t idx, int32_t id) noexcept {
+        record_value_change(id);
+        if (auto* tr = tracker_if_global()) tr->slot_versions[idx] = value_version_;
+    }
+    void record_slot_insert(size_t idx, int32_t id) {
+        record_value_change(id);
+        if (auto* tr = tracker_if_global()) {
+            tr->slot_versions.insert(tr->slot_versions.begin() + ptrdiff_t(idx), value_version_);
+        }
+    }
+    void record_slot_erase(size_t idx, int32_t id) noexcept {
+        record_value_change(id);
+        if (auto* tr = tracker_if_global()) {
+            tr->slot_versions.erase(tr->slot_versions.begin() + ptrdiff_t(idx));
+        }
+    }
+    void reset_recent_value_changes() noexcept {
+        if (++value_version_ == 0u) ++value_version_;
+        if (auto* tr = tracker_if_global()) {
+            tr->recent_val_base = value_version_;
+            tr->cached_cur = 0;
+        }
+    }
     PropValue& find_or_add(int32_t id);
     std::vector<std::pair<int32_t, PropValue>> props_;  // sorted by property id: O(log N) lookup, compact layout
-    uint64_t version_ = 1;
+    uint32_t version_ = 1;
+    uint32_t value_version_ = 1;
     uint32_t layout_version_ = 1;
     uint32_t texture_version_ = 1;
 };

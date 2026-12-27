@@ -29,12 +29,55 @@ struct MaterialEquivTable {
 
     void reset() {
         for (const Material* rep : reps) {
-            if (rep && rep->pass_cache_) rep->pass_cache_->equiv_is_rep = false;
+            if (rep && rep->pass_cache_) {
+                rep->pass_cache_->equiv_is_rep = false;
+                rep->pass_cache_->equiv_rep_index = ~uint32_t(0);
+            }
         }
         reps.clear();
         buckets.clear();
         ++epoch;
         next_id = 0;
+    }
+
+    // Evicts a single representative material from its CRC bucket and reps list in O(1) amortized
+    // without invalidating unrelated materials in the table. Because `next_id` is monotonic until
+    // full reset, any surviving non-representative materials keep their valid equivalence IDs.
+    void evict_rep(const Material* m) {
+        if (!m || !m->pass_cache_ || !m->pass_cache_->equiv_is_rep) return;
+        Material::PassCaches& pc = *m->pass_cache_;
+        if (auto bit = buckets.find(pc.equiv_crc); bit != buckets.end()) {
+            auto& vec = bit->second;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (vec[i].rep == m) {
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                    break;
+                }
+            }
+            if (vec.empty()) buckets.erase(bit);
+        }
+        const uint32_t idx = pc.equiv_rep_index;
+        if (idx < reps.size() && reps[idx] == m) {
+            const Material* last = reps.back();
+            reps[idx] = last;
+            reps.pop_back();
+            if (idx < reps.size() && last && last->pass_cache_) {
+                last->pass_cache_->equiv_rep_index = idx;
+            }
+        }
+        pc.equiv_is_rep = false;
+        pc.equiv_rep_index = ~uint32_t(0);
+    }
+
+    static bool rep_is_current(const Material* rep, uint64_t cur_epoch) {
+        if (!rep || rep->is_destroyed() || !rep->pass_cache_) return false;
+        const Material::PassCaches& rpc = *rep->pass_cache_;
+        const int32_t rsid = rep->shader ? rep->shader->instance_id : 0;
+        return rpc.equiv_is_rep && rpc.equiv_table_epoch == cur_epoch &&
+               rpc.equiv_props_ver == rep->props.version() && rpc.equiv_kw_ver == rep->keywords_version &&
+               rpc.equiv_kw_count == rep->keywords.size() && rpc.equiv_shader == rep->shader &&
+               rpc.equiv_shader_id == rsid && rpc.equiv_queue == rep->render_queue;
     }
 };
 
@@ -45,7 +88,7 @@ MaterialEquivTable& material_equiv_table() {
 
 void material_equiv_forget(const Material* m) {
     if (m && m->pass_cache_ && m->pass_cache_->equiv_is_rep) {
-        material_equiv_table().reset();
+        material_equiv_table().evict_rep(m);
     }
 }
 
@@ -202,17 +245,39 @@ uint32_t material_draw_equiv_id(const Material* m) {
         pc.equiv_shader_id == sid && pc.equiv_queue == m->render_queue) {
         return pc.equiv_id;
     }
-    if (pc.equiv_is_rep) tbl.reset();
+    if (pc.equiv_is_rep) tbl.evict_rep(m);
     if (tbl.reps.size() >= 4096) tbl.reset();
 
     const int32_t crc = m->compute_crc();
     auto& vec = tbl.buckets[crc];
     uint32_t found_id = 0;
-    for (const MaterialEquivEntry& e : vec) {
-        if (materials_draw_equivalent(m, e.rep)) {
-            found_id = e.id;
+    for (size_t i = 0; i < vec.size();) {
+        const Material* rep = vec[i].rep;
+        if (!MaterialEquivTable::rep_is_current(rep, tbl.epoch)) {
+            // Representative mutated or retired before its own lookup; evict lazily so it cannot
+            // match against stale properties, while leaving all other materials cached.
+            const uint32_t ridx = (rep && rep->pass_cache_) ? rep->pass_cache_->equiv_rep_index : ~uint32_t(0);
+            if (ridx < tbl.reps.size() && tbl.reps[ridx] == rep) {
+                const Material* last = tbl.reps.back();
+                tbl.reps[ridx] = last;
+                tbl.reps.pop_back();
+                if (ridx < tbl.reps.size() && last && last->pass_cache_) {
+                    last->pass_cache_->equiv_rep_index = ridx;
+                }
+            }
+            if (rep && rep->pass_cache_) {
+                rep->pass_cache_->equiv_is_rep = false;
+                rep->pass_cache_->equiv_rep_index = ~uint32_t(0);
+            }
+            vec[i] = vec.back();
+            vec.pop_back();
+            continue;
+        }
+        if (materials_draw_equivalent(m, rep)) {
+            found_id = vec[i].id;
             break;
         }
+        ++i;
     }
     if (found_id == 0) {
         if (++tbl.next_id == 0) {
@@ -221,10 +286,12 @@ uint32_t material_draw_equiv_id(const Material* m) {
         }
         found_id = tbl.next_id;
         tbl.buckets[crc].push_back({found_id, m});
+        pc.equiv_rep_index = uint32_t(tbl.reps.size());
         tbl.reps.push_back(m);
         pc.equiv_is_rep = true;
     }
     pc.equiv_id = found_id;
+    pc.equiv_crc = crc;
     pc.equiv_table_epoch = tbl.epoch;
     pc.equiv_props_ver = pver;
     pc.equiv_kw_ver = kw_ver;

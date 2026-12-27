@@ -629,6 +629,12 @@ public:
     struct ForwardLightmapCacheDeleter {
         void operator()(ForwardLightmapCache*) const;
     };
+    // Cached Graphics.Blit pass variants and draw plans (pass_binding.cpp, lazily allocated only
+    // for materials submitted through Graphics.Blit).
+    struct BlitPassCache;
+    struct BlitPassCacheDeleter {
+        void operator()(BlitPassCache*) const;
+    };
     // Whether a ForwardBase pass drawn through the per-pass loops (DrawMesh items, meshes) reads light inputs, as
     // renderer.cpp's classify_lit_pass found it for these keywords.
     struct LitClass {
@@ -646,6 +652,7 @@ public:
         std::unique_ptr<LegacyPrepassCache, LegacyPrepassCacheDeleter> legacy_prepass;
         std::unique_ptr<MultiPassCache, MultiPassCacheDeleter> multi_pass;
         std::unique_ptr<ForwardLightmapCache, ForwardLightmapCacheDeleter> forward_lightmap;
+        std::unique_ptr<BlitPassCache, BlitPassCacheDeleter> blit_pass;
         LitClass lit_class[2];
         uint8_t lit_class_next = 0;
         // Cached eligibility for opaque static-batch grouping & index-run coalescing (pass_binding.cpp).
@@ -655,6 +662,7 @@ public:
         uint64_t opaque_coalesce_props_ver = ~uint64_t(0);
         int opaque_coalesce_queue = -1;
         bool opaque_coalesce_deferred = false;
+        bool opaque_coalesce_state_dynamic = true;
         bool opaque_coalesce_ok = false;
         // Cached eligibility for 3D dynamic mesh batching (pass_binding.cpp).
         int32_t dyn_batch3d_shader_id = 0;
@@ -674,8 +682,10 @@ public:
         size_t equiv_kw_count = 0;
         const Shader* equiv_shader = nullptr;
         int32_t equiv_shader_id = 0;
+        int32_t equiv_crc = 0;
         int equiv_queue = -2;
         uint32_t equiv_id = 0;
+        uint32_t equiv_rep_index = ~uint32_t(0);
         bool equiv_is_rep = false;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;

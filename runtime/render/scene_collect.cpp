@@ -850,27 +850,31 @@ void SceneCull::cull_meshes() {
             continue;
         }
         const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
-        // Only ordinary meshes without custom bounds publish a nonzero shared token.
+        // Ordinary meshes and rooted static batches (without custom bounds) publish a nonzero shared token.
         // A matching token still owns its slot (sweeps advance the stamp), so reject
         // before touching the transform and skip the hot-entry lookup on a visible hit.
-        if (mesh_epoch_ok && !bcount && fast_epoch && validation && cc.validated_pass_stamp) {
+        if (mesh_epoch_ok && fast_epoch && validation && cc.validated_pass_stamp &&
+            (!bcount || (broot != 0 && !cc.tf_is_null && cc.cached_batch_root_id == broot && cc.render_tf))) {
             if (cc.validated_pass_stamp == validation) {
+                if (bcount && !cc.has_bounds) continue;
                 if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
                 if (cc.render_tf->render_world_epoch == tcache.tcache_epoch) {
                     emit_rigid(rigid, cc.render_tf->render_world_slot);
                     continue;
                 }
-            } else if (cc.render_tf->game_object == rigid->game_object) {
+            } else if (!bcount ? (cc.render_tf->game_object == rigid->game_object)
+                               : (!cc.render_tf->is_destroyed() && cc.render_tf->instance_id == broot)) {
                 // Validate even rejected meshes once per pass. This keeps live slots
                 // stamped and handles parent motion and slots recycled while inactive.
                 const uint32_t slot = tcache.resolve_idx(cc.render_tf);
                 const uint32_t ver = tcache.world_ver_at(slot);
                 if (cc.world_ver != ver) {
-                    transform_aabb(tcache.world_at(slot), cc.lc, cc.le, cc.wc, cc.we);
+                    if (!bcount || cc.has_bounds) transform_aabb(tcache.world_at(slot), cc.lc, cc.le, cc.wc, cc.we);
                     cc.world_ver = ver;
                 }
                 cc.validated_pass_stamp = validation;
-                if (!cc.has_extents || frustum.intersects_aabb(cc.wc, cc.we)) emit_rigid(rigid, slot);
+                if ((!bcount || cc.has_bounds) && (!cc.has_extents || frustum.intersects_aabb(cc.wc, cc.we)))
+                    emit_rigid(rigid, slot);
                 continue;
             }
         }
@@ -918,7 +922,8 @@ void SceneCull::cull_meshes() {
         const bool tf_same = (cc.render_tf == t) && (cc.tf_is_null == (t == nullptr)) &&
                              (!t || cc.tf_creation == t->creation) && (cc.world_ver == wver);
 
-        cc.validated_pass_stamp = bcount == 0 && !rigid->has_custom_bounds ? validation : 0;
+        cc.validated_pass_stamp =
+            (bcount == 0 || (broot != 0 && t != nullptr)) && !rigid->has_custom_bounds ? validation : 0;
         Vector3 wc, we;
         bool has_extents = false;
         // After ResetLocalBounds the last world box can still describe the custom bounds.

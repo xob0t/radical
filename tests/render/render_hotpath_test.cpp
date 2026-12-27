@@ -12,9 +12,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -230,6 +232,22 @@ bool same_recorded_draw(const RecordedDraw& a, const RecordedDraw& b, const char
     }
     if (a.cbs != b.cbs) {
         std::printf("  [%s] CB bytes mismatch (a=%zu cbs, b=%zu cbs)\n", label, a.cbs.size(), b.cbs.size());
+        for (const auto& [k, va] : a.cbs) {
+            auto it = b.cbs.find(k);
+            if (it == b.cbs.end()) {
+                std::printf("    missing in b: stage=%d slot=%d\n", k.first, k.second);
+            } else if (va != it->second) {
+                std::printf("    stage=%d slot=%d differs (size %zu vs %zu):", k.first, k.second, va.size(), it->second.size());
+                for (size_t i = 0; i + 4 <= std::min(va.size(), it->second.size()); i += 4) {
+                    float fa, fb;
+                    std::memcpy(&fa, va.data() + i, 4);
+                    std::memcpy(&fb, it->second.data() + i, 4);
+                    if (std::memcmp(va.data() + i, it->second.data() + i, 4) != 0)
+                        std::printf(" [%zu: %.6g vs %.6g]", i, fa, fb);
+                }
+                std::printf("\n");
+            }
+        }
         return false;
     }
     if (a.textures != b.textures) {
@@ -1852,6 +1870,751 @@ void test_transform_world_cache_sweep_with_mid_pass_invalidation() {
     }
 }
 
+// 9. PropertySheet::value_version() split & global_properties() 64-entry GlobalChangeTracker:
+//    - PropertySheet stays compact (<= 40 bytes) so Material stays <= 192 bytes.
+//    - Pure Texture* swaps on existing texture slots leave value_version() unchanged.
+//    - GlobalChangeTracker handles 64 disjoint writes, memoized bloom, overflow fallback,
+//      and per-slot value versions across updates/inserts/erases.
+void test_property_sheet_value_version_and_global_tracker() {
+    static_assert(sizeof(PropertySheet) <= 40, "PropertySheet must stay compact (<= 40 bytes)");
+
+    Texture2D tex_a, tex_b;
+    init_tex2d(tex_a, 8, 8);
+    init_tex2d(tex_b, 16, 16);
+
+    const int32_t p_tex = property_id("_HotTestTexSwap");
+    const int32_t p_f1 = property_id("_HotTestFloatA");
+    const int32_t p_v = property_id("_HotTestVec");
+    const int32_t p_m = property_id("_HotTestMat");
+
+    PropertySheet local;
+    local.set_texture(p_tex, &tex_a);
+    const uint64_t v0 = local.version();
+    const uint64_t vv0 = local.value_version();
+    const uint64_t tv0 = local.texture_version();
+    const uint64_t lv0 = local.layout_version();
+
+    // Pure texture pointer swap on an existing Texture slot: bumps version & texture_version, NOT value_version.
+    local.set_texture(p_tex, &tex_b);
+    expect(local.version() != v0 && local.texture_version() != tv0,
+           "props value_version: texture pointer swap bumps version and texture_version");
+    expect_eq(local.value_version(), vv0,
+              "props value_version: pure texture pointer swap keeps value_version unchanged");
+    expect_eq(local.layout_version(), lv0,
+              "props value_version: pure texture pointer swap keeps layout_version unchanged");
+
+    // set_texture_st DOES bump value_version (shader CBs read _ST).
+    const float st2[4] = {2.0f, 3.0f, 0.5f, 0.25f};
+    local.set_texture_st(p_tex, st2);
+    expect(local.value_version() != vv0, "props value_version: set_texture_st bumps value_version");
+
+    // set_value with same _ST and different Texture* leaves value_version unchanged.
+    const uint64_t vv_st = local.value_version();
+    PropValue pv_tex;
+    pv_tex.set_texture(&tex_a, st2);
+    local.set_value(p_tex, pv_tex);
+    expect_eq(local.value_version(), vv_st,
+              "props value_version: set_value texture swap with identical _ST keeps value_version unchanged");
+
+    // Scalar/vector/matrix/type-change/erase/clear all bump value_version.
+    local.set_float(p_f1, 1.25f);
+    expect(local.value_version() != vv_st, "props value_version: set_float bumps value_version");
+    const uint64_t vv_f = local.value_version();
+    const float vec4[4] = {1, 2, 3, 4};
+    local.set_vector(p_v, vec4);
+    expect(local.value_version() != vv_f, "props value_version: set_vector bumps value_version");
+    const uint64_t vv_v = local.value_version();
+    const float mat16[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    local.set_matrix(p_m, mat16);
+    expect(local.value_version() != vv_v, "props value_version: set_matrix bumps value_version");
+    const uint64_t vv_m = local.value_version();
+    local.set_float(p_tex, 3.0f);  // type change Texture -> Float
+    expect(local.value_version() != vv_m, "props value_version: Texture->Float type change bumps value_version");
+    const uint64_t vv_tc = local.value_version();
+    local.erase(p_f1);
+    expect(local.value_version() != vv_tc, "props value_version: erase bumps value_version");
+    const uint64_t vv_er = local.value_version();
+    local.clear();
+    expect(local.value_version() != vv_er, "props value_version: clear bumps value_version");
+
+    // GlobalChangeTracker (only active on global_properties()):
+    PropertySheet& gp = global_properties();
+    const int32_t g_watched = property_id("_HotGlobalWatchedProp");
+    const int32_t g_other = property_id("_HotGlobalUnrelatedChurn");
+    const int32_t g_tex = property_id("_HotGlobalTexOnly");
+    gp.set_float(g_watched, 10.0f);
+    gp.set_float(g_other, 0.0f);
+    gp.set_texture(g_tex, &tex_a);
+
+    const uint64_t watched_bloom = PropertySheet::prop_bloom_bit(g_watched);
+    const size_t watched_idx = gp.find_index(g_watched);
+    expect(watched_idx != SIZE_MAX, "global tracker: watched slot exists");
+    const uint64_t watched_sv0 = gp.slot_value_version(watched_idx);
+    const uint64_t gvv0 = gp.value_version();
+
+    // Pure global texture swap does not bump global value_version.
+    gp.set_texture(g_tex, &tex_b);
+    expect_eq(gp.value_version(), gvv0, "global tracker: pure texture swap keeps global value_version unchanged");
+
+    // 40 unrelated scalar writes (< 64-entry ring): disjoint check must return true (twice to exercise memo cache).
+    // Note: choose an unrelated prop whose bloom bit differs from watched_bloom.
+    int32_t g_disjoint = g_other;
+    for (int k = 0; k < 256 && (PropertySheet::prop_bloom_bit(g_disjoint) & watched_bloom) != 0; ++k) {
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "_HotGlobalDisjoint_%d", k);
+        g_disjoint = property_id(buf);
+    }
+    gp.set_float(g_disjoint, 1.0f);
+    const uint64_t gvv_base = gp.value_version();
+    for (int k = 0; k < 40; ++k) gp.set_float(g_disjoint, float(k + 2));
+    expect(gp.recent_value_changes_disjoint(gvv_base, watched_bloom),
+           "global tracker: 40 disjoint writes report disjoint (first query)");
+    expect(gp.recent_value_changes_disjoint(gvv_base, watched_bloom),
+           "global tracker: 40 disjoint writes report disjoint (memoized query)");
+    expect_eq(gp.slot_value_version(gp.find_index(g_watched)), watched_sv0,
+              "global tracker: untouched slot_value_version stays constant under unrelated churn");
+
+    // Overflowing the 64-entry ring (> 64 writes) must conservatively report false, while slot_value_version
+    // still proves the watched slot did not change.
+    for (int k = 0; k < 30; ++k) gp.set_float(g_disjoint, float(k + 100));
+    expect(!gp.recent_value_changes_disjoint(gvv_base, watched_bloom),
+           "global tracker: >64 writes conservatively falls back (not disjoint)");
+    expect_eq(gp.slot_value_version(gp.find_index(g_watched)), watched_sv0,
+              "global tracker: untouched slot_value_version still constant after ring overflow");
+
+    // Writing the watched prop itself makes disjoint false and advances its slot_value_version.
+    const uint64_t gvv_pre_hit = gp.value_version();
+    gp.set_float(g_watched, 20.0f);
+    expect(!gp.recent_value_changes_disjoint(gvv_pre_hit, watched_bloom),
+           "global tracker: write to watched prop is detected as non-disjoint");
+    expect(gp.slot_value_version(gp.find_index(g_watched)) != watched_sv0,
+           "global tracker: write to watched prop advances its slot_value_version");
+
+    gp.erase(g_watched);
+    gp.erase(g_other);
+    gp.erase(g_tex);
+    if (g_disjoint != g_other) gp.erase(g_disjoint);
+}
+
+// 10. MaterialEquivTable single-rep eviction & lazy stale-rep validation:
+//     Animated materials mutating every frame must NOT reset the table or invalidate static materials,
+//     and mutating a bucket representative before its own lookup must not cause false matches.
+void test_material_draw_equiv_single_rep_eviction() {
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    const int32_t p_val = property_id("_EquivTestVal");
+
+    auto* static_a1 = new Material();
+    auto* static_a2 = new Material();
+    auto* static_a3 = new Material();
+    auto* animated = new Material();
+    for (Material* m : {static_a1, static_a2, static_a3, animated}) {
+        m->shader = &shader;
+        m->render_queue = 2000;
+    }
+    static_a1->props.set_float(p_val, 1.0f);
+    static_a2->props.set_float(p_val, 1.0f);
+    static_a3->props.set_float(p_val, 1.0f);
+    animated->props.set_float(p_val, 100.0f);
+
+    const uint32_t id_a1 = material_draw_equiv_id(static_a1);
+    const uint32_t id_a2 = material_draw_equiv_id(static_a2);
+    const uint32_t id_anim0 = material_draw_equiv_id(animated);
+    expect(id_a1 != 0 && id_a1 == id_a2 && id_anim0 != 0 && id_anim0 != id_a1,
+           "equiv table: equivalent static materials share id, distinct animated material differs");
+
+    // Mutate `animated` 100 times: static_a1/a2 must keep exact cached equiv_id (no table reset!).
+    for (int i = 1; i <= 100; ++i) {
+        animated->props.set_float(p_val, 100.0f + float(i));
+        const uint32_t id_i = material_draw_equiv_id(animated);
+        expect(id_i != 0 && id_i != id_a1, "equiv table: animated mutation gets distinct id");
+    }
+    expect_eq(material_draw_equiv_id(static_a1), id_a1,
+              "equiv table: static_a1 preserves equiv_id across 100 animated material mutations");
+    expect_eq(material_draw_equiv_id(static_a2), id_a2,
+              "equiv table: static_a2 preserves equiv_id across 100 animated material mutations");
+
+    // Mutate representative `static_a1` WITHOUT re-querying `static_a1` first.
+    // Querying `static_a3` (which still has val=1.0f) must lazily evict stale `static_a1` and NOT
+    // match `static_a1`'s new value; querying `static_a1` later must give a brand-new id != static_a3.
+    static_a1->props.set_float(p_val, 2.0f);
+    const uint32_t id_a3 = material_draw_equiv_id(static_a3);
+    const uint32_t id_a1_new = material_draw_equiv_id(static_a1);
+    expect(id_a3 != 0 && id_a1_new != 0 && id_a1_new != id_a3,
+           "equiv table: lazy stale-rep eviction prevents false match after rep mutates");
+
+    // Retiring a representative (`static_a3`) must not break unrelated cached materials (`static_a1`).
+    retire_object(static_a3);
+    expect_eq(material_draw_equiv_id(static_a1), id_a1_new,
+              "equiv table: retiring another representative preserves static_a1 equiv_id");
+
+    for (Object* o : std::initializer_list<Object*>{static_a1, static_a2, animated}) retire_object(o);
+    flush_graveyard();
+}
+
+// 11. LegacyPrepassCache single-pass split lightmap ST/HDR patching + global churn invariance:
+//     Changing unity_LightmapST across meshes (VS CB 0) and churning unrelated global floats must
+//     leave PS CB 0's version untouched so Vita GXM's fragment UB skip & UbPackCache stay hot.
+void test_legacy_prepass_split_lm_patching_and_global_churn(SpyDevice& spy) {
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    shader.data->render_queue = 2000;
+    shader.data->keyword_names = {"LIGHTMAP_ON"};
+    auto& sub = shader.data->subshaders.emplace_back();
+
+    const int32_t p_mvp = property_id("unity_MatrixMVP");
+    const int32_t p_lm_st = property_id("unity_LightmapST");
+    const int32_t p_lm_hdr = property_id("unity_Lightmap_HDR");
+    const int32_t p_lm_tex = property_id("unity_Lightmap");
+    const int32_t p_col = property_id("_Color");
+
+    // Pass 0: PrePassBase (opaque ZWrite On, LessEqual)
+    {
+        auto& base = sub.passes.emplace_back();
+        base.tags["LightMode"] = "PrePassBase";
+        base.state.zwrite.value = 1.0f;
+        base.state.ztest.value = 4.0f;  // LessEqual
+        base.state.cull.value = 2.0f;
+        auto& bvs = base.vs.variants.emplace_back();
+        bvs.program = std::make_shared<SlotProg>();
+        bvs.program->stage = gfx::Stage::Vertex;
+        bvs.cbs.push_back({-1, "", 0, 64, {{p_mvp, "unity_MatrixMVP", 0, 0, 4, 4, true}}});
+        auto& bps = base.ps.variants.emplace_back();
+        bps.program = std::make_shared<SlotProg>();
+        bps.program->stage = gfx::Stage::Fragment;
+    }
+    // Pass 1: PrePassFinal (single-pass eligible: does not sample _LightBuffer or _CameraNormalsTexture)
+    {
+        auto& fin = sub.passes.emplace_back();
+        fin.tags["LightMode"] = "PrePassFinal";
+        fin.state.zwrite.value = 0.0f;
+        fin.state.ztest.value = 3.0f;  // Equal (single-pass folds PrePassBase LessEqual + ZWrite)
+        fin.state.cull.value = 2.0f;
+        auto make_final_var = [&](bool lm_on) {
+            auto& fvs = fin.vs.variants.emplace_back();
+            fvs.program = std::make_shared<SlotProg>();
+            fvs.program->stage = gfx::Stage::Vertex;
+            if (lm_on) fvs.keywords.push_back(0);
+            CBLayout vcb{-1, "", 0, 80, {{p_mvp, "unity_MatrixMVP", 0, 0, 4, 4, true}}};
+            if (lm_on) vcb.params.push_back({p_lm_st, "unity_LightmapST", 64, 0, 4});
+            fvs.cbs.push_back(std::move(vcb));
+
+            auto& fps = fin.ps.variants.emplace_back();
+            fps.program = std::make_shared<SlotProg>();
+            fps.program->stage = gfx::Stage::Fragment;
+            if (lm_on) fps.keywords.push_back(0);
+            CBLayout pcb{-1, "", 0, 32, {{p_col, "_Color", 0, 0, 4}}};
+            if (lm_on) {
+                pcb.params.push_back({p_lm_hdr, "unity_Lightmap_HDR", 16, 0, 4});
+                fps.textures.push_back({p_lm_tex, "unity_Lightmap", 0, 0});
+            }
+            fps.cbs.push_back(std::move(pcb));
+        };
+        make_final_var(false);
+        make_final_var(true);
+    }
+
+    Material mat;
+    mat.shader = &shader;
+    mat.render_queue = 2000;
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    mat.props.set_vector(p_col, white);
+
+    Mesh mesh;
+    init_mesh(mesh);
+
+    Texture2D lm_tex;
+    init_tex2d(lm_tex, 32, 32);
+    const std::vector<LightmapData> saved_lms = lightmaps();
+    const int saved_lm_mode = lightmaps_mode();
+    set_lightmaps({{lm_tex.instance_id, 0, 0}});
+    set_lightmaps_mode(0);
+
+    Camera cam;
+    cam.rendering_path = Camera::DeferredLighting;
+    cam.orthographic = false;
+    cam.allow_hdr = false;
+    GameObject cam_go;
+    Transform cam_tf;
+    cam_go.add_component(&cam_tf);
+    cam_go.add_component(&cam);
+
+    GameObject go1, go2;
+    Transform tf1, tf2;
+    MeshFilter mf1, mf2;
+    MeshRenderer mr1, mr2;
+    go1.add_component(&tf1);
+    go1.add_component(&mf1);
+    go1.add_component(&mr1);
+    go2.add_component(&tf2);
+    go2.add_component(&mf2);
+    go2.add_component(&mr2);
+    mf1.shared_mesh = &mesh;
+    mf2.shared_mesh = &mesh;
+    mr1.set_shared_material(0, &mat);
+    mr2.set_shared_material(0, &mat);
+    mr1.set_lightmap({0, {0.5f, 0.5f, 0.0f, 0.0f}});
+    mr2.set_lightmap({0, {0.25f, 0.25f, 0.5f, 0.75f}});
+
+    const int32_t g_unrelated = property_id("_LegacyPrepassUnrelatedGlobal");
+    Camera* saved_cur = detail::g_current;
+    detail::g_current = &cam;
+    set_render_matrices(Matrix4::identity(), Matrix4::identity(), Matrix4::identity());
+
+    LightTarget lt;
+    ScopedLightTarget scoped_lt(&lt);
+    spy.reset_recording();
+    lt.renderer = &mr1;
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+    expect_eq(spy.draws.size(), size_t(1), "legacy prepass split lm: single-pass emits 1 draw for mr1");
+    const uint64_t ps_ver1 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    const uint64_t vs_ver1 = spy.draws[0].cb_versions.at({int(gfx::Stage::Vertex), 0});
+    expect(ps_ver1 != 0 && vs_ver1 != 0, "legacy prepass split lm: mr1 has non-zero VS and PS CB versions");
+    expect_eq(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}), lm_tex.gpu(),
+              "legacy prepass split lm: mr1 binds lightmap texture");
+    {
+        const auto& vcb = spy.draws[0].cbs.at({int(gfx::Stage::Vertex), 0});
+        expect(std::fabs(read_f32(vcb, 64) - 0.5f) < 1e-6f && std::fabs(read_f32(vcb, 72) - 0.0f) < 1e-6f,
+               "legacy prepass split lm: mr1 unity_LightmapST matches");
+    }
+
+    // Churn 30 unrelated global floats between draws (typical frame global churn).
+    for (int k = 0; k < 30; ++k) global_properties().set_float(g_unrelated, float(k + 1));
+
+    // Draw mr2 with DIFFERENT unity_LightmapST, SAME lightmap texture & HDR params!
+    spy.reset_recording();
+    lt.renderer = &mr2;
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+    expect_eq(spy.draws.size(), size_t(1), "legacy prepass split lm: single-pass emits 1 draw for mr2");
+    const uint64_t ps_ver2 = spy.draws[0].cb_versions.at({int(gfx::Stage::Fragment), 0});
+    const uint64_t vs_ver2 = spy.draws[0].cb_versions.at({int(gfx::Stage::Vertex), 0});
+    expect(vs_ver2 != vs_ver1, "legacy prepass split lm: different unity_LightmapST bumps VS CB version");
+    expect_eq(ps_ver2, ps_ver1,
+              "legacy prepass split lm: PS CB 0 version stays IDENTICAL across ST change + 30 global float writes");
+    {
+        const auto& vcb = spy.draws[0].cbs.at({int(gfx::Stage::Vertex), 0});
+        expect(std::fabs(read_f32(vcb, 64) - 0.25f) < 1e-6f && std::fabs(read_f32(vcb, 72) - 0.5f) < 1e-6f &&
+                   std::fabs(read_f32(vcb, 76) - 0.75f) < 1e-6f,
+               "legacy prepass split lm: mr2 unity_LightmapST updated accurately");
+    }
+
+    // Verify clone_material_pass_caches preserves LegacyPrepassCache + opaque_coalesce_state_dynamic cleanly.
+    expect(detail::material_is_opaque_coalesceable(&mat), "legacy prepass: opaque material is coalesceable");
+    Material cloned;
+    cloned.shader = &shader;
+    cloned.render_queue = 2000;
+    cloned.props = mat.props;
+    clone_material_pass_caches(mat, cloned);
+    expect(detail::material_is_opaque_coalesceable(&cloned),
+           "legacy prepass: cloned material preserves opaque_coalesceable cache");
+    spy.reset_recording();
+    lt.renderer = &mr1;
+    submit_mesh_draw(&mesh, 0, Matrix4::identity(), &cloned, nullptr);
+    expect_eq(spy.draws.size(), size_t(1), "legacy prepass: cloned material draws cleanly on cached path");
+
+    // Clean up global & camera state.
+    global_properties().erase(g_unrelated);
+    detail::g_current = saved_cur;
+    set_render_matrices(Matrix4::identity(), Matrix4::identity(), Matrix4::identity());
+    set_lightmaps(saved_lms);
+    set_lightmaps_mode(saved_lm_mode);
+}
+
+// 12. Graphics.Blit cached PassDrawPlan fast path (try_submit_blit_pass_plan):
+//     - Full-rect blit hits fast path without mutating g_gl matrices or rebuilding PassDrawPlan.
+//     - Swapping _MainTex resolution updates _MainTex_TexelSize and texture binding.
+//     - Explicit pass selection & multi-pass (-1) match draw_immediate_raw slow path byte-for-byte.
+//     - GrabPass cleanly falls back without incrementing blit_fast_path_hits_for_test().
+void test_blit_pass_plan_fast_path(SpyDevice& spy) {
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    auto& sub = shader.data->subshaders.emplace_back();
+
+    const int32_t p_mvp = property_id("unity_MatrixMVP");
+    const int32_t p_main = property_id("_MainTex");
+    const int32_t p_main_ts = property_id("_MainTex_TexelSize");
+    const int32_t p_tint = property_id("_Tint");
+
+    for (int pi = 0; pi < 2; ++pi) {
+        auto& pass = sub.passes.emplace_back();
+        pass.type = 0;
+        pass.state.zwrite.value = 0.0f;
+        pass.state.ztest.value = 8.0f;
+        pass.state.cull.value = 0.0f;
+        auto& vs = pass.vs.variants.emplace_back();
+        vs.program = std::make_shared<SlotProg>();
+        vs.program->stage = gfx::Stage::Vertex;
+        vs.cbs.push_back({-1, "", 0, 64, {{p_mvp, "unity_MatrixMVP", 0, 0, 4, 4, true}}});
+        auto& ps = pass.ps.variants.emplace_back();
+        ps.program = std::make_shared<SlotProg>();
+        ps.program->stage = gfx::Stage::Fragment;
+        ps.cbs.push_back({-1, "", 0, 32, {{p_main_ts, "_MainTex_TexelSize", 0, 0, 4}, {p_tint, "_Tint", 16, 0, 4}}});
+        ps.textures.push_back({p_main, "_MainTex", 0, 0});
+    }
+
+    Material mat;
+    mat.shader = &shader;
+    const float tint[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    mat.props.set_vector(p_tint, tint);
+
+    Texture2D src_a, src_b;
+    init_tex2d(src_a, 64, 32);
+    init_tex2d(src_b, 128, 64);
+
+    RenderTexture dst;
+    dst.width = 64;
+    dst.height = 64;
+    dst.color_format = fmt::R8G8B8A8_UNorm;
+    dst.depth_format = fmt::None;
+    expect(dst.create(), "blit fast path: dst RenderTexture created");
+
+    // Sentinel g_gl matrices that fast-path blit must leave untouched!
+    Matrix4 sent_v = Matrix4::identity(), sent_p = Matrix4::identity(), sent_w = Matrix4::identity();
+    sent_v.m[12] = 7.0f;
+    sent_p.m[13] = 8.0f;
+    sent_w.m[14] = 9.0f;
+    set_render_matrices(sent_v, sent_p, sent_w);
+
+    const uint64_t hits0 = detail::blit_fast_path_hits_for_test();
+    spy.reset_recording();
+    blit(&src_a, &dst, &mat, 0);
+    expect_eq(detail::blit_fast_path_hits_for_test(), hits0 + 1, "blit fast path: pass 0 hits fast path");
+    expect_eq(spy.draws.size(), size_t(1), "blit fast path: pass 0 emits 1 draw");
+    expect_eq(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}), src_a.gpu(),
+              "blit fast path: pass 0 binds src_a");
+    {
+        const auto& pcb = spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0});
+        expect(std::fabs(read_f32(pcb, 0) - 1.0f / 64.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 4) - 1.0f / 32.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 8) - 64.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 12) - 32.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 16) - 0.25f) < 1e-6f,
+               "blit fast path: _MainTex_TexelSize and _Tint match src_a (64x32)");
+    }
+
+    // Verify g_gl was NOT clobbered.
+    Matrix4 out_v, out_p, out_w;
+    get_render_matrices(out_v, out_p, out_w);
+    expect(std::memcmp(out_v.m, sent_v.m, 64) == 0 && std::memcmp(out_p.m, sent_p.m, 64) == 0 &&
+               std::memcmp(out_w.m, sent_w.m, 64) == 0,
+           "blit fast path: scene g_gl view/proj/world untouched");
+
+    // Second blit with different resolution src_b (128x64): ZERO PassDrawPlan rebuilds, updated tex & texel size!
+    const uint64_t builds_before = detail::pass_draw_plan_builds_for_test();
+    spy.reset_recording();
+    blit(&src_b, &dst, &mat, 0);
+    expect_eq(detail::pass_draw_plan_builds_for_test(), builds_before,
+              "blit fast path: swapping _MainTex resolution causes ZERO PassDrawPlan rebuilds");
+    expect_eq(spy.draws[0].textures.at({int(gfx::Stage::Fragment), 0}), src_b.gpu(),
+              "blit fast path: pass 0 rebinds src_b");
+    {
+        const auto& pcb = spy.draws[0].cbs.at({int(gfx::Stage::Fragment), 0});
+        expect(std::fabs(read_f32(pcb, 0) - 1.0f / 128.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 4) - 1.0f / 64.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 8) - 128.0f) < 1e-6f &&
+                   std::fabs(read_f32(pcb, 12) - 64.0f) < 1e-6f,
+               "blit fast path: _MainTex_TexelSize updates to src_b (128x64)");
+    }
+
+    // Multi-pass blit (pass = -1): emits both passes and matches reference draw_pass byte-for-byte.
+    spy.reset_recording();
+    blit(&src_a, &dst, &mat, -1);
+    expect_eq(spy.draws.size(), size_t(2), "blit fast path: pass=-1 emits both passes");
+    const std::vector<RecordedDraw> fast_draws = spy.draws;
+
+    {
+        // Reference slow path using detail::draw_pass under the exact ortho(0,1,0,1,-1,100) blit matrices.
+        Matrix4 rv, rp, rw;
+        get_render_matrices(rv, rp, rw);
+        set_render_matrices(Matrix4::identity(), Matrix4::ortho(0, 1, 0, 1, -1, 100), Matrix4::identity());
+        spy.reset_recording();
+        gfx::DrawCall dummy_call;
+        dummy_call.index_count = 6;
+        detail::DrawEnv env = detail::make_env(Matrix4::identity());
+        detail::Props ref_props{nullptr, &mat.props, mat.shader->data.get()};
+        for (const ShaderPass& sp : mat.shader->data->subshaders[0].passes) {
+            detail::draw_pass(*mat.shader->data, sp, ref_props, mat.keywords, env, dummy_call);
+        }
+        set_render_matrices(rv, rp, rw);
+        expect_eq(spy.draws.size(), fast_draws.size(), "blit parity: reference draw_pass emits same draw count");
+        if (spy.draws.size() == fast_draws.size()) {
+            for (size_t i = 0; i < fast_draws.size(); ++i) {
+                expect(same_recorded_draw(fast_draws[i], spy.draws[i], "blit parity"),
+                       "blit parity: fast path matches reference draw_pass byte-for-byte");
+            }
+        }
+    }
+
+    // GrabPass shader falls back cleanly without incrementing blit_fast_path_hits_for_test().
+    Shader grab_shader;
+    grab_shader.data = std::make_shared<ShaderData>();
+    grab_shader.data->ok = true;
+    auto& gsub = grab_shader.data->subshaders.emplace_back();
+    auto& gp = gsub.passes.emplace_back();
+    gp.type = 2;  // GrabPass
+    Material grab_mat;
+    grab_mat.shader = &grab_shader;
+    const uint64_t hits_before_grab = detail::blit_fast_path_hits_for_test();
+    blit(&src_a, &dst, &grab_mat, -1);
+    expect_eq(detail::blit_fast_path_hits_for_test(), hits_before_grab,
+              "blit fast path: GrabPass shader falls back cleanly");
+}
+
+// 13. Rooted static-batched MeshRenderer (batch_count > 0 && batch_root_id != 0) shares validated_pass_stamp
+//     across cameras when static and updates world bounds when the batch root Transform moves.
+void test_rooted_static_batch_cull_cache() {
+    using namespace radical::render::detail;
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    shader.data->render_queue = 2000;
+    auto& pass = shader.data->subshaders.emplace_back().passes.emplace_back();
+    pass.vs.variants.emplace_back().program = std::make_shared<SlotProg>();
+    pass.ps.variants.emplace_back().program = std::make_shared<SlotProg>();
+    Material mat;
+    mat.shader = &shader;
+    Mesh mesh;
+    init_mesh(mesh);
+
+    GameObject root_go;
+    Transform root_tf;
+    root_go.add_component(&root_tf);
+
+    GameObject go;
+    go.layer = 25;
+    Transform tf;
+    MeshFilter mf;
+    MeshRenderer mr;
+    go.add_component(&tf);
+    go.add_component(&mf);
+    go.add_component(&mr);
+    mf.shared_mesh = &mesh;
+    mr.set_shared_material(0, &mat);
+    mr.first_submesh = 0;
+    mr.batch_count = 1;
+    mr.batch_root_id = root_tf.instance_id;
+
+    GameObject cam_go;
+    Transform eye;
+    Camera cam1, cam2;
+    cam_go.add_component(&eye);
+    cam_go.add_component(&cam1);
+    cam_go.add_component(&cam2);
+    for (auto* c : {&cam1, &cam2}) {
+        c->culling_mask = 1u << 25;
+        c->orthographic = true;
+        c->orthographic_size = 5;
+        c->aspect = 1;
+    }
+    auto visible = [&](Camera* c) {
+        bool found = false;
+        const std::function<bool()> inspect = [&] {
+            if (g_cull_visible_list)
+                for (auto& d : *g_cull_visible_list) found |= (d.obj == &mr);
+            return false;
+        };
+        render_camera_scene_components(c, 77, &inspect);
+        return found;
+    };
+
+    root_tf.set_local_position({100, 0, 5});
+    expect(!visible(&cam1), "rooted static batch: culled outside cam1 frustum");
+    const uint64_t stamp = mr.cull_cache.validated_pass_stamp;
+    expect(stamp != 0 && !visible(&cam2) && mr.cull_cache.validated_pass_stamp == stamp,
+           "rooted static batch: shares validated_pass_stamp across cameras");
+    cam2.orthographic_size = 150;
+    expect(visible(&cam2), "rooted static batch: wider cam2 frustum sees cached AABB");
+    root_tf.set_local_position({0, 0, 5});
+    expect(visible(&cam1) && mr.cull_cache.validated_pass_stamp != stamp,
+           "rooted static batch: moving batch_root transform updates AABB and stamp");
+}
+
+// Optional microbenchmark (RADICAL_HOTPATH_BENCH=1) measuring CPU ns/call for key hot paths.
+void maybe_run_hotpath_bench(SpyDevice& spy) {
+    const char* env = std::getenv("RADICAL_HOTPATH_BENCH");
+    if (!env || env[0] != '1') return;
+
+    // 1. Graphics.Blit fast path vs slow path (RADICAL_DRAW_PLAN=0).
+    {
+        Shader shader;
+        shader.data = std::make_shared<ShaderData>();
+        shader.data->ok = true;
+        auto& pass = shader.data->subshaders.emplace_back().passes.emplace_back();
+        const int32_t p_mvp = property_id("unity_MatrixMVP");
+        const int32_t p_main = property_id("_MainTex");
+        const int32_t p_main_ts = property_id("_MainTex_TexelSize");
+        const int32_t p_tint = property_id("_Tint");
+        auto& vs = pass.vs.variants.emplace_back();
+        vs.program = std::make_shared<SlotProg>();
+        vs.program->stage = gfx::Stage::Vertex;
+        vs.cbs.push_back({-1, "", 0, 64, {{p_mvp, "unity_MatrixMVP", 0, 0, 4, 4, true}}});
+        auto& ps = pass.ps.variants.emplace_back();
+        ps.program = std::make_shared<SlotProg>();
+        ps.program->stage = gfx::Stage::Fragment;
+        ps.cbs.push_back({-1, "", 0, 32, {{p_main_ts, "_MainTex_TexelSize", 0, 0, 4}, {p_tint, "_Tint", 16, 0, 4}}});
+        ps.textures.push_back({p_main, "_MainTex", 0, 0});
+        Material mat;
+        mat.shader = &shader;
+        const float tint[4] = {1, 1, 1, 1};
+        mat.props.set_vector(p_tint, tint);
+        Texture2D src_a, src_b;
+        init_tex2d(src_a, 960, 544);
+        init_tex2d(src_b, 480, 272);
+        RenderTexture dst;
+        dst.width = 960;
+        dst.height = 544;
+        dst.color_format = fmt::R8G8B8A8_UNorm;
+        dst.depth_format = fmt::None;
+        dst.create();
+
+        spy.bench = true;
+        constexpr int kIters = 20000;
+        for (int i = 0; i < 64; ++i) blit((i & 1) ? &src_a : &src_b, &dst, &mat, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) blit((i & 1) ? &src_a : &src_b, &dst, &mat, 0);
+        const auto t1 = std::chrono::steady_clock::now();
+        spy.bench = false;
+
+        const double blit_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+        std::printf("[bench] Graphics.Blit: %.1f ns/call (fast_path_hits=%llu)\n",
+                    blit_ns, static_cast<unsigned long long>(detail::blit_fast_path_hits_for_test()));
+    }
+
+    // 2. LegacyPrepassCache single-pass lightmapped draws under 30 global float writes/frame + varying ST.
+    {
+        Shader shader;
+        shader.data = std::make_shared<ShaderData>();
+        shader.data->ok = true;
+        shader.data->render_queue = 2000;
+        shader.data->keyword_names = {"LIGHTMAP_ON"};
+        auto& sub = shader.data->subshaders.emplace_back();
+        const int32_t p_mvp = property_id("unity_MatrixMVP");
+        const int32_t p_lm_st = property_id("unity_LightmapST");
+        const int32_t p_lm_hdr = property_id("unity_Lightmap_HDR");
+        const int32_t p_lm_tex = property_id("unity_Lightmap");
+        const int32_t p_col = property_id("_Color");
+        const int32_t g_churn = property_id("_BenchGlobalChurn");
+        {
+            auto& base = sub.passes.emplace_back();
+            base.tags["LightMode"] = "PrePassBase";
+            base.state.zwrite.value = 1.0f;
+            base.state.ztest.value = 4.0f;
+            base.state.cull.value = 2.0f;
+            base.vs.variants.emplace_back().program = std::make_shared<SlotProg>();
+            base.ps.variants.emplace_back().program = std::make_shared<SlotProg>();
+        }
+        {
+            auto& fin = sub.passes.emplace_back();
+            fin.tags["LightMode"] = "PrePassFinal";
+            fin.state.zwrite.value = 0.0f;
+            fin.state.ztest.value = 3.0f;
+            fin.state.cull.value = 2.0f;
+            auto& fvs = fin.vs.variants.emplace_back();
+            fvs.program = std::make_shared<SlotProg>();
+            fvs.program->stage = gfx::Stage::Vertex;
+            fvs.keywords.push_back(0);
+            fvs.cbs.push_back({-1, "", 0, 80, {{p_mvp, "unity_MatrixMVP", 0, 0, 4, 4, true}, {p_lm_st, "unity_LightmapST", 64, 0, 4}}});
+            auto& fps = fin.ps.variants.emplace_back();
+            fps.program = std::make_shared<SlotProg>();
+            fps.program->stage = gfx::Stage::Fragment;
+            fps.keywords.push_back(0);
+            fps.cbs.push_back({-1, "", 0, 32, {{p_col, "_Color", 0, 0, 4}, {p_lm_hdr, "unity_Lightmap_HDR", 16, 0, 4}}});
+            fps.textures.push_back({p_lm_tex, "unity_Lightmap", 0, 0});
+        }
+        Material mat;
+        mat.shader = &shader;
+        mat.render_queue = 2000;
+        const float white[4] = {1, 1, 1, 1};
+        mat.props.set_vector(p_col, white);
+        Mesh mesh;
+        init_mesh(mesh);
+        Texture2D lm_tex;
+        init_tex2d(lm_tex, 64, 64);
+        const auto saved_lms = lightmaps();
+        set_lightmaps({{lm_tex.instance_id, 0, 0}});
+        Camera cam;
+        cam.rendering_path = Camera::DeferredLighting;
+        GameObject cam_go;
+        Transform cam_tf;
+        cam_go.add_component(&cam_tf);
+        cam_go.add_component(&cam);
+        MeshRenderer mrs[8];
+        for (int i = 0; i < 8; ++i) mrs[i].set_lightmap({0, {0.25f, 0.25f, 0.1f * i, 0.05f * i}});
+
+        Camera* saved_cur = detail::g_current;
+        detail::g_current = &cam;
+        set_render_matrices(Matrix4::identity(), Matrix4::identity(), Matrix4::identity());
+        LightTarget lt;
+        ScopedLightTarget scoped_lt(&lt);
+        spy.bench = true;
+        constexpr int kFrames = 1000;
+        constexpr int kDrawsPerFrame = 80;
+        for (int i = 0; i < 16; ++i) {
+            lt.renderer = &mrs[i & 7];
+            submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int f = 0; f < kFrames; ++f) {
+            for (int g = 0; g < 30; ++g) global_properties().set_float(g_churn, float(f * 30 + g));
+            for (int d = 0; d < kDrawsPerFrame; ++d) {
+                lt.renderer = &mrs[d & 7];
+                submit_mesh_draw(&mesh, 0, Matrix4::identity(), &mat, nullptr);
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        spy.bench = false;
+        global_properties().erase(g_churn);
+        detail::g_current = saved_cur;
+        set_render_matrices(Matrix4::identity(), Matrix4::identity(), Matrix4::identity());
+        set_lightmaps(saved_lms);
+
+        const double ns_per_draw = std::chrono::duration<double, std::nano>(t1 - t0).count() / (kFrames * kDrawsPerFrame);
+        std::printf("[bench] LegacyPrepass single-pass (varying ST + 30 global writes/f): %.1f ns/draw\n", ns_per_draw);
+    }
+
+    // 3. material_draw_equiv_id static lookup under animated-material churn (38 animated + 100 static/frame).
+    {
+        Shader shader;
+        shader.data = std::make_shared<ShaderData>();
+        shader.data->ok = true;
+        const int32_t p_val = property_id("_BenchEquivVal");
+        std::vector<Material*> statics(100), anims(38);
+        for (size_t i = 0; i < statics.size(); ++i) {
+            statics[i] = new Material();
+            statics[i]->shader = &shader;
+            statics[i]->props.set_float(p_val, float(i % 10));
+        }
+        for (size_t i = 0; i < anims.size(); ++i) {
+            anims[i] = new Material();
+            anims[i]->shader = &shader;
+            anims[i]->props.set_float(p_val, 1000.0f + float(i));
+        }
+        uint64_t sink = 0;
+        for (Material* m : statics) sink += material_draw_equiv_id(m);
+        for (Material* m : anims) sink += material_draw_equiv_id(m);
+
+        constexpr int kFrames = 500;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int f = 0; f < kFrames; ++f) {
+            for (size_t i = 0; i < anims.size(); ++i) {
+                anims[i]->props.set_float(p_val, 2000.0f + float(f * 38 + i));
+                sink += material_draw_equiv_id(anims[i]);
+            }
+            for (Material* m : statics) sink += material_draw_equiv_id(m);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us_per_frame = std::chrono::duration<double, std::micro>(t1 - t0).count() / kFrames;
+        std::printf("[bench] material_draw_equiv_id (38 animated + 100 static/f): %.2f us/frame (sink=%llu)\n",
+                    us_per_frame, static_cast<unsigned long long>(sink));
+        for (Material* m : statics) retire_object(m);
+        for (Material* m : anims) retire_object(m);
+        flush_graveyard();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1870,6 +2633,12 @@ int main() {
     test_shared_world_hints();
     test_ordinary_mesh_cameras_and_depth();
     test_transform_world_cache_sweep_with_mid_pass_invalidation();
+    test_property_sheet_value_version_and_global_tracker();
+    test_material_draw_equiv_single_rep_eviction();
+    test_legacy_prepass_split_lm_patching_and_global_churn(spy);
+    test_blit_pass_plan_fast_path(spy);
+    test_rooted_static_batch_cull_cache();
+    maybe_run_hotpath_bench(spy);
 
     set_device_for_test(nullptr);
     return radical::test::summary("render_hotpath");
