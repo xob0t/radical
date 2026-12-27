@@ -1066,7 +1066,7 @@ void send_all_impl(ActiveTickList& tick, const std::string& where) {
             }
         }
         const bool ok = (exc == nullptr);
-        report::note_message(slot, ok);
+        report::note_message_end(slot, ok);
         if (!ok) [[unlikely]] {
             managed::log_invoke_exception(method, exc, report::message_slot_name(slot));
         }
@@ -2973,14 +2973,21 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                                        HierarchyActivityScratch& sc, bool& has_physics2d, bool& has_directors) {
     if (!node) return;
     const uint32_t index = uint32_t(sc.tree.size());
+    Transform* const node_tr = node->transform();
+    const bool leaf_deactivate = in_active_branch && !activating && (!node_tr || node_tr->children.empty());
     if (in_active_branch) {
         sc.tree.push_back({node, node->instance_id});
+        if (leaf_deactivate) sc.tree[index].disable_order = ++sc.disable_order;
         for (Component* c : node->components) {
             if (!c || c->destroyed) continue;
             const ClassID cid = c->class_id;
             if (cid == ClassID::MonoBehaviour) {
                 auto* mb = static_cast<MonoBehaviour*>(c);
-                if (activating && !mb->destroying) sc.mbs.push_back({mb, mb->instance_id});
+                if (activating) {
+                    if (!mb->destroying) sc.mbs.push_back({mb, mb->instance_id});
+                } else if (leaf_deactivate && (mb->enabled_active || mb->has_coroutines)) {
+                    sc.mbs.push_back({mb, mb->instance_id});
+                }
             } else if (cid == ClassID::ParticleSystem) {
                 sc.particle_systems.push_back({static_cast<particles::ParticleSystem*>(c), c->instance_id, index});
             } else if (cid == ClassID::AudioSource) {
@@ -2999,6 +3006,12 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 has_physics2d = true;
             }
         }
+        if (leaf_deactivate) {
+#ifdef RADICAL_PHYSICS3D
+            physics3d::note_disabled(node);
+#endif
+            return;
+        }
     } else {
         if (walk_inactive_for_directors) sc.tree.push_back({node, node->instance_id});
         for (Component* c : node->components) {
@@ -3011,8 +3024,8 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
             }
         }
     }
-    if (Transform* t = node->transform()) {
-        for (Transform* ch : t->children) {
+    if (node_tr) {
+        for (Transform* ch : node_tr->children) {
             if (!ch || !ch->game_object) continue;
             const bool child_active = in_active_branch && ch->game_object->active_self();
             if (!child_active && !walk_inactive_for_unreconciled_ps && !walk_inactive_for_directors) continue;
@@ -3157,8 +3170,6 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
     for (const ParticleEntry& p : sc.particle_systems) {
         if (auto* ps = p.resolve(epoch0)) particles::reconcile(ps);
     }
-    const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
-
     auto run_directors = [&]() {
         for (const GoEntry& ge : sc.tree) {
             GameObject* g = resolve_go_fast(ge.go, ge.id, epoch0);
@@ -3191,17 +3202,20 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
         if (has_directors) run_directors();
         // Activation pass: scripts that transitioned inactive -> active, in execution order.
         if (!sc.mbs.empty()) {
+            const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
             sort_mbs_execution_order(sc.mbs);
             for (const MbEntry& e : sc.mbs) {
                 if (MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0)) awake_and_enable(mb);
             }
-        }
-        // If scripts added a director during Awake/OnEnable, reconcile it too.
-        if (class_generation(ClassID::PlayableDirector) != director_gen_before) {
-            run_directors();
-            if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0)) reset_inactive_directors_in_subtree(g_root);
+            // If scripts added a director during Awake/OnEnable, reconcile it too.
+            if (class_generation(ClassID::PlayableDirector) != director_gen_before) {
+                run_directors();
+                if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0))
+                    reset_inactive_directors_in_subtree(g_root);
+            }
         }
     } else {
+        const uint64_t director_gen_before = sc.mbs.empty() ? 0 : class_generation(ClassID::PlayableDirector);
         // Deactivation pass: scripts that transitioned active -> inactive, re-checking activeInHierarchy per component.
         for (const MbEntry& e : sc.mbs) {
             MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0);
@@ -3209,7 +3223,8 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
             stop_all_coroutines(mb);
             send_disable(mb);
         }
-        const bool director_gen_changed = class_generation(ClassID::PlayableDirector) != director_gen_before;
+        const bool director_gen_changed =
+            !sc.mbs.empty() && class_generation(ClassID::PlayableDirector) != director_gen_before;
         if (has_directors || director_gen_changed) {
             run_directors();
             if (director_gen_changed) {
@@ -3258,12 +3273,123 @@ void set_active(GameObject* go, bool active, bool from_animator) {
         go->set_active_self(active, from_animator);
         return;
     }
+    Transform* t = go->transform();
     // If an ancestor is inactive, toggling activeSelf changes no object's activeInHierarchy.
-    if (Transform* t = go->transform(); t && t->parent && t->parent->game_object &&
-        !active_in_hierarchy(t->parent->game_object)) {
+    if (t && t->parent && t->parent->game_object && !active_in_hierarchy(t->parent->game_object)) {
         go->set_active_self(active, from_animator);
         reset_inactive_directors_in_subtree(go);
         return;
+    }
+    // Leaf GameObject fast path: no children to traverse, no ActivityScratchScope pool traffic, and
+    // no particles::has_unreconciled() / PlayableDirector scan when none of those components sit on `go`.
+    if (!t || t->children.empty()) {
+        constexpr size_t kInlineMbs = 8;
+        MbEntry inline_mbs[kInlineMbs];
+        size_t mb_count = 0;
+        bool has_audio_or_nav = false;
+        bool use_general = false;
+        for (Component* c : go->components) {
+            if (!c || c->destroyed) continue;
+            const ClassID cid = c->class_id;
+            if (cid == ClassID::MonoBehaviour) {
+                auto* mb = static_cast<MonoBehaviour*>(c);
+                const bool want = active ? !mb->destroying : (mb->enabled_active || mb->has_coroutines);
+                if (want) {
+                    if (mb_count < kInlineMbs) inline_mbs[mb_count++] = {mb, mb->instance_id};
+                    else {
+                        use_general = true;
+                        break;
+                    }
+                }
+            } else if (cid == ClassID::AudioSource
+#ifdef RADICAL_NAVMESH
+                       || cid == ClassID::NavMeshAgent
+#endif
+            ) {
+                has_audio_or_nav = true;
+            } else if (cid == ClassID::ParticleSystem || cid == ClassID::PlayableDirector ||
+                       cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
+                use_general = true;
+                break;
+            }
+        }
+        if (!use_general) {
+            if (has_audio_or_nav) {
+                for (Component* c : go->components) {
+                    if (!c || c->destroyed) continue;
+                    const ClassID cid = c->class_id;
+                    if (cid == ClassID::AudioSource) {
+                        auto* src = static_cast<audio::AudioSourceComponent*>(c);
+                        if (active) audio::note_awake(src);
+                        else audio::stop_source(src);
+#ifdef RADICAL_NAVMESH
+                    } else if (cid == ClassID::NavMeshAgent) {
+                        if (!active) static_cast<navigation::Agent*>(c)->detach();
+#endif
+                    }
+                }
+            }
+#ifdef RADICAL_PHYSICS3D
+            if (!active) physics3d::note_disabled(go);
+#endif
+            const int32_t root_id = go->instance_id;
+            go->set_active_self(active, from_animator);
+            if (mb_count == 0) return;
+            const uint64_t epoch0 = graveyard_flush_epoch();
+            const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
+            if (active) {
+                if (mb_count > 1) {
+                    for (size_t i = 1; i < mb_count; i++) {
+                        const MbEntry key = inline_mbs[i];
+                        size_t j = i;
+                        while (j > 0 && activation_order_less(key.mb, inline_mbs[j - 1].mb)) {
+                            inline_mbs[j] = inline_mbs[j - 1];
+                            --j;
+                        }
+                        inline_mbs[j] = key;
+                    }
+                }
+                for (size_t i = 0; i < mb_count; i++) {
+                    if (MonoBehaviour* mb = resolve_mb_fast(inline_mbs[i].mb, inline_mbs[i].id, epoch0))
+                        awake_and_enable(mb);
+                }
+            } else {
+                for (size_t i = 0; i < mb_count; i++) {
+                    MonoBehaviour* mb = resolve_mb_fast(inline_mbs[i].mb, inline_mbs[i].id, epoch0);
+                    if (!mb || mb->destroying || !mb->game_object || active_in_hierarchy(mb->game_object)) continue;
+                    stop_all_coroutines(mb);
+                    send_disable(mb);
+                }
+            }
+            if (class_generation(ClassID::PlayableDirector) != director_gen_before) {
+                if (GameObject* g_root = resolve_go_fast(go, root_id, epoch0)) {
+                    if (!g_root->destroying) {
+                        const bool now_active = active_in_hierarchy(g_root);
+                        std::vector<DirectorEntry> dirs;
+                        for (Component* c : g_root->components) {
+                            if (c && !c->destroyed && c->class_id == ClassID::PlayableDirector)
+                                dirs.push_back({static_cast<PlayableDirector*>(c), c->instance_id});
+                        }
+                        for (const DirectorEntry& de : dirs) {
+                            PlayableDirector* pd = resolve_director_fast(de.pd, de.id, epoch0);
+                            if (!pd || pd->destroying || !pd->game_object) continue;
+                            if (now_active && active_in_hierarchy(pd->game_object)) {
+                                if (pd->enabled && pd->initial_state == 1 && pd->play_state == 0 &&
+                                    !pd->started_initial) {
+                                    pd->started_initial = true;
+                                    director_play(pd);
+                                }
+                            } else if (!now_active && !active_in_hierarchy(pd->game_object)) {
+                                director_deactivate(pd);
+                            }
+                        }
+                    }
+                    if (GameObject* g_after = resolve_go_fast(go, root_id, epoch0))
+                        reset_inactive_directors_in_subtree(g_after);
+                }
+            }
+            return;
+        }
     }
     ActivityScratchScope scratch_scope;
     HierarchyActivityScratch& sc = *scratch_scope.scratch;

@@ -1210,7 +1210,9 @@ bool fixed_velocity(const AudioSourceComponent& s) {
 
 float distance_gain(const SpatialSettings& p, float distance, float normalized) {
     if (p.rolloff == 2) {
-        if (p.rolloff_curve) return std::clamp(p.rolloff_curve->evaluate(normalized), 0.0f, 1.0f);
+        // SpatialSettings curves are immutable shared_ptr<const NativeAnimationCurve>, so evaluate_unlocked()
+        // avoids SpinRwMutex atomic lock_shared/unlock_shared on every active 3D source per frame.
+        if (p.rolloff_curve) return std::clamp(p.rolloff_curve->evaluate_unlocked(normalized), 0.0f, 1.0f);
         // Default custom curve on AddComponent: two flat tangents, 1 at zero to 0 at max.
         return 1 - normalized * normalized * (3 - 2 * normalized);
     }
@@ -1264,7 +1266,7 @@ inline bool spatial_settings_unchanged(const SourceMotion& motion, const AudioSo
 
 inline bool computes_zero_beyond_max(const SpatialSettings& p) {
     if (!(p.max_distance > 0.0f) || p.rolloff == 0) return false;  // Logarithmic continues past maxDistance
-    const float blend1 = p.blend_curve ? std::clamp(p.blend_curve->evaluate(1.0f), 0.0f, 1.0f) : p.blend;
+    const float blend1 = p.blend_curve ? std::clamp(p.blend_curve->evaluate_unlocked(1.0f), 0.0f, 1.0f) : p.blend;
     if (blend1 < 1.0f) return false;
     return distance_gain(p, p.max_distance, 1.0f) <= 0.0f;
 }
@@ -1339,10 +1341,10 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
         const Vector3 offset = sub(pos, listener.position);
         const float distance = length(offset);
         const float normalized = p.max_distance > 0 ? std::min(distance / p.max_distance, 1.0f) : 1;
-        if (p.zone_curve) mix = p.zone_curve->evaluate(normalized);
-        const float blend = p.blend_curve ? std::clamp(p.blend_curve->evaluate(normalized), 0.0f, 1.0f) : p.blend;
+        if (p.zone_curve) mix = p.zone_curve->evaluate_unlocked(normalized);
+        const float blend = p.blend_curve ? std::clamp(p.blend_curve->evaluate_unlocked(normalized), 0.0f, 1.0f) : p.blend;
         attenuation = (1 - blend) + blend * distance_gain(p, distance, normalized);
-        const float spread = p.spread_curve ? 360 * std::clamp(p.spread_curve->evaluate(normalized), 0.0f, 1.0f)
+        const float spread = p.spread_curve ? 360 * std::clamp(p.spread_curve->evaluate_unlocked(normalized), 0.0f, 1.0f)
                                             : p.spread;
         const bool zero_beyond_max = settings_same ? motion.cached_zero_beyond_max : computes_zero_beyond_max(p);
         pan = spatial_pan(listener, offset, distance, blend, spread, motion);

@@ -814,8 +814,11 @@ static BehaviourEnabled behaviour_enabled(intptr_t self) {
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_enabled_Injected(System.IntPtr)", bool, behaviour_get_enabled, (intptr_t self)) {
-    const BehaviourEnabled e = behaviour_enabled(self);
-    return e.component && e.get();
+    Object* o = object_from_ptr(self);
+    if (!o) return false;
+    if (__builtin_expect(class_is_behaviour_base(o->class_id), 1)) return static_cast<Behaviour*>(o)->enabled;
+    if (o->class_id == ClassID::Placeholder) return static_cast<Placeholder*>(o)->enabled > 0;
+    return false;
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::set_enabled_Injected(System.IntPtr,System.Boolean)", void, behaviour_set_enabled,
@@ -830,8 +833,17 @@ RADICAL_ICALL("UnityEngine.Behaviour::set_enabled_Injected(System.IntPtr,System.
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.IntPtr)", bool,
               behaviour_get_is_active_and_enabled, (intptr_t self)) {
-    const BehaviourEnabled e = behaviour_enabled(self);
-    return e.component && e.get() && player::active_in_hierarchy_for_scripts(e.component->game_object);
+    Object* o = object_from_ptr(self);
+    if (!o) return false;
+    if (__builtin_expect(class_is_behaviour_base(o->class_id), 1)) {
+        auto* b = static_cast<Behaviour*>(o);
+        return b->enabled && player::active_in_hierarchy_for_scripts(b->game_object);
+    }
+    if (o->class_id == ClassID::Placeholder) {
+        auto* p = static_cast<Placeholder*>(o);
+        return p->enabled > 0 && player::active_in_hierarchy_for_scripts(p->game_object);
+    }
+    return false;
 }
 
 // Earlier Unity bindings pass managed objects directly. Return the wrapper itself, never Unity 6's GCHandle.
@@ -948,17 +960,23 @@ RADICAL_DIRECT_GET("UnityEngine.GameObject::get_isStaticBatchable()", bool, game
                    game_object_get_is_static)
 RADICAL_DIRECT_VOID1("UnityEngine.GameObject::get_scene_Injected(UnityEngine.SceneManagement.Scene&)",
                      game_object_get_scene_direct, game_object_get_scene, int32_t*)
-RADICAL_DIRECT_GET_OBJ("UnityEngine.Component::get_gameObject()", component_game_object_direct, game_object_of)
+RADICAL_ICALL("UnityEngine.Component::get_gameObject()", Il2CppObject*, component_game_object_direct,
+              (Il2CppObject* self)) {
+    Component* c = object_cast<Component>(managed::cached_ptr(self));
+    return managed::wrapper_of(c ? c->game_object : nullptr);
+}
 
 RADICAL_ICALL("UnityEngine.Component::get_transform()", Il2CppObject*, component_transform_direct,
               (Il2CppObject* self)) {
-    auto* go = game_object_of(managed::cached_ptr(self));
+    Component* c = object_cast<Component>(managed::cached_ptr(self));
+    GameObject* go = c ? c->game_object : nullptr;
     return managed::wrapper_of(go ? go->transform() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_transform()", Il2CppObject*, game_object_transform_direct,
               (Il2CppObject* self)) {
-    return component_transform_direct(self);
+    GameObject* go = object_cast<GameObject>(managed::cached_ptr(self));
+    return managed::wrapper_of(go ? go->transform() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::GetComponent(System.Type)", Il2CppObject*, game_object_component_direct,
@@ -2266,11 +2284,57 @@ RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(System.IntPtr,UnityEngine
             rect->height - float(ro->top + ro->bottom)};
 }
 
-// RectOffset and AnimationCurve are plain System.Object wrappers storing their native handle in m_Ptr.
+// Plain System.Object wrappers (RectOffset, AnimationCurve, Gradient) store their native handle
+// in an instance IntPtr field named `m_Ptr`. Cache its byte offset once per wrapper type on the
+// main thread so Unity 2020 direct icalls (e.g. AnimationCurve.Evaluate) avoid per-call reflection
+// lookups (il2cpp_object_get_class + il2cpp_class_get_field_from_name strcmp walk + field_get_value).
+struct DirectMPtrField {
+    decltype(il2cpp::il2cpp_object_get_class) get_class = nullptr;
+    decltype(il2cpp::il2cpp_class_get_field_from_name) get_field = nullptr;
+    decltype(il2cpp::il2cpp_field_get_offset) get_offset = nullptr;
+    size_t offset = 0;
+
+    intptr_t read(Il2CppObject* self) {
+        if (!self) return 0;
+        const bool on_main = !profile::main_thread_set() || profile::on_main();
+        if (__builtin_expect(on_main && offset != 0 && get_class == il2cpp::il2cpp_object_get_class &&
+                                 get_field == il2cpp::il2cpp_class_get_field_from_name &&
+                                 get_offset == il2cpp::il2cpp_field_get_offset,
+                             1)) {
+            intptr_t ptr = 0;
+            std::memcpy(&ptr, reinterpret_cast<const char*>(self) + offset, sizeof(ptr));
+            return ptr;
+        }
+        return read_slow(self, on_main);
+    }
+
+    [[gnu::noinline]] intptr_t read_slow(Il2CppObject* self, bool on_main) {
+        if (on_main && il2cpp::il2cpp_object_get_class && il2cpp::il2cpp_class_get_field_from_name &&
+            il2cpp::il2cpp_field_get_offset) {
+            if (Il2CppClass* klass = il2cpp::il2cpp_object_get_class(self)) {
+                if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(klass, "m_Ptr")) {
+                    const size_t off = il2cpp::il2cpp_field_get_offset(f);
+                    if (off >= sizeof(void*)) {
+                        get_class = il2cpp::il2cpp_object_get_class;
+                        get_field = il2cpp::il2cpp_class_get_field_from_name;
+                        get_offset = il2cpp::il2cpp_field_get_offset;
+                        offset = off;
+                        intptr_t ptr = 0;
+                        std::memcpy(&ptr, reinterpret_cast<const char*>(self) + off, sizeof(ptr));
+                        return ptr;
+                    }
+                }
+            }
+        }
+        intptr_t ptr = 0;
+        managed::instance_field(self, "m_Ptr", &ptr);
+        return ptr;
+    }
+};
+
 static intptr_t direct_m_ptr(Il2CppObject* self) {
-    intptr_t ptr = 0;
-    managed::instance_field(self, "m_Ptr", &ptr);
-    return ptr;
+    static DirectMPtrField field;
+    return field.read(self);
 }
 
 RADICAL_ICALL("UnityEngine.RectOffset::get_left()", int32_t, rect_offset_get_left_direct, (Il2CppObject* self)) {
@@ -2407,9 +2471,8 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,Syste
 }
 
 static intptr_t direct_curve_handle(Il2CppObject* self) {
-    intptr_t ptr = 0;
-    managed::instance_field(self, "m_Ptr", &ptr);
-    return ptr;
+    static DirectMPtrField field;
+    return field.read(self);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
@@ -2718,9 +2781,8 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey(System.Int32)", void, anim_
 namespace {
 
 intptr_t direct_gradient_handle(Il2CppObject* self) {
-    intptr_t ptr = 0;
-    managed::instance_field(self, "m_Ptr", &ptr);
-    return ptr;
+    static DirectMPtrField field;
+    return field.read(self);
 }
 
 }  // namespace

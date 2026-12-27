@@ -155,8 +155,19 @@ void* bindings_malloc(size_t size);
 void bindings_free(void* p);
 
 // UnityEngine.Object.m_CachedPtr.
-intptr_t cached_ptr(Il2CppObject* obj);
-void set_cached_ptr(Il2CppObject* obj, const Object* native);
+namespace detail {
+extern size_t g_cached_ptr_offset;
+}
+inline intptr_t cached_ptr(Il2CppObject* obj) noexcept {
+    if (!obj) return 0;
+    intptr_t ptr = 0;
+    std::memcpy(&ptr, reinterpret_cast<const char*>(obj) + detail::g_cached_ptr_offset, sizeof(ptr));
+    return ptr;
+}
+inline void set_cached_ptr(Il2CppObject* obj, const Object* native) noexcept {
+    const intptr_t ptr = reinterpret_cast<intptr_t>(native);
+    std::memcpy(reinterpret_cast<char*>(obj) + detail::g_cached_ptr_offset, &ptr, sizeof(ptr));
+}
 
 // Binds an existing managed wrapper to a native object: sets m_CachedPtr, and keeps the wrapper alive while the native
 // object lives (managed.cpp, "Wrappers"). Replaces a wrapper bound before; any GC handle already returned for the

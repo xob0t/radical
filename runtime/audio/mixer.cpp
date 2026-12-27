@@ -2375,7 +2375,9 @@ void Mixer::update_params(Source& s) {
     push(std::move(c));
 }
 
-bool Mixer::main_alive(const Source& s) const { return s.active && s.shared->ended_serial.load() != s.serial; }
+bool Mixer::main_alive(const Source& s) const {
+    return s.active && s.shared->ended_serial.load(std::memory_order_relaxed) != s.serial;
+}
 
 void Mixer::set_position(Source& s, int64_t frame) {
     const int64_t length = s.clip ? s.clip->length() : 0;
@@ -2446,21 +2448,30 @@ void Mixer::set_scheduled_end(Source& s, double dsp_time) {
 bool Mixer::is_playing(const Source& s) const {
     if (s.paused) return false;
     const SourceShared& sh = *s.shared;
-    if (main_alive(s)) return true;
+    if (s.active && sh.ended_serial.load(std::memory_order_relaxed) != s.serial) return true;
     // One-shots: queued and not yet seen by the mixer, or live there with no stop queued.
-    const uint32_t seen = sh.oneshot_seen.load();
-    if (int32_t(s.oneshot_serial - std::max(seen, s.oneshot_mark)) > 0 && s.oneshot_serial != s.oneshot_mark)
-        return true;
-    return sh.stop_seen.load() == s.stop_serial && sh.oneshots_live.load() > 0;
+    // Acquire on oneshot_seen (only when a one-shot has been queued since the last stop) pairs
+    // with Command::OneShot's store so the subsequent oneshots_live load cannot observe 0 on ARMv7.
+    if (s.oneshot_serial != s.oneshot_mark) {
+        const uint32_t seen = sh.oneshot_seen.load(std::memory_order_acquire);
+        if (int32_t(s.oneshot_serial - std::max(seen, s.oneshot_mark)) > 0) return true;
+    }
+    if (sh.oneshots_live.load(std::memory_order_relaxed) == 0) return false;
+    // Acquire on stop_seen pairs with Command::Stop's store after end_voice() decremented oneshots_live,
+    // so re-checking oneshots_live after stop_seen matches s.stop_serial cannot report stale >0 on ARMv7.
+    if (sh.stop_seen.load(std::memory_order_acquire) != s.stop_serial) return false;
+    return sh.oneshots_live.load(std::memory_order_relaxed) > 0;
 }
 
 bool Mixer::has_active_oneshots(const Source& s) const {
     const SourceShared& sh = *s.shared;
-    const uint32_t seen = sh.oneshot_seen.load(std::memory_order_relaxed);
-    if (int32_t(s.oneshot_serial - std::max(seen, s.oneshot_mark)) > 0 && s.oneshot_serial != s.oneshot_mark)
-        return true;
-    return sh.stop_seen.load(std::memory_order_relaxed) == s.stop_serial &&
-           sh.oneshots_live.load(std::memory_order_relaxed) > 0;
+    if (s.oneshot_serial != s.oneshot_mark) {
+        const uint32_t seen = sh.oneshot_seen.load(std::memory_order_acquire);
+        if (int32_t(s.oneshot_serial - std::max(seen, s.oneshot_mark)) > 0) return true;
+    }
+    if (sh.oneshots_live.load(std::memory_order_relaxed) == 0) return false;
+    if (sh.stop_seen.load(std::memory_order_acquire) != s.stop_serial) return false;
+    return sh.oneshots_live.load(std::memory_order_relaxed) > 0;
 }
 
 void Mixer::set_listener_volume(float v) {

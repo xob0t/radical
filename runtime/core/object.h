@@ -508,7 +508,11 @@ public:
     void adjust_physics_subtree_count(int32_t delta) noexcept;
     void attach_parent_direct(Transform* new_parent) noexcept;
 
-    Vector3 position() const;  // world position (translation and parent scale/rotation)
+    inline Vector3 position() const {  // world position (translation and parent scale/rotation)
+        if (!parent) return (class_id == ClassID::Transform) ? local_position : effective_local_position();
+        ensure_world_pose();
+        return cached_world_pos_;
+    }
     void set_position(const Vector3& world_pos);
     virtual Vector3 effective_local_position() const { return local_position; }
     virtual void set_local_position(const Vector3& lp) {
@@ -516,7 +520,11 @@ public:
         local_position = lp;
         mark_transform_changed();
     }
-    Quaternion rotation() const;
+    inline Quaternion rotation() const {
+        if (!parent) return local_rotation;
+        ensure_world_pose();
+        return cached_world_rot_;
+    }
     Quaternion local_rotation_from_world(const Quaternion& world_rot) const;
     void set_rotation(const Quaternion& world_rot);
     void set_local_rotation(const Quaternion& local_rot);
@@ -758,7 +766,15 @@ public:
     // (or unconditionally when force_children is true, e.g. after out-of-order scene/clone wiring).
     void refresh_active_in_hierarchy(bool force_children = false);
 
-    Transform* transform() const;
+    inline Transform* transform() const {
+        // Transform and RectTransform are the only classes built on Transform, so the class id says it without a
+        // dynamic_cast (this runs for every parent step of every activeInHierarchy check and Component.transform).
+        if (components.empty()) return nullptr;
+        Component* c = components[0];
+        return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform)
+                   ? static_cast<Transform*>(c)
+                   : nullptr;
+    }
     void add_component(Component* c, bool refresh_active = true);
 
     static constexpr uint16_t kObserverSpriteRenderer = 1u << 0;
@@ -774,6 +790,7 @@ public:
 
     bool has_activity_observer() const { return activity_observer_mask_ != 0; }
     bool has_activity_observer(uint16_t mask) const { return (activity_observer_mask_ & mask) != 0; }
+    uint16_t activity_observer_mask() const noexcept { return activity_observer_mask_; }
     void mark_ui_observed() { activity_observer_mask_ |= kObserverUi; }
     void apply_active_in_hierarchy(bool v);
     uint32_t tag_index_slot_for_test() const noexcept { return tag_index_slot_; }
@@ -822,9 +839,11 @@ private:
 // Hooks notified when a GameObject with an observed component (SpriteRenderer, Animator) flips
 // active_in_hierarchy(), or when an observed component is attached/unlinked/retired, or when an
 // object is marked persistent_asset after attach (prefab finishing). Multiple observers may register.
+// Passing a specific observer_mask (e.g. GameObject::kObserverAnimator) lets notify_activity_changed()
+// skip hooks whose bits do not overlap go->activity_observer_mask().
 using GameObjectActivityHook = void (*)(GameObject* go);
 using ComponentAttachHook = void (*)(Component* c);
-void add_game_object_activity_hook(GameObjectActivityHook hook);
+void add_game_object_activity_hook(GameObjectActivityHook hook, uint16_t observer_mask = 0xffffu);
 void add_component_attach_hook(ComponentAttachHook hook);
 void notify_persistent_asset_changed(Object* o);
 // Monotonic structural generation for uGUI Canvas batch caches: bumped globally when a UI asset
@@ -1047,84 +1066,84 @@ struct ObjectCastTraits<Object> {
         }                                                                     \
     }
 
-inline bool class_is_component_base(ClassID id) {
-    switch (id) {
-        case ClassID::Object:
-        case ClassID::GameObject:
-        case ClassID::Avatar:
-        case ClassID::AvatarMask:
-        case ClassID::AnimationClip:
-        case ClassID::AudioClip:
-        case ClassID::AnimatorController:
-        case ClassID::MonoScript:
-        case ClassID::AnimatorOverrideController:
-        case ClassID::TextAsset:
-        case ClassID::Font:
-        case ClassID::Material:
-        case ClassID::Texture:
-        case ClassID::Texture2D:
-        case ClassID::Cubemap:
-        case ClassID::Mesh:
-        case ClassID::Shader:
-        case ClassID::RenderTexture:
-        case ClassID::Sprite:
-        case ClassID::PhysicsMaterial2D:
-        case ClassID::PhysicsMaterial:
-        case ClassID::RenderSettings:
-        case ClassID::LightmapSettings:
-        case ClassID::AudioMixer:
-        case ClassID::AudioMixerGroup:
-        case ClassID::AudioMixerSnapshot:
-            return false;
-        default:
-            return true;
+namespace object_detail {
+
+constexpr uint32_t kSmallClassIdMax = 383;
+constexpr size_t kSmallClassIdWords = (kSmallClassIdMax + 32) / 32;
+
+// 32-bit words (12 x uint32_t = 48 B) avoid 64-bit variable shifts on 32-bit ARMv7 Thumb-2.
+struct ClassIdBitset {
+    uint32_t words[kSmallClassIdWords] = {};
+    constexpr void set(ClassID id) noexcept {
+        const uint32_t v = static_cast<uint32_t>(id);
+        words[v >> 5] |= (uint32_t(1) << (v & 31u));
     }
+    constexpr bool test(uint32_t v) const noexcept {
+        return (words[v >> 5] & (uint32_t(1) << (v & 31u))) != 0;
+    }
+};
+
+// Non-component ClassIDs in [0..kSmallClassIdMax]; everything else in that range is a Component subclass.
+constexpr ClassIdBitset kNonComponentSmallBits = []() constexpr {
+    ClassIdBitset b;
+    constexpr ClassID kNonComponents[] = {
+        ClassID::Object, ClassID::GameObject, ClassID::Avatar, ClassID::AvatarMask,
+        ClassID::AnimationClip, ClassID::AudioClip, ClassID::AnimatorController, ClassID::MonoScript,
+        ClassID::AnimatorOverrideController, ClassID::TextAsset, ClassID::Font, ClassID::Material,
+        ClassID::Texture, ClassID::Texture2D, ClassID::Cubemap, ClassID::Mesh, ClassID::Shader,
+        ClassID::RenderTexture, ClassID::Sprite, ClassID::PhysicsMaterial2D, ClassID::PhysicsMaterial,
+        ClassID::RenderSettings, ClassID::LightmapSettings, ClassID::AudioMixer, ClassID::AudioMixerGroup,
+        ClassID::AudioMixerSnapshot,
+    };
+    for (ClassID id : kNonComponents) b.set(id);
+    return b;
+}();
+
+// Behaviour subclass ClassIDs in [0..kSmallClassIdMax] (all Behaviour ClassIDs except Grid/Tilemap > 156M).
+constexpr ClassIdBitset kBehaviourSmallBits = []() constexpr {
+    ClassIdBitset b;
+    constexpr ClassID kBehaviours[] = {
+        ClassID::Behaviour, ClassID::Camera, ClassID::AudioListener, ClassID::AudioSource,
+        ClassID::AudioHighPassFilter, ClassID::AudioLowPassFilter, ClassID::AudioReverbZone,
+        ClassID::AudioDistortionFilter, ClassID::Animation, ClassID::Animator, ClassID::MonoBehaviour,
+        ClassID::PlayableDirector, ClassID::Canvas, ClassID::CanvasGroup, ClassID::CircleCollider2D,
+        ClassID::PolygonCollider2D, ClassID::BoxCollider2D, ClassID::CompositeCollider2D,
+        ClassID::EdgeCollider2D, ClassID::CapsuleCollider2D, ClassID::PlatformEffector2D,
+        ClassID::SpringJoint2D, ClassID::Light, ClassID::MeshCollider, ClassID::BoxCollider,
+        ClassID::SphereCollider, ClassID::CapsuleCollider, ClassID::CharacterController,
+        ClassID::ConstantForce, ClassID::NavMeshAgent, ClassID::NavMeshObstacle,
+    };
+    for (ClassID id : kBehaviours) b.set(id);
+    return b;
+}();
+
+}  // namespace object_detail
+
+inline bool class_is_component_base(ClassID id) noexcept {
+    const uint32_t v = static_cast<uint32_t>(id);
+    if (__builtin_expect(v <= object_detail::kSmallClassIdMax, 1)) return !object_detail::kNonComponentSmallBits.test(v);
+    // Out-of-range ClassIDs (Placeholder = -1, Grid, Tilemap, TilemapRenderer, SpriteShapeRenderer) are all Components.
+    return true;
 }
 
-inline bool class_is_transform_base(ClassID id) {
+inline bool class_is_transform_base(ClassID id) noexcept {
     return id == ClassID::Transform || id == ClassID::RectTransform;
 }
 
-inline bool class_is_behaviour_base(ClassID id) {
-    switch (id) {
-        case ClassID::Behaviour:
-        case ClassID::Camera:
-        case ClassID::AudioListener:
-        case ClassID::AudioSource:
-        case ClassID::AudioHighPassFilter:
-        case ClassID::AudioLowPassFilter:
-        case ClassID::AudioReverbZone:
-        case ClassID::AudioDistortionFilter:
-        case ClassID::Animation:
-        case ClassID::Animator:
-        case ClassID::MonoBehaviour:
-        case ClassID::PlayableDirector:
-        case ClassID::Grid:
-        case ClassID::Tilemap:
-        case ClassID::Canvas:
-        case ClassID::CanvasGroup:
-        case ClassID::CircleCollider2D:
-        case ClassID::PolygonCollider2D:
-        case ClassID::BoxCollider2D:
-        case ClassID::CompositeCollider2D:
-        case ClassID::EdgeCollider2D:
-        case ClassID::CapsuleCollider2D:
-        case ClassID::PlatformEffector2D:
-        case ClassID::SpringJoint2D:
-        case ClassID::Light:
-        case ClassID::MeshCollider:
-        case ClassID::BoxCollider:
-        case ClassID::SphereCollider:
-        case ClassID::CapsuleCollider:
-        case ClassID::CharacterController:
-        case ClassID::ConstantForce:
-        case ClassID::NavMeshAgent:
-        case ClassID::NavMeshObstacle:
-            return true;
-        default:
-            return false;
-    }
+inline bool class_is_behaviour_base(ClassID id) noexcept {
+    const uint32_t v = static_cast<uint32_t>(id);
+    if (__builtin_expect(v <= object_detail::kSmallClassIdMax, 1)) return object_detail::kBehaviourSmallBits.test(v);
+    return id == ClassID::Grid || id == ClassID::Tilemap;
 }
+
+static_assert(!object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::MonoBehaviour)));
+static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::GameObject)));
+static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::Cubemap)));
+static_assert(object_detail::kNonComponentSmallBits.test(uint32_t(ClassID::Material)));
+static_assert(object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::MonoBehaviour)));
+static_assert(object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::AudioSource)));
+static_assert(!object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::Transform)));
+static_assert(!object_detail::kBehaviourSmallBits.test(uint32_t(ClassID::GameObject)));
 
 RADICAL_OBJECT_CAST_PRED(Component, class_is_component_base);
 RADICAL_OBJECT_CAST_PRED(Transform, class_is_transform_base);

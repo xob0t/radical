@@ -22,12 +22,12 @@ Classes classes;
 
 namespace detail {
 std::atomic<uint32_t> g_wrapper_rebind_gen{0};
+size_t g_cached_ptr_offset = 0;
 }  // namespace detail
 
 namespace {
 
 FieldInfo* g_cached_ptr_field = nullptr;
-size_t g_cached_ptr_offset = 0;
 ExceptionTable g_exceptions;
 // Any thread may record an exception (a managed callback on a worker, a finalizer): the table is changed under this
 // lock, on the slow path only. Exactly one caller sees a record as new, so each distinct exception is logged once.
@@ -211,9 +211,9 @@ bool init() {
         RERROR("managed", "UnityEngine.Object.m_CachedPtr not found");
         return false;
     }
-    g_cached_ptr_offset = il2cpp::il2cpp_field_get_offset(g_cached_ptr_field);
+    detail::g_cached_ptr_offset = il2cpp::il2cpp_field_get_offset(g_cached_ptr_field);
     set_object_destroy_hook(release_wrapper);
-    RLOG("managed", "m_CachedPtr at offset %zu; native instance id at offset %d", g_cached_ptr_offset,
+    RLOG("managed", "m_CachedPtr at offset %zu; native instance id at offset %d", detail::g_cached_ptr_offset,
          instance_id_offset());
     return true;
 }
@@ -399,16 +399,6 @@ void set_out_string(ManagedSpanWrapper* out, std::string_view utf8) {
     }
     out->begin = dst;
     out->length = static_cast<int32_t>(n);
-}
-
-intptr_t cached_ptr(Il2CppObject* obj) {
-    if (!obj) return 0;
-    return *reinterpret_cast<intptr_t*>(reinterpret_cast<char*>(obj) + g_cached_ptr_offset);
-}
-
-void set_cached_ptr(Il2CppObject* obj, const Object* native) {
-    *reinterpret_cast<intptr_t*>(reinterpret_cast<char*>(obj) + g_cached_ptr_offset) =
-        reinterpret_cast<intptr_t>(native);
 }
 
 // Wrappers. A native object keeps its managed wrapper alive for as long as it lives, as a strong GC handle would. It
@@ -792,6 +782,16 @@ bool probe_wrappers_for_unload(const std::vector<Object*>& candidates, std::vect
 
 Il2CppObject* bound_wrapper(const Object* native) {
     if (!native) return nullptr;
+    // Fast path: load wrapper_slot and the write-once g_keep chunk pointer relaxed, then load the
+    // slot cell with acquire. Any non-null wrapper written to the cell came from write_slot()'s
+    // release store (sequenced-after g_keep publication, set_cached_ptr, and wrapper creation), so
+    // a single acquire load establishes full happens-before with one ARMv7 dmb ish instead of two.
+    if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_relaxed)) {
+        const uint32_t i = slot - 1;
+        if (Il2CppObject** chunk = g_keep[i >> kKeepChunkShift].load(std::memory_order_relaxed)) {
+            if (Il2CppObject* w = __atomic_load_n(chunk + (i & kKeepChunkMask), __ATOMIC_ACQUIRE)) return w;
+        }
+    }
     if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);
     if (!native->wrapper_handle.load(std::memory_order_acquire)) {
         // Re-check wrapper_slot in case a concurrent table-full -> slot rebind published a slot

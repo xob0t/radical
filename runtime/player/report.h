@@ -21,6 +21,12 @@ inline const char* message_slot_name(const MessageSlot* slot) { return slot ? sl
 inline void note_message_begin(MessageSlot* slot) {
     if (slot && slot->order < 0) [[unlikely]] assign_message_order(slot);
 }
+// Fast companion to note_message_begin() when order has already been assigned before the call.
+inline void note_message_end(MessageSlot* slot, bool ok) {
+    if (!slot) [[unlikely]] return;
+    slot->calls++;
+    if (!ok) [[unlikely]] slot->threw++;
+}
 inline void note_message(MessageSlot* slot, bool ok) {
     if (!slot) [[unlikely]] return;
     if (slot->order < 0) [[unlikely]] assign_message_order(slot);

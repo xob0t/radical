@@ -1787,6 +1787,129 @@ int main() {
         }
     }
 
+    // 29. Activity hook observer-mask filtering, 32-bit ClassIdBitset coverage, AnimationCurve binary search (>8 keys),
+    //     and Transform::ensure_world_pose_slow() unit-scale / identity-rotation fast paths.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        // Masked activity hook: only fires when go->activity_observer_mask() overlaps the hook's mask.
+        static int s_anim_hook_calls = 0;
+        static GameObject* s_anim_hook_last = nullptr;
+        auto anim_only_hook = [](GameObject* go) {
+            s_anim_hook_calls++;
+            s_anim_hook_last = go;
+        };
+        add_game_object_activity_hook(anim_only_hook, GameObject::kObserverAnimator);
+
+        auto* plain_go = new GameObject();
+        auto* plain_tr = new Transform();
+        plain_go->add_component(plain_tr);
+        auto* cam = new Camera();
+        plain_go->add_component(cam);  // kObserverCamera only, NOT kObserverAnimator
+        s_anim_hook_calls = 0;
+        plain_go->set_active_self(false);
+        plain_go->set_active_self(true);
+        expect(s_anim_hook_calls == 0,
+               "activity hook with kObserverAnimator mask does not fire for Camera-only GameObject");
+
+        auto* anim_go = new GameObject();
+        auto* anim_tr = new Transform();
+        anim_go->add_component(anim_tr);
+        auto* anim = new Animator();
+        anim_go->add_component(anim);  // kObserverAnimator
+        s_anim_hook_calls = 0;
+        s_anim_hook_last = nullptr;
+        anim_go->set_active_self(false);
+        expect(s_anim_hook_calls == 1 && s_anim_hook_last == anim_go,
+               "activity hook with kObserverAnimator mask fires when Animator GameObject deactivates");
+        const uint32_t seq_before = anim_go->activation_seq;
+        anim_go->set_active_self(true);
+        expect(s_anim_hook_calls == 2 && anim_go->activation_seq > seq_before,
+               "leaf GameObject reactivation fires masked hook and advances activation_seq");
+
+        // Re-registering the same hook with another mask ORs masks together.
+        add_game_object_activity_hook(anim_only_hook, GameObject::kObserverCamera);
+        s_anim_hook_calls = 0;
+        plain_go->set_active_self(false);
+        expect(s_anim_hook_calls == 1 && s_anim_hook_last == plain_go,
+               "re-registering activity hook merges observer masks");
+
+        retire_object(cam);
+        retire_object(plain_tr);
+        retire_object(plain_go);
+        retire_object(anim);
+        retire_object(anim_tr);
+        retire_object(anim_go);
+        flush_graveyard();
+
+        // 32-bit ClassIdBitset coverage for low, boundary, and high ClassIDs.
+        expect(!class_is_component_base(ClassID::Object) && !class_is_component_base(ClassID::GameObject) &&
+                   !class_is_component_base(ClassID::AvatarMask) && !class_is_component_base(ClassID::AudioMixerSnapshot) &&
+                   class_is_component_base(ClassID::Transform) && class_is_component_base(ClassID::MonoBehaviour) &&
+                   class_is_component_base(ClassID::PlayableDirector) && class_is_component_base(ClassID::Grid) &&
+                   class_is_component_base(ClassID::Tilemap) && class_is_component_base(ClassID::Placeholder),
+               "32-bit ClassIdBitset classifies component and non-component ClassIDs across full range");
+        expect(class_is_behaviour_base(ClassID::Behaviour) && class_is_behaviour_base(ClassID::MonoBehaviour) &&
+                   class_is_behaviour_base(ClassID::AudioSource) && class_is_behaviour_base(ClassID::PlayableDirector) &&
+                   class_is_behaviour_base(ClassID::Grid) && class_is_behaviour_base(ClassID::Tilemap) &&
+                   !class_is_behaviour_base(ClassID::Transform) && !class_is_behaviour_base(ClassID::MeshRenderer) &&
+                   !class_is_behaviour_base(ClassID::GameObject) && !class_is_behaviour_base(ClassID::Placeholder),
+               "32-bit ClassIdBitset classifies Behaviour and non-Behaviour ClassIDs across full range");
+
+        // AnimationCurve binary search (>8 keys) including duplicate times and stepped tangents.
+        std::vector<NativeKeyframe> keys;
+        for (int i = 0; i < 16; i++) {
+            NativeKeyframe k{};
+            k.time = float(i) * 0.5f;
+            k.value = float(i * 2);
+            k.in_tangent = 4.0f;
+            k.out_tangent = 4.0f;
+            keys.push_back(k);
+        }
+        // Insert duplicate key time at t = 3.0f (step from 12.0 to 100.0).
+        NativeKeyframe dup{};
+        dup.time = 3.0f;
+        dup.value = 100.0f;
+        dup.in_tangent = 0.0f;
+        dup.out_tangent = 0.0f;
+        keys.push_back(dup);
+        const intptr_t big_curve = create_animation_curve(keys.data(), keys.size());
+        expect(approx(evaluate_animation_curve(big_curve, -1.0f), 0.0f) &&
+                   approx(evaluate_animation_curve(big_curve, 0.25f), 1.0f) &&
+                   approx(evaluate_animation_curve(big_curve, 2.75f), 11.0f) &&
+                   approx(evaluate_animation_curve(big_curve, 3.0f), 100.0f) &&
+                   approx(evaluate_animation_curve(big_curve, 7.5f), 30.0f) &&
+                   approx(evaluate_animation_curve(big_curve, 99.0f), 30.0f),
+               "AnimationCurve binary search (>8 keys) handles interpolation, duplicate key times, and clamping");
+        destroy_animation_curve(big_curve);
+        flush_graveyard();
+
+        // Deep chain with mixed unit/non-unit scales and identity/non-identity rotations.
+        auto* r0 = new Transform();
+        auto* r1 = new Transform();
+        auto* r2 = new Transform();
+        auto* r3 = new Transform();
+        r0->local_position = {1.0f, 2.0f, 3.0f};
+        r1->local_position = {4.0f, 5.0f, 6.0f};
+        r1->set_parent(r0, false);  // unit scale + identity rot parent
+        r2->local_position = {1.0f, 0.0f, 0.0f};
+        r2->local_scale = {2.0f, 2.0f, 2.0f};
+        r2->set_local_rotation({0.0f, 0.0f, std::sqrt(0.5f), std::sqrt(0.5f)});  // +90 deg Z
+        r2->set_parent(r1, false);
+        r3->local_position = {1.0f, 0.0f, 0.0f};
+        r3->set_parent(r2, false);
+        const Vector3 p3 = r3->position();
+        const Quaternion q3 = r3->rotation();
+        // r3 in r2: (1,0,0) * scale 2 -> (2,0,0) rotated +90Z -> (0,2,0) + r2(1,0,0) + r1(4,5,6) + r0(1,2,3) = (6,9,9)
+        expect(approx(p3.x, 6.0f) && approx(p3.y, 9.0f) && approx(p3.z, 9.0f) &&
+                   approx(q3.z, std::sqrt(0.5f)) && approx(q3.w, std::sqrt(0.5f)),
+               "Transform::ensure_world_pose_slow() unit-scale and identity-rotation fast paths match full composition");
+        retire_object(r3);
+        retire_object(r2);
+        retire_object(r1);
+        retire_object(r0);
+        flush_graveyard();
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

@@ -1010,7 +1010,7 @@ void on_physics3d_layer_changed(GameObject* go) {
 }
 
 const bool hooks_registered = [] {
-    add_game_object_activity_hook(on_game_object_activity);
+    add_game_object_activity_hook(on_game_object_activity, GameObject::kObserverPhysics3D);
     add_component_attach_hook(on_component_attach);
     set_physics3d_reparent_hook(on_physics3d_reparent);
     set_physics3d_layer_hook(on_physics3d_layer_changed);

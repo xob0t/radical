@@ -303,12 +303,13 @@ size_t hash_ptr_bits(const Object* p) {
 }
 
 // Main-thread object validation and instance-id cache: compact set-associative tables sized to stay a
-// small fraction of Vita's 32 KiB L1D cache (live: 128 sets x 32 B = 4 KiB holding 768 live pointers;
-// ids: 128 sets x 32 B = 4 KiB holding 256 id entries). Each set fits in one L1D cache line (32 B on
-// 32-bit ARMv7, 64 B on 64-bit x86_64).
+// small fraction of Vita's 256 KiB L2 cache while holding large 3D scenes/skeletons without thrashing
+// into g_objects_mutex (live: 512 sets x 6 ways = 3,072 live pointers, 16 KiB on Vita; ids: 128 sets
+// x 2 ways = 256 id entries, 4 KiB on Vita). Each set fits in one L1D cache line (32 B on 32-bit ARMv7,
+// 64 B on 64-bit x86_64).
 struct MainObjectCache {
-    static constexpr size_t kLiveBits = 7;
-    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 128 sets x 6 ways = 768 live entries (4 KiB on Vita)
+    static constexpr size_t kLiveBits = 9;
+    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 512 sets x 6 ways = 3072 live entries (16 KiB on Vita)
     static constexpr size_t kLiveWays = 6;
     static constexpr size_t kIdBits = 7;
     static constexpr size_t kIdSets = size_t(1) << kIdBits;  // 128 sets x 2 ways = 256 id entries (4 KiB on Vita)
@@ -449,6 +450,7 @@ std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
 constexpr size_t kMaxActivityHooks = 16;
 platform::Mutex g_hooks_mutex;
 std::atomic<GameObjectActivityHook> g_activity_hooks[kMaxActivityHooks] = {};
+std::atomic<uint16_t> g_activity_hook_masks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_activity_hook_count{0};
 std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_component_attach_hook_count{0};
@@ -490,8 +492,10 @@ bool is_activity_observed_component(const Component* c) {
 }
 
 void notify_activity_changed(GameObject* go) {
+    const uint16_t obs = go->activity_observer_mask();
     const size_t n = g_activity_hook_count.load(std::memory_order_acquire);
     for (size_t i = 0; i < n; i++) {
+        if ((g_activity_hook_masks[i].load(std::memory_order_relaxed) & obs) == 0) continue;
         if (GameObjectActivityHook hook = g_activity_hooks[i].load(std::memory_order_relaxed)) hook(go);
     }
 }
@@ -906,15 +910,20 @@ uint32_t next_object_creation() { return g_next_creation.load(std::memory_order_
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
 
-void add_game_object_activity_hook(GameObjectActivityHook hook) {
+void add_game_object_activity_hook(GameObjectActivityHook hook, uint16_t observer_mask) {
     if (!hook) return;
     std::lock_guard<platform::Mutex> lock(g_hooks_mutex);
     const size_t n = g_activity_hook_count.load(std::memory_order_relaxed);
     for (size_t i = 0; i < n; i++) {
-        if (g_activity_hooks[i].load(std::memory_order_relaxed) == hook) return;
+        if (g_activity_hooks[i].load(std::memory_order_relaxed) == hook) {
+            const uint16_t merged = g_activity_hook_masks[i].load(std::memory_order_relaxed) | observer_mask;
+            g_activity_hook_masks[i].store(merged, std::memory_order_release);
+            return;
+        }
     }
     if (n < kMaxActivityHooks) {
         g_activity_hooks[n].store(hook, std::memory_order_relaxed);
+        g_activity_hook_masks[n].store(observer_mask, std::memory_order_relaxed);
         g_activity_hook_count.store(n + 1, std::memory_order_release);
     } else {
         assert(false && "GameObject activity hook table full");
@@ -1355,10 +1364,11 @@ void GameObject::apply_active_in_hierarchy(bool v) {
 }
 
 void GameObject::refresh_active_in_hierarchy(bool force_children) {
+    Transform* t = transform();
     bool v = active_;
     if (v) {
-        for (Transform* t = transform(); t; t = t->parent) {
-            GameObject* g = t->game_object;
+        for (Transform* cur = t; cur; cur = cur->parent) {
+            GameObject* g = cur->game_object;
             if (!g || !g->active_) {
                 v = false;
                 break;
@@ -1372,6 +1382,12 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
         notify_activity_changed(this);
     }
     if (!changed && !force_children) return;
+    // Leaf GameObject fast path: no children to propagate to or renumber, avoiding a redundant
+    // next_activation_seq() atomic fetch_add and t_activation_batch TLS read/write.
+    if (!t || t->children.empty()) {
+        if (changed && v) activation_seq = t_activation_batch ? t_activation_batch : next_activation_seq();
+        return;
+    }
     // Everything this activates gets one batch number, then numbers of its own in hierarchy order (parents first,
     // siblings in order), as Unity's active-object list takes a subtree activated at once: later reordering of the
     // siblings doesn't change it (tests/conformance's find probe).
@@ -1379,12 +1395,11 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     if (v && !outer_batch) t_activation_batch = next_activation_seq();
     const uint32_t batch = t_activation_batch;
     if (changed && v) activation_seq = batch;
-    propagate_active_to_children(transform(), v, force_children);
+    propagate_active_to_children(t, v, force_children);
     t_activation_batch = outer_batch;
     if (v && !outer_batch) {
-        Transform* t = transform();
         if (activation_seq == batch) renumber_activated(t, batch);
-        else if (t)
+        else
             for (Transform* ch : t->children) renumber_activated(ch, batch);
     }
 }
@@ -1770,16 +1785,6 @@ RuntimeAnimatorController::~RuntimeAnimatorController() {
     if (!retired_) detach_animator_controller(this);
 }
 
-Transform* GameObject::transform() const {
-    // Transform and RectTransform are the only classes built on Transform, so the class id says it without a
-    // dynamic_cast (this runs for every parent step of every activeInHierarchy check).
-    if (components.empty()) return nullptr;
-    Component* c = components[0];
-    return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform)
-               ? static_cast<Transform*>(c)
-               : nullptr;
-}
-
 void GameObject::add_component(Component* c, bool refresh_active) {
     if (!c || c->game_object == this) return;
     GameObject* old_go = c->game_object;
@@ -2012,16 +2017,30 @@ void Transform::ensure_world_pose_slow() const noexcept {
         t->world_cache_flags_ |= kSubtreeHasCache;
         const Vector3& ps = t->local_scale;
         const Quaternion& pq = t->local_rotation;
-        p.x *= ps.x;
-        p.y *= ps.y;
-        p.z *= ps.z;
-        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
+        const bool unit_scale = (ps.x == 1.0f && ps.y == 1.0f && ps.z == 1.0f);
+        if (!unit_scale) {
+            p.x *= ps.x;
+            p.y *= ps.y;
+            p.z *= ps.z;
+        }
+        const bool has_rot = (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f);
+        if (has_rot) p = rotate(pq, p);
         const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         p.x += lp.x;
         p.y += lp.y;
         p.z += lp.z;
-        q = compose_rotation(pq, conjugate_by_scale_signs(ps, q));
-        neg ^= scale_sign_bits(ps);
+        if (!unit_scale) {
+            const uint8_t pneg = scale_sign_bits(ps);
+            if (__builtin_expect(pneg != 0u, 0)) {
+                q = conjugate_by_sign_bits(pneg, q);
+                neg ^= pneg;
+            }
+        }
+        if (has_rot || pq.w != 1.0f) {
+            q = compose_rotation(pq, q);
+        } else {
+            q = {q.x + 0.0f, q.y + 0.0f, q.z + 0.0f, q.w + 0.0f};
+        }
     }
     cached_world_pos_ = p;
     cached_world_rot_ = q;
@@ -2073,12 +2092,6 @@ static Vector3 transform_point_single(const Transform* t, Vector3 p) {
     p.y += lp.y;
     p.z += lp.z;
     return p;
-}
-
-Vector3 Transform::position() const {
-    if (!parent) return (class_id == ClassID::Transform) ? local_position : effective_local_position();
-    ensure_world_pose();
-    return cached_world_pos_;
 }
 
 static Quaternion quat_normalize(const Quaternion& q) {
@@ -2184,12 +2197,6 @@ Vector3 Transform::inverse_transform_direction(const Vector3& world_d) const {
 
 void Transform::set_position(const Vector3& world_pos) {
     set_local_position(parent ? parent->inverse_transform_point(world_pos) : world_pos);
-}
-
-Quaternion Transform::rotation() const {
-    if (!parent) return local_rotation;
-    ensure_world_pose();
-    return cached_world_rot_;
 }
 
 Quaternion Transform::local_rotation_from_world(const Quaternion& world_rot) const {
@@ -3052,9 +3059,9 @@ namespace {
 struct AnimCurveCacheEntry {
     intptr_t handle = 0;
     NativeAnimationCurve* curve = nullptr;
-    uint64_t gen = 0;
+    uint32_t gen = 0;
 };
-constexpr size_t kAnimCurveCacheSize = 64;
+constexpr size_t kAnimCurveCacheSize = 128;
 constexpr size_t kAnimCurveCacheMask = kAnimCurveCacheSize - 1;
 
 struct AnimCurveSlot {
@@ -3070,7 +3077,8 @@ struct AnimCurveRegistry {
     std::vector<size_t> free_slots;
     size_t live_count = 0;
     // Bumped whenever a curve is destroyed so the main-thread direct-mapped cache never returns a stale entry.
-    std::atomic<uint64_t> destroy_gen{1};
+    // 32-bit (skipping 0 on wrap, like g_main_destroy_epoch) so ARMv7 avoids 64-bit ldrexd/clrex on Evaluate().
+    std::atomic<uint32_t> destroy_gen{1};
     // destroy_animation_curve() defers freeing the shared_ptr here until the main thread runs flush_graveyard(),
     // guaranteeing that main-thread cached pointers remain valid memory for the duration of evaluate_animation_curve().
     std::vector<std::shared_ptr<NativeAnimationCurve>> graveyard;
@@ -3501,8 +3509,23 @@ float NativeAnimationCurve::evaluate_unlocked(float time) const {
 
     // Select [k0, k1] with k0.time <= time < k1.time so stepped segments switch at the exact next key time.
     size_t idx = 0;
-    while (idx + 1 < keys.size() && keys[idx + 1].time <= time) idx++;
-    if (idx + 1 >= keys.size()) return keys.back().value;
+    const size_t n = keys.size();
+    if (n <= 8) {
+        while (idx + 1 < n && keys[idx + 1].time <= time) idx++;
+    } else {
+        // Branchless binary search over [0, n - 1): keys[0].time < time < keys[n - 1].time holds here,
+        // so the invariant keys[lo].time <= time < keys[lo + len].time is preserved at every step.
+        size_t lo = 0;
+        size_t len = n - 1;
+        while (len > 1) {
+            const size_t half = len >> 1;
+            const size_t mid = lo + half;
+            lo = (keys[mid].time <= time) ? mid : lo;
+            len -= half;
+        }
+        idx = lo;
+    }
+    if (idx + 1 >= n) return keys.back().value;
 
     const NativeKeyframe& k0 = keys[idx];
     const NativeKeyframe& k1 = keys[idx + 1];
@@ -3616,17 +3639,19 @@ float evaluate_animation_curve(intptr_t handle, float time) {
     if (!detail::unpack_handle(handle, idx, slot_gen)) return 0.0f;
     if (profile::on_main()) {
         AnimCurveRegistry& reg = anim_curve_registry();
-        const uint64_t gen = reg.destroy_gen.load(std::memory_order_acquire);
+        const uint32_t gen = reg.destroy_gen.load(std::memory_order_relaxed);
         AnimCurveCacheEntry& e = reg.main_cache[idx & kAnimCurveCacheMask];
         if (e.handle == handle && e.gen == gen) {
             NativeAnimationCurve* c = e.curve;
-            if (!c->alive.load(std::memory_order_acquire)) return 0.0f;
+            // Memory stays alive until main-thread drain_anim_curve_graveyard(); c->evaluate() takes
+            // mutex.lock_shared() (acquire), so relaxed checks avoid 3 ARMv7 barriers on the hot path.
+            if (!c->alive.load(std::memory_order_relaxed)) return 0.0f;
             return c->evaluate(time);
         }
         std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(handle);
         if (!held) return 0.0f;
-        const uint64_t post_gen = reg.destroy_gen.load(std::memory_order_acquire);
-        if (post_gen == gen && held->alive.load(std::memory_order_acquire)) {
+        const uint32_t post_gen = reg.destroy_gen.load(std::memory_order_relaxed);
+        if (post_gen == gen && held->alive.load(std::memory_order_relaxed)) {
             e.handle = handle;
             e.curve = held.get();
             e.gen = post_gen;
@@ -3669,7 +3694,7 @@ void destroy_animation_curve(intptr_t handle) {
     if (next_gen != 0) reg.free_slots.push_back(idx);
     reg.live_count--;
     reg.graveyard.back()->alive.store(false, std::memory_order_release);
-    reg.destroy_gen.fetch_add(1, std::memory_order_release);
+    bump_epoch32_locked(reg.destroy_gen);
     reg.graveyard_count.store(reg.graveyard.size(), std::memory_order_release);
 }
 
@@ -3691,7 +3716,7 @@ intptr_t exhaust_animation_curve_slot_gen_for_test(intptr_t handle) {
     std::lock_guard<platform::Mutex> lock(reg.mutex);
     if (idx >= reg.slots.size() || reg.slots[idx].gen != slot_gen || !reg.slots[idx].curve) return 0;
     reg.slots[idx].gen = detail::kHandleGenMask;
-    reg.destroy_gen.fetch_add(1, std::memory_order_release);
+    bump_epoch32_locked(reg.destroy_gen);
     return detail::pack_handle(idx, detail::kHandleGenMask);
 }
 

@@ -4345,7 +4345,7 @@ void reset_speculative_prebind(Animator* a) {
 }
 
 void on_animator_game_object_activity_changed(GameObject* go) {
-    if (!go) return;
+    if (!go || !go->has_activity_observer(GameObject::kObserverAnimator)) return;
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     for (Component* c : go->components) {
         if (c && c->class_id == ClassID::Animator) {
@@ -4373,7 +4373,7 @@ void on_animator_component_changed(Component* c) {
 
 void ensure_animator_hooks() {
     static const bool installed = []() {
-        add_game_object_activity_hook(on_animator_game_object_activity_changed);
+        add_game_object_activity_hook(on_animator_game_object_activity_changed, GameObject::kObserverAnimator);
         add_component_attach_hook(on_animator_component_changed);
         std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
         for (Object* o : objects_of_class_raw(ClassID::Animator)) {

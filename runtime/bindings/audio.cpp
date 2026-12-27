@@ -316,10 +316,10 @@ RADICAL_ICALL("UnityEngine.AudioSource::UnPause_Injected(System.IntPtr)", void, 
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_isPlaying_Injected(System.IntPtr)", bool, audio_source_is_playing,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
+    if (!s || !audio::started()) return false;
     audio::Mixer* m = audio::mixer();
-    return s && m && m->is_playing(s->source);
+    return m && m->is_playing(s->source);
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.Boolean)", void, audio_source_set_loop,
@@ -332,13 +332,11 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.B
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_loop_Injected(System.IntPtr)", bool, audio_source_get_loop, (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return s ? s->source.loop : false;
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_mute_Injected(System.IntPtr)", bool, audio_source_get_mute, (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return s ? s->source.mute : false;
 }
@@ -355,14 +353,12 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_mute_Injected(System.IntPtr,System.B
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_volume_Injected(System.IntPtr)", float, audio_source_get_volume,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return s ? s->source.volume : 1.0f;
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_ignoreListenerPause_Injected(System.IntPtr)", bool,
               audio_source_get_ignore_listener_pause, (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return s ? s->source.ignore_listener_pause : false;
 }
@@ -378,7 +374,6 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_ignoreListenerPause_Injected(System.
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_priority_Injected(System.IntPtr)", int32_t, audio_source_get_priority,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return s ? s->source.priority : 0;
 }
@@ -435,7 +430,6 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_spread_Injected(System.IntPtr)", flo
 
 RADICAL_ICALL("UnityEngine.AudioSource::GetPitch_Injected(System.IntPtr)", float, audio_source_get_pitch,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return s ? s->source.pitch : 1.0f;
 }
@@ -633,7 +627,6 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_generatorObject_Injected(System.IntP
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_generatorObject_Injected(System.IntPtr)", intptr_t,
               audio_source_get_generator_object, (intptr_t self)) {
-    audio::MainCall timed;
     auto* s = source_of(self);
     return managed::return_object(s ? s->clip : nullptr);
 }
@@ -650,7 +643,6 @@ RADICAL_DIRECT_PROP("UnityEngine.AudioHighPassFilter", cutoffFrequency, float, "
                     high_set_cutoff)
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_clip()", Il2CppObject*, audio_source_get_clip_direct, (Il2CppObject* self)) {
-    audio::MainCall timed;
     auto* s = source_of(managed::cached_ptr(self));
     return managed::wrapper_of(s ? s->clip : nullptr);
 }
@@ -777,7 +769,6 @@ RADICAL_ICALL("UnityEngine.AudioListener::set_pause(System.Boolean)", void, audi
 
 RADICAL_ICALL("UnityEngine.AudioClip::get_samples_Injected(System.IntPtr)", int32_t, audio_clip_get_samples,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* c = object_cast<AudioClip>(self);
     if (!c) return 0;
     const int64_t n = c->samples();
@@ -787,14 +778,12 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_samples_Injected(System.IntPtr)", int3
 
 RADICAL_ICALL("UnityEngine.AudioClip::get_channels_Injected(System.IntPtr)", int32_t, audio_clip_get_channels,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* c = object_cast<AudioClip>(self);
     return c ? c->channels : 0;
 }
 
 RADICAL_ICALL("UnityEngine.AudioClip::get_frequency_Injected(System.IntPtr)", int32_t, audio_clip_get_frequency,
               (intptr_t self)) {
-    audio::MainCall timed;
     auto* c = object_cast<AudioClip>(self);
     return c ? c->frequency : 0;
 }

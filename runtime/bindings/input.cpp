@@ -26,22 +26,32 @@ std::string_view utf8_view(const uint8_t* bytes, int32_t len) {
     return bytes && len > 0 ? std::string_view(reinterpret_cast<const char*>(bytes), size_t(len)) : std::string_view();
 }
 
-std::string_view span_to_view(const ManagedSpanWrapper* s, char (&buf)[128], std::string& spill) {
-    if (!s || !s->begin || s->length <= 0) return std::string_view();
-    if (size_t(s->length) <= sizeof buf) {
-        const auto* u16 = static_cast<const uint16_t*>(s->begin);
+std::string_view utf16_to_view(const uint16_t* u16, int32_t length, char (&buf)[128], std::string& spill) {
+    if (!u16 || length <= 0) return std::string_view();
+    if (size_t(length) <= sizeof buf) {
         bool ascii = true;
-        for (int32_t i = 0; i < s->length; i++) {
+        for (int32_t i = 0; i < length; i++) {
             if (u16[i] >= 0x80u) {
                 ascii = false;
                 break;
             }
             buf[i] = char(u16[i]);
         }
-        if (ascii) return std::string_view(buf, size_t(s->length));
+        if (ascii) return std::string_view(buf, size_t(length));
     }
-    spill = managed::to_utf8(s);
+    ManagedSpanWrapper span{const_cast<uint16_t*>(u16), length};
+    spill = managed::to_utf8(&span);
     return spill;
+}
+
+std::string_view span_to_view(const ManagedSpanWrapper* s, char (&buf)[128], std::string& spill) {
+    if (!s || !s->begin || s->length <= 0) return std::string_view();
+    return utf16_to_view(static_cast<const uint16_t*>(s->begin), s->length, buf, spill);
+}
+
+std::string_view il2cpp_string_to_view(Il2CppString* s, char (&buf)[128], std::string& spill) {
+    if (!s) return std::string_view();
+    return utf16_to_view(il2cpp::il2cpp_string_chars(s), il2cpp::il2cpp_string_length(s), buf, spill);
 }
 
 void warn_once(const char* what, std::string_view name) {
@@ -125,17 +135,23 @@ RADICAL_ICALL("UnityEngine.Input::GetKeyUpInt(UnityEngine.KeyCode)", bool, input
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetKeyString(System.String)", bool, input_get_key_string_direct, (Il2CppString* name)) {
-    return key_by_name(managed::to_utf8(name), 0);
+    char buf[128];
+    std::string spill;
+    return key_by_name(il2cpp_string_to_view(name, buf, spill), 0);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetKeyDownString(System.String)", bool, input_get_key_down_string_direct,
               (Il2CppString* name)) {
-    return key_by_name(managed::to_utf8(name), 1);
+    char buf[128];
+    std::string spill;
+    return key_by_name(il2cpp_string_to_view(name, buf, spill), 1);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetKeyUpString(System.String)", bool, input_get_key_up_string_direct,
               (Il2CppString* name)) {
-    return key_by_name(managed::to_utf8(name), 2);
+    char buf[128];
+    std::string spill;
+    return key_by_name(il2cpp_string_to_view(name, buf, spill), 2);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
@@ -190,24 +206,34 @@ RADICAL_ICALL("UnityEngine.Input::ResetInputAxes()", void, input_reset_input_axe
 // --- axes and buttons ----------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Input::GetAxis(System.String)", float, input_get_axis_direct, (Il2CppString* name)) {
-    return axis(managed::to_utf8(name), false);
+    char buf[128];
+    std::string spill;
+    return axis(il2cpp_string_to_view(name, buf, spill), false);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetAxisRaw(System.String)", float, input_get_axis_raw_direct, (Il2CppString* name)) {
-    return axis(managed::to_utf8(name), true);
+    char buf[128];
+    std::string spill;
+    return axis(il2cpp_string_to_view(name, buf, spill), true);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetButton(System.String)", bool, input_get_button_direct, (Il2CppString* name)) {
-    return button(managed::to_utf8(name), 0);
+    char buf[128];
+    std::string spill;
+    return button(il2cpp_string_to_view(name, buf, spill), 0);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetButtonDown(System.String)", bool, input_get_button_down_direct,
               (Il2CppString* name)) {
-    return button(managed::to_utf8(name), 1);
+    char buf[128];
+    std::string spill;
+    return button(il2cpp_string_to_view(name, buf, spill), 1);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetButtonUp(System.String)", bool, input_get_button_up_direct, (Il2CppString* name)) {
-    return button(managed::to_utf8(name), 2);
+    char buf[128];
+    std::string spill;
+    return button(il2cpp_string_to_view(name, buf, spill), 2);
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxis__Unmanaged(System.Byte*,System.Int32)", float,

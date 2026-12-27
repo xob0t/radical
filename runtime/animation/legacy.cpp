@@ -84,7 +84,7 @@ void on_legacy_game_object_activity_changed(GameObject* go) {
 
 void ensure_legacy_hooks() {
     static const bool installed = []() {
-        add_game_object_activity_hook(on_legacy_game_object_activity_changed);
+        add_game_object_activity_hook(on_legacy_game_object_activity_changed, GameObject::kObserverLegacyAnimation);
         return true;
     }();
     (void)installed;
