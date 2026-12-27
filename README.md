@@ -8,16 +8,16 @@
 
 Radical plays Unity games on the PS Vita and PC without Unity. It takes the files a game already ships with (its levels, art, sound and compiled code) and runs them on its own open-source engine.
 
-There is no editor or GUI — Radical is just the C++ runtime and build tooling.
+There is no editor or GUI. Radical is just the C++ runtime and build tooling.
 
 **Nintendo Switch support is experimental.** The [homebrew target](docs/switch.md) cross-compiles game packs to ARM64 with devkitPro and libnx. Switch testing so far is limited to Rubinite and SUPERHOT in a patched version of Ryujinx.
 
 ## Why not just use Unity?
 
-- **No Unity lock-in or version ceiling.** Unity dropped PS Vita support after 2018.2 and keeps its runtime and console modules closed. Radical reads shipped Unity builds directly (Unity 5 through Unity 6) and compiles game code with open toolchains — no project downgrade, no Unity editor, and no Sony SDK.
+- **No Unity lock-in or version ceiling.** Unity dropped PS Vita support after 2018.2 and keeps its runtime and console modules closed. Radical reads shipped Unity builds directly (Unity 5 through Unity 6) and compiles game code with open toolchains, with no project downgrade, no Unity editor, and no Sony SDK.
 - **Full control over the engine.** When a game hits a bottleneck or needs platform-specific work (precompiled shaders, texture packing, moving loading work off gameplay frames), you fix the engine itself, and every port benefits.
 - **Lower runtime overhead than Unity.** On the same PS Vita (444 MHz), synthetic microbenchmarks against Unity 2018.2 IL2CPP measure `Object == null` at **9 ns vs 310 ns**, `typeof(T)` at **38 ns vs ~13 µs**, `GetComponent<Camera>()` at **3.3 µs vs 13.5 µs**, and uncontended `lock` at **3.4 µs vs ~50 µs** ([`rubinite-radical#3`](https://github.com/xob0t/rubinite-radical/pull/3)). In like-for-like PC runs on the same shipped *Rubinite* (Unity 6) build, Radical uses **0.31–0.42×** of Unity's all-thread CPU time per frame and **26–50% less private memory** ([`rubinite-radical#161`](https://github.com/xob0t/rubinite-radical/pull/161)).
-- **Portable base.** Because the runtime is plain C++17 with `dn2cpp`, it isn't tied to Unity's supported export targets — PC and PS Vita work today, Switch is experimental, and other platforms can be added without waiting on Unity.
+- **Portable base.** Because the runtime is plain C++17 with `dn2cpp`, it isn't tied to Unity's supported export targets: PC and PS Vita work today, Switch is experimental, and other platforms can be added without waiting on Unity.
 
 The trade-off is parity gaps: 2D is in a good state, 3D is still early, and new games usually need some missing Unity APIs implemented.
 
@@ -30,8 +30,8 @@ The trade-off is parity gaps: 2D is in a good state, 3D is still early, and new 
 
 ### Community ports
 
-- **[Blasphemous](https://github.com/jrefill/blasphemous-vita)** (by `jrefill`) — Full PC game running on Radical (~50–60 fps on PS Vita) with a Windows/Linux patcher for your own Steam copy.
-- **[Salt and Sacrifice](https://github.com/PsV-Player/Ps-Vita-Salt-Sacrifice-Port)** (by `PsV-Player`) — Native MonoGame PS Vita port (~60 fps) reusing Radical's PS Vita `dn2cpp` support.
+- **[Blasphemous](https://github.com/jrefill/blasphemous-vita)** (by `jrefill`): Full PC game running on Radical (~50–60 fps on PS Vita) with a Windows/Linux patcher for your own Steam copy.
+- **[Salt and Sacrifice](https://github.com/PsV-Player/Ps-Vita-Salt-Sacrifice-Port)** (by `PsV-Player`): Native MonoGame PS Vita port (~60 fps) reusing Radical's PS Vita `dn2cpp` support.
 
 ## Getting started
 
