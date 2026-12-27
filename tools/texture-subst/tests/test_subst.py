@@ -778,5 +778,176 @@ class PreswizzleDxtTest(unittest.TestCase):
             self.assertEqual(subst.unswizzle_dxt_chain(fmt, w, h, mips, sw), raw)
 
 
+class InventoryFastPathTest(unittest.TestCase):
+    @staticmethod
+    def _node(name, typ, children=()):
+        class _N:
+            pass
+        n = _N()
+        n.m_Name = name
+        n.m_Type = typ
+        n.m_Children = list(children)
+        return n
+
+    def _streaming_info_node(self, off_type='UInt64', name='m_StreamData'):
+        return self._node(name, 'StreamingInfo', [
+            self._node('offset', off_type),
+            self._node('size', 'unsigned int'),
+            self._node('path', 'string'),
+        ])
+
+    def test_typetree_stream_plan(self):
+        # Font: no stream fields anywhere.
+        font = self._node('Base', 'Font', [
+            self._node('m_Name', 'string'),
+            self._node('m_FontData', 'vector'),
+        ])
+        self.assertEqual(subst._typetree_stream_plan(font), (False, 0))
+
+        # Mesh (Unity 2020+): single trailing StreamingInfo with UInt64 offset -> 16-byte empty tail.
+        mesh64 = self._node('Base', 'Mesh', [
+            self._node('m_Name', 'string'),
+            self._streaming_info_node('UInt64'),
+        ])
+        self.assertEqual(subst._typetree_stream_plan(mesh64), (True, 16))
+
+        # Mesh (Unity 2018/2019): trailing StreamingInfo with 32-bit offset -> 12-byte empty tail.
+        mesh32 = self._node('Base', 'Mesh', [
+            self._node('m_Name', 'string'),
+            self._streaming_info_node('unsigned int'),
+        ])
+        self.assertEqual(subst._typetree_stream_plan(mesh32), (True, 12))
+
+        # Cubemap: StreamingInfo is NOT the last child (m_SourceTextures follows) -> no tail shortcut.
+        cubemap = self._node('Base', 'Cubemap', [
+            self._streaming_info_node('UInt64'),
+            self._node('m_SourceTextures', 'vector'),
+        ])
+        self.assertEqual(subst._typetree_stream_plan(cubemap), (True, 0))
+
+        # AudioClip: StreamedResource (not StreamingInfo) -> no tail shortcut.
+        audio = self._node('Base', 'AudioClip', [
+            self._node('m_Resource', 'StreamedResource', [
+                self._node('m_Source', 'string'),
+                self._node('m_Offset', 'FileSize'),
+                self._node('m_Size', 'UInt64'),
+            ]),
+        ])
+        self.assertEqual(subst._typetree_stream_plan(audio), (True, 0))
+
+        # Nested or duplicate stream fields -> no tail shortcut.
+        dup = self._node('Base', 'Custom', [
+            self._streaming_info_node('UInt64', 'm_Resource'),
+            self._streaming_info_node('UInt64', 'm_StreamData'),
+        ])
+        self.assertEqual(subst._typetree_stream_plan(dup), (True, 0))
+
+    def test_can_skip_stream_parse_and_inventory_fast_path(self):
+        import types
+        from unittest import mock
+
+        class FakeReader:
+            def __init__(self, data):
+                self._data = data
+                self.Length = len(data)
+                self.Position = 7
+
+            def read_bytes(self, n):
+                out = self._data[self.Position:self.Position + n]
+                self.Position += len(out)
+                return out
+
+        class FakeObj:
+            def __init__(self, af, pid, cls, type_id, reader, start, size, node, parsed=None, fail_parse=False):
+                self.assets_file = af
+                self.path_id = pid
+                self.type = types.SimpleNamespace(name=cls)
+                self.type_id = type_id
+                self.serialized_type = types.SimpleNamespace(script_id=None)
+                self.reader = reader
+                self.byte_start = start
+                self.byte_size = size
+                self._node = node
+                self._parsed = parsed
+                self._fail_parse = fail_parse
+                self.parse_calls = 0
+
+            def _get_typetree_node(self):
+                if isinstance(self._node, Exception):
+                    raise self._node
+                return self._node
+
+            def parse_as_dict(self):
+                self.parse_calls += 1
+                if self._fail_parse:
+                    raise RuntimeError('corrupt object')
+                return self._parsed
+
+        af = types.SimpleNamespace(name='sharedassets0.assets')
+        font_node = self._node('Base', 'Font', [self._node('m_FontData', 'vector')])
+        mesh_node = self._node('Base', 'Mesh', [self._node('m_Name', 'string'), self._streaming_info_node('UInt64')])
+        audio_node = self._node('Base', 'AudioClip', [self._node('m_Resource', 'StreamedResource', [])])
+
+        # Layout: [32B font | 24B inline mesh (16 zero tail) | 24B streamed mesh (non-zero tail) | 16B audio]
+        buf = (
+            b'\xaa' * 32
+            + (b'\xbb' * 8 + b'\x00' * 16)
+            + (b'\xcc' * 8 + b'\x00' * 12 + b'\x01\x00\x00\x00')
+            + b'\xdd' * 16
+        )
+        reader = FakeReader(buf)
+
+        o_font = FakeObj(af, 1, 'Font', 128, reader, 0, 32, font_node, fail_parse=True)
+        o_mesh_inline = FakeObj(af, 2, 'Mesh', 43, reader, 32, 24, mesh_node, fail_parse=True)
+        o_mesh_stream = FakeObj(
+            af, 3, 'Mesh', 43, reader, 56, 24, mesh_node,
+            parsed={'m_StreamData': {'offset': 64, 'size': 128, 'path': 'sharedassets0.assets.resS'}},
+        )
+        o_audio = FakeObj(
+            af, 4, 'AudioClip', 83, reader, 80, 16, audio_node,
+            parsed={'m_Resource': {'m_Source': 'sharedassets0.resource', 'm_Offset': 0, 'm_Size': 512}},
+        )
+
+        # Truncated Font object must NOT be skipped so unreadable data still raises SubstError.
+        o_trunc = FakeObj(af, 5, 'Font', 128, reader, len(buf) - 4, 32, font_node, fail_parse=True)
+        self.assertFalse(subst._can_skip_stream_parse(o_trunc, {}))
+
+        # Missing/broken TypeTree falls back safely to parse_as_dict.
+        o_notree = FakeObj(af, 6, 'Mesh', 43, reader, 32, 24, RuntimeError('no tree'))
+        self.assertFalse(subst._can_skip_stream_parse(o_notree, {}))
+
+        loaded = []
+
+        def fake_load(path):
+            loaded.append(Path(path).name)
+            return types.SimpleNamespace(objects=[o_font, o_mesh_inline, o_mesh_stream, o_audio])
+
+        fake_unitypy = types.SimpleNamespace(load=fake_load)
+        with mock.patch.dict(sys.modules, {'UnityPy': fake_unitypy}):
+            inv = subst.inventory('/fake', files=['sharedassets0.assets'])
+
+        self.assertEqual(loaded, ['sharedassets0.assets'])
+        self.assertEqual(o_font.parse_calls, 0)
+        self.assertEqual(o_mesh_inline.parse_calls, 0)
+        self.assertEqual(o_mesh_stream.parse_calls, 1)
+        self.assertEqual(o_audio.parse_calls, 1)
+        self.assertEqual(reader.Position, 7)
+        self.assertEqual(inv['textures'], [])
+        self.assertEqual(inv['streams'], [
+            {'file': 'sharedassets0.assets', 'path_id': 3, 'class': 'Mesh',
+             'path': 'sharedassets0.assets.resS', 'offset': 64, 'size': 128},
+            {'file': 'sharedassets0.assets', 'path_id': 4, 'class': 'AudioClip',
+             'path': 'sharedassets0.resource', 'offset': 0, 'size': 512},
+        ])
+
+        # Verify truncated object raises SubstError via inventory().
+        def fake_load_trunc(path):
+            return types.SimpleNamespace(objects=[o_trunc])
+
+        with mock.patch.dict(sys.modules, {'UnityPy': types.SimpleNamespace(load=fake_load_trunc)}):
+            with self.assertRaisesRegex(subst.SubstError, 'unreadable'):
+                subst.inventory('/fake', files=['sharedassets0.assets'])
+
+
 if __name__ == '__main__':
     unittest.main()

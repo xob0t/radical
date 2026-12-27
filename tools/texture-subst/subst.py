@@ -1091,16 +1091,98 @@ def serialized_files(data_dir):
     return out
 
 
+_STREAM_FIELD_NAMES = ('m_StreamData', 'm_Resource', 'm_ExternalResources')
+_INT32_TYPES = ('unsigned int', 'UInt32', 'int', 'SInt32')
+_INT64_TYPES = ('UInt64', 'unsigned int64', 'FileSize')
+
+
 def _find_streams(x):
     if isinstance(x, dict):
         for k, v in x.items():
-            if k in ('m_StreamData', 'm_Resource', 'm_ExternalResources') and isinstance(v, dict):
+            if k in _STREAM_FIELD_NAMES and isinstance(v, dict):
                 yield v
             else:
                 yield from _find_streams(v)
     elif isinstance(x, list):
         for v in x:
             yield from _find_streams(v)
+
+
+def _typetree_stream_plan(root):
+    """Inspects a UnityPy TypeTree root node and returns `(has_stream_field, trailing_zero_bytes)`:
+    - `has_stream_field`: False iff no descendant is named in `_STREAM_FIELD_NAMES` (e.g. `Font`, Unity 5 `Mesh`),
+      so full deserialization can be skipped safely without walking embedded byte arrays.
+    - `trailing_zero_bytes`: > 0 iff the only stream field is a trailing `StreamingInfo` (`offset`, `size`, `path`)
+      at the end of `root`, giving the exact byte length of an empty (`offset=0, size=0, path=""`) tail so
+      non-streamed objects (e.g. inline `Mesh`/`Texture2DArray`/`Texture3D`) can be skipped without deserializing
+      their vertex/index/texel arrays. Any non-zero tail falls back to full `parse_as_dict()`."""
+    found = []
+
+    def walk(node):
+        if node.m_Name in _STREAM_FIELD_NAMES:
+            found.append(node)
+            return
+        for child in (node.m_Children or ()):
+            walk(child)
+
+    walk(root)
+    if not found:
+        return False, 0
+    if len(found) != 1 or not root.m_Children or root.m_Children[-1] is not found[0]:
+        return True, 0
+    snode = found[0]
+    if snode.m_Type != 'StreamingInfo':
+        return True, 0
+    children = snode.m_Children or ()
+    if [c.m_Name for c in children] != ['offset', 'size', 'path']:
+        return True, 0
+    off_type, size_type, path_type = children[0].m_Type, children[1].m_Type, children[2].m_Type
+    if off_type in _INT64_TYPES:
+        off_size = 8
+    elif off_type in _INT32_TYPES:
+        off_size = 4
+    else:
+        return True, 0
+    if size_type not in _INT32_TYPES or path_type != 'string':
+        return True, 0
+    # Empty StreamingInfo: offset (4 or 8 B) = 0, size (4 B) = 0, path length (4 B) = 0.
+    return True, off_size + 8
+
+
+def _can_skip_stream_parse(obj, plan_cache):
+    """True only when `obj` is provably in-bounds and cannot hold any non-empty stream reference."""
+    r = getattr(obj, 'reader', None)
+    bstart = getattr(obj, 'byte_start', -1)
+    bsize = getattr(obj, 'byte_size', -1)
+    if r is None or bstart < 0 or bsize < 0 or bstart + bsize > r.Length:
+        return False
+    st = getattr(obj, 'serialized_type', None)
+    key = (id(obj.assets_file), obj.type_id, getattr(st, 'script_id', None))
+    plan = plan_cache.get(key)
+    if plan is None:
+        get_node = getattr(obj, '_get_typetree_node', None)
+        if get_node is None:
+            plan = (True, 0)
+        else:
+            try:
+                node = get_node()
+            except Exception:  # noqa: BLE001
+                node = None
+            plan = _typetree_stream_plan(node) if node is not None else (True, 0)
+        plan_cache[key] = plan
+    has_stream, zero_tail = plan
+    if not has_stream:
+        return True
+    if zero_tail and bsize >= zero_tail:
+        pos = r.Position
+        try:
+            r.Position = bstart + bsize - zero_tail
+            tail = r.read_bytes(zero_tail)
+        finally:
+            r.Position = pos
+        if tail == b'\x00' * zero_tail:
+            return True
+    return False
 
 
 def asset_info(tex, sha=None):
@@ -1116,15 +1198,18 @@ def asset_info(tex, sha=None):
         readable=bool(tex.m_IsReadable))
 
 
-def inventory(data_dir):
+def inventory(data_dir, files=None):
     """{'textures': [{file, path_id, info: AssetInfo fields}], 'streams': [{file, path_id, class, path, offset, size}]}:
-    every Texture2D and every streamed range of the classes that stream (UnityPy)."""
+    every Texture2D and every streamed range of the classes that stream (UnityPy). When `files` is provided, only
+    those serialized filenames under `data_dir` are scanned."""
     import UnityPy
 
     data_dir = Path(data_dir)
     textures, streams = [], []
-    for name in serialized_files(data_dir):
+    names = serialized_files(data_dir) if files is None else files
+    for name in names:
         env = UnityPy.load(str(data_dir / name))
+        plan_cache = {}
         for obj in env.objects:
             if obj.assets_file.name != name or obj.type.name not in STREAMING_CLASSES:
                 continue
@@ -1135,6 +1220,8 @@ def inventory(data_dir):
                 if info.data_kind == STREAM:
                     streams.append({'file': name, 'path_id': obj.path_id, 'class': 'Texture2D', 'path': info.stream_path,
                                     'offset': info.data_offset, 'size': info.data_size})
+                continue
+            if _can_skip_stream_parse(obj, plan_cache):
                 continue
             try:
                 d = obj.parse_as_dict()
