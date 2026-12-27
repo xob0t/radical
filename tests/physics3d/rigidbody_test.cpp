@@ -736,12 +736,64 @@ void interpolation_flat_and_nested() {
     physics3d::shutdown();
 }
 
-// Three moving rigs present 42 independent poses. Each also has two non-interpolated
+void interpolation_matching_parent_motion() {
+    physics3d::shutdown();
+    auto* leaf = component<Rigidbody>(player::create_game_object("Stationary leaf"));
+    auto* child = component<Rigidbody>(player::create_game_object("Moving child"));
+    auto* root = component<Rigidbody>(player::create_game_object("Moving root"));
+    for (auto* rb : {root, child, leaf}) {
+        rb->dynamics.kinematic = true;
+        rb->interpolation = 1;
+    }
+    auto* t = child->transform();
+    t->set_parent(root->transform(), false);
+    t->set_local_position({2, 0, 0});
+    leaf->transform()->set_parent(t, false);
+    leaf->transform()->set_local_position({6, 0, 0});
+    fixed_update(dt);
+    const auto version = t->transform_version;
+    t->set_has_changed(false);
+    auto move = [&] {
+        root->move_position = {4, 0, 0};
+        child->move_position = {6, 0, 0};
+        leaf->move_position = {8, 0, 0};
+        fixed_update(dt);
+    };
+    move();
+    expect(t->transform_version == version && t->has_changed(), "child inherits motion without local write");
+    expect(leaf->transform()->position().x == 8, "unchanged target compensates for moving ancestors");
+    interpolate(.5f);
+    expect(t->position().x == 4 && t->transform_version == version, "matching interpolated pose needs no write");
+    expect(leaf->transform()->position().x == 8, "matching child still protects its stationary descendant");
+    reset_interpolation();
+    expect(t->position().x == 6 && t->transform_version == version, "matching restore needs no write");
+    const auto leaf_version = leaf->transform()->transform_version;
+    t->set_has_changed(false);
+    move();
+    interpolate(.25f);
+    reset_interpolation();
+    expect(!t->has_changed() && leaf->transform()->transform_version == leaf_version,
+           "identical targets clear history without invalidating descendants");
+    expect(!child->move_position && !leaf->move_position, "identical targets are consumed");
+    root->move_position = {8, 0, 0};
+    child->move_position = {10, 0, 0};
+    fixed_update(dt);
+    interpolate(.5f);
+    t->set_position({12, 0, 0});
+    reset_interpolation();
+    expect(t->position().x == 12, "script edit on a matching child survives the parent restore");
+    sync_transforms();
+    expect(child->query_pose().position.x == 12, "edited child reaches the actor");
+    player::destroy_immediate(root->game_object);
+    physics3d::shutdown();
+}
+
+// Three moving rigs present 42 independent poses by default. Each also has two non-interpolated
 // actors. The remaining rigs share the same root but must not be touched.
-void interpolation_rigs(int count, bool benchmark) {
+void interpolation_rigs(int count, bool benchmark, int moving = 3) {
     physics3d::shutdown();
     auto* root = player::create_game_object("Rig group");
-    constexpr int moving = 3, bones = 14, stride = bones + 2;
+    constexpr int bones = 14, stride = bones + 2;
     std::vector<Rigidbody*> actors;
     for (int r = 0; r < count; ++r) {
         Rigidbody* rig[stride];
@@ -811,6 +863,17 @@ void interpolation_rigs(int count, bool benchmark) {
         auto us = [](Clock::duration d) { return std::chrono::duration<double, std::micro>(d).count() / n; };
         std::printf("%zu active, %d interpolated: fixed %.3f us, interpolate %.3f us, reset %.3f us\n",
                     actors.size(), moving * bones, us(step), us(display), us(restore));
+        check(1);
+        Clock::duration repeated{};
+        for (int i = -100; i < n; ++i) {
+            move(true);
+            auto start = Clock::now();
+            fixed_update(dt);
+            auto end = Clock::now();
+            if (i >= 0) repeated += end - start;
+        }
+        std::printf("%zu active, %d identical targets: fixed %.3f us\n",
+                    actors.size(), moving * stride, us(repeated));
         check(1);
     }
     player::destroy_immediate(root);
@@ -3007,6 +3070,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--benchmark") {
         membership_churn(true);
         for (int count : {6, 10, 13}) interpolation_rigs(count, true);
+        interpolation_rigs(64, true, 1);
         return summary("physics3d_rigidbody_benchmark");
     }
     nested_layer_changes();
@@ -3050,6 +3114,7 @@ int main(int argc, char** argv) {
     constant_forces();
     interpolation();
     interpolation_flat_and_nested();
+    interpolation_matching_parent_motion();
     interpolation_rigs(4, false);
     interpolation_reparent_after_step();
     simulate();

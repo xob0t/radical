@@ -58,9 +58,11 @@ public:
 private:
     friend class Rigidbodies;
     bool notified_writes_ = false;
-    bool pose_affected_ = false;  // scratch during interpolation target collection
+    bool pose_targeted_ = false;  // already has its own interpolated world target
     uint32_t registry_slot_ = ~0u;  // position in the last Rigidbody class snapshot, including inactive bodies
     unsigned active_depth_ = 0;  // valid while in the current active_bodies() cache
+    Rigidbody* first_child_ = nullptr;  // same lifetime, skipping non-Rigidbody links
+    Rigidbody* next_sibling_ = nullptr;
 };
 
 // Includes colliders on child objects up to the next Rigidbody.
@@ -227,11 +229,8 @@ private:
     uint64_t active_epoch_ = ~uint64_t(0);
     uint64_t active_reparent_gen_ = ~uint64_t(0);
     std::vector<Rigidbody*> active_cache_;
-    struct NestedBody {
-        Rigidbody* rb;
-        Rigidbody* parent;  // nearest strict Rigidbody ancestor
-    };
-    std::vector<NestedBody> nested_active_;  // parent first, same lifetime as active_cache_
+    bool has_nested_ = false;
+    std::vector<Rigidbody*> descendants_;  // scratch for interpolation, only affected subtrees
     std::vector<StepSlot> step_slots_;
     std::vector<uint32_t> step_work_;
     bool step_work_unsorted_ = false;

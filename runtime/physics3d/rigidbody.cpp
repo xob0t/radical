@@ -165,6 +165,15 @@ bool same(Quaternion a, Quaternion b) {
 
 bool same(Pose a, Pose b) { return same(a.position, b.position) && same(a.rotation, b.rotation); }
 
+// Transform::position() and rotation() share one cache. Read both after
+// a single validity check, including the rounding from parent space.
+Pose transform_pose(const Transform& t) {
+    if (!t.parent)
+        return {t.class_id == ClassID::Transform ? t.local_position : t.effective_local_position(), t.local_rotation};
+    t.ensure_world_pose();
+    return {t.cached_world_pos_, t.cached_world_rot_};
+}
+
 // Tight kinematic pose match used to suppress redundant PhysX setGlobalPose + dynamic-moved
 // tagging when animated kinematic limbs jitter by < 1e-5 m and < 1e-7 quaternion dot delta
 // (e.g. during slow-mo). Comparing against the last actually synced PhysX pose (entry.fixed)
@@ -396,7 +405,7 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     const uint64_t rgen = physics3d_reparent_generation();
     if (cgen == active_class_gen_ && aep == active_epoch_ && rgen == active_reparent_gen_) return active_cache_;
     active_cache_.clear();
-    nested_active_.clear();
+    has_nested_ = false;
     ObjectSnapshot snap = objects_of_class_raw(ClassID::Rigidbody);
     const auto& raw = snap.objects();
     active_cache_.reserve(raw.size());
@@ -404,23 +413,26 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
         auto* rb = static_cast<Rigidbody*>(raw[i]);
         if (!rb) continue;
         rb->registry_slot_ = uint32_t(i);
+        rb->first_child_ = nullptr;
         if (rb->destroying || rb->persistent_asset) continue;
         GameObject* go = rb->game_object;
         if (!go || !go->active_in_hierarchy() || go->persistent_asset || go->destroying) continue;
         active_cache_.push_back(rb);
+    }
+    // Children may precede their parents in the registry. Link them only after
+    // clearing every old head, without changing registration or simulation order.
+    for (auto* rb : active_cache_) {
         if (Transform* t = rb->transform()) {
             // Interpolation can cache this hierarchy before sync_one watches its ancestors.
             if (!t->physics3d_watched) t->watch_physics3d();
             rb->active_depth_ = hierarchy_depth(t);
-            if (auto* parent = attached_rigidbody(t->parent))
-                nested_active_.push_back({rb, parent});
+            if (auto* parent = attached_rigidbody(t->parent)) {
+                rb->next_sibling_ = parent->first_child_;
+                parent->first_child_ = rb;
+                has_nested_ = true;
+            }
         }
     }
-    // Keep actor registration/step order intact. Only the dependency pass needs
-    // parent-first links, rebuilt on the same membership and reparent changes.
-    std::sort(nested_active_.begin(), nested_active_.end(), [](const NestedBody& a, const NestedBody& b) {
-        return a.rb->active_depth_ < b.rb->active_depth_;
-    });
     active_class_gen_ = cgen;
     active_epoch_ = aep;
     active_reparent_gen_ = rgen;
@@ -1228,10 +1240,12 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
                              rb, ep});
     }
     if (!wb_order_.empty()) {
-        if ((active_epoch_ != slot_activity_ || !nested_active_.empty()) && wb_order_.size() > 1) {
-            std::sort(wb_order_.begin(), wb_order_.end(),
-                      [](const WriteBackItem& a, const WriteBackItem& b) { return a.depth < b.depth; });
+        if ((active_epoch_ != slot_activity_ || has_nested_) && wb_order_.size() > 1) {
+            auto shallower = [](const WriteBackItem& a, const WriteBackItem& b) { return a.depth < b.depth; };
+            if (!std::is_sorted(wb_order_.begin(), wb_order_.end(), shallower))
+                std::sort(wb_order_.begin(), wb_order_.end(), shallower);
         }
+        Physics3DDirtySuppressGuard guard;
         for (const auto& item : wb_order_) {
             Rigidbody* rb = item.rb;
             Entry& entry = *item.entry;
@@ -1247,10 +1261,14 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
                 now_sleeping = scene.sleeping(entry.id);
             }
             auto* t = rb->transform();
-            const uint64_t cur_tver = chain_transform_version(t);
             const Pose pre_step = entry.fixed;
-            const bool pose_unchanged = same(pre_step, pose);
-            if (!entry.displayed && pose_unchanged && cur_tver == entry.transform_ver) {
+            const bool moved = !same(pre_step.position, pose.position);
+            const bool turned = !same(pre_step.rotation, pose.rotation);
+            // If both channels change we must write both anyway. Otherwise
+            // even a stationary child needs conversion after a parent write.
+            const bool write_both = (moved && turned) || entry.displayed ||
+                                    chain_transform_version(t) != entry.transform_ver;
+            if (!write_both && !moved && !turned) {
                 // Unchanged resting/kinematic body: avoid dirtying Transform/render caches.
                 if (!now_sleeping || !rb->sleeping) {
                     if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
@@ -1262,26 +1280,23 @@ void Rigidbodies::write_back(const Scene& scene, bool stepped) {
                 rb->move_rotation.reset();
                 continue;
             }
-            const bool can_skip = !entry.displayed && cur_tver == entry.transform_ver;
-            const bool write_pos = !can_skip || !same(pre_step.position, pose.position);
-            const bool write_rot = !can_skip || !same(pre_step.rotation, pose.rotation);
             if (!t->parent && t->class_id == ClassID::Transform) {
-                Physics3DDirtySuppressGuard guard;
-                if (write_pos && !same(t->local_position, pose.position)) t->set_local_position(pose.position);
-                if (write_rot && !same(t->local_rotation, pose.rotation)) t->set_local_rotation(pose.rotation);
+                if ((write_both || moved) && !same(t->local_position, pose.position)) t->set_local_position(pose.position);
+                if ((write_both || turned) && !same(t->local_rotation, pose.rotation)) t->set_local_rotation(pose.rotation);
                 entry.transform = {t->local_position, t->local_rotation};
                 entry.transform_ver = t->transform_version;
             } else {
-                Physics3DDirtySuppressGuard guard;
-                if (write_pos) t->set_position(pose.position);
-                if (write_rot) t->set_rotation(pose.rotation);
-                entry.transform = {t->position(), t->rotation()};
-                // Only this Transform was written since sampling its ancestor chain.
-                entry.transform_ver = std::max(cur_tver, t->transform_version);
+                const uint64_t before = t->transform_version;
+                if (write_both || moved) t->set_position(pose.position);
+                if (write_both || turned) t->set_rotation(pose.rotation);
+                entry.transform = transform_pose(*t);
+                // A local write is newer than every ancestor. A setter can
+                // also be an exact no-op, e.g. after moving with the parent.
+                entry.transform_ver = before != t->transform_version ? t->transform_version : chain_transform_version(t);
             }
             entry.fixed = pose;
             entry.displayed = false;
-            if (rb->interpolation == 1 && !pose_unchanged) {
+            if (rb->interpolation == 1 && (moved || turned)) {
                 entry.previous = pre_step;
                 queue_step_entry(entry);
                 note_history(rb, entry);
@@ -1364,7 +1379,7 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
             if (e.transform_ver != ~uint64_t(0) && e.transform_ver == tver) {
                 target = e.fixed;
             } else {
-                const Pose current{t->position(), t->rotation()};
+                const Pose current = transform_pose(*t);
                 if (!same(current, e.transform)) {
                     e.previous.reset();
                     e.pose_dirty = true;
@@ -1394,7 +1409,7 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
             if (e.transform_ver != ~uint64_t(0) && e.transform_ver == tver) {
                 current = e.transform;
             } else {
-                current = {t->position(), t->rotation()};
+                current = transform_pose(*t);
                 if (!same(current, e.transform)) {
                     e.previous.reset();
                     continue;  // unsynchronized script edit after the step
@@ -1418,21 +1433,27 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
             pose_targets_.push_back({rb->active_depth_, rb, t, &e, target, true});
         }
         if (pose_targets_.empty()) return;
-        if (!nested_active_.empty()) {
+        if (has_nested_) {
             any_nested = true;
-            // Seed exactly the moved bodies, then propagate down one link per nested
-            // actor. Even a dirty or unsynced intermediate passes the mark through.
-            const size_t moved_count = pose_targets_.size();
-            for (const auto& item : pose_targets_) item.rb->pose_affected_ = true;
-            for (auto [rb, parent] : nested_active_) {
-                if (rb->pose_affected_ || !parent->pose_affected_) continue;
-                rb->pose_affected_ = true;
+            // Stop at other seeds: each such subtree is visited from its own
+            // seed. Every other actor has just one incoming link, even when
+            // an unsynced or edited intermediate has no target of its own.
+            descendants_.clear();
+            auto append_children = [&](Rigidbody* parent) {
+                for (auto* rb = parent->first_child_; rb; rb = rb->next_sibling_)
+                    if (!rb->pose_targeted_) descendants_.push_back(rb);
+            };
+            for (const auto& item : pose_targets_) item.rb->pose_targeted_ = true;
+            for (const auto& item : pose_targets_) append_children(item.rb);
+            for (size_t i = 0; i < descendants_.size(); ++i) append_children(descendants_[i]);
+            for (const auto& item : pose_targets_) item.rb->pose_targeted_ = false;
+            for (auto* rb : descendants_) {
                 if (rb->destroying) continue;
                 Transform* t = rb->transform();
                 if (!t) continue;
                 Entry* ep = find_entry(*rb);
                 if (!ep || !ep->id || ep->pose_dirty) continue;
-                Pose current{t->position(), t->rotation()};
+                const Pose current = transform_pose(*t);
                 if (!same(current, ep->transform)) {
                     ep->previous.reset();
                     continue;
@@ -1441,8 +1462,6 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 ep->fixed = target;
                 pose_targets_.push_back({rb->active_depth_, rb, t, ep, target, true});
             }
-            for (const auto& link : nested_active_) link.rb->pose_affected_ = false;
-            for (size_t i = 0; i < moved_count; ++i) pose_targets_[i].rb->pose_affected_ = false;
         }
         displayed_bodies_.clear();
     }
@@ -1467,31 +1486,26 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
         Transform* t = item.t;
         Entry* entry = item.entry;
         const Pose& target = item.pose;
-        if (!t->parent && t->class_id == ClassID::Transform) {
-            if (item.suppress_dirty) {
-                Physics3DDirtySuppressGuard guard;
-                if (!same(t->local_position, target.position)) t->set_local_position(target.position);
-                if (!same(t->local_rotation, target.rotation)) t->set_local_rotation(target.rotation);
+        // Compare after all shallower writes. A child may already have
+        // arrived at its target by following its parent exactly.
+        const Pose current = transform_pose(*t);
+        const bool pos_diff = !same(current.position, target.position);
+        const bool rot_diff = !same(current.rotation, target.rotation);
+        if (pos_diff || rot_diff) {
+            std::optional<Physics3DDirtySuppressGuard> guard;
+            if (item.suppress_dirty) guard.emplace();
+            if (!t->parent && t->class_id == ClassID::Transform) {
+                if (pos_diff) t->set_local_position(target.position);
+                if (rot_diff) t->set_local_rotation(target.rotation);
             } else {
-                if (!same(t->local_position, target.position)) t->set_local_position(target.position);
-                if (!same(t->local_rotation, target.rotation)) t->set_local_rotation(target.rotation);
+                if (pos_diff) t->set_position(target.position);
+                if (rot_diff) t->set_rotation(target.rotation);
             }
-            entry->transform = {t->local_position, t->local_rotation};
-            entry->transform_ver = t->transform_version;
+            entry->transform = transform_pose(*t);
         } else {
-            const bool pos_diff = !same(t->position(), target.position);
-            const bool rot_diff = !same(t->rotation(), target.rotation);
-            if (item.suppress_dirty) {
-                Physics3DDirtySuppressGuard guard;
-                if (pos_diff) t->set_position(target.position);
-                if (rot_diff) t->set_rotation(target.rotation);
-            } else {
-                if (pos_diff) t->set_position(target.position);
-                if (rot_diff) t->set_rotation(target.rotation);
-            }
-            entry->transform = {t->position(), t->rotation()};
-            entry->transform_ver = presentation_version(t);
+            entry->transform = current;
         }
+        entry->transform_ver = presentation_version(t);
         entry->displayed = !restore;
         if (!restore) {
             mark_wb_entry(*entry);
