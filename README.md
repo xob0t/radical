@@ -39,7 +39,7 @@ This repository contains no game files. Radical reads your own copy of the game 
 
 Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run), [Linux](docs/linux.md) or [PS Vita](docs/vita-game.md).
 
-To port a new game, the most practical starting point is pointing your coding agent at this repository and one of the existing ports above (`rubinite-radical`, `t2d-radical`, `mrb-radical`, or `superhot-radical` for 3D), then iterating on the PC build before targeting PS Vita. Because Radical's core is plain C++17 with `dn2cpp`, it is also a solid base for targets beyond PS Vita (Nintendo Switch, ARM Linux / PortMaster, Android, WebAssembly).
+To port a new game, the most practical starting point is pointing your coding agent at this repository, then iterating on the PC build before targeting PS Vita. Because Radical's core is plain C++17 with `dn2cpp`, it is also a solid base for targets beyond PS Vita (Nintendo Switch, ARM Linux / PortMaster, Android, WebAssembly).
 
 [Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md)
 
