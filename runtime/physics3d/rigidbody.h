@@ -231,6 +231,7 @@ private:
     std::vector<Rigidbody*> active_cache_;
     bool has_nested_ = false;
     std::vector<Rigidbody*> descendants_;  // scratch for interpolation, only affected subtrees
+    std::vector<Transform*> pose_stack_;
     std::vector<StepSlot> step_slots_;
     std::vector<uint32_t> step_work_;
     bool step_work_unsorted_ = false;
@@ -240,6 +241,7 @@ private:
     std::vector<PoseTarget> pose_targets_;
     std::vector<BodyRef> interp_bodies_;
     std::vector<BodyRef> displayed_bodies_;
+    bool active_cache_current() const;
     const std::vector<Rigidbody*>& active_bodies();
     void ensure_step_slots();
     bool bind_step_slot(Rigidbody& rb, Entry& entry);
@@ -248,6 +250,7 @@ private:
     void mark_wb_slot(uint32_t idx);
     void mark_wb_entry(Entry& entry);
     void queue_step_entry(Entry& entry);
+    void collect_pose_descendants(bool cached);
     void apply_poses(bool restore, float fraction);
     Entry* find_entry(const Rigidbody& rb);
     const Entry* find_entry(const Rigidbody& rb) const;

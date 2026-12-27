@@ -399,11 +399,17 @@ bool Rigidbodies::generation_changed() const {
     return synced_class_gen_ != class_generation(ClassID::Rigidbody);
 }
 
+bool Rigidbodies::active_cache_current() const {
+    return active_class_gen_ == class_generation(ClassID::Rigidbody) &&
+           active_epoch_ == rigidbody_activity_epoch() &&
+           active_reparent_gen_ == physics3d_reparent_generation();
+}
+
 const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
+    if (active_cache_current()) return active_cache_;
     const uint64_t cgen = class_generation(ClassID::Rigidbody);
     const uint64_t aep = rigidbody_activity_epoch();
     const uint64_t rgen = physics3d_reparent_generation();
-    if (cgen == active_class_gen_ && aep == active_epoch_ && rgen == active_reparent_gen_) return active_cache_;
     active_cache_.clear();
     has_nested_ = false;
     ObjectSnapshot snap = objects_of_class_raw(ClassID::Rigidbody);
@@ -423,7 +429,7 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     // clearing every old head, without changing registration or simulation order.
     for (auto* rb : active_cache_) {
         if (Transform* t = rb->transform()) {
-            // Interpolation can cache this hierarchy before sync_one watches its ancestors.
+            // The step slots can cache this hierarchy before sync_one watches its ancestors.
             if (!t->physics3d_watched) t->watch_physics3d();
             rb->active_depth_ = hierarchy_depth(t);
             if (auto* parent = attached_rigidbody(t->parent)) {
@@ -1344,6 +1350,47 @@ void Rigidbodies::reset_interpolation() {
     presenting_ = false;
 }
 
+void Rigidbodies::collect_pose_descendants(bool cached) {
+    // Each target covers its own subtree. Stop at other targets but continue
+    // through unsynced or edited intermediates that have no pose of their own.
+    descendants_.clear();
+    for (const auto& item : pose_targets_) item.rb->pose_targeted_ = true;
+    if (cached) {
+        auto append_children = [&](Rigidbody* parent) {
+            for (auto* rb = parent->first_child_; rb; rb = rb->next_sibling_)
+                if (!rb->pose_targeted_) descendants_.push_back(rb);
+        };
+        for (const auto& item : pose_targets_) append_children(item.rb);
+        for (size_t i = 0; i < descendants_.size(); ++i) append_children(descendants_[i]);
+    } else {
+        // Never follow stale actor links. sync_one watches every synced body
+        // and its ancestors, and reparenting propagates the watch to new parents.
+        auto append_children = [&](Transform* t) {
+            for (auto* child : t->children)
+                if (child && child->physics3d_watched) pose_stack_.push_back(child);
+        };
+        for (const auto& item : pose_targets_) append_children(item.t);
+        while (!pose_stack_.empty()) {
+            auto* t = pose_stack_.back();
+            pose_stack_.pop_back();
+            auto* go = t->game_object;
+            if (t->destroyed || t->destroying || !player::active_in_hierarchy_for_scripts(go) || go->destroying)
+                continue;
+            bool targeted = false;
+            if (go->has_activity_observer(GameObject::kObserverRigidbody)) {
+                for (auto* c : go->components) {
+                    auto* rb = fast_object_cast<Rigidbody>(c);
+                    if (!rb || rb->destroyed || rb->destroying || rb->persistent_asset) continue;
+                    if (rb->pose_targeted_) targeted = true;
+                    else descendants_.push_back(rb);
+                }
+            }
+            if (!targeted) append_children(t);
+        }
+    }
+    for (const auto& item : pose_targets_) item.rb->pose_targeted_ = false;
+}
+
 void Rigidbodies::apply_poses(bool restore, float fraction) {
     // Collect world targets before changing any Transform. A child with interpolation
     // disabled must also stay at its own world pose while an interpolated ancestor is displayed.
@@ -1394,7 +1441,12 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
         displayed_bodies_.clear();
     } else {
         if (interp_bodies_.empty()) return;
-        active_bodies();
+        // Presentation can run after unrelated activity or registry changes.
+        // Leave rebuilding the global snapshot to the next sync that needs it.
+        const bool cached = active_cache_current();
+        auto depth = [cached](Rigidbody* rb, Transform* t) {
+            return cached ? rb->active_depth_ : hierarchy_depth(t);
+        };
         for (const BodyRef& ref : interp_bodies_) {
             Rigidbody* rb = resolve_ref(ref);
             if (!rb || rb->interpolation != 1) continue;
@@ -1430,23 +1482,12 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                     : unity_math::slerp_unclamped(a.rotation, b, fraction);
             }
             if (same(target, current)) continue;
-            pose_targets_.push_back({rb->active_depth_, rb, t, &e, target, true});
+            pose_targets_.push_back({depth(rb, t), rb, t, &e, target, true});
         }
         if (pose_targets_.empty()) return;
-        if (has_nested_) {
+        if (!cached || has_nested_) {
             any_nested = true;
-            // Stop at other seeds: each such subtree is visited from its own
-            // seed. Every other actor has just one incoming link, even when
-            // an unsynced or edited intermediate has no target of its own.
-            descendants_.clear();
-            auto append_children = [&](Rigidbody* parent) {
-                for (auto* rb = parent->first_child_; rb; rb = rb->next_sibling_)
-                    if (!rb->pose_targeted_) descendants_.push_back(rb);
-            };
-            for (const auto& item : pose_targets_) item.rb->pose_targeted_ = true;
-            for (const auto& item : pose_targets_) append_children(item.rb);
-            for (size_t i = 0; i < descendants_.size(); ++i) append_children(descendants_[i]);
-            for (const auto& item : pose_targets_) item.rb->pose_targeted_ = false;
+            collect_pose_descendants(cached);
             for (auto* rb : descendants_) {
                 if (rb->destroying) continue;
                 Transform* t = rb->transform();
@@ -1460,7 +1501,7 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 }
                 Pose target = ep->simulation_pose(current);
                 ep->fixed = target;
-                pose_targets_.push_back({rb->active_depth_, rb, t, ep, target, true});
+                pose_targets_.push_back({depth(rb, t), rb, t, ep, target, true});
             }
         }
         displayed_bodies_.clear();

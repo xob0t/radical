@@ -790,10 +790,11 @@ void interpolation_matching_parent_motion() {
 
 // Three moving rigs present 42 independent poses by default. Each also has two non-interpolated
 // actors. The remaining rigs share the same root but must not be touched.
+template<int bones = 14>
 void interpolation_rigs(int count, bool benchmark, int moving = 3) {
     physics3d::shutdown();
     auto* root = player::create_game_object("Rig group");
-    constexpr int bones = 14, stride = bones + 2;
+    constexpr int stride = bones + 2;
     std::vector<Rigidbody*> actors;
     for (int r = 0; r < count; ++r) {
         Rigidbody* rig[stride];
@@ -864,6 +865,30 @@ void interpolation_rigs(int count, bool benchmark, int moving = 3) {
         std::printf("%zu active, %d interpolated: fixed %.3f us, interpolate %.3f us, reset %.3f us\n",
                     actors.size(), moving * bones, us(step), us(display), us(restore));
         check(1);
+        // Repeat the same render-only frame with unrelated changes after the
+        // step. Time only presentation, excluding the changes and restoration.
+        if (moving < count) {
+            auto* spare = player::create_game_object("Spare");
+            for (bool registry : {false, true}) {
+                Clock::duration elapsed{};
+                for (int i = -100; i < n; ++i) {
+                    Rigidbody* added = nullptr;
+                    if (registry) added = component<Rigidbody>(spare);
+                    else player::set_active(actors.back()->game_object, i % 2 != 0);
+                    auto start = Clock::now();
+                    interpolate(.5f);
+                    auto end = Clock::now();
+                    if (i >= 0) elapsed += end - start;
+                    if (i == n - 1) check(.5f);
+                    reset_interpolation();
+                    if (added) player::destroy_immediate(added);
+                }
+                std::printf("%zu actors, %d interpolated, %s churn: interpolate %.3f us\n",
+                            actors.size(), moving * bones, registry ? "registry" : "activity", us(elapsed));
+                check(1);
+            }
+            player::destroy_immediate(spare);
+        }
         Clock::duration repeated{};
         for (int i = -100; i < n; ++i) {
             move(true);
@@ -906,6 +931,55 @@ void interpolation_reparent_after_step() {
     reset_interpolation();
     expect_near(root->transform()->position().x, 4, 1e-5, "root restores after hierarchy edit");
     expect_near(leaf->transform()->position().x, 15, 1e-5, "leaf edit survives parent restoration");
+    player::destroy_immediate(root->game_object);
+    physics3d::shutdown();
+}
+
+void interpolation_membership_changes() {
+    physics3d::shutdown();
+    auto add = [](Transform* parent) {
+        auto* rb = component<Rigidbody>(player::create_game_object("Body"));
+        rb->dynamics.kinematic = true;
+        if (parent) rb->transform()->set_parent(parent, false);
+        return rb;
+    };
+    auto* root = add(nullptr);
+    auto* link = player::create_game_object("Link")->transform();
+    link->set_parent(root->transform(), false);
+    auto* child = add(link);
+    auto* leaf = add(child->transform());
+    auto* retired = add(root->transform());
+    auto* inactive = add(link);
+    root->interpolation = child->interpolation = retired->interpolation = 1;
+    root->move_position = {4, 0, 0};
+    child->move_position = {8, 0, 0};
+    leaf->move_position = {12, 0, 0};
+    retired->move_position = {16, 0, 0};
+    inactive->move_position = {20, 0, 0};
+    fixed_update(dt);
+
+    player::set_active(inactive->game_object, false);
+    interpolate(.25f);
+    expect_near(root->transform()->position().x, 1, 1e-5, "activity change preserves root history");
+    expect_near(child->transform()->position().x, 2, 1e-5, "nested target interpolates independently");
+    expect_near(leaf->transform()->position().x, 12, 1e-5, "nested target protects its own descendants");
+    expect_near(inactive->transform()->position().x, 17, 1e-5, "inactive body follows the hierarchy");
+    player::destroy_immediate(retired->game_object);
+    flush_graveyard();
+    reset_interpolation();
+    expect_near(inactive->transform()->position().x, 20, 1e-5, "inactive body follows restoration");
+
+    // A new, unsynced actor between targets must not hide the synced leaf.
+    component<Rigidbody>(link->game_object);
+    child->interpolation = 0;
+    interpolate(.5f);
+    expect_near(root->transform()->position().x, 2, 1e-5, "surviving history after retirement");
+    expect_near(child->transform()->position().x, 8, 1e-5, "former target holds its world pose");
+    expect_near(leaf->transform()->position().x, 12, 1e-5, "leaf holds across unsynced ancestor");
+    leaf->transform()->set_position({15, 0, 0});
+    reset_interpolation();
+    expect_near(root->transform()->position().x, 4, 1e-5, "root restores after membership changes");
+    expect_near(leaf->transform()->position().x, 15, 1e-5, "leaf edit survives restore");
     player::destroy_immediate(root->game_object);
     physics3d::shutdown();
 }
@@ -975,9 +1049,10 @@ void reparent_before_full_sync() {
     auto* child_rb = component<Rigidbody>(child);
     child_rb->dynamics.kinematic = true;
 
-    // Interpolation caches the flat hierarchy before the new body has synced.
+    // Presentation must leave the unrelated, unsynced branch alone.
     interpolate(0.5f);
     expect_near(parent->transform()->position().x, -2, 1e-4, "parent interpolates before full sync");
+    expect(!moved->physics3d_watched, "interpolation does not rebuild the global body hierarchy");
     reset_interpolation();
     moved->set_parent(parent->transform(), true);
     check_reparented_poses(parent_rb, child_rb);
@@ -3069,6 +3144,8 @@ void in_place_review_regressions() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--benchmark") {
         membership_churn(true);
+        interpolation_rigs<1>(2, true, 1);
+        interpolation_rigs(2, true, 1);
         for (int count : {6, 10, 13}) interpolation_rigs(count, true);
         interpolation_rigs(64, true, 1);
         return summary("physics3d_rigidbody_benchmark");
@@ -3117,6 +3194,7 @@ int main(int argc, char** argv) {
     interpolation_matching_parent_motion();
     interpolation_rigs(4, false);
     interpolation_reparent_after_step();
+    interpolation_membership_changes();
     simulate();
     capsule_contacts();
     sphere_contacts();
