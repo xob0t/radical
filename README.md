@@ -8,17 +8,18 @@
 
 Radical plays Unity games on the PS Vita and PC without Unity. It takes the files a game already ships with (its levels, art, sound and compiled code) and runs them on its own open-source engine.
 
-There is no editor or GUI — Radical is just the C++ runtime and build tooling. 2D games are in a good state (multiple full games running at ~60 fps on PS Vita); 3D is still early, and bringing over a new game usually means filling in some missing Unity APIs.
+There is no editor or GUI — Radical is just the C++ runtime and build tooling.
 
 **Nintendo Switch support is experimental.** The [homebrew target](docs/switch.md) cross-compiles game packs to ARM64 with devkitPro and libnx. Switch testing so far is limited to Rubinite and SUPERHOT in a patched version of Ryujinx.
 
 ## Why not just use Unity?
 
-- **Unity can't build for the Vita any more.** The last version that can is Unity 2018.2. Games made with newer Unity, such as Unity 6, can't be exported to the Vita at all. Porting one the usual way means downgrading the whole project to 2018 and rebuilding it with Unity's closed Vita engine and Sony's SDK.
-- **Radical runs the game as it shipped.** No downgrade, no Unity project and no Unity Vita module: it reads the game's own Unity 6 files directly and builds with the open-source Vita toolchain.
-- **The engine is open, so it can be fixed for the Vita.** When a game is slow or broken on the Vita's small CPU and memory, we change the engine itself: shaders compiled ahead of time, textures packed for the Vita, loading work kept out of gameplay frames.
-- **It beats Unity's own Vita player.** Speed and memory are measured against the real game and Unity's Vita builds scene by scene. On a real PS Vita running Rubinite, Radical runs boss fights at 52.6–59.9 fps (median 59.8 fps) against 15.9–37.9 fps on Unity 2018.2's Vita player (~2.2× faster), boots in 58% of the time, and leaves more free memory ([comparison](https://github.com/xob0t/rubinite-radical/blob/main/docs/vs-unity.md)).
-- **One fix helps every game.** Engine improvements carry over to every game ported with Radical; game-specific changes stay in each game's port.
+- **No Unity lock-in or version ceiling.** Unity dropped PS Vita support after 2018.2 and keeps its runtime and console modules closed. Radical reads shipped Unity builds directly (Unity 5 through Unity 6) and compiles game code with open toolchains — no project downgrade, no Unity editor, and no Sony SDK.
+- **Full control over the engine.** When a game hits a bottleneck or needs platform-specific work (precompiled shaders, texture packing, moving loading work off gameplay frames), you fix the engine itself, and every port benefits.
+- **Lower runtime overhead than Unity.** On the same PS Vita (444 MHz), synthetic microbenchmarks against Unity 2018.2 IL2CPP measure `Object == null` at **9 ns vs 310 ns**, `typeof(T)` at **38 ns vs ~13 µs**, `GetComponent<Camera>()` at **3.3 µs vs 13.5 µs**, and uncontended `lock` at **3.4 µs vs ~50 µs** ([`rubinite-radical#3`](https://github.com/xob0t/rubinite-radical/pull/3)). In like-for-like PC runs on the same shipped *Rubinite* (Unity 6) build, Radical uses **0.31–0.42×** of Unity's all-thread CPU time per frame and **26–50% less private memory** ([`rubinite-radical#161`](https://github.com/xob0t/rubinite-radical/pull/161)).
+- **Portable base.** Because the runtime is plain C++17 with `dn2cpp`, it isn't tied to Unity's supported export targets — PC and PS Vita work today, Switch is experimental, and other platforms can be added without waiting on Unity.
+
+The trade-off is parity gaps: 2D is in a good state, 3D is still early, and new games usually need some missing Unity APIs implemented.
 
 ## Game ports
 
