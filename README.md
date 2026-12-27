@@ -31,7 +31,8 @@ The trade-off is parity gaps: 2D is in a good state, 3D is still early, and new 
 ### Community ports
 
 - **[Blasphemous](https://github.com/jrefill/blasphemous-vita)** (by `jrefill`): Full PC game running on Radical (~50–60 fps on PS Vita) with a Windows/Linux patcher for your own Steam copy.
-- **[Salt and Sacrifice](https://github.com/PsV-Player/Ps-Vita-Salt-Sacrifice-Port)** (by `PsV-Player`): Native MonoGame PS Vita port (~60 fps) reusing Radical's PS Vita `dn2cpp` support.
+- **[DELTATRAVELER](https://github.com/OtterGamingGH/OtterPorts-Repository/tree/main/ports/deltatraveler)** (by `OtterGamingGH`): PS Vita port of Classic 3.0.13 on Radical (30 Hz logic with optional 60 Hz presentation, 21 trophies, Windows/Linux patchers, and source archives in the release).
+- **[Salt and Sacrifice](https://github.com/PsV-Player/Ps-Vita-Salt-Sacrifice-Port)** (by `PsV-Player`, closed source): Native MonoGame PS Vita port (~60 fps) reusing Radical's PS Vita `dn2cpp` support.
 
 ## Getting started
 
