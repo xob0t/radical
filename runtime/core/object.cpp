@@ -1380,6 +1380,7 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     if (changed && activity_observer_mask_ != 0) {
         if (activity_observer_mask_ & kObserverUi) notify_ui_structure_changed_for(this);
         notify_activity_changed(this);
+        t = transform();
     }
     if (!changed && !force_children) return;
     // Leaf GameObject fast path: no children to propagate to or renumber, avoiding a redundant

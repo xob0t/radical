@@ -2296,7 +2296,7 @@ struct DirectMPtrField {
 
     intptr_t read(Il2CppObject* self) {
         if (!self) return 0;
-        const bool on_main = !profile::main_thread_set() || profile::on_main();
+        const bool on_main = profile::on_main();
         if (__builtin_expect(on_main && offset != 0 && get_class == il2cpp::il2cpp_object_get_class &&
                                  get_field == il2cpp::il2cpp_class_get_field_from_name &&
                                  get_offset == il2cpp::il2cpp_field_get_offset,

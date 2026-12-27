@@ -3198,21 +3198,22 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
     };
 
     if (activating) {
+        const uint64_t director_gen_before =
+            (has_directors || !sc.mbs.empty()) ? class_generation(ClassID::PlayableDirector) : 0;
         // PlayableDirector playOnAwake fires before newly activated scripts' Awake/OnEnable, matching Unity.
         if (has_directors) run_directors();
         // Activation pass: scripts that transitioned inactive -> active, in execution order.
         if (!sc.mbs.empty()) {
-            const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
             sort_mbs_execution_order(sc.mbs);
             for (const MbEntry& e : sc.mbs) {
                 if (MonoBehaviour* mb = resolve_mb_fast(e.mb, e.id, epoch0)) awake_and_enable(mb);
             }
-            // If scripts added a director during Awake/OnEnable, reconcile it too.
-            if (class_generation(ClassID::PlayableDirector) != director_gen_before) {
-                run_directors();
-                if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0))
-                    reset_inactive_directors_in_subtree(g_root);
-            }
+        }
+        // If PlayableDirector.played or Awake/OnEnable added a director, reconcile it too.
+        if ((has_directors || !sc.mbs.empty()) && class_generation(ClassID::PlayableDirector) != director_gen_before) {
+            run_directors();
+            if (GameObject* g_root = resolve_go_fast(root, root_id, epoch0))
+                reset_inactive_directors_in_subtree(g_root);
         }
     } else {
         const uint64_t director_gen_before = sc.mbs.empty() ? 0 : class_generation(ClassID::PlayableDirector);
@@ -3333,9 +3334,9 @@ void set_active(GameObject* go, bool active, bool from_animator) {
             if (!active) physics3d::note_disabled(go);
 #endif
             const int32_t root_id = go->instance_id;
+            const uint64_t epoch0 = graveyard_flush_epoch();
             go->set_active_self(active, from_animator);
             if (mb_count == 0) return;
-            const uint64_t epoch0 = graveyard_flush_epoch();
             const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
             if (active) {
                 if (mb_count > 1) {

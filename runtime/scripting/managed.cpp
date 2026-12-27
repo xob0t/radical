@@ -638,9 +638,11 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
         if (need_chunk) {
             void* mem = il2cpp::il2cpp_gc_alloc_fixed(kKeepChunkWords * sizeof(Il2CppObject*));
             if (mem) {
-                std::memset(mem, 0, kKeepChunkWords * sizeof(Il2CppObject*));
+                auto** slots = static_cast<Il2CppObject**>(mem);
+                for (size_t j = 0; j < kKeepChunkWords; ++j)
+                    __atomic_store_n(&slots[j], static_cast<Il2CppObject*>(nullptr), __ATOMIC_RELAXED);
                 std::lock_guard<platform::Mutex> lock(g_bind_mutex);
-                g_spare_chunks.push_back(static_cast<Il2CppObject**>(mem));
+                g_spare_chunks.push_back(slots);
             } else {
                 chunk_alloc_failed = true;
             }
