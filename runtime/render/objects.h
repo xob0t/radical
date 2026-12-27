@@ -660,6 +660,7 @@ public:
         const ShaderData* opaque_coalesce_sd = nullptr;
         const SubShader* opaque_coalesce_sub = nullptr;
         uint64_t opaque_coalesce_props_ver = ~uint64_t(0);
+        uint64_t opaque_coalesce_global_ver = ~uint64_t(0);
         int opaque_coalesce_queue = -1;
         bool opaque_coalesce_deferred = false;
         bool opaque_coalesce_state_dynamic = true;

@@ -8346,10 +8346,13 @@ bool detail::material_is_opaque_coalesceable(Material* material) {
     if (!sub) return false;
     const bool is_deferred = g_current && g_current->rendering_path == Camera::DeferredLighting && !g_current->orthographic;
     const uint64_t pver = material->props.value_version();
+    const uint64_t gver = global_properties().value_version();
     if (!material->pass_cache_) material->pass_cache_ = std::make_unique<Material::PassCaches>();
     auto& pc = *material->pass_cache_;
     if (pc.opaque_coalesce_shader_id == material->shader->instance_id && pc.opaque_coalesce_sd == &sd &&
-        pc.opaque_coalesce_sub == sub && (!pc.opaque_coalesce_state_dynamic || pc.opaque_coalesce_props_ver == pver) &&
+        pc.opaque_coalesce_sub == sub &&
+        (!pc.opaque_coalesce_state_dynamic ||
+         (pc.opaque_coalesce_props_ver == pver && pc.opaque_coalesce_global_ver == gver)) &&
         pc.opaque_coalesce_queue == q && pc.opaque_coalesce_deferred == is_deferred) {
         return pc.opaque_coalesce_ok;
     }
@@ -8357,6 +8360,7 @@ bool detail::material_is_opaque_coalesceable(Material* material) {
     pc.opaque_coalesce_sd = &sd;
     pc.opaque_coalesce_sub = sub;
     pc.opaque_coalesce_props_ver = pver;
+    pc.opaque_coalesce_global_ver = gver;
     pc.opaque_coalesce_queue = q;
     pc.opaque_coalesce_deferred = is_deferred;
     pc.opaque_coalesce_state_dynamic = true;
@@ -8930,7 +8934,6 @@ bool detail::try_submit_blit_pass_plan(Material* material, int pass_index, const
     }
 
     sync_deferred_blit_for_draw();
-    flush_legacy_prepass_fast();
     flush_opaque_forward_add_fast();
     const CamEnv& cam = blit_cam_env();
     static const Matrix4 kIdentity = Matrix4::identity();
@@ -9043,6 +9046,7 @@ void clone_material_pass_caches(const Material& src, Material& dst) {
     dc.opaque_coalesce_sub = sc.opaque_coalesce_sub;
     dc.opaque_coalesce_props_ver =
         (sc.opaque_coalesce_props_ver == src.props.value_version()) ? dst.props.value_version() : ~uint64_t(0);
+    dc.opaque_coalesce_global_ver = sc.opaque_coalesce_global_ver;
     dc.opaque_coalesce_queue = sc.opaque_coalesce_queue;
     dc.opaque_coalesce_deferred = sc.opaque_coalesce_deferred;
     dc.opaque_coalesce_ok = sc.opaque_coalesce_ok;

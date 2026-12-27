@@ -301,15 +301,6 @@ void PropValue::set_array(const float* values, size_t floats) {
     u_.arr.capacity = n;
 }
 
-PropValue& PropertySheet::find_or_add(int32_t id) {
-    const size_t idx = lower_bound_index(id);
-    if (idx < props_.size() && props_[idx].first == id) return props_[idx].second;
-    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
-    record_slot_insert(idx, id);
-    bump_layout_version();
-    return it->second;
-}
-
 void PropertySheet::set_float(int32_t id, float f) {
     const size_t idx = lower_bound_index(id);
     if (idx < props_.size() && props_[idx].first == id) {

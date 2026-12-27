@@ -37,7 +37,8 @@ struct MaterialEquivTable {
         reps.clear();
         buckets.clear();
         ++epoch;
-        next_id = 0;
+        // Keep next_id monotonic across capacity rollovers so a mid-pass reset cannot reuse an ID
+        // already stamped onto an earlier draw in the same grouping pass.
     }
 
     // Evicts a single representative material from its CRC bucket and reps list in O(1) amortized

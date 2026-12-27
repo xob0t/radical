@@ -855,7 +855,8 @@ void SceneCull::cull_meshes() {
         // before touching the transform and skip the hot-entry lookup on a visible hit.
         if (mesh_epoch_ok && fast_epoch && validation && cc.validated_pass_stamp &&
             (!bcount || (broot != 0 && !cc.tf_is_null && cc.cached_batch_root_id == broot && cc.render_tf))) {
-            if (cc.validated_pass_stamp == validation) {
+            if (cc.validated_pass_stamp == validation &&
+                (!bcount || (!cc.render_tf->is_destroyed() && cc.render_tf->render_world_epoch == tcache.tcache_epoch))) {
                 if (bcount && !cc.has_bounds) continue;
                 if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
                 if (cc.render_tf->render_world_epoch == tcache.tcache_epoch) {

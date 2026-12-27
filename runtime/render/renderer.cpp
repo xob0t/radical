@@ -487,6 +487,7 @@ void trim_temporary_pool() {
 }
 
 void bind_device_target(RenderTexture* rt) {
+    detail::flush_legacy_prepass_fast();
     detail::flush_opaque_forward_add_fast();
     if (!g_flushing_deferred_blit && rt && g_deferred_blit.dst == rt) flush_deferred_blit();
     g_device_target_dirty = false;
@@ -547,31 +548,40 @@ struct ImmVertex {
 std::vector<ImmVertex> g_imm;
 int g_imm_mode = -1;
 ImmVertex g_imm_current = {{0, 0, 0}, {0, 0, 0}, {1, 1, 1, 1}};
-std::unique_ptr<gfx::Buffer> g_imm_vb;
-gfx::Device* g_imm_vb_dev = nullptr;
-std::unique_ptr<gfx::Buffer> g_blit_vb_std;
-std::unique_ptr<gfx::Buffer> g_blit_vb_flip;
-gfx::Device* g_blit_vb_dev = nullptr;
+struct ImmVbState {
+    std::unique_ptr<gfx::Buffer> imm_vb;
+    gfx::Device* imm_vb_dev = nullptr;
+    std::unique_ptr<gfx::Buffer> blit_vb_std;
+    std::unique_ptr<gfx::Buffer> blit_vb_flip;
+    gfx::Device* blit_vb_dev = nullptr;
+};
+// Never destroyed at CRT static teardown (device/counters may already be torn down on process exit).
+ImmVbState& imm_vb_state() {
+    static auto* s = new ImmVbState();
+    return *s;
+}
 
 bool ensure_imm_vb(gfx::Device* dev, size_t bytes) {
     if (!dev) return false;
-    if (g_imm_vb_dev != dev || !g_imm_vb || g_imm_vb->size < bytes) {
-        g_imm_vb = dev->create_buffer(gfx::BufferKind::Vertex, std::max<size_t>(bytes, 4096));
-        g_imm_vb_dev = g_imm_vb ? dev : nullptr;
+    auto& st = imm_vb_state();
+    if (st.imm_vb_dev != dev || !st.imm_vb || st.imm_vb->size < bytes) {
+        st.imm_vb = dev->create_buffer(gfx::BufferKind::Vertex, std::max<size_t>(bytes, 4096));
+        st.imm_vb_dev = st.imm_vb ? dev : nullptr;
     }
-    return g_imm_vb != nullptr;
+    return st.imm_vb != nullptr;
 }
 
 // Static 6-vertex fullscreen quad buffers for Graphics.Blit (normal UV and vertically flipped UV),
 // eliminating per-blit dynamic vertex uploads and keeping GXM vertex stream bindings constant.
 gfx::Buffer* blit_full_quad_vb(gfx::Device* dev, bool flip_v) {
     if (!dev) return nullptr;
-    if (g_blit_vb_dev != dev) {
-        g_blit_vb_std.reset();
-        g_blit_vb_flip.reset();
-        g_blit_vb_dev = dev;
+    auto& st = imm_vb_state();
+    if (st.blit_vb_dev != dev) {
+        st.blit_vb_std.reset();
+        st.blit_vb_flip.reset();
+        st.blit_vb_dev = dev;
     }
-    auto& slot = flip_v ? g_blit_vb_flip : g_blit_vb_std;
+    auto& slot = flip_v ? st.blit_vb_flip : st.blit_vb_std;
     if (!slot) {
         const float tv0 = flip_v ? 1.0f : 0.0f;
         const float tv1 = flip_v ? 0.0f : 1.0f;
@@ -593,11 +603,12 @@ void draw_immediate_raw(const void* verts, uint32_t count, uint32_t stride, cons
     if (!dev || count == 0) return;
     size_t bytes = size_t(count) * stride;
     if (!ensure_imm_vb(dev, bytes)) return;
-    if (!dev->update_buffer(g_imm_vb.get(), verts, bytes)) return;
+    gfx::Buffer* imm = imm_vb_state().imm_vb.get();
+    if (!dev->update_buffer(imm, verts, bytes)) return;
     gfx::DrawCall c;
     c.attribs = attribs;
     c.attrib_count = attrib_count;
-    c.streams[0] = {g_imm_vb.get(), stride, 0};
+    c.streams[0] = {imm, stride, 0};
     c.stream_count = 1;
     c.topology = topo;
     c.index_count = count;
@@ -757,11 +768,14 @@ void release_camera_depth_rt_for_device_change();
 
 void set_device_for_test(gfx::Device* dev) {
     release_camera_depth_rt_for_device_change();
-    g_imm_vb.reset();
-    g_imm_vb_dev = nullptr;
-    g_blit_vb_std.reset();
-    g_blit_vb_flip.reset();
-    g_blit_vb_dev = nullptr;
+    {
+        auto& st = imm_vb_state();
+        st.imm_vb.reset();
+        st.imm_vb_dev = nullptr;
+        st.blit_vb_std.reset();
+        st.blit_vb_flip.reset();
+        st.blit_vb_dev = nullptr;
+    }
     g_deferred_blit = {};
     g_device_target_dirty = false;
     update_deferred_dirty_flag();
@@ -2432,8 +2446,8 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
             {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}}, {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}},
             {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {u1, tv0, 0}, {1, 1, 1, 1}},
         };
-        if (ensure_imm_vb(dev, sizeof(verts)) && dev->update_buffer(g_imm_vb.get(), verts, sizeof(verts))) {
-            vb = g_imm_vb.get();
+        if (ensure_imm_vb(dev, sizeof(verts)) && dev->update_buffer(imm_vb_state().imm_vb.get(), verts, sizeof(verts))) {
+            vb = imm_vb_state().imm_vb.get();
         }
     }
     if (vb) {

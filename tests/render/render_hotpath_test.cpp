@@ -2430,6 +2430,15 @@ void test_rooted_static_batch_cull_cache() {
     root_tf.set_local_position({0, 0, 5});
     expect(visible(&cam1) && mr.cull_cache.validated_pass_stamp != stamp,
            "rooted static batch: moving batch_root transform updates AABB and stamp");
+
+    // Destroying a standalone batch_root between two cameras in the same frame must not cull
+    // using the dead root's stale bounds; cam1 looking at origin should see the batch at identity.
+    cam2.orthographic_size = 5;
+    root_tf.set_local_position({100, 0, 5});
+    expect(!visible(&cam2), "rooted static batch: culled outside cam2 before root destroy");
+    root_tf.begin_destroy();
+    expect(visible(&cam1),
+           "rooted static batch: destroying batch_root mid-frame falls back to identity instead of stale AABB");
 }
 
 // Optional microbenchmark (RADICAL_HOTPATH_BENCH=1) measuring CPU ns/call for key hot paths.

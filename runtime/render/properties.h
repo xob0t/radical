@@ -106,7 +106,7 @@ public:
     // Global per-slot version and recent-change bloom tracker used by global_properties() without
     // adding any per-instance bytes or heap vectors to Material / MaterialPropertyBlock sheets.
     struct GlobalChangeTracker {
-        std::vector<uint64_t> slot_versions;
+        std::vector<uint32_t> slot_versions;
         uint64_t recent_val_base = 1;
         uint64_t recent_val_bits[kRecentValueCap]{};
         mutable uint64_t cached_since = 0;
@@ -307,7 +307,6 @@ private:
             tr->cached_cur = 0;
         }
     }
-    PropValue& find_or_add(int32_t id);
     std::vector<std::pair<int32_t, PropValue>> props_;  // sorted by property id: O(log N) lookup, compact layout
     uint32_t version_ = 1;
     uint32_t value_version_ = 1;
