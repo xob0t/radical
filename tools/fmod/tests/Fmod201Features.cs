@@ -165,6 +165,7 @@ namespace Radical.Fmod
             FmodRuntime.TestClearBusEffectsSink = null;
             FmodRuntime.TestSetBusSink = null;
             FmodRuntime.TestSetSourceBusSink = null;
+            FmodRuntime.TestSetBusSendSink = null;
 
             // Reset runtime and native state so each test runs isolated.
             FmodRuntime.Data = null;
@@ -1590,7 +1591,7 @@ namespace Radical.Fmod
                         ""path"":""event:/SendEvent"",""guid"":[40,0,0,0],
                         ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
                         ""sends"":[0,0],
-                        ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":0}]
+                        ""placements"":[{""instrument"":0,""start"":48000,""length"":48000,""async"":true,""sheet"":false,""volume"":0}]
                     }
                 ]
             }";
@@ -1598,6 +1599,7 @@ namespace Radical.Fmod
             FmodRuntime.TestClearBusEffectsSink = delegate { };
             FmodRuntime.TestSetBusSink = delegate { };
             FmodRuntime.TestSetSourceBusSink = delegate { };
+            FmodRuntime.TestSetBusSendSink = delegate { return true; };
             UnityEngine.AudioSettings.dspTime = 0.0;
             UnityEngine.Time.frameCount = 1;
 
@@ -1620,7 +1622,7 @@ namespace Radical.Fmod
             FieldInfo fEventBusId = typeof(FmodInstance).GetField("eventBusId", BindingFlags.NonPublic | BindingFlags.Instance);
             FieldInfo fEventBusTried = typeof(FmodInstance).GetField("eventBusTried", BindingFlags.NonPublic | BindingFlags.Instance);
 
-            // Inject a failure on the initial dynamic-bus SetBus call.
+            // 1) Inject a failure on the initial dynamic-bus SetBus call.
             var failure = new InvalidOperationException("injected bus failure");
             bool threw = false;
             FmodRuntime.TestSetBusSink = delegate { throw failure; };
@@ -1638,8 +1640,37 @@ namespace Radical.Fmod
             Assert((int)fEventBusId.GetValue(managed) == 0 && !(bool)fEventBusTried.GetValue(managed),
                    "Failed dynamic-bus allocation must leave eventBusId=0 and eventBusTried=false");
 
-            // Restore native bus sink and retry on next tick -> must allocate cleanly now.
+            // 2) SetBus succeeds, but ApplyInstanceSends returns false -> must roll back pool ID and NOT commit.
             FmodRuntime.TestSetBusSink = delegate { };
+            FmodRuntime.TestSetBusSendSink = delegate { return false; };
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime += 0.05;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(freePool.Count == poolBefore, "Refused send setup must return pool ID (" + freePool.Count + " vs " + poolBefore + ")");
+            Assert((int)fEventBusId.GetValue(managed) == 0 && !(bool)fEventBusTried.GetValue(managed),
+                   "Refused send setup must leave eventBusId=0 and eventBusTried=false");
+
+            // 3) ApplyInstanceSends throws -> must roll back pool ID and NOT commit.
+            var sendFail = new InvalidOperationException("injected send failure");
+            FmodRuntime.TestSetBusSendSink = delegate { throw sendFail; };
+            threw = false;
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime += 0.05;
+            try
+            {
+                FmodNative.FMOD_Studio_System_Update(sys);
+            }
+            catch (InvalidOperationException ex)
+            {
+                threw = (ex == sendFail);
+            }
+            Assert(threw, "Injected send exception must propagate");
+            Assert(freePool.Count == poolBefore, "Throwing send setup must return pool ID");
+            Assert((int)fEventBusId.GetValue(managed) == 0 && !(bool)fEventBusTried.GetValue(managed),
+                   "Throwing send setup must leave eventBusId=0 and eventBusTried=false");
+
+            // 4) Restore send sink -> retry must allocate cleanly now.
+            FmodRuntime.TestSetBusSendSink = delegate { return true; };
             UnityEngine.Time.frameCount++;
             UnityEngine.AudioSettings.dspTime += 0.05;
             FmodNative.FMOD_Studio_System_Update(sys);
@@ -1647,9 +1678,251 @@ namespace Radical.Fmod
                    "Retry after transient failure must allocate dynamic event bus cleanly");
             Assert(freePool.Count == poolBefore - 1, "Retry must consume exactly 1 dynamic bus ID");
 
-            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH, 1) == 0, "Stop SendEvent");
+            // 5) Exception during ReleaseDynamicBuses must clear ownership fields and never double-return ID on retry.
+            var releaseFail = new InvalidOperationException("injected release failure");
+            FmodRuntime.TestSetBusSink = delegate { throw releaseFail; };
+            threw = false;
+            try
+            {
+                FmodNative.FMOD_Studio_EventInstance_Stop(instH, 1);
+            }
+            catch (InvalidOperationException ex)
+            {
+                threw = (ex == releaseFail);
+            }
+            Assert(threw, "Injected release failure must propagate");
+            Assert((int)fEventBusId.GetValue(managed) == 0, "Ownership field eventBusId must be cleared before ReleaseDynamicBus throws");
+            Assert(freePool.Count == poolBefore, "ReleaseDynamicBus finally must return ID once (" + freePool.Count + " vs " + poolBefore + ")");
+
+            // Retry stop & release after restoring sink -> must NOT double-return the bus ID!
+            FmodRuntime.TestSetBusSink = delegate { };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH, 1) == 0, "Retry Stop SendEvent");
             Assert(FmodNative.FMOD_Studio_EventInstance_Release(instH) == 0, "Release SendEvent");
-            Assert(freePool.Count == poolBefore, "Releasing instance must return dynamic bus ID to pool");
+            Assert(freePool.Count == poolBefore, "Retry teardown must not double-return dynamic bus ID (" + freePool.Count + " vs " + poolBefore + ")");
+        }
+
+        // Regression for P1: under pool exhaustion, a muted native grandparent -> unmuted non-native parent ->
+        // output-tapped child keeps positive parent GainBelowNativeBus (and positive child postGain into grandparent),
+        // so managed virtualization must NOT free the child's voice despite parent.Gain == 0.
+        static void TestOutputTapUnderMutedNativeGrandparentWithExhaustedPool()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[
+                    {""path"":""bus:/"",""guid"":[1,0,0,0],""parent"":-1,""volume"":0},
+                    {""path"":""bus:/Mid"",""guid"":[2,0,0,0],""parent"":0,""volume"":0},
+                    {""path"":""bus:/Mid/Leaf"",""guid"":[3,0,0,0],""parent"":1,""volume"":0}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_loop"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""loop"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""loopCount"":-1,""volume"":0,""pitch"":0,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/LeafLoop"",""guid"":[50,0,0,0],
+                        ""snapshot"":-1,""bus"":2,""length"":96000,""oneshot"":false,
+                        ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":0}]
+                    }
+                ]
+            }";
+            ResetRuntime(json);
+            var busPost = new Dictionary<int, float>();
+            FmodRuntime.TestClearBusEffectsSink = delegate { };
+            FmodRuntime.TestSetBusSink = delegate(int busId, int parentId, float pre, float post) { busPost[busId] = post; };
+            FmodRuntime.TestBusTapSink = delegate { };
+            FmodRuntime.TestSetSourceBusSink = delegate { };
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount = 1;
+
+            IntPtr sys, core;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            Assert(FmodNative.FMOD_Studio_System_GetCoreSystem(sys, out core) == 0, "GetCoreSystem");
+            InstallMockClips(1);
+
+            // Give grandparent bus:/ a native bus first, then drain the dynamic pool to ONLY 1 ID
+            // (enough for Leaf, NOT enough for Mid).
+            IntPtr masterBusH, leafBusH, masterCg, leafCg, masterFft, leafFft;
+            Assert(FmodNative.M_System_GetBus(sys, "bus:/", out masterBusH) == 0, "GetBus Master");
+            Assert(FmodNative.M_System_GetBus(sys, "bus:/Mid/Leaf", out leafBusH) == 0, "GetBus Leaf");
+            Assert(FmodNative.FMOD_Studio_Bus_GetChannelGroup(masterBusH, out masterCg) == 0, "Master CG");
+            Assert(FmodNative.FMOD_Studio_Bus_GetChannelGroup(leafBusH, out leafCg) == 0, "Leaf CG");
+            Assert(FmodNative.FMOD5_System_CreateDSPByType(core, 29, out masterFft) == 0, "Create masterFft");
+            Assert(FmodNative.FMOD5_System_CreateDSPByType(core, 29, out leafFft) == 0, "Create leafFft");
+            Assert(FmodNative.FMOD5_ChannelGroup_AddDSP(masterCg, 0, masterFft) == 0, "Allocate Master native bus");
+            Assert(FmodNative.FMOD5_DSP_Release(masterFft) == 0, "Release masterFft (Master keeps MixerBusId)");
+
+            var freePool = (Stack<int>)typeof(FmodRuntime).GetField("freeDynamicBuses", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            while (freePool.Count > 1) freePool.Pop();
+            Assert(freePool.Count == 1, "Pool reduced to 1 ID");
+
+            // Attach output FFT tap to bus:/Mid/Leaf: consumes the last ID for Leaf; Mid stays non-native.
+            Assert(FmodNative.FMOD5_ChannelGroup_AddDSP(leafCg, 0, leafFft) == 0, "Add output FFT on Leaf");
+            FmodBus masterBus = FmodRuntime.Buses[0];
+            FmodBus midBus = FmodRuntime.Buses[1];
+            FmodBus leafBus = FmodRuntime.Buses[2];
+            Assert(masterBus.MixerBusId > 0 && midBus.MixerBusId <= 0 && leafBus.MixerBusId > 0,
+                   "Expected native Master, non-native Mid, native Leaf");
+            Assert(leafBus.ParentNativeBus == masterBus, "Leaf routes to native Master through non-native Mid");
+
+            // Mute native grandparent bus:/ (Mid.Gain becomes 0, Mid.GainBelowNativeBus remains 1, Leaf postGain remains 1).
+            Assert(FmodNative.FMOD_Studio_Bus_SetMute(masterBusH, true) == 0, "Mute native grandparent Master");
+            Assert(midBus.Gain == 0f && Math.Abs(midBus.GainBelowNativeBus - 1f) < 1e-4f,
+                   "Mid.Gain=0 while Mid.GainBelowNativeBus=1");
+            Assert(Math.Abs(busPost[leafBus.MixerBusId] - 1f) < 1e-4f,
+                   "Leaf native postGain stays 1 into muted native grandparent");
+
+            // Start event on Leaf: voice MUST stay alive (not virtualized)!
+            var usedVoices = (List<FmodVoice>)typeof(FmodRuntime).GetField("usedVoices", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            IntPtr desc, instH;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/LeafLoop", out desc) == 0, "GetEvent LeafLoop");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out instH) == 0, "Create LeafLoop");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instH) == 0, "Start LeafLoop");
+            FmodRuntime.LateTick();
+            for (int step = 0; step < 3; step++)
+            {
+                UnityEngine.Time.frameCount++;
+                UnityEngine.AudioSettings.dspTime += 0.1;
+                FmodNative.FMOD_Studio_System_Update(sys);
+            }
+            Assert(usedVoices.Count == 1, "Output-tapped Leaf under muted native grandparent must stay unvirtualized, got " + usedVoices.Count);
+
+            Assert(FmodNative.FMOD5_DSP_Release(leafFft) == 0, "Release leafFft");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH, 1) == 0, "Stop LeafLoop");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instH) == 0, "Release LeafLoop");
+        }
+
+        // Regression for P2: if ApplyNativeBusTap throws inside AcquireBusTap, newly allocated child AND parent
+        // dynamic bus IDs must both be rolled back to freeDynamicBuses.
+        static void TestAcquireBusTapRollsBackChildAndParentOnTapFailure()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[
+                    {""path"":""bus:/"",""guid"":[1,0,0,0],""parent"":-1,""volume"":0},
+                    {""path"":""bus:/Radio"",""guid"":[2,0,0,0],""parent"":0,""volume"":0}
+                ],
+                ""events"":[]
+            }";
+            ResetRuntime(json);
+            FmodRuntime.TestClearBusEffectsSink = delegate { };
+            FmodRuntime.TestSetBusSink = delegate { };
+            FmodRuntime.TestBusTapSink = delegate { throw new InvalidOperationException("tap icall failed"); };
+
+            IntPtr sys, core;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            Assert(FmodNative.FMOD_Studio_System_GetCoreSystem(sys, out core) == 0, "GetCoreSystem");
+
+            var freePool = (Stack<int>)typeof(FmodRuntime).GetField("freeDynamicBuses", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            int poolBefore = freePool.Count;
+
+            IntPtr radioBusH, radioCg, fftOut;
+            Assert(FmodNative.M_System_GetBus(sys, "bus:/Radio", out radioBusH) == 0, "GetBus Radio");
+            Assert(FmodNative.FMOD_Studio_Bus_GetChannelGroup(radioBusH, out radioCg) == 0, "Radio CG");
+            Assert(FmodNative.FMOD5_System_CreateDSPByType(core, 29, out fftOut) == 0, "Create fftOut");
+
+            Assert(FmodNative.FMOD5_ChannelGroup_AddDSP(radioCg, 0, fftOut) == 0, "AddDSP with failing tap icall");
+            Assert(FmodRuntime.Buses[0].MixerBusId <= 0 && FmodRuntime.Buses[1].MixerBusId <= 0,
+                   "Both parent and child dynamic bus IDs must roll back when ApplyNativeBusTap fails");
+            Assert(FmodRuntime.Buses[1].TapRefCount == 0, "TapRefCount must remain 0 on failure");
+            Assert(freePool.Count == poolBefore, "Dynamic bus pool must not leak child or parent ID (" + freePool.Count + " vs " + poolBefore + ")");
+
+            Assert(FmodNative.FMOD5_DSP_Release(fftOut) == 0, "Release fftOut");
+        }
+
+        // Regression for P2: throwing EnsureTrackBus or RouteVoice during Spawn() or RestorePausedAsyncVoices()
+        // must not strand an allocated voice in usedVoices.
+        static void TestTrackBusFailureDoesNotStrandAllocatedVoice()
+        {
+            const string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[
+                    {""path"":""bus:/"",""guid"":[1,0,0,0],""parent"":-1,""volume"":0}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_async"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""async"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""loopCount"":0,""volume"":0,""pitch"":0,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/TrackSend"",""guid"":[60,0,0,0],
+                        ""snapshot"":-1,""bus"":0,""length"":96000,""oneshot"":false,
+                        ""trackDynamics"":[{""dynamics"":[],""sends"":[0,0]}],
+                        ""placements"":[{""instrument"":0,""start"":0,""length"":96000,""async"":true,""sheet"":false,""volume"":0,""trackDynamics"":0}]
+                    }
+                ]
+            }";
+            ResetRuntime(json);
+            FmodRuntime.TestClearBusEffectsSink = delegate { };
+            FmodRuntime.TestSetBusSink = delegate { };
+            FmodRuntime.TestSetSourceBusSink = delegate { };
+            FmodRuntime.TestSetBusSendSink = delegate { return true; };
+            UnityEngine.AudioSettings.dspTime = 0.0;
+            UnityEngine.Time.frameCount = 1;
+
+            IntPtr sys;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            InstallMockClips(1);
+            FmodRuntime.EventSends = true;
+
+            var usedVoices = (List<FmodVoice>)typeof(FmodRuntime).GetField("usedVoices", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            var freePool = (Stack<int>)typeof(FmodRuntime).GetField("freeDynamicBuses", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            int poolBefore = freePool.Count;
+
+            IntPtr desc, instH;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/TrackSend", out desc) == 0, "GetEvent TrackSend");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out instH) == 0, "Create TrackSend");
+
+            // Case A: EnsureTrackBus throws during Spawn() -> 0 voices stranded in usedVoices, 0 bus IDs leaked.
+            var trackFail = new InvalidOperationException("track bus failure");
+            FmodRuntime.TestSetBusSink = delegate { throw trackFail; };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instH) == 0, "Start TrackSend");
+            bool threw = false;
+            try { FmodRuntime.LateTick(); }
+            catch (InvalidOperationException ex) { threw = (ex == trackFail); }
+            Assert(threw, "EnsureTrackBus failure in Spawn must propagate");
+            Assert(usedVoices.Count == 0, "Throwing EnsureTrackBus in Spawn must not strand voice in usedVoices, got " + usedVoices.Count);
+            Assert(freePool.Count == poolBefore, "Throwing EnsureTrackBus in Spawn must not leak dynamic bus ID");
+
+            // Case B: Fresh instance spawns cleanly, pauses (saving async voice), then RouteVoice throws
+            // during RestorePausedAsyncVoices -> voice must be freed cleanly (0 stranded in usedVoices).
+            FmodRuntime.TestSetBusSink = delegate { };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH, 1) == 0, "Stop TrackSend A");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instH) == 0, "Release TrackSend A");
+
+            IntPtr instH2;
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out instH2) == 0, "Create TrackSend B");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(instH2) == 0, "Start TrackSend B");
+            FmodRuntime.LateTick();
+            Assert(usedVoices.Count == 1, "TrackSend B spawned cleanly, got " + usedVoices.Count);
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(instH2, true) == 0, "Pause TrackSend B");
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime += 0.05;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(usedVoices.Count == 0, "Paused TrackSend B freed its voice");
+
+            var routeFail = new InvalidOperationException("resume route failure");
+            FmodRuntime.TestSetSourceBusSink = delegate { throw routeFail; };
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPaused(instH2, false) == 0, "Resume TrackSend B");
+            UnityEngine.Time.frameCount++;
+            UnityEngine.AudioSettings.dspTime += 0.05;
+            threw = false;
+            try { FmodNative.FMOD_Studio_System_Update(sys); }
+            catch (InvalidOperationException ex) { threw = (ex == routeFail); }
+            Assert(threw, "RouteVoice failure in RestorePausedAsyncVoices must propagate");
+            Assert(usedVoices.Count == 0, "Throwing during RestorePausedAsyncVoices must not strand voice in usedVoices, got " + usedVoices.Count);
+
+            FmodRuntime.TestSetSourceBusSink = delegate { };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(instH2, 1) == 0, "Stop TrackSend B");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(instH2) == 0, "Release TrackSend B");
+            Assert(freePool.Count == poolBefore, "Track bus ID returned cleanly on release");
         }
 
         static unsafe void TestHotpathCachingAndEdgeInvariants()
@@ -1866,6 +2139,9 @@ namespace Radical.Fmod
                 TestFailedTapAcquisitionDoesNotLeakRelease();
                 TestMutedTappedVoiceCompareVolumeConsistency();
                 TestDynamicBusAllocationRollbackOnFailure();
+                TestOutputTapUnderMutedNativeGrandparentWithExhaustedPool();
+                TestAcquireBusTapRollsBackChildAndParentOnTapFailure();
+                TestTrackBusFailureDoesNotStrandAllocatedVoice();
                 TestHotpathCachingAndEdgeInvariants();
                 Console.WriteLine("FMOD_201_FEATURES_OK");
                 return 0;

@@ -406,6 +406,7 @@ namespace Radical.Fmod
         internal static Action<int, bool> TestClearBusEffectsSink = null;
         internal static Action<int, int, float, float> TestSetBusSink = null;
         internal static Action<AudioSource, int, float> TestSetSourceBusSink = null;
+        internal static Func<int, int, float, bool> TestSetBusSendSink = null;
 
         static bool DetectBusDsp()
         {
@@ -447,9 +448,15 @@ namespace Radical.Fmod
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static bool ApplyNativeBusSend(int busId, int targetBusId, float gain)
+        static bool ApplyNativeBusSendIcall(int busId, int targetBusId, float gain)
         {
             return Radical.Audio.SetBusSend(busId, targetBusId, gain);
+        }
+
+        static bool ApplyNativeBusSend(int busId, int targetBusId, float gain)
+        {
+            if (TestSetBusSendSink != null) return TestSetBusSendSink(busId, targetBusId, gain);
+            return ApplyNativeBusSendIcall(busId, targetBusId, gain);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -598,7 +605,15 @@ namespace Radical.Fmod
                 catch (Exception)
                 {
                     busTapAvailable = false;
-                    if (allocatedBus || allocatedParent) MarkLiveInstancesDirty();
+                    if (allocatedParent) RollbackDynamicBus(bus.Parent);
+                    if (allocatedBus) RollbackDynamicBus(bus);
+                    if (allocatedBus || allocatedParent)
+                    {
+                        RecomputeBusHierarchy();
+                        BusesDirty = true;
+                        try { UpdateBuses(); } catch { }
+                        MarkLiveInstancesDirty();
+                    }
                     return false;
                 }
             }
@@ -772,18 +787,19 @@ namespace Radical.Fmod
             }
         }
 
-        internal static void ApplyInstanceSends(int busId, float[] sends)
+        internal static bool ApplyInstanceSends(int busId, float[] sends)
         {
-            if (!busDspAvailable || !EventSends || !reverbAvailable || busId <= 0 || sends == null) return;
+            if (!busDspAvailable || !EventSends || !reverbAvailable || busId <= 0 || sends == null) return true;
             for (int k = 0; k + FmodTrackDynamicsData.SendStride <= sends.Length; k += FmodTrackDynamicsData.SendStride)
             {
                 int t = (int)sends[k];
                 FmodBus target = t >= 0 && t < Buses.Length ? Buses[t] : null;
                 if (target == null || target.MixerBusId <= 0) continue;
                 if (!target.EffectsLive) ApplyBusEffects(target, false);
-                try { ApplyNativeBusSend(busId, target.MixerBusId, Decibels(sends[k + 1])); }
-                catch (Exception) { reverbAvailable = false; return; }
+                if (!ApplyNativeBusSend(busId, target.MixerBusId, Decibels(sends[k + 1])))
+                    return false;
             }
+            return true;
         }
 
         static bool reverbAvailable;
