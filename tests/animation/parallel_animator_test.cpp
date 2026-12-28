@@ -3351,6 +3351,505 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Regression: earlier Animator moving a Camera or Renderer parent via ordinary Transform writes
+    // (without firing a script callback or bumping canvas_drive_generation()) must revalidate
+    // speculative job visibility in valid_job().
+    {
+        struct MoveCullResult {
+            float child_x = 0.f;
+            float param = 0.f;
+        };
+        auto run_tx_move_cull = [](bool parallel, bool move_camera, int culling_mode) -> MoveCullResult {
+            anim::set_parallel_anim_for_test(parallel);
+            const int prev_w = player::state.screen_width;
+            const int prev_h = player::state.screen_height;
+            player::state.screen_width = 640;
+            player::state.screen_height = 480;
+
+            // Clip 0: moves root Transform localPosition.x from 0 at t=0 to 500 at t>=0.02 (no scripts).
+            auto move_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                auto add_step = [&](float v0, float v1) {
+                    d->segs.push_back({0.f, 0.f, 0.f, 0.f, v0});
+                    d->segs.push_back({0.02f, 0.f, 0.f, 0.f, v1});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    ++d->streamed_count;
+                };
+                d->bindings.push_back({0, anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                add_step(0.f, 500.f);
+                add_step(0.f, 0.f);
+                add_step(0.f, 0.f);
+                d->continuous_streamed_count = d->streamed_count;
+                move_clip->data = d;
+                move_clip->length = 1.f;
+            }
+            RuntimeAnimatorController move_ctrl(ClassID::AnimatorController);
+            move_ctrl.clips = {move_clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("Shift");
+                st.full_path_hash = hash("Base.Shift");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                move_ctrl.data = cd;
+            }
+
+            // Clip 1: target animates Child.localPosition.x and float param "VisParam" linearly.
+            auto tgt_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                auto add_ramp = [&](float v0, float slope) {
+                    d->segs.push_back({0.f, 0.f, 0.f, slope, v0});
+                    d->seg_begin.push_back(uint32_t(d->segs.size()));
+                    ++d->streamed_count;
+                };
+                d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                add_ramp(0.f, 100.f);
+                add_ramp(0.f, 0.f);
+                add_ramp(0.f, 0.f);
+                d->bindings.push_back({0, hash("VisParam"), int(ClassID::Animator), 0, false, false, 1, 3});
+                add_ramp(0.f, 100.f);
+                d->continuous_streamed_count = d->streamed_count;
+                tgt_clip->data = d;
+                tgt_clip->length = 1.f;
+            }
+            RuntimeAnimatorController tgt_ctrl(ClassID::AnimatorController);
+            tgt_ctrl.clips = {tgt_clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->parameters = {{hash("VisParam"), anim::kParamFloat, 0.f}};
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("Run");
+                st.full_path_hash = hash("Base.Run");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                tgt_ctrl.data = cd;
+            }
+
+            auto* cam_go = object("MoveCam");
+            auto* cam = new Camera();
+            cam->orthographic = false;
+            cam->near_clip = 0.1f;
+            cam->far_clip = 100.f;
+            cam->field_of_view = 60.f;
+            cam_go->add_component(cam);
+
+            auto* carrier_go = object("Carrier");
+            // Earlier-created mover Animator sits on cam_go (when move_camera) or carrier_go (parent of target).
+            auto* mover_anim = new Animator();
+            mover_anim->controller = &move_ctrl;
+            mover_anim->culling_mode = 0;
+            (move_camera ? cam_go : carrier_go)->add_component(mover_anim);
+
+            render::Sprite spr;
+            spr.rect = {0.f, 0.f, 100.f, 100.f};
+            spr.pixels_per_unit = 100.f;
+            auto* tgt_go = object("MoveTarget", move_camera ? nullptr : carrier_go->transform());
+            tgt_go->transform()->set_local_position({0.f, 0.f, 5.f});
+            auto* sr = new render::SpriteRenderer();
+            sr->sprite = &spr;
+            tgt_go->add_component(sr);
+            auto* child_go = object("Child", tgt_go->transform());
+            auto* tgt_anim = new Animator();
+            tgt_anim->controller = &tgt_ctrl;
+            tgt_anim->culling_mode = culling_mode;
+            tgt_go->add_component(tgt_anim);
+
+            // Frame 0: target centered at (0,0,5), visible to camera at origin.
+            anim::update(0.f, 0.f, 1.f);
+            // Frame 1: mover_anim shifts camera or carrier by x=500 via ordinary Transform write.
+            anim::update(dt, dt, 1.f);
+            if (parallel) {
+                check(anim::parallel_anim_jobs_for_test() >= 2,
+                      "Transform move cull: gather_frame dispatched parallel batch");
+            }
+            MoveCullResult out{child_go->transform()->local_position.x,
+                               anim::get_float(tgt_anim, hash("VisParam"))};
+
+            retire_object(child_go);
+            retire_object(tgt_go);
+            retire_object(carrier_go);
+            retire_object(cam_go);
+            flush_graveyard();
+            player::state.screen_width = prev_w;
+            player::state.screen_height = prev_h;
+            return out;
+        };
+        for (bool move_cam : {true, false}) {
+            for (int mode : {1, 2}) {
+                const MoveCullResult ser = run_tx_move_cull(false, move_cam, mode);
+                const MoveCullResult par = run_tx_move_cull(true, move_cam, mode);
+                check(std::fabs(ser.child_x - par.child_x) < 1e-4f &&
+                          std::fabs(ser.param - par.param) < 1e-4f &&
+                          std::fabs(par.child_x) < 1e-4f,
+                      "Transform move cull: parallel matches serial when earlier Animator moves camera/renderer offscreen");
+                if (mode == 1)
+                    check(par.param > 1.f, "Transform move cull (mode 1): unculled param still advances");
+                else
+                    check(std::fabs(par.param) < 1e-4f, "Transform move cull (mode 2): CullCompletely skips param");
+            }
+        }
+    }
+    // Regression: mutating an intermediate AnimatorOverrideController in a chain (ov_outer -> ov_mid -> base)
+    // during an earlier callback (or while paused) must invalidate speculative jobs and PausedPose.
+    {
+        auto run_chained_override = [](bool parallel) {
+            anim::set_parallel_anim_for_test(parallel);
+            auto make_const_clip = [](float x, bool fire_ev) {
+                auto c = std::make_unique<AnimationClip>();
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->stop = 1.f;
+                d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                d->constants = {x, 0.f, 0.f};
+                if (fire_ev) {
+                    auto& e = d->events.emplace_back();
+                    e.time = 0.01f;
+                    e.function = "SwapMidOverride";
+                    e.message_options = 1;
+                }
+                c->data = d;
+                c->length = 1.f;
+                c->loop_time = true;
+                return c;
+            };
+            auto ev_clip = make_const_clip(1.f, true);
+            auto base_clip = make_const_clip(2.f, false);
+            auto alt_clip = make_const_clip(9.f, false);
+
+            auto make_single_ctrl = [](AnimationClip* clip) {
+                auto ctrl = std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorController);
+                ctrl->clips = {clip};
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->needs_hold_tracking = false;
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("S");
+                st.full_path_hash = hash("Base.S");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                ctrl->data = cd;
+                return ctrl;
+            };
+            auto ev_ctrl = make_single_ctrl(ev_clip.get());
+            auto base_ctrl = make_single_ctrl(base_clip.get());
+            RuntimeAnimatorController ov_mid(ClassID::AnimatorOverrideController);
+            ov_mid.base_controller = base_ctrl.get();
+            RuntimeAnimatorController ov_outer(ClassID::AnimatorOverrideController);
+            ov_outer.base_controller = &ov_mid;
+
+            auto* g0 = object("ChainEv");
+            object("Child", g0->transform());
+            auto* a0 = new Animator();
+            a0->controller = ev_ctrl.get();
+            a0->culling_mode = 0;
+            a0->fire_events = true;
+            g0->add_component(a0);
+
+            auto* g1 = object("ChainTarget");
+            auto* c1 = object("Child", g1->transform())->transform();
+            auto* a1 = new Animator();
+            a1->controller = &ov_outer;
+            a1->culling_mode = 0;
+            g1->add_component(a1);
+
+            anim::update(0.f, 0.f, 1.f);
+            check(std::fabs(c1->local_position.x - 2.f) < 1e-4f, "chained override initial base clip");
+
+            static RuntimeAnimatorController* s_mid = nullptr;
+            static AnimationClip* s_base = nullptr;
+            static AnimationClip* s_alt = nullptr;
+            static bool s_swapped = false;
+            s_mid = &ov_mid;
+            s_base = base_clip.get();
+            s_alt = alt_clip.get();
+            s_swapped = false;
+            anim::set_event_observer_for_test([](GameObject*, const anim::Event&) {
+                if (!s_swapped) {
+                    s_swapped = true;
+                    s_mid->overrides.set_override(s_base, s_alt);
+                }
+            });
+            anim::update(dt, dt, 1.f);
+            anim::set_event_observer_for_test(nullptr);
+            check(s_swapped, "chained override callback fired");
+            const float after_cb = c1->local_position.x;
+
+            // Also verify PausedPose invalidates when ov_mid changes back without touching ov_outer.
+            a0->fire_events = false;
+            anim::update(0.f, 0.f, 0.f);
+            anim::update(0.f, 0.f, 0.f);
+            ov_mid.overrides.clear();
+            anim::update(0.f, 0.f, 0.f);
+            const float after_pause_clear = c1->local_position.x;
+
+            retire_object(c1->game_object);
+            retire_object(g1);
+            retire_object(g0->transform()->children[0]->game_object);
+            retire_object(g0);
+            flush_graveyard();
+            return std::pair<float, float>{after_cb, after_pause_clear};
+        };
+        const auto ser = run_chained_override(false);
+        const auto par = run_chained_override(true);
+        check(std::fabs(ser.first - 9.f) < 1e-4f && std::fabs(par.first - 9.f) < 1e-4f,
+              "chained intermediate override mutation in callback invalidates speculative job");
+        check(std::fabs(ser.second - 2.f) < 1e-4f && std::fabs(par.second - 2.f) < 1e-4f,
+              "chained intermediate override mutation invalidates PausedPose");
+    }
+    // Regression: submachine speculative abort in layer 1 must clear fired_triggers queued by layer 0
+    // so an earlier callback changing layer 0's conditions does not wrongly consume layer 0's trigger.
+    {
+        auto run_submachine_abort_trigger = [](bool parallel) {
+            anim::set_parallel_anim_for_test(parallel);
+            auto ev_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->stop = 1.f;
+                d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                d->constants = {1.f, 0.f, 0.f};
+                auto& e = d->events.emplace_back();
+                e.time = 0.01f;
+                e.function = "DropGate";
+                e.message_options = 1;
+                ev_clip->data = d;
+                ev_clip->length = 1.f;
+                ev_clip->loop_time = true;
+            }
+            RuntimeAnimatorController ev_ctrl(ClassID::AnimatorController);
+            ev_ctrl.clips = {ev_clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->needs_hold_tracking = false;
+                cd->layers.emplace_back().state_machine = 0;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("Ev");
+                st.full_path_hash = hash("Base.Ev");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                ev_ctrl.data = cd;
+            }
+
+            auto dummy_clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->stop = 1.f;
+                d->bindings.push_back({hash("Child"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                d->constants = {2.f, 0.f, 0.f};
+                dummy_clip->data = d;
+                dummy_clip->length = 1.f;
+                dummy_clip->loop_time = true;
+            }
+            RuntimeAnimatorController sub_ctrl(ClassID::AnimatorController);
+            sub_ctrl.clips = {dummy_clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->needs_hold_tracking = false;
+                cd->parameters = {
+                    {hash("Gate"), anim::kParamBool, 0.f, 0, true},
+                    {hash("T0"), anim::kParamTrigger, 0.f, 0, false},
+                    {hash("EnterSub"), anim::kParamBool, 0.f, 0, false},
+                };
+                // Layer 0: S0 -> S1 when Gate && T0.
+                {
+                    auto& l0 = cd->layers.emplace_back();
+                    l0.state_machine = 0;
+                    l0.name_hash = hash("L0");
+                    l0.default_weight = 1.f;
+                    auto& sm0 = cd->state_machines.emplace_back();
+                    sm0.states.resize(2);
+                    sm0.states[0].name_hash = hash("S0");
+                    sm0.states[0].full_path_hash = hash("L0.S0");
+                    sm0.states[0].blend_tree_index = {0};
+                    sm0.states[0].blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                    sm0.states[1].name_hash = hash("S1");
+                    sm0.states[1].full_path_hash = hash("L0.S1");
+                    sm0.states[1].blend_tree_index = {0};
+                    sm0.states[1].blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                    anim::Transition tr;
+                    tr.destination = 1;
+                    tr.conditions = {{anim::kIf, hash("Gate"), 0.f}, {anim::kIf, hash("T0"), 0.f}};
+                    sm0.states[0].transitions.push_back(tr);
+                }
+                // Layer 1: Idle -> Sub.Entry (bound behaviour!) when EnterSub is true.
+                {
+                    auto& l1 = cd->layers.emplace_back();
+                    l1.state_machine = 1;
+                    l1.name_hash = hash("L1");
+                    l1.default_weight = 1.f;
+                    auto& sm1 = cd->state_machines.emplace_back();
+                    sm1.states.resize(2);
+                    sm1.states[0].name_hash = hash("Idle");
+                    sm1.states[0].full_path_hash = hash("L1.Idle");
+                    sm1.states[0].blend_tree_index = {0};
+                    sm1.states[0].blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                    sm1.states[1].name_hash = hash("InSub");
+                    sm1.states[1].full_path_hash = hash("L1.Sub.InSub");
+                    sm1.states[1].blend_tree_index = {0};
+                    sm1.states[1].blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                    const uint32_t sub_path = hash("L1.Sub");
+                    sm1.selectors.resize(1);
+                    sm1.selectors[0].is_entry = true;
+                    sm1.selectors[0].full_path_hash = sub_path;
+                    sm1.selectors[0].transitions = {{1, {}}};
+                    anim::Transition tr;
+                    tr.destination = anim::kSelectorBase;
+                    tr.conditions = {{anim::kIf, hash("EnterSub"), 0.f}};
+                    sm1.states[0].transitions.push_back(tr);
+                    cd->behaviour_bindings.push_back({sub_path, 1, 999999});
+                }
+                cd->finalize();
+                sub_ctrl.data = cd;
+            }
+
+            auto* g0 = object("AbortEv");
+            object("Child", g0->transform());
+            auto* a0 = new Animator();
+            a0->controller = &ev_ctrl;
+            a0->culling_mode = 0;
+            a0->fire_events = true;
+            g0->add_component(a0);
+
+            auto* g1 = object("AbortTarget");
+            object("Child", g1->transform());
+            auto* a1 = new Animator();
+            a1->controller = &sub_ctrl;
+            a1->culling_mode = 0;
+            g1->add_component(a1);
+
+            anim::update(0.f, 0.f, 1.f);
+            anim::set_trigger(a1, int32_t(hash("T0")), true);
+            anim::set_bool(a1, int32_t(hash("EnterSub")), true);
+
+            static Animator* s_target = nullptr;
+            static bool s_dropped = false;
+            s_target = a1;
+            s_dropped = false;
+            anim::set_event_observer_for_test([](GameObject*, const anim::Event&) {
+                s_dropped = true;
+                anim::set_bool(s_target, int32_t(hash("Gate")), false);
+            });
+            anim::update(dt, dt, 1.f);
+            anim::set_event_observer_for_test(nullptr);
+            check(s_dropped, "submachine abort test callback fired");
+            anim::StateInfo st0{};
+            anim::state_info(a1, 0, false, &st0);
+            const bool t0_still_set = anim::get_bool(a1, int32_t(hash("T0")));
+            const bool stayed_s0 = uint32_t(st0.short_name_hash) == hash("S0");
+
+            retire_object(g1->transform()->children[0]->game_object);
+            retire_object(g1);
+            retire_object(g0->transform()->children[0]->game_object);
+            retire_object(g0);
+            flush_graveyard();
+            return std::pair<bool, bool>{t0_still_set, stayed_s0};
+        };
+        const auto ser = run_submachine_abort_trigger(false);
+        const auto par = run_submachine_abort_trigger(true);
+        check(ser.first && ser.second && par == ser,
+              "submachine speculative abort clears earlier layer fired_triggers");
+    }
+    // Regression: distinct model-relative and root-relative paths resolving to the same slot
+    // (d.has_duplicate_slot_keys == false, fcm->all_unique_slots == false) must preserve unsplit
+    // binding order in both PoseSampler::single() and single-clip full-override PoseSampler::layer().
+    {
+        auto run_dup_slot_alias = [](bool parallel, bool use_layer_path) {
+            anim::set_parallel_anim_for_test(parallel);
+            Avatar av;
+            av.data.skeleton.ids = {0, hash("Rig"), hash("Rig/Bone")};
+
+            auto clip = std::make_unique<AnimationClip>();
+            {
+                auto d = std::make_shared<anim::ClipData>();
+                d->loop_time = true;
+                d->stop = 1.f;
+                d->seg_begin.push_back(0);
+                // Binding 0 (dynamic): root-relative "Model/Rig/Bone" writes x = 1 + 10*t.
+                d->bindings.push_back({hash("Model/Rig/Bone"), anim::kTransformPosition, 4, 0, false, false, 3, 0});
+                d->segs.push_back({0.f, 0.f, 0.f, 10.f, 1.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->segs.push_back({0.f, 0.f, 0.f, 0.f, 0.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->segs.push_back({0.f, 0.f, 0.f, 0.f, 0.f});
+                d->seg_begin.push_back(uint32_t(d->segs.size()));
+                d->streamed_count = 3;
+                d->continuous_streamed_count = 3;
+                // Binding 1 (constant): model-relative "Rig/Bone" aliases the SAME slot and writes x = 42.
+                // Later binding MUST win over the earlier dynamic binding!
+                d->bindings.push_back({hash("Rig/Bone"), anim::kTransformPosition, 4, 0, false, false, 3, 3});
+                d->constants = {42.f, 0.f, 0.f};
+                clip->data = d;
+                clip->length = 1.f;
+                clip->loop_time = true;
+            }
+            RuntimeAnimatorController ctrl(ClassID::AnimatorController);
+            ctrl.clips = {clip.get()};
+            {
+                auto cd = std::make_shared<anim::ControllerData>();
+                cd->needs_hold_tracking = false;
+                auto& l0 = cd->layers.emplace_back();
+                l0.state_machine = 0;
+                l0.default_weight = 1.f;
+                auto& sm = cd->state_machines.emplace_back();
+                auto& st = sm.states.emplace_back();
+                st.name_hash = hash("Alias");
+                st.full_path_hash = hash("Base.Alias");
+                st.blend_tree_index = {0};
+                st.blend_trees.emplace_back().nodes.emplace_back().clip_index = 0;
+                ctrl.data = cd;
+            }
+
+            std::vector<GameObject*> roots;
+            std::vector<Transform*> bones_out;
+            for (int i = 0; i < 3; ++i) {
+                auto* root = object("AliasRoot_" + std::to_string(i));
+                auto* model = object("Model", root->transform())->transform();
+                auto* rig = object("Rig", model)->transform();
+                auto* bone_tr = object("Bone", rig)->transform();
+                auto* a = new Animator();
+                a->set_avatar(&av);
+                a->controller = &ctrl;
+                a->culling_mode = 0;
+                // apply_root_motion=true forces layer() full_override single-clip direct_fcm path;
+                // apply_root_motion=false uses PoseSampler::single().
+                a->apply_root_motion = use_layer_path;
+                root->add_component(a);
+                roots.push_back(root);
+                bones_out.push_back(bone_tr);
+            }
+            anim::update(0.f, 0.f, 1.f);
+            anim::update(dt, dt, 1.f);
+            if (parallel) {
+                check(anim::parallel_anim_jobs_for_test() == 3 &&
+                          anim::parallel_anim_commits_for_test() == 3,
+                      "duplicate-slot alias runs through parallel worker path");
+            }
+            const float x0 = bones_out[0]->local_position.x;
+            for (GameObject* root : roots) player::destroy_immediate(root);
+            flush_graveyard();
+            return x0;
+        };
+        for (bool use_layer : {false, true}) {
+            const float ser = run_dup_slot_alias(false, use_layer);
+            const float par = run_dup_slot_alias(true, use_layer);
+            check(std::fabs(ser - 42.f) < 1e-4f && std::fabs(par - 42.f) < 1e-4f,
+                  "direct sampling preserves unsplit binding order when distinct paths alias the same slot");
+        }
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark();
     if (argc > 1 && std::strcmp(argv[1], "--bench-paused") == 0) benchmark_paused();
     anim::set_parallel_anim_for_test(-1);

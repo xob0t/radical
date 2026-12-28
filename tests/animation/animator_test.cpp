@@ -483,7 +483,26 @@ void test_human_layers() {
     expect(body->move_rotation && near(body->move_rotation->y, .000025f, 1e-7f) &&
                near(turning->game_object->transform()->rotation().y, 0, 1e-7f),
            "two render updates before physics queue only the latest root rotation");
+    // A subsequent identity root rotation before the next physics step must overwrite
+    // the previously queued move_rotation rather than leaving the old turn pending.
+    auto* still_clip = make_clip("Still", 1, true, std::make_shared<anim::ClipData>());
+    anim::StateMachine turn_or_still_sm;
+    turn_or_still_sm.states = {state("Turn", 0), state("Still", 1)};
+    auto* turn_or_still_ctrl = make_ctrl({empty, still_clip}, {}, {turn_or_still_sm}, {anim::Layer{}});
+    anim::set_controller(turning, turn_or_still_ctrl);
+    body->move_rotation.reset();
+    anim::update_one(turning, 0);
+    anim::update_one(turning, .25f);
+    expect(body->move_rotation && near(body->move_rotation->y, .000025f, 1e-7f),
+           "nonzero root rotation queues move_rotation before physics");
+    anim::play(turning, int32_t(h("Still")), 0, 0, false);
+    anim::update_one(turning, .25f);
+    expect(body->move_rotation && near(body->move_rotation->y, 0, 1e-7f) &&
+               near(body->move_rotation->w, 1, 1e-7f),
+           "identity root rotation before physics overwrites previously queued move_rotation");
     player::destroy_immediate(turning->game_object);
+    delete turn_or_still_ctrl;
+    delete still_clip;
 #endif
     delete generic_ctrl;
     for (auto* c : {base, flipped, empty, delta}) delete c;
@@ -504,7 +523,7 @@ void test_humanoid_model_space() {
     auto* model = make_go("Model", a->game_object->transform())->transform();
     auto* armature = make_go("Rig", model)->transform();
     auto* hips = make_go("Hips", armature)->transform();
-    make_go("Hand", hips);
+    auto* hand = make_go("Hand", hips);
     model->set_local_position({2, 3, 4});
     model->set_local_rotation({0, 0, .6f, .8f});
     armature->set_local_position({0, .25f, 0});
@@ -526,6 +545,21 @@ void test_humanoid_model_space() {
     d.skeleton.ids[2] = 0;
     anim::apply_human(a, *rig);
     expect(near(hips->position().y, 1), "a root hip does not feed its previous pose back into RootT");
+    // Destroying and flushing a mapped bone frees its Transform without advancing
+    // anim_asset_retire_epoch(); human_rig() must validate via find_object() without UAF.
+    expect(rig->joints[17].transform == hand->transform(), "hand bone mapped before destruction");
+    const uint64_t asset_ep_before = anim_asset_retire_epoch();
+    const uint64_t id_ep_before = instance_id_change_epoch();
+    player::destroy_immediate(hand);
+    flush_graveyard();
+    expect(anim_asset_retire_epoch() == asset_ep_before && instance_id_change_epoch() == id_ep_before,
+           "flushing a destroyed bone does not bump asset or id epochs");
+    auto* rig_after = anim::human_rig(a);
+    expect(rig_after == rig && rig_after->joints[17].transform == nullptr &&
+               rig_after->joints[0].transform == hips,
+           "human_rig safely remaps after a mapped bone is destroyed and flushed");
+    anim::apply_human(a, *rig_after);
+    expect(near(hips->position().y, 1), "apply_human remains valid after mapped bone flush");
     player::destroy_immediate(a->game_object);
 }
 

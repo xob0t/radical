@@ -412,7 +412,9 @@ HumanRig* human_rig(Animator* a) {
         rig->id_epoch = id_epoch;
         if (!joints_intact) {
             for (auto& j : rig->joints) {
-                if (j.id && find_object(j.id) != j.transform) {
+                if (!j.id) continue;
+                Object* live = find_object(j.id);
+                if (!live || live != j.transform || live->destroyed || live->destroying) {
                     j.transform = nullptr;
                     remap = true;
                 }
@@ -423,16 +425,17 @@ HumanRig* human_rig(Animator* a) {
         rig.reset();
         return nullptr;
     }
-    // Every mapped joint is anim_bound. Retirement advances the animation epoch,
-    // and DestroyImmediate marks the root hierarchy before invoking callbacks.
-    // ID changes and graveyard flushes were checked by pointer lookup above.
+    // Every mapped joint is anim_bound. Retirement advances anim_retire_epoch(), and a
+    // graveyard flush can free a retired bone without advancing anim_asset_retire_epoch().
+    // Validate via find_object(j.id) so we never dereference a freed Transform*.
     if (rig->retire_epoch != retire_epoch) {
         rig->retire_epoch = retire_epoch;
-        for (const auto& j : rig->joints) {
-            auto* t = j.transform;
-            if (t && (t->destroyed || t->destroying || t->instance_id != j.id)) {
+        for (auto& j : rig->joints) {
+            if (!j.id) continue;
+            Object* live = find_object(j.id);
+            if (!live || live != j.transform || live->destroyed || live->destroying) {
+                j.transform = nullptr;
                 remap = true;
-                break;
             }
         }
     }

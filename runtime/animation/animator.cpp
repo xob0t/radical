@@ -184,6 +184,33 @@ std::shared_ptr<const ControllerData> data_of(const RuntimeAnimatorController* c
     return nullptr;
 }
 
+uint64_t override_chain_version(const RuntimeAnimatorController* c) {
+    if (!c) return 0;
+    if (c->data) return c->overrides.version();
+    // Chained AnimatorOverrideControllers: walk every live link (cycle-safe, matching data_of())
+    // so mutating or re-chaining any intermediate override controller invalidates cached jobs/poses.
+    const RuntimeAnimatorController* seen[8];
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    const RuntimeAnimatorController* cur = c;
+    for (int depth = 0; cur && depth < 8; ++depth) {
+        for (int i = 0; i < depth; ++i) {
+            if (seen[i] == cur) {
+                mix(0xdeadbeefull);
+                return h ? h : 1ull;
+            }
+        }
+        seen[depth] = cur;
+        mix(uint64_t(uintptr_t(cur)));
+        mix(uint64_t(uint32_t(cur->instance_id)));
+        mix(cur->overrides.version());
+        if (cur->data) break;
+        const auto* next = cur->base_controller;
+        cur = (next && object_from_ptr(reinterpret_cast<intptr_t>(next))) ? next : nullptr;
+    }
+    return h ? h : 1ull;
+}
+
 // ---- runtime lifetime ----
 
 constexpr size_t kMaxPooledAnimatorRuntimes = 16;
@@ -1839,7 +1866,7 @@ struct FrameJob {
     const HumanRig* rig;
     int32_t avatar;
     uint64_t avatar_sig = 0;
-    uint64_t flush, retire, assets, mutation, params, overrides, names, ids, state_ver, canvas_gen;
+    uint64_t flush, retire, assets, mutation, params, overrides, names, ids, state_ver, canvas_gen, tgen, ui_tgen;
     uint32_t binding, hierarchy, cached_stamp, write_stamp = 0;
     uint32_t slot_write_first = 0;
     size_t slot_count = 0;
@@ -2207,19 +2234,26 @@ struct PoseSampler {
             stamp(s) = out_stamp;
         };
         if (fcm) {
-            const auto* cb = fcm->const_binds.data();
-            const size_t ncb = fcm->const_binds.size();
-            for (size_t k = 0; k < ncb; ++k) {
-                const auto& e = cb[k];
-                auto& sb = blend_data[size_t(e.slot_idx)];
-                std::memcpy(sb.out, e.single_val, sizeof sb.out);
-                sb.out_obj = 0;
-                if constexpr (Worker) sb.pptr_clip = nullptr;
-                stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
-            }
             const bool has_ld_active = loop_deltas != nullptr && fcm->has_any_loop_delta;
-            const auto* fb = fcm->dyn_binds.data();
-            const size_t nfb = fcm->dyn_binds.size();
+            const AnimatorRuntime::FastBind* fb;
+            size_t nfb;
+            if (fcm->all_unique_slots) {
+                const auto* cb = fcm->const_binds.data();
+                const size_t ncb = fcm->const_binds.size();
+                for (size_t k = 0; k < ncb; ++k) {
+                    const auto& e = cb[k];
+                    auto& sb = blend_data[size_t(e.slot_idx)];
+                    std::memcpy(sb.out, e.single_val, sizeof sb.out);
+                    sb.out_obj = 0;
+                    if constexpr (Worker) sb.pptr_clip = nullptr;
+                    stamp(slot_data[size_t(e.slot_idx)]) = out_stamp;
+                }
+                fb = fcm->dyn_binds.data();
+                nfb = fcm->dyn_binds.size();
+            } else {
+                fb = fcm->binds.data();
+                nfb = fcm->binds.size();
+            }
             for (size_t k = 0; k < nfb; ++k) {
                 const auto& e = fb[k];
                 const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
@@ -2532,16 +2566,23 @@ struct PoseSampler {
                         }
                         const bool has_ld_active = loop_deltas != nullptr && fcm->has_any_loop_delta;
                         auto run_direct_fcm = [&](auto* out_arr, auto set_meta) {
-                            const auto* cb = fcm->const_binds.data();
-                            const size_t ncb = fcm->const_binds.size();
-                            for (size_t k = 0; k < ncb; ++k) {
-                                const auto& e = cb[k];
-                                auto& dst = out_arr[size_t(e.slot_idx)];
-                                std::memcpy(dst.out, e.layer_val, sizeof dst.out);
-                                set_meta(dst, size_t(e.slot_idx));
+                            const AnimatorRuntime::FastBind* fb;
+                            size_t nfb;
+                            if (fcm->all_unique_slots) {
+                                const auto* cb = fcm->const_binds.data();
+                                const size_t ncb = fcm->const_binds.size();
+                                for (size_t k = 0; k < ncb; ++k) {
+                                    const auto& e = cb[k];
+                                    auto& dst = out_arr[size_t(e.slot_idx)];
+                                    std::memcpy(dst.out, e.layer_val, sizeof dst.out);
+                                    set_meta(dst, size_t(e.slot_idx));
+                                }
+                                fb = fcm->dyn_binds.data();
+                                nfb = fcm->dyn_binds.size();
+                            } else {
+                                fb = fcm->binds.data();
+                                nfb = fcm->binds.size();
                             }
-                            const auto* fb = fcm->dyn_binds.data();
-                            const size_t nfb = fcm->dyn_binds.size();
                             for (size_t k = 0; k < nfb; ++k) {
                                 const auto& e = fb[k];
                                 const float* const src = e.is_const() ? (const_data + e.src_off) : (vals + e.src_off);
@@ -4469,7 +4510,14 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
                     apply_root_translation(t, rt->delta_position, dt, planar);
                 }
                 const auto& dq = rt->delta_rotation;
-                if ((dq.x != 0 || dq.y != 0 || dq.z != 0) &&
+                const bool has_rot = dq.x != 0 || dq.y != 0 || dq.z != 0;
+                bool clear_pending_rot = false;
+#ifdef RADICAL_PHYSICS3D
+                if (!has_rot) {
+                    if (auto* rb = root_motion_body(t, dt)) clear_pending_rot = rb->move_rotation.has_value();
+                }
+#endif
+                if ((has_rot || clear_pending_rot) &&
                     (!t->anim_shared || allow_controller_transform_write(t, Kind::Rotation, get_anim_depth(), true))) {
                     apply_root_rotation(t, dq, dt);
                 }
@@ -4508,7 +4556,7 @@ bool commit_pose(Animator* a, AnimatorRuntime* rt, EvalScratch& scratch, float d
     if (!ran_scripts && !cull_visual && events.empty() && dt * a->speed == 0 &&
         initial_params == rt->param_version && settled_pose(*a, *rt, human)) {
         rt->paused = {rt->param_version, anim_asset_retire_epoch(), clip_data_mutation_epoch(),
-                      instance_id_change_epoch(), object_retire_epoch(), a->controller->overrides.version(),
+                      instance_id_change_epoch(), object_retire_epoch(), override_chain_version(a->controller),
                       managed_class_epoch(), human ? human_avatar_solve_sig(*human) : 0, true};
     }
 
@@ -4583,7 +4631,7 @@ bool paused_pose_clean(Animator* a, AnimatorRuntime& rt, CullingCache* culling,
         a->apply_root_motion || p.params != rt.param_version || p.assets != asset_epoch ||
         p.mutation != clip_data_mutation_epoch() || p.ids != instance_id_change_epoch() ||
         p.objects != object_retire_epoch() || p.classes != managed_class_epoch() ||
-        rt.written_retire_epoch != anim_retire_epoch() || p.overrides != a->controller->overrides.version() ||
+        rt.written_retire_epoch != anim_retire_epoch() || p.overrides != override_chain_version(a->controller) ||
         a->avatar_id != rt.bound_avatar_id) return false;
     const auto* root = a->game_object->transform();
     if (!root || root->instance_id != rt.bound_root_id || root->subtree_structure_version != rt.bound_root_version)
@@ -4701,11 +4749,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         job->assets = asset_epoch;
         job->mutation = clip_data_mutation_epoch();
         job->params = rt->param_version;
-        job->overrides = a->controller->overrides.version();
+        job->overrides = override_chain_version(a->controller);
         job->names = compact_name_any_write_epoch();
         job->ids = instance_id_change_epoch();
         job->state_ver = rt->state_version;
         job->canvas_gen = canvas_drive_generation();
+        job->tgen = transform_change_generation();
+        job->ui_tgen = ui_transform_change_generation();
         job->speed = a->speed;
         job->dt = dt;
         job->time_scale = time_scale;
@@ -4741,11 +4791,15 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                      job ? &speculative_abort : nullptr);
         if (speculative_abort) {
             // Submachine entry has a StateMachineBehaviour binding: roll back and run serially.
+            rt->fired_triggers.clear();
             job->swap_state(*rt);
             return false;
         }
         if (ran_scripts) {
-            if (find_object(owner) != a || a->runtime.get() != rt) return true;
+            if (find_object(owner) != a || a->runtime.get() != rt) {
+                rt->fired_triggers.clear();
+                return true;
+            }
             flush_epoch = graveyard_flush_epoch();
             asset_epoch = anim_asset_retire_epoch();
         }
@@ -4957,7 +5011,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     uint8_t multi_pptr_kind = AnimatorRuntime::kSinglePptrNone;
     bool skip_multi_eval = false;
     const RuntimeAnimatorController* const ctrl_ptr = a->controller;
-    const uint64_t cur_ov_ver = ctrl_ptr ? ctrl_ptr->overrides.version() : 0;
+    const uint64_t cur_ov_ver = override_chain_version(ctrl_ptr);
 
     if (!used_single_fast_path) {
         auto& mp = rt->multi_pose;
@@ -5629,7 +5683,7 @@ bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_c
         job.binding != rt->stamp || job.flush != flush_epoch || job.assets != asset_epoch ||
         job.retire != anim_retire_epoch() || job.mutation != clip_data_mutation_epoch() ||
         job.ids != instance_id_change_epoch() || job.avatar != a->avatar_id ||
-        job.overrides != a->controller->overrides.version() ||
+        job.overrides != override_chain_version(a->controller) ||
         job.rig != a->human.get()) return false;
     if (job.rig && job.avatar_sig != human_avatar_solve_sig(*job.rig)) return false;
     if (job.cached_stamp && !can_reuse_cached_slots(*rt, false)) return false;
@@ -5637,7 +5691,9 @@ bool valid_job(const FrameJob& job, Animator* a, AnimatorRuntime* rt, bool any_c
     if (!root || job.hierarchy != root->subtree_structure_version ||
         (job.rig && job.names != compact_name_any_write_epoch())) return false;
     if (!a->culling_mode) return true;
-    if (!any_callback_ran && job.canvas_gen == canvas_drive_generation()) return true;
+    if (!any_callback_ran && job.canvas_gen == canvas_drive_generation() &&
+        job.tgen == transform_change_generation() && job.ui_tgen == ui_transform_change_generation())
+        return true;
     return animator_visible(*rt, &culling, flush_epoch);
 }
 
