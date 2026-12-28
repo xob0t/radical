@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "gfx/winding.h"
 #include "render/camera.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
@@ -9,10 +10,6 @@
 
 using namespace radical;
 using namespace radical::render;
-
-namespace {
-bool g_invert_culling = false;
-}
 
 RADICAL_ICALL("UnityEngine.GL::PushMatrix()", void, gl_push_matrix_icall, ()) { gl_push_matrix(); }
 RADICAL_ICALL("UnityEngine.GL::PopMatrix()", void, gl_pop_matrix_icall, ()) { gl_pop_matrix(); }
@@ -53,10 +50,10 @@ RADICAL_ICALL("UnityEngine.GL::Viewport_Injected(UnityEngine.Rect&)", void, gl_v
     gl_viewport(*pixel_rect);
 }
 
-RADICAL_ICALL("UnityEngine.GL::get_invertCulling()", bool, gl_get_invert_culling_icall, ()) { return g_invert_culling; }
+RADICAL_ICALL("UnityEngine.GL::get_invertCulling()", bool, gl_get_invert_culling_icall, ()) { return gfx::invert_culling; }
 
 RADICAL_ICALL("UnityEngine.GL::set_invertCulling(System.Boolean)", void, gl_set_invert_culling_icall, (bool value)) {
-    g_invert_culling = value;
+    gfx::invert_culling = value;
 }
 
 RADICAL_ICALL("UnityEngine.GL::Vertex3(System.Single,System.Single,System.Single)", void, gl_vertex3_icall,

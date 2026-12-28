@@ -11,6 +11,7 @@
 
 #include "gfx/d3d11/state_keys.h"
 #include "gfx/device.h"
+#include "gfx/winding.h"
 #include "render/instancing.h"
 
 #ifdef _WIN32
@@ -475,6 +476,21 @@ void test_d3d11_gpu_behavior() {
         dev->draw(c);
         check(pixel_is(dev, color.get(), 32, 32, 0, 255, 0),
               "GPU: cull=0 with front_ccw=true does not collide with cull=4 (draws green)");
+
+        // Third draw: GL.invertCulling flips effective_front_ccw so cull=4 with front_ccw=false draws CCW green.
+        c.state.cull = 4;
+        c.state.front_ccw = false;
+        gfx::invert_culling = true;
+        dev->clear(true, red, false, 0, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 32, 32, 0, 255, 0),
+              "GPU: invert_culling=true flips cull=4 with front_ccw=false (draws CCW green)");
+
+        gfx::invert_culling = false;
+        dev->clear(true, red, false, 0, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 32, 32, 255, 0, 0),
+              "GPU: invert_culling=false restores cull=4 with front_ccw=false (culls CCW triangle)");
     }
 
     // GPU Test 3: Scissor enable distinction.

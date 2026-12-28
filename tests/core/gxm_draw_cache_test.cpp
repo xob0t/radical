@@ -4,6 +4,7 @@
 #include "gfx/gxm/gxm_draw_cache.h"
 #include "gfx/gxm/gxm_secondary.h"
 #include "gfx/gxm/gxm_vertex_key.h"
+#include "gfx/winding.h"
 
 namespace {
 
@@ -463,8 +464,68 @@ void test_rigid_vs_selection() {
     CHECK(select_draw_vertex_program<FakeProg>(nullptr, dc) == nullptr);
 }
 
+void test_invert_culling_effective_winding_and_raster_key() {
+    auto make_gxm_rkey = [](const PipelineState& st, Topology topo) -> uint32_t {
+        const bool front_ccw = effective_front_ccw(st.front_ccw);
+        const uint32_t eff_ccw = (st.cull != 0 || st.stencil.enabled) ? uint32_t(front_ccw) : 0u;
+        return uint32_t(st.cull) | (uint32_t(st.ztest) << 8) | (uint32_t(uint8_t(topo)) << 16) |
+               (eff_ccw << 20) | (uint32_t(st.zwrite) << 21) | (uint32_t(st.scissor) << 22) |
+               (uint32_t(st.stencil.enabled) << 23);
+    };
+
+    invert_culling = false;
+    CHECK(!effective_front_ccw(false) && effective_front_ccw(true));
+    invert_culling = true;
+    CHECK(effective_front_ccw(false) && !effective_front_ccw(true));
+    invert_culling = false;
+
+    // Culled draw: flipping GL.invertCulling must miss DrawStageCache::match_raster.
+    DrawStageCache cache;
+    PipelineState culled{};
+    culled.cull = 2;
+    culled.front_ccw = false;
+    const uint32_t rk_normal = make_gxm_rkey(culled, Topology::Triangles);
+    cache.record_raster(rk_normal, 0, 0, culled.stencil);
+    CHECK(cache.match_raster(rk_normal, 0, 0, culled.stencil));
+
+    invert_culling = true;
+    const uint32_t rk_inverted = make_gxm_rkey(culled, Topology::Triangles);
+    CHECK(rk_inverted != rk_normal);
+    CHECK(!cache.match_raster(rk_inverted, 0, 0, culled.stencil));
+    cache.record_raster(rk_inverted, 0, 0, culled.stencil);
+    CHECK(cache.match_raster(rk_inverted, 0, 0, culled.stencil));
+
+    // Stencil-enabled unculled draw: flipping GL.invertCulling must also miss match_raster.
+    PipelineState stenciled{};
+    stenciled.cull = 0;
+    stenciled.front_ccw = false;
+    stenciled.stencil.enabled = true;
+    stenciled.stencil.front = {3, 2, 0, 0};
+    stenciled.stencil.back = {8, 0, 0, 0};
+    invert_culling = false;
+    const uint32_t rk_st_normal = make_gxm_rkey(stenciled, Topology::Triangles);
+    cache.record_raster(rk_st_normal, 0, 0, stenciled.stencil);
+    invert_culling = true;
+    const uint32_t rk_st_inverted = make_gxm_rkey(stenciled, Topology::Triangles);
+    CHECK(rk_st_inverted != rk_st_normal);
+    CHECK(!cache.match_raster(rk_st_inverted, 0, 0, stenciled.stencil));
+
+    // Unculled, non-stencil draw: winding has no hardware effect, so invert_culling keeps the same key.
+    PipelineState unculled{};
+    unculled.cull = 0;
+    unculled.front_ccw = false;
+    invert_culling = false;
+    const uint32_t rk_u0 = make_gxm_rkey(unculled, Topology::Triangles);
+    invert_culling = true;
+    const uint32_t rk_u1 = make_gxm_rkey(unculled, Topology::Triangles);
+    CHECK(rk_u0 == rk_u1);
+
+    invert_culling = false;
+}
+
 int main() {
     test_rigid_vs_selection();
+    test_invert_culling_effective_winding_and_raster_key();
     test_fp_fast_path_and_invalidation();
     test_texture_dirty_mask_and_invalidation();
     test_stencil_aware_raster_fast_path();

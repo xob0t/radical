@@ -58,6 +58,7 @@
 #include "gfx/device.h"
 #include "gfx/instance_inputs.h"
 #include "gfx/transient_pool.h"
+#include "gfx/winding.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_backbuffer_clear.h"
 #include "gfx/gxm/gxm_image.h"
@@ -367,7 +368,13 @@ public:
         return false;
     }
     bool reads_constant_range(int slot, uint32_t offset, uint32_t bytes, const Program* paired_vs) const override {
-        return gxm::reads_constant_range(*this, slot, offset, bytes, static_cast<const GxmProgram*>(paired_vs));
+        const auto* pvs = static_cast<const GxmProgram*>(paired_vs);
+        if (gxm::reads_constant_range(*this, slot, offset, bytes, pvs)) return true;
+        if (pvs && pvs->rigid_vs &&
+            gxm::reads_constant_range(*this, slot, offset, bytes, static_cast<const GxmProgram*>(pvs->rigid_vs.get())))
+            return true;
+        if (rigid_vs && rigid_vs->reads_constant_range(slot, offset, bytes, paired_vs)) return true;
+        return false;
     }
     std::optional<bool> reads_any_uniform(bool (*matches)(std::string_view)) const override {
         // The retained GXP includes default and secondary uniforms. `constants`
@@ -4888,8 +4895,9 @@ void GxmDevice::draw(const DrawCall& c) {
     uint32_t bias_f_bits = 0, bias_u_bits = 0;
     std::memcpy(&bias_f_bits, &st.offset_factor, 4);
     std::memcpy(&bias_u_bits, &st.offset_units, 4);
+    const bool front_ccw = effective_front_ccw(st.front_ccw);
     // front_ccw has no hardware effect when culling is off and stencil is disabled.
-    const uint32_t eff_ccw = (st.cull != 0 || st.stencil.enabled) ? uint32_t(st.front_ccw) : 0u;
+    const uint32_t eff_ccw = (st.cull != 0 || st.stencil.enabled) ? uint32_t(front_ccw) : 0u;
     const uint32_t raster_key = uint32_t(st.cull) | (uint32_t(st.ztest) << 8) | (uint32_t(uint8_t(c.topology)) << 16) |
                                 (eff_ccw << 20) | (uint32_t(st.zwrite) << 21) |
                                 (uint32_t(st.scissor) << 22) | (uint32_t(st.stencil.enabled) << 23);
@@ -4904,8 +4912,8 @@ void GxmDevice::draw(const DrawCall& c) {
         SceGxmCullMode cull = SCE_GXM_CULL_NONE;
         // D3D: front faces are clockwise on the target unless front_ccw. GXM culls by winding in
         // window space with the same y flip in the viewport.
-        if (st.cull == 2) cull = st.front_ccw ? SCE_GXM_CULL_CW : SCE_GXM_CULL_CCW;
-        else if (st.cull == 1) cull = st.front_ccw ? SCE_GXM_CULL_CCW : SCE_GXM_CULL_CW;
+        if (st.cull == 2) cull = front_ccw ? SCE_GXM_CULL_CW : SCE_GXM_CULL_CCW;
+        else if (st.cull == 1) cull = front_ccw ? SCE_GXM_CULL_CCW : SCE_GXM_CULL_CW;
         if (!state_cache_.cull_set || state_cache_.cull != cull) {
             sceGxmSetCullMode(ctx_, cull);
             state_cache_.cull = cull;
@@ -4958,7 +4966,7 @@ void GxmDevice::draw(const DrawCall& c) {
         }
         if (__builtin_expect(st.stencil.enabled || stencil_dirty_, 0)) {
             const size_t stencil_before = stencil_state_calls_;
-            set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, bias_factor, bias_units, mode);
+            set_stencil(&st.stencil, front_ccw, zfunc, zwrite, bias_factor, bias_units, mode);
             if (stencil_state_calls_ != stencil_before) state_calls++;
         }
         state_cache_.prim = prim;
