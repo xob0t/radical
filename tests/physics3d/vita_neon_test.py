@@ -129,6 +129,12 @@ include("{platform_cmake.as_posix()}")
         assert "sceKernelDelayThread(1);" in unix_thread, "PsUnixThread.cpp missing sceKernelDelayThread(1) yield"
         assert "sched_yield();" not in unix_thread, "PsUnixThread.cpp still calls sched_yield()"
 
+        # Verify PsUnixMutex.cpp adapts to platform::RecursiveMutex on Vita.
+        unix_mutex = (out_dir / "physx/source/foundation/src/unix/PsUnixMutex.cpp").read_text(encoding="utf-8")
+        assert '#include "core/mutex.h"' in unix_mutex, "PsUnixMutex.cpp missing core/mutex.h include"
+        assert "::radical::platform::RecursiveMutex lock;" in unix_mutex, "PsUnixMutex.cpp missing RecursiveMutex"
+        assert "pthread_mutex_lock(" not in unix_mutex, "PsUnixMutex.cpp still calls pthread_mutex_lock"
+
         # Run the host C++ preprocessor with ARMv7 GCC + NEON macros against the adapted headers.
         stubs = tmp / "stubs"
         stubs.mkdir()
@@ -176,6 +182,13 @@ include("{platform_cmake.as_posix()}")
 #if !(defined(PX_SIMD_DISABLED) || PX_ANDROID || (PX_LINUX && (PX_ARM || PX_A64)) || (PX_UWP && (PX_ARM || PX_A64)))
 #error "GuSIMDHelpers.h PxMat33Padded ARM/NEON store guard did not match"
 #endif
+#if PX_INTEL_FAMILY && !defined(PX_SIMD_DISABLED)
+#error "PhysX BVH34 Intel SIMD guard must be false on Vita ARM"
+#endif
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
+    !defined(__vita__) && !defined(PX_SIMD_DISABLED)
+#error "supports_fast_midphase() guard must be false on Vita ARM"
+#endif
 int ok = COMPILE_VECTOR_INTRINSICS;
 """,
             encoding="utf-8",
@@ -197,6 +210,7 @@ int ok = COMPILE_VECTOR_INTRINSICS;
                 "-D__GNUC__=10",
                 "-D__GNUC_MINOR__=3",
                 "-D__arm__=1",
+                "-D__vita__=1",
                 "-D__ARM_NEON=1",
                 "-D__ARM_NEON__=1",
                 "-DNDEBUG=1",

@@ -39,6 +39,11 @@ PxTransform exact_shape_world_pose(const PxShape& shape, const PxRigidActor& act
 namespace {
 
 static_assert(PX_PHYSICS_VERSION == 0x04010200, "Physics3D needs the pinned PhysX 4.1.2 headers");
+#if PX_INTEL_FAMILY && !defined(PX_SIMD_DISABLED)
+static_assert(supports_fast_midphase(), "supports_fast_midphase() must match PhysX BVH34 support");
+#else
+static_assert(!supports_fast_midphase(), "supports_fast_midphase() must match PhysX BVH34 support");
+#endif
 
 PxVec3 px(Vector3 v) { return {v.x, v.y, v.z}; }
 Vector3 vec(PxVec3 v) { return {v.x, v.y, v.z}; }
@@ -317,12 +322,13 @@ struct Sdk {
     // One lazy cooker per midphase, released before physics and foundation.
     Owned<PxCooking> cookers[2];
     PxCooking* cooker(bool fast_midphase = false) {
-        auto& cooking = cookers[fast_midphase];
+        const bool use_bvh34 = fast_midphase && supports_fast_midphase();
+        auto& cooking = cookers[use_bvh34];
         if (!cooking) {
             PxCookingParams params(physics->getTolerancesScale());
             // Radical never queries triangle face remap indices; omitting the table saves RAM and cooking time.
             params.suppressTriangleMeshRemapTable = true;
-            if (fast_midphase) params.midphaseDesc.setToDefault(PxMeshMidPhase::eBVH34);
+            if (use_bvh34) params.midphaseDesc.setToDefault(PxMeshMidPhase::eBVH34);
             cooking.reset(PxCreateCooking(PX_PHYSICS_VERSION, *foundation, params));
         }
         return cooking.get();
@@ -3623,6 +3629,8 @@ bool Scene::step_finish() {
     impl_->async_step_in_flight = false;
     return impl_->finish_step_results();
 }
+
+bool Scene::step_in_flight() const { return impl_->async_step_in_flight; }
 
 bool Scene::step(float seconds) {
     if (impl_->async_step_in_flight) {

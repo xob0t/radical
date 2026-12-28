@@ -2377,6 +2377,18 @@ int main(int argc, char** argv) {
         CHECK(!s->sweep(Box{{0.1f, 0.1f, 0.1f}}, Pose{{-0.5f, -1, 0.5f}}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, false));
         const auto sh = s->sweep(Box{{0.1f, 0.1f, 0.1f}}, Pose{{-0.5f, -1, 0.5f}}, {0, 1, 0}, 5, {}, InitialOverlap::Exclude, true);
         CHECK(sh && sh->collider == 77 && near(sh->distance, 0.9f, 1e-2f));
+
+        // Platform midphase capability helper: fast_midphase only cooks BVH34 when supported (Intel SIMD),
+        // and triangle-mesh queries always hit cleanly regardless of midphase implementation.
+        TriangleMesh fast_tri;
+        fast_tri.vertices = {{8, 0, -2}, {8, 0, 2}, {12, 0, 2}};
+        fast_tri.indices = {0, 1, 2};
+        fast_tri.fast_midphase = true;
+        const BodyId fmid = s->add_static_mesh(fast_tri, Pose{}, 0, ~0u, 78);
+        CHECK(fmid != no_body);
+        CHECK(s->triangle_mesh_fast_midphase_for_test(fmid) == supports_fast_midphase());
+        const auto fh = s->raycast({9.5f, 1, 0.5f}, {0, -1, 0}, 5, {}, InitialOverlap::Exclude, false);
+        CHECK(fh && fh->collider == 78 && near(fh->distance, 1.0f, 1e-3f));
     }
     compound();
     trigger_pairs();
@@ -2468,11 +2480,15 @@ int main(int argc, char** argv) {
         for (int step = 0; step < 40; ++step) {
             CHECK(s_sync->step(1.0f / 60.0f));
             CHECK(s_async->step_begin(1.0f / 60.0f));
+            CHECK(s_async->step_in_flight());
+            CHECK(!s_async->step_begin(1.0f / 60.0f));  // reentrant begin rejected without clearing in-flight
+            CHECK(s_async->step_in_flight());
             // Simulate independent main-thread work while PhysX runs on worker.
             volatile int spin = 0;
             for (int k = 0; k < 200; ++k) spin += k;
             (void)spin;
             CHECK(s_async->step_finish());
+            CHECK(!s_async->step_in_flight());
             sync_contacts += s_sync->take_contacts().size();
             async_contacts += s_async->take_contacts().size();
         }

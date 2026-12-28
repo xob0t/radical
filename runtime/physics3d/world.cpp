@@ -1455,7 +1455,7 @@ uint8_t sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0
     const auto surface = surface_of(c->material_id);
     const uint8_t listen = contact_listen_for(c->game_object);
     const bool trig_listen = trigger_listen_for(c->game_object);
-    const bool fast = c->fast_midphase();
+    const bool fast = c->fast_midphase() && supports_fast_midphase();
     const bool same_geometry = entry.shape.revision == mesh->revision() && entry.shape.fast_midphase == fast;
     if (entry.version == version && same_geometry && entry.layer == layer &&
         entry.mask == mask && entry.surface == surface) {
@@ -4868,22 +4868,32 @@ static bool has_any_collision_listener_cached() {
     return found;
 }
 
-static bool any_rb3d_under_rb2d() {
+static bool any_physics3d_coupled_with_rb2d() {
+    // Disqualify overlapping 2D/3D simulation whenever any 3D Rigidbody, static/dynamic 3D
+    // collider, or CharacterController shares a Transform hierarchy with a Rigidbody2D (or when
+    // any Physics2D component sits under a 3D Rigidbody).
+    // Every synced 3D component sets physics3d_watched on itself and all ancestors up to the root.
+    for (Object* obj : objects_of_class_raw(ClassID::Rigidbody2D)) {
+        if (!obj || obj->destroyed || obj->destroying || obj->persistent_asset) continue;
+        auto* comp = static_cast<Component*>(obj);
+        GameObject* go = comp->game_object;
+        if (!go || go->destroyed || go->destroying) continue;
+        Transform* t = go->transform();
+        if (!t) continue;
+        if (t->physics3d_watched) return true;
+        for (Transform* p = t->parent; p; p = p->parent) {
+            if (p->game_object && own_rigidbody(p->game_object)) return true;
+        }
+    }
     for (Object* obj : objects_of_class_raw(ClassID::Rigidbody)) {
         auto* rb = fast_object_cast<Rigidbody>(obj);
         if (!rb || rb->destroying || rb->persistent_asset || !rb->game_object) continue;
-        for (Transform* t = rb->game_object->transform(); t; t = t->parent) {
-            GameObject* go = t->game_object;
-            if (!go) continue;
-            for (Component* c : go->components) {
-                if (c && c->class_id == ClassID::Rigidbody2D && !c->destroyed && !c->destroying) return true;
-            }
-        }
+        if (Transform* t = rb->game_object->transform(); t && t->physics_subtree_count > 0) return true;
     }
     return false;
 }
 
-static void finish_fixed_step_tail(bool run_step) {
+static void finish_fixed_step_tail(bool run_step, bool async_finish = false) {
     const bool prof = profile::enabled();
     static profile::Counter* const c_writeback = profile::counter("physics3d: write_back");
     static profile::Counter* const c_triggers = profile::counter("physics3d: trigger_pairs");
@@ -4892,9 +4902,11 @@ static void finish_fixed_step_tail(bool run_step) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_writeback);
         world.bodies.write_back(*world.scene);
-        // The actors already have these poses. Later callback edits must remain visible.
-        clear_physics3d_dirty_transforms();
-        world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
+        if (!async_finish) {
+            // The actors already have these poses. Later callback edits must remain visible.
+            clear_physics3d_dirty_transforms();
+            world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
+        }
     } else if (world.bodies.needs_write_back_without_step()) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_writeback);
@@ -4928,7 +4940,11 @@ static void finish_fixed_step_tail(bool run_step) {
 }
 
 bool fixed_update_begin(float seconds, bool allow_overlap_2d) {
-    world.async_fixed_in_flight = false;
+    // Reject reentry before mutating any state so an outstanding async step remains fetchable.
+    if (world.async_fixed_in_flight || (world.scene && world.scene->step_in_flight())) {
+        RWARN("physics3d", "fixed_update_begin called while an async step is already in flight");
+        return false;
+    }
     // Games using colliders only as data need no SDK until the first query or explicit sync.
     if (!world.scene && controllers.view().empty() && world.bodies.empty()) return false;
     const bool prof = profile::enabled();
@@ -4946,11 +4962,16 @@ bool fixed_update_begin(float seconds, bool allow_overlap_2d) {
     const bool run_step = world.scene->needs_simulation_step() || !world.touching.empty();
     if (run_step && allow_overlap_2d && world.scene->worker_count() > 0 &&
         !world.has_triggers && world.overlaps.empty() && world.touching.empty() &&
-        !has_any_collision_listener_cached() && !any_rb3d_under_rb2d()) {
+        !has_any_collision_listener_cached() && !any_physics3d_coupled_with_rb2d()) {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_step);
         ++g_sync_stats.sim_steps;
         if (world.scene->step_begin(seconds)) {
+            // Pre-step transforms were already synced above. Clear the dirty list now so any
+            // Transform edits made while PhysX steps in the background (e.g. overlapping Physics2D
+            // or callbacks) remain preserved when fixed_update_finish() runs.
+            clear_physics3d_dirty_transforms();
+            world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
             ++g_sync_stats.overlapped_2d_steps;
             world.async_fixed_in_flight = true;
             return true;
@@ -4992,7 +5013,7 @@ void fixed_update_finish() {
         RWARN("physics3d", "PhysX async step_finish failed");
         return;
     }
-    finish_fixed_step_tail(true);
+    finish_fixed_step_tail(true, true);
 }
 
 void fixed_update(float seconds) {

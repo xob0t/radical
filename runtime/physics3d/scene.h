@@ -39,6 +39,18 @@ struct TriangleMesh {
     bool fast_midphase = false;
 };
 
+// PhysX 4.1.2 only implements BVH34 triangle-mesh queries on Intel SIMD targets
+// (PX_INTEL_FAMILY && !defined(PX_SIMD_DISABLED)). Other targets (e.g. PS Vita ARM)
+// must retain BVH33 while keeping MeshCollider.cookingOptions flag parity.
+inline constexpr bool supports_fast_midphase() {
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
+    !defined(__vita__) && !defined(PX_SIMD_DISABLED)
+    return true;
+#else
+    return false;
+#endif
+}
+
 enum class Motion { Static, Dynamic, Kinematic };
 using BodyId = uint32_t;  // scene-local, never reused within a scene
 constexpr BodyId no_body = 0;
@@ -336,6 +348,7 @@ public:
     // when no background worker is available or seconds is invalid (leaving the scene unstepped).
     bool step_begin(float seconds);
     bool step_finish();
+    bool step_in_flight() const;
     std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
     void take_contacts(std::vector<ContactReport>& out);
     bool has_body(BodyId id) const;

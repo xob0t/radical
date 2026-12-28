@@ -8,6 +8,7 @@
 
 #include "bindings/box_collider.h"
 #include "core/unity_math.h"
+#include "physics2d/physics2d.h"
 #include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
@@ -15,6 +16,7 @@
 #include "render/objects.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -3237,6 +3239,110 @@ void compound_collider_hierarchy_attachment_order() {
     physics3d::shutdown();
 }
 
+void async_fixed_update_reentry_transforms_and_2d_coupling() {
+    physics3d::shutdown();
+    const char* prev_workers_env = std::getenv("RADICAL_PHYSICS_WORKERS");
+    const std::string saved_workers = prev_workers_env ? prev_workers_env : "";
+    set_env("RADICAL_PHYSICS_WORKERS", "1");
+    settings().auto_sync_transforms = true;
+
+    constexpr int layer = 21;
+    const QueryMask mask{1u << layer, 1u << layer};
+
+    auto* dyn_go = player::create_game_object("AsyncDyn");
+    dyn_go->layer = layer;
+    dyn_go->transform()->set_position({0.f, 20.f, 0.f});
+    auto* dyn_rb = component<Rigidbody>(dyn_go);
+    dyn_rb->dynamics.use_gravity = true;
+    component<BoxCollider>(dyn_go);
+
+    auto* wall_go = player::create_game_object("AsyncStaticWall");
+    wall_go->layer = layer;
+    wall_go->transform()->set_position({10.f, 0.f, 0.f});
+    auto* wall_box = component<BoxCollider>(wall_go);
+
+    auto* kin_go = player::create_game_object("AsyncKin");
+    kin_go->layer = layer;
+    kin_go->transform()->set_position({-10.f, 0.f, 0.f});
+    auto* kin_rb = component<Rigidbody>(kin_go);
+    kin_rb->dynamics.kinematic = true;
+    auto* kin_box = component<BoxCollider>(kin_go);
+
+    sync_transforms();
+    expect(query_scene() && query_scene()->worker_count() >= 1,
+           "async fixed_update test created scene with background PhysX worker");
+    if (!query_scene() || query_scene()->worker_count() == 0) {
+        player::destroy_immediate(kin_go);
+        player::destroy_immediate(wall_go);
+        player::destroy_immediate(dyn_go);
+        physics3d::shutdown();
+        set_env("RADICAL_PHYSICS_WORKERS", saved_workers.c_str());
+        return;
+    }
+
+    // 1. Reentrant fixed_update_begin() while an async step is in flight must return false
+    //    without clearing the outstanding-step flag, so fixed_update_finish() still completes
+    //    the original simulation cleanly.
+    reset_sync_stats_for_test();
+    const float y_before = dyn_go->transform()->position().y;
+    expect(fixed_update_begin(dt, true), "async fixed_update_begin starts background step");
+    expect(!fixed_update_begin(dt, true), "second fixed_update_begin rejects reentry while step is in flight");
+    expect(!fixed_update_begin(dt, false), "non-overlap fixed_update_begin also rejects reentry while step is in flight");
+
+    // 2. Intervening Transform edits made while the async 3D step is in flight (e.g. by
+    //    overlapping Physics2D or callbacks) must NOT be cleared by fixed_update_finish().
+    wall_go->transform()->set_position({25.f, 0.f, 0.f});
+    kin_go->transform()->set_position({-25.f, 0.f, 0.f});
+    fixed_update_finish();
+
+    const float y_after = dyn_go->transform()->position().y;
+    expect(y_after < y_before, "fixed_update_finish completes original simulation after rejected reentry");
+    expect(sync_stats_for_test().overlapped_2d_steps == 1, "exactly one overlapped 2D/3D step recorded");
+
+    // Next query with auto_sync_transforms=true must observe both intervening Transform edits.
+    auto hit_wall_new = query_scene()->raycast({25.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    auto hit_wall_old = query_scene()->raycast({10.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    expect(hit_wall_new && hit_wall_new->collider == wall_box->creation,
+           "intervening static collider move preserved across fixed_update_finish");
+    expect(!hit_wall_old, "stale pre-edit static collider pose cleared after sync");
+
+    auto hit_kin_new = query_scene()->raycast({-25.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    auto hit_kin_old = query_scene()->raycast({-10.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    expect(hit_kin_new && hit_kin_new->collider == kin_box->creation,
+           "intervening kinematic body move preserved across fixed_update_finish");
+    expect(!hit_kin_old, "stale pre-edit kinematic body pose cleared after sync");
+
+    // 3. A static 3D collider parented under a 2D Rigidbody must disqualify 2D/3D overlap so
+    //    fixed_update_begin(dt, true) completes synchronously and does not start an async step.
+    auto* rb2d_go = player::create_game_object("ParentRB2D");
+    component<physics2d::Rigidbody2D>(rb2d_go);
+    player::set_parent(wall_go->transform(), rb2d_go->transform(), false);
+    reset_sync_stats_for_test();
+    const float y_before_coupled = dyn_go->transform()->position().y;
+    expect(!fixed_update_begin(dt, true),
+           "static 3D collider under Rigidbody2D disqualifies 2D/3D async overlap");
+    expect(sync_stats_for_test().overlapped_2d_steps == 0,
+           "no overlapped step counted when static 3D collider sits under Rigidbody2D");
+    expect(dyn_go->transform()->position().y < y_before_coupled,
+           "disqualified overlap step still completes synchronously");
+
+    // Detaching the static 3D collider from the Rigidbody2D restores async overlap eligibility.
+    player::set_parent(wall_go->transform(), nullptr, false);
+    player::destroy_immediate(rb2d_go);
+    reset_sync_stats_for_test();
+    expect(fixed_update_begin(dt, true),
+           "async overlap resumes once no 3D collider shares hierarchy with Rigidbody2D");
+    fixed_update_finish();
+    expect(sync_stats_for_test().overlapped_2d_steps == 1,
+           "overlapped step counted after removing Rigidbody2D coupling");
+
+    player::destroy_immediate(kin_go);
+    player::destroy_immediate(wall_go);
+    player::destroy_immediate(dyn_go);
+    physics3d::shutdown();
+    set_env("RADICAL_PHYSICS_WORKERS", saved_workers.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3313,6 +3419,7 @@ int main(int argc, char** argv) {
     in_place_animated_child_colliders_and_convex_hulls();
     in_place_review_regressions();
     compound_collider_hierarchy_attachment_order();
+    async_fixed_update_reentry_transforms_and_2d_coupling();
 
     // Verify per-item SubtreeCache skipping, dirty_shape_mask partial updates, ancestor uniform &
     // non-uniform scale invalidation, nested Rigidbody guard, and 2-step write_back suppression

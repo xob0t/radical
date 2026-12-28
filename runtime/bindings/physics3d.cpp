@@ -267,7 +267,7 @@ RADICAL_ICALL("UnityEngine.MeshCollider::set_cookingOptions_Injected(System.IntP
     if (auto* c = object_cast<MeshCollider>(self)) {
         const bool fast = c->fast_midphase();
         c->cooking_options = value;
-        if (!c->convex && c->fast_midphase() != fast) note_state_changed(c);
+        if (!c->convex && supports_fast_midphase() && c->fast_midphase() != fast) note_state_changed(c);
     }
 }
 
