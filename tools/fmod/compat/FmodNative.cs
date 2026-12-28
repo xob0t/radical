@@ -100,6 +100,7 @@ namespace Radical.Fmod
             public int WindowSize = 2048;
             public int WindowType = 3; // HANNING default
             public int AttachedBusIndex = -1;
+            public bool AtInput;
             public float[] SpectrumBuf;
             public GCHandle SpectrumPin;
             public bool SpectrumPinned;
@@ -999,9 +1000,33 @@ namespace Radical.Fmod
         static int EventParameter(FmodEvent ev, string name)
         {
             int[] slots = ev.Data.parameters;
-            for (int i = 0; i < slots.Length; i++)
-                if (string.Equals(FmodRuntime.Data.parameters[slots[i]].name, name, StringComparison.OrdinalIgnoreCase)) return i;
-            return -1;
+            int count = slots.Length;
+            if (count == 0) return -1;
+            if (count <= 4)
+            {
+                FmodParameterData[] all = FmodRuntime.Data.parameters;
+                for (int i = 0; i < count; i++)
+                {
+                    string pname = all[slots[i]].name;
+                    if (object.ReferenceEquals(pname, name) || string.Equals(pname, name, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+                return -1;
+            }
+            Dictionary<string, int> map = ev.ParameterByName;
+            if (map == null)
+            {
+                map = new Dictionary<string, int>(count, StringComparer.OrdinalIgnoreCase);
+                FmodParameterData[] all = FmodRuntime.Data.parameters;
+                for (int i = 0; i < count; i++)
+                {
+                    string pname = all[slots[i]].name;
+                    if (!map.ContainsKey(pname)) map[pname] = i;
+                }
+                ev.ParameterByName = map;
+            }
+            int found;
+            return map.TryGetValue(name, out found) ? found : -1;
         }
 
         public static int FMOD_Studio_EventDescription_GetParameterDescriptionByName(IntPtr eventdescription, byte[] name, IntPtr parameter)
@@ -1932,7 +1957,7 @@ namespace Radical.Fmod
             if (busAttachedDsps.TryGetValue(busIdx, out list))
                 list.Remove(slot.Slot);
             if (slot.IsFft && busIdx < FmodRuntime.Buses.Length)
-                FmodRuntime.ReleaseBusTap(FmodRuntime.Buses[busIdx]);
+                FmodRuntime.ReleaseBusTap(FmodRuntime.Buses[busIdx], slot.AtInput);
         }
 
         public static int FMOD5_System_GetMasterChannelGroup(IntPtr system, out IntPtr channelgroup)
@@ -2000,8 +2025,9 @@ namespace Radical.Fmod
             if (index >= 0 && index <= list.Count) list.Insert(index, slot.Slot);
             else list.Add(slot.Slot);
             slot.AttachedBusIndex = busIdx;
+            slot.AtInput = index == -3;  // CHANNELCONTROL_DSP_INDEX.TAIL precedes the channel group effects.
             if (slot.IsFft && busIdx < FmodRuntime.Buses.Length)
-                FmodRuntime.AcquireBusTap(FmodRuntime.Buses[busIdx]);
+                FmodRuntime.AcquireBusTap(FmodRuntime.Buses[busIdx], slot.AtInput);
             return OK;
         }
 
@@ -2101,7 +2127,7 @@ namespace Radical.Fmod
             FmodBus bus = slot.AttachedBusIndex >= 0 && slot.AttachedBusIndex < FmodRuntime.Buses.Length
                 ? FmodRuntime.Buses[slot.AttachedBusIndex]
                 : null;
-            FmodRuntime.ReadBusSpectrum(bus, slot.SpectrumBuf, slot.WindowType);
+            FmodRuntime.ReadBusSpectrum(bus, slot.SpectrumBuf, slot.WindowType, slot.AtInput);
             data = slot.FftStructPtr;
             length = (uint)(8 + FftMaxChannels * IntPtr.Size);
             return OK;

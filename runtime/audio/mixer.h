@@ -520,13 +520,14 @@ public:
     static constexpr int kMaxBusEffects = 4;
     static constexpr int kMaxBusSends = 8;
     struct BusEffect {
-        enum class Kind : uint8_t { Compressor, Limiter, Reverb } kind = Kind::Compressor;
+        enum class Kind : uint8_t { Compressor, Limiter, Reverb, Distortion } kind = Kind::Compressor;
         float threshold_db = 0.0f;  // Compressor: [-60, 0] dB
         float ratio = 1.0f;         // Compressor: [1, 50]
         float attack_ms = 20.0f;    // Compressor: [0.01, 500] ms
         float release_ms = 100.0f;  // Compressor: [10, 5000] ms; Limiter: [1, 1000] ms
         float makeup_db = 0.0f;     // Compressor: [-30, 30] dB; Limiter: maximizer gain [0, 12] dB
         float ceiling_db = 0.0f;    // Limiter: [-12, 0] dB
+        float distortion = 0.0f;    // Distortion drive [0, 1]
         bool linked = true;         // stereo-linked detection
         bool use_sidechain = false; // Compressor: detect from sidechain_bus (or silence if <= 0)
         int sidechain_bus = 0;      // Compressor: 1..kMaxBuses-1 when use_sidechain is true
@@ -552,18 +553,18 @@ public:
     // Whether a bus id has been given a bus (set_bus or add_bus_effect). Main thread.
     bool bus_allocated(int bus_id) const { return bus_id > 0 && bus_id < kMaxBuses && bus_allocated_[bus_id]; }
 
-    // Per-bus optional lock-free 512-frame mono tap + radix-2 FFT spectrum.
+    // Per-bus optional lock-free 512-frame taps + radix-2 FFT spectrum.
     // Tap storage is allocated lazily on first set_bus_tap(bus_id, true); the mixer thread performs
     // zero locks and zero heap allocations while writing tapped bus samples.
     static constexpr int kBusTapFrames = 512;
     static constexpr int kBusSpectrumBins = kBusTapFrames / 2;
-    void set_bus_tap(int bus_id, bool enabled);
-    // Copies the latest 512 mono samples from the bus tap, applies window_type
-    // (0=Rect, 1=Triangle, 2=Hamming, 3=Hanning, 4=Blackman, 5=BlackmanHarris), runs a 512-point
-    // radix-2 FFT, writes min(out_len, 256) normalized linear magnitudes (|X[k]| / 512) into
-    // out_magnitudes (zeroing any entries beyond 256), and returns the bin count written (or 0 if
-    // the bus is invalid or not tapped).
-    int get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int window_type) const;
+    // Input taps see the sum before the bus gain and effects. Output taps include both gains and effects.
+    void set_bus_tap(int bus_id, bool enabled, bool input = false);
+    // Last 512 frames, FFT window_type 0=Rect, 1=Triangle, 2=Hamming, 3=Hanning, 4=Blackman, 5=BlackmanHarris.
+    // Output taps use a symmetric window on the mono average and |X[k]| / 512. The input analyzer reads
+    // channel 0 with a periodic window and reports min(1, 2.5 * |X[k]| / 512). Both return min(out_len, 256)
+    // bins written (0 for an invalid or untapped bus) and clear any entries beyond bin 255.
+    int get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int window_type, bool input = false) const;
 
     // DSP clock, in output frames and seconds.
     int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
@@ -767,6 +768,7 @@ private:
     void retire_to_dead(Voice* v);
     void wake_reseek(Stream::Owner owner);
     float voice_bus_gain(const Voice& v) const;
+    bool voice_bus_silent(const Voice& v, bool routed) const;
     float effective_audibility(const Voice& v) const;
     bool voice_better(const Voice& a, const Voice& b) const;
     void admit_voice(Voice* v);
@@ -857,13 +859,13 @@ private:
     std::unique_ptr<Reverb> zone_;  // mixer thread
     std::unique_ptr<float[]> zone_buf_;
     std::unique_ptr<Bus[]> buses_;  // kMaxBuses slots, allocated once in Mixer()
-    std::unique_ptr<BusTap> bus_taps_[kMaxBuses];  // lazily allocated on main thread when tapped; freed in ~Mixer()
     int bus_order_[kMaxBuses] = {};
     int bus_order_count_ = 0;
     int configured_bus_count_ = 0;
     bool bus_order_dirty_ = false;
     bool bus_has_audio_[kMaxBuses] = {};
     uint64_t bus_sidechain_mask_ = 0;
+    uint64_t bus_output_silent_mask_ = 0;
     std::atomic<uint64_t> bus_cycle_mask_{0};
     std::atomic<uint64_t> sends_refused_{0};
     float master_ = 1, master_target_ = 1;

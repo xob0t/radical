@@ -481,6 +481,18 @@ def _build_synthetic_resources_assets(encryption_key: str) -> bytes:
 
 
 class FmodBankFormatTests(unittest.TestCase):
+    def test_bus_distortion_keeps_level_order_and_bypass(self):
+        bus, first, second = _guid(1), _guid(2), _guid(3)
+        effects = {
+            first: fb.Effect(first, "dsp", 9, [0.5]),
+            second: fb.Effect(second, "dsp", 9, [0.25], bypass=True),
+        }
+        buses = {bus: fb.Bus(bus, "G", fb.ZERO, 2, [first, second], 1, 0, 0, [], 0)}
+        project = fb.Project([], {}, {"buses": buses, "effects": effects})
+        chain = fr.Builder(project).dynamics_for_bus(bus, record_sidechain=True)
+        self.assertEqual([(d["kind"], d["order"], d["preFader"], d["bypass"], d["distortion"]) for d in chain],
+                         [(2, 0, True, False, 0.5), (2, 1, False, True, 0.25)])
+
     def test_format_0x87_bank_and_markers_tempos_export(self):
         main_bank, strings_bank = _build_synthetic_bank(fb.FORMAT_VERSION_201, include_plugin_fx=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -628,6 +640,29 @@ class FmodBankFormatTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 fr.export_events(t, expected={"banks": 99})
+
+    def test_event_master_automated_filters(self):
+        bank = fb.Bank("Synthetic", _guid(1), [], 15)
+        ev, master, layout, param, ctrl, curve, table, lp, hp, bypass = map(_guid, range(2, 12))
+        bank.strings = {ev: "event:/Filtered"}
+        bank.buses[master] = fb.Bus(master, "GBSB", fb.ZERO, 2, [lp, bypass, hp], 3, 0, 0, [], 0)
+        bank.effects[lp] = fb.Effect(lp, "dsp", 3, [500, 2])
+        bank.effects[bypass] = fb.Effect(bypass, "dsp", 5, [50, 1], bypass=True)
+        bank.effects[hp] = fb.Effect(hp, "dsp", 5, [180, 1])
+        bank.props[lp] = {fb.PROP_EFFECT: fb.Prop(fb.PROP_EFFECT, 0, False, table, [ctrl], [])}
+        bank.parameters[param] = fb.Parameter(param, "Open", 0, 0, 0, 1, 0, 0, [])
+        bank.layouts[layout] = fb.Layout(layout, param, [], [ctrl], 0)
+        bank.controllers[ctrl] = fb.Controller(ctrl, lp, curve, fb.PROP_EFFECT)
+        bank.maps[table] = [(0, 10), (1, 100), (2, 400)]
+        bank.curves[curve] = [(0, 0, 0, 0, 0), (0, 1, 2, 0, 0)]
+        bank.events[ev] = fb.Event(ev, fb.ZERO, fb.ZERO, fb.ZERO, master, 0, [layout], 0, 0, [], [], 0, 0, {})
+        project = fb.Project([bank], bank.strings, {k: getattr(bank, k) for k in fb.KINDS})
+        event = fr.Builder(project).build()["events"][0]
+        self.assertEqual(event["lowPass"], {"cutoff": 500, "resonance": 2, "automation": 0})
+        self.assertEqual(event["highPass"], {"cutoff": 180, "resonance": 1})
+        self.assertEqual(event["automation"][0]["parameter"], 0)
+        self.assertEqual(event["automation"][0]["x"], [0, 0.5, 1])
+        self.assertEqual(event["automation"][0]["y"], [10, 100, 400])
 
     def test_muted_nested_pruning_preserves_recursive_snapshots(self):
         bank = fb.Bank("Synthetic", _guid(1), [], 15)
@@ -846,6 +881,14 @@ static class FmodJsonTest
         Assert(partial.parameters != null && partial.parameters.Length == 0, "parameters non-null");
         Assert(partial.instruments != null && partial.instruments.Length == 0, "instruments non-null");
         Assert(partial.clips != null && partial.clips.Length == 0, "clips non-null");
+
+        FmodEventData filtered = FmodJson.Deserialize(
+            "{\"events\":[{\"lowPass\":{\"cutoff\":150,\"resonance\":2,\"automation\":1}," +
+            "\"highPass\":{\"cutoff\":220}}]}").events[0];
+        Assert(filtered.lowPass.cutoff == 150f && filtered.lowPass.resonance == 2f && filtered.lowPass.automation == 1,
+               "event low-pass automation");
+        Assert(filtered.highPass.cutoff == 220f && filtered.highPass.resonance == 1f && filtered.highPass.automation == -1,
+               "static event high-pass defaults");
 
         bool threw = false;
         try { FmodJson.Deserialize("{\"events\":[]} junk"); }

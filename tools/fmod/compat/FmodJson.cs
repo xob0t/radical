@@ -38,7 +38,7 @@ namespace Radical.Fmod
 
     [Serializable] public class FmodDynamicsData
     {
-        public int kind; // 0 compressor, 1 limiter
+        public int kind; // 0 compressor, 1 limiter, 2 distortion
         public int order; // its place in the bus's effect chain
         public bool preFader;
         public bool bypass;
@@ -48,6 +48,7 @@ namespace Radical.Fmod
         public float release;
         public float makeup;
         public float ceiling;
+        public float distortion;
         public bool linked;
         public bool useSidechain;
         public int sidechainBus = -1;
@@ -174,6 +175,13 @@ namespace Radical.Fmod
 
     [Serializable] public class FmodAutomationData { public int property; public int parameter; public float[] x; public float[] y; public bool[] step; }
 
+    [Serializable] public class FmodFilterData
+    {
+        public float cutoff;
+        public float resonance = 1f;
+        public int automation = -1;
+    }
+
     [Serializable] public class FmodEventData
     {
         public string path;
@@ -202,6 +210,7 @@ namespace Radical.Fmod
         public FmodTransitionData[] transitions;
         public FmodTempoData[] tempos;
         public FmodAutomationData[] automation;
+        public FmodFilterData lowPass, highPass;
         public FmodDynamicsData[] dynamics;
         // The master track's sends, FmodTrackDynamicsData.SendStride floats each: [target mixer bus, level dB relative
         // to the instance's level].
@@ -239,7 +248,7 @@ namespace Radical.Fmod
             {
                 "async", "attack", "automation", "bank", "bankFile", "banks", "bpm", "bus", "buses", "bypass",
                 "ceiling", "chance", "channels", "children", "clip", "clips", "cooldown", "defaultValue",
-                "delayMax", "delayMin", "destination", "discrete", "distance", "dynamics", "end", "event",
+                "delayMax", "delayMin", "destination", "discrete", "distance", "distortion", "dynamics", "end", "event",
                 "events", "fadeIn", "fadeOut", "fader", "global", "guid", "instrument", "instruments", "intensity",
                 "intervalMax", "intervalMin", "invert", "is3D", "kind", "labeled", "labels", "length", "linked", "loopCount",
                 "lower", "makeup", "markers", "maxDistance", "maxInstances", "maxVoices", "maximum", "minDistance",
@@ -250,6 +259,7 @@ namespace Radical.Fmod
                 "snapshots", "spawnCount", "spawnRate", "start", "startOffset", "startOffsetRandom", "step",
                 "stopping", "stream", "subsound", "tempo", "tempos", "threshold", "timeSignatureLower",
                 "timeSignatureUpper", "trackDynamics", "transitions", "trim", "upper", "useSidechain", "values",
+                "cutoff", "highPass", "lowPass", "resonance",
                 "vcas", "volume", "volumeRandom", "weights", "x", "y"
             };
             var table = new string[512]; // power of two, ~22% load factor
@@ -559,6 +569,29 @@ namespace Radical.Fmod
             return b;
         }
 
+        static FmodFilterData ReadFilter(ref Reader r)
+        {
+            if (r.TryNull()) return null;
+            var filter = new FmodFilterData();
+            r.Expect('{');
+            bool first = true;
+            while (!r.TryClose('}'))
+            {
+                if (!first) r.Expect(',');
+                first = false;
+                string key = r.ReadKey();
+                r.Expect(':');
+                switch (key)
+                {
+                    case "cutoff": filter.cutoff = r.ReadFloat(); break;
+                    case "resonance": filter.resonance = r.ReadFloat(); break;
+                    case "automation": filter.automation = r.ReadInt(); break;
+                    default: r.SkipValue(); break;
+                }
+            }
+            return filter;
+        }
+
         static FmodDynamicsData[] ReadDynamicsArray(ref Reader r)
         {
             if (r.TryNull()) return new FmodDynamicsData[0];
@@ -598,6 +631,7 @@ namespace Radical.Fmod
                     case "release": d.release = r.ReadFloat(); break;
                     case "makeup": d.makeup = r.ReadFloat(); break;
                     case "ceiling": d.ceiling = r.ReadFloat(); break;
+                    case "distortion": d.distortion = r.ReadFloat(); break;
                     case "linked": d.linked = r.ReadBool(); break;
                     case "useSidechain": d.useSidechain = r.ReadBool(); break;
                     case "sidechainBus": d.sidechainBus = r.ReadInt(); break;
@@ -885,6 +919,8 @@ namespace Radical.Fmod
                     case "transitions": e.transitions = ReadTransitionArray(ref r); break;
                     case "tempos": e.tempos = ReadTempoArray(ref r); break;
                     case "automation": e.automation = ReadAutomationArray(ref r); break;
+                    case "lowPass": e.lowPass = ReadFilter(ref r); break;
+                    case "highPass": e.highPass = ReadFilter(ref r); break;
                     case "dynamics": e.dynamics = ReadDynamicsArray(ref r); break;
                     case "sends": e.sends = ReadFloatArray(ref r); break;
                     case "trackDynamics": e.trackDynamics = ReadTrackDynamicsArray(ref r); break;

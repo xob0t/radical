@@ -410,15 +410,17 @@ namespace Radical.Fmod
 
             var tapCalls = new List<string>();
             int spectrumBusRequested = -1;
+            bool inputRequested = false;
             int spectrumWindowRequested = -1;
             FmodRuntime.TestClearBusEffectsSink = delegate(int busId, bool reset) { };
             FmodRuntime.TestSetBusSink = delegate(int busId, int parentId, float gain, float post) { };
-            FmodRuntime.TestBusTapSink = delegate(int busId, bool enabled)
+            FmodRuntime.TestBusTapSink = delegate(int busId, bool enabled, bool input)
             {
-                tapCalls.Add(busId + ":" + (enabled ? "on" : "off"));
+                tapCalls.Add(busId + (input ? ":input:" : ":") + (enabled ? "on" : "off"));
             };
-            FmodRuntime.TestBusSpectrumSource = delegate(int busId, float[] dst, int winType)
+            FmodRuntime.TestBusSpectrumSource = delegate(int busId, float[] dst, int winType, bool input)
             {
+                inputRequested = input;
                 spectrumBusRequested = busId;
                 spectrumWindowRequested = winType;
                 for (int i = 0; i < dst.Length; i++) dst[i] = (i == 7) ? 0.75f : 0.01f * (i % 5);
@@ -453,7 +455,7 @@ namespace Radical.Fmod
             uint dataLen;
             Assert(FmodNative.FMOD5_DSP_GetParameterData(dspHandle, 2, out dataPtr, out dataLen, IntPtr.Zero, 0) == 0, "GetParameterData(2)");
             Assert(dataPtr != IntPtr.Zero, "FFT struct ptr non-zero");
-            Assert(spectrumBusRequested == radioBus.MixerBusId && spectrumWindowRequested == 3, "Spectrum queried on Radio bus with window=3");
+            Assert(!inputRequested && spectrumBusRequested == radioBus.MixerBusId && spectrumWindowRequested == 3, "Spectrum queried on Radio bus with window=3");
 
             // Verify exact C layout of FMOD_DSP_PARAMETER_FFT: int length (0), int numchannels (4), IntPtr[32] spectrum (8)
             int fftLen = Marshal.ReadInt32(dataPtr, 0);
@@ -470,7 +472,26 @@ namespace Radical.Fmod
 
             Assert(FmodNative.FMOD5_ChannelGroup_RemoveDSP(cgHandle, dspHandle) == 0, "RemoveDSP");
             Assert(tapCalls.Count == 2 && tapCalls[1] == radioBus.MixerBusId + ":off", "SetBusTap(off) fired");
+            float headroom = FmodRuntime.VoiceHeadroom;
+            FmodRuntime.VoiceHeadroom = 4f;
+            Assert(FmodNative.FMOD5_ChannelGroup_AddDSP(cgHandle, -3, dspHandle) == 0, "FFT at input");
+            Assert(tapCalls.Count == 3 && tapCalls[2] == radioBus.MixerBusId + ":input:on", "input tap enabled");
+            IntPtr other;
+            Assert(FmodNative.FMOD5_System_CreateDSPByType(core, 29, out other) == 0, "create output FFT");
+            Assert(FmodNative.FMOD5_ChannelGroup_AddDSP(cgHandle, 0, other) == 0, "simultaneous output FFT");
+            Assert(tapCalls.Count == 4 && tapCalls[3] == radioBus.MixerBusId + ":on", "independent output tap");
+            Assert(FmodNative.FMOD5_DSP_GetParameterData(dspHandle, 2, out dataPtr, out dataLen, IntPtr.Zero, 0) == 0,
+                   "input spectrum");
+            Marshal.Copy(Marshal.ReadIntPtr(dataPtr, 8), bins, 0, fftLen);
+            Assert(inputRequested && Math.Abs(bins[7] - 0.75f) < 1e-6f, "input FFT has no output compensation");
+            Assert(FmodNative.FMOD5_DSP_Release(other) == 0, "release simultaneous output FFT");
+            Assert(tapCalls.Count == 5 && tapCalls[4] == radioBus.MixerBusId + ":off", "only output tap disabled");
+            FmodRuntime.VoiceHeadroom = headroom;
             Assert(FmodNative.FMOD5_DSP_Release(dspHandle) == 0, "DSP Release");
+            Assert(tapCalls.Count == 6 && tapCalls[5] == radioBus.MixerBusId + ":input:off", "input tap disabled");
+            var data = FmodJson.Deserialize(@"{""buses"":[{""dynamics"":[{""kind"":2,""distortion"":0.375}]}]}");
+            var fx = data.buses[0].dynamics[0];
+            Assert(fx.kind == 2 && fx.distortion == 0.375f, "distortion level read from effect chain");
         }
 
         // 4. FSB5 key forwarding via FmodConfig.GetFsb5Key and setAdvancedSettings (both managed and C struct paths).
@@ -1040,6 +1061,242 @@ namespace Radical.Fmod
             }
         }
 
+        static void TestInterruptedBusUpdate()
+        {
+            ResetRuntime(@"{""buses"":[
+                {""path"":""bus:/"",""parent"":-1,""volume"":0},
+                {""path"":""bus:/Child"",""parent"":0,""volume"":0}]}");
+            FmodRuntime.TestClearBusEffectsSink = delegate { };
+            FmodRuntime.TestBusTapSink = delegate { };
+            FmodRuntime.TestSetBusSink = delegate { };
+            IntPtr sys, master;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            Assert(FmodNative.M_System_GetBus(sys, "bus:/", out master) == 0, "master");
+            Assert(FmodRuntime.AcquireBusTap(FmodRuntime.Buses[0], false), "master tap");
+            var previous = FmodConfig.SkipCleanBusUpdates;
+            try
+            {
+                FmodConfig.SkipCleanBusUpdates = delegate { return true; };
+                FmodRuntime.Update();
+                var failure = new InvalidOperationException();
+                FmodRuntime.TestSetBusSink = delegate { throw failure; };
+                try
+                {
+                    FmodNative.FMOD_Studio_Bus_SetVolume(master, 0.5f);
+                    Assert(false, "mixer failure swallowed");
+                }
+                catch (InvalidOperationException ex) { Assert(ex == failure, "same mixer failure"); }
+                Assert(FmodRuntime.Buses[1].Gain == 1f, "rebuild interrupted before child");
+                FmodRuntime.TestSetBusSink = delegate { };
+                FmodRuntime.LateTick();
+                Assert(FmodRuntime.Buses[1].Gain == 0.5f && !FmodRuntime.BusesDirty, "late retry");
+            }
+            finally
+            {
+                FmodConfig.SkipCleanBusUpdates = previous;
+                FmodRuntime.ReleaseBusTap(FmodRuntime.Buses[0], false);
+                FmodRuntime.TestSetBusSink = null;
+                FmodRuntime.TestClearBusEffectsSink = null;
+                FmodRuntime.TestBusTapSink = null;
+            }
+        }
+
+        static unsafe void TestHotpathCachingAndEdgeInvariants()
+        {
+            string json = @"{
+                ""banks"":[""Master""],
+                ""buses"":[
+                    {""path"":""bus:/"",""guid"":[1,0,0,0],""parent"":-1,""volume"":0}
+                ],
+                ""snapshots"":[
+                    {""guid"":[2,0,0,0],""priority"":0,""intensity"":100,""buses"":[0],""properties"":[0],""values"":[-12]}
+                ],
+                ""parameters"":[
+                    {""name"":""VolDb"",""guid"":[10,0,0,0],""minimum"":-20,""maximum"":0,""defaultValue"":0,""global"":false,""discrete"":false},
+                    {""name"":""PitchSt"",""guid"":[11,0,0,0],""minimum"":-12,""maximum"":12,""defaultValue"":0,""global"":false,""discrete"":false},
+                    {""name"":""SnapAmt"",""guid"":[12,0,0,0],""minimum"":0,""maximum"":1,""defaultValue"":1,""global"":false,""discrete"":false},
+                    {""name"":""ExtraA"",""guid"":[13,0,0,0],""minimum"":0,""maximum"":10,""defaultValue"":1,""global"":false,""discrete"":false},
+                    {""name"":""ExtraB"",""guid"":[14,0,0,0],""minimum"":0,""maximum"":10,""defaultValue"":2,""global"":false,""discrete"":false},
+                    {""name"":""ExtraC"",""guid"":[15,0,0,0],""minimum"":0,""maximum"":10,""defaultValue"":3,""global"":false,""discrete"":false}
+                ],
+                ""clips"":[
+                    {""path"":""Master/0000_a"",""bank"":""Master"",""bankFile"":""Master.bank"",""subsound"":0,""name"":""a"",""samples"":96000,""rate"":48000,""channels"":2,""stream"":false}
+                ],
+                ""instruments"":[
+                    {""kind"":0,""clip"":0,""volume"":0,""pitch"":0,""probability"":100,""loopCount"":0},
+                    {""kind"":4,""snapshot"":0,""intensity"":100,""probability"":100}
+                ],
+                ""events"":[
+                    {
+                        ""path"":""event:/Test/SpatialAndMix"",
+                        ""guid"":[100,0,0,0],
+                        ""bus"":0,""snapshot"":-1,""is3D"":true,""oneshot"":false,""length"":144000,
+                        ""minDistance"":1,""maxDistance"":10,""rolloff"":1,""volume"":0,""pitch"":0,
+                        ""parameters"":[0,1,2,3,4,5],
+                        ""automation"":[
+                            {""parameter"":0,""property"":0,""x"":[-20,0],""y"":[-20,0]},
+                            {""parameter"":1,""property"":1,""x"":[-12,12],""y"":[-12,12]},
+                            {""parameter"":2,""property"":3,""x"":[0,1],""y"":[0,1]}
+                        ],
+                        ""placements"":[
+                            {""instrument"":0,""start"":0,""length"":96000,""async"":false,""sheet"":false,""volume"":0,""automation"":[0,1]},
+                            {""instrument"":1,""start"":0,""length"":48000,""async"":false,""sheet"":false,""volume"":0,""automation"":[2]}
+                        ]
+                    },
+                    {
+                        ""path"":""event:/Test/StaggeredEdges"",
+                        ""guid"":[101,0,0,0],
+                        ""bus"":0,""snapshot"":-1,""is3D"":false,""oneshot"":false,""length"":144000,
+                        ""minDistance"":1,""maxDistance"":20,""rolloff"":0,""volume"":0,""pitch"":0,
+                        ""placements"":[
+                            {""instrument"":0,""start"":0,""length"":24000,""async"":false,""sheet"":false,""volume"":0},
+                            {""instrument"":0,""start"":48000,""length"":24000,""async"":false,""sheet"":false,""volume"":0},
+                            {""instrument"":0,""start"":96000,""length"":24000,""async"":false,""sheet"":false,""volume"":0}
+                        ],
+                        ""transitions"":[
+                            {""start"":132000,""end"":132000,""destination"":0,""chance"":100}
+                        ]
+                    }
+                ]
+            }";
+
+            ResetRuntime(json);
+            IntPtr sys;
+            Assert(FmodNative.FMOD_Studio_System_Create(out sys, 0x00020109u) == 0, "Create");
+            Assert(FmodNative.FMOD_Studio_System_Initialize(sys, 32, 0u, 0u, IntPtr.Zero) == 0, "Init");
+            InstallMockClips(1);
+
+            // 1) 3D spatialization cache invalidation + Mix() cached dB/pitch + Snapshot count + >4 param lookup
+            FmodRuntime.ListenerSet = true;
+            FmodRuntime.ListenerPosition = new UnityEngine.Vector3(0f, 0f, 0f);
+            IntPtr desc, inst;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/Test/SpatialAndMix", out desc) == 0, "GetEvent SpatialAndMix");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc, out inst) == 0, "CreateInstance SpatialAndMix");
+
+            // >4 parameter dictionary lookup (case-insensitive + miss)
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "extrac", 7.5f, false) == 0, "SetParameter >4 case-insensitive");
+            float pVal, pFinal;
+            Assert(FmodNative.M_EventInstance_GetParameterByName(inst, "ExtraC", out pVal, out pFinal) == 0 && Math.Abs(pVal - 7.5f) < 1e-4f, "GetParameter >4");
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "NoSuchParam", 1f, false) != 0, "Missing param returns error");
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst) == 0, "Start SpatialAndMix");
+            UnityEngine.Time.frameCount = 1;
+            UnityEngine.AudioSettings.dspTime = 1.0;
+            FmodNative.FMOD_Studio_System_Update(sys);
+
+            // Snapshot placement [0..1s] must be active and updating intensity
+            Assert(FmodRuntime.Snapshots.Count == 1, "Snapshot active at t=1.0");
+            Assert(Math.Abs(FmodRuntime.Snapshots[0].Intensity - 1f) < 1e-4f, "Snapshot intensity=1");
+
+            // Advance with identical position -> cache hit; gain at dist=0 should be 1.0
+            UnityEngine.Time.frameCount = 2;
+            UnityEngine.AudioSettings.dspTime = 1.02;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            float v, fv;
+            Assert(FmodNative.FMOD_Studio_EventInstance_GetVolume(inst, out v, out fv) == 0, "GetVolume 0");
+            float busGainAtSnap1 = FmodRuntime.Buses[0].Gain;
+            Assert(Math.Abs(fv - busGainAtSnap1) < 1e-3f, "Spatial gain=1 at dist=0");
+
+            // Move emitter to x=5.5 (midpoint of linear rolloff [1..10] -> gain = 0.5)
+            FmodAttributes attrs = new FmodAttributes();
+            attrs.position = new FmodVector { x = 5.5f, y = 0f, z = 0f };
+            attrs.forward = new FmodVector { z = 1f };
+            attrs.up = new FmodVector { y = 1f };
+            Assert(FmodNative.FMOD_Studio_EventInstance_Set3DAttributes(inst, (IntPtr)(&attrs)) == 0, "Set3DAttributes");
+            UnityEngine.Time.frameCount = 3;
+            UnityEngine.AudioSettings.dspTime = 1.04;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(FmodNative.FMOD_Studio_EventInstance_GetVolume(inst, out v, out fv) == 0, "GetVolume 5.5");
+            Assert(Math.Abs(fv - 0.5f * FmodRuntime.Buses[0].Gain) < 1e-3f, "Spatial cache invalidated on Position change");
+
+            // Mutate FmodRuntime.ListenerPosition directly (no SetListenerAttributes) -> must invalidate cache
+            FmodRuntime.ListenerPosition = new UnityEngine.Vector3(5.5f, 0f, 0f);
+            UnityEngine.Time.frameCount = 4;
+            UnityEngine.AudioSettings.dspTime = 1.06;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(FmodNative.FMOD_Studio_EventInstance_GetVolume(inst, out v, out fv) == 0, "GetVolume listener moved");
+            Assert(Math.Abs(fv - FmodRuntime.Buses[0].Gain) < 1e-3f, "Spatial cache invalidated on direct ListenerPosition write");
+
+            // Move emitter back to (0,0,0), listener at (5.5,0,0), then change MinDistance/MaxDistance
+            FmodRuntime.ListenerPosition = new UnityEngine.Vector3(0f, 0f, 0f);
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetProperty(inst, 4, 20f) == 0, "SetProperty MaxDistance=20");
+            UnityEngine.Time.frameCount = 5;
+            UnityEngine.AudioSettings.dspTime = 1.08;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            float expectedLinear = 1f - (5.5f - 1f) / (20f - 1f);
+            Assert(FmodNative.FMOD_Studio_EventInstance_GetVolume(inst, out v, out fv) == 0, "GetVolume maxDist=20");
+            Assert(Math.Abs(fv - expectedLinear * FmodRuntime.Buses[0].Gain) < 1e-3f, "Spatial cache invalidated on MaxDistance change");
+
+            // Update automated snapshot intensity (SnapAmt = 0.5) and automated Mix() dB (-6 dB) and pitch (+12 st)
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "SnapAmt", 0.5f, false) == 0, "SnapAmt=0.5");
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "VolDb", -6f, false) == 0, "VolDb=-6");
+            Assert(FmodNative.M_EventInstance_SetParameterByName(inst, "PitchSt", 12f, false) == 0, "PitchSt=+12");
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetPitch(inst, 1.5f) == 0, "SetPitch=1.5");
+            UnityEngine.Time.frameCount = 6;
+            UnityEngine.AudioSettings.dspTime = 1.10;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(Math.Abs(FmodRuntime.Snapshots[0].Intensity - 0.5f) < 1e-4f, "Snapshot intensity updated to 0.5");
+
+            var usedVoices = (List<FmodVoice>)typeof(FmodRuntime).GetField("usedVoices", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            Assert(usedVoices.Count == 1, "Expected 1 voice for SpatialAndMix");
+            Assert(Math.Abs(usedVoices[0].Ratio - 3.0f) < 1e-3f, "Mix cached pitch updated to 2^(12/12)*1.5=3.0, got " + usedVoices[0].Ratio);
+            float expectedVol = FmodRuntime.Decibels(-6f) * expectedLinear * FmodRuntime.Buses[0].Gain;
+            Assert(Math.Abs(usedVoices[0].Volume - expectedVol) < 0.01f, "Mix cached dB updated for -6 dB");
+
+            // Advance past snapshot end (t=2.1s, sample 52800 > 48000): snapshot must deactivate cleanly
+            UnityEngine.Time.frameCount = 7;
+            UnityEngine.AudioSettings.dspTime = 2.10;
+            FmodNative.FMOD_Studio_System_Update(sys);
+            Assert(FmodRuntime.Snapshots.Count == 0, "Snapshot deactivated after placement end");
+
+            // Stop & free voice, then verify voice reuse resets CachedDb / CachedPitchKey
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst, 1) == 0, "Stop SpatialAndMix");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst) == 0, "Release SpatialAndMix");
+            Assert(usedVoices.Count == 0, "Voice freed back to pool");
+
+            // 2) TimelineEdges + nextEdgeIndex across staggered placements, loop transition, and Seek()
+            UnityEngine.AudioSource.TotalPlays = 0;
+            IntPtr desc2, inst2;
+            Assert(FmodNative.M_System_GetEvent(sys, "event:/Test/StaggeredEdges", out desc2) == 0, "GetEvent StaggeredEdges");
+            Assert(FmodNative.FMOD_Studio_EventDescription_CreateInstance(desc2, out inst2) == 0, "CreateInstance StaggeredEdges");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Start(inst2) == 0, "Start StaggeredEdges");
+
+            double t = 10.0;
+            int fr = 100;
+            // Step from t=10.0 to t=13.0 in 0.02s increments (150 frames):
+            //   pl0 at 0.0s, pl1 at 1.0s, pl2 at 2.0s, loop transition at 2.75s -> pl0 re-triggers!
+            for (int step = 0; step < 150; step++)
+            {
+                UnityEngine.Time.frameCount = fr++;
+                UnityEngine.AudioSettings.dspTime = t;
+                FmodNative.FMOD_Studio_System_Update(sys);
+                if (step == 0)
+                {
+                    Assert(UnityEngine.AudioSource.TotalPlays == 1, "pl0 triggered at start, got " + UnityEngine.AudioSource.TotalPlays);
+                    Assert(usedVoices.Count == 1 && Math.Abs(usedVoices[0].Ratio - 1.0f) < 1e-3f, "Reused voice pitch cache reset to 1.0");
+                }
+                t += 0.02;
+            }
+            Assert(UnityEngine.AudioSource.TotalPlays == 4, "Expected 4 triggers (pl0, pl1, pl2, loop->pl0), got " + UnityEngine.AudioSource.TotalPlays);
+
+            // Seek backwards to 700ms (outside 120ms lookahead of pl1 at 1000ms) -> must trigger pl1 on advance!
+            int playsBeforeSeek = UnityEngine.AudioSource.TotalPlays;
+            Assert(FmodNative.FMOD_Studio_EventInstance_SetTimelinePosition(inst2, 700) == 0, "Seek to 700ms");
+            Assert(UnityEngine.AudioSource.TotalPlays == playsBeforeSeek, "No trigger yet at 700ms");
+            for (int step = 0; step < 15; step++)
+            {
+                UnityEngine.Time.frameCount = fr++;
+                UnityEngine.AudioSettings.dspTime = t;
+                FmodNative.FMOD_Studio_System_Update(sys);
+                t += 0.02;
+            }
+            Assert(UnityEngine.AudioSource.TotalPlays == playsBeforeSeek + 1, "Seek reset nextEdgeIndex and triggered pl1");
+
+            Assert(FmodNative.FMOD_Studio_EventInstance_Stop(inst2, 1) == 0, "Stop StaggeredEdges");
+            Assert(FmodNative.FMOD_Studio_EventInstance_Release(inst2) == 0, "Release StaggeredEdges");
+        }
+
         static int Main()
         {
             try
@@ -1052,6 +1309,8 @@ namespace Radical.Fmod
                 TestScheduledChildDoesNotEvaluateEarly();
                 TestTimelineScatterInvertedCondition();
                 TestSheetScatterPauseResume();
+                TestInterruptedBusUpdate();
+                TestHotpathCachingAndEdgeInvariants();
                 Console.WriteLine("FMOD_201_FEATURES_OK");
                 return 0;
             }

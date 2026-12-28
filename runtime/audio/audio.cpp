@@ -1086,6 +1086,14 @@ SourceFilters filters_on(const GameObject* go) {
 }
 
 void sync_filters(AudioSourceComponent* s, SourceFilters next) {
+    if (s->port_filters.low_hz > 0) {
+        next.low_hz = s->port_filters.low_hz;
+        next.low_q = s->port_filters.low_q;
+    }
+    if (s->port_filters.high_hz > 0) {
+        next.high_hz = s->port_filters.high_hz;
+        next.high_q = s->port_filters.high_q;
+    }
     if (s->bypass_effects) next = {};
     auto& current = s->source.filters;
     if (current.low_hz == next.low_hz && current.high_hz == next.high_hz &&
@@ -1708,6 +1716,17 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
         }
     }
     return s->source.clip;
+}
+
+void set_source_filters(AudioSourceComponent* s, float low_hz, float low_q, float high_hz, float high_q) {
+    if (!s) return;
+    auto hz = [](float v) { return std::isfinite(v) && v > 0 ? std::clamp(v, 10.0f, 22000.0f) : 0.0f; };
+    auto q = [](float v) { return std::isfinite(v) ? std::clamp(v, 1.0f, 10.0f) : 1.0f; };
+    s->port_filters.low_hz = hz(low_hz);
+    s->port_filters.low_q = q(low_q);
+    s->port_filters.high_hz = hz(high_hz);
+    s->port_filters.high_q = q(high_q);
+    sync_filters(s, filters_on(s->game_object));
 }
 
 void route_source(AudioSourceComponent* s) {

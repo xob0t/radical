@@ -4958,10 +4958,17 @@ namespace Radical.Fmod
             FmodRuntime.ComputeEffectiveCooldown(bodyEv, 2, 1, false, false);
             FmodRuntime.EffectiveMaxActiveInstances(bodyEv, false);
 
+            // Heap size can decrease during this loop on Mono. Count allocations
+            // on the calling thread where the runtime exposes that counter.
+            var counter = typeof(GC).GetMethod("GetAllocatedBytesForCurrentThread", Type.EmptyTypes);
+            Func<long> allocated = counter != null
+                ? (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), counter)
+                : (Func<long>)(() => GC.GetTotalMemory(false));
+            allocated();
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
-            long memBefore = GC.GetTotalMemory(true);
+            long memBefore = allocated();
             int sink = 0;
             for (int i = 0; i < 1000; i++)
             {
@@ -4977,7 +4984,7 @@ namespace Radical.Fmod
                 if (FmodRuntime.ComputeEffectiveCooldown(bodyEv, 2, 1, false, false) > 0.0) sink++;
                 sink += FmodRuntime.EffectiveMaxActiveInstances(bodyEv, false);
             }
-            long memAfter = GC.GetTotalMemory(false);
+            long memAfter = allocated();
             Assert(sink > 0, "hot-path loop executed");
             Assert(memAfter == memBefore, "hot-path FMOD predicates MUST allocate 0 bytes, allocated " + (memAfter - memBefore));
         }

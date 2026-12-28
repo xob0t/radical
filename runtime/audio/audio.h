@@ -135,6 +135,7 @@ public:
     ~AudioSourceComponent() override;
     void on_retire() override;
     Source source;
+    SourceFilters port_filters;  // per-source overrides for a port using pooled sources on one GameObject
     bool bypass_effects = false, bypass_listener_effects = false, bypass_reverb_zones = false;
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.
@@ -183,6 +184,8 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
 // group keep the bus a port gave them (Radical.Audio.SetSourceBus). Called before a source plays, and when its group
 // changes; does nothing before the engine has started (the first Play routes). Main thread.
 void route_source(AudioSourceComponent* s);
+// A zero cutoff restores that component filter, if any.
+void set_source_filters(AudioSourceComponent* s, float low_hz, float low_q, float high_hz, float high_q);
 // Flushes a deferred 3D spatial sync (e.g. when a muted or zero-volume playing source becomes audible).
 void sync_source_spatial(AudioSourceComponent* s);
 // Stops any active voice (main and one-shots), cancels queued Play On Awake, and clears spatial motion

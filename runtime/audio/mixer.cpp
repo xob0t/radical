@@ -1051,6 +1051,7 @@ struct Mixer::BusEffectState {
     float slope = 0.0f;            // 1/ratio - 1 (<= 0)
     float makeup_lin = 1.0f;       // Compressor makeup OR Limiter maximizer gain
     float ceiling_lin = 1.0f;      // Limiter ceiling
+    float distortion = 0.0f;
     float atk_coeff = 0.0f;        // Compressor sub-block attack coeff
     float rel_coeff = 0.0f;        // Compressor sub-block OR Limiter per-sample release coeff
     float atk_sample_coeff = 0.0f; // Compressor per-sample attack coeff (fast attack transients)
@@ -1096,6 +1097,8 @@ struct Mixer::BusEffectState {
                 env_l = env_r = 0.0f;
                 cur_gain_l = cur_gain_r = makeup_lin;
             }
+        } else if (kind == BusEffect::Kind::Distortion) {
+            distortion = std::isfinite(fx.distortion) ? std::clamp(fx.distortion, 0.0f, 0.9999f) : 0.0f;
         } else if (kind == BusEffect::Kind::Reverb) {
             if (reverb) {
                 reverb->configure(fx.reverb);
@@ -1157,7 +1160,7 @@ struct Mixer::BusTap {
     }
 
     // Mixer thread only: zero locks, zero heap allocations.
-    void write_audio(const float* stereo, int n, float from_gain, float to_gain, bool fresh_enable) noexcept {
+    void write_audio(const float* stereo, int n, float from_gain, float to_gain, bool fresh_enable, bool input) noexcept {
         if (n <= 0) return;
         const int start = n > int(kFftSize) ? (n - int(kFftSize)) : 0;
         const int count = n - start;
@@ -1173,7 +1176,7 @@ struct Mixer::BusTap {
                 flat ? to_gain
                      : (i < kRampFrames ? from_gain + (to_gain - from_gain) * (float(i + 1) / float(kRampFrames))
                                         : to_gain);
-            const float mono = 0.5f * (stereo[2 * i] + stereo[2 * i + 1]) * g;
+            const float mono = input ? stereo[2 * i] : 0.5f * (stereo[2 * i] + stereo[2 * i + 1]) * g;
             samples[w & kRingMask].store(float_to_bits(std::isfinite(mono) ? mono : 0.0f), std::memory_order_relaxed);
             w++;
         }
@@ -1203,8 +1206,22 @@ struct Mixer::Bus {
     bool gains_set = false;
     bool preserve_effect_state = false;
     float* buf = nullptr;  // stereo float[block * 2], allocated on main thread, freed in ~Mixer
-    std::atomic<BusTap*> tap{nullptr};  // lazily published from Mixer::bus_taps_[id] on set_bus_tap(id, true)
-    bool tap_was_enabled = false;       // mixer-thread-only transition tracker
+    struct Tap {
+        std::unique_ptr<BusTap> storage;  // main thread only, retained until mixer teardown
+        std::atomic<BusTap*> published{nullptr};
+        bool was_enabled = false;  // mixer thread only
+
+        void write(const float* samples, int n, bool input, float from = 1.0f, float to = 1.0f) {
+            BusTap* tap = published.load(std::memory_order_acquire);
+            if (!tap) return;
+            const bool fresh = !was_enabled;
+            was_enabled = tap->enabled.load(std::memory_order_acquire);
+            if (!was_enabled) return;
+            if (!samples || (from == 0.0f && to == 0.0f)) tap->write_silence(n, fresh);
+            else tap->write_audio(samples, n, from, to, fresh, input);
+        }
+    };
+    Tap input_tap, output_tap;
     int effect_count = 0;
     BusEffectState effects[kMaxBusEffects];
     // Sends (set_bus_send): after the effects, the bus's signal times the gain into the target bus.
@@ -2669,15 +2686,15 @@ void Mixer::set_source_bus(Source& s, int bus_id, float input_scale) {
 
 namespace {
 
-const float* fft_window_table(int window_type) {
+const float* fft_window_table(int window_type, bool periodic) {
     constexpr int kN = Mixer::kBusTapFrames;
-    static const struct WindowTables {
+    struct WindowTables {
         float w[6][kN];
-        WindowTables() {
+        explicit WindowTables(int denominator) {
             constexpr double kTwoPi = 6.28318530717958647692;
-            const double inv_nm1 = 1.0 / double(kN - 1);
+            const double inv = 1.0 / double(denominator);
             for (int i = 0; i < kN; i++) {
-                const double t = double(i) * inv_nm1;
+                const double t = double(i) * inv;
                 const double p = kTwoPi * t;
                 w[0][i] = 1.0f;
                 w[1][i] = float(1.0 - std::fabs(2.0 * t - 1.0));
@@ -2688,8 +2705,10 @@ const float* fft_window_table(int window_type) {
                                 0.01168 * std::cos(3.0 * p));
             }
         }
-    } kTables;
-    return (window_type >= 0 && window_type <= 5) ? kTables.w[window_type] : kTables.w[0];
+    };
+    static const WindowTables symmetric(kN - 1), cyclic(kN);
+    const WindowTables& tables = periodic ? cyclic : symmetric;
+    return tables.w[window_type >= 0 && window_type <= 5 ? window_type : 0];
 }
 
 void radix2_fft(float* re, float* im, int n) {
@@ -2730,26 +2749,22 @@ void radix2_fft(float* re, float* im, int n) {
 
 }  // namespace
 
-void Mixer::set_bus_tap(int bus_id, bool enabled) {
+void Mixer::set_bus_tap(int bus_id, bool enabled, bool input) {
     if (bus_id <= 0 || bus_id >= kMaxBuses) return;
-    if (enabled) {
-        if (!bus_taps_[bus_id]) {
-            auto tap = std::make_unique<BusTap>();
-            tap->enabled.store(true, std::memory_order_release);
-            BusTap* raw = tap.get();
-            bus_taps_[bus_id] = std::move(tap);
-            buses_[bus_id].tap.store(raw, std::memory_order_release);
-        } else {
-            bus_taps_[bus_id]->enabled.store(true, std::memory_order_release);
-        }
-    } else if (bus_taps_[bus_id]) {
-        bus_taps_[bus_id]->enabled.store(false, std::memory_order_release);
+    Bus::Tap& tap = input ? buses_[bus_id].input_tap : buses_[bus_id].output_tap;
+    if (!tap.storage && enabled) {
+        tap.storage = std::make_unique<BusTap>();
+        tap.storage->enabled.store(true, std::memory_order_release);
+        tap.published.store(tap.storage.get(), std::memory_order_release);
+    } else if (tap.storage) {
+        tap.storage->enabled.store(enabled, std::memory_order_release);
     }
 }
 
-int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int window_type) const {
+int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int window_type, bool input) const {
     if (bus_id <= 0 || bus_id >= kMaxBuses || !out_magnitudes || out_len <= 0) return 0;
-    const BusTap* tap = buses_[bus_id].tap.load(std::memory_order_acquire);
+    const Bus::Tap& slot = input ? buses_[bus_id].input_tap : buses_[bus_id].output_tap;
+    const BusTap* tap = slot.published.load(std::memory_order_acquire);
     if (!tap || !tap->enabled.load(std::memory_order_acquire)) return 0;
 
     float re[BusTap::kFftSize];
@@ -2770,7 +2785,7 @@ int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int 
     }
     if (!clean) return 0;
 
-    const float* win = fft_window_table(window_type);
+    const float* win = fft_window_table(window_type, input);
     for (int i = 0; i < kBusTapFrames; i++) {
         re[i] *= win[i];
         im[i] = 0.0f;
@@ -2778,10 +2793,11 @@ int Mixer::get_bus_spectrum(int bus_id, float* out_magnitudes, int out_len, int 
     radix2_fft(re, im, kBusTapFrames);
 
     const int written = std::min(out_len, kBusSpectrumBins);
-    constexpr float kInvN = 1.0f / float(kBusTapFrames);
+    // The input analyzer measures 0.0024414 per bin for a 0.5 impulse in a rectangular 512-frame window.
+    const float scale = (input ? 2.5f : 1.0f) / float(kBusTapFrames);
     for (int i = 0; i < written; i++) {
-        const float mag = std::hypot(re[i], im[i]) * kInvN;
-        out_magnitudes[i] = std::isfinite(mag) ? mag : 0.0f;
+        const float mag = std::hypot(re[i], im[i]) * scale;
+        out_magnitudes[i] = !std::isfinite(mag) ? 0.0f : input ? std::min(1.0f, mag) : mag;
     }
     if (out_len > kBusSpectrumBins) {
         std::memset(out_magnitudes + kBusSpectrumBins, 0, size_t(out_len - kBusSpectrumBins) * sizeof(float));
@@ -2808,6 +2824,12 @@ void Mixer::wake_reseek(Stream::Owner owner) {
         open_pending_.store(true, std::memory_order_release);
         if (!streamer_wake_.try_notify()) reseek_wake_streamer_.store(true, std::memory_order_release);
     }
+}
+
+bool Mixer::voice_bus_silent(const Voice& v, bool routed) const {
+    if (!routed || config_.frame_driven) return false;
+    if (zone_ && v.zone_send > 0.0f) return false;
+    return (bus_output_silent_mask_ & (uint64_t(1) << v.bus_id)) != 0;
 }
 
 float Mixer::voice_bus_gain(const Voice& v) const {
@@ -3207,9 +3229,55 @@ void Mixer::mix_block(float* out) {
     std::memset(out, 0, size_t(n) * 2 * sizeof(float));
     bool zone_input = false;
     if (zone_) std::fill_n(zone_buf_.get(), size_t(n) * 2, 0.f);
+    bus_output_silent_mask_ = 0;
     if (configured_bus_count_ > 0) {
         if (bus_order_dirty_) rebuild_bus_order();
         std::memset(bus_has_audio_, 0, sizeof(bus_has_audio_));
+        if (!config_.frame_driven) {
+            auto tap_active = [](const Bus::Tap& slot) {
+                const BusTap* tap = slot.published.load(std::memory_order_acquire);
+                return tap != nullptr && tap->enabled.load(std::memory_order_acquire);
+            };
+            const bool master_silent = (master_ == 0.0f && master_target_ == 0.0f);
+            // Reverse topological order (parents before children) so child buses observe parent silence.
+            for (int oi = bus_order_count_ - 1; oi >= 0; oi--) {
+                const int id = bus_order_[oi];
+                const Bus& b = buses_[id];
+                if (!b.configured || !b.buf) continue;
+                if (tap_active(b.input_tap)) continue;
+                // Steady pre-fader gain == 0 zeroes b.buf before all effects, sends, sidechain, and output taps.
+                if (b.gain == 0.0f && b.target_gain == 0.0f) {
+                    bus_output_silent_mask_ |= (uint64_t(1) << id);
+                    continue;
+                }
+                if (tap_active(b.output_tap)) continue;
+                if ((bus_sidechain_mask_ & (uint64_t(1) << id)) != 0) continue;
+                bool has_send = false;
+                for (int si = 0; si < b.send_count; si++) {
+                    if (b.send_gain[si] != 0.0f || b.send_target_gain[si] != 0.0f) {
+                        has_send = true;
+                        break;
+                    }
+                }
+                if (has_send) continue;
+                bool has_reverb = false;
+                for (int e = 0; e < b.effect_count; e++) {
+                    if (b.effects[e].kind == BusEffect::Kind::Reverb && b.effects[e].reverb) {
+                        has_reverb = true;
+                        break;
+                    }
+                }
+                if (has_reverb) continue;
+                const bool post_zero = (b.post_gain == 0.0f && b.target_post_gain == 0.0f);
+                const bool parent_silent =
+                    (b.parent > 0 && b.parent < kMaxBuses && buses_[b.parent].buf != nullptr)
+                        ? ((bus_output_silent_mask_ & (uint64_t(1) << b.parent)) != 0)
+                        : master_silent;
+                if (post_zero || parent_silent) {
+                    bus_output_silent_mask_ |= (uint64_t(1) << id);
+                }
+            }
+        }
     }
 
     // Voice limits: virtual_voices is enforced on admission in apply(), so voices_ never exceeds voice_cap_.
@@ -3463,11 +3531,15 @@ void Mixer::mix_block(float* out) {
         Voice* v = order_[i];
         const bool real_slot = int(i) < config_.real_voices;
         const bool routed = v->bus_id > 0 && v->bus_id < kMaxBuses && buses_[v->bus_id].buf != nullptr;
-        const float slot_gain =
+        const bool bus_silent = voice_bus_silent(*v, routed);
+        const float own_gain =
             routed ? combine_voice_gain(v->volume, v->scale * v->bus_input_scale, 1.0f)
                    : combine_voice_gain(v->volume, v->scale, std::max(master_, master_target_));
+        const bool loop_now = v->stream && v->stream->loop.load(std::memory_order_relaxed);
+        const bool bus_virt_silent =
+            bus_silent && (loop_now || (v->clip_rate > 0 && v->length >= int64_t(v->clip_rate) * kLongOneShotCatchUpSeconds));
         const bool silent_virt =
-            !config_.frame_driven && !v->mixer_fills && (v->mute || slot_gain == 0.0f) &&
+            !config_.frame_driven && !v->mixer_fills && (v->mute || own_gain == 0.0f || bus_virt_silent) &&
             (v->started_silent || v->silent_blocks >= Voice::kSilentVirtualBlocks) &&
             (!v->gains_set || (v->gains.ll == 0.0f && v->gains.lr == 0.0f &&
                                v->gains.rl == 0.0f && v->gains.rr == 0.0f));
@@ -3495,8 +3567,13 @@ void Mixer::mix_block(float* out) {
             continue;
         const bool audible = int(i) < config_.real_voices;
         const bool routed = v->bus_id > 0 && v->bus_id < kMaxBuses && buses_[v->bus_id].buf != nullptr;
+        const bool bus_silent = voice_bus_silent(*v, routed);
+        const float mix_slot_gain =
+            bus_silent ? 0.0f
+                       : (routed ? combine_voice_gain(v->volume, v->scale * v->bus_input_scale, 1.0f)
+                                 : combine_voice_gain(v->volume, v->scale, std::max(master_, master_target_)));
         const bool silent_no_ramp = !config_.frame_driven && v->filters.params.distortion <= 0 &&
-                                    (!audible || v->mute || v->volume == 0.0f) &&
+                                    (!audible || v->mute || mix_slot_gain == 0.0f) &&
                                     (!v->gains_set || (v->gains.ll == 0.0f && v->gains.lr == 0.0f &&
                                                        v->gains.rl == 0.0f && v->gains.rr == 0.0f));
         float* dst = out;
@@ -3908,17 +3985,12 @@ void Mixer::process_buses(float* out, int n) {
                     }
                 }
             }
-            if (BusTap* tap = b.tap.load(std::memory_order_acquire)) {
-                if (tap->enabled.load(std::memory_order_acquire)) {
-                    const bool fresh = !b.tap_was_enabled;
-                    b.tap_was_enabled = true;
-                    tap->write_silence(n, fresh);
-                } else {
-                    b.tap_was_enabled = false;
-                }
-            }
+            b.input_tap.write(nullptr, n, true);
+            b.output_tap.write(nullptr, n, false);
             continue;
         }
+
+        b.input_tap.write(b.buf, n, true);
 
         // Pre-DSP bus fader (ramped on change).
         if (b.gain != b.target_gain || b.gain != 1.0f) {
@@ -3941,6 +4013,13 @@ void Mixer::process_buses(float* out, int n) {
             } else if (fx.kind == BusEffect::Kind::Limiter) {
                 apply_limiter_block(b.buf, n, fx.linked, fx.ceiling_lin, fx.makeup_lin, fx.rel_coeff, fx.env_l,
                                     fx.env_r);
+            } else if (fx.kind == BusEffect::Kind::Distortion) {
+                // Same transfer as the source filter, applied once to the bus sum before listener gain.
+                const float d = fx.distortion;
+                for (int k = 0; k < 2 * n; k++) {
+                    const float x = b.buf[k];
+                    b.buf[k] = (1 + d) * x / ((1 - d) + 2 * d * std::abs(x));
+                }
             } else if (fx.reverb) {
                 fx.reverb->process(b.buf, n);
             }
@@ -3978,19 +4057,7 @@ void Mixer::process_buses(float* out, int n) {
             }
             mix_stereo_ramped(dst, b.buf, n, b.post_gain, b.target_post_gain);
         }
-        if (BusTap* tap = b.tap.load(std::memory_order_acquire)) {
-            if (tap->enabled.load(std::memory_order_acquire)) {
-                const bool fresh = !b.tap_was_enabled;
-                b.tap_was_enabled = true;
-                if (b.post_gain == 0.0f && b.target_post_gain == 0.0f) {
-                    tap->write_silence(n, fresh);
-                } else {
-                    tap->write_audio(b.buf, n, b.post_gain, b.target_post_gain, fresh);
-                }
-            } else {
-                b.tap_was_enabled = false;
-            }
-        }
+        b.output_tap.write(b.buf, n, false, b.post_gain, b.target_post_gain);
         b.post_gain = b.target_post_gain;
     }
 }
@@ -4175,10 +4242,12 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         }
     }
 
-    const float vol = (v.mute || !audible)
-                          ? 0.0f
-                          : (routed ? combine_voice_gain(v.volume, v.scale * v.bus_input_scale, 1.0f)
-                                    : combine_voice_gain(v.volume, v.scale, std::max(master_, master_target_)));
+    const bool bus_silent = voice_bus_silent(v, routed);
+    const float own_vol = (v.mute || !audible)
+                              ? 0.0f
+                              : (routed ? combine_voice_gain(v.volume, v.scale * v.bus_input_scale, 1.0f)
+                                        : combine_voice_gain(v.volume, v.scale, std::max(master_, master_target_)));
+    const float vol = bus_silent ? 0.0f : own_vol;
     const StereoGains target{vol * v.pan.ll, vol * v.pan.lr, vol * v.pan.rl, vol * v.pan.rr};
     const StereoGains from = v.gains_set ? v.gains : target;
     const bool ramp = from.ll != target.ll || from.lr != target.lr || from.rl != target.rl || from.rr != target.rr;
@@ -4199,8 +4268,13 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
     // Worker-backed voices that started audible wait kSilentVirtualBlocks (~85 ms) of continuous silence
     // before virtualizing so brief mutes resume without reseek latency; voices that started silent
     // (PlayOnAwake at volume 0 or muted) virtualize immediately and never decode while silent.
+    // Short non-looping voices muted solely by a silent bus stay unvirtualized so brief bus mutes never
+    // eat their body behind async worker reseek latency when the bus unmutes.
     // Frame-driven runs keep the exact sample-pull path for bit-identical deterministic output.
-    const bool zero_gain_steady = !ramp && (v.mute || vol == 0.0f);
+    const bool bus_virt_silent =
+        bus_silent && (st.loop.load(std::memory_order_relaxed) ||
+                       (v.clip_rate > 0 && v.length >= int64_t(v.clip_rate) * kLongOneShotCatchUpSeconds));
+    const bool zero_gain_steady = !ramp && (v.mute || own_vol == 0.0f || bus_virt_silent);
     if (!audible) {
         // Past real_voices: already virtualized by !audible; preserve silent_blocks across virtual spans.
     } else if (zero_gain_steady) {

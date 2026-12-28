@@ -110,6 +110,18 @@ void test_direct_bindings(audio::AudioMixer* mx, audio::AudioMixerGroup* music, 
     Il2CppObject* mixer = managed::wrapper_of(mx);
     intptr_t source_ptr = reinterpret_cast<intptr_t>(src);
     auto* source = reinterpret_cast<Il2CppObject*>(&source_ptr);
+    auto set_filters = icall<void (*)(Il2CppObject*, float, float, float, float)>(
+        "Radical.Audio::SetSourceFilters(UnityEngine.AudioSource,System.Single,System.Single,System.Single,System.Single)");
+    expect(set_filters != nullptr, "per-source filter binding registered");
+    if (set_filters) {
+        set_filters(source, 900, 2, 250, 1);
+        audio::route_source(src);
+        const auto& filters = src->source.filters;
+        expect(filters.low_hz == 900 && filters.low_q == 2 && filters.high_hz == 250 && filters.high_q == 1,
+               "per-source filters survive first play routing");
+        set_filters(source, 0, 1, 0, 1);
+        expect(filters.low_hz == 0 && filters.high_hz == 0, "a pooled source clears both filters");
+    }
     Span path("Master/Music"), missing("missing"), param("musicVol");
     auto* name = reinterpret_cast<Il2CppString*>(&param);
     auto* unknown = reinterpret_cast<Il2CppString*>(&missing);
@@ -412,6 +424,61 @@ void test_bus_tap_and_spectrum(audio::Mixer& m) {
                "bus tap: GetBusSpectrum icall writes min(len, 256), peaks at bin 16, returns 0 on untapped bus");
     }
 
+    // The input tap sees the source sum even with a nonlinear effect and both bus gains in the output path.
+    auto input_tap = icall<void (*)(int32_t, bool)>("Radical.Audio::SetBusInputTap(System.Int32,System.Boolean)");
+    auto add_distortion = icall<void (*)(int32_t, float)>("Radical.Audio::AddBusDistortion(System.Int32,System.Single)");
+    expect(input_tap && add_distortion &&
+           icall<int32_t (*)(int32_t, Il2CppArray*, int32_t)>(
+               "Radical.Audio::GetBusInputSpectrum(System.Int32,System.Single[],System.Int32)"),
+           "input tap and distortion icalls registered");
+    if (input_tap && add_distortion) {
+        input_tap(kTapBus, true);
+        m.set_bus(kTapBus, 0, 0.5f, 0.25f);
+        add_distortion(kTapBus, 0.5f);
+        m.flush_staged();
+        for (int i = 0; i < 3; i++) m.render(mix_out.data(), block);
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 0, true) == 256 &&
+                   std::fabs(spec[kBin] - 1.0f) < 0.001f && spec[3 * kBin] < 1e-4f,
+               "input tap precedes both gains and distortion");
+        double expected_peak = 0.0;
+        for (int i = 0; i < 512; ++i) {
+            const double w = std::sin(kTwoPi * kBin * i / 512);
+            const double x = 0.4 * w;
+            expected_peak += 0.25 * 1.5 * x / (0.5 + std::abs(x)) * w / 512;
+        }
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 0) == 256 &&
+                   std::fabs(spec[kBin] - expected_peak) < 0.001 && spec[3 * kBin] > 0.005f,
+               "output tap includes the bus distortion between gains");
+        set_tap_icall(kTapBus, false);
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 0, true) == 256, "output disable leaves input tap active");
+        set_tap_icall(kTapBus, true);
+        m.clear_bus_effects(kTapBus);
+        m.set_bus(kTapBus, 0, 1.0f, 1.0f);
+        m.stop(s, true);
+        std::vector<int16_t> stereo(static_cast<size_t>(clip_frames) * 2, 0);
+        for (int i = 0; i < clip_frames; ++i)
+            stereo[2 * i] = int16_t(std::lrint(16384.0 * std::sin(kTwoPi * kBin * i / 512)));
+        m.set_clip(s, audio::ClipAudio::from_pcm16("left only", stereo, 2, rate));
+        m.play(s);
+        for (int i = 0; i < 3; ++i) m.render(mix_out.data(), block);
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 0, true) == 256 &&
+                   std::fabs(spec[kBin] - 0.6249624f) < 1e-4f,
+               "input analyzer measures channel zero independently of the silent right channel");
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 4, true) == 256 &&
+                   std::fabs(spec[kBin] - 0.2624838f) < 1e-4f && spec[kBin + 3] < 1e-5f,
+               "input analyzer uses a periodic Blackman window");
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 0) == 256 && std::fabs(spec[kBin] - 0.125f) < 1e-4f,
+               "output analyzer retains the mono average and original magnitude scale");
+        m.stop(s, true);
+        m.set_clip(s, audio::ClipAudio::from_pcm16("constant", std::vector<int16_t>(clip_frames, 16384), 1, rate));
+        m.play(s);
+        for (int i = 0; i < 3; ++i) m.render(mix_out.data(), block);
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 0, true) == 256 && spec[0] == 1.0f,
+               "input analyzer clips over-range magnitudes");
+        expect(m.get_bus_spectrum(kTapBus, spec, 256, 4, true) == 256 && std::fabs(spec[0] - 0.525f) < 1e-4f,
+               "input analyzer applies periodic Blackman gain to DC");
+    }
+
     // Quiet bus returns ~0 after stopping the source and rendering >= 512 silent frames.
     m.stop(s, true);
     for (int i = 0; i < 4; i++) m.render(mix_out.data(), block);
@@ -421,6 +488,13 @@ void test_bus_tap_and_spectrum(audio::Mixer& m) {
     float quiet_max = 0.0f;
     for (float v : quiet_spec) quiet_max = std::max(quiet_max, v);
     expect(n_quiet == 256 && quiet_max < 1e-5f, "bus tap: quiet bus returns ~0 across all bins");
+
+    if (input_tap && add_distortion) {
+        expect(m.get_bus_spectrum(kTapBus, quiet_spec, 256, 0, true) == 256 && quiet_spec[kBin] < 1e-5f,
+               "input tap flushes stale samples on silence");
+        input_tap(kTapBus, false);
+        expect(m.get_bus_spectrum(kTapBus, quiet_spec, 256, 0, true) == 0, "input tap disables independently");
+    }
 
     // Disabling tap returns 0 immediately.
     set_tap_icall(kTapBus, false);

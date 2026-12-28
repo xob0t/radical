@@ -906,6 +906,17 @@ RADICAL_ICALL(
     m->add_bus_effect(bus_id, fx);
 }
 
+RADICAL_ICALL("Radical.Audio::AddBusDistortion(System.Int32,System.Single)", void,
+              radical_audio_add_bus_distortion, (int32_t bus_id, float level)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) {
+        audio::Mixer::BusEffect fx;
+        fx.kind = audio::Mixer::BusEffect::Kind::Distortion;
+        fx.distortion = level;
+        m->add_bus_effect(bus_id, fx);
+    }
+}
+
 RADICAL_ICALL("Radical.Audio::AddBusLimiter(System.Int32,System.Single,System.Single,System.Single,System.Boolean)",
               void, radical_audio_add_bus_limiter,
               (int32_t bus_id, float release_ms, float ceiling_db, float maximizer_gain_db, bool linked)) {
@@ -974,14 +985,27 @@ RADICAL_ICALL("Radical.Audio::SetSourceBus(UnityEngine.AudioSource,System.Int32,
     }
 }
 
+RADICAL_ICALL("Radical.Audio::SetSourceFilters(UnityEngine.AudioSource,System.Single,System.Single,System.Single,System.Single)",
+              void, radical_audio_set_source_filters,
+              (Il2CppObject* source_obj, float low_hz, float low_q, float high_hz, float high_q)) {
+    audio::MainCall timed;
+    if (source_obj)
+        audio::set_source_filters(source_of(managed::cached_ptr(source_obj)), low_hz, low_q, high_hz, high_q);
+}
+
 RADICAL_ICALL("Radical.Audio::SetBusTap(System.Int32,System.Boolean)", void, radical_audio_set_bus_tap,
               (int32_t bus_id, bool enabled)) {
     audio::MainCall timed;
     if (audio::Mixer* m = audio::mixer()) m->set_bus_tap(bus_id, enabled);
 }
 
-RADICAL_ICALL("Radical.Audio::GetBusSpectrum(System.Int32,System.Single[],System.Int32)", int32_t,
-              radical_audio_get_bus_spectrum, (int32_t bus_id, Il2CppArray* out_magnitudes, int32_t window_type)) {
+RADICAL_ICALL("Radical.Audio::SetBusInputTap(System.Int32,System.Boolean)", void, radical_audio_set_bus_input_tap,
+              (int32_t bus_id, bool enabled)) {
+    audio::MainCall timed;
+    if (audio::Mixer* m = audio::mixer()) m->set_bus_tap(bus_id, enabled, true);
+}
+
+static int32_t bus_spectrum(int32_t bus_id, Il2CppArray* out_magnitudes, int32_t window_type, bool input) {
     audio::MainCall timed;
     if (!out_magnitudes || !il2cpp::il2cpp_array_length) return 0;
     audio::Mixer* m = audio::mixer();
@@ -991,7 +1015,16 @@ RADICAL_ICALL("Radical.Audio::GetBusSpectrum(System.Int32,System.Single[],System
     auto* data = static_cast<float*>(managed::array_data(out_magnitudes));
     if (!data) return 0;
     const int out_len = len > uint32_t(INT32_MAX) ? INT32_MAX : int(len);
-    return int32_t(m->get_bus_spectrum(bus_id, data, out_len, window_type));
+    return int32_t(m->get_bus_spectrum(bus_id, data, out_len, window_type, input));
+}
+RADICAL_ICALL("Radical.Audio::GetBusSpectrum(System.Int32,System.Single[],System.Int32)", int32_t,
+              radical_audio_get_bus_spectrum, (int32_t bus_id, Il2CppArray* out_magnitudes, int32_t window_type)) {
+    return bus_spectrum(bus_id, out_magnitudes, window_type, false);
+}
+
+RADICAL_ICALL("Radical.Audio::GetBusInputSpectrum(System.Int32,System.Single[],System.Int32)", int32_t,
+              radical_audio_get_bus_input_spectrum, (int32_t bus_id, Il2CppArray* out_magnitudes, int32_t window_type)) {
+    return bus_spectrum(bus_id, out_magnitudes, window_type, true);
 }
 
 }  // namespace radical

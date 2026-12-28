@@ -36,7 +36,7 @@ DSP_NAMES = {
     26: "highpass simple", 27: "panner", 28: "three-band EQ", 29: "FFT", 30: "loudness meter",
     35: "object panner", 36: "multiband EQ",
 }
-DSP_LIMITER, DSP_COMPRESSOR, DSP_PAN, DSP_OBJECTPAN = 11, 18, 27, 35
+DSP_DISTORTION, DSP_LIMITER, DSP_COMPRESSOR, DSP_PAN, DSP_OBJECTPAN = 9, 11, 18, 27, 35
 PROP_VOLUME, PROP_PITCH, PROP_INTENSITY, PROP_FADE, PROP_START_OFFSET = 0, 1, 3, 4, 11
 PROP_EFFECT = 1000
 PROP_NAMES = {PROP_VOLUME: "volume (a send: level)", PROP_PITCH: "pitch"}

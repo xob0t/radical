@@ -25,7 +25,8 @@ import fmod_bank as fb  # noqa: E402
 SILENT_DB = -60.0
 DEFAULT_STREAM_MIN_SECONDS = 30.0
 KIND = {"single": 0, "multi": 1, "scatterer": 2, "event": 3, "snapshot": 4, "command": 5}
-DYN_KIND = {fb.DSP_COMPRESSOR: 0, fb.DSP_LIMITER: 1}
+DYN_KIND = {fb.DSP_COMPRESSOR: 0, fb.DSP_LIMITER: 1, fb.DSP_DISTORTION: 2}
+EVENT_FILTERS = {3: "lowPass", 5: "highPass"}  # FMOD_DSP_TYPE_LOWPASS / HIGHPASS
 DSP_SFX_REVERB = 19
 DSP_GAIN = 7  # FMOD Studio's Gain effect (the fader DSP)
 # Snapshot properties on a bus beyond volume (0) and pitch (1): a send's level (SNAP_SEND + the send's target bus) and a
@@ -124,6 +125,15 @@ class Builder:
         return self.param_index[guid]
 
     def _dynamics_entry(self, effect: fb.Effect, pre_fader: bool, order: int = 0):
+        if effect.dsp == fb.DSP_DISTORTION and effect.params:
+            return {
+                "kind": DYN_KIND[fb.DSP_DISTORTION],
+                "order": order,
+                "preFader": pre_fader,
+                "bypass": effect.bypass,
+                "distortion": float(effect.params[0]),
+                "useSidechain": False,
+            }
         if effect.dsp == fb.DSP_COMPRESSOR and len(effect.params) >= 7:
             sc_raw = effect.params[5]
             use_sc = bool(
@@ -238,7 +248,7 @@ class Builder:
                 reverbs += [float(idx), 1.0 if effect.bypass else 0.0, *(float(v) for v in effect.params[:13])]
                 reverbs[-15 + REVERB_WET] += self.reverb_offset(guid)
             elif effect and effect.kind == "dsp" and effect.dsp not in (
-                fb.DSP_PAN, fb.DSP_OBJECTPAN, DSP_GAIN, fb.DSP_COMPRESSOR, fb.DSP_LIMITER
+                fb.DSP_PAN, fb.DSP_OBJECTPAN, DSP_GAIN, *DYN_KIND
             ):
                 self.notes[f"mixer effect left out: {fb.DSP_NAMES.get(effect.dsp, effect.dsp)}"] += 1
             elif effect and effect.kind == "plugin":
@@ -474,12 +484,28 @@ class Builder:
                 if len(pan.params) <= override or pan.params[override]:
                     min_distance, max_distance = float(pan.params[lo]), float(pan.params[hi])
 
+        # The source mixer supports one resonant filter of each kind. Keep their
+        # cutoff curves local to the event, separate from placement volume/fades.
+        filters, filter_by_guid = {}, {}
+        if master:
+            for guid in master.effects:
+                effect = p.effects.get(guid)
+                if not effect or effect.kind != "dsp" or effect.bypass or effect.dsp not in EVENT_FILTERS:
+                    continue
+                key = EVENT_FILTERS[effect.dsp]
+                if key in filters or len(effect.params) < 2 or not all(isinstance(x, (int, float)) for x in effect.params[:2]):
+                    continue
+                filters[key] = {"cutoff": effect.params[0], "resonance": effect.params[1]}
+                filter_by_guid[guid] = filters[key]
+
         for bus_guid in [e.master_bus, *e.tracks]:
             bus = p.buses.get(bus_guid)
             for effect_guid in bus.effects if bus else []:
                 effect = p.effects.get(effect_guid)
+                if effect_guid in filter_by_guid:
+                    continue
                 if effect and effect.kind == "dsp" and effect.dsp not in (
-                    *PAN_PARAMS, DSP_GAIN, fb.DSP_COMPRESSOR, fb.DSP_LIMITER
+                    *PAN_PARAMS, DSP_GAIN, *DYN_KIND
                 ):
                     self.notes[f"event effect left out: {fb.DSP_NAMES.get(effect.dsp, effect.dsp)}"] += 1
                 elif effect and effect.kind == "plugin":
@@ -616,7 +642,8 @@ class Builder:
             curve = p.curves.get(controller.curve) if controller else None
             if controller is None or curve is None:
                 continue
-            if controller.prop not in PROP_USED:
+            cutoff = filter_by_guid.get(controller.target) if controller.prop == fb.PROP_EFFECT else None
+            if cutoff is None and controller.prop not in PROP_USED:
                 self.notes[f"automation of property {controller.prop} left out"] += 1
                 continue
             points = fb.curve_points(curve, slot < 0)
@@ -628,6 +655,9 @@ class Builder:
                 ys = [y / 100.0 if value_map and max(abs(v) for v in ys) > 1.5 else y for y in ys]
             a = len(automation)
             automation.append({"property": controller.prop, "parameter": slot, "x": xs, "y": ys, "step": steps})
+            if cutoff is not None:
+                cutoff["automation"] = a
+                continue
             hit = False
             for i, targets in controllers_for.items():
                 if controller.target in targets:
@@ -692,6 +722,7 @@ class Builder:
             "transitions": transitions,
             "tempos": tempos,
             "automation": automation,
+            **filters,
             "dynamics": event_dynamics,
             "sends": master_sends,
             "trackDynamics": track_dynamics,

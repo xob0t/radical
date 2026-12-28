@@ -41,11 +41,17 @@ namespace Radical
             float makeupDb, bool linked, bool useSidechain, int sidechainBusId);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern void AddBusDistortion(int busId, float level);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void AddBusLimiter(
             int busId, float releaseMs, float ceilingDb, float maximizerGainDb, bool linked);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void SetSourceBus(AudioSource source, int busId, float inputScale);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern void SetSourceFilters(AudioSource source, float lowHz, float lowQ, float highHz, float highQ);
 
         // FMOD's SFX Reverb on a bus: its 13 parameters in FMOD's order and units.
         [MethodImpl(MethodImplOptions.InternalCall)]
@@ -61,6 +67,12 @@ namespace Radical
         // Enables/disables an audio ring-buffer tap on a mixer bus for real-time spectrum analysis.
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void SetBusTap(int busId, bool enabled);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern void SetBusInputTap(int busId, bool enabled);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern int GetBusInputSpectrum(int busId, float[] outMagnitudes, int windowType);
 
         // Computes windowed FFT magnitudes from a tapped mixer bus (returns number of bins written).
         [MethodImpl(MethodImplOptions.InternalCall)]
@@ -90,7 +102,7 @@ namespace Radical.Fmod
         internal bool ChainPaused;
         internal int MixerBusId;
         internal bool DynamicNativeBus;
-        internal int TapRefCount;
+        internal int TapRefCount, InputTapRefCount;
         internal FmodBus EffectiveMixerBus;
         internal FmodBus ParentNativeBus;
         internal float GainBelowNativeBus = 1f;
@@ -121,6 +133,15 @@ namespace Radical.Fmod
         internal bool HasStopping;
         internal bool HasActiveDynamics;
         internal bool HasSends;
+        internal bool CapabilitiesReady;
+        internal bool HasSheets;
+        internal bool HasScatter;
+        internal bool HasSnapshots;
+        internal bool HasDistanceParam;
+        internal bool HasTimelinePlacements;
+        internal bool AllPlacementsStream;
+        internal double[] TimelineEdges;
+        internal Dictionary<string, int> ParameterByName;
         internal bool Streams;
         internal int StreamPlacements;
         internal int SampleRefs;
@@ -145,6 +166,7 @@ namespace Radical.Fmod
         internal int TrackDynamics = -1;
         internal int BusId;
         internal float BusInputScale = 1f;
+        internal float LowHz, HighHz, LowQ = 1f, HighQ = 1f;
         internal bool Stream;
         internal bool EnvStream;
         internal bool Sync;
@@ -157,6 +179,10 @@ namespace Radical.Fmod
         internal float Db;
         internal float Pitch;
         internal float Attack;
+        internal float CachedDb = float.NaN;
+        internal float CachedLinearDb = 1f;
+        internal float CachedPitchKey = float.NaN;
+        internal float CachedPitchFactor = 1f;
         internal float Volume, AudibleVolume, CompareVolume, Pan, Ratio;
         internal int Clip;
         internal int StealTier = FmodRuntime.TierSfxActive;
@@ -375,8 +401,8 @@ namespace Radical.Fmod
 
         // Optional internal test hooks (null in production) for pure-C# unit tests without native icalls.
         internal static Action<string> TestFsb5KeySink = null;
-        internal static Action<int, bool> TestBusTapSink = null;
-        internal static Func<int, float[], int, int> TestBusSpectrumSource = null;
+        internal static Action<int, bool, bool> TestBusTapSink = null;
+        internal static Func<int, float[], int, bool, int> TestBusSpectrumSource = null;
         internal static Action<int, bool> TestClearBusEffectsSink = null;
         internal static Action<int, int, float, float> TestSetBusSink = null;
 
@@ -426,27 +452,29 @@ namespace Radical.Fmod
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static void ApplyNativeBusTapIcall(int busId, bool enabled)
+        static void ApplyNativeBusTapIcall(int busId, bool enabled, bool input)
         {
-            Radical.Audio.SetBusTap(busId, enabled);
+            if (input) Radical.Audio.SetBusInputTap(busId, enabled);
+            else Radical.Audio.SetBusTap(busId, enabled);
         }
 
-        static void ApplyNativeBusTap(int busId, bool enabled)
+        static void ApplyNativeBusTap(int busId, bool enabled, bool input)
         {
-            if (TestBusTapSink != null) { TestBusTapSink(busId, enabled); return; }
-            ApplyNativeBusTapIcall(busId, enabled);
+            if (TestBusTapSink != null) { TestBusTapSink(busId, enabled, input); return; }
+            ApplyNativeBusTapIcall(busId, enabled, input);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static int ReadNativeBusSpectrumIcall(int busId, float[] outMagnitudes, int windowType)
+        static int ReadNativeBusSpectrumIcall(int busId, float[] outMagnitudes, int windowType, bool input)
         {
+            if (input) return Radical.Audio.GetBusInputSpectrum(busId, outMagnitudes, windowType);
             return Radical.Audio.GetBusSpectrum(busId, outMagnitudes, windowType);
         }
 
-        static int ReadNativeBusSpectrum(int busId, float[] outMagnitudes, int windowType)
+        static int ReadNativeBusSpectrum(int busId, float[] outMagnitudes, int windowType, bool input)
         {
-            if (TestBusSpectrumSource != null) return TestBusSpectrumSource(busId, outMagnitudes, windowType);
-            return ReadNativeBusSpectrumIcall(busId, outMagnitudes, windowType);
+            if (TestBusSpectrumSource != null) return TestBusSpectrumSource(busId, outMagnitudes, windowType, input);
+            return ReadNativeBusSpectrumIcall(busId, outMagnitudes, windowType, input);
         }
 
         static void RecomputeBusHierarchy()
@@ -469,7 +497,7 @@ namespace Radical.Fmod
             }
         }
 
-        internal static bool AcquireBusTap(FmodBus bus)
+        internal static bool AcquireBusTap(FmodBus bus, bool input)
         {
             if (bus == null || !busDspAvailable || !busTapAvailable) return false;
             if (bus.MixerBusId <= 0)
@@ -493,27 +521,27 @@ namespace Radical.Fmod
                 List<FmodInstance> live = FmodNative.LiveInstances();
                 for (int i = 0; i < live.Count; i++) live[i].MarkDirty();
             }
-            bus.TapRefCount++;
-            if (bus.TapRefCount == 1)
+            int count = input ? ++bus.InputTapRefCount : ++bus.TapRefCount;
+            if (count == 1)
             {
-                try { ApplyNativeBusTap(bus.MixerBusId, true); }
+                try { ApplyNativeBusTap(bus.MixerBusId, true, input); }
                 catch (Exception) { busTapAvailable = false; return false; }
             }
             return true;
         }
 
-        internal static void ReleaseBusTap(FmodBus bus)
+        internal static void ReleaseBusTap(FmodBus bus, bool input)
         {
-            if (bus == null || bus.TapRefCount <= 0) return;
-            bus.TapRefCount--;
-            if (bus.TapRefCount == 0 && busDspAvailable && busTapAvailable && bus.MixerBusId > 0)
+            if (bus == null || (input ? bus.InputTapRefCount : bus.TapRefCount) <= 0) return;
+            int count = input ? --bus.InputTapRefCount : --bus.TapRefCount;
+            if (count == 0 && busDspAvailable && busTapAvailable && bus.MixerBusId > 0)
             {
-                try { ApplyNativeBusTap(bus.MixerBusId, false); }
+                try { ApplyNativeBusTap(bus.MixerBusId, false, input); }
                 catch (Exception) { busTapAvailable = false; }
             }
         }
 
-        internal static int ReadBusSpectrum(FmodBus bus, float[] outMagnitudes, int windowType)
+        internal static int ReadBusSpectrum(FmodBus bus, float[] outMagnitudes, int windowType, bool input)
         {
             if (outMagnitudes == null || outMagnitudes.Length == 0) return 0;
             if (!busDspAvailable || !busTapAvailable || bus == null || bus.MixerBusId <= 0)
@@ -523,7 +551,7 @@ namespace Radical.Fmod
             }
             try
             {
-                int written = ReadNativeBusSpectrum(bus.MixerBusId, outMagnitudes, windowType);
+                int written = ReadNativeBusSpectrum(bus.MixerBusId, outMagnitudes, windowType, input);
                 if (written < 0) written = 0;
                 if (written < outMagnitudes.Length)
                     Array.Clear(outMagnitudes, written, outMagnitudes.Length - written);
@@ -563,6 +591,10 @@ namespace Radical.Fmod
                 else if (d.kind == 1)
                 {
                     Radical.Audio.AddBusLimiter(busId, d.release, d.ceiling, d.makeup, d.linked);
+                }
+                else if (d.kind == 2)
+                {
+                    Radical.Audio.AddBusDistortion(busId, d.distortion);
                 }
             }
         }
@@ -795,6 +827,22 @@ namespace Radical.Fmod
             freeDynamicBuses.Push(busId);
         }
 
+        internal static void FilterVoice(FmodVoice voice, float lowHz, float lowQ, float highHz, float highQ)
+        {
+            if (voice.LowHz == lowHz && voice.HighHz == highHz && voice.LowQ == lowQ && voice.HighQ == highQ) return;
+            if (voice.Source != null) ApplyVoiceFilters(voice.Source, lowHz, lowQ, highHz, highQ);
+            voice.LowHz = lowHz;
+            voice.HighHz = highHz;
+            voice.LowQ = lowQ;
+            voice.HighQ = highQ;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void ApplyVoiceFilters(AudioSource source, float lowHz, float lowQ, float highHz, float highQ)
+        {
+            Radical.Audio.SetSourceFilters(source, lowHz, lowQ, highHz, highQ);
+        }
+
         internal static void RouteVoice(FmodVoice voice, int busId, float inputScale)
         {
             if (!busDspAvailable || voice == null || voice.Source == null) return;
@@ -1024,7 +1072,98 @@ namespace Radical.Fmod
             if (data.sends == null) data.sends = new float[0];
             ev.HasSends = data.sends.Length > 0;
             foreach (FmodTransitionData t in data.transitions) ev.HasStopping |= t.stopping;
+            EnsureEventCapabilities(ev);
             return ev;
+        }
+
+        internal static void EnsureEventCapabilities(FmodEvent ev)
+        {
+            if (ev == null || ev.CapabilitiesReady) return;
+            ev.CapabilitiesReady = true;
+            FmodEventData data = ev.Data;
+            if (data == null) return;
+            FmodInstrumentData[] insts = Data != null ? Data.instruments : null;
+            FmodClipData[] allClips = Data != null ? Data.clips : null;
+            int timelineCount = 0;
+            bool hasRevivable = false;
+            bool allStream = true;
+            if (data.placements != null)
+            {
+                for (int i = 0; i < data.placements.Length; i++)
+                {
+                    FmodPlacementData p = data.placements[i];
+                    if (p.sheet) ev.HasSheets = true;
+                    else timelineCount++;
+                    if (insts != null && p.instrument >= 0 && p.instrument < insts.Length)
+                    {
+                        FmodInstrumentData inst = insts[p.instrument];
+                        int kind = inst.kind;
+                        if (kind == 2) ev.HasScatter = true;
+                        else if (kind == 4) ev.HasSnapshots = true;
+                        else if (kind <= 1)
+                        {
+                            hasRevivable = true;
+                            if (allStream && !InstrumentAlwaysStreams(inst, insts, allClips))
+                                allStream = false;
+                        }
+                    }
+                }
+            }
+            ev.HasTimelinePlacements = timelineCount > 0;
+            ev.AllPlacementsStream = hasRevivable && allStream;
+            if (timelineCount > 0) ev.TimelineEdges = BuildTimelineEdges(data.placements, timelineCount);
+            FmodParameterData[] allParams = Data != null ? Data.parameters : null;
+            if (allParams != null && data.parameters != null)
+            {
+                for (int i = 0; i < data.parameters.Length; i++)
+                {
+                    int pi = data.parameters[i];
+                    if (pi >= 0 && pi < allParams.Length && allParams[pi].distance)
+                    {
+                        ev.HasDistanceParam = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        static bool InstrumentAlwaysStreams(FmodInstrumentData inst, FmodInstrumentData[] insts, FmodClipData[] allClips)
+        {
+            if (inst == null || allClips == null) return false;
+            if (inst.clip >= 0) return inst.clip < allClips.Length && allClips[inst.clip].stream;
+            if (inst.children == null || inst.children.Length == 0) return false;
+            for (int c = 0; c < inst.children.Length; c++)
+            {
+                int ci = inst.children[c];
+                if (ci < 0 || ci >= insts.Length) return false;
+                int clipIdx = insts[ci].clip;
+                if (clipIdx < 0 || clipIdx >= allClips.Length || !allClips[clipIdx].stream) return false;
+            }
+            return true;
+        }
+
+        static double[] BuildTimelineEdges(FmodPlacementData[] placements, int timelineCount)
+        {
+            double[] edges = new double[timelineCount * 2];
+            int n = 0;
+            for (int i = 0; i < placements.Length; i++)
+            {
+                FmodPlacementData p = placements[i];
+                if (p.sheet) continue;
+                edges[n++] = p.start;
+                edges[n++] = p.start + (double)p.length;
+            }
+            Array.Sort(edges, 0, n);
+            int unique = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (unique == 0 || edges[i] != edges[unique - 1])
+                    edges[unique++] = edges[i];
+            }
+            if (unique == edges.Length) return edges;
+            double[] trimmed = new double[unique];
+            Array.Copy(edges, 0, trimmed, 0, unique);
+            return trimmed;
         }
 
         static void BuildPool()
@@ -1069,7 +1208,7 @@ namespace Radical.Fmod
             if (!Quitting) Debug.Log(Tag + " voice pool destroyed: will recreate on next sound");
         }
 
-        internal static float Decibels(float db) { return db <= -80f ? 0f : Mathf.Pow(10f, db / 20f); }
+        internal static float Decibels(float db) { return db <= -80f ? 0f : (db == 0f ? 1f : Mathf.Pow(10f, db / 20f)); }
 
         // ------------------------------------------------------------ clips (zero-transcode FSB5)
 
@@ -1414,11 +1553,17 @@ namespace Radical.Fmod
         internal static void ReconcileStandbyEvents()
         {
             if (Quitting || standbyEvents.Count == 0) return;
+            ReconcileStandbyEvents(AudioSettings.dspTime);
+        }
+
+        internal static void ReconcileStandbyEvents(double now)
+        {
+            if (Quitting || standbyEvents.Count == 0) return;
             for (int i = standbyEvents.Count - 1; i >= 0; i--)
             {
                 if (i >= standbyEvents.Count) continue;
                 FmodEvent ev = standbyEvents[i];
-                if (!FmodInstance.ReconcileStandby(ev))
+                if (!FmodInstance.ReconcileStandby(ev, now))
                     standbyEvents.RemoveAt(i);
             }
         }
@@ -1431,6 +1576,18 @@ namespace Radical.Fmod
             return stream || tier >= TierEnvActive;
         }
 
+        internal static bool IsRevivalBlockedByPool(bool stream, bool isEnvironment, int tier)
+        {
+            if (Quitting) return true;
+            if (!RevivalRequiresFreeSlot(stream, tier)) return false;
+            bool envStream = stream && isEnvironment;
+            int envCap = MaxEnvStreams;
+            bool envStreamFull = envStream && envCap > 0 && envStreams >= envCap;
+            bool streamFull = stream && streams >= MaxStreams;
+            if (host == null && freeVoices.Count == 0 && usedVoices.Count == 0) return envStreamFull;
+            return envStreamFull || streamFull || freeVoices.Count == 0;
+        }
+
         internal static bool CanStealExternalStream(
             FmodInstance excludeOwner, bool stream, bool isEnvironment, int tier, float gain, bool reviving)
         {
@@ -1441,7 +1598,7 @@ namespace Radical.Fmod
             bool streamFull = streams >= MaxStreams;
             if (!envStreamFull && !streamFull) return true;
             if (reviving && RevivalRequiresFreeSlot(true, tier)) return false;
-            FmodVoice victim = FindVictim(streamFull, envStreamFull, excludeOwner);
+            FmodVoice victim = FindVictim(streamFull, envStreamFull, excludeOwner, AudioSettings.dspTime);
             return victim != null && victim.Owner != excludeOwner && CanSteal(victim, tier, gain, reviving, excludeOwner);
         }
 
@@ -1478,7 +1635,7 @@ namespace Radical.Fmod
             else
             {
                 if (reviving && RevivalRequiresFreeSlot(stream, tier)) return null;
-                FmodVoice victim = FindVictim(streamFull, envStreamFull, caller);
+                FmodVoice victim = FindVictim(streamFull, envStreamFull, caller, now);
                 if (!CanSteal(victim, tier, gain, reviving, caller))
                 {
                     if (!reviving && FmodNative.Tracing) Debug.Log(Tag + "_EV f=" + Time.frameCount + " voice dropped (t=" + tier + " gain " + gain.ToString("0.0000") + ", " + usedVoices.Count + " busy)");
@@ -1513,9 +1670,8 @@ namespace Radical.Fmod
             return candidate.StartDsp < current.StartDsp;
         }
 
-        static FmodVoice FindVictim(bool requireStream, bool requireEnvStream, FmodInstance caller = null)
+        static FmodVoice FindVictim(bool requireStream, bool requireEnvStream, FmodInstance caller, double now)
         {
-            double now = AudioSettings.dspTime;
             FmodVoice victim = null;
             for (int i = 0; i < usedVoices.Count; i++)
             {
@@ -1547,10 +1703,15 @@ namespace Radical.Fmod
 
         internal static bool CanAllocate(bool stream, int tier, float gain, bool reviving)
         {
-            return CanAllocate(stream, false, tier, gain, reviving, null);
+            return CanAllocate(stream, false, tier, gain, reviving, null, AudioSettings.dspTime);
         }
 
         internal static bool CanAllocate(bool stream, bool isEnvironment, int tier, float gain, bool reviving, FmodInstance caller = null)
+        {
+            return CanAllocate(stream, isEnvironment, tier, gain, reviving, caller, AudioSettings.dspTime);
+        }
+
+        internal static bool CanAllocate(bool stream, bool isEnvironment, int tier, float gain, bool reviving, FmodInstance caller, double now)
         {
             if (Quitting) return false;
             bool envStream = stream && isEnvironment;
@@ -1560,13 +1721,14 @@ namespace Radical.Fmod
             if (host == null && freeVoices.Count == 0 && usedVoices.Count == 0) return !envStreamFull;
             if (!envStreamFull && !streamFull && freeVoices.Count > 0) return true;
             if (reviving && RevivalRequiresFreeSlot(stream, tier)) return false;
-            return CanSteal(FindVictim(streamFull, envStreamFull, caller), tier, gain, reviving, caller);
+            return CanSteal(FindVictim(streamFull, envStreamFull, caller, now), tier, gain, reviving, caller);
         }
 
         internal static void Free(FmodVoice voice)
         {
             if (!usedVoices.Remove(voice)) return;
             if (voice.Source != null) voice.Source.Stop();
+            FilterVoice(voice, 0f, 1f, 0f, 1f);
             RouteVoice(voice, 0, 1f);
             voice.TrackDynamics = -1;
             voice.Occurrence = 0;
@@ -1579,6 +1741,10 @@ namespace Radical.Fmod
             voice.NeedPlayingPoll = false;
             voice.NextPlayingCheckDsp = 0.0;
             voice.InitialRatio = 0f;
+            voice.CachedDb = float.NaN;
+            voice.CachedLinearDb = 1f;
+            voice.CachedPitchKey = float.NaN;
+            voice.CachedPitchFactor = 1f;
             voice.CompareVolume = 0f;
             voice.StealTier = TierNonMusicFading;
             voice.SourcePriority = -1;
@@ -1595,6 +1761,17 @@ namespace Radical.Fmod
         static readonly List<FmodSnapshotUse> sortedSnapshots = new List<FmodSnapshotUse>();
 
         internal static void UpdateBuses()
+        {
+            // A partially applied mix must not look clean to the next Update or LateTick.
+            try { RebuildBuses(); }
+            catch
+            {
+                BusesDirty = true;
+                throw;
+            }
+        }
+
+        static void RebuildBuses()
         {
             BusesDirty = false;
             for (int i = 0; i < Buses.Length; i++)
@@ -1751,21 +1928,23 @@ namespace Radical.Fmod
             TickSerial++;
             if (!SkipCleanBusUpdates() || BusesDirty || (Snapshots.Count > 0 && !Lean))
                 UpdateBuses();
-            ReconcileStandbyEvents();
-            if (updating.Count == 0) return;
+            if (standbyEvents.Count == 0 && updating.Count == 0) return;
             double now = AudioSettings.dspTime;
+            ReconcileStandbyEvents(now);
+            if (updating.Count == 0) return;
             float dt = Time.unscaledDeltaTime;
             for (int i = updating.Count - 1; i >= 0; i--)
             {
                 if (i >= updating.Count) continue;
                 FmodInstance instance = updating[i];
-                bool alive = instance.Update(now, dt);
+                bool alive = instance.Update(now, dt, frame);
                 instance.LastTickFrame = frame;
                 if (alive) continue;
-                updating.Remove(instance);
+                if (i < updating.Count && updating[i] == instance) updating.RemoveAt(i);
+                else updating.Remove(instance);
                 if (instance.Released && instance.State == FmodInstance.STOPPED) FmodNative.Recycle(instance);
             }
-            ReconcileStandbyEvents();
+            ReconcileStandbyEvents(now);
         }
 
         static void FlushLateInstance(FmodInstance instance, double now, float unscaledDt, int frame)
@@ -1775,7 +1954,7 @@ namespace Radical.Fmod
                 FlushLateInstance(instance.Parent, now, unscaledDt, frame);
             if (!instance.NeedsLateUpdate) return;
             float dt = instance.LastTickFrame == frame ? 0f : unscaledDt;
-            bool alive = instance.Update(now, dt);
+            bool alive = instance.Update(now, dt, frame);
             instance.LastTickFrame = frame;
             if (!alive)
             {
@@ -1792,21 +1971,27 @@ namespace Radical.Fmod
             if (!SkipCleanBusUpdates() || BusesDirty || (Snapshots.Count > 0 && !Lean))
                 UpdateBuses();
             if (OnTick != null) OnTick();
-            ReconcileStandbyEvents();
-            bool anyLate = false;
+            bool hasNow = false;
+            double now = 0.0;
+            if (standbyEvents.Count > 0)
+            {
+                now = AudioSettings.dspTime;
+                hasNow = true;
+                ReconcileStandbyEvents(now);
+            }
+            lateSnapshot.Clear();
             for (int i = 0; i < updating.Count; i++)
             {
-                if (updating[i].NeedsLateUpdate) { anyLate = true; break; }
+                FmodInstance inst = updating[i];
+                if (inst.NeedsLateUpdate) lateSnapshot.Add(inst);
             }
-            if (!anyLate) return;
-            double now = AudioSettings.dspTime;
+            if (lateSnapshot.Count == 0) return;
+            if (!hasNow) now = AudioSettings.dspTime;
             float unscaledDt = Time.unscaledDeltaTime;
-            lateSnapshot.Clear();
-            for (int i = 0; i < updating.Count; i++) lateSnapshot.Add(updating[i]);
             for (int i = lateSnapshot.Count - 1; i >= 0; i--)
                 FlushLateInstance(lateSnapshot[i], now, unscaledDt, frame);
             lateSnapshot.Clear();
-            ReconcileStandbyEvents();
+            if (standbyEvents.Count > 0) ReconcileStandbyEvents(now);
             for (int i = updating.Count - 1; i >= 0; i--)
             {
                 if (i < updating.Count && updating[i].PendingStart)

@@ -6330,6 +6330,317 @@ void test_vita_core2_underrun_and_start_silent_fixes() {
     }
 }
 
+
+void test_bus_silent_stream_virtualization() {
+    constexpr int kRate = 24000;
+    constexpr int kBlock = 512;
+    const std::vector<uint8_t> vbank = make_vorbis_sine_bank(kRate * 2, 440.0, 0.5f);
+    std::string err;
+
+    // 1. Pre-fader bus mute (gain=0): virtualizes Vorbis stream after hysteresis grace, stops ring drain,
+    //    advances logical position accurately, and seeks to exact sample on unmute with click-free resumption.
+    {
+        auto clip = ClipAudio::load("bus_mute_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "bus silent virt: loaded 2 s Vorbis clip");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            Mixer m(cfg);
+            m.set_bus(1, 0, 1.0f, 1.0f);
+            Source s;
+            s.clip = clip;
+            s.loop = true;
+            s.bus_id = 1;
+            m.play(s);
+            check(wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= size_t(kBlock) * 4; }),
+                  "bus silent virt: stream opened");
+            std::vector<float> out(size_t(kBlock) * 2);
+            float peak_before = 0.0f;
+            for (int i = 0; i < 4; i++) {
+                m.render(out.data(), kBlock);
+                for (float v : out) peak_before = std::max(peak_before, std::fabs(v));
+                m.collect();
+            }
+            check(peak_before > 0.1f, "bus silent virt: audible before bus mute (peak=%.3f)", peak_before);
+
+            // Brief 2-block mute (< kSilentVirtualBlocks=4 grace) must NOT latch virtual_paused or reseek.
+            m.set_bus(1, 0, 0.0f, 1.0f);
+            for (int i = 0; i < 3; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(!s.stream->virtual_paused.load(), "bus silent virt: brief mute stays unpaused during hysteresis grace");
+            m.set_bus(1, 0, 1.0f, 1.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(!s.stream->needs_reseek() && !s.stream->virtual_paused.load(),
+                  "bus silent virt: brief mute resumed without reseek");
+
+            // Sustained bus mute: virtual_paused latches and ring stops draining while logical cursor advances.
+            m.set_bus(1, 0, 0.0f, 1.0f);
+            for (int i = 0; i < 8; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(s.stream->virtual_paused.load(), "bus silent virt: sustained bus mute latches virtual_paused");
+            const size_t avail_frozen = s.stream->available();
+            const int64_t pos_before = m.position(s);
+            constexpr int kSilentBlocks = 20;
+            for (int i = 0; i < kSilentBlocks; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            const size_t avail_after = s.stream->available();
+            const int64_t pos_after = m.position(s);
+            const int64_t clip_len = clip->length();
+            const int64_t advance_frames = int64_t(std::llround(double(kSilentBlocks) * kBlock * double(clip->rate()) / double(kRate)));
+            const int64_t expected_pos = (pos_before + advance_frames) % clip_len;
+            const int64_t pos_err = std::llabs(pos_after - expected_pos);
+            check(avail_after == avail_frozen && pos_err <= 2,
+                  "bus silent virt: ring frozen (%llu -> %llu) and logical cursor exact (pos=%lld exp=%lld)",
+                  (unsigned long long)avail_frozen, (unsigned long long)avail_after, (long long)pos_after, (long long)expected_pos);
+
+            // Unmute bus: triggers worker reseek to exact position and resumes audible with 0 underruns.
+            m.set_bus(1, 0, 1.0f, 1.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(wait_for([&] { return s.stream->opened() && !s.stream->needs_reseek(); }),
+                  "bus silent virt: worker completed reseek on bus unmute");
+            float peak_after = 0.0f;
+            for (int i = 0; i < 6; i++) {
+                m.render(out.data(), kBlock);
+                for (float v : out) peak_after = std::max(peak_after, std::fabs(v));
+                m.collect();
+            }
+            check(peak_after > 0.1f && m.stats().underruns.load() == 0,
+                  "bus silent virt: resumed audible on unmute (peak=%.3f underruns=%llu)",
+                  peak_after, (unsigned long long)m.stats().underruns.load());
+            m.stop(s);
+            m.stop_workers();
+        }
+    }
+
+    // 2. Ancestor bus post_gain==0 + looping wrap across >2 full clip lengths while silent + master==0 virtualization.
+    {
+        const std::vector<uint8_t> short_vbank = make_vorbis_sine_bank(kRate / 2, 520.0, 0.5f);  // 0.5 s clip
+        auto clip = ClipAudio::load("bus_loop_wrap_vorbis", std::make_shared<MemoryBytes>(short_vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "bus loop wrap: loaded 0.5 s Vorbis clip");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            Mixer m(cfg);
+            m.set_bus(1, 0, 1.0f, 1.0f);  // parent bus
+            m.set_bus(2, 1, 1.0f, 1.0f);  // child bus
+            Source s;
+            s.clip = clip;
+            s.loop = true;
+            s.bus_id = 2;
+            m.play(s);
+            check(wait_for([&] { return s.stream && s.stream->opened(); }), "bus loop wrap: opened");
+            std::vector<float> out(size_t(kBlock) * 2);
+            m.render(out.data(), kBlock);
+            m.collect();
+
+            // Silence parent bus via post_gain=0 (child has gain=1, post_gain=1).
+            m.set_bus(1, 0, 1.0f, 0.0f);
+            for (int i = 0; i < 8; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(s.stream->virtual_paused.load(), "bus loop wrap: child virtualizes when parent post_gain==0");
+            const size_t avail_frozen = s.stream->available();
+            const int64_t pos0 = m.position(s);
+            // Advance 60 blocks (~1.28 s > 2.5 full loops of 0.5 s clip) while silent.
+            for (int i = 0; i < 60; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            const int64_t pos1 = m.position(s);
+            const int64_t wrap_adv = int64_t(std::llround(double(60) * kBlock * double(clip->rate()) / double(kRate)));
+            const int64_t expected_wrap = (pos0 + wrap_adv) % clip->length();
+            check(m.is_playing(s) && s.stream->available() == avail_frozen && std::llabs(pos1 - expected_wrap) <= 2,
+                  "bus loop wrap: stayed playing, wrapped cleanly while silent (pos=%lld exp=%lld, avail %llu->%llu)",
+                  (long long)pos1, (long long)expected_wrap, (unsigned long long)avail_frozen, (unsigned long long)s.stream->available());
+
+            // Unmute parent, verify clean audible resume.
+            m.set_bus(1, 0, 1.0f, 1.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(wait_for([&] { return s.stream->opened() && !s.stream->needs_reseek(); }),
+                  "bus loop wrap: reseeked cleanly after multi-wrap silence");
+            float peak_resumed = 0.0f;
+            for (int i = 0; i < 6; i++) {
+                m.render(out.data(), kBlock);
+                for (float v : out) peak_resumed = std::max(peak_resumed, std::fabs(v));
+                m.collect();
+            }
+            check(peak_resumed > 0.1f && m.stats().underruns.load() == 0,
+                  "bus loop wrap: resumed audible (peak=%.3f, underruns=%llu)",
+                  peak_resumed, (unsigned long long)m.stats().underruns.load());
+
+            // Also verify master (AudioListener.volume == 0) virtualizes routed bus voices.
+            m.set_listener_volume(0.0f);
+            for (int i = 0; i < 8; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(s.stream->virtual_paused.load(), "bus loop wrap: master==0 virtualizes routed bus voice");
+            m.set_listener_volume(1.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(wait_for([&] { return s.stream->opened() && !s.stream->needs_reseek(); }),
+                  "bus loop wrap: master unmute reseeked cleanly");
+            m.stop(s);
+            m.stop_workers();
+        }
+    }
+
+    // 3. Engine Review M4: short non-looping one-shots (< 10 s) on a silent bus MUST NOT virtualize
+    //    (so brief bus mutes never eat their body behind async reseek latency on unmute), while still
+    //    stopping cleanly at EOF if the bus stays muted. Long non-looping tracks (>= 10 s) still virtualize.
+    {
+        const std::vector<uint8_t> short_vbank = make_vorbis_sine_bank(kRate / 2, 330.0, 0.5f);  // 0.5 s (~23.4 blocks)
+        auto clip = ClipAudio::load("bus_eof_vorbis", std::make_shared<MemoryBytes>(short_vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "bus M4 short non-loop: loaded 0.5 s Vorbis clip");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            Mixer m(cfg);
+            m.set_bus(1, 0, 0.0f, 1.0f);  // muted before play
+            Source s;
+            s.clip = clip;
+            s.loop = false;
+            s.bus_id = 1;
+            m.play(s);
+            check(wait_for([&] { return s.stream && s.stream->opened(); }), "bus M4 short non-loop: opened");
+            std::vector<float> out(size_t(kBlock) * 2);
+            for (int i = 0; i < 8; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(m.is_playing(s) && !s.stream->virtual_paused.load(),
+                  "bus M4 short non-loop: stays unvirtualized while bus is muted");
+            // Unmute bus mid-clip: must output audible samples immediately on the very next block
+            // with zero async reseek delay (body not eaten!).
+            m.set_bus(1, 0, 1.0f, 1.0f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            float peak_unmuted = 0.0f;
+            for (float v : out) peak_unmuted = std::max(peak_unmuted, std::fabs(v));
+            check(!s.stream->needs_reseek() && peak_unmuted > 0.1f,
+                  "bus M4 short non-loop: immediate audible output on unmute without reseek (peak=%.3f)",
+                  peak_unmuted);
+            m.stop(s);
+
+            // Also verify a short non-looping clip kept on a muted bus past EOF stops cleanly at EOF.
+            m.set_bus(1, 0, 0.0f, 1.0f);
+            m.play(s);
+            check(wait_for([&] { return s.stream && s.stream->opened(); }), "bus silent EOF: opened");
+            for (int i = 0; i < 33; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(!m.is_playing(s), "bus silent EOF: short non-looping voice stopped cleanly at EOF while silent");
+            m.stop_workers();
+        }
+    }
+    // 3b. Long non-looping track (>= 10 s) on a muted bus DOES virtualize cleanly.
+    //     Note: make_vorbis_sine_bank encodes at 44100 Hz, so 44100 * 10 + 44100 / 2 = 10.5 s.
+    {
+        const std::vector<uint8_t> long_vbank = make_vorbis_sine_bank(44100 * 10 + 44100 / 2, 220.0, 0.5f);
+        auto clip = ClipAudio::load("bus_long_nonloop_vorbis", std::make_shared<MemoryBytes>(long_vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "bus M4 long non-loop: loaded 10.5 s Vorbis clip");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            Mixer m(cfg);
+            m.set_bus(1, 0, 0.0f, 1.0f);
+            Source s;
+            s.clip = clip;
+            s.loop = false;
+            s.bus_id = 1;
+            m.play(s);
+            check(wait_for([&] { return s.stream && s.stream->opened(); }), "bus M4 long non-loop: opened");
+            std::vector<float> out(size_t(kBlock) * 2);
+            for (int i = 0; i < 8; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(m.is_playing(s) && s.stream->virtual_paused.load(),
+                  "bus M4 long non-loop: >=10 s non-looping track virtualizes on muted bus");
+            m.stop(s);
+            m.stop_workers();
+        }
+    }
+
+    // 4. Safety guardrails: bus with post_gain==0 MUST NOT virtualize if output_tap or send is active.
+    {
+        auto clip = ClipAudio::load("bus_tap_guard_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "bus guard: loaded 2 s Vorbis clip");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.frame_driven = false;
+            Mixer m(cfg);
+            m.set_bus(1, 0, 1.0f, 0.0f);
+            m.set_bus_tap(1, true, /*input=*/false);
+            Source s;
+            s.clip = clip;
+            s.loop = true;
+            s.bus_id = 1;
+            m.play(s);
+            check(wait_for([&] { return s.stream && s.stream->opened(); }), "bus guard: opened");
+            std::vector<float> out(size_t(kBlock) * 2);
+            for (int i = 0; i < 10; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(!s.stream->virtual_paused.load(),
+                  "bus guard: active output_tap prevents post_gain==0 virtualization");
+            // Turning off output_tap lets it virtualize cleanly.
+            m.set_bus_tap(1, false, /*input=*/false);
+            for (int i = 0; i < 10; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(s.stream->virtual_paused.load(),
+                  "bus guard: disabling output_tap allows post_gain==0 virtualization");
+            // Adding an active send to an audible target bus wakes the post_gain==0 bus back up.
+            m.set_bus(2, 0, 1.0f, 1.0f);
+            m.set_bus_send(1, 2, 0.5f);
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(wait_for([&] { return s.stream->opened() && !s.stream->needs_reseek(); }) &&
+                      !s.stream->virtual_paused.load(),
+                  "bus guard: active bus send prevents post_gain==0 virtualization");
+            // Setting pre-fader gain==0 still virtualizes even when a send exists (pre-fader zeroes before sends).
+            m.set_bus(1, 0, 0.0f, 0.0f);
+            for (int i = 0; i < 10; i++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(s.stream->virtual_paused.load(),
+                  "bus guard: pre-fader gain==0 still virtualizes despite active send");
+            m.stop(s);
+            m.stop_workers();
+        }
+    }
+}
+
 int main() {
     test_vita_core2_underrun_and_start_silent_fixes();
     test_fast_open_mixer_decodable_while_mem_worker_busy();
@@ -6373,5 +6684,6 @@ int main() {
     test_virtual_worker_stream_resync();
     test_deferred_compressed_in_memory_catchup();
     test_silent_voice_virtualization_and_lazy_prefill();
+    test_bus_silent_stream_virtualization();
     return finish_suite("audio_mixer_streamer");
 }
