@@ -4,7 +4,7 @@ Tools for deploying and running Radical VPKs on real PS Vita hardware over vitac
 
 ## Vitacompanion setup & capabilities
 
-- **Recommended:** `xob0t/vitacompanion` (`sync-upstream-1.13`, synced with `devnoname120/vitacompanion` 1.13+), which combines upstream `panel on|off`, USB transport (`usb on|auto`), `kmod`/`umod`, native `screenshot`, and input recording with `perf` (foreground app status + external CPU/clocks/FPS/battery) and fast streamed VPK `install`.
+- **Recommended:** `xob0t/vitacompanion` (`master`, synced with `devnoname120/vitacompanion` 1.13+), which combines upstream `panel on|off`, USB transport (`usb on|auto`), `kmod`/`umod`, native `screenshot`, and input recording with `perf` (foreground app status + external CPU/clocks/FPS/battery) and fast streamed VPK `install`.
 - **Stock upstream (`devnoname120/vitacompanion` 1.13+):** Also works out of the box. `device.Console` probes `help` once per session: when `install` is absent, it unpacks VPKs locally, uploads them, and calls stock `promote`; when `perf` is absent, `run.py` skips external `perf` polls (Radical's Vita host records per-core CPU load `cpu0..3_pct` and `batt_c` in `frames.tsv`, plus a `perf:` clocks/CPU/battery summary in `radical.log`).
 - **USB transport:** Enable `usb on` (or `usb auto`) on the Vita and list `"usb:auto"` or `"usb:COM4"` (or `"usb:/dev/ttyACM0"`) under `consoles` in [local-config.md](local-config.md) with its own lock file. All `device.py` / `run.py` commands work over USB without Wi-Fi.
 
