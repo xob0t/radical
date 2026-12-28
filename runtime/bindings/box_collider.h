@@ -21,6 +21,7 @@ public:
 #ifdef RADICAL_PHYSICS3D
     int32_t material_id = 0;
     bool material_instanced = false;
+    mutable uint32_t physics3d_slot_ = ~0u;
 #endif
 };
 

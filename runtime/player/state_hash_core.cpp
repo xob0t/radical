@@ -103,9 +103,9 @@ uint64_t hash_entries(const std::vector<Entry>& entries, KeyBy key) {
 std::string state_line(int frame, int step, uint64_t hash, size_t count) {
     char buf[96];
     if (step < 0)
-        std::snprintf(buf, sizeof buf, "STATE f=%d h=%016" PRIx64 " n=%zu", frame, hash, count);
+        std::snprintf(buf, sizeof buf, "STATE f=%d h=%016" PRIx64 " n=%" PRIu64, frame, hash, uint64_t(count));
     else
-        std::snprintf(buf, sizeof buf, "FIXED f=%d s=%d h=%016" PRIx64 " n=%zu", frame, step, hash, count);
+        std::snprintf(buf, sizeof buf, "FIXED f=%d s=%d h=%016" PRIx64 " n=%" PRIu64, frame, step, hash, uint64_t(count));
     return buf;
 }
 

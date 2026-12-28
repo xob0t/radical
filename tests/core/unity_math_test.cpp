@@ -154,6 +154,27 @@ void mathf() {
     }
 }
 
+void random_replay_state() {
+    um::RandomState st{};
+    expect(um::parse_random_state("00000000,00000001,Fedcba98,ffffffff", st) &&
+               st.s[0] == 0 && st.s[1] == 1 && st.s[2] == 0xfedcba98u && st.s[3] == 0xffffffffu,
+           "replay preserves unsigned state words in s0..s3 order");
+    const char* invalid[] = {
+        nullptr, "", "00000000,00000000,00000000,00000000", "00000001,00000002,00000003",
+        "00000001,00000002,00000003,00000004,00000005", "00000001,00000002,00000003,00000004 ",
+        "00000001,0000002,00000003,00000004", "000000001,00000002,00000003,00000004",
+        "00000001,00000002:00000003,00000004", "00000001,00000002,00000003,0000000g",
+        "0x000001,00000002,00000003,00000004", "+0000001,00000002,00000003,00000004",
+    };
+    for (const char* text : invalid) {
+        expect(!um::parse_random_state(text, st), "invalid replay state rejected");
+        expect(st.s[0] == 0 && st.s[1] == 1 && st.s[2] == 0xfedcba98u && st.s[3] == 0xffffffffu,
+               "rejected state leaves all four words unchanged");
+    }
+    expect(um::parse_random_state("00000000,00000000,00000000,00000001", st) && um::random_next(st) == 1,
+           "a single nonzero word suffices and parsing consumes no draws");
+}
+
 void random_tests() {
     um::RandomState a = um::random_seeded(42), b = um::random_seeded(42);
     bool same = true;
@@ -260,6 +281,7 @@ void edge_cases() {
 }  // namespace
 
 int main() {
+    random_replay_state();
     random_matches_unity();
     matrices();
     edge_cases();

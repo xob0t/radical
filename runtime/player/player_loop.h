@@ -61,6 +61,8 @@ void enter_fixed_update();
 void begin_fixed_step();
 void end_fixed_step();
 void end_fixed_steps();
+// True when managed code installed any custom PlayerLoop delegate.
+bool has_delegates();
 // Frame end: the managed systems after the last native system Radical stood at.
 void end_frame();
 // Logs what the game inserted and how often each managed system ran (end of the run).

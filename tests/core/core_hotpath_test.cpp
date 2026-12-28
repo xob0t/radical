@@ -25,6 +25,7 @@
 
 #include "bindings/managed_list.h"
 #include "bindings/marshal.h"
+#include "core/frame_workers.h"
 #include "core/object.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
@@ -1228,6 +1229,85 @@ int main() {
         retire_object(inst_b);
         retire_object(keep);
         retire_object(drop);
+        flush_graveyard();
+    }
+
+    // Engine Review H1: FrameWorkers::dispatch with active==0 (0 worker threads) must execute ALL items
+    // serially on worker_id 0 instead of dropping items 1..count-1.
+    {
+        struct ZeroWorkerCtx {
+            std::atomic<int> hits[7]{};
+            std::atomic<int> bad_worker{0};
+        } ctx;
+        FrameWorkers::set_max_workers_for_test(0);
+        expect(!FrameWorkers::available(), "FrameWorkers zero-worker override reports unavailable");
+        FrameWorkers::dispatch(&ctx, 7, [](void* raw, size_t i, uint32_t worker_id) {
+            auto& c = *static_cast<ZeroWorkerCtx*>(raw);
+            if (i < 7) c.hits[i].fetch_add(1, std::memory_order_relaxed);
+            if (worker_id != 0) c.bad_worker.fetch_add(1, std::memory_order_relaxed);
+        });
+        bool all_once = (ctx.bad_worker.load() == 0);
+        for (int i = 0; i < 7; ++i)
+            if (ctx.hits[i].load() != 1) all_once = false;
+        expect(all_once, "FrameWorkers zero-worker fallback runs every item 0..count-1 once on worker 0");
+        FrameWorkers::set_max_workers_for_test(-1);
+
+        struct NormalCtx {
+            std::atomic<int> hits[7]{};
+        } nctx;
+        FrameWorkers::dispatch(&nctx, 7, [](void* raw, size_t i, uint32_t) {
+            auto& c = *static_cast<NormalCtx*>(raw);
+            if (i < 7) c.hits[i].fetch_add(1, std::memory_order_relaxed);
+        });
+        bool normal_ok = true;
+        for (int i = 0; i < 7; ++i)
+            if (nctx.hits[i].load() != 1) normal_ok = false;
+        expect(normal_ok, "FrameWorkers restored automatic pool runs every item 0..count-1 once");
+        FrameWorkers::shutdown();
+    }
+
+    // Engine Review M1: AddComponent<RectTransform> replacing a Transform clears quiet flags before
+    // transferring children, propagates kBoneWatched onto replacement + ancestors, and bumps bone_tgen.
+    {
+        Transform* p = make_node("M1Parent", nullptr);
+        Transform* mid = make_node("M1Mid", p);
+        Transform* leaf = make_node("M1Leaf", mid);
+        leaf->world_cache_flags_ |= Transform::kTcacheWorldValid;
+        expect(leaf->mark_quiet_transform(), "M1: leaf marked quiet");
+        expect((mid->has_changed_flags_ & Transform::kSubtreeHasQuiet) != 0,
+               "M1: mid carries kSubtreeHasQuiet before RectTransform swap");
+        leaf->watch_skin_bone();
+        expect((mid->has_changed_flags_ & Transform::kBoneWatched) != 0 &&
+                   (p->has_changed_flags_ & Transform::kBoneWatched) != 0,
+               "M1: mid and parent carry kBoneWatched before RectTransform swap");
+
+        const uint64_t qt_before = quiet_transform_generation();
+        const uint64_t bt_before = bone_transform_generation();
+        GameObject* mid_go = mid->game_object;
+        auto* rt = static_cast<RectTransform*>(
+            player::add_component(mid_go, managed::classes.rect_transform));
+        expect(rt != nullptr && rt->game_object == mid_go, "M1: RectTransform replaced Transform");
+        expect(quiet_transform_generation() > qt_before,
+               "M1: RectTransform swap bumps quiet_transform_generation");
+        expect((leaf->has_changed_flags_ & (Transform::kQuietTransform | Transform::kSubtreeHasQuiet)) == 0 &&
+                   (rt->has_changed_flags_ & (Transform::kQuietTransform | Transform::kSubtreeHasQuiet)) == 0,
+               "M1: RectTransform swap clears quiet flags on replacement and transferred descendants");
+        expect(bone_transform_generation() > bt_before,
+               "M1: RectTransform swap bumps bone_transform_generation for watched subtree");
+        expect((rt->has_changed_flags_ & Transform::kBoneWatched) != 0 &&
+                   (p->has_changed_flags_ & Transform::kBoneWatched) != 0,
+               "M1: RectTransform swap propagates kBoneWatched onto replacement and ancestors");
+        const uint64_t bt_after_swap = bone_transform_generation();
+        rt->set_local_position({3.0f, 4.0f, 0.0f});
+        expect(bone_transform_generation() > bt_after_swap,
+               "M1: moving replacement RectTransform bumps bone_transform_generation");
+
+        retire_object(leaf->game_object);
+        retire_object(rt->game_object);
+        retire_object(p->game_object);
+        retire_object(leaf);
+        retire_object(rt);
+        retire_object(p);
         flush_graveyard();
     }
 

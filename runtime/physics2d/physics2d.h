@@ -403,6 +403,12 @@ void settings_changed();
 // or clobbering external script edits to Transform.
 void reset_interpolation();
 void fixed_update(float dt, double fixed_time = 0);
+// Split FixedUpdate helpers for overlapping disjoint Physics2D simulation on the main thread
+// while Physics3D runs PxScene::simulate() asynchronously on a background worker.
+bool has_fixed_step_work();
+bool shares_transform_with_3d_rigidbody();
+bool fixed_update_step_only(float dt, double fixed_time = 0);
+void fixed_update_dispatch_only();
 void frame_update(float dt, double time = 0);
 bool simulate(float dt, uint32_t layers = 0xffffffffu);
 // Physics2D.SyncTransforms: Transforms to bodies now.

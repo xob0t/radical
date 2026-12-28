@@ -472,6 +472,13 @@ bool collect_shader_cg_jobs(const render::ShaderData& sd, std::map<uint64_t, gfx
                     label += "]";
                 }
                 add_cg_job(jobs, v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
+                if (vert && cg->vertex.find("RADICAL_RIGID_VS") != std::string::npos &&
+                    std::find(extra.begin(), extra.end(), "RADICAL_RIGID_VS") == extra.end()) {
+                    std::vector<std::string> rextra = extra;
+                    rextra.emplace_back("RADICAL_RIGID_VS");
+                    const std::vector<std::string> rdefs = render::cg_defines(*cg, v.key, v.layout, rextra);
+                    add_cg_job(jobs, gfx::Stage::Vertex, label + " [RADICAL_RIGID_VS]", cg->vertex, rdefs);
+                }
             };
             auto maybe_emit_spot_cookie = [&](const render::ProgramVariant& ps, const render::CgProgram* cg) {
                 if (!cg || !cg->has_spot_cookie_variant) return;

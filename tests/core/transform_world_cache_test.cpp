@@ -228,6 +228,41 @@ void verify_all_queries_match_ref(const Transform* t, const char* label, float e
     }
 }
 
+void test_root_scale_projection() {
+    Transform root;
+    root.set_local_rotation({0.70710678f, 0, 0, 0.70710678f});
+    const Vector3 scale = root.lossy_scale();
+    // A quarter turn in single precision projects the Y and Z basis axes
+    // to two float steps above one, even with no parent.
+    constexpr float projected = 1.0f + 0x1p-22f;
+    expect(scale.x == 1 && scale.y == projected && scale.z == projected, "rotated root projects its basis");
+    Quaternion q;
+    Vector3 p, fused;
+    root.world_point_rot_lossy_scale({}, p, q, fused);
+    expect(fused.x == scale.x && fused.y == scale.y && fused.z == scale.z, "fused root scale matches lossyScale");
+    root.set_local_rotation({0, 0, 0, 1});
+    expect(root.lossy_scale().y == 1, "identity rotation restores the exact local scale");
+}
+
+void test_hierarchy_position_rounding() {
+    // A quarter turn in single precision leaves a residual of one ULP at
+    // this distance. The cached position must agree with the basis path.
+    Transform parent, child;
+    parent.set_local_rotation({-0.70710683f, 0, 0, 0.70710683f});
+    child.set_parent(&parent, false);
+    constexpr float residual = 0x1p-14f;
+    child.set_local_position({0, 0, 740});
+    expect(child.position().z == -residual, "distant child keeps Unity rotation rounding");
+    child.set_position({0, 740, 0});
+    expect(child.local_position.y == -residual, "inverse position applies the rotation correction first");
+    child.set_local_position({0, 0, 740});
+    Vector3 p, x, y, z;
+    Quaternion q;
+    child.world_pose_and_basis(p, q, x, y, z);
+    expect(p.z == -residual && child.position().z == p.z, "basis and position cache use the same rounding");
+    child.set_parent(nullptr, false);
+}
+
 void test_deep_12_bone_skeleton_and_partial_invalidation() {
     constexpr int kBones = 12;
     std::vector<Transform*> bones(kBones, nullptr);
@@ -601,6 +636,8 @@ int main() {
     expect(sizeof(Transform) <= 272, "sizeof(Transform) stays compact");
     std::printf("sizeof(Transform) = %zu bytes\n", sizeof(Transform));
 
+    test_root_scale_projection();
+    test_hierarchy_position_rounding();
     test_deep_12_bone_skeleton_and_partial_invalidation();
     test_very_deep_chain_heap_fallback();
     test_non_uniform_negative_sheared_and_singular_scales();

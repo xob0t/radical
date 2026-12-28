@@ -2459,6 +2459,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         auto* rt = new RectTransform();
         rt->managed_class = managed::classes.rect_transform;
         if (Transform* old = go->transform()) {
+            // Clear any quiet-transform marks on `old` and its descendants before transferring them so
+            // render/culling caches cannot retain stale quiet-generation assumptions across the swap.
+            old->clear_quiet_subtree();
+            const bool old_bone_watched = (old->has_changed_flags_ & Transform::kBoneWatched) != 0;
             rt->name = old->name;
             rt->local_position = old->local_position;
             rt->local_rotation = old->local_rotation;
@@ -2480,12 +2484,18 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             if (!rt->children.empty()) {
                 bump_transform_reparent_generation();
             }
+            bool need_bone_watch = old_bone_watched;
             for (Transform* ch : rt->children) {
                 if (ch) {
                     ch->parent = rt;
+                    if (ch->has_changed_flags_ & Transform::kBoneWatched) need_bone_watch = true;
                     ch->mark_world_pose_dirty();
                     ch->propagate_clean_hint_up();
                 }
+            }
+            if (need_bone_watch) {
+                rt->watch_skin_bone();
+                bump_bone_transform_generation();
             }
             rt->mark_transform_changed();
             rt->game_object = go;

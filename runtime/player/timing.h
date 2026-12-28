@@ -20,6 +20,12 @@
 // instead. Frame N then shows the same picture on every run and every machine (the host also
 // fixes the class libraries' random seeds then, see hosts/pc/main.cpp).
 //
+// RADICAL_FIXED_DT_AFTER_UPDATE=1 keeps the initial frame at time zero, matching
+// scripts that enable captureFramerate during their first Update. The deterministic
+// cadence then starts on frame 1. Frame numbering is unchanged.
+// RADICAL_UNSCALED_TRACE can supply recorded frame deltas and timestamps for
+// the unscaled clock independently of the deterministic simulation interval.
+//
 // RADICAL_VSYNC=<0..4> overrides vSyncCount for pacing, as a driver's vsync setting would.
 //
 // Legacy TimeManager assets store float seconds. Each scaled delta rounds to float and accumulates in double.
@@ -30,6 +36,7 @@
 #pragma once
 
 #include <cstdint>
+#include <iosfwd>
 
 namespace radical::player::timing {
 
@@ -42,6 +49,8 @@ void begin_frame(int frame); // sets the frame's time in player::state
 // begin_frame and directly by unit tests that drive synthetic frame deltas.
 // `ticks`, when given, is the delta in ticks (timing.h's top), for a delta a float can't hold exactly.
 void advance_frame_time(int frame, float unscaled_dt, int64_t ticks = -1);
+// Read one Update row after advancing the simulation. A bad row leaves both clocks untouched.
+bool apply_unscaled_sample(std::istream& input, double previous_time);
 // Fixed-step catch-up check following Unity's documented Time.fixedDeltaTime, Time.timeScale
 // and Time.maximumDeltaTime rules: evaluates the next step against state.time using the current
 // state.fixed_delta_time (rather than a timestamp pre-committed with the previous step's

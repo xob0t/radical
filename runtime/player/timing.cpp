@@ -5,10 +5,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "gfx/device.h"
@@ -22,6 +25,7 @@ namespace {
 double g_start = 0;                // platform::now() at init
 bool g_inited = false;
 bool g_fixed = false;
+std::ifstream g_unscaled_trace;
 int g_vsync_override = -1;        // RADICAL_VSYNC, like a driver's vsync override
 double g_fixed_step = 0;          // deterministic mode: seconds per frame (RADICAL_FIXED_DT=<n>, or the project's
                                   // fixedDeltaTime from the first frame on)
@@ -72,6 +76,13 @@ void init() {
         g_fixed = true;
         double v = std::atof(e);
         g_fixed_step = v > 1.0 ? 1.0 / v : 0.0;  // 0: the project's fixedDeltaTime, taken at the first frame
+        if (const char* file = std::getenv("RADICAL_UNSCALED_TRACE")) {
+            g_unscaled_trace.open(file);
+            if (!g_unscaled_trace) {
+                RERROR("time", "cannot open RADICAL_UNSCALED_TRACE");
+                std::_Exit(2);
+            }
+        }
     }
     if (const char* e = std::getenv("RADICAL_VSYNC"); e && *e) {
         g_vsync_override = std::clamp(std::atoi(e), 0, 4);
@@ -106,6 +117,24 @@ int present_interval() {
     return vsync_count();
 }
 
+bool apply_unscaled_sample(std::istream& input, double previous_time) {
+    std::string line;
+    if (!std::getline(input, line)) return false;
+    std::istringstream row(line);
+    row.imbue(std::locale::classic());
+    int update;
+    float delta;
+    double time;
+    auto separator = [&] { return row.peek() == ' ' || row.peek() == '\t'; };
+    if (!(row >> update) || update != state.frame_count || !separator() ||
+        !(row >> delta) || !separator() || !(row >> time) || !(row >> std::ws).eof() ||
+        !std::isfinite(delta) || delta < 0 || !std::isfinite(time) || time < previous_time)
+        return false;
+    state.unscaled_delta_time = delta;
+    state.unscaled_time = time;
+    return true;
+}
+
 void begin_frame(int frame) {
     if (!g_inited) init();
     const bool had_scene_load = g_scene_loaded;
@@ -114,7 +143,9 @@ void begin_frame(int frame) {
     float dt;
     int64_t ticks = -1;  // the frame's delta in ticks, when it isn't dt's
     if (frame == 0) g_next_deadline = t;
-    if (frame == 0 && !g_fixed) {
+    // A recorder that sets captureFramerate inside its first Update sees a regular
+    // startup frame before the first capture interval elapses.
+    if (frame == 0 && (!g_fixed || env_switch("RADICAL_FIXED_DT_AFTER_UPDATE", false))) {
         // Unity's first real-time frame: deltaTime reads its start-up delta (0.02 s), but time doesn't move, so one
         // FixedUpdate runs, at 0 (tests/conformance: Unity's player without captureFramerate).
         dt = 0;
@@ -152,7 +183,14 @@ void begin_frame(int frame) {
     const double real_dt = t - g_frame_start;
     g_frame_start = t;
     g_frame_excluded = 0;
+    const double previous_unscaled = state.unscaled_time;
     advance_frame_time(frame, dt, ticks);
+    // captureFramerate controls simulation, but a recorded Update may see a
+    // different wall interval. Never feed that interval to the fixed-step loop.
+    if (g_unscaled_trace.is_open() && !apply_unscaled_sample(g_unscaled_trace, previous_unscaled)) {
+        RERROR("time", "missing or invalid RADICAL_UNSCALED_TRACE row for Update %d", state.frame_count);
+        std::_Exit(2);
+    }
 
     // A line every 300 frames: real frame rate and FixedUpdate rate.
     if (frame == 1) {

@@ -11,12 +11,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
 
 #include "bindings/marshal.h"
 #include "core/det_math.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/unity_math.h"
 #include "player/player.h"
@@ -32,14 +34,21 @@ using render::Matrix4;
 namespace {
 
 // --- UnityEngine.Random -------------------------------------------------------------------------
-// One generator for the process, as Unity's. Unity seeds it from the clock at start-up; a
-// deterministic run (RADICAL_FIXED_DT) uses a fixed seed so frame N is the same on every run.
+// One generator per process. A replay may restore its initial words before the
+// first draw. Later Random.InitState and Random.state writes still take effect.
 um::RandomState& rng() {
     static um::RandomState st = [] {
-        int32_t seed = player::timing::deterministic()
-                           ? 0x5eed
-                           : int32_t(std::chrono::steady_clock::now().time_since_epoch().count());
-        return um::random_seeded(seed);
+        if (!player::timing::deterministic())
+            return um::random_seeded(int32_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const char* text = std::getenv("RADICAL_INITIAL_RANDOM_STATE");
+        if (!text) return um::random_seeded(0x5eed);
+        um::RandomState initial;
+        if (!um::parse_random_state(text, initial)) {
+            RERROR("random", "RADICAL_INITIAL_RANDOM_STATE requires four comma-separated eight-digit hex words, "
+                             "at least one nonzero");
+            std::_Exit(2);
+        }
+        return initial;
     }();
     return st;
 }

@@ -296,6 +296,29 @@ inline float linear_to_gamma(float v) {
 struct RandomState {
     uint32_t s[4];
 };
+
+// Replay format: the four state dump words in order. Parse into a temporary so
+// a malformed capture never replaces even part of a running generator.
+inline bool parse_random_state(const char* text, RandomState& out) {
+    if (!text) return false;
+    RandomState parsed{};
+    for (int i = 0; i < 4; ++i) {
+        if (i && *text++ != ',') return false;
+        for (int j = 0; j < 8; ++j) {
+            const char c = *text++;
+            uint32_t digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return false;
+            parsed.s[i] = (parsed.s[i] << 4) | digit;
+        }
+    }
+    if (*text || !(parsed.s[0] | parsed.s[1] | parsed.s[2] | parsed.s[3])) return false;
+    out = parsed;
+    return true;
+}
+
 RandomState random_seeded(int32_t seed);
 uint32_t random_next(RandomState& st);
 // How Unity turns one Xorshift word into floats (matched against values captured from Unity):

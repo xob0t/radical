@@ -618,6 +618,8 @@ void end_fixed_steps() {
     g_cursor = std::max(g_cursor, subtree_end(size_t(g)));
 }
 
+bool has_delegates() { return g_has_delegates; }
+
 void end_frame() {
     if (!g_has_delegates) return;
     run_range(g_cursor, g_active.size());

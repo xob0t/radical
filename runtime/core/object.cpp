@@ -281,14 +281,42 @@ void bump_epoch32_locked(std::atomic<uint32_t>& ep) noexcept {
 }
 std::atomic<uint64_t> g_object_retire_epoch{1};
 std::atomic<uint64_t> g_anim_retire_epoch{1};
+std::atomic<uint64_t> g_cull_retire_epoch{1};
 std::atomic<uint64_t> g_anim_asset_retire_epoch{1};
 std::atomic<uint64_t> g_sprite_retire_epoch{1};
+std::atomic<uint64_t> g_texture_asset_retire_epoch{1};
+std::atomic<uint64_t> g_physics3d_retire_epoch{1};
+
+constexpr bool is_physics3d_retire_class(ClassID cid) noexcept {
+    switch (cid) {
+        case ClassID::Transform:
+        case ClassID::RectTransform:
+        case ClassID::GameObject:
+        case ClassID::Rigidbody:
+        case ClassID::MeshCollider:
+        case ClassID::BoxCollider:
+        case ClassID::ConstantForce:
+        case ClassID::PhysicsMaterial:
+        case ClassID::SphereCollider:
+        case ClassID::CapsuleCollider:
+        case ClassID::CharacterController:
+        case ClassID::CharacterJoint:
+        case ClassID::Mesh:
+        case ClassID::MonoBehaviour:
+            return true;
+        default:
+            return false;
+    }
+}
 std::atomic<uint64_t> g_instance_id_change_epoch{1};
 std::atomic<uint64_t> g_compact_name_rename_epoch{1};
 std::atomic<uint64_t> g_compact_name_any_write_epoch{1};
 std::atomic<uint64_t> g_mesh_cull_epoch{1};
+std::atomic<uint64_t> g_cull_graveyard_epoch{1};
 std::atomic<uint64_t> g_live_classes_generation{1};
 std::atomic<uint64_t> g_managed_class_epoch{1};
+std::atomic<uint32_t> g_quiet_transform_gen{1};
+std::atomic<uint64_t> g_bone_transform_gen{1};
 
 template <size_t Bits>
 size_t hash_ptr_bits(const Object* p) {
@@ -715,7 +743,9 @@ Object::Object(ClassID id, DeferRegister)
       anim_bound(false),
       anim_shared(false),
       ui_transform_watched(false),
-      deferred_register_(true) {}
+      retired_(false),
+      deferred_register_(true),
+      cull_bound_(false) {}
 
 Object::Object(ClassID id)
     : class_id(id),
@@ -727,7 +757,9 @@ Object::Object(ClassID id)
       anim_bound(false),
       anim_shared(false),
       ui_transform_watched(false),
-      deferred_register_(false) {
+      retired_(false),
+      deferred_register_(false),
+      cull_bound_(false) {
     register_object();
 }
 
@@ -989,11 +1021,17 @@ void Object::begin_destroy() {
         g_live.erase(this);
         g_object_retire_epoch.fetch_add(1, std::memory_order_release);
         if (anim_bound || class_id == ClassID::Sprite) g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
+        if (cull_bound_) g_cull_retire_epoch.fetch_add(1, std::memory_order_release);
         if (class_id == ClassID::AnimationClip || class_id == ClassID::AnimatorController ||
-            class_id == ClassID::AnimatorOverrideController) {
+            class_id == ClassID::AnimatorOverrideController || class_id == ClassID::Avatar) {
             g_anim_asset_retire_epoch.fetch_add(1, std::memory_order_release);
         } else if (class_id == ClassID::Sprite) {
             g_sprite_retire_epoch.fetch_add(1, std::memory_order_release);
+        } else if (class_id == ClassID::Texture2D || class_id == ClassID::Cubemap) {
+            g_texture_asset_retire_epoch.fetch_add(1, std::memory_order_release);
+        }
+        if (is_physics3d_retire_class(class_id)) {
+            g_physics3d_retire_epoch.fetch_add(1, std::memory_order_release);
         }
         if (on_main) {
             evict_main_live(this);
@@ -1225,7 +1263,30 @@ void flush_graveyard() {
             dead.swap(g_graveyard);
             g_graveyard_count.store(0, std::memory_order_release);
         }
+        bool any_cull_class = false;
+        bool any_cull_bound = false;
+        for (Object* o : dead) {
+            if (!o) continue;
+            if (o->is_cull_bound()) any_cull_bound = true;
+            if (!any_cull_class) {
+                switch (o->class_id) {
+                    case ClassID::Transform:
+                    case ClassID::RectTransform:
+                    case ClassID::GameObject:
+                    case ClassID::Mesh:
+                    case ClassID::MeshFilter:
+                    case ClassID::Sprite:
+                        any_cull_class = true;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (any_cull_class && any_cull_bound) break;
+        }
         g_graveyard_flush_epoch.fetch_add(1, std::memory_order_release);
+        if (any_cull_class) g_cull_graveyard_epoch.fetch_add(1, std::memory_order_release);
+        if (any_cull_bound) g_cull_retire_epoch.fetch_add(1, std::memory_order_release);
         for (Object* o : dead) delete o;
     }
     // Drain again in case an Object destructor (e.g. ParticleSystem -> Curve) retired native handles.
@@ -1234,6 +1295,8 @@ void flush_graveyard() {
 }
 
 size_t graveyard_size() { return g_graveyard_count.load(std::memory_order_acquire); }
+
+uint64_t cull_graveyard_epoch() noexcept { return g_cull_graveyard_epoch.load(std::memory_order_acquire); }
 
 uint64_t graveyard_flush_epoch() noexcept { return g_graveyard_flush_epoch.load(std::memory_order_acquire); }
 
@@ -1483,6 +1546,8 @@ void Transform::unlink_transform() {
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
         mark_world_pose_dirty();
+        if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
+        if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
         if (!self_destroying) {
             mark_transform_changed();
             bump_transform_reparent_generation();
@@ -1521,6 +1586,8 @@ void Transform::unlink_transform() {
             if (child->physics_subtree_count > 0) adjust_physics_subtree_count(-int32_t(child->physics_subtree_count));
             child->parent = nullptr;
             child->mark_world_pose_dirty();
+            if (child->has_changed_flags_ & kSubtreeHasQuiet) child->clear_quiet_subtree_slow();
+            if (child->has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
             if (!child->destroying && (!child->game_object || !child->game_object->destroying))
                 child->mark_transform_changed();
         }
@@ -1544,6 +1611,8 @@ void Transform::on_retire() {
     render_world_slot = ~uint32_t(0);
     render_world_epoch = 0;
     world_cache_flags_ &= ~kTcacheWorldValid;
+    if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
+    if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
     unlink_transform();
     Component::on_retire();
 }
@@ -1919,7 +1988,7 @@ static Quaternion compose_rotation(const Quaternion& p, const Quaternion& q) {
 }
 
 void Transform::mark_has_changed_slow() noexcept {
-    has_changed_flags_ = kHasChanged;
+    has_changed_flags_ = uint8_t((has_changed_flags_ & ~kSubtreeHasCleanChanged) | kHasChanged);
     if (children.empty()) return;
     Transform* small[64];
     std::vector<Transform*> big;
@@ -1943,7 +2012,7 @@ void Transform::mark_has_changed_slow() noexcept {
     };
     for (Transform* ch : children) {
         if (ch && (ch->has_changed_flags_ & kSubtreeHasCleanChanged)) {
-            ch->has_changed_flags_ = kHasChanged;
+            ch->has_changed_flags_ = uint8_t((ch->has_changed_flags_ & ~kSubtreeHasCleanChanged) | kHasChanged);
             if (!ch->children.empty()) push(ch);
         }
     }
@@ -1957,7 +2026,76 @@ void Transform::mark_has_changed_slow() noexcept {
         }
         for (Transform* ch : cur->children) {
             if (ch && (ch->has_changed_flags_ & kSubtreeHasCleanChanged)) {
-                ch->has_changed_flags_ = kHasChanged;
+                ch->has_changed_flags_ = uint8_t((ch->has_changed_flags_ & ~kSubtreeHasCleanChanged) | kHasChanged);
+                if (!ch->children.empty()) push(ch);
+            }
+        }
+    }
+}
+
+uint32_t quiet_transform_generation() noexcept {
+    return g_quiet_transform_gen.load(std::memory_order_relaxed);
+}
+
+void bump_quiet_transform_generation() noexcept {
+    uint32_t cur = g_quiet_transform_gen.load(std::memory_order_relaxed);
+    uint32_t next;
+    do {
+        next = cur + 1u;
+        if (next == 0u) next = 1u;
+    } while (!g_quiet_transform_gen.compare_exchange_weak(cur, next, std::memory_order_relaxed));
+}
+
+uint64_t bone_transform_generation() noexcept {
+    return g_bone_transform_gen.load(std::memory_order_relaxed);
+}
+
+void bump_bone_transform_generation() noexcept {
+    g_bone_transform_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Transform::clear_quiet_subtree_slow() noexcept {
+    constexpr uint8_t kClearMask = uint8_t(~(kQuietTransform | kSubtreeHasQuiet));
+    has_changed_flags_ = uint8_t((has_changed_flags_ & kClearMask) | kQuietBanned);
+    bump_quiet_transform_generation();
+    if (children.empty()) return;
+    Transform* small[64];
+    std::vector<Transform*> big;
+    bool using_big = false;
+    size_t sp = 0;
+    auto push = [&](Transform* node) noexcept {
+        if (!using_big && sp < 64) {
+            small[sp++] = node;
+            return;
+        }
+        try {
+            if (!using_big) {
+                big.assign(small, small + sp);
+                using_big = true;
+            }
+            big.push_back(node);
+        } catch (...) {
+            for (Transform* ch : node->children)
+                if (ch && (ch->has_changed_flags_ & kSubtreeHasQuiet)) ch->clear_quiet_subtree_slow();
+        }
+    };
+    for (Transform* ch : children) {
+        if (ch && (ch->has_changed_flags_ & kSubtreeHasQuiet)) {
+            ch->has_changed_flags_ &= kClearMask;
+            if (!ch->children.empty()) push(ch);
+        }
+    }
+    while (using_big ? !big.empty() : (sp > 0)) {
+        Transform* cur;
+        if (using_big) {
+            cur = big.back();
+            big.pop_back();
+        } else {
+            cur = small[--sp];
+        }
+        for (Transform* ch : cur->children) {
+            if (ch && (ch->has_changed_flags_ & kSubtreeHasQuiet)) {
+                ch->has_changed_flags_ &= kClearMask;
                 if (!ch->children.empty()) push(ch);
             }
         }
@@ -2011,6 +2149,18 @@ void Transform::mark_world_pose_dirty_slow() noexcept {
     }
 }
 
+// Transform hierarchy positions add the input vector after the rotation
+// correction. Folding that addition into the matrix diagonal rounds the
+// local coordinates differently for distant points under a rotated parent.
+static Vector3 rotate_hierarchy_point(const Quaternion& q, const Vector3& v) {
+    const float x = q.x * 2, y = q.y * 2, z = q.z * 2;
+    const float xx = q.x * x, yy = q.y * y, zz = q.z * z, xy = q.x * y, xz = q.x * z, yz = q.y * z;
+    const float wx = q.w * x, wy = q.w * y, wz = q.w * z;
+    return {v.x + ((xy - wz) * v.y + (xz + wy) * v.z - (yy + zz) * v.x),
+            v.y + ((xy + wz) * v.x + (yz - wx) * v.z - (xx + zz) * v.y),
+            v.z + ((xz - wy) * v.x + (yz + wx) * v.y - (xx + yy) * v.z)};
+}
+
 void Transform::ensure_world_pose_slow() const noexcept {
     Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
     Quaternion q = local_rotation;
@@ -2026,7 +2176,7 @@ void Transform::ensure_world_pose_slow() const noexcept {
             p.z *= ps.z;
         }
         const bool has_rot = (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f);
-        if (has_rot) p = rotate(pq, p);
+        if (has_rot) p = rotate_hierarchy_point(pq, p);
         const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         p.x += lp.x;
         p.y += lp.y;
@@ -2063,7 +2213,7 @@ void Transform::ensure_world_basis_slow() const noexcept {
         p.x *= ps.x;
         p.y *= ps.y;
         p.z *= ps.z;
-        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
+        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate_hierarchy_point(pq, p);
         const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
         p.x += lp.x;
         p.y += lp.y;
@@ -2123,7 +2273,10 @@ static Vector3 inverse_local(const Transform* t, Vector3 v) {
         v = {v.x - lp.x, v.y - lp.y, v.z - lp.z};
     }
     const Quaternion& q = t->local_rotation;
-    if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) v = rotate(quat_inverse(q), v);
+    if (q.x != 0.0f || q.y != 0.0f || q.z != 0.0f) {
+        const Quaternion inv = quat_inverse(q);
+        v = Point ? rotate_hierarchy_point(inv, v) : rotate(inv, v);
+    }
     const Vector3& s = t->local_scale;
     if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) v = divide_scale(v, s);
     return v;
@@ -2334,6 +2487,8 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
 #endif
     parent = new_parent;
     mark_world_pose_dirty();
+    if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
+    if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
     bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
     if (notify_p3d) notify_physics3d_reparent(this, old_parent);
@@ -2343,6 +2498,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
 #ifdef RADICAL_PHYSICS3D
         if (physics3d_watched) parent->watch_physics3d();
 #endif
+        if (has_changed_flags_ & kBoneWatched) parent->watch_skin_bone();
         parent->children.push_back(this);
         parent->bump_subtree_structure();
         propagate_clean_hint_up();
@@ -2454,10 +2610,17 @@ void bump_anim_write_epoch(AnimWriteDomain d) noexcept {
 }
 
 uint64_t anim_retire_epoch() noexcept { return g_anim_retire_epoch.load(std::memory_order_acquire); }
+uint64_t cull_retire_epoch() noexcept { return g_cull_retire_epoch.load(std::memory_order_acquire); }
 
 uint64_t anim_asset_retire_epoch() noexcept { return g_anim_asset_retire_epoch.load(std::memory_order_acquire); }
 
 uint64_t sprite_retire_epoch() noexcept { return g_sprite_retire_epoch.load(std::memory_order_acquire); }
+
+uint64_t texture_asset_retire_epoch() noexcept {
+    return g_texture_asset_retire_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t physics3d_retire_epoch() noexcept { return g_physics3d_retire_epoch.load(std::memory_order_acquire); }
 
 uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_relaxed); }
 
@@ -2550,6 +2713,11 @@ void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
 void Transform::attach_parent_direct(Transform* new_parent) noexcept {
     parent = new_parent;
     mark_world_pose_dirty();
+    if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
+    if (has_changed_flags_ & kBoneWatched) {
+        bump_bone_transform_generation();
+        if (new_parent) new_parent->watch_skin_bone();
+    }
     if (new_parent) {
         if (physics_subtree_count > 0) new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
         propagate_clean_hint_up();
@@ -2961,11 +3129,17 @@ bool set_instance_id(Object* o, int32_t instance_id) {
     o->instance_id = instance_id;
     g_object_retire_epoch.fetch_add(1, std::memory_order_release);
     g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
+    if (o->is_cull_bound()) g_cull_retire_epoch.fetch_add(1, std::memory_order_release);
     if (o->class_id == ClassID::AnimationClip || o->class_id == ClassID::AnimatorController ||
-        o->class_id == ClassID::AnimatorOverrideController) {
+        o->class_id == ClassID::AnimatorOverrideController || o->class_id == ClassID::Avatar) {
         g_anim_asset_retire_epoch.fetch_add(1, std::memory_order_release);
     } else if (o->class_id == ClassID::Sprite) {
         g_sprite_retire_epoch.fetch_add(1, std::memory_order_release);
+    } else if (o->class_id == ClassID::Texture2D || o->class_id == ClassID::Cubemap) {
+        g_texture_asset_retire_epoch.fetch_add(1, std::memory_order_release);
+    }
+    if (is_physics3d_retire_class(o->class_id)) {
+        g_physics3d_retire_epoch.fetch_add(1, std::memory_order_release);
     }
     g_instance_id_change_epoch.fetch_add(1, std::memory_order_release);
     if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);

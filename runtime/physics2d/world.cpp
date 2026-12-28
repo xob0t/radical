@@ -5074,6 +5074,113 @@ void reset_interpolation() {
     }
 }
 
+namespace {
+bool g_overlap_pending_dispatch = false;
+uint64_t g_overlap_tf_gen = ~uint64_t(0);
+uint64_t g_overlap_rb3d_gen = ~uint64_t(0);
+uint64_t g_overlap_rb2d_gen = ~uint64_t(0);
+uint64_t g_overlap_col2d_gen = ~uint64_t(0);
+bool g_overlap_shares_rb3d = false;
+
+bool transform_has_rb3d_ancestor(Transform* t) {
+    for (; t; t = t->parent) {
+        GameObject* go = t->game_object;
+        if (!go) continue;
+        for (Component* c : go->components) {
+            if (c && c->class_id == ClassID::Rigidbody && !c->destroyed && !c->destroying) return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+bool has_fixed_step_work() {
+    return settings().simulation_mode == 0 && (g_world != nullptr || !g_bodies.empty() || !g_colliders.empty());
+}
+
+bool shares_transform_with_3d_rigidbody() {
+    if (g_bodies.empty() && g_colliders.empty()) return false;
+    const uint64_t tf_gen = transform_reparent_generation();
+    const uint64_t rb3d_gen = class_generation(ClassID::Rigidbody);
+    const uint64_t rb2d_gen = class_generation(ClassID::Rigidbody2D);
+    const uint64_t col2d_gen = class_generation(ClassID::BoxCollider2D) ^
+                               (class_generation(ClassID::CircleCollider2D) << 1) ^
+                               (class_generation(ClassID::PolygonCollider2D) << 2) ^
+                               (class_generation(ClassID::CapsuleCollider2D) << 3) ^
+                               (class_generation(ClassID::EdgeCollider2D) << 4) ^
+                               (class_generation(ClassID::CompositeCollider2D) << 5);
+    if (tf_gen == g_overlap_tf_gen && rb3d_gen == g_overlap_rb3d_gen &&
+        rb2d_gen == g_overlap_rb2d_gen && col2d_gen == g_overlap_col2d_gen) {
+        return g_overlap_shares_rb3d;
+    }
+    bool shared = false;
+    for (Rigidbody2D* b : g_bodies) {
+        if (!b || !alive(b) || !b->game_object) continue;
+        if (transform_has_rb3d_ancestor(b->game_object->transform())) {
+            shared = true;
+            break;
+        }
+    }
+    if (!shared) {
+        for (Collider2D* c : g_colliders) {
+            if (!c || !alive(c) || !c->game_object) continue;
+            if (transform_has_rb3d_ancestor(c->game_object->transform())) {
+                shared = true;
+                break;
+            }
+        }
+    }
+    g_overlap_tf_gen = tf_gen;
+    g_overlap_rb3d_gen = rb3d_gen;
+    g_overlap_rb2d_gen = rb2d_gen;
+    g_overlap_col2d_gen = col2d_gen;
+    g_overlap_shares_rb3d = shared;
+    return shared;
+}
+
+bool fixed_update_step_only(float dt, double fixed_time) {
+    g_overlap_pending_dispatch = false;
+    if (settings().simulation_mode != 0) return false;
+    if (g_stepping) {
+        RWARN("physics2d", "Physics2D.Simulate called while the world is stepping; ignored");
+        return false;
+    }
+    if (!g_world && g_bodies.empty() && g_colliders.empty()) return false;
+    if (!(dt > 0)) return false;
+    static profile::Counter* p_fixed = nullptr;
+    profile::Scope timed(physics_counter(p_fixed, "physics2d: fixed_update"));
+    ensure_world();
+    g_stepping = true;
+    sync(true, true);
+    refresh_live();
+    if (g_live_bodies.empty() && g_live_colliders.empty() && g_pairs.empty() && g_broken_joints.empty() &&
+        !event_hash_mode()) {
+        g_events.clear();
+        g_step_cols.clear();
+        invalidate_step_cols();
+        g_any_interp_displayed = false;
+        g_prep_serial++;
+        g_stepping = false;
+        g_step_time = fixed_time;
+        g_step_dt = dt;
+        return false;
+    }
+    step(dt, g_settings.simulation_layers);
+    g_step_time = fixed_time;
+    g_step_dt = dt;
+    g_overlap_pending_dispatch = true;
+    return true;
+}
+
+void fixed_update_dispatch_only() {
+    if (!g_overlap_pending_dispatch) return;
+    g_overlap_pending_dispatch = false;
+    static profile::Counter* p_fixed = nullptr;
+    profile::Scope timed(physics_counter(p_fixed, "physics2d: fixed_update"));
+    dispatch();
+    g_stepping = false;
+}
+
 void fixed_update(float dt, double fixed_time) {
     if (settings().simulation_mode != 0) return;
     static profile::Counter* p_fixed = nullptr;

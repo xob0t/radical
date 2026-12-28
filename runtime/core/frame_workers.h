@@ -15,6 +15,8 @@ struct FrameWorkers {
     static unsigned count();
     static void dispatch(void* work, size_t count, Task execute);
     static void shutdown();
+    // Tests: override worker count cap (-1 restores automatic detection; 0 forces serial fallback).
+    static void set_max_workers_for_test(int limit);
 };
 
 }  // namespace radical

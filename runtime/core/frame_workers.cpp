@@ -9,6 +9,8 @@
 namespace radical {
 namespace {
 
+std::atomic<int> g_max_workers_override{-1};
+
 class Pool {
     using Thread = platform::NativeThread;
     struct Worker {
@@ -46,8 +48,8 @@ class Pool {
         }
     }
 
-    void wake_all() {
-        for (unsigned i = 0; i < count_; ++i) {
+    void wake_n(unsigned active) {
+        for (unsigned i = 0; i < active; ++i) {
             workers_[i].requested.store(true, std::memory_order_release);
             workers_[i].wake.notify();
         }
@@ -62,6 +64,8 @@ public:
         const unsigned cores = std::thread::hardware_concurrency();
         limit = cores > 1 ? std::min(limit, cores - 1) : 0;
 #endif
+        const int override_limit = g_max_workers_override.load(std::memory_order_relaxed);
+        if (override_limit >= 0) limit = std::min<unsigned>(FrameWorkers::max_workers, unsigned(override_limit));
         for (unsigned i = 0; i < limit; ++i) {
             Worker& w = workers_[i];
             if (!w.thread.start(i ? "radical_frame2" : "radical_frame1", [this, &w, i] { run(w, i + 1); },
@@ -73,17 +77,26 @@ public:
 
     ~Pool() {
         stopping_ = true;
-        wake_all();
+        wake_n(count_);
         for (unsigned i = 0; i < count_; ++i) workers_[i].thread.join();
     }
 
     void dispatch(void* work, size_t count, FrameWorkers::Task execute) {
+        if (count == 0) return;
+        // Wake only as many workers as can actually claim work beyond caller's own slot.
+        // Worker 0 (radical_frame1) is pinned to lightly loaded Core 1 on Vita, keeping
+        // 2-item dispatches off audio-decoder-heavy Core 2 (radical_frame2).
+        const unsigned active = count > 1 ? std::min<unsigned>(count_, unsigned(count - 1)) : 0u;
+        if (active == 0) {
+            for (size_t i = 0; i < count; ++i) execute(work, i, 0);
+            return;
+        }
         work_ = work;
         work_count_ = count;
         execute_ = execute;
         next_.store(0, std::memory_order_relaxed);
-        remaining_.store(count_, std::memory_order_relaxed);
-        wake_all();
+        remaining_.store(active, std::memory_order_relaxed);
+        wake_n(active);
         claim(0);
         while (remaining_.load(std::memory_order_acquire)) done_.wait();
     }
@@ -105,5 +118,10 @@ void FrameWorkers::dispatch(void* work, size_t count, Task execute) {
 }
 
 void FrameWorkers::shutdown() { pool.reset(); }
+
+void FrameWorkers::set_max_workers_for_test(int limit) {
+    g_max_workers_override.store(limit, std::memory_order_relaxed);
+    pool.reset();
+}
 
 }  // namespace radical

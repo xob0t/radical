@@ -49,6 +49,10 @@ void note_compact_name_write(bool was_nonempty) noexcept;
 // mesh AABBs without chasing MeshFilter or Mesh pointers on every camera cull.
 uint64_t mesh_cull_epoch() noexcept;
 void bump_mesh_cull_epoch() noexcept;
+// Monotonic epoch bumped by flush_graveyard() only when an object class referenced by renderer
+// CullCaches (Transform, RectTransform, GameObject, Mesh, MeshFilter, Sprite) is freed, so
+// unrelated per-frame frees (e.g. temporary RenderTextures, Materials) keep CullCaches warm.
+uint64_t cull_graveyard_epoch() noexcept;
 
 // Compact interned nullable string for Object::name: 1 pointer (8 B x64 / 4 B ARMv7), zero
 // heap allocations when empty (attached Components share their GameObject's name), and ref-counted
@@ -289,12 +293,20 @@ protected:
     Object(ClassID class_id, DeferRegister);
     void register_object();
     void begin_destroy();
-    bool retired_ = false;
+    // Main-thread-only lifecycle/cache-ref flags packed into one byte so sizeof(Object) stays 64 bytes.
+    bool retired_ : 1;
+    bool deferred_register_ : 1;
+    // True once cached as a raw Object* by Animator, Skinning, MeshRenderer, or Canvas caches;
+    // retiring, re-IDing, or flushing such an object advances cull_retire_epoch() so unrelated flushes never wipe caches.
+    bool cull_bound_ : 1;
+
+public:
+    void mark_cull_bound() noexcept { cull_bound_ = true; }
+    bool is_cull_bound() const noexcept { return cull_bound_; }
 
 private:
     friend void retire_object(Object* o);
     friend void note_object_reclassified(Object* o) noexcept;
-    bool deferred_register_ = false;
     std::atomic<bool> registered_{false};
 };
 // On x64 Object is currently exactly 64 bytes (0 bytes of headroom with class_index); adding a
@@ -336,11 +348,19 @@ void bump_anim_write_epoch(AnimWriteDomain d) noexcept;
 // Monotonic counter bumped only when an anim_bound object or a Sprite asset is retired/destroyed
 // (unrelated GameObject/bullet/VFX destroys do not invalidate Animator unchanged-write caches).
 uint64_t anim_retire_epoch() noexcept;
-// Monotonic counter bumped only when an AnimationClip, AnimatorController, or AnimatorOverrideController
-// is retired/destroyed or changes instance_id (unrelated scene destroys never invalidate controller/clip caches).
+uint64_t cull_retire_epoch() noexcept;
+// Monotonic counter bumped only when an AnimationClip, AnimatorController, AnimatorOverrideController, or Avatar
+// is retired/destroyed or changes instance_id (unrelated scene destroys never invalidate controller/clip/avatar caches).
 uint64_t anim_asset_retire_epoch() noexcept;
 // Monotonic counter bumped only when a Sprite asset is retired/destroyed or changes instance_id.
 uint64_t sprite_retire_epoch() noexcept;
+// Monotonic counter bumped only when a Texture2D or Cubemap is retired/destroyed or changes instance_id
+// (temporary RenderTexture destroys never invalidate Texture2D/Cubemap caches).
+uint64_t texture_asset_retire_epoch() noexcept;
+// Monotonic counter bumped only when a Physics3D-relevant object (Transform, GameObject, Rigidbody, Collider,
+// CharacterController, CharacterJoint, ConstantForce, PhysicsMaterial, Mesh, or MonoBehaviour) is retired/destroyed
+// or changes instance_id (unrelated RenderTexture/Material/Audio destroys never invalidate physics3d caches).
+uint64_t physics3d_retire_epoch() noexcept;
 inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from_animator = false) noexcept {
     if (!o) return;
     if (from_animator ? o->anim_shared : o->anim_bound) bump_anim_write_epoch(d);
@@ -349,6 +369,14 @@ inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from
 // Incremented whenever a Transform or RectTransform changes pose, scale, rect layout, or parent.
 uint64_t transform_change_generation() noexcept;
 uint64_t bump_transform_change_generation() noexcept;
+// Incremented only when a Transform previously marked quiet (stationary across render culls) or one
+// of its ancestors moves, reparents, or retires (skips 0 so zero-initialized caches never match).
+uint32_t quiet_transform_generation() noexcept;
+void bump_quiet_transform_generation() noexcept;
+// Incremented only when a bone/root Transform watched by a SkinnedMeshRenderer (or any ancestor)
+// moves, reparents, or retires.
+uint64_t bone_transform_generation() noexcept;
+void bump_bone_transform_generation() noexcept;
 // First of a contiguous range for a callback-free run of Animator TRS writes.
 uint64_t reserve_transform_versions(size_t count) noexcept;
 // Incremented whenever a Transform bearing (or ancestor of) a Physics2D component changes, or when a Physics2D
@@ -464,7 +492,11 @@ public:
         transform_version = version;
         mark_world_pose_dirty();
         has_changed_flags_ |= kHasChanged;
-        if (__builtin_expect((has_changed_flags_ & kSubtreeHasCleanChanged) != 0, 0)) mark_has_changed_slow();
+        if (__builtin_expect((has_changed_flags_ & kTransformChangeSlowMask) != 0, 0)) {
+            if (has_changed_flags_ & kSubtreeHasCleanChanged) mark_has_changed_slow();
+            if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
+            if (has_changed_flags_ & kBoneWatched) bump_bone_transform_generation();
+        }
 #ifdef RADICAL_PHYSICS3D
         if (physics3d_watched && physics3d_dirty_slot == ~uint32_t(0)) mark_physics3d_dirty();
 #endif
@@ -579,12 +611,44 @@ public:
     static constexpr uint8_t kTcacheWorldValid = 1u << 6;
     static constexpr uint8_t kAnimatorCameraValid = 1u << 7;
     mutable uint8_t world_cache_flags_ = 0;
-    // Transform.hasChanged state + subtree hint (fits in trailing 1-byte padding before cached_world_pos_).
+    // Transform.hasChanged state + subtree hints (fits in trailing 1-byte padding before cached_world_pos_).
     // Invariant: if any node in this subtree has kHasChanged == 0, kSubtreeHasCleanChanged is set on
     // that node and every ancestor up to the root so mark_transform_changed_impl() skips clean walks in O(1).
+    // Invariant: if any node has kQuietTransform, kSubtreeHasQuiet is set on that node and every ancestor up
+    // to the root; any move/reparent/retire clears the subtree and bumps quiet_transform_generation().
+    // Invariant: if any node has kBoneWatched, every ancestor up to the root has kBoneWatched.
     static constexpr uint8_t kHasChanged = 1u << 0;
     static constexpr uint8_t kSubtreeHasCleanChanged = 1u << 1;
-    uint8_t has_changed_flags_ = kHasChanged;
+    static constexpr uint8_t kQuietTransform = 1u << 2;
+    static constexpr uint8_t kSubtreeHasQuiet = 1u << 3;
+    static constexpr uint8_t kBoneWatched = 1u << 4;
+    static constexpr uint8_t kQuietBanned = 1u << 5;
+    static constexpr uint8_t kTransformChangeSlowMask =
+        kSubtreeHasCleanChanged | kQuietTransform | kSubtreeHasQuiet | kBoneWatched;
+    mutable uint8_t has_changed_flags_ = kHasChanged;
+
+    bool mark_quiet_transform() const noexcept {
+        if (!(world_cache_flags_ & kTcacheWorldValid)) return false;
+        if (has_changed_flags_ & kQuietTransform) return true;
+        if (has_changed_flags_ & kQuietBanned) return false;
+        for (const Transform* cur = parent; cur; cur = cur->parent) {
+            if (cur->has_changed_flags_ & kQuietBanned) return false;
+        }
+        has_changed_flags_ |= kQuietTransform | kSubtreeHasQuiet;
+        for (const Transform* cur = parent; cur && !(cur->has_changed_flags_ & kSubtreeHasQuiet);
+             cur = cur->parent) {
+            cur->has_changed_flags_ |= kSubtreeHasQuiet;
+        }
+        return true;
+    }
+    void clear_quiet_subtree() noexcept {
+        if (has_changed_flags_ & kSubtreeHasQuiet) clear_quiet_subtree_slow();
+    }
+    void watch_skin_bone() const noexcept {
+        for (const Transform* cur = this; cur && !(cur->has_changed_flags_ & kBoneWatched); cur = cur->parent) {
+            cur->has_changed_flags_ |= kBoneWatched;
+        }
+    }
     // Hierarchical lazy world-space transform cache: world position & rotation (kWorldPoseValid)
     // and world linear basis columns x, y, z (kWorldBasisValid).
     mutable Vector3 cached_world_pos_{0, 0, 0};
@@ -605,6 +669,7 @@ protected:
 private:
     void mark_world_pose_dirty_slow() noexcept;
     void mark_has_changed_slow() noexcept;
+    void clear_quiet_subtree_slow() noexcept;
     void ensure_world_pose_slow() const noexcept;
     void ensure_world_basis_slow() const noexcept;
     Vector3 lossy_scale_from_cache() const noexcept;

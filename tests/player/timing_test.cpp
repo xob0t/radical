@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <vector>
 
 #include "test_env.h"
@@ -34,6 +35,7 @@ bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
 
 int main() {
     radical::test::set_env("RADICAL_FIXED_DT", "1");
+    radical::test::set_env("RADICAL_FIXED_DT_AFTER_UPDATE", "0");
     state.fixed_delta_time = 0.016f;  // the project's Fixed Timestep when no game is open
     state.time_scale = 1;
     player::timing::init();
@@ -105,6 +107,49 @@ int main() {
         state.in_fixed_update = false;
         state.fixed_steps = 0;
     };
+
+    // Enabling captureFramerate from Update leaves the first frame at time zero.
+    radical::test::set_env("RADICAL_FIXED_DT_AFTER_UPDATE", "1");
+    reset_clock(0.016f);
+    player::timing::begin_frame(0);
+    expect(state.frame_count == 1 && state.time == 0 && state.unscaled_time == 0 &&
+               near(state.delta_time, .02) && near(state.unscaled_delta_time, .02) && drain_steps() == 1,
+           "capture from Update starts at zero with the usual startup delta");
+    player::timing::begin_frame(1);
+    expect(state.frame_count == 2 && near(state.time, .016) && near(state.unscaled_time, .016) &&
+               near(state.delta_time, .016) && drain_steps() == 1,
+           "capture from Update advances on the next frame");
+    radical::test::set_env("RADICAL_FIXED_DT_AFTER_UPDATE", "0");
+
+    // A recorder can observe variable unscaled intervals at a fixed simulation rate.
+    {
+        reset_clock(0.016f);
+        std::istringstream samples("1\t0.6\t0.6\r\n2 1.5 2.1\n3 0 2.1");
+        player::timing::begin_frame(0);
+        expect(player::timing::apply_unscaled_sample(samples, 0) && near(state.unscaled_delta_time, .6) &&
+                   near(player::timing::realtime_since_startup(), .6) && near(state.time, .016) && drain_steps() == 2,
+               "recorded startup time does not add physics steps");
+        state.time_scale = 0;
+        player::timing::begin_frame(1);
+        expect(player::timing::apply_unscaled_sample(samples, .6) && near(state.unscaled_delta_time, 1.5) &&
+                   near(state.unscaled_time, 2.1) && state.delta_time == 0 && near(state.time, .016) && drain_steps() == 0,
+               "the recorded wall clock keeps running while paused");
+        player::timing::begin_frame(2);
+        expect(player::timing::apply_unscaled_sample(samples, 2.1) && state.unscaled_delta_time == 0,
+               "an equal timestamp without a final newline is valid");
+        player::timing::begin_frame(3);
+        const double previous = state.unscaled_time;
+        const float delta = state.unscaled_delta_time;
+        bool rejected = !player::timing::apply_unscaled_sample(samples, 2.1);
+        for (const char* bad : {"3 1 3", "5 1 3", "4 -1 3", "4 1 2", "4 1 inf", "4 nan 3",
+                                "4 1e99 3", "4.0 3", "4 1.0.2", "4 1\n3", "4 1 3 junk", ""}) {
+            std::istringstream row(bad);
+            if (player::timing::apply_unscaled_sample(row, 2.1) ||
+                state.unscaled_time != previous || state.unscaled_delta_time != delta)
+                rejected = false;
+        }
+        expect(rejected, "reject invalid, truncated and misnumbered rows without changing time");
+    }
 
     // Unity runs the initial step on frame 0 even when Awake paused the clock.
     reset_clock(0.02f, 0.0f);
