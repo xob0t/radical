@@ -1901,11 +1901,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             void set_texture(gfx::Stage, int, gfx::Texture*) override {}
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override { draws.push_back(c); }
-            void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges,
+            bool draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges,
                                      size_t range_count) override {
                 range_calls.push_back(range_count);
                 for (size_t i = 0; i < range_count; ++i) range_spans.push_back(ranges[i]);
-                gfx::Device::draw_indexed_ranges(c, ranges, range_count);
+                return gfx::Device::draw_indexed_ranges(c, ranges, range_count);
             }
             std::vector<size_t> range_calls;
             std::vector<gfx::DrawIndexRange> range_spans;
@@ -2409,10 +2409,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override { draws.push_back(c); }
-            void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges,
+            bool draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges,
                                      size_t range_count) override {
                 range_calls.push_back(range_count);
-                gfx::Device::draw_indexed_ranges(c, ranges, range_count);
+                return gfx::Device::draw_indexed_ranges(c, ranges, range_count);
             }
             void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
             void resize(int, int) override {}

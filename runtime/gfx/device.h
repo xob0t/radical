@@ -56,6 +56,7 @@ enum class Format : uint8_t {
     RGBX8,       // 8-bit RGB, no alpha (reads 1): GXM X8U8U8U8_1BGR over an A8B8G8R8 colour surface; not on D3D11
     P4,          // 4-bit paletted (GXM P4_ABGR): 64B RGBA8 palette + ((w+1)/2)*h nibbles (low=even x, high=odd x); mips==1; not on D3D11
     P8,          // 8-bit paletted (GXM P8_ABGR): 1024B RGBA8 palette + w*h index bytes; mips==1; not on D3D11
+    RGBA16_UNorm,  // four normalized 16-bit channels, including alpha
 };
 size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats (0 for sub-byte P4 / Unknown)
 bool is_depth(Format f);
@@ -262,6 +263,9 @@ public:
     uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
     // Fragment programs: writes custom depth (DXBC OSGN SV_Depth* / GXM depth replace).
     bool writes_depth = false;
+    // Fragment programs: may discard/clip fragments (DXBC SHDR/SHEX discard / GXM discard).
+    // Defaults to true conservatively so unparsed/mock programs never relax depth-write guards.
+    bool may_discard = true;
     // Fragment programs: draw with `blend`'s factors and ops instead of the draw state's (its write mask stays). Set
     // for a port's Cg program that draws a GrabPass blend mode with the blend unit (render/program_source.h).
     bool blend_override = false;
@@ -345,6 +349,9 @@ struct DrawCall;
 // Resolve before submitting or queuing the draw. No backend retains this source.
 struct VertexSource {
     virtual bool resolve(Program* vs, DrawCall& call) = 0;
+    // True when two vertex programs resolve to identical vertex-position evaluation
+    // (e.g. both GPU-skinned or both CPU-skinned for SkinDraw).
+    virtual bool same_position_path(Program* /*a*/, Program* /*b*/) const { return false; }
 };
 
 struct DrawCall {
@@ -398,6 +405,9 @@ public:
     // +X, -X, +Y, -Y, +Z, -Z order. Unsupported devices leave the texture absent.
     using CubeReader = std::function<bool(int face, int mip, std::vector<uint8_t>& pixels)>;
     virtual std::unique_ptr<Texture> create_cubemap(const TextureDesc&, const CubeReader&) { return nullptr; }
+    // Sample a depth cube as a single texture and render to one face at a time.
+    virtual std::unique_ptr<Texture> create_depth_cube(int) { return nullptr; }
+    virtual void set_depth_face(Texture*, int) {}
     // Immutable, single-level sampled volume. Rows run along X, slices along Z.
     virtual std::unique_ptr<Texture> create_volume(const TextureDesc&, int, const std::vector<uint8_t>&) {
         return nullptr;
@@ -509,6 +519,9 @@ public:
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
                                                     const ProgramLayout* layout = nullptr) = 0;
+    // Optional rigid-only companion vertex program attached to a GPU-skinned VS so draws without
+    // a vertex skin palette (slot 0) bypass skinning deformation on unified-shader GPUs (sceGxm).
+    virtual void attach_rigid_vertex_program(Program* /*skinned_vs*/, std::unique_ptr<Program> /*rigid_vs*/) {}
     // Only true when alpha is known to be one throughout the current normalized RGBA target viewport.
     virtual bool target_opaque(const Viewport&) const { return false; }
     // Optional approximate sprite lighting. The base program owns the fragment.
@@ -569,25 +582,58 @@ public:
     // immutable until the immediately following draw() / draw_checked() / draw_indexed_ranges()
     // returns (e.g. a PassDrawPlan's StageCB buffer). Backends that pack constants during draw()
     // (sceGxm) may read directly from `data` without copying into an intermediate shadow buffer.
+    struct BorrowedCB {
+        const void* data = nullptr;
+        size_t size = 0;
+        uint64_t version = 0;
+        Stage stage = Stage::Vertex;
+        int slot = 0;
+    };
+    struct BoundTexture {
+        Texture* tex = nullptr;
+        Sampler sampler{};
+        Stage stage = Stage::Fragment;
+        int16_t tex_slot = -1;
+        int16_t smp_slot = -1;
+    };
     virtual void set_constants_borrowed(Stage stage, int slot, const void* data, size_t size,
                                         uint64_t content_version) {
         set_constants_versioned(stage, slot, data, size, content_version);
     }
+    virtual void set_constants_borrowed_batch(const BorrowedCB* cbs, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            set_constants_borrowed(cbs[i].stage, cbs[i].slot, cbs[i].data, cbs[i].size, cbs[i].version);
+        }
+    }
     virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
     virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
+    virtual void set_texture_and_sampler(Stage stage, int tex_slot, Texture* t, int smp_slot, const Sampler& s) {
+        set_texture(stage, tex_slot, t);
+        if (smp_slot >= 0) set_sampler(stage, smp_slot, s);
+    }
+    virtual void set_textures_and_samplers_batch(const BoundTexture* items, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            set_texture_and_sampler(items[i].stage, items[i].tex_slot, items[i].tex, items[i].smp_slot, items[i].sampler);
+        }
+    }
     virtual void draw(const DrawCall& call) = 0;
     // Submits `range_count` indexed draw ranges sharing `call`'s programs, pipeline state, constants,
     // textures, samplers, vertex streams, index buffer, index format, topology, and base_vertex.
     // Backends bind all state once for the first non-empty range and emit each subsequent range directly.
-    virtual void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) {
-        if (!ranges || !range_count) return;
+    // Returns true iff at least one non-empty range was submitted and every non-empty range succeeded.
+    virtual bool draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) {
+        if (!ranges || !range_count) return false;
         DrawCall c = call;
+        bool any = false;
+        bool all_ok = true;
         for (size_t i = 0; i < range_count; ++i) {
             if (!ranges[i].index_count) continue;
             c.first_index = ranges[i].first_index;
             c.index_count = ranges[i].index_count;
-            draw(c);
+            any = true;
+            if (!draw_checked(c)) all_ok = false;
         }
+        return any && all_ok;
     }
     // Submits a draw and returns true iff the backend actually issued it (false when the backend rejects
     // the draw early, e.g. GXM shader patching failure or D3D11 input-layout failure).

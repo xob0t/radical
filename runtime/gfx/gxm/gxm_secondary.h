@@ -34,6 +34,9 @@ inline bool add_secondary_member(Program& program, uint32_t slot, const char* na
 struct CameraCopy {
     uint32_t slot, src, dst, bytes;
     bool same_destination(const CameraCopy& o) const { return dst == o.dst && bytes == o.bytes; }
+    bool operator==(const CameraCopy& o) const {
+        return slot == o.slot && src == o.src && dst == o.dst && bytes == o.bytes;
+    }
 };
 
 // Resolve the struct once. Use the same Unity constant bytes as the default path,
@@ -60,18 +63,59 @@ inline std::vector<CameraCopy> camera_copies(const UniformBufferLayout& b, const
 // Shadow in cached CPU memory. Comparing individual fields avoids reassembling a
 // camera block when the same source CB also contains a different object matrix.
 struct SecondaryUpload {
+    // Threshold above which explicit per-draw bindings (e.g. skinned bone palettes) stream
+    // directly from caller memory into the transient ring instead of shadow-copying into `bytes`.
+    static constexpr size_t kDirectStreamThreshold = 256;
+    static constexpr uint8_t kMaxVerifiedProgs = 4;
+    static constexpr uint8_t kMaxInlineSources = 4;
+
     std::vector<uint8_t> bytes;
     // Program serials identify immutable copy plans. Only camera uploads
-    // allocate source keys, one per distinct contributing constant slot.
+    // track source keys (up to kMaxInlineSources distinct contributing constant slots inline;
+    // plans touching > kMaxInlineSources distinct slots set overflowed=true and fall back
+    // to exact byte-comparison without early return).
     struct Source { uint32_t slot; uint64_t key; };
+    struct SourceList {
+        Source items[kMaxInlineSources]{};
+        uint8_t count = 0;
+        bool overflowed = false;
+        size_t size() const { return count; }
+        bool empty() const { return count == 0 && !overflowed; }
+        void clear() { count = 0; overflowed = false; }
+        void push_back(const Source& s) {
+            if (count < kMaxInlineSources) items[count++] = s;
+            else overflowed = true;
+        }
+        Source& operator[](size_t i) { return items[i]; }
+        const Source& operator[](size_t i) const { return items[i]; }
+        Source* begin() { return items; }
+        Source* end() { return items + count; }
+        const Source* begin() const { return items; }
+        const Source* end() const { return items + count; }
+    };
     uint64_t camera_program = 0;
-    std::vector<Source> sources;
+    SourceList sources;
+    // Program serials already proven to have the exact same (slot, src, dst, bytes) copy list
+    // as `last_copies`, allowing cross-shader switches to skip std::equal + source rebuild + memcmp.
+    uint64_t verified_progs[kMaxVerifiedProgs]{};
+    uint8_t verified_count = 0;
+    uint8_t verified_next = 0;
     uint64_t epoch = 0;
     const void* address = nullptr;
+    const void* direct_data = nullptr;
+    size_t direct_size = 0;
+
+    const void* payload_data() const { return direct_data ? direct_data : bytes.data(); }
+    size_t payload_size() const { return direct_data ? direct_size : bytes.size(); }
 
     bool assign(const void* data, size_t size) {
-        if (bytes.size() == size && !std::memcmp(bytes.data(), data, size)) return false;
+        if (!direct_data && bytes.size() == size && !std::memcmp(bytes.data(), data, size)) return false;
+        direct_data = nullptr;
+        direct_size = 0;
         camera_program = 0;
+        sources.clear();
+        verified_count = 0;
+        verified_next = 0;
         last_copies.clear();
         bytes.resize(size);
         std::memcpy(bytes.data(), data, size);
@@ -79,34 +123,97 @@ struct SecondaryUpload {
         return true;
     }
 
+    void assign_direct(const void* data, size_t size) {
+        direct_data = data;
+        direct_size = size;
+        camera_program = 0;
+        sources.clear();
+        verified_count = 0;
+        verified_next = 0;
+        last_copies.clear();
+        bytes.clear();
+        address = nullptr;
+    }
+
+    bool same_payload(const SecondaryUpload& other) const {
+        const size_t sz = payload_size();
+        if (sz != other.payload_size()) return false;
+        if (!sz) return true;
+        return payload_data() == other.payload_data() || !std::memcmp(payload_data(), other.payload_data(), sz);
+    }
+
+    bool is_verified_program(uint64_t program) const {
+        for (uint8_t i = 0; i < verified_count; ++i)
+            if (verified_progs[i] == program) return true;
+        return false;
+    }
+
+    void note_verified_program(uint64_t program) {
+        if (is_verified_program(program)) return;
+        verified_progs[verified_next] = program;
+        verified_next = uint8_t((verified_next + 1u) % kMaxVerifiedProgs);
+        if (verified_count < kMaxVerifiedProgs) ++verified_count;
+    }
+
     template<class Constants>
     void camera(uint64_t program, size_t size, const std::vector<CameraCopy>& copies, const Constants& constants) {
-        if (camera_program == program) {
-            bool unchanged = true;
-            for (auto& source : sources) {
-                const uint64_t key = constants[source.slot].cache_key;
-                if (source.key == key) continue;
-                source.key = key;
-                unchanged = false;
-            }
-            if (unchanged) return;
-        } else {
-            // Another program may source the same destination spans from different slots.
-            if (!camera_program || bytes.size() != size ||
-                !std::equal(last_copies.begin(), last_copies.end(), copies.begin(), copies.end(),
-                            [](const CameraCopy& a, const CameraCopy& b) { return a.same_destination(b); })) {
-                bytes.assign(size, 0);
-                last_copies = copies;
-                address = nullptr;
-            }
+        if (direct_data) {
+            direct_data = nullptr;
+            direct_size = 0;
+            address = nullptr;
+        }
+        bool same_plan = (camera_program == program);
+        if (!same_plan && camera_program && bytes.size() == size && is_verified_program(program)) {
             camera_program = program;
-            sources.clear();
-            uint32_t seen = 0;
-            for (const auto& copy : copies) {
-                const uint32_t bit = 1u << copy.slot;
-                if (seen & bit) continue;
-                seen |= bit;
-                sources.push_back({copy.slot, constants[copy.slot].cache_key});
+            same_plan = true;
+        }
+        if (same_plan) {
+            if (!sources.overflowed) {
+                bool unchanged = true;
+                for (auto& source : sources) {
+                    const uint64_t key = constants[source.slot].cache_key;
+                    if (source.key == key) continue;
+                    source.key = key;
+                    unchanged = false;
+                }
+                if (unchanged) return;
+            }
+        } else {
+            // Check whether this program has the exact same copy plan (same slots, offsets, sizes).
+            if (camera_program && bytes.size() == size && last_copies == copies) {
+                note_verified_program(program);
+                camera_program = program;
+                if (!sources.overflowed) {
+                    bool unchanged = true;
+                    for (auto& source : sources) {
+                        const uint64_t key = constants[source.slot].cache_key;
+                        if (source.key == key) continue;
+                        source.key = key;
+                        unchanged = false;
+                    }
+                    if (unchanged) return;
+                }
+            } else {
+                // Another program may source the same destination spans from different slots.
+                if (!camera_program || bytes.size() != size ||
+                    !std::equal(last_copies.begin(), last_copies.end(), copies.begin(), copies.end(),
+                                [](const CameraCopy& a, const CameraCopy& b) { return a.same_destination(b); })) {
+                    bytes.assign(size, 0);
+                    address = nullptr;
+                }
+                last_copies = copies;
+                verified_count = 0;
+                verified_next = 0;
+                note_verified_program(program);
+                camera_program = program;
+                sources.clear();
+                uint32_t seen = 0;
+                for (const auto& copy : copies) {
+                    const uint32_t bit = 1u << copy.slot;
+                    if (seen & bit) continue;
+                    seen |= bit;
+                    sources.push_back({copy.slot, constants[copy.slot].cache_key});
+                }
             }
         }
         for (const auto& copy : copies) {

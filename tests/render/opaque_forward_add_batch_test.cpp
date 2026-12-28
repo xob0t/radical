@@ -215,8 +215,10 @@ struct SpyDevice final : gfx::Device {
         events.push_back(c.ps ? c.ps->debug_name : "draw");
     }
     void draw(const gfx::DrawCall& c) override { record_draw(c, nullptr, 0); }
-    void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges, size_t count) override {
+    bool draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges, size_t count) override {
+        if (!ranges || !count) return false;
         record_draw(c, ranges, count);
+        return true;
     }
     void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
     void resize(int, int) override {}

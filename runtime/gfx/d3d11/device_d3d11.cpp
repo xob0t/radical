@@ -58,6 +58,7 @@ inline void sleep_ms(unsigned ms) {
 #include "gfx/d3d11/state_keys.h"
 #include "gfx/device.h"
 #include "gfx/instance_inputs.h"
+#include "gfx/winding.h"
 #include "gfx/gpu_cost.h"
 
 namespace radical::gfx {
@@ -178,6 +179,7 @@ DXGI_FORMAT dxgi_format(Format f) {
         case Format::RG8: return DXGI_FORMAT_R8G8_UNORM;
         case Format::R16F: return DXGI_FORMAT_R16_FLOAT;
         case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
+        case Format::RGBA16_UNorm: return DXGI_FORMAT_R16G16B16A16_UNORM;
         case Format::RGBA16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
         case Format::RG11B10F: return DXGI_FORMAT_R11G11B10_FLOAT;
         case Format::R32F: return DXGI_FORMAT_R32_FLOAT;
@@ -386,10 +388,17 @@ bool is_sv_depth_name(const char* name, size_t max_len) {
            !_stricmp(name, "SV_DepthLessEqual");
 }
 
-// DXBC output signature (OSGN / OSG5 / OSG1): true when a pixel shader outputs SV_Depth /
-// SV_DepthGreaterEqual / SV_DepthLessEqual (custom fragment depth replacement).
-bool parse_osgn_writes_depth(const uint8_t* blob, size_t size) {
-    if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return false;
+bool is_sv_coverage_name(const char* name, size_t max_len) {
+    if (!std::memchr(name, 0, max_len)) return false;
+    return !_stricmp(name, "SV_Coverage");
+}
+
+// DXBC output signature (OSGN / OSG5 / OSG1): reports whether a pixel shader outputs custom depth
+// (SV_Depth*) or sample coverage mask (SV_Coverage, which can mask out samples like discard).
+void parse_osgn_ps_outputs(const uint8_t* blob, size_t size, bool& writes_depth, bool& writes_coverage) {
+    writes_depth = false;
+    writes_coverage = false;
+    if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return;
     uint32_t chunks = 0;
     std::memcpy(&chunks, blob + 28, 4);
     for (uint32_t c = 0; c < chunks && 32 + c * 4 + 4 <= size; c++) {
@@ -412,15 +421,60 @@ bool parse_osgn_writes_depth(const uint8_t* blob, size_t size) {
             uint32_t name_off = 0, sysval = 0;
             std::memcpy(&name_off, e, 4);
             std::memcpy(&sysval, e + 8, 4);
-            // D3D_NAME_DEPTH = 65, D3D_NAME_DEPTH_GREATER_EQUAL = 67, D3D_NAME_DEPTH_LESS_EQUAL = 68.
-            if (sysval == 65 || sysval == 67 || sysval == 68) return true;
-            if (name_off < chunk_size &&
-                is_sv_depth_name(reinterpret_cast<const char*>(data + name_off), chunk_size - name_off)) {
-                return true;
+            // D3D_NAME_DEPTH = 65, D3D_NAME_COVERAGE = 66, D3D_NAME_DEPTH_GREATER_EQUAL = 67,
+            // D3D_NAME_DEPTH_LESS_EQUAL = 68.
+            if (sysval == 65 || sysval == 67 || sysval == 68) writes_depth = true;
+            if (sysval == 66) writes_coverage = true;
+            if (name_off < chunk_size) {
+                const char* nm = reinterpret_cast<const char*>(data + name_off);
+                const size_t rem = chunk_size - name_off;
+                if (is_sv_depth_name(nm, rem)) writes_depth = true;
+                if (is_sv_coverage_name(nm, rem)) writes_coverage = true;
             }
         }
     }
-    return false;
+}
+
+// DXBC shader bytecode (SHDR / SHEX): true when a pixel shader contains a discard instruction
+// (D3D10_SB_OPCODE_DISCARD = 13), or when bytecode is absent/malformed (conservative fallback).
+bool parse_shex_may_discard(const uint8_t* blob, size_t size) {
+    if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return true;
+    uint32_t chunks = 0;
+    std::memcpy(&chunks, blob + 28, 4);
+    for (uint32_t c = 0; c < chunks && 32 + c * 4 + 4 <= size; c++) {
+        uint32_t off = 0;
+        std::memcpy(&off, blob + 32 + c * 4, 4);
+        if (off + 8 > size) continue;
+        if (std::memcmp(blob + off, "SHDR", 4) != 0 && std::memcmp(blob + off, "SHEX", 4) != 0) continue;
+        uint32_t chunk_size = 0;
+        std::memcpy(&chunk_size, blob + off + 4, 4);
+        if (off + 8 + chunk_size > size || chunk_size < 8 || (chunk_size % 4) != 0) return true;
+        const uint8_t* data = blob + off + 8;
+        const uint32_t word_count = chunk_size / 4;
+        uint32_t num_tokens = 0;
+        std::memcpy(&num_tokens, data + 4, 4);
+        if (num_tokens < 2 || num_tokens > word_count) return true;
+        constexpr uint32_t kDiscard = 13u;
+        constexpr uint32_t kCustomData = 53u;
+        uint32_t at = 2;
+        while (at < num_tokens) {
+            uint32_t tok = 0;
+            std::memcpy(&tok, data + size_t(at) * 4, 4);
+            const uint32_t op = tok & 0x7ffu;
+            if (op == kDiscard) return true;
+            uint32_t ilen = 0;
+            if (op == kCustomData) {
+                if (at + 1 >= num_tokens) return true;
+                std::memcpy(&ilen, data + size_t(at + 1) * 4, 4);
+            } else {
+                ilen = (tok >> 24) & 0x7fu;
+            }
+            if (ilen == 0 || ilen > num_tokens - at) return true;
+            at += ilen;
+        }
+        return false;
+    }
+    return true;
 }
 
 class D3D11Device;
@@ -436,6 +490,7 @@ public:
     ID3D11ShaderResourceView* srv = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11DepthStencilView* faces[6]{};
     bool ever_used = false;
     bool slow_for_tests = false;  // made while simulate_fast_memory_full was on, without fast_memory_only
 };
@@ -495,6 +550,8 @@ public:
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
+    std::unique_ptr<Texture> create_depth_cube(int side) override;
+    void set_depth_face(Texture* depth, int face) override;
     void set_render_target(Texture* color, Texture* depth) override;
     Texture* backbuffer_depth() override { return &bb_depth_; }
     Texture* snapshot_depth(Texture*) override;
@@ -505,11 +562,14 @@ public:
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
     void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                  uint64_t content_version) override;
+    void set_constants_borrowed_batch(const BorrowedCB* cbs, size_t count) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
+    void set_texture_and_sampler(Stage stage, int tex_slot, Texture* t, int smp_slot, const Sampler& s) override;
+    void set_textures_and_samplers_batch(const BoundTexture* items, size_t count) override;
     bool supports_instancing() const override { return true; }
     void draw(const DrawCall& call) override;
-    void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
+    bool draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
     bool draw_checked(const DrawCall& call) override {
         const uint64_t before = counters().draws;
         draw(call);
@@ -732,7 +792,11 @@ D3DTexture::~D3DTexture() {
     if (owner && owner == g_device) owner->forget_texture(this);
     release(srv);
     release(rtv);
-    release(dsv);
+    if (faces[0]) {
+        for (auto& face : faces) release(face);
+    } else {
+        release(dsv);
+    }
     release(tex);
 }
 bool g_tried = false;
@@ -1398,10 +1462,15 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
         hr = dev_->CreateVertexShader(blob, size, nullptr, &p->vs);
         p->blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
         p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values, &p->layout_inputs);
+        p->may_discard = false;
     } else {
         hr = dev_->CreatePixelShader(blob, size, nullptr, &p->ps);
         parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
-        p->writes_depth = parse_osgn_writes_depth(static_cast<const uint8_t*>(blob), size);
+        bool writes_depth = false;
+        bool writes_coverage = false;
+        parse_osgn_ps_outputs(static_cast<const uint8_t*>(blob), size, writes_depth, writes_coverage);
+        p->writes_depth = writes_depth;
+        p->may_discard = parse_shex_may_discard(static_cast<const uint8_t*>(blob), size) || writes_coverage;
     }
     if (FAILED(hr)) {
         RERROR("d3d11", "Create%sShader failed: 0x%08x", stage == Stage::Vertex ? "Vertex" : "Pixel",
@@ -1479,6 +1548,47 @@ Texture* D3D11Device::snapshot_depth(Texture* depth) {
     bind_targets();
     ctx_->CopyResource(depth_copy_->tex, static_cast<D3DTexture*>(depth)->tex);
     return depth_copy_.get();
+}
+
+std::unique_ptr<Texture> D3D11Device::create_depth_cube(int side) {
+    if (side <= 0 || side > max_texture_side()) return nullptr;
+    auto t = std::make_unique<D3DTexture>();
+    t->owner = this;
+    t->desc = {side, side, 1, Format::D32F, true};
+    t->desc.sample_depth = t->desc.no_reclaim = true;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = UINT(side);
+    td.MipLevels = td.SampleDesc.Count = 1;
+    td.ArraySize = 6;
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t->tex))) return nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    view.Format = DXGI_FORMAT_R32_FLOAT;
+    view.TextureCube.MipLevels = 1;
+    if (FAILED(dev_->CreateShaderResourceView(t->tex, &view, &t->srv))) return nullptr;
+    D3D11_DEPTH_STENCIL_VIEW_DESC ds{};
+    ds.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+    ds.Format = DXGI_FORMAT_D32_FLOAT;
+    ds.Texture2DArray.ArraySize = 1;
+    for (UINT i = 0; i < 6; ++i) {
+        ds.Texture2DArray.FirstArraySlice = i;
+        if (FAILED(dev_->CreateDepthStencilView(t->tex, &ds, &t->faces[i]))) return nullptr;
+    }
+    t->dsv = t->faces[0];
+    return t;
+}
+
+void D3D11Device::set_depth_face(Texture* depth, int face) {
+    auto* t = static_cast<D3DTexture*>(depth);
+    if (!t || unsigned(face) >= 6 || !t->faces[face]) return;
+    if (t->dsv != t->faces[face]) {
+        t->dsv = t->faces[face];
+        targets_dirty_ = true;
+    }
+    set_render_target(nullptr, t);
 }
 
 void D3D11Device::set_render_target(Texture* color, Texture* depth) {
@@ -1646,6 +1756,74 @@ void D3D11Device::set_constants_versioned(Stage stage, int slot, const void* dat
     }
 }
 
+void D3D11Device::set_constants_borrowed_batch(const BorrowedCB* cbs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const BorrowedCB& c = cbs[i];
+        if (c.slot < 0 || c.slot >= 16 || !c.size) continue;
+        const CB& cb = constants_[int(c.stage)][c.slot];
+        const size_t want = (c.size + 15) & ~size_t(15);
+        if (cb.bound && c.version != 0 && cb.content_ver == c.version && cb.valid_size >= want) continue;
+        set_constants_versioned(c.stage, c.slot, c.data, c.size, c.version);
+    }
+}
+
+void D3D11Device::set_textures_and_samplers_batch(const BoundTexture* items, size_t count) {
+    if (targets_dirty_ && count > 0) bind_targets();
+    for (size_t i = 0; i < count; ++i) {
+        const BoundTexture& it = items[i];
+        const int st = it.stage == Stage::Vertex ? 0 : 1;
+        if (it.tex_slot >= 0 && it.tex_slot < 16) {
+            auto* dt = static_cast<D3DTexture*>(it.tex);
+            if (dt) dt->ever_used = true;
+            const uint64_t tid = dt ? dt->id : 0;
+            if (bound_[st][it.tex_slot] != it.tex || bound_srv_id_[st][it.tex_slot] != tid) {
+                ID3D11ShaderResourceView* srv = dt ? dt->srv : nullptr;
+                if (st == 0) ctx_->VSSetShaderResources(UINT(it.tex_slot), 1, &srv);
+                else ctx_->PSSetShaderResources(UINT(it.tex_slot), 1, &srv);
+                counters().texture_binds++;
+                const bool is_target = dt && (dt == color_ || dt == depth_);
+                bound_[st][it.tex_slot] = is_target ? nullptr : it.tex;
+                bound_srv_id_[st][it.tex_slot] = is_target ? 0 : tid;
+            }
+        }
+        if (it.smp_slot >= 0 && it.smp_slot < 16) {
+            const uint32_t key =
+                uint32_t(it.sampler.filter) | uint32_t(it.sampler.wrap_u) << 4 | uint32_t(it.sampler.wrap_v) << 8 |
+                uint32_t(it.sampler.aniso) << 12 | uint32_t(it.sampler.wrap_w) << 20;
+            if (!bound_sampler_set_[st][it.smp_slot] || bound_sampler_key_[st][it.smp_slot] != key) {
+                set_sampler(it.stage, it.smp_slot, it.sampler);
+            }
+        }
+    }
+}
+
+void D3D11Device::set_texture_and_sampler(Stage stage, int tex_slot, Texture* t, int smp_slot, const Sampler& s) {
+    const int st = stage == Stage::Vertex ? 0 : 1;
+    if (tex_slot >= 0 && tex_slot < 16) {
+        if (targets_dirty_) bind_targets();
+        auto* dt = static_cast<D3DTexture*>(t);
+        if (dt) dt->ever_used = true;
+        const uint64_t tid = dt ? dt->id : 0;
+        if (bound_[st][tex_slot] != t || bound_srv_id_[st][tex_slot] != tid) {
+            ID3D11ShaderResourceView* srv = dt ? dt->srv : nullptr;
+            if (st == 0) ctx_->VSSetShaderResources(UINT(tex_slot), 1, &srv);
+            else ctx_->PSSetShaderResources(UINT(tex_slot), 1, &srv);
+            counters().texture_binds++;
+            const bool is_target = dt && (dt == color_ || dt == depth_);
+            bound_[st][tex_slot] = is_target ? nullptr : t;
+            bound_srv_id_[st][tex_slot] = is_target ? 0 : tid;
+        }
+    }
+    if (smp_slot >= 0 && smp_slot < 16) {
+        const uint32_t key =
+            uint32_t(s.filter) | uint32_t(s.wrap_u) << 4 | uint32_t(s.wrap_v) << 8 | uint32_t(s.aniso) << 12 |
+            uint32_t(s.wrap_w) << 20;
+        if (!bound_sampler_set_[st][smp_slot] || bound_sampler_key_[st][smp_slot] != key) {
+            set_sampler(stage, smp_slot, s);
+        }
+    }
+}
+
 void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     if (slot < 0 || slot >= 16) return;
     // Commit any pending render-target switch before binding an SRV so a previous target
@@ -1734,7 +1912,8 @@ ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
 }
 
 ID3D11RasterizerState* D3D11Device::raster_state(const PipelineState& st) {
-    const d3d11::RasterKey key = d3d11::RasterKey::from(st);
+    d3d11::RasterKey key = d3d11::RasterKey::from(st);
+    key.front_ccw = effective_front_ccw(key.front_ccw);
     if (last_raster_key_set_ && last_raster_key_ == key) return last_raster_;
     ID3D11RasterizerState*& s = raster_states_[key];
     if (!s) {
@@ -1973,25 +2152,25 @@ void D3D11Device::draw(const DrawCall& c) {
     counters().draws++;
 }
 
-void D3D11Device::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
-    if (!ranges || !range_count) return;
+bool D3D11Device::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
+    if (!ranges || !range_count) return false;
     if (range_count == 1 || c.instance_count != 1 || !c.index_buffer || cost_enabled_) {
-        Device::draw_indexed_ranges(c, ranges, range_count);
-        return;
+        return Device::draw_indexed_ranges(c, ranges, range_count);
     }
     size_t first = 0;
     while (first < range_count && !ranges[first].index_count) ++first;
-    if (first >= range_count) return;
+    if (first >= range_count) return false;
     DrawCall head = c;
     head.first_index = ranges[first].first_index;
     head.index_count = ranges[first].index_count;
-    if (!draw_checked(head)) return;
+    if (!draw_checked(head)) return false;
     gfx::Counters& ctr = counters();
     for (size_t i = first + 1; i < range_count; ++i) {
         if (!ranges[i].index_count) continue;
         ctx_->DrawIndexed(ranges[i].index_count, ranges[i].first_index, c.base_vertex);
         ctr.draws++;
     }
+    return true;
 }
 
 void D3D11Device::cost_op(gpu_cost::OpKind kind, const DrawCall* c, uint64_t pixels, ID3D11Query* q) {
@@ -2243,9 +2422,10 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
     // Half float (an HDR camera's target): each channel clamped to 0..1 and rounded to 8 bits, as Unity reads ARGBHalf
     // into an RGBA32 texture.
     bool half = td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    bool unorm16 = td.Format == DXGI_FORMAT_R16G16B16A16_UNORM;
     // Packed float (an HDR camera's target with the R11G11B10 tier mode): the same, alpha 1.
     bool packed = td.Format == DXGI_FORMAT_R11G11B10_FLOAT;
-    if (!bgra && !rgba8 && !r8 && !half && !packed) {
+    if (!bgra && !rgba8 && !r8 && !half && !unorm16 && !packed) {
         RWARN("d3d11", "read_pixels: format %d not readable", int(td.Format));
         return false;
     }
@@ -2289,6 +2469,12 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
                     }
                     d[i * 4 + 3] = 255;
                 }
+                continue;
+            }
+            if (unorm16) {
+                const uint16_t* px = reinterpret_cast<const uint16_t*>(s);
+                // 65535 = 255 * 257. Round each channel to its nearest 8-bit value.
+                for (int i = 0; i < width * 4; ++i) d[i] = uint8_t((px[i] + 128u) / 257u);
                 continue;
             }
             if (half) {

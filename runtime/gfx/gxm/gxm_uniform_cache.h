@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace radical::gfx::gxm {
@@ -326,7 +327,14 @@ inline bool stream_direct_f32(uint8_t* dst, const std::vector<DirectUniform>& li
     for (const DirectUniform& du : list) {
         const SlotT& slot = slots[du.slot];
         if (slot.size() < size_t(du.src_off) + du.bytes) return false;
-        std::memcpy(dst + du.dst_off, slot.data() + du.src_off, du.bytes);
+        // Keep the common vector and matrix copies visible to the compiler as fixed sizes.
+        const uint8_t* src = slot.data() + du.src_off;
+        uint8_t* out = dst + du.dst_off;
+        if (du.bytes == 16) std::memcpy(out, src, 16);
+        else if (du.bytes == 64) std::memcpy(out, src, 64);
+        else if (du.bytes == 32) std::memcpy(out, src, 32);
+        else if (du.bytes == 48) std::memcpy(out, src, 48);
+        else std::memcpy(out, src, du.bytes);
     }
     return true;
 }
@@ -402,9 +410,7 @@ struct CrossUniformLayout {
 // Cleared on begin_scene(), clear(), and whenever sceGxmSet*Program changes the bound program.
 // When matches() returns true, the previously reserved default uniform buffer for the bound
 // program is already live in GXM's scene ring with identical contents, so reservation and copy
-// can be skipped completely. For vertex programs with cross-stage uniforms, `aux_serial` carries
-// the paired fragment program's serial and `keys` includes both vertex and referenced fragment
-// constant-buffer slot cache keys.
+// can be skipped completely. Kept compact (<= 96 B) so state_cache_ stays hot in Cortex-A9 L1D.
 struct BoundUbState {
     static constexpr uint8_t kMaxTrackedSlots = 8;
     uint64_t prog_serial = 0;
@@ -448,6 +454,7 @@ struct BoundUbState {
         for (uint8_t i = 0; i < n; ++i) keys[i] = cur_keys[i];
     }
 };
+static_assert(sizeof(BoundUbState) <= 96, "Keep BoundUbState compact for Cortex-A9 L1D");
 
 // Cached packed default uniform buffers (32-entry ring) for programs whose layout needs
 // zero-gap fills, F16 conversion, or multi-piece copies so alternating materials with
@@ -526,13 +533,21 @@ struct UbPackCache {
         if (slot_idx == last && entries[slot_idx].valid) {
             slot_idx = uint8_t((slot_idx + 1u) & (kCap - 1u));
         }
-        next = uint8_t((slot_idx + 1u) & (kCap - 1u));
-        last = slot_idx;
-        uint8_t* dst_cached = bytes.data() + size_t(slot_idx) * stride;
-        fill_fn(dst_cached);
         Entry& e = entries[slot_idx];
         const uint32_t bit = 1u << slot_idx;
-        if (e.valid) candidates[bucket(e.keys, e.slot_count)] &= ~bit;
+        if (e.valid) {
+            candidates[bucket(e.keys, e.slot_count)] &= ~bit;
+            e.valid = false;
+            e.slot_count = 0;
+        }
+        uint8_t* dst_cached = bytes.data() + size_t(slot_idx) * stride;
+        if constexpr (std::is_same_v<decltype(fill_fn(dst_cached)), bool>) {
+            if (!fill_fn(dst_cached)) return nullptr;
+        } else {
+            fill_fn(dst_cached);
+        }
+        next = uint8_t((slot_idx + 1u) & (kCap - 1u));
+        last = slot_idx;
         candidates[bucket(cur_keys, nslots)] |= bit;
         e.slot_count = nslots;
         for (uint8_t i = 0; i < nslots; ++i) e.keys[i] = cur_keys[i];

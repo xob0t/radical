@@ -33,6 +33,12 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/system_param.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RADICAL_GXM_COLD_NOINLINE __attribute__((noinline, cold))
+#else
+#define RADICAL_GXM_COLD_NOINLINE
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -60,6 +66,7 @@
 #include "gfx/gxm/gxm_opaque_viewport.h"
 #include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
+#include "gfx/gxm/gxm_draw_cache.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
 #include "gfx/gxm/gxm_secondary.h"
 #include "gfx/gxm/gxm_vertex_key.h"
@@ -377,6 +384,10 @@ public:
         return result;
     }
     std::vector<Attribute> attributes;
+    uint32_t used_tex_mask = 0;
+    uint32_t used_smp_mask = 0;
+    uint64_t tex_layout_sig = 0;
+    bool tex_fast_eligible = true;
     unsigned default_uniform_bytes = 0;
     uint32_t uniform_slot_mask = 0;
     uint8_t used_slots[kSlots]{};
@@ -393,6 +404,8 @@ public:
     // don't thrash a small global cache when switching shaders, layouts, or blend states.
     using VpCache = gxm::VertexProgramCache<SceGxmVertexProgram>;
     std::unique_ptr<VpCache> vp_cache;
+    // Optional rigid-only companion VS (no u_SkinBonesScaled / BLEND* attributes) for non-skinned draws.
+    std::unique_ptr<Program> rigid_vs;
     struct FpCache {
         static constexpr int kCap = 8;
         struct Entry {
@@ -413,7 +426,7 @@ public:
         std::unique_ptr<Program> sprite_grid_base;
         std::unique_ptr<Program> sprite_alpha;
     };
-    FpCache::Entry last_fp{};
+    FpCache::Entry last_fp[2]{};
     uint64_t last_fp_epoch = 0;
     std::unique_ptr<FpCache> fp_cache;
 };
@@ -792,6 +805,7 @@ public:
     }
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
+    void attach_rigid_vertex_program(Program* skinned_vs, std::unique_ptr<Program> rigid_vs) override;
     static bool is_unorm8_rgba_target(Format f) {
         return f == Format::RGBA8 || f == Format::RGBA8_SRGB || f == Format::RGBX8;
     }
@@ -827,11 +841,14 @@ public:
                                  uint64_t content_version) override;
     void set_constants_borrowed(Stage stage, int slot, const void* data, size_t size,
                                 uint64_t content_version) override;
+    void set_constants_borrowed_batch(const BorrowedCB* cbs, size_t count) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
+    void set_texture_and_sampler(Stage stage, int tex_slot, Texture* t, int smp_slot, const Sampler& s) override;
+    void set_textures_and_samplers_batch(const BoundTexture* items, size_t count) override;
     bool supports_instancing() const override { return true; }
     void draw(const DrawCall& call) override;
-    void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
+    bool draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
     bool draw_checked(const DrawCall& call) override {
         const uint64_t before = counters().draws;
         draw(call);
@@ -958,10 +975,25 @@ private:
                      int bias_units, SceGxmPolygonMode mode);
     uint8_t* transient(size_t size);
     bool prepare_secondary(const DrawCall& call, GxmProgram* vs, GxmProgram* ps, bool& identity_skin);
+    RADICAL_GXM_COLD_NOINLINE bool prepare_secondary_slow(const DrawCall& call, GxmProgram* vs, GxmProgram* ps,
+                                                          bool& identity_skin);
+    RADICAL_GXM_COLD_NOINLINE bool upload_secondary_camera(gxm::SecondaryUpload& upload, size_t declared_bytes);
+    RADICAL_GXM_COLD_NOINLINE const void* expand_line_strip(const void* indices, bool index32, uint32_t& count);
+    RADICAL_GXM_COLD_NOINLINE bool apply_uniform_fallbacks(uint8_t* dst, int stage,
+                                                           const std::vector<GxmProgram::Uniform>& list);
+    RADICAL_GXM_COLD_NOINLINE const GxmProgram::CrossPlan& resolve_cross_plan(GxmProgram* v, const GxmProgram* f);
+    RADICAL_GXM_COLD_NOINLINE bool pack_uniforms_slow(int s, const GxmProgram* p, void* gpu_dst, bool dst_is_cached,
+                                                      const GxmProgram::CrossPlan* cross_plan,
+                                                      bool direct_stream_failed);
+    RADICAL_GXM_COLD_NOINLINE void log_draw_error(const char* kind, int stage, unsigned index, int rc);
+    RADICAL_GXM_COLD_NOINLINE void record_scene_prof_draw(const GxmProgram* ps, const PipelineState& st,
+                                                          const BlendState& blend, SceGxmPrimitiveType prim,
+                                                          uint32_t total);
     gxm::SecondaryUpload secondary_[2][gxm::kSecondarySlots];
     SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool identity_skin,
                                         uint8_t (&fallback_stream_of)[17], const uint8_t*& out_stream_of,
-                                        uint8_t& out_stream_count);
+                                        uint8_t& out_stream_count,
+                                        const GxmProgram::VpCache::Entry** out_entry = nullptr);
     SceGxmFragmentProgram* fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b);
     bool make_internal_programs();
     bool probe_vita3k_readback_sync();
@@ -1067,6 +1099,7 @@ private:
     Viewport viewport_{0, 0, kDisplayWidth, kDisplayHeight};
     Viewport scissor_{0, 0, kDisplayWidth, kDisplayHeight};
     bool scissor_on_ = false;
+    bool viewport_clip_dirty_ = false;
 
     // Fences: scene numbers. The notification word holds the last finished scene's. Scene 1 is
     // the sentinel "nothing submitted yet", complete from the start; real scenes start at 2, so
@@ -1077,14 +1110,17 @@ private:
     uint64_t ended_scenes_ = 1;  // the last scene ended (submitted); 1: none
     uint64_t done_scene_ = 1;    // the last scene known finished
 
-    // Bindings.
+    // Bindings: split hot per-draw metadata (48 B/slot, 1.5 KiB total -> stays resident in
+    // Cortex-A9's 32 KiB L1D cache) from cold owned-copy buffers (32 KiB, touched only on
+    // non-borrowed set_constants / materialize_borrowed).
+    struct ConstSlotStorage {
+        alignas(16) uint8_t inline_buf[1024];
+        std::vector<uint8_t> overflow;
+    };
     struct ConstSlot {
         static constexpr size_t kInline = 1024;
         static constexpr uint64_t kGenKeyBit = uint64_t(1) << 63;
-        alignas(16) uint8_t inline_buf[kInline];
-        std::vector<uint8_t> overflow;
-        const uint8_t* borrowed_ptr = nullptr;
-        size_t borrowed_sz = 0;
+        const uint8_t* ptr = nullptr;
         size_t sz = 0;
         uint64_t gen = 1;
         uint64_t content_ver = 0;
@@ -1092,35 +1128,37 @@ private:
         // stays identical across A -> B -> A material switches, whereas unversioned uploads use
         // gen | kGenKeyBit (bit 63 = 1). Kept unchanged on byte-identical overwrites.
         uint64_t cache_key = kGenKeyBit | 1u;
-        void assign(const void* src, size_t n, uint64_t version = 0, bool is_fragment = false) {
-            if (!borrowed_ptr && version != 0 && content_ver == version && sz == n) return;
+        bool is_borrowed = false;
+        void assign(ConstSlotStorage& st, const void* src, size_t n, uint64_t version = 0, bool is_fragment = false) {
+            if (!is_borrowed && version != 0 && content_ver == version && sz == n) return;
             // For fragment CBs (which rarely contain per-draw world transforms), small CBs, and
             // unversioned uploads, check byte equality to preserve ProgramUbCache skips across
             // material switches. Large versioned vertex CBs (per-draw world matrices) almost always
             // differ, so skip the guaranteed-failing memcmp before copying.
             const size_t cmp_limit = is_fragment ? 512u : 96u;
-            if (!borrowed_ptr && (version == 0 || n <= cmp_limit) && sz == n &&
-                (n == 0 || std::memcmp(data(), src, n) == 0)) {
+            if (!is_borrowed && (version == 0 || n <= cmp_limit) && sz == n &&
+                (n == 0 || (ptr && std::memcmp(ptr, src, n) == 0))) {
                 content_ver = version;
                 return;
             }
-            borrowed_ptr = nullptr;
-            borrowed_sz = 0;
+            is_borrowed = false;
             sz = n;
             if (n <= kInline) {
-                if (n) std::memcpy(inline_buf, src, n);
+                if (n) std::memcpy(st.inline_buf, src, n);
+                ptr = st.inline_buf;
             } else {
-                overflow.resize(n);
-                std::memcpy(overflow.data(), src, n);
+                st.overflow.resize(n);
+                std::memcpy(st.overflow.data(), src, n);
+                ptr = st.overflow.data();
             }
             content_ver = version;
             ++gen;
             cache_key = version != 0 ? version : (gen | kGenKeyBit);
         }
         void assign_borrowed(const void* src, size_t n, uint64_t version) {
-            borrowed_ptr = static_cast<const uint8_t*>(src);
-            borrowed_sz = n;
-            sz = 0;  // inline_buf/overflow no longer represents this slot
+            ptr = static_cast<const uint8_t*>(src);
+            sz = n;
+            is_borrowed = true;
             content_ver = version;
             if (version != 0) {
                 cache_key = version;
@@ -1129,31 +1167,30 @@ private:
                 cache_key = gen | kGenKeyBit;
             }
         }
-        void materialize_borrowed() {
-            if (!borrowed_ptr) return;
-            const uint8_t* src = borrowed_ptr;
-            const size_t n = borrowed_sz;
-            borrowed_ptr = nullptr;
-            borrowed_sz = 0;
-            sz = n;
+        void materialize_borrowed(ConstSlotStorage& st) {
+            if (!is_borrowed) return;
+            const uint8_t* src = ptr;
+            const size_t n = sz;
+            is_borrowed = false;
             if (n <= kInline) {
-                if (n) std::memcpy(inline_buf, src, n);
+                if (n) std::memcpy(st.inline_buf, src, n);
+                ptr = st.inline_buf;
             } else {
-                overflow.resize(n);
-                std::memcpy(overflow.data(), src, n);
+                st.overflow.resize(n);
+                std::memcpy(st.overflow.data(), src, n);
+                ptr = st.overflow.data();
             }
         }
         void clear_borrowed() {
-            borrowed_ptr = nullptr;
-            borrowed_sz = 0;
+            ptr = nullptr;
+            sz = 0;
+            is_borrowed = false;
             content_ver = 0;
             ++gen;
             cache_key = gen | kGenKeyBit;
         }
-        const uint8_t* data() const {
-            return borrowed_ptr ? borrowed_ptr : (sz <= kInline ? inline_buf : overflow.data());
-        }
-        size_t size() const { return borrowed_ptr ? borrowed_sz : sz; }
+        const uint8_t* data() const { return ptr; }
+        size_t size() const { return sz; }
     };
     ConstSlot constants_[2][kSlots];
     uint32_t borrowed_mask_[2] = {0, 0};
@@ -1177,7 +1214,7 @@ private:
             while (m) {
                 const int slot = __builtin_ctz(m);
                 m &= m - 1u;
-                constants_[s][slot].materialize_borrowed();
+                constants_[s][slot].materialize_borrowed(const_storage_[s][slot]);
             }
         }
     }
@@ -1231,10 +1268,7 @@ private:
         SceGxmPolygonMode poly_mode = SCE_GXM_POLYGON_MODE_TRIANGLE_FILL;
         SceGxmPrimitiveType prim = SCE_GXM_PRIMITIVE_TRIANGLES;
         bool cull_set = false, zfunc_set = false, zwrite_set = false, bias_set = false, poly_set = false;
-        bool raster_valid = false;
-        uint32_t raster_key = 0;
-        uint32_t bias_f_bits = 0;
-        uint32_t bias_u_bits = 0;
+        gxm::DrawStageCache draw{};
         bool stencil_active_set = false;
         bool stencil_two_sided = false;
         bool stencil_front_ccw = false;
@@ -1264,10 +1298,11 @@ private:
         std::memset(state_cache_.secondary, 0, sizeof state_cache_.secondary);
         state_cache_.cull_set = state_cache_.zfunc_set = state_cache_.zwrite_set = false;
         state_cache_.bias_set = state_cache_.poly_set = false;
-        state_cache_.raster_valid = false;
+        state_cache_.draw.reset_scene();
         state_cache_.stencil_active_set = false;
         state_cache_.vp_rect_set = false;
         state_cache_.clip_set = false;
+        viewport_clip_dirty_ = true;
         std::memset(state_cache_.vstreams, 0, sizeof state_cache_.vstreams);
         std::memset(state_cache_.tex, 0, sizeof state_cache_.tex);
     }
@@ -1384,6 +1419,10 @@ private:
     uint64_t gxm_sync_frames_ = 0;
     double gxm_sync_gpu_sum_ms_ = 0.0;
     double gxm_sync_tot_sum_ms_ = 0.0;
+    // Cold owned-copy backing storage placed at the end of GxmDevice so hot per-draw arrays
+    // (constants_, borrowed_mask_, textures_, samplers_, sampler_keys_, state_cache_) stay
+    // contiguous within Cortex-A9 L1D and ARMv7 immediate-offset reach.
+    ConstSlotStorage const_storage_[2][kSlots];
 };
 
 GxmDevice* g_device = nullptr;
@@ -1968,7 +2007,8 @@ void GxmDevice::release_program(GxmProgram* p) {
     r.blob = std::move(p->blob);
     p->id = nullptr;
     p->gxp = nullptr;
-    p->last_fp.valid = false;
+    p->last_fp[0].valid = p->last_fp[1].valid = false;
+    p->rigid_vs.reset();
     p->vp_cache.reset();
     p->fp_cache.reset();
     for (auto it = vertex_programs_.begin(); it != vertex_programs_.end();) {
@@ -1991,6 +2031,7 @@ void GxmDevice::release_program(GxmProgram* p) {
             if (it->second) {
                 if (state_cache_.fp == it->second) {
                     state_cache_.fp = nullptr;
+                    state_cache_.draw.invalidate_fp();
                     state_cache_.ub[1].clear();
                 }
                 r.fragment.push_back(it->second);
@@ -2002,6 +2043,7 @@ void GxmDevice::release_program(GxmProgram* p) {
         }
     }
     if (erased_fp) ++fp_cache_epoch_;
+    state_cache_.draw.on_program_released(p);
     // Released, and the registration with them, once no scene in flight can run the variants.
     program_releases_.push_back(std::move(r));
     collect_retired();
@@ -2508,9 +2550,16 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
                 sceGxmTextureSetData(&t->tex, fresh.ptr + t->texel_offset);
                 if (t->texel_offset) sceGxmTextureSetPalette(&t->tex, fresh.ptr);
                 // The units it is bound to hold the old descriptor: the next draw binds it again.
-                for (int s = 0; s < 2; s++)
-                    for (int u = 0; u < kSlots; u++)
-                        if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
+                for (int s = 0; s < 2; s++) {
+                    bool cleared = false;
+                    for (int u = 0; u < kSlots; u++) {
+                        if (state_cache_.tex[s][u] == t) {
+                            state_cache_.tex[s][u] = nullptr;
+                            cleared = true;
+                        }
+                    }
+                    if (cleared) state_cache_.draw.invalidate_textures_stage(s);
+                }
                 retire(t->mem, t->last_use);
                 t->mem = fresh;
                 t->last_use = 0;
@@ -2779,9 +2828,16 @@ void GxmDevice::mark_written(GxmTexture* t, int mip) {
     sceGxmTextureSetMipmapCount(&t->tex, unsigned(n));
     t->sampled_levels = n;
     // The units it is bound to hold the old descriptor: the next draw binds it again.
-    for (int s = 0; s < 2; s++)
-        for (int u = 0; u < kSlots; u++)
-            if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
+    for (int s = 0; s < 2; s++) {
+        bool cleared = false;
+        for (int u = 0; u < kSlots; u++) {
+            if (state_cache_.tex[s][u] == t) {
+                state_cache_.tex[s][u] = nullptr;
+                cleared = true;
+            }
+        }
+        if (cleared) state_cache_.draw.invalidate_textures_stage(s);
+    }
 }
 
 // Mips the data doesn't carry aren't made on the Vita at run time (a chain is uploaded as the data has it, or made
@@ -3002,6 +3058,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     }
     p->serial = next_program_serial_++;
     p->writes_depth = !is_vertex && sceGxmProgramIsDepthReplaceUsed(p->gxp) != SCE_FALSE;
+    p->may_discard = !is_vertex && sceGxmProgramIsDiscardUsed(p->gxp) != SCE_FALSE;
     p->default_uniform_bytes = sceGxmProgramGetDefaultUniformBufferSize(p->gxp);
     static_assert(SCE_GXM_MAX_UNIFORM_BUFFERS == gxm::kSecondarySlots);
     unsigned n = sceGxmProgramGetParameterCount(p->gxp);
@@ -3117,11 +3174,17 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
                 s.slot = int(s.unit);
             }
             if (s.sampler_slot < 0) s.sampler_slot = s.slot;
+            if (s.slot >= 0 && s.slot < kSlots) p->used_tex_mask |= (1u << unsigned(s.slot));
+            else p->tex_fast_eligible = false;
+            if (s.sampler_slot >= 0 && s.sampler_slot < kSlots) p->used_smp_mask |= (1u << unsigned(s.sampler_slot));
+            else p->tex_fast_eligible = false;
+            if (s.unit >= kSlots) p->tex_fast_eligible = false;
             p->samplers.push_back(s);
         }
     }
     if (const auto* skin = p->uniform_buffer(0))
-        p->skin_palette = is_vertex && skin->name == "u_SkinBones" && skin->bytes >= 48;
+        p->skin_palette = is_vertex && skin->bytes >= 48 &&
+                          (skin->name == "u_SkinBones" || skin->name == "u_SkinBonesScaled");
     if (const auto* camera = p->uniform_buffer(1); camera && camera->name == "u_PerCamera") {
         p->per_camera = true;
         if (layout) p->camera_copies = gxm::camera_copies(*camera, *layout);
@@ -3143,26 +3206,40 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     p->ub_pack_cache_eligible = stage == Stage::Fragment && !p->ub_direct_uncached_ok &&
                                 p->default_uniform_bytes > 0 && p->default_uniform_bytes <= 1024u &&
                                 p->used_slot_count > 0 && p->used_slot_count <= gxm::BoundUbState::kMaxTrackedSlots;
+    p->tex_layout_sig = p->tex_fast_eligible ? gxm::pack_tex_layout_sig(p->samplers.data(), p->samplers.size()) : 0u;
     return p;
+}
+
+void GxmDevice::attach_rigid_vertex_program(Program* skinned_vs, std::unique_ptr<Program> rigid_vs) {
+    if (!skinned_vs || !rigid_vs) return;
+    auto* sv = static_cast<GxmProgram*>(skinned_vs);
+    auto* rv = static_cast<GxmProgram*>(rigid_vs.get());
+    if (sv->stage != Stage::Vertex || rv->stage != Stage::Vertex || !sv->skin_palette || rv->skin_palette) return;
+    sv->rigid_vs = std::move(rigid_vs);
 }
 
 SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool identity_skin,
                                                uint8_t (&fallback_stream_of)[17], const uint8_t*& out_stream_of,
-                                               uint8_t& out_stream_count) {
+                                               uint8_t& out_stream_count,
+                                               const GxmProgram::VpCache::Entry** out_entry) {
     if (vs->vp_cache) {
         if (const auto* e = vs->vp_cache->find(c, index32, identity_skin)) {
             out_stream_of = e->stream_of;
             out_stream_count = e->gxm_stream_count;
+            if (out_entry) *out_entry = e;
             return e->vp;
         }
     }
     // The layout: each GXP attribute from the call's attribute of the same semantic, or the
-    // defaults stream (stride 0) for a channel the mesh doesn't have.
+    // defaults stream (stride 0) for a channel the mesh doesn't have. Assign GXM stream indices
+    // canonically (ascending real mesh stream index, default_attribs_ stream 16 last) so real
+    // mesh streams stay at stable hardware stream slots across vertex-shader switches.
     VertexProgramKey key;
     key.vs_serial = vs->serial;
     unsigned na = 0, ns = 0;
-    int call_to_gxm[17];
-    std::fill(std::begin(call_to_gxm), std::end(call_to_gxm), -1);
+    uint8_t attr_call_stream[16]{};
+    uint32_t real_stream_mask = 0;
+    bool uses_default_stream = false;
     const unsigned index_source = index32 ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
     for (const GxmProgram::Attribute& in : vs->attributes) {
         if (na >= 16) break;
@@ -3174,7 +3251,7 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
             }
         // A CPU-deformed mesh can still carry its original blend channels.
         if (identity_skin && (in.semantic == Semantic::BlendWeight || in.semantic == Semantic::BlendIndices)) a = nullptr;
-        SceGxmVertexAttribute& ga = key.attrs[na++];
+        SceGxmVertexAttribute& ga = key.attrs[na];
         ga.regIndex = uint16_t(in.reg);
         bool ok = false;
         if (a && a->stream < c.stream_count) {
@@ -3182,23 +3259,38 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
             ga.componentCount = a->dim;
             ga.offset = a->offset;
         }
-        int call_stream = ok ? a->stream : 16;
+        const int call_stream = ok ? a->stream : 16;
         if (!ok) {
             ga.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
             ga.componentCount = 4;
             ga.offset = vs->skin_palette && in.semantic == Semantic::BlendWeight
                             ? 64 : uint16_t(default_vertex_attrib_offset(*vs, in.semantic, in.index));
+            uses_default_stream = true;
+        } else {
+            real_stream_mask |= (1u << unsigned(call_stream));
         }
-        if (call_to_gxm[call_stream] < 0) {
-            call_to_gxm[call_stream] = int(ns);
-            fallback_stream_of[ns] = uint8_t(call_stream);
-            key.streams[ns].stride = uint16_t(call_stream == 16 ? 0 : c.streams[call_stream].stride);
-            key.streams[ns].indexSource = call_stream != 16 && c.streams[call_stream].instanced
-                                              ? uint16_t(SCE_GXM_INDEX_SOURCE_INSTANCE_16BIT)
-                                              : uint16_t(index_source);
-            ns++;
-        }
-        ga.streamIndex = uint16_t(call_to_gxm[call_stream]);
+        attr_call_stream[na++] = uint8_t(call_stream);
+    }
+    int call_to_gxm[17];
+    std::fill(std::begin(call_to_gxm), std::end(call_to_gxm), -1);
+    for (uint32_t m = real_stream_mask; m; m &= m - 1u) {
+        const int cs = __builtin_ctz(m);
+        call_to_gxm[cs] = int(ns);
+        fallback_stream_of[ns] = uint8_t(cs);
+        key.streams[ns].stride = uint16_t(c.streams[cs].stride);
+        key.streams[ns].indexSource = c.streams[cs].instanced ? uint16_t(SCE_GXM_INDEX_SOURCE_INSTANCE_16BIT)
+                                                              : uint16_t(index_source);
+        ns++;
+    }
+    if (uses_default_stream) {
+        call_to_gxm[16] = int(ns);
+        fallback_stream_of[ns] = 16u;
+        key.streams[ns].stride = 0;
+        key.streams[ns].indexSource = uint16_t(index_source);
+        ns++;
+    }
+    for (unsigned i = 0; i < na; ++i) {
+        key.attrs[i].streamIndex = uint16_t(call_to_gxm[attr_call_stream[i]]);
     }
     key.na = uint8_t(na);
     key.ns = uint8_t(ns);
@@ -3216,12 +3308,14 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         }
         vertex_programs_.emplace(key, vp);
     }
+    const GxmProgram::VpCache::Entry* remembered = nullptr;
     if (GxmProgram::VpCache::cacheable(c)) {
         if (!vs->vp_cache) vs->vp_cache = std::make_unique<GxmProgram::VpCache>();
-        vs->vp_cache->remember(c, index32, identity_skin, vp, fallback_stream_of, uint8_t(ns));
+        remembered = vs->vp_cache->remember(c, index32, identity_skin, vp, fallback_stream_of, uint8_t(ns));
     }
-    out_stream_of = fallback_stream_of;
+    out_stream_of = remembered ? remembered->stream_of : fallback_stream_of;
     out_stream_count = uint8_t(ns);
+    if (out_entry) *out_entry = remembered;
     return vp;
 }
 
@@ -3350,12 +3444,14 @@ Program* GxmDevice::sprite_alpha_program(Program* vs, Program* base, const Progr
 }
 
 SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b) {
-    const uint64_t blend_key = uint64_t(b.src) | (uint64_t(b.dst) << 8) | (uint64_t(b.src_alpha) << 16) |
-                               (uint64_t(b.dst_alpha) << 24) | (uint64_t(b.op) << 32) | (uint64_t(b.op_alpha) << 40) |
-                               (uint64_t(b.write_mask) << 48);
-    if (ps->last_fp_epoch == fp_cache_epoch_ && ps->last_fp.valid && ps->last_fp.vs_serial == vs->serial &&
-        ps->last_fp.blend_key == blend_key) {
-        return ps->last_fp.fp;
+    const uint64_t blend_key = gxm::pack_blend_key(b);
+    if (ps->last_fp_epoch == fp_cache_epoch_) {
+        if (ps->last_fp[0].valid && ps->last_fp[0].vs_serial == vs->serial && ps->last_fp[0].blend_key == blend_key)
+            return ps->last_fp[0].fp;
+        if (ps->last_fp[1].valid && ps->last_fp[1].vs_serial == vs->serial && ps->last_fp[1].blend_key == blend_key) {
+            std::swap(ps->last_fp[0], ps->last_fp[1]);
+            return ps->last_fp[0].fp;
+        }
     }
     if (ps->fp_cache) {
         auto& fc = *ps->fp_cache;
@@ -3364,7 +3460,9 @@ SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProg
                 const auto& e = fc.entries[idx];
                 if (e.valid && e.vs_serial == vs->serial && e.blend_key == blend_key) {
                     fc.last = uint8_t(idx);
-                    ps->last_fp = e;
+                    if (ps->last_fp_epoch == fp_cache_epoch_) ps->last_fp[1] = ps->last_fp[0];
+                    else ps->last_fp[1].valid = false;
+                    ps->last_fp[0] = e;
                     ps->last_fp_epoch = fp_cache_epoch_;
                     return e.fp;
                 }
@@ -3427,7 +3525,9 @@ SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProg
     e.vs_serial = vs->serial;
     e.blend_key = blend_key;
     e.fp = fp;
-    ps->last_fp = e;
+    if (ps->last_fp_epoch == fp_cache_epoch_) ps->last_fp[1] = ps->last_fp[0];
+    else ps->last_fp[1].valid = false;
+    ps->last_fp[0] = e;
     ps->last_fp_epoch = fp_cache_epoch_;
     return fp;
 }
@@ -3453,17 +3553,25 @@ void GxmDevice::bind(GxmTexture* color, GxmTexture* depth) {
 void GxmDevice::set_render_target(Texture* color, Texture* depth) {
     bind(static_cast<GxmTexture*>(color), static_cast<GxmTexture*>(depth));
     viewport_ = {0, 0, target_w_, target_h_};
-    if (in_scene_) apply_viewport();
+    if (in_scene_) viewport_clip_dirty_ = true;
 }
 
 void GxmDevice::forget(GxmTexture* t) {
     if (scene_color_ == t || scene_depth_ == t) end_scene();
     if (color_ == t || depth_ == t) bind(color_ == t ? nullptr : color_, depth_ == t ? nullptr : depth_);
     for (int s = 0; s < 2; s++) {
+        bool cleared = false;
         for (int u = 0; u < kSlots; u++) {
-            if (textures_[s][u] == t) textures_[s][u] = nullptr;
-            if (state_cache_.tex[s][u] == t) state_cache_.tex[s][u] = nullptr;
+            if (textures_[s][u] == t) {
+                textures_[s][u] = nullptr;
+                cleared = true;
+            }
+            if (state_cache_.tex[s][u] == t) {
+                state_cache_.tex[s][u] = nullptr;
+                cleared = true;
+            }
         }
+        if (cleared) state_cache_.draw.invalidate_textures_stage(s);
     }
 }
 
@@ -3711,6 +3819,7 @@ bool GxmDevice::finish() {
 
 void GxmDevice::apply_viewport() {
     if (!in_scene_) return;
+    viewport_clip_dirty_ = false;
     const Viewport& v = viewport_;
     int x0 = std::max(0, v.x), y0 = std::max(0, v.y);
     auto clip_end = [](int origin, int extent, int limit) {
@@ -3752,13 +3861,13 @@ void GxmDevice::apply_viewport() {
 void GxmDevice::set_viewport(const Viewport& v) {
     if (viewport_.x == v.x && viewport_.y == v.y && viewport_.width == v.width && viewport_.height == v.height) return;
     viewport_ = v;
-    apply_viewport();
+    if (in_scene_) viewport_clip_dirty_ = true;
 }
 
 void GxmDevice::set_scissor(const Viewport& v) {
     if (scissor_.x == v.x && scissor_.y == v.y && scissor_.width == v.width && scissor_.height == v.height) return;
     scissor_ = v;
-    if (scissor_on_) apply_viewport();
+    if (in_scene_ && scissor_on_) viewport_clip_dirty_ = true;
 }
 
 SurfaceKeep* GxmDevice::bound_keep(SceGxmDepthStencilSurface** surface, bool* stencil, bool** hw_store, bool** hw_load) {
@@ -3860,32 +3969,52 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
         return;
     }
     stencil_state_calls_++;
+    const bool was_active = state_cache_.stencil_active_set;
+    const bool was_two_sided = was_active && state_cache_.stencil_two_sided;
     const bool d3d_front_clockwise = !front_ccw;
     const bool swap = two_sided && d3d_front_clockwise != kGxmFrontIsClockwise;
     const StencilFace& f = swap ? s->back : s->front;
     const StencilFace& b = swap ? s->front : s->back;
-    sceGxmSetFrontStencilFunc(ctx_, stencil_func(f.comp), stencil_op(f.fail), stencil_op(f.zfail), stencil_op(f.pass),
-                              s->read_mask, s->write_mask);
-    sceGxmSetFrontStencilRef(ctx_, s->ref);
+    const bool stencil_fields_same =
+        was_active && state_cache_.stencil_two_sided == two_sided &&
+        (!two_sided || state_cache_.stencil_front_ccw == front_ccw) &&
+        state_cache_.stencil_state.ref == s->ref && state_cache_.stencil_state.read_mask == s->read_mask &&
+        state_cache_.stencil_state.write_mask == s->write_mask &&
+        same_stencil_face(state_cache_.stencil_state.front, s->front) &&
+        same_stencil_face(state_cache_.stencil_state.back, s->back);
+    if (!stencil_fields_same) {
+        sceGxmSetFrontStencilFunc(ctx_, stencil_func(f.comp), stencil_op(f.fail), stencil_op(f.zfail), stencil_op(f.pass),
+                                  s->read_mask, s->write_mask);
+        sceGxmSetFrontStencilRef(ctx_, s->ref);
+    }
     if (two_sided) {
-        if (!state_cache_.stencil_active_set || !state_cache_.stencil_two_sided)
-            sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_ENABLED);
-        sceGxmSetBackStencilFunc(ctx_, stencil_func(b.comp), stencil_op(b.fail), stencil_op(b.zfail), stencil_op(b.pass),
-                                 s->read_mask, s->write_mask);
-        sceGxmSetBackStencilRef(ctx_, s->ref);
+        if (!was_two_sided) sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_ENABLED);
+        if (!stencil_fields_same) {
+            sceGxmSetBackStencilFunc(ctx_, stencil_func(b.comp), stencil_op(b.fail), stencil_op(b.zfail),
+                                     stencil_op(b.pass), s->read_mask, s->write_mask);
+            sceGxmSetBackStencilRef(ctx_, s->ref);
+        }
         // Two-sided mode reads every per-face state from the back set for back faces.
-        sceGxmSetBackDepthFunc(ctx_, zfunc);
-        sceGxmSetBackDepthWriteEnable(ctx_, zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
-        sceGxmSetBackDepthBias(ctx_, bias_factor, bias_units);
-        sceGxmSetBackPolygonMode(ctx_, mode);
+        if (!was_two_sided || state_cache_.back_zfunc != zfunc) {
+            sceGxmSetBackDepthFunc(ctx_, zfunc);
+            state_cache_.back_zfunc = zfunc;
+        }
+        if (!was_two_sided || state_cache_.back_zwrite != zwrite) {
+            sceGxmSetBackDepthWriteEnable(ctx_, zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+            state_cache_.back_zwrite = zwrite;
+        }
+        if (!was_two_sided || state_cache_.back_bias_factor != bias_factor || state_cache_.back_bias_units != bias_units) {
+            sceGxmSetBackDepthBias(ctx_, bias_factor, bias_units);
+            state_cache_.back_bias_factor = bias_factor;
+            state_cache_.back_bias_units = bias_units;
+        }
+        if (!was_two_sided || state_cache_.back_poly_mode != mode) {
+            sceGxmSetBackPolygonMode(ctx_, mode);
+            state_cache_.back_poly_mode = mode;
+        }
         state_cache_.stencil_front_ccw = front_ccw;
-        state_cache_.back_zfunc = zfunc;
-        state_cache_.back_zwrite = zwrite;
-        state_cache_.back_bias_factor = bias_factor;
-        state_cache_.back_bias_units = bias_units;
-        state_cache_.back_poly_mode = mode;
     } else {
-        if (!state_cache_.stencil_active_set || state_cache_.stencil_two_sided)
+        if (!was_active || state_cache_.stencil_two_sided)
             sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_DISABLED);
     }
     state_cache_.stencil_active_set = true;
@@ -4166,31 +4295,41 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
 
 void GxmDevice::set_constants(Stage stage, int slot, const void* data, size_t size) {
     if (slot < 0 || slot >= kSlots) return;
-    borrowed_mask_[int(stage)] &= ~(1u << uint32_t(slot));
-    constants_[int(stage)][slot].assign(data, size, 0, stage == Stage::Fragment);
+    const int st = int(stage);
+    borrowed_mask_[st] &= ~(1u << uint32_t(slot));
+    constants_[st][slot].assign(const_storage_[st][slot], data, size, 0, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                         uint64_t content_version) {
     if (slot < 0 || slot >= kSlots) return;
-    borrowed_mask_[int(stage)] &= ~(1u << uint32_t(slot));
-    constants_[int(stage)][slot].assign(data, size, content_version, stage == Stage::Fragment);
+    const int st = int(stage);
+    borrowed_mask_[st] &= ~(1u << uint32_t(slot));
+    constants_[st][slot].assign(const_storage_[st][slot], data, size, content_version, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_constants_borrowed(Stage stage, int slot, const void* data, size_t size,
                                        uint64_t content_version) {
     if (slot < 0 || slot >= kSlots) return;
+    const int st = int(stage);
     if (!data || !size) {
-        borrowed_mask_[int(stage)] &= ~(1u << uint32_t(slot));
-        constants_[int(stage)][slot].assign(data, size, content_version, stage == Stage::Fragment);
+        borrowed_mask_[st] &= ~(1u << uint32_t(slot));
+        constants_[st][slot].assign(const_storage_[st][slot], data, size, content_version, stage == Stage::Fragment);
         return;
     }
-    borrowed_mask_[int(stage)] |= (1u << uint32_t(slot));
-    constants_[int(stage)][slot].assign_borrowed(data, size, content_version);
+    borrowed_mask_[st] |= (1u << uint32_t(slot));
+    constants_[st][slot].assign_borrowed(data, size, content_version);
 }
 
 void GxmDevice::set_texture(Stage stage, int slot, Texture* t) {
-    if (slot >= 0 && slot < kSlots) textures_[int(stage)][slot] = static_cast<GxmTexture*>(t);
+    if (slot >= 0 && slot < kSlots) {
+        auto* nt = static_cast<GxmTexture*>(t);
+        auto& cur = textures_[int(stage)][slot];
+        if (cur != nt) {
+            cur = nt;
+            state_cache_.draw.on_texture_bound(int(stage), slot);
+        }
+    }
 }
 
 void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
@@ -4199,6 +4338,66 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
         if (sampler_keys_[int(stage)][slot] != k) {
             samplers_[int(stage)][slot] = s;
             sampler_keys_[int(stage)][slot] = k;
+            state_cache_.draw.on_sampler_bound(int(stage), slot);
+        }
+    }
+}
+
+void GxmDevice::set_constants_borrowed_batch(const BorrowedCB* cbs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const BorrowedCB& c = cbs[i];
+        if (c.slot < 0 || c.slot >= kSlots) continue;
+        const int st = int(c.stage);
+        if (!c.data || !c.size) {
+            borrowed_mask_[st] &= ~(1u << uint32_t(c.slot));
+            constants_[st][c.slot].assign(const_storage_[st][c.slot], c.data, c.size, c.version,
+                                          c.stage == Stage::Fragment);
+        } else {
+            borrowed_mask_[st] |= (1u << uint32_t(c.slot));
+            constants_[st][c.slot].assign_borrowed(c.data, c.size, c.version);
+        }
+    }
+}
+
+void GxmDevice::set_texture_and_sampler(Stage stage, int tex_slot, Texture* t, int smp_slot, const Sampler& s) {
+    const int st = int(stage);
+    if (tex_slot >= 0 && tex_slot < kSlots) {
+        auto* nt = static_cast<GxmTexture*>(t);
+        auto& cur = textures_[st][tex_slot];
+        if (cur != nt) {
+            cur = nt;
+            state_cache_.draw.on_texture_bound(st, tex_slot);
+        }
+    }
+    if (smp_slot >= 0 && smp_slot < kSlots) {
+        const uint32_t k = pack_sampler_key(s);
+        if (sampler_keys_[st][smp_slot] != k) {
+            samplers_[st][smp_slot] = s;
+            sampler_keys_[st][smp_slot] = k;
+            state_cache_.draw.on_sampler_bound(st, smp_slot);
+        }
+    }
+}
+
+void GxmDevice::set_textures_and_samplers_batch(const BoundTexture* items, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const BoundTexture& it = items[i];
+        const int st = int(it.stage);
+        if (it.tex_slot >= 0 && it.tex_slot < kSlots) {
+            auto* nt = static_cast<GxmTexture*>(it.tex);
+            auto& cur = textures_[st][it.tex_slot];
+            if (cur != nt) {
+                cur = nt;
+                state_cache_.draw.on_texture_bound(st, it.tex_slot);
+            }
+        }
+        if (it.smp_slot >= 0 && it.smp_slot < kSlots) {
+            const uint32_t k = pack_sampler_key(it.sampler);
+            if (sampler_keys_[st][it.smp_slot] != k) {
+                samplers_[st][it.smp_slot] = it.sampler;
+                sampler_keys_[st][it.smp_slot] = k;
+                state_cache_.draw.on_sampler_bound(st, it.smp_slot);
+            }
         }
     }
 }
@@ -4206,7 +4405,38 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
 // All transient allocations must precede begin_scene(): ring pressure may end
 // the previous scene. Reserve one contiguous span so a wrap cannot overwrite
 // another buffer of this draw. Explicit bindings override automatic camera data.
+bool GxmDevice::upload_secondary_camera(gxm::SecondaryUpload& upload, size_t declared_bytes) {
+    upload.address = nullptr;
+    const size_t psz = upload.payload_size();
+    const size_t step = align_up(psz, 64);
+    const size_t span = std::max(step, declared_bytes);
+    auto* ptr = transient(span + 48);
+    if (!ptr) return false;
+    ptr += (64 - (uintptr_t(ptr) & 63)) & 63;
+    std::memcpy(ptr, upload.payload_data(), psz);
+    upload.address = ptr;
+    upload.epoch = transient_wrap_epoch_;
+    return true;
+}
+
 bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram* ps, bool& identity_skin) {
+    // Common fast path (~90%+ of rigid/UI draws): single vertex u_PerCamera secondary buffer,
+    // no explicit uniform_buffers chain, and no fragment secondary buffers.
+    if (!c.uniform_buffers && ps->uniform_buffers.empty() && vs->uniform_buffers.size() == 1 && vs->per_camera &&
+        vs->uniform_buffers[0].slot == 1) {
+        const auto& b = vs->uniform_buffers[0];
+        auto& upload = secondary_[0][1];
+        upload.camera(vs->serial, b.bytes, vs->camera_copies, constants_[0]);
+        if (upload.current(transient_wrap_epoch_) &&
+            gxm::secondary_span_fits(upload.address, transient_mem_.ptr, transient_mem_.size, b.bytes)) {
+            return true;
+        }
+        return upload_secondary_camera(upload, b.bytes);
+    }
+    return prepare_secondary_slow(c, vs, ps, identity_skin);
+}
+
+bool GxmDevice::prepare_secondary_slow(const DrawCall& c, GxmProgram* vs, GxmProgram* ps, bool& identity_skin) {
     size_t need = 0, need_span = 0, all = 0, all_span = 0;
     for (int s = 0; s < 2; ++s) {
         auto* p = s ? ps : vs;
@@ -4216,7 +4446,8 @@ bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram*
             while (src && (src->stage != p->stage || src->slot != b.slot)) src = src->next;
             if (src) {
                 if (!src->data || !src->size || src->size > b.bytes) return false;
-                upload.assign(src->data, src->size);
+                if (src->size > gxm::SecondaryUpload::kDirectStreamThreshold) upload.assign_direct(src->data, src->size);
+                else upload.assign(src->data, src->size);
             } else if (b.slot == 1 && p->per_camera) {
                 upload.camera(p->serial, b.bytes, p->camera_copies, constants_[s]);
             } else if (b.slot == 0 && p->skin_palette) {
@@ -4231,7 +4462,7 @@ bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram*
             if (upload.current(transient_wrap_epoch_) &&
                 !gxm::secondary_span_fits(upload.address, transient_mem_.ptr, transient_mem_.size, b.bytes))
                 upload.address = nullptr;
-            const size_t step = align_up(upload.bytes.size(), 64);
+            const size_t step = align_up(upload.payload_size(), 64);
             all_span = std::max(all_span, all + b.bytes);
             all += step;
             if (!upload.current(transient_wrap_epoch_)) {
@@ -4251,18 +4482,261 @@ bool GxmDevice::prepare_secondary(const DrawCall& c, GxmProgram* vs, GxmProgram*
             auto& upload = secondary_[s][b.slot];
             if (upload.current(transient_wrap_epoch_)) continue;
             auto& other = secondary_[0][b.slot];
-            if (s && other.current(transient_wrap_epoch_) && other.bytes == upload.bytes &&
+            if (s && vs->uniform_buffer(b.slot) && other.current(transient_wrap_epoch_) && other.same_payload(upload) &&
                 gxm::secondary_span_fits(other.address, transient_mem_.ptr, transient_mem_.size, b.bytes)) {
                 upload.address = other.address;
             } else {
-                std::memcpy(ptr, upload.bytes.data(), upload.bytes.size());
+                const size_t psz = upload.payload_size();
+                std::memcpy(ptr, upload.payload_data(), psz);
                 upload.address = ptr;
-                ptr += align_up(upload.bytes.size(), 64);
+                ptr += align_up(psz, 64);
             }
             upload.epoch = transient_wrap_epoch_;
         }
     }
     return true;
+}
+
+const void* GxmDevice::expand_line_strip(const void* indices, bool index32, uint32_t& count) {
+    if (count < 2) return nullptr;
+    const size_t n = size_t(count - 1) * 2;
+    uint8_t* p = transient(n * (index32 ? 4 : 2));
+    if (!p) return nullptr;
+    if (index32) {
+        const auto* in = static_cast<const uint32_t*>(indices);
+        auto* out = reinterpret_cast<uint32_t*>(p);
+        for (uint32_t i = 0; i + 1 < count; i++) {
+            out[2 * i] = in[i];
+            out[2 * i + 1] = in[i + 1];
+        }
+    } else {
+        const auto* in = static_cast<const uint16_t*>(indices);
+        auto* out = reinterpret_cast<uint16_t*>(p);
+        for (uint32_t i = 0; i + 1 < count; i++) {
+            out[2 * i] = in[i];
+            out[2 * i + 1] = in[i + 1];
+        }
+    }
+    count = uint32_t(n);
+    return p;
+}
+
+bool GxmDevice::apply_uniform_fallbacks(uint8_t* dst, int stage, const std::vector<GxmProgram::Uniform>& list) {
+    for (const GxmProgram::Uniform& u : list) {
+        if (u.slot < 0 || u.slot >= kSlots) continue;
+        const ConstSlot& slot = constants_[stage][u.slot];
+        const size_t bsz = slot.size();
+        const uint8_t* bdata = slot.data();
+        if (u.elements == 1) {
+            const size_t at = size_t(u.offset);
+            if (at < bsz) {
+                const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+                if (floats) {
+                    const int rc =
+                        sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
+                    if (rc < 0) return false;
+                }
+            }
+            continue;
+        }
+        for (unsigned e = 0; e < u.elements; e++) {
+            const size_t at = size_t(u.offset) + size_t(e) * 16;
+            if (at >= bsz) break;
+            const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
+            if (floats) {
+                const int rc = sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats,
+                                                     reinterpret_cast<const float*>(bdata + at));
+                if (rc < 0) return false;
+            }
+        }
+    }
+    return true;
+}
+
+const GxmProgram::CrossPlan& GxmDevice::resolve_cross_plan(GxmProgram* v, const GxmProgram* f) {
+    if (!v->cross_plan_cache) {
+        v->cross_plan_cache = std::make_unique<GxmProgram::CrossPlanCache>();
+    }
+    auto& cc = *v->cross_plan_cache;
+    if (cc.entries[cc.last].layout.ps_serial == f->serial) {
+        return cc.entries[cc.last];
+    }
+    for (int idx = 0; idx < GxmProgram::CrossPlanCache::kCap; ++idx) {
+        if (idx != int(cc.last) && cc.entries[idx].layout.ps_serial == f->serial) {
+            cc.last = uint8_t(idx);
+            return cc.entries[idx];
+        }
+    }
+    uint8_t slot_idx = cc.next;
+    if (slot_idx == cc.last && cc.entries[slot_idx].layout.ps_serial != 0) {
+        slot_idx = uint8_t((slot_idx + 1u) & (GxmProgram::CrossPlanCache::kCap - 1u));
+    }
+    cc.next = uint8_t((slot_idx + 1u) & (GxmProgram::CrossPlanCache::kCap - 1u));
+    cc.last = slot_idx;
+
+    GxmProgram::CrossPlan& plan = cc.entries[slot_idx];
+    plan.layout = gxm::CrossUniformLayout{};
+    plan.layout.ps_serial = f->serial;
+    plan.fallback_uniforms.clear();
+
+    for (const GxmProgram::CrossUniform& u : v->cross_uniforms) {
+        const ProgramLayout::Constant* found = nullptr;
+        for (const ProgramLayout::Constant& kc : f->constants) {
+            if (kc.name == u.name) found = &kc;
+        }
+        if (!found) {
+            static int warned = 0;
+            if (warned++ < 16)
+                RWARN("gxm",
+                      "vertex uniform %s is in neither its own nor its fragment program's reflection data: "
+                      "it reads 0",
+                      u.name.c_str());
+            continue;
+        }
+        if (found->slot < 0 || found->slot >= kSlots || found->offset < 0) continue;
+        // As the fallback uniforms: an array of narrower elements is one element per 16-byte register.
+        const bool by_element = u.array > 1 && u.components < 4;
+        const unsigned elements = by_element ? std::min(u.array, unsigned((found->bytes + 15) / 16)) : 1;
+        const unsigned per = by_element ? u.components : std::min(u.components * u.array, unsigned(found->bytes / 4));
+        if (per == 0 || elements == 0) continue;
+        plan.layout.frag_slot_mask |= (1u << uint32_t(found->slot));
+
+        const SceGxmParameterType ptype = sceGxmProgramParameterGetType(u.param);
+        int direct_f32_dst = -1;
+        int direct_f16_dst = -1;
+        if (elements == 1 && per <= 64 && found->offset <= 65535 && per * 4u <= 65535u &&
+            v->default_uniform_bytes > 0) {
+            if (ptype == SCE_GXM_PARAMETER_TYPE_F32) {
+                direct_f32_dst = gxm::probe_direct_f32_uniform(
+                    v->default_uniform_bytes, per, [&](void* dst, unsigned count, const float* src) {
+                        return sceGxmSetUniformDataF(dst, u.param, 0, count, src) >= 0;
+                    });
+            } else if (ptype == SCE_GXM_PARAMETER_TYPE_F16) {
+                direct_f16_dst = gxm::probe_direct_f16_uniform(
+                    v->default_uniform_bytes, per, [&](void* dst, unsigned count, const float* src) {
+                        return sceGxmSetUniformDataF(dst, u.param, 0, count, src) >= 0;
+                    });
+            }
+        }
+        if (direct_f32_dst >= 0 && direct_f32_dst <= 65535) {
+            gxm::DirectUniform du;
+            du.dst_off = uint16_t(direct_f32_dst);
+            du.src_off = uint16_t(found->offset);
+            du.bytes = uint16_t(per * 4u);
+            du.slot = uint8_t(found->slot);
+            plan.layout.direct_uniforms.push_back(du);
+        } else if (direct_f16_dst >= 0 && direct_f16_dst <= 65535) {
+            gxm::DirectF16Uniform hu;
+            hu.dst_off = uint16_t(direct_f16_dst);
+            hu.src_off = uint16_t(found->offset);
+            hu.floats = uint16_t(per);
+            hu.slot = uint8_t(found->slot);
+            plan.layout.direct_f16_uniforms.push_back(hu);
+        } else {
+            plan.fallback_uniforms.push_back({u.param, found->slot, found->offset, per, elements});
+        }
+    }
+    plan.layout.finalize(v->default_uniform_bytes, v->direct_uniforms, v->direct_f16_uniforms,
+                         !v->fallback_uniforms.empty() || !plan.fallback_uniforms.empty());
+    return plan;
+}
+
+bool GxmDevice::pack_uniforms_slow(int s, const GxmProgram* p, void* gpu_dst, bool dst_is_cached,
+                                   const GxmProgram::CrossPlan* cross_plan, bool direct_stream_failed) {
+    const size_t ub_bytes = p->default_uniform_bytes;
+    auto fill_buf = [&](uint8_t* dst) -> bool {
+        const bool use_zero_gaps = cross_plan ? cross_plan->layout.ub_use_zero_gaps : p->ub_use_zero_gaps;
+        bool full_zero = !use_zero_gaps || direct_stream_failed;
+        bool copied_f32 = false;
+        if (!full_zero) {
+            if (p->direct_f16_uniforms.empty() && (!cross_plan || cross_plan->layout.direct_f16_uniforms.empty())) {
+                copied_f32 = gxm::stream_direct_f32(dst, p->direct_uniforms, constants_[s]) &&
+                             (!cross_plan ||
+                              gxm::stream_direct_f32(dst, cross_plan->layout.direct_uniforms, constants_[1]));
+                full_zero = !copied_f32;
+            } else if (!gxm::direct_uniforms_all_fit(p->direct_uniforms, p->direct_f16_uniforms, constants_[s])) {
+                full_zero = true;
+            } else if (cross_plan && !gxm::direct_uniforms_all_fit(cross_plan->layout.direct_uniforms,
+                                                                   cross_plan->layout.direct_f16_uniforms,
+                                                                   constants_[1])) {
+                full_zero = true;
+            }
+        }
+        if (full_zero) {
+            std::memset(dst, 0, ub_bytes);
+        } else {
+            const auto& gaps = cross_plan ? cross_plan->layout.zero_gaps : p->zero_gaps;
+            for (const gxm::ZeroGap& gap : gaps) {
+                std::memset(dst + gap.off, 0, gap.bytes);
+            }
+        }
+        if (copied_f32) return true;
+        gxm::copy_direct_f32_uniforms(dst, p->direct_uniforms, constants_[s]);
+        gxm::copy_direct_f16_uniforms(dst, p->direct_f16_uniforms, constants_[s]);
+        if (!p->fallback_uniforms.empty() && !apply_uniform_fallbacks(dst, s, p->fallback_uniforms)) return false;
+        if (cross_plan) {
+            gxm::copy_direct_f32_uniforms(dst, cross_plan->layout.direct_uniforms, constants_[1]);
+            gxm::copy_direct_f16_uniforms(dst, cross_plan->layout.direct_f16_uniforms, constants_[1]);
+            if (!cross_plan->fallback_uniforms.empty() &&
+                !apply_uniform_fallbacks(dst, 1, cross_plan->fallback_uniforms))
+                return false;
+        }
+        return true;
+    };
+    if (dst_is_cached) {
+        return fill_buf(static_cast<uint8_t*>(gpu_dst));
+    }
+    alignas(16) uint8_t stack_buf[2048];
+    if (ub_bytes <= sizeof(stack_buf)) {
+        if (!fill_buf(stack_buf)) return false;
+        std::memcpy(gpu_dst, stack_buf, ub_bytes);
+        return true;
+    }
+    return fill_buf(static_cast<uint8_t*>(gpu_dst));
+}
+
+void GxmDevice::log_draw_error(const char* kind, int stage, unsigned index, int rc) {
+    static int errors = 0;
+    if (errors++ >= 8) return;
+    if (stage >= 0) {
+        RERROR("gxm", "%s (%s, unit=%u) failed: 0x%08x; draw skipped", kind, stage == 0 ? "vertex" : "fragment", index,
+               unsigned(rc));
+    } else {
+        RERROR("gxm", "%s (index=%u) failed: 0x%08x; draw skipped", kind, index, unsigned(rc));
+    }
+}
+
+void GxmDevice::record_scene_prof_draw(const GxmProgram* ps, const PipelineState& st, const BlendState& blend,
+                                       SceGxmPrimitiveType prim, uint32_t total) {
+    if (scene_prof_draws_ == 0 && scene_prof_clears_ > 0) {
+        // The scene's first draw: the clears before it were made for this pass (gpu_set_pass_label).
+        scene_prof_passes_.clear();
+        scene_prof_stage_ = gpu_stage_depth_ > 0 ? gpu_open_stage_ : GpuStage::Frame;
+    }
+    if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
+        scene_prof_passes_.push_back(gpu_pass_label_);
+    scene_prof_draws_++;
+    const uint32_t tris = (prim == SCE_GXM_PRIMITIVE_TRIANGLES) ? (total / 3) : 0;
+    scene_prof_tris_ += tris;
+    if (st.stencil.enabled) scene_prof_stencil_draws_++;
+    if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
+        const GxmTexture* t0_tex = nullptr;
+        int t_count = int(ps->samplers.size());
+        if (!ps->samplers.empty()) {
+            int sl = ps->samplers[0].slot;
+            if (sl >= 0 && sl < kSlots) t0_tex = textures_[1][sl];
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof buf,
+                      "#%u pass=%s ps=%s blend=%c mask=%x zt=%d zw=%d st=%d tris=%u tex=%d(%dx%d%s) vp=%dx%d",
+                      scene_prof_draws_, gpu_pass_label_.c_str(), ps->debug_name.empty() ? "?" : ps->debug_name.c_str(),
+                      blend.enabled() ? (ps->blend_override ? 'P' : 'B') : 'O', unsigned(blend.write_mask),
+                      int(st.ztest), int(st.zwrite), int(st.stencil.enabled), tris, t_count,
+                      t0_tex ? t0_tex->desc.width : 0, t0_tex ? t0_tex->desc.height : 0,
+                      t0_tex ? (t0_tex->tiled ? "T" : (t0_tex->swizzled ? "S" : "L")) : "-", viewport_.width,
+                      viewport_.height);
+        scene_prof_dump_.emplace_back(buf);
+    }
 }
 
 void GxmDevice::draw(const DrawCall& c) {
@@ -4272,10 +4746,10 @@ void GxmDevice::draw(const DrawCall& c) {
             if (dev->borrowed_mask_[0] | dev->borrowed_mask_[1]) dev->clear_borrowed_constants();
         }
     } borrowed_guard{this};
-    auto* vs = static_cast<GxmProgram*>(c.vs);
+    auto* vs = gxm::select_draw_vertex_program(static_cast<GxmProgram*>(c.vs), c);
     auto* ps = static_cast<GxmProgram*>(c.ps);
     if (!vs || !ps || !c.index_count || lost_) return;
-    if (!skip_draws_.empty()) {
+    if (__builtin_expect(!skip_draws_.empty(), 0)) {
         for (const std::string& part : skip_draws_)
             if (ps->debug_name.find(part) != std::string::npos) {
                 skipped_draws_++;
@@ -4298,29 +4772,10 @@ void GxmDevice::draw(const DrawCall& c) {
         indices = linear_indices_ + c.first_index;
         index32 = false;
     }
-    if (c.topology == Topology::LineStrip) {
+    if (__builtin_expect(c.topology == Topology::LineStrip, 0)) {
         // GXM has no line strips: expanded to lines, at the indices' own width.
-        if (count < 2) return;
-        const size_t n = size_t(count - 1) * 2;
-        uint8_t* p = transient(n * (index32 ? 4 : 2));
-        if (!p) return;
-        if (index32) {
-            const auto* in = static_cast<const uint32_t*>(indices);
-            auto* out = reinterpret_cast<uint32_t*>(p);
-            for (uint32_t i = 0; i + 1 < count; i++) {
-                out[2 * i] = in[i];
-                out[2 * i + 1] = in[i + 1];
-            }
-        } else {
-            const auto* in = static_cast<const uint16_t*>(indices);
-            auto* out = reinterpret_cast<uint16_t*>(p);
-            for (uint32_t i = 0; i + 1 < count; i++) {
-                out[2 * i] = in[i];
-                out[2 * i + 1] = in[i + 1];
-            }
-        }
-        indices = p;
-        count = uint32_t(n);
+        indices = expand_line_strip(indices, index32, count);
+        if (!indices) return;
     }
     if (!c.instance_count || c.instance_count > max_instances(count)) return;
     const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
@@ -4357,28 +4812,60 @@ void GxmDevice::draw(const DrawCall& c) {
     uint8_t fallback_stream_of[17];
     const uint8_t* stream_of = nullptr;
     uint8_t gxm_stream_count = 0;
-    SceGxmVertexProgram* vp = vertex_program(vs, c, index32, identity_skin, fallback_stream_of, stream_of,
-                                             gxm_stream_count);
-    const BlendState blend = draw_blend(ps, c.state.blend);
-    SceGxmFragmentProgram* fp = fragment_program(ps, vs, blend);
+    SceGxmVertexProgram* vp = nullptr;
+    bool vp_resolved = false;
+    bool vp_fast_hit = false;
+    if (vs->vp_cache && GxmProgram::VpCache::cacheable(c)) {
+        const uint32_t vp_hdr = GxmProgram::VpCache::make_header(c, index32, identity_skin);
+        const auto* bound_e = static_cast<const GxmProgram::VpCache::Entry*>(
+            state_cache_.draw.bound_vp_entry(vs, vs->vp_cache->version));
+        if (bound_e && bound_e->matches_hdr(c, vp_hdr)) {
+            vp = bound_e->vp;
+            stream_of = bound_e->stream_of;
+            gxm_stream_count = bound_e->gxm_stream_count;
+            vp_resolved = true;
+            vp_fast_hit = (vp != nullptr && vp == state_cache_.vp);
+        }
+    }
+    if (!vp_resolved) {
+        const GxmProgram::VpCache::Entry* remembered_e = nullptr;
+        vp = vertex_program(vs, c, index32, identity_skin, fallback_stream_of, stream_of, gxm_stream_count,
+                            &remembered_e);
+        if (vp && remembered_e && vs->vp_cache) state_cache_.draw.record_vp(vs, remembered_e, vs->vp_cache->version);
+        else state_cache_.draw.invalidate_vp();
+    }
+    const uint64_t raw_blend_key = gxm::pack_blend_key(c.state.blend);
+    BlendState blend;
+    SceGxmFragmentProgram* fp = nullptr;
+    const bool fp_fast_hit = state_cache_.draw.match_fp(ps, vs, raw_blend_key, fp_cache_epoch_);
+    if (fp_fast_hit) {
+        blend = state_cache_.draw.fp_effective_blend;
+        fp = state_cache_.fp;
+    } else {
+        blend = ps->blend_override ? draw_blend(ps, c.state.blend) : c.state.blend;
+        fp = fragment_program(ps, vs, blend);
+    }
     const double t1 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_patch_ += t1 - t0;
     if (!vp || !fp) return;
     gfx::Counters& ctr = counters();
     uint64_t state_calls = 0;
-    if (state_cache_.vp != vp) {
+    if (!vp_fast_hit && state_cache_.vp != vp) {
         sceGxmSetVertexProgram(ctx_, vp);
         state_cache_.vp = vp;
         state_cache_.ub[0].clear();
         state_calls++;
         if (prof) gxm_vp_sets_++;
     }
-    if (state_cache_.fp != fp) {
-        sceGxmSetFragmentProgram(ctx_, fp);
-        state_cache_.fp = fp;
-        state_cache_.ub[1].clear();
-        state_calls++;
-        if (prof) gxm_fp_sets_++;
+    if (!fp_fast_hit) {
+        if (state_cache_.fp != fp) {
+            sceGxmSetFragmentProgram(ctx_, fp);
+            state_cache_.fp = fp;
+            state_cache_.ub[1].clear();
+            state_calls++;
+            if (prof) gxm_fp_sets_++;
+        }
+        state_cache_.draw.record_fp(ps, vs, raw_blend_key, fp_cache_epoch_, blend);
     }
 
     if (secondary) {
@@ -4396,20 +4883,20 @@ void GxmDevice::draw(const DrawCall& c) {
         }
     }
 
-    // Pipeline state (cached per scene, with a single-key fast path for unchanged non-stencil draws).
+    // Pipeline state (cached per scene, with a single-key fast path for both non-stencil and stencil draws).
     const PipelineState& st = c.state;
     uint32_t bias_f_bits = 0, bias_u_bits = 0;
     std::memcpy(&bias_f_bits, &st.offset_factor, 4);
     std::memcpy(&bias_u_bits, &st.offset_units, 4);
+    // front_ccw has no hardware effect when culling is off and stencil is disabled.
+    const uint32_t eff_ccw = (st.cull != 0 || st.stencil.enabled) ? uint32_t(st.front_ccw) : 0u;
     const uint32_t raster_key = uint32_t(st.cull) | (uint32_t(st.ztest) << 8) | (uint32_t(uint8_t(c.topology)) << 16) |
-                                (uint32_t(st.front_ccw) << 20) | (uint32_t(st.zwrite) << 21) |
+                                (eff_ccw << 20) | (uint32_t(st.zwrite) << 21) |
                                 (uint32_t(st.scissor) << 22) | (uint32_t(st.stencil.enabled) << 23);
     SceGxmPrimitiveType prim;
     SceGxmDepthFunc zfunc;
     bool zwrite;
-    if (state_cache_.raster_valid && state_cache_.raster_key == raster_key &&
-        state_cache_.bias_f_bits == bias_f_bits && state_cache_.bias_u_bits == bias_u_bits &&
-        !st.stencil.enabled && !stencil_dirty_) {
+    if (state_cache_.draw.match_raster(raster_key, bias_f_bits, bias_u_bits, st.stencil)) {
         prim = state_cache_.prim;
         zfunc = state_cache_.zfunc;
         zwrite = state_cache_.zwrite;
@@ -4451,7 +4938,7 @@ void GxmDevice::draw(const DrawCall& c) {
         }
         if (st.scissor != scissor_on_) {
             scissor_on_ = st.scissor;
-            apply_viewport();
+            viewport_clip_dirty_ = true;
             state_calls++;
         }
         prim = SCE_GXM_PRIMITIVE_TRIANGLES;
@@ -4469,15 +4956,15 @@ void GxmDevice::draw(const DrawCall& c) {
             state_cache_.poly_set = true;
             state_calls++;
         }
-        const size_t stencil_before = stencil_state_calls_;
-        set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, bias_factor, bias_units, mode);
-        if (stencil_state_calls_ != stencil_before) state_calls++;
+        if (__builtin_expect(st.stencil.enabled || stencil_dirty_, 0)) {
+            const size_t stencil_before = stencil_state_calls_;
+            set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, bias_factor, bias_units, mode);
+            if (stencil_state_calls_ != stencil_before) state_calls++;
+        }
         state_cache_.prim = prim;
-        state_cache_.raster_key = raster_key;
-        state_cache_.bias_f_bits = bias_f_bits;
-        state_cache_.bias_u_bits = bias_u_bits;
-        state_cache_.raster_valid = !st.stencil.enabled && !stencil_dirty_;
+        state_cache_.draw.record_raster(raster_key, bias_f_bits, bias_u_bits, st.stencil);
     }
+    if (__builtin_expect(viewport_clip_dirty_, 0)) apply_viewport();
     if (state_calls) ctr.state_changes += state_calls;
     if (scene_keep_) {
         if (scene_keep_->depth_lost || scene_keep_->stencil_lost)
@@ -4490,193 +4977,24 @@ void GxmDevice::draw(const DrawCall& c) {
 
     // Constants: skip sceGxmReserve*DefaultUniformBuffer and packing when the same program's
     // constant slots match what is already bound in this scene; otherwise reserve from GXM's
-    // fast default uniform ring and pack via probe-verified direct F32/F16 copies (avoiding
-    // per-uniform sceGxmSetUniformDataF calls and redundant whole-buffer clears).
-    auto apply_fallbacks = [&](uint8_t* dst, int stage, const std::vector<GxmProgram::Uniform>& list) {
-        for (const GxmProgram::Uniform& u : list) {
-            if (u.slot < 0 || u.slot >= kSlots) continue;
-            const ConstSlot& slot = constants_[stage][u.slot];
-            const size_t bsz = slot.size();
-            const uint8_t* bdata = slot.data();
-            if (u.elements == 1) {
-                const size_t at = size_t(u.offset);
-                if (at < bsz) {
-                    const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                    if (floats)
-                        sceGxmSetUniformDataF(dst, u.param, 0, floats, reinterpret_cast<const float*>(bdata + at));
-                }
-                continue;
-            }
-            for (unsigned e = 0; e < u.elements; e++) {
-                const size_t at = size_t(u.offset) + size_t(e) * 16;
-                if (at >= bsz) break;
-                const unsigned floats = std::min<unsigned>(u.floats, unsigned((bsz - at) / 4));
-                if (floats)
-                    sceGxmSetUniformDataF(dst, u.param, e * u.floats, floats,
-                                          reinterpret_cast<const float*>(bdata + at));
-            }
-        }
-    };
-
-    // Resolves a vertex program's cross-stage uniforms (GxmProgram::CrossUniform) against the
-    // paired fragment program's constants into a cached coalesced direct-copy plan, probing exact
-    // F32/F16 destination offsets once per (vs, ps) pair (keeping sceGxmSetUniformDataF fallback
-    // only for parameters that cannot direct-copy).
-    auto resolve_cross_plan = [&](GxmProgram* v, const GxmProgram* f) -> const GxmProgram::CrossPlan& {
-        if (!v->cross_plan_cache) {
-            v->cross_plan_cache = std::make_unique<GxmProgram::CrossPlanCache>();
-        }
-        auto& cc = *v->cross_plan_cache;
-        if (cc.entries[cc.last].layout.ps_serial == f->serial) {
-            return cc.entries[cc.last];
-        }
-        for (int idx = 0; idx < GxmProgram::CrossPlanCache::kCap; ++idx) {
-            if (idx != int(cc.last) && cc.entries[idx].layout.ps_serial == f->serial) {
-                cc.last = uint8_t(idx);
-                return cc.entries[idx];
-            }
-        }
-        uint8_t slot_idx = cc.next;
-        if (slot_idx == cc.last && cc.entries[slot_idx].layout.ps_serial != 0) {
-            slot_idx = uint8_t((slot_idx + 1u) & (GxmProgram::CrossPlanCache::kCap - 1u));
-        }
-        cc.next = uint8_t((slot_idx + 1u) & (GxmProgram::CrossPlanCache::kCap - 1u));
-        cc.last = slot_idx;
-
-        GxmProgram::CrossPlan& plan = cc.entries[slot_idx];
-        plan.layout = gxm::CrossUniformLayout{};
-        plan.layout.ps_serial = f->serial;
-        plan.fallback_uniforms.clear();
-
-        for (const GxmProgram::CrossUniform& u : v->cross_uniforms) {
-            const ProgramLayout::Constant* found = nullptr;
-            for (const ProgramLayout::Constant& kc : f->constants) {
-                if (kc.name == u.name) found = &kc;
-            }
-            if (!found) {
-                static int warned = 0;
-                if (warned++ < 16)
-                    RWARN("gxm",
-                          "vertex uniform %s is in neither its own nor its fragment program's reflection data: "
-                          "it reads 0",
-                          u.name.c_str());
-                continue;
-            }
-            if (found->slot < 0 || found->slot >= kSlots || found->offset < 0) continue;
-            // As the fallback uniforms: an array of narrower elements is one element per 16-byte register.
-            const bool by_element = u.array > 1 && u.components < 4;
-            const unsigned elements = by_element ? std::min(u.array, unsigned((found->bytes + 15) / 16)) : 1;
-            const unsigned per = by_element ? u.components : std::min(u.components * u.array, unsigned(found->bytes / 4));
-            if (per == 0 || elements == 0) continue;
-            plan.layout.frag_slot_mask |= (1u << uint32_t(found->slot));
-
-            const SceGxmParameterType ptype = sceGxmProgramParameterGetType(u.param);
-            int direct_f32_dst = -1;
-            int direct_f16_dst = -1;
-            if (elements == 1 && per <= 64 && found->offset <= 65535 && per * 4u <= 65535u &&
-                v->default_uniform_bytes > 0) {
-                if (ptype == SCE_GXM_PARAMETER_TYPE_F32) {
-                    direct_f32_dst = gxm::probe_direct_f32_uniform(
-                        v->default_uniform_bytes, per, [&](void* dst, unsigned count, const float* src) {
-                            return sceGxmSetUniformDataF(dst, u.param, 0, count, src) >= 0;
-                        });
-                } else if (ptype == SCE_GXM_PARAMETER_TYPE_F16) {
-                    direct_f16_dst = gxm::probe_direct_f16_uniform(
-                        v->default_uniform_bytes, per, [&](void* dst, unsigned count, const float* src) {
-                            return sceGxmSetUniformDataF(dst, u.param, 0, count, src) >= 0;
-                        });
-                }
-            }
-            if (direct_f32_dst >= 0 && direct_f32_dst <= 65535) {
-                gxm::DirectUniform du;
-                du.dst_off = uint16_t(direct_f32_dst);
-                du.src_off = uint16_t(found->offset);
-                du.bytes = uint16_t(per * 4u);
-                du.slot = uint8_t(found->slot);
-                plan.layout.direct_uniforms.push_back(du);
-            } else if (direct_f16_dst >= 0 && direct_f16_dst <= 65535) {
-                gxm::DirectF16Uniform hu;
-                hu.dst_off = uint16_t(direct_f16_dst);
-                hu.src_off = uint16_t(found->offset);
-                hu.floats = uint16_t(per);
-                hu.slot = uint8_t(found->slot);
-                plan.layout.direct_f16_uniforms.push_back(hu);
-            } else {
-                plan.fallback_uniforms.push_back({u.param, found->slot, found->offset, per, elements});
-            }
-        }
-        plan.layout.finalize(v->default_uniform_bytes, v->direct_uniforms, v->direct_f16_uniforms,
-                             !v->fallback_uniforms.empty() || !plan.fallback_uniforms.empty());
-        return plan;
-    };
-
-    auto pack_uniforms = [&](int s, const GxmProgram* p, void* gpu_dst, bool dst_is_cached,
-                             const GxmProgram::CrossPlan* cross_plan) {
-        const size_t ub_bytes = p->default_uniform_bytes;
-        const bool direct_uncached_ok = cross_plan ? cross_plan->layout.ub_direct_uncached_ok : p->ub_direct_uncached_ok;
-        if (!dst_is_cached && direct_uncached_ok) {
-            auto* out = static_cast<uint8_t*>(gpu_dst);
-            if (gxm::stream_direct_f32(out, p->direct_uniforms, constants_[s]) &&
-                (!cross_plan || gxm::stream_direct_f32(out, cross_plan->layout.direct_uniforms, constants_[1])))
-                return;
-            // A short slot falls through to a full repack, overwriting any streamed prefix.
-        }
-        auto fill_buf = [&](uint8_t* dst) {
-            const bool use_zero_gaps = cross_plan ? cross_plan->layout.ub_use_zero_gaps : p->ub_use_zero_gaps;
-            bool full_zero = !use_zero_gaps;
-            if (!full_zero) {
-                if (!gxm::direct_uniforms_all_fit(p->direct_uniforms, p->direct_f16_uniforms, constants_[s])) {
-                    full_zero = true;
-                } else if (cross_plan && !gxm::direct_uniforms_all_fit(cross_plan->layout.direct_uniforms,
-                                                                       cross_plan->layout.direct_f16_uniforms,
-                                                                       constants_[1])) {
-                    full_zero = true;
-                }
-            }
-            if (full_zero) {
-                std::memset(dst, 0, ub_bytes);
-            } else {
-                const auto& gaps = cross_plan ? cross_plan->layout.zero_gaps : p->zero_gaps;
-                for (const gxm::ZeroGap& gap : gaps) {
-                    std::memset(dst + gap.off, 0, gap.bytes);
-                }
-            }
-            gxm::copy_direct_f32_uniforms(dst, p->direct_uniforms, constants_[s]);
-            gxm::copy_direct_f16_uniforms(dst, p->direct_f16_uniforms, constants_[s]);
-            if (!p->fallback_uniforms.empty()) apply_fallbacks(dst, s, p->fallback_uniforms);
-            if (cross_plan) {
-                gxm::copy_direct_f32_uniforms(dst, cross_plan->layout.direct_uniforms, constants_[1]);
-                gxm::copy_direct_f16_uniforms(dst, cross_plan->layout.direct_f16_uniforms, constants_[1]);
-                if (!cross_plan->fallback_uniforms.empty()) apply_fallbacks(dst, 1, cross_plan->fallback_uniforms);
-            }
-        };
-        if (dst_is_cached) {
-            fill_buf(static_cast<uint8_t*>(gpu_dst));
-            return;
-        }
-        alignas(16) uint8_t stack_buf[2048];
-        if (ub_bytes <= sizeof(stack_buf)) {
-            fill_buf(stack_buf);
-            std::memcpy(gpu_dst, stack_buf, ub_bytes);
-        } else {
-            fill_buf(static_cast<uint8_t*>(gpu_dst));
-        }
-    };
-
+    // fast default uniform ring and stream direct F32 uniforms straight into `ub` in 1 pass
+    // (delegating cached/F16/zero-gap/fallback packs to cold out-of-line pack_uniforms_slow).
     for (int s = 0; s < 2; s++) {
         GxmProgram* p = s == 0 ? vs : ps;
-        if (!p->default_uniform_bytes) continue;
+        const size_t ub_bytes = p->default_uniform_bytes;
+        if (!ub_bytes) continue;
         const bool cross = s == 0 && !p->cross_uniforms.empty();
         const GxmProgram::CrossPlan* cross_plan = cross ? &resolve_cross_plan(p, ps) : nullptr;
         const uint64_t aux_serial = cross ? ps->serial : 0u;
         const uint8_t own_nslots = p->used_slot_count;
         const uint8_t cross_nslots = cross_plan ? cross_plan->layout.frag_used_slot_count : 0u;
         const uint8_t total_nslots = uint8_t(own_nslots + cross_nslots);
+        gxm::BoundUbState& bound_ub = state_cache_.ub[s];
 
         uint64_t cur_keys[gxm::BoundUbState::kMaxTrackedSlots];
         if (!cross && own_nslots == 1) {
             const uint64_t key0 = constants_[s][p->used_slots[0]].cache_key;
-            if (state_cache_.ub[s].matches1(p->serial, key0)) {
+            if (bound_ub.matches1(p->serial, key0)) {
                 if (prof) gxm_ub_skip_++;
                 continue;
             }
@@ -4688,77 +5006,109 @@ void GxmDevice::draw(const DrawCall& c) {
                 for (uint8_t i = 0; i < cross_nslots; i++)
                     cur_keys[k++] = constants_[1][cross_plan->layout.frag_used_slots[i]].cache_key;
             }
-            if (state_cache_.ub[s].matches(p->serial, cur_keys, total_nslots, aux_serial)) {
+            if (bound_ub.matches(p->serial, cur_keys, total_nslots, aux_serial)) {
                 if (prof) gxm_ub_skip_++;
                 continue;
             }
         }
+
         void* ub = nullptr;
         int r = s == 0 ? sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub)
                        : sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &ub);
-        if (prof) gxm_ub_bytes_[s] += p->default_uniform_bytes;
-        if (r < 0 || !ub) {
+        if (prof) gxm_ub_bytes_[s] += ub_bytes;
+        if (__builtin_expect(r < 0 || !ub, 0)) {
             // Without its uniforms the draw would read garbage: abandoned, nothing drawn.
-            static int errors = 0;
-            if (errors++ < 8)
-                RERROR("gxm", "reserving the %s uniforms failed: 0x%08x; draw skipped", s == 0 ? "vertex" : "fragment",
-                       unsigned(r));
+            bound_ub.clear();
+            log_draw_error("reserving uniforms", s, 0, r);
             return;
         }
-        bool packed_from_cache = false;
-        if (p->ub_pack_cache_eligible) {
+        bool packed_ok = false;
+        if (__builtin_expect(p->ub_pack_cache_eligible, 0)) {
             if (!p->ub_pack_cache) {
                 p->ub_pack_cache = std::make_unique<gxm::UbPackCache>();
-                p->ub_pack_cache->init(p->default_uniform_bytes);
+                p->ub_pack_cache->init(ub_bytes);
             }
             auto& pc = *p->ub_pack_cache;
             const uint8_t* cached = pc.find(cur_keys, own_nslots);
             if (!cached) {
-                cached = pc.pack_into_slot(cur_keys, own_nslots, [&](uint8_t* dst_cached) {
-                    pack_uniforms(s, p, dst_cached, /*dst_is_cached=*/true, nullptr);
+                cached = pc.pack_into_slot(cur_keys, own_nslots, [&](uint8_t* dst_cached) -> bool {
+                    return pack_uniforms_slow(s, p, dst_cached, /*dst_is_cached=*/true, nullptr, false);
                 });
             }
-            std::memcpy(ub, cached, p->default_uniform_bytes);
-            packed_from_cache = true;
+            if (cached) {
+                std::memcpy(ub, cached, ub_bytes);
+                packed_ok = true;
+            }
+        } else {
+            const bool direct_uncached_ok =
+                cross_plan ? cross_plan->layout.ub_direct_uncached_ok : p->ub_direct_uncached_ok;
+            if (__builtin_expect(direct_uncached_ok, 1)) {
+                auto* out = static_cast<uint8_t*>(ub);
+                if (gxm::stream_direct_f32(out, p->direct_uniforms, constants_[s]) &&
+                    (!cross_plan || gxm::stream_direct_f32(out, cross_plan->layout.direct_uniforms, constants_[1]))) {
+                    packed_ok = true;
+                }
+            }
+            if (__builtin_expect(!packed_ok, 0)) {
+                packed_ok = pack_uniforms_slow(s, p, ub, /*dst_is_cached=*/false, cross_plan, direct_uncached_ok);
+            }
         }
-        if (!packed_from_cache) pack_uniforms(s, p, ub, /*dst_is_cached=*/false, cross_plan);
-        if (!cross && own_nslots == 1) state_cache_.ub[s].set1(p->serial, cur_keys[0]);
-        else state_cache_.ub[s].set(p->serial, cur_keys, total_nslots, aux_serial);
+        if (__builtin_expect(!packed_ok, 0)) {
+            bound_ub.clear();
+            log_draw_error("packing uniforms", s, 0, -1);
+            return;
+        }
+        if (!cross && own_nslots == 1) bound_ub.set1(p->serial, cur_keys[0]);
+        else bound_ub.set(p->serial, cur_keys, total_nslots, aux_serial);
         ctr.cb_uploads++;
         if (prof) gxm_ub_pack_++;
     }
     const double t3 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_uniforms_ += t3 - t2;
+
     // Textures, each with its sampler's state (cached per unit within the scene).
+    // Check state_cache_.tex/smp_key with raw_smp_key first so cache hits never read cold
+    // GxmTexture metadata (desc.format, is_cube, swizzled, is_pot, linear_strided, levels).
     static const Sampler kDefaultSampler{};
     static const uint32_t kDefaultSamplerKey = pack_sampler_key(kDefaultSampler);
-    for (int s = 0; s < 2; s++) {
+    for (int s = __builtin_expect(vs->samplers.empty(), 1) ? 1 : 0; s < 2; ++s) {
         GxmProgram* p = s == 0 ? vs : ps;
         if (p->samplers.empty()) continue;
+        if (p->tex_fast_eligible &&
+            state_cache_.draw.textures_unchanged_sig(s, p, p->tex_layout_sig, p->used_tex_mask, p->used_smp_mask)) {
+            continue;
+        }
         for (const GxmProgram::Sampler& sm : p->samplers) {
             GxmTexture* t = sm.slot >= 0 && sm.slot < kSlots ? textures_[s][sm.slot] : nullptr;
             const bool valid_ss = sm.sampler_slot >= 0 && sm.sampler_slot < kSlots;
-            const uint32_t smp_key = valid_ss ? sampler_keys_[s][sm.sampler_slot] : kDefaultSamplerKey;
+            const uint32_t raw_smp_key = valid_ss ? sampler_keys_[s][sm.sampler_slot] : kDefaultSamplerKey;
+            GxmTexture* eff = (t && (t->mem || t->sampleable_depth)) ? t : fallback_texture_.get();
             // state_cache_.tex is cleared on scene start and on any texture update/evict/release,
-            // so a non-null hit already has valid device memory, last_use == scene_number_, and ever_used == true.
-            if (t && sm.unit < kSlots && state_cache_.tex[s][sm.unit] == t && state_cache_.smp_key[s][sm.unit] == smp_key) {
+            // so a match (including fallback_texture_) already has valid memory, last_use == scene_number_,
+            // and ever_used == true.
+            if (sm.unit < kSlots && state_cache_.tex[s][sm.unit] == eff &&
+                state_cache_.smp_key[s][sm.unit] == raw_smp_key) {
                 continue;
             }
-            if (!t || (!t->mem && !t->sampleable_depth)) t = fallback_texture_.get();
+            t = eff;
+            const bool force_point = is_paletted(t->desc.format) || is_depth(t->desc.format);
+            const bool allow_wrap = !t->is_cube && (t->swizzled || (t->is_pot && !t->linear_strided));
+            const uint32_t eff_smp_key =
+                gxm::effective_gxm_sampler_key(raw_smp_key, force_point, allow_wrap, t->levels > 1);
+            if (sm.unit < kSlots && state_cache_.tex[s][sm.unit] == t &&
+                gxm::effective_gxm_sampler_key(state_cache_.smp_key[s][sm.unit], force_point, allow_wrap,
+                                               t->levels > 1) == eff_smp_key) {
+                state_cache_.smp_key[s][sm.unit] = raw_smp_key;
+                continue;
+            }
             if (t->needs_init_clear && t->mem) {
                 std::memset(t->mem.ptr, 0, t->mem.size);
                 t->needs_init_clear = false;
             }
             if (t->last_use != scene_number_) t->last_use = scene_number_;
             if (!t->ever_used) t->ever_used = true;
-            if (sm.unit < kSlots && state_cache_.tex[s][sm.unit] == t && state_cache_.smp_key[s][sm.unit] == smp_key) {
-                continue;
-            }
-            if (!t->sampler_applied || t->applied_sampler_key != smp_key) {
+            if (!t->sampler_applied || t->applied_sampler_key != eff_smp_key) {
                 const Sampler& smp = valid_ss ? samplers_[s][sm.sampler_slot] : kDefaultSampler;
-                // Hardware bilinear filtering on palette indices corrupts colors, and SGX543 does not
-                // support bilinear filtering on X8U24/F32 depth textures; force Point for both.
-                const bool force_point = is_paletted(t->desc.format) || is_depth(t->desc.format);
                 SceGxmTextureFilter f =
                     (force_point || smp.filter == Filter::Point) ? SCE_GXM_TEXTURE_FILTER_POINT
                                                                  : SCE_GXM_TEXTURE_FILTER_LINEAR;
@@ -4767,47 +5117,69 @@ void GxmDevice::draw(const DrawCall& c) {
                 sceGxmTextureSetMagFilter(&t->tex, f);
                 // Between levels: Unity's Trilinear blends the two nearest, Point and Bilinear take the nearest one.
                 if (t->levels > 1)
-                    sceGxmTextureSetMipFilter(&t->tex, smp.filter == Filter::Trilinear ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
-                                                                                        : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
-                // Cube textures, linear-strided textures, and NPOT linear textures only clamp; POT swizzled 2D support wrap.
-                const bool allow_wrap = !t->is_cube && (t->swizzled || (t->is_pot && !t->linear_strided));
-                if (sceGxmTextureSetUAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
+                    sceGxmTextureSetMipFilter(&t->tex, smp.filter == Filter::Trilinear
+                                                           ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
+                                                           : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+                if (sceGxmTextureSetUAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) <
+                    0)
                     sceGxmTextureSetUAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-                if (sceGxmTextureSetVAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_v) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
+                if (sceGxmTextureSetVAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_v) : SCE_GXM_TEXTURE_ADDR_CLAMP) <
+                    0)
                     sceGxmTextureSetVAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-                t->applied_sampler_key = smp_key;
+                t->applied_sampler_key = eff_smp_key;
                 t->sampler_applied = true;
             }
-            if (s == 0) sceGxmSetVertexTexture(ctx_, sm.unit, &t->tex);
-            else sceGxmSetFragmentTexture(ctx_, sm.unit, &t->tex);
+            const int tr = s == 0 ? sceGxmSetVertexTexture(ctx_, sm.unit, &t->tex)
+                                  : sceGxmSetFragmentTexture(ctx_, sm.unit, &t->tex);
+            if (__builtin_expect(tr < 0, 0)) {
+                if (sm.unit < kSlots) {
+                    state_cache_.tex[s][sm.unit] = nullptr;
+                    state_cache_.smp_key[s][sm.unit] = 0;
+                }
+                state_cache_.draw.clear_textures_program(s);
+                log_draw_error("binding texture", s, unsigned(sm.unit), tr);
+                return;
+            }
             if (prof) gxm_tex_sets_++;
             if (sm.unit < kSlots) {
                 state_cache_.tex[s][sm.unit] = t;
-                state_cache_.smp_key[s][sm.unit] = smp_key;
+                state_cache_.smp_key[s][sm.unit] = raw_smp_key;
             }
             ctr.texture_binds++;
+        }
+        if (p->tex_fast_eligible) {
+            state_cache_.draw.mark_textures_clean(s, p, p->used_tex_mask, p->used_smp_mask, p->tex_layout_sig);
+        } else {
+            state_cache_.draw.clear_textures_program(s);
         }
     }
     const double t4 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_textures_ += t4 - t3;
 
     // Streams, moved to the base vertex (GXM has no base-vertex parameter).
+    const bool has_base_vertex = (c.base_vertex != 0);
     for (unsigned g = 0; g < gxm_stream_count; g++) {
         const uint8_t cs = stream_of[g];
         const void* ptr = nullptr;
         if (cs == 16) {
             ptr = default_attribs_;
         } else {
-            auto* b = static_cast<GxmBuffer*>(c.streams[cs].buffer);
+            const VertexStream& vs_s = c.streams[cs];
+            auto* b = static_cast<GxmBuffer*>(vs_s.buffer);
             if (!b || !b->base) return;
             if (b->last_use != scene_number_) b->last_use = scene_number_;
-            const ptrdiff_t off =
-                ptrdiff_t(c.streams[cs].offset) +
-                (c.streams[cs].instanced ? 0 : ptrdiff_t(c.base_vertex) * ptrdiff_t(c.streams[cs].stride));
+            ptrdiff_t off = ptrdiff_t(vs_s.offset);
+            if (__builtin_expect(has_base_vertex, 0) && !vs_s.instanced)
+                off += ptrdiff_t(c.base_vertex) * ptrdiff_t(vs_s.stride);
             ptr = b->base + off;
         }
         if (state_cache_.vstreams[g] != ptr) {
-            sceGxmSetVertexStream(ctx_, g, ptr);
+            const int sr = sceGxmSetVertexStream(ctx_, g, ptr);
+            if (__builtin_expect(sr < 0, 0)) {
+                state_cache_.vstreams[g] = nullptr;
+                log_draw_error("setting vertex stream", -1, g, sr);
+                return;
+            }
             state_cache_.vstreams[g] = ptr;
             ctr.state_changes++;
             if (prof) gxm_stream_sets_++;
@@ -4824,45 +5196,15 @@ void GxmDevice::draw(const DrawCall& c) {
         gxm_draw_hist_[us < 5 ? 0 : us < 10 ? 1 : us < 20 ? 2 : us < 50 ? 3 : us < 100 ? 4 : 5]++;
         gxm_profile_draws_++;
     }
-    if (scene_prof_active_) {
-        if (scene_prof_draws_ == 0 && scene_prof_clears_ > 0) {
-            // The scene's first draw: the clears before it were made for this pass (gpu_set_pass_label).
-            scene_prof_passes_.clear();
-            scene_prof_stage_ = gpu_stage_depth_ > 0 ? gpu_open_stage_ : GpuStage::Frame;
-        }
-        if (!gpu_pass_label_.empty() && (scene_prof_passes_.empty() || scene_prof_passes_.back() != gpu_pass_label_))
-            scene_prof_passes_.push_back(gpu_pass_label_);
-        scene_prof_draws_++;
-        const uint32_t tris = (prim == SCE_GXM_PRIMITIVE_TRIANGLES) ? (total / 3) : 0;
-        scene_prof_tris_ += tris;
-        if (st.stencil.enabled) scene_prof_stencil_draws_++;
-        if (gpu_dump_frame_ >= 0 && (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1)) {
-            const GxmTexture* t0_tex = nullptr;
-            int t_count = int(ps->samplers.size());
-            if (!ps->samplers.empty()) {
-                int sl = ps->samplers[0].slot;
-                if (sl >= 0 && sl < kSlots) t0_tex = textures_[1][sl];
-            }
-            char buf[256];
-            std::snprintf(buf, sizeof buf,
-                          "#%u pass=%s ps=%s blend=%c mask=%x zt=%d zw=%d st=%d tris=%u tex=%d(%dx%d%s) vp=%dx%d",
-                          scene_prof_draws_, gpu_pass_label_.c_str(),
-                          ps->debug_name.empty() ? "?" : ps->debug_name.c_str(),
-                          blend.enabled() ? (ps->blend_override ? 'P' : 'B') : 'O', unsigned(blend.write_mask), int(st.ztest), int(st.zwrite),
-                          int(st.stencil.enabled), tris, t_count, t0_tex ? t0_tex->desc.width : 0,
-                          t0_tex ? t0_tex->desc.height : 0,
-                          t0_tex ? (t0_tex->tiled ? "T" : (t0_tex->swizzled ? "S" : "L")) : "-",
-                          viewport_.width, viewport_.height);
-            scene_prof_dump_.emplace_back(buf);
-        }
+    if (__builtin_expect(scene_prof_active_, 0)) {
+        record_scene_prof_draw(ps, st, blend, prim, total);
     }
-    if (r < 0) {
-        static int errors = 0;
+    if (__builtin_expect(r < 0, 0)) {
         opaque_.reset();
-        if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
+        log_draw_error("sceGxmDraw", -1, 0, r);
         return;
     }
-    opaque_.draw(blend);  // draw_blend includes the program override and the draw's write mask.
+    if (__builtin_expect(track_alpha_, 0)) opaque_.draw(blend);  // draw_blend includes the program override and the draw's write mask.
     if (color_) {
         if (color_->last_use != scene_number_) color_->last_use = scene_number_;
         if (color_->last_write != scene_number_) color_->last_write = scene_number_;
@@ -4877,30 +5219,29 @@ void GxmDevice::draw(const DrawCall& c) {
     ctr.draws++;
 }
 
-void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
+bool GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
     struct BorrowedGuard {
         GxmDevice* dev;
         ~BorrowedGuard() {
             if (dev->borrowed_mask_[0] | dev->borrowed_mask_[1]) dev->clear_borrowed_constants();
         }
     } borrowed_guard{this};
-    if (!ranges || !range_count || lost_) return;
+    if (!ranges || !range_count || lost_) return false;
     const bool dumping = scene_prof_active_ && gpu_dump_frame_ >= 0 &&
                          (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1);
     if (range_count == 1 || c.instance_count != 1 || !c.index_buffer || c.topology == Topology::LineStrip || dumping) {
         if (range_count > 1 && (borrowed_mask_[0] | borrowed_mask_[1])) materialize_borrowed_constants();
-        Device::draw_indexed_ranges(c, ranges, range_count);
-        return;
+        return Device::draw_indexed_ranges(c, ranges, range_count);
     }
     size_t first = 0;
     while (first < range_count && !ranges[first].index_count) ++first;
-    if (first >= range_count) return;
+    if (first >= range_count) return false;
     DrawCall head = c;
     head.first_index = ranges[first].first_index;
     head.index_count = ranges[first].index_count;
-    if (!draw_checked(head) || !in_scene_) return;
+    if (!draw_checked(head) || !in_scene_) return false;
     auto* ib = static_cast<GxmBuffer*>(c.index_buffer);
-    if (!ib || !ib->base) return;
+    if (!ib || !ib->base) return false;
     const size_t stride = c.index32 ? 4u : 2u;
     const SceGxmIndexFormat ifmt = c.index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     const SceGxmPrimitiveType prim = state_cache_.prim;
@@ -4923,7 +5264,7 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
             static int errors = 0;
             opaque_.reset();
             if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
-            return;
+            return false;
         }
         if (scene_prof_active_) {
             scene_prof_draws_++;
@@ -4934,6 +5275,7 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
         draws_++;
         ctr.draws++;
     }
+    return true;
 }
 
 // --- frame -----------------------------------------------------------------------------------

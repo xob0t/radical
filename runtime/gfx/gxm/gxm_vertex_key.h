@@ -24,26 +24,45 @@ inline uint64_t attrib_key(const VertexAttrib& a) {
 template<class VP>
 struct VertexProgramCache {
     static constexpr int kCap = 8;
+
+    static uint32_t make_header(const DrawCall& c, bool wide, bool identity) {
+        return uint32_t(wide ? 1u : 0u) | (uint32_t(identity ? 1u : 0u) << 1) |
+               (uint32_t(uint8_t(c.attrib_count)) << 8) | (uint32_t(uint8_t(c.stream_count)) << 16);
+    }
+
     struct Entry {
         VP* vp = nullptr;
-        bool index32 = false, identity_skin = false;
+        uint32_t hdr = 0;
         uint8_t attrib_count = 0, stream_count = 0, gxm_stream_count = 0;
         uint8_t stream_of[17]{};
         uint32_t stream_keys[16]{};
         uint64_t attrib_keys[16]{};
 
-        bool matches(const DrawCall& c, bool wide, bool identity) const {
-            if (index32 != wide || identity_skin != identity || attrib_count != c.attrib_count ||
-                stream_count != c.stream_count) return false;
+        bool matches_hdr(const DrawCall& c, uint32_t want_hdr) const {
+            if (hdr != want_hdr) return false;
             for (int i = 0; i < stream_count; ++i)
                 if (stream_keys[i] != stream_key(c.streams[i])) return false;
             for (int i = 0; i < attrib_count; ++i)
                 if (attrib_keys[i] != attrib_key(c.attribs[i])) return false;
             return true;
         }
+
+        bool matches_extracted(uint32_t want_hdr, const uint32_t* s_keys, const uint64_t* a_keys) const {
+            if (hdr != want_hdr) return false;
+            for (int i = 0; i < stream_count; ++i)
+                if (stream_keys[i] != s_keys[i]) return false;
+            for (int i = 0; i < attrib_count; ++i)
+                if (attrib_keys[i] != a_keys[i]) return false;
+            return true;
+        }
+
+        bool matches(const DrawCall& c, bool wide, bool identity) const {
+            return matches_hdr(c, make_header(c, wide, identity));
+        }
     };
-    static_assert(sizeof(Entry) <= 224);
+    static_assert(sizeof(Entry) <= 232);
     Entry entries[kCap]{};
+    uint32_t version = 1;
     uint8_t last = 0, next = 0, count = 0;
 
     static bool cacheable(const DrawCall& c) {
@@ -51,32 +70,46 @@ struct VertexProgramCache {
     }
 
     // Keep the MRU in the ring. Promoting it never copies the keys or stream map.
+    // On MRU miss, extract stream/attrib keys lazily once on the first header match so
+    // scanning up to kCap entries never re-extracts keys repeatedly.
     const Entry* find(const DrawCall& c, bool wide, bool identity) {
-        if (count && entries[last].matches(c, wide, identity)) return &entries[last];
+        if (!count || !cacheable(c)) return nullptr;
+        const uint32_t want_hdr = make_header(c, wide, identity);
+        if (entries[last].matches_hdr(c, want_hdr)) return &entries[last];
+        bool extracted = false;
+        uint32_t s_keys[16];
+        uint64_t a_keys[16];
         for (uint8_t i = 0; i < count; ++i) {
-            if (i == last || !entries[i].matches(c, wide, identity)) continue;
+            if (i == last || entries[i].hdr != want_hdr) continue;
+            if (!extracted) {
+                for (int s = 0; s < c.stream_count; ++s) s_keys[s] = stream_key(c.streams[s]);
+                for (int a = 0; a < c.attrib_count; ++a) a_keys[a] = attrib_key(c.attribs[a]);
+                extracted = true;
+            }
+            if (!entries[i].matches_extracted(want_hdr, s_keys, a_keys)) continue;
             last = i;
             return &entries[i];
         }
         return nullptr;
     }
 
-    void remember(const DrawCall& c, bool wide, bool identity, VP* vp, const uint8_t* stream_of, uint8_t ns) {
-        if (!cacheable(c)) return;
+    const Entry* remember(const DrawCall& c, bool wide, bool identity, VP* vp, const uint8_t* stream_of, uint8_t ns) {
+        if (!cacheable(c)) return nullptr;
         if (count == kCap && next == last) next = (next + 1) % kCap;
         last = next;
         next = (next + 1) % kCap;
         if (count < kCap) ++count;
+        ++version;
         auto& e = entries[last];
         e.vp = vp;
-        e.index32 = wide;
-        e.identity_skin = identity;
+        e.hdr = make_header(c, wide, identity);
         e.attrib_count = uint8_t(c.attrib_count);
         e.stream_count = uint8_t(c.stream_count);
         e.gxm_stream_count = ns;
         if (ns) std::memcpy(e.stream_of, stream_of, ns);
         for (int i = 0; i < c.stream_count; ++i) e.stream_keys[i] = stream_key(c.streams[i]);
         for (int i = 0; i < c.attrib_count; ++i) e.attrib_keys[i] = attrib_key(c.attribs[i]);
+        return &e;
     }
 };
 

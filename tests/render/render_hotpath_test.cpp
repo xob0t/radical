@@ -183,8 +183,9 @@ struct SpyDevice final : gfx::Device {
         if (bench) ++submitted;
         else record_draw(c, 0);
     }
-    void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange*, size_t count) override {
+    bool draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange*, size_t count) override {
         record_draw(c, count);
+        return count > 0;
     }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
     void resize(int, int) override {}

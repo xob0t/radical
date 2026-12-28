@@ -110,7 +110,7 @@ struct SpyDevice final : gfx::Device {
     void set_texture(gfx::Stage, int, gfx::Texture*) override {}
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
     void draw(const gfx::DrawCall&) override { ++draw_calls; }
-    void draw_indexed_ranges(const gfx::DrawCall&, const gfx::DrawIndexRange* ranges, size_t range_count) override {
+    bool draw_indexed_ranges(const gfx::DrawCall&, const gfx::DrawIndexRange* ranges, size_t range_count) override {
         RangeCallRecord rec;
         rec.world = last_vs_world;
         for (size_t i = 0; i < range_count; ++i) {
@@ -118,7 +118,9 @@ struct SpyDevice final : gfx::Device {
             rec.ranges.push_back(ranges[i]);
             rec.total_indices += ranges[i].index_count;
         }
-        if (!rec.ranges.empty()) range_calls.push_back(std::move(rec));
+        const bool ok = !rec.ranges.empty();
+        if (ok) range_calls.push_back(std::move(rec));
+        return ok;
     }
     void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
     void resize(int, int) override {}

@@ -186,9 +186,26 @@ void test_bound_ub_state() {
     st.set(5, kOver, BoundUbState::kMaxTrackedSlots + 1);
     CHECK(!st.matches(5, kOver, BoundUbState::kMaxTrackedSlots + 1));
 
-    st.set1(1, 100);
+    // clear() resets state cleanly.
+    st.set1(11, 1001);
+    CHECK(st.matches1(11, 1001));
     st.clear();
-    CHECK(!st.matches1(1, 100));
+    CHECK(!st.matches1(11, 1001));
+}
+
+void test_stream_direct_f32_specialized_sizes() {
+    std::vector<uint8_t> slots[1] = {std::vector<uint8_t>(128)};
+    for (size_t i = 0; i < slots[0].size(); ++i) slots[0][i] = uint8_t(i + 1);
+    const std::vector<DirectUniform> plan = {
+        {0, 0, 16, 0, 0},
+        {16, 16, 32, 0, 0},
+        {48, 48, 48, 0, 0},
+        {96, 64, 64, 0, 0},
+    };
+    uint8_t dst[160]{};
+    CHECK(stream_direct_f32(dst, plan, slots));
+    CHECK(std::memcmp(dst, slots[0].data(), 96) == 0);
+    CHECK(std::memcmp(dst + 96, slots[0].data() + 64, 64) == 0);
 }
 
 }  // namespace
@@ -200,6 +217,7 @@ int main() {
     test_direct_stream_boundaries();
     test_pack_cache_invalid_input();
     test_bound_ub_state();
+    test_stream_direct_f32_specialized_sizes();
     if (g_failures == 0) {
         std::printf("PASS: gxm_uniform_cache_test\n");
         return 0;
